@@ -1768,9 +1768,11 @@ async function heldParses(mode) {
     const a = await s.analyze();
     noErrors(a);
     // Cold: a module that discovery parsed is not parsed again (BootstrapModuleState.discoveredParses): the three of the
-    // project at least (one discovered another way is parsed again).
+    // project at least, and every module, the runtime's rewritten ones too (the prepare step's parse of the rewritten
+    // source is the one kept).
     const cold = trace();
     assert.ok(cold.discovered >= 3, JSON.stringify(cold));
+    assert.ok(cold.discovered === cold.parsed, JSON.stringify(cold));
     // A body edit in main.ab: lib.ab and user.ab are not parsed again; sema types a copy of user.ab's lambda declaration.
     fs.writeFileSync(path.join(p, 'main.ab'), 'import "lib.ab"\nimport "user.ab"\nfun main: int = run() + 0\n');
     const b = await s.analyze();

@@ -1170,9 +1170,11 @@ class BootstrapModuleState(
         summary: BootstrapAliasSummary,
         typesOnly: bool
     ): BootstrapModuleSnapshot {
-        if (!this.syntaxOnly) return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly)
+        var none: Map<string, BootstrapModuleHeldParse>? = null
+        if (!this.syntaxOnly) return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly, none)
         val key = bootstrapModuleRewriteKey(snapshot, aliases, snapshots, shadows, summary)
-        if (key == "") return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly)
+        if (key == "") return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly,
+            this.discoveredParses)
         val contractOnly = summary.isContractTarget(snapshot.path)
         val held = this.heldPrepares.get(snapshot.path)
         if (held != null && held.source == snapshot.source && held.hostSource == snapshot.hostSource && held.key == key &&
@@ -1186,7 +1188,8 @@ class BootstrapModuleState(
                 kept.hostSource, snapshot.rawSites, snapshot.mayUseRawProvider
             )
         }
-        val prepared = bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly)
+        val prepared = bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly,
+            this.discoveredParses)
         this.heldPrepares.set(snapshot.path, bootstrapModuleHeldPrepareFrozen(BootstrapModuleHeldPrepare(
             snapshot.source, snapshot.hostSource, key, contractOnly, typesOnly, bootstrapSourceRewriteOf(snapshot.path),
             prepared
@@ -3564,7 +3567,10 @@ fun bootstrapPrepareModuleSnapshot(
     snapshots: array<BootstrapModuleSnapshot>,
     shadows: array<BootstrapModuleShadow>,
     summary: BootstrapAliasSummary,
-    typesOnly: bool = false
+    typesOnly: bool,
+    // The editor's discovery parses (BootstrapModuleState.discoveredParses): a rewritten module's full parse is kept there,
+    // for acquireParsed to take instead of parsing the rewritten source again.
+    var keptParses: Map<string, BootstrapModuleHeldParse>?
 ): BootstrapModuleSnapshot {
     val source = bootstrapRewriteModuleSource(
         snapshot, aliases, snapshots, shadows, summary
@@ -3577,7 +3583,11 @@ fun bootstrapPrepareModuleSnapshot(
     val host = if (snapshot.hostSource != "") bootstrapRawHostSource(
         source, snapshot.rawChunks, bootstrapSourceRewriteOf(snapshot.path)
     ) else ""
-    var discovery = bootstrapModuleDiscovery(source, snapshot.path, host)
+    var discovery = if (keptParses == null || host != "" || contractOnly) bootstrapModuleDiscovery(source, snapshot.path, host) else {
+        val full = bootstrapParseWithIdentity(source, snapshot.path)
+        keptParses.set(snapshot.path, BootstrapModuleHeldParse(source, "", full, false))
+        bootstrapModuleDiscoveryOf(full, true)
+    }
     if (contractOnly) {
         discovery = bootstrapProjectContract(discovery, snapshot.path, typesOnly)
     }
