@@ -49,6 +49,7 @@ import "ct_native_effects.ab"
 import "generic_types.ab"
 import "abla/unsafe/memory/raw"
 import "abla/text"
+import "abla/bytes"
 
 noescape extern:"c" fun dlopen(path: i64*, mode: i32): i64*
 noescape extern:"c" fun dlsym(handle: i64*, name: cstring): i64*
@@ -1915,8 +1916,138 @@ fun ctNativeHostCall(
     result
 }
 
+// ---- compile-time sockets (#1320) ----
+//
+// Compile-time code never holds a descriptor of the compiler's process. Each socket it opens (ablaHostNetConnect,
+// Listen, Accept, UdpBind, PollerCreate) gets a slot here, and the HostSocket it receives holds a handle,
+// CT_NATIVE_NET_HANDLE_BASE + slot, not the descriptor. Every call that takes a HostSocket looks the handle up first:
+// an unknown, closed or wrong-kind one fails the way a bad descriptor fails at run time (EBADF), so a compile-time
+// result is still the run-time one, and nothing reaches the system. Slots are never reused within a compilation, so a
+// closed handle stays dead. The handles start at 2^30, above any descriptor (RLIMIT_NOFILE can't exceed
+// /proc/sys/fs/nr_open, 2^20 by default), so no handle is a real descriptor number either. Compile-time code runs on the
+// compiler's own thread (the interpreter and the native tier's slices alike), so the table needs no lock.
+
+val CT_NATIVE_NET_HANDLE_BASE = 1073741824
+val CT_NATIVE_NET_STREAM = 1
+val CT_NATIVE_NET_LISTENER = 2
+val CT_NATIVE_NET_DATAGRAM = 3
+val CT_NATIVE_NET_POLLER = 4
+// Per slot: the descriptor, and its kind (0 once closed).
+var ctNativeNetDescriptors: array<int> = []
+var ctNativeNetKinds: array<int> = []
+
+/** A HostSocket value holding `handle` (or a failed open's negative result). */
+fun ctNativeNetSocket(handle: int): BootstrapEvalValue =
+    bootstrapEvalObject("HostSocket", ["descriptor"], [bootstrapEvalInteger(handle)])
+
+/** A new slot for `descriptor` (a failed open's negative result is passed through, not kept). A descriptor at or above
+ *  the handles' base can't happen (see above); if one did, a handle could be read as it, so it is closed and the open
+ *  fails instead. */
+trusted fun ctNativeNetIssue(descriptor: int, kind: int): BootstrapEvalValue {
+    if (descriptor < 0) return ctNativeNetSocket(descriptor)
+    if (descriptor >= CT_NATIVE_NET_HANDLE_BASE) {
+        ablaHostNetCloseDescriptor(descriptor)
+        ablaHostNetRecord("error", 24)
+        return ctNativeNetSocket(-24)
+    }
+    ctNativeNetDescriptors.append(descriptor)
+    ctNativeNetKinds.append(kind)
+    ctNativeNetSocket(CT_NATIVE_NET_HANDLE_BASE + ctNativeNetDescriptors.size - 1)
+}
+
+/** The handle a HostSocket argument holds (-1 when the value is not one). */
+fun ctNativeNetHandle(values: array<BootstrapEvalValue>, index: int): int {
+    if (index >= values.size) return -1
+    val value = values[index]
+    // The native tier's stubs pass the handle itself (src/ct_bridge.ab); either way it is only looked up.
+    if (value.kind == "integer") return value.integer
+    if (value.kind != "object" || value.owner != "HostSocket" || value.elements.size != 1 ||
+        value.elements[0].kind != "integer") return -1
+    value.elements[0].integer
+}
+
+/** The open slot of a HostSocket argument whose kind is `first` or `second` (0: any), or -1. */
+fun ctNativeNetSlot(values: array<BootstrapEvalValue>, index: int, first: int, second: int): int {
+    val slot = ctNativeNetHandle(values, index) - CT_NATIVE_NET_HANDLE_BASE
+    if (slot < 0 || slot >= ctNativeNetKinds.size) return -1
+    val kind = ctNativeNetKinds[slot]
+    if (kind == 0 || (first != 0 && kind != first && kind != second)) return -1
+    slot
+}
+
+/** A refused handle: the outcome a bad descriptor gives (status 3, EBADF). */
+fun ctNativeNetRefused(): void {
+    ablaHostNetRecord("error", 9)
+    return
+}
+
+/** The descriptor's slot among the open ones (-1: none). */
+fun ctNativeNetSlotOf(descriptor: int): int {
+    var slot = 0
+    while (slot < ctNativeNetDescriptors.size) {
+        if (ctNativeNetKinds[slot] != 0 && ctNativeNetDescriptors[slot] == descriptor) return slot
+        slot = slot + 1
+    }
+    -1
+}
+
+/** PollerWait's 12-byte records (events, then the descriptor as 32 bits, then 4 more bytes) with each descriptor
+ *  replaced by its handle; a record for a descriptor with no open slot is dropped. */
+fun ctNativeNetReadyHandles(events: string): string {
+    val out = byteBuffer()
+    var at = 0
+    while (at + 12 <= events.size) {
+        val descriptor = events[at + 4] | (events[at + 5] << 8) | (events[at + 6] << 16) | (events[at + 7] << 24)
+        val slot = ctNativeNetSlotOf(descriptor)
+        if (slot >= 0) {
+            val handle = CT_NATIVE_NET_HANDLE_BASE + slot
+            var index = 0
+            while (index < 4) {
+                out.appendByteValue(events[at + index])
+                index = index + 1
+            }
+            out.appendByteValue(handle & 255)
+            out.appendByteValue((handle >> 8) & 255)
+            out.appendByteValue((handle >> 16) & 255)
+            out.appendByteValue((handle >> 24) & 255)
+            index = 8
+            while (index < 12) {
+                out.appendByteValue(events[at + index])
+                index = index + 1
+            }
+        }
+        at = at + 12
+    }
+    out.toText()
+}
+
+/** Closes every slot from `first` on that is still open: an abandoned site's, or all of them when a compilation starts
+ *  or ends, so compile-time code leaves no socket in the compiler (or in the analysis service between edits). */
+trusted fun ctNativeNetCloseFrom(first: int): void {
+    var slot = if (first < 0) 0 else first
+    while (slot < ctNativeNetKinds.size) {
+        if (ctNativeNetKinds[slot] != 0) {
+            ctNativeNetKinds[slot] = 0
+            ablaHostNetCloseDescriptor(ctNativeNetDescriptors[slot])
+        }
+        slot = slot + 1
+    }
+    return
+}
+
+/** A compilation starts or ends: no compile-time socket stays open, and the handles start again. */
+fun ctNativeNetReset(): void {
+    ctNativeNetCloseFrom(0)
+    ctNativeNetDescriptors = []
+    ctNativeNetKinds = []
+    return
+}
+
+/** How many slots have been issued: a site's mark, for ctNativeNetCloseFrom when it is abandoned. */
+fun ctNativeNetMark(): int = ctNativeNetKinds.size
+
 @noinline
-fun ctNativeHostNetwork(
+trusted fun ctNativeHostNetwork(
     var evaluator: BootstrapEvaluator,
     operation: string,
     values: array<BootstrapEvalValue>
@@ -1926,73 +2057,110 @@ fun ctNativeHostNetwork(
         val host = ctNativeValueText(values, 0)
         val port = ctNativeValueWord(values, 1)
         val timeout = ctNativeValueWord(values, 2)
-        result = bootstrapEvalInteger(ablaHostNetConnect(host, port, timeout))
+        result = ctNativeNetIssue(ablaHostNetConnectDescriptor(host, port, timeout), CT_NATIVE_NET_STREAM)
     } else if (operation == "NetListen") {
         val host = ctNativeValueText(values, 0)
         val port = ctNativeValueWord(values, 1)
         val backlog = ctNativeValueWord(values, 2)
         val dualStack = ctNativeValueFlag(values, 3)
-        result = bootstrapEvalInteger(ablaHostNetListen(host, port, backlog, dualStack))
-    } else if (operation == "NetAccept" || operation == "NetLocalPort" ||
-               operation == "NetClose") {
-        val handle = ctNativeValueWord(values, 0)
-        result = if (operation == "NetAccept") bootstrapEvalInteger(ablaHostNetAccept(handle))
-            else if (operation == "NetLocalPort") bootstrapEvalInteger(ablaHostNetLocalPort(handle))
-            else bootstrapEvalBoolean(ablaHostNetClose(handle))
-    } else if (operation == "NetSetNonblocking") {
-        val descriptor = ctNativeValueWord(values, 0)
-        result = bootstrapEvalBoolean(ablaHostNetSetNonblocking(
-            descriptor, ctNativeValueFlag(values, 1)
-        ))
-    } else if (operation == "NetRead" || operation == "NetUdpReceive") {
-        val handle = ctNativeValueWord(values, 0)
-        val maximum = ctNativeValueWord(values, 1)
-        result = bootstrapEvalString(
-            if (operation == "NetRead") ablaHostNetRead(handle, maximum)
-            else ablaHostNetUdpReceive(handle, maximum)
-        )
-    } else if (operation == "NetWrite") {
-        val handle = ctNativeValueWord(values, 0)
-        val contents = ctNativeValueText(values, 1)
-        result = bootstrapEvalInteger(ablaHostNetWrite(handle, contents))
+        result = ctNativeNetIssue(ablaHostNetListenDescriptor(host, port, backlog, dualStack), CT_NATIVE_NET_LISTENER)
+    } else if (operation == "NetUdpBind") {
+        val host = ctNativeValueText(values, 0)
+        val port = ctNativeValueWord(values, 1)
+        result = ctNativeNetIssue(ablaHostNetUdpBindDescriptor(host, port, ctNativeValueFlag(values, 2)),
+            CT_NATIVE_NET_DATAGRAM)
+    } else if (operation == "NetPollerCreate") {
+        result = ctNativeNetIssue(ablaHostNetPollerCreateDescriptor(), CT_NATIVE_NET_POLLER)
     } else if (operation == "NetStatus") {
         result = bootstrapEvalInteger(ablaHostNetStatus())
     } else if (operation == "NetError") {
         result = bootstrapEvalInteger(ablaHostNetError())
-    } else if (operation == "NetUdpBind") {
-        val host = ctNativeValueText(values, 0)
-        val port = ctNativeValueWord(values, 1)
-        result = bootstrapEvalInteger(ablaHostNetUdpBind(
-            host, port, ctNativeValueFlag(values, 2)
-        ))
-    } else if (operation == "NetUdpSend") {
-        val descriptor = ctNativeValueWord(values, 0)
-        val host = ctNativeValueText(values, 1)
-        val port = ctNativeValueWord(values, 2)
-        val contents = ctNativeValueText(values, 3)
-        result = bootstrapEvalInteger(ablaHostNetUdpSend(descriptor, host, port, contents))
     } else if (operation == "NetSourceAddress") {
         result = bootstrapEvalString(ablaHostNetSourceAddress())
     } else if (operation == "NetSourcePort") {
         result = bootstrapEvalInteger(ablaHostNetSourcePort())
-    } else if (operation == "NetPollerCreate") {
-        result = bootstrapEvalInteger(ablaHostNetPollerCreate())
+    } else result = ctNativeHostNetworkHandle(operation, values)
+    if (result.kind == "invalid") evaluator.errors = evaluator.errors + 1
+    result
+}
+
+// The operations on a socket compile-time code holds: its handle is checked first (ctNativeNetSlot).
+trusted fun ctNativeHostNetworkHandle(operation: string, values: array<BootstrapEvalValue>): BootstrapEvalValue {
+    var result = bootstrapEvalInvalid()
+    if (operation == "NetAccept") {
+        val slot = ctNativeNetSlot(values, 0, CT_NATIVE_NET_LISTENER, CT_NATIVE_NET_LISTENER)
+        if (slot < 0) {
+            ctNativeNetRefused()
+            result = ctNativeNetSocket(-9)
+        } else result = ctNativeNetIssue(ablaHostNetAcceptDescriptor(ctNativeNetDescriptors[slot]), CT_NATIVE_NET_STREAM)
+    } else if (operation == "NetLocalPort") {
+        val slot = ctNativeNetSlot(values, 0, 0, 0)
+        val kind = if (slot < 0) 0 else ctNativeNetKinds[slot]
+        if (slot < 0 || kind == CT_NATIVE_NET_POLLER) {
+            ctNativeNetRefused()
+            result = bootstrapEvalInteger(-1)
+        } else result = bootstrapEvalInteger(ablaHostNetLocalPortDescriptor(ctNativeNetDescriptors[slot]))
+    } else if (operation == "NetClose") {
+        val slot = ctNativeNetSlot(values, 0, 0, 0)
+        if (slot < 0) {
+            ctNativeNetRefused()
+            result = bootstrapEvalBoolean(false)
+        } else {
+            ctNativeNetKinds[slot] = 0
+            result = bootstrapEvalBoolean(ablaHostNetCloseDescriptor(ctNativeNetDescriptors[slot]))
+        }
+    } else if (operation == "NetSetNonblocking") {
+        val slot = ctNativeNetSlot(values, 0, 0, 0)
+        if (slot < 0) {
+            ctNativeNetRefused()
+            result = bootstrapEvalBoolean(false)
+        } else result = bootstrapEvalBoolean(ablaHostNetSetNonblockingDescriptor(
+            ctNativeNetDescriptors[slot], ctNativeValueFlag(values, 1)
+        ))
+    } else if (operation == "NetRead" || operation == "NetUdpReceive") {
+        val read = operation == "NetRead"
+        val kind = if (read) CT_NATIVE_NET_STREAM else CT_NATIVE_NET_DATAGRAM
+        val slot = ctNativeNetSlot(values, 0, kind, kind)
+        val maximum = ctNativeValueWord(values, 1)
+        if (slot < 0) {
+            ctNativeNetRefused()
+            result = bootstrapEvalString("")
+        } else result = bootstrapEvalString(
+            if (read) ablaHostNetReadDescriptor(ctNativeNetDescriptors[slot], maximum)
+            else ablaHostNetUdpReceiveDescriptor(ctNativeNetDescriptors[slot], maximum)
+        )
+    } else if (operation == "NetWrite") {
+        val slot = ctNativeNetSlot(values, 0, CT_NATIVE_NET_STREAM, CT_NATIVE_NET_STREAM)
+        if (slot < 0) {
+            ctNativeNetRefused()
+            result = bootstrapEvalInteger(-9)
+        } else result = bootstrapEvalInteger(ablaHostNetWriteDescriptor(ctNativeNetDescriptors[slot], ctNativeValueText(values, 1)))
+    } else if (operation == "NetUdpSend") {
+        val slot = ctNativeNetSlot(values, 0, CT_NATIVE_NET_DATAGRAM, CT_NATIVE_NET_DATAGRAM)
+        if (slot < 0) {
+            ctNativeNetRefused()
+            result = bootstrapEvalInteger(-9)
+        } else result = bootstrapEvalInteger(ablaHostNetUdpSendDescriptor(ctNativeNetDescriptors[slot],
+            ctNativeValueText(values, 1), ctNativeValueWord(values, 2), ctNativeValueText(values, 3)))
     } else if (operation == "NetPollerControl") {
-        val poller = ctNativeValueWord(values, 0)
-        val descriptor = ctNativeValueWord(values, 1)
-        val readable = ctNativeValueFlag(values, 2)
-        val writable = ctNativeValueFlag(values, 3)
-        val operationCode = ctNativeValueWord(values, 4)
-        result = bootstrapEvalBoolean(ablaHostNetPollerControl(
-            poller, descriptor, readable, writable, operationCode
+        val poller = ctNativeNetSlot(values, 0, CT_NATIVE_NET_POLLER, CT_NATIVE_NET_POLLER)
+        val socket = ctNativeNetSlot(values, 1, 0, 0)
+        if (poller < 0 || socket < 0 || ctNativeNetKinds[socket] == CT_NATIVE_NET_POLLER) {
+            ctNativeNetRefused()
+            result = bootstrapEvalBoolean(false)
+        } else result = bootstrapEvalBoolean(ablaHostNetPollerControlDescriptor(
+            ctNativeNetDescriptors[poller], ctNativeNetDescriptors[socket], ctNativeValueFlag(values, 2),
+            ctNativeValueFlag(values, 3), ctNativeValueWord(values, 4)
         ))
     } else if (operation == "NetPollerWait") {
-        val poller = ctNativeValueWord(values, 0)
-        val maximum = ctNativeValueWord(values, 1)
-        val timeout = ctNativeValueWord(values, 2)
-        result = bootstrapEvalString(ablaHostNetPollerWait(poller, maximum, timeout))
+        val poller = ctNativeNetSlot(values, 0, CT_NATIVE_NET_POLLER, CT_NATIVE_NET_POLLER)
+        if (poller < 0) {
+            ctNativeNetRefused()
+            result = bootstrapEvalString("")
+        } else result = bootstrapEvalString(ctNativeNetReadyHandles(ablaHostNetPollerWaitDescriptor(
+            ctNativeNetDescriptors[poller], ctNativeValueWord(values, 1), ctNativeValueWord(values, 2)
+        )))
     }
-    if (result.kind == "invalid") evaluator.errors = evaluator.errors + 1
     result
 }
 

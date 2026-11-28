@@ -1,0 +1,76 @@
+// Compile-time sockets are handles the compiler issued, checked on every call (#1320, docs/design/ct-net-handles.md):
+// compile-time code that writes a HostSocket by hand (only trusted code can) names nothing, not one of the compiler's
+// own descriptors. Each refused call fails the way a bad descriptor fails at run time (EBADF, 9), and nothing reaches
+// the system: the compiler's standard error still works after `#refused()` closed it through a forged handle (before
+// #1320 it was closed, and the build's later notes were lost). Only at compile time: the same numbers in a program would
+// be its real descriptors. tools/test-compile-native.sh builds and runs it.
+import "abla/compiler"
+import "abla/platform/host"
+#compilerGrant("network")
+
+// A socket for any number: only trusted code may write one.
+trusted fun forged(number: int): HostSocket = HostSocket(number)
+
+// The handle number of the first socket this compilation opens (CT_NATIVE_NET_HANDLE_BASE), forged before any open,
+// then the compiler's standard output and error, a listener read as a stream, and a closed one used again.
+fun refused(): string {
+    val early = ablaHostNetWrite(forged(1073741824), "x")
+    val earlyError = ablaHostNetError()
+    val out = ablaHostNetWrite(forged(1), "forged standard output\n")
+    val outError = ablaHostNetError()
+    val err = ablaHostNetClose(forged(2))
+    val errError = ablaHostNetError()
+    val listener = ablaHostNetListen("127.0.0.1", 0, 4, false)
+    val read = ablaHostNetRead(listener, 4)
+    val readError = ablaHostNetError()
+    val closed = ablaHostNetClose(listener)
+    val again = ablaHostNetClose(listener)
+    val againError = ablaHostNetError()
+    "$early $earlyError | $out $outError | $err $errError | [$read] $readError | $closed $again $againError"
+}
+
+// A poller watches only sockets this compilation opened, and names the ready one by its handle.
+fun polled(): string {
+    val poller = ablaHostNetPollerCreate()
+    val listener = ablaHostNetListen("127.0.0.1", 0, 4, false)
+    val client = ablaHostNetConnect("127.0.0.1", ablaHostNetLocalPort(listener), 2000)
+    val server = ablaHostNetAccept(listener)
+    val watchedForged = ablaHostNetPollerControl(poller, forged(0), true, false, 1)
+    val watched = ablaHostNetPollerControl(poller, server, true, false, 1)
+    ablaHostNetWrite(client, "ping")
+    val events = ablaHostNetPollerWait(poller, 4, 2000)
+    val ready = if (events.size >= 12)
+        events[4] | (events[5] << 8) | (events[6] << 16) | (events[7] << 24)
+    else -1
+    val named = ready == server.descriptor
+    val received = ablaHostNetRead(server, 16)
+    val closed = ablaHostNetClose(server) && ablaHostNetClose(client) && ablaHostNetClose(listener) &&
+        ablaHostNetClose(poller)
+    "$watchedForged $watched ${events.size / 12} $named $received $closed"
+}
+
+// A handle another `#` site opened and closed stays dead here.
+fun opened(): int {
+    val listener = ablaHostNetListen("127.0.0.1", 0, 4, false)
+    val handle = listener.descriptor
+    ablaHostNetClose(listener)
+    handle
+}
+
+fun reused(handle: int): string {
+    val written = ablaHostNetWrite(forged(handle), "x")
+    "${handle >= 1073741824} $written ${ablaHostNetError()}"
+}
+
+fun main(): int {
+    var failures = 0
+    val refusals = #refused()
+    if (refusals != "-9 9 | -9 9 | false 9 | [] 9 | true false 9") failures = failures + 1
+    val polls = #polled()
+    if (polls != "false true 1 true ping true") failures = failures + 1
+    val stale = #opened()
+    val reuse = #reused(stale)
+    if (reuse != "true -9 9") failures = failures + 1
+    ablaHostWriteStdout("handles $refusals | $polls | $reuse | $failures\n")
+    if (failures == 0) 42 else failures
+}

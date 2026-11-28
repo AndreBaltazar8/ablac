@@ -71,7 +71,7 @@ build "$root/stdlib" descriptor-forge
 for what in TcpConnection TcpConnection.descriptor TcpListener UdpSocket SocketPoller UnixConnection UnixListener \
     HostedTcpConnection HostedTcpConnection.descriptor HostedTcpListener HostedUdpSocket HostedSocketPoller DeviceConnection \
     DeviceConnection.descriptor SecureDirectory SecureFile FileEvents SignalWatch LinuxFileDescriptor FileLock \
-    WebSocketServerTlsSocket; do
+    WebSocketServerTlsSocket HostSocket; do
     grep "^warning\[E_SEMANTIC\]: native.trust:$what: .* from 0.2.81$" "$out/descriptor-forge.log" > /dev/null ||
         fail "descriptor-forge: no warning for $what: $(head -4 "$out/descriptor-forge.log")"
 done

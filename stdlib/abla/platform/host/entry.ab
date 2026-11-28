@@ -250,39 +250,61 @@ private trusted fun hostTcpListenerView(descriptor: int): TcpListener = TcpListe
 private trusted fun hostUdpSocketView(descriptor: int): UdpSocket = UdpSocket(descriptor)
 private trusted fun hostSocketPollerView(descriptor: int): SocketPoller = SocketPoller(descriptor)
 
-// A connected descriptor (negative on failure). Names resolve through DNS.
-fun ablaHostNetConnect(host: string, port: int, timeoutMilliseconds: int): int {
+/** A socket or poller the host API opened: holding one is what lets a caller use it (#1320). Only the opening functions
+ *  (ablaHostNetConnect, Listen, Accept, UdpBind, PollerCreate) make one; a failed open gives one whose ok() is false.
+ *  In a compiled program it holds the descriptor; in compile-time code it holds a handle the compiler issued and checks
+ *  on every call (src/ct_native.ab), so a number written by hand names nothing. */
+@__abla_trusted_only("warn 0.2.81: a HostSocket comes from ablaHostNetConnect, Listen, Accept, UdpBind or PollerCreate")
+class HostSocket(val descriptor: int) {
+    /** Whether the open that made it succeeded. */
+    fun ok(): bool = descriptor >= 0
+}
+
+// The socket for a descriptor an opening call returned (negative on failure).
+private trusted fun hostSocket(descriptor: int): HostSocket = HostSocket(descriptor)
+
+// ---- The same operations on a descriptor number, for the compiler's compile-time bridge (src/ct_native.ab), which
+// checks the handle compile-time code holds and passes the descriptor it stands for. Trusted code only.
+
+/** A connected descriptor (negative on failure). Names resolve through DNS. */
+@__abla_trusted_only("error")
+fun ablaHostNetConnectDescriptor(host: string, port: int, timeoutMilliseconds: int): int {
     var connection = if (ablaHostNetIpv6(host))
         tcpConnectIpv6(ipv6SocketAddress(host, port), timeoutMilliseconds)
     else tcpConnectHost(host, port, timeoutMilliseconds)
     connection.release()
 }
 
-// Returns a listening TCP descriptor bound to the numeric endpoint, or a negative result if the bind or listen fails.
-fun ablaHostNetListen(host: string, port: int, backlog: int, dualStack: bool): int {
+/** A listening TCP descriptor bound to the numeric endpoint (negative on failure). */
+@__abla_trusted_only("error")
+fun ablaHostNetListenDescriptor(host: string, port: int, backlog: int, dualStack: bool): int {
     var listener = if (ablaHostNetIpv6(host))
         tcpListenIpv6(ipv6SocketAddress(host, port), backlog, dualStack)
     else tcpListenAddress(ipv4SocketAddress(host, port), backlog)
     listener.release()
 }
 
-// Returns the accepted client descriptor, or a negative value if accept fails.
-fun ablaHostNetAccept(listener: int): int = linuxTcpAcceptDescriptor(listener)
+/** The accepted client descriptor (negative on failure). */
+@__abla_trusted_only("error")
+trusted fun ablaHostNetAcceptDescriptor(listener: int): int = linuxTcpAcceptDescriptor(listener)
 
-// Returns true if the socket's nonblocking flag was updated successfully.
-trusted fun ablaHostNetSetNonblocking(descriptor: int, enabled: bool): bool =
+/** Whether the socket's nonblocking flag was set. */
+@__abla_trusted_only("error")
+trusted fun ablaHostNetSetNonblockingDescriptor(descriptor: int, enabled: bool): bool =
     linuxSocketSetNonblocking(descriptor, enabled)
 
-// Returns the socket's local port or -1 if the address cannot be read.
-fun ablaHostNetLocalPort(descriptor: int): int {
+/** The socket's local port, or -1. */
+@__abla_trusted_only("error")
+fun ablaHostNetLocalPortDescriptor(descriptor: int): int {
     var listener = hostTcpListenerView(descriptor)
     val port = listener.localPort()
     listener.release()
     port
 }
 
-// Returns the available bytes and records the socket status, with empty bytes for EOF or failure.
-fun ablaHostNetRead(descriptor: int, maximum: int): string {
+/** The available bytes (empty for end of stream or failure), recording the outcome. */
+@__abla_trusted_only("error")
+fun ablaHostNetReadDescriptor(descriptor: int, maximum: int): string {
     var connection = hostTcpConnectionView(descriptor)
     val result = connection.readResult(maximum)
     connection.release()
@@ -290,8 +312,9 @@ fun ablaHostNetRead(descriptor: int, maximum: int): string {
     result.bytes
 }
 
-// The bytes written (negative on failure).
-fun ablaHostNetWrite(descriptor: int, contents: string): int {
+/** The bytes written (a negative error number on failure), recording the outcome. */
+@__abla_trusted_only("error")
+fun ablaHostNetWriteDescriptor(descriptor: int, contents: string): int {
     var connection = hostTcpConnectionView(descriptor)
     val result = connection.writeResult(contents)
     connection.release()
@@ -299,25 +322,22 @@ fun ablaHostNetWrite(descriptor: int, contents: string): int {
     if (result.status == "written") result.written else -result.errorCode
 }
 
-// Returns the last socket outcome as 0 for success, 1 for EOF, 2 for would-block, or 3 for another failure.
-fun ablaHostNetStatus(): int = ablaHostNetLastStatus
+/** Whether closing the descriptor succeeded. */
+@__abla_trusted_only("error")
+trusted fun ablaHostNetCloseDescriptor(descriptor: int): bool = linuxTcpCloseDescriptor(descriptor)
 
-// Returns the errno recorded for the most recent host socket I/O.
-fun ablaHostNetError(): int = ablaHostNetLastError
-
-// Returns true if closing the descriptor succeeds.
-trusted fun ablaHostNetClose(descriptor: int): bool = linuxTcpCloseDescriptor(descriptor)
-
-// Returns a bound UDP descriptor for the numeric endpoint, or a negative value if the bind fails.
-fun ablaHostNetUdpBind(host: string, port: int, dualStack: bool): int {
+/** A bound UDP descriptor for the numeric endpoint (negative on failure). */
+@__abla_trusted_only("error")
+fun ablaHostNetUdpBindDescriptor(host: string, port: int, dualStack: bool): int {
     var socket = if (ablaHostNetIpv6(host))
         udpBindIpv6(ipv6SocketAddress(host, port), true, dualStack)
     else udpBind(ipv4SocketAddress(host, port))
     socket.release()
 }
 
-// Sends one datagram and returns the number of bytes written or a negative errno.
-fun ablaHostNetUdpSend(descriptor: int, host: string, port: int, contents: string): int {
+/** Sends one datagram: the bytes written, or a negative error number. */
+@__abla_trusted_only("error")
+fun ablaHostNetUdpSendDescriptor(descriptor: int, host: string, port: int, contents: string): int {
     var socket = hostUdpSocketView(descriptor)
     val result = if (ablaHostNetIpv6(host))
         socket.sendToIpv6(contents, ipv6SocketAddress(host, port))
@@ -327,8 +347,9 @@ fun ablaHostNetUdpSend(descriptor: int, host: string, port: int, contents: strin
     if (result.status == "written") result.written else -result.errorCode
 }
 
-// Returns one datagram's bytes and records the sender and outcome, with empty bytes on failure.
-fun ablaHostNetUdpReceive(descriptor: int, maximum: int): string {
+/** One datagram's bytes (empty on failure), recording the sender and the outcome. */
+@__abla_trusted_only("error")
+fun ablaHostNetUdpReceiveDescriptor(descriptor: int, maximum: int): string {
     var socket = hostUdpSocketView(descriptor)
     val datagram = socket.receiveFrom(maximum)
     socket.release()
@@ -338,36 +359,94 @@ fun ablaHostNetUdpReceive(descriptor: int, maximum: int): string {
     datagram.bytes
 }
 
-// Returns the sender address recorded by the most recent UDP receive.
-fun ablaHostNetSourceAddress(): string = ablaHostNetLastSourceAddress
-
-// Returns the sender port recorded by the most recent UDP receive.
-fun ablaHostNetSourcePort(): int = ablaHostNetLastSourcePort
-
-// Returns a new kernel poller descriptor, or a negative result on failure.
-fun ablaHostNetPollerCreate(): int {
+/** A new kernel poller descriptor (negative on failure). */
+@__abla_trusted_only("error")
+fun ablaHostNetPollerCreateDescriptor(): int {
     var poller = socketPoller()
     poller.release()
 }
 
-// operation: 1 add, 2 remove, 3 modify (epoll's control operations).
-fun ablaHostNetPollerControl(
-    poller: int,
-    descriptor: int,
-    readable: bool,
-    writable: bool,
-    operation: int
-): bool {
+/** Adds (1), removes (2) or modifies (3) `descriptor` in `poller`. */
+@__abla_trusted_only("error")
+fun ablaHostNetPollerControlDescriptor(poller: int, descriptor: int, readable: bool, writable: bool, operation: int): bool {
     var watched = hostSocketPollerView(poller)
     val changed = linuxPollerControl(watched, operation, descriptor, readable, writable)
     watched.release()
     changed
 }
 
-// The ready events in SocketPoller.waitCompact's encoding.
-fun ablaHostNetPollerWait(poller: int, maximumEvents: int, timeoutMilliseconds: int): string {
+/** The ready events in SocketPoller.waitCompact's encoding. */
+@__abla_trusted_only("error")
+fun ablaHostNetPollerWaitDescriptor(poller: int, maximumEvents: int, timeoutMilliseconds: int): string {
     var watched = hostSocketPollerView(poller)
     val events = watched.waitCompact(maximumEvents, timeoutMilliseconds)
     watched.release()
     events
 }
+
+// ---- The host API over HostSocket.
+
+// A connected socket (not ok() on failure). Names resolve through DNS.
+trusted fun ablaHostNetConnect(host: string, port: int, timeoutMilliseconds: int): HostSocket =
+    hostSocket(ablaHostNetConnectDescriptor(host, port, timeoutMilliseconds))
+
+// A listening TCP socket bound to the numeric endpoint, not ok() if the bind or listen fails.
+trusted fun ablaHostNetListen(host: string, port: int, backlog: int, dualStack: bool): HostSocket =
+    hostSocket(ablaHostNetListenDescriptor(host, port, backlog, dualStack))
+
+// The accepted client socket, not ok() if accept fails.
+trusted fun ablaHostNetAccept(listener: HostSocket): HostSocket =
+    hostSocket(ablaHostNetAcceptDescriptor(listener.descriptor))
+
+// Returns true if the socket's nonblocking flag was updated successfully.
+trusted fun ablaHostNetSetNonblocking(socket: HostSocket, enabled: bool): bool =
+    ablaHostNetSetNonblockingDescriptor(socket.descriptor, enabled)
+
+// Returns the socket's local port or -1 if the address cannot be read.
+trusted fun ablaHostNetLocalPort(socket: HostSocket): int = ablaHostNetLocalPortDescriptor(socket.descriptor)
+
+// Returns the available bytes and records the socket status, with empty bytes for EOF or failure.
+trusted fun ablaHostNetRead(socket: HostSocket, maximum: int): string = ablaHostNetReadDescriptor(socket.descriptor, maximum)
+
+// The bytes written (negative on failure).
+trusted fun ablaHostNetWrite(socket: HostSocket, contents: string): int =
+    ablaHostNetWriteDescriptor(socket.descriptor, contents)
+
+// Returns the last socket outcome as 0 for success, 1 for EOF, 2 for would-block, or 3 for another failure.
+fun ablaHostNetStatus(): int = ablaHostNetLastStatus
+
+// Returns the errno recorded for the most recent host socket I/O.
+fun ablaHostNetError(): int = ablaHostNetLastError
+
+// Returns true if closing the socket succeeds.
+trusted fun ablaHostNetClose(socket: HostSocket): bool = ablaHostNetCloseDescriptor(socket.descriptor)
+
+// A bound UDP socket for the numeric endpoint, not ok() if the bind fails.
+trusted fun ablaHostNetUdpBind(host: string, port: int, dualStack: bool): HostSocket =
+    hostSocket(ablaHostNetUdpBindDescriptor(host, port, dualStack))
+
+// Sends one datagram and returns the number of bytes written or a negative errno.
+trusted fun ablaHostNetUdpSend(sender: HostSocket, host: string, port: int, contents: string): int =
+    ablaHostNetUdpSendDescriptor(sender.descriptor, host, port, contents)
+
+// Returns one datagram's bytes and records the sender and outcome, with empty bytes on failure.
+trusted fun ablaHostNetUdpReceive(receiver: HostSocket, maximum: int): string =
+    ablaHostNetUdpReceiveDescriptor(receiver.descriptor, maximum)
+
+// Returns the sender address recorded by the most recent UDP receive.
+fun ablaHostNetSourceAddress(): string = ablaHostNetLastSourceAddress
+
+// Returns the sender port recorded by the most recent UDP receive.
+fun ablaHostNetSourcePort(): int = ablaHostNetLastSourcePort
+
+// A new kernel poller, not ok() on failure.
+trusted fun ablaHostNetPollerCreate(): HostSocket = hostSocket(ablaHostNetPollerCreateDescriptor())
+
+// operation: 1 add, 2 remove, 3 modify (epoll's control operations).
+trusted fun ablaHostNetPollerControl(poller: HostSocket, socket: HostSocket, readable: bool, writable: bool, operation: int): bool =
+    ablaHostNetPollerControlDescriptor(poller.descriptor, socket.descriptor, readable, writable, operation)
+
+// The ready events in SocketPoller.waitCompact's encoding; each names its socket by `descriptor` (a compile-time
+// socket's is its handle, src/ct_native.ab).
+trusted fun ablaHostNetPollerWait(poller: HostSocket, maximumEvents: int, timeoutMilliseconds: int): string =
+    ablaHostNetPollerWaitDescriptor(poller.descriptor, maximumEvents, timeoutMilliseconds)
