@@ -1,0 +1,437 @@
+// The formatter campaign (`ablac fmt`, which the editor runs on save). Inputs: a generated program (the default
+// families), a region-store controls program, and files of the standard library and tests/cases, each as it is, with
+// whitespace and comment mutations (indentation, trailing blanks, blank lines, doubled spaces, line, own-line and block
+// comments, CRLF line ends), and with one breaking mutation (a character deleted, a brace, parenthesis, quote or `/*`
+// added). Each is formatted from stdin at a random width, and the result formatted again. Checked, outside the
+// formatter's own validation:
+//   - a file that parses is formatted (a refusal of one, with any message, is a fault: format-on-save would fail);
+//   - a file with a syntax error is refused, and nothing is printed (never a half-formatted file);
+//   - idempotence: fmt(fmt(x)) == fmt(x);
+//   - only whitespace changes: x and fmt(x) are the same with every space, tab, CR and LF taken out;
+//   - comments are unchanged: the `//` tails of lines and the `/* */` texts, in order;
+//   - meaning: x and fmt(x) give the same `--emit-llvm` (or both fail with the same errors), which also holds the
+//     string and template literal contents (the IR names no source positions).
+import "abla/io"
+import "abla/text"
+import "abla/fs"
+import "abla/bytes"
+import "./prng.ab"
+import "./gen.ab"
+import "./families.ab"
+import "./modes.ab"
+import "./verdict.ab"
+import "./stores.ab"
+import "./regionstores.ab"
+
+val FUZZ_FMT_WIDTHS: array<int> = [40, 60, 80, 100, 120, 240]
+/** Corpus files larger than this are left out (a seed formats each several times). */
+val FUZZ_FMT_LARGEST = 60000
+
+var fuzzFmtCorpus: array<string> = []
+
+fun fuzzFmtWalk(path: Path, var into: array<string>): void {
+    if (path.isSymbolicLink()) return
+    val info = path.info()
+    if (info.isDirectory()) {
+        for (entry in path.entries()) {
+            if (!entry.name().startsWith(".")) fuzzFmtWalk(entry, into)
+        }
+    } else if (info.isFile() && path.extension() == "ab" && info.size <= FUZZ_FMT_LARGEST) {
+        into.append(path.text)
+    }
+    return
+}
+
+/** The .ab files of stdlib/ and tests/cases/ under `root`, sorted (the same list on every run of a tree). */
+fun fuzzFmtFiles(root: string): array<string> {
+    if (fuzzFmtCorpus.size == 0) {
+        val found: array<string> = []
+        fuzzFmtWalk(Path("$root/stdlib"), found)
+        fuzzFmtWalk(Path("$root/tests/cases"), found)
+        fuzzFmtCorpus = sortedStrings(found)
+    }
+    fuzzFmtCorpus
+}
+
+fun fuzzFmtIndent(line: string): string {
+    var at = 0
+    while (at < line.size && (line[at] == 32 || line[at] == 9)) at = at + 1
+    line.slice(0, at)
+}
+
+/** Positions in `line` after which a space may go without splitting a token: after `,`, `(`, a space, before `)`. */
+fun fuzzFmtGaps(line: string): array<int> {
+    val gaps: array<int> = []
+    for (at in 0 until line.size) {
+        val byte = line[at]
+        if (byte == 44 || byte == 40 || byte == 32) gaps.append(at + 1)
+        if (byte == 41) gaps.append(at)
+    }
+    gaps
+}
+
+/** `text` with `ops` whitespace and comment mutations; `tag` names the comments it adds. */
+fun fuzzFmtMutate(var r: Prng, text: string, ops: int, tag: int): string {
+    val lines = text.split("\n")
+    if (lines.size == 0) return text
+    for (op in 0 until ops) {
+        val at = r.below(lines.size)
+        val line = lines[at]
+        val kind = r.below(10)
+        val comment = "fz$tag-$op"
+        if (kind == 0) {
+            lines[at] = r.pick([" ", "    ", "\t", "  "]) + line
+        } else if (kind == 1) {
+            lines[at] = line.trimStart()
+        } else if (kind == 2) {
+            lines[at] = line + r.pick([" ", "\t", "   "])
+        } else if (kind == 3) {
+            lines[at] = line + "\n"
+        } else if (kind == 4) {
+            lines[at] = line + "  // $comment"
+        } else if (kind == 5) {
+            lines[at] = "${fuzzFmtIndent(line)}// $comment\n$line"
+        } else if (kind == 6 || kind == 7) {
+            val gaps = fuzzFmtGaps(line)
+            if (gaps.size > 0) {
+                val gap = gaps[r.below(gaps.size)]
+                val insert = if (kind == 6) " /* $comment */ " else " "
+                lines[at] = line.slice(0, gap) + insert + line.slice(gap, line.size)
+            }
+        } else if (kind == 8) {
+            lines[at] = line + "\r"
+        } else {
+            lines[at] = "${fuzzFmtIndent(line)}/** $comment\n${fuzzFmtIndent(line)} * more */\n$line"
+        }
+    }
+    textJoin(lines, "\n")
+}
+
+/** `text` with one change that usually breaks its syntax. */
+fun fuzzFmtBreak(var r: Prng, text: string): string {
+    if (text.size == 0) return "}"
+    val at = r.below(text.size)
+    val kind = r.below(6)
+    if (kind == 0) return text.slice(0, at) + text.slice(at + 1, text.size)
+    if (kind == 1) return text.slice(0, at) + "{" + text.slice(at, text.size)
+    if (kind == 2) return text.slice(0, at) + ")" + text.slice(at, text.size)
+    if (kind == 3) {
+        val end = text.indexOf("\n", at)
+        val cut = if (end >= 0) end else text.size
+        return text.slice(0, cut) + " \"open" + text.slice(cut, text.size)
+    }
+    if (kind == 4) return text.slice(0, at) + " /* open " + text.slice(at, text.size)
+    val brace = text.indexOf("}", at)
+    if (brace >= 0) return text.slice(0, brace) + text.slice(brace + 1, text.size)
+    text + "\n}"
+}
+
+/** `text` without spaces, tabs, CRs and LFs. */
+fun fuzzFmtStripped(text: string): string {
+    val out = byteBuffer()
+    for (byte in text) {
+        if (byte != 32 && byte != 9 && byte != 13 && byte != 10) out.appendByteValue(byte)
+    }
+    out.toText()
+}
+
+/** The comments of `text` as the check compares them: each line's tail from its first `//`, and each `/* */` text with
+ *  the indentation of its continuation lines taken out (blanks at line ends too). */
+fun fuzzFmtComments(text: string): string {
+    val out = byteBuffer()
+    for (line in text.split("\n")) {
+        val at = line.indexOf("//")
+        if (at >= 0) out.appendText(line.slice(at, line.size).trimEnd() + "\n")
+    }
+    var from = 0
+    while (true) {
+        val open = text.indexOf("/*", from)
+        if (open < 0) break
+        val close = text.indexOf("*/", open + 2)
+        if (close < 0) break
+        for (piece in text.slice(open, close + 2).split("\n")) out.appendText(piece.trim() + "|")
+        out.appendText("\n")
+        from = close + 2
+    }
+    out.toText()
+}
+
+/** A build's errors as they compare across formatting: the `error[...]` lines, offsets (`@123`) taken out. */
+fun fuzzFmtErrors(text: string): string {
+    val out = byteBuffer()
+    for (line in text.split("\n")) {
+        if (line.startsWith("error[")) {
+            var kept = line
+            var at = kept.indexOf("@")
+            while (at >= 0) {
+                var end = at + 1
+                while (end < kept.size && kept[end] >= 48 && kept[end] <= 57) end = end + 1
+                kept = kept.slice(0, at) + kept.slice(end, kept.size)
+                at = kept.indexOf("@", at + 1)
+            }
+            out.appendText(kept + "\n")
+        }
+    }
+    out.toText()
+}
+
+fun fuzzFmtSyntaxError(errors: string): bool = errors.contains("error[E_PARSE")
+
+/** One input to format: its text, where it came from, the files beside it (its relative imports), and whether it is a
+ *  program to run (a generated one, whose output must not change either). */
+class FuzzFmtInput(val text: string, val name: string, val origin: string, val siblings: array<string>, val runnable: bool)
+
+/** Writes `text` as `name` in `directory`, with copies of the input's sibling files. */
+fun fuzzFmtPlace(directory: string, name: string, text: string, siblings: array<string>): void {
+    Path(directory).createDirectories()
+    for (sibling in siblings) {
+        val base = Path(sibling).name()
+        if (base != name) Path("$directory/$base").writeText(Path(sibling).readText())
+    }
+    Path("$directory/$name").writeText(text)
+    return
+}
+
+fun fuzzFmtFormatJob(runner: FuzzRunner, width: int, input: string, out: string): FuzzJob {
+    val script = "exec \"\$0\" fmt --width \"\$1\" - < \"\$2\""
+    FuzzJob([runner.step(["sh", "-c", script, runner.compiler, "$width", input], [], [], "$out.fmt1", "$out.fmt1.err", true),
+        runner.step(["sh", "-c", script, runner.compiler, "$width", "$out.fmt1"], [], [], "$out.fmt2", "$out.fmt2.err", true)],
+        0, 0, [])
+}
+
+fun fuzzFmtEmitJob(runner: FuzzRunner, source: string, out: string): FuzzJob =
+    FuzzJob([runner.step([runner.compiler, "--emit-llvm", source], [], [], "$out.ll", "$out.err", false)], 0, 0, [])
+
+/** The inputs of a seed: a generated program, a region-store controls program and `files` corpus files. */
+fun fuzzFmtInputs(runner: FuzzRunner, var r: Prng, seed: int, prelude: string, files: int): array<FuzzFmtInput> {
+    val inputs: array<FuzzFmtInput> = []
+    val gen = fuzzGen(seed, true, "")
+    val checks: array<FuzzCheck> = []
+    for (index in 0 until 6) checks.append(gen.check(index))
+    inputs.append(FuzzFmtInput(fuzzAssemble(prelude, checks, false), "program.ab", "generated", [], true))
+    val cases: array<FuzzRsCase> = []
+    for (index in 0 until 4) cases.append(fuzzRsCase(r, "control"))
+    inputs.append(FuzzFmtInput(fuzzRsProgram(cases).text, "program.ab", "region-store controls", [], true))
+    val corpus = fuzzFmtFiles(runner.root)
+    for (index in 0 until files) {
+        if (corpus.size > 0) {
+            val file = corpus[r.below(corpus.size)]
+            val siblings: array<string> = []
+            for (entry in Path(file).parent().entries()) {
+                if (entry.extension() == "ab" && siblings.size < 40 && entry.info().isFile()) siblings.append(entry.text)
+            }
+            val relative = if (file.startsWith(runner.root + "/")) file.slice(runner.root.size + 1, file.size) else file
+            inputs.append(FuzzFmtInput(Path(file).readText(), Path(file).name(), relative, siblings, false))
+        }
+    }
+    inputs
+}
+
+/** One seed: each input as it is, with two mutated forms and one broken form. "" when every property holds. */
+fun fuzzRunFormatter(runner: FuzzRunner, seed: int, prelude: string, keep: bool): string {
+    val r = prngSeeded(seed)
+    val directory = "${runner.root}/build/fuzz-abla/formatter-$seed"
+    Path(directory).createDirectories()
+    val inputs = fuzzFmtInputs(runner, r, seed, prelude, 3)
+    val texts: array<string> = []
+    val names: array<string> = []
+    val labels: array<string> = []
+    val places: array<string> = []
+    val widths: array<int> = []
+    val jobs: array<FuzzJob> = []
+    var number = 0
+    for (input in inputs) {
+        for (variant in 0 until 4) {
+            var text = input.text
+            var label = "as it is"
+            if (variant == 1 || variant == 2) {
+                val ops = r.range(1, 6)
+                text = fuzzFmtMutate(r, text, ops, number)
+                label = "$ops mutations"
+            } else if (variant == 3) {
+                text = fuzzFmtBreak(r, fuzzFmtMutate(r, text, 1, number))
+                label = "broken"
+            }
+            val width = FUZZ_FMT_WIDTHS[r.below(FUZZ_FMT_WIDTHS.size)]
+            val place = "$directory/c$number"
+            fuzzFmtPlace("$place/x", input.name, text, input.siblings)
+            texts.append(text)
+            names.append(input.name)
+            labels.append("${input.origin} ($label, width $width)")
+            places.append(place)
+            widths.append(width)
+            jobs.append(fuzzFmtFormatJob(runner, width, "$place/x/${input.name}", "$place/out"))
+            jobs.append(fuzzFmtEmitJob(runner, "$place/x/${input.name}", "$place/x"))
+            number = number + 1
+        }
+    }
+    runner.runJobs(jobs)
+    val faults: array<string> = []
+    val compare: array<int> = []
+    val emits: array<FuzzJob> = []
+    // a generated program that formatting changed is also built and run before and after: the same output
+    val ran: array<int> = []
+    val runs: array<FuzzJob> = []
+    for (index in 0 until texts.size) {
+        val place = places[index]
+        val label = "c$index ${labels[index]}"
+        val job = jobs[2 * index]
+        val status = if (job.statuses.size > 0) job.statuses[0] else -1
+        val formatted = fuzzReadText("$place/out.fmt1")
+        val refusal = fuzzReadText("$place/out.fmt1.err")
+        val errors = fuzzReadText("$place/x.err")
+        val syntax = fuzzFmtSyntaxError(errors)
+        if (status != 0) {
+            val said = textJoin(fuzzFirstLines(refusal, 1), "")
+            if (status != 2) {
+                faults.append("$label: fmt exited $status: $said, $place")
+            } else if (!syntax) {
+                faults.append("$label: fmt refused a file that parses: $said, $place")
+            } else if (formatted != "") {
+                faults.append("$label: fmt refused the syntax error but printed ${formatted.size} bytes, $place")
+            }
+        } else if (syntax) {
+            faults.append("$label: fmt formatted a file with a syntax error (${textJoin(fuzzFirstLines(errors, 1), "")}), $place")
+        } else {
+            val again = fuzzReadText("$place/out.fmt2")
+            val second = if (job.statuses.size > 1) job.statuses[1] else -1
+            if (second != 0) {
+                faults.append("$label: fmt refused its own output: ${textJoin(fuzzFirstLines(fuzzReadText("$place/out.fmt2.err"), 1), "")}, $place")
+            } else if (again != formatted) {
+                faults.append("$label: not idempotent (${fuzzFmtFirstDifference(formatted, again)}), $place")
+            }
+            if (fuzzFmtStripped(formatted) != fuzzFmtStripped(texts[index])) {
+                faults.append("$label: more than whitespace changed (${fuzzFmtFirstDifference(fuzzFmtStripped(texts[index]), fuzzFmtStripped(formatted))}), $place")
+            }
+            if (fuzzFmtComments(formatted) != fuzzFmtComments(texts[index])) {
+                faults.append("$label: a comment changed (${fuzzFmtFirstDifference(fuzzFmtComments(texts[index]), fuzzFmtComments(formatted))}), $place")
+            }
+            if (formatted != texts[index]) {
+                fuzzFmtPlace("$place/y", names[index], formatted, inputs[index / 4].siblings)
+                compare.append(index)
+                emits.append(fuzzFmtEmitJob(runner, "$place/y/${names[index]}", "$place/y"))
+                if (inputs[index / 4].runnable) {
+                    ran.append(index)
+                    runs.append(fuzzNativeJob(runner, "$place/x/${names[index]}", "$place/xrun", true, ""))
+                    runs.append(fuzzNativeJob(runner, "$place/y/${names[index]}", "$place/yrun", true, ""))
+                }
+            }
+        }
+    }
+    val phase: array<FuzzJob> = []
+    for (job in emits) phase.append(job)
+    for (job in runs) phase.append(job)
+    runner.runJobs(phase)
+    for (at in 0 until ran.size) {
+        val index = ran[at]
+        val before = fuzzNativeResult("fast", runs[2 * at], "${places[index]}/xrun")
+        val after = fuzzNativeResult("fast", runs[2 * at + 1], "${places[index]}/yrun")
+        if (before.built != after.built || (before.built && before.key() != after.key())) {
+            faults.append("c$index ${labels[index]}: the program does something else after formatting: ${before.describe()} vs ${after.describe()}, ${places[index]}")
+        }
+    }
+    for (at in 0 until compare.size) {
+        val index = compare[at]
+        val place = places[index]
+        val label = "c$index ${labels[index]}"
+        val before = jobs[2 * index + 1].statuses
+        val after = emits[at].statuses
+        val built = before.size > 0 && before[0] == 0
+        val builtAfter = after.size > 0 && after[0] == 0
+        if (built != builtAfter) {
+            faults.append("$label: --emit-llvm ${if (built) "built" else "failed"} before formatting and ${if (builtAfter) "built" else "failed"} after, $place")
+        } else if (built) {
+            if (fuzzReadText("$place/x.ll") != fuzzReadText("$place/y.ll") &&
+                fuzzFmtIr(fuzzReadText("$place/x.ll")) != fuzzFmtIr(fuzzReadText("$place/y.ll"))) {
+                faults.append("$label: the IR differs after formatting (names made from source positions aside), $place")
+            }
+        } else if (fuzzFmtErrors(fuzzReadText("$place/x.err")) != fuzzFmtErrors(fuzzReadText("$place/y.err"))) {
+            faults.append("$label: the errors differ after formatting (${fuzzFmtFirstDifference(fuzzFmtErrors(fuzzReadText("$place/x.err")), fuzzFmtErrors(fuzzReadText("$place/y.err")))}), $place")
+        }
+    }
+    if (faults.size > 0) {
+        val shown: array<string> = []
+        for (fault in faults) {
+            if (shown.size < 12) shown.append(fault)
+        }
+        return "formatter seed $seed (${faults.size} faults of ${texts.size} cases): " + textJoin(shown, "; ")
+    }
+    if (!keep) Path(directory).removeTree()
+    ""
+}
+
+/** Where `a` and `b` first differ, with a little of each around it. */
+fun fuzzFmtFirstDifference(a: string, b: string): string {
+    var at = 0
+    while (at < a.size && at < b.size && a[at] == b[at]) at = at + 1
+    val from = if (at > 20) at - 20 else 0
+    val endA = if (at + 20 < a.size) at + 20 else a.size
+    val endB = if (at + 20 < b.size) at + 20 else b.size
+    "at $at: ${fuzzQuote(a.slice(from, endA))} vs ${fuzzQuote(b.slice(from, endB))}"
+}
+
+/** The digit groups after `at` in `line` (`123_456`, stopping before an `_` that no digit follows): their end. */
+fun fuzzFmtDigitsEnd(line: string, at: int): int {
+    var end = at
+    while (end < line.size) {
+        val byte = line[end]
+        if (byte >= 48 && byte <= 57) {
+            end = end + 1
+        } else if (byte == 95 && end + 1 < line.size && line[end + 1] >= 48 && line[end + 1] <= 57 && end > at) {
+            end = end + 1
+        } else {
+            break
+        }
+    }
+    end
+}
+
+/** An IR line with what source positions decide taken out: function and lambda names made from offsets
+ *  (`abla_fn_<a>_<b>`, `lambda_<a>_<b>_`) and function ids (an `i32` of seven or more digits). */
+fun fuzzFmtIrLine(line: string): string {
+    val out = byteBuffer()
+    var at = 0
+    while (at < line.size) {
+        var matched = false
+        for (prefix in ["abla_fn_", "lambda_"]) {
+            if (!matched && fuzzFmtAt(line, at, prefix)) {
+                val end = fuzzFmtDigitsEnd(line, at + prefix.size)
+                if (end > at + prefix.size) {
+                    out.appendText(prefix + "N")
+                    at = end
+                    matched = true
+                }
+            }
+        }
+        if (!matched && fuzzFmtAt(line, at, "i32 ")) {
+            val end = fuzzFmtDigitsEnd(line, at + 4)
+            if (end - (at + 4) >= 7 && (end >= line.size || line[end] != 95)) {
+                out.appendText("i32 ID")
+                at = end
+                matched = true
+            }
+        }
+        if (!matched) {
+            out.appendByteValue(line[at])
+            at = at + 1
+        }
+    }
+    out.toText()
+}
+
+/** The IR as it compares across formatting: each line normalised (fuzzFmtIrLine), sorted (functions keyed by such
+ *  names may come in another order). */
+fun fuzzFmtIr(text: string): string {
+    val lines: array<string> = []
+    for (line in text.split("\n")) lines.append(fuzzFmtIrLine(line))
+    textJoin(sortedStrings(lines), "\n")
+}
+
+/** Whether `line` has `prefix` at `at`. */
+fun fuzzFmtAt(line: string, at: int, prefix: string): bool {
+    if (at + prefix.size > line.size) return false
+    for (index in 0 until prefix.size) {
+        if (line[at + index] != prefix[index]) return false
+    }
+    true
+}
