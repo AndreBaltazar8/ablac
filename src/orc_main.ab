@@ -1297,8 +1297,18 @@ fun bootstrapOrcUsage(): int {
 // level of nesting: an expression a few hundred levels deep fits the default
 // 8 MB stack, but a large program's deepest paths (a game server's economy
 // test) may not. Run with the launcher's stack instead: raise the
-// soft limit to 128 MB (or the hard limit, if lower) and start over, so a
-// direct `ablac.bin` call behaves as one through build/ablac.
+// soft limit to 128 MB (or the hard limit, if lower), so a direct `ablac.bin`
+// call behaves as one through build/ablac.
+//
+// Linux grows the main thread's stack on demand up to the soft limit the fault
+// sees, and keeps at least 128 MB (plus the stack's randomisation) free below
+// it for that (mmap_base's MIN_GAP), so the raised limit takes effect where the
+// stack is: no new process. Only when /proc/self/maps shows less room than that,
+// or cannot be read (no /proc, a seccomp filter, macOS, whose main stack is fixed
+// at exec), does the compiler start over with the new limit (about 6 ms and 1.5%
+// of a small build: the image loaded and relocated again).
+// ABLA_COMPILER_STACK_REEXEC=1 takes that path whatever the maps say
+// (tools/test-compiler-stack.sh tests both).
 fun bootstrapEnsureCompilerStack(): void {
     val wanted = 134217728
     val limits = linuxStackLimits()
@@ -1309,11 +1319,71 @@ fun bootstrapEnsureCompilerStack(): void {
             linuxSetStackLimits(target, limits[1])) {
             // Start over only once the new limit reads back (no exec loop).
             val raised = linuxStackLimits()
-            if (raised.size == 2 && raised[0] >= target) linuxReexecute()
+            if (raised.size == 2 && raised[0] >= target &&
+                (linuxEnvironment("ABLA_COMPILER_STACK_REEXEC").value == "1" ||
+                 !bootstrapStackRoomInPlace(target))) linuxReexecute()
         }
     }
     return
 }
+
+/** Whether the main thread's stack can grow to `size` bytes where it is: the room in /proc/self/maps from the top of
+ *  `[stack]` down to the end of the mapping below it, less the kernel's stack guard gap (256 pages, 1 MB). false when
+ *  the maps cannot be read or show no `[stack]`. */
+fun bootstrapStackRoomInPlace(size: int): bool {
+    val maps = linuxOpen("/proc/self/maps", 524288)
+    if (maps.descriptor < 0) return false
+    var text = ""
+    var reading = true
+    var chunks = 0
+    while (reading && chunks < 256) {
+        val chunk = maps.read(65536)
+        if (chunk.size == 0) reading = false else text = "$text$chunk"
+        chunks = chunks + 1
+    }
+    maps.close()
+    var stackBottom = -1
+    var stackTop = -1
+    val ends: array<int> = []
+    var line = 0
+    while (line < text.size) {
+        var lineEnd = line
+        while (lineEnd < text.size && text[lineEnd] != 10) lineEnd = lineEnd + 1
+        // `start-end perms offset device inode [path]`, the addresses in hexadecimal.
+        var cursor = line
+        var start = 0
+        while (cursor < lineEnd && bootstrapHexDigit(text[cursor]) >= 0) {
+            start = start * 16 + bootstrapHexDigit(text[cursor])
+            cursor = cursor + 1
+        }
+        if (cursor < lineEnd && text[cursor] == 45) {
+            cursor = cursor + 1
+            var end = 0
+            while (cursor < lineEnd && bootstrapHexDigit(text[cursor]) >= 0) {
+                end = end * 16 + bootstrapHexDigit(text[cursor])
+                cursor = cursor + 1
+            }
+            if (lineEnd - line >= 7 && text.slice(lineEnd - 7, lineEnd) == "[stack]") {
+                stackBottom = start
+                stackTop = end
+            } else ends.append(end)
+        }
+        line = lineEnd + 1
+    }
+    if (stackBottom < 0) return false
+    var below = 0
+    for (end in ends) {
+        if (end <= stackBottom && end > below) below = end
+    }
+    stackTop - below - 1048576 >= size
+}
+
+/** The value of hexadecimal digit `byte` (0-9, a-f, A-F), or -1. */
+fun bootstrapHexDigit(byte: int): int =
+    if (byte >= 48 && byte <= 57) byte - 48
+    else if (byte >= 97 && byte <= 102) byte - 87
+    else if (byte >= 65 && byte <= 70) byte - 55
+    else -1
 
 fun main: int {
     bootstrapNativeInstall()
