@@ -677,14 +677,16 @@ fun bootstrapModuleInterfaceIdentity(
 // again with the complete visible declaration set before semantic analysis.
 // Keeping those bodies in every module snapshot duplicates the dominant AST
 // payload for large source-only frameworks such as abla-embedded.
+// `copied`: what it keeps of the declaration is a copy (bootstrapModuleExpressionCopy), so that it shares no node with the
+// parse it is made from, which the editor holds (BootstrapModuleState.discoveredParses).
 fun bootstrapModuleDiscoveryDeclaration(
-    declaration: BootstrapDeclaration
+    declaration: BootstrapDeclaration, copied: bool = false
 ): BootstrapDeclaration {
     val methods: array<BootstrapDeclaration> = []
     var method = 0
     while (method < declaration.methods.size) {
         methods.append(bootstrapModuleDiscoveryDeclaration(
-            declaration.methods[method]
+            declaration.methods[method], copied
         ))
         method = method + 1
     }
@@ -692,6 +694,7 @@ fun bootstrapModuleDiscoveryDeclaration(
         BootstrapExpression(
             "missing", "", declaration.begin, declaration.begin, []
         )
+    else if (copied) bootstrapModuleExpressionCopy(declaration.expression)
     else declaration.expression
     return BootstrapDeclaration(
         declaration.kind,
@@ -703,7 +706,7 @@ fun bootstrapModuleDiscoveryDeclaration(
         declaration.parameterTypes,
         declaration.resultType,
         methods,
-        declaration.parameterDefaults,
+        if (copied) bootstrapModuleExpressionsCopy(declaration.parameterDefaults) else declaration.parameterDefaults,
         declaration.externalLibrary,
         declaration.parameterKinds,
         declaration.extensionOwner,
@@ -714,7 +717,7 @@ fun bootstrapModuleDiscoveryDeclaration(
         declaration.generatedOriginBegin,
         declaration.generatedOriginEnd,
         declaration.annotations,
-        declaration.annotationArguments,
+        if (copied) bootstrapModuleExpressionsCopy(declaration.annotationArguments) else declaration.annotationArguments,
         declaration.annotationBegins,
         declaration.annotationEnds,
         declaration.sourceIdentity,
@@ -732,17 +735,22 @@ fun bootstrapModuleDiscovery(
 ): BootstrapParseResult {
     val parsed = if (hostSource == "") bootstrapParseWithIdentity(source, sourceIdentity)
         else bootstrapParseWithTokens(source, sourceIdentity, bootstrapRawHostTokens(hostSource))
+    bootstrapModuleDiscoveryOf(parsed)
+}
+
+/** The discovery of a module from its full parse: every function's body left out. */
+fun bootstrapModuleDiscoveryOf(parsed: BootstrapParseResult, copied: bool = false): BootstrapParseResult {
     val declarations: array<BootstrapDeclaration> = []
     var declaration = 0
     while (declaration < parsed.declarations.size) {
         declarations.append(bootstrapModuleDiscoveryDeclaration(
-            parsed.declarations[declaration]
+            parsed.declarations[declaration], copied
         ))
         declaration = declaration + 1
     }
     return BootstrapParseResult(
         declarations,
-        parsed.actions,
+        if (copied) bootstrapModuleExpressionsCopy(parsed.actions) else parsed.actions,
         parsed.errors,
         parsed.extensionErrors,
         parsed.compileInputPaths,
@@ -1097,11 +1105,15 @@ class BootstrapModuleState(
     var overlays: array<BootstrapModuleOverlay> = [],
     val overlaySnapshots: Map<string, bool> = Map(),
     var syntaxOnly: bool = false,
-    // The editor's held tokens by module path (BootstrapModuleHeldParse); BootstrapModuleGraph.parse drops the paths
+    // The editor's held parses by module path (BootstrapModuleHeldParse); BootstrapModuleGraph.parse drops the paths
     // its graph no longer has.
     val heldParses: Map<string, BootstrapModuleHeldParse> = Map(),
-    // Of the modules reusedParsed counts in the editor, those whose parse was held too.
+    // Of the modules reusedParsed counts in the editor, those with a lambda, whose declarations sema types a copy of.
     var copiedParses: int = 0,
+    // The editor's discovery parses each module it reads in full: the parse, until acquireParsed takes it instead of parsing
+    // the module again (a cold analysis parsed each module twice). Dropped with the paths of heldParses.
+    val discoveredParses: Map<string, BootstrapModuleHeldParse> = Map(),
+    var discoveredReused: int = 0,
     val rawDiscoveredIn: Map<string, int> = Map(),
     var syntaxInputs: BootstrapModuleSyntaxInputs = BootstrapModuleSyntaxInputs(),
     var captureSyntaxInputs: bool = false
@@ -1121,6 +1133,7 @@ class BootstrapModuleState(
         this.reusedParsed = 0
         this.refreshedParsed = 0
         this.copiedParses = 0
+        this.discoveredReused = 0
         this.build = this.build + 1
         return
     }
@@ -1186,7 +1199,11 @@ class BootstrapModuleState(
                 }
             }
         }
-        val parsed = bootstrapModuleDiscovery(source, modulePath)
+        val parsed = if (!this.syntaxOnly) bootstrapModuleDiscovery(source, modulePath) else {
+            val full = bootstrapParseWithIdentity(source, modulePath)
+            this.discoveredParses.set(modulePath, BootstrapModuleHeldParse(source, "", full, false))
+            bootstrapModuleDiscoveryOf(full, true)
+        }
         if (recordPath != "" && !bootstrapAnalysisBudgetExpired() && bootstrapDiscoveryEligible(parsed)) {
             val record = bootstrapDiscoveryRecord(
                 source, modulePath, parsed, this.discoveryIdentity
@@ -1358,7 +1375,12 @@ class BootstrapModuleState(
                     if (held.hasLambda) this.copiedParses = this.copiedParses + 1
                     return bootstrapModuleParseForSema(held)
                 }
-                val parsed = bootstrapParseWithTokens(snapshot.source, snapshot.path, bootstrapModuleTokens(snapshot))
+                val discovered = this.discoveredParses.get(snapshot.path)
+                this.discoveredParses.remove(snapshot.path)
+                val fromDiscovery = discovered != null && discovered.source == snapshot.source && snapshot.hostSource == ""
+                if (fromDiscovery) this.discoveredReused = this.discoveredReused + 1
+                val parsed = if (discovered != null && fromDiscovery) discovered.parsed
+                    else bootstrapParseWithTokens(snapshot.source, snapshot.path, bootstrapModuleTokens(snapshot))
                 bootstrapModuleEndVoidBodies(parsed)
                 val stored = bootstrapModuleHeldParseFrozen(BootstrapModuleHeldParse(snapshot.source,
                     snapshot.hostSource, parsed, bootstrapModuleParseHasLambda(parsed)))
@@ -6076,6 +6098,9 @@ class BootstrapModuleGraph(
             for (prepared in preparedSnapshots) present.set(prepared.path, true)
             for (path in this.state.heldParses.keys()) {
                 if (!present.has(path)) this.state.heldParses.remove(path)
+            }
+            for (path in this.state.discoveredParses.keys()) {
+                if (!present.has(path)) this.state.discoveredParses.remove(path)
             }
         }
         if (this.state.captureSyntaxInputs) {
