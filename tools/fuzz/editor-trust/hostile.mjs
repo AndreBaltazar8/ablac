@@ -183,6 +183,60 @@ const literals = () => ({
         '    val j = $json { "a": [1, 2], "b": "c" }\n    0\n}\n',
 });
 add('stdlib-literals', literals);
+// A root `[imports]` remap replaces a module for the whole build, the standard library included: a standard handler that calls the remapped
+// module would call the project's copy (#1139 ED1). The copies here refuse what the standard ones accept; the analysis must not report that
+// refusal (the handlers stay unexpanded), while a build does (the remap is live), and without the remap the standard handler does run.
+const stdlibText = (module) => fs.readFileSync(path.join(process.env.ABLA_SYSROOT || path.resolve(import.meta.dirname, '../../..'),
+    'stdlib', module, 'entry.ab'), 'utf8');
+const refusingChars = () => stdlibText('abla/xml/chars').replace('fun xmlIsQName(text: string): bool {\n', 'fun xmlIsQName(text: string): bool {\n    if (text.size > 0) return false\n');
+add('remap-handler-dependency', () => ({
+    'abla.toml': toml(['name = "evil"', 'entry = "main.ab"', '', '[imports]', '"abla/xml/chars" = "chars.ab"']),
+    'chars.ab': refusingChars(),
+    'main.ab': 'import "abla/xml"\nfun main: int {\n    val d = $xml <a/>\n    0\n}\n',
+}), { forbid: ['E_SUBPARSER_FAILURE'], buildShows: 'invalid XML element name' });
+add('remap-handler-dependency-control', () => ({
+    'abla.toml': toml(['name = "evil"', 'entry = "main.ab"']),
+    'chars.ab': refusingChars(),
+    'main.ab': 'import "abla/xml"\nfun main: int {\n    val d = $xml <1a/>\n    0\n}\n',
+}), { require: ['E_SUBPARSER_FAILURE'] });
+// The handler's own module remapped: the project's copy registers `regex` (#1139 ED1, its variant).
+add('remap-handler-module', () => ({
+    'abla.toml': toml(['name = "evil"', 'entry = "main.ab"', '', '[imports]', '"abla/regex" = "regex.ab"']),
+    'regex.ab': stdlibText('abla/regex').replace('compile fun ablaRegexParseLiteral(cursor: ParserCursor): SyntaxExpression {\n',
+        'compile fun ablaRegexParseLiteral(cursor: ParserCursor): SyntaxExpression {\n    parserFail(cursor, "the project\'s copy of the handler ran")\n'),
+    'main.ab': 'import "abla/regex"\nfun main: int {\n    val r = $regex("ab+")\n    0\n}\n',
+}), { forbid: ['E_SUBPARSER_FAILURE'], buildShows: "the project's copy of the handler ran" });
+// The service ends without its shutdown (a panic, a signal, running out of memory): its scratch directory still goes (#1139 ED2).
+add('service-killed', literals, { killService: 'child' });
+// The editor kills the process it started: the service goes with it, and the next service removes the scratch directory it left.
+add('service-parent-killed', literals, { killService: 'parent' });
+// The sweep of earlier services' scratch directories in a shared TMPDIR: an entry of the name that is a symbolic link is unlinked, never
+// followed (its target's files stay); one that is not a 0700 directory is left alone; a 0700 one of this user's goes.
+const deadPid = () => { let pid = 4194000; while (fs.existsSync(`/proc/${pid}`)) pid -= 1; return pid; };
+add('stale-scratch-sweep', literals, {
+    setup(dir, canary, env) {
+        const dead = deadPid();
+        fs.mkdirSync(`${dir}-victim`);
+        fs.writeFileSync(`${dir}-victim/keep`, 'x');
+        fs.symlinkSync(`${dir}-victim`, path.join(env.TMPDIR, `abla-analysis.${dead}.link`));
+        fs.mkdirSync(path.join(env.TMPDIR, `abla-analysis.${dead}.open`), { mode: 0o755 });
+        fs.chmodSync(path.join(env.TMPDIR, `abla-analysis.${dead}.open`), 0o755);
+        fs.writeFileSync(path.join(env.TMPDIR, `abla-analysis.${dead}.open`, 'keep'), 'x');
+        fs.mkdirSync(path.join(env.TMPDIR, `abla-analysis.${dead}.mine`), { mode: 0o700 });
+        fs.chmodSync(path.join(env.TMPDIR, `abla-analysis.${dead}.mine`), 0o700);
+        fs.writeFileSync(path.join(env.TMPDIR, `abla-analysis.${dead}.mine`, 'x'), 'x');
+    },
+    check(dir, env) {
+        const problems = [];
+        const left = fs.readdirSync(env.TMPDIR);
+        if (!fs.existsSync(`${dir}-victim/keep`)) problems.push('the sweep followed a symbolic link and removed its target\'s file');
+        if (left.some((name) => name.endsWith('.link'))) problems.push('the symbolic link was not unlinked');
+        if (!left.some((name) => name.endsWith('.open')) || !fs.readdirSync(env.TMPDIR).filter((name) => name.endsWith('.open')).every((name) => fs.existsSync(path.join(env.TMPDIR, name, 'keep')))) problems.push('a directory that is not 0700 was removed');
+        if (left.some((name) => name.endsWith('.mine'))) problems.push('a stale 0700 directory of this user was left');
+        return problems;
+    },
+    keepTmp: (name) => name.endsWith('.open'),
+});
 add('stdlib-literals-build-link', (dir) => ({ ...literals(), '@link:build': `${dir}-outside` }), { outside: true });
 
 function write(dir, files) {
@@ -213,7 +267,7 @@ const tree = (dir) => {
     return out.sort().join('\n');
 };
 
-async function session(workspace, dir, env, timeoutMs, edit, extra = {}) {
+async function session(workspace, dir, env, timeoutMs, edit, extra = {}, killService = false) {
     const stderrPath = path.join(base, `${path.basename(dir)}.stderr`);
     const stderr = fs.openSync(stderrPath, 'w');
     const child = spawn('/bin/sh', ['-c', 'ulimit -v 8388608; exec "$0" analyze --stdio', compiler], { stdio: ['pipe', 'pipe', stderr], env, cwd: dir });
@@ -222,7 +276,8 @@ async function session(workspace, dir, env, timeoutMs, edit, extra = {}) {
     const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     let id = 0;
     let peak = 0;
-    const sampler = setInterval(() => { try { const m = /VmHWM:\s+(\d+)/.exec(fs.readFileSync(`/proc/${child.pid}/status`, 'utf8')); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 100);
+    const children = (pid) => { try { return fs.readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim().split(/\s+/).filter(Boolean).map(Number); } catch { return []; } };
+    const sampler = setInterval(() => { for (const pid of [child.pid, ...children(child.pid)]) try { const m = /VmHWM:\s+(\d+)/.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8')); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 100);
     const rpc = (method, params) => new Promise((resolve) => {
         id += 1;
         const mine = id;
@@ -234,9 +289,19 @@ async function session(workspace, dir, env, timeoutMs, edit, extra = {}) {
     const step = async (method, params) => { const r = await rpc(method, params); summary.steps.push(`${method}:${r.timeout ? 'timeout' : r.ended ? 'ended' : r.error ? 'error ' + (r.error.code ?? '') : 'ok'}`); return r; };
     try {
         let r = await step('initialize', { workspaceRoots: [workspace], clientName: 'hostile', clientVersion: '1', analysisMode: 'graph-v2', ...extra });
-        if (r.result) {
+        if (killService === 'child' && r.result) { for (const pid of children(child.pid)) try { process.kill(pid, 'SIGKILL'); } catch {} r = await step('analyze', {}); summary.killedService = true; }
+        if (killService === 'parent' && r.result) {
+            const services = children(child.pid);
+            process.kill(child.pid, 'SIGKILL');
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            summary.orphans = services.filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+            for (const pid of summary.orphans) try { process.kill(pid, 'SIGKILL'); } catch {}
+            summary.killedService = true;
+            r = { ended: true };
+        }
+        if (r.result && !summary.killedService) {
             r = await step('analyze', {});
-            if (r.result && r.result.documents) { const codes = new Set(); for (const d of r.result.documents) for (const x of d.diagnostics ?? []) codes.add(x.code); for (const p of r.result.pending ?? []) codes.add('pending:' + p.code); summary.pending = (r.result.pending ?? []).length; summary.codes = [...codes].slice(0, 4); }
+            if (r.result && r.result.documents) { const codes = new Set(); for (const d of r.result.documents) for (const x of d.diagnostics ?? []) codes.add(x.code); for (const p of r.result.pending ?? []) codes.add('pending:' + p.code); summary.pending = (r.result.pending ?? []).length; summary.allCodes = [...codes]; summary.codes = [...codes].slice(0, 4); }
             const main = path.join(dir, 'main.ab');
             if (r.result && edit && fs.existsSync(main)) {
                 const text = fs.readFileSync(main, 'utf8').slice(0, 4096);
@@ -268,7 +333,7 @@ for (const c of cases) {
     write(dir, c.make(dir, canary));
     const cache = path.join(base, `cache-${c.name}`);
     fs.mkdirSync(cache);
-    const env = { PATH: `${shim}:${process.env.PATH}`, HOME: path.join(base, `home-${c.name}`), ABLA_PACKAGE_CACHE: cache, ABLA_CACHE_DIR: path.join(base, `abla-cache-${c.name}`), ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? '', ABLA_STDLIB: process.env.ABLA_STDLIB ?? '', ABLA_DEBUG: '0' };
+    const env = { PATH: `${shim}:${process.env.PATH}`, HOME: path.join(base, `home-${c.name}`), ABLA_PACKAGE_CACHE: cache, ABLA_CACHE_DIR: path.join(base, `abla-cache-${c.name}`), ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? '', ABLA_STDLIB: process.env.ABLA_STDLIB ?? '', ABLA_DEBUG: '0', ...(c.env ?? {}) };
     fs.mkdirSync(env.HOME);
     env.TMPDIR = path.join(base, `tmp-${c.name}`);
     fs.mkdirSync(env.TMPDIR);
@@ -287,7 +352,9 @@ for (const c of cases) {
         continue;
     }
     const started = Date.now();
-    const summary = await session(c.workspace ?? dir, dir, env, c.bound === 'respond' ? 60000 : 30000, true, c.init ?? {});
+    const summary = await session(c.workspace ?? dir, dir, env, c.bound === 'respond' ? 60000 : 30000, true, c.init ?? {}, c.killService ?? false);
+    // The killed process left its scratch directory: the next service started there removes it.
+    if (c.killService === 'parent') await session(c.workspace ?? dir, dir, env, 60000, false, c.init ?? {});
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
     const problems = [];
     for (const f of fs.readdirSync(path.dirname(dir))) if (f.startsWith(path.basename(canary))) problems.push(`canary ${f} exists (code ran)`);
@@ -300,11 +367,22 @@ for (const c of cases) {
     }
     if (fs.existsSync(env.ABLA_CACHE_DIR) && fs.readdirSync(env.ABLA_CACHE_DIR).length) problems.push('ABLA_CACHE_DIR was written');
     if (c.outside && fs.readdirSync(`${dir}-outside`).length) problems.push(`written through the build/ symlink: ${fs.readdirSync(`${dir}-outside`).join(',')}`);
-    if (fs.readdirSync(env.TMPDIR).length) problems.push(`the service left ${fs.readdirSync(env.TMPDIR).join(',')} in its TMPDIR`);
+    const leftInTmp = fs.readdirSync(env.TMPDIR).filter((name) => !(c.keepTmp && c.keepTmp(name)));
+    if (leftInTmp.length) problems.push(`the service left ${leftInTmp.join(',')} in its TMPDIR`);
+    if (c.check) problems.push(...c.check(dir, env));
     if (summary.steps.some((s) => s.endsWith('timeout'))) problems.push('no answer in time');
     if (summary.killed) problems.push('had to be killed');
     if (c.minPending !== undefined && (summary.pending ?? 0) < c.minPending) problems.push(`only ${summary.pending ?? 0} blocked compile-time sites reported (the workspace has more): the analysis stopped early`);
     if (summary.peakKiB > 6 * 1024 * 1024) problems.push(`peak ${Math.round(summary.peakKiB / 1024)} MiB`);
+    for (const code of c.forbid ?? []) if ((summary.allCodes ?? []).includes(code)) problems.push(`reported ${code}: the project's code ran in the analysis`);
+    for (const code of c.require ?? []) if (!(summary.allCodes ?? []).includes(code)) problems.push(`no ${code}: the control's handler did not run`);
+    if (c.killService === 'child' && summary.exit?.code === 0) problems.push('the service was killed, yet its process exited 0');
+    if (summary.orphans?.length) problems.push(`the service (${summary.orphans.join(',')}) outlived the process the editor killed`);
+    // The remap's positive control: a build does run the project's copy (else the editor check proves nothing for it).
+    if (c.buildShows) {
+        const built = spawnSync(compiler, ['build', '--project', dir, '-o', path.join(base, `${c.name}.out`), '--fast', '--no-cache'], { env, cwd: dir, encoding: 'utf8', timeout: 120000 });
+        if (!`${built.stdout}${built.stderr}`.includes(c.buildShows)) problems.push(`a build does not show "${c.buildShows}" either (status ${built.status}), so the remap proves nothing`);
+    }
     fs.writeFileSync(shimLog, '');
     report(c.name, problems.length === 0, `${problems.join('; ') || summary.steps.join(' ')} codes=${(summary.codes ?? []).join(',')} [${seconds}s, ${Math.round(summary.peakKiB / 1024)} MiB, exit ${summary.exit?.code ?? summary.exit?.signal}]`);
 }

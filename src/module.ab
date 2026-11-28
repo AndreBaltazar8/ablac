@@ -56,6 +56,17 @@ fun bootstrapPathIsStandardLibrary(path: string): bool {
     bootstrapPathUnder(root, path)
 }
 
+/** Whether the editor (syntax-only) may expand a subparser registered by the module at `path`: the standard library's are the
+ *  compiler's trusted base, unless the root manifest remaps one of its modules. A remap stands for the module in the whole build, the
+ *  standard library included, so a standard handler would call the project's copy: opening a folder would run the project's code. Then
+ *  every handler stays unexpanded, as a package's or the user's own do. */
+fun bootstrapEditorExpandsSubparsersOf(path: string): bool {
+    if (!bootstrapPathIsStandardLibrary(path)) return false
+    for (source in bootstrapImportRemapSources) if (bootstrapPathIsStandardLibrary(source)) return false
+    for (entry in bootstrapImportRemapEntries) if (bootstrapPathIsStandardLibrary(entry.source)) return false
+    true
+}
+
 /** Whether `source` writes `$name` (as tokens: a comment or a string naming it does not count) for a subparser of `registry`. */
 fun bootstrapSourceUsesSubparser(
     source: string, registry: BootstrapSubparserRegistry, hostSource: string = ""
@@ -5191,7 +5202,7 @@ class BootstrapRawImportScope(
     }
 
     fun addRegistrations(path: string, discovery: BootstrapParseResult, frame: int): void {
-        if (this.syntaxOnly && !bootstrapPathIsStandardLibrary(path)) return
+        if (this.syntaxOnly && !bootstrapEditorExpandsSubparsersOf(path)) return
         if (!bootstrapActionsRegisterSubparser(discovery.actions, true)) return
         val declarations = if (frame >= 0) this.frames[frame].declarations else this.declarations
         val registry = bootstrapBuildSubparserRegistry(BootstrapParseResult(
@@ -5661,6 +5672,7 @@ class BootstrapModuleGraph(
         val manifest = this.nearestManifest(entryPath)
         this.index.remapRoot = if (manifest == "") "-" else manifest
         bootstrapImportRemapEntries = []
+        bootstrapImportRemapSources = []
         if (manifest == "" || bootstrapManifestTableOffset(manifest, "imports") < 0) {
             return
         }
@@ -5684,6 +5696,7 @@ class BootstrapModuleGraph(
                 ))
             }
         }
+        for (entry in resolved) if (entry.source != "") bootstrapImportRemapSources.append(entry.source)
         val entries: array<BootstrapImportRemapEntry> = []
         var index = 0
         while (index < resolved.size) {
@@ -6199,7 +6212,7 @@ class BootstrapModuleGraph(
             var localRegistry = BootstrapSubparserRegistry([], 0, "")
             // The editor (syntax-only) expands the standard library's subparsers ($json, $html, ...): they are part of the
             // compiler's trusted base. A package's or the user's own stay unexpanded there (analysis never runs their code).
-            if ((!this.state.syntaxOnly || bootstrapPathIsStandardLibrary(snapshot.path)) && bootstrapActionsRegisterSubparser(
+            if ((!this.state.syntaxOnly || bootstrapEditorExpandsSubparsersOf(snapshot.path)) && bootstrapActionsRegisterSubparser(
                 snapshot.discovery.actions
             )) {
                 val visibleDeclarations: array<BootstrapDeclaration> = []

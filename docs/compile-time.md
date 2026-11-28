@@ -1532,6 +1532,8 @@ The `source[...]` lines are the same places for tools, in byte offsets.
 |---|---|
 | `E_EVAL_EXPRESSION` | compile-time evaluation failed; the message names the expression kind and its byte range |
 | `E_EVAL_STEP_LIMIT` | an evaluation ran past the step limit |
+| `E_EVAL_STRING_TOO_LONG` | a string joined at compile time would be longer than a string may be (in the editor, longer than its evaluation budget) |
+| `E_EVAL_MEMORY_LIMIT` | in the editor, a standard handler's evaluation held more than `ABLA_ANALYSIS_EVAL_MEMORY_KB` (default 1 GiB) |
 | `E_EVAL_STACK_DEPTH` | an evaluation nested deeper than the compiler's stack allows ([limits](#limits)) |
 | `E_EVAL_MEMORY_UNAVAILABLE` | the runtime memory API called in the evaluator, which has no program heap |
 | `E_EVAL_DIVISION_BY_ZERO` | an integer division or remainder by zero, which panics at run time |

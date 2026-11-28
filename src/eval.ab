@@ -30,6 +30,7 @@ import "abla/float/text"
 import "abla/math"
 import "generator_eval.ab"
 import "abla/runtime/memory"
+import "abla/memory"
 import "parser.ab"
 import "lexer.ab"
 import "generic_types.ab"
@@ -6386,6 +6387,11 @@ class BootstrapEvaluator(
             (ctNativeDeadline != 0 && (this.steps & 4095) == 0 && ctNativeDeadlinePassed(this, expression))) {
             return BOOTSTRAP_EVAL_STOPPED
         }
+        // The editor's memory ceiling (bootstrapEvalMemoryCeiling), read as often as the clock.
+        if (bootstrapEvalMemoryStopped || (bootstrapEvalMemoryCeiling != 0 && (this.steps & 4095) == 0 &&
+            memoryLiveBytes() > bootstrapEvalMemoryTrigger && bootstrapEvalMemoryPassed(this, expression))) {
+            return BOOTSTRAP_EVAL_STOPPED
+        }
         if (this.steps > this.context.stepLimit) {
             // Past the limit nothing is evaluated: a loop the limit cut short
             // leaves values no later code expects (a slice out of range).
@@ -7462,6 +7468,38 @@ fun bootstrapEvalStepLimitReached(var evaluator: BootstrapEvaluator): void {
             "compile-time evaluation ran past $stepLimit steps (an endless loop?); adjust ABLA_EVAL_STEP_LIMIT; the native tier has no step limit, and ABLA_COMPILE_EVAL_TRACE=1 says why it did not take this site"
         )
     }
+}
+
+// The editor's bound on the memory compile-time evaluation holds (#1139 ED2): the live bytes past which the analysis service stops
+// evaluating that handler: armed where the outermost handler starts (bootstrapInvokeSubparserHandlerIn), when the service has set a
+// budget (bootstrapAnalysisServiceLoop). A build has no such bound.
+var bootstrapEvalMemoryCeiling = 0
+var bootstrapEvalMemoryBudget = 0
+// The live bytes (garbage included) past which the ceiling is checked: the ceiling, until a collection leaves the live bytes under it,
+// then those plus the budget, so that a handler whose garbage keeps the count near the ceiling is not collected every few steps.
+var bootstrapEvalMemoryTrigger = 0
+var bootstrapEvalMemoryStopped = false
+
+/** The longest string compile-time evaluation makes: in the editor, its memory budget; otherwise the runtime's longest (2^62 bytes, a
+ *  rope's length that names no allocation). */
+fun bootstrapEvalStringLimit(): int =
+    if (bootstrapEvalMemoryBudget > 0) bootstrapEvalMemoryBudget else 4611686018427387904
+
+/** Whether evaluation has passed the editor's memory ceiling: the live bytes over it after a collection (the count includes garbage
+ *  until one), reported once, where it was. */
+fun bootstrapEvalMemoryPassed(var evaluator: BootstrapEvaluator, at: BootstrapExpression): bool {
+    if (bootstrapEvalMemoryStopped) return true
+    if (memoryLiveBytes() <= bootstrapEvalMemoryCeiling) return false
+    memoryCollect()
+    val live = memoryLiveBytes()
+    if (live <= bootstrapEvalMemoryCeiling) {
+        bootstrapEvalMemoryTrigger = live + bootstrapEvalMemoryBudget
+        return false
+    }
+    bootstrapEvalMemoryStopped = true
+    bootstrapEvalRuntimePanic(evaluator, "E_EVAL_MEMORY_LIMIT",
+        "compile-time evaluation in the editor holds more than ${bootstrapEvalMemoryBudget / 1024} KiB (ABLA_ANALYSIS_EVAL_MEMORY_KB)", at)
+    true
 }
 
 // Where compiled code would panic (eval_checks.ab): a compile-time error with
@@ -9810,7 +9848,11 @@ fun bootstrapEvaluateArithmetic(
     }
     result = if (expression.kind == "+" && leftValue.kind == "string" &&
         rightValue.kind == "string") {
-        bootstrapEvalString("${leftValue.text}${rightValue.text}")
+        // Longer than a string may be here (the runtime would panic, ending the compiler): an evaluation error instead.
+        if (leftValue.text.size > bootstrapEvalStringLimit() - rightValue.text.size) bootstrapEvalRuntimePanic(evaluator,
+            "E_EVAL_STRING_TOO_LONG", "string too long: ${leftValue.text.size} and ${rightValue.text.size} bytes cannot be joined",
+            expression)
+        else bootstrapEvalString("${leftValue.text}${rightValue.text}")
     } else if (leftValue.kind == "f64" && rightValue.kind == "f64") {
         bootstrapEvalF64(bootstrapEvalF64Arithmetic(
             expression.kind,
@@ -15481,6 +15523,13 @@ fun bootstrapInvokeSubparserHandlerIn(
     val outerHandlerFile = bootstrapSubparserHandlerFile
     bootstrapSubparserSourceFile = bootstrapGenericSourceFile(cursor.sourceIdentity)
     bootstrapSubparserHandlerFile = handlerFile
+    // In the editor, what the outermost handler holds is bounded from where it starts (bootstrapEvalMemoryCeiling).
+    val outerCeiling = bootstrapEvalMemoryCeiling
+    if (bootstrapEvalMemoryBudget > 0 && outerCeiling == 0) {
+        bootstrapEvalMemoryCeiling = memoryLiveBytes() + bootstrapEvalMemoryBudget
+        bootstrapEvalMemoryTrigger = bootstrapEvalMemoryCeiling
+        bootstrapEvalMemoryStopped = false
+    }
     val result = evaluator.evaluate(BootstrapExpression(
         "call",
         handler,
@@ -15496,6 +15545,10 @@ fun bootstrapInvokeSubparserHandlerIn(
     ))
     bootstrapSubparserSourceFile = outerSubparserFile
     bootstrapSubparserHandlerFile = outerHandlerFile
+    if (outerCeiling == 0) {
+        bootstrapEvalMemoryCeiling = 0
+        bootstrapEvalMemoryStopped = false
+    }
     var expression = BootstrapExpression(
         "invalid",
         "subparser-result",

@@ -409,6 +409,8 @@ listed in [concurrency.md](concurrency.md#diagnostics).
 |---|---|
 | `E_EVAL_EXPRESSION` | a compile-time evaluation failed; the message names the expression, and a `source[eval]` record with its `-->` line gives its file, line and column |
 | `E_EVAL_STEP_LIMIT` | an evaluation ran past the step limit |
+| `E_EVAL_STRING_TOO_LONG` | a string joined at compile time would be longer than a string may be (in the editor, longer than its evaluation budget) |
+| `E_EVAL_MEMORY_LIMIT` | in the editor, a standard handler's evaluation held more than `ABLA_ANALYSIS_EVAL_MEMORY_KB` (default 1 GiB) |
 | `E_EVAL_DIVISION_BY_ZERO` | an integer division or remainder by zero under `#` ([integers](language.md#integers)) |
 | `E_EVAL_OUT_OF_BOUNDS` | an index or slice out of bounds, or a negative `truncate` or `filledArray` count, under `#`, with the run-time panic's message |
 | `E_EVAL_STACK_DEPTH` | compile-time recursion nested deeper than the compiler's stack allows ([limits](compile-time.md#limits)) |
