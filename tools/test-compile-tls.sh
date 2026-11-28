@@ -117,4 +117,57 @@ fun fetch(): string {
 }
 fun main(): int = if (#fetch() == "open") 42 else 1
 EOF2
-echo 'compile-tls: TLS 1.3 and 1.2 at compile time and run time with the network grant only, a wrong host name and an expired certificate refused, a closed port reported; without the grant, or with its own file, clock or environment read beside it (in each tier), the build is denied'
+# A `#` site's TLS connections are its own (#1139): the session table is shared by every site of a pass and a handle is
+# a descriptor's number, so site A's open session must be out of reach of site B, which tries every handle up to 1023
+# (open, write, read, claim: one nobody owns as much as A's), while site D keeps its own session across two calls and
+# closes it. The interpreter cannot finish a handshake within its step limit, so the native tiers.
+mkdir -p "$out/sites"
+printf 'compileCapabilities = ["network"]\n' > "$out/sites/abla.toml"
+cat > "$out/sites/main.ab" << EOF2
+import "abla/compiler"
+import "abla/platform/host"
+import "abla/platform/host/tls"
+import "abla/tls/pure"
+#compilerGrant("network")
+fun openA(): int = ablaHostTlsOpenWithCa("localhost", $port13, 5000, "$out/good.pem")
+fun scanB(): string {
+    var seen = ""
+    var handle = 0
+    while (handle < 1024) {
+        if (tlsHandleOpen(handle)) seen = "\$seen open=\$handle"
+        if (ablaHostTlsWrite(handle, "GET / HTTP/1.0\r\n\r\n") >= 0) seen = "\$seen write=\$handle"
+        if (ablaHostTlsRead(handle, 16) != "") seen = "\$seen read=\$handle"
+        var claimed = tlsClaim(handle)
+        if (claimed.handle != -1) seen = "\$seen claim=\$handle"
+        val _closed = claimed.close()
+        handle = handle + 1
+    }
+    if (seen == "") "none" else seen
+}
+fun send(handle: int): int = ablaHostTlsWrite(handle, "GET / HTTP/1.0\r\n\r\n")
+fun receive(handle: int): string = ablaHostTlsRead(handle, 64)
+fun ownD(): string {
+    val handle = ablaHostTlsOpenWithCa("localhost", $port13, 5000, "$out/good.pem")
+    if (handle < 0) return "refused: \${ablaHostTlsError()}"
+    val _sent = send(handle)
+    val reply = receive(handle)
+    ablaHostTlsClose(handle)
+    reply.slice(0, 15)
+}
+fun main(): int {
+    val a = #openA()
+    val b = #scanB()
+    val d = #ownD()
+    ablaHostWriteStdout("sites: a=\${a >= 0} b=\$b d=\$d\n")
+    if (a >= 0 && b == "none" && d == "HTTP/1.0 200 ok") 42 else 1
+}
+EOF2
+for tier in jit auto; do
+    ABLA_COMPILE_EVAL=$tier "$compiler" build "$out/sites/main.ab" -o "$out/sites/main-$tier" --no-cache > "$out/sites.$tier.log" 2>&1 ||
+        { cat "$out/sites.$tier.log" >&2; echo "compile-tls: the sites program did not build in tier $tier" >&2; exit 1; }
+    status=0
+    timeout 60 "$out/sites/main-$tier" > "$out/sites.$tier.out" 2>&1 || status=$?
+    [[ $status -eq 42 ]] || { cat "$out/sites.$tier.out" >&2; echo "compile-tls: sites ($tier): a site reached another's TLS session, or its own failed" >&2; exit 1; }
+done
+
+echo 'compile-tls: TLS 1.3 and 1.2 at compile time and run time with the network grant only, a wrong host name and an expired certificate refused, a closed port reported; without the grant, or with its own file, clock or environment read beside it (in each tier), the build is denied; a site reaches only its own TLS sessions (jit, auto)'

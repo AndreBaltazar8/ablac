@@ -3,6 +3,7 @@
 
 import "abla/crypto/x509"
 import "abla/process/environment"
+import "abla/compiler/site"
 import "abla/process/time"
 import "abla/sys/linux/fs"
 import "abla/sys/linux"
@@ -498,22 +499,47 @@ fun tlsServerUpgrade(var connection: UnixConnection, certificatePath: string, pr
 // The table is a mutable global, so these calls are for one thread (the compiler refuses to reach them from `thread {}`).
 
 private var pureTlsHandleTable: array<TlsConnection> = []
+// The compile-time `#` site each connection was released in (abla/compiler/site), beside it: at compile time every site of
+// a pass shares this table, and a handle is only a descriptor's number, so a site reaches only its own connections, and
+// those a finished site left are closed before another site looks (#1139). At run time every entry's site is 0.
+private var pureTlsHandleSites: array<int> = []
 
-private fun pureTlsHandleIndex(handle: int): int {
+/** Closes and forgets the connections of sites other than the one running (none at run time, where the site is 0). */
+private fun pureTlsHandleReap(): void {
+    val site = compileSiteNumber()
+    if (site == 0) return
     var at = 0
     while (at < pureTlsHandleTable.size) {
-        if (pureTlsHandleTable[at].handle == handle) return at
+        if (pureTlsHandleSites[at] != site) {
+            var connection = pureTlsHandleTable.takeAt(at)
+            val _site = pureTlsHandleSites.takeAt(at)
+            val _closed = connection.close()
+        } else {
+            at = at + 1
+        }
+    }
+}
+
+private fun pureTlsHandleIndex(handle: int): int {
+    pureTlsHandleReap()
+    val site = compileSiteNumber()
+    var at = 0
+    while (at < pureTlsHandleTable.size) {
+        if (pureTlsHandleTable[at].handle == handle && pureTlsHandleSites[at] == site) return at
         at = at + 1
     }
     -1
 }
 
 /** Moves an open connection into the handle table and returns its handle (its descriptor); -1, with nothing kept,
- *  for a connection that is not open. `tlsClaim(handle)` takes it back, `tlsCloseHandle(handle)` closes it. */
+ *  for a connection that is not open. `tlsClaim(handle)` takes it back, `tlsCloseHandle(handle)` closes it. At compile
+ *  time the handle is the releasing `#` site's alone: another site's calls find nothing under it. */
 fun tlsRelease(own connection: TlsConnection): int {
     if (connection.handle == -1) return -1
+    pureTlsHandleReap()
     val handle = connection.handle
     pureTlsHandleTable.append(move(connection))
+    pureTlsHandleSites.append(compileSiteNumber())
     handle
 }
 
@@ -521,6 +547,7 @@ fun tlsRelease(own connection: TlsConnection): int {
 fun tlsClaim(handle: int): TlsConnection {
     val at = pureTlsHandleIndex(handle)
     if (at < 0) return tlsFailedConnection()
+    val _site = pureTlsHandleSites.takeAt(at)
     pureTlsHandleTable.takeAt(at)
 }
 
@@ -553,6 +580,7 @@ fun tlsSetTimeoutsHandle(handle: int, readMilliseconds: int, writeMilliseconds: 
 fun tlsCloseHandle(handle: int): bool {
     val at = pureTlsHandleIndex(handle)
     if (at < 0) return true
+    val _site = pureTlsHandleSites.takeAt(at)
     var connection = pureTlsHandleTable.takeAt(at)
     connection.close()
 }

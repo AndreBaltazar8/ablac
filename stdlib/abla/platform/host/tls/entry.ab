@@ -6,6 +6,7 @@
 
 import "abla/platform/host"
 import "abla/tls/pure"
+import "abla/compiler/site"
 
 /// Reports whether the pure TLS backend is available on this host.
 fun ablaHostTlsAvailable(): bool = tlsAvailable()
@@ -51,11 +52,32 @@ fun ablaHostTlsError(): string = tlsLastError()
 // The listeners, by their socket's descriptor. One thread (the compile-time evaluator's), as the connection table of
 // abla/tls/pure.
 private var hostTlsListeners: array<TlsListener> = []
+// The compile-time `#` site each listener was made in (abla/compiler/site): a site reaches only its own listeners, and
+// those a finished site left are closed before another looks, as abla/tls/pure's connections (#1139). 0 at run time.
+private var hostTlsListenerSites: array<int> = []
 
-private fun hostTlsListenerIndex(handle: int): int {
+/** Closes and forgets the listeners of sites other than the one running (none at run time). */
+private fun hostTlsListenerReap(): void {
+    val site = compileSiteNumber()
+    if (site == 0) return
     var at = 0
     while (at < hostTlsListeners.size) {
-        if (hostTlsListeners[at].descriptor() == handle) return at
+        if (hostTlsListenerSites[at] != site) {
+            var listener = hostTlsListeners.takeAt(at)
+            val _site = hostTlsListenerSites.takeAt(at)
+            val _closed = listener.close()
+        } else {
+            at = at + 1
+        }
+    }
+}
+
+private fun hostTlsListenerIndex(handle: int): int {
+    hostTlsListenerReap()
+    val site = compileSiteNumber()
+    var at = 0
+    while (at < hostTlsListeners.size) {
+        if (hostTlsListeners[at].descriptor() == handle && hostTlsListenerSites[at] == site) return at
         at = at + 1
     }
     -1
@@ -72,8 +94,10 @@ fun ablaHostTlsListen(
 ): int {
     val listener = tlsListen(certificatePath, privateKeyPath, host, port, backlog, dualStack)
     if (listener.handle == -1) return -1
+    hostTlsListenerReap()
     val descriptor = listener.descriptor()
     hostTlsListeners.append(move(listener))
+    hostTlsListenerSites.append(compileSiteNumber())
     descriptor
 }
 
@@ -97,6 +121,7 @@ fun ablaHostTlsAccept(handle: int): int {
 fun ablaHostTlsListenerClose(handle: int): bool {
     val at = hostTlsListenerIndex(handle)
     if (at < 0) return false
+    val _site = hostTlsListenerSites.takeAt(at)
     var listener = hostTlsListeners.takeAt(at)
     listener.close()
 }
