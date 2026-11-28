@@ -114,6 +114,17 @@ if ((${#runner[@]} == 0)) || ((empty_path)); then
         fail "lowered-ir-cache's # side was interpreted, not native: $(grep -m2 'interpreted at' "$out/ct-jit/build.log")"
     grep 'note\[ct-jit\]: native at' "$out/ct-jit/build.log" > /dev/null || fail "lowered-ir-cache's # side did not run in the JIT"
     echo "static artifact: compile-time JIT of LLVM C API code is native"
+    # 2c. The same program, linked and run, with ABLA_STATIC_LLVM_LIB set (the static compiler's own archives): a program that
+    # uses LLVM but not Abla's C library links libLLVM, not LLVM's archives with the C library's aliases it does not carry
+    # (#1325: ld.lld "symbol not found: abla_libc_signal").
+    if [[ -n ${ABLA_STATIC_LLVM_LIB:-} ]]; then
+        "${runner[@]}" "$artifact" build "$out/ct-jit/main.ab" -o "$out/ct-jit/main" --no-cache > "$out/ct-jit/link.log" 2>&1 ||
+            { tail -5 "$out/ct-jit/link.log" >&2; fail "a program that uses LLVM did not link with ABLA_STATIC_LLVM_LIB set"; }
+        status=0
+        "${program_runner[@]}" "$out/ct-jit/main" > /dev/null 2>&1 || status=$?
+        [[ $status == 42 ]] || fail "the program that uses LLVM gave $status, not 42"
+        echo "static artifact: a program that uses LLVM links and runs with ABLA_STATIC_LLVM_LIB set"
+    fi
 fi
 
 # 3. the fixpoint
