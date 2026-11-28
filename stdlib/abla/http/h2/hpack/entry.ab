@@ -733,34 +733,90 @@ private fun hpackHuffmanLength(text: string): int {
  *  longer than 7 bits or not all ones, a code that leads nowhere) or one that would decode to more than `limit`. */
 private class HpackText(val ok: bool, val text: string, val limit: bool)
 
-private fun hpackHuffmanDecode(data: string, limit: int): HpackText {
+// Decoding four bits at a time, from the tree once (as nghttp2 does). For the node a decode has reached and the next four bits, at
+// index node * 16 + bits: the node they lead to, the symbol they complete on the way (HPACK_NIBBLE_NONE for none; every code is at
+// least 5 bits long, so there is at most one), and whether they lead nowhere or to EOS. And for each node whether a string may end
+// there: the bits since the last symbol are at most 7, all ones (a prefix of EOS). The decode walked the tree a bit at a time, eight
+// steps a byte: 57k of the 110k instructions of an h2c request with a 100-byte path.
+private class HpackNibbles(val next: array<int>, val symbol: array<int>, val fail: array<bool>, val ending: array<bool>)
+
+private var hpackNibblesCache: HpackNibbles? = null
+
+private val HPACK_NIBBLE_NONE = -1
+
+private fun hpackNibbles(): HpackNibbles {
+    val cached = hpackNibblesCache
+    if (cached != null) return cached
     val tree = hpackTree()
-    var buffer = byteBuffer()
-    var node = 0
-    var pending = 0
-    var allOnes = true
-    var count = 0
-    for (i in 0 until data.size) {
-        for (shift in 0 until 8) {
-            val one = (data[i] >> (7 - shift)) & 1
-            node = if (one == 1) tree.right[node] else tree.left[node]
-            pending = pending + 1
-            if (one == 0) allOnes = false
-            if (node == 0) return HpackText(false, "", false)
-            val leaf = tree.leaf[node]
-            if (leaf != 0) {
-                if (leaf == 257) return HpackText(false, "", false)
-                count = count + 1
-                if (count > limit) return HpackText(false, "", true)
-                buffer.appendByteValue(leaf - 1)
-                node = 0
-                pending = 0
-                allOnes = true
+    val nodes = tree.left.size
+    val next = filledArray(nodes * 16, 0)
+    val symbol = filledArray(nodes * 16, HPACK_NIBBLE_NONE)
+    val fail = filledArray(nodes * 16, false)
+    val ending = filledArray(nodes, false)
+    ending[0] = true
+    var ones = 0
+    var depth = 0
+    while (depth < 7 && tree.right[ones] != 0) {
+        ones = tree.right[ones]
+        depth = depth + 1
+        ending[ones] = true
+    }
+    for (state in 0 until nodes) {
+        if (state == 0 || tree.leaf[state] == 0) {
+            for (bits in 0 until 16) {
+                val index = state * 16 + bits
+                var node = state
+                var step = 0
+                while (step < 4) {
+                    val one = (bits >> (3 - step)) & 1
+                    node = if (one == 1) tree.right[node] else tree.left[node]
+                    if (node == 0) {
+                        fail[index] = true
+                        step = 4
+                    } else if (tree.leaf[node] == 257) {
+                        fail[index] = true
+                        step = 4
+                    } else {
+                        if (tree.leaf[node] != 0) {
+                            symbol[index] = tree.leaf[node] - 1
+                            node = 0
+                        }
+                        step = step + 1
+                    }
+                }
+                next[index] = node
             }
         }
     }
+    val built = HpackNibbles(next, symbol, fail, ending)
+    hpackNibblesCache = built
+    built
+}
+
+private fun hpackHuffmanDecode(data: string, limit: int): HpackText {
+    val table = hpackNibbles()
+    var buffer = byteBuffer()
+    var node = 0
+    var count = 0
+    for (i in 0 until data.size) {
+        val byte = data[i]
+        var half = 0
+        while (half < 2) {
+            val index = node * 16 + (if (half == 0) byte >> 4 else byte & 15)
+            // A symbol completed before the bits went wrong counts first, as it did a bit at a time.
+            val symbol = table.symbol[index]
+            if (symbol != HPACK_NIBBLE_NONE) {
+                count = count + 1
+                if (count > limit) return HpackText(false, "", true)
+                buffer.appendByteValue(symbol)
+            }
+            if (table.fail[index]) return HpackText(false, "", false)
+            node = table.next[index]
+            half = half + 1
+        }
+    }
     // What is left is padding: at most 7 bits, all ones (a prefix of EOS).
-    if (pending > 7 || !allOnes) return HpackText(false, "", false)
+    if (!table.ending[node]) return HpackText(false, "", false)
     HpackText(true, buffer.toText(), false)
 }
 
