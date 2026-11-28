@@ -1560,17 +1560,29 @@ trusted fun ablaLinuxTcpReadCompact(
 ): string {
     val limit = linuxStreamReadSize(linuxReadCount(maximum))
     if (limit == 0) return ""
-    val buffer = nativeByteBuffer(limit + 1)
-    var measured = linuxSyscall3(
-        0, descriptor, nativePointerAddress(buffer.address), limit
-    )
-    while (measured == -4) measured = linuxSyscall3(
-        0, descriptor, nativePointerAddress(buffer.address), limit
-    )
-    var result = ""
-    if (measured > 0) result = linuxExactString(buffer, measured, buffer.capacity)
-    else buffer.close()
-    result
+    // A raw allocation, not a NativeByteBuffer: the object around it was one more allocation a read (and one more for the copy).
+    val buffer = nativePointerAddress(ablaUnsafeAllocate(limit + 1))
+    var measured = linuxSyscall3(0, descriptor, buffer, limit)
+    while (measured == -4) measured = linuxSyscall3(0, descriptor, buffer, limit)
+    if (measured > 0) return linuxNetAdoptExact(buffer, measured, limit + 1)
+    ablaUnsafeFree(nativePointerFromAddress(buffer))
+    ""
+}
+
+// The first `length` bytes at `address`, a raw allocation of `capacity` bytes that this takes over, as a string that holds no more
+// memory than that: the allocation itself when the bytes fill over half of it, else a copy (as linuxExactString does for a
+// NativeByteBuffer). A string's storage ends in a 0 byte, which this writes.
+private trusted fun linuxNetAdoptExact(address: int, length: int, capacity: int): string {
+    linuxCheckCount(length, capacity - 1)
+    if (length * 2 >= capacity) {
+        ablaUnsafeStoreU8(nativePointerFromAddress(address + length), 0)
+        return adoptNativeString(address, length)
+    }
+    val exact = nativePointerAddress(ablaUnsafeAllocate(length + 1))
+    ablaUnsafeCopyMemory(exact, address, length)
+    ablaUnsafeStoreU8(nativePointerFromAddress(exact + length), 0)
+    ablaUnsafeFree(nativePointerFromAddress(address))
+    adoptNativeString(exact, length)
 }
 
 // Returns the result of sending bytes from the given offset in one vectored write, or zero when no bytes remain.
@@ -1657,26 +1669,17 @@ trusted fun ablaLinuxPollWaitCompact(
     timeoutMilliseconds: int
 ): string {
     if (maximumEvents < 1 || maximumEvents > 1024) return ""
-    val buffer = nativeByteBuffer(maximumEvents * 12 + 1)
-    var measured = linuxSyscall4(
-        232,
-        descriptor,
-        nativePointerAddress(buffer.address),
-        maximumEvents,
-        timeoutMilliseconds
-    )
-    while (measured == -4) measured = linuxSyscall4(
-        232,
-        descriptor,
-        nativePointerAddress(buffer.address),
-        maximumEvents,
-        timeoutMilliseconds
-    )
-    var result = ""
+    // A raw allocation, not a NativeByteBuffer (one allocation fewer every pass), kept as the string when events came.
+    val buffer = nativePointerAddress(ablaUnsafeAllocate(maximumEvents * 12 + 1))
+    var measured = linuxSyscall4(232, descriptor, buffer, maximumEvents, timeoutMilliseconds)
+    while (measured == -4) measured = linuxSyscall4(232, descriptor, buffer, maximumEvents, timeoutMilliseconds)
     linuxCheckCount(measured, maximumEvents)
-    if (measured > 0) result = buffer.adoptString(measured * 12)
-    else buffer.close()
-    result
+    if (measured > 0) {
+        ablaUnsafeStoreU8(nativePointerFromAddress(buffer + measured * 12), 0)
+        return adoptNativeString(buffer, measured * 12)
+    }
+    ablaUnsafeFree(nativePointerFromAddress(buffer))
+    ""
 }
 
 // Packed 12-byte epoll-compatible records for allocation-sensitive event
