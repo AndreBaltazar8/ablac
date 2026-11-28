@@ -74,9 +74,19 @@ done
 [[ $(grep -c 'native.trust:TcpConnection.descriptor:' "$out/descriptor-forge.log") -ge 3 ]] ||
     fail "descriptor-forge: not every descriptor write warns: $(grep -c 'native.trust:TcpConnection.descriptor:' "$out/descriptor-forge.log")"
 grep -q 'help: a descriptor number is a capability' "$out/descriptor-forge.log" || fail "descriptor-forge: no help: $(head -5 "$out/descriptor-forge.log")"
+# abla/sys's functions that read, write, close or reconfigure a descriptor given by number: each call from ordinary code warns
+# (built only: run, it would act on standard error).
+build "$root/stdlib" descriptor-call
+[[ $status == 0 ]] || fail "descriptor-call did not build in the warn phase: $(head -4 "$out/descriptor-call.log")"
+for what in linuxWrite linuxWriteAll ablaLinuxTcpWriteCompact ablaLinuxTcpReadCompact linuxTcpReceiveDescriptor linuxReadAtDescriptor \
+    linuxSocketSetNonblocking linuxSocketSetTimeouts linuxSocketSetTimeout linuxSocketPendingError linuxTcpCloseDescriptor; do
+    grep "^warning\[E_SEMANTIC\]: native.trust:$what: .* from 0.2.81$" "$out/descriptor-call.log" > /dev/null ||
+        fail "descriptor-call: no warning for $what: $(head -4 "$out/descriptor-call.log")"
+done
 for program in tests/cases/modules/bytes.ab tests/cases/modules/linux-net.ab tests/cases/modules/http-async.ab \
     tests/cases/modules/http-event.ab tests/cases/modules/websocket-event.ab tests/cases/modules/dns-async.ab \
-    tests/cases/modules/hosted-network.ab tests/cases/modules/tls.ab; do
+    tests/cases/modules/hosted-network.ab tests/cases/modules/tls.ab tests/cases/modules/websocket-server.ab \
+    tests/cases/secure-fs/main.ab; do
     name=$(basename "$program" .ab)
     "$compiler" build "$program" -o "$out/stdlib-$name" --fast --no-cache > "$out/stdlib-$name.log" 2>&1 ||
         fail "$program did not build: $(head -3 "$out/stdlib-$name.log")"
