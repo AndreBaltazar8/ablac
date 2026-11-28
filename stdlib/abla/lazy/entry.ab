@@ -6,22 +6,32 @@
 import "abla/runtime/memory"
 
 /** The delegate of `val name: T by lazy { body }` (docs/design/by-lazy.md, decision #200): the body runs at the first
- *  read and its value is kept; every later read returns it. The body runs outside any allocation region the read is in
- *  (and the value is stored there too), so a value first read inside `region { }` outlives it. Reading the value while
- *  its body runs is a panic, not a loop. */
-class AblaLazy<T>(val init: () -> T, var state: int, val slot: array<T>) {
+ *  read and its value is kept; every later read returns it. The body runs once, also when threads read the value first
+ *  at the same time: one runs it and the others wait for its value. It runs outside any allocation region the read is
+ *  in (and the value is stored there too), so a value first read inside `region { }` outlives it. Reading the value
+ *  while its body runs, on the thread running it, is a panic, not a loop. */
+class AblaLazy<T>(val init: () -> T, val state: array<int>, val slot: array<T>) {
     /** The value: computed at the first read, kept after. */
     trusted fun getValue(): T {
-        if (state == 2) return this.slot[0]
-        if (state == 1) __ablaRuntimePanic("a `by lazy` value was read while its body was computing it")
-        state = 1
-        val saved = runtimeMemoryRegionSuspend()
-        slot.append(init())
-        runtimeMemoryRegionResume(saved)
-        state = 2
+        if (runtimeMemoryOnceDone(state)) return this.slot[0]
+        val claim = runtimeMemoryOnceClaim(state)
+        if (claim == 1) {
+            __ablaRuntimePanic("a `by lazy` value was read while its body was computing it")
+        }
+        if (claim == 0) {
+            val saved = runtimeMemoryRegionSuspend()
+            slot.append(init())
+            runtimeMemoryRegionResume(saved)
+            runtimeMemoryOncePublish(state)
+        }
         this.slot[0]
     }
 }
 
 /** `by lazy { body }`: a value computed by `body` at its first read and kept (AblaLazy). */
-fun <T> lazy(init: () -> T): AblaLazy<T> = AblaLazy(init, 0, [])
+fun <T> lazy(init: () -> T): AblaLazy<T> {
+    // Its own word: appended, never a literal a compiler could share between values.
+    val state: array<int> = []
+    state.append(0)
+    AblaLazy(init, state, [])
+}

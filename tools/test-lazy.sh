@@ -39,6 +39,16 @@ fi
 grep 'global.initialization-cycle:loop' "$out/self.build" > /dev/null ||
     fail "lazy-refused/self: not the initialization cycle: $(grep -m3 error "$out/self.build")"
 count=$((count + 1))
+# A thread may read a lazy value of a type no thread can change, and what its body reaches is the thread's code too.
+for refused in thread-array:names thread-body:made; do
+    name=${refused%%:*}
+    if "$compiler" build "tests/cases/lazy-refused/$name.ab" -o "$out/$name" --no-cache > "$out/$name.build" 2>&1; then
+        fail "lazy-refused/$name built: it must be refused as thread.shared-global:${refused#*:}"
+    fi
+    grep "thread.shared-global:${refused#*:}" "$out/$name.build" > /dev/null ||
+        fail "lazy-refused/$name: not thread.shared-global:${refused#*:}: $(grep -m3 error "$out/$name.build")"
+    count=$((count + 1))
+done
 grep 'read while its body was computing it' "$out/recursive-interp.err" > /dev/null ||
     fail "recursive: the panic doesn't say why: $(head -3 "$out/recursive-interp.err")"
 echo "lazy: $count builds (tests/cases/lazy, interpreter and JIT compile-time tiers) print and exit as expected"

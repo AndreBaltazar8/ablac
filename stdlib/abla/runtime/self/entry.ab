@@ -2179,6 +2179,93 @@ trusted fun __ablaRuntimeArrayDenseWords(value: any): int {
     if (__ablaRuntimeArrayKind(array) == 1) ablaRuntimeLoadI64(array + 16) else 0
 }
 
+// A `by lazy` value's state (abla/lazy's AblaLazy, through abla/runtime/memory): the one element of a dense int array.
+// 0 before the first read, 2 once the value is kept, and while the body computes it the computing thread's token + 1
+// (__ablaRuntimePlatformThreadToken is even). A first reader claims it under one runtime-wide lock; another first reader
+// waits on that lock's condition, in native state (a collection can stop it), until the claimer publishes. After the
+// first read a read is one acquire load (a plain load on x86-64, ldar on AArch64).
+var __ablaRuntimeOnceShared: int = 0
+
+/// The address of a `by lazy` state array's word, trapping when the array is not one dense int.
+@inline
+trusted fun __ablaRuntimeOnceWord(state: any): int {
+    val words = __ablaRuntimeArrayDenseWords(state)
+    if (words == 0 || ablaRuntimeLoadI64(__ablaRuntimeArrayAddress(state)) != 1) ablaRuntimeTrap()
+    words
+}
+
+/// The runtime-wide lock and condition `by lazy` first reads share, made at the first that needs them.
+@noinline
+trusted fun __ablaRuntimeOnceSharedCreate(): int {
+    val lock = __ablaRuntimePlatformGlobalLock()
+    var shared = __ablaRuntimeOnceShared
+    if (shared == 0) {
+        val mutexBytes = __ablaRuntimePlatformMutexBytes()
+        shared = __ablaRuntimePlatformRawAllocate(mutexBytes + __ablaRuntimePlatformConditionBytes())
+        __ablaRuntimePlatformMutexInitialize(shared)
+        __ablaRuntimePlatformConditionInitialize(shared + mutexBytes)
+        ablaRuntimeFenceRelease()
+        __ablaRuntimeOnceShared = shared
+    }
+    __ablaRuntimePlatformGlobalUnlock(lock)
+    shared
+}
+
+/// Whether a `by lazy` value is computed: an acquire load, so the value its claimer kept is seen too.
+@inline
+trusted fun __ablaRuntimeOnceDone(state: any): bool =
+    ablaRuntimeAtomicLoadI64(__ablaRuntimeOnceWord(state)) == 2
+
+/// Claims a `by lazy` value's first computation: 0 when the caller is to run the body (and then publish), 2 when the
+/// value is kept (another thread computed it, perhaps while this one waited), 1 when this thread is computing it
+/// already (a body that reads its own value: the caller panics).
+@noinline
+trusted fun __ablaRuntimeOnceClaim(state: any): int {
+    val word = __ablaRuntimeOnceWord(state)
+    val mine = __ablaRuntimePlatformThreadToken() + 1
+    if (__ablaRuntimePlatformOnlyThread()) {
+        // No other thread runs, and none can start but from this one: the word is this thread's.
+        val seen = ablaRuntimeLoadI64(word)
+        if (seen == 2) return 2
+        if (seen != 0) return 1
+        ablaRuntimeAtomicStoreI64(word, mine)
+        return 0
+    }
+    val shared = if (__ablaRuntimeOnceShared != 0) __ablaRuntimeOnceShared else __ablaRuntimeOnceSharedCreate()
+    val condition = shared + __ablaRuntimePlatformMutexBytes()
+    // Against __ablaRuntimeOncePublish: either it sees the block (and wakes this thread) or this load sees its 2.
+    ablaRuntimeFence()
+    __ablaRuntimePlatformMutexLockBlocking(shared)
+    var outcome = -1
+    while (outcome < 0) {
+        val seen = ablaRuntimeAtomicLoadI64(word)
+        if (seen == 2) outcome = 2
+        else if (seen == 0) {
+            ablaRuntimeAtomicStoreI64(word, mine)
+            outcome = 0
+        } else if (seen == mine) outcome = 1
+        else __ablaRuntimePlatformConditionWait(condition, shared)
+    }
+    __ablaRuntimePlatformMutexUnlock(shared)
+    outcome
+}
+
+/// Publishes a claimed `by lazy` value (release: the kept value first) and wakes the first readers waiting for it.
+@noinline
+trusted fun __ablaRuntimeOncePublish(state: any): void {
+    val word = __ablaRuntimeOnceWord(state)
+    ablaRuntimeAtomicStoreI64(word, 2)
+    ablaRuntimeFence()
+    // A thread that waits took the lock (the shared block exists) before it found the word claimed.
+    val shared = __ablaRuntimeOnceShared
+    if (shared != 0) {
+        __ablaRuntimePlatformMutexLockBlocking(shared)
+        __ablaRuntimePlatformConditionBroadcast(shared + __ablaRuntimePlatformMutexBytes())
+        __ablaRuntimePlatformMutexUnlock(shared)
+    }
+    return
+}
+
 // Rewrites a dense array's elements as boxed values, in place of its buffer.
 @noinline
 trusted fun __ablaRuntimeArrayBox(array: int): void {
