@@ -1311,6 +1311,16 @@ fun bootstrapIrReferenceTag(
     if (declaration.kind == "class" && bootstrapRuntimeValueSpec(declaration) == "") 8 else 0
 }
 
+/** Whether a type is a declared interface (not a generic instance of one). */
+fun bootstrapIrInterfaceType(
+    declarations: array<BootstrapDeclaration>,
+    typeDeclarations: BootstrapFunctionDeclarationIndex,
+    type: string
+): bool {
+    val found = typeDeclarations.find(type)
+    found >= 0 && declarations[found].name == type && declarations[found].kind == "interface"
+}
+
 /** A field's storage: kind + 256 * tag + 65536 * dynamic float kind. */
 fun bootstrapIrFieldStorage(
     declarations: array<BootstrapDeclaration>,
@@ -8763,9 +8773,14 @@ class BootstrapLowerer(
             else if (element == "bool") opcode = "array.get.bool"
             else if (element == "f64") opcode = "array.get.f64"
             else if (element == "f32") opcode = "array.get.f32"
-            // Strings and arrays are never stored densely: the boxed reader (__ablaRuntimeArrayGetBoxed). A type
-            // parameter, any, an interface or a nullable may hold a number, so they take the general one.
-            else if (element == "string" || bootstrapIsArrayType(element)) opcode = "array.get.boxed"
+            // Strings, arrays and interface values (only classes conform to an interface) are never stored densely:
+            // the boxed reader (__ablaRuntimeArrayGetBoxed, perf/dispatch.ab's array<Shape> 5% fewer instructions).
+            // A class's instances and maps keep the general reader: its out-of-line call made perf/nbody.ab's loop
+            // over array<Body> spill its floats around every read (+97%), while an interface value's method call
+            // clobbers them anyway. A type parameter, any or a nullable may hold a number: the general reader.
+            else if (element == "string" || bootstrapIsArrayType(element) ||
+                bootstrapIrInterfaceType(this.declarations, this.typeDeclarations, element))
+                opcode = "array.get.boxed"
             else opcode = "array.get"
         }
         opcode

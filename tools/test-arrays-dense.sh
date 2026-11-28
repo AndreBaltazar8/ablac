@@ -46,9 +46,43 @@ for profile in release fast o1; do
         { echo "arrays dense: a boxed read out of bounds ($profile) exited $status: $(cat "$output_directory/past-$profile.out")" >&2; exit 1; }
 done
 "$compiler" --emit-llvm "$project_root/tests/cases/arrays-dense/boxed-reader.ab" > "$output_directory/boxed-reader.ll"
-grep '@abla_array_get_boxed(' "$output_directory/boxed-reader.ll" > /dev/null ||
-    { echo "arrays dense: the reads of strings and arrays do not use the boxed reader" >&2; exit 1; }
-echo "dense arrays: reads while appending, the boxed reader for strings and arrays"
+# Each reader of strings, arrays and interface values calls the boxed reader, not the general one. Readers of class
+# instances and maps keep the general one (its out-of-line call spills a float loop's registers, perf/nbody.ab).
+cat > "$output_directory/boxed-reader.awk" <<'AWK'
+BEGIN { want["joined"]; want["sumRows"]; want["areas"]; want["sides"]; want["counts"]; keeps["sides"]; keeps["counts"] }
+NR == FNR {
+    if (match($0, /^attributes #[0-9]+ = /)) {
+        id = substr($0, 13, RLENGTH - 15)
+        if (match($0, /"abla\.source"="[^"]+"/)) attr[id] = substr($0, RSTART + 15, RLENGTH - 16)
+    }
+    next
+}
+/^define / && /\{$/ && !inside {
+    line = $0; id = ""
+    while (match(line, / #[0-9]+/)) { id = substr(line, RSTART + 2, RLENGTH - 2); line = substr(line, RSTART + RLENGTH) }
+    if (id != "") { inside = 1; name = attr[id]; boxed = 0; general = 0 }
+}
+inside {
+    if (index($0, "@abla_array_get_boxed(")) boxed = 1
+    if (index($0, "@abla_array_get(")) general = 1
+    if ($0 == "}") {
+        inside = 0
+        if ((name in want) && !(name in seen)) {
+            if ((name in keeps) ? (boxed || !general) : (!boxed || general)) {
+                print name ": boxed " boxed ", general " general; bad = 1
+            }
+            seen[name] = 1
+        }
+    }
+}
+END {
+    for (n in want) if (!(n in seen)) { print n ": definition not found"; bad = 1 }
+    exit bad
+}
+AWK
+awk -f "$output_directory/boxed-reader.awk" "$output_directory/boxed-reader.ll" "$output_directory/boxed-reader.ll" ||
+    { echo "arrays dense: a read of strings, arrays or interface values does not use the boxed reader (or of class instances or maps does)" >&2; exit 1; }
+echo "dense arrays: reads while appending, the boxed reader for strings, arrays and interface values"
 
 # Native scalar stores and boxed-storage fallback preserve every payload bit.
 for profile in release fast o1; do
