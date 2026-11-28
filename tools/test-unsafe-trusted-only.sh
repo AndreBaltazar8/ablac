@@ -137,6 +137,20 @@ build "$root/stdlib" trusted-stage-read
 ! grep -q 'native.trust' "$out/trusted-stage-read.log" || fail "trusted-stage-read warned: $(head -3 "$out/trusted-stage-read.log")"
 [[ $("$out/trusted-stage-read") == "staged ab piece ab count 4 at 4 capacity true" ]] ||
     fail "trusted-stage-read printed $("$out/trusted-stage-read" 2>&1 | head -2)"
+# The addresses of an AES key's schedule and of a GCM state's secret storage (`@__abla_trusted_fields("memory")`, and the
+# state's address functions trusted-only): refused from ordinary code, read in a trusted function.
+build "$root/stdlib" aes-key-memory
+[[ $status != 0 ]] || fail "aes-key-memory built"
+grep "error\[E_SEMANTIC\]: native.trust:AesKey.memory\($\|@\|:\)" "$out/aes-key-memory.log" > /dev/null ||
+    fail "aes-key-memory: the read of AesKey.memory is not refused: $(head -4 "$out/aes-key-memory.log")"
+build "$root/stdlib" gcm-state-address
+[[ $status != 0 ]] || fail "gcm-state-address built"
+grep "error\[E_SEMANTIC\]: native.trust:AesGcmState.h\($\|@\|:\)" "$out/gcm-state-address.log" > /dev/null ||
+    fail "gcm-state-address: AesGcmState.h is not refused: $(head -4 "$out/gcm-state-address.log")"
+build "$root/stdlib" trusted-aes-memory
+[[ $status == 0 ]] || fail "trusted-aes-memory was refused: $(head -4 "$out/trusted-aes-memory.log")"
+[[ $("$out/trusted-aes-memory") == "trusted aes addresses true" ]] ||
+    fail "trusted-aes-memory printed $("$out/trusted-aes-memory" 2>&1 | head -2)"
 # The TLS machines' key material is private to their modules (decision #165): code outside can neither read nor set it, so it cannot
 # give a machine a string of its own to wipe.
 build "$root/stdlib" machine-secrets
