@@ -178,6 +178,25 @@ private fun H2Server.queue(bytes: string): void {
     return
 }
 
+// Queues one frame (as h2Frame lays it out), its header written straight into the output: a frame string for each, with its header
+// array and buffer, was 8 of the allocations of an h2c request (HEADERS and DATA).
+private fun H2Server.queueFrame(kind: int, flags: int, stream: int, payload: string): void {
+    val length = payload.size
+    this.output.appendByteValue((length >> 16) & 255)
+    this.output.appendByteValue((length >> 8) & 255)
+    this.output.appendByteValue(length & 255)
+    this.output.appendByteValue(kind & 255)
+    this.output.appendByteValue(flags & 255)
+    this.output.appendByteValue((stream >> 24) & 127)
+    this.output.appendByteValue((stream >> 16) & 255)
+    this.output.appendByteValue((stream >> 8) & 255)
+    this.output.appendByteValue(stream & 255)
+    this.output.appendText(payload)
+    this.outputBytes = this.outputBytes + 9 + length
+    if (this.outputBytes > H2_MAX_OUTPUT_BYTES) this.overflow = true
+    return
+}
+
 /** The bytes to write to the peer now (response bodies held back by the output cap are moved into the queue for the next call). */
 fun H2Server.takeOutput(): string {
     this.endOverflow()
@@ -287,13 +306,13 @@ fun H2Server.respondStream(stream: int, status: int, headers: array<HttpHeader>,
 /** HEADERS (and CONTINUATION frames) for a header block, ending the stream when `end` is 1. */
 private fun H2Server.queueHeaderBlock(stream: int, block: string, end: int): void {
     if (block.size <= this.peerMaxFrame) {
-        this.queue(h2Frame(1, 4 | end, stream, block))
+        this.queueFrame(1, 4 | end, stream, block)
     } else {
-        this.queue(h2Frame(1, end, stream, block.slice(0, this.peerMaxFrame)))
+        this.queueFrame(1, end, stream, block.slice(0, this.peerMaxFrame))
         var from = this.peerMaxFrame
         while (from < block.size) {
             val take = if (block.size - from < this.peerMaxFrame) block.size - from else this.peerMaxFrame
-            this.queue(h2Frame(9, if (from + take >= block.size) 4 else 0, stream, block.slice(from, from + take)))
+            this.queueFrame(9, if (from + take >= block.size) 4 else 0, stream, block.slice(from, from + take))
             from = from + take
         }
     }
@@ -414,7 +433,7 @@ private fun H2Server.fail(code: int, reason: string): void {
     if (this.closed) return
     this.closed = true
     this.error = "${reason} (${h2CodeName(code)})"
-    this.queue(h2Frame(7, 0, 0, h2Be32(this.highestStream) + h2Be32(code)))
+    this.queueFrame(7, 0, 0, h2Be32(this.highestStream) + h2Be32(code))
     for (i in 0 until this.streams.size) this.resetEvent(i, code, reason)
     this.streams = []
     this.bufferedBytes = 0
@@ -422,7 +441,7 @@ private fun H2Server.fail(code: int, reason: string): void {
 }
 
 private fun H2Server.streamError(id: int, code: int): void {
-    this.queue(h2Frame(3, 0, id, h2Be32(code)))
+    this.queueFrame(3, 0, id, h2Be32(code))
     val streamAt = this.indexOf(id)
     if (streamAt >= 0 && !this.streams[streamAt].abandoned) this.resetEvent(streamAt, code, "a stream error (${h2CodeName(code)})")
     // The server's own resets count as much as the client's (MadeYouReset).
@@ -438,7 +457,7 @@ fun H2Server.shutdown(): void {
     if (this.closed || this.goawaySent) return
     this.goawaySent = true
     this.draining = true
-    this.queue(h2Frame(7, 0, 0, h2Be32(this.highestStream) + h2Be32(0)))
+    this.queueFrame(7, 0, 0, h2Be32(this.highestStream) + h2Be32(0))
     return
 }
 
@@ -495,13 +514,13 @@ fun H2Server.respond(stream: int, status: int, headers: array<HttpHeader>, body:
     val head = this.streams[at].head
     val end = if (body.size == 0 || head) 1 else 0
     if (block.size <= this.peerMaxFrame) {
-        this.queue(h2Frame(1, 4 | end, stream, block))
+        this.queueFrame(1, 4 | end, stream, block)
     } else {
-        this.queue(h2Frame(1, end, stream, block.slice(0, this.peerMaxFrame)))
+        this.queueFrame(1, end, stream, block.slice(0, this.peerMaxFrame))
         var from = this.peerMaxFrame
         while (from < block.size) {
             val take = if (block.size - from < this.peerMaxFrame) block.size - from else this.peerMaxFrame
-            this.queue(h2Frame(9, if (from + take >= block.size) 4 else 0, stream, block.slice(from, from + take)))
+            this.queueFrame(9, if (from + take >= block.size) 4 else 0, stream, block.slice(from, from + take))
             from = from + take
         }
     }
@@ -521,7 +540,7 @@ private fun H2Server.finishResponse(id: int): void {
     if (at < 0) return
     if (!this.streams[at].requestDone) {
         // Answered before the request ended: stop the upload (RFC 9113 section 8.1).
-        this.queue(h2Frame(3, 0, id, h2Be32(H2_NO_ERROR)))
+        this.queueFrame(3, 0, id, h2Be32(H2_NO_ERROR))
     }
     this.rememberClosed(id)
     this.dropAt(at)
@@ -549,7 +568,7 @@ private fun H2Server.pump(): void {
                         val fields: array<HpackField> = []
                         for (t in this.streams[i].responseTrailers) fields.append(HpackField(t.name.lowercase(), t.value, false))
                         this.queueHeaderBlock(id, this.encoder.encode(fields), 1)
-                    } else this.queue(h2Frame(0, 1, id, ""))
+                    } else this.queueFrame(0, 1, id, "")
                     progress = true
                     this.finishResponse(id)
                 } else i = i + 1
@@ -568,7 +587,7 @@ private fun H2Server.pump(): void {
             val from = this.streams[i].responsePosition
             // The last bytes of a body that is complete end the stream, unless trailers still have to follow them.
             val last = this.streams[i].bodyFinished && from + take >= this.streams[i].responseBody.size && this.streams[i].responseTrailers.size == 0
-            this.queue(h2Frame(0, if (last) 1 else 0, id, this.streams[i].responseBody.slice(from, from + take)))
+            this.queueFrame(0, if (last) 1 else 0, id, this.streams[i].responseBody.slice(from, from + take))
             this.streams[i].responsePosition = from + take
             this.sentBytes = this.sentBytes + take
             this.streams[i].sendWindow = this.streams[i].sendWindow - take
@@ -731,7 +750,7 @@ private fun H2Server.onSettings(flags: int, stream: int, payload: string): void 
     }
     this.pendingAcks = this.pendingAcks + 1
     if (this.pendingAcks > H2_MAX_PENDING_ACKS) { this.fail(H2_ENHANCE_YOUR_CALM, "too many acknowledgements owed"); return }
-    this.queue(h2Frame(4, 1, 0, ""))
+    this.queueFrame(4, 1, 0, "")
     return
 }
 
@@ -741,7 +760,7 @@ private fun H2Server.onPing(flags: int, stream: int, payload: string): void {
     if ((flags & 1) != 0) return
     this.pendingAcks = this.pendingAcks + 1
     if (this.pendingAcks > H2_MAX_PENDING_ACKS) { this.fail(H2_ENHANCE_YOUR_CALM, "too many acknowledgements owed"); return }
-    this.queue(h2Frame(6, 1, 0, payload))
+    this.queueFrame(6, 1, 0, payload)
     return
 }
 
@@ -864,7 +883,7 @@ private fun H2Server.finishBlock(): void {
         return
     }
     if (refused) {
-        this.queue(h2Frame(3, 0, stream, h2Be32(H2_REFUSED_STREAM)))
+        this.queueFrame(3, 0, stream, h2Be32(H2_REFUSED_STREAM))
         // A refused stream is a reset the server sends for a request it decoded: part of the reset budget.
         this.countReset()
         this.rememberClosed(stream)
@@ -1040,7 +1059,7 @@ private fun H2Server.onData(flags: int, stream: int, payload: string, now: int):
         if (stream > this.highestStream || stream % 2 == 0) { this.fail(H2_PROTOCOL_ERROR, "DATA on an idle stream"); return }
         // A stream that is closed: its data is dropped (the connection window was counted above) and the stream is reset with STREAM_CLOSED, which a client that raced our end of it ignores. Counted as a control frame: a flood of them ends the connection.
         if (!this.control(now)) return
-        this.queue(h2Frame(3, 0, stream, h2Be32(H2_STREAM_CLOSED)))
+        this.queueFrame(3, 0, stream, h2Be32(H2_STREAM_CLOSED))
         return
     }
     if (!this.streams[at].sawHeaders) { this.fail(H2_PROTOCOL_ERROR, "DATA before HEADERS"); return }
@@ -1082,13 +1101,13 @@ private fun H2Server.credit(): void {
     // Request bodies no handler has taken are bounded per connection: past the budget the receive windows are not replenished, so the client cannot send more until handlers take bodies.
     if (this.bufferedBytes >= H2_MAX_BUFFERED_BODY_BYTES || this.budgetFull) return
     if (this.connectionOwed >= H2_CONNECTION_WINDOW / 4) {
-        this.queue(h2Frame(8, 0, 0, h2Be32(this.connectionOwed)))
+        this.queueFrame(8, 0, 0, h2Be32(this.connectionOwed))
         this.connectionReceive = this.connectionReceive + this.connectionOwed
         this.connectionOwed = 0
     }
     for (i in 0 until this.streams.size) {
         if (this.streams[i].owed >= H2_INITIAL_WINDOW / 2 && !this.streams[i].requestDone) {
-            this.queue(h2Frame(8, 0, this.streams[i].id, h2Be32(this.streams[i].owed)))
+            this.queueFrame(8, 0, this.streams[i].id, h2Be32(this.streams[i].owed))
             this.streams[i].recvWindow = this.streams[i].recvWindow + this.streams[i].owed
             this.streams[i].owed = 0
         }
