@@ -130,12 +130,36 @@ fun bootstrapGenericRewriteExpression(
             if (lastByte != 62 && (lastByte < 48 || lastByte > 57)) return expression
         }
     }
-    val children: array<BootstrapExpression> = []
-    for (child in expression.children) children.append(
-        bootstrapGenericRewriteExpression(child, identity, parameters, sources, state)
-    )
     var text = expression.text
     val kind = expression.kind
+    // Copy on write: a node none of whose children is rewritten keeps its own children, unless sema.ab edits nodes of
+    // its kind in place (each output then has its own, so an edit of one instance's is never another's) or the code
+    // below takes it apart.
+    var firstChanged = -1
+    var first = expression
+    var index = 0
+    while (index < expression.children.size && firstChanged < 0) {
+        val child = expression.children[index]
+        val rewritten = bootstrapGenericRewriteExpression(child, identity, parameters, sources, state)
+        if (rewritten != child) {
+            firstChanged = index
+            first = rewritten
+        }
+        index = index + 1
+    }
+    val copied = firstChanged >= 0 || bootstrapGenericEditedInPlace(kind) ||
+        (parameters.size > 0 && (kind == "compile" || kind == "if"))
+    val children = bootstrapGenericChildrenBefore(expression.children,
+        if (firstChanged >= 0) firstChanged else if (copied) expression.children.size else 0)
+    if (firstChanged >= 0) {
+        children.append(first)
+        index = firstChanged + 1
+        while (index < expression.children.size) {
+            children.append(bootstrapGenericRewriteExpression(expression.children[index], identity, parameters, sources,
+                state))
+            index = index + 1
+        }
+    }
     // In an instance, `#` code names a type parameter as its type argument's
     // type handle; an `if` that a `#` type query decides keeps only the
     // branch it takes (bootstrapGenericGuard).
@@ -203,7 +227,8 @@ fun bootstrapGenericRewriteExpression(
                         state.diagnostics =
                             "${state.diagnostics}error[E_SEMANTIC]: generic.arity:${bootstrapSourceVisibleType(name)}:$expected:${written.size}\nsource[semantic]:$identity:${expression.begin}:${if (expression.end > expression.begin) expression.end else expression.begin + 1}\n"
                         return BootstrapExpression("invalid", text, expression.begin,
-                            expression.end, children)
+                            expression.end, if (copied) children
+                            else bootstrapGenericChildrenBefore(expression.children, expression.children.size))
                     }
                     val arguments: array<string> = []
                     for (argument in written) arguments.append(bootstrapNormalizeType(
@@ -215,8 +240,27 @@ fun bootstrapGenericRewriteExpression(
             }
         }
     }
-    BootstrapExpression(kind, text, expression.begin, expression.end, children)
+    if (!copied && text == expression.text) return expression
+    BootstrapExpression(kind, text, expression.begin, expression.end, if (copied) children
+        else bootstrapGenericChildrenBefore(expression.children, expression.children.size))
 }
+
+/** A new array of `children`'s first `count`. */
+fun bootstrapGenericChildrenBefore(children: array<BootstrapExpression>, count: int): array<BootstrapExpression> {
+    val copy: array<BootstrapExpression> = []
+    var index = 0
+    while (index < count) {
+        copy.append(children[index])
+        index = index + 1
+    }
+    copy
+}
+
+/** Whether sema.ab may edit a node of `kind` in place: it appends a `return` to a block (a void function's or lambda's
+ *  body ending in an assignment) and sets a lambda parameter's unknown type from its context. The generic passes copy
+ *  those nodes even when nothing in them changes, so no two trees they make share one (two instances of a generic share
+ *  every other unchanged node, which nothing edits). */
+fun bootstrapGenericEditedInPlace(kind: string): bool = kind == "block" || kind == "lambda.parameter"
 
 /** Each type argument (as written, `sources`) as the type its instance's
  *  code names: generic classes by their instances. */
@@ -795,10 +839,30 @@ fun bootstrapGenericMarkCopies(
     // bootstrapGenericRewriteExpression).
     val kind = expression.kind
     if (expression.children.size == 0 && kind != "call" && kind != "member.call") return expression
-    val children: array<BootstrapExpression> = []
-    for (child in expression.children) children.append(
-        bootstrapGenericMarkCopies(child, identity, free, extensions, seen)
-    )
+    // Copy on write, as bootstrapGenericRewriteExpression.
+    var firstChanged = -1
+    var first = expression
+    var index = 0
+    while (index < expression.children.size && firstChanged < 0) {
+        val child = expression.children[index]
+        val marked = bootstrapGenericMarkCopies(child, identity, free, extensions, seen)
+        if (marked != child) {
+            firstChanged = index
+            first = marked
+        }
+        index = index + 1
+    }
+    val copied = firstChanged >= 0 || bootstrapGenericEditedInPlace(kind)
+    val children = bootstrapGenericChildrenBefore(expression.children,
+        if (firstChanged >= 0) firstChanged else if (copied) expression.children.size else 0)
+    if (firstChanged >= 0) {
+        children.append(first)
+        index = firstChanged + 1
+        while (index < expression.children.size) {
+            children.append(bootstrapGenericMarkCopies(expression.children[index], identity, free, extensions, seen))
+            index = index + 1
+        }
+    }
     var text = expression.text
     if ((kind == "call" && free.contains(bootstrapGenericCalleeName(text))) ||
         (kind == "member.call" && extensions.contains(bootstrapGenericCalleeName(text)))) {
@@ -811,7 +875,9 @@ fun bootstrapGenericMarkCopies(
             text = "$text$BOOTSTRAP_GENERIC_COPY_MARK$count"
         } else seen.add(key)
     }
-    BootstrapExpression(expression.kind, text, expression.begin, expression.end, children)
+    if (!copied && text == expression.text) return expression
+    BootstrapExpression(expression.kind, text, expression.begin, expression.end, if (copied) children
+        else bootstrapGenericChildrenBefore(expression.children, expression.children.size))
 }
 
 fun bootstrapGenericMarkDeclaration(
