@@ -346,10 +346,17 @@ fun bootstrapAnalysisScalarSignature(declaration: BootstrapDeclaration, classes:
     true
 }
 
-/** Whether `record` (bootstrapAnalysisScalarRecord) is one a checked body may construct: each of its fields of a scalar or string type, so
- *  that the checker is given it as it is (bootstrapAnalysisScalarRecordView). */
-fun bootstrapAnalysisScalarPlainRecord(record: BootstrapDeclaration): bool {
-    for (type in record.parameterTypes) if (!bootstrapAnalysisScalarType(type) && type != "string") return false
+/** Whether `record` (bootstrapAnalysisScalarRecord) is one a checked body may construct: each of its fields of a scalar or string type,
+ *  or of another class of `classes` it may construct (`Pair(a, b, Inner(1, "t"))`), so that the checker is given it as it is
+ *  (bootstrapAnalysisScalarRecordView; the field classes are given too, bootstrapAnalysisScalarUsedClasses). */
+fun bootstrapAnalysisScalarPlainRecord(record: BootstrapDeclaration, classes: Map<string, BootstrapDeclaration> = Map(),
+    depth: int = 0): bool {
+    if (depth > 4) return false
+    for (type in record.parameterTypes) {
+        if (bootstrapAnalysisScalarType(type) || type == "string") continue
+        val field = classes.get(type)
+        if (field == null || field.name == record.name || !bootstrapAnalysisScalarPlainRecord(field, classes, depth + 1)) return false
+    }
     true
 }
 
@@ -521,7 +528,8 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
             val record = classes.get(name)
             if (record == null) continue
             // Every field passed: the full pipeline fills in defaulted arguments before typing, the checker does not.
-            if (!bootstrapAnalysisScalarPlainRecord(record) || !bootstrapAnalysisScalarCallArity(body, name, record.parameters.size)) return null
+            if (!bootstrapAnalysisScalarPlainRecord(record, classes) ||
+                !bootstrapAnalysisScalarCallArity(body, name, record.parameters.size)) return null
             used.set(name, 0)
             candidates.remove(name)
         }
@@ -985,12 +993,17 @@ fun bootstrapAnalysisScalarFields(prefix: string, record: BootstrapDeclaration, 
     return
 }
 
-/** Adds to `used` the classes of the fields of the classes in it, one level down (bootstrapAnalysisScalarFields). */
+/** Adds to `used` the classes of the fields of the classes in it, and theirs, as deep as they go (bootstrapAnalysisScalarFields). */
 fun bootstrapAnalysisScalarUsedClasses(classes: Map<string, BootstrapDeclaration>, var used: Map<string, int>): void {
-    for (name in used.keys()) {
-        val record = classes.get(name)
-        if (record == null) continue
-        for (type in record.parameterTypes) if (classes.has(type)) used.set(type, 0)
+    // To the classes of their fields' fields, as deep as they go (a constructor's argument may construct a class whose fields are classes).
+    var known = -1
+    while (known != used.size) {
+        known = used.size
+        for (name in used.keys()) {
+            val record = classes.get(name)
+            if (record == null) continue
+            for (type in record.parameterTypes) if (classes.has(type)) used.set(type, 0)
+        }
     }
     return
 }

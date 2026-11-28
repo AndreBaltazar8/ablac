@@ -2095,7 +2095,9 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         // `stepped`: a function of the module whose body is not a checked one (calls, a loop); its interface is what a caller needs.
         ? 'fun step(n: int): int = n + 1\nfun shift(n: int): int = n * 2\nfun stepped(n: int): int {\n    var s = step(n)\n    while (s > 100) s -= 7\n    return shift(s)\n}\n' : '') + (fields && !imported ? point : '')
         // A plain class and a function that takes it; another module's are in box.ab.
-        + (constructors || records ? 'class Pair(val a: int, val b: int, val name: string = "pair")\nfun area(q: Pair): int = q.a * q.b\n' : '');
+        + (constructors || records ? 'class Pair(val a: int, val b: int, val name: string = "pair")\nfun area(q: Pair): int = q.a * q.b\n' : '')
+        // A class with a field of another plain class, constructed with that class's constructor as the argument.
+        + (constructors ? 'class Tag(val k: int, val label: string)\nclass Tagged(val a: int, val tag: Tag)\nfun tagged(x: Tagged): int = x.a * x.tag.k\n' : '');
     const main = 'import "./dep.ab"\n' + (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./shadow.ab"\n' : '') + (extended ? 'import "./ext.ab"\n' : '') + 'fun main: int = answer(2, 3' + (records ? ', [Pair(4, 5)]' : constructors ? ', Pair(4, 5)' : arrays ? ', [1, 2, 3], ["a", "b"]' : strings ? ', "abc"' : fields ? ', Point(4, 5)' : '') + ') + later()\n';
     const p = fixture(calls ? 'checked-calls' : operators ? 'checked-operators' : locals ? 'checked-locals' : returns ? 'checked-returns' : strings ? 'checked-strings' : extended ? 'checked-extended' : imported ? 'checked-imported' : globals ? 'checked-globals' : records ? 'checked-records' : constructors ? 'checked-constructors' : importedCalls ? 'checked-calls-imported' : arrays ? 'checked-arrays' : loops ? 'checked-loops' : parens ? 'checked-parens' : fields ? 'checked-fields' : 'checked-scalar', {
         'abla.toml': 'name = "checked-scalar"\nentry = "main.ab"\nvisibility = "imports"\n',
@@ -2242,6 +2244,9 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         if (constructors) await edit('area(Pair(right, left)) + left', hits);
         if (constructors) await edit('area(Pair(right, left, "b")) + left', ++hits);
         if (constructors) await edit('area(Pair(left, right, "b")) + left', ++hits);
+        // A constructor's argument that constructs another class: rechecked alone.
+        if (constructors) await edit('tagged(Tagged(left, Tag(right, "t"))) + area(q)', ++hits);
+        if (constructors) await edit('tagged(Tagged(right, Tag(left + 1, "u"))) - left', ++hits);
         if (importedCalls) {
             // The last use of `other.ab` goes: the import uses change (and W_UNUSED_IMPORT with them), so full typing. Then rechecked
             // alone, and the use comes back: full typing again.
