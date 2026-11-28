@@ -1,0 +1,290 @@
+// HPACK Huffman strings against the decoder (#1139 area 4): each input is a literal header field whose name and value are
+// Huffman strings built bit by bit from the code table, then spoiled: random or truncated codes, padding of zeros, of random
+// bits or longer than 7 bits, EOS inside or at the end, over-long runs of ones, raw random bytes, byte mutations; under field
+// limits from 1 byte up. What the decoder returns (ok, over the limit, the error, the fields) is compared with a reference
+// decoder here, a bit at a time from the code table (RFC 7541 section 5.2), and a valid string must decode to what was encoded
+// (hpackHuffmanEncode's output too): a difference is a FINDING. `--lines` prints one line per input, so two builds of the
+// decoder (`ABLA_STDLIB` of each) also compare byte for byte with `cmp`.
+//
+//   tools/fuzz/parsers/run hpack-huffman --seeds 1-50 [--inputs 200]
+import "abla/io"
+import "abla/text"
+import "abla/bytes"
+import "abla/integer"
+import "abla/http/h2/hpack"
+import "abla/process/arguments"
+import "../prng.ab"
+import "./mutate.ab"
+
+/** Bits written most significant first into bytes. */
+class HuffBits(val bytes: array<int>, var acc: int, var count: int)
+
+fun HuffBits.put(code: int, length: int): void {
+    var i = length - 1
+    while (i >= 0) {
+        this.acc = (this.acc << 1) | ((code >> i) & 1)
+        this.count = this.count + 1
+        if (this.count == 8) {
+            this.bytes.append(this.acc)
+            this.acc = 0
+            this.count = 0
+        }
+        i = i - 1
+    }
+    return
+}
+
+fun HuffBits.text(): string {
+    val buffer = byteBuffer()
+    for (b in this.bytes) buffer.appendByteValue(b)
+    buffer.toText()
+}
+
+/** A symbol: mostly printable ASCII (short codes), sometimes any byte (codes up to 30 bits). */
+fun hpackFuzzSymbol(var r: Prng): int = if (r.below(4) == 0) r.below(256) else 32 + r.below(95)
+
+/** A Huffman string and the text it holds when `valid` (the padding proper and no EOS). */
+class HpackFuzzString(val data: string, val text: string, val valid: bool, val kind: int)
+
+fun hpackFuzzString(var r: Prng): HpackFuzzString {
+    val kind = r.below(12)
+    if (kind == 0) return HpackFuzzString(mutateBytes(r, r.below(40)), "", false, kind)
+    var bits = HuffBits([], 0, 0)
+    val text = byteBuffer()
+    val count = r.below(if (r.below(5) == 0) 60 else 12)
+    val eosAt = if (kind == 5) r.below(count + 1) else -1
+    for (i in 0 until count) {
+        if (i == eosAt) bits.put(HPACK_HUFFMAN_CODES[256], HPACK_HUFFMAN_LENGTHS[256])
+        val symbol = hpackFuzzSymbol(r)
+        bits.put(HPACK_HUFFMAN_CODES[symbol], HPACK_HUFFMAN_LENGTHS[symbol])
+        text.appendByteValue(symbol)
+    }
+    if (kind == 5 && eosAt == count) bits.put(HPACK_HUFFMAN_CODES[256], HPACK_HUFFMAN_LENGTHS[256])
+    if (kind == 6) bits.put(HPACK_HUFFMAN_CODES[256], HPACK_HUFFMAN_LENGTHS[256])
+    val fill = (8 - bits.count) % 8
+    var valid = kind != 5 && kind != 6
+    if (kind == 1) {
+        // padding of zeros (bad unless there is none to pad)
+        bits.put(0, fill)
+        valid = fill == 0
+    } else if (kind == 2) {
+        // a whole byte of ones more: 8 bits or more of padding
+        bits.put((1 << fill) - 1, fill)
+        bits.put(255, 8)
+        valid = false
+    } else if (kind == 3) {
+        // random bits to the boundary
+        val random = r.below(1 << fill)
+        bits.put(random, fill)
+        valid = random == (1 << fill) - 1
+    } else if (kind == 7) {
+        // a run of ones longer than any padding, up to past EOS's 30 bits
+        val run = 8 + r.below(26)
+        bits.put((1 << run) - 1, run)
+        val more = (8 - bits.count) % 8
+        bits.put((1 << more) - 1, more)
+        valid = false
+    } else if (kind == 8) {
+        // part of a long code: the first bits of a symbol's code, then padding
+        val symbol = r.below(256)
+        val length = HPACK_HUFFMAN_LENGTHS[symbol]
+        val cut = 1 + r.below(length - 1)
+        bits.put(HPACK_HUFFMAN_CODES[symbol] >> (length - cut), cut)
+        val more = (8 - bits.count) % 8
+        bits.put((1 << more) - 1, more)
+        valid = false
+    } else {
+        bits.put((1 << fill) - 1, fill)
+    }
+    var data = bits.text()
+    if (kind == 4 && data.size > 0) {
+        // truncated by whole bytes
+        data = data.slice(0, r.below(data.size))
+        valid = false
+    } else if (kind == 9) {
+        data = mutate(r, data)
+        valid = false
+    } else if (kind == 10) {
+        // the encoder's own output
+        return HpackFuzzString(hpackHuffmanEncode(text.toText()), text.toText(), true, kind)
+    }
+    // A cut or a mutation can still leave a valid string by chance: only `valid` strings are checked for their text.
+    HpackFuzzString(data, text.toText(), valid, kind)
+}
+
+/** An HPACK string literal: the H bit, a 7-bit-prefix length, the bytes. */
+fun hpackFuzzLiteral(data: string, huffman: bool): string {
+    val out = byteBuffer()
+    val flag = if (huffman) 128 else 0
+    var length = data.size
+    if (length < 127) out.appendByteValue(flag | length)
+    else {
+        out.appendByteValue(flag | 127)
+        length = length - 127
+        while (length >= 128) {
+            out.appendByteValue((length & 127) | 128)
+            length = length >> 7
+        }
+        out.appendByteValue(length)
+    }
+    out.toText() + data
+}
+
+fun hpackFuzzHex(text: string): string {
+    val digits = "0123456789abcdef"
+    val out = byteBuffer()
+    for (i in 0 until text.size) {
+        out.appendByteValue(digits[text[i] >> 4])
+        out.appendByteValue(digits[text[i] & 15])
+    }
+    out.toText()
+}
+
+val HPACK_FUZZ_LIMITS: array<int> = [1, 2, 3, 5, 8, 16, 40, 64, 300, 4096]
+
+// ---- the reference: RFC 7541 section 5.2 a bit at a time, from the code table, independent of the decoder's own tree and tables ----
+/** The code tree: node 0 the root, a child 0 when there is none, `leaf` the symbol + 1 (257 for EOS) or 0 inside. */
+class HuffRefTree(val left: array<int>, val right: array<int>, val leaf: array<int>)
+
+fun huffRefTree(): HuffRefTree {
+    val tree = HuffRefTree([0], [0], [0])
+    for (symbol in 0 until 257) {
+        val code = HPACK_HUFFMAN_CODES[symbol]
+        val length = HPACK_HUFFMAN_LENGTHS[symbol]
+        var node = 0
+        for (step in 0 until length) {
+            val one = (code >> (length - 1 - step)) & 1
+            var child = if (one == 1) tree.right[node] else tree.left[node]
+            if (child == 0) {
+                child = tree.left.size
+                tree.left.append(0)
+                tree.right.append(0)
+                tree.leaf.append(0)
+                if (one == 1) {
+                    tree.right[node] = child
+                } else {
+                    tree.left[node] = child
+                }
+            }
+            node = child
+        }
+        tree.leaf[node] = symbol + 1
+    }
+    tree
+}
+
+/** What a string decodes to: `ok` with its text, or not (`limit` when it was refused for holding more than `limit` symbols). */
+class HuffRefText(val ok: bool, val text: string, val limit: bool)
+
+/** A Huffman string a bit at a time: EOS anywhere is an error, a symbol past `limit` is over the limit (counted as it completes,
+ *  before the bits after it are read), and the bits after the last symbol are padding: at most 7, all ones. */
+fun huffRefDecode(tree: HuffRefTree, data: string, limit: int): HuffRefText {
+    val out = byteBuffer()
+    var node = 0
+    var pending = 0
+    var ones = true
+    var count = 0
+    for (i in 0 until data.size) {
+        for (shift in 0 until 8) {
+            val one = (data[i] >> (7 - shift)) & 1
+            node = if (one == 1) tree.right[node] else tree.left[node]
+            pending = pending + 1
+            if (one == 0) ones = false
+            if (node == 0 || tree.leaf[node] == 257) return HuffRefText(false, "", false)
+            if (tree.leaf[node] != 0) {
+                count = count + 1
+                if (count > limit) return HuffRefText(false, "", true)
+                out.appendByteValue(tree.leaf[node] - 1)
+                node = 0
+                pending = 0
+                ones = true
+            }
+        }
+    }
+    if (pending > 7 || !ones) return HuffRefText(false, "", false)
+    HuffRefText(true, out.toText(), false)
+}
+
+/** One string literal as the decoder's limits read it: a raw one over `limit` bytes, or a Huffman one over twice that, is over
+ *  the limit before it is decoded. */
+fun huffRefString(tree: HuffRefTree, data: string, huffman: bool, limit: int): HuffRefText {
+    if (!huffman) return if (data.size > limit) HuffRefText(false, "", true) else HuffRefText(true, data, false)
+    if (data.size > limit * 2) return HuffRefText(false, "", true)
+    huffRefDecode(tree, data, limit)
+}
+
+/** The line the decoder must print for a block of one literal field (a new name, not indexed): the name first, then the value. */
+fun huffRefLine(tree: HuffRefTree, prefix: string, nameData: string, nameHuffman: bool, valueData: string, limit: int): string {
+    val name = huffRefString(tree, nameData, nameHuffman, limit)
+    if (!name.ok) {
+        val error = if (name.limit) "hpack: a name over the field limit" else "hpack: a bad name"
+        return "$prefix ok=false limit=${name.limit} error=$error"
+    }
+    val value = huffRefString(tree, valueData, true, limit)
+    if (!value.ok) {
+        val error = if (value.limit) "hpack: a value over the field limit" else "hpack: a bad value"
+        return "$prefix ok=false limit=${value.limit} error=$error"
+    }
+    "$prefix ok=true limit=false error= ${hpackFuzzHex(name.text)}:${hpackFuzzHex(value.text)}"
+}
+
+fun main: int {
+    var low = 1
+    var high = 50
+    var inputs = 200
+    var verbose = false
+    var lines = false
+    val count = processArgumentCount()
+    var index = 0
+    while (index < count) {
+        val argument = processArgument(index)
+        val value = if (index + 1 < count) processArgument(index + 1) else ""
+        if (argument == "--seeds") {
+            val dash = value.indexOf("-")
+            low = (if (dash < 0) value else value.slice(0, dash)).parseInt() ?? 1
+            high = (if (dash < 0) value else value.slice(dash + 1, value.size)).parseInt() ?? 1
+            index = index + 1
+        } else if (argument == "--inputs") {
+            inputs = value.parseInt() ?? 1
+            index = index + 1
+        } else if (argument == "--verbose") verbose = true
+        else if (argument == "--lines") lines = true
+        index = index + 1
+    }
+    val tree = huffRefTree()
+    var findings = 0
+    for (seed in low until high + 1) {
+        var r = prngSeeded(seed)
+        for (n in 0 until inputs) {
+            val name = hpackFuzzString(r)
+            val value = hpackFuzzString(r)
+            val nameHuffman = r.below(4) != 0
+            val limit = HPACK_FUZZ_LIMITS[r.below(HPACK_FUZZ_LIMITS.size)]
+            val nameData = if (nameHuffman) name.data else "x-n"
+            val block = "\x00" + hpackFuzzLiteral(nameData, nameHuffman) + hpackFuzzLiteral(value.data, true)
+            if (verbose) println("input seed=$seed n=$n limit=$limit block=${hpackFuzzHex(block)}")
+            var decoder = hpackDecoderNew(4096, 65536, limit, 100)
+            val got = decoder.decode(block)
+            var line = "$seed/$n ok=${got.ok} limit=${got.limit} error=${got.error}"
+            for (field in got.fields) line = line + " ${hpackFuzzHex(field.name)}:${hpackFuzzHex(field.value)}"
+            if (lines) println(line)
+            // The decoder against the reference, field for field and error for error.
+            val want = huffRefLine(tree, "$seed/$n", nameData, nameHuffman, value.data, limit)
+            if (line != want) {
+                println("FINDING seed=$seed n=$n: the decoder and the reference differ (kinds ${name.kind}/${value.kind}, limit $limit, block ${hpackFuzzHex(block)}): decoder '$line', reference '$want'")
+                findings = findings + 1
+            }
+            // A valid name and value under the limit must decode to their text.
+            val wantName = if (nameHuffman) name.text else "x-n"
+            val fits = wantName.size <= limit && value.text.size <= limit && nameData.size <= limit * 2 && value.data.size <= limit * 2
+            if ((!nameHuffman || name.valid) && value.valid && fits) {
+                if (!got.ok || got.fields.size != 1 || got.fields[0].name != wantName || got.fields[0].value != value.text) {
+                    println("FINDING seed=$seed n=$n: a valid block (kinds ${name.kind}/${value.kind}) decoded as: $line; wanted ${hpackFuzzHex(wantName)}:${hpackFuzzHex(value.text)}")
+                    findings = findings + 1
+                }
+            }
+        }
+    }
+    println("hpack-huffman: seeds $low-$high, $inputs inputs each, $findings findings")
+    if (findings == 0) 0 else 1
+}
