@@ -3191,6 +3191,50 @@ fun sums(x: KernelF32Buffer, out: KernelF32Buffer, n: int) {
 }
 ```
 
+A kernel that would otherwise test a flag or a size in every thread (one kernel for every variant, or a C++
+template per variant) takes them as [const parameters](#const-parameters): each call's constants give the kernel a
+copy of its own, a kernel of its own named `<kernel>__abla_const_<argument>_…` in the PTX, with the branches its
+constants decide gone before it is lowered. On the CPU backend it is called as any kernel is:
+
+```abla
+import "abla/kernel"
+import "abla/io"
+import "abla/float"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+/** y[i] = x[i] times `scale`, squared when `square`. */
+@kernel
+fun scaleRow(const scale: int, const square: bool, x: KernelF32Buffer, y: KernelF32Buffer, n: int) {
+    val i = kernelGlobalId()
+    if (i < n) {
+        val v = x.load(i) * f32FromInt(scale)
+        y.store(i, if (square) v * v else v)
+    }
+}
+
+// The two calls are two kernels, `scaleRow__abla_const_2_false` and `scaleRow__abla_const_3_true`, and neither tests
+// `square` when it runs.
+trusted fun main {
+    val n = 4
+    val memory = nativeByteBuffer(n * 8)
+    val base = nativePointerAddress(memory.address)
+    val x = KernelF32Buffer(base, n)
+    val y = KernelF32Buffer(base + n * 4, n)
+    for (i in 0 until n) x.store(i, f32FromInt(i + 1))
+    kernelRunCpu(1, n) { scaleRow(2, false, x, y, n) }
+    println("${f32ToInt(y.load(0))} ${f32ToInt(y.load(3))}")
+    kernelRunCpu(1, n) { scaleRow(3, true, x, y, n) }
+    println("${f32ToInt(y.load(0))} ${f32ToInt(y.load(3))}")
+}
+// output:
+// 2 8
+// 9 144
+```
+
+On CUDA the host launches a copy by that name, or through a plain `@kernel` that calls it and so names it as it
+likes (see [const parameters](#const-parameters)).
+
 The same function runs:
 
 - on the CPU through `kernelRunCpu(groups, groupSize) { kernel(...) }`, which
