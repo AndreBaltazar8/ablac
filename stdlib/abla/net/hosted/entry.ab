@@ -16,6 +16,10 @@ private trusted fun hostedSocketPollerView(descriptor: int): SocketPoller = Sock
 private trusted fun hostedTcpConnectionView(descriptor: int): TcpConnection = TcpConnection(descriptor)
 private trusted fun hostedTcpListenerView(descriptor: int): TcpListener = TcpListener(descriptor)
 private trusted fun hostedUdpSocketView(descriptor: int): UdpSocket = UdpSocket(descriptor)
+// A new owner of a descriptor this module just opened or accepted (#1310: only trusted code wraps a number).
+private trusted fun hostedTcpConnectionOwning(descriptor: int): HostedTcpConnection = HostedTcpConnection(descriptor)
+private trusted fun hostedTcpListenerOwning(descriptor: int): HostedTcpListener = HostedTcpListener(descriptor)
+private trusted fun hostedUdpSocketOwning(descriptor: int): HostedUdpSocket = HostedUdpSocket(descriptor)
 
 private trusted fun hostedCloseDescriptor(descriptor: int): bool =
     linuxTcpCloseDescriptor(descriptor)
@@ -156,42 +160,70 @@ class HostedUdpDatagram(
 )
 
 /// Owns a listening TCP socket and uses a negative descriptor for an unavailable socket.
+@__abla_trusted_only("warn 0.2.81: a descriptor number is a capability: get a HostedTcpListener from the function that opens it, keep that one, and give the number back with release(); wrapping any other number would close or write a descriptor this code does not own")
 resource class HostedTcpListener(var descriptor: int) {
     /// Closes the held descriptor when the resource is dropped.
-    fun drop(): void {
+    trusted fun drop(): void {
         if (this.descriptor >= 0) hostedCloseDescriptor(this.descriptor)
         this.descriptor = -1
         return
+    }
+    /// Gives the descriptor back without closing it: from now on this one is closed and owns nothing.
+    trusted fun release(): int {
+        val descriptor = this.descriptor
+        this.descriptor = -1
+        descriptor
     }
 }
 
 /// Owns a TCP connection and uses a negative descriptor for an unavailable socket.
+@__abla_trusted_only("warn 0.2.81: a descriptor number is a capability: get a HostedTcpConnection from the function that opens it, keep that one, and give the number back with release(); wrapping any other number would close or write a descriptor this code does not own")
 resource class HostedTcpConnection(var descriptor: int) {
     /// Closes the held descriptor when the resource is dropped.
-    fun drop(): void {
+    trusted fun drop(): void {
         if (this.descriptor >= 0) hostedCloseDescriptor(this.descriptor)
         this.descriptor = -1
         return
+    }
+    /// Gives the descriptor back without closing it: from now on this one is closed and owns nothing.
+    trusted fun release(): int {
+        val descriptor = this.descriptor
+        this.descriptor = -1
+        descriptor
     }
 }
 
 /// Owns a UDP socket and uses a negative descriptor for an unavailable socket.
+@__abla_trusted_only("warn 0.2.81: a descriptor number is a capability: get a HostedUdpSocket from the function that opens it, keep that one, and give the number back with release(); wrapping any other number would close or write a descriptor this code does not own")
 resource class HostedUdpSocket(var descriptor: int) {
     /// Closes the held descriptor when the resource is dropped.
-    fun drop(): void {
+    trusted fun drop(): void {
         if (this.descriptor >= 0) hostedCloseDescriptor(this.descriptor)
         this.descriptor = -1
         return
     }
+    /// Gives the descriptor back without closing it: from now on this one is closed and owns nothing.
+    trusted fun release(): int {
+        val descriptor = this.descriptor
+        this.descriptor = -1
+        descriptor
+    }
 }
 
 /// Owns a host socket poller and uses a negative descriptor if it is unavailable.
+@__abla_trusted_only("warn 0.2.81: a descriptor number is a capability: get a HostedSocketPoller from the function that opens it, keep that one, and give the number back with release(); wrapping any other number would close or write a descriptor this code does not own")
 resource class HostedSocketPoller(var descriptor: int) {
     /// Closes the held descriptor when the resource is dropped.
-    fun drop(): void {
+    trusted fun drop(): void {
         if (this.descriptor >= 0) hostedCloseDescriptor(this.descriptor)
         this.descriptor = -1
         return
+    }
+    /// Gives the descriptor back without closing it: from now on this one is closed and owns nothing.
+    trusted fun release(): int {
+        val descriptor = this.descriptor
+        this.descriptor = -1
+        descriptor
     }
 }
 
@@ -200,7 +232,7 @@ fun hostedTcpConnect(
     host: string,
     port: int,
     timeoutMilliseconds: int = 5000
-): HostedTcpConnection = HostedTcpConnection(
+): HostedTcpConnection = hostedTcpConnectionOwning(
     hostedConnectDescriptor(host, port, timeoutMilliseconds)
 )
 
@@ -210,13 +242,13 @@ fun hostedTcpListen(
     port: int = 0,
     backlog: int = 128,
     dualStack: bool = true
-): HostedTcpListener = HostedTcpListener(
+): HostedTcpListener = hostedTcpListenerOwning(
     hostedListenDescriptor(host, port, backlog, dualStack)
 )
 
 /// Returns an accepted TCP connection or a negative descriptor if none could be accepted.
 fun HostedTcpListener.accept(): HostedTcpConnection =
-    HostedTcpConnection(linuxTcpAcceptDescriptor(this.descriptor))
+    hostedTcpConnectionOwning(linuxTcpAcceptDescriptor(this.descriptor))
 
 /// Returns the bound port or -1 if the host cannot report it.
 fun HostedTcpListener.localPort(): int =
@@ -371,7 +403,7 @@ fun HostedTcpConnection.close(): bool {
     var closed = this.descriptor < 0
     if (this.descriptor >= 0) {
         closed = hostedCloseDescriptor(this.descriptor)
-        if (closed) this.descriptor = -1
+        if (closed) this.release()
     }
     closed
 }
@@ -381,7 +413,7 @@ fun HostedTcpListener.close(): bool {
     var closed = this.descriptor < 0
     if (this.descriptor >= 0) {
         closed = hostedCloseDescriptor(this.descriptor)
-        if (closed) this.descriptor = -1
+        if (closed) this.release()
     }
     closed
 }
@@ -391,7 +423,7 @@ fun hostedUdpBind(
     host: string = "::",
     port: int = 0,
     dualStack: bool = true
-): HostedUdpSocket = HostedUdpSocket(
+): HostedUdpSocket = hostedUdpSocketOwning(
     hostedUdpBindDescriptor(host, port, dualStack)
 )
 
@@ -454,7 +486,7 @@ fun HostedUdpSocket.close(): bool {
     var closed = this.descriptor < 0
     if (this.descriptor >= 0) {
         closed = hostedCloseDescriptor(this.descriptor)
-        if (closed) this.descriptor = -1
+        if (closed) this.release()
     }
     closed
 }
@@ -528,7 +560,7 @@ fun HostedSocketPoller.close(): bool {
     var closed = this.descriptor < 0
     if (this.descriptor >= 0) {
         closed = hostedCloseDescriptor(this.descriptor)
-        if (closed) this.descriptor = -1
+        if (closed) this.release()
     }
     closed
 }

@@ -67,7 +67,9 @@ build "$out/warn-stdlib" field-write
 # the modules that keep descriptor numbers in their slots (http/event, websocket/event, dns/async, net/hosted, tls/pure), do not.
 build "$root/stdlib" descriptor-forge
 [[ $status == 0 ]] || fail "descriptor-forge did not build in the warn phase: $(head -4 "$out/descriptor-forge.log")"
-for what in TcpConnection TcpConnection.descriptor TcpListener UdpSocket SocketPoller UnixConnection UnixListener; do
+for what in TcpConnection TcpConnection.descriptor TcpListener UdpSocket SocketPoller UnixConnection UnixListener \
+    HostedTcpConnection HostedTcpConnection.descriptor HostedTcpListener HostedUdpSocket HostedSocketPoller DeviceConnection \
+    DeviceConnection.descriptor; do
     grep "^warning\[E_SEMANTIC\]: native.trust:$what: .* from 0.2.81$" "$out/descriptor-forge.log" > /dev/null ||
         fail "descriptor-forge: no warning for $what: $(head -4 "$out/descriptor-forge.log")"
 done
