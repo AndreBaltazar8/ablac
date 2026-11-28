@@ -1,7 +1,8 @@
 # A built-in `by lazy` (#199)
 
-Status: design for André's decision (ablac-64, 2026-11-28). Nothing is built. André, on #199: keep `request.headers`
-eager, and design a built-in `by lazy` for the language anyway.
+Status: decided (#200: every A) and being built in slices (#1324): top-level values (slice 1) and threads (slice 2) are
+built, class fields are next. André, on #199: keep `request.headers` eager, and design a built-in `by lazy` anyway.
+Where the build differs from or adds to the text below, it says "As built".
 
 Background: the #172 prototype (branch lazy-64, docs/design/lazy-properties.md there) showed today's `by` can't
 express a cached value. A getter that fills a cache mutates its delegate, so every reader that borrows the object is
@@ -80,6 +81,14 @@ once.
   waiting, no deadlock, but the body may run twice, so a body with effects is wrong under it.
 - C: refuse lazy values a thread can reach (`thread.lazy-global`, and lazy fields in a type put in `Shared`). Simplest,
   but it rules out the trust store, the one shared site the survey found.
+
+As built (slice 2): the state is one word in an array AblaLazy holds (abla/lazy), worked by abla/runtime/self's
+__ablaRuntimeOnce*: 0, 2, or the claiming thread's token + 1 (a thread-local address), so the same-thread read is still
+Q2's panic. The lock and condition are one pair for the whole runtime, made at the first contended claim, and the body
+runs outside them, so a body may read other lazy values. One thread running: no lock at all. A lazy global passes
+thread.shared-global when its value type is one a plain `val` may have there (a scalar, a string, a function, a
+Shared, Mutex, Weak or TVar); its body's reach is checked as the thread's code. On a host whose runtime lock is
+pthread's, a waiting reader waits in pthread_cond_wait, as a waiting transaction (`retry`) does.
 
 "Don't cache this result" (the trust store's empty case): **A (recommended)** leave it out: such a value is a function
 with a cache, written by hand as today. B: a body may `return` a marker meaning "not yet" (`lazyRetry()`), and the next
