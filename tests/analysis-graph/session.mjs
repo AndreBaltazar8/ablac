@@ -2256,7 +2256,7 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
     // A global `i`: the loop's `i` ends with the loop, so a later `i` is the global, left to full typing.
     const rest = '\nfun later(): int = 7\n' + (loops ? 'val i: int = 3\n' : '')
         // Global values after the function: their offsets move with each edit. `NAMES` is not a scalar.
-        + (globals ? 'val LIMIT: int = 40\nval scale = 3\nvar counter: int = 0\nval NAMES: array<string> = []\n' : '') + (calls
+        + (globals ? 'val LIMIT: int = 40\nval scale = 3\nvar counter: int = 0\nval NAMES: array<string> = []\nval SEEN: Map<int, bool> = Map()\n' : '') + (calls
         // `stepped`: a function of the module whose body is not a checked one (calls, a loop); its interface is what a caller needs.
         ? 'fun step(n: int): int = n + 1\nfun shift(n: int): int = n * 2\nfun stepped(n: int): int {\n    var s = step(n)\n    while (s > 100) s -= 7\n    return shift(s)\n}\n' : '') + (fields && !imported ? point : '')
         // A plain class and a function that takes it; another module's are in box.ab.
@@ -2400,8 +2400,12 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         if (fields) await edit('p.name()[0] - left', extended ? hits : ++hits);
         // An array-of-strings field's size (after a checked body now, so rechecked alone).
         if (fields) await edit('p.tags.size + left', extended ? hits : ++hits);
-        // A global that is not a scalar: full typing. (A local that shadows a global: checked_loops, its global `i`.)
-        if (globals) await edit('NAMES.size + left', hits);
+        // (A local that shadows a global: checked_loops, its global `i`.)
+        // A global array or Map read through its size (and the array's elements): rechecked alone. An element's own size is not a checked
+        // read: full typing, which the edit after it starts from.
+        if (globals) await edit('NAMES.size + left', ++hits);
+        if (globals) await edit('SEEN.size + NAMES.size * left', ++hits);
+        if (globals) await edit('NAMES[0].size + left', hits);
         // Another module's function that takes a class of its module: the first use of box.ab changes the import uses, so full typing;
         // the next edit keeps it used and is rechecked alone.
         if (constructors) await edit('volume(Box(left, 1), right) + area(q)', hits);

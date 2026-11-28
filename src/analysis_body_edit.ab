@@ -227,7 +227,11 @@ fun bootstrapAnalysisScalarExpression(expression: BootstrapExpression, parameter
         }
         return true
     }
-    if (kind == "member" && expression.text == "size" && expression.children.size == 1) return bootstrapAnalysisSequence(expression.children[0], strings, members)
+    if (kind == "member" && expression.text == "size" && expression.children.size == 1) {
+        val owner = expression.children[0]
+        if (owner.kind == "identifier") for (member in members) if (member == "size:${owner.text}") return true
+        return bootstrapAnalysisSequence(owner, strings, members)
+    }
     if (kind == "index" && expression.children.size == 2) {
         return bootstrapAnalysisSequence(expression.children[0], strings, members) &&
             bootstrapAnalysisScalarExpression(expression.children[1], parameters, depth + 1, calls, strings, members)
@@ -282,7 +286,14 @@ fun bootstrapAnalysisScalarFunction(declaration: BootstrapDeclaration, calls: bo
     if (globals.size > 0) {
         val names: Map<string, int> = Map()
         bootstrapAnalysisScalarIdentifierNames(declaration.expression, names)
-        for (name in names.keys()) if (globals.has(name)) members.append("global:$name")
+        for (name in names.keys()) {
+            val global = globals.get(name)
+            if (global == null) continue
+            // An array global is read as a parameter of its type is; a Map global, through its size (`size:name`).
+            if (bootstrapAnalysisScalarArray(global.resultType)) strings.append(name)
+            else if (global.resultType.startsWith("Map<")) members.append("size:$name")
+            else members.append("global:$name")
+        }
     }
     for (kind in declaration.parameterKinds) if (kind != "parameter") return false
     for (defaultValue in declaration.parameterDefaults) if (defaultValue.kind != "missing") return false
@@ -396,8 +407,24 @@ fun bootstrapAnalysisScalarGlobal(declaration: BootstrapDeclaration): bool {
     val value = declaration.expression
     if (value.kind == "delegate.initializer") return false
     if (bootstrapAnalysisScalarType(declaration.resultType)) return true
+    if (bootstrapAnalysisSequenceGlobalType(declaration.resultType)) return true
     declaration.resultType == "inferred" && value.children.size == 0 &&
         (value.kind == "integer" || value.kind == "float" || value.kind == "true" || value.kind == "false")
+}
+
+/** Whether a global of written type `type` is read through its size: an array of scalars or strings (its elements and a `for` too, as a
+ *  parameter of that type is), or a `Map` of scalar or string keys and values (`m.size` only). The checker is given it with an empty
+ *  initializer of that type (bootstrapAnalysisCheckScalarBody). */
+fun bootstrapAnalysisSequenceGlobalType(type: string): bool {
+    if (bootstrapAnalysisScalarArray(type)) return true
+    if (!type.startsWith("Map<") || !type.endsWith(">")) return false
+    // As the parser writes it: `Map<int,bool>` (a space after the comma kept, if any).
+    val inner = type.slice(4, type.size - 1)
+    val comma = inner.indexOf(",")
+    if (comma < 0 || inner.indexOf(",", comma + 1) >= 0) return false
+    val key = inner.slice(0, comma).trim()
+    val value = inner.slice(comma + 1, inner.size).trim()
+    (bootstrapAnalysisScalarType(key) || key == "string") && (bootstrapAnalysisScalarType(value) || value == "string")
 }
 
 /** The identifiers `expression` reads. */
