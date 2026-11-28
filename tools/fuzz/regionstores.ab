@@ -1,7 +1,9 @@
 // The region-store campaign (X8's class): a region builds a fresh object, links an outer value into it later (a field,
 // an element, a map entry, a method or an extension that adopts it, a helper, a lambda, a loop, a branch...), and then
 // stores a value built in the region through the fresh object (an append, a method, a helper, a lambda, a loop, an
-// element). Through the link the store reaches the outer value, so the compiler must refuse the case: a diagnostic in
+// element). Factory links (X8's residual) build the fresh array or container in a function, a method or a lambda with
+// the outer value as an element, and their stores go through the container (a retaining method, a helper, a lambda, a
+// loop over the elements). Through the link the store reaches the outer value, so the compiler must refuse the case: a diagnostic in
 // its lines (a `region.` escape, or an ownership rule that already stops the link). Each escape has a control of the
 // same shape whose link is a value the region made (it must build in every mode and print the size computed here), and
 // some read the outer value through the link without storing (they must build too). One program holds a seed's
@@ -22,6 +24,14 @@ val FUZZ_RS_ARRAY_LINKS: array<string> = ["field", "adopt", "extension-adopt", "
     "element", "append", "literal", "shelf", "map", "lambda", "if", "when", "for", "while", "hop",
     "named-constructor"]
 val FUZZ_RS_KEEPER_LINKS: array<string> = ["holder-field", "holder-constructor", "keeper-element", "keeper-map"]
+/** X8's residual (f0, e6): a factory builds an array or container whose element is the outer value, and a method,
+ *  helper or lambda that retains through the container stores region values into that element. */
+val FUZZ_RS_FACTORY_LINKS: array<string> = ["factory-rows", "factory-chain", "factory-rack", "factory-take",
+    "factory-shelf", "factory-lambda"]
+val FUZZ_RS_FACTORY_KEEPER_LINKS: array<string> = ["factory-keepers", "factory-holder", "factory-crew"]
+/** Stores through the container rather than the element: drawn only where the link has that container. */
+val FUZZ_RS_CONTAINER_STORES: array<string> = ["rows-helper", "rows-lambda", "rows-for", "rack-method", "keepers-helper",
+    "keepers-lambda", "keepers-for", "crew-method"]
 val FUZZ_RS_STORES: array<string> = ["append", "method", "extension", "helper", "lambda", "for", "while", "element"]
 /** The links of X8's four probes (e6's v1-v4): a finding in one of these is that class, not a new one. */
 val FUZZ_RS_KNOWN: array<string> = ["field", "element", "map", "adopt"]
@@ -63,6 +73,37 @@ val FUZZ_RS_PRELUDE: array<string> = [
     "    target.append(value)",
     "    return",
     "}",
+    "class Rack(var rows: array<array<string>>) {",
+    "    fun take(row: array<string>): void {",
+    "        this.rows.append(row)",
+    "        return",
+    "    }",
+    "    fun stash(value: string): void {",
+    "        this.rows[0].append(value)",
+    "        return",
+    "    }",
+    "}",
+    "class Crew(var ks: array<Keeper>) {",
+    "    fun note(value: string): void {",
+    "        this.ks[0].keep(value)",
+    "        return",
+    "    }",
+    "}",
+    "fun rowsOf(row: array<string>): array<array<string>> = [row]",
+    "fun nestRows(row: array<string>): array<array<string>> = rowsOf(row)",
+    "fun rackOf(row: array<string>): Rack = Rack([row])",
+    "fun shelfOf(row: array<string>): Shelf = Shelf([row])",
+    "fun keepersOf(k: Keeper): array<Keeper> = [k]",
+    "fun holderOf(k: Keeper): Holder = Holder(k)",
+    "fun crewOf(k: Keeper): Crew = Crew([k])",
+    "fun stashInto(var rows: array<array<string>>, value: string): void {",
+    "    rows[0].append(value)",
+    "    return",
+    "}",
+    "fun keepFirst(var ks: array<Keeper>, value: string): void {",
+    "    ks[0].keep(value)",
+    "    return",
+    "}",
     ""]
 
 /** A value the region builds, for store number `step` (`i` is the loop variable where there is one). */
@@ -74,8 +115,11 @@ fun fuzzRsValue(var r: Prng, step: int, inLoop: bool): string {
     "\"v\${i}\""
 }
 
-/** The link lines: after them `view` is the linked array, and `keeper` the Keeper holding it ("" when none does). */
-class FuzzRsLink(val lines: array<string>, val view: string, val keeper: string)
+/** The link lines: after them `view` is the linked array, and `keeper` the Keeper holding it ("" when none does). A
+ *  factory link also names its container: `rows` an array<array<string>> whose [0] is the view, `rack` a Rack,
+ *  `keepers` an array<Keeper> whose [0] is the keeper, `crew` a Crew. */
+class FuzzRsLink(val lines: array<string>, val view: string, val keeper: string, val rows: string = "", val rack: string = "",
+    val keepers: string = "", val crew: string = "")
 
 fun fuzzRsArrayLink(link: string, source: string): FuzzRsLink {
     if (link == "field") return FuzzRsLink(["val k = Keeper([])", "k.log = $source"], "k.log", "k")
@@ -102,6 +146,20 @@ fun fuzzRsArrayLink(link: string, source: string): FuzzRsLink {
     FuzzRsLink(["val k2 = Keeper([])", "k2.log = $source", "val k = Keeper([])", "k.log = k2.log"], "k.log", "k")
 }
 
+fun fuzzRsFactoryLink(link: string, source: string): FuzzRsLink {
+    if (link == "factory-rows") return FuzzRsLink(["val rows = rowsOf($source)"], "rows[0]", "", "rows")
+    if (link == "factory-chain") return FuzzRsLink(["val rows = nestRows($source)"], "rows[0]", "", "rows")
+    if (link == "factory-rack") return FuzzRsLink(["val rack = rackOf($source)"], "rack.rows[0]", "", "rack.rows", "rack")
+    if (link == "factory-take") return FuzzRsLink(["val rack = Rack([])", "rack.take($source)"], "rack.rows[0]", "",
+        "rack.rows", "rack")
+    if (link == "factory-shelf") return FuzzRsLink(["val s = shelfOf($source)"], "s.rows[0]", "", "s.rows")
+    if (link == "factory-lambda") return FuzzRsLink(["val make = { x: array<string> -> rowsOf(x) }",
+        "val rows = make($source)"], "rows[0]", "", "rows")
+    if (link == "factory-keepers") return FuzzRsLink(["val ks = keepersOf($source)"], "ks[0].log", "ks[0]", "", "", "ks")
+    if (link == "factory-holder") return FuzzRsLink(["val h = holderOf($source)"], "h.keeper.log", "h.keeper")
+    FuzzRsLink(["val c = crewOf($source)"], "c.ks[0].log", "c.ks[0]", "", "", "c.ks", "c")
+}
+
 fun fuzzRsKeeperLink(link: string, source: string): FuzzRsLink {
     if (link == "holder-field") return FuzzRsLink(["val h = Holder(Keeper([]))", "h.keeper = $source"], "h.keeper.log", "h.keeper")
     if (link == "holder-constructor") return FuzzRsLink(["val h = Holder($source)"], "h.keeper.log", "h.keeper")
@@ -116,10 +174,21 @@ class FuzzRsStore(val lines: array<string>, val added: int)
 
 fun fuzzRsStore(var r: Prng, store: string, link: FuzzRsLink, step: int): FuzzRsStore {
     val view = link.view
+    if (store == "rows-helper") return FuzzRsStore(["stashInto(${link.rows}, ${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "rows-lambda") return FuzzRsStore(["val stash$step = { word: string -> stashInto(${link.rows}, word) }",
+        "stash$step(${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "rows-for") return FuzzRsStore(["for (row in ${link.rows}) row.append(${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "rack-method") return FuzzRsStore(["${link.rack}.stash(${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "keepers-helper") return FuzzRsStore(["keepFirst(${link.keepers}, ${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "keepers-lambda") return FuzzRsStore(["val note$step = { word: string -> keepFirst(${link.keepers}, word) }",
+        "note$step(${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "keepers-for") return FuzzRsStore(["for (each in ${link.keepers}) each.keep(${fuzzRsValue(r, step, false)})"],
+        1)
+    if (store == "crew-method") return FuzzRsStore(["${link.crew}.note(${fuzzRsValue(r, step, false)})"], 1)
     if (store == "method") return FuzzRsStore(["${link.keeper}.keep(${fuzzRsValue(r, step, false)})"], 1)
     if (store == "extension") return FuzzRsStore(["${link.keeper}.keepBy(${fuzzRsValue(r, step, false)})"], 1)
     if (store == "helper") return FuzzRsStore(["putInto($view, ${fuzzRsValue(r, step, false)})"], 1)
-    if (store == "lambda") return FuzzRsStore(["val put$step = { s: string -> $view.append(s) }",
+    if (store == "lambda") return FuzzRsStore(["val put$step = { word: string -> $view.append(word) }",
         "put$step(${fuzzRsValue(r, step, false)})"], 1)
     if (store == "element") return FuzzRsStore(["$view[0] = ${fuzzRsValue(r, step, false)}"], 0)
     if (store == "for") {
@@ -136,7 +205,15 @@ fun fuzzRsStore(var r: Prng, store: string, link: FuzzRsLink, step: int): FuzzRs
 
 /** A store form the link can take (method forms need a Keeper; `while` declares `i`, so once per case). */
 fun fuzzRsPickStore(var r: Prng, link: FuzzRsLink, used: array<string>): string {
+    val factory = link.rows != "" || link.keepers != ""
     while (true) {
+        if (factory && r.chance(0.6)) {
+            val container = r.pick(FUZZ_RS_CONTAINER_STORES)
+            val fits = if (container.startsWith("rows-")) link.rows != "" else if (container == "rack-method") link.rack != ""
+                else if (container.startsWith("keepers-")) link.keepers != "" else link.crew != ""
+            if (fits) return container
+            continue
+        }
         val store = r.pick(FUZZ_RS_STORES)
         val needsKeeper = store == "method" || store == "extension"
         val once = (store == "while" || store == "for") && (fuzzRsHas(used, "while") || fuzzRsHas(used, "for"))
@@ -148,8 +225,10 @@ fun fuzzRsPickStore(var r: Prng, link: FuzzRsLink, used: array<string>): string 
 /** One case: `kind` is "escape" (the outer value linked, then stores), "control" (a region-made value linked, the
  *  same stores) or "read" (the outer value linked, only read). The linked array starts with one element. */
 fun fuzzRsCase(var r: Prng, kind: string): FuzzRsCase {
-    val keeperLink = r.chance(0.2)
-    val link = if (keeperLink) r.pick(FUZZ_RS_KEEPER_LINKS) else r.pick(FUZZ_RS_ARRAY_LINKS)
+    val factory = r.chance(0.4)
+    val keeperLink = r.chance(if (factory) 0.35 else 0.2)
+    val link = if (factory && keeperLink) r.pick(FUZZ_RS_FACTORY_KEEPER_LINKS) else if (factory) r.pick(FUZZ_RS_FACTORY_LINKS)
+        else if (keeperLink) r.pick(FUZZ_RS_KEEPER_LINKS) else r.pick(FUZZ_RS_ARRAY_LINKS)
     val outer = kind != "control"
     val lines: array<string> = []
     var source = ""
@@ -160,7 +239,8 @@ fun fuzzRsCase(var r: Prng, kind: string): FuzzRsCase {
         if (!outer) lines.append("val inner: array<string> = [\"i\" + \"j\"]")
         source = if (outer) "outer" else "inner"
     }
-    val made = if (keeperLink) fuzzRsKeeperLink(link, source) else fuzzRsArrayLink(link, source)
+    val made = if (factory) fuzzRsFactoryLink(link, source) else if (keeperLink) fuzzRsKeeperLink(link, source)
+        else fuzzRsArrayLink(link, source)
     for (line in made.lines) lines.append(line)
     var size = 1
     val stores: array<string> = []
@@ -278,7 +358,8 @@ fun fuzzRunRegionStores(runner: FuzzRunner, seed: int, count: int, keep: bool): 
             val index = alone[at]
             val relative = "$directory/escape$index"
             val result = fuzzNativeResult("fast", jobs[at], "${runner.root}/$relative/fast")
-            val known = if (fuzzRsHas(FUZZ_RS_KNOWN, escapes[index].link)) " (X8 form)" else " (new form)"
+            val known = if (fuzzRsHas(FUZZ_RS_KNOWN, escapes[index].link)) " (X8 form)"
+                else if (escapes[index].link.startsWith("factory-")) " (factory form)" else " (new form)"
             val name = fuzzRsName(escapes[index])
             if (result.built) {
                 faults.append("escape $name$known accepted, printed ${fuzzQuote(result.output)} (status ${result.status}), $relative")
