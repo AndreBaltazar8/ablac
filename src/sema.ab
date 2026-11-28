@@ -9812,6 +9812,11 @@ class BootstrapAnalyzer(
                 return this.regionFreshAs(expression.children[0], true)
             }
         }
+        // A method that makes what it returns (`text.split(",")`): fresh, not deeply.
+        if (kind == "member.call" && !deep && expression.children.size > 0) {
+            val receiver = bootstrapNormalizeType(bootstrapBorrowElementType(this.infer(expression.children[0])))
+            if (this.regionMethodResultIsFresh(receiver, expression.text)) return true
+        }
         if (kind == "string" || kind == "string.template" || kind == "lambda" ||
             kind == "lambda.move" || kind == "task" || kind == "thread" || kind == "generator") return true
         // An array literal, and a constructor's object, are the region's own only with what they are made of: `Keeper(outer)`
@@ -9857,6 +9862,34 @@ class BootstrapAnalyzer(
 
     /** Whether every top-level function named `name` returns only objects it makes (bootstrapRegionBodyResultsFresh); a
      *  function still being decided (a cycle) counts as one, as only what it returns besides itself can say otherwise. */
+    /** Whether every extension method `name` of `owner` (by its base type: `array<T>` for `array<string>`) returns only objects
+     *  it makes (bootstrapRegionBodyResultsFresh), as a factory does: `text.split(",")` is a new array. Its elements are
+     *  whatever the method put there, so the result is fresh but not deeply so. */
+    fun regionMethodResultIsFresh(owner: string, name: string): bool {
+        val openAngle = owner.indexOf("<")
+        val base = if (openAngle > 0) owner.slice(0, openAngle) else owner
+        if (base == "" || base == "unknown") return false
+        val key = "method:$base.$name"
+        val known = this.regionFreshResults.get(key)
+        if (known != null) return known != 2
+        this.regionFreshResults.set(key, 0)
+        var found = false
+        var fresh = true
+        for (declaration in this.declarations) {
+            val declaredAngle = declaration.extensionOwner.indexOf("<")
+            val declaredBase = if (declaredAngle > 0) declaration.extensionOwner.slice(0, declaredAngle) else declaration.extensionOwner
+            if (declaration.name == name && declaredBase == base && declaration.kind == "fun") {
+                found = true
+                if (!bootstrapRegionBodyResultsFresh(this, declaration.expression, bootstrapRegionValueParameters(declaration))) {
+                    fresh = false
+                }
+            }
+        }
+        val answer = found && fresh
+        this.regionFreshResults.set(key, if (answer) 1 else 2)
+        answer
+    }
+
     fun regionFunctionResultIsFresh(name: string): bool {
         val known = this.regionFreshResults.get(name)
         if (known != null) return known != 2
