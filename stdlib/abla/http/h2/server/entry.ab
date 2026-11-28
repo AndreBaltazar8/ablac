@@ -135,6 +135,26 @@ private fun H2Server.fieldsSendable(fields: array<HttpHeader>, instead: string):
 }
 
 /** Whether `response`'s framing headers can be sent with its body (httpResponseFramingError; `head` for a HEAD request), logged as fieldsSendable is. */
+// The `:status` value: the common statuses as literals, not formatted for every response.
+private fun h2StatusText(status: int): string =
+    if (status == 200) "200" else if (status == 204) "204" else if (status == 404) "404" else if (status == 304) "304"
+    else if (status == 201) "201" else if (status == 301) "301" else if (status == 302) "302" else if (status == 400) "400"
+    else if (status == 500) "500" else "${status}"
+
+// A response header's name as HTTP/2 sends it, lower case: a name that is lower case already as it is, the common ones as literals,
+// else lowercase() (which made a new string, and a buffer for it, for every header of every response).
+private fun h2FieldName(name: string): string {
+    var upper = false
+    for (i in 0 until name.size) if (name[i] >= 65 && name[i] <= 90) upper = true
+    if (!upper) return name
+    if (name == "Content-Type") return "content-type"
+    if (name == "Content-Length") return "content-length"
+    if (name == "Cache-Control") return "cache-control"
+    if (name == "Location") return "location"
+    if (name == "Set-Cookie") return "set-cookie"
+    name.lowercase()
+}
+
 private fun H2Server.framingSendable(response: HttpResponse, head: bool): bool {
     val error = httpResponseFramingError(response, head)
     if (error == "") return true
@@ -283,10 +303,10 @@ fun H2Server.respondStream(stream: int, status: int, headers: array<HttpHeader>,
         }
         return this.respondStream(stream, 500, [], 0)
     }
-    val fields: array<HpackField> = [HpackField(":status", "${status}", false)]
+    val fields: array<HpackField> = [HpackField(":status", h2StatusText(status), false)]
     var hasLength = false
     for (h in headers) {
-        val name = h.name.lowercase()
+        val name = h2FieldName(h.name)
         if (h2Forbidden(name) || name == "host" || name == "te") continue
         if (name == "content-length") hasLength = true
         fields.append(HpackField(name, h.value, false))
@@ -493,7 +513,12 @@ fun H2Server.respond(stream: int, status: int, headers: array<HttpHeader>, body:
     val at = this.indexOf(stream)
     if (at < 0 || this.streams[at].responding || status < 200 || status > 599 || this.overflow) return false
     // The server frames the body: a content-length that is not its size, two of them, or a transfer-encoding refuse the response.
-    if (!this.framingSendable(HttpResponse(status, headers, body), this.streams[at].head)) return this.respond(stream, 500, [], "")
+    // (Only a Content-Length or a Transfer-Encoding can make it refuse: without one, no HttpResponse is made for the check.)
+    var framed = false
+    for (h in headers) {
+        if (httpAsciiEqualInsensitive(h.name, "Content-Length") || httpAsciiEqualInsensitive(h.name, "Transfer-Encoding")) framed = true
+    }
+    if (framed && !this.framingSendable(HttpResponse(status, headers, body), this.streams[at].head)) return this.respond(stream, 500, [], "")
     // Answered before the request ended (413, an early answer): the rest of the request is dropped and never reaches a handler.
     if (!this.streams[at].requestDone) {
         this.streams[at].abandoned = true
@@ -501,10 +526,10 @@ fun H2Server.respond(stream: int, status: int, headers: array<HttpHeader>, body:
         this.streams[at].buffered = 0
         this.streams[at].chunks = []
     }
-    val fields: array<HpackField> = [HpackField(":status", "${status}", false)]
+    val fields: array<HpackField> = [HpackField(":status", h2StatusText(status), false)]
     var hasLength = false
     for (h in headers) {
-        val name = h.name.lowercase()
+        val name = h2FieldName(h.name)
         if (h2Forbidden(name) || name == "host" || (name == "te")) continue
         if (name == "content-length") hasLength = true
         fields.append(HpackField(name, h.value, false))
@@ -1026,8 +1051,9 @@ private fun H2Server.requestEnded(id: int): void {
     val method = this.streams[at].method
     val path = this.streams[at].path
     val query = this.streams[at].query
-    val headers: array<HttpHeader> = []
-    for (h in this.streams[at].headers) headers.append(h)
+    // The stream's own list (onHeaders made it for this request, and the stream does not read it again): a copy made by appends was a
+    // few allocations a request.
+    val headers = this.streams[at].headers
     this.streams[at].chunks = []
     this.bufferedBytes = this.bufferedBytes - this.streams[at].buffered
     this.streams[at].buffered = 0
