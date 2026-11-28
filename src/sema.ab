@@ -85,6 +85,8 @@ fun bootstrapPlaceRootName(expression: BootstrapExpression): string {
 // are no longer fresh.
 var bootstrapRegionTaints: array<string> = []
 var bootstrapRegionShallowed: array<string> = []
+// Region `var` locals rebound to what may be outer memory: they no longer hold an object made in the region.
+var bootstrapRegionRebound: array<string> = []
 // "child\tparent": the local `child` is fresh through `parent`, so a taint of `parent` is one of `child`.
 var bootstrapRegionDerived: array<string> = []
 // "local\tdeep|any\tdiagnostic": a store or retention allowed because `local` was fresh (deeply, for "deep") and untainted.
@@ -135,6 +137,8 @@ fun bootstrapRegionDeferredBroken(entry: string): bool {
     val first = entry.indexOf("\t")
     val key = entry.slice(0, first)
     val rest = entry.slice(first + 1, entry.size)
+    // A store into the local's own object needs only that the local still holds an object made in the region.
+    if (rest.startsWith("made\t")) return bootstrapRegionNameListHas(bootstrapRegionRebound, key)
     bootstrapRegionKeyTainted(key) || (rest.startsWith("deep\t") && bootstrapRegionKeyShallowed(key))
 }
 
@@ -9950,6 +9954,10 @@ class BootstrapAnalyzer(
                 return this.regionArgumentsFreshAs(expression, deep) && bootstrapRegionDefaultsFresh(this, expression)
             }
             if (this.visibleLocalIndex(expression.text) >= 0) return false
+            // A function whose result is only its parameters wrapped in literals and constructors (`keepersOf(k) = [k]`,
+            // `rackOf(row) = Rack([row])`): its result is as fresh as its arguments, deeply too.
+            if (this.regionFunctionComposesParameters(expression.text) &&
+                this.regionArgumentsFreshAs(expression, deep)) return true
             // A factory's result is made in the call; what it holds is not known here.
             return !deep && this.regionFunctionResultIsFresh(expression.text)
         }
@@ -9958,8 +9966,26 @@ class BootstrapAnalyzer(
                 this.regionFreshAs(expression.children[1], deep) &&
                 this.regionFreshAs(expression.children[2], deep)
         }
+        // `left ?? right`, the parser's `{ val tmp = left; if (tmp != null) tmp else right }`: fresh when both sides are.
+        if (kind == "block" && expression.text == "??" && expression.children.size == 2 &&
+            expression.children[0].kind == "local.val" && expression.children[0].children.size > 0 &&
+            expression.children[1].kind == "if" && expression.children[1].children.size >= 3) {
+            return this.regionFreshAs(expression.children[0].children[0], deep) &&
+                this.regionFreshAs(expression.children[1].children[2], deep)
+        }
         if (kind == "block" && expression.children.size > 0) {
             return this.regionFreshAs(bootstrapRegionNamedCallInlined(expression), deep)
+        }
+        // A `when` with an else, every branch's value fresh (its subject, then match and value pairs).
+        if (kind == "when" && expression.children.size >= 3) {
+            var hasElse = false
+            var branch = 1
+            while (branch + 1 < expression.children.size) {
+                if (expression.children[branch].kind == "missing" && expression.children[branch].text == "else") hasElse = true
+                if (!this.regionFreshAs(expression.children[branch + 1], deep)) return false
+                branch = branch + 2
+            }
+            return hasElse
         }
         if (kind == "compile" && expression.children.size > 0) return this.regionFreshAs(expression.children[0], deep)
         false
@@ -10007,6 +10033,57 @@ class BootstrapAnalyzer(
         val answer = found && fresh
         this.regionFreshResults.set(key, if (answer) 1 else 2)
         answer
+    }
+
+    /** Whether every top-level function named `name` returns only its parameters, literals, and array literals,
+     *  constructor calls (with their left-out defaults made of literals) and calls of such functions made of those: one
+     *  expression, or a block of just one. Then its result holds nothing but what it was given. */
+    fun regionFunctionComposesParameters(name: string): bool {
+        val key = "compose:$name"
+        val known = this.regionFreshResults.get(key)
+        if (known != null) return known == 1
+        this.regionFreshResults.set(key, 2)
+        var found = false
+        var composes = true
+        for (declaration in this.declarations) {
+            if (declaration.name == name && declaration.extensionOwner == "" && declaration.kind == "fun") {
+                found = true
+                var body = declaration.expression
+                if (body.kind == "block" && body.children.size == 1) body = body.children[0]
+                if (body.kind == "return" && body.children.size == 1) body = body.children[0]
+                if (!this.regionComposedOf(body, declaration.parameters)) composes = false
+            }
+        }
+        val answer = found && composes
+        this.regionFreshResults.set(key, if (answer) 1 else 2)
+        answer
+    }
+
+    fun regionComposedOf(value: BootstrapExpression, parameters: array<string>): bool {
+        val kind = value.kind
+        if (kind == "identifier") return bootstrapRegionNamesHave(parameters, value.text)
+        if (kind == "string" || kind == "string.template" || kind == "integer" || kind == "float" || kind == "true" ||
+            kind == "false" || kind == "null") return true
+        if (kind != "array" && kind != "call") return false
+        if (kind == "call") {
+            val angle = value.text.indexOf("<")
+            val callee = if (angle > 0) value.text.slice(0, angle) else value.text
+            var known = false
+            for (declaration in this.declarations) {
+                if (declaration.kind == "class" && declaration.name == callee && declaration.extensionOwner == "") {
+                    known = true
+                    var left = value.children.size
+                    while (left < declaration.parameters.size) {
+                        if (left >= declaration.parameterDefaults.size ||
+                            !bootstrapRegionMadeOfLiterals(declaration.parameterDefaults[left], this.declarations)) return false
+                        left = left + 1
+                    }
+                }
+            }
+            if (!known && !this.regionFunctionComposesParameters(callee)) return false
+        }
+        for (child in value.children) if (!this.regionComposedOf(bootstrapRegionArgumentValue(child), parameters)) return false
+        true
     }
 
     fun regionFunctionResultIsFresh(name: string): bool {
@@ -10260,16 +10337,45 @@ class BootstrapAnalyzer(
         if (this.regionExpressionIsOwned(value)) {
             if (this.regionTargetIsOutside(target)) {
                 this.fail("region.escape:$context")
+            } else if (!rebinding && key != "" && target.kind == "identifier") {
+                // Into the local's own object (`k.log = v`, `rows.append(v)`): that object is region memory when the local
+                // was made fresh in the region and never rebound since, whatever its fields have come to hold.
+                if (!this.regionLocalMadeDeferred(target.text, key, "region.escape:$context")) this.fail("region.escape:$context")
             } else if (!rebinding && key != "") {
+                // Into an object reached through its fields or elements: that one is region memory only while the local is
+                // deeply fresh and untainted.
                 if (!this.regionFreshDeferred(target, "region.escape:$context")) this.fail("region.escape:$context")
             }
         }
         if (rebinding) {
-            // A region `var` rebound to what may be outer memory holds it from then on.
-            if (key != "") this.regionTaintStore(target, value)
+            // A region `var` rebound to what may be outer memory holds it from then on: no longer the region's own object.
+            if (key != "") {
+                bootstrapRegionFreshRoots = []
+                if (!this.regionExpressionIsFresh(value) && !bootstrapRegionTypeIsValue(this.infer(value)) &&
+                    !bootstrapRegionNameListHas(bootstrapRegionRebound, key)) bootstrapRegionRebound.append(key)
+                this.regionTaintStore(target, value)
+            }
         } else {
             this.regionTaintStore(target, value)
         }
+    }
+
+    /** Whether the region local `name` ("name@scope" `key`) holds an object made in the region: marked fresh (deeply or
+     *  not) where declared, and not rebound since to what may be outer memory; `code` is deferred, reported at the region's
+     *  end if a later store rebinds it (X8). */
+    fun regionLocalMadeDeferred(name: string, key: string, code: string): bool {
+        if (bootstrapRegionNameListHas(bootstrapRegionRebound, key)) return false
+        val scope = this.visibleLocalScope(name)
+        var index = 0
+        while (index < this.regionOwnedNames.size && index < this.regionOwnedScopes.size) {
+            val mark = this.regionOwnedNames[index]
+            if ((mark == "fresh:$name" || mark == "shallow:$name") && this.regionOwnedScopes[index] == scope) {
+                bootstrapRegionDeferred.append("$key\tmade\t$code")
+                return true
+            }
+            index = index + 1
+        }
+        false
     }
 
     /** Whether a local (a parameter, a block's `val`) named `name` is in
@@ -15621,6 +15727,7 @@ fun bootstrapInferRegion(
     if (analyzer.regionDepth == 0) {
         bootstrapRegionTaints = []
         bootstrapRegionShallowed = []
+        bootstrapRegionRebound = []
         bootstrapRegionDerived = []
         bootstrapRegionDeferred = []
     }
