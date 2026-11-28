@@ -698,6 +698,7 @@ test-serial: ablac
 	tools/test-android-rpc-example.sh $(COMPILER)
 	tools/test-hot-reload.sh $(COMPILER)
 	tools/test-orc-session.sh $(COMPILER)
+	tools/test-orc-dispose-orders.sh $(COMPILER)
 	tools/test-orc-http.sh $(COMPILER)
 	tools/test-http-server.sh $(COMPILER)
 	tools/test-http-serve.sh $(COMPILER)

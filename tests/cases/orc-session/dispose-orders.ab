@@ -1,0 +1,37 @@
+// abla/llvm/orc in every order of disposal (tools/test-orc-dispose-orders.sh, under memcheck): a generation removed
+// after its session's close does nothing (the close released its tracker while the JIT was there), a second close and
+// a second remove do nothing, and a closed session adds and looks up nothing. Ends with 42.
+import "abla/io"
+import "abla/llvm/orc"
+
+val IR42 = "define i32 @main(i32 %argc, ptr %argv) {\n  ret i32 42\n}\n"
+val IR7 = "define i32 @seven() {\n  ret i32 7\n}\n"
+
+fun main: int {
+    // Remove after close: one generation still open at the close, one removed before it.
+    val session = llvmOrcCreateSession()
+    val kept = session.addText("kept", IR42)
+    val removed = session.addText("removed", IR7)
+    println("add ${kept.status} ${removed.status} remove ${removed.remove()} main ${session.runMain("p", [])}")
+    println("close ${session.close()} again ${session.close()}")
+    // Other sessions take the freed memory, so a use of it is a use of theirs.
+    for (round in 0..2) {
+        val other = llvmOrcCreateSession()
+        other.addText("churn$round", IR42)
+        other.close()
+    }
+    println("remove after close ${kept.remove()} again ${kept.remove()} ${removed.remove()}")
+    println("closed: add ${session.addText("late", IR42).status} lookup ${session.lookup("main").status}")
+    // Many generations, most removed as they go (the session drops those from its list), then a close.
+    val busy = llvmOrcCreateSession()
+    val last: array<LlvmOrcGeneration> = []
+    for (edit in 0..19) {
+        val generation = busy.addText("edit$edit", "define i32 @f$edit() {\n  ret i32 $edit\n}\n")
+        if (edit % 4 == 0) last.append(generation) else generation.remove()
+    }
+    println("busy lookup ${busy.lookup("f16").status} ${busy.lookup("f3").status != 0} close ${busy.close()}")
+    var removes = 0
+    for (generation in last) removes = removes + generation.remove()
+    println("removes after close $removes")
+    42
+}

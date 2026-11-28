@@ -293,7 +293,10 @@ class LlvmOrcSession(
     val jit: i64*,
     val dylib: i64*,
     val status: int,
-    var closed: bool
+    var closed: bool,
+    // The holds of the generations it made that may still be open (see llvmOrcHoldDrop): close releases their trackers
+    // while the JIT they belong to is still there (a tracker released after it would reach its freed state).
+    var holds: array<i64*> = []
 )
 
 /// Tracks resources installed as one JIT generation and their lifetime.
@@ -301,12 +304,45 @@ class LlvmOrcSession(
 class LlvmOrcGeneration(
     val tracker: i64*,
     val status: int,
-    var closed: bool
+    var closed: bool,
+    // Shared with its session while open (see llvmOrcHoldDrop); null when it holds no tracker.
+    val hold: i64*
 )
 
-// What the add functions return (LlvmOrcGeneration is made only by trusted code).
-private trusted fun llvmOrcGenerationMade(tracker: i64*, status: int, closed: bool): LlvmOrcGeneration =
-    LlvmOrcGeneration(tracker, status, closed)
+// What the add functions return (LlvmOrcGeneration is made only by trusted code). An open one shares a native hold
+// with its session: two words, its tracker (0 once removed or released) and how many of the two still hold it. (A
+// managed object shared by both would make every add's result a view of its session.) A reload makes one per edit:
+// the session drops the holds of those removed since whenever its list doubles. (The generation is made by a function
+// of its own, not a method of the session: an add's result would then be a view of its session.)
+private trusted fun llvmOrcGenerationMade(tracker: i64*, status: int, closed: bool, hold: i64*): LlvmOrcGeneration =
+    LlvmOrcGeneration(tracker, status, closed, hold)
+
+// The hold for a generation of this session (none for a closed one).
+private trusted fun LlvmOrcSession.holdFor(tracker: i64*, closed: bool): i64* {
+    if (closed) return nativeNullPointer()
+    val count = this.holds.size
+    if (count >= 8 && (count & (count - 1)) == 0) {
+        val open: array<i64*> = []
+        for (held in this.holds) {
+            if (ablaUnsafeLoadI64(held) != 0) open.append(held) else llvmOrcHoldDrop(held)
+        }
+        this.holds = open
+    }
+    val hold = ablaUnsafeAllocate(16)
+    ablaUnsafeStorePointer(hold, tracker)
+    ablaUnsafeStoreI64(llvmOrcHoldCount(hold), 2)
+    this.holds.append(hold)
+    hold
+}
+
+private trusted fun llvmOrcHoldCount(hold: i64*): i64* = nativePointerFromAddress(nativePointerAddress(hold) + 8)
+
+// One of a hold's two holders lets it go: the last frees it.
+private trusted fun llvmOrcHoldDrop(hold: i64*): void {
+    val left = ablaUnsafeLoadI64(llvmOrcHoldCount(hold)) - 1
+    if (left == 0) ablaUnsafeFree(hold) else ablaUnsafeStoreI64(llvmOrcHoldCount(hold), left)
+    return
+}
 
 /// Holds a JIT symbol address and the status of resolving it.
 class LlvmOrcLookup(
@@ -486,7 +522,7 @@ fun LlvmOrcSession.addBuffer(
     }
     message.close()
     module.close()
-    llvmOrcGenerationMade(tracker, status, status != 0)
+    llvmOrcGenerationMade(tracker, status, status != 0, this.holdFor(tracker, status != 0))
 }
 
 // Adds an in-memory module (as the backend keeps it: bootstrapLlvmHoldModule)
@@ -540,7 +576,7 @@ fun LlvmOrcSession.addModule(
         LLVMOrcReleaseResourceTracker(tracker)
         tracker = nullPointer
     }
-    llvmOrcGenerationMade(tracker, status, status != 0)
+    llvmOrcGenerationMade(tracker, status, status != 0, this.holdFor(tracker, status != 0))
 }
 
 // Adds an object file's contents (`buffer`, which the call consumes) as a
@@ -563,7 +599,7 @@ fun LlvmOrcSession.addObjectBuffer(buffer: i64*): LlvmOrcGeneration {
         LLVMOrcReleaseResourceTracker(tracker)
         tracker = nativeNullPointer()
     }
-    llvmOrcGenerationMade(tracker, status, status != 0)
+    llvmOrcGenerationMade(tracker, status, status != 0, this.holdFor(tracker, status != 0))
 }
 
 // Adds the object files at `paths` as one generation (one resource tracker, so
@@ -615,7 +651,7 @@ fun LlvmOrcSession.addObjectFilesWith(paths: array<string>, context: i64*, modul
         LLVMOrcReleaseResourceTracker(tracker)
         tracker = nullPointer
     }
-    llvmOrcGenerationMade(tracker, status, status != 0)
+    llvmOrcGenerationMade(tracker, status, status != 0, this.holdFor(tracker, status != 0))
 }
 
 // Adds the object file at `path` (one `lookupCapturing` wrote, say) without
@@ -633,7 +669,7 @@ fun LlvmOrcSession.addObjectFile(path: string): LlvmOrcGeneration {
     buffer.close()
     message.close()
     if (status == 0) this.addObjectBuffer(loaded)
-    else llvmOrcGenerationMade(nullPointer, status, true)
+    else llvmOrcGenerationMade(nullPointer, status, true, nullPointer)
 }
 
 // Objects the JIT generated while a capture was armed (`lookupCapturing`), as
@@ -732,24 +768,42 @@ trusted fun LlvmOrcSession.installThreadEnd(): void {
     return
 }
 
-/// Releases the generation's code and tracker, returning zero on success or 127 on removal failure.
+/// Releases the generation's code and tracker, returning zero on success or 127 on removal failure. After its
+/// session's close it does nothing and returns zero: the close removed the code and released the tracker.
 trusted fun LlvmOrcGeneration.remove(): int {
     var status = 0
     if (!this.closed) {
-        status = llvmConsumeError(
-            LLVMOrcResourceTrackerRemove(this.tracker),
-            127
-        )
-        LLVMOrcReleaseResourceTracker(this.tracker)
+        val open = pointerIsNull(this.hold) || ablaUnsafeLoadI64(this.hold) != 0
+        if (open) {
+            status = llvmConsumeError(
+                LLVMOrcResourceTrackerRemove(this.tracker),
+                127
+            )
+            LLVMOrcReleaseResourceTracker(this.tracker)
+        }
+        if (!pointerIsNull(this.hold)) {
+            ablaUnsafeStoreI64(this.hold, 0)
+            llvmOrcHoldDrop(this.hold)
+        }
         this.closed = true
     }
     status
 }
 
-/// Destroys an open JIT and returns zero on success or 126 on disposal failure.
+/// Destroys an open JIT and returns zero on success or 126 on disposal failure. Its generations still open are
+/// closed first: their trackers are released while the JIT is there, and their remove does nothing after.
 trusted fun LlvmOrcSession.close(): int {
     var status = 0
     if (!this.closed) {
+        // (Without the code's removal: the JIT's disposal, next, removes it.)
+        for (hold in this.holds) {
+            if (ablaUnsafeLoadI64(hold) != 0) {
+                LLVMOrcReleaseResourceTracker(ablaUnsafeLoadPointer(hold))
+                ablaUnsafeStoreI64(hold, 0)
+            }
+            llvmOrcHoldDrop(hold)
+        }
+        this.holds = []
         status = llvmConsumeError(LLVMOrcDisposeLLJIT(this.jit), 126)
         this.closed = true
     }
