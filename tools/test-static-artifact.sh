@@ -79,6 +79,44 @@ printf 'import "abla/io"\nfun main: int {\n    println("static hello")\n    0\n}
 [[ $("${program_runner[@]}" "$out/hello") == "static hello" ]] || fail "the smoke program printed the wrong text"
 echo "static artifact: smoke compile ran"
 
+# 2b. compile-time code that builds LLVM IR (the compiler's own backend, as tests/cases/modules/lowered-ir-cache's `#` side does) runs
+# natively in the JIT tier: its slice calls LLVM's C API, which the static compiler answers from its own table
+# (src/static_llvm_symbols.ab). Without them ORC cannot resolve LLVMContextCreate and the slice is interpreted instead. Native only
+# (under qemu the compile-time JIT builds are an hour).
+if ((${#runner[@]} == 0)) || ((empty_path)); then
+    mkdir -p "$out/ct-jit"
+    sed -E -e "s#\"\\.\\./\\.\\./\\.\\./src/#\"$root/src/#" -e 's/^fun main: int/fun parityMainBody(): int/' \
+        tests/cases/modules/lowered-ir-cache.ab > "$out/ct-jit/main.ab"
+    printf '\nfun main: int = #parityMainBody()\n' >> "$out/ct-jit/main.ab"
+    cp "$out/ct-jit/main.ab" "$out/ct-jit/ungranted.ab"
+    # The compile capabilities it needs (what tools/test-compile-time-parity.sh ends up granting it), and any a later build is denied.
+    capabilities=(filesystem.read filesystem.write environment process.io network clock random trusted.native)
+    for round in 1 2 3 4; do
+        list="" grants=""
+        for capability in "${capabilities[@]}"; do list="${list:+$list, }\"$capability\""; grants="$grants#compilerGrant(\"$capability\")\n"; done
+        printf 'compileCapabilities = [%s]\n' "$list" > "$out/ct-jit/abla.toml"
+        { printf 'import "abla/compiler"\n%b' "$grants"; cat "$out/ct-jit/ungranted.ab"; } > "$out/ct-jit/main.ab"
+        status=0
+        ABLA_COMPILE_EVAL=jit ABLA_COMPILE_EVAL_TRACE=1 "${runner[@]}" "$artifact" build "$out/ct-jit/main.ab" -o "$out/ct-jit/main" \
+            --no-cache > "$out/ct-jit/build.log" 2>&1 || status=$?
+        ((status != 0)) || break
+        denied=$(sed -n 's/^error\[E_SEMANTIC\]: compile.effect-denied:\([a-z.]*\).*/\1/p' "$out/ct-jit/build.log" | sort -u)
+        added=0
+        for capability in $denied; do
+            [[ " ${capabilities[*]} " == *" $capability "* ]] || { capabilities+=("$capability"); added=1; }
+        done
+        ((added)) || { tail -5 "$out/ct-jit/build.log" >&2; fail "the compile-time JIT case did not build"; }
+    done
+    ((status == 0)) || fail "the compile-time JIT case did not build after granting ${capabilities[*]}"
+    ! grep 'note\[ct-jit\]: interpreted at' "$out/ct-jit/build.log" > /dev/null ||
+        fail "lowered-ir-cache's # side was interpreted, not native: $(grep -m2 'interpreted at' "$out/ct-jit/build.log")"
+    grep 'note\[ct-jit\]: native at' "$out/ct-jit/build.log" > /dev/null || fail "lowered-ir-cache's # side did not run in the JIT"
+    status=0
+    "${program_runner[@]}" "$out/ct-jit/main" > /dev/null 2>&1 || status=$?
+    [[ $status == 42 ]] || fail "lowered-ir-cache's # side gave $status, not 42"
+    echo "static artifact: compile-time JIT of LLVM C API code is native"
+fi
+
 # 3. the fixpoint
 if ((fixpoint)); then
     [[ -n ${ABLA_STATIC_LLVM_LIB:-} && -f ${ABLA_STATIC_LLVM_LIB}/libLLVMSupport.a ]] ||

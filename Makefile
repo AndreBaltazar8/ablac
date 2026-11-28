@@ -124,6 +124,7 @@ test-serial: ablac
 	tools/test-libc-functions.sh $(COMPILER)
 	tools/test-alias-sweep.sh $(COMPILER)
 	tools/test-static-compiler.sh $(COMPILER)
+	tools/test-static-llvm-symbols.sh
 	tools/test-export-reflection.sh $(COMPILER)
 	tools/test-libc-float-format.sh $(COMPILER)
 	tools/test-libc-parse.sh $(COMPILER)
