@@ -87,9 +87,11 @@ What it keeps and what it changes:
 - **Same inlined code, by construction, for what LLVM inlines today from a small callee**: the copy is the object's
   optimized body, which is what today's module inlines after its own simplification. What can differ: today a large
   *internal* runtime function with one caller in the program is inlined whole (LLVM's last-call-to-static bonus); with
-  the object it is a call. The run-time check is the eight perf benchmarks and abla-compare's server (instructions per
-  run and per request), with the bar of the fast runtime's note (at most +5% on any, and the server unchanged), and the
-  threshold for the copies (or an explicit list) set from that.
+  the object it is a call. So every runtime function that today's module inlines into a single caller goes into
+  `inline.bc` whatever its size (or stays in the program's module), and the size threshold for the others is set from
+  the run-time benchmarks, not fixed. The bar (ablac-e2): the programs' run time stays within noise, on the eight perf
+  benchmarks and abla-compare's server (instructions per run and per request); faster builds do not pay for slower
+  programs.
 - **Code size**: an object linked with `--gc-sections` keeps only what the program reaches, as the fast runtime does.
 - **Debug info and `-g`**: the object's DWARF is program-independent, as the fast runtime's is (`<abla>` unit).
 
@@ -106,5 +108,5 @@ is to measure in the hold).
 
 1. One combined hold (slot 4): a master stage 2, its release collector seeded, then the table above (hello and JSON,
    release and `--fast`) and the `opt`/`llc` split on its modules, so the bar is checked against what v0.2.80 ships.
-2. If it still clears 10%: build the object and `inline.bc` behind `ABLA_RELEASE_RUNTIME_OBJECT` (off, then on), check
+2. If it still clears 10% of a release hello: build the object and `inline.bc` behind `ABLA_RELEASE_RUNTIME_OBJECT` (off, then on), check
    the eight benchmarks, the server, the reproducibility of the executable with and without the cache, and the suite.
