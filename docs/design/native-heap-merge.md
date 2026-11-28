@@ -68,6 +68,23 @@ Consolidate would walk each list a batch at a time (say 16 blocks).
 - **Risk:** low. It changes only Consolidate's loop, and the merged blocks and bins come out exactly as before. The
   existing heap tests cover it as they are (test-heap-allocator, test-heap-stress, and test-host-heap-misuse's double
   frees with __ablaRuntimeHostHeapVerify).
+- **Tried, did not help.** There is no prefetch intrinsic (a new one needs the bootstrap seed to know it), so the walk ran
+  four blocks ahead with plain reads instead. While it merged block 0, it read block 3's link, the header after block 2
+  and the one after that for block 1, and kept what it read in a global nobody reads (branch heap-merge-ahead,
+  352cf776b). It was measured against master 243d7b329, both compilers built by the same base package from the same
+  tree:
+
+  | | instructions | cycles | peak RSS |
+  |---|---|---|---|
+  | cold release JSON, median of 3 | +0.03% | +0.65% | flat (275 MB) |
+  | compiler self-build, median of 3 | +0.02% | −1.3% (runs spread 796–860 G) | flat (1.99 GB) |
+  | binary-trees 18 / perf-maps, median of 3 | +0.1% / +0.45% | −0.3% / +1.7% | flat |
+
+  Consolidate's own share of a cold JSON build's cycles stayed the same: 1.60% before, 1.66% with the reads ahead (one
+  build each; these self-built compilers link LLVM dynamically, hence less than the master package's 3.14% above). The
+  misses did not overlap, so the reads only add work. A likely reason, not measured: a merge's body (bin removals and
+  inserts, the release) is long enough to fill the out-of-order window, so the early reads never ran alongside it. Do not retry this without a real
+  prefetch instruction, and measure Consolidate's own share before the whole build.
 
 ### C. Merge in address order, by a scan of the chunks (an alternative to A and B)
 
@@ -85,6 +102,5 @@ bit 2. It joins each run of parked and free blocks, and rebuilds the class lists
 
 ### Suggested order
 
-B first: it is self-contained, it cannot change the heap's layout, and its result says how much of the cost is the
-neighbour misses. A next, after the churn count shows the re-split share is real. C only if the list walk itself
-must go.
+B was tried first, and it did not help (above). A comes next, after the churn count shows the re-split share is real.
+C only if the list walk itself must go.
