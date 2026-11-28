@@ -14,7 +14,8 @@
 #     open producers of a program-lifetime address (static storage, a function's address) are accepted;
 #   - a write of a field of a marked class (reopening a closed buffer) from code that is not trusted is
 #     `native.trust:<class>.<field>` (decision #161 A; a warning in the warn phase), and the same write in a trusted function and a
-#     read of the field from ordinary code are accepted;
+#     read of the field from ordinary code are accepted, except a read of a field the class lists in `@__abla_trusted_fields` (ByteBuffer's
+#     stage, which its appends change in place: #1309, decision #193 A), which is `native.trust:<class>.<field>` outside trusted code;
 #   - the marker on a program's own declaration is annotation.reserved;
 #   - abla/memory's raw memoryCheckpoint and memoryReset are refused outside trusted code, with the region { } help.
 set -euo pipefail
@@ -121,6 +122,20 @@ for what in ByteBuffer.stage ByteBuffer.staged AesKey AesGcmKey RsaPrivateKey Ke
     grep "error\[E_SEMANTIC\]: native.trust:$what\($\|@\|:\)" "$out/sealed-memory.log" > /dev/null ||
         fail "sealed-memory: $what is not refused: $(head -4 "$out/sealed-memory.log")"
 done
+# A field the class changes in place, read from code that is not trusted (#1309, decision #193 A: `@__abla_trusted_fields("stage")`): the
+# read of ByteBuffer's stage is refused with the read help; the same read in a trusted function, and reads of the other fields and of the
+# staged bytes from ordinary code, are accepted, and the staged text taken before an append is unchanged after it.
+build "$root/stdlib" stage-read
+[[ $status != 0 ]] || fail "stage-read built"
+grep "error\[E_SEMANTIC\]: native.trust:ByteBuffer.stage\($\|@\|:\)" "$out/stage-read.log" > /dev/null ||
+    fail "stage-read: the read of ByteBuffer.stage is not refused: $(head -4 "$out/stage-read.log")"
+grep -q 'help: .ByteBuffer.stage. is for trusted code' "$out/stage-read.log" ||
+    fail "stage-read: no read help: $(head -5 "$out/stage-read.log")"
+build "$root/stdlib" trusted-stage-read
+[[ $status == 0 ]] || fail "trusted-stage-read was refused: $(head -4 "$out/trusted-stage-read.log")"
+! grep -q 'native.trust' "$out/trusted-stage-read.log" || fail "trusted-stage-read warned: $(head -3 "$out/trusted-stage-read.log")"
+[[ $("$out/trusted-stage-read") == "staged ab piece ab count 4 at 4 capacity true" ]] ||
+    fail "trusted-stage-read printed $("$out/trusted-stage-read" 2>&1 | head -2)"
 # The TLS machines' key material is private to their modules (decision #165): code outside can neither read nor set it, so it cannot
 # give a machine a string of its own to wipe.
 build "$root/stdlib" machine-secrets

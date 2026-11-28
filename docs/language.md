@@ -3436,7 +3436,12 @@ that own raw memory or a native handle are sealed the same way (decision #165):
 `LlvmOrcSession` and `LlvmOrcGeneration` are made by their factories
 (`byteBuffer()`, `aesGcmKeyOwner(...)` and each module's functions) and changed
 by their own methods; constructing one or writing its fields from an ordinary
-function is `native.trust:<Class>` or `native.trust:<Class>.<field>`. The
+function is `native.trust:<Class>` or `native.trust:<Class>.<field>`. Their
+fields stay readable, except one a class changes in place: `ByteBuffer`'s
+`stage`, which its appends write, so a string read from it could change under
+whoever holds it (decision #193). Reading `buffer.stage` outside a trusted
+function is `native.trust:ByteBuffer.stage`; `stagedText()` and `piece(i)` give
+the staged bytes, which no later append changes. The
 string wipes `cryptoWipeString` and `tlsWipe` are trusted-only too, because
 they zero whatever string they get, a shared or immutable one included: a
 module wipes the strings it made through a private trusted wrapper. In v0.2.72 a restricted use is a warning (`warning[E_SEMANTIC]: native.trust:...`,

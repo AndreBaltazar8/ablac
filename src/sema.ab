@@ -8325,7 +8325,10 @@ class BootstrapAnalyzer(
     val regionFreshResults: Map<string, int> = Map(),
     // functionIndexOf's last question and answer (-2: none yet).
     var lastFunctionName: string = "",
-    var lastFunctionIndex: int = -2
+    var lastFunctionIndex: int = -2,
+    // The field names any `@__abla_trusted_fields` lists (checkTrustedField), gathered on first use.
+    val trustedFieldNames: array<string> = [],
+    var trustedFieldNamesReady: bool = false
 ) {
     /** functionDeclarations.find, remembering the last name: a call asks for its function's parameter count, then each
      *  parameter's type, then its library, of the same name (hashing it each time was 4% of the analysis of a JSON build). */
@@ -10217,10 +10220,29 @@ class BootstrapAnalyzer(
     }
 
     /** A read or write of field `field` of `owner`, where the class `owner` names it in `@__abla_trusted_fields("a, b")` (the
-     *  standard library's own annotation: a field that is an address, which code that is not trusted may not see), from code
-     *  that is neither trusted nor in the class's own module: `native.trust:<owner>.<field>`. */
+     *  standard library's own annotation: a field that is an address, or whose value its class changes in place, as ByteBuffer's
+     *  stage, decision #193 A), from code that is neither trusted nor in the class's own module: `native.trust:<owner>.<field>`. */
     fun checkTrustedField(owner: string, field: string, begin: int, end: int): void {
         if (this.trustedDepth > 0) return
+        // Every field read comes here: first the few names any class lists, gathered once.
+        if (!this.trustedFieldNamesReady) {
+            this.trustedFieldNamesReady = true
+            for (declaration in this.declarations) {
+                if (declaration.kind == "class") {
+                    var listed = 0
+                    while (listed < declaration.annotations.size && listed < declaration.annotationArguments.size) {
+                        if (declaration.annotations[listed] == "__abla_trusted_fields" &&
+                            declaration.annotationArguments[listed].kind == "string") {
+                            for (name in declaration.annotationArguments[listed].text.split(",")) this.trustedFieldNames.append(name.trim())
+                        }
+                        listed = listed + 1
+                    }
+                }
+            }
+        }
+        var named = false
+        for (name in this.trustedFieldNames) if (name == field) named = true
+        if (!named) return
         val generic = owner.indexOf("<")
         val type = if (generic > 0) owner.slice(0, generic) else owner
         val index = this.typeDeclarations.find(type)
@@ -10234,7 +10256,7 @@ class BootstrapAnalyzer(
                 declaration.annotationArguments[annotation].kind == "string") {
                 for (name in declaration.annotationArguments[annotation].text.split(",")) {
                     if (name.trim() == field) {
-                        this.reportTrustedOnly("$type.$field", "error: `$type.$field` is an address; read it only in a trusted function",
+                        this.reportTrustedOnly("$type.$field", "error: `$type.$field` is for trusted code (its value is an address, or changes in place); read it only in a trusted function",
                             begin, end)
                         return
                     }

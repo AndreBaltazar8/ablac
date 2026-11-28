@@ -43,6 +43,11 @@ fun main {
 }
 ```
 
+Reading `buffer.stage` is refused the same way (`native.trust:ByteBuffer.stage`).
+A buffer's appends write that string in place, so a copy of it held by a
+program could change after it was taken. Use `stagedText()`, `piece(index)` or
+`toText()` instead, which give the bytes as they are.
+
 **Fix:** make these values with their factories (`byteBuffer()`,
 `aesGcmKeyOwner()`, `keccakSha3(rate)` and the other functions of each
 module), and change them with their own methods:
