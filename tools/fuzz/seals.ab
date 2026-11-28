@@ -1,0 +1,416 @@
+// The runtime-seal campaign (decisions #190 A and #191 A): code outside the standard library reaches a function that frees,
+// resets, allocates or reads the runtime's memory (abla/runtime/**, with or without its import, and abla/memory's
+// memoryCheckpoint, memoryReset and memoryDebugHold) in some form: a call, a reference taken as a value, through an
+// `import ... as` alias, in a lambda, a method, an extension, a generic function, a default argument, a module value,
+// compile-time code, a string interpolation, a `defer`, a region, a branch or a loop, in a module the program imports,
+// or in a git dependency with no trusted grant (#122). Every one must be refused at that site. The controls
+// use the same forms with functions that are open (abla/memory's memoryLiveBytes, the program's own), and with a
+// checkpoint inside a `trusted fun`: they must build in every mode and print what is computed here. The escapes are
+// built, not run (an accepted one would free live memory): one program per seed, each case in lines of its own, and a
+// case with no diagnostic in its lines is built alone for its verdict.
+import "abla/io"
+import "abla/text"
+import "abla/fs"
+import "./prng.ab"
+import "./modes.ab"
+import "./verdict.ab"
+import "./stores.ab"
+import "./regionstores.ab"
+
+/** A function the seal covers: its name, the import it needs ("" for none), a call as a statement, and an int-valued
+ *  call ("" when it returns nothing). */
+class FuzzSealTarget(val name: string, val module: string, val statement: string, val value: string)
+
+val FUZZ_SEAL_TARGETS: array<FuzzSealTarget> = [
+    FuzzSealTarget("__ablaRuntimePlatformFree", "", "__ablaRuntimePlatformFree(__ablaRuntimeHostRegistryLast())", ""),
+    FuzzSealTarget("__ablaRuntimeHostRegistryLast", "", "val last = __ablaRuntimeHostRegistryLast()", "__ablaRuntimeHostRegistryLast()"),
+    FuzzSealTarget("__ablaRuntimePlatformMemoryCheckpoint", "", "val cp = __ablaRuntimePlatformMemoryCheckpoint()",
+        "__ablaRuntimePlatformMemoryCheckpoint()"),
+    FuzzSealTarget("__ablaRuntimePlatformMemoryReset", "", "__ablaRuntimePlatformMemoryReset(0)", ""),
+    FuzzSealTarget("__ablaRuntimePlatformAllocateLayout", "", "val address = __ablaRuntimePlatformAllocateLayout(64, 0)",
+        "__ablaRuntimePlatformAllocateLayout(64, 0)"),
+    FuzzSealTarget("runtimeMemoryCheckpoint", "abla/runtime/memory", "val cp = runtimeMemoryCheckpoint()", "runtimeMemoryCheckpoint()"),
+    FuzzSealTarget("runtimeMemoryReset", "abla/runtime/memory", "runtimeMemoryReset(0)", ""),
+    FuzzSealTarget("runtimeMemorySetLimit", "abla/runtime/memory", "runtimeMemorySetLimit(1099511627776)", ""),
+    FuzzSealTarget("runtimeMemoryDebugHold", "abla/runtime/memory", "val held = runtimeMemoryDebugHold(0)", "runtimeMemoryDebugHold(0)"),
+    FuzzSealTarget("memoryCheckpoint", "abla/memory", "val cp = memoryCheckpoint()", "memoryCheckpoint()"),
+    FuzzSealTarget("memoryReset", "abla/memory", "memoryReset(0)", ""),
+    FuzzSealTarget("memoryDebugHold", "abla/memory", "val held = memoryDebugHold(0)", "memoryDebugHold(0)"),
+    FuzzSealTarget("__ablaRuntimeFutexLock", "", "__ablaRuntimeFutexLock(0)", ""),
+    FuzzSealTarget("__ablaRuntimeArrayCapacity", "", "val capacity = __ablaRuntimeArrayCapacity(0)", "__ablaRuntimeArrayCapacity(0)"),
+    FuzzSealTarget("__ablaRuntimeHostHeapClassOf", "", "val heapClass = __ablaRuntimeHostHeapClassOf(64)",
+        "__ablaRuntimeHostHeapClassOf(64)"),
+    FuzzSealTarget("__ablaRuntimePlatformMemorySetManualCollection", "", "__ablaRuntimePlatformMemorySetManualCollection()", "")]
+
+/** Open functions of the same shapes, for the controls: each prints nothing and its int value is 1. */
+val FUZZ_SEAL_OPEN: array<FuzzSealTarget> = [
+    FuzzSealTarget("userRelease", "", "userRelease(userLast())", ""),
+    FuzzSealTarget("userLast", "", "val last = userLast()", "userLast()"),
+    FuzzSealTarget("memoryLiveBytes", "abla/memory", "val live = memoryLiveBytes()", "(if (memoryLiveBytes() >= 0) 1 else 0)")]
+
+val FUZZ_SEAL_FORMS: array<string> = ["call", "reference", "alias", "lambda", "method", "extension", "generic",
+    "default", "module-value", "compile-time", "interpolation", "defer", "region", "branch", "loop", "argument", "field",
+    "module", "interface"]
+
+/** One case: its top-level declarations, the statements of its function `seal<k>` (which returns 1), a module of its
+ *  own ("" when it has none) and the imports it needs. */
+class FuzzSealCase(val declarations: array<string>, val body: array<string>, val module: array<string>,
+    val imports: array<string>, val name: string)
+
+/** Whether `form` can use `target`: value forms need an int call, `alias` an import. */
+fun fuzzSealFits(form: string, target: FuzzSealTarget): bool {
+    if (form == "default" || form == "module-value" || form == "interpolation") return target.value != ""
+    if (form == "alias") return target.module != ""
+    // (the compile-time interpreter has no program heap for memoryLiveBytes to read)
+    if (form == "compile-time") return target.name != "memoryLiveBytes"
+    true
+}
+
+/** `text` with the target's name written through the alias `prefix` (`rm.runtimeMemoryReset(...)`). */
+fun fuzzSealQualified(text: string, target: FuzzSealTarget, prefix: string): string = text.replace(target.name + "(", "$prefix.${target.name}(")
+
+fun fuzzSealCase(var r: Prng, index: int, target: FuzzSealTarget, form: string): FuzzSealCase {
+    val declarations: array<string> = []
+    val body: array<string> = []
+    val module: array<string> = []
+    val imports: array<string> = []
+    if (target.module != "" && form != "alias" && form != "module") imports.append("import \"${target.module}\"")
+    val statement = target.statement
+    if (form == "call") {
+        body.append(statement)
+    } else if (form == "reference") {
+        body.append("val taken$index = ${target.name}")
+    } else if (form == "alias") {
+        // in a module of its own: a program may not import a module both plainly and under an alias
+        module.append("import \"${target.module}\" as sealAlias$index")
+        for (line in ["fun sealModule$index(): int {", "    ${fuzzSealQualified(statement, target, "sealAlias$index")}", "    return 1",
+            "}"]) module.append(line)
+        imports.append("import \"./seal$index.ab\"")
+        body.append("val went$index = sealModule$index()")
+    } else if (form == "lambda") {
+        body.append("val run$index = { ->")
+        body.append("    $statement")
+        body.append("    1")
+        body.append("}")
+        body.append("val ran$index = run$index()")
+    } else if (form == "method") {
+        for (line in ["class SealHolder$index(val tag: int) {", "    fun go(): int {", "        $statement", "        return this.tag",
+            "    }", "}"]) declarations.append(line)
+        body.append("val went$index = SealHolder$index(1).go()")
+    } else if (form == "extension") {
+        for (line in ["fun int.sealGo$index(): int {", "    $statement", "    return this", "}"]) declarations.append(line)
+        body.append("val went$index = 1.sealGo$index()")
+    } else if (form == "generic") {
+        for (line in ["fun <T> sealGeneric$index(value: T): T {", "    $statement", "    return value", "}"]) declarations.append(line)
+        body.append("val went$index = sealGeneric$index(1)")
+    } else if (form == "default") {
+        declarations.append("fun sealDefault$index(value: int = ${target.value}): int = 1")
+        body.append("val went$index = sealDefault$index()")
+    } else if (form == "module-value") {
+        declarations.append("val sealModuleValue$index: int = ${target.value}")
+        body.append("val went$index = if (sealModuleValue$index == sealModuleValue$index) 1 else 0")
+    } else if (form == "compile-time") {
+        for (line in ["compile fun sealCompile$index(): int {", "    $statement", "    return 1", "}",
+            "val sealCompiled$index = #sealCompile$index()"]) declarations.append(line)
+    } else if (form == "interpolation") {
+        body.append("val text$index = \"at \${${target.value}}\"")
+    } else if (form == "defer") {
+        body.append("defer { $statement }")
+    } else if (form == "region") {
+        for (line in ["val inRegion$index = region {", "    $statement", "    1", "}"]) body.append(line)
+    } else if (form == "branch") {
+        for (line in ["if (${r.range(1, 9)} > 0) {", "    $statement", "}"]) body.append(line)
+    } else if (form == "loop") {
+        for (line in ["for (step in 0 until ${r.range(1, 3)}) {", "    $statement", "}"]) body.append(line)
+    } else if (form == "argument") {
+        declarations.append("fun <F> sealKeep$index(value: F): int = 1")
+        body.append("val kept$index = sealKeep$index(${target.name})")
+    } else if (form == "field") {
+        declarations.append("class SealField$index<F>(val value: F)")
+        body.append("val held$index = SealField$index(${target.name})")
+    } else if (form == "interface") {
+        for (line in ["interface SealShape$index {", "    fun go(): int", "}", "class SealImpl$index(val tag: int): SealShape$index {",
+            "    fun go(): int {", "        $statement", "        return this.tag", "    }", "}"]) declarations.append(line)
+        body.append("val shape$index: SealShape$index = SealImpl$index(1)")
+        body.append("val went$index = shape$index.go()")
+    } else {
+        // module: the use is in a module of the program's own (code that is not the standard library, as a dependency's)
+        if (target.module != "") module.append("import \"${target.module}\"")
+        // (a control's own functions are declared in the module too: the program's are not visible from it)
+        val own = statement.replace("userLast(", "userLast$index(").replace("userRelease(", "userRelease$index(")
+        if (own != statement) {
+            for (line in ["fun userLast$index(): int = 1", "fun userRelease$index(value: int): void {", "    return", "}"]) module.append(line)
+        }
+        for (line in ["fun sealModule$index(): int {", "    $own", "    return 1", "}"]) module.append(line)
+        imports.append("import \"./seal$index.ab\"")
+        body.append("val went$index = sealModule$index()")
+    }
+    FuzzSealCase(declarations, body, module, imports, "$form/${target.name}")
+}
+
+/** A trusted control: the target in a `trusted fun`, which may call it. Only targets that change nothing (a
+ *  checkpoint, the registry's last entry) are drawn, as the controls run. */
+fun fuzzSealTrustedCase(index: int, target: FuzzSealTarget): FuzzSealCase {
+    val imports: array<string> = []
+    if (target.module != "") imports.append("import \"${target.module}\"")
+    FuzzSealCase(["trusted fun sealTrusted$index(): int {", "    ${target.statement}", "    return 1", "}"],
+        ["val went$index = sealTrusted$index()"], [], imports, "trusted/${target.name}")
+}
+
+/** A program of cases: case k's declarations, then `seal<k>`; `first`/`last` are each case's lines in program.ab. With
+ *  `entry` it ends with `run` and `main`, which print every case's value; without, it is a dependency's module. */
+class FuzzSealProgram(val text: string, val first: array<int>, val last: array<int>, val modules: array<array<string>>)
+
+fun fuzzSealProgram(cases: array<FuzzSealCase>, entry: bool): FuzzSealProgram {
+    val lines: array<string> = []
+    val seen: array<string> = []
+    for (line in ["import \"abla/io\""]) {
+        lines.append(line)
+        seen.append(line)
+    }
+    for (item in cases) {
+        for (line in item.imports) {
+            if (!fuzzRsHas(seen, line)) {
+                lines.append(line)
+                seen.append(line)
+            }
+        }
+    }
+    for (line in ["", "fun userLast(): int = 1", "fun userRelease(value: int): void {", "    return", "}", ""]) lines.append(line)
+    val first: array<int> = []
+    val last: array<int> = []
+    val modules: array<array<string>> = []
+    for (index in 0 until cases.size) {
+        first.append(lines.size + 1)
+        for (line in cases[index].declarations) lines.append(line)
+        lines.append("fun seal$index(): int {")
+        for (line in cases[index].body) lines.append("    $line")
+        lines.append("    return 1")
+        lines.append("}")
+        last.append(lines.size)
+        modules.append(cases[index].module)
+    }
+    if (entry) {
+        lines.append("")
+        lines.append("@export(\"run\")")
+        lines.append("fun run(): int {")
+        for (index in 0 until cases.size) lines.append("    println(\"s$index=\${seal$index()}\")")
+        lines.append("    0")
+        lines.append("}")
+        lines.append("")
+        lines.append("fun main: int = run()")
+    }
+    FuzzSealProgram(textJoin(lines, "\n") + "\n", first, last, modules)
+}
+
+/** Writes the program and its modules under `relative` (the cases keep their numbers: `seal<number>.ab`). */
+fun fuzzSealWrite(runner: FuzzRunner, relative: string, program: FuzzSealProgram, numbers: array<int>): void {
+    Path("${runner.root}/$relative").createDirectories()
+    Path("${runner.root}/$relative/program.ab").writeText(program.text)
+    for (at in 0 until numbers.size) {
+        if (program.modules[at].size > 0) {
+            Path("${runner.root}/$relative/seal${numbers[at]}.ab").writeText(textJoin(program.modules[at], "\n") + "\n")
+        }
+    }
+    return
+}
+
+/** A build of `relative`/program.ab, native `--fast`, not run. */
+fun fuzzSealBuildJob(runner: FuzzRunner, relative: string): FuzzJob {
+    val out = "${runner.root}/$relative/fast"
+    FuzzJob([runner.step([runner.compiler, "build", "${runner.root}/$relative/program.ab", "-o", out, "--fast", "--no-cache"],
+        [], [], "$out.build.out", "$out.build.err", true)], 0, 0, [])
+}
+
+/** Whether case `at` of `program` (number `number`) is refused in its own lines, or in its module. */
+fun fuzzSealRefused(errors: string, program: FuzzSealProgram, at: int, number: int): bool =
+    fuzzRsRefusedAt(errors, "program.ab", program.first[at], program.last[at]) ||
+        (program.modules[at].size > 0 && fuzzRsRefusedAt(errors, "seal$number.ab", 1, program.modules[at].size))
+
+/** The first error lines of a build, for a report. */
+fun fuzzSealCodes(errors: string): string {
+    val codes: array<string> = []
+    for (line in errors.split("\n")) {
+        if (line.startsWith("error") && codes.size < 3) codes.append(line)
+    }
+    textJoin(codes, " | ")
+}
+
+/** One seed: `count` escapes and as many controls. "" when every escape is refused in its lines and the controls build
+ *  and print their values in all four modes. */
+fun fuzzRunRuntimeSeals(runner: FuzzRunner, seed: int, count: int, keep: bool): string {
+    val r = prngSeeded(seed)
+    val directory = "build/fuzz-abla/runtime-seals-$seed"
+    Path("${runner.root}/$directory").createDirectories()
+    val escapes: array<FuzzSealCase> = []
+    val controls: array<FuzzSealCase> = []
+    for (index in 0 until count) {
+        val target = FUZZ_SEAL_TARGETS[r.below(FUZZ_SEAL_TARGETS.size)]
+        var form = r.pick(FUZZ_SEAL_FORMS)
+        while (!fuzzSealFits(form, target)) form = r.pick(FUZZ_SEAL_FORMS)
+        escapes.append(fuzzSealCase(r, index, target, form))
+        if (r.chance(0.2)) {
+            val harmless = FUZZ_SEAL_TARGETS[[1, 2, 5, 9][r.below(4)]]
+            controls.append(fuzzSealTrustedCase(index, harmless))
+        } else {
+            val open = FUZZ_SEAL_OPEN[r.below(FUZZ_SEAL_OPEN.size)]
+            var openForm = r.pick(FUZZ_SEAL_FORMS)
+            while (!fuzzSealFits(openForm, open)) openForm = r.pick(FUZZ_SEAL_FORMS)
+            controls.append(fuzzSealCase(r, index, open, openForm))
+        }
+    }
+    val faults: array<string> = []
+    val numbers: array<int> = []
+    for (index in 0 until count) numbers.append(index)
+    val merged = fuzzSealProgram(escapes, true)
+    val together = "$directory/escapes"
+    fuzzSealWrite(runner, together, merged, numbers)
+    val job = fuzzSealBuildJob(runner, together)
+    runner.runJobs([job])
+    val errors = fuzzReadText("${runner.root}/$together/fast.build.err")
+    val alone: array<int> = []
+    for (index in 0 until count) {
+        if (!fuzzSealRefused(errors, merged, index, index)) alone.append(index)
+    }
+    if (alone.size > 0) {
+        val jobs: array<FuzzJob> = []
+        val programs: array<FuzzSealProgram> = []
+        for (index in alone) {
+            val relative = "$directory/escape$index"
+            val single = fuzzSealProgram([escapes[index]], true)
+            programs.append(single)
+            fuzzSealWrite(runner, relative, single, [index])
+            jobs.append(fuzzSealBuildJob(runner, relative))
+        }
+        runner.runJobs(jobs)
+        for (at in 0 until alone.size) {
+            val index = alone[at]
+            val relative = "$directory/escape$index"
+            val built = jobs[at].statuses.size > 0 && jobs[at].statuses[0] == 0
+            val singleErrors = fuzzReadText("${runner.root}/$relative/fast.build.err")
+            if (built) {
+                faults.append("escape ${escapes[index].name} built, $relative")
+            } else if (!fuzzSealRefused(singleErrors, programs[at], 0, index)) {
+                faults.append("escape ${escapes[index].name} refused by no diagnostic in its lines: ${fuzzSealCodes(singleErrors)}, $relative")
+            }
+        }
+    }
+    val program = fuzzSealProgram(controls, true)
+    val relative = "$directory/controls"
+    fuzzSealWrite(runner, relative, program, numbers)
+    var expected = ""
+    for (index in 0 until count) expected = expected + "s$index=1\n"
+    for (result in runner.modesOf(relative, "$relative/program.ab", "", true)) {
+        if (!result.built) {
+            val names: array<string> = []
+            val errorsText = fuzzStoreErrors("${runner.root}/$relative", result)
+            for (index in 0 until count) {
+                if (fuzzSealRefused(errorsText, program, index, index)) names.append(controls[index].name)
+            }
+            faults.append("${result.mode}: refused a control (${textJoin(names, ", ")}): ${textJoin(result.errors, " | ")}, $relative")
+        } else if (result.status != 0 || result.output != expected) {
+            faults.append("${result.mode}: controls printed ${fuzzQuote(result.output)} (status ${result.status}), not ${fuzzQuote(expected)}, $relative")
+        }
+    }
+    // a git dependency with no trusted grant: its uses of the runtime are refused as the program's own are
+    for (fault in fuzzSealDependency(runner, r, directory, count / 4 + 1)) faults.append(fault)
+    if (faults.size > 0) {
+        val shown: array<string> = []
+        for (fault in faults) {
+            if (shown.size < 12) shown.append(fault)
+        }
+        return "runtime seals seed $seed (${faults.size} faults): " + textJoin(shown, "; ")
+    }
+    if (!keep) Path("${runner.root}/$directory").removeTree()
+    ""
+}
+
+/** The steps that make `name` (under `base`, absolute) a git dependency with `module` as its entry, and an application
+ *  that imports it and prints each of its `count` cases: package update, then a native `--fast` build to `out`. */
+fun fuzzSealDependencyJob(runner: FuzzRunner, base: string, name: string, module: string, count: int, out: string,
+    run: bool): FuzzJob {
+    val dependency = "$base/$name"
+    val application = "$base/$name-app"
+    Path("$dependency/src").createDirectories()
+    Path("$application/src").createDirectories()
+    Path("$dependency/abla.toml").writeText("name = \"$name\"\nversion = \"0.1.0\"\nentry = \"src/dependency.ab\"\n")
+    Path("$dependency/src/dependency.ab").writeText(module)
+    Path("$application/abla.toml").writeText("name = \"$name-app\"\nversion = \"0.1.0\"\nentry = \"src/main.ab\"\n")
+    Path("$application/src/provider.ab").writeText(
+        "compile fun dependencySource(): ImportSource = gitImportSource(\"$name\", \"$dependency\", \"branch\", \"main\")\n")
+    var main = "import \"abla/io\"\nimport \"provider.ab\"\nimport dependencySource()\n\nfun main {\n"
+    for (index in 0 until count) main = main + "    println(\"s$index=\${seal$index()}\")\n"
+    Path("$application/src/main.ab").writeText(main + "}\n")
+    val cache = ["ABLA_PACKAGE_CACHE"]
+    val cacheDirectory = ["$base/cache"]
+    val identity = ["-c", "user.name=Abla fuzz", "-c", "user.email=abla-fuzz@example.invalid"]
+    val commit: array<string> = ["git", "-C", dependency]
+    for (part in identity) commit.append(part)
+    for (part in ["commit", "--quiet", "-m", "dependency"]) commit.append(part)
+    val steps = [
+        runner.step(["git", "-C", dependency, "init", "--quiet", "--initial-branch=main"], [], [], "$out.git.out", "$out.git.err", true),
+        runner.step(["git", "-C", dependency, "add", "-A"], [], [], "$out.git.out", "$out.git.err", true),
+        runner.step(commit, [], [], "$out.git.out", "$out.git.err", true),
+        runner.step([runner.compiler, "package", "update", "--project", application], cache, cacheDirectory, "$out.update.out",
+            "$out.update.err", true),
+        runner.step([runner.compiler, "build", "--project", application, "--fast", "--no-cache", "--offline", "-o", out], cache,
+            cacheDirectory, "$out.build.out", "$out.build.err", true)]
+    if (run) steps.append(runner.step([out], [], [], "$out.stdout", "$out.stderr", true))
+    FuzzJob(steps, 0, 0, [])
+}
+
+/** A git dependency with no trusted grant (#122) whose module uses the runtime in `count` forms: every use refused in
+ *  its lines of the dependency's file; and a dependency of open uses in the same forms, which builds and prints. */
+fun fuzzSealDependency(runner: FuzzRunner, var r: Prng, directory: string, count: int): array<string> {
+    val escapes: array<FuzzSealCase> = []
+    val controls: array<FuzzSealCase> = []
+    for (index in 0 until count) {
+        val target = FUZZ_SEAL_TARGETS[r.below(FUZZ_SEAL_TARGETS.size)]
+        var form = r.pick(FUZZ_SEAL_FORMS)
+        while (form == "module" || form == "alias" || !fuzzSealFits(form, target)) form = r.pick(FUZZ_SEAL_FORMS)
+        escapes.append(fuzzSealCase(r, index, target, form))
+        val open = FUZZ_SEAL_OPEN[r.below(FUZZ_SEAL_OPEN.size)]
+        var openForm = r.pick(FUZZ_SEAL_FORMS)
+        while (openForm == "module" || openForm == "alias" || !fuzzSealFits(openForm, open)) openForm = r.pick(FUZZ_SEAL_FORMS)
+        controls.append(fuzzSealCase(r, index, open, openForm))
+    }
+    val base = "${runner.root}/$directory/dependency"
+    val escapeModule = fuzzSealProgram(escapes, false)
+    val controlModule = fuzzSealProgram(controls, false)
+    val escapeOut = "$base/escapes"
+    val controlOut = "$base/controls"
+    val jobs = [fuzzSealDependencyJob(runner, base, "sealescapes", escapeModule.text, count, escapeOut, false),
+        fuzzSealDependencyJob(runner, base, "sealcontrols", controlModule.text, count, controlOut, true)]
+    runner.runJobs(jobs)
+    val faults: array<string> = []
+    val escapeStatuses = jobs[0].statuses
+    if (escapeStatuses.size < 4 || escapeStatuses[3] != 0) {
+        faults.append("dependency: the escapes' setup failed (${escapeStatuses.size} steps): " +
+            fuzzSealCodes(fuzzReadText("$escapeOut.update.err") + fuzzReadText("$escapeOut.git.err")) + ", $directory/dependency")
+    } else if (escapeStatuses.size > 4 && escapeStatuses[4] == 0) {
+        faults.append("dependency: a dependency's uses of the runtime built (${textJoin(fuzzSealNames(escapes), ", ")}), $directory/dependency")
+    } else {
+        val errors = fuzzReadText("$escapeOut.build.err")
+        for (index in 0 until count) {
+            if (!fuzzRsRefusedAt(errors, "dependency.ab", escapeModule.first[index], escapeModule.last[index])) {
+                faults.append("dependency: ${escapes[index].name} refused by no diagnostic in its lines: ${fuzzSealCodes(errors)}, $directory/dependency")
+            }
+        }
+    }
+    var expected = ""
+    for (index in 0 until count) expected = expected + "s$index=1\n"
+    val controlStatuses = jobs[1].statuses
+    if (controlStatuses.size < 6 || controlStatuses[5] != 0) {
+        faults.append("dependency: the controls (${textJoin(fuzzSealNames(controls), ", ")}) failed at step ${controlStatuses.size}: " +
+            fuzzSealCodes(fuzzReadText("$controlOut.build.err") + fuzzReadText("$controlOut.update.err")) + ", $directory/dependency")
+    } else if (fuzzReadText("$controlOut.stdout") != expected) {
+        faults.append("dependency: the controls printed ${fuzzQuote(fuzzReadText("$controlOut.stdout"))}, not ${fuzzQuote(expected)}, $directory/dependency")
+    }
+    faults
+}
+
+fun fuzzSealNames(cases: array<FuzzSealCase>): array<string> {
+    val names: array<string> = []
+    for (item in cases) names.append(item.name)
+    names
+}

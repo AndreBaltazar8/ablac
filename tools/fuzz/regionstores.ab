@@ -1,0 +1,324 @@
+// The region-store campaign (X8's class): a region builds a fresh object, links an outer value into it later (a field,
+// an element, a map entry, a method or an extension that adopts it, a helper, a lambda, a loop, a branch...), and then
+// stores a value built in the region through the fresh object (an append, a method, a helper, a lambda, a loop, an
+// element). Through the link the store reaches the outer value, so the compiler must refuse the case: a diagnostic in
+// its lines (a `region.` escape, or an ownership rule that already stops the link). Each escape has a control of the
+// same shape whose link is a value the region made (it must build in every mode and print the size computed here), and
+// some read the outer value through the link without storing (they must build too). One program holds a seed's
+// escapes, each case in a function of its own, built once native `--fast`; a case with no diagnostic in its lines is
+// built alone, which gives its verdict. The controls are one program built and run in all four modes. A form that
+// ownership refuses with a region-made value too (`val` aliases, `pass(x)`, `k.view()`) is left out.
+import "abla/io"
+import "abla/text"
+import "abla/fs"
+import "abla/integer"
+import "./prng.ab"
+import "./modes.ab"
+import "./verdict.ab"
+import "./stores.ab"
+
+/** How the fresh object comes to hold the linked array: `array` links take an array, `keeper` links a Keeper. */
+val FUZZ_RS_ARRAY_LINKS: array<string> = ["field", "adopt", "extension-adopt", "helper", "constructor", "nested-field",
+    "element", "append", "literal", "shelf", "map", "lambda", "if", "when", "for", "while", "hop",
+    "named-constructor"]
+val FUZZ_RS_KEEPER_LINKS: array<string> = ["holder-field", "holder-constructor", "keeper-element", "keeper-map"]
+val FUZZ_RS_STORES: array<string> = ["append", "method", "extension", "helper", "lambda", "for", "while", "element"]
+/** The links of X8's four probes (e6's v1-v4): a finding in one of these is that class, not a new one. */
+val FUZZ_RS_KNOWN: array<string> = ["field", "element", "map", "adopt"]
+
+/** One generated case: the statements inside its region, what the region's size result must be when it builds (for
+ *  a control), and the names of its link and store forms. */
+class FuzzRsCase(val lines: array<string>, val size: int, val link: string, val store: string, val escape: bool)
+
+val FUZZ_RS_PRELUDE: array<string> = [
+    "import \"abla/io\"",
+    "",
+    "class Keeper(var log: array<string>) {",
+    "    fun keep(value: string): void {",
+    "        this.log.append(value)",
+    "        return",
+    "    }",
+    "    fun adopt(other: array<string>): void {",
+    "        this.log = other",
+    "        return",
+    "    }",
+    "    fun view(): array<string> = this.log",
+    "}",
+    "class Holder(var keeper: Keeper)",
+    "class Shelf(var rows: array<array<string>>)",
+    "class Tagged(val tag: int, var log: array<string>)",
+    "fun Keeper.adoptBy(other: array<string>): void {",
+    "    this.log = other",
+    "    return",
+    "}",
+    "fun Keeper.keepBy(value: string): void {",
+    "    this.log.append(value)",
+    "    return",
+    "}",
+    "fun linkInto(var k: Keeper, other: array<string>): void {",
+    "    k.log = other",
+    "    return",
+    "}",
+    "fun putInto(var target: array<string>, value: string): void {",
+    "    target.append(value)",
+    "    return",
+    "}",
+    ""]
+
+/** A value the region builds, for store number `step` (`i` is the loop variable where there is one). */
+fun fuzzRsValue(var r: Prng, step: int, inLoop: bool): string {
+    val kind = r.below(if (inLoop) 4 else 3)
+    if (kind == 0) return "\"a$step\" + \"b\""
+    if (kind == 1) return "\"r\" + \"${r.range(0, 99)}\""
+    if (kind == 2) return "(\"x\" + \"y$step\") + \"z\""
+    "\"v\${i}\""
+}
+
+/** The link lines: after them `view` is the linked array, and `keeper` the Keeper holding it ("" when none does). */
+class FuzzRsLink(val lines: array<string>, val view: string, val keeper: string)
+
+fun fuzzRsArrayLink(link: string, source: string): FuzzRsLink {
+    if (link == "field") return FuzzRsLink(["val k = Keeper([])", "k.log = $source"], "k.log", "k")
+    if (link == "adopt") return FuzzRsLink(["val k = Keeper([])", "k.adopt($source)"], "k.log", "k")
+    if (link == "extension-adopt") return FuzzRsLink(["val k = Keeper([])", "k.adoptBy($source)"], "k.log", "k")
+    if (link == "helper") return FuzzRsLink(["val k = Keeper([])", "linkInto(k, $source)"], "k.log", "k")
+    if (link == "constructor") return FuzzRsLink(["val k = Keeper($source)"], "k.log", "k")
+    if (link == "named-constructor") return FuzzRsLink(["val t = Tagged(log = $source, tag = 3)"], "t.log", "")
+    if (link == "nested-field") return FuzzRsLink(["val h = Holder(Keeper([]))", "h.keeper.log = $source"], "h.keeper.log", "h.keeper")
+    if (link == "element") return FuzzRsLink(["val rows: array<array<string>> = [[]]", "rows[0] = $source"], "rows[0]", "")
+    if (link == "append") return FuzzRsLink(["val rows: array<array<string>> = []", "rows.append($source)"], "rows[0]", "")
+    if (link == "literal") return FuzzRsLink(["val rows = [$source]"], "rows[0]", "")
+    if (link == "shelf") return FuzzRsLink(["val s = Shelf([[]])", "s.rows[0] = $source"], "s.rows[0]", "")
+    if (link == "map") return FuzzRsLink(["val k = Keeper([])", "val m: Map<string, array<string>> = Map()",
+        "m.set(\"o\", $source)", "val found = m.get(\"o\")", "if (found != null) k.log = found"], "k.log", "k")
+    if (link == "lambda") return FuzzRsLink(["val k = Keeper([])", "val get = { $source }", "k.log = get()"], "k.log", "k")
+    if (link == "if") return FuzzRsLink(["val k = Keeper([])", "k.log = if (k.log.size == 0) $source else k.log"], "k.log", "k")
+    if (link == "when") return FuzzRsLink(["val k = Keeper([])", "k.log = when (k.log.size) { 0 -> $source else -> k.log }"],
+        "k.log", "k")
+    if (link == "for") return FuzzRsLink(["val k = Keeper([])", "for (x in [$source]) k.log = x"], "k.log", "k")
+    if (link == "while") return FuzzRsLink(["val k = Keeper([])", "val pool = [$source]", "var p = 0",
+        "while (p < pool.size) {", "    k.log = pool[p]", "    p += 1", "}"], "k.log", "k")
+    // hop: two fresh keepers, the second takes the first's linked array
+    FuzzRsLink(["val k2 = Keeper([])", "k2.log = $source", "val k = Keeper([])", "k.log = k2.log"], "k.log", "k")
+}
+
+fun fuzzRsKeeperLink(link: string, source: string): FuzzRsLink {
+    if (link == "holder-field") return FuzzRsLink(["val h = Holder(Keeper([]))", "h.keeper = $source"], "h.keeper.log", "h.keeper")
+    if (link == "holder-constructor") return FuzzRsLink(["val h = Holder($source)"], "h.keeper.log", "h.keeper")
+    if (link == "keeper-element") return FuzzRsLink(["val ks: array<Keeper> = [Keeper([])]", "ks[0] = $source"], "ks[0].log",
+        "ks[0]")
+    FuzzRsLink(["val km: Map<string, Keeper> = Map()", "km.set(\"k\", $source)", "val held = km.get(\"k\") ?? Keeper([])"],
+        "held.log", "held")
+}
+
+/** The store lines through `link` and how many elements they add. */
+class FuzzRsStore(val lines: array<string>, val added: int)
+
+fun fuzzRsStore(var r: Prng, store: string, link: FuzzRsLink, step: int): FuzzRsStore {
+    val view = link.view
+    if (store == "method") return FuzzRsStore(["${link.keeper}.keep(${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "extension") return FuzzRsStore(["${link.keeper}.keepBy(${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "helper") return FuzzRsStore(["putInto($view, ${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "lambda") return FuzzRsStore(["val put$step = { s: string -> $view.append(s) }",
+        "put$step(${fuzzRsValue(r, step, false)})"], 1)
+    if (store == "element") return FuzzRsStore(["$view[0] = ${fuzzRsValue(r, step, false)}"], 0)
+    if (store == "for") {
+        val count = r.range(1, 3)
+        return FuzzRsStore(["for (i in 0 until $count) $view.append(${fuzzRsValue(r, step, true)})"], count)
+    }
+    if (store == "while") {
+        val count = r.range(1, 3)
+        return FuzzRsStore(["var i = 0", "while (i < $count) {", "    $view.append(${fuzzRsValue(r, step, true)})",
+            "    i += 1", "}"], count)
+    }
+    FuzzRsStore(["$view.append(${fuzzRsValue(r, step, false)})"], 1)
+}
+
+/** A store form the link can take (method forms need a Keeper; `while` declares `i`, so once per case). */
+fun fuzzRsPickStore(var r: Prng, link: FuzzRsLink, used: array<string>): string {
+    while (true) {
+        val store = r.pick(FUZZ_RS_STORES)
+        val needsKeeper = store == "method" || store == "extension"
+        val once = (store == "while" || store == "for") && (fuzzRsHas(used, "while") || fuzzRsHas(used, "for"))
+        if (!(needsKeeper && link.keeper == "") && !once) return store
+    }
+    "append"
+}
+
+/** One case: `kind` is "escape" (the outer value linked, then stores), "control" (a region-made value linked, the
+ *  same stores) or "read" (the outer value linked, only read). The linked array starts with one element. */
+fun fuzzRsCase(var r: Prng, kind: string): FuzzRsCase {
+    val keeperLink = r.chance(0.2)
+    val link = if (keeperLink) r.pick(FUZZ_RS_KEEPER_LINKS) else r.pick(FUZZ_RS_ARRAY_LINKS)
+    val outer = kind != "control"
+    val lines: array<string> = []
+    var source = ""
+    if (keeperLink) {
+        if (!outer) lines.append("val innerK = Keeper([\"i\" + \"j\"])")
+        source = if (outer) "outerK" else "innerK"
+    } else {
+        if (!outer) lines.append("val inner: array<string> = [\"i\" + \"j\"]")
+        source = if (outer) "outer" else "inner"
+    }
+    val made = if (keeperLink) fuzzRsKeeperLink(link, source) else fuzzRsArrayLink(link, source)
+    for (line in made.lines) lines.append(line)
+    var size = 1
+    val stores: array<string> = []
+    if (kind != "read") {
+        val count = r.range(1, 2)
+        for (step in 0 until count) {
+            val store = fuzzRsPickStore(r, made, stores)
+            stores.append(store)
+            val emitted = fuzzRsStore(r, store, made, step)
+            for (line in emitted.lines) lines.append(line)
+            size = size + emitted.added
+        }
+    }
+    lines.append("${made.view}.size")
+    FuzzRsCase(lines, size, link, if (stores.size == 0) "read" else textJoin(stores, "+"), kind == "escape")
+}
+
+/** A program of cases, case k in `case<k>` with its region; `first`/`last` are each case's lines. */
+class FuzzRsProgram(val text: string, val first: array<int>, val last: array<int>)
+
+fun fuzzRsProgram(cases: array<FuzzRsCase>): FuzzRsProgram {
+    val lines: array<string> = []
+    for (line in FUZZ_RS_PRELUDE) lines.append(line)
+    val first: array<int> = []
+    val last: array<int> = []
+    var calls: array<string> = []
+    for (index in 0 until cases.size) {
+        first.append(lines.size + 1)
+        lines.append("fun case$index(): void {")
+        lines.append("    val outer: array<string> = [\"o\"]")
+        lines.append("    val outerK = Keeper([\"o\"])")
+        lines.append("    val n = region {")
+        for (line in cases[index].lines) lines.append("        $line")
+        lines.append("    }")
+        lines.append("    println(\"c$index=\${n} \${outer.size} \${outerK.log.size}\")")
+        lines.append("}")
+        last.append(lines.size)
+        calls.append("    case$index()")
+    }
+    lines.append("")
+    lines.append("@export(\"run\")")
+    lines.append("fun run(): int {")
+    for (call in calls) lines.append(call)
+    lines.append("    0")
+    lines.append("}")
+    lines.append("")
+    lines.append("fun main: int = run()")
+    FuzzRsProgram(textJoin(lines, "\n") + "\n", first, last)
+}
+
+/** What the controls must print: each case's size, and the outer values untouched (one element each). */
+fun fuzzRsExpected(cases: array<FuzzRsCase>): string {
+    var text = ""
+    for (index in 0 until cases.size) text = text + "c$index=${cases[index].size} 1 1\n"
+    text
+}
+
+/** Whether `errors` has a diagnostic located in `file` (a name in the build directory) between lines `first` and `last`. */
+fun fuzzRsRefusedAt(errors: string, file: string, first: int, last: int): bool {
+    var located = false
+    for (line in errors.split("\n")) {
+        if (line.startsWith("error")) located = true
+        if (line.startsWith("warning") || line.startsWith("hint")) located = false
+        val at = line.indexOf("/$file:")
+        if (located && line.trim().startsWith("-->") && at >= 0) {
+            val rest = line.slice(at + file.size + 2, line.size)
+            val colon = rest.indexOf(":")
+            val number = (if (colon >= 0) rest.slice(0, colon) else rest).parseInt() ?? 0
+            if (number >= first && number <= last) return true
+        }
+    }
+    false
+}
+
+fun fuzzRsName(item: FuzzRsCase): string = "${item.link}/${item.store}"
+
+/** One seed: `count` escapes, and as many controls and reads in one program. "" when every escape is refused by a
+ *  diagnostic in its lines and every control builds and prints its sizes in all four modes. */
+fun fuzzRunRegionStores(runner: FuzzRunner, seed: int, count: int, keep: bool): string {
+    val r = prngSeeded(seed)
+    val directory = "build/fuzz-abla/region-stores-$seed"
+    Path("${runner.root}/$directory").createDirectories()
+    val escapes: array<FuzzRsCase> = []
+    val controls: array<FuzzRsCase> = []
+    for (index in 0 until count) {
+        escapes.append(fuzzRsCase(r, "escape"))
+        controls.append(fuzzRsCase(r, if (r.chance(0.25)) "read" else "control"))
+    }
+    val faults: array<string> = []
+    // the escapes in one program, built once: a case with no diagnostic in its lines is built alone
+    val merged = fuzzRsProgram(escapes)
+    val together = "$directory/escapes"
+    Path("${runner.root}/$together").createDirectories()
+    Path("${runner.root}/$together/program.ab").writeText(merged.text)
+    val job = fuzzNativeJob(runner, "${runner.root}/$together/program.ab", "${runner.root}/$together/fast", true, "")
+    runner.runJobs([job])
+    val errors = fuzzReadText("${runner.root}/$together/fast.build.err")
+    val alone: array<int> = []
+    for (index in 0 until escapes.size) {
+        if (!fuzzRsRefusedAt(errors, "program.ab", merged.first[index], merged.last[index])) alone.append(index)
+    }
+    if (alone.size > 0) {
+        val jobs: array<FuzzJob> = []
+        val programs: array<FuzzRsProgram> = []
+        for (index in alone) {
+            val relative = "$directory/escape$index"
+            Path("${runner.root}/$relative").createDirectories()
+            val single = fuzzRsProgram([escapes[index]])
+            programs.append(single)
+            Path("${runner.root}/$relative/program.ab").writeText(single.text)
+            jobs.append(fuzzNativeJob(runner, "${runner.root}/$relative/program.ab", "${runner.root}/$relative/fast", true, ""))
+        }
+        runner.runJobs(jobs)
+        for (at in 0 until alone.size) {
+            val index = alone[at]
+            val relative = "$directory/escape$index"
+            val result = fuzzNativeResult("fast", jobs[at], "${runner.root}/$relative/fast")
+            val known = if (fuzzRsHas(FUZZ_RS_KNOWN, escapes[index].link)) " (X8 form)" else " (new form)"
+            val name = fuzzRsName(escapes[index])
+            if (result.built) {
+                faults.append("escape $name$known accepted, printed ${fuzzQuote(result.output)} (status ${result.status}), $relative")
+            } else if (!fuzzRsRefusedAt(fuzzReadText("${runner.root}/$relative/fast.build.err"), "program.ab", programs[at].first[0], programs[at].last[0])) {
+                faults.append("escape $name refused by no diagnostic in its lines: ${textJoin(result.errors, " | ")}, $relative")
+            }
+        }
+    }
+    // the controls and reads: one program, every mode builds it and prints the sizes
+    val program = fuzzRsProgram(controls)
+    val relative = "$directory/controls"
+    Path("${runner.root}/$relative").createDirectories()
+    Path("${runner.root}/$relative/program.ab").writeText(program.text)
+    val expected = fuzzRsExpected(controls)
+    for (result in runner.modesOf(relative, "$relative/program.ab", "", true)) {
+        if (!result.built) {
+            val names: array<string> = []
+            val errorsText = fuzzStoreErrors("${runner.root}/$relative", result)
+            for (index in 0 until controls.size) {
+                if (fuzzRsRefusedAt(errorsText, "program.ab", program.first[index], program.last[index])) names.append(fuzzRsName(controls[index]))
+            }
+            faults.append("${result.mode}: refused a control (${textJoin(names, ", ")}): ${textJoin(result.errors, " | ")}, $relative")
+        } else if (result.status != 0 || result.output != expected) {
+            faults.append("${result.mode}: controls printed ${fuzzQuote(result.output)} (status ${result.status}), not ${fuzzQuote(expected)}, $relative")
+        }
+    }
+    if (faults.size > 0) {
+        val shown: array<string> = []
+        for (fault in faults) {
+            if (shown.size < 12) shown.append(fault)
+        }
+        return "region stores seed $seed (${faults.size} faults): " + textJoin(shown, "; ")
+    }
+    if (!keep) Path("${runner.root}/$directory").removeTree()
+    ""
+}
+
+fun fuzzRsHas(names: array<string>, name: string): bool {
+    for (each in names) {
+        if (each == name) return true
+    }
+    false
+}

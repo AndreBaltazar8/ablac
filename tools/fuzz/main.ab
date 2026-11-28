@@ -19,6 +19,8 @@
 //   tools/fuzz/run --seeds ... --subparser-graphs   subparser-built calls: no cache, cached phases, a provider edit
 //   tools/fuzz/run --seeds ... --cross-target-tiers one Wasm child built at compile time under interp, jit and auto
 //   tools/fuzz/run --seeds ... --integer-stores     an int stored into a narrower integer: refused or exact, in every site
+//   tools/fuzz/run --seeds ... --region-stores      an outer value linked into a fresh region object, then a store through it: refused
+//   tools/fuzz/run --seeds ... --runtime-seals      calls and references into the runtime's own functions from outside the stdlib: refused
 //   tools/fuzz/run --seeds ... --compile-time-tiers the same checks behind `#` in interp, jit and the default tier
 //   tools/fuzz/run --seeds ... --strict-flat        a module graph after fix-imports: flat and --strict-imports agree
 //   tools/fuzz/run --regex --seeds ... [--cases 2000]  abla/regex against the independent oracle (regex_oracle.ab)
@@ -47,6 +49,8 @@ import "./oracle.ab"
 import "./graphs.ab"
 import "./gen_regex.ab"
 import "./stores.ab"
+import "./regionstores.ab"
+import "./seals.ab"
 import "./strictflat.ab"
 import "./campaigns.ab"
 import "./gen_libc.ab"
@@ -80,6 +84,8 @@ class FuzzOptions(
     var regexCases: int,
     var regexCorpus: string,
     var integerStores: bool,
+    var regionStores: bool,
+    var runtimeSeals: bool,
     var compileTimeTiers: bool,
     var strictFlat: bool,
     var libc: bool,
@@ -122,7 +128,7 @@ fun fuzzSeedRange(text: string, var into: array<int>): void {
 }
 
 fun fuzzOptions(root: string): FuzzOptions {
-    val options = FuzzOptions([], 24, "$root/build/ablac", 120, "", false, "", false, false, false, false, false, "", false, false, false, false, false, false, false, false, false, false, 2000, "", false, false, false, false, "", "unknown", false, "", "", "", "")
+    val options = FuzzOptions([], 24, "$root/build/ablac", 120, "", false, "", false, false, false, false, false, "", false, false, false, false, false, false, false, false, false, false, 2000, "", false, false, false, false, false, false, "", "unknown", false, "", "", "", "")
     var seedText = "1"
     var index = 0
     val count = processArgumentCount()
@@ -192,6 +198,10 @@ fun fuzzOptions(root: string): FuzzOptions {
                 options.crossTargetTiers = true
             } else if (argument == "--integer-stores") {
                 options.integerStores = true
+            } else if (argument == "--runtime-seals") {
+                options.runtimeSeals = true
+            } else if (argument == "--region-stores") {
+                options.regionStores = true
             } else if (argument == "--compile-time-tiers") {
                 options.compileTimeTiers = true
             } else if (argument == "--libc") {
@@ -229,7 +239,7 @@ fun fuzzOptions(root: string): FuzzOptions {
     }
     var campaigns = 0
     for (on in [options.sharedGlobals, options.moduleGraphs, options.subparserGraphs, options.crossTargetTiers,
-        options.hostedTasks, options.checkRefusals, options.checkHostless, options.integerStores, options.compileTimeTiers,
+        options.hostedTasks, options.checkRefusals, options.checkHostless, options.integerStores, options.regionStores, options.runtimeSeals, options.compileTimeTiers,
         options.strictFlat, options.libc]) {
         if (on) campaigns = campaigns + 1
     }
@@ -553,7 +563,8 @@ fun fuzzRecordEnd(var record: FuzzRecord, status: int): int {
 /** The seed campaign the options select, as the record names it. */
 fun fuzzCampaignName(options: FuzzOptions): string =
     if (options.moduleGraphs) "module-graphs" else if (options.subparserGraphs) "subparser-graphs"
-    else if (options.crossTargetTiers) "cross-target-tiers" else if (options.integerStores) "integer-stores"
+    else if (options.crossTargetTiers) "cross-target-tiers" else if (options.integerStores) "integer-stores" else if (options.regionStores) "region-stores"
+    else if (options.runtimeSeals) "runtime-seals"
     else if (options.compileTimeTiers) "compile-time-tiers" else if (options.strictFlat) "strict-flat"
     else if (options.sharedGlobals) "shared-globals" else if (options.regex) "regex"
     else if (options.hostedTasks) "hosted-tasks" else if (options.libc) "libc"
@@ -675,17 +686,23 @@ fun main: int {
         }
         return fuzzRecordEnd(record, if (failed == 0) 0 else 1)
     }
-    if (options.integerStores || options.compileTimeTiers || options.strictFlat) {
+    if (options.integerStores || options.regionStores || options.runtimeSeals || options.compileTimeTiers || options.strictFlat) {
         var failed = 0
         for (seed in options.seeds) {
             var found = ""
             if (options.integerStores) found = fuzzRunStores(runner, seed, options.keep)
+            else if (options.regionStores) found = fuzzRunRegionStores(runner, seed, options.checks, options.keep)
+            else if (options.runtimeSeals) found = fuzzRunRuntimeSeals(runner, seed, options.checks, options.keep)
             else if (options.compileTimeTiers) found = fuzzRunTiers(runner, options, fuzzPrelude(root), seed)
             else found = fuzzRunStrictFlat(runner, seed, options.keep)
             fuzzRecordNote(record.seed(seed, found == ""))
             if (found != "") {
                 failed = failed + 1
                 println(found)
+            } else if (options.runtimeSeals) {
+                println("runtime seals seed $seed: ${options.checks} uses of the runtime refused at their sites, ${options.checks} controls agree in all four modes")
+            } else if (options.regionStores) {
+                println("region stores seed $seed: ${options.checks} escapes refused at their stores, ${options.checks} controls agree in all four modes")
             } else if (options.integerStores) {
                 println("integer stores seed $seed: every site of every class is refused or keeps the exact value, in all four modes")
             } else if (options.compileTimeTiers) {
