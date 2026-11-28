@@ -2989,8 +2989,35 @@ trusted fun __ablaRuntimeHostSetSlot(entry: int, slot: int): void {
 trusted fun __ablaRuntimePlatformMemoryReset(checkpoint: int): void {
     while (__ablaRuntimeHostRegistryLast() != checkpoint) {
         if (__ablaRuntimeHostRegistrySlots == 0) ablaRuntimeTrap()
-        __ablaRuntimePlatformFree(__ablaRuntimeHostRegistryLast())
+        if (__ablaRuntimeHostResetPoison) __ablaRuntimeHostQuarantine(__ablaRuntimeHostRegistryLast())
+        else __ablaRuntimePlatformFree(__ablaRuntimeHostRegistryLast())
     }
+}
+
+// ABLA_MEMORY_RESET_POISON=1 (a debugging aid, docs/debugging.md): a reset poisons what it frees and never reuses it, so a
+// value older than the checkpoint that still points into it reads the poison word instead of whatever a later
+// allocation put there.
+var __ablaRuntimeHostResetPoison: bool = __ablaRuntimeHostResetPoisonConfigured()
+
+/// Whether ABLA_MEMORY_RESET_POISON is "1".
+trusted fun __ablaRuntimeHostResetPoisonConfigured(): bool {
+    val value = ablaRuntimePointerAddress(__ablaRuntimeHostGetenv(ablaRuntimePointerFromAddress(
+        __ablaRuntimeWord0("ABLA_MEMORY_RESET_POISON")
+    )))
+    value != 0 && ablaRuntimeLoadU8(value) == 49 && ablaRuntimeLoadU8(value + 1) == 0
+}
+
+/// Takes a tracked allocation out of the registry and the live bytes as a free does, but poisons it and keeps its block.
+trusted fun __ablaRuntimeHostQuarantine(address: int): void {
+    val mutex = __ablaRuntimeHostHeapLock()
+    val size = ablaRuntimeLoadI64(address - 16)
+    val slot = ablaRuntimeLoadI64(address - 8) >>> 6
+    if (slot >= __ablaRuntimeHostRegistrySlots ||
+        (ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8) & -16) != address) ablaRuntimeTrap()
+    __ablaRuntimeHostUnregister(slot)
+    __ablaRuntimeHostHeapPoison(address, size)
+    __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes - size
+    __ablaRuntimeHostHeapUnlock(mutex)
 }
 
 /// Returns the current live tracked payload bytes.

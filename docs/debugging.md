@@ -432,6 +432,18 @@ inside the code that filled it.
 ABLA_GC_POISON=1 ABLA_GC_GROWTH=1048576 build/app
 ```
 
+### Reset poison: `ABLA_MEMORY_RESET_POISON=1`
+
+A memory reset (trusted code's `memoryReset`, and the compiler's own: one per function emitted, one per object partition)
+frees every allocation made after its checkpoint. `ABLA_MEMORY_RESET_POISON=1` poisons those allocations instead and
+never reuses them, so a value older than the checkpoint that still points into one, such as a cache filled lazily
+inside it, reads `0xDB` bytes at its next use instead of what a later allocation put there. Memory grows by everything
+the resets would have freed, so it is for one build or one run. The program reads the variable once at startup.
+
+```sh
+ABLA_MEMORY_RESET_POISON=1 build/ablac build --project tests/cases/kernel-cuda --emit object -o /tmp/k.o
+```
+
 ## valgrind, rr, perf and heaptrack (Linux)
 
 ### Valgrind
