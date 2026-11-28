@@ -104,3 +104,12 @@ bit 2. It joins each run of parked and free blocks, and rebuilds the class lists
 
 B was tried first, and it did not help (above). A comes next, after the churn count shows the re-split share is real.
 C only if the list walk itself must go.
+
+### A per-thread cache in front of the heap lock: did not help
+
+A thread-local free list per small class (32 blocks, 128 KiB a thread, refilled 8 at a time, flushed on overflow and at
+thread end) to skip the uncontended `lock cmpxchg` and `lock decq` per malloc and free made a cold, threaded JSON build
+with the static compiler 1.2% worse in instructions (11.46 to 11.60 G, 3 runs, pinned) and 2.8% in cycles: LLVM frees
+many blocks on threads other than the ones that allocated them, so every cache fills and flushes too often to pay for
+its lookup and upkeep. Binary-trees is single-threaded and never takes the lock. The patch is archived
+(~/archive/ablac-tcache-80); do not retry it in this form.
