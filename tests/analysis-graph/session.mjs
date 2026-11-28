@@ -37,6 +37,7 @@ class Session {
         assert.equal(init.protocolVersion, 1);
         assert.ok(init.capabilities.includes('module-graph-analysis-v1'));
         assert.equal(init.capabilities.includes('stable-declaration-ids-v1'), this.mode === 'graph-v2');
+        this.initialized = init;
         return this;
     }
     async rpc(method, params) {
@@ -272,6 +273,100 @@ async function diskRevision() {
     const source = fs.readFileSync(path.join(p, 'main.ab'), 'utf8');
     result = (await s.rpc('refactor/validate', { baseRevision: current.revision, edits: [{ uri: uri(path.join(p, 'main.ab')), start: 0, end: bytes(source), newText: 'val pending = #42\nfun main: int = pending\n' }], invariants: ['no-new-errors'] })).result;
     assert.ok(!result.valid && result.reason.includes('incomplete'), JSON.stringify(result));
+    await s.close();
+}
+
+// query/supertypes, query/subtypes and query/implementations (analysis-hierarchy-v1): the relationships sema sees, across modules and
+// import aliases, with `extend T : I` and extension functions, not a reading of the class header.
+async function hierarchy(mode) {
+    const shapes = [
+        'interface Shape {',
+        '    fun area(): int',
+        '}',
+        'interface Named {',
+        '    fun label(): string',
+        '}',
+        'class Square(val side: int) : Shape {',
+        '    fun area(): int = side * side',
+        '}',
+        'class Box<T>(val item: T)',
+        'extend Square : Named',
+        '',
+    ].join('\n');
+    const main = [
+        'import "shapes.ab" as geo',
+        'import "ext.ab"',
+        '',
+        'interface Solid : geo.Shape {',
+        '    fun volume(): int',
+        '}',
+        '',
+        'class Cube(val side: int) : Solid {',
+        '    fun area(): int = 6 * side * side',
+        '    fun volume(): int = side * side * side',
+        '}',
+        '',
+        'class Crate(val side: int) : Solid {',
+        '    fun area(): int = 0',
+        '    fun volume(): int = geo.Box<int>(side).item',
+        '}',
+        '',
+        'fun main: int = geo.Square(2).area() + Cube(1).volume() + Crate(1).volume() + geo.Square(1).label().size',
+        '',
+    ].join('\n');
+    // The extend's member, as an extension function in a third module that imports the types without an alias.
+    const ext = ['import "shapes.ab"', '', 'fun Square.label(): string = "square"', ''].join('\n');
+    const p = fixture(`hierarchy-${mode}`, { 'main.ab': main, 'shapes.ab': shapes, 'ext.ab': ext });
+    const s = await start(p, { mode });
+    const init = s.initialized;
+    assert.ok(init.capabilities.includes('analysis-hierarchy-v1'));
+    const a = await s.analyze();
+    const main_ = doc(a, path.join(p, 'main.ab'));
+    const shapes_ = doc(a, path.join(p, 'shapes.ab'));
+    const symbol = (d, name, kind, container) => d.symbols.find((x) => x.name === name && (!kind || x.kind === kind) &&
+        (container === undefined || x.containerId === container));
+    const shape = symbol(shapes_, 'Shape', 'interface');
+    const named = symbol(shapes_, 'Named', 'interface');
+    const square = symbol(shapes_, 'Square', 'class');
+    const solid = symbol(main_, 'Solid', 'interface');
+    const cube = symbol(main_, 'Cube', 'class');
+    const crate = symbol(main_, 'Crate', 'class');
+    for (const x of [shape, named, square, solid, cube, crate]) assert.ok(x, 'a declaration the fixture needs');
+    const at = (d, x) => ({ uri: d.uri, offset: x.selectionRange.start });
+    const names = async (method, d, x) => (await s.rpc(method, at(d, x))).result.value.map((y) => y.name).sort();
+    assert.deepEqual(await names('query/supertypes', shapes_, square), ['Named', 'Shape'], 'a class conforms through its header and an extend');
+    assert.deepEqual(await names('query/supertypes', main_, solid), ['Shape'], 'an interface extends one through an import alias');
+    assert.deepEqual(await names('query/supertypes', main_, cube), ['Solid'], 'a conformance in the same module');
+    assert.deepEqual(await names('query/subtypes', shapes_, shape), ['Solid', 'Square'], 'the direct subtypes, in both modules');
+    assert.deepEqual(await names('query/subtypes', main_, solid), ['Crate', 'Cube']);
+    assert.deepEqual(await names('query/subtypes', shapes_, named), ['Square'], 'an extend makes a subtype');
+    assert.deepEqual(await names('query/implementations', shapes_, shape), ['Crate', 'Cube', 'Solid', 'Square'], 'every type below, transitively');
+    // a member's implementations: the members of its name below its owner, and an extension function of an extended type
+    const area = symbol(shapes_, 'area', 'function', shape.id);
+    const areas = (await s.rpc('query/implementations', at(shapes_, area))).result.value;
+    assert.deepEqual(areas.map((y) => y.containerId).sort(), [cube.id, crate.id, square.id].sort());
+    const label = symbol(shapes_, 'label', 'function', named.id);
+    const labels = (await s.rpc('query/implementations', at(shapes_, label))).result.value;
+    assert.equal(labels.length, 1);
+    assert.equal(labels[0].uri, doc(a, path.join(p, 'ext.ab')).uri, 'the extension function in the third module');
+    // a type argument is not a supertype, and a function has no subtypes
+    assert.deepEqual(await names('query/supertypes', shapes_, symbol(shapes_, 'Box', 'class')), []);
+    const mainFunction = symbol(main_, 'main', 'function');
+    assert.deepEqual(await names('query/subtypes', main_, mainFunction), []);
+    // from a use: the class named in another module's header
+    const use = occurrence(main_, 'Solid').find((o) => o.range.start !== solid.selectionRange.start);
+    assert.deepEqual((await s.rpc('query/subtypes', { uri: main_.uri, offset: use.range.start })).result.value.map((y) => y.name).sort(), ['Crate', 'Cube']);
+    // a body edit replays without sema and keeps the relationships
+    await s.rpc('document/open', { uri: main_.uri, version: 1, text: main.replace('fun area(): int = 0', 'fun area(): int = 1') });
+    await s.analyze();
+    assert.deepEqual(await names('query/subtypes', main_, solid), ['Crate', 'Cube']);
+    // a header edit is seen
+    const edited = main.replace('class Crate(val side: int) : Solid {', 'class Crate(val side: int) {');
+    await s.rpc('document/open', { uri: main_.uri, version: 2, text: edited });
+    const b = await s.analyze();
+    const solid2 = symbol(doc(b, path.join(p, 'main.ab')), 'Solid', 'interface');
+    assert.deepEqual((await s.rpc('query/subtypes', { uri: main_.uri, offset: solid2.selectionRange.start })).result.value.map((y) => y.name), ['Cube']);
+    for (const offset of [-1, 1.5]) assert.equal(code(await s.rpc('query/subtypes', { uri: main_.uri, offset })), 'invalid_params');
     await s.close();
 }
 
@@ -2076,7 +2171,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { unchanged_inputs: unchangedInputs, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
+const tests = { unchanged_inputs: unchangedInputs, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

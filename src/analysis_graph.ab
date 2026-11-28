@@ -1983,6 +1983,9 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         if (this.graphJsonConstruction && !project.written.diagnostics.contains("error[") && semanticDiagnostics == "") {
             unusedImports = "$unusedImports${bootstrapJsonConstructionWarnings()}"
         }
+        val supertypesOf: Map<string, array<string>> = Map()
+        val subtypesOf: Map<string, array<string>> = Map()
+        val extensionsOf: Map<string, array<string>> = Map()
         val occurrenceIndex = bootstrapAnalysisOccurrenceIndex(analyzed.parsed.declarations,
             semantic, builtinIds)
         bootstrapAnalysisSampleMemory("occurrence index")
@@ -1995,6 +1998,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
                 document.parsed, analyzed.parsed.declarations, semantic, aliases, true,
                 occurrenceIndex, document.hostSource)
             sets.set(bootstrapAnalysisGraphPath(document.document.uri), set)
+            if (document.hostSource == "") bootstrapAnalysisGraphHierarchyAdd(supertypesOf, subtypesOf, extensionsOf,
+                document.document.text, document.parsed, set)
             val diagnostics = bootstrapAnalysisGraphDiagnostics(document, project, semanticDiagnostics, unusedImports,
                 if (this.idiomSource(document.document.path, stdlib)) set else null, mappedProvider)
             val imports = bootstrapAnalysisGraphImportsOf(project, document.document.path)
@@ -2010,6 +2015,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
                 document.exported, jsonNull(), diagnostics, imports
             ))
         }
+        bootstrapAnalysisGraphExtends(analyzed.parsed.declarations, aliases, supertypesOf, subtypesOf)
+        this.graphHierarchy = BootstrapAnalysisGraphHierarchy(supertypesOf, subtypesOf, extensionsOf)
     } else {
         for (document in documents) {
             if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
@@ -2037,6 +2044,197 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     if (this.graphStableIds) this.graphRememberGeneration(BootstrapAnalysisGraphGeneration(
         "${this.revision}", fingerprints, fingerprintUris))
     return result
+}
+
+// The type relationships of the last full analysis, by stable id (query/supertypes, query/subtypes, query/implementations).
+// Built from the whole program's declarations after sema: a class's or interface's `: I, J`, and `extend C : I`, each name
+// resolved to the declaration the program has under it (module prefixes make it unique), and each type's extension
+// functions. A body-only edit replays without sema and keeps these, as no header changed.
+class BootstrapAnalysisGraphHierarchy(
+    val supertypes: Map<string, array<string>>,
+    val subtypes: Map<string, array<string>>,
+    val extensions: Map<string, array<string>>
+)
+
+// A type as a conformance or extension names it, without its type arguments: `Box<T>` is `Box`.
+fun bootstrapAnalysisGraphTypeBase(name: string): string {
+    var end = 0
+    while (end < name.size && name[end] != 60 && name[end] != 40 && name[end] != 63) end = end + 1
+    name.slice(0, end)
+}
+
+fun bootstrapAnalysisGraphAppendOnce(var map: Map<string, array<string>>, key: string, value: string): void {
+    // A map lends its values: the list is rebuilt, not appended to in place.
+    val next: array<string> = []
+    val known = map.get(key)
+    if (known != null) for (existing in known) {
+        if (existing == value) return
+        next.append(existing)
+    }
+    next.append(value)
+    map.set(key, next)
+    return
+}
+
+fun bootstrapAnalysisGraphCopied(values: array<string>?): array<string> {
+    val copy: array<string> = []
+    if (values != null) for (value in values) copy.append(value)
+    copy
+}
+
+// A type name's last part: `geo.Shape` is `Shape`.
+fun bootstrapAnalysisGraphLastName(name: string): string {
+    val base = bootstrapAnalysisGraphTypeBase(name)
+    var dot = base.size
+    while (dot > 0 && base[dot - 1] != 46) dot = dot - 1
+    base.slice(dot, base.size)
+}
+
+// The first occurrence at or after `begin` (occurrences are in source order).
+fun bootstrapAnalysisGraphFirstOccurrence(set: BootstrapAnalysisOccurrenceSet, begin: int): int {
+    var low = 0
+    var high = set.begins.size
+    while (low < high) {
+        val middle = low + (high - low) / 2
+        if (set.begins[middle] < begin) low = middle + 1 else high = middle
+    }
+    low
+}
+
+// Adds one document's relationships. Each name is resolved as the export resolves it (the occurrence's declaration id, through
+// imports and aliases): in a class's, interface's or extend's header (before its body), the occurrence of its own name is the
+// subtype and the occurrences of its conformances' names are the supertypes; in an extension function, the occurrence of the type
+// it extends is the owner. A type argument or a parameter's type that names no conformance is not a supertype.
+fun bootstrapAnalysisGraphHierarchyAdd(var supertypesOf: Map<string, array<string>>, var subtypesOf: Map<string, array<string>>,
+    var extensionsOf: Map<string, array<string>>, text: string, parsed: BootstrapParseResult, set: BootstrapAnalysisOccurrenceSet): void {
+    for (declaration in parsed.declarations) {
+        val kind = declaration.kind
+        // An extend's own name names the extend, not the class: bootstrapAnalysisGraphExtends resolves those.
+        val conforming = (kind == "class" || kind == "interface") && declaration.conformances.size > 0
+        val extension = kind == "fun" && declaration.extensionOwner != ""
+        if (conforming || extension) {
+            var limit = if (declaration.end < text.size) declaration.end else text.size
+            if (conforming) {
+                var brace = declaration.begin
+                while (brace < limit && text[brace] != 123) brace = brace + 1
+                limit = brace
+            }
+            val ownerName = if (extension) bootstrapAnalysisGraphLastName(declaration.extensionOwner) else declaration.name
+            val names: array<string> = []
+            for (conformance in declaration.conformances) names.append(bootstrapAnalysisGraphLastName(conformance))
+            var owner = ""
+            var own = ""
+            val supertypes: array<string> = []
+            var at = bootstrapAnalysisGraphFirstOccurrence(set, declaration.begin)
+            while (at < set.begins.size && set.ends[at] <= limit) {
+                val id = set.ids[at]
+                if (id != "") {
+                    val name = text.slice(set.begins[at], set.ends[at])
+                    if (owner == "" && name == ownerName) owner = id
+                    else if (extension && own == "" && name == declaration.name) own = id
+                    else if (conforming) {
+                        for (wanted in names) if (name == wanted) supertypes.append(id)
+                    }
+                }
+                if (extension && owner != "" && own != "") at = set.begins.size
+                else at = at + 1
+            }
+            if (owner != "") {
+                if (extension && own != "") bootstrapAnalysisGraphAppendOnce(extensionsOf, owner, own)
+                for (target in supertypes) {
+                    if (target != owner) {
+                        bootstrapAnalysisGraphAppendOnce(supertypesOf, owner, target)
+                        bootstrapAnalysisGraphAppendOnce(subtypesOf, target, owner)
+                    }
+                }
+            }
+        }
+    }
+    return
+}
+
+// The `extend T : I` relationships, from the whole program's declarations after the front end, where module prefixes make each
+// type's name unique: the extended class and each interface by that name, as stable ids (through the export's aliases).
+fun bootstrapAnalysisGraphExtends(declarations: array<BootstrapDeclaration>, aliases: Map<string, string>,
+    var supertypesOf: Map<string, array<string>>, var subtypesOf: Map<string, array<string>>): void {
+    val types: Map<string, string> = Map()
+    for (declaration in declarations) {
+        if (declaration.kind == "class" || declaration.kind == "interface" || declaration.kind == "enum") {
+            val id = aliases.get(bootstrapAnalysisDeclarationId(declaration))
+            // A generic's instances are declarations of their own with no alias: the written one is the type.
+            if (id != null && !types.has(declaration.name)) types.set(declaration.name, id)
+        }
+    }
+    for (declaration in declarations) {
+        if (declaration.kind == "extend") {
+            val owner = types.get(bootstrapAnalysisGraphTypeBase(declaration.name))
+            if (owner != null) for (conformance in declaration.conformances) {
+                val target = types.get(bootstrapAnalysisGraphTypeBase(conformance))
+                if (target != null && target != owner) {
+                    bootstrapAnalysisGraphAppendOnce(supertypesOf, owner, target)
+                    bootstrapAnalysisGraphAppendOnce(subtypesOf, target, owner)
+                }
+            }
+        }
+    }
+    return
+}
+
+// Every type below `id`, nearest first, each once.
+fun bootstrapAnalysisGraphAllSubtypes(hierarchy: BootstrapAnalysisGraphHierarchy, id: string): array<string> {
+    val found: array<string> = []
+    val queue: array<string> = [id]
+    var next = 0
+    while (next < queue.size) {
+        val below = hierarchy.subtypes.get(queue[next])
+        next = next + 1
+        if (below != null) for (subtype in below) {
+            var seen = subtype == id
+            for (known in found) if (known == subtype) seen = true
+            if (!seen) {
+                found.append(subtype)
+                queue.append(subtype)
+            }
+        }
+    }
+    found
+}
+
+// The answer of a hierarchy query for the declaration `identity` names: symbols of the analysed documents only.
+fun bootstrapAnalysisGraphHierarchyValue(index: BootstrapAnalysisGraphQueryIndex, hierarchy: BootstrapAnalysisGraphHierarchy,
+    method: string, identity: string): Json {
+    val symbol = index.symbols.get(identity)
+    val values: array<Json> = []
+    if (symbol == null) return jsonArray(values)
+    val kind = symbol.getString("kind")
+    val type = kind == "class" || kind == "interface" || kind == "enum"
+    var ids: array<string> = []
+    if (method == "query/supertypes") {
+        if (type) ids = bootstrapAnalysisGraphCopied(hierarchy.supertypes.get(identity))
+    } else if (method == "query/subtypes") {
+        if (type) ids = bootstrapAnalysisGraphCopied(hierarchy.subtypes.get(identity))
+    } else if (type) {
+        ids = bootstrapAnalysisGraphAllSubtypes(hierarchy, identity)
+    } else if (kind == "function" && symbol.has("containerId")) {
+        // A member's implementations: the members of that name in every type below its owner, and their extension functions.
+        val name = symbol.getString("name")
+        for (subtype in bootstrapAnalysisGraphAllSubtypes(hierarchy, symbol.getString("containerId"))) {
+            for (candidate in index.symbols.values()) {
+                if (candidate.getString("kind") == "function" && candidate.has("containerId") &&
+                    candidate.getString("containerId") == subtype && candidate.getString("name") == name) ids.append(candidate.getString("id"))
+            }
+            val extended = hierarchy.extensions.get(subtype)
+            if (extended != null) for (extension in extended) {
+                val found = index.symbols.get(extension)
+                if (found != null && found.getString("name") == name) ids.append(extension)
+            }
+        }
+    }
+    for (found in ids) {
+        val target = index.symbols.get(found)
+        if (target != null) values.append(index.withDocumentation(target))
+    }
+    jsonArray(values)
 }
 
 // One immutable export/index generation per service. Replacing it releases all
@@ -2219,7 +2417,10 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
     val identity = if (found >= 0) occurrences.ids[found] else ""
     val symbol = index.symbols.get(identity)
     var value = jsonNull()
-    if (method == "query/definition") {
+    if (method == "query/supertypes" || method == "query/subtypes" || method == "query/implementations") {
+        val hierarchy = this.graphHierarchy
+        value = if (hierarchy == null) jsonArray([]) else bootstrapAnalysisGraphHierarchyValue(index, hierarchy, method, identity)
+    } else if (method == "query/definition") {
         if (symbol != null) value = index.withDocumentation(symbol)
     } else if (method == "query/hover") {
         if (found >= 0) value = $json {

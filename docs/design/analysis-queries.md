@@ -15,6 +15,20 @@ The JSON-lines schema-1 envelope is unchanged. New methods:
 | `query/definition` | The declaration's existing symbol record, or null |
 | `query/hover` | `{range, type, symbol}` at an identifier, or null |
 | `query/references` | `{uri, range}` locations, including the declaration |
+| `query/supertypes` | Symbol records of a class's or interface's direct supertypes |
+| `query/subtypes` | Symbol records of the classes and interfaces directly below one |
+| `query/implementations` | For a class or interface, every type below it; for a member, the members of its name in those types and their extension functions |
+
+The three hierarchy queries (capability `analysis-hierarchy-v1`) answer from names
+the compiler resolved, never from a match of spellings: a class's or interface's
+`: I, J` by the declarations its header's names resolve to (across modules and
+import aliases, as the occurrences name them), an `extend T : I` by the
+whole program's declarations after the front end (where module prefixes make each
+type's name unique), and each type's extension functions by the type their
+receiver names. A type argument or a parameter's type is not a supertype. Only symbols of the analysed
+documents are returned (a supertype in the standard library is left out). The
+relationships are those of the last full analysis: an edit that replays only a
+body keeps them, as no header changed.
 
 Parameters are a local absolute file `uri`, a nonnegative integer UTF-8 byte
 `offset`, and optionally the last observed `revision` string. Ranges are half
