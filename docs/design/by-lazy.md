@@ -28,7 +28,7 @@ keep an empty result: the design should say whether `by lazy` can express "don't
 
 ## The proposal, with the questions
 
-```abla
+```abla fragment
 val standardIndex: Map<string, array<string>> by lazy { bootstrapWalkStandardLibrary() }
 
 class HttpRequest(val method: string, ...) {
