@@ -4,7 +4,8 @@
 // - in executable memory from VirtualAlloc (as JIT'd code runs): a load from address 16;
 // - in the program's own code: a load from address 24;
 // - in executable memory that calls itself until the stack overflows, twice: arming again after the first puts the stack's
-//   guard page back, which Windows took away, so the second overflow is caught the same way.
+//   guard page back, which Windows took away, so the second overflow is caught the same way;
+// - the same two overflows on a worker thread, which arms its own target.
 // A fault is taken once: the target is disarmed by it, as the guard arms each call again.
 // Before each phase it writes "phase: <name>" to standard error, so a run stopped for hanging names the phase it hung in.
 import "abla/io"
@@ -103,6 +104,54 @@ trusted fun main: int {
         return 1
     }
     println("second overflow back with $second, signal $signalSeen")
+    faults(request, 0, 0)
+    eprintln("phase: worker overflow")
+    val worker = thread { workerOverflows() }
+    await worker
+}
+
+// The worker's fault target. The worker shares none of main's globals (a thread may not), so its info block holds the rest:
+// the faulting address at 16 (the runtime's), the signal at 24 and the jump buffer's address at 32.
+trusted fun onWorkerFault(signal: int, info: int): void {
+    store(info + 24, signal)
+    abla_longjmp(load(info + 32), 4)
+}
+
+// The two overflows again on a worker thread (`thread`): its target, its 64 KiB kept for the handler and the guard page put
+// back are its own, set by its own arming, and its stack is the one Windows gave it. The function that calls itself is
+// written to memory of its own, as main's is. 0 when both came back.
+trusted fun workerOverflows(): int {
+    val code = VirtualAlloc(0, 4096, 12288, 64)
+    val recursion = if (linuxArgument(0) == "arm64") [253, 123, 191, 169, 255, 255, 255, 151] else [232, 251, 255, 255, 255]
+    var at = 0
+    while (at < recursion.size) {
+        ablaUnsafeStoreU8(nativePointerFromAddress(code + at), recursion[at])
+        at += 1
+    }
+    FlushInstructionCache(GetCurrentProcess(), code, 64)
+    val storage = "0123456789abcdef".repeat(40)
+    val buffer = nativeStringAddress(storage)
+    val scratchStorage = "0123456789abcdef".repeat(8)
+    val info = nativeStringAddress(scratchStorage)
+    val request = info + 64
+    store(info + 32, buffer)
+    store(info + 24, 0)
+    faults(request, nativeFunctionAddress(onWorkerFault), info)
+    val first = abla_setjmp(buffer)
+    if (first == 0) {
+        println("not reached ${callNativeMain(code)}")
+        return 1
+    }
+    println("worker overflow back with $first, signal ${load(info + 24)}")
+    eprintln("phase: worker second overflow")
+    store(info + 24, 0)
+    faults(request, nativeFunctionAddress(onWorkerFault), info)
+    val second = abla_setjmp(buffer)
+    if (second == 0) {
+        println("not reached ${callNativeMain(code)}")
+        return 1
+    }
+    println("worker second overflow back with $second, signal ${load(info + 24)}")
     faults(request, 0, 0)
     0
 }

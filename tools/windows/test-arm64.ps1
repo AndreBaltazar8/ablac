@@ -98,7 +98,7 @@ if ((Invoke-Program 'crash' 101 @('thread-panic')).Err -notmatch '(?m)^0x[0-9a-f
 # CancelSynchronousIo. A missed stop would wait out 30 s sleeps, or for ever: a minute each. With them, ctScrubStack8192 with
 # less than a page of the stack committed under it (scrub-near-limit): the wipe stops at StackLimit.
 $guard = @{
-    'fault-guard' = "armed 0, JIT fault back with 4, signal 11, address 16`nown fault back with 4, address 24`noverflow back with 4, signal 11`nsecond overflow back with 4, signal 11`n"
+    'fault-guard' = "armed 0, JIT fault back with 4, signal 11, address 16`nown fault back with 4, address 24`noverflow back with 4, signal 11`nsecond overflow back with 4, signal 11`nworker overflow back with 4, signal 11`nworker second overflow back with 4, signal 11`n"
     'watchdog' = "armed 0`nspin back with 3`nruntime sleep -4`ndeferred sleep -4, asked true`ninterpreted read -4`ndisarmed sleep 0`n"
     'preempt' = "spinning`nback with 3, watchdog 1`ninterrupted pipe read -4`ncancelled true`n"
     'scrub-near-limit' = "scrub near the limit: wiped down to StackLimit with 3072 bytes or less left`n"
