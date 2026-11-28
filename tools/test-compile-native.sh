@@ -125,13 +125,13 @@ expect_42 "$cases/host" "$output_directory/host"
 rm -rf "$cases/host/build-host-compile" "$cases/host/build-host-run"
 # Compile-time sockets are handles the compiler issued (#1320): a HostSocket written by hand, the first handle forged
 # before any open, a closed one, another site's closed one and a wrong kind are all EBADF, and the compiler's own
-# standard error, which the first site closes through a forged handle, still carries the note of each of the three
+# standard error, which the first site closes through a forged handle, still carries the note of each of the five
 # network sites (a compiler before #1320 closed it: no note after the first site).
 run_case "$cases/host-handles" "$output_directory/host-handles" build > "$output_directory/host-handles.build" 2>&1 || {
     cat "$output_directory/host-handles.build" >&2; exit 1
 }
 notes=$(grep -c 'note: non-reproducible' "$output_directory/host-handles.build" || true)
-[[ $notes -ge 3 ]] || {
+[[ $notes -ge 5 ]] || {
     cat "$output_directory/host-handles.build" >&2
     echo "compile-time code closed the compiler's standard error through a forged socket ($notes notes)" >&2; exit 1
 }

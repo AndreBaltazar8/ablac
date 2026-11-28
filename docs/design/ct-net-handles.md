@@ -86,10 +86,12 @@ At compile time a HostSocket's field is not a descriptor but a handle from a tab
   integer and a result is rebuilt as `HostSocket(ablaCtBridgeResultElementScalar(0))` in the trusted stub, so native
   compile-time code holds the same handles and goes through the same checks. The bridge accepts a handle as either the
   object or the integer; both are only looked up.
-- As built, the lifetime is the site: ir.ab marks the table before each `#` site, and a site that fails (a panic, a
-  time limit, any error) closes every socket it opened. A site that succeeds keeps its open sockets for later sites (a
-  `compile val` may hold one) until the compilation ends: bootstrapBeginCompileOutputs and
-  bootstrapDiscardCompileOutputs (eval.ab) close them all and start the handles again.
+- As built, the lifetime is the site: ir.ab marks the table before each `#` site, and the site closes every socket it
+  opened when it ends, however it ends (e6: handles are sequential numbers, so a socket one site left open could be
+  named by a later site, another package's included). bootstrapBeginCompileOutputs and bootstrapDiscardCompileOutputs
+  (eval.ab) also close them all and start the handles again. A socket in a `compile val` is closed when its site ends.
+- Not tested: that a site that fails (a panic, a time limit) closes its sockets. A failing site fails the build, so a
+  test in the same build can't see it; the analysis service could, once a site there can open a socket.
 - Close-on-exec (e6): every opener already sets it on Linux (socket(2) with SOCK_CLOEXEC, accept4 with SOCK_CLOEXEC,
   epoll_create1(EPOLL_CLOEXEC); stdlib/abla/sys/linux/net), so a process compile-time code starts with the process grant
   inherits none of them.
