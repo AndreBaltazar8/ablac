@@ -248,7 +248,7 @@ done < <(order)
 # RUN_TESTS_LIST=1: print the numbers of the selected commands, one per line (the parallel ones, then the ones waiting for test-self-hosted.sh), and stop.
 if [[ -n ${RUN_TESTS_LIST:-} ]]; then printf '%s\n' ${parallel[@]+"${parallel[@]}"} ${serial[@]+"${serial[@]}"}; exit 0; fi
 
-# The playground test builds two release archives concurrently, and the
+# The playground test runs two release builds of the browser compiler at once (the second stopping at its module text outside release mode), and the
 # editor stress requests can use parallel marking. Reserve slots for some
 # of that internal work when the suite is already oversubscribed.
 source "$project_root/tools/suite-wall-limit.sh"

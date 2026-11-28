@@ -7,6 +7,9 @@
 #   tools/build-playground.sh <compiler> <output directory inside the checkout> [version]
 #
 # The version defaults to the compiler's own. Prints the archive's path.
+# ABLA_COMPILER_BITCODE=<file> keeps the module's LLVM text as the compiler's front end wrote it (the compiler's own
+# hook, as for tools/bootstrap-stages.sh); with ABLA_COMPILER_BITCODE_ONLY=1 the build stops there, packs nothing and
+# prints the kept file's path (tools/test-playground-build.sh compares two builds' text).
 set -euo pipefail
 export LC_ALL=C
 
@@ -38,6 +41,11 @@ val module = #wasmBuildModule("browser-compiler", "$entry", "browser-compiler.wa
 fun main: int = if (module) 0 else 1
 ABLA
 (cd "$root" && "$compiler" build "$stage/build.ab" -o "$stage/build-driver" --no-cache)
+if [[ ${ABLA_COMPILER_BITCODE_ONLY:-} == 1 ]]; then
+    [[ -s ${ABLA_COMPILER_BITCODE:-} ]] || { echo "build-playground: the compiler kept no module text (ABLA_COMPILER_BITCODE)" >&2; exit 1; }
+    echo "$ABLA_COMPILER_BITCODE"
+    exit 0
+fi
 (cd "$root" && "$stage/build-driver")
 [[ -s $stage/browser-compiler.wasm ]] || { echo "build-playground: the module was not built" >&2; exit 1; }
 wasm_hash=$(sha256sum "$stage/browser-compiler.wasm" | cut -d' ' -f1)
