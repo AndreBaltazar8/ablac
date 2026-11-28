@@ -51,6 +51,8 @@
 #   PARITY_LONG_BUILDS
 #                   a file of case names whose sides get three times PARITY_SECONDS
 #                   (default tests/cases/parity/long-builds.txt)
+#   PARITY_GRANTS   a file of module cases and the compile capabilities their `#` side starts with, so a long build
+#                   is not built again for each it is denied (default tests/cases/parity/grants.txt)
 #   PARITY_BUILD_FLAGS
 #                   more flags for every build of both sides (`--fast` builds
 #                   each program without the optimizer, in about half the
@@ -95,6 +97,7 @@ expect=${PARITY_EXPECT:-$project_root/tests/cases/parity/expected-pass.txt}
 output=${PARITY_OUTPUT:-$project_root/build/compile-time-parity}
 order=${PARITY_ORDER:-$project_root/tests/cases/parity/slow-first.txt}
 long_builds=${PARITY_LONG_BUILDS:-$project_root/tests/cases/parity/long-builds.txt}
+grants=${PARITY_GRANTS:-$project_root/tests/cases/parity/grants.txt}
 build_flags=${PARITY_BUILD_FLAGS:-}
 [[ $output == /* ]] || output=$PWD/$output
 export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
@@ -321,7 +324,12 @@ run_case() { # kind name source
         fi
         side_seconds=$known_timeout_seconds
     done
-    local per_mode=false built=false runtime_seconds=0
+    # (case_grants: the compile capabilities the case's earlier modes granted, run_mode's start in the next; the first
+    # starts with the case's PARITY_GRANTS row.)
+    local per_mode=false built=false runtime_seconds=0 case_grants=""
+    if [[ $kind == module && -f $grants ]]; then
+        case_grants=$(awk -v n="$name" '$1 == n { $1 = ""; sub(/^ +/, ""); print; exit }' "$grants")
+    fi
     has_compile_time_code "$source" && per_mode=true
     for mode in $modes; do
         if ! $built || $per_mode; then
@@ -337,6 +345,20 @@ run_case() { # kind name source
         publish_mode "$kind" "$name" "$mode" $((SECONDS - started)) "$runtime_seconds"
     done
     rm -rf "${output:?}/work/$name"
+}
+
+# Grants the module case in `dir` its compile `capabilities` (space-separated): its abla.toml asks for them and its `#`
+# side grants them; staged.ungranted.ab keeps the side as staged.
+grant_staged() { # dir capabilities
+    local dir=$1 list="" actions="" capability
+    for capability in $2; do
+        list="${list:+$list, }\"$capability\""
+        actions="$actions#compilerGrant(\"$capability\")\n"
+    done
+    printf 'compileCapabilities = [%s]\n' "$list" >"$dir/abla.toml"
+    [[ -f "$dir/staged.ungranted.ab" ]] || cp "$dir/staged.ab" "$dir/staged.ungranted.ab"
+    { printf 'import "abla/compiler"\n%b' "$actions"
+      cat "$dir/staged.ungranted.ab"; } >"$dir/staged.ab"
 }
 
 # Compares one mode's `#` side with the run-time side; sets status and detail.
@@ -359,13 +381,21 @@ run_mode() { # kind name source mode
         status=runtime-skipped
         detail="runtime $(cat "$dir/runtime.status"): $(first_error "$dir/runtime.err")"
     else
+        local capabilities="" round=0
+        # A case's later modes start with the grants its earlier ones found (case_grants, run_case): the evaluation is
+        # denied one capability a build, so each mode found them again (lowered-ir-cache: nine builds). A mode still
+        # adds any its own evaluation is denied.
+        if [[ $kind == module && -n ${case_grants:-} ]]; then
+            capabilities=$case_grants
+            grant_staged "$dir" "$capabilities"
+            granted=" (granted ${capabilities// /, })"
+        fi
         build_and_run "$dir" staged staged.ab "$mode"
         # Compile-time code reaches files, the clock, the environment or native
         # code only with a grant (docs/compile-time.md#capabilities-files-
         # environment-processes-network). A module case denied nothing but
         # capabilities asks for those, and again for any the grant uncovers.
         if [[ $kind == module ]]; then
-            local capabilities="" round=0
             # (A denial the static analysis missed comes from the evaluation: E_COMPILE_NATIVE_DENIED, "needs the
             # `clock` compile capability".)
             local denial='^error\[(E_SEMANTIC\]: compile.effect-denied:|E_COMPILE_NATIVE_DENIED\]: .* needs the `[a-z.]*` compile capability)'
@@ -383,19 +413,12 @@ run_mode() { # kind name source mode
                     added=true
                 done
                 $added || break
-                local list="" actions=""
-                for capability in $capabilities; do
-                    list="${list:+$list, }\"$capability\""
-                    actions="$actions#compilerGrant(\"$capability\")\n"
-                done
-                printf 'compileCapabilities = [%s]\n' "$list" >"$dir/abla.toml"
-                [[ -f "$dir/staged.ungranted.ab" ]] || cp "$dir/staged.ab" "$dir/staged.ungranted.ab"
-                { printf 'import "abla/compiler"\n%b' "$actions"
-                  cat "$dir/staged.ungranted.ab"; } >"$dir/staged.ab"
+                grant_staged "$dir" "$capabilities"
                 granted=" (granted ${capabilities// /, })"
                 build_and_run "$dir" staged staged.ab "$mode"
                 round=$((round + 1))
             done
+            case_grants=$capabilities
         fi
         case $(cat "$dir/staged.status") in
             "build 124" | "build 137" | "build 152")
@@ -497,10 +520,10 @@ publish_mode() { # kind name mode seconds runtime-seconds
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$mode" "$status" "$detail" "$4" "$5" >"$target/result.tsv"
     printf '%-14s %-8s %s %s\n' "$status" "$mode" "$name" "${detail:0:120}"
 }
-export -f run_case run_mode publish_mode build_and_run first_error limited case_dir \
+export -f run_case run_mode grant_staged publish_mode build_and_run first_error limited case_dir \
     expected_status by_design_status by_design_reason sources_match starts_thread \
     has_compile_time_code case_seconds
-export output compiler seconds long_builds known_timeout_seconds known_step_limit modes expected project_root \
+export output compiler seconds long_builds grants known_timeout_seconds known_step_limit modes expected project_root \
     by_design build_flags
 
 # The cases known to take longest start first (PARITY_ORDER, a file of case
