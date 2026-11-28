@@ -6,14 +6,50 @@ import "abla/text"
 import "abla/unsafe/memory/raw"
 import "abla/unsafe/memory"
 
+// abla/llvm/orc's own declarations of these are private to it.
+/// Returns an LLVM-owned string containing the default target triple.
+private noescape extern:"c" fun LLVMGetDefaultTargetTriple(): i64*
+/// Creates an LLVM context owned by the caller.
+private noescape extern:"c" fun LLVMContextCreate(): i64*
+/// Destroys the caller-owned LLVM context.
+private noescape extern:"c" fun LLVMContextDispose(context: i64*): void
+/// Destroys an LLVM module still owned by the caller.
+private noescape extern:"c" fun LLVMDisposeModule(module: i64*): void
+/// Loads a file into an LLVM buffer and returns zero on success or an owned diagnostic on failure.
+private noescape extern:"c" fun LLVMCreateMemoryBufferWithContentsOfFile(
+    path: cstring,
+    outputBuffer: i64*,
+    outputMessage: i64*
+): i32
+/// Releases a message string allocated by LLVM.
+private noescape extern:"c" fun LLVMDisposeMessage(message: i64*): void
+/// Allocates default options for the LLVM pass builder.
+private noescape extern:"c" fun LLVMCreatePassBuilderOptions(): i64*
+/// Frees the LLVM pass builder options.
+private noescape extern:"c" fun LLVMDisposePassBuilderOptions(options: i64*): void
+/// Runs the named pass pipeline and returns a null error on success.
+private noescape extern:"c" fun LLVMRunPasses(
+    module: i64*,
+    passes: cstring,
+    machine: i64*,
+    options: i64*
+): i64*
+/// Parses IR in the supplied context, taking the buffer and returning zero on success or an owned diagnostic on failure.
+private noescape extern:"c" fun LLVMParseIRInContext(
+    context: i64*,
+    buffer: i64*,
+    outputModule: i64*,
+    outputMessage: i64*
+): i32
+
 /// Finds the registered target for the triple and returns zero on success or an owned diagnostic on failure.
-noescape extern:"c" fun LLVMGetTargetFromTriple(
+private noescape extern:"c" fun LLVMGetTargetFromTriple(
     triple: i64*,
     outputTarget: i64*,
     outputMessage: i64*
 ): i32
 /// Creates a machine with the supplied target and code generation options or returns null on failure.
-noescape extern:"c" fun LLVMCreateTargetMachine(
+private noescape extern:"c" fun LLVMCreateTargetMachine(
     target: i64*,
     triple: i64*,
     cpu: cstring,
@@ -23,19 +59,19 @@ noescape extern:"c" fun LLVMCreateTargetMachine(
     codeModel: i32
 ): i64*
 /// Destroys the caller-owned target machine.
-noescape extern:"c" fun LLVMDisposeTargetMachine(machine: i64*): void
+private noescape extern:"c" fun LLVMDisposeTargetMachine(machine: i64*): void
 /// Configures whether the target machine uses GlobalISel.
-noescape extern:"c" fun LLVMSetTargetMachineGlobalISel(machine: i64*, enable: i32): void
+private noescape extern:"c" fun LLVMSetTargetMachineGlobalISel(machine: i64*, enable: i32): void
 /// Creates the caller-owned data layout for the target machine.
-noescape extern:"c" fun LLVMCreateTargetDataLayout(machine: i64*): i64*
+private noescape extern:"c" fun LLVMCreateTargetDataLayout(machine: i64*): i64*
 /// Destroys the caller-owned target data layout.
-noescape extern:"c" fun LLVMDisposeTargetData(layout: i64*): void
+private noescape extern:"c" fun LLVMDisposeTargetData(layout: i64*): void
 /// Sets the module's target triple.
-noescape extern:"c" fun LLVMSetTarget(module: i64*, triple: i64*): void
+private noescape extern:"c" fun LLVMSetTarget(module: i64*, triple: i64*): void
 /// Sets the LLVM module's data layout from the supplied target data.
-noescape extern:"c" fun LLVMSetModuleDataLayout(module: i64*, layout: i64*): void
+private noescape extern:"c" fun LLVMSetModuleDataLayout(module: i64*, layout: i64*): void
 /// Emits assembly or an object file and returns zero on success or an owned diagnostic on failure.
-noescape extern:"c" fun LLVMTargetMachineEmitToFile(
+private noescape extern:"c" fun LLVMTargetMachineEmitToFile(
     machine: i64*,
     module: i64*,
     filename: cstring,
@@ -44,6 +80,7 @@ noescape extern:"c" fun LLVMTargetMachineEmitToFile(
 ): i32
 
 /// Returns the feature string for native hosted emission, with RV64GC for Linux on RISC-V.
+@__abla_trusted_only("error: abla/llvm/aot hands LLVM objects to native code: call it from a trusted fun (decision #192)")
 trusted fun llvmAotHostedFeatures(triple: string): string =
     if (simdTargetArch() == SIMD_ARCH_OTHER && triple.startsWith("riscv64-"))
         "+m,+a,+f,+d,+c,+zicsr,+zifencei" else ""
@@ -153,7 +190,8 @@ private trusted fun llvmAotEmitObjectFileConfigured(
 
 // Reproducible release profile. The pipeline string and code-generation level
 // are explicit compiler inputs and therefore participate in fixed points.
-fun llvmAotEmitObjectFile(irPath: string, objectPath: string): int =
+@__abla_trusted_only("error: abla/llvm/aot hands LLVM objects to native code: call it from a trusted fun (decision #192)")
+trusted fun llvmAotEmitObjectFile(irPath: string, objectPath: string): int =
     llvmAotEmitObjectFileConfigured(
         irPath,
         objectPath,
@@ -164,7 +202,8 @@ fun llvmAotEmitObjectFile(irPath: string, objectPath: string): int =
 // Middle profile (--o1) for tools that run long enough for code quality to
 // matter: scalar promotion, the inliner and local cleanup without O2's loop
 // and global passes, selected at codegen level 1 (SelectionDAG). No LTO.
-fun llvmAotEmitObjectFileBalanced(irPath: string, objectPath: string): int =
+@__abla_trusted_only("error: abla/llvm/aot hands LLVM objects to native code: call it from a trusted fun (decision #192)")
+trusted fun llvmAotEmitObjectFileBalanced(irPath: string, objectPath: string): int =
     llvmAotEmitObjectFileConfigured(
         irPath,
         objectPath,
@@ -176,5 +215,6 @@ fun llvmAotEmitObjectFileBalanced(irPath: string, objectPath: string): int =
 // remain the default so shipping code never silently loses optimization.
 // Scalar promotion and CFG cleanup only: unpromoted locals made O0 codegen
 // several times slower on large modules than this pass costs.
-fun llvmAotEmitObjectFileFast(irPath: string, objectPath: string): int =
+@__abla_trusted_only("error: abla/llvm/aot hands LLVM objects to native code: call it from a trusted fun (decision #192)")
+trusted fun llvmAotEmitObjectFileFast(irPath: string, objectPath: string): int =
     llvmAotEmitObjectFileConfigured(irPath, objectPath, 0, llvmPassesFast())

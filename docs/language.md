@@ -3497,14 +3497,26 @@ fields stay readable, except one a class changes in place: `ByteBuffer`'s
 `stage`, which its appends write, so a string read from it could change under
 whoever holds it (decision #193). Reading `buffer.stage` outside a trusted
 function is `native.trust:ByteBuffer.stage`; `stagedText()` and `piece(i)` give
-the staged bytes, which no later append changes. The
+the staged bytes, which no later append changes.
+`abla/llvm/orc` and `abla/llvm/aot` are trusted-only as a whole (decision
+#192): they compile and run native code, or hand LLVM objects to native code
+that frees them, the power of an `extern:"c"` declaration. Every function of
+the two modules (`llvmOrcCreateSession`, a session's `addText` and `lookup`,
+`llvmAotEmitObjectFile`, `llvmHostCpuName`, ...) is `native.trust:<name>`
+from an ordinary function, and their raw LLVM declarations are private to them
+(`name.private`). A session's and a generation's native handles (`jit`,
+`dylib`, `holds`, `tracker`, `hold`) are trusted fields, so an ordinary
+function that has a session reads none of them (`native.trust:LlvmOrcSession.holds`);
+`status` and `closed` stay readable. A dependency that uses them does so from a trusted function,
+so it needs the root's `trusted.native` line like any other trusted code
+([migrating-to-v0.2.80.md](migrating-to-v0.2.80.md#9-ablallvmorc-and-ablallvmaot-are-trusted-only)). The
 string wipes `cryptoWipeString` and `tlsWipe` are trusted-only too, because
 they zero whatever string they get, a shared or immutable one included: a
 module wipes the strings it made through a private trusted wrapper. In v0.2.72 a restricted use is a warning (`warning[E_SEMANTIC]: native.trust:...`,
 "from 0.2.73"); from v0.2.73 it is an error. The list for `abla/unsafe` is
 `tools/unsafe-trusted-only.tsv`. Every restricted declaration, there and in the
 other modules (`abla/bytes`, the crypto modules, `abla/kernel`,
-`abla/sys/linux`, `abla/llvm/orc`, `abla/tls/pure/keysched`), carries the standard
+`abla/sys/linux`, `abla/llvm/orc`, `abla/llvm/aot`, `abla/tls/pure/keysched`), carries the standard
 library's own `@__abla_trusted_only` marker, which a program cannot use
 (`annotation.reserved`).
 

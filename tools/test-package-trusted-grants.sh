@@ -8,6 +8,8 @@
 #   - root: the root defines a trusted function and an extern:"c" declaration itself: built (every case does);
 #   - trusted, extern: a dependency's definition without the line is refused naming dependency, function, line and
 #     the line to add; with the line it builds and runs;
+#   - orc: a dependency using abla/llvm/orc (trusted-only, #192 A) is native.trust from ordinary code, and from a trusted
+#     function needs the line;
 #   - transitive: a leaf's definition needs the root's line for the leaf, the middle package's line is not enough;
 #   - contract: the `#contract` twin of an out-of-tree module is the root's code (module.ab, bootstrapCompilePackageOwners), no line needed;
 #   - mutation: the check is what refuses (no line, no refusal is a failure of the test, see the final case).
@@ -96,6 +98,26 @@ for kind in trusted extern; do
     application "$kind-named" dep "$(named dep)"
     granted "$kind-named" 42
 done
+
+# A dependency that uses abla/llvm/orc (trusted-only, decision #192 A): from code that is not trusted it is native.trust,
+# even with the line; from a trusted function of its own it is refused without the line and builds with it.
+repository "$out/orc-plain/dep" dep 'import "abla/llvm/orc"
+fun dependencyValue(): string = "${llvmPassesFast().size > 0}"'
+commit "$out/orc-plain/dep" dependency
+application orc-plain dep "$(named dep)"
+build orc-plain
+[[ $status != 0 ]] && grep -q 'native.trust:llvmPassesFast' "$out/orc-plain.log" ||
+    fail "orc-plain: abla/llvm/orc from a dependency's ordinary code was not native.trust: $(grep -m3 'error\|value' "$out/orc-plain.log")"
+repository "$out/orc/dep" dep 'import "abla/llvm/orc"
+trusted fun passesNamed(): bool = llvmPassesFast().size > 0
+fun dependencyValue(): string = "${passesNamed()}"'
+commit "$out/orc/dep" dependency
+application orc dep
+refused orc
+cp -r "$out/orc" "$out/orc-named"
+rm -rf "$out/orc-named/application/.abla" "$out/orc-named/application/abla.lock"
+application orc-named dep "$(named dep)"
+granted orc-named true
 
 # A dependency's dependency: the leaf defines trusted code; the middle package's line is not the leaf's.
 repository "$out/transitive/leaf" leaf "$trusted_source"

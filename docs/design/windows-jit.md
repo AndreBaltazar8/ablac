@@ -34,7 +34,7 @@ would be a few lines in our C++ shim (`runtime/abla_lld_shim.cpp`, the only C++ 
 **Recommendation: JITLink.** It is the linker ORC develops (RuntimeDyld is in maintenance), it already links the Linux and macOS
 JIT here, so the code model and relocation questions are the same ones, and its plugin interface is where §6's unwind
 registration goes. RuntimeDyld stays the fallback if the probe in step 0 finds JITLink COFF missing a relocation our objects use;
-the session code (`llvmOrcCreateSession`) takes one branch either way.
+the session code (`llvmOrcCreateSession`, trusted-only like the rest of `abla/llvm/orc`: decision #192) takes one branch either way.
 
 Both resolve `IMAGE_REL_AMD64_REL32` to a symbol outside 2 GB of the JIT'd code by a stub; **[confirm]** that calls into the
 compiler image from JIT memory get one (JITLink's COFF x86-64 builds a GOT and PLT stubs; RuntimeDyld's COFF needs the small code

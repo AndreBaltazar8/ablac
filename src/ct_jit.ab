@@ -20,8 +20,8 @@ import "backend/llvm/coverage.ab"
 import "ct_eval.ab"
 import "ct_reproducible.ab"
 import "backend/llvm/backend.ab"
-import "abla/llvm/aot"
 import "abla/llvm/orc"
+import "llvm_queries.ab"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "parser.ab"
@@ -1365,10 +1365,10 @@ fun bootstrapCtHasWideDispatch(program: BootstrapIrProgram): bool {
  *  `ABLA_COMPILE_EVAL_PASSES=fast|balanced` chooses the base pipeline for every slice. */
 fun bootstrapCtSlicePasses(program: BootstrapIrProgram): string {
     val chosen = linuxEnvironment("ABLA_COMPILE_EVAL_PASSES")
-    val passes = if (chosen.found && chosen.value == "fast") llvmPassesFast()
+    val passes = if (chosen.found && chosen.value == "fast") bootstrapLlvmPassesFast()
         else if ((chosen.found && chosen.value == "balanced") ||
-            program.functions.size <= BOOTSTRAP_CT_BALANCED_SLICE_FUNCTIONS) llvmPassesBalanced()
-        else llvmPassesFast()
+            program.functions.size <= BOOTSTRAP_CT_BALANCED_SLICE_FUNCTIONS) bootstrapLlvmPassesBalanced()
+        else bootstrapLlvmPassesFast()
     if (bootstrapCtHasWideAddBlock(program))
         "$passes,function(reassociate,instcombine<no-verify-fixpoint>)" else passes
 }
@@ -1376,7 +1376,7 @@ fun bootstrapCtSlicePasses(program: BootstrapIrProgram): string {
 // SimplifyCFG needs target information to decide whether it can use lookup
 // tables. The normal JIT pipeline runs without a machine. Supply one only
 // for this cleanup, using the slice's triple even for a foreign dump.
-fun bootstrapCtOptimizeWideDispatch(module: i64*, options: i64*): int {
+trusted fun bootstrapCtOptimizeWideDispatch(module: i64*, options: i64*): int {
     val nullPointer = nativeNullPointer()
     val triple = LLVMNormalizeTargetTriple(bootstrapCtSliceTriple())
     val target = nativePointerCell(nullPointer)
@@ -1398,7 +1398,7 @@ fun bootstrapCtOptimizeWideDispatch(module: i64*, options: i64*): int {
     status
 }
 
-fun bootstrapCtOptimizeSlice(module: i64*, program: BootstrapIrProgram): int {
+trusted fun bootstrapCtOptimizeSlice(module: i64*, program: BootstrapIrProgram): int {
     val options = LLVMCreatePassBuilderOptions()
     var status = llvmConsumeError(
         LLVMRunPasses(module, bootstrapCtSlicePasses(program), nativeNullPointer(), options), 129
@@ -1933,10 +1933,10 @@ fun bootstrapCtFirstLine(text: string): string {
     text.slice(0, end)
 }
 
-fun bootstrapCtSession(): bool {
+trusted fun bootstrapCtSession(): bool {
     if (!bootstrapCtSessionLive) {
         bootstrapCtSessionState = llvmOrcCreateSession()
-        bootstrapCtHostIsDarwin = bootstrapTextContains(llvmDefaultTargetTriple(), "apple")
+        bootstrapCtHostIsDarwin = bootstrapTextContains(bootstrapLlvmHostTriple(), "apple")
         bootstrapCtSessionLive = bootstrapCtSessionState.status == 0
     }
     bootstrapCtSessionLive
@@ -1958,11 +1958,11 @@ fun bootstrapCtTripleFamily(triple: string): string {
 // slice leaves for the process to resolve).
 fun bootstrapCtSliceTriple(): string {
     val configured = linuxEnvironment("ABLA_CT_HOST_TRIPLE")
-    if (configured.found && configured.value != "") configured.value else llvmDefaultTargetTriple()
+    if (configured.found && configured.value != "") configured.value else bootstrapLlvmHostTriple()
 }
 
 // Whether slices are made for another host than this compiler's (ABLA_CT_HOST_TRIPLE): written, never run.
-fun bootstrapCtSliceForeign(): bool = bootstrapCtSliceTriple() != llvmDefaultTargetTriple()
+fun bootstrapCtSliceForeign(): bool = bootstrapCtSliceTriple() != bootstrapLlvmHostTriple()
 
 // Whether slices are made for Windows, whose compiler resolves them against its own exports and system DLLs.
 fun bootstrapCtSliceWindows(): bool = bootstrapTextContains(bootstrapCtSliceTriple(), "windows")
@@ -3010,7 +3010,7 @@ trusted fun bootstrapCtCpuMilliseconds(): int {
 // 1.4 s. An ordinary build's minimum (150k) would leave the middle on one thread.
 val BOOTSTRAP_CT_UNITS_MINIMUM = 60000
 
-fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: int,
+trusted fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: int,
     program: BootstrapIrProgram): LlvmOrcGeneration {
     val configured = linuxEnvironment("ABLA_COMPILE_EVAL_UNITS")
     val wanted = !(configured.found && configured.value == "0")
@@ -3056,7 +3056,7 @@ fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: int,
     var entries: array<string> = []
     if (status == 0) {
         val generated = bootstrapGenerateCodegenUnits(
-            "native-jit", llvmDefaultTargetTriple(), objectPath, places, counts
+            "native-jit", bootstrapLlvmHostTriple(), objectPath, places, counts
         )
         status = generated.status
         parts = generated.parts
@@ -3078,7 +3078,7 @@ fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: int,
     added
 }
 
-fun bootstrapCtLookup(symbol: string): int {
+trusted fun bootstrapCtLookup(symbol: string): int {
     val found = bootstrapCtSessionState.lookup(symbol)
     if (found.status == 0) found.address else 0
 }
@@ -3397,7 +3397,7 @@ fun bootstrapCtInstallGuard(context: i64*, module: i64*, generation: int): bool 
             // The faulting instruction, which no frame returns to, heads the path (bootstrapCtBuildWalk): the
             // context's RIP on x86-64 Linux (uc_mcontext.gregs[REG_RIP], at 168). Elsewhere the path starts at the
             // faulting function's caller.
-            if (bootstrapCtTripleFamily(llvmDefaultTargetTriple()) == "x86_64:linux") {
+            if (bootstrapCtTripleFamily(bootstrapLlvmHostTriple()) == "x86_64:linux") {
                 val ripOffset = llvmPointerVector(1)
                 ripOffset.set(0, LLVMConstInt(i64Type, 168, 0))
                 val rip = LLVMBuildGEP2(builder, LLVMInt8TypeInContext(context), LLVMGetParam(function, i32(2)),
@@ -3414,7 +3414,7 @@ fun bootstrapCtInstallGuard(context: i64*, module: i64*, generation: int): bool 
             LLVMBuildCondBr(builder, handlerArmed, handlerCheck, handlerIdle)
             LLVMPositionBuilderAtEnd(builder, handlerCheck)
             // The interrupted instruction heads the path, as for a fault (above).
-            if (bootstrapCtTripleFamily(llvmDefaultTargetTriple()) == "x86_64:linux") {
+            if (bootstrapCtTripleFamily(bootstrapLlvmHostTriple()) == "x86_64:linux") {
                 val ripOffset = llvmPointerVector(1)
                 ripOffset.set(0, LLVMConstInt(i64Type, 168, 0))
                 val rip = LLVMBuildGEP2(builder, LLVMInt8TypeInContext(context), LLVMGetParam(function, i32(2)),
@@ -3894,7 +3894,7 @@ fun bootstrapCtIsI64(type: i64*): bool =
 // A compile pass is over: its generation's code and memory go. `another`: a round or pass of the same compilation
 // follows, so what the generation left pending goes to the journal first; at the compilation's end it is left
 // unread (bootstrapCtRetirePending).
-fun bootstrapCtFinishPass(another: bool = true): void {
+trusted fun bootstrapCtFinishPass(another: bool = true): void {
     if (bootstrapCtNestedPasses > 0) {
         bootstrapCtNestedPasses = bootstrapCtNestedPasses - 1
         return

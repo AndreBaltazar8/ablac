@@ -141,7 +141,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/android/build` | Android arm64 target, `libabla_app.so` request, and generated JNI/Kotlin/CMake/Gradle integration |
 | `abla/wasm/build` | WebAssembly wasm32 target and no-entry module request |
 | `abla/mvc/wasm/build` | an MVC composition that generates a thin browser loader around the Wasm module |
-| `abla/llvm/aot`, `abla/llvm/orc` | in-process object emission and persistent JIT sessions |
+| `abla/llvm/aot`, `abla/llvm/orc` | in-process object emission and persistent JIT sessions (trusted code only: decision #192) |
 | `abla/unsafe/memory` | the trusted native boundary plus checked pointer cells and buffers |
 | `abla/unsafe/memory/raw` | raw stack, static and section memory, and raw loads and stores (trusted) |
 | `abla/unsafe/native` | typed call-through-address functions and atomics (trusted) |

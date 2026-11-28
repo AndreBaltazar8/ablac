@@ -23,6 +23,8 @@ Decision taken for question 1 below: live mode was first **opt-in** (`--live`); 
 - `ablac run` builds the whole program, with the runtime and collector inside it, as one LLVM module.
   It adds that module to a default LLJIT in the compiler process through one resource tracker
   (`stdlib/abla/llvm/orc/entry.ab`: `llvmOrcCreateSession`, `addModule`, `lookup`, `llvmOrcCallMain`).
+  The module is trusted-only (decision #192): the compiler calls it from trusted functions, and declares
+  the raw LLVM functions it calls itself in `src/backend/llvm/bindings.ab`.
   Host symbols come from the process search generator. The object cache (`src/jit_cache.ab`)
   captures the object LLJIT produced.
 - A direct call is a static `call @<sym>_direct`, with internal linkage. A function value is a 24-byte
