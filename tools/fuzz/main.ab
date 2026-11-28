@@ -458,47 +458,70 @@ fun fuzzCorrupt(lines: array<string>): array<string> {
     broken
 }
 
-/** The families' oracles on their own checks, one check each (c0, c1, ...) in one program: as generated every check
- * agrees in every mode, and with each expectation changed every mode prints FUZZ_ORACLE_FAILURE for every check.
- * `families` is comma-separated. 0 when both hold. */
+/** The families' oracles on their own checks, two checks each in one program: family i's check as generated (c<i>) and
+ * the same check with an expectation changed (c<n+i>, n families). In every mode each check as generated agrees and each
+ * changed one prints FUZZ_ORACLE_FAILURE, and the comparison singles out exactly the changed ones. One program built in
+ * the six modes, not one for each half. `families` is comma-separated. 0 when all hold. */
 fun fuzzControlOracle(runner: FuzzRunner, families: string, prelude: string): int {
     val names = families.split(",")
-    val good: array<FuzzCheck> = []
+    val count = names.size
+    val checks: array<FuzzCheck> = []
     val bad: array<FuzzCheck> = []
-    for (index in 0 until names.size) {
+    for (index in 0 until count) {
         // The first seed from 100000 whose check has an expectation to change (a YAML check may be a malformed-input
-        // one). Indexes make the checks' names distinct.
+        // one). Indexes make the checks' names distinct, and the pair comes from the same seed.
         var seed = 100000
-        var check = fuzzGen(seed, true, names[index]).check(index)
+        var check = fuzzGen(seed, true, names[index]).check(count + index)
         while (fuzzCorrupt(check.lines).size == 0 && seed < 100100) {
             seed = seed + 1
-            check = fuzzGen(seed, true, names[index]).check(index)
+            check = fuzzGen(seed, true, names[index]).check(count + index)
         }
         val broken = fuzzCorrupt(check.lines)
         if (broken.size == 0) {
             eprintln("fuzz: ${names[index]} control: no check of seeds 100000-100100 has an expectation to change")
             return 1
         }
-        good.append(check)
-        bad.append(FuzzCheck(broken, check.call, check.ty, index))
+        checks.append(fuzzGen(seed, true, names[index]).check(index))
+        bad.append(FuzzCheck(broken, check.call, check.ty, count + index))
     }
-    val agreed = fuzzVerdict(runner.allModes("$FUZZ_WORK/control-oracle-good", prelude, good, true))
-    if (agreed != "") {
-        eprintln("fuzz: oracle control: the checks as generated do not agree: $agreed")
-        return 1
-    }
-    val results = runner.allModes("$FUZZ_WORK/control-oracle-bad", prelude, bad, true)
+    for (check in bad) checks.append(check)
+    val results = runner.allModes("$FUZZ_WORK/control-oracle", prelude, checks, true)
     for (result in results) {
-        for (index in 0 until names.size) {
-            if (!result.built || !result.output.contains("c$index=FUZZ_ORACLE_FAILURE")) {
+        // A check reports a wrong expectation as its value, so the program still exits 0.
+        if (!result.built || result.status != 0) {
+            eprintln("fuzz: oracle control: ${result.mode} did not build and exit 0: ${result.describe()}")
+            return 1
+        }
+        val lines = result.output.split("\n")
+        for (index in 0 until count) {
+            // A check's line is c<index>=<value>: "c1=" does not match a line of c10.
+            var agreed = false
+            var reported = false
+            for (line in lines) {
+                if (line.startsWith("c$index=") && !fuzzOracleFailed(fuzzLineValue(line))) agreed = true
+                if (line.startsWith("c${count + index}=") && fuzzOracleFailed(fuzzLineValue(line))) reported = true
+            }
+            if (!agreed) {
+                eprintln("fuzz: ${names[index]} control: ${result.mode}: the check as generated does not agree: " +
+                    result.describe())
+                return 1
+            }
+            if (!reported) {
                 eprintln("fuzz: ${names[index]} control: ${result.mode} did not report the wrong expectation: " +
                     result.describe())
                 return 1
             }
         }
     }
-    if (fuzzVerdict(results) == "" || fuzzDifferingLines(results).size != names.size) {
-        eprintln("fuzz: oracle control: the comparison did not single out every check")
+    val differing = fuzzDifferingLines(results)
+    val differs: Map<string, bool> = Map()
+    for (id in differing) differs.set(id, true)
+    var only = differing.size == count
+    for (index in 0 until count) {
+        if (!differs.has("c${count + index}")) only = false
+    }
+    if (fuzzVerdict(results) == "" || !only) {
+        eprintln("fuzz: oracle control: the comparison did not single out exactly the changed checks: ${textJoin(differing, ", ")}")
         return 1
     }
     println("fuzz: a wrong expectation is reported in all six modes for ${textJoin(names, ", ")}")
