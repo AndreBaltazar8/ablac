@@ -21,6 +21,7 @@ everything else.
 | The runtime's own functions are for the standard library | `native.trust:` build error | [10](#10-the-runtimes-own-functions-are-for-the-standard-library) |
 | `x86_64-windows` is the hosted Windows target | runtime-name build errors for a freestanding Windows program | [11](#11-x86_64-windows-is-the-hosted-windows-target) |
 | `abla/llvm/orc` and `abla/llvm/aot` are trusted-only | `native.trust:` build error | [12](#12-ablallvmorc-and-ablallvmaot-are-trusted-only) |
+| A descriptor number is no longer a connection | a `native.trust:` warning now, an error from v0.2.81 | [13](#13-a-descriptor-number-is-no-longer-a-connection) |
 
 ## 1. Raw-memory classes are made by their factories
 
@@ -531,3 +532,56 @@ manifest as one with `extern:"c"` code ([packages.md](packages.md)):
 [dependencyCompileCapabilities]
 my-jit-package = ["trusted.native"]
 ```
+
+## 13. A descriptor number is no longer a connection
+
+A connection, listener, socket or poller owns its operating-system
+descriptor, and only its owner should close or write to it. Ordinary
+code could wrap any descriptor number in one of these classes, or pass a
+number to the `abla/sys` functions that take a `descriptor: int`, and so
+close or write to a socket or file that another part of the program
+owns. These now need trusted code:
+
+- building `TcpConnection`, `TcpListener`, `UdpSocket`, `SocketPoller`,
+  `UnixListener`, `UnixConnection` or `DeviceConnection` from a number,
+  and writing their `descriptor` field;
+- the same for `HostedTcpConnection`, `HostedTcpListener`,
+  `HostedUdpSocket` and `HostedSocketPoller`;
+- building `SecureDirectory`, `SecureFile`, `FileEvents`, `SignalWatch`,
+  `LinuxFileDescriptor`, `FileLock` or `LinuxInput` from a number
+  (`linuxStandardInput()` gives standard input's reader);
+- the `abla/sys` and other standard-library functions that take a bare
+  descriptor number, such as `tlsSessionClient`, `tlsServerSession`,
+  `httpAsyncPlainRead`, `linuxReadSize` and `linuxFileSync`.
+
+A WebSocket TLS backend's `start` now takes a `WebSocketServerTlsSocket`,
+which only the server makes from the connection it accepted, instead of
+a descriptor number. This one is a type change, so code that sets
+`WebSocketServerTls.start` itself must take the new type now; the
+backends the standard library makes (`webSocketServerTlsPem` and the
+others) need no change.
+
+In v0.2.80 each such use is a warning and the program still builds. From
+v0.2.81 it is an error:
+
+```abla fragment
+// warning in v0.2.80, error from v0.2.81
+var connection = TcpConnection(this.descriptor)
+val result = connection.writeCompact(this.output, this.outputOffset)
+connection.descriptor = -1
+// native.trust:TcpConnection: `TcpConnection` can be used only
+// from trusted code from 0.2.81
+```
+
+**Fix:** keep the connection itself, not its number, and use it in place.
+An event loop that kept `array<int>` slots keeps `array<TcpConnection>`.
+A connection is affine, so a slot's connection is moved out and put back:
+
+```abla fragment
+val result = this.connection.writeCompact(this.output, this.outputOffset)
+```
+
+To hand the descriptor to code that really needs the number, such as a
+C library, call `release()`, which returns it and leaves the connection
+empty, so dropping it no longer closes the descriptor. Adopting a number
+back into a connection stays trusted-only.
