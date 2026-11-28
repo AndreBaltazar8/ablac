@@ -1042,8 +1042,11 @@ as ordinary ones; its copies aren't exported.
 
 `fun Type.name(...)` adds a function that is called like a method. The
 receiver may be any type: a class, a scalar, `array<int>`, `Map<string, int>`
-or a nullable `string?`. Inside it, `this` is the receiver, and the
-receiver's fields and methods are in scope by name, as in a method:
+or a nullable `string?`. A type of a module imported under an alias is
+written as anywhere else: `fun geo.Square.label()` (and an extension field
+`var geo.Square.tag: int = 0`) adds to that module's `Square`. Inside it,
+`this` is the receiver, and the receiver's fields and methods are in scope
+by name, as in a method:
 
 ```abla
 import "abla/io"

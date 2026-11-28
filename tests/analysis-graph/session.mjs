@@ -491,6 +491,49 @@ async function typeNames(mode) {
     await s.close();
 }
 
+// Extensions of another module's class: `fun geo.Square.label()` (a receiver through an import alias) declares `label` on shapes.ab's class,
+// and `extend Square : Named` in a module that imports shapes.ab plainly conforms that class (it once named a `Square` of its own module).
+async function qualifiedReceivers(mode) {
+    const shapes = [
+        'interface Named { fun name(): string }',
+        'class Square(val side: int)',
+        '',
+    ].join('\n');
+    const ext = [
+        'import "shapes.ab"',
+        'fun Square.name(): string = "square"',
+        'extend Square : Named',
+        '',
+    ].join('\n');
+    const main = [
+        'import "shapes.ab" as geo',
+        'import "ext.ab"',
+        'fun geo.Square.label(): string = "label"',
+        'fun named(item: geo.Named): int = item.name().size',
+        'fun main: int = named(geo.Square(2)) + geo.Square(1).label().size',
+        '',
+    ].join('\n');
+    const p = fixture(`qualified-receivers-${mode}`, { 'main.ab': main, 'shapes.ab': shapes, 'ext.ab': ext });
+    const s = await start(p, { mode });
+    const a = await s.analyze();
+    const main_ = doc(a, path.join(p, 'main.ab'));
+    const ext_ = doc(a, path.join(p, 'ext.ab'));
+    const shapes_ = doc(a, path.join(p, 'shapes.ab'));
+    for (const d of [main_, ext_, shapes_]) assert.deepEqual(d.diagnostics, [], `${d.uri}: ${JSON.stringify(d.diagnostics)}`);
+    const square = shapes_.symbols.find((x) => x.name === 'Square' && x.kind === 'class');
+    assert.ok(square);
+    // the extension is named `label`, not `Square`, and its receiver token names the class through the alias
+    assert.ok(main_.symbols.some((x) => x.name === 'label'), JSON.stringify(main_.symbols.map((x) => x.name)));
+    assert.ok(!main_.symbols.some((x) => x.name === 'Square'));
+    const receiver = occurrence(main_, 'Square')[0];
+    assert.equal(receiver.range.start, main.indexOf('geo.Square.label') + 'geo.'.length);
+    assert.equal(receiver.declarationId, square.id);
+    assert.equal((await s.rpc('query/definition', { uri: main_.uri, offset: receiver.range.start })).result.value.uri, shapes_.uri);
+    // the plainly imported module's extension receiver is shapes.ab's class too
+    assert.equal(occurrence(ext_, 'Square')[0].declarationId, square.id);
+    await s.close();
+}
+
 // The uses of a `var` parameter (a mutable borrow, not a field), a call of a function-typed parameter, and a method called without a receiver inside
 // its class each name the declaration they mean: they once named none (the exporter called a function's `var` parameter a field, so sema's
 // identity for its uses matched nothing; the call of a local and a call on `this` were not recorded as uses).
@@ -2171,7 +2214,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { unchanged_inputs: unchangedInputs, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
+const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '
