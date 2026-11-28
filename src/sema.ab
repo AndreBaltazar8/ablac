@@ -6114,6 +6114,32 @@ fun bootstrapRegionCallIsUnsafe(
     name: string
 ): bool = summary.unsafe.contains(name)
 
+/** The class a type or declaration name is of: `AblaLazy` for `AblaLazy<array<string>>` and for its instance
+ *  declaration `AblaLazy__abla_generic_…`. */
+fun bootstrapDelegateBaseName(name: string): string {
+    val angle = name.indexOf("<")
+    val mark = name.indexOf("__abla_generic_")
+    if (angle > 0) name.slice(0, angle) else if (mark > 0) name.slice(0, mark) else name
+}
+
+/** Whether delegate class `owner` keeps nothing of a region in itself when its property is read or set there, so the
+ *  delegated-property region rules (validateDelegatedRegionRead/Write) leave it alone: abla/lazy's AblaLazy, the delegate
+ *  of `by lazy`, whose getValue runs its body with the region suspended (decision #200), so what it keeps is ordinary
+ *  heap memory. Only when every class of that name is the standard library's (a program's own AblaLazy is not exempt). */
+fun bootstrapDelegateRegionExempt(owner: string, declarations: array<BootstrapDeclaration>): bool {
+    val base = bootstrapDelegateBaseName(owner)
+    if (base != "AblaLazy") return false
+    var found = false
+    for (declaration in declarations) {
+        if (declaration.kind == "class" && bootstrapDelegateBaseName(declaration.name) == base) {
+            val source = bootstrapGenericSourceFile(declaration.sourceIdentity)
+            if (!bootstrapStandardLibraryModuleSource(source) || !source.endsWith("/abla/lazy/entry.ab")) return false
+            found = true
+        }
+    }
+    found
+}
+
 fun bootstrapRegionReceiverCallIsRetaining(
     summary: BootstrapRegionCallSummary,
     owner: string,
@@ -6963,6 +6989,13 @@ fun bootstrapRegionModuleValues(
 ): Map<string, string> {
     val values: Map<string, string> = Map()
     for (declaration in declarations) {
+        // A delegated global (`val names by lazy { … }`): "delegate:<class>", the class whose getValue a read runs.
+        if ((declaration.kind == "var" || declaration.kind == "val") &&
+            declaration.expression.kind == "delegate.initializer" && declaration.expression.children.size > 0) {
+            values.set(declaration.name,
+                "delegate:${bootstrapRegionDelegateClass(declarations, declaration.expression.children[0])}")
+            continue
+        }
         if (declaration.kind == "var" || declaration.kind == "val") {
             var type = bootstrapNormalizeType(declaration.resultType)
             if (declaration.resultType == "" ||
@@ -6975,6 +7008,47 @@ fun bootstrapRegionModuleValues(
         }
     }
     values
+}
+
+/** The class of a delegate expression, by name: a constructor's class, or the result type of the function called
+ *  (`lazy { … }` returning `Lazy<T>`); "" when neither is known. Generic arguments are dropped. */
+fun bootstrapRegionDelegateClass(declarations: array<BootstrapDeclaration>, delegate: BootstrapExpression): string {
+    if (delegate.kind != "call") return ""
+    val callAngle = delegate.text.indexOf("<")
+    val callee = if (callAngle > 0) delegate.text.slice(0, callAngle) else delegate.text
+    var found = ""
+    for (declaration in declarations) {
+        if (declaration.name == callee && declaration.extensionOwner == "") {
+            if (declaration.kind == "class") found = declaration.name
+            else if (declaration.kind == "fun" && found == "") found = bootstrapNormalizeType(declaration.resultType)
+        }
+    }
+    val angle = found.indexOf("<")
+    if (angle > 0) found.slice(0, angle) else found
+}
+
+/** Marks `<Delegate>.getValue` retaining its receiver for each delegated global whose delegate class's getValue stores into
+ *  the delegate (a cache filled on the first read), ahead of the summary's rounds. */
+fun bootstrapRegionMarkRetainingDelegates(declarations: array<BootstrapDeclaration>, values: Map<string, string>,
+    var summary: BootstrapRegionCallSummary): void {
+    for (declaration in declarations) {
+        if (declaration.kind != "class") continue
+        val key = "${declaration.name}.getValue"
+        if (summary.retainingReceivers.contains(key) || bootstrapDelegateRegionExempt(declaration.name, declarations)) continue
+        var delegated = false
+        for (other in declarations) {
+            if ((other.kind == "val" || other.kind == "var") &&
+                values.get(other.name) == "delegate:${declaration.name}") delegated = true
+        }
+        if (!delegated) continue
+        for (method in declaration.methods) {
+            if (method.name == "getValue" &&
+                bootstrapRegionExpressionRetainsReceiver(method.expression, declaration.name, declarations, summary)) {
+                bootstrapRegionAddRetainingReceiver(summary, key)
+            }
+        }
+    }
+    return
 }
 
 /** Whether `names` has `name`. */
@@ -7218,6 +7292,16 @@ fun bootstrapRegionExpressionStoresModuleValue(
     var methodCalls: array<int>
 ): bool {
     var stores = false
+    // A read of a delegated global runs its delegate's getValue on the global delegate: one that keeps something in it (a
+    // cache filled on the first read) keeps region memory in it when the read happens in a region (#1139).
+    if (expression.kind == "identifier") {
+        val type = bootstrapRegionModuleValueType(expression.text, values, shadowed)
+        if (type.startsWith("delegate:")) {
+            val owner = type.slice(9, type.size)
+            if (owner == "" || (!bootstrapDelegateRegionExempt(owner, summary.declarations) &&
+                bootstrapRegionReceiverCallIsRetaining(summary, owner, "getValue"))) stores = true
+        }
+    }
     if (expression.kind == "assign") {
         val type = bootstrapRegionModuleValueType(
             expression.text, values, shadowed
@@ -7355,6 +7439,9 @@ fun bootstrapBuildRegionCallSummary(
     // method on a module value is walked again on each pass, as that method may
     // turn out to keep its argument.
     val moduleValues = bootstrapRegionModuleValues(declarations)
+    // A delegated global's getValue that stores into its delegate, known before the walk below needs it: a body that only
+    // reads the global calls no method of it, so the rounds after would not revisit it (#1139).
+    bootstrapRegionMarkRetainingDelegates(declarations, moduleValues, summary)
     val moduleRecheck = bootstrapStringSet()
     declarationIndex = 0
     while (declarationIndex < declarations.size) {
@@ -7456,7 +7543,9 @@ fun bootstrapBuildRegionCallSummary(
                     declarations,
                     summary
                 )) changed = true
+                // (Not abla/lazy's AblaLazy.getValue: it stores with the region suspended, so it keeps no region memory.)
                 if (!summary.retainingReceivers.contains(name) &&
+                    !(method.name == "getValue" && bootstrapDelegateRegionExempt(declaration.name, declarations)) &&
                     bootstrapRegionExpressionRetainsReceiver(
                         method.expression,
                         declaration.name,
@@ -11428,11 +11517,40 @@ class BootstrapAnalyzer(
         )
     }
 
+    /** Whether the delegate of `name` outlives the current region: a global's, or a local's declared outside it. */
+    fun regionDelegateOutlives(name: string): bool =
+        this.regionTargetIsOutside(BootstrapExpression("identifier", name, 0, 0, []))
+
+    /** A delegated property read inside a region runs its delegate's getValue there: when that delegate outlives the region
+     *  and its getValue keeps something in it (a cache filled on the first read), what it keeps is region memory the
+     *  delegate holds after the region (#1139): refused, as a retaining method on an outer receiver is. */
+    fun validateDelegatedRegionRead(name: string, owner: string): void {
+        if (this.regionDepth == 0 || bootstrapDelegateRegionExempt(owner, this.declarations) || !this.regionDelegateOutlives(name)) return
+        if (bootstrapRegionReceiverCallIsRetaining(this.regionCalls, bootstrapNormalizeType(owner), "getValue")) {
+            // Named by its class, as a method's retention is (`Lazy.getValue`, not its instance `Lazy<array<string>>`).
+            val angle = owner.indexOf("<")
+            this.fail("region.receiver-retention:${if (angle > 0) owner.slice(0, angle) else owner}.getValue")
+        }
+    }
+
+    /** A delegated property set inside a region (`x = value`) runs its delegate's setValue: a region value it keeps in a
+     *  delegate that outlives the region is refused, as a store into an outer object is (#1139). */
+    fun validateDelegatedRegionWrite(name: string, value: BootstrapExpression): void {
+        if (this.regionDepth == 0 || !this.regionDelegateOutlives(name)) return
+        val owner = bootstrapNormalizeType(this.delegateType(name))
+        if (bootstrapDelegateRegionExempt(owner, this.declarations) || !this.regionExpressionIsOwned(value)) return
+        if (bootstrapRegionReceiverCallIsRetaining(this.regionCalls, owner, "setValue") ||
+            bootstrapRegionParameterIsRetaining(this.regionCalls, "$owner.setValue", 0)) {
+            this.fail("region.escape:delegate.set.$name")
+        }
+    }
+
     fun validateDelegatedRead(
         expression: BootstrapExpression,
         name: string
     ): void {
         val owner = this.delegateType(name)
+        this.validateDelegatedRegionRead(name, owner)
         // The getter runs here (the transactions' checks: bootstrapCheckStm);
         // a runtime-valued class's (a TVar's) is the runtime's.
         if (!this.isRuntimeValueType(owner)) {
@@ -18461,6 +18579,7 @@ fun bootstrapInferAssign(
             expression.children[0],
             "assignment.${expression.text}"
         )
+    else analyzer.validateDelegatedRegionWrite(expression.text, expression.children[0])
     if (analyzer.regionDepth > 0 &&
         analyzer.hasVisibleLocal(expression.text) &&
         analyzer.scopeIsWithin(
