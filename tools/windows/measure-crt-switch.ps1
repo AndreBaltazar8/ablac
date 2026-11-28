@@ -126,14 +126,17 @@ try {
                     Remove-Item Env:ABLA_GC_LOOKUP -ErrorAction Ignore
                 }
                 Remove-Item -Recurse -Force -LiteralPath (Split-Path $self)
-                # Each collection traces "gc: directory reason <n>" (0: the lazy lookup) and "gc: live ... <ms> ms, mapped <bytes> ...".
+                # Every collection traces "gc: live ... <ms> ms, mapped <bytes> ..."; a serial one also "gc: directory reason <n>" (0: the
+                # lazy lookup), and a parallel mark (an adaptive collection of a large heap), which always builds the directory, none.
+                # The log is read whole with any NUL dropped (a trace from before the runtime's lengths were fixed wrote one).
                 $trace = Join-Path $work "$($compiler.Label)-$sample.log"
-                $reasons = @(Select-String -LiteralPath $trace -Pattern '^gc: directory reason (\d+)' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
-                $lives = @(Select-String -LiteralPath $trace -Pattern ' (\d+) ms, mapped (\d+)' | ForEach-Object { $_.Matches[0] })
+                $lines = ([IO.File]::ReadAllText($trace, [Text.Encoding]::UTF8) -replace "`0", '') -split "`r?`n"
+                $lazy = @($lines | Where-Object { $_ -match '^gc: directory reason 0$' }).Count
+                $lives = @($lines | ForEach-Object { if ($_ -match '^gc: live .* (\d+) ms, mapped (\d+)') { $Matches.Clone() } })
                 $gc = [ordered]@{
-                    seconds = $seconds; collections = $reasons.Count; directory = @($reasons | Where-Object { $_ -ne 0 }).Count
-                    milliseconds = [long](($lives | ForEach-Object { [long]$_.Groups[1].Value } | Measure-Object -Sum).Sum)
-                    mapped = if ($lives.Count) { [long]$lives[-1].Groups[2].Value } else { [long]0 }
+                    seconds = $seconds; collections = $lives.Count; directory = $lives.Count - $lazy
+                    milliseconds = [long](($lives | ForEach-Object { [long]$_[1] } | Measure-Object -Sum).Sum)
+                    mapped = if ($lives.Count) { [long]$lives[-1][2] } else { [long]0 }
                 }
                 if ($lookup) { $compiler.GcDirectory = $gc } else { $compiler.Gc = $gc }
             }

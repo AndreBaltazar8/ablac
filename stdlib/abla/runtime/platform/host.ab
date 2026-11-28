@@ -3265,18 +3265,21 @@ trusted fun __ablaRuntimeHostCollectionForceConfigured(): int {
 }
 
 // Reads /proc/self/maps into Mapped: the ranges the process can read and write, merged, in address
-// order. Where there is no /proc, the platform's own list (__ablaRuntimeHostCollectionMappingsQuery: Windows); false when neither
-// gives one (the collection then builds its directory as always).
+// order, or on a platform that lists them itself, its list (__ablaRuntimeHostCollectionMappingsQuery: Windows). False when there is
+// none (the collection then builds its directory as always).
 trusted fun __ablaRuntimeHostCollectionMappingsLoad(): bool {
     if (__ablaRuntimeHostCollectionForce == 2) return false
     // x86-64 and AArch64 Linux, the Darwin adapter taking both numbering (openat, read, close).
     val arch = ablaSimdTargetArch()
     if (arch != 1 && arch != 2 && !ablaHostOwnsRuntime()) return false
+    // A platform that lists the ranges itself (Windows: there the path below is a file of the drive, and under Wine it opens the
+    // Unix side's maps, which hold none of the program's heap) is asked instead.
+    if (__ablaRuntimeHostCollectionMappingsListed()) return __ablaRuntimeHostCollectionMappingsQuery()
     // ABLA_GC_LOOKUP=openfail / readfail make the real call fail (a null path, a bad descriptor).
     val path = if (__ablaRuntimeHostCollectionForce ==
         4) 0 else __ablaRuntimeWord0("/proc/self/maps")
     val descriptor = __ablaRuntimeOsOpenRead(path)
-    if (descriptor < 0) return __ablaRuntimeHostCollectionMappingsQuery()
+    if (descriptor < 0) return false
     // One buffer, never moved or resized, and freed only after the marking: its own range is in
     // the snapshot, and a stale word into a range that was unmapped would fault the lookup.
     val capacity = 266240
@@ -3374,7 +3377,19 @@ trusted fun __ablaRuntimeHostCollectionMappingsLoad(): bool {
     __ablaRuntimeHostCollectionMappingsUse(buffer, pairs, count)
 }
 
-// Where there is no /proc (Windows): the same ranges from the platform (__ablaRuntimeOsMappedRanges, VirtualQuery's walk on
+// Whether the platform lists the mapped ranges itself: 0 until asked, then 1 yes or 2 no.
+var __ablaRuntimeHostCollectionMappingsKind: int = 0
+
+// Whether the platform lists the mapped ranges itself (__ablaRuntimeOsMappedRanges): found out once, by a call with no room, which
+// a platform that has it answers with a count (0) and every other with ENOSYS.
+trusted fun __ablaRuntimeHostCollectionMappingsListed(): bool {
+    if (__ablaRuntimeHostCollectionMappingsKind == 0) {
+        __ablaRuntimeHostCollectionMappingsKind = if (__ablaRuntimeOsMappedRanges(0, 0, 0) == -38) 2 else 1
+    }
+    __ablaRuntimeHostCollectionMappingsKind == 1
+}
+
+// On a platform that lists them (Windows): the same ranges from the platform (__ablaRuntimeOsMappedRanges, VirtualQuery's walk on
 // Windows), with the buffers the marking keeps; false where the platform has none to give (-38) or more than fit, and the
 // collection then builds its directory. Both buffers are allocated before the walk, so their own ranges are in it.
 trusted fun __ablaRuntimeHostCollectionMappingsQuery(): bool {
