@@ -290,6 +290,16 @@ fun main {}
 | `generic.interface-method:<I>.<m>` | an interface's method with type parameters of its own: a call through an interface value would need each class's instance for each type argument ([generic methods](language.md#generic-methods)) |
 | `generic.method-shadows:<C>.<m>:<T>` | a method's type parameter named like one of its class's |
 | `generic.reference:<f>` | a generic function used as a value rather than called |
+| `const.argument:<f>:<n>` | `f`'s `n`th parameter is `const`, and the call passes neither a literal nor a const parameter of its own function: an expression, a local or an ordinary parameter (recursion passing `n - 1` included) ([const parameters](language.md#const-parameters)) |
+| `const.argument-type:<f>:<n>:<type>` | the literal passed for `f`'s `n`th parameter, a const `<type>` (`i64` or `bool`), is of the other type |
+| `const.copies:<f>:<limit>` | the program's calls of functions with const parameters ask for more than `<limit>` copies in all; the first call past it is named |
+| `const.reserved:<name>` | a declaration whose name contains `__abla_const_`, the infix of const parameters' copies |
+| `const.function-value:<f>` | a function with const parameters used as a value rather than called: each call names a copy of its own |
+| `const.type:<f>:<p>:<type>` | a const parameter of a type other than `int` or `bool` |
+| `const.default:<f>:<p>` | a const parameter with a default |
+| `const.site:<f>` | a const parameter of a method, an extension function or a class: only top-level functions take them |
+| `const.overloaded:<f>` | a function with const parameters sharing its name with another function |
+| `const.shadowed:<f>:<p>` | a local, lambda parameter or loop variable in `f`'s body named like its const parameter `p` |
 | `E_COMPILER_GENERIC_INSTANTIATE` | `compiler.instantiate` of something that is no generic class or function, or with the wrong number of type arguments ([compiler API](compiler-api.md#generics)) |
 | `context[generic-instance]: <instance>` | a record after a diagnostic placed in a generic's body: the instance (`twice<Ticket>`) in which it is an error |
 | `native.trust:<f>` | calling a trusted function from untrusted code ([trusted code](language.md#trusted-native-implementations)) |

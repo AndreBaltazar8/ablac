@@ -108,7 +108,7 @@ for a later version.
 `interface`, `noescape`, `null`, `resource`, `return`, `task`, `thread`,
 `true`, `trusted`, `until`, `val`, `var`, `when`, `while`, `yield`. These
 are keywords only in one position and ordinary identifiers elsewhere:
-`by` (after a binding's name), `own` (before a parameter name), `region`
+`by` (after a binding's name), `own` and `const` (before a parameter name), `region`
 (before `{`), `operator` (before `fun`), `type` (at the start of a
 declaration), `move` (before `{`).
 
@@ -972,6 +972,70 @@ fun main: int = factorial(5)
 // error: function.result-cycle:factorial
 // error: give it a result type
 ```
+
+### Const parameters
+
+A parameter marked `const` takes a value known where the function is called, and each distinct set of const
+arguments gets the function a copy of its own, built with those values as constants: an `if` they decide keeps only
+the branch it takes before the code is lowered, so a copy pays nothing for the choices its constants made.
+
+```abla
+import "abla/io"
+
+fun scale(const factor: int, const negate: bool, x: int): int {
+    if (negate) return -(x * factor)
+    x * factor
+}
+
+fun scaleTwice(const factor: int, x: int): int = scale(factor, false, scale(factor, false, x))
+
+fun main {
+    println("${scale(3, false, 5)}")
+    println("${scale(3, true, 5)}")
+    println("${scaleTwice(2, 5)}")
+}
+// output:
+// 15
+// -15
+// 20
+```
+
+- A const parameter is an `int` or a `bool` (`const.type`), without a default (`const.default`).
+- Its argument is a literal of its type (`3`, `-1`, `true`; `true` for an `int` is `const.argument-type`) or a
+  const parameter of the calling function, which is how `scaleTwice` passes `factor` on. Anything else, an
+  expression, a local or an ordinary parameter, is `const.argument:<f>:<n>`. So a program's copies are finite:
+  recursion that passes a const parameter on reuses its own copy, and recursion that would change it (`down(n - 1)`)
+  is refused. A program gets at most 1024 copies in all (`const.copies`).
+- An `if` is folded when its test is made of literals and const parameters with `!`, `&&`, `||`, `==`, `!=`, `<`,
+  `<=`, `>` and `>=`. `&&` and `||` are decided from their left side, as they run: `if (fast && a[i] > 0)` folds
+  when `fast` is false, but `if (a[i] > 0 && fast)` stays, since its left side runs first (and may stop the program
+  with an index out of range).
+- Only top-level functions take const parameters (`const.site`); such a function is not overloaded
+  (`const.overloaded`), is called rather than used as a value (`const.function-value`), and its body doesn't
+  declare a local, lambda parameter or loop variable named like one (`const.shadowed`).
+- Each copy is named `<function>__abla_const_<argument>_…`, each argument in decimal (`m` before a negative one's
+  digits) or `true`/`false`: `scale(3, false, x)` calls `scale__abla_const_3_false`, and `scale(-2, true, x)`
+  `scale__abla_const_m2_true`. The name is stable, and in a program with const parameters no declaration's name
+  may contain `__abla_const_` itself (`const.reserved`). It is what a `@kernel` function's copies are called in the PTX,
+  so the host launches one by it: `device.launch("scaleBy__abla_const_3", …)`. Or a plain kernel calling the copy
+  gives it an ordinary launch name:
+
+```abla fragment
+@kernel
+fun scaleBy(const factor: int, x: KernelF32Buffer, y: KernelF32Buffer, n: int) {
+    val i = kernelGlobalId()
+    if (i < n) y.store(i, x.load(i) * f32FromInt(factor))
+}
+
+@kernel
+fun scaleBy3(x: KernelF32Buffer, y: KernelF32Buffer, n: int) {
+    scaleBy(3, x, y, n)   // launched as "scaleBy3"
+}
+```
+
+A const function is checked once as written, its const parameters as ordinary ones, and its copies are built; the
+function itself, and a `@kernel` one's annotation, stay only for that check. An `@export` stays on the function
+itself, which then takes its const parameters as ordinary ones; its copies aren't exported.
 
 ### Extension functions
 

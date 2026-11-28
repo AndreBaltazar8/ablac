@@ -1,0 +1,42 @@
+// A const-specialised kernel: each copy is a kernel of its own, named by the stable scheme, and a plain kernel that
+// calls it gives the host an ordinary launch name. Prints the PTX's entry names, then runs scaleBy3 and the copy for 5
+// on the CPU backend and prints what they computed.
+import "abla/kernel"
+import "abla/io"
+import "abla/text"
+import "abla/float"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+@kernel
+fun scaleBy(const factor: int, x: KernelF32Buffer, y: KernelF32Buffer, n: int) {
+    val i = kernelGlobalId()
+    if (i < n) y.store(i, x.load(i) * f32FromInt(factor))
+}
+
+@kernel
+fun scaleBy3(x: KernelF32Buffer, y: KernelF32Buffer, n: int) {
+    scaleBy(3, x, y, n)
+}
+
+/** y = 3x, then y = 5x on the CPU backend, for x = 1, 2, 3, 4: the results as integers. */
+trusted fun runCpu(): string {
+    val n = 4
+    val memory = nativeByteBuffer(n * 4 * 2)
+    val base = nativePointerAddress(memory.address)
+    val x = KernelF32Buffer(base, n)
+    val y = KernelF32Buffer(base + n * 4, n)
+    for (i in 0 until n) x.store(i, f32FromInt(i + 1))
+    kernelRunCpu(1, n) { scaleBy3(x, y, n) }
+    var out = "cpu:"
+    for (i in 0 until n) out = "$out ${f32ToInt(y.load(i))}"
+    kernelRunCpu(1, n) { scaleBy(5, x, y, n) }
+    for (i in 0 until n) out = "$out ${f32ToInt(y.load(i))}"
+    out
+}
+
+fun main: int {
+    for (line in kernelPtx().split("\n")) if (line.contains(".entry")) println(line)
+    println(runCpu())
+    0
+}

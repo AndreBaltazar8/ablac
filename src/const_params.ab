@@ -1,0 +1,615 @@
+// Const parameters (docs/language.md#const-parameters):
+//
+//   fun blur(const radius: int, const wide: bool, pixels: array<f32>): f32 { … }
+//   blur(3, true, row)
+//
+// A `const` parameter takes an `int` or `bool` known where the function is called: a literal (`3`, `-1`, `true`) or a
+// const parameter of the calling function. Each distinct set of const arguments gives the function a copy of its own,
+// made here, before the build's analysis: the copy has no const parameters, each of their uses is the argument's
+// literal, and an `if` whose test those literals decide keeps only the branch it takes (as a generic instance's `if` on a
+// `#` type query does). A call names its copy, so every later stage, the GPU kernels' (a `@kernel` copy is a kernel of
+// its own) among them, sees ordinary functions and calls.
+//
+// A copy is named `<function>__abla_const_<argument>_…`, each argument as written in decimal (`m` before a negative
+// one's digits) or `true`/`false`: `blur__abla_const_3_true`. The name is stable, so host code can launch a copied
+// kernel by it. Its source identity is the function's file marked with its name (BOOTSTRAP_GENERIC_SOURCE_MARK), so
+// what the analysis keeps per node stays apart per copy and a diagnostic in a copy names the function's file and the
+// copy.
+//
+// The function itself stays, its const parameters ordinary ones and without `@kernel`: its body is checked once as any
+// function's is, and nothing calls it but itself (a const argument from a const parameter of its own). Since a const
+// argument is a literal or a const parameter, the copies a program can need are finite: recursion that passes a const
+// parameter on reuses its own copy, and recursion that would change one (`n - 1`) is refused as a non-const argument.
+//
+// Only top-level functions, called by name, take const parameters (`const.site`); a const parameter has no default
+// (`const.default`), is not shadowed in the body (`const.shadowed`), and the function is not overloaded
+// (`const.overloaded`) or used as a value (`const.function-value`).
+
+import "parser.ab"
+import "sema.ab"
+import "generic_types.ab"
+
+val BOOTSTRAP_CONST_MARK = "__abla_const_"
+/** The text of the placeholder for an `if` folded away, which its block drops. */
+val BOOTSTRAP_CONST_FOLDED = "__abla_const_folded"
+/** The most copies a program's templates get, all together (`const.copies` past it). */
+val BOOTSTRAP_CONST_COPY_LIMIT = 1024
+
+/** One function with const parameters: where it is, which of its parameters are const, and their types (`i64` or
+ *  `bool`, one per position). */
+class BootstrapConstTemplate(val name: string, val index: int, val positions: array<int>, val types: array<string>)
+
+class BootstrapConstState(
+    val templates: array<BootstrapConstTemplate>,
+    val names: BootstrapStringSet,
+    // Copies requested and not yet made: a template's index in `templates` and its arguments, in pairs.
+    val requestTemplates: array<int>,
+    val requestValues: array<array<string>>,
+    val made: BootstrapStringSet,
+    val copies: array<BootstrapDeclaration>,
+    var diagnostics: string,
+    var errors: int,
+    // The names bound where the rewrite is (the declaration's parameters, and the locals, lambda parameters and loop
+    // variables in scope): there a template's name is the local's, not the template (a stdlib function's `val scale`).
+    var bound: array<string>,
+    // Whether a call past BOOTSTRAP_CONST_COPY_LIMIT was refused (reported once).
+    var overLimit: bool
+)
+
+/** The names bound throughout `declaration`'s body: its parameters (bootstrapConstRewrite adds its locals in their
+ *  scopes). */
+fun bootstrapConstBound(declaration: BootstrapDeclaration): array<string> {
+    val bound: array<string> = []
+    for (parameter in declaration.parameters) bound.append(parameter)
+    bound
+}
+
+/** Whether the declaration being rewritten binds `name` itself. */
+fun bootstrapConstIsBound(state: BootstrapConstState, name: string): bool {
+    for (bound in state.bound) if (bound == name) return true
+    false
+}
+
+/** The template named `name`, or -1. */
+fun bootstrapConstTemplateIndex(state: BootstrapConstState, name: string): int {
+    if (!state.names.contains(name)) return -1
+    var index = 0
+    while (index < state.templates.size) {
+        if (state.templates[index].name == name) return index
+        index = index + 1
+    }
+    -1
+}
+
+fun bootstrapConstError(var state: BootstrapConstState, code: string, identity: string, begin: int,
+    end: int): void {
+    state.diagnostics =
+        "${state.diagnostics}error[E_SEMANTIC]: $code\nsource[semantic]:$identity:$begin:${if (end > begin) end else begin + 1}\n"
+    state.errors = state.errors + 1
+}
+
+/** A const argument's value as a copy's name spells it: the decimal digits (`m` before a negative one's), or
+ *  `true`/`false`. */
+fun bootstrapConstNamePart(value: string): string =
+    if (value.size > 0 && value[0] == 45) "m${value.slice(1, value.size)}" else value
+
+/** The name of `template`'s copy for `values`. */
+fun bootstrapConstCopyName(template: string, values: array<string>): string {
+    var name = "$template$BOOTSTRAP_CONST_MARK"
+    var index = 0
+    while (index < values.size) {
+        if (index > 0) name = "${name}_"
+        name = "$name${bootstrapConstNamePart(values[index])}"
+        index = index + 1
+    }
+    name
+}
+
+/** A value's literal: `true`, `false`, an integer, or a negative integer's `-` over its digits. */
+fun bootstrapConstLiteral(value: string, begin: int, end: int): BootstrapExpression {
+    if (value == "true" || value == "false") return BootstrapExpression(value, value, begin, end, [])
+    // The smallest int as the parser reads it: `-` over 9223372036854775808, whose text has wrapped to itself.
+    if (value.size > 0 && value[0] == 45) return BootstrapExpression("unary-", "-", begin, end, [
+        BootstrapExpression("integer", if (value == "-9223372036854775808") value else value.slice(1, value.size),
+            begin, end, [])
+    ])
+    BootstrapExpression("integer", value, begin, end, [])
+}
+
+/** A const argument's value ("" when it is none): a literal, or a const parameter `names` binds to a value in
+ *  `values`. `symbolic` is set for a const parameter of the template itself, whose value isn't known. */
+fun bootstrapConstValue(argument: BootstrapExpression, names: array<string>, values: array<string>): string {
+    if (argument.kind == "true" || argument.kind == "false") return argument.kind
+    if (argument.kind == "integer") return argument.text
+    if (argument.kind == "unary-" && argument.children.size == 1 && argument.children[0].kind == "integer") {
+        // The literal's text is its value as an int: one above the largest int wrapped (`9223372036854775808` is
+        // -9223372036854775808), so negating it flips its sign, and the smallest int is its own negation.
+        val digits = argument.children[0].text
+        if (digits == "0" || digits == "-9223372036854775808") return digits
+        return if (digits.size > 0 && digits[0] == 45) digits.slice(1, digits.size) else "-$digits"
+    }
+    if (argument.kind == "identifier") {
+        var index = 0
+        while (index < names.size) {
+            if (names[index] == argument.text) return values[index]
+            index = index + 1
+        }
+    }
+    ""
+}
+
+/** Whether `argument` names one of `names` (a const parameter of the function it is in). */
+fun bootstrapConstNamesParameter(argument: BootstrapExpression, names: array<string>): bool {
+    if (argument.kind != "identifier") return false
+    for (name in names) if (name == argument.text) return true
+    false
+}
+
+/** A test's value when literals decide it: 1 true, 0 false, -1 not decided. */
+fun bootstrapConstDecide(test: BootstrapExpression): int {
+    if (test.kind == "true") return 1
+    if (test.kind == "false") return 0
+    if (test.kind == "group" && test.children.size == 1) return bootstrapConstDecide(test.children[0])
+    if (test.kind == "unary!" && test.children.size == 1) {
+        val value = bootstrapConstDecide(test.children[0])
+        return if (value < 0) -1 else 1 - value
+    }
+    // Decided from the left side, as it runs: the right side runs only when the left doesn't decide, and may have
+    // effects (a call, a subscript's bounds check), so a known right side never decides an unknown left one.
+    if ((test.kind == "&&" || test.kind == "||") && test.children.size == 2) {
+        val left = bootstrapConstDecide(test.children[0])
+        if (left < 0) return -1
+        if (test.kind == "&&") return if (left == 0) 0 else bootstrapConstDecide(test.children[1])
+        return if (left == 1) 1 else bootstrapConstDecide(test.children[1])
+    }
+    val comparison = test.kind == "==" || test.kind == "!=" || test.kind == "<" || test.kind == "<=" ||
+        test.kind == ">" || test.kind == ">="
+    if (comparison && test.children.size == 2) {
+        val left = bootstrapConstValue(test.children[0], [], [])
+        val right = bootstrapConstValue(test.children[1], [], [])
+        if (left == "" || right == "") return -1
+        val bools = (left == "true" || left == "false") && (right == "true" || right == "false")
+        if (bools) {
+            if (test.kind == "==") return if (left == right) 1 else 0
+            if (test.kind == "!=") return if (left != right) 1 else 0
+            return -1
+        }
+        if (left == "true" || left == "false" || right == "true" || right == "false") return -1
+        val a = bootstrapConstInteger(left)
+        val b = bootstrapConstInteger(right)
+        val holds = if (test.kind == "==") a == b else if (test.kind == "!=") a != b
+            else if (test.kind == "<") a < b else if (test.kind == "<=") a <= b
+            else if (test.kind == ">") a > b else a >= b
+        return if (holds) 1 else 0
+    }
+    -1
+}
+
+fun bootstrapConstInteger(value: string): int {
+    var negative = false
+    var index = 0
+    if (value.size > 0 && value[0] == 45) {
+        negative = true
+        index = 1
+    }
+    var result = 0
+    while (index < value.size) {
+        result = result * 10 + (value[index] - 48)
+        index = index + 1
+    }
+    if (negative) -result else result
+}
+
+/** `expression` in a function whose const parameters `names` are bound to `values` (each "" in the template itself,
+ *  whose values aren't known; `names` is empty outside const functions): each use of a bound one is its literal, an
+ *  `if` the literals decide (only in a copy) keeps the branch it takes, and each call of a template with const
+ *  arguments names its copy, requested from `state`. */
+fun bootstrapConstRewrite(
+    expression: BootstrapExpression,
+    names: array<string>,
+    values: array<string>,
+    copy: bool,
+    identity: string,
+    var state: BootstrapConstState
+): BootstrapExpression {
+    val kind = expression.kind
+    if (kind == "identifier") {
+        val value = bootstrapConstValue(expression, names, values)
+        if (copy && value != "") return bootstrapConstLiteral(value, expression.begin, expression.end)
+        if (bootstrapConstTemplateIndex(state, expression.text) >= 0 && !bootstrapConstNamesParameter(expression,
+            names) && !bootstrapConstIsBound(state, expression.text)) {
+            bootstrapConstError(state, "const.function-value:${expression.text}", identity, expression.begin,
+                expression.end)
+        }
+        return expression
+    }
+    if (expression.children.size == 0 && kind != "call") return expression
+    // Each name a child binds (a local, a lambda's parameter) is bound for the children after it, and a for loop's
+    // variable after its source, until this node ends: a template's name means the template outside that scope.
+    val mark = state.bound.size
+    val children: array<BootstrapExpression> = []
+    for (child in expression.children) {
+        children.append(bootstrapConstRewrite(child, names, values, copy, identity, state))
+        if (child.kind == "local.val" || child.kind == "local.var" || child.kind == "lambda.parameter") {
+            state.bound.append(child.text)
+        }
+        if (kind == "for" && children.size == 1) state.bound.append(bootstrapConstLoopName(expression))
+    }
+    state.bound.truncate(mark)
+    if (kind == "call") {
+        val template = bootstrapConstTemplateIndex(state, expression.text)
+        if (template >= 0 && !bootstrapConstIsBound(state, expression.text)) {
+            return bootstrapConstCall(expression, children, template, names, values, identity, state)
+        }
+    }
+    if (copy && kind == "if" && children.size >= 2) {
+        val taken = bootstrapConstDecide(children[0])
+        if (taken == 1) return children[1]
+        // Not taken and no else (the parser's third child is then `missing`, which is no expression to lower):
+        // `if (false) {}`, which an enclosing block drops unless it is the block's value.
+        if (taken == 0) return if (children.size > 2 && children[2].kind != "missing") children[2]
+            else bootstrapConstFoldedIf(expression)
+    }
+    if (copy && kind == "block") {
+        val kept: array<BootstrapExpression> = []
+        var index = 0
+        while (index < children.size) {
+            if (index == children.size - 1 || !bootstrapConstFolded(children[index])) kept.append(children[index])
+            index = index + 1
+        }
+        return BootstrapExpression(kind, expression.text, expression.begin, expression.end, kept)
+    }
+    BootstrapExpression(kind, expression.text, expression.begin, expression.end, children)
+}
+
+/** `if (false) {}` in the place of `expression`, an `if` its constants decide not to take that has no else. */
+fun bootstrapConstFoldedIf(expression: BootstrapExpression): BootstrapExpression =
+    BootstrapExpression("if", BOOTSTRAP_CONST_FOLDED, expression.begin, expression.end, [
+        BootstrapExpression("false", "false", expression.begin, expression.begin, []),
+        BootstrapExpression("block", "", expression.begin, expression.end, []),
+        BootstrapExpression("missing", "", expression.end, expression.end, [])
+    ])
+
+/** An `if` folded away (bootstrapConstFoldedIf). */
+fun bootstrapConstFolded(expression: BootstrapExpression): bool =
+    expression.kind == "if" && expression.text == BOOTSTRAP_CONST_FOLDED
+
+/** A call of a template (its arguments rewritten already): its copy's call, without the const arguments, when they
+ *  are all known; the call as it is in the template itself, where one of them is its own const parameter; else
+ *  refused (`const.argument`). */
+fun bootstrapConstCall(
+    expression: BootstrapExpression,
+    arguments: array<BootstrapExpression>,
+    templateIndex: int,
+    names: array<string>,
+    values: array<string>,
+    identity: string,
+    var state: BootstrapConstState
+): BootstrapExpression {
+    // Its name and positions copied out of `state`, which the loop below passes on as var.
+    val templateName = "${state.templates[templateIndex].name}"
+    val positions: array<int> = []
+    for (position in state.templates[templateIndex].positions) positions.append(position)
+    val types: array<string> = []
+    for (type in state.templates[templateIndex].types) types.append(type)
+    val constValues: array<string> = []
+    var symbolic = false
+    var refused = false
+    var at = 0
+    while (at < positions.size) {
+        val position = positions[at]
+        val type = types[at]
+        at = at + 1
+        if (position >= arguments.size) {
+            // Too few arguments: the analysis reports the call.
+            refused = true
+            continue
+        }
+        val argument = arguments[position]
+        val value = bootstrapConstValue(argument, names, values)
+        if (value != "") {
+            // A literal of the parameter's type: a bool for a bool, an integer for an int.
+            if ((value == "true" || value == "false") != (type == "bool")) {
+                bootstrapConstError(state, "const.argument-type:$templateName:${position + 1}:$type", identity,
+                    argument.begin, argument.end)
+                refused = true
+            } else constValues.append(value)
+        } else if (bootstrapConstNamesParameter(argument, names)) symbolic = true
+        else {
+            bootstrapConstError(state, "const.argument:$templateName:${position + 1}", identity, argument.begin,
+                argument.end)
+            refused = true
+        }
+    }
+    if (refused || symbolic) return BootstrapExpression("call", expression.text, expression.begin, expression.end,
+        arguments)
+    val name = bootstrapConstCopyName(templateName, constValues)
+    if (!state.made.contains(name)) {
+        // Copies can multiply (each template calling the next with two arguments doubles them per level): past the
+        // limit the call is refused, once.
+        if (state.requestTemplates.size >= BOOTSTRAP_CONST_COPY_LIMIT) {
+            if (!state.overLimit) {
+                bootstrapConstError(state, "const.copies:$templateName:$BOOTSTRAP_CONST_COPY_LIMIT", identity,
+                    expression.begin, expression.end)
+                state.overLimit = true
+            }
+            return BootstrapExpression("call", expression.text, expression.begin, expression.end, arguments)
+        }
+        state.made.add(name)
+        state.requestTemplates.append(templateIndex)
+        state.requestValues.append(constValues)
+    }
+    val kept: array<BootstrapExpression> = []
+    var index = 0
+    while (index < arguments.size) {
+        var isConst = false
+        for (position in positions) if (position == index) isConst = true
+        if (!isConst) kept.append(arguments[index])
+        index = index + 1
+    }
+    BootstrapExpression("call", name, expression.begin, expression.end, kept)
+}
+
+/** A for loop's variable (its text without a label). */
+fun bootstrapConstLoopName(loop: BootstrapExpression): string {
+    val label = bootstrapForLabelAt(loop.text)
+    if (label >= 0) loop.text.slice(0, label) else loop.text
+}
+
+/** The names `expression` binds anywhere: locals, lambda parameters and loop variables. */
+fun bootstrapConstBindings(expression: BootstrapExpression, var names: array<string>): void {
+    val kind = expression.kind
+    if (kind == "local.val" || kind == "local.var" || kind == "lambda.parameter") names.append(expression.text)
+    if (kind == "for") names.append(bootstrapConstLoopName(expression))
+    for (child in expression.children) bootstrapConstBindings(child, names)
+}
+
+fun bootstrapConstHasKind(declaration: BootstrapDeclaration): bool {
+    for (kind in declaration.parameterKinds) if (kind == "const") return true
+    false
+}
+
+/** `declaration` with its parameters, expression and name replaced, without its annotation `dropped` (none when ""),
+ *  and every other field its own. */
+fun bootstrapConstDeclaration(
+    declaration: BootstrapDeclaration,
+    name: string,
+    expression: BootstrapExpression,
+    parameters: array<string>,
+    parameterTypes: array<string>,
+    parameterDefaults: array<BootstrapExpression>,
+    parameterKinds: array<string>,
+    dropped: string,
+    sourceIdentity: string,
+    methods: array<BootstrapDeclaration>
+): BootstrapDeclaration {
+    val annotations: array<string> = []
+    val annotationArguments: array<BootstrapExpression> = []
+    val annotationBegins: array<int> = []
+    val annotationEnds: array<int> = []
+    var index = 0
+    while (index < declaration.annotations.size) {
+        if (declaration.annotations[index] != dropped) {
+            annotations.append(declaration.annotations[index])
+            if (index < declaration.annotationArguments.size) annotationArguments
+                .append(declaration.annotationArguments[index])
+            if (index < declaration.annotationBegins.size) annotationBegins.append(declaration.annotationBegins[index])
+            if (index < declaration.annotationEnds.size) annotationEnds.append(declaration.annotationEnds[index])
+        }
+        index = index + 1
+    }
+    BootstrapDeclaration(
+        declaration.kind, name, declaration.begin, declaration.end,
+        expression, parameters, parameterTypes,
+        declaration.resultType, methods, parameterDefaults,
+        declaration.externalLibrary, parameterKinds, declaration.extensionOwner,
+        declaration.isTrusted, declaration.isResource, declaration.isNoEscape,
+        declaration.generatedNamespace, declaration.generatedOriginBegin,
+        declaration.generatedOriginEnd, annotations,
+        annotationArguments, annotationBegins,
+        annotationEnds, sourceIdentity, declaration.conformances,
+        declaration.isSealed, declaration.isPrivate, declaration.typeParameters
+    )
+}
+
+/** A declaration that isn't a template: its bodies (its methods' too) with their calls of templates naming copies. */
+fun bootstrapConstRewriteDeclaration(
+    declaration: BootstrapDeclaration,
+    var state: BootstrapConstState
+): BootstrapDeclaration {
+    val methods: array<BootstrapDeclaration> = []
+    for (method in declaration.methods) {
+        if (bootstrapConstHasKind(method)) bootstrapConstError(state, "const.site:${method.name}",
+            if (method.sourceIdentity != "") method.sourceIdentity else declaration.sourceIdentity, method.begin,
+            method.end)
+        methods.append(bootstrapConstRewriteDeclaration(method, state))
+    }
+    state.bound = bootstrapConstBound(declaration)
+    val defaults: array<BootstrapExpression> = []
+    for (value in declaration.parameterDefaults) defaults.append(bootstrapConstRewrite(value, [], [], false,
+        declaration.sourceIdentity, state))
+    bootstrapConstDeclaration(
+        declaration, declaration.name,
+        bootstrapConstRewrite(declaration.expression, [], [], false, declaration.sourceIdentity, state),
+        declaration.parameters, declaration.parameterTypes, defaults, declaration.parameterKinds, "",
+        declaration.sourceIdentity, methods
+    )
+}
+
+/** The template as it stays: its const parameters ordinary, without `@kernel` (its copies are the kernels), and its
+ *  body's and defaults' calls rewritten with its const parameters unknown. */
+fun bootstrapConstKeptTemplate(
+    declaration: BootstrapDeclaration,
+    var state: BootstrapConstState
+): BootstrapDeclaration {
+    val names: array<string> = []
+    val unknown: array<string> = []
+    val kinds: array<string> = []
+    var index = 0
+    while (index < declaration.parameters.size) {
+        val kind = if (index < declaration.parameterKinds.size) declaration.parameterKinds[index] else "parameter"
+        if (kind == "const") {
+            names.append(declaration.parameters[index])
+            unknown.append("")
+        }
+        kinds.append(if (kind == "const") "parameter" else kind)
+        index = index + 1
+    }
+    state.bound = bootstrapConstBound(declaration)
+    val defaults: array<BootstrapExpression> = []
+    for (value in declaration.parameterDefaults) defaults.append(bootstrapConstRewrite(value, names, unknown, false,
+        declaration.sourceIdentity, state))
+    bootstrapConstDeclaration(
+        declaration, declaration.name,
+        bootstrapConstRewrite(declaration.expression, names, unknown, false, declaration.sourceIdentity, state),
+        declaration.parameters, declaration.parameterTypes, defaults, kinds, "kernel", declaration.sourceIdentity,
+        declaration.methods
+    )
+}
+
+/** The copy of `declaration` for const arguments `values`. */
+fun bootstrapConstCopy(declaration: BootstrapDeclaration, name: string, values: array<string>,
+    var state: BootstrapConstState): BootstrapDeclaration {
+    val names: array<string> = []
+    val parameters: array<string> = []
+    val types: array<string> = []
+    val defaults: array<BootstrapExpression> = []
+    val kinds: array<string> = []
+    val identity = "${declaration.sourceIdentity}$BOOTSTRAP_GENERIC_SOURCE_MARK$name"
+    state.bound = bootstrapConstBound(declaration)
+    var index = 0
+    while (index < declaration.parameters.size) {
+        val kind = if (index < declaration.parameterKinds.size) declaration.parameterKinds[index] else "parameter"
+        if (kind == "const") names.append(declaration.parameters[index])
+        index = index + 1
+    }
+    index = 0
+    while (index < declaration.parameters.size) {
+        val kind = if (index < declaration.parameterKinds.size) declaration.parameterKinds[index] else "parameter"
+        if (kind != "const") {
+            parameters.append(declaration.parameters[index])
+            types.append(declaration.parameterTypes[index])
+            // A default may name a const parameter too.
+            defaults.append(bootstrapConstRewrite(declaration.parameterDefaults[index], names, values, true, identity,
+                state))
+            kinds.append(kind)
+        }
+        index = index + 1
+    }
+    // `@export` stays on the function itself (its const parameters ordinary ones): a copy exporting the same name
+    // would clash with it and with every other copy.
+    bootstrapConstDeclaration(
+        declaration, name, bootstrapConstRewrite(declaration.expression, names, values, true, identity, state),
+        parameters, types, defaults, kinds, "export", identity, declaration.methods
+    )
+}
+
+/** `parsed` with each function that has const parameters copied per set of const arguments its calls pass, and those
+ *  calls naming their copies. A program without const parameters is returned as it is. */
+fun bootstrapSpecializeConstParameters(parsed: BootstrapParseResult): BootstrapParseResult {
+    var any = false
+    for (declaration in parsed.declarations) {
+        if (bootstrapConstHasKind(declaration)) any = true
+        for (method in declaration.methods) if (bootstrapConstHasKind(method)) any = true
+    }
+    if (!any) return parsed
+    var state = BootstrapConstState([], bootstrapStringSet(), [], [], bootstrapStringSet(), [], "", 0, [], false)
+    // The templates: top-level functions, each name once.
+    var functionNames = bootstrapStringSet()
+    var repeated = bootstrapStringSet()
+    for (declaration in parsed.declarations) {
+        if (declaration.kind == "fun" && declaration.extensionOwner == "") {
+            if (functionNames.contains(declaration.name)) repeated.add(declaration.name)
+            functionNames.add(declaration.name)
+        }
+        // The copies' names are the pass's: a declaration of its own named like one could be called in a copy's place.
+        if (bootstrapTextContains(declaration.name, BOOTSTRAP_CONST_MARK)) {
+            bootstrapConstError(state, "const.reserved:${declaration.name}", declaration.sourceIdentity,
+                declaration.begin, declaration.end)
+        }
+    }
+    var index = 0
+    while (index < parsed.declarations.size) {
+        val declaration = parsed.declarations[index]
+        index = index + 1
+        if (!bootstrapConstHasKind(declaration)) continue
+        if (declaration.kind != "fun" || declaration.extensionOwner != "") {
+            bootstrapConstError(state, "const.site:${declaration.name}", declaration.sourceIdentity,
+                declaration.begin, declaration.end)
+            continue
+        }
+        if (repeated.contains(declaration.name)) {
+            bootstrapConstError(state, "const.overloaded:${declaration.name}", declaration.sourceIdentity,
+                declaration.begin, declaration.end)
+            continue
+        }
+        val positions: array<int> = []
+        val constNames: array<string> = []
+        val constTypes: array<string> = []
+        var usable = true
+        var parameter = 0
+        while (parameter < declaration.parameters.size) {
+            if (parameter < declaration.parameterKinds.size && declaration.parameterKinds[parameter] == "const") {
+                val name = declaration.parameters[parameter]
+                val type = bootstrapNormalizeType(declaration.parameterTypes[parameter])
+                if (type != "i64" && type != "bool") {
+                    bootstrapConstError(state, "const.type:${declaration.name}:$name:$type",
+                        declaration.sourceIdentity, declaration.begin, declaration.end)
+                    usable = false
+                }
+                if (declaration.parameterDefaults[parameter].kind != "missing") {
+                    bootstrapConstError(state, "const.default:${declaration.name}:$name", declaration.sourceIdentity,
+                        declaration.parameterDefaults[parameter].begin, declaration.parameterDefaults[parameter].end)
+                    usable = false
+                }
+                positions.append(parameter)
+                constNames.append(name)
+                constTypes.append(type)
+            }
+            parameter = parameter + 1
+        }
+        val bound: array<string> = []
+        bootstrapConstBindings(declaration.expression, bound)
+        for (name in constNames) {
+            var shadowed = false
+            for (binding in bound) if (binding == name) shadowed = true
+            if (shadowed) {
+                bootstrapConstError(state, "const.shadowed:${declaration.name}:$name", declaration.sourceIdentity,
+                    declaration.begin, declaration.end)
+                usable = false
+            }
+        }
+        if (usable) {
+            state.templates.append(BootstrapConstTemplate(declaration.name, index - 1, positions, constTypes))
+            state.names.add(declaration.name)
+        }
+    }
+    val declarations: array<BootstrapDeclaration> = []
+    for (declaration in parsed.declarations) {
+        declarations.append(if (state.names.contains(declaration.name) && declaration.kind == "fun" &&
+            bootstrapConstHasKind(declaration)) bootstrapConstKeptTemplate(declaration, state)
+            else bootstrapConstRewriteDeclaration(declaration, state))
+    }
+    val actions: array<BootstrapExpression> = []
+    state.bound = []
+    for (action in parsed.actions) actions.append(bootstrapConstRewrite(action, [], [], false, "", state))
+    // The copies, each made once; a copy's calls may request more.
+    var next = 0
+    while (next < state.requestTemplates.size) {
+        val template = state.templates[state.requestTemplates[next]]
+        // A copy of its own: the request's array is in `state`, which the copy may extend.
+        val values: array<string> = []
+        for (value in state.requestValues[next]) values.append(value)
+        next = next + 1
+        val copy = bootstrapConstCopy(parsed.declarations[template.index],
+            bootstrapConstCopyName(template.name, values), values, state)
+        state.copies.append(copy)
+    }
+    for (copy in state.copies) declarations.append(copy)
+    BootstrapParseResult(
+        declarations, actions, parsed.errors + state.errors, parsed.extensionErrors,
+        parsed.compileInputPaths, parsed.compileInputContents, "${parsed.diagnostics}${state.diagnostics}",
+        parsed.declarationEdits, parsed.stackDepthStoppedSources, parsed.subparserSpans, parsed.subparserUses,
+        parsed.actionSources
+    )
+}

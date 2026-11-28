@@ -728,6 +728,7 @@ test-serial: ablac
 	tools/test-strict-imports-warn.sh $(COMPILER)
 	tools/test-flat-imports-deprecated.sh $(COMPILER)
 	tools/test-generics.sh $(COMPILER)
+	tools/test-const-params.sh $(COMPILER)
 	tools/test-generic-ownership-origin.sh $(COMPILER)
 	tools/test-octal-literals.sh $(COMPILER)
 	tools/test-integer-literal-range.sh $(COMPILER)
