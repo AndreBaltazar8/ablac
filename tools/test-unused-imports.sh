@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # W_UNUSED_IMPORT (module.ab: bootstrapUnusedImportWarnings), on by default (off with --no-warn-unused-imports or
 # ABLA_WARN_UNUSED_IMPORTS=0, and a cache hit prints what its entry kept): an import nothing in the importing file uses
-# gets a warning, an import used only through an extension method, a re-exported class or a
+# gets a warning, an import used only through an extension method, an `extend`, an interface's extension witness, a
+# name of a module another module imports under an alias, a re-exported class or a
 # `$json` subparser (also through a module that passes the registering one on), a call a subparser generates, an
 # import line's provider call, a name compile code looks up (compilerFindFunction("x")) or an interpolated float
 # doesn't, nor
@@ -246,6 +247,26 @@ grep -qxF 'warning[W_UNUSED_IMPORT]: main.ab: nothing `import "./library.ab"` de
 (cd "$work/hook" && "$compiler" build main.ab -o program --fast --warn-unused-imports) > "$work/hook.log" 2>&1 ||
     fail "hook/main.ab didn't build" "$work/hook.log"
 ! grep -q W_UNUSED_IMPORT "$work/hook.log" || fail "a warning for an import of a runtime hook's module" "$work/hook.log"
+# Imports the program needs without naming anything of them, each pruned and then built (exit 42): witness/ (conform.ab's
+# `extend Square: Named`, and witness.ab's Tri.sides answering Sided for a class that declares no sides, both reached only
+# by calls through the interface) and aliased/ (plain.ab imports shapes.ab plainly, main.ab under an alias, so
+# shapes.ab's names carry its prefix; plain.ab writes Square only as a parameter's type). No warning, nothing pruned.
+for case in witness aliased; do
+    (cd "$work/$case" && "$compiler" build main.ab -o program --fast --warn-unused-imports) > "$work/$case.log" 2>&1 ||
+        fail "$case/main.ab didn't build" "$work/$case.log"
+    ! grep -q W_UNUSED_IMPORT "$work/$case.log" || fail "$case: an import the build needs is called unused" "$work/$case.log"
+    (cd "$work/$case" && "$compiler" fix-imports main.ab --prune) > "$work/$case-prune.log" 2>&1 ||
+        fail "the $case prune failed" "$work/$case-prune.log"
+    grep -qxF 'fix-imports: removed 0 unused import(s) in 0 file(s); 0 restored, 0 left' "$work/$case-prune.log" ||
+        fail "the $case prune removed (or restored) an import" "$work/$case-prune.log"
+    status=0
+    (cd "$work/$case" && "$compiler" build main.ab -o pruned --fast > "$work/$case-after.log" 2>&1 && ./pruned) || status=$?
+    [[ $status -eq 42 ]] || fail "$case: the pruned program exits $status, expected 42" "$work/$case-after.log"
+    # The editor offers no "Remove unused import" either (its fix has no build after it to restore what broke).
+    editor "$work/$case" main.ab true "$work/$case-editor.out"
+    ! grep -F W_UNUSED_IMPORT "$work/$case-editor.out" >/dev/null || fail "$case: the editor calls an import unused" "$work/$case-editor.out"
+done
+
 # The prune.
 (cd "$work" && "$compiler" fix-imports main.ab --prune) > "$work/prune.log" 2>&1 || fail "prune failed" "$work/prune.log"
 grep -qxF 'fix-imports: removed 2 unused import(s) in 1 file(s); 0 restored, 0 left' "$work/prune.log" ||

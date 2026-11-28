@@ -3940,6 +3940,9 @@ fun bootstrapUnusedImportWarnings(checkedUses: Map<string, bool>? = null): strin
             // A name compile code anywhere in the build looks up (`compilerFindFunction("oneServerAnswer")`): the
             // import brings in what that lookup finds, though no file names it.
             if (!used) used = bootstrapUnusedImportDeclaresLookedUp(module, lookedUp)
+            // An `extend` or an extension function an interface call reaches (bootstrapImportUnnamedProviders): used
+            // without its name, so not provably unused.
+            if (!used) used = bootstrapImportUnnamedProviders.has(bootstrapGenericSourceFile(module))
         }
         // A module that matters by being loaded (an @export function, a top-level `#` action) is never unused.
         if (used || bootstrapUnusedImportLoadMatters(edge.target)) continue
@@ -4179,6 +4182,26 @@ fun bootstrapUnusedImportIsPackageEntry(module: string): bool {
         !Path(module).readText().contains("\nfun main")
 }
 
+/** Whether `snapshot`'s source names, bare (not after a `.`), a public top-level declaration of `target`: a use for
+ *  W_UNUSED_IMPORT, which counts a name a local shadows too (a missed warning, never a false one). */
+fun bootstrapUnusedImportNamesBare(snapshot: BootstrapModuleSnapshot, target: BootstrapParseResult): bool {
+    val declared = bootstrapStringSet()
+    for (declaration in target.declarations) {
+        if (declaration.name != "" && declaration.extensionOwner == "" && declaration.kind != "extend" &&
+            !declaration.isPrivate) declared.add(declaration.name)
+    }
+    if (declared.keys.size == 0) return false
+    val tokens = bootstrapModuleTokens(snapshot)
+    var index = 0
+    while (index < tokens.size) {
+        if (tokens[index].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+            (index == 0 || tokens[index - 1].kind() != BOOTSTRAP_TOKEN_DOT) &&
+            declared.contains(bootstrapTokenText(snapshot.source, tokens[index]))) return true
+        index = index + 1
+    }
+    false
+}
+
 fun bootstrapValidateStrictImports(
     aliases: array<BootstrapModuleAlias>,
     snapshots: array<BootstrapModuleSnapshot>,
@@ -4329,6 +4352,15 @@ fun bootstrapValidateStrictImports(
                 independent, uses
             )
             if (checkUses) {
+                // A plain import of a module another module imports under an alias: that module's names carry its
+                // prefix, so the scan above (of unprefixed modules' names) never sees a use of them here.
+                for (edge in aliases) {
+                    if (edge.importer != snapshot.path || edge.alias != "" ||
+                        strictSummary.targetPrefix(edge.target) == "") continue
+                    val target = tableModules.get(edge.target)
+                    if (target != null && !uses[target] &&
+                        bootstrapUnusedImportNamesBare(snapshot, snapshots[target].discovery)) uses[target] = true
+                }
                 bootstrapUnusedImportChecked.set(bootstrapGenericSourceFile(snapshot.path), true)
                 var used = 0
                 while (used < uses.size) {
