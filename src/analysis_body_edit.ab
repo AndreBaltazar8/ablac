@@ -331,8 +331,10 @@ fun bootstrapAnalysisScalarRecord(declaration: BootstrapDeclaration): bool {
  *  scalar-array or `classes` (bootstrapAnalysisScalarRecord) parameters without defaults and a scalar result. The classes it takes are
  *  given to the checker too. */
 fun bootstrapAnalysisScalarSignature(declaration: BootstrapDeclaration, classes: Map<string, BootstrapDeclaration> = Map(),
-    sameModule: bool = false): bool {
-    if (declaration.kind != "fun" || !bootstrapAnalysisScalarType(declaration.resultType) || (declaration.isPrivate && !sameModule) ||
+    sameModule: bool = false, overload: bool = false): bool {
+    val result = declaration.resultType
+    if (declaration.kind != "fun" || (!bootstrapAnalysisScalarType(result) && !(overload && result == "f32")) ||
+        (declaration.isPrivate && !sameModule) ||
         declaration.isTrusted || declaration.isResource || declaration.isNoEscape || declaration.annotations.size != 0 ||
         declaration.typeParameters.size != 0 || declaration.extensionOwner != "" || declaration.externalLibrary != "" ||
         declaration.generatedNamespace != "" || declaration.name.startsWith("__abla_") ||
@@ -341,7 +343,8 @@ fun bootstrapAnalysisScalarSignature(declaration: BootstrapDeclaration, classes:
     for (index in 0 until declaration.parameters.size) {
         val type = declaration.parameterTypes[index]
         if (declaration.parameterKinds[index] != "parameter" || declaration.parameterDefaults[index].kind != "missing" ||
-            (!bootstrapAnalysisScalarType(type) && type != "string" && !bootstrapAnalysisScalarArray(type) && !classes.has(type))) return false
+            (!bootstrapAnalysisScalarType(type) && type != "string" && !bootstrapAnalysisScalarArray(type) && !classes.has(type) &&
+             !(overload && type == "f32"))) return false
     }
     true
 }
@@ -537,6 +540,7 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
         // Require exactly one global candidate for each spelling and no
         // operator selection. A generic or alias owner could name a scalar.
         val readsStrings = bootstrapAnalysisReadsString(old.declarations[0].expression) || bootstrapAnalysisReadsString(body)
+        val overloads: Map<string, array<int>> = Map()
         for (item in 0 until project.declarations.size) {
             val candidate = project.declarations[item]
             if (bootstrapIsOperatorDeclaration(candidate)) return null
@@ -551,8 +555,16 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
             val sourceName = bootstrapCanonicalDeclarationSourceName(candidate.name)
             val known = candidates.get(sourceName)
             if (candidate.extensionOwner == "" && known != null) {
-                if (known != 0) return null
-                candidates.set(sourceName, item + 1)
+                if (known == 0) candidates.set(sourceName, item + 1)
+                else {
+                    // Another of the name: an overload of the same other module's functions (`fmin` of f64 and of f32), which the
+                    // checker is given all of; any other second declaration (another module's: a shadowing pair) leaves it to full typing.
+                    val first = project.declarations[known - 1]
+                    if (first.kind != "fun" || candidate.kind != "fun" || first.sourceIdentity != candidate.sourceIdentity ||
+                        first.sourceIdentity == declaration.sourceIdentity) return null
+                    val set = overloads.get(sourceName)
+                    if (set == null) overloads.set(sourceName, [known - 1, item]) else set.append(item)
+                }
             }
         }
         val own = candidates.get(declaration.name) ?? 0
@@ -585,11 +597,19 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
             val target = candidates.get(name) ?? 0
             if (target == 0) return null
             val callee = project.declarations[target - 1]
-            if (callee.sourceIdentity == declaration.sourceIdentity || !bootstrapAnalysisScalarSignature(callee, classes)) return null
+            val set = overloads.get(name)
+            val members: array<BootstrapDeclaration> = []
+            if (set == null) members.append(callee) else for (item in set) members.append(project.declarations[item])
+            for (member in members) {
+                if (member.sourceIdentity == declaration.sourceIdentity ||
+                    !bootstrapAnalysisScalarSignature(member, classes, false, set != null)) return null
+            }
             if (imports == null) imports = bootstrapAnalysisDirectImports(after, declaration.sourceIdentity)
             if (!(imports?.has(callee.sourceIdentity) ?? false)) return null
-            external.append(callee)
-            for (type in callee.parameterTypes) if (classes.has(type)) used.set(type, 0)
+            for (member in members) {
+                external.append(member)
+                for (type in member.parameterTypes) if (classes.has(type)) used.set(type, 0)
+            }
         }
         // The classes of their fields, which a chain `p.f.x` reads.
         bootstrapAnalysisScalarUsedClasses(classes, used)

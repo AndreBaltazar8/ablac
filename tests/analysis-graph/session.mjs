@@ -2079,7 +2079,7 @@ async function unchangedInputs() {
 const tests = { unchanged_inputs: unchangedInputs, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
-    const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '
+    const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '
         : fields ? 'fun answer(left: int, right: int, p: Point): int = ' : constructors ? 'fun answer(left: int, right: int, q: Pair): int = ' : 'fun answer(left: int, right: int): int = ');
     // A field of another type (`tags`) is never read, but does not keep the class from the checker.
     // `inner` is of another plain class, whose fields a chain `p.inner.k` reads.
@@ -2254,9 +2254,12 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
             await edit('twice(right) + bitAnd(left, right)', ++hits);
             await edit('twice(left) + other(right) + bitAnd(left, right)', hits);
             await edit('twice(left) + other(left) + bitAnd(left, right)', ++hits);
-            // A private function, an overload, a defaulted parameter and a name the standard library shares: full typing (and each
-            // edit after one, whose old body was not checked alone).
-            for (const call of ['hidden(left)', 'pair(left)', 'withDefault(left)', 'bitOr(left, right)', 'twice(right)']) {
+            // An overload of another module (lib.ab's `pair`): the checker is given every one of the name, and picks as full typing does.
+            await edit('pair(left) + pair(left, right) + other(left) + bitAnd(left, right)', ++hits);
+            await edit('pair(right, left) - other(left) + bitAnd(left, right)', ++hits);
+            // A private function, a defaulted parameter and a name the standard library shares: full typing (and each edit after one,
+            // whose old body was not checked alone).
+            for (const call of ['hidden(left)', 'withDefault(left)', 'bitOr(left, right)', 'twice(right)']) {
                 await edit(call + ' + other(left) + bitAnd(left, right)', hits);
             }
             await edit('twice(left) + other(left) + bitAnd(left, right)', ++hits);
@@ -2280,6 +2283,10 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
             await change(original);
             await edit('twice(left) + other(left) + bitAnd(left, right)', ++hits);
             await edit('twice(left) + other(right) + bitAnd(left, right)', ++hits);
+            // The standard library's overloads (`fmin` of f64 and of f32): the first use of abla/math changes the import uses (full
+            // typing), the next edit is rechecked alone.
+            await edit('(if (fmin(1.0, 2.0) > 0.5) left else right) + other(right) + bitAnd(left, right)', hits);
+            await edit('(if (fmax(2.0, 1.0) > 0.5) right else left) + other(right) + bitAnd(left, right)', ++hits);
         }
         // A call of an array's method: full typing (and again from there), then rechecked alone.
         if (arrays) await edit(block('var s = 0', 'for (x in xs) s += x', 'xs.indexOf(s) + s'), hits);

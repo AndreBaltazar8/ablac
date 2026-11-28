@@ -1266,8 +1266,8 @@ fun bootstrapAnalysisReplayShiftedTemporary(before: Json, after: Json,
 /** `declaration`, a scalar function, with a literal of its result type for its body: its interface alone. */
 fun bootstrapAnalysisScalarPlaceholder(declaration: BootstrapDeclaration): BootstrapDeclaration {
     val type = declaration.resultType
-    val kind = if (type == "bool") "false" else if (type == "f64") "float" else "integer"
-    val text = if (type == "bool") "false" else if (type == "f64") "0.0" else "0"
+    val kind = if (type == "bool") "false" else if (type == "f64" || type == "f32") "float" else "integer"
+    val text = if (type == "bool") "false" else if (type == "f64" || type == "f32") "0.0" else "0"
     bootstrapDeclarationWithExpression(declaration,
         BootstrapExpression(kind, text, declaration.expression.begin, declaration.expression.end, []))
 }
@@ -1315,7 +1315,8 @@ fun bootstrapAnalysisCheckScalarBody(document: BootstrapAnalysisGraphDocument, e
     for (record in edit.records) {
         // A function of another module: its interface, with a placeholder body, like the module's callees.
         declarations.append(if (record.kind == "class") bootstrapAnalysisScalarRecordView(record, given)
-            else if (bootstrapAnalysisScalarType(record.resultType)) bootstrapAnalysisScalarPlaceholder(record) else record)
+            else if (bootstrapAnalysisScalarType(record.resultType) || record.resultType == "f32") bootstrapAnalysisScalarPlaceholder(record)
+            else record)
     }
     val parsed = BootstrapParseResult(declarations, [], 0, 0, [], [], "")
     val begins: array<int> = []
@@ -1323,8 +1324,26 @@ fun bootstrapAnalysisCheckScalarBody(document: BootstrapAnalysisGraphDocument, e
     val kinds: array<string> = []
     val sources: array<string> = []
     bootstrapAnalysisCollectDeclarationRequests(declaration, begins, ends, kinds, sources)
-    val semantic = bootstrapFrontendAnalyzeRequested(parsed, begins, ends, kinds, sources)
-    if (semantic.errors != 0 || semantic.extensionErrors != 0 || semantic.diagnostics != "") return null
+    val checked = bootstrapFrontendAnalyzeRequested(parsed, begins, ends, kinds, sources)
+    if (checked.errors != 0 || checked.extensionErrors != 0 || checked.diagnostics != "") return null
+    // A call by the name written at its span, as bootstrapAnalysisGraphSemantic names it for the full analysis: an overload's call
+    // is the published name (`pair__int`), which no token of the source is.
+    val names: Map<string, string> = Map()
+    bootstrapAnalysisGraphDeclarationCallNames(declaration, names)
+    val calls: array<BootstrapTypedCall> = []
+    for (call in checked.typedCalls) {
+        val written = names.get("${call.sourceIdentity}:${call.begin}:${call.end}:${call.kind}")
+        calls.append(if (written == null || written == call.name) call else BootstrapTypedCall(
+            call.sourceIdentity, call.begin, call.end, call.kind, written, call.type,
+            call.receiverType, call.target, call.argumentTypes, call.parameterTypes,
+            call.parameterKinds, call.argumentParameters, call.argumentConversions,
+            call.insertedDefaults, call.isCompileOnly, call.isTrusted, call.isContract,
+            call.targetId, call.canonicalTargetId))
+    }
+    val semantic = BootstrapSemanticResult(checked.symbols, checked.errors, checked.extensionErrors, checked.diagnostics,
+        checked.mutableReceivers, checked.compileEffects, calls, checked.resolvedNames, checked.managedAliasBegins,
+        checked.managedAliasEnds, checked.managedAliasSources, checked.managedAliasFiles, checked.inferredResults,
+        checked.contextualLiterals, checked.shadowedIdentifiers, checked.methodTargets)
     val aliases: Map<string, string> = Map()
     bootstrapAnalysisGraphLocalAliases(document, aliases)
     // The built-in types (a written `val t: int`) are named by the built-in module's declarations, by their stable ids, as in the full
@@ -1334,6 +1353,14 @@ fun bootstrapAnalysisCheckScalarBody(document: BootstrapAnalysisGraphDocument, e
     val owners: Map<string, bool> = Map()
     for (record in edit.records) if (record.sourceIdentity != document.document.path) owners.set(record.sourceIdentity, true)
     for (item in documents) if (owners.has(item.document.path)) bootstrapAnalysisGraphLocalAliases(item, aliases)
+    // An overload's call names its target by the published name (`abla:lib.ab:142:pair__i64`); the aliases name the declaration as written
+    // (`abla:lib.ab:142:pair`), which the full analysis's answer names it by (`lib.ab#pair(int)`).
+    for (call in semantic.typedCalls) {
+        val colon = call.targetId.lastIndexOf(":")
+        if (colon < 0 || aliases.has(call.targetId) || !call.targetId.slice(colon + 1, call.targetId.size).startsWith("${call.name}__")) continue
+        val written = aliases.get("${call.targetId.slice(0, colon + 1)}${call.name}")
+        if (written != null) aliases.set(call.targetId, written)
+    }
     // Its declaration sites are this document's declarations only, as the full analysis has them (document.parsed): another module's,
     // found by its own offsets among this document's tokens, would make a use of its name there (`volume(…)` at the offset where box.ab
     // declares `volume`) a declaration, without a type.
