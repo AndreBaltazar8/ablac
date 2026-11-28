@@ -821,28 +821,34 @@ private fun hpackHuffmanDecode(data: string, limit: int): HpackText {
 }
 
 // ---- integers (section 5.1) ----
-private class HpackInteger(val ok: bool, val value: int, val next: int)
+// An integer and where it ends, packed in one int: value * 2^32 + the next position, or HPACK_INTEGER_BAD. A result object for each
+// integer was 7 of the 100 allocations of an h2c request. The value is at most 2^31 - 1 and a block shorter than 2^32 bytes.
+private val HPACK_INTEGER_BAD = -1
 
-private fun hpackInteger(data: string, at: int, prefix: int): HpackInteger {
-    if (at >= data.size) return HpackInteger(false, 0, at)
+private fun hpackIntegerValue(packed: int): int = packed >> 32
+
+private fun hpackIntegerNext(packed: int): int = packed & 4294967295
+
+private fun hpackInteger(data: string, at: int, prefix: int): int {
+    if (at >= data.size) return HPACK_INTEGER_BAD
     val mask = (1 << prefix) - 1
     var value = data[at] & mask
     var position = at + 1
-    if (value < mask) return HpackInteger(true, value, position)
+    if (value < mask) return value * 4294967296 + position
     var shift = 0
     var steps = 0
     while (true) {
-        if (position >= data.size || steps >= 5) return HpackInteger(false, 0, position)
+        if (position >= data.size || steps >= 5) return HPACK_INTEGER_BAD
         val octet = data[position]
         position = position + 1
         steps = steps + 1
         value = value + ((octet & 127) << shift)
         // Nothing legitimate needs more than 2^31: a block that says otherwise is refused here, before it can size anything.
-        if (value > 2147483647) return HpackInteger(false, 0, position)
-        if ((octet & 128) == 0) return HpackInteger(true, value, position)
+        if (value > 2147483647) return HPACK_INTEGER_BAD
+        if ((octet & 128) == 0) return value * 4294967296 + position
         shift = shift + 7
     }
-    HpackInteger(false, 0, position)
+    HPACK_INTEGER_BAD
 }
 
 private fun hpackWriteInteger(var buffer: ByteBuffer, first: int, prefix: int, value: int): void {
@@ -923,21 +929,43 @@ private fun HpackDecoder.string(data: string, at: int): HpackString {
     if (at >= data.size) return HpackString(false, "", at, false)
     val huffman = (data[at] & 128) != 0
     val length = hpackInteger(data, at, 7)
-    if (!length.ok) return HpackString(false, "", at, false)
+    if (length == HPACK_INTEGER_BAD) return HpackString(false, "", at, false)
     // The length is checked before a byte is read or a buffer made: a peer claiming a huge string gets nothing.
-    if (length.value > this.fieldBytes && !huffman) return HpackString(false, "", at, true)
-    if (length.value > this.fieldBytes * 2 && huffman) return HpackString(false, "", at, true)
-    if (length.next + length.value > data.size) return HpackString(false, "", at, false)
-    val raw = data.slice(length.next, length.next + length.value)
-    if (!huffman) return HpackString(true, raw, length.next + length.value, false)
+    if (hpackIntegerValue(length) > this.fieldBytes && !huffman) return HpackString(false, "", at, true)
+    if (hpackIntegerValue(length) > this.fieldBytes * 2 && huffman) return HpackString(false, "", at, true)
+    if (hpackIntegerNext(length) + hpackIntegerValue(length) > data.size) return HpackString(false, "", at, false)
+    val raw = data.slice(hpackIntegerNext(length), hpackIntegerNext(length) + hpackIntegerValue(length))
+    if (!huffman) return HpackString(true, raw, hpackIntegerNext(length) + hpackIntegerValue(length), false)
     val decoded = hpackHuffmanDecode(raw, this.fieldBytes)
     if (!decoded.ok) return HpackString(false, "", at, decoded.limit)
-    HpackString(true, decoded.text, length.next + length.value, false)
+    HpackString(true, decoded.text, hpackIntegerNext(length) + hpackIntegerValue(length), false)
+}
+
+// The static table's fields, made once: a field is immutable, so the decoded blocks share them (one object an indexed field was made
+// each time).
+private var hpackStaticFieldsCache: array<HpackField>? = null
+
+private fun hpackStaticFields(): array<HpackField> {
+    val cached = hpackStaticFieldsCache
+    if (cached != null) return cached
+    val fields: array<HpackField> = []
+    for (i in 0 until 61) fields.append(HpackField(HPACK_STATIC_NAMES[i], HPACK_STATIC_VALUES[i]))
+    hpackStaticFieldsCache = fields
+    fields
+}
+
+// The name of table entry `index`, or null when there is none (as lookup, without making a field).
+private fun HpackDecoder.lookupName(index: int): string? {
+    if (index <= 0) return null
+    if (index <= 61) return HPACK_STATIC_NAMES[index - 1]
+    val dynamic = index - 62
+    if (dynamic >= this.table.names.size) return null
+    this.table.names[this.table.names.size - 1 - dynamic]
 }
 
 private fun HpackDecoder.lookup(index: int): HpackField? {
     if (index <= 0) return null
-    if (index <= 61) return HpackField(HPACK_STATIC_NAMES[index - 1], HPACK_STATIC_VALUES[index - 1])
+    if (index <= 61) return hpackStaticFields()[index - 1]
     val dynamic = index - 62
     if (dynamic >= this.table.names.size) return null
     val at = this.table.names.size - 1 - dynamic
@@ -956,37 +984,37 @@ fun HpackDecoder.decode(block: string): HpackBlock {
         if ((first & 128) != 0) {
             // Indexed header field.
             val index = hpackInteger(block, at, 7)
-            if (!index.ok) return this.fail("hpack: a bad indexed field")
-            val field = this.lookup(index.value)
+            if (index == HPACK_INTEGER_BAD) return this.fail("hpack: a bad indexed field")
+            val field = this.lookup(hpackIntegerValue(index))
             if (field == null) return this.fail("hpack: an index that is not in the table")
-            at = index.next
+            at = hpackIntegerNext(index)
             seenField = true
             total = total + hpackEntrySize(field.name, field.value)
             fields.append(field)
         } else if ((first & 224) == 32) {
             // Dynamic table size update: only before the first field of the block, and within what we advertised.
             val update = hpackInteger(block, at, 5)
-            if (!update.ok || seenField) return this.fail("hpack: a bad table size update")
-            if (update.value > this.advertised) return this.fail("hpack: a table size above the advertised one")
-            this.table.resize(update.value)
-            at = update.next
+            if (update == HPACK_INTEGER_BAD || seenField) return this.fail("hpack: a bad table size update")
+            if (hpackIntegerValue(update) > this.advertised) return this.fail("hpack: a table size above the advertised one")
+            this.table.resize(hpackIntegerValue(update))
+            at = hpackIntegerNext(update)
         } else {
             val indexed = (first & 192) == 64
             val prefix = if (indexed) 6 else 4
             val sensitive = (first & 240) == 16
             val index = hpackInteger(block, at, prefix)
-            if (!index.ok) return this.fail("hpack: a bad literal")
-            at = index.next
+            if (index == HPACK_INTEGER_BAD) return this.fail("hpack: a bad literal")
+            at = hpackIntegerNext(index)
             var name = ""
-            if (index.value == 0) {
+            if (hpackIntegerValue(index) == 0) {
                 val parsed = this.string(block, at)
                 if (!parsed.ok) return if (parsed.limit) this.overLimit("hpack: a name over the field limit") else this.fail("hpack: a bad name")
                 name = parsed.text
                 at = parsed.next
             } else {
-                val named = this.lookup(index.value)
+                val named = this.lookupName(hpackIntegerValue(index))
                 if (named == null) return this.fail("hpack: a name index that is not in the table")
-                name = named.name
+                name = named
             }
             val parsedValue = this.string(block, at)
             if (!parsedValue.ok) return if (parsedValue.limit) this.overLimit("hpack: a value over the field limit") else this.fail("hpack: a bad value")
