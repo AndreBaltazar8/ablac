@@ -2414,6 +2414,41 @@ trusted fun __ablaRuntimeArrayGet(value: any, indexValue: any): any {
     } else ablaRuntimeMakeValue(kind + 1, 0, word, 0)
 }
 
+// The reader of an array whose static element type is never stored densely (a string, an array: only numbers and
+// bools are), so its storage is boxed: the boxed element inline, everything else out of line. ArrayGet's shared payload
+// load selects its address by the kind per element, which kept two strides live in a loop over such an array
+// (perf/matrix.ab +6%, ac3b5154c). Inline, a dense branch's load is merged back into the boxed one by LLVM (the same
+// selected address), so it stays a call, a cold one: it takes the address and the index, not the two values (passed in
+// memory, they were spilled at every read).
+@inline
+trusted fun __ablaRuntimeArrayGetBoxed(value: any, indexValue: any): any {
+    val array = __ablaRuntimeArrayAddress(value)
+    val index = __ablaRuntimeAsI64(indexValue)
+    if ((__ablaRuntimeArrayLoadI64(array + 8) >> 56) == 0 && index >= 0 &&
+        index < __ablaRuntimeArrayLoadI64(array)) {
+        val slot = __ablaRuntimeArrayLoadI64(array + 16) + index * 24
+        ablaRuntimeMakeValue(
+            __ablaRuntimeArrayLoadI32(slot),
+            __ablaRuntimeArrayLoadI32(slot + 4),
+            __ablaRuntimeArrayLoadI64(slot + 8),
+            __ablaRuntimeArrayLoadI64(slot + 16)
+        )
+    } else __ablaRuntimeArrayGetBoxedOther(array, index)
+}
+
+/// ArrayGetBoxed's other cases: an index out of bounds panics, and a dense array's element (another kind after a cast) is boxed.
+@noinline
+trusted fun __ablaRuntimeArrayGetBoxedOther(array: int, index: int): any {
+    val checked = __ablaRuntimeArrayIndex(array, index)
+    val kind = __ablaRuntimeArrayKind(array)
+    val data = ablaRuntimeLoadI64(array + 16)
+    if (kind == 0) {
+        val slot = data + checked * 24
+        ablaRuntimeMakeValue(ablaRuntimeLoadI32(slot), ablaRuntimeLoadI32(slot + 4), ablaRuntimeLoadI64(slot + 8),
+            ablaRuntimeLoadI64(slot + 16))
+    } else ablaRuntimeMakeValue(kind + 1, 0, ablaRuntimeLoadI64(data + checked * 8), 0)
+}
+
 /// Returns a checked integer element, trapping for the wrong tag or panicking for an invalid index.
 @inline
 trusted fun __ablaRuntimeArrayGetI64(value: any, index: int): int {

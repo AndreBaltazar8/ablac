@@ -24,6 +24,32 @@ status=0
 "$output_directory/class-fields" || status=$?
 [[ $status == 42 ]] || exit 1
 
+# A loop that appends to the array it reads keeps reading its current header (tests/cases/arrays-dense/append-reading.ab),
+# and the boxed reader (strings and arrays, never stored densely) gives each element, while a type parameter, any and a
+# nullable keep the general reader (boxed-reader.ab): every profile, with and without collector stress, and a boxed
+# read out of bounds still panics.
+for profile in release fast o1; do
+    flags=()
+    [[ $profile == release ]] || flags=(--"$profile")
+    for case in append-reading boxed-reader; do
+        "$compiler" build "$project_root/tests/cases/arrays-dense/$case.ab" \
+            --no-cache -o "$output_directory/$case-$profile" "${flags[@]}"
+        for stress in 0 1; do
+            status=0
+            ABLA_GC_STRESS=$stress "$output_directory/$case-$profile" || status=$?
+            [[ $status == 42 ]] || { echo "arrays dense: $case ($profile, stress $stress) exited $status" >&2; exit 1; }
+        done
+    done
+    status=0
+    "$output_directory/boxed-reader-$profile" past > "$output_directory/past-$profile.out" 2>&1 || status=$?
+    [[ $status == 101 ]] && grep 'index 1 out of bounds for array of size 1' "$output_directory/past-$profile.out" > /dev/null ||
+        { echo "arrays dense: a boxed read out of bounds ($profile) exited $status: $(cat "$output_directory/past-$profile.out")" >&2; exit 1; }
+done
+"$compiler" --emit-llvm "$project_root/tests/cases/arrays-dense/boxed-reader.ab" > "$output_directory/boxed-reader.ll"
+grep '@abla_array_get_boxed(' "$output_directory/boxed-reader.ll" > /dev/null ||
+    { echo "arrays dense: the reads of strings and arrays do not use the boxed reader" >&2; exit 1; }
+echo "dense arrays: reads while appending, the boxed reader for strings and arrays"
+
 # Native scalar stores and boxed-storage fallback preserve every payload bit.
 for profile in release fast o1; do
     flags=()
