@@ -80,22 +80,36 @@ fun bootstrapPlaceRootName(expression: BootstrapExpression): string {
 // field, element, map value or retaining method's argument that is not fresh. Such a store taints the local ("name@scope")
 // for the whole region, flow-insensitively: a store allowed before the taint (a loop runs it again after) is deferred with
 // its diagnostic and reported when the region ends if its local is tainted then, and a local made fresh from another
-// (`val k2 = k`, `rows.append(item)`) is tainted with it.
+// (`val k2 = k`, `rows.append(item)`) is tainted with it. A store of an object that is fresh but not deeply so (a factory's
+// result, whose elements may be anyone's) leaves the local fresh but no longer deep ("shallowed"): its fields and elements
+// are no longer fresh.
 var bootstrapRegionTaints: array<string> = []
+var bootstrapRegionShallowed: array<string> = []
 // "child\tparent": the local `child` is fresh through `parent`, so a taint of `parent` is one of `child`.
 var bootstrapRegionDerived: array<string> = []
-// "local\tdiagnostic": a store or retention allowed because `local` was fresh and untainted.
+// "local\tdeep|any\tdiagnostic": a store or retention allowed because `local` was fresh (deeply, for "deep") and untainted.
 var bootstrapRegionDeferred: array<string> = []
-// The fresh locals the latest freshness answer rested on (regionExpressionIsFresh records them).
+// The fresh locals the latest freshness answer rested on (regionExpressionIsFresh records them), each "local\tdeep|any".
 var bootstrapRegionFreshRoots: array<string> = []
 
-/** Whether `key` is tainted, directly or through the locals it was made fresh from. */
-fun bootstrapRegionKeyTainted(key: string): bool {
-    for (taint in bootstrapRegionTaints) if (taint == key) return true
+fun bootstrapRegionNameListHas(names: array<string>, key: string): bool {
+    for (name in names) if (name == key) return true
     false
 }
 
-/** Taints every local made fresh from a tainted one, until nothing changes. */
+/** Whether `key` is tainted, directly or through the locals it was made fresh from. */
+fun bootstrapRegionKeyTainted(key: string): bool = bootstrapRegionNameListHas(bootstrapRegionTaints, key)
+
+/** Whether `key` is fresh but no longer deeply so. */
+fun bootstrapRegionKeyShallowed(key: string): bool = bootstrapRegionNameListHas(bootstrapRegionShallowed, key)
+
+/** The local of a "local\tdeep|any" entry of bootstrapRegionFreshRoots. */
+fun bootstrapRegionRootKey(entry: string): string {
+    val tab = entry.indexOf("\t")
+    if (tab < 0) entry else entry.slice(0, tab)
+}
+
+/** Taints (and shallows) every local made fresh from a tainted (shallowed) one, until nothing changes. */
 fun bootstrapRegionTaintClosure(): void {
     var changed = true
     while (changed) {
@@ -103,12 +117,32 @@ fun bootstrapRegionTaintClosure(): void {
         for (edge in bootstrapRegionDerived) {
             val tab = edge.indexOf("\t")
             val child = edge.slice(0, tab)
-            if (bootstrapRegionKeyTainted(edge.slice(tab + 1, edge.size)) && !bootstrapRegionKeyTainted(child)) {
+            val parent = edge.slice(tab + 1, edge.size)
+            if (bootstrapRegionKeyTainted(parent) && !bootstrapRegionKeyTainted(child)) {
                 bootstrapRegionTaints.append(child)
+                changed = true
+            }
+            if (bootstrapRegionKeyShallowed(parent) && !bootstrapRegionKeyShallowed(child)) {
+                bootstrapRegionShallowed.append(child)
                 changed = true
             }
         }
     }
+}
+
+/** Whether a deferred "local\tdeep|any\tdiagnostic" no longer holds: its local tainted, or shallowed when it needed depth. */
+fun bootstrapRegionDeferredBroken(entry: string): bool {
+    val first = entry.indexOf("\t")
+    val key = entry.slice(0, first)
+    val rest = entry.slice(first + 1, entry.size)
+    bootstrapRegionKeyTainted(key) || (rest.startsWith("deep\t") && bootstrapRegionKeyShallowed(key))
+}
+
+/** The diagnostic of a deferred entry. */
+fun bootstrapRegionDeferredCode(entry: string): string {
+    val first = entry.indexOf("\t")
+    val rest = entry.slice(first + 1, entry.size)
+    rest.slice(rest.indexOf("\t") + 1, rest.size)
 }
 
 // The name a place key (`rows`, `h.items[0]`, `b.list`) starts with.
@@ -9721,10 +9755,31 @@ class BootstrapAnalyzer(
     // generator, a `val` local made from one, and a call of a function whose every result is one.
 
     /** Marks the `val` local `name` as made in the region from such an object (a "fresh:" entry beside the owned names). */
-    fun markRegionFresh(name: string, scope: int): void = this.markRegionOwned("fresh:$name", scope)
+    /** Marks the local `name` as made in the region from such an object: "fresh:" when all it holds was made in the region
+     *  too (deep), "shallow:" when only the object itself surely was (a factory's result: its elements may be anyone's). */
+    fun markRegionFresh(name: string, scope: int, deep: bool = true): void =
+        this.markRegionOwned(if (deep) "fresh:$name" else "shallow:$name", scope)
+
+    /** Marks the local declared from `initializer` fresh, deep or shallow, resting on the locals that answer rests on (X8). */
+    fun markRegionFreshFrom(name: string, scope: int, initializer: BootstrapExpression): void {
+        bootstrapRegionFreshRoots = []
+        val deep = this.regionExpressionIsDeepFresh(initializer)
+        if (!deep) {
+            bootstrapRegionFreshRoots = []
+            if (!this.regionExpressionIsFresh(initializer)) return
+        }
+        this.markRegionFresh(name, scope, deep)
+        this.regionDeriveFrom("$name@$scope")
+    }
 
     /** Whether `expression` is surely an object allocated in the current region. */
-    fun regionExpressionIsFresh(expression: BootstrapExpression): bool {
+    fun regionExpressionIsFresh(expression: BootstrapExpression): bool = this.regionFreshAs(expression, false)
+
+    /** Whether `expression` is such an object and everything it holds was made in the region too, so a field or an element
+     *  of it is fresh as well: not a factory's result, whose elements its callee may have taken from anywhere. */
+    fun regionExpressionIsDeepFresh(expression: BootstrapExpression): bool = this.regionFreshAs(expression, true)
+
+    fun regionFreshAs(expression: BootstrapExpression, deep: bool): bool {
         if (this.regionDepth == 0) return false
         val kind = expression.kind
         if (kind == "identifier") {
@@ -9733,61 +9788,68 @@ class BootstrapAnalyzer(
             if (scope < 0) return false
             var index = 0
             while (index < this.regionOwnedNames.size && index < this.regionOwnedScopes.size) {
-                if (this.regionOwnedNames[index] == "fresh:${expression.text}" && this.regionOwnedScopes[index] == scope) {
-                    // Not once something that may be outer memory went into it (X8); else the answer rests on it.
+                val mark = this.regionOwnedNames[index]
+                if ((mark == "fresh:${expression.text}" || (!deep && mark == "shallow:${expression.text}")) &&
+                    this.regionOwnedScopes[index] == scope) {
+                    // Not once something that may be outer memory went into it (X8), nor deeply once a factory's result
+                    // did; else the answer rests on it.
                     val key = "${expression.text}@$scope"
-                    if (bootstrapRegionKeyTainted(key)) return false
-                    bootstrapRegionFreshRoots.append(key)
+                    if (bootstrapRegionKeyTainted(key) || (deep && bootstrapRegionKeyShallowed(key))) return false
+                    bootstrapRegionFreshRoots.append(if (deep) "$key\tdeep" else "$key\tany")
                     return true
                 }
                 index = index + 1
             }
             return false
         }
-        // What a fresh, untainted object holds was made in the region with it: a field, an element, a map's value.
+        // What a deeply fresh, untainted object holds was made in the region with it: a field, an element, a map's value.
         if ((kind == "member" || kind == "index") && expression.children.size > 0) {
-            return this.regionExpressionIsFresh(expression.children[0])
+            return this.regionFreshAs(expression.children[0], true)
         }
         if (kind == "member.call" && expression.text == "get" && expression.children.size == 2) {
             val receiver = bootstrapBorrowElementType(this.infer(expression.children[0]))
             if (bootstrapIsMapType(receiver) || bootstrapIsArrayType(receiver)) {
-                return this.regionExpressionIsFresh(expression.children[0])
+                return this.regionFreshAs(expression.children[0], true)
             }
         }
         if (kind == "string" || kind == "string.template" || kind == "lambda" ||
             kind == "lambda.move" || kind == "task" || kind == "thread" || kind == "generator") return true
         // An array literal, and a constructor's object, are the region's own only with what they are made of: `Keeper(outer)`
         // is a new object whose field is the outer array, so a store into it is a store into `outer`.
-        if (kind == "array") return this.regionArgumentsAreFresh(expression)
+        if (kind == "array") return this.regionArgumentsFreshAs(expression, deep)
         if (kind == "call") {
             if (expression.text == "move" && expression.children.size == 1) {
-                return this.regionExpressionIsFresh(expression.children[0])
+                return this.regionFreshAs(expression.children[0], deep)
             }
             if (expression.text == "Shared" || expression.text == "Mutex" || expression.text == "Cell" ||
                 expression.text == "Map" || this.findKind(expression.text) == "class") {
-                return this.regionArgumentsAreFresh(expression) && bootstrapRegionDefaultsFresh(this, expression)
+                return this.regionArgumentsFreshAs(expression, deep) && bootstrapRegionDefaultsFresh(this, expression)
             }
             if (this.visibleLocalIndex(expression.text) >= 0) return false
-            return this.regionFunctionResultIsFresh(expression.text)
+            // A factory's result is made in the call; what it holds is not known here.
+            return !deep && this.regionFunctionResultIsFresh(expression.text)
         }
         if (kind == "if" && expression.children.size >= 3) {
             return expression.children[2].kind != "missing" &&
-                this.regionExpressionIsFresh(expression.children[1]) &&
-                this.regionExpressionIsFresh(expression.children[2])
+                this.regionFreshAs(expression.children[1], deep) &&
+                this.regionFreshAs(expression.children[2], deep)
         }
         if (kind == "block" && expression.children.size > 0) {
-            return this.regionExpressionIsFresh(bootstrapRegionNamedCallInlined(expression))
+            return this.regionFreshAs(bootstrapRegionNamedCallInlined(expression), deep)
         }
-        if (kind == "compile" && expression.children.size > 0) return this.regionExpressionIsFresh(expression.children[0])
+        if (kind == "compile" && expression.children.size > 0) return this.regionFreshAs(expression.children[0], deep)
         false
     }
 
     /** Whether every argument of the constructor call or array literal `expression` leaves what it makes the region's own:
      *  fresh itself, or a value (a scalar or a string: nothing is stored into one). */
-    fun regionArgumentsAreFresh(expression: BootstrapExpression): bool {
+    fun regionArgumentsAreFresh(expression: BootstrapExpression): bool = this.regionArgumentsFreshAs(expression, false)
+
+    /** regionArgumentsAreFresh, each argument deeply fresh when `deep` (the object is then deeply fresh). */
+    fun regionArgumentsFreshAs(expression: BootstrapExpression, deep: bool): bool {
         for (argument in expression.children) {
             val value = bootstrapRegionArgumentValue(argument)
-            if (!this.regionExpressionIsFresh(value) &&
+            if (!this.regionFreshAs(value, deep) &&
                 !bootstrapRegionTypeIsValue(this.infer(value))) return false
         }
         true
@@ -9969,10 +10031,10 @@ class BootstrapAnalyzer(
 
     /** Whether `expression` is fresh (regionExpressionIsFresh); when it is, `code` is deferred for each local the answer rests
      *  on, reported at the region's end if that local is tainted by then (X8). */
-    fun regionFreshDeferred(expression: BootstrapExpression, code: string): bool {
+    fun regionFreshDeferred(expression: BootstrapExpression, code: string, deep: bool = false): bool {
         bootstrapRegionFreshRoots = []
-        val fresh = this.regionExpressionIsFresh(expression)
-        if (fresh) for (key in bootstrapRegionFreshRoots) bootstrapRegionDeferred.append("$key\t$code")
+        val fresh = this.regionFreshAs(expression, deep)
+        if (fresh) for (root in bootstrapRegionFreshRoots) bootstrapRegionDeferred.append("$root\t$code")
         fresh
     }
 
@@ -9983,10 +10045,25 @@ class BootstrapAnalyzer(
         val key = this.regionLocalKey(bootstrapPlaceRootName(target))
         if (key == "") return
         bootstrapRegionFreshRoots = []
+        if (this.regionExpressionIsDeepFresh(value)) {
+            this.regionDeriveFrom(key)
+            return
+        }
+        bootstrapRegionFreshRoots = []
         if (this.regionExpressionIsFresh(value)) {
-            for (parent in bootstrapRegionFreshRoots) if (parent != key) bootstrapRegionDerived.append("$key\t$parent")
+            // Made in the region, but what it holds may be anyone's: the local stays fresh, its interior no longer is.
+            this.regionDeriveFrom(key)
+            if (!bootstrapRegionKeyShallowed(key)) bootstrapRegionShallowed.append(key)
         } else if (!bootstrapRegionTypeIsValue(this.infer(value)) && !bootstrapRegionKeyTainted(key)) {
             bootstrapRegionTaints.append(key)
+        }
+    }
+
+    /** Records that the local `key` is fresh through the locals the latest freshness answer rested on. */
+    fun regionDeriveFrom(key: string): void {
+        for (root in bootstrapRegionFreshRoots) {
+            val parent = bootstrapRegionRootKey(root)
+            if (parent != key) bootstrapRegionDerived.append("$key\t$parent")
         }
     }
 
@@ -15357,14 +15434,14 @@ fun bootstrapInferRegion(
     var deferred = deferredBefore
     while (deferred < bootstrapRegionDeferred.size) {
         val entry = bootstrapRegionDeferred[deferred]
-        val tab = entry.indexOf("\t")
-        if (bootstrapRegionKeyTainted(entry.slice(0, tab))) analyzer.fail(entry.slice(tab + 1, entry.size))
+        if (bootstrapRegionDeferredBroken(entry)) analyzer.fail(bootstrapRegionDeferredCode(entry))
         deferred = deferred + 1
     }
     analyzer.regionScope = previousRegionScope
     analyzer.regionDepth = analyzer.regionDepth - 1
     if (analyzer.regionDepth == 0) {
         bootstrapRegionTaints = []
+        bootstrapRegionShallowed = []
         bootstrapRegionDerived = []
         bootstrapRegionDeferred = []
     }
@@ -17926,13 +18003,7 @@ fun bootstrapInferLocal(
         // A `var` too (X8): rebinding it to what may be outer memory taints it (validateRegionStore). Its freshness rests on
         // the fresh locals its initializer's does (`val k2 = k`, `val log = k.log`).
         if (analyzer.regionDepth > 0 && hasInitializer && (kind == "val" || kind == "var")) {
-            bootstrapRegionFreshRoots = []
-            if (analyzer.regionExpressionIsFresh(expression.children[0])) {
-                analyzer.markRegionFresh(expression.text, analyzer.currentScope)
-                for (parent in bootstrapRegionFreshRoots) {
-                    bootstrapRegionDerived.append("${expression.text}@${analyzer.currentScope}\t$parent")
-                }
-            }
+            analyzer.markRegionFreshFrom(expression.text, analyzer.currentScope, expression.children[0])
         }
         result = "void"
     }
@@ -18582,11 +18653,9 @@ fun bootstrapInferFor(
     // And an element of a fresh, untainted collection is fresh, resting on it (X8): `for (row in rows) row.append(s)`.
     if (analyzer.regionDepth > 0 && !bootstrapRegionResultIsIndependent(elementType)) {
         bootstrapRegionFreshRoots = []
-        if (analyzer.regionExpressionIsFresh(expression.children[0])) {
+        if (analyzer.regionExpressionIsDeepFresh(expression.children[0])) {
             analyzer.markRegionFresh(iteratorName, analyzer.currentScope)
-            for (parent in bootstrapRegionFreshRoots) {
-                bootstrapRegionDerived.append("$iteratorName@${analyzer.currentScope}\t$parent")
-            }
+            analyzer.regionDeriveFrom("$iteratorName@${analyzer.currentScope}")
         }
     }
     bootstrapEnterLoop(analyzer, expression)
