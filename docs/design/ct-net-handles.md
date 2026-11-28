@@ -1,6 +1,7 @@
 # Compile-time network handles as capabilities (#1320, #1310 follow-up)
 
-Status: design for review (ablac-64, 2026-11-28), for ablac-e2 and ablac-e6. Nothing here is built yet.
+Status: reviewed (ablac-e2, ablac-e6, 2026-11-28) and built on branch cthandle-64; the differences from the first draft are
+marked "As built".
 
 ## Today
 
@@ -52,9 +53,10 @@ whose `ok()` is false, as `closedTcpConnection()` does, instead of -1). The func
 untrusted: holding a HostSocket is the capability. Inside platform/host, private trusted views turn it into the
 descriptor for the sealed abla/sys calls, as c6's #1310 steps do.
 
-PollerWait's text result names ready descriptors today; it becomes `array<HostSocket>`-shaped (the ready sockets, by
-identity: the poller keeps the HostSocket objects it was given in PollerControl and returns those), so no number ever
-reaches the caller.
+PollerWait's text result names ready descriptors today. As built it keeps its encoding (waitCompact's 12-byte records),
+and each record names its socket by `descriptor`: in a program the descriptor, at compile time the handle (the bridge
+rewrites the records, and drops one for a descriptor compile-time code doesn't own). A caller matches a record with
+`socket.descriptor`, as before; it can't turn the number into a socket.
 
 Source compatibility: every known caller only passes values that the API returned (`val listener =
 ablaHostNetListen(...)` then `ablaHostNetLocalPort(listener)`), so tests/cases/compile-native/host/main.ab compiles
@@ -80,9 +82,26 @@ At compile time a HostSocket's field is not a descriptor but a handle from a tab
 - Close marks the slot closed and closes the descriptor. When the compile ends (and when a compile-time evaluation is
   abandoned on a panic or a time limit), every slot still open is closed, so compile-time code can't leave sockets
   in the compiler or in the analysis service between edits.
-- The JIT tier needs nothing new beyond a bridge form: HostSocket joins ctBridgeOpaqueType-style handling (an argument
-  is its field, a result is `HostSocket(ablaCtBridgeResultInteger())`), so native compile-time code holds the same
-  handles and goes through the same checks.
+- The JIT tier needs nothing new beyond a bridge form (src/ct_bridge.ab): an argument crosses as its `descriptor`
+  integer and a result is rebuilt as `HostSocket(ablaCtBridgeResultElementScalar(0))` in the trusted stub, so native
+  compile-time code holds the same handles and goes through the same checks. The bridge accepts a handle as either the
+  object or the integer; both are only looked up.
+- As built, the lifetime is the site: ir.ab marks the table before each `#` site, and a site that fails (a panic, a
+  time limit, any error) closes every socket it opened. A site that succeeds keeps its open sockets for later sites (a
+  `compile val` may hold one) until the compilation ends: bootstrapBeginCompileOutputs and
+  bootstrapDiscardCompileOutputs (eval.ab) close them all and start the handles again.
+- Close-on-exec (e6): every opener already sets it on Linux (socket(2) with SOCK_CLOEXEC, accept4 with SOCK_CLOEXEC,
+  epoll_create1(EPOLL_CLOEXEC); stdlib/abla/sys/linux/net), so a process compile-time code starts with the process grant
+  inherits none of them.
+- Threads (e6): compile-time code runs on the compiler's thread, one site at a time (the interpreter and the native
+  tier's slices alike; ct_native already keeps per-site state in plain globals such as ctNativeSiteFile and the
+  deadline), so the table has no lock. A compile-time `thread { }` can't capture a HostSocket (thread.capture-type).
+- The range (e6): RLIMIT_NOFILE can't exceed /proc/sys/fs/nr_open (2^20 by default, and the kernel's ceiling is below
+  2^30), so no real descriptor is a handle. ctNativeNetIssue still refuses a descriptor at or above the base (closes it,
+  EMFILE) rather than issue an ambiguous handle.
+- The descriptor-level forms (ablaHostNet*Descriptor) are public but `@__abla_trusted_only("error")` for the bridge
+  alone: no warn phase, since nothing else called them. Called from compile-time code they reach the bridge by name and
+  are refused there too.
 
 Compile-time code that is `trusted` can still construct `HostSocket(3)`. The table refuses it: 3 is not a handle. That is
 why the table, not the type, is the guarantee at compile time.
