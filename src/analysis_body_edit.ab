@@ -330,8 +330,9 @@ fun bootstrapAnalysisScalarRecord(declaration: BootstrapDeclaration): bool {
 /** Whether `declaration`, a function of another module, is one a checked body may call: a public plain function of scalar, string,
  *  scalar-array or `classes` (bootstrapAnalysisScalarRecord) parameters without defaults and a scalar result. The classes it takes are
  *  given to the checker too. */
-fun bootstrapAnalysisScalarSignature(declaration: BootstrapDeclaration, classes: Map<string, BootstrapDeclaration> = Map()): bool {
-    if (declaration.kind != "fun" || !bootstrapAnalysisScalarType(declaration.resultType) || declaration.isPrivate ||
+fun bootstrapAnalysisScalarSignature(declaration: BootstrapDeclaration, classes: Map<string, BootstrapDeclaration> = Map(),
+    sameModule: bool = false): bool {
+    if (declaration.kind != "fun" || !bootstrapAnalysisScalarType(declaration.resultType) || (declaration.isPrivate && !sameModule) ||
         declaration.isTrusted || declaration.isResource || declaration.isNoEscape || declaration.annotations.size != 0 ||
         declaration.typeParameters.size != 0 || declaration.extensionOwner != "" || declaration.externalLibrary != "" ||
         declaration.generatedNamespace != "" || declaration.name.startsWith("__abla_") ||
@@ -399,6 +400,15 @@ fun bootstrapAnalysisScalarCallNames(expression: BootstrapExpression, var names:
 fun bootstrapAnalysisScalarInterfaceMatches(surface: BootstrapDeclaration, prepared: BootstrapDeclaration, calls: bool,
     classes: Map<string, BootstrapDeclaration> = Map(), globals: Map<string, BootstrapDeclaration> = Map()): bool =
     bootstrapAnalysisScalarFunction(prepared, calls, classes, globals) && surface.sourceIdentity == prepared.sourceIdentity &&
+    surface.resultType == prepared.resultType &&
+    bootstrapAnalysisReplayStrings(surface.parameters, prepared.parameters) &&
+    bootstrapAnalysisReplayStrings(surface.parameterTypes, prepared.parameterTypes) &&
+    bootstrapAnalysisReplayStrings(surface.parameterKinds, prepared.parameterKinds)
+
+/** Whether `prepared`, the module's callee as the project has it, has `surface`'s interface (bootstrapAnalysisScalarSignature). */
+fun bootstrapAnalysisScalarHeaderMatches(surface: BootstrapDeclaration, prepared: BootstrapDeclaration,
+    classes: Map<string, BootstrapDeclaration>): bool =
+    bootstrapAnalysisScalarSignature(prepared, classes, true) && surface.sourceIdentity == prepared.sourceIdentity &&
     surface.resultType == prepared.resultType &&
     bootstrapAnalysisReplayStrings(surface.parameters, prepared.parameters) &&
     bootstrapAnalysisReplayStrings(surface.parameterTypes, prepared.parameterTypes) &&
@@ -539,8 +549,8 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
         }
         val own = candidates.get(declaration.name) ?? 0
         if (own == 0 || !bootstrapAnalysisScalarInterfaceMatches(declaration, project.declarations[own - 1], true, classes, globals)) return null
-        // Only a same-module, call-free scalar function can be reused as a
-        // signature. It has no outgoing lookup, imported use or global effect.
+        // A function of the module, by its interface: it is unchanged by the edit, and its body is given to the checker as a
+        // placeholder.
         val callees: array<int> = []
         val local: Map<string, int> = Map()
         local.set(declaration.name, 0)
@@ -548,9 +558,11 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
             val callee = parsed.declarations[item]
             if (item == index || !candidates.has(callee.name)) continue
             val target = candidates.get(callee.name) ?? 0
+            // Its interface only: the checker is given its body as a placeholder (bootstrapAnalysisScalarPlaceholder), so what the body
+            // does (calls, loops, locals) does not matter here.
             if (target == 0 || callee.sourceIdentity != declaration.sourceIdentity ||
-                !bootstrapAnalysisScalarFunction(callee, false, classes) ||
-                !bootstrapAnalysisScalarInterfaceMatches(callee, project.declarations[target - 1], false, classes)) return null
+                !bootstrapAnalysisScalarSignature(callee, classes, true) ||
+                !bootstrapAnalysisScalarHeaderMatches(callee, project.declarations[target - 1], classes)) return null
             callees.append(item)
             local.set(callee.name, 0)
             for (type in callee.parameterTypes) if (classes.has(type)) used.set(type, 0)

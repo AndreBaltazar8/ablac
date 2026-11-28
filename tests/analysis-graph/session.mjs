@@ -2092,7 +2092,8 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
     const rest = '\nfun later(): int = 7\n' + (loops ? 'val i: int = 3\n' : '')
         // Global values after the function: their offsets move with each edit. `NAMES` is not a scalar.
         + (globals ? 'val LIMIT: int = 40\nval scale = 3\nvar counter: int = 0\nval NAMES: array<string> = []\n' : '') + (calls
-        ? 'fun step(n: int): int = n + 1\nfun shift(n: int): int = n * 2\n' : '') + (fields && !imported ? point : '')
+        // `stepped`: a function of the module whose body is not a checked one (calls, a loop); its interface is what a caller needs.
+        ? 'fun step(n: int): int = n + 1\nfun shift(n: int): int = n * 2\nfun stepped(n: int): int {\n    var s = step(n)\n    while (s > 100) s -= 7\n    return shift(s)\n}\n' : '') + (fields && !imported ? point : '')
         // A plain class and a function that takes it; another module's are in box.ab.
         + (constructors || records ? 'class Pair(val a: int, val b: int, val name: string = "pair")\nfun area(q: Pair): int = q.a * q.b\n' : '');
     const main = 'import "./dep.ab"\n' + (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./shadow.ab"\n' : '') + (extended ? 'import "./ext.ab"\n' : '') + 'fun main: int = answer(2, 3' + (records ? ', [Pair(4, 5)]' : constructors ? ', Pair(4, 5)' : arrays ? ', [1, 2, 3], ["a", "b"]' : strings ? ', "abc"' : fields ? ', Point(4, 5)' : '') + ') + later()\n';
@@ -2296,6 +2297,9 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         await edit(records ? block('var s = 0', 'for (e in ps) s += e.missing', 's') : constructors ? 'area(missing) + left' : importedCalls ? 'twice(left) + other(left) + missing(left)' : calls ? 'missing(left)' : arrays ? block('var s = 0', 'for (x in xs) s += missing', 's') : loops ? block('var s = 0', 'for (i in 0 until left) s += missing', 's') : locals ? block('val left = 1', 'left') : returns ? block('if (left < 1) return missing', 'left') : fields ? 'p.z + left' : 'left + missing', hits);
         await edit(calls ? 'step(right)' : locals || returns || loops || arrays || records ? block('right') : 'right', hits);
         await edit(calls ? 'shift(left)' : locals || returns || loops || arrays || records ? block('return left') : 'left', extended ? hits : ++hits);
+        // A function of the module with any body: rechecked alone, by its interface.
+        if (calls) await edit('stepped(left) + step(right)', ++hits);
+        if (calls) await edit('stepped(right) - shift(left)', ++hits);
     } finally {
         await Promise.all(sessions.map(s => s.close()));
     }
