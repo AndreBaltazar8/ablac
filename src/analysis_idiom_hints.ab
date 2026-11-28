@@ -165,7 +165,7 @@ private fun idiomUpdateAssignment(source: string, path: string,
     val code = if (logical) "W_LOGICAL_ASSIGNMENT" else "W_COMPOUND_ASSIGNMENT"
     val title = if (logical) "Use the ${rhs.kind}= Boolean assignment" else "Use ${rhs.kind}="
     diagnostics.append(BootstrapFrontendDiagnostic(code, title, path, begin, end,
-        fixes = [BootstrapFrontendFix(title, "replace", begin, end, text)], severity = "warning"))
+        fixes = [BootstrapFrontendFix(title, "rewrite", begin, end, text)], severity = "warning"))
 }
 
 private fun idiomAppend(source: string, expression: BootstrapExpression,
@@ -201,7 +201,7 @@ private fun idiomAppend(source: string, expression: BootstrapExpression,
                 val code = if (early) "W_NULLABLE_EARLY_EXIT" else "W_ARRAY_MAPPED"
                 val title = if (early) "Combine the binding and null guard with ??" else "Replace the append loop with array.mapped"
                 diagnostics.append(BootstrapFrontendDiagnostic(code, title, path, local.begin, next.end,
-                    fixes = [BootstrapFrontendFix(title, "replace", local.begin, next.end, replacement)],
+                    fixes = [BootstrapFrontendFix(title, "rewrite", local.begin, next.end, replacement)],
                     severity = "warning"))
             }
         }
@@ -291,7 +291,7 @@ private fun idiomIndexLoops(source: string, expression: BootstrapExpression, dec
             val end = expression.children[1].children[0].end
             val title = "Iterate over the values directly"
             diagnostics.append(BootstrapFrontendDiagnostic("W_INDEX_LOOP", title, path, expression.begin, end,
-                fixes = [BootstrapFrontendFix(title, "replace", expression.begin, end, replacement)],
+                fixes = [BootstrapFrontendFix(title, "rewrite", expression.begin, end, replacement)],
                 severity = "warning"))
         }
     }
@@ -348,4 +348,66 @@ fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapP
     for (declaration in parsed.declarations) {
         idiomDeclaration(source, declaration, occurrences, nullable, mapped, diagnostics, path, updates, locals)
     }
+}
+
+/** The uses of `main`'s parameter `name` in `expression` that the program's arguments replace (`name.size` is
+ *  processArgumentCount(), `name[i]` processArgument(i)), into `edits`; false when it is used another way (passed on,
+ *  iterated, assigned), which no edit replaces. */
+fun bootstrapAnalysisMainArgumentUses(expression: BootstrapExpression, name: string, source: string,
+    var edits: array<BootstrapFrontendFix>): bool {
+    val receiver = expression.children.size > 0 && expression.children[0].kind == "identifier" &&
+        expression.children[0].text == name
+    if (expression.kind == "member" && expression.text == "size" && expression.children.size == 1 && receiver) {
+        edits.append(BootstrapFrontendFix("", "", expression.begin, expression.end, "processArgumentCount()"))
+        return true
+    }
+    if (expression.kind == "index" && expression.children.size == 2 && receiver) {
+        val inner: array<BootstrapFrontendFix> = []
+        if (!bootstrapAnalysisMainArgumentUses(expression.children[1], name, source, inner) || inner.size > 0) return false
+        val index = expression.children[1]
+        edits.append(BootstrapFrontendFix("", "", expression.begin, expression.end,
+            "processArgument(${source.slice(index.begin, index.end)})"))
+        return true
+    }
+    if (expression.kind == "identifier" && expression.text == name) return false
+    for (child in expression.children) {
+        if (!bootstrapAnalysisMainArgumentUses(child, name, source, edits)) return false
+    }
+    true
+}
+
+/** The fix of `main.parameters`, a `main` that takes the program's arguments as a parameter: `fun main(args: array<string>)`
+ *  becomes `fun main`, its uses processArgumentCount() and processArgument(i), and the file imports abla/process/arguments.
+ *  None when the parameter is used another way. */
+fun bootstrapAnalysisMainParametersFix(source: string, parsed: BootstrapParseResult): array<BootstrapFrontendFix> {
+    val fixes: array<BootstrapFrontendFix> = []
+    for (declaration in parsed.declarations) {
+        if (declaration.kind != "fun" || declaration.name != "main" || declaration.parameters.size != 1 ||
+            declaration.begin < 0 || declaration.end > source.size) continue
+        val header = source.slice(declaration.begin, declaration.end)
+        val open = header.indexOf("main(")
+        if (open < 0) continue
+        var close = -1
+        var depth = 0
+        var at = open + 4
+        while (at < header.size && close < 0) {
+            if (header[at] == 40) depth = depth + 1
+            if (header[at] == 41) {
+                depth = depth - 1
+                if (depth == 0) close = at
+            }
+            at = at + 1
+        }
+        if (close < 0) continue
+        val edits: array<BootstrapFrontendFix> = []
+        if (!bootstrapAnalysisMainArgumentUses(declaration.expression, declaration.parameters[0], source, edits)) continue
+        edits.append(BootstrapFrontendFix("", "", declaration.begin + open + 4, declaration.begin + close + 1, ""))
+        for (fix in bootstrapFrontendImportFix(source, "abla/process/arguments")) edits.append(fix)
+        val first = edits[0]
+        val rest: array<BootstrapFrontendFix> = []
+        for (index in 1 until edits.size) rest.append(edits[index])
+        fixes.append(BootstrapFrontendFix("Read the arguments with processArgument", "replace", first.begin, first.end,
+            first.newText, rest))
+    }
+    fixes
 }

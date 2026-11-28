@@ -1968,6 +1968,65 @@ async function completionSupport(mode) {
     await s.close();
 }
 
+// The editor's quick fixes, applied and built: each case's diagnostic carries the fix, the fixed text analyzes without errors and
+// `ablac build` builds it. A value that can be null gets `?.`; a name several standard-library modules declare gets one import
+// fix for each; an editor hint's rewrite has kind "rewrite" (fix-all applies those); a missing import its `import` fix; a
+// `main` that takes its arguments as a parameter reads them with processArgument, when every use is `.size` or `[i]`.
+async function quickFixes() {
+    const name = 'quick-fixes';
+    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    const p = fixture(name, { 'main.ab': 'fun main: int = 0\n' });
+    const s = await start(p, { mode: 'graph-v2' });
+    const file = path.join(p, 'main.ab');
+    let version = 0;
+    const analyze = async (text) => {
+        await s.rpc(version === 0 ? 'document/open' : 'document/change', { uri: uri(file), version: ++version, text });
+        return (await s.analyze()).documents.find((d) => d.uri === uri(file));
+    };
+    // The edits are UTF-8 byte ranges.
+    const apply = (text, edits) => {
+        let bytes = Buffer.from(text);
+        for (const edit of [...edits].sort((a, b) => b.range.start - a.range.start)) {
+            bytes = Buffer.concat([bytes.subarray(0, edit.range.start), Buffer.from(edit.newText), bytes.subarray(edit.range.end)]);
+        }
+        return bytes.toString();
+    };
+    const fixedBuilds = async (text, pick, label) => {
+        const before = await analyze(text);
+        const fixes = before.diagnostics.flatMap((d) => d.fixes ?? []);
+        const fix = pick(fixes);
+        assert.ok(fix, `${label}: no fix in ${JSON.stringify(before.diagnostics)}`);
+        const fixed = apply(text, fix.edits);
+        const after = await analyze(fixed);
+        assert.deepEqual(after.diagnostics.filter((d) => d.severity !== 'warning').map((d) => d.message), [], `${label}: ${fixed}`);
+        fs.writeFileSync(file, fixed);
+        const built = spawnSync(compiler, ['build', file, '-o', path.join(p, 'program'), '--fast'], { encoding: 'utf8', env: process.env });
+        assert.equal(built.status, 0, `${label} does not build: ${built.stdout}${built.stderr}`);
+        return { fix, fixed, after };
+    };
+    const nullable = await fixedBuilds('class Box(val n: int)\nfun find(): Box? = null\nfun main: int {\n    val n = find().n\n    n ?? 0\n}\n',
+        (fixes) => fixes.find((f) => f.title === 'Use `?.n`'), 'nullable');
+    assert.match(nullable.fixed, /find\(\)\?\.n/);
+    const size = await fixedBuilds('fun name(): string? = null\nfun main: int = name().size ?? 0\n',
+        (fixes) => fixes.find((f) => f.title === 'Use `?.size`'), 'nullable size');
+    assert.match(size.fixed, /name\(\)\?\.size/);
+    const several = await analyze('fun main: int = if (sqrt(4.0) > 1.0) 0 else 1\n');
+    const imports = several.diagnostics.flatMap((d) => d.fixes ?? []).filter((f) => f.kind === 'import');
+    assert.ok(imports.length >= 2, `one import fix per module: ${JSON.stringify(several.diagnostics)}`);
+    await fixedBuilds('fun main: int = if (sqrt(4.0) > 1.0) 0 else 1\n', (fixes) => fixes.find((f) => f.title === 'Add import "abla/math"'), 'sqrt');
+    const rewrite = await fixedBuilds('fun main: int {\n    var t = 0\n    t = t + 1\n    t\n}\n', (fixes) => fixes.find((f) => f.kind === 'rewrite'), 'compound');
+    assert.ok(!rewrite.after.diagnostics.some((d) => d.code === 'W_COMPOUND_ASSIGNMENT'));
+    await fixedBuilds('fun main: int {\n    val v = jsonString("x")\n    0\n}\n', (fixes) => fixes.find((f) => f.kind === 'import'), 'import');
+    const main = await fixedBuilds('fun main(args: array<string>): int = if (args.size > 0) args[0].size else 0\n',
+        (fixes) => fixes.find((f) => f.title === 'Read the arguments with processArgument'), 'main parameters');
+    assert.match(main.fixed, /import "abla\/process\/arguments"/);
+    assert.match(main.fixed, /fun main: int = if \(processArgumentCount\(\) > 0\) processArgument\(0\)\.size else 0/);
+    // A parameter used another way (iterated) gets no fix.
+    const iterated = await analyze('fun main(args: array<string>): int {\n    var n = 0\n    for (a in args) n += a.size\n    n\n}\n');
+    assert.ok(!iterated.diagnostics.some((d) => (d.fixes ?? []).some((f) => f.title === 'Read the arguments with processArgument')));
+    await s.close();
+}
+
 async function unchangedInputs() {
     const rev = '1'.repeat(40);
     const digest = '2'.repeat(40);
@@ -2017,7 +2076,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { unchanged_inputs: unchangedInputs, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
+const tests = { unchanged_inputs: unchangedInputs, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

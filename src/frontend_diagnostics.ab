@@ -7,14 +7,17 @@ import "abla/text"
 import "json_construction.ab"
 
 // One edit that fixes a diagnostic, as data: the client applies [begin, end) -> newText and needs no help text.
-// kind "replace" (a did-you-mean: the name's own range) or "import" (a missing import: an empty range where the
-// import line goes, after the file's last import).
+// kind "replace" (a choice: a did-you-mean, the name's own range, or `?.` for a value that can be null), "import" (a missing
+// import: an empty range where the import line goes, after the file's last import) or "rewrite" (an editor hint's rewrite to
+// the same meaning, `x = x + 1` to `x += 1`: a client may apply it with the file's other rewrites, fix-all).
 class BootstrapFrontendFix(
     val title: string,
     val kind: string,
     val begin: int,
     val end: int,
-    val newText: string
+    val newText: string,
+    // The fix's other edits, applied with this one (main.parameters: the header, each use and the import).
+    val more: array<BootstrapFrontendFix> = []
 )
 
 class BootstrapFrontendDiagnostic(
@@ -91,24 +94,58 @@ fun bootstrapFrontendHelpFix(line: string, begin: int, _end: int, text: string):
         }
         return fixes
     }
+    // "can be null here: use `?.n` to read …": `.n` becomes `?.n`, the first `.n` from the diagnostic on its line.
+    val safe = "use `?."
+    val safeAt = line.indexOf(safe)
+    if (safeAt >= 0) {
+        val rest = line.slice(safeAt + safe.size, line.size)
+        val close = rest.indexOf("`")
+        val name = if (close > 0) rest.slice(0, close) else ""
+        var from = begin
+        while (name != "" && from < text.size) {
+            val found = bootstrapFrontendFindName(text, name, from)
+            if (found < 0) break
+            if (found > 0 && text[found - 1] == 46 && (found < 2 || text[found - 2] != 63)) {
+                fixes.append(BootstrapFrontendFix("Use `?.$name`", "replace", found - 1, found, "?."))
+                break
+            }
+            from = found + name.size
+        }
+        return fixes
+    }
+    // "add the one you mean: `import \"a\"`, `import \"b\"`": one fix for each.
+    val choose = "; add the one you mean: "
+    val chooseAt = line.indexOf(choose)
+    if (chooseAt >= 0) {
+        for (part in line.slice(chooseAt + choose.size, line.size).split(", ")) {
+            if (part.startsWith("`import \"") && part.endsWith("\"`")) {
+                val module = part.slice(9, part.size - 2)
+                for (fix in bootstrapFrontendImportFix(text, module)) fixes.append(fix)
+            }
+        }
+        return fixes
+    }
     val add = "; add `import \""
     val importAt = line.indexOf(add)
     if (importAt >= 0 && line.endsWith("\"`")) {
         val module = line.slice(importAt + add.size, line.size - 2)
-        if (module != "" && module.indexOf("\"") < 0) {
-            val importLine = "import \"$module\""
-            var present = false
-            for (existing in text.split("\n")) {
-                if (existing.trim() == importLine) present = true
-            }
-            if (!present) {
-                val insertion = bootstrapFrontendImportInsertion(text)
-                // After a last line with no newline, the new line starts its own.
-                val prefix = if (insertion > 0 && text[insertion - 1] != 10) "\n" else ""
-                fixes.append(BootstrapFrontendFix("Add import \"$module\"", "import", insertion, insertion, "$prefix$importLine\n"))
-            }
-        }
+        for (fix in bootstrapFrontendImportFix(text, module)) fixes.append(fix)
     }
+    fixes
+}
+
+/** The fix that adds `import "module"` where the file's imports go, or none when the file has it (or the name is no module). */
+fun bootstrapFrontendImportFix(text: string, module: string): array<BootstrapFrontendFix> {
+    val fixes: array<BootstrapFrontendFix> = []
+    if (module == "" || module.indexOf("\"") >= 0) return fixes
+    val importLine = "import \"$module\""
+    for (existing in text.split("\n")) {
+        if (existing.trim() == importLine) return fixes
+    }
+    val insertion = bootstrapFrontendImportInsertion(text)
+    // After a last line with no newline, the new line starts its own.
+    val prefix = if (insertion > 0 && text[insertion - 1] != 10) "\n" else ""
+    fixes.append(BootstrapFrontendFix("Add import \"$module\"", "import", insertion, insertion, "$prefix$importLine\n"))
     fixes
 }
 
@@ -118,13 +155,12 @@ fun bootstrapFrontendDiagnosticJson(value: BootstrapFrontendDiagnostic): Json {
     for (line in value.help) help.append(jsonString(line))
     val fixes: array<Json> = []
     for (fix in value.fixes) {
+        val edits: array<Json> = [$json {"range": {"start": fix.begin, "end": fix.end}, "newText": fix.newText}]
+        for (other in fix.more) edits.append($json {"range": {"start": other.begin, "end": other.end}, "newText": other.newText})
         fixes.append($json {
             "title": fix.title,
             "kind": fix.kind,
-            "edits": [{
-                "range": {"start": fix.begin, "end": fix.end},
-                "newText": fix.newText
-            }]
+            "edits": edits
         })
     }
     // The editor greys these out using LSP's DiagnosticTag.Unnecessary.
