@@ -88,6 +88,15 @@ for name in CudaKernelF32View KernelF32Buffer; do
     grep "error\[E_SEMANTIC\]: native\.trust:$name\.address" "$out/refused-buffer-address.log" > /dev/null ||
         fail "refused-buffer-address: no native.trust error for $name.address: $(head -3 "$out/refused-buffer-address.log")"
 done
+# A launch's argument list is the builder's: neither made by hand nor added to directly (a forged address and count).
+status=0
+"$compiler" build "$cases/refused-cuda-arguments.ab" -o "$out/refused-cuda-arguments" --fast --no-cache > "$out/refused-cuda-arguments.log" 2>&1 ||
+    status=$?
+[[ $status != 0 ]] || fail "refused-cuda-arguments built"
+for name in 'CudaKernelArguments($|[^.])' 'CudaKernelArguments\.words'; do
+    grep -E "error\[E_SEMANTIC\]: native\.trust:$name" "$out/refused-cuda-arguments.log" > /dev/null ||
+        fail "refused-cuda-arguments: no native.trust error for $name: $(head -3 "$out/refused-cuda-arguments.log")"
+done
 
 # The CPU backend's launch state (shared-memory slot addresses) is private to abla/kernel.
 status=0
