@@ -3236,8 +3236,61 @@ trusted fun main {
 // 9 144
 ```
 
-On CUDA the host launches a copy by that name, or through a plain `@kernel` that calls it and so names it as it
-likes (see [const parameters](#const-parameters)).
+### Launch names of const kernels
+
+Each copy of a kernel with const parameters is a kernel of its own, and its launch name is fixed:
+`<kernel>__abla_const_<argument>_<argument>…`, the const arguments in parameter order, an `int` in decimal with `m`
+before a negative one's digits, a `bool` as `true` or `false`. `offset(-3, true, …)` is
+`offset__abla_const_m3_true` and `offset(2, false, …)` is `offset__abla_const_2_false`. A copy exists when Abla code
+calls the kernel with those constants (here, the CPU path); the host launches it by that name:
+
+```toml file=abla.toml
+nativeLibraries = ["cuda"]
+```
+
+```abla
+import "abla/kernel"
+import "abla/kernel/cuda"
+import "abla/io"
+import "abla/text"
+import "abla/float"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+/** x[i] plus `by`, or twice `by` when `twice`. */
+@kernel
+fun offset(const by: int, const twice: bool, x: KernelF32Buffer, n: int) {
+    val i = kernelGlobalId()
+    if (i < n) x.store(i, x.load(i) + f32FromInt(if (twice) by * 2 else by))
+}
+
+trusted fun main {
+    val n = 256
+    var device = cudaKernelDevice()
+    val memory = if (device.ready()) device.allocate(n * 4) else null
+    if (memory != null) {
+        // On the GPU, each copy by its launch name.
+        val arguments = cudaKernelArguments().buffer(memory.floats()).integer(n)
+        device.launch("offset__abla_const_m3_true", 1, n, arguments)
+        device.launch("offset__abla_const_2_false", 1, n, arguments)
+    } else {
+        // Without one, the same copies on the CPU.
+        val host = nativeByteBuffer(n * 4)
+        val x = KernelF32Buffer(nativePointerAddress(host.address), n)
+        kernelRunCpu(1, n) { offset(-3, true, x, n) }
+        kernelRunCpu(1, n) { offset(2, false, x, n) }
+    }
+    for (line in kernelPtx().split("\n")) {
+        if (line.contains(".entry")) println(line.slice(line.indexOf(".entry ") + 7, line.indexOf("(")))
+    }
+}
+// output:
+// offset__abla_const_m3_true
+// offset__abla_const_2_false
+```
+
+A plain `@kernel` that calls a copy gives it a launch name of its own choosing, as `scaleBy3` does in
+[const parameters](#const-parameters).
 
 The same function runs:
 
