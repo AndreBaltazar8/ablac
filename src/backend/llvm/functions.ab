@@ -7508,6 +7508,11 @@ fun bootstrapLlvmEmitCoreIntrinsic(
             val numberOperand = arguments[0]
             val guardCall = bootstrapLlvmWindowsGuardSyscallSymbol != "" && !pointerIsNull(LLVMIsAConstantInt(numberOperand)) &&
                 (LLVMConstIntGetSExtValue(numberOperand) == 4003 || LLVMConstIntGetSExtValue(numberOperand) == 4005)
+            // Call 4011 (the mapped ranges, __ablaRuntimeOsMappedRanges) is the Windows runtime's own: for any other target it is
+            // ENOSYS here, at compile time, so no other target's code makes it (Android's app seccomp policy kills a process
+            // for a system call it does not list, tools/test-android-seccomp.sh).
+            val windowsOnly = !bootstrapLlvmTargetIsWindows(backend.targetTriple) &&
+                !pointerIsNull(LLVMIsAConstantInt(numberOperand)) && LLVMConstIntGetSExtValue(numberOperand) == 4011
             val shimName = if (guardCall) bootstrapLlvmWindowsGuardSyscallSymbol
                 else if (bootstrapLlvmWasmSyscallSymbol != "") bootstrapLlvmWasmSyscallSymbol
                 else if (bootstrapLlvmWindowsSyscallSymbol != "") bootstrapLlvmWindowsSyscallSymbol
@@ -7517,7 +7522,7 @@ fun bootstrapLlvmEmitCoreIntrinsic(
             // A bare wasm32 module's system calls go to the browser host shim,
             // which returns -errno itself (its direct form takes the arguments
             // up to the last one it reads).
-            if (!pointerIsNull(shim)) {
+            if (!windowsOnly && !pointerIsNull(shim)) {
                 val read: array<i64*> = []
                 while (read.size < int(LLVMCountParams(shim))) {
                     read.append(arguments[read.size])
@@ -7529,7 +7534,9 @@ fun bootstrapLlvmEmitCoreIntrinsic(
                     )
                 )
             }
-            if (pointerIsNull(shim) && bootstrapLlvmTranslatedLinuxSyscalls(backend)) {
+            if (windowsOnly) {
+                bootstrapLlvmSetNativeValue(backend, storage, instruction.result, LLVMConstInt(backend.i64Type, -38, 1))
+            } else if (pointerIsNull(shim) && bootstrapLlvmTranslatedLinuxSyscalls(backend)) {
                 // x86-64 numbers and structures, translated by the module's own routine.
                 val padded: array<i64*> = []
                 for (argument in arguments) padded.append(argument)
