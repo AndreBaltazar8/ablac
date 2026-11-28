@@ -7284,6 +7284,33 @@ fun bootstrapBuildRegionCallSummary(
     summary
 }
 
+/** Whether `name` has the shape of a lambda's name in the built program (#1318): `lambda_` at its start or after a `_`,
+ *  then three numbers joined by `_`, then its end or `__` (ir.ab names a lambda
+ *  [<owner>_]lambda_<begin>_<end>_<n>[__<holder>]). */
+fun bootstrapLambdaShapedName(name: string): bool {
+    var at = 0
+    while (at + 12 <= name.size) {
+        if ((at == 0 || name[at - 1] == 95) && name[at] == 108 && name.slice(at, at + 7) == "lambda_") {
+            var cursor = at + 7
+            var numbers = 0
+            var shaped = true
+            while (shaped && numbers < 3) {
+                val digits = cursor
+                while (cursor < name.size && name[cursor] >= 48 && name[cursor] <= 57) cursor = cursor + 1
+                if (cursor == digits) shaped = false
+                numbers = numbers + 1
+                if (shaped && numbers < 3) {
+                    if (cursor < name.size && name[cursor] == 95) cursor = cursor + 1 else shaped = false
+                }
+            }
+            if (shaped && (cursor == name.size || (cursor + 1 < name.size && name[cursor] == 95 &&
+                name[cursor + 1] == 95))) return true
+        }
+        at = at + 1
+    }
+    false
+}
+
 class BootstrapFunctionDeclarationIndex(
     val names: array<string>,
     val declarationIndices: array<int>,
@@ -8753,6 +8780,52 @@ class BootstrapAnalyzer(
         val declaredAddress = declared == "i32" || declared == "i64" || declared == "u32" || declared == "u64"
         val definedAddress = defined == "i32" || defined == "i64" || defined == "u32" || defined == "u64"
         (declaredPointer && definedAddress) || (definedPointer && declaredAddress)
+    }
+
+    /** Two declarations the compiler names alike in the program it builds (#1318): an extension `fun T.n` is the
+     *  function extension_T_n there and a class's method `C.m` is C_m (bootstrapLoweredFunctionDeclarationIndex), so a
+     *  function spelled like one, or two extensions or methods whose owner and name split differently around `_`, would
+     *  be one function, every call going to the same one. Each later one is refused, symbol.lowered. */
+    fun checkLoweredNames(parsed: BootstrapParseResult): void {
+        val seen: Map<string, string> = Map()
+        for (declaration in parsed.declarations) {
+            if (declaration.kind == "fun" && declaration.extensionOwner != "") {
+                this.checkLoweredName(seen, "extension_${declaration.extensionOwner}_${declaration.name}",
+                    "${declaration.extensionOwner}.${declaration.name}", declaration.sourceIdentity, declaration.begin)
+            } else if (declaration.kind == "fun" || declaration.kind == "extern" || declaration.kind == "compile.fun") {
+                this.checkLoweredName(seen, declaration.name, declaration.name, declaration.sourceIdentity,
+                    declaration.begin)
+                // A lambda is named where it is lowered, [<owner>_]lambda_<begin>_<end>_<n>[__<holder>] (ir.ab): a
+                // function of that shape could be one.
+                if (bootstrapLambdaShapedName(declaration.name)) {
+                    val saved = this.currentSourceIdentity
+                    this.currentSourceIdentity = declaration.sourceIdentity
+                    this.fail("symbol.lowered:${declaration.name}:a lambda:${declaration.name}@${declaration.begin}")
+                    this.currentSourceIdentity = saved
+                }
+            }
+            for (method in declaration.methods) {
+                this.checkLoweredName(seen, "${declaration.name}_${method.name}", "${declaration.name}.${method.name}",
+                    if (method.sourceIdentity != "") method.sourceIdentity else declaration.sourceIdentity, method.begin)
+            }
+        }
+        return
+    }
+
+    /** Records `visible` (a declaration's name as written) under `lowered`, its name in the built program, or refuses it
+     *  at `begin` of `source` when another declaration has that name there. */
+    fun checkLoweredName(var seen: Map<string, string>, lowered: string, visible: string, source: string, begin: int): void {
+        val previous = seen.get(lowered)
+        if (previous == null) {
+            seen.set(lowered, visible)
+            return
+        }
+        if (previous == visible) return
+        val saved = this.currentSourceIdentity
+        this.currentSourceIdentity = source
+        this.fail("symbol.lowered:$visible:$previous:$lowered@$begin")
+        this.currentSourceIdentity = saved
+        return
     }
 
     fun checkExternExports(parsed: BootstrapParseResult): void {
@@ -14126,6 +14199,7 @@ class BootstrapAnalyzer(
             index = index + 1
         }
         this.checkExternExports(parsed)
+        this.checkLoweredNames(parsed)
         index = 0
         while (index < parsed.declarations.size) {
             if ((index & 63) == 0 && bootstrapAnalysisBudgetExpired()) return this.budgetStopped()
