@@ -96,14 +96,16 @@ timeout 60 tools/windows/wine-run.sh "$out/fault-guard.exe" > "$out/fault-guard.
     > "$out/fault-guard-named.log" 2>&1 || { cat "$out/fault-guard-named.log" >&2; fail "fault-guard.ab did not build with -g"; }
 grep -q '@windows.__ablaRuntimeWindowsGuardSyscall(i64 4005,' "$out/fault-guard-named.exe.ll" ||
     fail "the vectored handler's entry does not call __ablaRuntimeWindowsGuardSyscall"
+# The inliner may fold the fault handler into __ablaRuntimeWindowsGuardSyscall or the other way round (GuardSyscall into the
+# entry, the handler kept on its own), so the frames on the path, entry, GuardSyscall and handler, are summed, whichever exist.
 frame=$(llvm-readobj --unwind "$out/fault-guard-named.exe.o" | awk '
-    /StartAddress: windows\.__ablaRuntimeWindowsGuardSyscall / { found = 1; inside = 1; next }
+    /StartAddress: windows\.__ablaRuntimeWindows(FaultEntry|GuardSyscall|Fault) / { found = 1; inside = 1; next }
     /StartAddress:/ { inside = 0 }
     inside && /ALLOC_(SMALL|LARGE) size=/ { match($0, /size=[0-9]+/); size += substr($0, RSTART + 5, RLENGTH - 5) }
     inside && /PUSH_NONVOL/ { size += 8 }
     END { print found ? size : -1 }')
-(( frame >= 0 )) || fail "no unwind data for __ablaRuntimeWindowsGuardSyscall in the -g object"
-(( frame <= 128 )) || fail "__ablaRuntimeWindowsGuardSyscall's frame is $frame bytes, over the 128 the vectored handler may take"
+(( frame >= 0 )) || fail "no unwind data for the fault path (FaultEntry, GuardSyscall, Fault) in the -g object"
+(( frame <= 128 )) || fail "the fault path's frames are $frame bytes, over the 128 the vectored handler may take"
 # The runtime's watchdog (watchdog.ab, call 4002): armed for the calling thread, it redirects it out of executable memory from
 # VirtualAlloc, never out of a loaded image (a runtime sleep gets EINTR instead), interrupts a deferred stop's sleep and an
 # interpreted site's pipe read with EINTR, and does nothing once disarmed. The whole program takes seconds, not the 30-second

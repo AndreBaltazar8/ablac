@@ -73,15 +73,17 @@ fi
 # (openfail), or no ranges (nomaps), or stress, takes the directory.
 if command -v lld-link > /dev/null; then
     "$compiler" build "$project_root/tests/cases/gc-lookup/main.ab" -o "$out/exact.exe" --target x86_64-windows-hosted --fast --no-cache
+    # Wine's own messages (D-Bus warnings among them) go to wine.err, out of the output compared.
+    : > "$out/wine.err"
     status=0
-    windows=$("$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>&1 | tr -d '\r') || status=$?
+    windows=$("$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>>"$out/wine.err" | tr -d '\r') || status=$?
     if [[ $status != 125 ]]; then
         [[ $status == 0 && $windows == "$result"$'\n'"lazy true directory false" ]] || fail "Windows, default: status $status, '$windows'"
         for mode in openfail nomaps; do
-            forced=$(ABLA_GC_LOOKUP=$mode "$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>&1 | tr -d '\r')
+            forced=$(ABLA_GC_LOOKUP=$mode "$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>>"$out/wine.err" | tr -d '\r')
             [[ $forced == "$result"$'\n'"lazy false directory true" ]] || fail "Windows, ABLA_GC_LOOKUP=$mode: '$forced'"
         done
-        stressed=$(ABLA_GC_STRESS=1 ABLA_GC_GROWTH=2097152 "$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>&1 | tr -d '\r')
+        stressed=$(ABLA_GC_STRESS=1 ABLA_GC_GROWTH=2097152 "$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>>"$out/wine.err" | tr -d '\r')
         [[ $stressed == "$result"$'\n'"lazy false directory true" ]] || fail "Windows, under ABLA_GC_STRESS=1: '$stressed'"
     fi
 fi
