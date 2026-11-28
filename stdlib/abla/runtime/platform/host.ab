@@ -3265,7 +3265,8 @@ trusted fun __ablaRuntimeHostCollectionForceConfigured(): int {
 }
 
 // Reads /proc/self/maps into Mapped: the ranges the process can read and write, merged, in address
-// order. False when there is no /proc (the collection then builds its directory as always).
+// order. Where there is no /proc, the platform's own list (__ablaRuntimeHostCollectionMappingsQuery: Windows); false when neither
+// gives one (the collection then builds its directory as always).
 trusted fun __ablaRuntimeHostCollectionMappingsLoad(): bool {
     if (__ablaRuntimeHostCollectionForce == 2) return false
     // x86-64 and AArch64 Linux, the Darwin adapter taking both numbering (openat, read, close).
@@ -3275,7 +3276,7 @@ trusted fun __ablaRuntimeHostCollectionMappingsLoad(): bool {
     val path = if (__ablaRuntimeHostCollectionForce ==
         4) 0 else __ablaRuntimeWord0("/proc/self/maps")
     val descriptor = __ablaRuntimeOsOpenRead(path)
-    if (descriptor < 0) return false
+    if (descriptor < 0) return __ablaRuntimeHostCollectionMappingsQuery()
     // One buffer, never moved or resized, and freed only after the marking: its own range is in
     // the snapshot, and a stale word into a range that was unmapped would fault the lookup.
     val capacity = 266240
@@ -3370,6 +3371,31 @@ trusted fun __ablaRuntimeHostCollectionMappingsLoad(): bool {
         __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(pairs))
         return false
     }
+    __ablaRuntimeHostCollectionMappingsUse(buffer, pairs, count)
+}
+
+// Where there is no /proc (Windows): the same ranges from the platform (__ablaRuntimeOsMappedRanges, VirtualQuery's walk on
+// Windows), with the buffers the marking keeps; false where the platform has none to give (-38) or more than fit, and the
+// collection then builds its directory. Both buffers are allocated before the walk, so their own ranges are in it.
+trusted fun __ablaRuntimeHostCollectionMappingsQuery(): bool {
+    if (__ablaRuntimeHostCollectionForce == 4) return false
+    val capacity = 16384
+    val scratch = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(64))
+    if (scratch == 0) __ablaRuntimeHostOutOfMemory()
+    val pairs = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(capacity * 16))
+    if (pairs == 0) __ablaRuntimeHostOutOfMemory()
+    val count = __ablaRuntimeOsMappedRanges(pairs, capacity, scratch)
+    if (count <= 0) {
+        __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(scratch))
+        __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(pairs))
+        return false
+    }
+    __ablaRuntimeHostCollectionMappingsUse(scratch, pairs, count)
+}
+
+// The mapped ranges a collection reads its candidates against: `pairs` (`count` merged [start, end) pairs in address order) and
+// `buffer`, both freed after the marking. The candidate bounds are the ranges' own, narrowed to the heap's extent. Returns true.
+trusted fun __ablaRuntimeHostCollectionMappingsUse(buffer: int, pairs: int, count: int): bool {
     __ablaRuntimeHostCollectionMappedBuffer = buffer
     __ablaRuntimeHostCollectionMapped = pairs
     __ablaRuntimeHostCollectionMappedCount = count

@@ -2575,6 +2575,43 @@ private trusted noescape extern:"c" fun VirtualQuery(address: int, info: int, si
 // MEMORY_BASIC_INFORMATION (48 bytes at `scratch`: AllocationBase at 8, Type at 40, MEM_IMAGE 0x1000000). RtlPcToFileHeader
 // answered this before, but it takes the loader lock (Wine's does), which the thread the watchdog suspended may hold: the
 // watchdog then waited for ever (a gate under load). VirtualQuery is a system call and takes no lock.
+/** The Windows-only system call 4011: the regions of the address space the process can read and write, as /proc/self/maps's
+ *  anonymous read-write lines give them on Linux, for the collector's lookup without its page directory
+ *  (__ablaRuntimeHostCollectionMappingsLoad). VirtualQuery walks the regions from address 0. A region counts when it is committed
+ *  (MEM_COMMIT), private (MEM_PRIVATE: VirtualAlloc'd, as the heap, the stacks and HeapAlloc's blocks are; not an image or a
+ *  file view) and readable and writable (PAGE_READWRITE, WRITECOPY, EXECUTE_READWRITE or EXECUTE_WRITECOPY), without
+ *  PAGE_GUARD: a stack's guard page faults when read. Neighbouring regions are merged. The [start, end) pairs go to `pairs`, at most
+ *  `capacity` of them, and `scratch` holds the 48-byte MEMORY_BASIC_INFORMATION (BaseAddress at 0, RegionSize at 24, State at 32,
+ *  Protect at 36, Type at 40). Returns how many pairs, or -7 (E2BIG) when there are more than `capacity`.
+ */
+private trusted fun __ablaRuntimeWindowsMappedRanges(pairs: int, capacity: int, scratch: int): int {
+    var count = 0
+    var address = 0
+    var walking = true
+    while (walking && VirtualQuery(address, scratch, 48) != 0) {
+        val base = ablaRuntimeLoadI64(scratch)
+        val size = ablaRuntimeLoadI64(scratch + 24)
+        val state = ablaRuntimeLoadI32(scratch + 32) & 4294967295
+        val protect = ablaRuntimeLoadI32(scratch + 36) & 4294967295
+        val kind = ablaRuntimeLoadI32(scratch + 40) & 4294967295
+        if (state == 4096 && kind == 131072 && (protect & 204) != 0 && (protect & 256) == 0) {
+            if (count > 0 && ablaRuntimeLoadI64(pairs + (count - 1) * 16 + 8) == base) {
+                ablaRuntimeStoreI64(pairs + (count - 1) * 16 + 8, base + size)
+            } else if (count == capacity) {
+                return -7
+            } else {
+                ablaRuntimeStoreI64(pairs + count * 16, base)
+                ablaRuntimeStoreI64(pairs + count * 16 + 8, base + size)
+                count = count + 1
+            }
+        }
+        // The last region ends at the top of the address space, where the next query fails.
+        if (size <= 0 || u64(base + size) <= u64(address)) walking = false
+        address = base + size
+    }
+    count
+}
+
 private trusted fun __ablaRuntimeWindowsImageOf(pc: int, scratch: int): int {
     if (VirtualQuery(pc, scratch, 48) == 0) return 0
     if ((ablaRuntimeLoadI32(scratch + 40) & 4294967295) != 16777216) return 0
@@ -3095,6 +3132,8 @@ private trusted fun __ablaRuntimeWindowsProcessCall(number: int, a0: int, a1: in
     if (number == 4009) return __ablaRuntimeWindowsAdoptHandle(a0)
     // handleOf(fd): the handle behind a descriptor
     if (number == 4010) return __ablaRuntimeWindowsHandleOf(a0)
+    // mappedRanges(pairs, capacity, scratch): the collector's lazy lookup (what /proc/self/maps gives it on Linux)
+    if (number == 4011) return __ablaRuntimeWindowsMappedRanges(a0, a1, a2)
     -1000
 }
 
@@ -3255,7 +3294,7 @@ trusted fun __ablaRuntimeWindowsSyscall(number: int, a0: int, a1: int, a2: int, 
 
 // The numbers __ablaRuntimeWindowsSyscall translates, for tools/test-windows-syscalls.sh.
 /** The Linux system call numbers __ablaRuntimeWindowsSyscall translates, in order, separated by spaces (what tools/test-windows-syscalls.sh checks against the translation). */
-trusted fun __ablaRuntimeWindowsTranslated(): string = "0 1 3 4 5 6 7 8 9 10 11 14 16 17 21 25 28 33 35 39 41 42 43 44 45 46 48 49 50 51 52 54 55 56 57 58 59 60 61 62 72 73 74 77 79 80 82 83 84 86 87 88 89 90 91 97 98 102 104 107 108 109 121 131 186 202 204 217 228 231 235 232 233 257 258 262 263 264 288 291 293 318 326 4001 4002 4003 4004 4005 4006 4007 4008 4009 4010"
+trusted fun __ablaRuntimeWindowsTranslated(): string = "0 1 3 4 5 6 7 8 9 10 11 14 16 17 21 25 28 33 35 39 41 42 43 44 45 46 48 49 50 51 52 54 55 56 57 58 59 60 61 62 72 73 74 77 79 80 82 83 84 86 87 88 89 90 91 97 98 102 104 107 108 109 121 131 186 202 204 217 228 231 235 232 233 257 258 262 263 264 288 291 293 318 326 4001 4002 4003 4004 4005 4006 4007 4008 4009 4010 4011"
 
 // argc and argv for main, from GetCommandLineW: the command line as UTF-8 and split by the rules of CommandLineToArgvW (a quoted
 // program name; backslashes are literal except before a quote; 2n backslashes and a quote make n and open or close a quoted run;

@@ -572,6 +572,10 @@ to 8,072), 653 on binary-trees, about 100 KB for 6,900 functions.
 
 `ABLA_GC_TRACE=1` writes one line to standard error for each collection, `gc: live <bytes> bytes before, <bytes> after, <n> ms, mapped <bytes> parked <bytes>` (live bytes by the heap's own count, the heap's chunks mapped and the freed bytes parked on its lists),
 and a line for each stop that parked threads (`gc: stopped <n> thread(s)`) or was abandoned and why, and one for each freeze (`gc: freeze <n> ms`, the copy into a frozen group, the page directory build included). The live bytes after a
+A line `gc: directory reason <n>` before it says how the collection found the allocation each pointer names: 0 from
+the registry alone, read only inside the mapped ranges (`/proc/self/maps` on Linux, a `VirtualQuery` walk on Windows), or
+through the page directory it built because of stress (1), `ABLA_GC_LOOKUP` (2), a pointer that needed it (3), no mapped
+ranges (4), a heap outside them (5) or the parallel mark (6). The live bytes after a
 collection are what the next one marks again, so for a long-running server they are its long-lived state: the framework's
 own event server (tests/cases/http-peer/server.ab shape, 300,000 requests) keeps 22 KB and collects in 2 ms, so only an
 application's caches could make a copy into read-only memory (`docs/design/frozen-heap.md`) worth having.

@@ -68,6 +68,23 @@ if [[ -r /proc/self/maps ]]; then
     garbage=$("$out/garbage") || fail "garbage candidates: '$garbage'"
     [[ $garbage == 'garbage candidates taken for allocations: 0' ]] || fail "garbage candidates: '$garbage'"
 fi
+# A hosted Windows program has no /proc: its collections take the same lookup from VirtualQuery's ranges (the runtime's
+# call 4011), under Wine here and on the Windows runner (tests/cases/windows/programs.txt). Forcing the walk to fail
+# (openfail), or no ranges (nomaps), or stress, takes the directory.
+if command -v lld-link > /dev/null; then
+    "$compiler" build "$project_root/tests/cases/gc-lookup/main.ab" -o "$out/exact.exe" --target x86_64-windows-hosted --fast --no-cache
+    status=0
+    windows=$("$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>&1 | tr -d '\r') || status=$?
+    if [[ $status != 125 ]]; then
+        [[ $status == 0 && $windows == "$result"$'\n'"lazy true directory false" ]] || fail "Windows, default: status $status, '$windows'"
+        for mode in openfail nomaps; do
+            forced=$(ABLA_GC_LOOKUP=$mode "$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>&1 | tr -d '\r')
+            [[ $forced == "$result"$'\n'"lazy false directory true" ]] || fail "Windows, ABLA_GC_LOOKUP=$mode: '$forced'"
+        done
+        stressed=$(ABLA_GC_STRESS=1 ABLA_GC_GROWTH=2097152 "$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>&1 | tr -d '\r')
+        [[ $stressed == "$result"$'\n'"lazy false directory true" ]] || fail "Windows, under ABLA_GC_STRESS=1: '$stressed'"
+    fi
+fi
 # The x86-64 native heap can carry both formats in one registry.
 if [[ $(uname -sm) == 'Linux x86_64' ]]; then
     sed "s|@HOST_PLATFORM@|$project_root/stdlib/abla/runtime/platform/host.ab|" \
