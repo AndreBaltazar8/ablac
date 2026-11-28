@@ -1,0 +1,70 @@
+// A pass of the HTTP event server looks at the timeouts of the connections it served, not of every open one: with 300 idle connections a pass
+// that answers one request looks at a few, as with none (the per-request cost of a server with many connections grew with their number).
+// The idle ones are still closed by the idle timeout (1500 ms here) though no pass serves them. One program, the server and its clients in
+// one thread. Prints "http-event pass-cost ok".
+import "abla/io"
+import "abla/http"
+import "abla/http/event"
+import "abla/net"
+import "abla/sys/linux/process"
+
+fun answer(request: HttpRequest): HttpResponse = httpText("ok")
+
+val IDLE = 300
+
+fun main: int {
+    val router = httpRouter()
+    router.get("/", answer)
+    val options = HttpEventServerOptions(512, 65536, 1048576, 2097152, 100000, 1500, 256, 1000)
+    val server = httpEventServer(router, ipv4Loopback(0), options)
+    val port = server.listener.localPort()
+    val idle: array<TcpConnection> = []
+    for (i in 0 until IDLE) idle.append(tcpConnectIpv4("127.0.0.1", port, 2000))
+    var active = tcpConnectIpv4("127.0.0.1", port, 2000)
+    active.setNonblocking()
+    var passes = 0
+    while (server.activeConnections() < IDLE + 1 && passes < 1000) {
+        server.step(10)
+        passes = passes + 1
+    }
+    if (server.activeConnections() != IDLE + 1) {
+        println("FAIL ${server.activeConnections()} of ${IDLE + 1} connections were accepted")
+        return 1
+    }
+    // One request at a time on the active connection: every pass serves it alone.
+    var most = 0
+    var answered = 0
+    for (round in 0 until 50) {
+        active.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        var waiting = true
+        var tries = 0
+        while (waiting && tries < 200) {
+            server.step(10)
+            if (server.timeoutChecks() > most) most = server.timeoutChecks()
+            if (active.readResult(4096).hasData()) {
+                answered = answered + 1
+                waiting = false
+            }
+            tries = tries + 1
+        }
+    }
+    if (answered != 50) {
+        println("FAIL ${answered} of 50 requests were answered")
+        return 1
+    }
+    if (most > 8) {
+        println("FAIL a pass that served one connection looked at the timeouts of ${most} (of ${IDLE + 1} open)")
+        return 1
+    }
+    // No pass serves the idle connections; the idle timeout closes them all the same.
+    val started = linuxMonotonicMilliseconds()
+    while (server.activeConnections() > 0 && linuxMonotonicMilliseconds() - started < 5000) server.step(50)
+    if (server.activeConnections() > 0) {
+        println("FAIL ${server.activeConnections()} idle connections were still open 5 s after the 1500 ms idle timeout")
+        return 1
+    }
+    for (i in 0 until idle.size) idle[i].close()
+    active.close()
+    println("http-event pass-cost ok")
+    0
+}

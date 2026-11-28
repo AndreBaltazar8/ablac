@@ -75,7 +75,12 @@ class HttpEventDeadlines(
     val requestStarted: array<int>,
     val requestStamp: array<int>,
     val headSeen: array<int>,
-    val outputStarted: array<int>
+    val outputStarted: array<int>,
+    // The slots served in this pass, whose clocks the end of the pass looks at; the earliest time a slot not served may run out of one (or
+    // of the idle timeout; 0: not known yet); and how many open slots the end of the last pass looked at.
+    val touched: array<int> = [],
+    var next: int = 0,
+    var checked: int = 0
 )
 
 // Creates the clocks of a server with no connection slots.
@@ -130,6 +135,30 @@ fun HttpEventDeadlines.deadlineExpired(
     }
     expired
 }
+
+// The time the clocks of `slot` run out, as deadlineExpired last set them (HTTP_EVENT_NEVER: none runs). Arguments as for deadlineExpired.
+fun HttpEventDeadlines.deadlineNext(
+    slot: int, options: HttpEventServerOptions, receiving: bool, headKnown: bool, requestsServed: int, sending: bool
+): int {
+    var next = HTTP_EVENT_NEVER
+    if (receiving && this.requestStarted[slot] != 0) {
+        val started = this.requestStarted[slot]
+        val head = headKnown || this.headSeen[slot] == requestsServed + 1
+        if (!head && options.requestHeadTimeoutMilliseconds > 0 && started + options.requestHeadTimeoutMilliseconds < next)
+            next = started + options.requestHeadTimeoutMilliseconds
+        if (options.requestTimeoutMilliseconds > 0 && started + options.requestTimeoutMilliseconds < next)
+            next = started + options.requestTimeoutMilliseconds
+    }
+    if (sending && this.outputStarted[slot] != 0 && options.responseTimeoutMilliseconds > 0 &&
+        this.outputStarted[slot] + options.responseTimeoutMilliseconds < next)
+        next = this.outputStarted[slot] + options.responseTimeoutMilliseconds
+    next
+}
+
+// A time later than any clock: no deadline.
+private val HTTP_EVENT_NEVER = 9223372036854775807
+// Below this many slots a pass looks at every one, which costs less than tracking the ones it served.
+private val HTTP_EVENT_TRACKED_FROM = 32
 
 // Holds the parsed request, HTTP version flag, and a frame length of zero for incomplete or -1 for invalid input.
 class HttpEventFrame(
@@ -349,6 +378,7 @@ fun HttpEventServer.allocateSlot(descriptor: int): int {
         this.descriptorSlots.append(-1)
     }
     this.descriptorSlots[descriptor] = slot
+    if (this.descriptors.size > HTTP_EVENT_TRACKED_FROM) this.deadlines.touched.append(slot)
     slot
 }
 
@@ -443,6 +473,7 @@ fun HttpEventServer.budgetEnforce(): void {
         if (this.budget.paused[slot] && this.descriptors[slot] >= 0 && this.budget.held < limit) {
             this.budget.paused[slot] = false
             this.readReady(slot)
+            if (this.descriptors.size > HTTP_EVENT_TRACKED_FROM) this.deadlines.touched.append(slot)
         }
         // (readReady may pause this connection again, or the room may still be short.)
         if (this.budget.paused[slot]) this.budget.waiting = true
@@ -1294,32 +1325,109 @@ fun HttpEventServer.step(timeoutMilliseconds: int = 1000): int {
         }
         index = index + 12
     }
-    if (this.options.idleTimeoutMilliseconds > 0) {
-        val now = this.passMilliseconds
-        index = 0
-        while (index < this.descriptors.size) {
-            if (this.descriptors[index] >= 0 &&
-                now - this.lastActivityMilliseconds[index] >=
-                    this.options.idleTimeoutMilliseconds) {
-                this.closeSlot(index)
+    // The idle timeout and the request, request head and response deadlines (see HttpEventServerOptions). A connection's clocks change
+    // only in a pass that served it, so when a pass served few of the slots only those are looked at, and the rest once the earliest time
+    // any of them runs out has come. A pass that served half of them or more looks at all, as cheaply. Below HTTP_EVENT_TRACKED_FROM slots
+    // every pass looks at all, as before tracking, and nothing is tracked; the earliest time stays unknown (0) for when there are more.
+    if (this.descriptors.size > HTTP_EVENT_TRACKED_FROM) httpEventTrackedDeadlines(this, events)
+    else {
+        if (this.options.idleTimeoutMilliseconds > 0) {
+            val now = this.passMilliseconds
+            index = 0
+            while (index < this.descriptors.size) {
+                if (this.descriptors[index] >= 0 &&
+                    now - this.lastActivityMilliseconds[index] >=
+                        this.options.idleTimeoutMilliseconds) {
+                    this.closeSlot(index)
+                }
+                index = index + 1
             }
-            index = index + 1
         }
-    }
-    // The request, request head and response deadlines (see HttpEventServerOptions).
-    var slot = 0
-    while (slot < this.descriptors.size) {
-        if (this.descriptors[slot] >= 0 &&
-            this.deadlines.deadlineExpired(
-                slot, this.passMilliseconds, this.options,
-                this.inputs[slot].size > 0 || this.tails[slot].size() > 0 || this.chunkStates[slot].head != null,
-                this.chunkStates[slot].head != null, this.requestCounts[slot], this.outputs[slot].size > 0
-            )) this.closeSlot(slot)
-        slot = slot + 1
+        var slot = 0
+        while (slot < this.descriptors.size) {
+            if (this.descriptors[slot] >= 0 &&
+                this.deadlines.deadlineExpired(
+                    slot, this.passMilliseconds, this.options,
+                    this.inputs[slot].size > 0 || this.tails[slot].size() > 0 || this.chunkStates[slot].head != null,
+                    this.chunkStates[slot].head != null, this.requestCounts[slot], this.outputs[slot].size > 0
+                )) this.closeSlot(slot)
+            slot = slot + 1
+        }
     }
     this.budgetEnforce()
     handled
 }
+
+// The end of a pass over more than HTTP_EVENT_TRACKED_FROM slots (see step): the timeouts of the slots it served, or of all when it served half
+// of them or more or the earliest time has come. Kept out of step, whose code then stays as it was for a server with few connections.
+// The slots it served are those of the pass's events (`events`, as step read them), and the ones it accepted or resumed (in `touched`).
+private @noinline fun httpEventTrackedDeadlines(var server: HttpEventServer, events: string): void {
+    server.deadlines.checked = 0
+    var index = 0
+    while (index + 12 <= events.size) {
+        val slot = server.findDescriptor(textReadU32LittleEndian(events, index + 4))
+        if (slot >= 0) server.deadlines.touched.append(slot)
+        index = index + 12
+    }
+    if (server.deadlines.touched.size * 2 >= server.descriptors.size) {
+        server.deadlines.touched.clear()
+        var next = HTTP_EVENT_NEVER
+        var slot = 0
+        while (slot < server.descriptors.size) {
+            val at = server.slotDeadlineCheck(slot)
+            if (at < next) next = at
+            slot = slot + 1
+        }
+        server.deadlines.next = next
+    } else {
+        var next = server.deadlines.next
+        var touched = 0
+        while (touched < server.deadlines.touched.size) {
+            val at = server.slotDeadlineCheck(server.deadlines.touched[touched])
+            if (at < next) next = at
+            touched = touched + 1
+        }
+        server.deadlines.touched.clear()
+        if (server.passMilliseconds >= next) {
+            next = HTTP_EVENT_NEVER
+            var slot = 0
+            while (slot < server.descriptors.size) {
+                val at = server.slotDeadlineCheck(slot)
+                if (at < next) next = at
+                slot = slot + 1
+            }
+        }
+        server.deadlines.next = next
+    }
+    return
+}
+
+// Closes the connection of `slot` if it has been idle for the idle timeout or has run out of a deadline, and otherwise returns when it next
+// may (HTTP_EVENT_NEVER for a closed slot or one with no clock running).
+private fun HttpEventServer.slotDeadlineCheck(slot: int): int {
+    if (slot < 0 || slot >= this.descriptors.size || this.descriptors[slot] < 0) return HTTP_EVENT_NEVER
+    this.deadlines.checked = this.deadlines.checked + 1
+    val now = this.passMilliseconds
+    val idle = this.options.idleTimeoutMilliseconds
+    if (idle > 0 && now - this.lastActivityMilliseconds[slot] >= idle) {
+        this.closeSlot(slot)
+        return HTTP_EVENT_NEVER
+    }
+    val receiving = this.inputs[slot].size > 0 || this.tails[slot].size() > 0 || this.chunkStates[slot].head != null
+    val headKnown = this.chunkStates[slot].head != null
+    val sending = this.outputs[slot].size > 0
+    if (this.deadlines.deadlineExpired(slot, now, this.options, receiving, headKnown, this.requestCounts[slot], sending)) {
+        this.closeSlot(slot)
+        return HTTP_EVENT_NEVER
+    }
+    var at = if (receiving || sending) this.deadlines.deadlineNext(slot, this.options, receiving, headKnown, this.requestCounts[slot], sending) else HTTP_EVENT_NEVER
+    if (idle > 0 && this.lastActivityMilliseconds[slot] + idle < at) at = this.lastActivityMilliseconds[slot] + idle
+    at
+}
+
+/** How many open connections the last `step` looked at for timeouts: those it served, or all of them once one may have run out (counted only
+ *  past HTTP_EVENT_TRACKED_FROM slots; 0 before, when every pass looks at all). */
+fun HttpEventServer.timeoutChecks(): int = this.deadlines.checked
 
 // Begins draining by stopping acceptance of new connections. Call drain to service and close the remaining ones.
 fun HttpEventServer.stop(): void {
