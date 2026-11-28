@@ -473,6 +473,64 @@ private @inline trusted fun bootstrapModuleFingerprintRange(
     hash
 }
 
+// A module source's two fingerprints, packed in one int: the first (seed 17, factor 257, modulus 1000000007) times 2^30
+// (1073741824, written as a literal so each division by it is a shift) plus the second (97, 263, 1000000009), each below 2^30.
+
+/** Both of `source`'s fingerprints in one pass, packed (bootstrapModuleFingerprintFirst and ...Second unpack them): the
+ *  values bootstrapModuleFingerprint(source, 17, 257, 1000000007) and (source, 97, 263, 1000000009) give. */
+fun bootstrapModuleFingerprints(source: string): int {
+    // As bootstrapModuleFingerprint: only the editor checks the clock between chunks.
+    if (bootstrapAnalysisDeadline == 0) return bootstrapModuleFingerprintsRange(source, 17, 97, 0, source.size)
+    var pair = 17 * 1073741824 + 97
+    var index = 0
+    while (index < source.size) {
+        val end = if (source.size - index > 65536) index + 65536 else source.size
+        pair = bootstrapModuleFingerprintsRange(source, bootstrapModuleFingerprintFirst(pair),
+            bootstrapModuleFingerprintSecond(pair), index, end)
+        index = end
+        if (index < source.size && bootstrapAnalysisBudgetExpired()) return pair
+    }
+    pair
+}
+
+/** The first of a packed pair of fingerprints (bootstrapModuleFingerprints). */
+fun bootstrapModuleFingerprintFirst(pair: int): int = pair / 1073741824
+
+/** The second of a packed pair of fingerprints (bootstrapModuleFingerprints). */
+fun bootstrapModuleFingerprintSecond(pair: int): int =
+    pair - (pair / 1073741824) * 1073741824
+
+private @inline trusted fun bootstrapModuleFingerprintsRange(
+    source: string, first: int, second: int, start: int, end: int
+): int {
+    // One pass for both, with their moduli as literals (a multiply for each division), three bytes to a reduction: the
+    // bound of bootstrapModuleFingerprintRange holds (each hash below 2^30, factors below 1024).
+    val bytes = ablaUnsafeStringAddress(source)
+    var a = first
+    var b = second
+    var index = start
+    while (index + 3 <= end) {
+        val address = bytes + index
+        val x = ablaUnsafeLoadU8(nativePointerFromAddress(address)) + 1
+        val y = ablaUnsafeLoadU8(nativePointerFromAddress(address + 1)) + 1
+        val z = ablaUnsafeLoadU8(nativePointerFromAddress(address + 2)) + 1
+        a = ((a * 257 + x) * 257 + y) * 257 + z
+        a = a - (a / 1000000007) * 1000000007
+        b = ((b * 263 + x) * 263 + y) * 263 + z
+        b = b - (b / 1000000009) * 1000000009
+        index = index + 3
+    }
+    while (index < end) {
+        val x = ablaUnsafeLoadU8(nativePointerFromAddress(bytes + index)) + 1
+        a = a * 257 + x
+        a = a - (a / 1000000007) * 1000000007
+        b = b * 263 + x
+        b = b - (b / 1000000009) * 1000000009
+        index = index + 1
+    }
+    a * 1073741824 + b
+}
+
 /** `expression`'s identity, `kind:text(child,child,)`, appended to `parts` (one copy at the join, not one per child). */
 fun bootstrapModuleExpressionIdentity(
     expression: BootstrapExpression,
@@ -726,9 +784,10 @@ fun bootstrapSeedDiscoveryFiles(
     if (!bootstrapDiscoveryEligible(parsed)) return true
     val record = bootstrapDiscoveryRecord(source, relative, parsed, compilerIdentity)
     if (record == "") return true
-    val first = bootstrapModuleFingerprint(source, 17, 257, 1000000007)
-    val second = bootstrapModuleFingerprint(source, 97, 263, 1000000009)
-    val output = bootstrapDiscoveryRecordPath(directory, source.size, first, second, relative)
+    val fingerprints = bootstrapModuleFingerprints(source)
+    val first = bootstrapModuleFingerprintFirst(fingerprints)
+    val second = bootstrapModuleFingerprintSecond(fingerprints)
+    val output =bootstrapDiscoveryRecordPath(directory, source.size, first, second, relative)
     Path(output).writeTextAtomic(record)
 }
 
@@ -1155,8 +1214,9 @@ class BootstrapModuleState(
                 return this.snapshots[existing]
             }
             val scan = bootstrapScanImports(source.text)
-            val first = bootstrapModuleFingerprint(source.text, 17, 257, 1000000007)
-            val second = bootstrapModuleFingerprint(source.text, 97, 263, 1000000009)
+            val fingerprints = bootstrapModuleFingerprints(source.text)
+            val first = bootstrapModuleFingerprintFirst(fingerprints)
+            val second = bootstrapModuleFingerprintSecond(fingerprints)
             val mayUseRaw = bootstrapMayUseRawProvider(source.text)
             val discovery = this.discover(source.text, modulePath, scan.errors, first, second, mayUseRaw)
             val snapshot = bootstrapModuleSnapshotFrozen(BootstrapModuleSnapshot(
@@ -1200,8 +1260,9 @@ class BootstrapModuleState(
         } else {
             val source = Path(modulePath).readText()
             val scan = bootstrapScanImports(source)
-            val first = bootstrapModuleFingerprint(source, 17, 257, 1000000007)
-            val second = bootstrapModuleFingerprint(source, 97, 263, 1000000009)
+            val fingerprints = bootstrapModuleFingerprints(source)
+            val first = bootstrapModuleFingerprintFirst(fingerprints)
+            val second = bootstrapModuleFingerprintSecond(fingerprints)
             val mayUseRaw = bootstrapMayUseRawProvider(source)
             val discovery = this.discover(source, modulePath, scan.errors, first, second, mayUseRaw)
             result = bootstrapModuleSnapshotFrozen(BootstrapModuleSnapshot(
@@ -2493,11 +2554,11 @@ fun bootstrapContractTwinSnapshot(
     val discovery = BootstrapParseResult(
         declarations, [], 0, 0, [], [], ""
     )
-    val identity = bootstrapModuleInterfaceIdentity(discovery, 0, 0)
+    val fingerprints = bootstrapModuleFingerprints(bootstrapModuleInterfaceIdentity(discovery, 0, 0))
     BootstrapModuleSnapshot(
         path, "", [], 0, true, 0, 0,
-        bootstrapModuleFingerprint(identity, 17, 257, 1000000007),
-        bootstrapModuleFingerprint(identity, 97, 263, 1000000009),
+        bootstrapModuleFingerprintFirst(fingerprints),
+        bootstrapModuleFingerprintSecond(fingerprints),
         discovery
     )
 }
@@ -3384,6 +3445,7 @@ fun bootstrapPrepareModuleSnapshot(
     val fingerprintSource = if (contractOnly) {
         bootstrapModuleInterfaceIdentity(discovery, 0, 0)
     } else source
+    val fingerprints = bootstrapModuleFingerprints(fingerprintSource)
     BootstrapModuleSnapshot(
         snapshot.path,
         source,
@@ -3392,8 +3454,8 @@ fun bootstrapPrepareModuleSnapshot(
         snapshot.exists,
         snapshot.size,
         snapshot.revision,
-        bootstrapModuleFingerprint(fingerprintSource, 17, 257, 1000000007),
-        bootstrapModuleFingerprint(fingerprintSource, 97, 263, 1000000009),
+        bootstrapModuleFingerprintFirst(fingerprints),
+        bootstrapModuleFingerprintSecond(fingerprints),
         discovery,
         snapshot.rawChunks,
         host,
