@@ -49,7 +49,7 @@ fi
 grep -q 0d40A0000000000000 "$out/literal.ptx" && grep -q 0d3FB999999999999A "$out/literal.ptx" ||
     fail "literal-ptx: 2048.0 or 0.1 lost its value in the PTX: $(grep -E "0d[0-9A-F]{16}" "$out/literal.ptx" | head -3)"
 
-for refused in string:operation:string recursion:recursion:depth result:signature native:call:ablaLinuxSyscall launch-target:launch-bounds:helper launch-range:launch-bounds:wide array-index:array-index:index array-size:array-size:count buffers-index:buffers-index:2; do
+for refused in string:operation:string recursion:recursion:depth result:signature native:call:ablaLinuxSyscall launch-target:launch-bounds:helper launch-range:launch-bounds:wide array-index:array-index:index array-size:array-size:count buffers-index:buffers-index:2 name:name:abla_k_answer; do
     IFS=: read -r name rule detail <<< "$refused"
     status=0
     "$compiler" build "$cases/refused-$name.ab" -o "$out/refused-$name" --fast --no-cache > "$out/refused-$name.log" 2>&1 ||
