@@ -1034,8 +1034,9 @@ fun scaleBy3(x: KernelF32Buffer, y: KernelF32Buffer, n: int) {
 ```
 
 A const function is checked once as written, its const parameters as ordinary ones, and its copies are built; the
-function itself, and a `@kernel` one's annotation, stay only for that check. An `@export` stays on the function
-itself, which then takes its const parameters as ordinary ones; its copies aren't exported.
+function itself, and a `@kernel` one's annotation and `@launchBounds`, stay only for that check (its copies have them).
+An `@export`, `@exportChecked` or `@exportLocal` stays on the function itself, which then takes its const parameters
+as ordinary ones; its copies aren't exported.
 
 ### Extension functions
 

@@ -369,7 +369,7 @@ fun bootstrapConstHasKind(declaration: BootstrapDeclaration): bool {
     false
 }
 
-/** `declaration` with its parameters, expression and name replaced, without its annotation `dropped` (none when ""),
+/** `declaration` with its parameters, expression and name replaced, without the annotations in `dropped`,
  *  and every other field its own. */
 fun bootstrapConstDeclaration(
     declaration: BootstrapDeclaration,
@@ -379,7 +379,7 @@ fun bootstrapConstDeclaration(
     parameterTypes: array<string>,
     parameterDefaults: array<BootstrapExpression>,
     parameterKinds: array<string>,
-    dropped: string,
+    dropped: array<string>,
     sourceIdentity: string,
     methods: array<BootstrapDeclaration>
 ): BootstrapDeclaration {
@@ -389,7 +389,9 @@ fun bootstrapConstDeclaration(
     val annotationEnds: array<int> = []
     var index = 0
     while (index < declaration.annotations.size) {
-        if (declaration.annotations[index] != dropped) {
+        var kept = true
+        for (name in dropped) if (declaration.annotations[index] == name) kept = false
+        if (kept) {
             annotations.append(declaration.annotations[index])
             if (index < declaration.annotationArguments.size) annotationArguments
                 .append(declaration.annotationArguments[index])
@@ -431,13 +433,13 @@ fun bootstrapConstRewriteDeclaration(
     bootstrapConstDeclaration(
         declaration, declaration.name,
         bootstrapConstRewrite(declaration.expression, [], [], false, declaration.sourceIdentity, state),
-        declaration.parameters, declaration.parameterTypes, defaults, declaration.parameterKinds, "",
+        declaration.parameters, declaration.parameterTypes, defaults, declaration.parameterKinds, [],
         declaration.sourceIdentity, methods
     )
 }
 
-/** The template as it stays: its const parameters ordinary, without `@kernel` (its copies are the kernels), and its
- *  body's and defaults' calls rewritten with its const parameters unknown. */
+/** The template as it stays: its const parameters ordinary, without `@kernel` or `@launchBounds` (its copies are the
+ *  kernels), and its body's and defaults' calls rewritten with its const parameters unknown. */
 fun bootstrapConstKeptTemplate(
     declaration: BootstrapDeclaration,
     var state: BootstrapConstState
@@ -462,8 +464,8 @@ fun bootstrapConstKeptTemplate(
     bootstrapConstDeclaration(
         declaration, declaration.name,
         bootstrapConstRewrite(declaration.expression, names, unknown, false, declaration.sourceIdentity, state),
-        declaration.parameters, declaration.parameterTypes, defaults, kinds, "kernel", declaration.sourceIdentity,
-        declaration.methods
+        declaration.parameters, declaration.parameterTypes, defaults, kinds, ["kernel", "launchBounds"],
+        declaration.sourceIdentity, declaration.methods
     )
 }
 
@@ -496,11 +498,11 @@ fun bootstrapConstCopy(declaration: BootstrapDeclaration, name: string, values: 
         }
         index = index + 1
     }
-    // `@export` stays on the function itself (its const parameters ordinary ones): a copy exporting the same name
-    // would clash with it and with every other copy.
+    // `@export`, `@exportChecked` and `@exportLocal` stay on the function itself (its const parameters ordinary):
+    // a copy exporting the same name would clash with it and with every other copy.
     bootstrapConstDeclaration(
         declaration, name, bootstrapConstRewrite(declaration.expression, names, values, true, identity, state),
-        parameters, types, defaults, kinds, "export", identity, declaration.methods
+        parameters, types, defaults, kinds, ["export", "exportChecked", "exportLocal"], identity, declaration.methods
     )
 }
 
@@ -592,7 +594,13 @@ fun bootstrapSpecializeConstParameters(parsed: BootstrapParseResult): BootstrapP
     }
     val actions: array<BootstrapExpression> = []
     state.bound = []
-    for (action in parsed.actions) actions.append(bootstrapConstRewrite(action, [], [], false, "", state))
+    var at = 0
+    while (at < parsed.actions.size) {
+        // An action's module (a graph-wide parse records it), which a refusal in it names.
+        val source = if (at < parsed.actionSources.size) parsed.actionSources[at] else ""
+        actions.append(bootstrapConstRewrite(parsed.actions[at], [], [], false, source, state))
+        at = at + 1
+    }
     // The copies, each made once; a copy's calls may request more.
     var next = 0
     while (next < state.requestTemplates.size) {
