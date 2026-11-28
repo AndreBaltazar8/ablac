@@ -19,6 +19,11 @@ import "abla/tls/pure/verify"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
+// Wraps a descriptor this module already owns (its values keep descriptor numbers): a view for one call, released
+// before it drops so the owner keeps the descriptor, or the new owner of one another value gave up with release().
+// Only trusted code wraps a descriptor number (#1310).
+private trusted fun pureTlsTcpConnectionView(descriptor: int): TcpConnection = TcpConnection(descriptor)
+
 // The calling thread's last error, a stage code in thread-local storage.
 @inline
 trusted fun pureTlsErrorSlot(): i64* =
@@ -135,7 +140,7 @@ resource class TlsConnection(var handle: int, var inner: TlsPureConnection) {
     fun drop(): void {
         // A connection whose handle was set to -1 by its owner is detached (the hosted module's idiom for handing the
         // socket to someone else, or holding it open): it is not closed here.
-        if (this.handle == -1) this.inner.tcp.descriptor = -1
+        if (this.handle == -1) this.inner.tcp.release()
         this.handle = -1
         return
     }
@@ -283,8 +288,8 @@ fun tlsUpgradeWithSessions(var connection: TcpConnection, host: string, sessions
  *  server name, not the socket's path. */
 fun tlsUpgrade(var connection: UnixConnection, host: string, caPath: string = "", timeoutMilliseconds: int = 5000,
     readWriteTimeoutMilliseconds: int = tlsDefaultReadWriteTimeoutMilliseconds): TlsConnection {
-    var stream = TcpConnection(connection.descriptor)
-    connection.descriptor = -1
+    var stream = pureTlsTcpConnectionView(connection.descriptor)
+    connection.release()
     pureTlsUpgrade(stream, host, caPath, timeoutMilliseconds, readWriteTimeoutMilliseconds, 0, null)
 }
 
@@ -304,8 +309,8 @@ fun tlsUpgradeWithIdentity(var connection: TcpConnection, host: string, identity
 fun tlsUpgradeWithIdentity(var connection: UnixConnection, host: string, identity: TlsIdentity, caPath: string = "",
     timeoutMilliseconds: int = 5000, readWriteTimeoutMilliseconds: int = tlsDefaultReadWriteTimeoutMilliseconds,
     deadline: int = 0): TlsConnection {
-    var stream = TcpConnection(connection.descriptor)
-    connection.descriptor = -1
+    var stream = pureTlsTcpConnectionView(connection.descriptor)
+    connection.release()
     tlsUpgradeWithIdentity(stream, host, identity, caPath, timeoutMilliseconds, readWriteTimeoutMilliseconds, deadline)
 }
 
@@ -352,7 +357,7 @@ fun TlsConnection.detach(): int {
     val descriptor = this.inner.tcp.descriptor
     // The TLS state goes, its secrets with it (nothing reaches the peer).
     this.inner.discard()
-    this.inner.tcp.descriptor = -1
+    this.inner.tcp.release()
     this.handle = -1
     descriptor
 }
@@ -482,8 +487,8 @@ fun tlsServerUpgrade(var connection: TcpConnection, certificatePath: string, pri
 fun tlsServerUpgrade(var connection: UnixConnection, certificatePath: string, privateKeyPath: string,
     handshakeTimeoutMilliseconds: int = 5000,
     readWriteTimeoutMilliseconds: int = tlsDefaultReadWriteTimeoutMilliseconds, deadline: int = 0): TlsConnection {
-    var stream = TcpConnection(connection.descriptor)
-    connection.descriptor = -1
+    var stream = pureTlsTcpConnectionView(connection.descriptor)
+    connection.release()
     tlsServerUpgrade(stream, certificatePath, privateKeyPath, handshakeTimeoutMilliseconds,
         readWriteTimeoutMilliseconds, deadline)
 }

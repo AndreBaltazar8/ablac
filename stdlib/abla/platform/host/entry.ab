@@ -243,14 +243,19 @@ fun ablaHostNetRecord(status: string, errorCode: int): void {
 // Returns true for a numeric IPv6 address the host can parse.
 fun ablaHostNetIpv6(host: string): bool = linuxIpv6Words(host).size == 8
 
+// Views over a descriptor the caller of an ablaHostNet function holds, for that one call: each is released before it
+// drops, so the caller keeps the descriptor. Only trusted code wraps a descriptor number (#1310).
+private trusted fun hostTcpConnectionView(descriptor: int): TcpConnection = TcpConnection(descriptor)
+private trusted fun hostTcpListenerView(descriptor: int): TcpListener = TcpListener(descriptor)
+private trusted fun hostUdpSocketView(descriptor: int): UdpSocket = UdpSocket(descriptor)
+private trusted fun hostSocketPollerView(descriptor: int): SocketPoller = SocketPoller(descriptor)
+
 // A connected descriptor (negative on failure). Names resolve through DNS.
 fun ablaHostNetConnect(host: string, port: int, timeoutMilliseconds: int): int {
     var connection = if (ablaHostNetIpv6(host))
         tcpConnectIpv6(ipv6SocketAddress(host, port), timeoutMilliseconds)
     else tcpConnectHost(host, port, timeoutMilliseconds)
-    val descriptor = connection.descriptor
-    connection.descriptor = -1
-    descriptor
+    connection.release()
 }
 
 // Returns a listening TCP descriptor bound to the numeric endpoint, or a negative result if the bind or listen fails.
@@ -258,9 +263,7 @@ fun ablaHostNetListen(host: string, port: int, backlog: int, dualStack: bool): i
     var listener = if (ablaHostNetIpv6(host))
         tcpListenIpv6(ipv6SocketAddress(host, port), backlog, dualStack)
     else tcpListenAddress(ipv4SocketAddress(host, port), backlog)
-    val descriptor = listener.descriptor
-    listener.descriptor = -1
-    descriptor
+    listener.release()
 }
 
 // Returns the accepted client descriptor, or a negative value if accept fails.
@@ -272,26 +275,26 @@ fun ablaHostNetSetNonblocking(descriptor: int, enabled: bool): bool =
 
 // Returns the socket's local port or -1 if the address cannot be read.
 fun ablaHostNetLocalPort(descriptor: int): int {
-    var listener = TcpListener(descriptor)
+    var listener = hostTcpListenerView(descriptor)
     val port = listener.localPort()
-    listener.descriptor = -1
+    listener.release()
     port
 }
 
 // Returns the available bytes and records the socket status, with empty bytes for EOF or failure.
 fun ablaHostNetRead(descriptor: int, maximum: int): string {
-    var connection = TcpConnection(descriptor)
+    var connection = hostTcpConnectionView(descriptor)
     val result = connection.readResult(maximum)
-    connection.descriptor = -1
+    connection.release()
     ablaHostNetRecord(result.status, result.errorCode)
     result.bytes
 }
 
 // The bytes written (negative on failure).
 fun ablaHostNetWrite(descriptor: int, contents: string): int {
-    var connection = TcpConnection(descriptor)
+    var connection = hostTcpConnectionView(descriptor)
     val result = connection.writeResult(contents)
-    connection.descriptor = -1
+    connection.release()
     ablaHostNetRecord(result.status, result.errorCode)
     if (result.status == "written") result.written else -result.errorCode
 }
@@ -310,27 +313,25 @@ fun ablaHostNetUdpBind(host: string, port: int, dualStack: bool): int {
     var socket = if (ablaHostNetIpv6(host))
         udpBindIpv6(ipv6SocketAddress(host, port), true, dualStack)
     else udpBind(ipv4SocketAddress(host, port))
-    val descriptor = socket.descriptor
-    socket.descriptor = -1
-    descriptor
+    socket.release()
 }
 
 // Sends one datagram and returns the number of bytes written or a negative errno.
 fun ablaHostNetUdpSend(descriptor: int, host: string, port: int, contents: string): int {
-    var socket = UdpSocket(descriptor)
+    var socket = hostUdpSocketView(descriptor)
     val result = if (ablaHostNetIpv6(host))
         socket.sendToIpv6(contents, ipv6SocketAddress(host, port))
     else socket.sendTo(contents, ipv4SocketAddress(host, port))
-    socket.descriptor = -1
+    socket.release()
     ablaHostNetRecord(result.status, result.errorCode)
     if (result.status == "written") result.written else -result.errorCode
 }
 
 // Returns one datagram's bytes and records the sender and outcome, with empty bytes on failure.
 fun ablaHostNetUdpReceive(descriptor: int, maximum: int): string {
-    var socket = UdpSocket(descriptor)
+    var socket = hostUdpSocketView(descriptor)
     val datagram = socket.receiveFrom(maximum)
-    socket.descriptor = -1
+    socket.release()
     ablaHostNetLastSourceAddress = datagram.source.address
     ablaHostNetLastSourcePort = datagram.source.port
     ablaHostNetRecord(if (datagram.received) "data" else "error", datagram.errorCode)
@@ -346,9 +347,7 @@ fun ablaHostNetSourcePort(): int = ablaHostNetLastSourcePort
 // Returns a new kernel poller descriptor, or a negative result on failure.
 fun ablaHostNetPollerCreate(): int {
     var poller = socketPoller()
-    val descriptor = poller.descriptor
-    poller.descriptor = -1
-    descriptor
+    poller.release()
 }
 
 // operation: 1 add, 2 remove, 3 modify (epoll's control operations).
@@ -359,16 +358,16 @@ fun ablaHostNetPollerControl(
     writable: bool,
     operation: int
 ): bool {
-    var watched = SocketPoller(poller)
+    var watched = hostSocketPollerView(poller)
     val changed = linuxPollerControl(watched, operation, descriptor, readable, writable)
-    watched.descriptor = -1
+    watched.release()
     changed
 }
 
 // The ready events in SocketPoller.waitCompact's encoding.
 fun ablaHostNetPollerWait(poller: int, maximumEvents: int, timeoutMilliseconds: int): string {
-    var watched = SocketPoller(poller)
+    var watched = hostSocketPollerView(poller)
     val events = watched.waitCompact(maximumEvents, timeoutMilliseconds)
-    watched.descriptor = -1
+    watched.release()
     events
 }

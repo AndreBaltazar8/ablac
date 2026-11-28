@@ -62,7 +62,21 @@ grep -q 'from 0.2.73' "$out/plain-call.log" || fail 'plain-call: the warning doe
 build "$out/warn-stdlib" field-write
 [[ $status == 0 ]] && grep -q 'warning\[E_SEMANTIC\]: native.trust:NativeByteBuffer.closed' "$out/field-write.log" ||
     fail "field-write: the warn phase did not build with a warning: $(head -4 "$out/field-write.log")"
-for program in tests/cases/modules/bytes.ab tests/cases/modules/linux-net.ab tests/cases/modules/http-async.ab; do
+# Descriptors are capabilities (#1310, decision #195 A), in their warn phase in the standard library as it is: wrapping a number in
+# one of abla/sys/linux/net's six resource classes, or writing a descriptor field, warns and builds; the programs below, which use
+# the modules that keep descriptor numbers in their slots (http/event, websocket/event, dns/async, net/hosted, tls/pure), do not.
+build "$root/stdlib" descriptor-forge
+[[ $status == 0 ]] || fail "descriptor-forge did not build in the warn phase: $(head -4 "$out/descriptor-forge.log")"
+for what in TcpConnection TcpConnection.descriptor TcpListener UdpSocket SocketPoller UnixConnection UnixListener; do
+    grep "^warning\[E_SEMANTIC\]: native.trust:$what: .* from 0.2.81$" "$out/descriptor-forge.log" > /dev/null ||
+        fail "descriptor-forge: no warning for $what: $(head -4 "$out/descriptor-forge.log")"
+done
+[[ $(grep -c 'native.trust:TcpConnection.descriptor:' "$out/descriptor-forge.log") -ge 3 ]] ||
+    fail "descriptor-forge: not every descriptor write warns: $(grep -c 'native.trust:TcpConnection.descriptor:' "$out/descriptor-forge.log")"
+grep -q 'help: a descriptor number is a capability' "$out/descriptor-forge.log" || fail "descriptor-forge: no help: $(head -5 "$out/descriptor-forge.log")"
+for program in tests/cases/modules/bytes.ab tests/cases/modules/linux-net.ab tests/cases/modules/http-async.ab \
+    tests/cases/modules/http-event.ab tests/cases/modules/websocket-event.ab tests/cases/modules/dns-async.ab \
+    tests/cases/modules/hosted-network.ab tests/cases/modules/tls.ab; do
     name=$(basename "$program" .ab)
     "$compiler" build "$program" -o "$out/stdlib-$name" --fast --no-cache > "$out/stdlib-$name.log" 2>&1 ||
         fail "$program did not build: $(head -3 "$out/stdlib-$name.log")"
@@ -122,12 +136,14 @@ done
 build "$root/stdlib" trusted-lanes
 [[ $status == 0 ]] || fail "trusted-lanes was refused: $(head -4 "$out/trusted-lanes.log")"
 [[ $("$out/trusted-lanes") == "lanes 104 88 7 65" ]] || fail "trusted-lanes did not print 'lanes 104 88 7 65': $("$out/trusted-lanes" 2>&1 | head -2)"
-for accepted in trusted-call open trusted-syscall trusted-field caller-strings; do
+for accepted in trusted-call open trusted-syscall trusted-field caller-strings descriptor-release; do
     build "$root/stdlib" "$accepted"
     [[ $status == 0 ]] || fail "$accepted was refused: $(head -4 "$out/$accepted.log")"
     ! grep -q 'native.trust' "$out/$accepted.log" || fail "$accepted warned: $(head -3 "$out/$accepted.log")"
     "$out/$accepted" > "$out/$accepted.out" || fail "$accepted did not run"
 done
+[[ $(cat "$out/descriptor-release.out") == $'released true\nadopted true\nclosed true\nplaceholder true' ]] ||
+    fail "descriptor-release: $(head -4 "$out/descriptor-release.out")"
 
 # Member calls (no extension function of the standard library is marked outside abla/kernel, so a copy adds two probes):
 # a marked extension function called as a method, a marked operator function used as an operator and a method of a value
@@ -164,4 +180,4 @@ build "$out/probe-stdlib" trusted-member
 build "$root/stdlib" reserved
 [[ $status != 0 ]] && grep -q 'annotation.reserved:__abla_trusted_only' "$out/reserved.log" ||
     fail "reserved: status $status: $(head -3 "$out/reserved.log")"
-echo "unsafe trusted-only: $count marks agree with the lists; warn phase warns and builds, the standard library does not warn; at error a call, a constructor, a reference, a raw system call and a member call or operator reaching a marked extension are refused, trusted code, factories, checked methods and abla/sys's wrappers are not; the marker is the standard library's"
+echo "unsafe trusted-only: $count marks agree with the lists; warn phase warns and builds (forged descriptors too), the standard library does not warn; at error a call, a constructor, a reference, a raw system call and a member call or operator reaching a marked extension are refused, trusted code, factories, checked methods and abla/sys's wrappers are not; the marker is the standard library's"

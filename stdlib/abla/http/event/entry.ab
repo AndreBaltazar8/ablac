@@ -12,6 +12,11 @@ import "abla/unsafe/memory"
 import "abla/bytes"
 import "abla/unsafe/memory/raw"
 
+// Wraps a descriptor this module already owns (its values keep descriptor numbers): a view for one call, released
+// before it drops so the owner keeps the descriptor, or the new owner of one another value gave up with release().
+// Only trusted code wraps a descriptor number (#1310).
+private trusted fun httpEventTcpConnectionView(descriptor: int): TcpConnection = TcpConnection(descriptor)
+
 // Sets maximum connections, input header and body bytes, pending output bytes, requests per connection, idle timeout, minimum size for gzip, and shutdown drain timeout.
 // The idle timeout restarts on every byte received or written, so it does not end a peer that trickles bytes. The three deadlines after it do:
 // `requestHeadTimeoutMilliseconds` closes a connection whose request head is not complete that long after its first byte (default 30 s: a head is a few
@@ -813,9 +818,9 @@ fun HttpEventServer.dispatchNoEscape(slot: int, request: HttpRequest, http10: bo
         var sent = 0
         var sendError = 0
         if (framedResponse.size >= 4096) {
-            val connection = TcpConnection(this.descriptors[slot])
+            val connection = httpEventTcpConnectionView(this.descriptors[slot])
             val written = connection.writeCompact(framedResponse)
-            connection.descriptor = -1
+            connection.release()
             sent = written.written
             if (written.failed()) sendError = written.errorCode
         } else {
@@ -1044,8 +1049,7 @@ fun HttpEventServer.acceptReady(): void {
         else {
             connection.setNonblocking()
             connection.setNoDelay()
-            val descriptor = connection.descriptor
-            connection.descriptor = -1
+            val descriptor = connection.release()
             this.allocateSlot(descriptor)
             this.poller.watchDescriptor(descriptor)
             accepting = this.activeConnections() <

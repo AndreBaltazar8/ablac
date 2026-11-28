@@ -6,6 +6,14 @@ import "abla/sys/linux/net"
 import "abla/sys/linux/process"
 import "abla/sys/linux"
 
+// Wraps a descriptor this module already owns (its values keep descriptor numbers): a view for one call, released
+// before it drops so the owner keeps the descriptor, or the new owner of one another value gave up with release().
+// Only trusted code wraps a descriptor number (#1310).
+private trusted fun hostedSocketPollerView(descriptor: int): SocketPoller = SocketPoller(descriptor)
+private trusted fun hostedTcpConnectionView(descriptor: int): TcpConnection = TcpConnection(descriptor)
+private trusted fun hostedTcpListenerView(descriptor: int): TcpListener = TcpListener(descriptor)
+private trusted fun hostedUdpSocketView(descriptor: int): UdpSocket = UdpSocket(descriptor)
+
 private fun hostedCloseDescriptor(descriptor: int): bool =
     linuxTcpCloseDescriptor(descriptor)
 
@@ -19,8 +27,7 @@ private fun hostedConnectDescriptor(
             ipv6SocketAddress(host, port), timeoutMilliseconds
         )
     } else tcpConnectIpv4(host, port, timeoutMilliseconds)
-    val descriptor = socket.descriptor
-    socket.descriptor = -1
+    val descriptor = socket.release()
     descriptor
 }
 
@@ -35,29 +42,28 @@ private fun hostedListenDescriptor(
             ipv6SocketAddress(host, port), backlog, dualStack
         )
     } else tcpListenAddress(ipv4SocketAddress(host, port), backlog)
-    val descriptor = listener.descriptor
-    listener.descriptor = -1
+    val descriptor = listener.release()
     descriptor
 }
 
 private fun hostedLocalPort(descriptor: int): int {
-    var listener = TcpListener(descriptor)
+    var listener = hostedTcpListenerView(descriptor)
     val port = listener.localPort()
-    listener.descriptor = -1
+    listener.release()
     port
 }
 
 private fun hostedReadRaw(descriptor: int, maximum: int): SocketReadResult {
-    var socket = TcpConnection(descriptor)
+    var socket = hostedTcpConnectionView(descriptor)
     val result = socket.readResult(maximum)
-    socket.descriptor = -1
+    socket.release()
     result
 }
 
 private fun hostedWriteRaw(descriptor: int, contents: string): SocketWriteResult {
-    var socket = TcpConnection(descriptor)
+    var socket = hostedTcpConnectionView(descriptor)
     val result = socket.writeResult(contents)
-    socket.descriptor = -1
+    socket.release()
     result
 }
 
@@ -394,8 +400,7 @@ private fun hostedUdpBindDescriptor(
     var socket = if (linuxIpv6Words(host).size == 8) {
         udpBindIpv6(ipv6SocketAddress(host, port), true, dualStack)
     } else udpBind(ipv4SocketAddress(host, port))
-    val descriptor = socket.descriptor
-    socket.descriptor = -1
+    val descriptor = socket.release()
     descriptor
 }
 
@@ -413,11 +418,11 @@ fun HostedUdpSocket.sendTo(
     host: string,
     port: int
 ): int {
-    var socket = UdpSocket(this.descriptor)
+    var socket = hostedUdpSocketView(this.descriptor)
     val result = if (linuxIpv6Words(host).size == 8) {
         socket.sendToIpv6(contents, ipv6SocketAddress(host, port))
     } else socket.sendTo(contents, ipv4SocketAddress(host, port))
-    socket.descriptor = -1
+    socket.release()
     if (result.failed()) -result.errorCode else result.written
 }
 
@@ -425,9 +430,9 @@ fun HostedUdpSocket.sendTo(
 fun HostedUdpSocket.receiveFrom(
     maximum: int = 65535
 ): HostedUdpDatagram {
-    var socket = UdpSocket(this.descriptor)
+    var socket = hostedUdpSocketView(this.descriptor)
     val v6 = socket.receiveFromIpv6(maximum)
-    socket.descriptor = -1
+    socket.release()
     val sourceAddress = if (
         v6.source.address == "0:0:0:0:0:0:0:1"
     ) "::1" else v6.source.address
@@ -461,9 +466,9 @@ fun HostedSocketPoller.watchDescriptor(
     read: bool = true,
     write: bool = false
 ): bool {
-    var poller = SocketPoller(this.descriptor)
+    var poller = hostedSocketPollerView(this.descriptor)
     val result = linuxPollerControl(poller, 1, descriptor, read, write)
-    poller.descriptor = -1
+    poller.release()
     result
 }
 
@@ -473,17 +478,17 @@ fun HostedSocketPoller.modifyDescriptor(
     read: bool = true,
     write: bool = false
 ): bool {
-    var poller = SocketPoller(this.descriptor)
+    var poller = hostedSocketPollerView(this.descriptor)
     val result = linuxPollerControl(poller, 3, descriptor, read, write)
-    poller.descriptor = -1
+    poller.release()
     result
 }
 
 /// Removes a descriptor from the poller and returns whether the host removed it.
 fun HostedSocketPoller.unwatchDescriptor(descriptor: int): bool {
-    var poller = SocketPoller(this.descriptor)
+    var poller = hostedSocketPollerView(this.descriptor)
     val result = linuxPollerControl(poller, 2, descriptor, false, false)
-    poller.descriptor = -1
+    poller.release()
     result
 }
 
@@ -496,9 +501,9 @@ fun HostedSocketPoller.wait(
     maximumEvents: int = 64,
     timeoutMilliseconds: int = 5000
 ): HostedSocketEvents {
-    var poller = SocketPoller(this.descriptor)
+    var poller = hostedSocketPollerView(this.descriptor)
     val ready = poller.wait(maximumEvents, timeoutMilliseconds)
-    poller.descriptor = -1
+    poller.release()
     val events: array<HostedSocketEvent> = []
     var index = 0
     while (index < ready.events.size) {

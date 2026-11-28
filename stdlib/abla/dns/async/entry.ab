@@ -36,6 +36,11 @@ import "abla/unsafe/memory"
 import "abla/sys/linux"
 import "abla/unsafe/memory/raw"
 
+// Wraps a descriptor this module already owns (its values keep descriptor numbers): a view for one call, released
+// before it drops so the owner keeps the descriptor, or the new owner of one another value gave up with release().
+// Only trusted code wraps a descriptor number (#1310).
+private trusted fun dnsAsyncUdpSocketView(descriptor: int): UdpSocket = UdpSocket(descriptor)
+
 // Sets query timeout, resend interval, and nameserver address and port. An empty nameserver uses `configurationPath`, and `hostsPath` supplies local name mappings.
 class DnsAsyncOptions(
     val timeoutMilliseconds: int = 3000,
@@ -176,7 +181,7 @@ fun DnsAsyncResolver.candidate(slot: int): string =
 
 /// Sends the slot's DNS query to its name server and reports whether the datagram was sent.
 fun DnsAsyncResolver.send(slot: int): bool {
-    var socket = UdpSocket(this.queryDescriptors[slot])
+    var socket = dnsAsyncUdpSocketView(this.queryDescriptors[slot])
     val sent = socket.sendTo(
         dnsQuery(
             this.candidate(slot), this.queryTypes[slot],
@@ -184,7 +189,7 @@ fun DnsAsyncResolver.send(slot: int): bool {
         ),
         ipv4SocketAddress(this.nameserver, this.options.nameserverPort)
     )
-    socket.descriptor = -1
+    socket.release()
     sent.succeeded()
 }
 
@@ -287,8 +292,7 @@ fun DnsAsyncResolver.start(host: string, recordType: int = 1): int {
     this.queryCandidates[slot] = lines
     var socket = udpBindPort(0)
     socket.setNonblocking()
-    val descriptor = socket.descriptor
-    socket.descriptor = -1
+    val descriptor = socket.release()
     if (descriptor < 0) {
         this.finish(
             slot, DnsResolution([], false, false, -descriptor), "dns socket failed"
@@ -360,9 +364,9 @@ fun DnsAsyncResolver.receive(descriptor: int): bool {
         index = index + 1
     }
     if (slot < 0) return false
-    var socket = UdpSocket(descriptor)
+    var socket = dnsAsyncUdpSocketView(descriptor)
     val datagram = socket.receiveFrom(4096)
-    socket.descriptor = -1
+    socket.release()
     if (!datagram.received) return false
     val identifier = this.queryIdentifiers[slot]
     // A reply counts only from the server asked, to this question (identifier, name, type, class); anything else is ignored (RFC 5452).

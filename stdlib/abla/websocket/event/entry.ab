@@ -7,6 +7,11 @@ import "abla/net"
 import "abla/sys/linux/process"
 import "abla/websocket"
 
+// Wraps a descriptor this module already owns (its values keep descriptor numbers): a view for one call, released
+// before it drops so the owner keeps the descriptor, or the new owner of one another value gave up with release().
+// Only trusted code wraps a descriptor number (#1310).
+private trusted fun webSocketEventTcpConnectionView(descriptor: int): TcpConnection = TcpConnection(descriptor)
+
 /// Describes the reply payload, frame kind and whether to close after sending it.
 class WebSocketEventReply(
     val kind: string,
@@ -348,8 +353,7 @@ fun WebSocketEventServer.acceptReady(): void {
         if (connection.descriptor < 0) accepting = false
         else {
             connection.setNonblocking()
-            val descriptor = connection.descriptor
-            connection.descriptor = -1
+            val descriptor = connection.release()
             this.allocateSlot(descriptor)
             this.poller.watchDescriptor(descriptor)
             accepting = this.activeConnections() <
@@ -362,9 +366,9 @@ fun WebSocketEventServer.acceptReady(): void {
 /// Reads and processes buffered input, closing on EOF, hard read errors or the configured input limit.
 fun WebSocketEventServer.readReady(slot: int): void {
     if (slot >= 0 && this.descriptors[slot] >= 0) {
-        val connection = TcpConnection(this.descriptors[slot])
+        val connection = webSocketEventTcpConnectionView(this.descriptors[slot])
         val incoming = connection.readResult(65536)
-        connection.descriptor = -1
+        connection.release()
         if (incoming.hasData()) {
             this.inputs[slot] = "${this.inputs[slot]}${incoming.bytes}"
             if (this.inputs[slot].size >
@@ -384,12 +388,12 @@ fun WebSocketEventServer.readReady(slot: int): void {
 fun WebSocketEventServer.writeReady(slot: int): void {
     if (slot >= 0 && this.descriptors[slot] >= 0 &&
         this.outputOffsets[slot] < this.outputs[slot].size) {
-        val connection = TcpConnection(this.descriptors[slot])
+        val connection = webSocketEventTcpConnectionView(this.descriptors[slot])
         val remaining = this.outputs[slot].slice(
             this.outputOffsets[slot], this.outputs[slot].size
         )
         val written = connection.writeResult(remaining)
-        connection.descriptor = -1
+        connection.release()
         this.outputOffsets[slot] =
             this.outputOffsets[slot] + written.written
         if (written.failed() && written.errorCode != 11) this.closeSlot(slot)
