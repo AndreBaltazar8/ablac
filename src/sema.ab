@@ -834,7 +834,8 @@ fun bootstrapBuildMutableReceiverSummary(
                 val extensionOwner = bootstrapNormalizeType(
                     candidate.extensionOwner
                 )
-                if (extensionOwner != "" &&
+                // (abla/lazy's own extensions of its delegates are left out, as their methods are: below.)
+                if (extensionOwner != "" && !bootstrapLazyModuleDeclaration(candidate) &&
                     (bootstrapSummaryTypeIsAffine(extensionOwner, affineTypes) ||
                      bootstrapSummaryTypeIsManagedReferenceIn(
                         extensionOwner,
@@ -858,12 +859,15 @@ fun bootstrapBuildMutableReceiverSummary(
                     bootstrapMutableReceiverAdd(summary, extensionOwner, candidate.name)
                     callers.touch(candidate.name, schedule)
                 }
-            } else if (bootstrapSummaryTypeIsAffine(candidate.name, affineTypes) ||
+            } else if ((bootstrapSummaryTypeIsAffine(candidate.name, affineTypes) ||
                 bootstrapSummaryTypeIsManagedReferenceIn(
                     candidate.name,
                     managedTypes,
                     0
-                )) {
+                )) &&
+                // abla/lazy's delegates write their value once, under the runtime's run-once lock: a read through a
+                // shared borrow is what they are for (docs/design/by-lazy.md).
+                !bootstrapLazyModuleDeclaration(candidate)) {
                 val found = candidate.methods[method]
                 if (!bootstrapMutableReceiverContains(
                         summary,
@@ -1529,6 +1533,15 @@ fun bootstrapIsRewrittenDelegatedProperty(declaration: BootstrapDeclaration, ind
 fun bootstrapIsAnyDelegatedProperty(declaration: BootstrapDeclaration, index: int): bool =
     bootstrapIsDelegatedProperty(declaration, index) ||
         bootstrapIsRewrittenDelegatedProperty(declaration, index)
+
+/** Whether the class's parameter `index` is a class body's lazy property (parser.ab parseLazyMember), before or after
+ *  the delegated rewrite: its `by` is the parser's `lazyField<T>()`. */
+fun bootstrapIsLazyMemberProperty(declaration: BootstrapDeclaration, index: int): bool {
+    if (!bootstrapIsAnyDelegatedProperty(declaration, index)) return false
+    val initializer = declaration.parameterDefaults[index]
+    initializer.children.size > 0 && initializer.children[0].kind == "call" &&
+        initializer.children[0].text.startsWith("lazyField<")
+}
 
 /** A delegated property's type (what it reads as), before or after the
  *  rewrite; "inferred" before it when it isn't written. */
@@ -2836,9 +2849,25 @@ fun bootstrapStandardLazyClass(analyzer: BootstrapAnalyzer, type: string): bool 
     val index = analyzer.typeDeclarations.find(storage)
     if (index < 0) return false
     val declaration = analyzer.declarations[index]
-    declaration.kind == "class" && bootstrapStandardLibraryModuleSource(declaration.sourceIdentity) &&
-        declaration.sourceIdentity.startsWith("${bootstrapStandardLibraryModulePrefix}abla/lazy/entry.ab")
+    declaration.kind == "class" && bootstrapLazyModuleDeclaration(declaration)
 }
+
+// abla/lazy's source as module identities spell it (bootstrapLazyModuleSource), made at the first ask: the summaries ask
+// for every body on every pass.
+var bootstrapLazyModulePath = ""
+
+/** Whether `sourceIdentity` is abla/lazy's (its specializations' identities are the path and a name). */
+fun bootstrapLazyModuleSource(sourceIdentity: string): bool {
+    if (bootstrapLazyModulePath == "") {
+        bootstrapStandardLibraryModuleSource("")
+        bootstrapLazyModulePath = "${bootstrapStandardLibraryModulePrefix}abla/lazy/entry.ab"
+    }
+    sourceIdentity.startsWith(bootstrapLazyModulePath)
+}
+
+/** Whether `declaration` is abla/lazy's own (AblaLazy, AblaLazyField and their specializations). */
+fun bootstrapLazyModuleDeclaration(declaration: BootstrapDeclaration): bool =
+    bootstrapLazyModuleSource(declaration.sourceIdentity)
 
 // A test's runtime fixture (tools/runtime-fixture.sh copies a case into abla/runtime/fixtures of its own copy of the standard
 // library, so it may use the runtime's intrinsics): the program beside it calls its functions, as the test means it to.
@@ -7499,7 +7528,9 @@ fun bootstrapBuildRegionCallSummary(
                 method.expression,
                 method.parameters,
                 method.parameterTypes
-            )) bootstrapRegionAddUnsafe(
+            ) &&
+                // AblaLazyField.begin leaves the region before the body runs, and finish keeps the value (abla/lazy).
+                !bootstrapLazyModuleDeclaration(declaration)) bootstrapRegionAddUnsafe(
                 summary, "${declaration.name}.${method.name}"
             )
             methodIndex = methodIndex + 1
@@ -7552,6 +7583,12 @@ fun bootstrapBuildRegionCallSummary(
             val methodIndex = methodOf[body]
             var changed = false
             if (methodIndex < 0) {
+                // abla/lazy's extensions of its delegates (AblaLazyField.begin, finish) keep nothing of a region's: begin leaves
+                // it before the body runs.
+                if (bootstrapLazyModuleDeclaration(declaration)) {
+                    body = schedule.take()
+                    continue
+                }
                 if ((declaration.kind == "fun" ||
                      declaration.kind == "compile.fun") &&
                     !bootstrapRegionCallIsUnsafe(summary, bodyName) &&
@@ -7606,6 +7643,11 @@ fun bootstrapBuildRegionCallSummary(
             } else {
                 val method = declaration.methods[methodIndex]
                 val name = "${declaration.name}.${method.name}"
+                // abla/lazy's delegates write their value once, with the region suspended: nothing of theirs is retained.
+                if (bootstrapLazyModuleDeclaration(declaration)) {
+                    body = schedule.take()
+                    continue
+                }
                 if (bootstrapRegionExpressionRetainsParameters(
                     method.expression,
                     name,
@@ -12567,10 +12609,16 @@ class BootstrapAnalyzer(
         if (root != "" && this.hasVisibleLocal(root) &&
             ((this.visibleLocalKind(root) == "parameter" &&
               this.typeIsBorrowTracked(this.findType(root))) ||
-             this.isSharedLoopElement(root))) {
+             this.isSharedLoopElement(root)) &&
+            // abla/lazy's delegates fill their own value once (bootstrapBuildMutableReceiverSummary leaves them out).
+            !(root == "this" && this.ownerIsLazyModuleClass())) {
             this.fail("ownership.borrow-mutation:$context:$root")
         }
     }
+
+    /** Whether the code being checked is abla/lazy's own: AblaLazy's and AblaLazyField's methods, and AblaLazyField's
+     *  begin and finish (extension functions, so not owned by the class). */
+    fun ownerIsLazyModuleClass(): bool = bootstrapLazyModuleSource(this.currentSourceIdentity)
 
     fun validateOwnershipTransfer(
         expected: string,
@@ -16133,7 +16181,8 @@ fun bootstrapInferIdentifier(
         }
         // (A property without a getter, reported with it, stays a field read.)
         if (analyzer.namesDelegatedField(expression.text) && result != "unknown") {
-            analyzer.recordDelegatedRewrite(expression, "self.read")
+            analyzer.recordDelegatedRewrite(expression, "self.read",
+                analyzer.delegatedField(analyzer.currentOwner, expression.text))
         }
     }
     if (result != "unknown") {
@@ -17027,7 +17076,7 @@ fun bootstrapInferMember(
         if (result != "unknown") analyzer.checkTrustedField(receiver, expression.text, expression.begin, expression.end)
         // (A property without a getter, reported with it, stays a field read.)
         if (analyzer.delegatedField(receiver, expression.text) != "" && result != "unknown") {
-            analyzer.recordDelegatedRewrite(expression, "read")
+            analyzer.recordDelegatedRewrite(expression, "read", analyzer.delegatedField(receiver, expression.text))
         }
         // An extension field the object doesn't have reads its default: the
         // read calls the default function.

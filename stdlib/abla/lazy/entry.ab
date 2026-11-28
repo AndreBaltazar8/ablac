@@ -37,3 +37,55 @@ trusted fun <T> lazy(init: () -> T): AblaLazy<T> {
     state.append(0)
     AblaLazy(init, state, [])
 }
+
+/** The delegate of a class body's `val name: T by lazy { body }`: AblaLazy's state and value without the body, which
+ *  the compiler keeps as a method of the class (it reads `this`, which doesn't exist yet when the object's fields are
+ *  made, and a closure over it would move a resource class's object). A read of the property is a call of the
+ *  compiler's trusted reader: `if (^name.begin()) ^name.finish(body()); ^name.kept()`. Sealed as AblaLazy is: only
+ *  lazyField makes one (its arrays its own), its fields are abla/lazy's, and begin and finish are the reader's. */
+@__abla_trusted_only("error: write `val name: T by lazy { body }` in the class body; a hand-made one could keep its value in any array")
+@__abla_trusted_fields("state, slot, saved")
+class AblaLazyField<T>(val state: array<int>, val slot: array<T>, val saved: array<int>) {
+    /** The kept value, after begin() (and finish, when begin() said to compute it). */
+    fun kept(): T = this.slot[0]
+
+    /** The value (a read the compiler didn't route through its reader panics before the first). */
+    trusted fun getValue(): T {
+        if (this.slot.size == 0) __ablaRuntimePanic("a lazy property was read before its body ran")
+        this.slot[0]
+    }
+}
+
+/** Whether the caller is to compute the value now: false once it is kept (also when another thread computed it while
+ *  this one waited). When true, the region the read is in is left until finish. The compiler's reader only. */
+@__abla_trusted_only("error: a lazy property's value is computed by its body; read the property")
+trusted fun <T> AblaLazyField<T>.begin(): bool {
+    if (runtimeMemoryOnceDone(this.state)) return false
+    val claim = runtimeMemoryOnceClaim(this.state)
+    if (claim == 1) {
+        __ablaRuntimePanic("a `by lazy` value was read while its body was computing it")
+    }
+    if (claim == 2) return false
+    this.saved[0] = runtimeMemoryRegionSuspend()
+    true
+}
+
+/** Keeps the value begin() asked for, re-enters the region it left and publishes the value to other threads. The
+ *  compiler's reader only: anything else kept here could be memory a region frees. */
+@__abla_trusted_only("error: a lazy property's value is computed by its body; read the property")
+trusted fun <T> AblaLazyField<T>.finish(value: T): void {
+    this.slot.append(value)
+    runtimeMemoryRegionResume(this.saved[0])
+    runtimeMemoryOncePublish(this.state)
+    return
+}
+
+/** A class body lazy property's delegate (AblaLazyField), made with each object, its arrays its own (the parser
+ *  writes the call: parseLazyMember). */
+trusted fun <T> lazyField(): AblaLazyField<T> {
+    val state: array<int> = []
+    state.append(0)
+    val saved: array<int> = []
+    saved.append(0)
+    AblaLazyField<T>(state, [], saved)
+}

@@ -1,7 +1,8 @@
 # A built-in `by lazy` (#199)
 
-Status: decided (#200: every A) and being built in slices (#1324): top-level values (slice 1) and threads (slice 2) are
-built, class fields are next. André, on #199: keep `request.headers` eager, and design a built-in `by lazy` anyway.
+Status: decided (#200: every A) and being built in slices (#1324): top-level values (slice 1), threads (slice 2) and
+class fields (slice 3) are built; converting the first users is next. André, on #199: keep `request.headers` eager,
+and design a built-in `by lazy` anyway.
 Where the build differs from or adds to the text below, it says "As built".
 
 Background: the #172 prototype (branch lazy-64, docs/design/lazy-properties.md there) showed today's `by` can't
@@ -47,6 +48,19 @@ annotation, or the body's. Reads look like any `val`.
 - B: also locals and `compile val`.
 - C: top-level only (most of the survey), class fields later.
 
+As built (slice 3, ablac-e2: within #200, and nothing wider): a class body accepts `val name: T by lazy { body }`
+only (the type written; not `var`, not another `by`, not in a generic class yet: its `by` would need the class's type
+arguments). The parser makes it a trailing delegated property `val name: T by lazyField<T>()` (abla/lazy's
+AblaLazyField: state and value, no body), the body a method `__ablaLazyBody_<name>` (it reads `this` naturally), and a
+reader `{ if (^name.begin()) ^name.finish(__ablaLazyBody_<name>()); ^name.kept() }` that delegated_properties.ab
+turns every read into. No closure over `this`: in a resource class that would move the object. abla/lazy's classes are
+left out of the mutable-receiver and region-call summaries (their write-once is the point), so a read through a
+borrowed parameter or inside a region is a plain read. Sealed as X9 sealed AblaLazy (ablac-f0): AblaLazyField's
+constructor is trusted-only and its fields trusted, lazyField (the parser's call) is a trusted maker of its own arrays,
+and begin and finish are trusted-only extensions the trusted reader alone calls, so no program can make one with an
+outer array or keep a region's value in one (tests/cases/region-stores/lazy-field-*). language.md and
+docs/migrating-to-v0.2.81.md say "class bodies may now declare lazy vals".
+
 ### Q2. What may the body read?
 
 - **A (recommended):** in a class, `this` and every field, since it runs after construction (unlike today's `by`
@@ -82,7 +96,7 @@ once.
 - C: refuse lazy values a thread can reach (`thread.lazy-global`, and lazy fields in a type put in `Shared`). Simplest,
   but it rules out the trust store, the one shared site the survey found.
 
-As built (slice 2): the state is one word in an array AblaLazy holds (abla/lazy), worked by abla/runtime/self's
+As built (slice 2): the state is one word in an array AblaLazy holds (abla/lazy), worked by abla/runtime/memory's
 __ablaRuntimeOnce*: 0, 2, or the claiming thread's token + 1 (a thread-local address), so the same-thread read is still
 Q2's panic. The lock and condition are one pair for the whole runtime, made at the first contended claim, and the body
 runs outside them, so a body may read other lazy values. One thread running: no lock at all. A lazy global passes
@@ -114,6 +128,11 @@ hot paths).
 - B: allowed, with the by-name lookup's cost on every read.
 
 ### Q7. Copies, equality and reflection
+
+As built: `copy(...)` gives the copy a new AblaLazyField (the `by`, as a construction fills it in), and naming a lazy
+property in it is E_AUTO_COPY. `compiler.fieldIsLazy` is a `compile fun` over fieldDelegateType (no new compiler
+extern). An extension field stays refused by today's `field.extension-delegate` (no new code).
+
 
 - `copy(...)` (copy with selected fields replaced): **A (recommended)** the copy starts with its lazy values not
   computed, since a replaced field may change them; B the copy shares the computed ones (wrong when a field they read

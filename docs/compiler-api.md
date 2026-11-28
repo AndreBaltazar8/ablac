@@ -129,6 +129,7 @@ complete program before analysis:
 | `findType(name)`, `typeName(type)`, `classOf(type)`, `typeConformsTo(type, interface)`, `isResource(type)`, `typeArguments(type)` | type handles, as a [generic](#generics)'s `#` code sees its type parameters |
 | `instantiations(generic)`, `instantiate(generic, typeArguments)`, `functionTypeArguments(function)` | a [generic](#generics)'s instances |
 | `fieldIsDelegated(type, name)`, `fieldDelegateType(type, name)` | whether a class's property is [delegated](language.md#delegated-class-properties), and its delegate's type |
+| `fieldIsLazy(type, name)` | whether a class's property is a [lazy property](language.md#lazy-values-by-lazy) (`val name: T by lazy { body }` in its body) |
 | `function(name)`, `reference(handle)` | a `FunctionReference`, for building other programs |
 | `newModule(name)` | an `IndependentModule`: a separate program built from chosen functions ([below](#independent-modules-and-declaration-blocks)) |
 | `buildProgram(...)`, `defineTarget(...)`, `contributeArtifactRoot(...)` | [programmable builds](programmable-builds.md) |

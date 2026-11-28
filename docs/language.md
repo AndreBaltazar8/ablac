@@ -1245,9 +1245,10 @@ fun main {
   anywhere, the error names the innermost one. A scalar conversion's name
   (`u32(x)`, `int(x)`, `f64(x)`, ...) always means the conversion: a member
   named `u32` never captures it and is called as `this.u32(...)`.
-- A class body contains only methods (`fun`, `operator fun`, `trusted fun`,
-  `noescape fun`). Properties belong in the constructor
-  (`E_PARSE_CLASS_MEMBER`).
+- A class body contains methods (`fun`, `operator fun`, `trusted fun`,
+  `noescape fun`) and [lazy properties](#lazy-values-by-lazy),
+  `val name: T by lazy { body }`, and nothing else: every other property
+  belongs in the constructor (`E_PARSE_CLASS_MEMBER`).
 - Objects are references: assigning one shares it. Changing an object through
   a parameter needs a `var` parameter, and the compiler checks aliases
   ([ownership.md](ownership.md#changing-objects-through-references)).
@@ -1869,6 +1870,68 @@ fun main {
 | `E_NAMED_ARGUMENT_HIDDEN` | A default left out of a named call calls a constructor or foreign function the caller hides, and its type has a type parameter no earlier parameter gives |
 | `E_DELEGATE_INITIALIZER_SCOPE` | A delegated property's `by` reads itself, a later parameter, an earlier delegated property or `this` |
 | `E_PARSE_DELEGATED_PARAMETER` | `by` on a function's parameter |
+
+### Lazy values: `by lazy`
+
+`val name: T by lazy { body }` is a value computed at its first read: the
+body runs then, once, and every later read returns what it gave. It is
+written at top level or in a class body (the one property a class body may
+declare), and a program has `lazy` without importing anything.
+
+```abla
+import "abla/io"
+
+var built = 0
+
+val table: array<int> by lazy {
+    built = built + 1
+    [1, 4, 9]
+}
+
+class Request(val raw: string) {
+    val words: array<string> by lazy {
+        built = built + 10
+        [raw + "-first", raw + "-second"]
+    }
+}
+
+fun main {
+    println("before: $built")
+    println("${table[1]} ${table.size}, built $built")
+    val request = Request("get")
+    println("${request.words[0]} ${request.words.size}, built $built")
+}
+// output:
+// before: 0
+// 4 3, built 1
+// get-first 2, built 11
+```
+
+- **Where.** At top level, and in a class body as `val name: T by lazy
+  { body }` with its type written (not a `var`, not another delegate, not in
+  a generic class yet, `E_PARSE_CLASS_MEMBER`). A class's lazy property
+  takes no constructor argument; its body may read `this`, the fields and the
+  other lazy properties, since it runs after construction. An
+  [extension field](#extension-fields) can't be lazy
+  (`field.extension-delegate`).
+- **Once, also across threads.** Threads that read a value first at the same
+  time run its body once: one runs it, the others wait for its value. A
+  thread may read a lazy top-level value whose type a thread may share as a
+  plain `val` (a scalar, a string, a function, `Shared`, `Mutex`, `Weak` or a
+  `TVar`), and what the body reaches is checked as the thread's own code
+  (`thread.shared-global`). After the first read, a read is one load.
+- **Reading itself.** A body that reads its own value is refused where the
+  compiler sees it (`global.initialization-cycle`) and panics where it
+  doesn't (through a function value), rather than looping.
+- **Regions.** The body runs outside any `region { }` the first read is in,
+  so the value outlives the region.
+- **Copies.** `value.copy(...)` works on a class with lazy properties: the
+  copy computes its own at its first read, and naming one in the call is
+  `E_AUTO_COPY`.
+- **Under `#`.** A value read by compile-time code is computed at compile
+  time; the program computes its own at its first read.
+  `compiler.fieldIsLazy(type, name)` tells a class's lazy property apart
+  ([compiler-api.md](compiler-api.md#class-and-type-reflection)).
 
 ## Overloads and operator functions
 

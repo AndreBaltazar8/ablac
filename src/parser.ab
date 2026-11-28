@@ -265,6 +265,21 @@ class BootstrapDeclaration(
     val typeParameters: array<string> = []
 )
 
+/** A method the parser makes for a class body's lazy property (parseLazyMember): `fun <name>(): <type>` with `body`. */
+fun bootstrapLazyMemberMethod(
+    name: string,
+    type: string,
+    body: BootstrapExpression,
+    begin: int,
+    end: int,
+    sourceIdentity: string,
+    // The reader is: it calls AblaLazyField's begin and finish, which only it may (abla/lazy).
+    isTrusted: bool
+): BootstrapDeclaration = BootstrapDeclaration(
+    "fun", name, begin, end, body, [], [], type, [], [], "", [], "", isTrusted, false, false, "", begin, end, [], [], [], [],
+    sourceIdentity
+)
+
 /** `declaration`, sealed. */
 fun bootstrapDeclarationSealed(
     declaration: BootstrapDeclaration
@@ -3165,6 +3180,87 @@ class BootstrapParser(
         }
     }
 
+    /** A class body's `val name: T by lazy { body }` (decision #200, docs/design/by-lazy.md), nothing wider: a trailing
+     *  property `val name: T by lazyField<T>()` (it takes no argument), the body as the method __ablaLazyBody_<name>
+     *  (it reads `this` and the fields, which don't exist yet when the property's delegate is made), and the reader
+     *  __ablaLazyRead_<name> a read of the property becomes (delegated_properties.ab):
+     *  `{ if (^name.begin()) ^name.finish(__ablaLazyBody_<name>()); ^name.kept() }`. */
+    fun parseLazyMember(
+        var parameters: array<string>,
+        var parameterTypes: array<string>,
+        var parameterDefaults: array<BootstrapExpression>,
+        var parameterKinds: array<string>,
+        var methods: array<BootstrapDeclaration>
+    ): void {
+        val begin = this.tokens[this.position].begin()
+        val shape = "a class body declares methods and `val name: T by lazy { body }` only"
+        // `var name: T by lazy { … }` is parsed (so what follows parses as before) and refused below.
+        val mutable = this.at(BOOTSTRAP_TOKEN_VAR)
+        this.position = this.position + 1
+        val nameToken = this.tokens[this.position]
+        if (!this.at(BOOTSTRAP_TOKEN_IDENTIFIER) || this.tokens[this.position + 1].kind() != BOOTSTRAP_TOKEN_COLON) {
+            this.failAt("CLASS_MEMBER", shape, begin, nameToken.end())
+            this.skipToDeclarationEnd()
+            return
+        }
+        val name = bootstrapTokenText(this.source, nameToken)
+        this.position = this.position + 2
+        val typeStart = this.position
+        val type = this.parseType(true)
+        // The type as written, for the call `lazyField<T>()` (as parsePostfixOn spells type arguments).
+        var typeText = ""
+        var token = typeStart
+        while (token < this.position) {
+            typeText = "$typeText${bootstrapTokenText(this.source, this.tokens[token])}"
+            token = token + 1
+        }
+        if (!this.atWord("by") || !(this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+            bootstrapTokenText(this.source, this.tokens[this.position + 1]) == "lazy") ||
+            this.tokens[this.position + 2].kind() != BOOTSTRAP_TOKEN_LBRACE) {
+            this.failAt("CLASS_MEMBER", shape, begin, this.tokens[this.position].end())
+            this.skipToDeclarationEnd()
+            return
+        }
+        val byToken = this.tokens[this.position]
+        this.position = this.position + 2
+        if (mutable) this.failAt("CLASS_MEMBER", "$shape: a lazy property is a `val`", begin, byToken.end())
+        val enclosingFloor = this.bindingFloor
+        val enclosingBindings = this.bindingNames.size
+        this.bindingFloor = enclosingBindings
+        this.declareBinding("this", true)
+        val body = this.parseBlock()
+        this.leaveBindings(enclosingBindings)
+        this.bindingFloor = enclosingFloor
+        val end = body.end
+        val bodyName = "__ablaLazyBody_$name"
+        val readName = "__ablaLazyRead_$name"
+        val project = BootstrapExpression("delegate.project", "", end, end, [
+            BootstrapExpression("identifier", name, end, end, [])
+        ])
+        // No closure over `this`: in a resource class that would move the object.
+        val read = BootstrapExpression("block", "", end, end, [
+            BootstrapExpression("if", "", end, end, [
+                BootstrapExpression("member.call", "begin", end, end, [project]),
+                BootstrapExpression("member.call", "finish", end, end, [
+                    project,
+                    BootstrapExpression("call", bodyName, end, end, [])
+                ]),
+                BootstrapExpression("block", "", end, end, [])
+            ]),
+            BootstrapExpression("member.call", "kept", end, end, [project])
+        ])
+        methods.append(bootstrapLazyMemberMethod(bodyName, type, body, begin, end, this.sourceIdentity, false))
+        methods.append(bootstrapLazyMemberMethod(readName, type, read, begin, end, this.sourceIdentity, true))
+        parameters.append(name)
+        parameterTypes.append(type)
+        parameterKinds.append("val")
+        parameterDefaults.append(BootstrapExpression("delegate.initializer", "val", byToken.begin(), byToken.end(), [
+            BootstrapExpression("call", "lazyField<$typeText>", end, end, []),
+            BootstrapExpression("type", type, nameToken.begin(), byToken.begin(), [])
+        ]))
+        return
+    }
+
     fun parseDeclaration(): BootstrapDeclaration {
         val begin = this.tokens[this.position].begin()
         // A declaration (one in a declaration block too) sees none of the
@@ -3338,6 +3434,17 @@ class BootstrapParser(
                         methods.append(this.parseTrustedDeclaration())
                     } else if (this.at(BOOTSTRAP_TOKEN_NOESCAPE)) {
                         methods.append(this.parseNoEscapeDeclaration())
+                    } else if (kind == "class" && (this.at(BOOTSTRAP_TOKEN_VAL) || this.at(BOOTSTRAP_TOKEN_VAR))) {
+                        // `val name: T by lazy { body }`, the one property a class body declares (decision #200).
+                        val lazyBegin = this.tokens[this.position].begin()
+                        this.parseLazyMember(parameters, parameterTypes, parameterDefaults, parameterKinds, methods)
+                        // Not yet in a generic class: its `by` would need the class's type arguments.
+                        if (typeParameters.size > 0) this.failAt(
+                            "CLASS_MEMBER",
+                            "a lazy property can't be declared in a generic class yet",
+                            lazyBegin,
+                            this.tokens[this.position].begin()
+                        )
                     } else {
                         this.fail(
                             "CLASS_MEMBER",

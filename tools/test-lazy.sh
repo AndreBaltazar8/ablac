@@ -39,14 +39,19 @@ fi
 grep 'global.initialization-cycle:loop' "$out/self.build" > /dev/null ||
     fail "lazy-refused/self: not the initialization cycle: $(grep -m3 error "$out/self.build")"
 count=$((count + 1))
-# A thread may read a lazy value of a type no thread can change, and what its body reaches is the thread's code too.
-for refused in thread-array:names thread-body:made; do
-    name=${refused%%:*}
+# Refused: a thread reading a lazy value of a type a thread may change, a body reaching what the thread may not, and
+# class body lazy properties outside the one form (decision #200).
+for refused in "thread-array|thread.shared-global:names" "thread-body|thread.shared-global:made" \
+    'class-var|a lazy property is a `val`' "class-plain|a class body declares methods and" \
+    "class-generic|in a generic class yet" 'class-copy-named|lazy property `parts` is computed by its body' \
+    "extension|field.extension-delegate:Point.doubled"; do
+    name=${refused%%|*}
+    wanted=${refused#*|}
     if "$compiler" build "tests/cases/lazy-refused/$name.ab" -o "$out/$name" --no-cache > "$out/$name.build" 2>&1; then
-        fail "lazy-refused/$name built: it must be refused as thread.shared-global:${refused#*:}"
+        fail "lazy-refused/$name built: it must be refused with $wanted"
     fi
-    grep "thread.shared-global:${refused#*:}" "$out/$name.build" > /dev/null ||
-        fail "lazy-refused/$name: not thread.shared-global:${refused#*:}: $(grep -m3 error "$out/$name.build")"
+    grep -F "$wanted" "$out/$name.build" > /dev/null ||
+        fail "lazy-refused/$name: not refused with $wanted: $(grep -m3 error "$out/$name.build")"
     count=$((count + 1))
 done
 grep 'read while its body was computing it' "$out/recursive-interp.err" > /dev/null ||
