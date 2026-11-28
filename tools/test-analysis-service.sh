@@ -65,10 +65,14 @@ for (const localName of ["input", "message"]) {
     throw new Error(`local symbol ${localName} did not retain one lexical identity`);
   }
 }
-// An analysis holds its entry and what it imports, nothing else open: broken.ab and malformed.ab both declare
-// `broken`, and neither is in the analysis of the other.
-if (byUri(6, "abla-analysis-broken.ab") || byUri(6, "malformed.ab") || byUri(9, "malformed.ab")) {
-  throw new Error("an analysis held a document its entry does not import");
+// An analysis types its entry and what it imports, nothing else open: broken.ab and malformed.ab both declare
+// `broken`, and neither is in the analysis of the other. Another open document is in the answer with its parse
+// errors only, no symbols (graphWithOutsideDocuments).
+for (const [index, name] of [[6, "abla-analysis-broken.ab"], [6, "malformed.ab"], [9, "malformed.ab"]]) {
+  const outside = byUri(index, name);
+  if (outside && (outside.symbols.length !== 0 || outside.diagnostics.some((d) => !d.code.startsWith("E_PARSE_")))) {
+    throw new Error(`an analysis typed ${name}, a document its entry does not import`);
+  }
 }
 const brokenDiagnostics = byUri(9, "abla-analysis-broken.ab").diagnostics;
 if (brokenDiagnostics.length !== 1 || brokenDiagnostics[0].code !== "E_SEMANTIC" || brokenDiagnostics[0].range.start !== 18) {

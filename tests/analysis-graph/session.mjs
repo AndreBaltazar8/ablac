@@ -1004,7 +1004,10 @@ async function since() {
     await edit('main.ab', 'import "util.ab"\nfun main: int = extra()\n');
     await edit('util.ab', 'fun extra(): int = 3\nprivate fun helper(n: int): int = n + 1\n');
     const dropped = await check('model.ab leaves the graph');
-    assert.ok(dropped.removed.includes(uri(at('model.ab'))), 'the file that left the graph is listed in removed');
+    // It is still open, so it stays in the answer as a document the entry does not import: no symbols, parse errors only.
+    const left = dropped.documents.find((d) => d.uri === uri(at('model.ab')));
+    assert.ok(left && left.symbols.length === 0 && !dropped.removed.includes(uri(at('model.ab'))),
+        'the open file that left the graph is an outside document');
     // since is for graph-v2 only, and a non-string is refused; fields projects the delta.
     assert.equal(code(await s.rpc('analyze', { since: 5 })), 'invalid_params');
     const projected = (await s.rpc('analyze', { since: revision, fields: ['diagnostics'] })).result;
@@ -1693,6 +1696,49 @@ fun main: int {
 // An open document the entry does not import: editing it changes the revision but not the answer, which the service holds
 // (graphHeldOutsideEdits) instead of analysing the project again; an edit to a module of the graph, or an import that
 // brings the document in, is analysed.
+// An open document the entry does not import gets its parse errors in the answer (graphWithOutsideDocuments): a syntax
+// error shows, goes when fixed, and the document goes when it closes; a `since` answer lists it unchanged while its text is.
+// Its type errors are not reported: nothing types it.
+async function outsideDiagnostics(mode) {
+    const name = `outside-diagnostics-${mode}`;
+    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    const p = fixture(name, { 'main.ab': 'fun main: int = 1\n', 'other.ab': 'fun other: int = 1\n' });
+    const s = await start(p, { mode });
+    const other = uri(path.join(p, 'other.ab'));
+    const of = (result) => result.documents.find((d) => d.uri === other);
+    const codes = (result) => of(result)?.diagnostics.map((x) => x.code);
+    await s.rpc('document/open', { uri: other, version: 1, text: 'fun other: int = (\n' });
+    const a = await s.analyze();
+    assert.ok(codes(a)?.length >= 1 && codes(a).every((c) => c.startsWith('E_PARSE_')), JSON.stringify(of(a)));
+    assert.match(of(a).diagnostics[0].message, /^error\[E_PARSE_/);
+    assert.deepEqual(of(a).symbols, []);
+    assert.equal(a.documents.filter((d) => d.uri !== other).flatMap((d) => d.diagnostics).length, 0);
+    await s.rpc('document/change', { uri: other, version: 2, text: 'fun other: int = 2\n' });
+    const b = await s.analyze();
+    assert.deepEqual(codes(b), [], 'the fixed document has no errors');
+    // The editor's type error is not reported (it would need the document typed on its own).
+    await s.rpc('document/change', { uri: other, version: 3, text: 'fun other: int = "x"\n' });
+    assert.deepEqual(codes(await s.analyze()), []);
+    if (mode === 'graph-v2') {
+        const c = (await s.rpc('analyze', {})).result;
+        const same = (await s.rpc('analyze', { since: c.revision })).result;
+        assert.equal(same.full, false);
+        assert.ok(same.unchanged.includes(other), JSON.stringify(same));
+        await s.rpc('document/change', { uri: other, version: 4, text: 'fun other: int = (\n' });
+        const changed = (await s.rpc('analyze', { since: c.revision })).result;
+        assert.match(changed.documents.find((d) => d.uri === other)?.diagnostics[0]?.code ?? '', /^E_PARSE_/);
+        await s.rpc('document/close', { uri: other });
+        const closed = (await s.rpc('analyze', { since: changed.revision })).result;
+        assert.ok(closed.removed.includes(other), JSON.stringify(closed));
+        const after = (await s.rpc('analyze', { since: closed.revision })).result;
+        assert.ok(!after.removed.includes(other), 'a closed document is removed once');
+    } else {
+        await s.rpc('document/close', { uri: other });
+        assert.equal(of(await s.analyze()), undefined, 'a closed document outside the graph is not in the answer');
+    }
+    await s.close();
+}
+
 async function outsideEdits(mode) {
     const name = `outside-edits-${mode}`;
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
@@ -1706,17 +1752,19 @@ async function outsideEdits(mode) {
     const held = () => (fs.readFileSync(path.join(p, log), 'utf8').match(/edits outside the graph: held answer/g) ?? []).length;
     const other = uri(path.join(p, 'other.ab'));
     const dep = uri(path.join(p, 'dep.ab'));
-    const texts = (result) => result.documents.map((d) => [d.uri, d.text]).sort();
+    const texts = (result) => result.documents.filter((d) => d.uri !== other).map((d) => [d.uri, d.text]).sort();
     await s.rpc('document/open', { uri: other, version: 1, text: 'fun other: int = 1\n' });
     const a = await s.analyze();
     noErrors(a);
-    assert.ok(!a.documents.some((d) => d.uri === other));
+    // It is in the answer with its parse errors only (outsideDiagnostics).
+    assert.deepEqual(a.documents.find((d) => d.uri === other)?.symbols, []);
     await s.rpc('document/change', { uri: other, version: 2, text: 'fun other: int = 2\n' });
     await s.rpc('document/change', { uri: other, version: 3, text: 'fun other: int = 3\n' });
     const b = await s.analyze();
     assert.equal(held(), 1, 'an edit outside the graph was analysed again');
     assert.notEqual(b.revision, a.revision);
     assert.deepEqual(texts(b), texts(a));
+    assert.equal(b.documents.find((d) => d.uri === other)?.text, 'fun other: int = 3\n');
     // The held answer is the current revision's: a query names it.
     const hover = await s.rpc('query/hover', { uri: uri(path.join(p, 'main.ab')), offset: Buffer.byteLength('import "dep.ab"\nfun main: int = '), revision: b.revision });
     assert.equal(hover.error, undefined, JSON.stringify(hover.error));
@@ -1848,7 +1896,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { unchanged_inputs: unchangedInputs, held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
+const tests = { unchanged_inputs: unchangedInputs, outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

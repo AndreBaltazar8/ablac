@@ -732,6 +732,86 @@ fun BootstrapAnalysisService.graphGenerationUris(revision: string): array<string
     uris
 }
 
+// An open document the entry does not import (abla-lsp analyses the project's entry, so a scratch file or a module not
+// imported yet is one): the answers carry it with its parse errors, from a parse of its text that is held while the text
+// stays the same. It has no symbols or occurrences: nothing types it.
+class BootstrapAnalysisOutsideDocument(val text: string, val diagnostics: Json, val fingerprint: string)
+
+fun bootstrapAnalysisOutsideDiagnostics(path: string, text: string): Json {
+    val parsed = bootstrapParseWithIdentity(text, path)
+    val values: array<BootstrapFrontendDiagnostic> = []
+    bootstrapFrontendAppendLocatedDiagnostics(parsed.diagnostics, "source[parser]:$path:", path, text, values)
+    val exported: array<Json> = []
+    for (value in values) exported.append(bootstrapFrontendDiagnosticJson(value))
+    jsonArray(exported)
+}
+
+/** `snapshot` with a document for each open one it does not carry (BootstrapAnalysisOutsideDocument), which the generation of
+ *  its revision fingerprints too, so that `since` answers say when one changed or closed. */
+fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
+    val carried = snapshot.get("documents")
+    if (!snapshot.has("entry") || !carried.isArray()) return snapshot
+    val present: Map<string, bool> = Map()
+    for (document in carried.values) present.set(bootstrapAnalysisGraphPath(document.getString("uri")), true)
+    val kept: Map<string, BootstrapAnalysisOutsideDocument> = Map()
+    val added: array<Json> = []
+    val fingerprints: Map<string, string> = Map()
+    for (document in this.overlays) {
+        if (!document.active) continue
+        val path = bootstrapAnalysisGraphPath(document.path)
+        if (present.has(path)) continue
+        present.set(path, true)
+        val held = this.graphOutside.get(path)
+        val outside = if (held != null && held.text == document.text) held else {
+            val diagnostics = bootstrapAnalysisOutsideDiagnostics(path, document.text)
+            BootstrapAnalysisOutsideDocument(document.text, diagnostics,
+                "${bootstrapAnalysisGraphHash(document.text)}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}")
+        }
+        kept.set(path, outside)
+        val uri = bootstrapAnalysisGraphUri(path)
+        fingerprints.set(uri, "outside|${document.version}|${outside.fingerprint}")
+        added.append(bootstrapAnalysisGraphDocumentJson(uri, document.version, document.text, jsonArray([]), jsonArray([]),
+            outside.diagnostics))
+    }
+    // The ones that closed or joined the graph leave the generation too.
+    val gone: Map<string, bool> = Map()
+    for (path in this.graphOutside.keys()) {
+        if (!kept.has(path) && !present.has(path)) gone.set(bootstrapAnalysisGraphUri(path), true)
+    }
+    this.graphOutside = kept
+    if (added.size == 0 && gone.keys().size == 0) return snapshot
+    val revision = snapshot.getString("revision")
+    if (this.graphStableIds) {
+        for (generation in this.graphGenerations) {
+            if (generation.revision != revision) continue
+            // A new generation: another revision may share this one's fingerprints (graphHeldOutsideEdits).
+            val joined: Map<string, string> = Map()
+            val uris: array<string> = []
+            for (uri in generation.uris) {
+                if (fingerprints.has(uri) || gone.has(uri)) continue
+                val fingerprint = generation.fingerprints.get(uri)
+                if (fingerprint != null) joined.set(uri, fingerprint)
+                uris.append(uri)
+            }
+            for (uri in fingerprints.keys()) {
+                val fingerprint = fingerprints.get(uri)
+                if (fingerprint != null) joined.set(uri, fingerprint)
+                uris.append(uri)
+            }
+            this.graphRememberGeneration(BootstrapAnalysisGraphGeneration(revision, joined, uris))
+            break
+        }
+    }
+    val documents: array<Json> = []
+    for (document in carried.values) documents.append(document)
+    for (document in added) documents.append(document)
+    val values: array<Json> = []
+    for (position in 0 until snapshot.keys.size) {
+        values.append(if (snapshot.keys[position] == "documents") jsonArray(documents) else snapshot.values[position])
+    }
+    jsonObject(snapshot.keys, values)
+}
+
 fun BootstrapAnalysisService.graphModeName(): string = if (this.graphStableIds) "graph-v2" else "graph-v1"
 
 /** ABLA_ANALYSIS_CHECK=1 (a test mode: the check holds a second analysis, so the peak is about twice an analysis's): every analysis that
