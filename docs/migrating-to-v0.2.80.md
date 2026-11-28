@@ -20,6 +20,7 @@ everything else.
 | `memoryCheckpoint` and `memoryReset` are trusted-only | `native.trust:` build error | [9](#9-memorycheckpoint-and-memoryreset-are-trusted-only) |
 | The runtime's own functions are for the standard library | `native.trust:` build error | [10](#10-the-runtimes-own-functions-are-for-the-standard-library) |
 | `x86_64-windows` is the hosted Windows target | runtime-name build errors for a freestanding Windows program | [11](#11-x86_64-windows-is-the-hosted-windows-target) |
+| `abla/llvm/orc` and `abla/llvm/aot` are trusted-only | `native.trust:` build error | [12](#12-ablallvmorc-and-ablallvmaot-are-trusted-only) |
 
 ## 1. Raw-memory classes are made by their factories
 
@@ -486,3 +487,47 @@ entry point it does not define.
 `--target x86_64-windows-freestanding`. Change
 `--target x86_64-windows-hosted` to `--target x86_64-windows` in scripts
 and `abla.toml` files before the alias goes away.
+
+## 12. `abla/llvm/orc` and `abla/llvm/aot` are trusted-only
+
+`abla/llvm/orc` compiles and runs native code inside your program, and
+`abla/llvm/aot` hands LLVM objects to native code that frees them. That
+is the same power as an `extern:"c"` declaration, which already needs
+trusted code. But these modules could be used from ordinary code, and a
+dependency could use them without the grant its own `extern:"c"` needs.
+Their functions are now trusted-only, and their raw LLVM declarations are
+private to the modules.
+
+Before, this built:
+
+```abla error
+import "abla/llvm/orc"
+
+fun main {
+    val session = llvmOrcCreateSession()
+    // error: native.trust:llvmOrcCreateSession
+}
+```
+
+**Fix:** keep the JIT code inside a `trusted fun`, which says that this
+code runs native code on purpose:
+
+```abla fragment
+import "abla/llvm/orc"
+
+trusted fun runGenerated(text: string): int {
+    val session = llvmOrcCreateSession()
+    val generation = session.addText("generated", text)
+    // ... look up and call what the text defines ...
+    session.close()
+    0
+}
+```
+
+A dependency that uses either module needs the same grant line in your
+manifest as one with `extern:"c"` code ([packages.md](packages.md)):
+
+```toml
+[dependencyCompileCapabilities]
+my-jit-package = ["trusted.native"]
+```

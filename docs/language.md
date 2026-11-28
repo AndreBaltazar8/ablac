@@ -3509,7 +3509,7 @@ from an ordinary function, and their raw LLVM declarations are private to them
 function that has a session reads none of them (`native.trust:LlvmOrcSession.holds`);
 `status` and `closed` stay readable. A dependency that uses them does so from a trusted function,
 so it needs the root's `trusted.native` line like any other trusted code
-([migrating-to-v0.2.80.md](migrating-to-v0.2.80.md#9-ablallvmorc-and-ablallvmaot-are-trusted-only)). The
+([migrating-to-v0.2.80.md](migrating-to-v0.2.80.md#12-ablallvmorc-and-ablallvmaot-are-trusted-only)). The
 string wipes `cryptoWipeString` and `tlsWipe` are trusted-only too, because
 they zero whatever string they get, a shared or immutable one included: a
 module wipes the strings it made through a private trusted wrapper. In v0.2.72 a restricted use is a warning (`warning[E_SEMANTIC]: native.trust:...`,
