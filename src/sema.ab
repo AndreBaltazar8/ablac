@@ -6124,6 +6124,93 @@ fun bootstrapRegionMarkRetainingParameter(
     changed
 }
 
+// What a function stores into its parameter i's interior (X8): "name#i<-j" when it may be parameter j's value, "name#i<-*"
+// when it may be anything else that is not made in the call (a global, a call's result), kept beside the retaining keys
+// (a key of its own form, so `name#i` itself is unchanged). A caller whose argument i is a fresh region local and whose
+// argument j (or anything, for `*`) may be outer memory has that local tainted: `linkInto(k, outer)` stores `outer` into
+// `k.log`.
+fun bootstrapRegionSourceKey(name: string, parameter: int, source: string): string = "$name#$parameter<-$source"
+
+fun bootstrapRegionParameterTakes(summary: BootstrapRegionCallSummary, name: string, parameter: int, source: string): bool =
+    summary.retainingParameters.contains(bootstrapRegionSourceKey(name, parameter, source))
+
+fun bootstrapRegionMarkSource(var summary: BootstrapRegionCallSummary, name: string, parameter: int, source: string): bool {
+    if (source == "") return false
+    val key = bootstrapRegionSourceKey(name, parameter, source)
+    if (summary.retainingParameters.contains(key)) return false
+    summary.retainingParameterKeys.append(key)
+    summary.retainingParameters.add(key)
+    true
+}
+
+/** Where a value a function stores comes from, for bootstrapRegionMarkSource: "<j>" for (a place in) parameter j, "" for an
+ *  object the store makes of literals (`[]`, `Keeper([])`, a string), "*" for anything else. */
+fun bootstrapRegionStoredSource(value: BootstrapExpression, parameters: array<string>,
+    declarations: array<BootstrapDeclaration>): string {
+    val parameter = bootstrapRegionParameterIndex(parameters, bootstrapPlaceRootName(value))
+    if (parameter >= 0) return "$parameter"
+    if (bootstrapRegionMadeOfLiterals(value, declarations)) "" else "*"
+}
+
+/** Whether `value` is a literal, or an array literal or a class's constructor call made only of such: its written
+ *  arguments, and the defaults of the parameters it leaves out (`Keeper()` whose `log` defaults to a global is not). A
+ *  generic class's call (`Box<string>([])`) is matched by its base name. A call with named arguments is a block of
+ *  temporaries, so not one. */
+fun bootstrapRegionMadeOfLiterals(value: BootstrapExpression, declarations: array<BootstrapDeclaration>): bool {
+    val kind = value.kind
+    if (kind == "string" || kind == "string.template" || kind == "integer" || kind == "float" || kind == "true" ||
+        kind == "false" || kind == "null") return true
+    if (kind != "array" && kind != "call") return false
+    if (kind == "call") {
+        val angle = value.text.indexOf("<")
+        val name = if (angle > 0) value.text.slice(0, angle) else value.text
+        var constructor = name == "Map" && value.children.size == 0
+        for (declaration in declarations) {
+            if (declaration.kind == "class" && declaration.name == name && declaration.extensionOwner == "") {
+                constructor = true
+                // Each parameter the call leaves to its default holds the default's value.
+                var left = value.children.size
+                while (left < declaration.parameters.size) {
+                    if (left >= declaration.parameterDefaults.size ||
+                        !bootstrapRegionMadeOfLiterals(declaration.parameterDefaults[left], declarations)) return false
+                    left = left + 1
+                }
+            }
+        }
+        if (!constructor) return false
+    }
+    for (child in value.children) if (!bootstrapRegionMadeOfLiterals(bootstrapRegionArgumentValue(child), declarations)) return false
+    true
+}
+
+/** Records, for a store of `value` into parameter `parameter` of `declarationName`, where the value comes from. */
+fun bootstrapRegionMarkStoredValue(var summary: BootstrapRegionCallSummary, declarationName: string, parameter: int,
+    value: BootstrapExpression, parameters: array<string>, declarations: array<BootstrapDeclaration>): bool {
+    val source = bootstrapRegionStoredSource(value, parameters, declarations)
+    if (source == "$parameter") return false
+    bootstrapRegionMarkSource(summary, declarationName, parameter, source)
+}
+
+/** A call inside a function that stores into its argument `argument`: what `callee`'s summary says it stores there,
+ *  through the call's arguments, becomes this function's (`parameter` is the argument's parameter here). */
+fun bootstrapRegionMarkCalledSources(var summary: BootstrapRegionCallSummary, declarationName: string, parameter: int,
+    callee: string, argument: int, arguments: array<BootstrapExpression>, parameters: array<string>,
+    declarations: array<BootstrapDeclaration>): bool {
+    var changed = false
+    if (bootstrapRegionParameterTakes(summary, callee, argument, "*")) {
+        changed = bootstrapRegionMarkSource(summary, declarationName, parameter, "*") || changed
+    }
+    var other = 0
+    while (other < arguments.size) {
+        if (other != argument && bootstrapRegionParameterTakes(summary, callee, argument, "$other")) {
+            changed = bootstrapRegionMarkStoredValue(summary, declarationName, parameter, arguments[other], parameters,
+                declarations) || changed
+        }
+        other = other + 1
+    }
+    changed
+}
+
 fun bootstrapRegionFunctionRetainsAnyParameter(
     summary: BootstrapRegionCallSummary,
     name: string,
@@ -6419,6 +6506,10 @@ fun bootstrapRegionExpressionRetainsParameters(
                 declarationName,
                 parameter
             ) || changed
+            if (expression.children.size > 1) {
+                changed = bootstrapRegionMarkStoredValue(summary, declarationName, parameter, expression.children[1],
+                    parameters, declarations) || changed
+            }
         }
     }
     if (expression.kind == "index.assign") {
@@ -6437,6 +6528,10 @@ fun bootstrapRegionExpressionRetainsParameters(
                     declarationName,
                     parameter
                 ) || changed
+                if (expression.children.size > 2) {
+                    changed = bootstrapRegionMarkStoredValue(summary, declarationName, parameter, expression.children[2],
+                        parameters, declarations) || changed
+                }
             }
         }
     }
@@ -6461,6 +6556,8 @@ fun bootstrapRegionExpressionRetainsParameters(
                         declarationName,
                         parameter
                     ) || changed
+                    changed = bootstrapRegionMarkCalledSources(summary, declarationName, parameter, expression.text,
+                        argument, expression.children, parameters, declarations) || changed
                 }
             }
             argument = argument + 1
@@ -6496,6 +6593,13 @@ fun bootstrapRegionExpressionRetainsParameters(
                     declarationName,
                     receiverParameter
                 ) || changed
+                // What goes in: the appended element, or the map's key and value.
+                var stored = 1
+                while (stored < expression.children.size) {
+                    changed = bootstrapRegionMarkStoredValue(summary, declarationName, receiverParameter,
+                        expression.children[stored], parameters, declarations) || changed
+                    stored = stored + 1
+                }
             }
             if (bootstrapRegionReceiverCallIsRetaining(
                 summary,
@@ -6507,6 +6611,13 @@ fun bootstrapRegionExpressionRetainsParameters(
                     declarationName,
                     receiverParameter
                 ) || changed
+                // A method that keeps something in its receiver may keep any of its arguments there.
+                var kept = 1
+                while (kept < expression.children.size) {
+                    changed = bootstrapRegionMarkStoredValue(summary, declarationName, receiverParameter,
+                        expression.children[kept], parameters, declarations) || changed
+                    kept = kept + 1
+                }
             }
         }
         val methodName = "$receiverType.${expression.text}"
@@ -6530,6 +6641,14 @@ fun bootstrapRegionExpressionRetainsParameters(
                         declarationName,
                         parameter
                     ) || changed
+                    val methodArguments: array<BootstrapExpression> = []
+                    var position = 1
+                    while (position < expression.children.size) {
+                        methodArguments.append(expression.children[position])
+                        position = position + 1
+                    }
+                    changed = bootstrapRegionMarkCalledSources(summary, declarationName, parameter, methodName,
+                        argument - 1, methodArguments, parameters, declarations) || changed
                 }
             }
             argument = argument + 1
@@ -10089,6 +10208,33 @@ class BootstrapAnalyzer(
             if (!bootstrapRegionKeyShallowed(key)) bootstrapRegionShallowed.append(key)
         } else if (!bootstrapRegionTypeIsValue(this.infer(value)) && !bootstrapRegionKeyTainted(key)) {
             bootstrapRegionTaints.append(key)
+        }
+    }
+
+    /** A call of `callee` (arguments from `offset` on are its parameters 0, 1, ...): each argument whose interior the callee
+     *  stores into is tainted by what its summary says it stores there (bootstrapRegionSourceKey): anything (`*`), or
+     *  another argument that may be outer memory (X8: `linkInto(k, outer)` stores `outer` into `k.log`). */
+    fun regionTaintCallArguments(callee: string, arguments: array<BootstrapExpression>, offset: int): void {
+        if (this.regionDepth == 0) return
+        var parameter = 0
+        while (parameter + offset < arguments.size) {
+            if (bootstrapRegionParameterIsRetaining(this.regionCalls, callee, parameter)) {
+                val target = arguments[parameter + offset]
+                val key = this.regionLocalKey(bootstrapPlaceRootName(target))
+                if (key != "") {
+                    if (bootstrapRegionParameterTakes(this.regionCalls, callee, parameter, "*")) {
+                        if (!bootstrapRegionKeyTainted(key)) bootstrapRegionTaints.append(key)
+                    }
+                    var other = 0
+                    while (other + offset < arguments.size) {
+                        if (other != parameter && bootstrapRegionParameterTakes(this.regionCalls, callee, parameter, "$other")) {
+                            this.regionTaintStore(target, bootstrapRegionArgumentValue(arguments[other + offset]))
+                        }
+                        other = other + 1
+                    }
+                }
+            }
+            parameter = parameter + 1
         }
     }
 
@@ -16044,6 +16190,8 @@ fun bootstrapInferCall(
             }
             retainedParameter = retainedParameter + 1
         }
+        // What the callee stores into a region local it is given may be outer memory: X8.
+        analyzer.regionTaintCallArguments(expression.text, expression.children, 0)
     }
     if (!localCallable && analyzer.functionRequiresTrust(expression.text) &&
         analyzer.trustedDepth == 0) {
@@ -16713,6 +16861,7 @@ fun bootstrapInferMemberCall(
             }
             retainedParameter = retainedParameter + 1
         }
+        analyzer.regionTaintCallArguments(methodName, expression.children, 1)
     }
     if (bootstrapIsMapType(receiver) &&
         (bootstrapIsMapBuiltinMethod(expression.text) ||
