@@ -81,7 +81,8 @@ grep -q 'help: a descriptor number is a capability' "$out/descriptor-forge.log" 
 build "$root/stdlib" descriptor-call
 [[ $status == 0 ]] || fail "descriptor-call did not build in the warn phase: $(head -4 "$out/descriptor-call.log")"
 for what in linuxWrite linuxWriteAll ablaLinuxTcpWriteCompact ablaLinuxTcpReadCompact linuxTcpReceiveDescriptor linuxReadAtDescriptor \
-    linuxSocketSetNonblocking linuxSocketSetTimeouts linuxSocketSetTimeout linuxSocketPendingError linuxTcpCloseDescriptor; do
+    linuxSocketSetNonblocking linuxSocketSetTimeouts linuxSocketSetTimeout linuxSocketPendingError linuxTcpCloseDescriptor \
+    linuxReadSize linuxFileSync LinuxInput httpAsyncPlainRead tlsSessionClient webSocketServerTlsStart; do
     grep "^warning\[E_SEMANTIC\]: native.trust:$what: .* from 0.2.81$" "$out/descriptor-call.log" > /dev/null ||
         fail "descriptor-call: no warning for $what: $(head -4 "$out/descriptor-call.log")"
 done

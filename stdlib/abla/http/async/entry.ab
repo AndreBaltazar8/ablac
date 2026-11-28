@@ -40,6 +40,10 @@ private trusted fun httpAsyncCloseDescriptor(descriptor: int): bool = linuxTcpCl
 // before it drops so the owner keeps the descriptor, or the new owner of one another value gave up with release().
 // Only trusted code wraps a descriptor number (#1310).
 private trusted fun httpAsyncTcpConnectionView(descriptor: int): TcpConnection = TcpConnection(descriptor)
+// A TLS session over, and a read from, a descriptor one of this client's slots owns (#1310).
+private trusted fun httpAsyncSessionClient(descriptor: int, host: string, mode: int, caPath: string, sessions: TlsSessionCache?,
+    alpn: array<string>): TlsSession = tlsSessionClient(descriptor, host, mode, caPath, sessions, alpn)
+private trusted fun httpAsyncReadSlotDescriptor(descriptor: int, var result: HttpAsyncRead): void = httpAsyncPlainRead(descriptor, result)
 
 // Sets connection, DNS cache, timeout, and response limits for the asynchronous client.
 class HttpAsyncOptions(
@@ -385,6 +389,7 @@ fun httpAsyncConnect(address: string, port: int): int = linuxTcpConnectStart(add
 fun httpAsyncSocketError(descriptor: int): int = httpAsyncPendingError(descriptor)
 
 // Reads up to 65536 bytes from `descriptor`, retrying interruptions, and fills `result`. Status is a byte count, zero for EOF, or negative errno, and text is empty when no bytes were read.
+@__abla_trusted_only("warn 0.2.81: a descriptor number is a capability: pass the connection, socket or file that owns this descriptor; with another number this would read, write or close a descriptor this code does not own")
 trusted fun httpAsyncPlainRead(descriptor: int, var result: HttpAsyncRead): void {
     val stack = nativeStackAllocate(65536)
     var measured = linuxSyscall3(0, descriptor, stack, 65536)
@@ -400,7 +405,7 @@ trusted fun httpAsyncPlainRead(descriptor: int, var result: HttpAsyncRead): void
 }
 
 // The TLS of a connection is a TlsSession of abla/tls/pure over its socket. A slot without TLS holds a failed placeholder.
-fun httpAsyncNoSession(): TlsSession = tlsSessionClient(-1, "", TLS_VERIFY_NONE)
+trusted fun httpAsyncNoSession(): TlsSession = tlsSessionClient(-1, "", TLS_VERIFY_NONE)
 
 // Status > 0: bytes read. Otherwise -2 = want read, -3 = want write, -6 = clean close, -1 = failure.
 fun HttpAsyncClient.tlsRead(slot: int): void {
@@ -738,7 +743,7 @@ fun HttpAsyncClient.connected(slot: int): void {
         // An empty caPath is the system trust store. The name is checked (a DNS name or an IP address, by subjectAltName).
         var alpn: array<string> = []
         if (this.options.http2) alpn = ["h2", "http/1.1"]
-        val session = tlsSessionClient(this.connectionDescriptors[slot], this.connectionHosts[slot], TLS_VERIFY_HOST, this.options.caPath, this.options.sessions, alpn)
+        val session = httpAsyncSessionClient(this.connectionDescriptors[slot], this.connectionHosts[slot], TLS_VERIFY_HOST, this.options.caPath, this.options.sessions, alpn)
         if (!session.ok()) {
             this.fail(slot, "tls setup failed")
             return
@@ -995,7 +1000,7 @@ fun HttpAsyncClient.readSlot(slot: int): void {
         if (this.readSpent(slot, taken)) return
         if (this.connectionSecure[slot]) {
             this.tlsRead(slot)
-        } else httpAsyncPlainRead(this.connectionDescriptors[slot], this.reader)
+        } else httpAsyncReadSlotDescriptor(this.connectionDescriptors[slot], this.reader)
         val status = this.reader.status
         val chunk = this.reader.text
         this.reader.text = ""
@@ -1283,7 +1288,7 @@ fun HttpAsyncClient.h2Read(slot: int): void {
             continue
         }
         if (this.connectionSecure[slot]) this.tlsRead(slot)
-        else httpAsyncPlainRead(this.connectionDescriptors[slot], this.reader)
+        else httpAsyncReadSlotDescriptor(this.connectionDescriptors[slot], this.reader)
         val status = this.reader.status
         val chunk = this.reader.text
         this.reader.text = ""
@@ -1689,7 +1694,7 @@ fun HttpAsyncClient.streamRead(slot: int): void {
         if (request < 0 || this.streamStates[request].paused) return
         if (this.readSpent(slot, taken)) return
         if (this.connectionSecure[slot]) this.tlsRead(slot)
-        else httpAsyncPlainRead(this.connectionDescriptors[slot], this.reader)
+        else httpAsyncReadSlotDescriptor(this.connectionDescriptors[slot], this.reader)
         val status = this.reader.status
         val chunk = this.reader.text
         this.reader.text = ""

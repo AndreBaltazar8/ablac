@@ -30,7 +30,7 @@ import "abla/net"
 import "abla/http/async"
 import "abla/sys/linux/process"
 
-fun deep(n: int, table: array<int>, fd: int): int {
+trusted fun deep(n: int, table: array<int>, fd: int): int {
     if (n == 0) {
         var result = HttpAsyncRead("", 0)
         httpAsyncPlainRead(fd, result)
