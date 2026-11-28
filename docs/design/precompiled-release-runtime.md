@@ -68,7 +68,7 @@ instructions (roughly 35% of a release hello, well over the 10% bar); for JSON i
 6.3 G), about 1.8 G or 12% of its 13.6 G build. (A standalone `opt` is not the in-process pipeline, so these are the
 share, not the exact saving; the in-process measurement comes with the implementation.)
 
-## Design: a prebuilt release runtime, linked, with inlinable copies of its small functions
+## Design: a prebuilt release runtime, linked, with inlinable copies of its bodies
 
 The `--fast` runtime object already solved most of what a runtime object has to get right (the note above: a fixed ABI for
 its entry points, demand, policies in the key, identity, reproducibility, `--no-cache`): `bootstrapFastRuntimeProduce`
@@ -77,29 +77,44 @@ its exports (`bootstrapFastRuntimeApply`), and the object is cached per compiler
 in the toolchain. The release collector (`release-collector-v1`, GA85) does the same for the collector's region in
 release builds. A release runtime is the third instance:
 
-1. **The object.** The same split as the fast runtime, produced with the release profile (`inprocess-o2`, the release
-   pipeline and code generation), keyed like the fast runtime with the release policy set (inline threshold, stack
-   guard, background freeing, float demand) added, cached in `release-runtime-v1` and seeded by the packager
-   (`ABLA_SEED_RELEASE_RUNTIME=1`, beside the fast runtime's in `tools/package-linux-*.sh`). It sits beside the release
-   collector with a record of its own, not inside it (ablac-49): their keys change for different reasons (the program set
-   against the runtime source), so one does not invalidate the other, and each can be turned off alone when bisecting;
-   the collector's region is left out of the runtime object's split where both apply. From the fast runtime's split
-   (ablac-49): a mutable runtime global both sides would define is published and declared hidden on the program's side
+1. **The split is by function, in the LLVM module, decided by digest.** The fast runtime's split is a curated list
+   of host.ab's allocator and collector functions, cut at the source (`src/fast_runtime.ab`): it does not cover what a
+   release build re-optimizes (text, arrays, the io bridges, `abla/runtime/self`), and extending a curated list to them
+   is the wrong tool. The release collector cuts at the LLVM module by a predicate, but in the static compiler's C++ shim
+   only. The release runtime does it through LLVM's C API (`LLVMCloneModule`, `LLVMDeleteFunction`,
+   `LLVMLinkModules2`, linkage setters), so the dynamic compiler gets it too:
+   - **The producer** (on first use, or seeded by the packager with `ABLA_SEED_RELEASE_RUNTIME=1`) builds a module of
+     the runtime with every runtime function a root (a synthetic entry, as the fast runtime's
+     `abla/runtime/__fast_runtime.ab`), records each function's **digest** (its body before optimization, module-local
+     constants renumbered, as in the comparison above), exports them all (hidden), runs the release pipeline once and
+     writes `runtime.o` and `inline.bc` (below) from that one module.
+   - **A program** compares its module's runtime functions with the record: a function whose digest matches, and whose
+     runtime callees all match too (their bodies were optimized together in the object), becomes a declaration, or an
+     `available_externally` copy from `inline.bc`. Any other function stays in the program's module and is optimized
+     there as today. So nothing has to be known in advance about which runtime functions a program specializes (the five
+     of hello's 374 above, the dispatch, per-program tables): they fail the digest and stay.
+2. **The object's identity.** Keyed like the fast runtime (compiler image, LLVM version, target, the runtime's sources)
+   plus the release policy set (inline threshold, stack guard, background freeing, float demand); cached in
+   `release-runtime-v1` and shipped in the toolchain beside the fast runtime's. It sits beside the release collector with
+   a record of its own, not inside it (ablac-49): their keys change for different reasons (the program set against the
+   runtime source), so one does not invalidate the other, and each can be turned off alone when bisecting; where both
+   apply, the collector's region is not taken from the runtime object. From the fast runtime's split (ablac-49): a
+   mutable runtime global both sides would define is defined in the object and declared hidden in the program
    (`bootstrapLlvmShareFastRuntimeGlobals`, `tools/test-fast-runtime-globals.sh`); everything not exported is
-   internalized; the key includes the runtime source and the tools' identity.
-2. **The inlinable copies.** When the object is built, the functions LLVM's inliner would take into a caller (after the
-   object's own O2: small, or marked `alwaysinline`, such as the allocation fast path and the array and string accessors)
-   are also written as optimized bitcode (`inline.bc`, beside `runtime.o`), from the same module in the same run as the
-   object, so an inlined copy and the linked body cannot differ. A program's build links `inline.bc` into its
-   module as `available_externally` definitions of the object's exports: the inliner sees the same optimized bodies
-   (`EliminateAvailableExternally` drops the copies after inlining, so they cost no code generation), and every call not
-   inlined goes to the object. The copies are already optimized, so their own passes are cheap (the T = 40 and T = 100
-   rows above).
-3. **What stays in the program's module.** Its own functions, the dispatch (`abla_llvm_call_indirect`), and any runtime
-   function whose body depends on the program (the five specialized ones above): the split is by the fast runtime's rule,
-   which already keeps per-program tables and bridges out of the object.
+   internalized.
+3. **The inlinable copies.** `inline.bc` holds the object's optimized bodies, from the same module in the same run, so an
+   inlined copy and the linked body cannot differ. A program's build links the ones it uses into its module as
+   `available_externally` definitions: the inliner sees the same optimized bodies (`EliminateAvailableExternally` drops
+   the copies after inlining, so they cost no code generation), and every call not inlined goes to the object. Which
+   bodies: every runtime function today's module inlines into a single caller, whatever its size, and the others up to
+   a size set from the run-time benchmarks (ablac-e2); the worst case, all of them, still saves 78% of LLVM's work above.
 
 What it keeps and what it changes:
+
+- **The ABI at the boundary**: a digest covers the function's signature as well as its body, since the compiler picks
+  some of it per program; and `bootstrapLlvmBridgeValuesByPointer` (`src/backend/llvm/runtime.ab`), which strips
+  `byval` from a runtime bridge after `cgscc(function-attrs)` by what the program does with it, has to leave a function
+  the object provides as the object built it (the fast runtime note's point 1).
 
 - **Same inlined code, by construction, for what LLVM inlines today from a small callee**: the copy is the object's
   optimized body, which is what today's module inlines after its own simplification. What can differ: today a large
