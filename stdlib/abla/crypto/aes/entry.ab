@@ -7,6 +7,7 @@ import "abla/crypto/rsa"
 import "abla/ct"
 import "../../ct/raw.ab"
 import "abla/ct/scrub"
+import "abla/process/exit"
 import "abla/simd/target"
 import "abla/simd"
 import "../../simd/raw.ab"
@@ -65,9 +66,12 @@ resource class AesKey(val memory: int, val size: int, val rounds: int, val hardw
 // Returns the address of the expanded round-key schedule owned by the key.
 @inline fun AesKey.schedule(): int = this.memory + AES_SCRATCH_BYTES
 
-// Returns an owned expanded AES key from a valid 16-, 24-, or 32-byte key.
-@noinline trusted fun aesExpand(key: string, hardware: bool): AesKey =
-    aesExpandBytes(0, key.size, hardware, key)
+// Returns an owned expanded AES key from a 16-, 24-, or 32-byte key; another size is a panic. The hardware rounds are used only
+// when the CPU has them and they are enabled (aesHardwareAvailable), whatever `hardware` asks.
+@noinline trusted fun aesExpand(key: string, hardware: bool): AesKey {
+    if (aesKeySizeError(key) != "") panic("aesExpand: an AES key has 16, 24 or 32 bytes, not ${key.size}")
+    aesExpandBytes(0, key.size, hardware && aesHardwareAvailable(), key)
+}
 
 // The allocations of a key's expansion and a managed string's address, each in a function of its own that is
 // given nothing secret. A key's size is written once, here: scratch, the schedule (and the decryption keys
@@ -393,8 +397,15 @@ private trusted fun aesGcmStoreLength(address: int, count: int): void {
     aesStoreBig(address + 4, secretU32(u32(bits)))
 }
 
-// Holds native working storage for a GCM counter, hash accumulator, and tag calculation.
-class AesGcmState(val memory: int) {
+// Holds native working storage for a GCM counter, hash accumulator, and tag calculation: the hash subkey and the tag mask
+// are secret, so the storage is wiped and freed when the state is dropped.
+@__abla_trusted_only("error: start GCM with aesGcmStart(); a hand-made state would wipe and free memory of your choosing")
+resource class AesGcmState(val memory: int) {
+    // Wipes and frees the state's storage.
+    trusted fun drop(): void {
+        aesWipe(this.memory, 96)
+        ablaUnsafeFree(aesPointer(this.memory))
+    }
     // Returns the native address of the GCM counter block.
     fun counter(): int = this.memory
     // Returns the native address of the GCM block scratch area.
@@ -410,9 +421,11 @@ class AesGcmState(val memory: int) {
 }
 
 // Allocates and returns GCM state for a valid 12-byte nonce and incorporates the associated data. A shorter nonce is not read past its
-// end (its missing bytes count as zero: callers check the size first).
+// end (its missing bytes count as zero: callers check the size first). `hardware` (the carry-less multiply for GHASH) is used
+// only when the CPU has it and it is enabled (aesGcmHardware).
 trusted fun aesGcmStart(key: AesKey, nonce: string, associatedData: string,
     hardware: bool): AesGcmState {
+    val clmul = hardware && aesGcmHardware()
     val memory = ablaUnsafePointerAddress(ablaUnsafeAllocate(96))
     aesWipe(memory, 96)
     val state = AesGcmState(memory)
@@ -422,11 +435,11 @@ trusted fun aesGcmStart(key: AesKey, nonce: string, associatedData: string,
     ablaUnsafeCopyMemory(state.tagMask(), state.counter(), 16)
     aesBlocks(key, true, state.tagMask(), state.tagMask(), 1)
     ghashUpdate(state.y(), state.h(), ablaUnsafeStringAddress(associatedData), associatedData.size,
-        hardware)
+        clmul)
     state
 }
 
-// Writes a 16-byte tag using the accumulated hash and lengths, then clears and frees the state.
+// Writes a 16-byte tag using the accumulated hash and lengths (the state is wiped and freed when it is dropped).
 private trusted fun aesGcmTag(state: AesGcmState, associatedSize: int, textSize: int, hardware: bool,
     output: int): void {
     aesGcmStoreLength(state.lengths(), associatedSize)
@@ -447,8 +460,6 @@ private trusted fun aesGcmTag(state: AesGcmState, associatedSize: int, textSize:
             ablaUnsafeLoadU8(aesPointer(state.tagMask() + i))
         )
     }
-    aesWipe(state.memory, 96)
-    ablaUnsafeFree(aesPointer(state.memory))
 }
 
 // Returns true when enabled hardware carries out the GHASH carry-less multiply.

@@ -1,0 +1,39 @@
+// AES key and GCM state lifetimes (tools/test-native-memory-bounds.sh). aesExpand asked for hardware rounds takes them only
+// when they are available and enabled, so with hardware off the key is a software one (before, it held hardware=true and its
+// rounds ran AES instructions the CPU may not have). A GCM state from aesGcmStart is wiped and freed when it is dropped (before,
+// only the module's own tag step freed it, so every state a program started and dropped stayed allocated, its hash subkey and
+// tag mask in it). Exits 0 printing "crypto-lifetimes: ok".
+import "abla/io"
+import "abla/memory"
+import "abla/crypto/aes"
+import "abla/text"
+
+fun started(rounds: int): int {
+    val key = aesExpand("k".repeat(16), false)
+    var count = 0
+    for (round in 0 until rounds) {
+        val state = aesGcmStart(key, "n".repeat(12), "", false)
+        if (state.memory != 0) count = count + 1
+    }
+    count
+}
+
+fun main: int {
+    aesSetHardware(false)
+    val software = aesExpand("k".repeat(16), true)
+    if (software.hardware) return 1
+    aesSetHardware(true)
+    started(10)
+    memoryCollect()
+    val before = memoryLiveBytes()
+    if (started(4000) != 4000) return 2
+    memoryCollect()
+    val grown = memoryLiveBytes() - before
+    // 4000 states of 96 bytes would be at least 384,000 bytes; allow far less.
+    if (grown > 96000) {
+        println("crypto-lifetimes: 4000 dropped GCM states left $grown bytes")
+        return 3
+    }
+    println("crypto-lifetimes: ok")
+    0
+}
