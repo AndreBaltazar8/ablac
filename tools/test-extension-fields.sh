@@ -37,6 +37,21 @@ rejected() { # $1 = case, then the texts its diagnostics must contain; ABLA_COMP
 runs basic $'none 30\nnamed 31\n0\n2\n0\n7\nnone 50 0'
 runs modules/main $'t4!\nt4+ t4+!\n2'
 runs drops $'drop ticket 1\nbefore drop\ndrop holder h\ndrop ticket 2\ndrop ticket 3'
+# Fields declared beside their class are its hidden slots, read and written with no lookup by name.
+runs slots $'unset 8 0\n20\ntrue\n2\n23\n9 c 10 true\nunset 2 0 0 d false\n1 2 2\n6 3 3'
+"$compiler" --emit-llvm "$cases/slots.ab" > "$output_directory/slots.ll"
+if grep -E 'call [^@]*@abla_field_(has|get|set)\(' "$output_directory/slots.ll" > "$output_directory/slots.by-name"; then
+    echo "extension fields: a field beside its class is still found by name:"; head -3 "$output_directory/slots.by-name"; exit 1
+fi
+# A program's own field on a library class with a slot of its own stays in the overflow, in both kinds of build.
+for build in fast release; do
+    flags=()
+    [[ $build == fast ]] && flags=(--fast)
+    "$compiler" build "$cases/slots-stdlib.ab" -o "$output_directory/slots-stdlib-$build" --no-cache "${flags[@]}"
+    output=$("$output_directory/slots-stdlib-$build")
+    [[ $output == $'plain 123e4567-e89b-12d3-a456-426614174000\ntagged 2 123e4567-e89b-12d3-a456-426614174000 true false\nplain 0 30313233-3435-3637-3839-616263646566' ]] ||
+        { echo "extension fields: slots-stdlib ($build) printed:"; echo "$output"; exit 1; }
+done
 "$compiler" build "$cases/words.ab" -o "$output_directory/words" --no-cache
 set +e
 "$output_directory/words"

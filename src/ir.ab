@@ -3660,6 +3660,49 @@ class BootstrapDropBuilder(
     }
 }
 
+/** The extension fields that get a hidden slot in their class's layout, as declaration indices, by the class's
+ *  declaration index: those declared in the class's own source file, whose type is not affine. Every unit that
+ *  lays the class out (the prebuilt runtime, a compile-time slice, a cached unit, keyed on the module's interface,
+ *  which lists its extension fields) then sees the same slots. Any other extension field, such as a user module's
+ *  on a stdlib class, stays in the instance's overflow and found by name; so does an affine one, whose drops walk
+ *  the overflow in the order the fields were set (bootstrapBuildExtensionFieldDrops). */
+fun bootstrapIrExtensionSlotFields(
+    declarations: array<BootstrapDeclaration>,
+    affineTypes: array<string>
+): Map<int, array<int>> {
+    val result: Map<int, array<int>> = Map()
+    val extensions: array<int> = []
+    var index = 0
+    while (index < declarations.size) {
+        val declaration = declarations[index]
+        if (bootstrapIsExtensionFieldKind(declaration.kind) && declaration.sourceIdentity != "" &&
+            !bootstrapSummaryTypeIsAffine(declaration.resultType, affineTypes)) extensions.append(index)
+        index = index + 1
+    }
+    if (extensions.size == 0) return result
+    // Each class against the few owners, by name first: no key built per class (every build has thousands).
+    val owners: array<string> = []
+    for (extension in extensions) owners.append(bootstrapNormalizeType(declarations[extension].extensionOwner))
+    index = 0
+    while (index < declarations.size) {
+        val declaration = declarations[index]
+        if (declaration.kind == "class") {
+            var at = 0
+            while (at < extensions.size) {
+                if (owners[at] == declaration.name &&
+                    declarations[extensions[at]].sourceIdentity == declaration.sourceIdentity) {
+                    val fields = result.get(index) ?? []
+                    fields.append(extensions[at])
+                    result.set(index, fields)
+                }
+                at = at + 1
+            }
+        }
+        index = index + 1
+    }
+    result
+}
+
 // Whether the program being lowered has an affine extension field, whose
 // holders' drops walk the overflow (bootstrapBuildExtensionFieldDrops).
 var bootstrapIrAffineExtensionFields = false
@@ -5599,6 +5642,8 @@ class BootstrapLowerer(
     // Descriptor field places, built once for this lowering graph and shared
     // by its child lowerers. The declaration index preserves duplicate names.
     val classFieldPlaces: Map<int, array<int>> = Map(),
+    // The hidden slots of extension fields (`Owner.field`, bootstrapIrExtensionSlotFields), shared the same way.
+    val extensionFieldPlaces: Map<string, int> = Map(),
     var erasedReturnType: string = "unknown",
     val generatorSourceLeaves: array<BootstrapExpression> = [],
     val generatorSourceFlags: array<string> = [],
@@ -8570,6 +8615,39 @@ class BootstrapLowerer(
         } else this.emit("field.get", receiver, -1, field)
     }
 
+    /** The place of the hidden slot the extension field `owner.field` has in its class's layout
+     *  (bootstrapIrExtensionSlotFields), or -1 when it lives in the overflow. */
+    fun lowerExtensionFieldPlace(owner: string, field: string): int {
+        if (this.extensionFieldPlaces.size == 0) return -1
+        val declarationIndex = this.typeDeclarations.find(
+            bootstrapBorrowElementType(bootstrapNormalizeType(owner))
+        )
+        if (declarationIndex < 0) return -1
+        this.extensionFieldPlaces.get("$declarationIndex.$field") ?? -1
+    }
+
+    /** Whether the object `receiver` holds the extension field `owner.field`. */
+    fun emitExtensionFieldPresent(receiver: int, owner: string, field: string): int {
+        val place = this.lowerExtensionFieldPlace(owner, field)
+        if (place < 0) return this.emit("field.has", receiver, -1, field)
+        val constant = this.emit("const.i64", -1, -1, "$place")
+        this.emitMany("call", [receiver, constant], "__ablaRuntimeFieldPresentIndexed")
+    }
+
+    /** The extension field `owner.field`'s value, boxed, from an object that holds it. */
+    fun emitExtensionFieldHeld(receiver: int, owner: string, field: string): int {
+        val place = this.lowerExtensionFieldPlace(owner, field)
+        if (place < 0) this.emit("field.get", receiver, -1, field)
+        else this.emitIndexed("field.get.indexed", [receiver], field, place)
+    }
+
+    /** Stores the boxed `stored` in the extension field `owner.field`. */
+    fun emitExtensionFieldStore(receiver: int, stored: int, owner: string, field: string): int {
+        val place = this.lowerExtensionFieldPlace(owner, field)
+        if (place < 0) this.emitMany("field.set", [receiver, stored], field)
+        else this.emitIndexed("field.set.indexed", [receiver, stored], field, place)
+    }
+
     /** What an assignment to `field` replaces, for its drop: the field's
      *  value, or null for an extension field the object doesn't hold (its
      *  default was never made). */
@@ -8582,12 +8660,12 @@ class BootstrapLowerer(
         this.emitControl("local.zero", -1, -1, -1, temporary)
         val presentLabel = this.allocateLabel()
         val mergeLabel = this.allocateLabel()
-        val present = this.emit("field.has", receiver, -1, field)
+        val present = this.emitExtensionFieldPresent(receiver, owner, field)
         val none = this.emit("const.null", -1, -1, "")
         this.emitControl("local.set", none, -1, -1, temporary)
         this.emitControl("branch", present, presentLabel, mergeLabel, "")
         this.emitControl("label", -1, presentLabel, -1, "")
-        val held = this.emit("field.get", receiver, -1, field)
+        val held = this.emitExtensionFieldHeld(receiver, owner, field)
         this.emitControl("local.set", held, -1, -1, temporary)
         this.emitControl("jump", -1, mergeLabel, -1, "")
         this.emitControl("label", -1, mergeLabel, -1, "")
@@ -8600,7 +8678,7 @@ class BootstrapLowerer(
      *  a plain read never stores. */
     fun emitExtensionFieldGet(
         receiver: int,
-        _owner: string,
+        owner: string,
         field: string,
         entry: int,
         materialize: bool
@@ -8616,10 +8694,10 @@ class BootstrapLowerer(
         val presentLabel = this.allocateLabel()
         val absentLabel = this.allocateLabel()
         val mergeLabel = this.allocateLabel()
-        val present = this.emit("field.has", receiver, -1, field)
+        val present = this.emitExtensionFieldPresent(receiver, owner, field)
         this.emitControl("branch", present, presentLabel, absentLabel, "")
         this.emitControl("label", -1, presentLabel, -1, "")
-        val held = this.emit("field.get", receiver, -1, field)
+        val held = this.emitExtensionFieldHeld(receiver, owner, field)
         this.emitControl("local.set", held, -1, -1, temporary)
         this.emitControl("jump", -1, mergeLabel, -1, "")
         this.emitControl("label", -1, absentLabel, -1, "")
@@ -8630,7 +8708,7 @@ class BootstrapLowerer(
         )
         if (materialize) {
             val stored = this.lowerEraseFloat(fallback, defaultFunction.resultType, "any")
-            this.emitMany("field.set", [receiver, stored], field)
+            this.emitExtensionFieldStore(receiver, stored, owner, field)
         }
         this.emitControl("local.set", fallback, -1, -1, temporary)
         this.emitControl("jump", -1, mergeLabel, -1, "")
@@ -8662,7 +8740,7 @@ class BootstrapLowerer(
             if (this.lowerExtensionFieldIsValue(owner, field)) {
                 val reassignedLabel = this.allocateLabel()
                 val assignLabel = this.allocateLabel()
-                val present = this.emit("field.has", receiver, -1, field)
+                val present = this.emitExtensionFieldPresent(receiver, owner, field)
                 this.emitControl("branch", present, reassignedLabel, assignLabel, "")
                 this.emitControl("label", -1, reassignedLabel, -1, "")
                 this.emitControl(
@@ -8675,7 +8753,7 @@ class BootstrapLowerer(
             // later reads through the dynamically typed field interface.
             val fieldType = this.lowerFieldType(bootstrapBorrowElementType(owner), field)
             val stored = this.lowerEraseFloat(value, fieldType, "any")
-            this.emitMany("field.set", [receiver, stored], field)
+            this.emitExtensionFieldStore(receiver, stored, owner, field)
         }
     }
 
@@ -9329,7 +9407,8 @@ class BootstrapLowerer(
             [],
             this.liftProbe,
             this.inferredResults,
-            classFieldPlaces = this.classFieldPlaces
+            classFieldPlaces = this.classFieldPlaces,
+            extensionFieldPlaces = this.extensionFieldPlaces
         )
         functionLowerer.erasedReturnType = this.declarationResultType(declaration)
         if (declaration.resultType == "inferred" && functionLowerer.erasedReturnType == "void" &&
@@ -9569,7 +9648,8 @@ class BootstrapLowerer(
             [],
             this.liftProbe,
             this.inferredResults,
-            classFieldPlaces = this.classFieldPlaces
+            classFieldPlaces = this.classFieldPlaces,
+            extensionFieldPlaces = this.extensionFieldPlaces
         )
         methodLowerer.erasedReturnType = this.declarationResultType(method)
         if (method.resultType == "inferred" && methodLowerer.erasedReturnType == "void" &&
@@ -9810,6 +9890,7 @@ class BootstrapLowerer(
     ): BootstrapIrProgram {
         val classes: array<BootstrapIrClass> = []
         val natives: array<BootstrapIrNative> = []
+        val slotFields = bootstrapIrExtensionSlotFields(parsed.declarations, this.affineTypes)
         var index = 0
         while (index < parsed.declarations.size) {
             val declaration = parsed.declarations[index]
@@ -9829,6 +9910,19 @@ class BootstrapLowerer(
                 )
                 val places: array<int> = []
                 for (field in 0 until fields.size) places.append(layout[field])
+                // Hidden slots after every declared field and the bools, so no declared field moves (a declared
+                // field's index into `places` stays its own).
+                var size = layout[fields.size]
+                val hidden = if (slotFields.size > 0) slotFields.get(index) else null
+                if (hidden != null) {
+                    for (extension in hidden) {
+                        val place = bootstrapIrFieldPlace(size, BOOTSTRAP_IR_FIELD_BOXED, 0)
+                        fields.append(parsed.declarations[extension].name)
+                        places.append(place)
+                        this.extensionFieldPlaces.set("$index.${parsed.declarations[extension].name}", place)
+                        size = size + bootstrapIrFieldKindSize(BOOTSTRAP_IR_FIELD_BOXED)
+                    }
+                }
                 this.classFieldPlaces.set(index, places)
                 classes.append(BootstrapIrClass(
                     declaration.name,
@@ -9836,7 +9930,7 @@ class BootstrapLowerer(
                     fields,
                     fieldParameters,
                     places,
-                    layout[fields.size]
+                    size
                 ))
             }
             // Native signatures are also the scalar ABI source of truth for
@@ -10533,7 +10627,8 @@ fun bootstrapLowerOutlinedElement(
         [],
         lowerer.liftProbe,
         lowerer.inferredResults,
-        classFieldPlaces = lowerer.classFieldPlaces
+        classFieldPlaces = lowerer.classFieldPlaces,
+        extensionFieldPlaces = lowerer.extensionFieldPlaces
     )
     val temporaryMark = elementLowerer.locals.size
     val value = elementLowerer.lowerExpression(expression, true, eraseResult)
@@ -10977,7 +11072,8 @@ fun bootstrapLowerLambdaFunction(
         [],
         lowerer.liftProbe,
         lowerer.inferredResults,
-        classFieldPlaces = lowerer.classFieldPlaces
+        classFieldPlaces = lowerer.classFieldPlaces,
+        extensionFieldPlaces = lowerer.extensionFieldPlaces
     )
     val lambdaType = lowerer.lowerLambdaType(lowerer.managedAliasCurrentFile(), expression)
     lambdaLowerer.erasedReturnType = bootstrapFunctionResultType(lambdaType)

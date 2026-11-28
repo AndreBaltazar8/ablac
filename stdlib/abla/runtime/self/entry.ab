@@ -2795,12 +2795,21 @@ trusted fun __ablaRuntimeOverflowAdd(object: int, symbol: int, fieldValue: any):
     return
 }
 
-// Whether `value` holds the field `symbol` (one set by name, or declared).
+// Whether `value` holds the field `symbol` (one set by name, or declared). An extension field's hidden slot
+// (a boxed place the constructor never stores) holds it once set: a zeroed slot's tag is 0, null's is 1.
 @noinline
 trusted fun __ablaRuntimeFieldHas(value: any, symbol: int): bool {
     val object = __ablaRuntimeObjectAddress(value)
-    __ablaRuntimeFieldPlace(object, symbol) >= 0 || __ablaRuntimeFieldSlot(object, symbol) != 0
+    val place = __ablaRuntimeFieldPlace(object, symbol)
+    if (place >= 0) return ((place >> 32) & 255) != 0 || ablaRuntimeLoadSlotI32(object + (place & 4294967295)) != 0
+    __ablaRuntimeFieldSlot(object, symbol) != 0
 }
+
+// Whether the extension field whose hidden slot is at `place` (a boxed place) has been set on `value`: its
+// typed accesses' presence test, with no lookup by name.
+@inline
+trusted fun __ablaRuntimeFieldPresentIndexed(value: any, place: int): bool =
+    ablaRuntimeLoadSlotI32(__ablaRuntimeFieldAddressIndexed(value, place)) != 0
 
 // Whether `value` is an instance of the class whose symbol is `symbol` (an
 // interface value's `as?` and its dispatch, which compare the instance's class).
@@ -2863,7 +2872,11 @@ trusted fun __ablaRuntimeObjectAddress(value: any): int {
 trusted fun __ablaRuntimeFieldGet(value: any, symbol: int): any {
     val object = __ablaRuntimeObjectAddress(value)
     val place = __ablaRuntimeFieldPlace(object, symbol)
-    if (place >= 0) return __ablaRuntimeFieldLoad(object, place)
+    // (A hidden extension slot never set reads as an absent overflow field does.)
+    if (place >= 0 && (((place >> 32) & 255) != 0 || ablaRuntimeLoadSlotI32(object + (place & 4294967295)) != 0)) {
+        return __ablaRuntimeFieldLoad(object, place)
+    }
+    if (place >= 0) return __ablaRuntimeFieldDefault(value, symbol)
     val slot = __ablaRuntimeFieldSlot(object, symbol)
     if (slot == 0) __ablaRuntimeFieldDefault(value, symbol)
     else __ablaRuntimeValueAt(slot + 8)
