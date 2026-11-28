@@ -3,9 +3,10 @@
 // lies between there and itself. Windows commits a thread's stack as it grows and moves StackLimit down with it, so a
 // thread that has just gone deeper than ever before has less than a page committed under it, and a store a page under
 // that faults; Wine commits as the stack grows too but leaves StackLimit a page above the end of the stack, so there the
-// recursion goes down to the end. The thread goes down by recursion until less than `room` bytes are left above
-// StackLimit, fills them with a marker, wipes, and checks that they are zero. Exit 0 if so; 1 or 2 for a setup that went
-// wrong, 3 for a marker left; a fault (the wipe wrote under StackLimit's guard) ends it with a stack overflow or an
+// recursion goes down to the end. The thread goes down by recursion until between 1536 and `room` bytes are left
+// above StackLimit (closer than 1536, as a fresh thread on Windows can start, it goes on down: the next frames touch
+// the guard page, and StackLimit moves a page lower), fills them with a marker, wipes, and checks that they are zero.
+// Exit 0 if so; 1 for a setup that went wrong, 2 if no frame landed between the two, 3 for a marker left; a fault (the wipe wrote under StackLimit's guard) ends it with a stack overflow or an
 // access violation. StackLimit is read by code in executable memory, as fault-guard.ab runs code: x64's
 // mov rax, gs:[0x10]; ret, or ARM64's ldr x0, [x18, #16]; ret with the argument "arm64". callNativeMain returns a 32-bit
 // result, sign-extended, so a second copy at +32 shifts the high half down first. Built for
@@ -51,18 +52,19 @@ val room = 3072
     return
 }
 
-// Recurse until less than `room` bytes are left above StackLimit, then mark them and wipe: 0 if they are zero after,
-// 2 if the recursion overshot, 3 if a marker byte is left. The marker stops 512 bytes under the stack pointer, clear of
+// Recurse until between 1536 and `room` bytes are left above StackLimit, then mark them and wipe: 0 if they are zero
+// after, 2 if no frame of the first 100000 landed there, 3 if a marker byte is left. A frame is much smaller than the
+// 1536 bytes between the two, so going down from more than `room`, one lands there. The marker stops 512 bytes under the stack pointer, clear of
 // the frames of fill, wipe and the scrub's own call.
-@noinline trusted fun descend(code: int): int {
+@noinline trusted fun descend(code: int, depth: int): int {
     val here = abla_windows_stack_pointer()
     val low = limit(code)
-    if (here - low > room) {
+    if (here - low > room || here - low < 1536) {
+        if (depth >= 100000) return 2
         // Not a tail call: the frame stays, and `here` is read after it.
-        val status = descend(code)
+        val status = descend(code, depth + 1)
         return if (here == 0) -1 else status
     }
-    if (here - low < 1536) return 2
     fill(low, here - 512)
     wipe()
     if (zero(low, here - 512)) 0 else 3
@@ -86,7 +88,7 @@ trusted fun worker(): int {
         at += 1
     }
     FlushInstructionCache(GetCurrentProcess(), code, 64)
-    val status = descend(code)
+    val status = descend(code, 0)
     if (status == 0) println("scrub near the limit: wiped down to StackLimit with ${room} bytes or less left")
     status
 }
