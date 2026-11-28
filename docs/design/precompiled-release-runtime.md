@@ -51,8 +51,17 @@ the inliner still sees it) and every other shared function into a declaration (w
 | hello, shared copies up to T = 100 | 104 M | 37 M | 3 |
 | hello, T = 40 | 29 M | 35 M | 3 |
 | hello, no copies | -5 M | 32 M | 2 |
+| hello, every shared function as an *optimized* copy | 373 M | 32 M | 2 |
 | JSON as built today | 5,438 M | 2,693 M | |
 | JSON, T = 100 | 4,296 M | 1,984 M | |
+
+The last row is the worst case of the design: the shared functions optimized once as the object's module would be
+(exported, `default<O2>`), and all 63 bodies left after that linked into the program's module as
+`available_externally` copies (`llvm-link`), so the inliner can take any of them, the large single-caller ones included.
+Optimized copies are cheap to optimize again: 0.41 G against today's 1.84 G (-78%). The program's own code does change
+shape: today's hello `main` calls five runtime functions after inlining, the worst-case one calls the program's
+initializer and one runtime function (the object's own O2 had already folded their callees in). Whether that costs run
+time is the benchmarks' question.
 
 So for hello **92% of LLVM's work** (1.84 G to 0.14 G) is the shared runtime, about 1.6 G of the build's 4.7 G
 instructions (roughly 35% of a release hello, well over the 10% bar); for JSON it is 22% of LLVM's work (8.1 G to
