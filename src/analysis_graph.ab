@@ -192,10 +192,22 @@ fun BootstrapAnalysisService.graphEntry(): string {
 }
 
 private fun bootstrapAnalysisGraphDocumentJson(
-    uri: string, version: int, text: string, symbols: Json, occurrences: Json, diagnostics: Json
+    uri: string, version: int, text: string, symbols: Json, occurrences: Json, diagnostics: Json,
+    imports: Json = jsonArray([])
 ): Json = $json {
     "uri": uri, "version": version, "text": text, "symbols": symbols,
-    "occurrences": occurrences, "diagnostics": diagnostics
+    "occurrences": occurrences, "diagnostics": diagnostics, "imports": imports
+}
+
+/** A module's imports as the load resolved them (a document's `imports`): each one as written, the uri of the module it names
+ *  and its alias ("" for none), so that a client finds an imported package's or alias's module without resolving the path. */
+fun bootstrapAnalysisGraphImportsOf(project: BootstrapFrontendHostProject, path: string): Json {
+    val values: array<Json> = []
+    for (edge in project.imports) {
+        if (edge.importer != path || edge.target == "") continue
+        values.append($json { "source": edge.written, "uri": bootstrapAnalysisGraphUri(edge.target), "alias": edge.alias })
+    }
+    jsonArray(values)
 }
 
 private fun bootstrapAnalysisGraphSnapshotJson(
@@ -1641,8 +1653,10 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
         if (index != changed && diagnosticText != jsonStringify(old.get("diagnostics"))) {
             return bootstrapAnalysisRejectReplay("untouched diagnostics changed")
         }
+        // A body edit leaves the imports as they were.
+        val imports = old.get("imports")
         val fingerprint = if (index == changed || rechecked != null)
-            "${document.document.version}|${document.key}|${bootstrapAnalysisGraphSetHash(set)}|${bootstrapAnalysisGraphHash(diagnosticText)}"
+            "${document.document.version}|${document.key}|${bootstrapAnalysisGraphSetHash(set)}|${bootstrapAnalysisGraphHash(diagnosticText)}|${bootstrapAnalysisGraphHash(jsonStringify(imports))}"
             else this.graphFingerprint("${previous.revision}", uri)
         if (fingerprint == "") return bootstrapAnalysisRejectReplay("fingerprint missing")
         fingerprints.set(uri, fingerprint)
@@ -1650,7 +1664,7 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
         sets.set(key, set)
         values.append(if (index != changed) old else bootstrapAnalysisGraphDocumentJson(
             uri, document.document.version, document.document.text,
-            bootstrapAnalysisStableSymbols(document.symbols, document.stable), jsonNull(), diagnostics
+            bootstrapAnalysisStableSymbols(document.symbols, document.stable), jsonNull(), diagnostics, imports
         ))
     }
     val generated: Map<string, Json> = Map()
@@ -1945,30 +1959,32 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             sets.set(bootstrapAnalysisGraphPath(document.document.uri), set)
             val diagnostics = bootstrapAnalysisGraphDiagnostics(document, project, semanticDiagnostics, unusedImports,
                 if (this.idiomSource(document.document.path, stdlib)) set else null, mappedProvider)
+            val imports = bootstrapAnalysisGraphImportsOf(project, document.document.path)
             if (this.graphStableIds) {
                 fingerprints.set(document.document.uri,
-                    "${document.document.version}|${document.key}|${bootstrapAnalysisGraphSetHash(set)}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}")
+                    "${document.document.version}|${document.key}|${bootstrapAnalysisGraphSetHash(set)}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}|${bootstrapAnalysisGraphHash(jsonStringify(imports))}")
                 fingerprintUris.append(document.document.uri)
             }
             // The occurrences are left out (null) here: the text of a document's set is made when an answer carries the document
             // (graphMaterialize), not for the documents a `since` answer leaves out.
             values.append(bootstrapAnalysisGraphDocumentJson(
                 document.document.uri, document.document.version, document.document.text,
-                document.exported, jsonNull(), diagnostics
+                document.exported, jsonNull(), diagnostics, imports
             ))
         }
     } else {
         for (document in documents) {
             if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
             val diagnostics = bootstrapAnalysisGraphDiagnostics(document, project, "")
+            val imports = bootstrapAnalysisGraphImportsOf(project, document.document.path)
             if (this.graphStableIds) {
                 fingerprints.set(document.document.uri,
-                    "${document.document.version}|${document.key}||${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}")
+                    "${document.document.version}|${document.key}||${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}|${bootstrapAnalysisGraphHash(jsonStringify(imports))}")
                 fingerprintUris.append(document.document.uri)
             }
             values.append(bootstrapAnalysisGraphDocumentJson(
                 document.document.uri, document.document.version, document.document.text,
-                document.exported, jsonArray([]), diagnostics
+                document.exported, jsonArray([]), diagnostics, imports
             ))
         }
     }
@@ -2098,6 +2114,32 @@ fun BootstrapAnalysisService.graphMissingImports(id: int, params: Json): string 
     bootstrapAnalysisResponse(id, $json {"offset": insertion.at, "newText": insertion.newText})
 }
 
+/** `query/resolve` (analysis-resolve-v1): the symbol an id names, with its documentation, at the current revision. A client
+ *  lists completions from the answer's symbols and asks for an item's documentation, signature (`detail`) and module (`uri`)
+ *  only when one is selected (completionItem/resolve). */
+fun BootstrapAnalysisService.graphResolve(id: int, params: Json): string {
+    if (!params.get("id").isString()) return bootstrapAnalysisError(id, "invalid_params", "resolve requires a symbol id")
+    val snapshot = this.graphSnapshot()
+    if (bootstrapAnalysisBudgetExpired())
+        return bootstrapAnalysisError(id, "analysis_incomplete", "request time budget exceeded")
+    val requestedRevision = params.get("revision")
+    if (!requestedRevision.isNull() && (!requestedRevision.isString() ||
+        requestedRevision.asString() != snapshot.getString("revision"))) {
+        return bootstrapAnalysisError(id, "stale_revision", "analysis revision is stale")
+    }
+    val index = this.graphQueryIndex
+    if (index == null || !snapshot.has("entry") || index.revision != this.revision) {
+        return bootstrapAnalysisError(id, "analysis_incomplete", "no project entry is available for this query")
+    }
+    val symbol = index.symbols.get(params.getString("id"))
+    bootstrapAnalysisResponse(id, $json {
+        "revision": snapshot.get("revision"),
+        "complete": snapshot.get("complete"),
+        "pending": snapshot.get("pending"),
+        "value": if (symbol != null) index.withDocumentation(symbol) else jsonNull()
+    })
+}
+
 fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): string {
     val uri = params.getString("uri")
     if (!bootstrapAnalysisGraphUriValid(uri) || !params.get("offset").intAvailable() ||
@@ -2192,6 +2234,11 @@ fun bootstrapAnalysisGraphProjection(snapshot: Json, fields: Json): Json {
     for (document in snapshot.get("documents").values) {
         val keys = ["uri", "version", "text"]
         val values = [document.get("uri"), document.get("version"), document.get("text")]
+        // A document's imports are kept whatever the fields: small, and what a client resolves imported names by.
+        if (document.has("imports")) {
+            keys.append("imports")
+            values.append(document.get("imports"))
+        }
         for (name in ["symbols", "occurrences", "diagnostics"]) {
             var selected = false
             for (field in fields.values) {

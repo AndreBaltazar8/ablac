@@ -695,7 +695,7 @@ async function projections() {
         assert.deepEqual(without(result, ['fields', 'documents']), without(full, ['documents']));
         assert.equal(result.documents.length, full.documents.length);
         full.documents.forEach((original, index) => {
-            const keep = ['uri', 'version', 'text', ...fields];
+            const keep = ['uri', 'version', 'text', 'imports', ...fields];
             assert.deepEqual(result.documents[index], Object.fromEntries(Object.entries(original).filter(([k]) => keep.includes(k))), JSON.stringify(fields));
         });
     }
@@ -1921,6 +1921,53 @@ async function heldParses(mode) {
     await s.close();
 }
 
+// What a client completes from (completionItem/resolve and package completion): each document's `imports` names the module of
+// each import as the load resolved it (a package's entry, an alias's module), and query/resolve gives one symbol, its
+// documentation, signature and module, by id, at the current revision.
+async function completionSupport(mode) {
+    const rev = '1'.repeat(40);
+    const digest = '2'.repeat(40);
+    const name = `completion-support-${mode}`;
+    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    const p = fixture(name, {
+        'main.ab': 'import "package/pkg"\nimport "util.ab" as u\nfun main: int = pkgValue() + u.twice(1)\n',
+        'util.ab': '/** Twice its value. */\nfun twice(value: int): int = value * 2\n',
+        'abla.lock': `version = 2\n\n[[package]]\nname = "pkg"\nprovider = "git"\nidentity = "git:/nowhere"\nsource = "/nowhere"\nselector-kind = "branch"\nselector = "main"\nrevision = "${rev}"\ndigest = "${digest}"\nentry = "pkg.ab"\n`,
+        'vendor/pkg/.abla-revision': rev,
+        'vendor/pkg/.abla-digest': digest,
+        'vendor/pkg/pkg.ab': '// The package\'s value.\nfun pkgValue: int = 1\n',
+    });
+    const s = await start(p, { mode });
+    const a = await s.analyze();
+    noErrors(a);
+    const main = a.documents.find((d) => d.uri === uri(path.join(p, 'main.ab')));
+    const pkgUri = uri(path.join(p, 'vendor/pkg/pkg.ab'));
+    const utilUri = uri(path.join(p, 'util.ab'));
+    assert.deepEqual(main.imports.filter((i) => !i.source.startsWith('abla/')).map((i) => [i.source, i.uri, i.alias]).sort(),
+        [['package/pkg', pkgUri, ''], ['util.ab', utilUri, 'u']], JSON.stringify(main.imports));
+    const projected = (await s.rpc('analyze', { fields: ['diagnostics'] })).result;
+    assert.deepEqual(projected.documents.find((d) => d.uri === main.uri).imports, main.imports, 'a projection keeps the imports');
+    const pkg = a.documents.find((d) => d.uri === pkgUri);
+    const value = pkg.symbols.find((x) => x.name === 'pkgValue');
+    const resolved = await s.rpc('query/resolve', { id: value.id, revision: a.revision });
+    assert.equal(resolved.error, undefined, JSON.stringify(resolved.error));
+    assert.equal(resolved.result.value.id, value.id);
+    assert.equal(resolved.result.value.uri, pkgUri);
+    assert.equal(resolved.result.value.documentation, 'The package\'s value.');
+    assert.match(resolved.result.value.signature, /^fun pkgValue: int/);
+    const twice = a.documents.find((d) => d.uri === utilUri).symbols.find((x) => x.name === 'twice');
+    assert.equal((await s.rpc('query/resolve', { id: twice.id })).result.value.documentation, 'Twice its value.');
+    assert.equal((await s.rpc('query/resolve', { id: 'abla:/nowhere#none()' })).result.value, null);
+    assert.equal(code(await s.rpc('query/resolve', {})), 'invalid_params');
+    assert.equal(code(await s.rpc('query/resolve', { id: value.id, revision: 'stale' })), 'stale_revision');
+    if (mode === 'graph-v2') {
+        // The imports are part of what `since` compares: an unchanged module stays unchanged.
+        const same = (await s.rpc('analyze', { since: a.revision })).result;
+        assert.ok(same.unchanged.includes(main.uri), JSON.stringify(same));
+    }
+    await s.close();
+}
+
 async function unchangedInputs() {
     const rev = '1'.repeat(40);
     const digest = '2'.repeat(40);
@@ -1970,7 +2017,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { unchanged_inputs: unchangedInputs, outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
+const tests = { unchanged_inputs: unchangedInputs, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '
