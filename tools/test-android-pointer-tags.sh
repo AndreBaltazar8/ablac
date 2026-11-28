@@ -28,7 +28,8 @@ run_case() {
 for profile in release fast; do
     flag=()
     [[ $profile == fast ]] && flag=(--fast)
-    "$compiler" build "$out/$profile-build.ab" -o "$out/$profile-driver" --fast --no-cache
+    # The fixture imports the runtime's host platform file by its path: a library test, so --stdlib-internals.
+    "$compiler" build "$out/$profile-build.ab" -o "$out/$profile-driver" --fast --no-cache --stdlib-internals
     for entry in values pages descriptor rsa bad_free bad_realloc; do
         llvm-mc -triple aarch64-linux-gnu -filetype=obj "$out/$entry-start.s" -o "$out/$entry-start.o"
         ld.lld -static --no-pie -z notext "$out/$profile.o" "$out/$entry-start.o" -o "$out/$entry-$profile"

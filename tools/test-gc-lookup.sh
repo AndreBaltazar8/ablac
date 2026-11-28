@@ -64,7 +64,7 @@ fi
 if [[ -r /proc/self/maps ]]; then
     sed "s|@HOST_PLATFORM@|$project_root/stdlib/abla/runtime/platform/host.ab|" \
         "$project_root/tests/cases/gc-lookup/garbage.ab" > "$out/garbage.ab"
-    "$compiler" build "$out/garbage.ab" -o "$out/garbage" --fast --no-cache
+    "$compiler" build "$out/garbage.ab" -o "$out/garbage" --fast --no-cache --stdlib-internals
     garbage=$("$out/garbage") || fail "garbage candidates: '$garbage'"
     [[ $garbage == 'garbage candidates taken for allocations: 0' ]] || fail "garbage candidates: '$garbage'"
 fi
@@ -72,7 +72,7 @@ fi
 if [[ $(uname -sm) == 'Linux x86_64' ]]; then
     sed "s|@HOST_PLATFORM@|$project_root/stdlib/abla/runtime/platform/host.ab|" \
         "$project_root/tests/cases/gc-lookup/compact.ab" > "$out/compact.ab"
-    "$compiler" build "$out/compact.ab" -o "$out/compact" --fast --no-cache
+    "$compiler" build "$out/compact.ab" -o "$out/compact" --fast --no-cache --stdlib-internals
     for stress in 0 1; do
         mixed=$(ABLA_GC_STRESS=$stress ABLA_COMPACT_HEADERS=1 "$out/compact") ||
             fail "mixed headers, stress=$stress: exit $?, '$mixed'"

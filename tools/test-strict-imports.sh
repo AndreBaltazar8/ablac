@@ -233,6 +233,25 @@ for module in abla/tls/hosted abla/crypto/hosted; do
     rejected "$removed" --strict-imports 'error[E_IMPORT_NOT_FOUND]' \
         "$module was removed" 'abla/tls/pure' 'migrating-from-tls-hosted.md'
 done
+# Nor by its path: an internal file (here the bignum engine, `// public: none`) imported by its absolute path, by a relative
+# path, or as the target of the root manifest's remap (an invalid remap, then) is not found, and says why; the library's own tests import it by name
+# under --stdlib-internals, which still works.
+stdlib_root=$(cd "${ABLA_STDLIB:-${ABLA_SYSROOT:-$project_root}/stdlib}" && pwd)
+engine="$stdlib_root/abla/crypto/bignum/core.ab"
+engine_main() { printf 'import "%s"\nfun main: int {\n    val a = bnAllocate(4)\n    bnRelease(a, 4)\n    0\n}\n' "$1"; }
+engine_main "$engine" > "$output_directory/internal-absolute.ab"
+rejected "$output_directory/internal-absolute.ab" "" 'error[E_IMPORT_INTERNAL]' "a file of the standard library's own implementation"
+engine_main "$(realpath --relative-to="$output_directory" "$engine")" > "$output_directory/internal-relative.ab"
+rejected "$output_directory/internal-relative.ab" "" 'error[E_IMPORT_INTERNAL]' "a file of the standard library's own implementation"
+mkdir -p "$output_directory/internal-remap"
+printf 'name = "internal-remap"\nentry = "main.ab"\n\n[imports]\n"abla/crypto/bignum" = "%s"\n' \
+    "$(realpath --relative-to="$output_directory/internal-remap" "$engine")" > "$output_directory/internal-remap/abla.toml"
+engine_main abla/crypto/bignum > "$output_directory/internal-remap/main.ab"
+rejected "$output_directory/internal-remap/main.ab" "" 'error[E_IMPORT_REMAP_INVALID]' "a file of the standard library's own implementation"
+engine_main abla/crypto/bignum/core.ab > "$output_directory/internal-by-name.ab"
+"$compiler" build "$output_directory/internal-by-name.ab" -o "$output_directory/internal-by-name" --stdlib-internals \
+    > "$output_directory/internal-by-name.err" 2>&1 ||
+    { echo "strict-imports: the internal file by name under --stdlib-internals:"; cat "$output_directory/internal-by-name.err"; exit 1; }
 # The pointer is data in each internal file's header (`// public: <modules>`): every non-entry library file has it, and
 # every module it names is a library module (an entry.ab); `none` says nothing public offers the file.
 internal_count=0
@@ -249,4 +268,4 @@ while IFS= read -r internal_file; do
     done
 done < <(find "$project_root/stdlib" -name '*.ab' ! -name entry.ab | sort)
 [[ $internal_count -gt 0 ]] || { echo "strict-imports: no internal library files found"; exit 1; }
-echo "strict-imports: strict package, export import, --strict-imports, report + fix-imports, strict standard library, internal library files"
+echo "strict-imports: strict package, export import, --strict-imports, report + fix-imports, strict standard library, internal library files (by name, path or remap)"

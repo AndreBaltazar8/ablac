@@ -3015,8 +3015,11 @@ fun main: int = nextId()
   `overload`); `ablac run tools/fix-imports.ab -- report.tsv` adds those
   imports. A new import that makes a name ambiguous needs an alias, which the
   next build reports.
-- A name from a standard-library file that isn't a module's entry (`abla/yaml/document.ab`, say) is internal: no import
-  makes it visible, and the error names the public module(s) that offer the surface. That list is data in the file's
+- A name from a standard-library file that isn't a module's entry (`abla/yaml/document.ab`, say) is internal: the error
+  names the public module(s) that offer the surface. Nor can the file itself be imported: by name it isn't found, and by
+  its absolute or relative path it is an `E_IMPORT_INTERNAL` (as the target of an `[imports]` remap, an
+  `E_IMPORT_REMAP_INVALID`) that says it is part of the library's own implementation (a copy of the file in your project is
+  your project's own code). That list is data in the file's
   header, a `// public: abla/yaml` comment (`none` when nothing public offers it); every such file
   has one, and tools/test-strict-imports.sh checks that the modules it names exist. This holds for flat modules too (a
   dependency's `visibility = "flat"` doesn't open them). A function of the library that takes a raw address is kept this

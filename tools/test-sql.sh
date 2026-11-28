@@ -9,7 +9,10 @@ cd "$root"
 out="$root/build/sql-test"
 mkdir -p "$out"
 for name in smoke values grammar bounds stable brace; do
-    "$compiler" build "tests/cases/sql/$name.ab" -o "$out/$name" --fast --no-cache
+    # bounds reaches the library's own parser file, which only --stdlib-internals imports.
+    internals=()
+    [[ $name == bounds ]] && internals=(--stdlib-internals)
+    "$compiler" build "tests/cases/sql/$name.ab" -o "$out/$name" --fast --no-cache "${internals[@]}"
     "$out/$name"
 done
 # Values must also survive optimized lowering and collection of temporary owners.

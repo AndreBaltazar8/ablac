@@ -441,6 +441,7 @@ listed in [concurrency.md](concurrency.md#diagnostics).
 |---|---|
 | `E_NO_MAIN` | the entry module has no `fun main` |
 | `E_IMPORT_NOT_FOUND` | an imported file doesn't exist; the message names the path it looked for |
+| `E_IMPORT_INTERNAL` | an import names a standard-library file that isn't a module's entry, by its path; import its module by name (the library's own tests use `--stdlib-internals`) |
 | `E_IMPORT_PATH_UNQUOTED` | a file or standard module path needs double quotes; the help line shows the import to write |
 | `E_IMPORT_UNQUALIFIED_AMBIGUOUS` | two unaliased imports expose the same name ([modules](language.md#modules-and-imports)) |
 | `E_NAME_NOT_IMPORTED` | a [strict](language.md#strict-imports) module uses a name of a module it doesn't import; `help:` is the import to add (a warning under `--strict-imports=warn`) |

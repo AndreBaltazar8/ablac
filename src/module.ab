@@ -92,6 +92,10 @@ fun bootstrapActionsRegisterSubparser(
     found
 }
 
+// What bootstrapResolveImport appends to a standard-library file that isn't a module's entry, reached by path or remap from
+// outside the library: the name stays a file that doesn't exist, and its import is reported as E_IMPORT_INTERNAL.
+val BOOTSTRAP_IMPORT_INTERNAL_MARK = " (a file of the standard library's own implementation: import its module by name)"
+
 fun bootstrapResolveImport(importer: string, requested: string): string {
     var result = Path(importer).parent().child(requested).text
     if (Path(requested).isAbsolute()) result = requested
@@ -115,6 +119,13 @@ fun bootstrapResolveImport(importer: string, requested: string): string {
         if (copy != "" && bootstrapPackageImportThroughEscapingLink(normalized)) return "$normalized (a symbolic link out of its package)"
     }
     val resolved = bootstrapImportRemapApply(importer, normalized)
+    // A standard-library file that isn't a module's entry is the library's own implementation (`// public: none` files hold
+    // its raw engines): code outside the library imports its module by name, never the file by its path, absolute or
+    // relative, nor through a remap (`--stdlib-internals` opens it for the library's own tests and tools). Judged on the path,
+    // like the name rule: a copy of the file in a project is that project's own code.
+    if (!bootstrapStdlibInternals && !importer.startsWith("<") && bootstrapLibraryInternalFile(importer, resolved)) {
+        return "$resolved$BOOTSTRAP_IMPORT_INTERNAL_MARK"
+    }
     // A module of a dependency reached through a symbolic link that leaves the dependency is not read: the name stays a
     // file that doesn't exist, and says why.
     if (bootstrapPackageImportThroughEscapingLink(resolved)) "$resolved (a symbolic link out of its package)" else resolved
@@ -5771,7 +5782,13 @@ class BootstrapModuleGraph(
                     )
                     // A missing file is an error at its import, not an empty module
                     // whose declarations later fail as unknown names.
-                    if (!this.state.sourceExists(imported)) {
+                    if (imported.endsWith(BOOTSTRAP_IMPORT_INTERNAL_MARK)) {
+                        // A library file that isn't a module's entry, named by its path: it exists, but no program imports it.
+                        this.errors = this.errors + 1
+                        val file = imported.slice(0, imported.size - BOOTSTRAP_IMPORT_INTERNAL_MARK.size)
+                        this.diagnostics =
+                            "${this.diagnostics}error[E_IMPORT_INTERNAL]: `${edge.source}` is a file of the standard library's own implementation ($file), which a program can't import\nsource[import]:$identity:${edge.begin}:${edge.end}\nhelp: import the module that offers what you need by name (the file's `// public:` header names it); the library's own tests and tools use --stdlib-internals\n"
+                    } else if (!this.state.sourceExists(imported)) {
                         this.errors = this.errors + 1
                         val help = if (edge.source == "abla/tls/hosted")
                             "abla/tls/hosted was removed; import abla/tls/pure (see docs/migrating-from-tls-hosted.md)"
