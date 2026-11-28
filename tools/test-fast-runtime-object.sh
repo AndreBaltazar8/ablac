@@ -51,7 +51,7 @@ grep -qx 'limit 4611686018427387903' "$scratch/expected"
 cp "$program" "$scratch/ordinary"
 
 unset ABLA_FAST_RUNTIME_OBJECT
-"$compiler" build "$source_file" --fast --no-cache -o "$program"
+"$compiler" build "$source_file" --fast --sidecar --no-cache -o "$program"
 "$program" > "$scratch/actual"
 cmp "$scratch/expected" "$scratch/actual"
 ABLA_GC_STRESS=1 "$program" > "$scratch/stress"
@@ -63,14 +63,14 @@ records=("$ABLA_CACHE_DIR"/fast-runtime-v1/*/record)
 cp "$program" "$scratch/cold"
 cp "$program.o" "$scratch/cold.o"
 
-"$compiler" build "$source_file" --fast -o "$program"
+"$compiler" build "$source_file" --fast --sidecar -o "$program"
 cmp "$scratch/cold" "$program"
 cmp "$scratch/cold.o" "$program.o"
 "$compiler" build "$source_file" --fast -o "$program"
 cmp "$scratch/cold" "$program"
 
 # A second empty runtime cache must yield the same bytes.
-ABLA_CACHE_DIR=$scratch/other-cache "$compiler" build "$source_file" --fast --no-cache -o "$program"
+ABLA_CACHE_DIR=$scratch/other-cache "$compiler" build "$source_file" --fast --sidecar --no-cache -o "$program"
 cmp "$scratch/cold" "$program"
 cmp "$scratch/cold.o" "$program.o"
 

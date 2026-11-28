@@ -394,7 +394,11 @@ program's release build after the front end) and nothing in the build reads it, 
 is built only on request: `build --sidecar` (or `ABLA_SIDECAR=1`) builds it beside the
 executable, which is the same either way. `--no-sidecar` (or `ABLA_NO_SIDECAR=1`)
 declines it whatever the environment asks; a build without it removes a stale one. A
-program that links LLVM links its ordinary object and builds it either way. External cross targets run a bounded
+program that links LLVM links its ordinary object and builds it either way. A `--fast`
+build that links the prebuilt fast runtime object (x86-64 Linux) links its program's
+object and the runtime's as two inputs, so its sidecar, the two merged by a second
+`ld.lld -r`, follows the same rule: only on request. Elsewhere a `--fast` build's
+ordinary object is the link's input and stays beside the executable. External cross targets run a bounded
 `default<O1>,globaldce` pass in fast mode, because target lowering must not
 validate unreachable host-only runtime assembly. It still runs the complete
 frontend, compile-time evaluator, verifier, object emitter, and linker; it is

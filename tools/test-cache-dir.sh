@@ -23,7 +23,7 @@ fail() {
 unset ABLA_CACHE_DIR
 build() { # <copy> [options...]: builds main.ab from the copy's root into out/main
     local copy=$1; shift
-    (cd "$copy" && "$compiler" build main.ab -o out/main --fast "$@" > build.log 2>&1) ||
+    (cd "$copy" && "$compiler" build main.ab -o out/main --fast --sidecar "$@" > build.log 2>&1) ||
         { cat "$copy/build.log" >&2; fail "a build in $copy failed"; }
 }
 runs() { # <executable>: the program answers 42

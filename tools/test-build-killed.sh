@@ -21,7 +21,7 @@ fail() {
     exit 1
 }
 build() { # source output
-    "$compiler" build "$cases/$1.ab" -o "out/$2" --fast --no-cache
+    "$compiler" build "$cases/$1.ab" -o "out/$2" --fast --sidecar --no-cache
 }
 outputs=(app app.abi.json app.o)
 save_set() { # name
@@ -105,7 +105,7 @@ for point in "${kill_points[@]}"; do
     if [[ $point == app.ll || $point == app.o ]]; then signal=TERM; fi
     touch stamp
     started_at=$(date +%s%N)
-    command=("$compiler" build "$cases/two.ab" -o out/app --fast --no-cache)
+    command=("$compiler" build "$cases/two.ab" -o out/app --fast --sidecar --no-cache)
     if [[ $point == app.tmp ]]; then
         rm -f link-ready
         command=(env "PATH=$work/shims:$PATH" ABLA_LINK_DIRECT=0

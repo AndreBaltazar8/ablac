@@ -31,12 +31,12 @@ if [[ $(uname) == Darwin || $(uname) == Linux ]]; then
 fi
 for case in "${native_cases[@]}"; do
     source="tests/cases/modules/$case.ab"
-    one "$compiler" build "$source" -o "$output_directory/$case-one" --fast --no-cache
-    units "$compiler" build "$source" -o "$output_directory/$case-units" --fast --no-cache \
+    one "$compiler" build "$source" -o "$output_directory/$case-one" --fast --no-cache --sidecar
+    units "$compiler" build "$source" -o "$output_directory/$case-units" --fast --no-cache --sidecar \
         2> "$output_directory/$case.trace" || { cat "$output_directory/$case.trace" >&2; fail "$case: the units build failed"; }
     grep -q '^codegen units: 8 units' "$output_directory/$case.trace" || fail "$case was not cut into units"
     # (At another path: the object names no directory.)
-    units "$compiler" build "$source" -o "$output_directory/again/$case" --fast --no-cache 2> /dev/null
+    units "$compiler" build "$source" -o "$output_directory/again/$case" --fast --no-cache --sidecar 2> /dev/null
     cmp -s "$output_directory/$case-units.o" "$output_directory/again/$case.o" ||
         fail "$case: two builds in units differ"
     ! LC_ALL=C grep -q "$output_directory" "$output_directory/$case-units.o" ||

@@ -44,4 +44,19 @@ cmp -s "$program" "$output_directory/default" || fail "a cached --sidecar build'
 cmp -s "$program" "$output_directory/default" ||
     fail "a default build after a cached --sidecar one differs"
 
-echo "sidecar: built only on request (--sidecar, ABLA_SIDECAR=1); the executable is the same either way"
+# A --fast build with the fast runtime object (x86-64 Linux) links the program's object and the runtime's: its sidecar,
+# the two merged, is built only on request too. (Elsewhere the program's object is the sidecar and the link's input.)
+if [[ $(uname -s) == Linux && $(uname -m) == x86_64 && ${ABLA_FAST_RUNTIME_OBJECT:-} != 0 ]]; then
+    fast_cache="$output_directory/fast-cache"
+    rm -f "$program.o"
+    "$compiler" build "$source" -o "$program" --fast --cache-dir "$fast_cache" --no-cache
+    [[ ! -e $program.o ]] || fail "a default --fast build wrote $program.o"
+    cp "$program" "$output_directory/fast-default"
+    "$compiler" build "$source" -o "$program" --fast --cache-dir "$fast_cache" --no-cache --sidecar
+    [[ -s $program.o ]] || fail "--fast --sidecar wrote no $program.o"
+    cmp -s "$program" "$output_directory/fast-default" || fail "the --fast executable differs with the sidecar"
+    "$compiler" build "$source" -o "$program" --fast --cache-dir "$fast_cache" --no-cache
+    [[ ! -e $program.o ]] || fail "a default --fast build kept the earlier sidecar"
+fi
+
+echo "sidecar: built only on request (--sidecar, ABLA_SIDECAR=1), --fast too; the executable is the same either way"

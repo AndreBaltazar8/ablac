@@ -20,7 +20,7 @@ fail() {
 # (Every module is cut, however small, and says how many units it reused.)
 units() {
     ABLA_CODEGEN_UNITS=8 ABLA_CODEGEN_UNITS_MINIMUM=0 ABLA_CODEGEN_UNITS_TRACE=1 \
-        "$compiler" build "$@" --fast --no-cache --cache-dir "$cache"
+        "$compiler" build "$@" --fast --no-cache --sidecar --cache-dir "$cache"
 }
 reused() { sed -n 's/^codegen units: .* \([0-9]*\) reused$/\1/p' "$1"; }
 
@@ -61,7 +61,7 @@ if [[ $(uname) == Darwin || $(uname) == Linux ]]; then
     "$output_directory/program" || [[ $? == 42 ]] || fail "the edited program failed"
     cp "$output_directory/program.o" "$output_directory/edit.o"
     ABLA_CODEGEN_CACHE=0 ABLA_CODEGEN_UNITS=8 ABLA_CODEGEN_UNITS_MINIMUM=0 \
-        "$compiler" build "$source" -o "$output_directory/program" --fast --no-cache 2> /dev/null
+        "$compiler" build "$source" -o "$output_directory/program" --fast --no-cache --sidecar 2> /dev/null
     cmp -s "$output_directory/program.o" "$output_directory/edit.o" ||
         fail "the edited program's object differs from the build without the cache"
 
@@ -70,7 +70,7 @@ if [[ $(uname) == Darwin || $(uname) == Linux ]]; then
     outer="$output_directory/outer-cache"
     outer_build() {
         "$compiler" build "$source" -o "$output_directory/configured" \
-            --fast --cache-dir "$outer"
+            --fast --sidecar --cache-dir "$outer"
     }
     ABLA_CODEGEN_UNITS=1 outer_build
     cp "$output_directory/configured.o" "$output_directory/single.o"
