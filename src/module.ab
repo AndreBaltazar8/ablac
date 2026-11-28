@@ -836,6 +836,11 @@ fun bootstrapModuleHeldParseFrozen(held: BootstrapModuleHeldParse): BootstrapMod
     if (linuxEnvironment("ABLA_ANALYSIS_FREEZE_HELD").value == "1" && !bootstrapAnalysisBudgetExpired())
         Frozen(held).get() else held
 
+/** `held`, frozen like a held parse under ABLA_ANALYSIS_FREEZE_HELD (bootstrapModuleHeldParseFrozen). */
+fun bootstrapModuleHeldPrepareFrozen(held: BootstrapModuleHeldPrepare): BootstrapModuleHeldPrepare =
+    if (linuxEnvironment("ABLA_ANALYSIS_FREEZE_HELD").value == "1" && !bootstrapAnalysisBudgetExpired())
+        Frozen(held).get() else held
+
 class BootstrapModuleSnapshot(
     val path: string,
     val source: string,
@@ -871,6 +876,20 @@ class BootstrapModuleHeldParse(
     val hostSource: string,
     val parsed: BootstrapParseResult,
     val hasLambda: bool
+)
+
+// What the editor holds of a module's prepared snapshot (bootstrapPrepareModuleSnapshot, syntax-only), across analyses
+// while its source, host source and the names its rewrite gives a prefix (bootstrapModuleRewriteKey) stay the same: the
+// rewritten source and its edits, its discovery and fingerprints, so an unchanged module is not lexed, rewritten and
+// discovered again. One per module path of the last graph, like BootstrapModuleHeldParse.
+class BootstrapModuleHeldPrepare(
+    val source: string,
+    val hostSource: string,
+    val key: string,
+    val contractOnly: bool,
+    val typesOnly: bool,
+    val rewrite: BootstrapSourceRewrite,
+    val prepared: BootstrapModuleSnapshot
 )
 
 // What sema's bootstrapEndVoidBodyAfterAssignment does to each function and method it types, ahead of time, so the
@@ -1114,6 +1133,9 @@ class BootstrapModuleState(
     // the module again (a cold analysis parsed each module twice). Dropped with the paths of heldParses.
     val discoveredParses: Map<string, BootstrapModuleHeldParse> = Map(),
     var discoveredReused: int = 0,
+    // The editor's held prepared snapshots by module path (BootstrapModuleHeldPrepare), and how many this build reused.
+    val heldPrepares: Map<string, BootstrapModuleHeldPrepare> = Map(),
+    var reusedPrepares: int = 0,
     val rawDiscoveredIn: Map<string, int> = Map(),
     var syntaxInputs: BootstrapModuleSyntaxInputs = BootstrapModuleSyntaxInputs(),
     var captureSyntaxInputs: bool = false
@@ -1134,8 +1156,42 @@ class BootstrapModuleState(
         this.refreshedParsed = 0
         this.copiedParses = 0
         this.discoveredReused = 0
+        this.reusedPrepares = 0
         this.build = this.build + 1
         return
+    }
+
+    // bootstrapPrepareModuleSnapshot; in the editor (syntax-only), held across analyses (BootstrapModuleHeldPrepare).
+    fun prepareSnapshot(
+        snapshot: BootstrapModuleSnapshot,
+        aliases: array<BootstrapModuleAlias>,
+        snapshots: array<BootstrapModuleSnapshot>,
+        shadows: array<BootstrapModuleShadow>,
+        summary: BootstrapAliasSummary,
+        typesOnly: bool
+    ): BootstrapModuleSnapshot {
+        if (!this.syntaxOnly) return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly)
+        val key = bootstrapModuleRewriteKey(snapshot, aliases, snapshots, shadows, summary)
+        if (key == "") return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly)
+        val contractOnly = summary.isContractTarget(snapshot.path)
+        val held = this.heldPrepares.get(snapshot.path)
+        if (held != null && held.source == snapshot.source && held.hostSource == snapshot.hostSource && held.key == key &&
+            held.contractOnly == contractOnly && held.typesOnly == typesOnly) {
+            this.reusedPrepares = this.reusedPrepares + 1
+            bootstrapRecordSourceRewrite(held.rewrite)
+            val kept = held.prepared
+            return BootstrapModuleSnapshot(
+                snapshot.path, kept.source, snapshot.importEdges, snapshot.importErrors, snapshot.exists, snapshot.size,
+                snapshot.revision, kept.firstFingerprint, kept.secondFingerprint, kept.discovery, snapshot.rawChunks,
+                kept.hostSource, snapshot.rawSites, snapshot.mayUseRawProvider
+            )
+        }
+        val prepared = bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly)
+        this.heldPrepares.set(snapshot.path, bootstrapModuleHeldPrepareFrozen(BootstrapModuleHeldPrepare(
+            snapshot.source, snapshot.hostSource, key, contractOnly, typesOnly, bootstrapSourceRewriteOf(snapshot.path),
+            prepared
+        )))
+        prepared
     }
 
     fun indexOf(modulePath: string): int {
@@ -3129,6 +3185,21 @@ fun bootstrapRewriteModuleSource(
 ): string {
     val names: array<string> = []
     val replacements: array<string> = []
+    val importedFrom = bootstrapModuleRewriteNames(snapshot, aliases, snapshots, shadows, summary, names, replacements)
+    bootstrapRewriteModuleNames(snapshot, aliases, snapshots, summary, names, replacements, importedFrom)
+}
+
+/** The names bootstrapRewriteModuleSource gives a prefix in `snapshot`, each with its replacement, appended to `names`
+ *  and `replacements`; returns how many of them are the module's own (those after come from what it imports). */
+fun bootstrapModuleRewriteNames(
+    snapshot: BootstrapModuleSnapshot,
+    aliases: array<BootstrapModuleAlias>,
+    snapshots: array<BootstrapModuleSnapshot>,
+    shadows: array<BootstrapModuleShadow>,
+    summary: BootstrapAliasSummary,
+    var names: array<string>,
+    var replacements: array<string>
+): int {
     val ownPrefix = summary.targetPrefix(snapshot.path)
     // Each name below carries a prefix except inside a declaration that binds
     // the name itself (a field, method, parameter or local, or a class's
@@ -3223,6 +3294,41 @@ fun bootstrapRewriteModuleSource(
             bound = bound + 1
         }
     }
+    importedFrom
+}
+
+/** What an editor that holds `snapshot`'s prepared snapshot compares (BootstrapModuleHeldPrepare): the names the rewrite
+ *  gives a prefix and their replacements, which with the module's own source decide the rewritten source; "" for a
+ *  module imported under an alias, whose rewrite reads other modules' declarations too, and is not held. */
+fun bootstrapModuleRewriteKey(
+    snapshot: BootstrapModuleSnapshot,
+    aliases: array<BootstrapModuleAlias>,
+    snapshots: array<BootstrapModuleSnapshot>,
+    shadows: array<BootstrapModuleShadow>,
+    summary: BootstrapAliasSummary
+): string {
+    var edge = summary.firstEdgeOf(snapshot.path)
+    while (edge >= 0) {
+        if (aliases[edge].importer == snapshot.path && aliases[edge].alias != "") return ""
+        edge = summary.nextEdge[edge]
+    }
+    val names: array<string> = []
+    val replacements: array<string> = []
+    val importedFrom = bootstrapModuleRewriteNames(snapshot, aliases, snapshots, shadows, summary, names, replacements)
+    "$importedFrom\n${names.join(" ")}\n${replacements.join(" ")}"
+}
+
+/** `snapshot`'s source with `names` (the first `importedFrom` its own) given their `replacements`, and its import
+ *  aliases' members their declarers' prefixes; the edits are recorded (bootstrapRecordSourceRewrite). */
+fun bootstrapRewriteModuleNames(
+    snapshot: BootstrapModuleSnapshot,
+    aliases: array<BootstrapModuleAlias>,
+    snapshots: array<BootstrapModuleSnapshot>,
+    summary: BootstrapAliasSummary,
+    names: array<string>,
+    replacements: array<string>,
+    importedFrom: int
+): string {
     val declarationBounds = if (names.size > 0) {
         bootstrapDeclarationBoundNamesIn(snapshot.source, snapshot.discovery, bootstrapModuleTokens(snapshot))
     } else []
@@ -6078,7 +6184,7 @@ class BootstrapModuleGraph(
         while (preparedIndex < this.orderedSnapshots.size) {
             if (this.state.syntaxOnly && bootstrapAnalysisBudgetExpired())
                 return BootstrapParseResult([], [], 1, 0, [], [], "")
-            val prepared = bootstrapPrepareModuleSnapshot(
+            val prepared = this.state.prepareSnapshot(
                 this.orderedSnapshots[preparedIndex],
                 this.aliases,
                 this.orderedSnapshots,
@@ -6101,6 +6207,9 @@ class BootstrapModuleGraph(
             }
             for (path in this.state.discoveredParses.keys()) {
                 if (!present.has(path)) this.state.discoveredParses.remove(path)
+            }
+            for (path in this.state.heldPrepares.keys()) {
+                if (!present.has(path)) this.state.heldPrepares.remove(path)
             }
         }
         if (this.state.captureSyntaxInputs) {

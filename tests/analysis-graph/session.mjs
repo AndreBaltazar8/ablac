@@ -1777,6 +1777,8 @@ async function heldParses(mode) {
     const afterBody = trace();
     assert.ok(afterBody.reused >= 2, JSON.stringify(afterBody));
     assert.ok(afterBody.copied >= 1, JSON.stringify(afterBody));
+    // Nor are the runtime modules whose private names the rewrite prefixes lexed and rewritten again (BootstrapModuleHeldPrepare).
+    assert.ok(afterBody.prepared >= 1, JSON.stringify(afterBody));
     assert.deepEqual(shape(b), await fresh(), 'a body edit answers as a new service does');
     // lib.ab's apply now takes a string: user.ab, unchanged, is typed against it (the lambda's v is a string now).
     fs.writeFileSync(path.join(p, 'lib.ab'), lib('string'));
