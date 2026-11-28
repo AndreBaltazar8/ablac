@@ -270,7 +270,11 @@ fun bootstrapAnalysisScalarFunction(declaration: BootstrapDeclaration, calls: bo
             members.append("$name.")
             bootstrapAnalysisScalarFields(name, record, classes, members, 0)
             for (method in record.methods) {
-                if (bootstrapAnalysisScalarMethod(record, method)) members.append("$name.${method.name}(${method.parameters.size}")
+                // A method of a string result is a sequence (`seq:p.m(0`, without arguments), not a scalar value.
+                if (bootstrapAnalysisScalarMethod(record, method)) {
+                    if (method.resultType != "string") members.append("$name.${method.name}(${method.parameters.size}")
+                    else if (method.parameters.size == 0) members.append("seq:$name.${method.name}(0")
+                }
             }
         } else return false
     }
@@ -285,11 +289,13 @@ fun bootstrapAnalysisScalarFunction(declaration: BootstrapDeclaration, calls: bo
     bootstrapAnalysisScalarExpression(declaration.expression, scalars, 0, calls, strings, members)
 }
 
-/** Whether `method` of `record` is one a checked body may call: a function of written scalar parameter and result types without
- *  defaults, type parameters or annotations, the only method of its name. The checker is given its interface with a placeholder body
- *  (bootstrapAnalysisCheckScalarBody), as for a called function of the module. */
+/** Whether `method` of `record` is one a checked body may call: a function of written scalar parameter and result types (or a `string`
+ *  result, read through its size and bytes: `p.name().size`) without defaults, type parameters or annotations, the only method of its
+ *  name. The checker is given its interface with a placeholder body (bootstrapAnalysisCheckScalarBody), as for a called function of the
+ *  module. */
 fun bootstrapAnalysisScalarMethod(record: BootstrapDeclaration, method: BootstrapDeclaration): bool {
-    if (method.kind != "fun" || !bootstrapAnalysisScalarType(method.resultType) || method.typeParameters.size != 0 ||
+    if (method.kind != "fun" || (!bootstrapAnalysisScalarType(method.resultType) && method.resultType != "string") ||
+        method.typeParameters.size != 0 ||
         method.annotations.size != 0 || method.isTrusted || method.isResource || method.isNoEscape ||
         method.externalLibrary != "" || method.generatedNamespace != "" || method.name.startsWith("__abla_") ||
         bootstrapIsOperatorDeclaration(method)) return false
@@ -962,6 +968,12 @@ fun bootstrapAnalysisScalarArray(type: string): bool =
  *  (bootstrapAnalysisStringName), or such a field of a class parameter, listed as `seq:p.x`. */
 fun bootstrapAnalysisSequence(expression: BootstrapExpression, strings: array<string>, members: array<string>): bool {
     if (bootstrapAnalysisStringName(expression, strings)) return true
+    // A class parameter's string method, called without arguments: `p.name()`.
+    if (expression.kind == "member.call" && expression.children.size == 1 && expression.children[0].kind == "identifier") {
+        val call = "seq:${expression.children[0].text}.${expression.text}(0"
+        for (member in members) if (member == call) return true
+        return false
+    }
     val path = bootstrapAnalysisMemberPath(expression)
     if (expression.kind != "member" || path == "") return false
     val field = "seq:$path"

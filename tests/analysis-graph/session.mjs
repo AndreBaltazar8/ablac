@@ -2227,11 +2227,14 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         if (locals) await edit(block('val t = left', 'val u = t + 1', 'u'), hits);
         // Back to one local: the symbols change again, so full typing.
         if (locals) await edit(block('val t: int = left', 't'), hits);
-        // Calls of its scalar methods: rechecked alone. A method of another result type: full typing.
+        // Calls of its scalar methods: rechecked alone.
         if (fields) await edit('p.total() + p.scaled(left + 1) * right', extended ? hits : ++hits);
         if (fields) await edit('p.scaled(right) - p.x', extended ? hits : ++hits);
-        if (fields) await edit('p.name().size + left', hits);
-        if (fields) await edit('p.tags.size + left', hits);
+        // A method of a string result, read through its size and bytes: rechecked alone.
+        if (fields) await edit('p.name().size + left', extended ? hits : ++hits);
+        if (fields) await edit('p.name()[0] - left', extended ? hits : ++hits);
+        // An array-of-strings field's size (after a checked body now, so rechecked alone).
+        if (fields) await edit('p.tags.size + left', extended ? hits : ++hits);
         // A global that is not a scalar: full typing. (A local that shadows a global: checked_loops, its global `i`.)
         if (globals) await edit('NAMES.size + left', hits);
         // Another module's function that takes a class of its module: the first use of box.ab changes the import uses, so full typing;
