@@ -20,9 +20,11 @@ hello): that compares the wrong things.
 | JSON parse/stringify (installed 0.2.79) | 1.51 s, 5.23 G | 3.55 s, 13.57 G | +2.04 s |
 | hello (stage 2 of 132c53bcb) | 0.40 s, 1.60 G | 1.15 s, 4.72 G | +0.75 s |
 
-The installed 0.2.79 has no prebuilt release collector (`release-collector-v1`), so its release builds compile the
-collector too; master's packaging seeds one (GA85). **To be redone on a master stage 2 with the collector seeded**, in the
-combined hold below, before any code: the numbers of this section move by the collector's share.
+Neither compiler above uses the prebuilt release collector (`release-collector-v1`, GA85): its hook is installed only
+in the static compiler (`staticLldInstall`, shim version 4 or later), and both are dynamic builds. The collector moves
+host.ab's cold paths out of the program's module, by its own measurement cold hello -5% and cold JSON -1% in
+instructions (`runtime/abla_release_collector.h`), so on the static toolchain the saving below is a few points smaller
+in absolute terms and still far above the bar. A master stage 2 repeats the table in the combined hold below.
 
 Where a release hello's instructions go (`perf record -e instructions:u` by DSO and libLLVM symbol, stage 2 of 132c53bcb):
 LLVM's IR passes 44%, the compiler itself 29%, LLVM's code generation (selection, scheduling, register allocation, MC)
@@ -69,11 +71,17 @@ release builds. A release runtime is the third instance:
 1. **The object.** The same split as the fast runtime, produced with the release profile (`inprocess-o2`, the release
    pipeline and code generation), keyed like the fast runtime with the release policy set (inline threshold, stack
    guard, background freeing, float demand) added, cached in `release-runtime-v1` and seeded by the packager
-   (`ABLA_SEED_RELEASE_RUNTIME=1`, beside the fast runtime's in `tools/package-linux-*.sh`). It includes the collector,
-   so it replaces the release collector where both would apply (one object, one identity check).
+   (`ABLA_SEED_RELEASE_RUNTIME=1`, beside the fast runtime's in `tools/package-linux-*.sh`). It sits beside the release
+   collector with a record of its own, not inside it (ablac-49): their keys change for different reasons (the program set
+   against the runtime source), so one does not invalidate the other, and each can be turned off alone when bisecting;
+   the collector's region is left out of the runtime object's split where both apply. From the fast runtime's split
+   (ablac-49): a mutable runtime global both sides would define is published and declared hidden on the program's side
+   (`bootstrapLlvmShareFastRuntimeGlobals`, `tools/test-fast-runtime-globals.sh`); everything not exported is
+   internalized; the key includes the runtime source and the tools' identity.
 2. **The inlinable copies.** When the object is built, the functions LLVM's inliner would take into a caller (after the
    object's own O2: small, or marked `alwaysinline`, such as the allocation fast path and the array and string accessors)
-   are also written as optimized bitcode (`inline.bc`, beside `runtime.o`). A program's build links `inline.bc` into its
+   are also written as optimized bitcode (`inline.bc`, beside `runtime.o`), from the same module in the same run as the
+   object, so an inlined copy and the linked body cannot differ. A program's build links `inline.bc` into its
    module as `available_externally` definitions of the object's exports: the inliner sees the same optimized bodies
    (`EliminateAvailableExternally` drops the copies after inlining, so they cost no code generation), and every call not
    inlined goes to the object. The copies are already optimized, so their own passes are cheap (the T = 40 and T = 100
@@ -106,7 +114,7 @@ is to measure in the hold).
 
 ## Next
 
-1. One combined hold (slot 4): a master stage 2, its release collector seeded, then the table above (hello and JSON,
+1. One combined hold (slot 4): a master stage 2, then the table above (hello and JSON,
    release and `--fast`) and the `opt`/`llc` split on its modules, so the bar is checked against what v0.2.80 ships.
 2. If it still clears 10% of a release hello: build the object and `inline.bc` behind `ABLA_RELEASE_RUNTIME_OBJECT` (off, then on), check
    the eight benchmarks, the server, the reproducibility of the executable with and without the cache, and the suite.
