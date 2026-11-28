@@ -43,6 +43,16 @@ rewrites. Symbol identities come from compiler declaration/scope identities,
 not cross-file spelling matches. Contract-only imports expose the projected
 public signatures, not implementation locals or private declarations.
 
+An open document the entry does not import (a scratch file, or a module before an import names it) is in the answer too, with
+no symbols or occurrences: its diagnostics are its parse errors, from a parse held while its text stays the same, so its edit
+answers in milliseconds (an edit to it changes no module of the graph, so the graph's answer is held). Its type errors need it
+typed as an entry of its own, which costs what a cold analysis of its graph does (4.2 s and 745 MB for abla-one's
+`web_live.ab`), so that is never done in the reply to an edit: the answer says `"deferred": ["outside-types"]`, and the next
+analyze with nothing changed since (an idle one) types the outside document edited last and carries its type errors. abla-lsp
+sends that analyze once its edits stop (500 ms); a client that ignores the field gets the parse errors only. One such entry is
+held, swapped in and out with the main one, and dropped when its document closes, joins the graph or another outside document
+is edited; it is skipped, and nothing deferred, when the live heap is over `ABLA_ANALYSIS_SIDE_BUDGET_MB` (default 1536).
+
 An occurrence names the declaration it means (`declarationId`) in three ways: sema records the names it looks a value up by (functions, methods,
 fields, locals, variables); a type written as text (`s: Square`, `Square(2)`, `: Shape`, `Box<Item>`) names the one class, interface, enum or
 type of that name in the program (two declarations of one name, such as two modules' private classes, are told apart by neither, so both stay

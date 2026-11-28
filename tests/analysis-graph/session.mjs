@@ -1739,6 +1739,80 @@ async function outsideDiagnostics(mode) {
     await s.close();
 }
 
+// An open document the entry does not import is typed on its own on an idle analyze (graphTypeOutside): the answer to its edit
+// says `deferred: ["outside-types"]`, and an analyze with nothing changed then carries its type errors. A client that never asks
+// again (an old one) gets its parse errors only and never pays for the typing; over the memory budget nothing is typed and
+// nothing is deferred.
+async function outsideTypes(mode) {
+    const name = `outside-types-${mode}`;
+    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    const p = fixture(name, { 'main.ab': 'import "dep.ab"\nfun main: int = answer()\n', 'dep.ab': 'fun answer: int = 42\n',
+        'other.ab': 'fun other: int = 1\n' });
+    const run = async (log, env = {}) => {
+        const s = await start(p, { mode, log, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1', ...env } });
+        const typings = () => (fs.readFileSync(path.join(p, log), 'utf8').match(/abla-analysis-side typed/g) ?? []).length;
+        return { s, typings };
+    };
+    const other = uri(path.join(p, 'other.ab'));
+    const codes = (result) => result.documents.find((d) => d.uri === other)?.diagnostics.map((x) => x.code);
+    const wrong = 'import "dep.ab"\nfun other: string = answer()\n';
+    const right = 'import "dep.ab"\nfun other: int = answer() + 1\n';
+    {
+        // A new client: it analyzes again when the answer defers.
+        const { s, typings } = await run('outside-types-new.stderr');
+        await s.analyze();
+        await s.rpc('document/open', { uri: other, version: 1, text: wrong });
+        const a = await s.analyze();
+        assert.deepEqual(a.deferred, ['outside-types']);
+        assert.deepEqual(codes(a), [], 'the reply to the edit has the parse errors only');
+        assert.equal(typings(), 0, 'the reply to the edit typed the outside document');
+        const b = await s.analyze();
+        assert.equal(b.revision, a.revision);
+        assert.equal(b.deferred, undefined);
+        assert.ok(codes(b).includes('E_SEMANTIC'), JSON.stringify(codes(b)));
+        assert.equal(typings(), 1);
+        noErrors({ documents: b.documents.filter((d) => d.uri !== other) });
+        // Again, with nothing changed: nothing is typed.
+        assert.ok(codes(await s.analyze()).includes('E_SEMANTIC'));
+        assert.equal(typings(), 1);
+        // Fixed: deferred again, then no errors.
+        await s.rpc('document/change', { uri: other, version: 2, text: right });
+        const c = await s.analyze();
+        assert.deepEqual(c.deferred, ['outside-types']);
+        assert.deepEqual(codes(c), []);
+        assert.deepEqual(codes(await s.analyze()), []);
+        assert.equal(typings(), 2);
+        await s.rpc('document/close', { uri: other });
+        const d = await s.analyze();
+        assert.equal(d.deferred, undefined);
+        assert.equal(codes(d), undefined);
+        await s.close();
+    }
+    {
+        // An old client: one analyze per edit; the outside document is never typed.
+        const { s, typings } = await run('outside-types-old.stderr');
+        await s.analyze();
+        await s.rpc('document/open', { uri: other, version: 1, text: wrong });
+        assert.deepEqual(codes(await s.analyze()), []);
+        await s.rpc('document/change', { uri: other, version: 2, text: right });
+        assert.deepEqual(codes(await s.analyze()), []);
+        assert.equal(typings(), 0);
+        await s.close();
+    }
+    {
+        // Over the budget: not typed, not deferred again.
+        const { s, typings } = await run('outside-types-budget.stderr', { ABLA_ANALYSIS_SIDE_BUDGET_MB: '1' });
+        await s.analyze();
+        await s.rpc('document/open', { uri: other, version: 1, text: wrong });
+        assert.deepEqual((await s.analyze()).deferred, ['outside-types']);
+        const b = await s.analyze();
+        assert.equal(b.deferred, undefined, 'a skipped typing is not deferred again');
+        assert.deepEqual(codes(b), []);
+        assert.equal(typings(), 0);
+        await s.close();
+    }
+}
+
 async function outsideEdits(mode) {
     const name = `outside-edits-${mode}`;
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
@@ -1896,7 +1970,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { unchanged_inputs: unchangedInputs, outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
+const tests = { unchanged_inputs: unchangedInputs, outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

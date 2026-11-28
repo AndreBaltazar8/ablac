@@ -32,6 +32,8 @@ import "import_edits.ab"
 // Every request replaces overlays and begins a new acquisition generation.
 var bootstrapAnalysisGraphActiveEntry = ""
 var bootstrapAnalysisGraphModules: BootstrapModuleState = bootstrapModuleState()
+// The side entry's modules while the main entry's are in (graphSwapSide).
+var bootstrapAnalysisGraphSideModules: BootstrapModuleState? = null
 
 /** What the service keeps between analyses, per byte of the project's source (the module parses, symbols and snapshots: 541 MB for the
  *  compiler's own 6.8 MB, measured as the bytes a collection marks at the start of an edit). A collection marks all of it, so the
@@ -172,6 +174,7 @@ fun bootstrapAnalysisGraphEntry(value: string): string {
 }
 
 fun BootstrapAnalysisService.graphEntry(): string {
+    if (this.graphEntryOverride != "") return this.graphEntryOverride
     val candidates = if (this.graphEntries.size > 0) this.graphEntries else this.roots
     if (candidates.size > 1) return ""
     if (candidates.size == 1) {
@@ -732,6 +735,135 @@ fun BootstrapAnalysisService.graphGenerationUris(revision: string): array<string
     uris
 }
 
+/** A new copy of `inputs`, to keep in another field (graphSwapSide). */
+fun bootstrapAnalysisReplayInputsCopy(held: BootstrapAnalysisReplayInputs): BootstrapAnalysisReplayInputs {
+    val syntax = held.syntax.copy()
+    BootstrapAnalysisReplayInputs(syntax, bootstrapModuleCopyStrings(held.metadata),
+        bootstrapModuleCopyStrings(held.syntaxImportUses), bootstrapModuleCopyStrings(held.checkedImportUses))
+}
+
+/** Swaps what a load leaves of the main entry with what it left of the side one (graphTypeOutside): the entry and its modules,
+ *  the held answer, replay inputs, generations, observed inputs and load key. Twice is the identity; the first time the side
+ *  starts with new modules. */
+fun BootstrapAnalysisService.graphSwapSide(): void {
+    val entry = bootstrapAnalysisGraphActiveEntry
+    bootstrapAnalysisGraphActiveEntry = this.graphSideEntry
+    this.graphSideEntry = entry
+    val modules = bootstrapAnalysisGraphModules
+    val sideModules = bootstrapAnalysisGraphSideModules
+    if (sideModules != null) bootstrapAnalysisGraphModules = sideModules
+    else bootstrapAnalysisGraphModules = bootstrapModuleState()
+    bootstrapAnalysisGraphSideModules = modules
+    val keptGenerations: array<BootstrapAnalysisGraphGeneration> = []
+    for (value in this.graphGenerations) keptGenerations.append(value)
+    this.graphGenerations.truncate(0)
+    for (value in this.graphSideGenerations) this.graphGenerations.append(value)
+    this.graphSideGenerations.truncate(0)
+    for (value in keptGenerations) this.graphSideGenerations.append(value)
+    val keptPaths: array<string> = []
+    for (value in this.graphInputPaths) keptPaths.append(value)
+    this.graphInputPaths.truncate(0)
+    for (value in this.graphSideInputPaths) this.graphInputPaths.append(value)
+    this.graphSideInputPaths.truncate(0)
+    for (value in keptPaths) this.graphSideInputPaths.append(value)
+    val keptValues: array<string> = []
+    for (value in this.graphInputValues) keptValues.append(value)
+    this.graphInputValues.truncate(0)
+    for (value in this.graphSideInputValues) this.graphInputValues.append(value)
+    this.graphSideInputValues.truncate(0)
+    for (value in keptValues) this.graphSideInputValues.append(value)
+    val keptEdits: array<string> = []
+    for (value in this.overlayEdits) keptEdits.append(value)
+    this.overlayEdits.truncate(0)
+    for (value in this.graphSideOverlayEdits) this.overlayEdits.append(value)
+    this.graphSideOverlayEdits.truncate(0)
+    for (value in keptEdits) this.graphSideOverlayEdits.append(value)
+    val index = this.graphQueryIndex
+    this.graphQueryIndex = this.graphSideQueryIndex
+    this.graphSideQueryIndex = index
+    val indexRevision = this.graphIndexRevision
+    this.graphIndexRevision = this.graphSideIndexRevision
+    this.graphSideIndexRevision = indexRevision
+    val editsFrom = this.overlayEditsFrom
+    this.overlayEditsFrom = this.graphSideOverlayEditsFrom
+    this.graphSideOverlayEditsFrom = editsFrom
+    val references = this.graphReferences
+    this.graphReferences = this.graphSideReferences
+    this.graphSideReferences = references
+    val referencesRevision = this.graphReferencesRevision
+    this.graphReferencesRevision = this.graphSideReferencesRevision
+    this.graphSideReferencesRevision = referencesRevision
+    val parsed = this.graphParsed
+    this.graphParsed = this.graphSideParsed
+    this.graphSideParsed = parsed
+    val mainReplay = this.graphReplayInputs
+    val mainCopy = if (mainReplay != null) bootstrapAnalysisReplayInputsCopy(mainReplay) else null
+    val sideReplay = this.graphSideReplayInputs
+    this.graphReplayInputs = if (sideReplay != null) bootstrapAnalysisReplayInputsCopy(sideReplay) else null
+    this.graphSideReplayInputs = mainCopy
+    val loadKey = this.graphLoadKey
+    this.graphLoadKey = this.graphSideLoadKey
+    this.graphSideLoadKey = loadKey
+}
+
+/** Drops the side entry (its document closed, joined the graph or gave its place to another): what it held goes. */
+fun BootstrapAnalysisService.graphDropSide(): void {
+    this.graphSideEntry = ""
+    bootstrapAnalysisGraphSideModules = null
+    this.graphSideGenerations.truncate(0)
+    this.graphSideInputPaths.truncate(0)
+    this.graphSideInputValues.truncate(0)
+    this.graphSideOverlayEdits.truncate(0)
+    this.graphSideQueryIndex = null
+    this.graphSideIndexRevision = -1
+    this.graphSideOverlayEditsFrom = -1
+    this.graphSideReferences = Map()
+    this.graphSideReferencesRevision = -1
+    this.graphSideParsed = Map()
+    this.graphSideReplayInputs = null
+    this.graphSideLoadKey = null
+    this.graphSidePath = ""
+    this.graphSideText = ""
+    this.graphSideDiagnostics = null
+}
+
+/** Types the outside document graphSidePath as its own entry, between the main entry's analyses: its diagnostics, with its
+ *  type errors (graphSideDiagnostics), for graphSideText. One side entry is held, swapped out like the main one. */
+fun BootstrapAnalysisService.graphTypeOutside(): void {
+    val path = this.graphSidePath
+    var text = ""
+    for (document in this.overlays) {
+        if (document.active && bootstrapAnalysisGraphPath(document.path) == path) text = document.text
+    }
+    if (path == "" || text == this.graphSideText) return
+    this.graphSideText = text
+    this.graphSideDiagnostics = null
+    val before = memoryLiveBytes()
+    if (before > bootstrapAnalysisSideBudget()) {
+        if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
+            linuxPrintStandardError("abla-analysis-side skipped: live ${before / 1048576} MB is over the budget\n")
+        }
+        return
+    }
+    val started = linuxMonotonicMilliseconds()
+    this.graphSwapSide()
+    this.graphEntryOverride = path
+    val answer = this.graphSnapshotRun()
+    this.graphEntryOverride = ""
+    this.graphSwapSide()
+    val uri = bootstrapAnalysisGraphUri(path)
+    val documents = answer.get("documents")
+    if (answer.has("entry") && documents.isArray()) {
+        for (document in documents.values) {
+            if (document.getString("uri") == uri) this.graphSideDiagnostics = document.get("diagnostics")
+        }
+    }
+    if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
+        val after = memoryLiveBytes()
+        linuxPrintStandardError("abla-analysis-side typed ${linuxMonotonicMilliseconds() - started} ms live ${before / 1048576} -> ${after / 1048576} MB\n")
+    }
+}
+
 // An open document the entry does not import (abla-lsp analyses the project's entry, so a scratch file or a module not
 // imported yet is one): the answers carry it with its parse errors, from a parse of its text that is held while the text
 // stays the same. It has no symbols or occurrences: nothing types it.
@@ -762,17 +894,33 @@ fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
         if (present.has(path)) continue
         present.set(path, true)
         val held = this.graphOutside.get(path)
+        // The outside document edited last is the one typed on its own (graphTypeOutside).
+        if ((held == null || held.text != document.text) && this.graphSidePath != path) {
+            // Another document takes the side entry's place: what was held for the last one goes.
+            this.graphDropSide()
+            this.graphSidePath = path
+        }
         val outside = if (held != null && held.text == document.text) held else {
             val diagnostics = bootstrapAnalysisOutsideDiagnostics(path, document.text)
             BootstrapAnalysisOutsideDocument(document.text, diagnostics,
                 "${bootstrapAnalysisGraphHash(document.text)}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}")
         }
         kept.set(path, outside)
+        val typed = this.graphSideDiagnostics
+        val typedNow = path == this.graphSidePath && this.graphSideText == document.text && typed != null
+        val diagnostics = if (typed != null && typedNow) typed else outside.diagnostics
         val uri = bootstrapAnalysisGraphUri(path)
-        fingerprints.set(uri, "outside|${document.version}|${outside.fingerprint}")
+        fingerprints.set(uri, if (typedNow) "typed|${document.version}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}"
+            else "outside|${document.version}|${outside.fingerprint}")
         added.append(bootstrapAnalysisGraphDocumentJson(uri, document.version, document.text, jsonArray([]), jsonArray([]),
-            outside.diagnostics))
+            diagnostics))
     }
+    // The side entry goes with its document (closed, or now a module of the graph).
+    if (this.graphSidePath != "" && !kept.has(this.graphSidePath)) {
+        this.graphDropSide()
+    }
+    val target = kept.get(this.graphSidePath)
+    val sideStale = target != null && this.graphSideText != target.text
     // The ones that closed or joined the graph leave the generation too.
     val gone: Map<string, bool> = Map()
     for (path in this.graphOutside.keys()) {
@@ -780,6 +928,10 @@ fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
     }
     this.graphOutside = kept
     if (added.size == 0 && gone.keys().size == 0) return snapshot
+    // Its type errors come on an idle analyze, which the answer asks for (see graphTypeOutside).
+    val keys: array<string> = []
+    for (key in snapshot.keys) keys.append(key)
+    if (sideStale) keys.append("deferred")
     val revision = snapshot.getString("revision")
     if (this.graphStableIds) {
         for (generation in this.graphGenerations) {
@@ -809,7 +961,8 @@ fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
     for (position in 0 until snapshot.keys.size) {
         values.append(if (snapshot.keys[position] == "documents") jsonArray(documents) else snapshot.values[position])
     }
-    jsonObject(snapshot.keys, values)
+    if (sideStale) values.append(jsonArray([jsonString("outside-types")]))
+    jsonObject(keys, values)
 }
 
 fun BootstrapAnalysisService.graphModeName(): string = if (this.graphStableIds) "graph-v2" else "graph-v1"
