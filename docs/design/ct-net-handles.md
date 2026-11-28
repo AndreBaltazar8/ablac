@@ -42,10 +42,13 @@ handle impossible to write by hand in either.
 
 ### 1. A handle type issued by the API
 
-```abla
+```abla fragment
 /** A socket or poller the host API opened. Only the opening functions make one. */
 @__abla_trusted_only("warn 0.2.81: a HostSocket comes from ablaHostNetConnect, Listen, Accept, UdpBind or PollerCreate")
-class HostSocket(private val descriptor: int)
+class HostSocket(val descriptor: int) {
+    /** Whether the open that made it succeeded. */
+    fun ok(): bool = descriptor >= 0
+}
 ```
 
 Every `ablaHostNet*` that takes or returns a descriptor takes or returns a `HostSocket` (a failed open returns one
