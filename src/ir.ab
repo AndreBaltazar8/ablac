@@ -4103,10 +4103,10 @@ fun bootstrapCollectValueReads(
     source: string,
     shadowed: BootstrapStringSet
 ): void {
-    if (expression.kind == "identifier" &&
-        !bootstrapNamesLocal(shadowed, source, expression)) {
+    if (expression.kind == "identifier") {
+        // (The local check builds a key: asked only for a name that is a value.)
         val value = valueDeclarations.find(expression.text)
-        if (value >= 0) reads.append(value)
+        if (value >= 0 && !bootstrapNamesLocal(shadowed, source, expression)) reads.append(value)
     }
     var child = 0
     while (child < expression.children.size) {
@@ -4141,55 +4141,52 @@ fun bootstrapCollectSourceReachability(
     source: string,
     shadowed: BootstrapStringSet
 ): void {
-    val local = (expression.kind == "call" || expression.kind == "identifier" ||
-        expression.kind == "assign") &&
-        bootstrapNamesLocal(shadowed, source, expression)
-    if (expression.kind == "call" && !local) {
+    // Whether a call, identifier or assignment names a local (bootstrapNamesLocal) builds a key per occurrence: it is
+    // asked only when the name finds something to mark, the only case where the answer matters.
+    if (expression.kind == "call") {
         val calledFunction = functionDeclarations.find(expression.text)
-        bootstrapMarkSourceDeclaration(reachable, pending, calledFunction)
         // A call of a global that holds a function (`val maker = makeLeaf`,
         // then `maker()`) reads that global, as naming it does.
-        if (calledFunction < 0) {
-            bootstrapMarkSourceDeclaration(
-                reachable,
-                pending,
-                valueDeclarations.find(expression.text)
-            )
-        }
+        val calledValue = if (calledFunction < 0)
+            valueDeclarations.find(expression.text) else -1
         // An exported ABI name is a root by definition. An internal alias is
         // only metadata for a declaration that is already reachable; rooting
         // it here would retain every reconstructed implementation merely
         // because the source gives it an assembler-visible local name.
-        if ((expression.text == "exportFunction" ||
+        val exported = (expression.text == "exportFunction" ||
              expression.text == "exportCheckedFunction" ||
              expression.text == "requiredInternalFunction") &&
             expression.children.size > 0 &&
-            expression.children[0].kind == "string") {
-            bootstrapMarkSourceDeclaration(
-                reachable,
-                pending,
-                functionDeclarations.find(expression.children[0].text)
-            )
-        }
+            expression.children[0].kind == "string"
         val constructed = typeDeclarations.find(expression.text)
-        if (constructed >= 0 &&
-            declarations[constructed].kind == "class") {
-            bootstrapMarkSourceDeclaration(
-                reachable, pending, constructed
-            )
+        val constructedClass = constructed >= 0 &&
+            declarations[constructed].kind == "class"
+        if ((calledFunction >= 0 || calledValue >= 0 || exported || constructedClass) &&
+            !bootstrapNamesLocal(shadowed, source, expression)) {
+            bootstrapMarkSourceDeclaration(reachable, pending, calledFunction)
+            bootstrapMarkSourceDeclaration(reachable, pending, calledValue)
+            if (exported) {
+                bootstrapMarkSourceDeclaration(
+                    reachable,
+                    pending,
+                    functionDeclarations.find(expression.children[0].text)
+                )
+            }
+            if (constructedClass) {
+                bootstrapMarkSourceDeclaration(
+                    reachable, pending, constructed
+                )
+            }
         }
     }
-    if (expression.kind == "identifier" && !local) {
-        bootstrapMarkSourceDeclaration(
-            reachable,
-            pending,
-            functionDeclarations.find(expression.text)
-        )
-        bootstrapMarkSourceDeclaration(
-            reachable,
-            pending,
-            valueDeclarations.find(expression.text)
-        )
+    if (expression.kind == "identifier") {
+        val namedFunction = functionDeclarations.find(expression.text)
+        val namedValue = valueDeclarations.find(expression.text)
+        if ((namedFunction >= 0 || namedValue >= 0) &&
+            !bootstrapNamesLocal(shadowed, source, expression)) {
+            bootstrapMarkSourceDeclaration(reachable, pending, namedFunction)
+            bootstrapMarkSourceDeclaration(reachable, pending, namedValue)
+        }
     }
     if (expression.kind == "member.call" &&
         (expression.text == "findFunction" ||
@@ -4208,12 +4205,11 @@ fun bootstrapCollectSourceReachability(
             argument = argument + 1
         }
     }
-    if (expression.kind == "assign" && !local) {
-        bootstrapMarkSourceDeclaration(
-            reachable,
-            pending,
-            valueDeclarations.find(expression.text)
-        )
+    if (expression.kind == "assign") {
+        val assigned = valueDeclarations.find(expression.text)
+        if (assigned >= 0 && !bootstrapNamesLocal(shadowed, source, expression)) {
+            bootstrapMarkSourceDeclaration(reachable, pending, assigned)
+        }
     }
     var child = 0
     while (child < expression.children.size) {
