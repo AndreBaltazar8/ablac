@@ -3424,53 +3424,63 @@ fun bootstrapIrWithoutDeadValues(
     for (instruction in instructions) bootstrapIrCountUses(uses, instruction, 1)
     if (result >= 0) uses[result] = uses[result] + 1
     val removed = filledArray(instructions.size, false)
+    // What each instruction is, asked once (the rounds below repeated these string tests until nothing changed):
+    // a value nothing may read (a constant or a local load), and a join temporary's read or its zero or set.
+    val valueOnly = filledArray(instructions.size, false)
+    val joinRead = filledArray(instructions.size, false)
+    val joinWrite = filledArray(instructions.size, false)
+    var joins = false
+    var index = 0
+    while (index < instructions.size) {
+        val instruction = instructions[index]
+        valueOnly[index] = instruction.result >= 0 &&
+            (instruction.opcode == "local.load" || instruction.opcode == "parameter.load" ||
+             bootstrapIrNamePrefix(instruction.opcode, "const."))
+        if (bootstrapIrJoinTemporary(instruction.text)) {
+            val write = instruction.opcode == "local.set" || bootstrapIrNamePrefix(instruction.opcode, "local.zero")
+            joinRead[index] = !write
+            joinWrite[index] = write
+            joins = true
+        }
+        index = index + 1
+    }
     var count = 0
     var changed = true
     while (changed) {
         changed = false
-        var index = instructions.size - 1
+        index = instructions.size - 1
         while (index >= 0) {
-            val instruction = instructions[index]
-            if (!removed[index] && instruction.result >= 0 && uses[instruction.result] == 0 &&
-                (instruction.opcode == "local.load" || instruction.opcode == "parameter.load" ||
-                 bootstrapIrNamePrefix(instruction.opcode, "const."))) {
+            if (!removed[index] && valueOnly[index] && uses[instructions[index].result] == 0) {
                 removed[index] = true
                 count = count + 1
-                bootstrapIrCountUses(uses, instruction, -1)
+                bootstrapIrCountUses(uses, instructions[index], -1)
                 changed = true
             }
             index = index - 1
         }
         // A join temporary nothing reads any more: its zero and its sets go.
-        val read: Map<string, bool> = Map()
-        index = 0
-        while (index < instructions.size) {
-            val instruction = instructions[index]
-            if (!removed[index] && bootstrapIrJoinTemporary(instruction.text) &&
-                instruction.opcode != "local.set" &&
-                !bootstrapIrNamePrefix(instruction.opcode, "local.zero")) {
-                read.set(instruction.text, true)
+        if (joins) {
+            val read: Map<string, bool> = Map()
+            index = 0
+            while (index < instructions.size) {
+                if (!removed[index] && joinRead[index]) read.set(instructions[index].text, true)
+                index = index + 1
             }
-            index = index + 1
-        }
-        index = 0
-        while (index < instructions.size) {
-            val instruction = instructions[index]
-            if (!removed[index] && bootstrapIrJoinTemporary(instruction.text) &&
-                read.get(instruction.text) == null &&
-                (instruction.opcode == "local.set" ||
-                 bootstrapIrNamePrefix(instruction.opcode, "local.zero"))) {
-                removed[index] = true
-                count = count + 1
-                bootstrapIrCountUses(uses, instruction, -1)
-                changed = true
+            index = 0
+            while (index < instructions.size) {
+                if (!removed[index] && joinWrite[index] && read.get(instructions[index].text) == null) {
+                    removed[index] = true
+                    count = count + 1
+                    bootstrapIrCountUses(uses, instructions[index], -1)
+                    changed = true
+                }
+                index = index + 1
             }
-            index = index + 1
         }
     }
     val kept: array<BootstrapInstruction> = []
     if (count == 0) return kept
-    var index = 0
+    index = 0
     while (index < instructions.size) {
         if (!removed[index]) kept.append(instructions[index])
         index = index + 1
