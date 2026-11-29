@@ -1,0 +1,83 @@
+// Every read of a delegated local goes through getValue and every write through setValue, whatever the form: `.size`
+// (array, string, map), an index read and write, a field read and write on a class value, a method call, an argument,
+// a template, a loop, a lambda, a generator, a comparison and a compound assignment. Until the fix a `.size`, an index
+// or a field read on one used the delegate object itself as the value (its size a pointer, its fields the delegate's
+// own). delegatedLocalReads() is 42 when every form is right, else the number of the first wrong one. This program
+// runs it natively and under `#` (parity, and tools/test-delegated-properties.sh), and
+// tests/cases/delegated-locals/wasm.ab in a WebAssembly module.
+class Words(var value: array<string>) {
+    fun getValue(): array<string> = this.value
+    fun setValue(value: array<string>): void {
+        this.value = value
+        return
+    }
+}
+
+class Text(var value: string) {
+    fun getValue(): string = this.value
+    fun setValue(value: string): void {
+        this.value = value
+        return
+    }
+}
+
+class Counts(var value: Map<string, int>) {
+    fun getValue(): Map<string, int> = this.value
+}
+
+class Point(var x: int, var y: int)
+
+class Pointed(var value: Point) {
+    fun getValue(): Point = this.value
+}
+
+fun array<string>.second(): string = this[1]
+
+fun count(items: array<string>): int = items.size
+
+// A generator keeps its delegated locals in slots of its own.
+fun yieldedSizes(): Generator<int> = generator {
+    val words: array<string> by Words(["x", "y", "z"])
+    yield words.size
+    yield words[2].size
+}
+
+fun delegatedLocalReads(): int {
+    val words: array<string> by Words(["x", "y", "z"])
+    if (words.size != 3) return 1
+    if (words[1] != "y") return 2
+    if (words.second() != "y") return 3
+    if (count(words) != 3) return 4
+    var joined = ""
+    for (word in words) joined = joined + word
+    if (joined != "xyz") return 5
+    val sizeOf = { words.size }
+    if (sizeOf() != 3) return 6
+    words[0] = "w"
+    if (words[0] != "w" || (^words).value[0] != "w") return 7
+
+    var text: string by Text("hello")
+    if (text.size != 5) return 8
+    if ("<$text>" != "<hello>") return 9
+    text += "!"
+    if (text != "hello!" || text.size != 6) return 10
+
+    val counts: Map<string, int> by Counts(Map())
+    counts.set("a", 1)
+    if (counts.size != 1 || (counts.get("a") ?? 0) != 1) return 11
+
+    val point: Point by Pointed(Point(3, 4))
+    if (point.x != 3 || point.y != 4) return 12
+    point.x = 7
+    if ((^point).value.x != 7 || point.x != 7) return 13
+
+    var replaced: array<string> by Words([])
+    replaced = ["a" + "b"]
+    if (replaced.size != 1 || replaced[0] != "ab") return 14
+    var yielded = 0
+    for (size in yieldedSizes()) yielded = yielded * 10 + size
+    if (yielded != 31) return 15
+    42
+}
+
+fun main: int = delegatedLocalReads()

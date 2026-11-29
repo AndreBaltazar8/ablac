@@ -96,5 +96,39 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
     index=$((index + 1))
 done
 
+
+# A delegated local reads through getValue and writes through setValue in every form (tests/cases/modules/
+# delegated-local-reads.ab: `.size`, an index, a field, a method, an argument, a template, a loop, a lambda...):
+# natively, under `#` in both compile-time tiers, and in a WebAssembly module (tests/cases/delegated-locals). Each
+# answers 42, or the number of the first wrong form.
+for mode in interp jit; do
+    # The program as it is, and its check evaluated under `#` (the same file with `#` before the call).
+    sed 's/^fun main: int = delegatedLocalReads()$/fun main: int = #delegatedLocalReads()/' \
+        "$project_root/tests/cases/modules/delegated-local-reads.ab" > "$output_directory/compile-time.ab"
+    grep -F '#delegatedLocalReads()' "$output_directory/compile-time.ab" > /dev/null
+    for program in "$project_root/tests/cases/modules/delegated-local-reads.ab" "$output_directory/compile-time.ab"; do
+        name=$(basename "$program" .ab)
+        ABLA_COMPILE_EVAL=$mode "$compiler" build "$program" \
+            -o "$output_directory/$name-$mode" --no-cache
+        set +e
+        "$project_root/tools/run-limited.sh" "$output_directory/$name-$mode"
+        status=$?
+        set -e
+        if [[ $status -ne 42 ]]; then
+            printf 'delegated locals, %s (%s): form %s is wrong (42 when all are right)\n' "$name" "$mode" "$status" >&2
+            exit 1
+        fi
+    done
+done
+mkdir -p "$project_root/build/delegated-locals"
+rm -f "$project_root/build/delegated-locals/locals.wasm"
+wasm_compiler=$compiler
+[[ $wasm_compiler == /* ]] || wasm_compiler="$PWD/$wasm_compiler"
+(cd "$project_root/tests/cases/delegated-locals" && "$wasm_compiler" build build.ab \
+    -o "$output_directory/locals-wasm-build" --no-cache)
+"$output_directory/locals-wasm-build"
+node --disable-wasm-trap-handler "$project_root/tests/cases/delegated-locals/run.mjs" \
+    "$project_root/build/delegated-locals/locals.wasm"
 printf '%s\n' \
-    'delegated properties: reads, assignments, projection, replacement, construction, resources, compile time and diagnostics passed'
+    'delegated properties: reads, assignments, projection, replacement, construction, resources, compile time and' \
+    'diagnostics passed; delegated locals in every form, compile-time tier and WebAssembly'

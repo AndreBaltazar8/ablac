@@ -7808,15 +7808,24 @@ class BootstrapLowerer(
         } else this.emitMany("call", operands, "${owner}_$method")
     }
 
+    /** The place a delegated local's storage is (it holds the delegate): `^name`'s, which lowerPlacePath gives the
+     *  local itself no longer (its value is getValue's). "" for a global. */
+    fun lowerDelegateStoragePlace(name: string): string =
+        if (this.isLocal(name) || this.isParameter(name)) this.storageFor(name) else ""
+
     fun lowerPlacePath(expression: BootstrapExpression): string {
         var result = ""
         if (expression.kind == "delegate.project" &&
             expression.children.size == 1) {
-            result = this.lowerPlacePath(expression.children[0])
+            // `^name`: the delegate, which a delegated local's storage holds.
+            val binding = expression.children[0]
+            result = if (binding.kind == "identifier") this.lowerDelegateStoragePlace(binding.text)
+                else this.lowerPlacePath(binding)
         }
+        // A delegated local itself is no place: its value is getValue's, not what its storage holds.
         if (expression.kind == "identifier" &&
             (this.isLocal(expression.text) ||
-             this.isParameter(expression.text))) {
+             this.isParameter(expression.text)) && !this.lowerNameIsDelegated(expression.text)) {
             result = this.storageFor(expression.text)
         }
         if (expression.kind == "member" &&
@@ -8091,7 +8100,9 @@ class BootstrapLowerer(
         var result = -1
         if (expression.kind == "identifier" &&
             (this.isLocal(expression.text) ||
-             this.isParameter(expression.text))) {
+             this.isParameter(expression.text)) &&
+            // (A delegated local reads through getValue: lowerExpression, below.)
+            !this.lowerNameIsDelegated(expression.text)) {
             result = this.emit(
                 "place.root",
                 -1,
@@ -11445,7 +11456,7 @@ fun bootstrapLowerLocal(
                 lowerer.lowerNameIsDelegated(
                     expression.children[0].text
                 )) {
-                lowerer.lowerPlacePath(expression.children[0])
+                lowerer.lowerDelegateStoragePlace(expression.children[0].text)
             } else lowerer.lowerBorrowSource(expression.children[0])
             if (source == "" && !managedAlias &&
                 (lowerer.lowerBorrowsFromNewValue(expression.children[0]) ||
@@ -11642,7 +11653,7 @@ fun bootstrapLowerDelegateAssign(
         }
         lowerer.emit("global.assign", value, -1, name)
     } else lowerer.errors = lowerer.errors + 1
-    val place = lowerer.lowerPlacePath(expression.children[0])
+    val place = lowerer.lowerDelegateStoragePlace(name)
     if (place != "") {
         lowerer.emitControl("place.set", -1, -1, -1, place)
     }
