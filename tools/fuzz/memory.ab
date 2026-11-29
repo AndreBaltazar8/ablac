@@ -1,4 +1,4 @@
-// Runs for the region_poison campaign: program output and compiler messages are compared in memory.
+// Runs for the region_poison and region_stores campaigns: program output and compiler messages are compared in memory.
 // A fault has the case's number, exit statuses, match or MISMATCH, and lengths; its seed makes the program again.
 import "abla/text"
 import "abla/fs"
@@ -40,6 +40,45 @@ fun fuzzMemoryCompile(runner: FuzzRunner, compiler: string, arguments: array<str
     if (result.status == 1) result else LinuxProcessResult(result.status, "")
 }
 
+fun fuzzMemoryBuild(runner: FuzzRunner, arguments: array<string>): LinuxProcessResult =
+    fuzzMemoryCompile(runner, runner.compiler, arguments)
+
 /** The fault of a build whose status is neither 0 nor 1: "" for those. */
 fun fuzzMemoryStatusFault(what: string, status: int): string =
     if (status == 0 || status == 1) "" else "$what: the compiler's status is $status"
+
+/** A mode of a program: the compiler's status and messages, and, when it built, the run's status and output. */
+class FuzzMemoryMode(val mode: string, val buildStatus: int, val errors: string, val status: int, val output: string)
+
+/** `source` built and run in the four modes of `FuzzRunner.modesOf` (fast, release, wasm, wasm-dev), in memory. */
+fun fuzzMemoryModes(runner: FuzzRunner, source: string, directory: string): array<FuzzMemoryMode> {
+    val modes: array<FuzzMemoryMode> = []
+    for (mode in ["fast", "release"]) {
+        val arguments = [source, "-o", "$directory/$mode", "--no-cache"]
+        if (mode == "fast") arguments.append("--fast")
+        val build = fuzzMemoryBuild(runner, arguments)
+        val run = if (build.status == 0) fuzzMemoryCapture(runner, ["$directory/$mode"], "2>/dev/null", false)
+            else LinuxProcessResult(-1, "")
+        modes.append(FuzzMemoryMode(mode, build.status, build.output, run.status, run.output))
+    }
+    val driver = fuzzWasmDriver(runner, source, directory)
+    val build = fuzzMemoryBuild(runner, [driver, "-o", "$directory/wasm-driver", "--fast", "--no-cache"])
+    for (mode in ["wasm", "wasm-dev"]) {
+        val file = if (mode == "wasm") "$directory/w.wasm" else "$directory/w-dev.wasm"
+        val status = if (build.status == 0 && !Path(file).exists()) -1 else build.status
+        val run = if (status == 0) fuzzMemoryCapture(runner, ["node", "${runner.root}/tools/fuzz/wasm-run.mjs", file],
+            "2>/dev/null", false) else LinuxProcessResult(-1, "")
+        modes.append(FuzzMemoryMode(mode, status, build.output, run.status, run.output))
+    }
+    modes
+}
+
+/** Why a campaign that keeps its runs in memory cannot take the extra axes of `modesOf` (they write files): "" when none is set. */
+fun fuzzMemoryAxes(runner: FuzzRunner): string {
+    for (name in ["ABLA_FUZZ_OTHER_COMPILER", "ABLA_FUZZ_PRUNE", "ABLA_FUZZ_BUILD_PATHS"]) {
+        val value = linuxEnvironment(name)
+        if (value.found && value.value != "" && value.value != "0") return name
+    }
+    if (runner.wasiRunner != "") return "ABLA_FUZZ_WASI"
+    if (runner.riscv64Runner != "") "ABLA_FUZZ_RISCV64" else ""
+}

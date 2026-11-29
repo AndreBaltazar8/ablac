@@ -18,6 +18,8 @@ import "./prng.ab"
 import "./modes.ab"
 import "./verdict.ab"
 import "./stores.ab"
+import "./memory.ab"
+import "./record.ab"
 
 /** How the fresh object comes to hold the linked array: `array` links take an array, `keeper` links a Keeper. */
 val FUZZ_RS_ARRAY_LINKS: array<string> = ["field", "adopt", "extension-adopt", "helper", "constructor", "nested-field",
@@ -325,6 +327,8 @@ fun fuzzRsName(item: FuzzRsCase): string = "${item.link}/${item.store}"
 /** One seed: `count` escapes, and as many controls and reads in one program. "" when every escape is refused by a
  *  diagnostic in its lines and every control builds and prints its sizes in all four modes. */
 fun fuzzRunRegionStores(runner: FuzzRunner, seed: int, count: int, keep: bool): string {
+    val axis = fuzzMemoryAxes(runner)
+    if (axis != "") return "region stores seed $seed: $axis is not supported here (its runs write files)"
     val r = prngSeeded(seed)
     val directory = "build/fuzz-abla/region-stores-$seed"
     Path("${runner.root}/$directory").createDirectories()
@@ -340,37 +344,30 @@ fun fuzzRunRegionStores(runner: FuzzRunner, seed: int, count: int, keep: bool): 
     val together = "$directory/escapes"
     Path("${runner.root}/$together").createDirectories()
     Path("${runner.root}/$together/program.ab").writeText(merged.text)
-    val job = fuzzNativeJob(runner, "${runner.root}/$together/program.ab", "${runner.root}/$together/fast", true, "")
-    runner.runJobs([job])
-    val errors = fuzzReadText("${runner.root}/$together/fast.build.err")
+    // (a merged build that is not a refusal counts no case as refused: each is then built alone)
+    val mergedBuild = fuzzMemoryBuild(runner, ["${runner.root}/$together/program.ab", "-o", "${runner.root}/$together/fast",
+        "--no-cache", "--fast"])
+    val errors = mergedBuild.output
+    val mergedFault = fuzzMemoryStatusFault("escapes together", mergedBuild.status)
+    if (mergedFault != "") faults.append(mergedFault)
     val alone: array<int> = []
     for (index in 0 until escapes.size) {
         if (!fuzzRsRefusedAt(errors, "program.ab", merged.first[index], merged.last[index])) alone.append(index)
     }
-    if (alone.size > 0) {
-        val jobs: array<FuzzJob> = []
-        val programs: array<FuzzRsProgram> = []
-        for (index in alone) {
-            val relative = "$directory/escape$index"
-            Path("${runner.root}/$relative").createDirectories()
-            val single = fuzzRsProgram([escapes[index]])
-            programs.append(single)
-            Path("${runner.root}/$relative/program.ab").writeText(single.text)
-            jobs.append(fuzzNativeJob(runner, "${runner.root}/$relative/program.ab", "${runner.root}/$relative/fast", true, ""))
-        }
-        runner.runJobs(jobs)
-        for (at in 0 until alone.size) {
-            val index = alone[at]
-            val relative = "$directory/escape$index"
-            val result = fuzzNativeResult("fast", jobs[at], "${runner.root}/$relative/fast")
-            val known = if (fuzzRsHas(FUZZ_RS_KNOWN, escapes[index].link)) " (X8 form)"
-                else if (escapes[index].link.startsWith("factory-")) " (factory form)" else " (new form)"
-            val name = fuzzRsName(escapes[index])
-            if (result.built) {
-                faults.append("escape $name$known accepted, printed ${fuzzQuote(result.output)} (status ${result.status}), $relative")
-            } else if (!fuzzRsRefusedAt(fuzzReadText("${runner.root}/$relative/fast.build.err"), "program.ab", programs[at].first[0], programs[at].last[0])) {
-                faults.append("escape $name refused by no diagnostic in its lines: ${textJoin(result.errors, " | ")}, $relative")
-            }
+    for (index in alone) {
+        val relative = "$directory/escape$index"
+        Path("${runner.root}/$relative").createDirectories()
+        val single = fuzzRsProgram([escapes[index]])
+        Path("${runner.root}/$relative/program.ab").writeText(single.text)
+        // (its program is never run: that it builds is the fault)
+        val build = fuzzMemoryBuild(runner, ["${runner.root}/$relative/program.ab", "-o", "${runner.root}/$relative/fast",
+            "--no-cache", "--fast"])
+        val known = if (fuzzRsHas(FUZZ_RS_KNOWN, escapes[index].link)) " (X8 form)"
+            else if (escapes[index].link.startsWith("factory-")) " (factory form)" else " (new form)"
+        if (build.status == 0) faults.append("escape case $index$known: accepted")
+        else if (build.status != 1) faults.append("escape case $index: the compiler's status is ${build.status}")
+        else if (!fuzzRsRefusedAt(build.output, "program.ab", single.first[0], single.last[0])) {
+            faults.append("escape case $index: refused by no diagnostic in its lines")
         }
     }
     // the controls and reads: one program, every mode builds it and prints the sizes
@@ -379,16 +376,18 @@ fun fuzzRunRegionStores(runner: FuzzRunner, seed: int, count: int, keep: bool): 
     Path("${runner.root}/$relative").createDirectories()
     Path("${runner.root}/$relative/program.ab").writeText(program.text)
     val expected = fuzzRsExpected(controls)
-    for (result in runner.modesOf(relative, "$relative/program.ab", "", true)) {
-        if (!result.built) {
-            val names: array<string> = []
-            val errorsText = fuzzStoreErrors("${runner.root}/$relative", result)
+    for (result in fuzzMemoryModes(runner, "${runner.root}/$relative/program.ab", "${runner.root}/$relative")) {
+        fuzzSawMode(result.mode)
+        if (result.buildStatus != 0) {
+            val refused: array<string> = []
             for (index in 0 until controls.size) {
-                if (fuzzRsRefusedAt(errorsText, "program.ab", program.first[index], program.last[index])) names.append(fuzzRsName(controls[index]))
+                if (fuzzRsRefusedAt(result.errors, "program.ab", program.first[index], program.last[index])) refused.append("$index")
             }
-            faults.append("${result.mode}: refused a control (${textJoin(names, ", ")}): ${textJoin(result.errors, " | ")}, $relative")
+            faults.append("${result.mode}: the controls do not build (compiler status ${result.buildStatus}, refused cases: " +
+                "${if (refused.size == 0) "none found" else textJoin(refused, ", ")})")
         } else if (result.status != 0 || result.output != expected) {
-            faults.append("${result.mode}: controls printed ${fuzzQuote(result.output)} (status ${result.status}), not ${fuzzQuote(expected)}, $relative")
+            faults.append("${result.mode}: controls status ${result.status} " +
+                "${if (result.output == expected) "match" else "MISMATCH"} length ${result.output.size}")
         }
     }
     if (faults.size > 0) {

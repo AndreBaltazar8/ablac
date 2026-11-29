@@ -88,6 +88,8 @@ fuzz --formatter --seeds 100000
 # Region programs that build print what their region-free reference prints, plainly and with
 # ABLA_MEMORY_RESET_POISON=1 (which covers memoryReset). Without --baseline, refusals are only counted.
 fuzz --region-poison --seeds 100000 --checks 8
+# How the region campaigns compare and report, with stub compilers.
+tools/fuzz/test-region-output.sh build/fuzz-abla/tools/fuzz
 fuzz --regex --seeds 100000-100001 --cases 1000
 fuzz --control-regex
 regex_corpus=build/fuzz-abla/regex-corpus.tsv
