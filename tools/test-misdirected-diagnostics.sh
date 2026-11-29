@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Errors whose help once sent the writer the wrong way (docs/design/ergonomics-survey.md, item 9), each with the help
+# Errors whose help once sent the writer the wrong way, each with the help
 # that names the cause (tests/misdirected-diagnostics):
 #   - a call of a function declared in a file beside this one that nothing imports names that file and its import (a
 #     private one there is not offered);
