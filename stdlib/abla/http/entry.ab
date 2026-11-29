@@ -1150,6 +1150,7 @@ private trusted fun httpParseRequestNative(input: string, peer: SocketPeerAddres
         // Acquire backing storage again after the previous header's allocations.
         // The raw scan ends before any call or header allocation.
         val classes = httpNameClassesAt
+        val values = httpValueClassesAt
         val data = ablaUnsafeStringAddress(input)
         val size = input.size
         var end = size
@@ -1190,11 +1191,12 @@ private trusted fun httpParseRequestNative(input: string, peer: SocketPeerAddres
             var lineEnd = -1
             while (lineEnd < 0 && probe + 1 < probeLimit) {
                 val byte = ablaUnsafeLoadU8(nativePointerFromAddress(data + probe))
-                if (byte == 13) {
-                    val next = ablaUnsafeLoadU8(nativePointerFromAddress(data + probe + 1))
-                    if (next == 10) lineEnd = probe
+                // httpValueClasses: 0 a field byte, 1 a CR (the line end with its LF, else malformed), 2 malformed.
+                val kind = ablaUnsafeLoadU8(nativePointerFromAddress(values + byte))
+                if (kind != 0) {
+                    if (kind == 1 && ablaUnsafeLoadU8(nativePointerFromAddress(data + probe + 1)) == 10) lineEnd = probe
                     else malformed = true
-                } else if (byte == 10 || (byte < 32 && byte != 9) || byte == 127) malformed = true
+                }
                 probe = probe + 1
             }
             end = if (lineEnd >= 0) lineEnd else httpLineEnd(input, probe)
@@ -1259,6 +1261,26 @@ private val httpNameClasses = httpNameClassTable()
 private val httpNameClassesAt = httpNameClassTableAddress(httpNameClasses)
 
 private trusted fun httpNameClassTableAddress(table: string): int = ablaUnsafeStringAddress(table)
+
+// The byte classes of a header value's scan (RFC 9110 5.5): 0 a field byte (a tab, or any byte from the space up but DEL), 1 a CR, 2
+// any other byte (a bare LF, another control byte, DEL). One load a byte: the value scan tested each byte against four conditions,
+// the most of a request head's parse (a value is longer than its name).
+private trusted fun httpValueClassTable(): string {
+    var table = ""
+    var byte = 0
+    while (byte < 256) {
+        val kind = if (byte == 13) 1 else if (byte == 9 || (byte >= 32 && byte != 127)) 0 else 2
+        table = "$table${utf8Encode(kind)}"
+        byte = byte + 1
+    }
+    // Flattened here, at initialization, as httpNameClasses is; its address is taken once below.
+    ablaUnsafeStringAddress(table)
+    table
+}
+
+private val httpValueClasses = httpValueClassTable()
+
+private val httpValueClassesAt = httpNameClassTableAddress(httpValueClasses)
 
 /** Whether `byte` may be in a header name: a token character (RFC 9110 5.6.2). */
 fun httpTokenByte(byte: int): bool =
