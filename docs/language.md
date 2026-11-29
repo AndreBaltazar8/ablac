@@ -3671,7 +3671,11 @@ The same function runs:
   which `kernelPtx()` returns and abla/kernel/cuda loads and launches (the
   program lists `nativeLibraries = ["cuda"]`; the driver compiles the PTX, no
   CUDA toolkit is needed; the build needs LLVM's `opt` and `llc`, as cross
-  targets do).
+  targets do);
+- on Metal from the Metal Shading Language source the compiler writes for the
+  same kernels, which `kernelMsl()` returns, for Metal's
+  `newLibraryWithSource:options:` (one `kernel void` per kernel under its
+  name; built only when the program calls `kernelMsl()`).
 
 A kernel, and every function it calls, may use:
 
@@ -3752,6 +3756,29 @@ fun abla_k_answer(out: KernelU32Buffer) {
 }
 // error: kernel.name:abla_k_answer
 ```
+
+For Metal, a kernel's parameters travel in one `constant <name>_args&`
+argument struct at `[[buffer(0)]]`: fields in source order, a buffer as a
+(`device` pointer, `unsigned long` element count) pair, a
+`KernelBuffers<B, N>` as N of those pairs, an `int` or `u64` as 8 bytes, a
+`u32`, `i32` or `f32` as 4, with natural alignment. The ids arrive as Metal's
+`[[thread_position_in_grid]]`, `[[thread_position_in_threadgroup]]`,
+`[[threadgroup_position_in_grid]]` and `[[threads_per_threadgroup]]`
+attributes, `@launchBounds` becomes
+`[[max_total_threads_per_threadgroup(N)]]`, and the text ends with the same
+`// abla-kernel` and `// abla-kernel-bounds` manifest lines as the PTX.
+Control flow is structured (Metal has no `goto`): loops are `while (true)`
+with `break` and `continue`, and a labelled `break@` or `continue@` across
+loop levels sets a flag the loops it leaves test as they end. What the Metal
+lowering does not have is refused when the program is built, only for a
+program that calls `kernelMsl()`:
+
+| Diagnostic | Meaning |
+|---|---|
+| `kernel.metal-unsupported:irreducible-cfg` | a loop entered other than through its header |
+| `kernel.metal-unsupported:f64` | an f64 value, which Metal does not have |
+| `kernel.metal-unsupported:name` | a kernel named after a C++ or Metal keyword (`device`, `kernel`, `unsigned`, ...) |
+| `kernel.metal-unsupported:<feature>` | a builtin the Metal lowering does not have yet (`subgroup`, `threadgroup-memory`, `barrier`, `fence`, `atomic`, `vector`, `wide-access`, `unchecked-access`, `is-aligned`, `kernel-array`, `math`, `half`, `dp4a`, `byte-perm`, `mma-sync`, `ctz`): the kernel still builds for CUDA with `kernelPtx()` |
 
 A `@kernel` entry may declare `@launchBounds(threads)` or
 `@launchBounds(threads, minGroups)` (CUDA's `__launch_bounds__`): the most

@@ -1,6 +1,8 @@
 // Kernels written in Abla (#1233, docs/design/gpu-kernels.md): `@kernel` functions are checked against the subset a GPU runs
 // and compiled to PTX for CUDA from their lowered IR (one module for the whole program, one entry per kernel), which the
-// program reads with abla/kernel's kernelPtx().
+// program reads with abla/kernel's kernelPtx(); kernel_msl.ab translates the same kernels to Metal for kernelMsl().
+import "kernel_front.ab"
+import "kernel_msl.ab"
 import "../../ir.ab"
 import "../../parser.ab"
 import "abla/sys/linux"
@@ -14,152 +16,7 @@ import "abla/sys/linux/process"
 import "abla/sys/linux/random"
 import "abla/fs/secure"
 
-/** The names of the program's `@kernel` functions, in declaration order. */
-fun bootstrapKernelNames(parsed: BootstrapParseResult): array<string> {
-    val names: array<string> = []
-    for (declaration in parsed.declarations) {
-        if (declaration.kind == "fun" && bootstrapDeclarationHasAnnotation(declaration, "kernel")) names.append(declaration.name)
-    }
-    names
-}
-
-/** A `@kernel` function's `@launchBounds(threads[, minBlocks])` (#1303): the most threads a group of it has and the
- *  fewest groups a multiprocessor should hold at once (0 for none of either), or what is wrong with it in `error`. */
-class BootstrapKernelBounds(val threads: int, val blocks: int, val error: string)
-
-/** The value of an @launchBounds argument's decimal digits. */
-fun bootstrapKernelBoundValue(digits: string): int {
-    var value = 0
-    for (byte in digits) value = value * 10 + byte - 48
-    value
-}
-
-fun bootstrapKernelBoundsOf(declaration: BootstrapDeclaration): BootstrapKernelBounds {
-    var index = 0
-    while (index < declaration.annotations.size) {
-        if (declaration.annotations[index] == "launchBounds") {
-            val argument = declaration.annotationArguments[index]
-            val items = if (argument.kind == "annotation.arguments") argument.children else [argument]
-            if (argument.kind == "missing" || items.size > 2) {
-                return BootstrapKernelBounds(0, 0, "@launchBounds takes the threads per group and, optionally, the fewest groups per multiprocessor")
-            }
-            for (item in items) {
-                if (item.kind != "integer" || !bootstrapKernelIsDigits(item.text) || item.text.size > 6) {
-                    return BootstrapKernelBounds(0, 0, "@launchBounds takes integer literals")
-                }
-            }
-            val threads = bootstrapKernelBoundValue(items[0].text)
-            val blocks = if (items.size == 2) bootstrapKernelBoundValue(items[1].text) else 0
-            if (threads < 1 || threads > 1024) return BootstrapKernelBounds(0, 0, "a group has 1 to 1024 threads, not $threads")
-            if (items.size == 2 && (blocks < 1 || blocks > 64)) {
-                return BootstrapKernelBounds(0, 0, "the fewest groups per multiprocessor is 1 to 64, not $blocks")
-            }
-            return BootstrapKernelBounds(threads, blocks, "")
-        }
-        index = index + 1
-    }
-    BootstrapKernelBounds(0, 0, "")
-}
-
-/** Whether the program declares abla/kernel's kernelPtx (so a call to it may need replacing) or any kernel. */
-fun bootstrapKernelWanted(parsed: BootstrapParseResult): bool {
-    for (declaration in parsed.declarations) {
-        if (declaration.name == "kernelPtx" || bootstrapDeclarationHasAnnotation(declaration, "kernel")) return true
-    }
-    false
-}
-
-/** One instruction of lowered IR in full, for ABLA_KERNEL_DUMP_IR. */
-fun bootstrapKernelInstructionText(instruction: BootstrapInstruction): string {
-    var text = "%${instruction.result} = ${instruction.opcode}"
-    if (instruction.text != "") text = "$text text=\"${instruction.text}\""
-    if (instruction.left >= 0) text = "$text left=%${instruction.left}"
-    if (instruction.right >= 0) text = "$text right=%${instruction.right}"
-    if (instruction.target >= 0) text = "$text target=${instruction.target}"
-    if (instruction.alternate >= 0) text = "$text alternate=${instruction.alternate}"
-    if (instruction.operands.size > 0) {
-        var operands = ""
-        for (operand in instruction.operands) operands = if (operands == "") "%$operand" else "$operands, %$operand"
-        text = "$text operands=[$operands]"
-    }
-    if (instruction.texts.size > 0) {
-        var texts = ""
-        for (item in instruction.texts) texts = if (texts == "") "\"$item\"" else "$texts, \"$item\""
-        text = "$text texts=[$texts]"
-    }
-    text
-}
-
-/** A lowered function in full: its signature, locals and instructions, for ABLA_KERNEL_DUMP_IR. */
-fun bootstrapKernelFunctionText(function: BootstrapIrFunction): string {
-    var text = "function ${function.name}("
-    var index = 0
-    while (index < function.parameters.size) {
-        val type = if (index < function.parameterTypes.size) function.parameterTypes[index] else "?"
-        text = if (index == 0) "$text${function.parameters[index]}: $type" else "$text, ${function.parameters[index]}: $type"
-        index = index + 1
-    }
-    text = "$text): ${function.resultType}\n"
-    index = 0
-    while (index < function.locals.size) {
-        val type = if (index < function.localTypes.size) function.localTypes[index] else "?"
-        text = "$text  local ${function.locals[index].name}: $type\n"
-        index = index + 1
-    }
-    for (instruction in function.instructions) text = "$text  ${bootstrapKernelInstructionText(instruction)}\n"
-    text
-}
-
-/** The lowered function named `name`, or -1. */
-fun bootstrapKernelFunctionIndex(program: BootstrapIrProgram, name: string): int {
-    var index = 0
-    while (index < program.functions.size) {
-        if (program.functions[index].name == name) return index
-        index = index + 1
-    }
-    -1
-}
-
-/** What building the program's kernels found: diagnostics (error[...] lines) and how many errors. */
-class BootstrapKernelResult(val diagnostics: string, val errors: int)
-
-/** Replaces every call of abla/kernel's kernelPtx() in `program` with the constant `ptx`. */
-fun bootstrapKernelReplacePtx(var program: BootstrapIrProgram, ptx: string): void {
-    var top = 0
-    while (top < program.instructions.size) {
-        val instruction = program.instructions[top]
-        if (instruction.opcode == "extern.intrinsic" && instruction.text == "kernelPtx") {
-            program.instructions[top] = BootstrapInstruction(
-                "const.string", instruction.result, -1, -1, ptx, -1, -1, [], [], instruction.position
-            )
-        }
-        top = top + 1
-    }
-    for (function in program.functions) {
-        var index = 0
-        while (index < function.instructions.size) {
-            val instruction = function.instructions[index]
-            if (instruction.opcode == "extern.intrinsic" && instruction.text == "kernelPtx") {
-                function.instructions[index] = BootstrapInstruction(
-                    "const.string", instruction.result, -1, -1, ptx, -1, -1, [], [], instruction.position
-                )
-            }
-            index = index + 1
-        }
-    }
-}
-
-/** Whether `names` holds `name`. */
-fun bootstrapKernelHas(names: array<string>, name: string): bool {
-    for (item in names) if (item == name) return true
-    false
-}
-
 // ---- The CUDA lowering: textual LLVM IR for nvptx64 from lowered IR ----
-
-/** A value in a kernel: its LLVM operand, its Abla type ("i64", "u32", "f32", "bool", "void", or "buffer.f32" /
- *  "buffer.u32"), and for a buffer the operand of its element count. */
-class BootstrapKernelValue(val operand: string, val type: string, val count: string)
 
 /** One function being lowered: its text so far (after the allocas), the block it is in, and its values by IR result. */
 class BootstrapKernelFunctionState(
@@ -192,85 +49,6 @@ class BootstrapKernelEmitter(
     val active: array<string>
 )
 
-/** The LLVM type of the Abla scalar `type`, or "" when a kernel cannot hold it. */
-fun bootstrapKernelLlvmType(type: string): string {
-    if (type == "i64" || type == "u64" || type == "int") return "i64"
-    if (type == "i32" || type == "u32") return "i32"
-    if (type == "i16" || type == "u16") return "i16"
-    if (type == "i8" || type == "u8") return "i8"
-    if (type == "bool") return "i1"
-    if (type == "f32") return "float"
-    if (type == "f64") return "double"
-    if (type == "f32x4") return "<4 x float>"
-    if (type == "u32x4") return "<4 x i32>"
-    if (type == "u32x2") return "<2 x i32>"
-    ""
-}
-
-/** Whether the Abla scalar `type` is unsigned (bool counts as unsigned). */
-fun bootstrapKernelUnsigned(type: string): bool =
-    type == "u8" || type == "u16" || type == "u32" || type == "u64" || type == "bool"
-
-/** Whether the Abla scalar `type` is a float. */
-fun bootstrapKernelFloat(type: string): bool = type == "f32" || type == "f64"
-
-/** The bit width of the Abla scalar `type`. */
-fun bootstrapKernelBits(type: string): int {
-    val llvm = bootstrapKernelLlvmType(type)
-    if (llvm == "i64" || llvm == "double") return 64
-    if (llvm == "i32" || llvm == "float") return 32
-    if (llvm == "i16") return 16
-    if (llvm == "i8") return 8
-    1
-}
-
-/** The kernel value type of an abla/kernel buffer class, or "". */
-fun bootstrapKernelBufferType(type: string): string {
-    if (type == "KernelF32Buffer") return "buffer.f32"
-    if (type == "KernelU32Buffer") return "buffer.u32"
-    if (type == "KernelU16Buffer") return "buffer.u16"
-    if (type == "KernelU8Buffer") return "buffer.u8"
-    ""
-}
-
-/** The buffers of a `KernelBuffers<B, N>` type (#1299; the class KernelBuffersN<B> for N, its IR name
- *  "KernelBuffers<N>__abla_generic_<B>"): N and the kernel value type of B ("buffer.f32", ...), or 0 and "" for another type. */
-class BootstrapKernelBuffers(val count: int, val buffer: string)
-
-fun bootstrapKernelBuffersOf(type: string): BootstrapKernelBuffers {
-    val marker = "__abla_generic_"
-    if (!type.startsWith("KernelBuffers") || type.size < 30 || type.indexOf(marker) != 14) return BootstrapKernelBuffers(0, "")
-    val digit = type[13]
-    if (digit < 49 || digit > 56) return BootstrapKernelBuffers(0, "")
-    val buffer = bootstrapKernelBufferType(type.slice(14 + marker.size, type.size))
-    if (buffer == "") BootstrapKernelBuffers(0, "") else BootstrapKernelBuffers(digit - 48, buffer)
-}
-
-/** `name` with every character outside [A-Za-z0-9_] replaced by '_', as PTX symbols need. */
-fun bootstrapKernelSymbol(name: string): string {
-    var result = ""
-    var index = 0
-    while (index < name.size) {
-        val byte = name[index]
-        val keep = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 95
-        result = if (keep) "$result${name.slice(index, index + 1)}" else "${result}_"
-        index = index + 1
-    }
-    result
-}
-
-// The declarations of the program being built, for the place of a kernel's errors.
-var bootstrapKernelProgramDeclarations: array<BootstrapDeclaration> = []
-
-/** The source line of the function `name` ("" when there is none). */
-fun bootstrapKernelPlace(name: string): string {
-    for (declaration in bootstrapKernelProgramDeclarations) {
-        if (declaration.kind == "fun" && declaration.name == name) {
-            return "source[kernel]:${declaration.sourceIdentity}:${declaration.begin}:${declaration.end}\n"
-        }
-    }
-    return ""
-}
 
 /** Reports `rule` for `detail` in function `function` (a kernel or something one calls). */
 fun bootstrapKernelFail(var emitter: BootstrapKernelEmitter, function: string, rule: string, detail: string, help: string = ""): void {
@@ -359,77 +137,6 @@ fun bootstrapKernelConvert(
         bootstrapKernelLine(state, "$result = call $toLlvm @$name($fromLlvm ${value.operand})")
     }
     result
-}
-
-/** The LLVM text of the float constant `text` as lowered IR writes it (C99 hexadecimal: "-0x1.8p+3", "0x0p+0"; "inf"
- *  and "nan"; or a decimal literal from the source, "2048.0"): LLVM's exact 64-bit form ("0x40A0000000000000"), which it
- *  takes for float and double constants alike.
- *  Converted here rather than through LLVM's C API, which the browser's compiler does not link. */
-fun bootstrapKernelFloatConstant(text: string): string {
-    var index = 0
-    var negative = false
-    if (index < text.size && text[index] == 45) { negative = true; index = index + 1 }
-    if (index < text.size && text[index] == 43) index = index + 1
-    val rest = text.slice(index, text.size)
-    var bits = 0
-    if (rest == "inf" || rest == "infinity") bits = 9218868437227405312
-    else if (rest == "nan") bits = 9221120237041090560
-    else if (rest.size >= 3 && rest[0] == 48 && (rest[1] == 120 || rest[1] == 88)) {
-        index = 2
-        val leading = if (index < rest.size) bootstrapKernelHexDigit(rest[index]) else 0
-        index = index + 1
-        // Up to 13 hexadecimal digits of fraction: the 52 bits of the mantissa.
-        var fraction = 0
-        var digits = 0
-        if (index < rest.size && rest[index] == 46) {
-            index = index + 1
-            while (index < rest.size && bootstrapKernelHexDigit(rest[index]) >= 0) {
-                if (digits < 13) {
-                    fraction = (fraction << 4) | bootstrapKernelHexDigit(rest[index])
-                    digits = digits + 1
-                }
-                index = index + 1
-            }
-        }
-        while (digits < 13) {
-            fraction = fraction << 4
-            digits = digits + 1
-        }
-        var exponent = 0
-        if (index < rest.size && (rest[index] == 112 || rest[index] == 80)) {
-            index = index + 1
-            var exponentNegative = false
-            if (index < rest.size && rest[index] == 45) { exponentNegative = true; index = index + 1 }
-            if (index < rest.size && rest[index] == 43) index = index + 1
-            while (index < rest.size && rest[index] >= 48 && rest[index] <= 57) {
-                exponent = exponent * 10 + (rest[index] - 48)
-                index = index + 1
-            }
-            if (exponentNegative) exponent = -exponent
-        }
-        // 1.fraction x 2^exponent is a normal double; 0.fraction a subnormal (its exponent field 0) or zero.
-        bits = if (leading == 1) ((exponent + 1023) << 52) | fraction else fraction
-    } else {
-        // A decimal literal ("2048.0", "1e-7"), read as the evaluator reads it: the nearest f64.
-        bits = f64ToBits(f64Parse(rest))
-    }
-    if (negative) bits = bits | (1 << 63)
-    var result = "0x"
-    var shift = 60
-    while (shift >= 0) {
-        val nibble = (bits >>> shift) & 15
-        result = result + "0123456789ABCDEF".slice(nibble, nibble + 1)
-        shift = shift - 4
-    }
-    result
-}
-
-/** The value of the hexadecimal digit `byte`, or -1. */
-fun bootstrapKernelHexDigit(byte: int): int {
-    if (byte >= 48 && byte <= 57) return byte - 48
-    if (byte >= 97 && byte <= 102) return byte - 87
-    if (byte >= 65 && byte <= 70) return byte - 55
-    -1
 }
 
 /** Reads a PTX special register (tid.x, ctaid.x, ntid.x, laneid) as an i64. */
@@ -783,82 +490,6 @@ fun bootstrapKernelArrayCreate(var emitter: BootstrapKernelEmitter, var state: B
     bootstrapKernelLine(state, "store [$count x $element] zeroinitializer, ptr $name")
     val buffer = if (element == "float") "buffer.f32" else if (element == "i32") "buffer.u32" else "buffer.i64"
     bootstrapKernelSet(state, instruction.result, BootstrapKernelValue(name, buffer, count))
-}
-
-/** The text of the integer literal value `id` is, through the `val` a named argument passes it in (local.load of a local
- *  declared once from it), or "". */
-fun bootstrapKernelLiteral(instructions: array<BootstrapInstruction>, id: int): string {
-    val definition = bootstrapKernelDefinition(instructions, id) ?? return ""
-    if (definition.opcode == "const.i64") return definition.text
-    if (definition.opcode != "local.load") return ""
-    var literal = ""
-    var declarations = 0
-    for (instruction in instructions) {
-        if ((instruction.opcode == "local.declare" || instruction.opcode == "local.set" || instruction.opcode == "local.assign") &&
-            instruction.text == definition.text) {
-            declarations = declarations + 1
-            val source = bootstrapKernelDefinition(instructions, instruction.left)
-            literal = if (source != null && source.opcode == "const.i64") source.text else ""
-        }
-    }
-    if (declarations == 1) literal else ""
-}
-
-/** The value of decimal `digits`. */
-fun bootstrapKernelDigitsValue(digits: string): int {
-    var value = 0
-    for (byte in digits) value = value * 10 + byte - 48
-    value
-}
-
-/** The locals of a function's fully unrolled loops (`@unroll` on a `for`, #1296): the index each loop's header loads and
- *  the loop variable its body declares from it. */
-fun bootstrapKernelUnrolledVariables(instructions: array<BootstrapInstruction>): array<string> {
-    val names: array<string> = []
-    var position = 0
-    while (position < instructions.size) {
-        val instruction = instructions[position]
-        if (instruction.opcode == "branch" && bootstrapIrUnrollOf(instruction.text).spec == "full") {
-            val header = bootstrapIrUnrollOf(instruction.text).header
-            var back = position - 1
-            while (back >= 0 && !(instructions[back].opcode == "label" && instructions[back].target == header)) {
-                if (instructions[back].opcode == "local.load") names.append(instructions[back].text)
-                back = back - 1
-            }
-        }
-        position = position + 1
-    }
-    // The body's loop variable: a local declared from a load of an index above.
-    for (instruction in instructions) {
-        if (instruction.opcode == "local.declare") {
-            val source = bootstrapKernelDefinition(instructions, instruction.left)
-            if (source != null && source.opcode == "local.load" && bootstrapKernelHas(names, source.text)) names.append(instruction.text)
-        }
-    }
-    names
-}
-
-/** The instruction whose result is `id`, or null. */
-fun bootstrapKernelDefinition(instructions: array<BootstrapInstruction>, id: int): BootstrapInstruction? {
-    if (id < 0) return null
-    for (instruction in instructions) if (instruction.result == id) return instruction
-    null
-}
-
-/** Whether value `id` is an index a KernelArray keeps in registers with: a literal, a local of `unrolled`, or +, -, *
- *  or % of such (a conversion of one too). */
-fun bootstrapKernelConstantIndex(instructions: array<BootstrapInstruction>, id: int, unrolled: array<string>, depth: int): bool {
-    if (depth > 32) return false
-    val definition = bootstrapKernelDefinition(instructions, id) ?? return false
-    val op = definition.opcode
-    if (op.startsWith("const.")) return true
-    if (op == "local.load") return bootstrapKernelHas(unrolled, definition.text)
-    if (op == "scalar.cast" || op == "scalar.convert" || op == "neg") return bootstrapKernelConstantIndex(instructions, definition.left, unrolled, depth + 1)
-    if (op == "+" || op == "-" || op == "*" || op == "%") {
-        return bootstrapKernelConstantIndex(instructions, definition.left, unrolled, depth + 1) &&
-            bootstrapKernelConstantIndex(instructions, definition.right, unrolled, depth + 1)
-    }
-    false
 }
 
 /** KernelArray's get and set: a buffer load or store, once the index is shown constant (else kernel.array-index). */
@@ -2048,7 +1679,8 @@ fun bootstrapKernelCompilePtx(module: string, var failure: array<string>): strin
     ptx
 }
 
-/** Checks and builds the program's kernels and replaces each kernelPtx() call with the PTX (or "" when there are none). */
+/** Checks and builds the program's kernels and replaces each kernelPtx() call with the PTX and each kernelMsl() call with
+ *  the MSL (each "" when there are none), building only those the program calls. */
 trusted fun bootstrapKernelBuild(parsed: BootstrapParseResult, var program: BootstrapIrProgram): BootstrapKernelResult {
     val result = bootstrapKernelBuildBody(parsed, program)
     // (The program is the next build's to name again: a process that builds more than once keeps none.)
@@ -2062,37 +1694,10 @@ trusted fun bootstrapKernelBuildBody(parsed: BootstrapParseResult, var program: 
     if (processEnvironmentOr("ABLA_KERNEL_DUMP_IR", "") != "") {
         for (function in program.functions) linuxWriteStandardError(bootstrapKernelFunctionText(function))
     }
-    // @launchBounds (#1303): on a @kernel function only, with literals in range.
-    var boundsErrors = ""
-    var boundsCount = 0
-    val boundNames: array<string> = []
-    val boundThreads: array<int> = []
-    val boundBlocks: array<int> = []
-    for (declaration in parsed.declarations) {
-        if (declaration.kind != "fun" || !bootstrapDeclarationHasAnnotation(declaration, "launchBounds")) continue
-        val bounds = bootstrapKernelBoundsOf(declaration)
-        val problem = if (!bootstrapDeclarationHasAnnotation(declaration, "kernel")) "@launchBounds goes on a @kernel function"
-            else bounds.error
-        if (problem != "") {
-            boundsErrors = "${boundsErrors}error[E_SEMANTIC]: kernel.launch-bounds:${declaration.name}: $problem\n${bootstrapKernelPlace(declaration.name)}"
-            boundsCount = boundsCount + 1
-        } else {
-            boundNames.append(declaration.name)
-            boundThreads.append(bounds.threads)
-            boundBlocks.append(bounds.blocks)
-        }
-    }
-    // A kernel's symbol is its name (the host launches it by that), and helpers are abla_k_<name>: an entry named
-    // abla_... could be a helper's symbol (#1317).
-    for (name in names) {
-        if (!name.startsWith("abla_")) continue
-        boundsErrors = "${boundsErrors}error[E_SEMANTIC]: kernel.name:$name: a @kernel function's name is its PTX " +
-            "symbol, and names starting with abla_ are the compiler's own (its helpers' symbols)\n${bootstrapKernelPlace(name)}"
-        boundsCount = boundsCount + 1
-    }
-    if (boundsCount > 0) return BootstrapKernelResult(boundsErrors, boundsCount)
+    val front = bootstrapKernelFrontOf(parsed, names)
+    if (front.errors > 0) return BootstrapKernelResult(front.diagnostics, front.errors)
     if (names.size == 0) {
-        bootstrapKernelReplacePtx(program, "")
+        bootstrapKernelReplace(program, "", "")
         return BootstrapKernelResult("", 0)
     }
 
@@ -2101,17 +1706,17 @@ trusted fun bootstrapKernelBuildBody(parsed: BootstrapParseResult, var program: 
     val emitter = BootstrapKernelEmitter(program, "", [], "", 0, [], [])
     var module = bootstrapKernelCudaModule(emitter, names)
     // Their PTX directives (.maxntid, .minnctapersm), from nvvm.annotations on each entry.
-    if (boundNames.size > 0) {
+    if (front.boundNames.size > 0) {
         var operands = ""
         var nodes = ""
-        for (index in 0 until boundNames.size) {
-            val symbol = bootstrapKernelSymbol(boundNames[index])
+        for (index in 0 until front.boundNames.size) {
+            val symbol = bootstrapKernelSymbol(front.boundNames[index])
             val id = bootstrapKernelUnrollNext
             bootstrapKernelUnrollNext = bootstrapKernelUnrollNext + 2
-            nodes = "$nodes!$id = !{ptr @$symbol, !\"maxntidx\", i32 ${boundThreads[index]}}\n"
+            nodes = "$nodes!$id = !{ptr @$symbol, !\"maxntidx\", i32 ${front.boundThreads[index]}}\n"
             operands = if (operands == "") "!$id" else "$operands, !$id"
-            if (boundBlocks[index] > 0) {
-                nodes = "$nodes!${id + 1} = !{ptr @$symbol, !\"minctasm\", i32 ${boundBlocks[index]}}\n"
+            if (front.boundBlocks[index] > 0) {
+                nodes = "$nodes!${id + 1} = !{ptr @$symbol, !\"minctasm\", i32 ${front.boundBlocks[index]}}\n"
                 operands = "$operands, !${id + 1}"
             }
         }
@@ -2120,8 +1725,10 @@ trusted fun bootstrapKernelBuildBody(parsed: BootstrapParseResult, var program: 
 
     if (emitter.errors > 0) return BootstrapKernelResult(emitter.diagnostics, emitter.errors)
     if (processEnvironmentOr("ABLA_KERNEL_DUMP_LLVM", "") != "") linuxWriteStandardError(module)
+    val calls = bootstrapKernelCallsOf(program)
+    val manifest = bootstrapKernelManifest(program, names, front)
     var ptx = ""
-    if (bootstrapKernelPtxWanted(program)) {
+    if (calls.ptx) {
         val failure: array<string> = []
         ptx = bootstrapKernelCompilePtx(module, failure)
         if (failure.size > 0) {
@@ -2130,59 +1737,15 @@ trusted fun bootstrapKernelBuildBody(parsed: BootstrapParseResult, var program: 
             )
         }
     }
-    if (ptx != "") {
-        // Each kernel's parameters, for abla/kernel/cuda's launch to check its arguments against ("// abla-kernel <name> <kinds>").
-        for (name in names) ptx = "$ptx// abla-kernel ${bootstrapKernelSymbol(name)} ${bootstrapKernelSignature(program, name)}\n"
-        // And each @launchBounds kernel's most threads per group, which the launch refuses to exceed.
-        for (index in 0 until boundNames.size) {
-            ptx = "$ptx// abla-kernel-bounds ${bootstrapKernelSymbol(boundNames[index])} ${boundThreads[index]}\n"
-        }
+    if (ptx != "") ptx = "$ptx$manifest"
+    var msl = ""
+    if (calls.msl) {
+        val metal = bootstrapKernelMslModule(program, names, front)
+        if (metal.errors > 0) return BootstrapKernelResult(metal.diagnostics, metal.errors)
+        msl = "${metal.text}$manifest"
     }
-    bootstrapKernelReplacePtx(program, ptx)
+    bootstrapKernelReplace(program, ptx, msl)
     BootstrapKernelResult("", 0)
-}
-
-/** The parameter kinds of kernel `name`, a letter each: f, w, h and r for an f32, u32, u16 and byte buffer, i for an int, x for an f32,
- *  ? for any other type. */
-fun bootstrapKernelSignature(program: BootstrapIrProgram, name: string): string {
-    val index = bootstrapKernelFunctionIndex(program, name)
-    var kinds = ""
-    if (index < 0) return "?"
-    val function = program.functions[index]
-    for (position in 0 until function.parameters.size) {
-        val type = if (position < function.parameterTypes.size) function.parameterTypes[position] else "unknown"
-        val group = bootstrapKernelBuffersOf(type)
-        val buffer = if (group.count > 0) group.buffer else bootstrapKernelBufferType(type)
-        val llvm = bootstrapKernelLlvmType(type)
-        val times = if (group.count > 0) group.count else 1
-        for (copy in 0 until times) kinds = kinds + (if (buffer == "buffer.f32") "f" else if (buffer == "buffer.u32") "w" else if (buffer == "buffer.u16") "h"
-            else if (buffer == "buffer.u8") "r" else if (llvm == "i64") "i" else if (llvm == "float") "x" else "?")
-    }
-    kinds
-}
-
-/** Whether the program calls kernelPtx() anywhere (only then is the PTX built). */
-fun bootstrapKernelPtxWanted(program: BootstrapIrProgram): bool {
-    for (instruction in program.instructions) {
-        if (instruction.opcode == "extern.intrinsic" && instruction.text == "kernelPtx") return true
-    }
-    for (function in program.functions) {
-        for (instruction in function.instructions) {
-            if (instruction.opcode == "extern.intrinsic" && instruction.text == "kernelPtx") return true
-        }
-    }
-    false
-}
-
-/** Whether `text` is a non-empty run of decimal digits. */
-fun bootstrapKernelIsDigits(text: string): bool {
-    if (text.size == 0) return false
-    var index = 0
-    while (index < text.size) {
-        if (text[index] < 48 || text[index] > 57) return false
-        index = index + 1
-    }
-    true
 }
 
 /** KernelU8Buffer.loadU16 / loadU32 (`width` 2 or 4 bytes): the little-endian value at byte `index`, at any alignment,

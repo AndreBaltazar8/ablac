@@ -1,0 +1,590 @@
+// Structured control flow for a kernel lowering without `goto` (the Metal lowering, kernel_msl.ab): a function's lowered IR,
+// a flat list of labels, jumps, branches and returns, rebuilt as nested `if`/`else` and `while (true)` loops with `break`
+// and `continue`, from its dominator tree and loop nest. A block that several paths reach follows the code of the block
+// that dominates it, a loop's exits follow the loop, and a jump no `break` or `continue` makes (`break@outer` or
+// `continue@outer` from an inner loop) sets a flag that each construct it leaves tests as it ends. Every source loop stays
+// one loop: there is no dispatcher loop over a block number, under which the lanes of a SIMD group could reach the same
+// operation on different iterations. A CFG with a loop entered other than through its header is refused (a structured
+// source never makes one).
+import "../../ir.ab"
+import "abla/array"
+
+/** A basic block: its instructions `begin` until `end` (labels and the terminator excluded), how it ends ("jump",
+ *  "branch" or "return"), the instruction ending it (-1 when it runs into a label or off the end), the branch's
+ *  condition or the returned value (-1 for none), and its successors (a branch's taken one first) and predecessors. */
+class BootstrapKernelBlock(
+    val begin: int,
+    val end: int,
+    val kind: string,
+    val terminator: int,
+    val value: int,
+    val labels: array<int>,
+    val successors: array<int>,
+    val predecessors: array<int>
+)
+
+/** One step of structured code: "code" (block `block`'s instructions), "if" (on block `block`'s condition, negated when
+ *  `number` is 1), "else", "end" (of an `if`, a loop or a flag test), "loop" (`while (true)`), "break", "continue",
+ *  "return" (block `block`'s value), "exit" (the flag set to `number`), "when" (`if (flag == number)`) and "else-when". */
+class BootstrapKernelStep(val kind: string, val block: int, val number: int)
+
+/** A construct the code being structured is inside: a loop (`loop`, its header `node`) or code that runs on into block
+ *  `node`; and the blocks whose jumps leave it through the flag, with a block each jump came from. */
+class BootstrapKernelFrame(val loop: bool, val node: int, val escapes: array<int>,
+    val sources: array<int>)
+
+/** A function's structure: its blocks (`blockOf` each instruction's, -1 where unreachable), the instruction defining each
+ *  value, its entry, the reverse postorder number (-1 unreachable) and immediate dominator of each block, its loop
+ *  headers, the innermost loop of each block and the enclosing loop of each header (by header, -1 for none), the blocks
+ *  more than one forward edge reaches, the block each block's code is placed under and those it places, the flag number
+ *  of each block a flag reaches (0 for none) and how many there are, the steps, or the reason it has none. */
+class BootstrapKernelShape(
+    val blocks: array<BootstrapKernelBlock>,
+    val blockOf: array<int>,
+    val definitions: array<int>,
+    var entry: int,
+    val order: array<int>,
+    val dominators: array<int>,
+    val headers: array<bool>,
+    val loops: array<int>,
+    val parents: array<int>,
+    val merges: array<bool>,
+    val places: array<int>,
+    val children: array<array<int>>,
+    val exitNumbers: array<int>,
+    var exits: int,
+    var steps: array<BootstrapKernelStep>,
+    var error: string
+)
+
+/** Whether `opcode` ends a block. */
+fun bootstrapKernelEnds(opcode: string): bool = opcode == "jump" || opcode == "branch" || opcode ==
+    "return"
+
+/** The structure of one function's lowered `instructions`, its steps from its entry. */
+fun bootstrapKernelStructure(instructions: array<BootstrapInstruction>): BootstrapKernelShape {
+    val definitions: array<int> = []
+    val blockOf: array<int> = []
+    for (index in 0 until instructions.size) {
+        blockOf.append(-1)
+        val result = instructions[index].result
+        if (result >= 0) {
+            while (definitions.size <= result) definitions.append(-1)
+            definitions[result] = index
+        }
+    }
+    val blocks: array<BootstrapKernelBlock> = []
+    val labelBlocks: array<int> = []
+    var index = 0
+    while (index < instructions.size || blocks.size == 0) {
+        val labels: array<int> = []
+        while (index < instructions.size && instructions[index].opcode == "label") {
+            labels.append(instructions[index].target)
+            index = index + 1
+        }
+        val begin = index
+        while (index < instructions.size && instructions[index].opcode != "label" &&
+            !bootstrapKernelEnds(instructions[index].opcode)) {
+            blockOf[index] = blocks.size
+            index = index + 1
+        }
+        val end = index
+        var kind = "return"
+        var terminator = -1
+        var value = -1
+        val targets: array<int> = []
+        if (index < instructions.size && instructions[index].opcode != "label") {
+            val last = instructions[index]
+            terminator = index
+            blockOf[index] = blocks.size
+            if (last.opcode == "jump") {
+                kind = "jump"
+                targets.append(last.target)
+            } else if (last.opcode == "branch") {
+                // A branch on a constant (`while (true)`) is a jump: the other way is never taken.
+                val definition = if (last.left >= 0 && last.left <
+                    definitions.size) definitions[last.left] else -1
+                if (definition >= 0 && instructions[definition].opcode == "const.bool") {
+                    kind = "jump"
+                    targets.append(if (instructions[definition].text ==
+                        "true") last.target else last.alternate)
+                } else {
+                    kind = "branch"
+                    value = last.left
+                    targets.append(last.target)
+                    targets.append(last.alternate)
+                }
+            } else value = last.left
+            index = index + 1
+            // Code after a terminator that no label starts is never reached.
+            while (index < instructions.size && instructions[index].opcode != "label") index =
+                index + 1
+        } else if (index < instructions.size) {
+            kind = "jump"
+            targets.append(instructions[index].target)
+        }
+        for (label in labels) {
+            while (labelBlocks.size <= label) labelBlocks.append(-1)
+            labelBlocks[label] = blocks.size
+        }
+        blocks.append(BootstrapKernelBlock(begin, end, kind, terminator, value, labels, targets,
+            []))
+    }
+    val shape = BootstrapKernelShape(blocks, blockOf, definitions, 0, [], [], [], [], [], [], [],
+        [], [], 0, [], "")
+    for (block in blocks) {
+        var position = 0
+        while (position < block.successors.size) {
+            val label = block.successors[position]
+            if (label < 0 || label >= labelBlocks.size || labelBlocks[label] < 0) {
+                shape.error = "control-flow"
+                return shape
+            }
+            block.successors[position] = labelBlocks[label]
+            position = position + 1
+        }
+    }
+    // A block of nothing but a jump passes its edges on.
+    for (block in blocks) {
+        var position = 0
+        while (position < block.successors.size) {
+            block.successors[position] = bootstrapKernelForward(blocks, block.successors[position])
+            position = position + 1
+        }
+    }
+    shape.entry = bootstrapKernelForward(blocks, 0)
+    bootstrapKernelOrder(shape)
+    bootstrapKernelDominatorsOf(shape)
+    bootstrapKernelLoopsOf(shape)
+    if (shape.error != "") return shape
+    bootstrapKernelPlacesOf(shape)
+    val context: array<BootstrapKernelFrame> = []
+    shape.steps = bootstrapKernelTree(shape, shape.entry, context)
+    shape
+}
+
+/** The block a jump to `block` reaches: past blocks with no instructions that only jump on. */
+fun bootstrapKernelForward(blocks: array<BootstrapKernelBlock>, block: int): int {
+    var current = block
+    var steps = 0
+    while (steps < blocks.size && blocks[current].kind == "jump" && blocks[current].begin ==
+        blocks[current].end) {
+        current = blocks[current].successors[0]
+        steps = steps + 1
+    }
+    current
+}
+
+/** Numbers the blocks reachable from the entry in reverse postorder and records their predecessors. */
+fun bootstrapKernelOrder(var shape: BootstrapKernelShape): void {
+    val count = shape.blocks.size
+    val visited: array<bool> = []
+    val stackBlocks: array<int> = []
+    val stackEdges: array<int> = []
+    for (block in 0 until count) {
+        visited.append(false)
+        shape.order.append(-1)
+        shape.dominators.append(-1)
+        shape.headers.append(false)
+        shape.loops.append(-1)
+        shape.parents.append(-1)
+        shape.merges.append(false)
+        shape.places.append(-1)
+        shape.children.append([])
+        shape.exitNumbers.append(0)
+    }
+    val postorder: array<int> = []
+    visited[shape.entry] = true
+    stackBlocks.append(shape.entry)
+    stackEdges.append(0)
+    while (stackBlocks.size > 0) {
+        val top = stackBlocks.size - 1
+        val source = stackBlocks[top]
+        val edge = stackEdges[top]
+        if (edge < shape.blocks[source].successors.size) {
+            stackEdges[top] = edge + 1
+            val target = shape.blocks[source].successors[edge]
+            if (!visited[target]) {
+                visited[target] = true
+                stackBlocks.append(target)
+                stackEdges.append(0)
+            }
+        } else {
+            postorder.append(source)
+            val _block = stackBlocks.removeLast()
+            val _edge = stackEdges.removeLast()
+        }
+    }
+    for (position in 0 until postorder.size) shape.order[postorder[postorder.size - 1 - position]] =
+        position
+    for (block in 0 until count) {
+        if (shape.order[block] < 0) continue
+        for (target in shape.blocks[block].successors) shape.blocks[target].predecessors
+            .append(block)
+    }
+}
+
+/** The reachable blocks in reverse postorder. */
+fun bootstrapKernelReachable(shape: BootstrapKernelShape): array<int> {
+    val blocks: array<int> = []
+    for (block in 0 until shape.blocks.size) if (shape.order[block] >= 0) blocks.append(block)
+    var position = 1
+    while (position < blocks.size) {
+        val block = blocks[position]
+        var back = position - 1
+        while (back >= 0 && shape.order[blocks[back]] > shape.order[block]) {
+            blocks[back + 1] = blocks[back]
+            back = back - 1
+        }
+        blocks[back + 1] = block
+        position = position + 1
+    }
+    blocks
+}
+
+/** The immediate dominator of each reachable block (Cooper, Harvey and Kennedy's iteration). */
+fun bootstrapKernelDominatorsOf(var shape: BootstrapKernelShape): void {
+    val blocks = bootstrapKernelReachable(shape)
+    shape.dominators[shape.entry] = shape.entry
+    var changed = true
+    while (changed) {
+        changed = false
+        for (block in blocks) {
+            if (block == shape.entry) continue
+            var dominator = -1
+            for (predecessor in shape.blocks[block].predecessors) {
+                if (shape.dominators[predecessor] < 0) continue
+                dominator = if (dominator < 0) predecessor else bootstrapKernelIntersect(shape,
+                    predecessor, dominator)
+            }
+            if (dominator >= 0 && shape.dominators[block] != dominator) {
+                shape.dominators[block] = dominator
+                changed = true
+            }
+        }
+    }
+}
+
+/** The nearest common dominator of blocks `left` and `right`. */
+fun bootstrapKernelIntersect(shape: BootstrapKernelShape, left: int, right: int): int {
+    var a = left
+    var b = right
+    while (a != b) {
+        while (shape.order[a] > shape.order[b]) a = shape.dominators[a]
+        while (shape.order[b] > shape.order[a]) b = shape.dominators[b]
+    }
+    a
+}
+
+/** Whether block `a` dominates block `b`. */
+fun bootstrapKernelDominates(shape: BootstrapKernelShape, a: int, b: int): bool {
+    var block = b
+    while (true) {
+        if (block == a) return true
+        if (block == shape.entry || block < 0) return false
+        block = shape.dominators[block]
+    }
+    false
+}
+
+/** Whether block `block` is in the loop whose header is `header`. */
+fun bootstrapKernelInLoop(shape: BootstrapKernelShape, header: int, block: int): bool {
+    var loop = shape.loops[block]
+    while (loop >= 0) {
+        if (loop == header) return true
+        loop = shape.parents[loop]
+    }
+    false
+}
+
+/** The loop headers (each the target of an edge back from a block it dominates), each block's innermost loop and each
+ *  loop's enclosing one, and the blocks more than one forward edge reaches. An edge back to a block that does not dominate
+ *  its source enters a loop other than through its header: `error` is then "irreducible-cfg". */
+fun bootstrapKernelLoopsOf(var shape: BootstrapKernelShape): void {
+    val blocks = bootstrapKernelReachable(shape)
+    val forward: array<int> = []
+    for (block in 0 until shape.blocks.size) forward.append(0)
+    for (block in blocks) {
+        for (target in shape.blocks[block].successors) {
+            if (shape.order[target] > shape.order[block]) forward[target] = forward[target] + 1
+            else if (bootstrapKernelDominates(shape, target, block)) shape.headers[target] = true
+            else {
+                shape.error = "irreducible-cfg"
+                return
+            }
+        }
+    }
+    for (block in blocks) shape.merges[block] = forward[block] > 1
+    // Inner loops first (a header comes after the headers of the loops around it).
+    val marked: array<bool> = []
+    for (block in 0 until shape.blocks.size) marked.append(false)
+    var position = blocks.size - 1
+    while (position >= 0) {
+        val header = blocks[position]
+        position = position - 1
+        if (!shape.headers[header]) continue
+        for (block in blocks) marked[block] = false
+        marked[header] = true
+        if (shape.loops[header] < 0) shape.loops[header] = header
+        val work: array<int> = []
+        for (predecessor in shape.blocks[header].predecessors) {
+            if (bootstrapKernelDominates(shape, header, predecessor)) work.append(predecessor)
+        }
+        while (work.size > 0) {
+            val block = work.removeLast()
+            if (marked[block]) continue
+            marked[block] = true
+            if (shape.loops[block] < 0) shape.loops[block] = header
+            else {
+                var outer = shape.loops[block]
+                while (shape.parents[outer] >= 0) outer = shape.parents[outer]
+                if (outer != header) shape.parents[outer] = header
+            }
+            for (predecessor in shape.blocks[block].predecessors) if (!marked[predecessor]) work
+                .append(predecessor)
+        }
+    }
+}
+
+/** Where each block's code goes: under its immediate dominator, or after the outermost loop it leaves (the header of the
+ *  outermost loop holding its dominator but not it), and the blocks placed under each block, in reverse postorder. */
+fun bootstrapKernelPlacesOf(var shape: BootstrapKernelShape): void {
+    for (block in bootstrapKernelReachable(shape)) {
+        if (block == shape.entry) continue
+        val dominator = shape.dominators[block]
+        var place = dominator
+        var loop = shape.loops[dominator]
+        while (loop >= 0) {
+            if (!bootstrapKernelInLoop(shape, loop, block)) place = loop
+            loop = shape.parents[loop]
+        }
+        shape.places[block] = place
+        shape.children[place].append(block)
+    }
+}
+
+/** Whether block `block` is code of its own after other code (a loop's exit, or a block more than one edge reaches), not
+ *  inside the branch that reaches it. */
+fun bootstrapKernelPlaced(shape: BootstrapKernelShape, block: int): bool {
+    if (shape.merges[block]) return true
+    val place = shape.places[block]
+    place >= 0 && shape.headers[place] && !bootstrapKernelInLoop(shape, place, block)
+}
+
+/** Whether `steps` end in a `break`, `continue` or `return` (the code after them is not reached). */
+fun bootstrapKernelJumps(steps: array<BootstrapKernelStep>): bool {
+    if (steps.size == 0) return false
+    val kind = steps[steps.size - 1].kind
+    kind == "break" || kind == "continue" || kind == "return"
+}
+
+/** Appends `steps` to `to`. */
+fun bootstrapKernelAppend(var to: array<BootstrapKernelStep>,
+    steps: array<BootstrapKernelStep>): void {
+    for (step in steps) to.append(step)
+}
+
+/** The code of block `node` and of every block placed under it. */
+fun bootstrapKernelTree(var shape: BootstrapKernelShape, node: int,
+    var context: array<BootstrapKernelFrame>): array<BootstrapKernelStep> {
+    if (shape.error != "" || context.size > 1000) {
+        if (shape.error == "") shape.error = "control-flow"
+        return []
+    }
+    val header = shape.headers[node]
+    val followers: array<int> = []
+    val inside: array<int> = []
+    for (child in shape.children[node]) {
+        if (header && !bootstrapKernelInLoop(shape, node, child)) followers.append(child)
+        else if (shape.merges[child]) {
+            if (header) inside.append(child) else followers.append(child)
+        }
+    }
+    bootstrapKernelWithin(shape, node, followers, followers.size, inside, !header, context)
+}
+
+/** The code of block `node` followed by that of its first `count` followers, the last outermost, each run into from the
+ *  code before it; a loop header's code inside `while (true)` (`looped`: already inside it) with `inside`, the blocks
+ *  in the loop that follow others, inside the loop too. */
+fun bootstrapKernelWithin(var shape: BootstrapKernelShape, node: int, followers: array<int>,
+    count: int, inside: array<int>,
+    looped: bool, var context: array<BootstrapKernelFrame>): array<BootstrapKernelStep> {
+    val steps: array<BootstrapKernelStep> = []
+    if (count == 0) {
+        if (looped) return bootstrapKernelOwn(shape, node, context)
+        val frame = BootstrapKernelFrame(true, node, [], [])
+        context.append(frame)
+        val body = bootstrapKernelWithin(shape, node, inside, inside.size, [], true, context)
+        val _frame = context.removeLast()
+        steps.append(BootstrapKernelStep("loop", node, 0))
+        // A `continue` that ends the body is implied.
+        val last = if (body.size > 0 && body[body.size - 1].kind == "continue") body.size -
+            1 else body.size
+        for (index in 0 until last) steps.append(body[index])
+        steps.append(BootstrapKernelStep("end", node, 0))
+        // The flag of each jump out through the loop: on to its target, or to the construct around that it leaves too.
+        for (index in 0 until frame.escapes.size) {
+            val arm = bootstrapKernelBranchTo(shape, frame.sources[index], frame.escapes[index],
+                context, true)
+            if (arm.size == 0) continue
+            steps.append(BootstrapKernelStep("when", node, shape.exitNumbers[frame.escapes[index]]))
+            bootstrapKernelAppend(steps, arm)
+            steps.append(BootstrapKernelStep("end", node, 0))
+        }
+        return steps
+    }
+    val follower = followers[count - 1]
+    val frame = BootstrapKernelFrame(false, follower, [], [])
+    context.append(frame)
+    bootstrapKernelAppend(steps, bootstrapKernelWithin(shape, node, followers, count - 1, inside,
+        looped, context))
+    val _frame = context.removeLast()
+    val code = bootstrapKernelTree(shape, follower, context)
+    if (frame.escapes.size == 0) {
+        bootstrapKernelAppend(steps, code)
+        return steps
+    }
+    // Jumps that run past the follower to the end of a construct around it: the follower runs only without one.
+    val arms: array<array<BootstrapKernelStep>> = []
+    val numbers: array<int> = []
+    var passed = false
+    var jumps = true
+    for (index in 0 until frame.escapes.size) {
+        val arm = bootstrapKernelBranchTo(shape, frame.sources[index], frame.escapes[index],
+            context, true)
+        if (arm.size == 0) {
+            passed = true
+            continue
+        }
+        arms.append(arm)
+        numbers.append(shape.exitNumbers[frame.escapes[index]])
+        if (!bootstrapKernelJumps(arm)) jumps = false
+    }
+    if (jumps && !passed) {
+        for (index in 0 until arms.size) {
+            steps.append(BootstrapKernelStep("when", follower, numbers[index]))
+            bootstrapKernelAppend(steps, arms[index])
+            steps.append(BootstrapKernelStep("end", follower, 0))
+        }
+        bootstrapKernelAppend(steps, code)
+        return steps
+    }
+    for (index in 0 until arms.size) {
+        steps.append(BootstrapKernelStep(if (index == 0) "when" else "else-when", follower,
+            numbers[index]))
+        bootstrapKernelAppend(steps, arms[index])
+    }
+    if (passed) steps.append(BootstrapKernelStep(if (arms.size == 0) "when" else "else-when",
+        follower, 0))
+    else steps.append(BootstrapKernelStep("else", follower, 0))
+    bootstrapKernelAppend(steps, code)
+    steps.append(BootstrapKernelStep("end", follower, 0))
+    steps
+}
+
+/** Block `node`'s instructions and its terminator. */
+fun bootstrapKernelOwn(var shape: BootstrapKernelShape, node: int,
+    var context: array<BootstrapKernelFrame>): array<BootstrapKernelStep> {
+    val steps: array<BootstrapKernelStep> = [BootstrapKernelStep("code", node, 0)]
+    val block = shape.blocks[node]
+    if (block.kind == "return") {
+        steps.append(BootstrapKernelStep("return", node, 0))
+        return steps
+    }
+    if (block.kind == "jump") {
+        bootstrapKernelAppend(steps, bootstrapKernelBranchTo(shape, node, block.successors[0],
+            context, false))
+        return steps
+    }
+    val taken = bootstrapKernelBranchTo(shape, node, block.successors[0], context, false)
+    val other = bootstrapKernelBranchTo(shape, node, block.successors[1], context, false)
+    if (taken.size == 0 && other.size == 0) return steps
+    val takenJumps = bootstrapKernelJumps(taken)
+    val otherJumps = bootstrapKernelJumps(other)
+    if (other.size == 0 || (takenJumps && !(otherJumps && other.size < taken.size))) {
+        // `if (c) { taken }` and the other way after it (it never runs into what follows `taken` when that jumps).
+        steps.append(BootstrapKernelStep("if", node, 0))
+        bootstrapKernelAppend(steps, taken)
+        if (other.size > 0 && !takenJumps) {
+            steps.append(BootstrapKernelStep("else", node, 0))
+            bootstrapKernelAppend(steps, other)
+            steps.append(BootstrapKernelStep("end", node, 0))
+        } else {
+            steps.append(BootstrapKernelStep("end", node, 0))
+            bootstrapKernelAppend(steps, other)
+        }
+    } else if (taken.size == 0 || otherJumps) {
+        steps.append(BootstrapKernelStep("if", node, 1))
+        bootstrapKernelAppend(steps, other)
+        steps.append(BootstrapKernelStep("end", node, 0))
+        bootstrapKernelAppend(steps, taken)
+    } else {
+        steps.append(BootstrapKernelStep("if", node, 0))
+        bootstrapKernelAppend(steps, taken)
+        steps.append(BootstrapKernelStep("else", node, 0))
+        bootstrapKernelAppend(steps, other)
+        steps.append(BootstrapKernelStep("end", node, 0))
+    }
+    steps
+}
+
+/** The steps that take control from block `source` to block `target` inside the constructs `context` (innermost last):
+ *  `continue` back to a loop's header, the code of a block only this edge reaches, nothing when the code runs on into the
+ *  target, `break` when the loop's end does; else the flag set to the target's number (unless `flagged`: it already holds
+ *  it) and a `break` out of the innermost construct when that is a loop, the construct passing it on as it ends. Under
+ *  `flagged` a jump that does not leave through the flag again first clears it, and a jump on through a construct that
+ *  is not a loop is no steps at all. */
+fun bootstrapKernelBranchTo(var shape: BootstrapKernelShape, source: int, target: int,
+    var context: array<BootstrapKernelFrame>,
+    flagged: bool): array<BootstrapKernelStep> {
+    val steps: array<BootstrapKernelStep> = []
+    val top = context.size - 1
+    if (shape.headers[target] && bootstrapKernelDominates(shape, target, source)) {
+        var index = top
+        var crossed = false
+        while (index >= 0 && !(context[index].loop && context[index].node == target)) {
+            if (context[index].loop) crossed = true
+            index = index - 1
+        }
+        if (index < 0) {
+            shape.error = "control-flow"
+            return steps
+        }
+        if (!crossed) {
+            if (flagged) steps.append(BootstrapKernelStep("exit", source, 0))
+            steps.append(BootstrapKernelStep("continue", source, 0))
+            return steps
+        }
+    } else if (!bootstrapKernelPlaced(shape, target)) {
+        if (flagged) {
+            shape.error = "control-flow"
+            return steps
+        }
+        return bootstrapKernelTree(shape, target, context)
+    } else if (top >= 0 && !context[top].loop && context[top].node == target) {
+        if (flagged) steps.append(BootstrapKernelStep("exit", source, 0))
+        return steps
+    } else if (top >= 1 && context[top].loop && !context[top - 1].loop && context[top - 1].node ==
+        target) {
+        if (flagged) steps.append(BootstrapKernelStep("exit", source, 0))
+        steps.append(BootstrapKernelStep("break", source, 0))
+        return steps
+    }
+    if (top < 0) {
+        shape.error = "control-flow"
+        return steps
+    }
+    if (shape.exitNumbers[target] == 0) {
+        shape.exits = shape.exits + 1
+        shape.exitNumbers[target] = shape.exits
+    }
+    if (!flagged) steps.append(BootstrapKernelStep("exit", source, shape.exitNumbers[target]))
+    var known = false
+    for (escape in context[top].escapes) if (escape == target) known = true
+    if (!known) {
+        context[top].escapes.append(target)
+        context[top].sources.append(source)
+    }
+    if (context[top].loop) steps.append(BootstrapKernelStep("break", source, 0))
+    steps
+}
