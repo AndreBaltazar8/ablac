@@ -7292,6 +7292,47 @@ fun bootstrapRegionArgumentsFresh(var analyzer: BootstrapAnalyzer, expression: B
     true
 }
 
+/** A block's value as it can be judged after the block (X11): its last expression (bootstrapRegionNamedCallInlined), with
+ *  each of its `val` locals that no other statement names (not even another local's initializer: an alias could change
+ *  it) replaced by its initializer, from the
+ *  last local back (`{ val z = ["c" + "d"]; z }` is `["c" + "d"]`). A local some statement uses (`z.append(v)`), a `var`
+ *  or a delegated one stays; bootstrapRegionNamesBlockLocal then says the value still names one. */
+fun bootstrapRegionBlockValue(block: BootstrapExpression): BootstrapExpression {
+    var value = bootstrapRegionNamedCallInlined(block)
+    var index = block.children.size - 2
+    while (index >= 0) {
+        val statement = block.children[index]
+        if (statement.kind == "local.val" && statement.children.size > 0 && statement.text != "" &&
+            statement.children[0].kind != "delegate.initializer") {
+            var usedElsewhere = false
+            var other = 0
+            while (!usedElsewhere && other < block.children.size - 1) {
+                val candidate = block.children[other]
+                if (other != index) {
+                    val used: array<string> = []
+                    bootstrapRegionLambdaNames(candidate, [], used)
+                    usedElsewhere = bootstrapRegionNameListHas(used, statement.text)
+                }
+                other = other + 1
+            }
+            if (!usedElsewhere) value = bootstrapRegionLambdaSubstitute(value, [statement.text], [statement.children[0]])
+        }
+        index = index - 1
+    }
+    value
+}
+
+/** Whether `value` names (as an identifier or a callee, at any depth) a local that a statement of `block` declares. */
+fun bootstrapRegionNamesBlockLocal(value: BootstrapExpression, block: BootstrapExpression): bool {
+    val declared: array<string> = []
+    for (statement in block.children) if (statement.kind.startsWith("local.") && statement.text != "") declared.append(statement.text)
+    if (declared.size == 0) return false
+    val used: array<string> = []
+    bootstrapRegionLambdaNames(value, [], used)
+    for (name in used) if (bootstrapRegionNameListHas(declared, name)) return true
+    false
+}
+
 /** A block's result, with the temporaries a named-argument call is lowered to put back: `Keeper(log = [], name = label)` is
  *  `{ val __abla_named_N_0 = []; val __abla_named_N_1 = label; Keeper(__abla_named_N_0, __abla_named_N_1) }`, and what the
  *  constructor is made of is the temporaries' initializers (the temporaries are out of scope once the block is analyzed). */
@@ -10358,7 +10399,11 @@ class BootstrapAnalyzer(
                 this.regionFreshAs(expression.children[1].children[2], deep)
         }
         if (kind == "block" && expression.children.size > 0) {
-            return this.regionFreshAs(bootstrapRegionNamedCallInlined(expression), deep)
+            // Judged after the block: a name it declares would mean whatever is visible outside it, a region local of the
+            // same name included (`{ val x = pick(); x }` judged by an outer fresh `x`), so such a value is not fresh (X11).
+            val value = bootstrapRegionBlockValue(expression)
+            if (bootstrapRegionNamesBlockLocal(value, expression)) return false
+            return this.regionFreshAs(value, deep)
         }
         // A `when` with an else, every branch's value fresh (its subject, then match and value pairs).
         if (kind == "when" && expression.children.size >= 3) {
@@ -10594,9 +10639,10 @@ class BootstrapAnalyzer(
             }
             if (expression.kind == "block" &&
                 expression.children.size > 0) {
-                owned = this.regionExpressionIsOwned(
-                    expression.children[expression.children.size - 1]
-                )
+                // Judged after the block, with its locals' initializers in (bootstrapRegionBlockValue); a value that still
+                // names one of them is taken as the region's, rather than read where that local is out of sight (X11).
+                val value = bootstrapRegionBlockValue(expression)
+                owned = bootstrapRegionNamesBlockLocal(value, expression) || this.regionExpressionIsOwned(value)
             }
             if (expression.kind == "compile") {
                 owned = this.regionExpressionIsOwned(expression.children[0])
