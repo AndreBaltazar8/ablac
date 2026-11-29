@@ -465,6 +465,18 @@ fun bootstrapAnalysisGraphDeclarationCallNames(
     return
 }
 
+/** The name written at each call of the first `count` documents, by `path:begin:end:kind`: what a typed call is named by. Built
+ *  when a typing reads it, not for each edit (a replayed body edit reads none: 5 MB of the 20 MB an edit on abla-one allocated). */
+fun bootstrapAnalysisGraphNames(documents: array<BootstrapAnalysisGraphDocument>, count: int): Map<string, string> {
+    val names: Map<string, string> = Map()
+    for (index in 0 until count) {
+        val document = documents[index]
+        for (declaration in document.parsed.declarations) bootstrapAnalysisGraphDeclarationCallNames(declaration, names)
+        for (action in document.parsed.actions) bootstrapAnalysisGraphCallNames(action, document.document.path, names)
+    }
+    names
+}
+
 fun bootstrapAnalysisGraphCanonical(aliases: Map<string, string>, id: string): string {
     if (id == "") return ""
     val canonical = aliases.get(id)
@@ -1588,7 +1600,7 @@ fun bootstrapAnalysisCheckInterface(previous: BootstrapAnalysisGraphQueryIndex,
 fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQueryIndex,
     documents: array<BootstrapAnalysisGraphDocument>, entry: string, project: BootstrapFrontendHostProject,
     before: BootstrapAnalysisReplayInputs, after: BootstrapAnalysisReplayInputs,
-    checkScalar: bool, names: Map<string, string>,
+    checkScalar: bool, nameDocuments: int,
     builtins: Map<string, string>): BootstrapAnalysisReplaySnapshot? {
     if (!previous.snapshot.get("complete").asBoolean() ||
         previous.snapshot.getString("entry") != entry ||
@@ -1662,7 +1674,8 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     val oldSet = previous.occurrences.get(path)
     if (oldSet == null) return bootstrapAnalysisRejectReplay("old occurrences missing")
     val dependentSets = if (interfaceEdit != null)
-        bootstrapAnalysisCheckInterface(previous, documents, project.written, names, builtins, changed, splice) else null
+        bootstrapAnalysisCheckInterface(previous, documents, project.written,
+            bootstrapAnalysisGraphNames(documents, nameDocuments), builtins, changed, splice) else null
     if (interfaceEdit != null && dependentSets == null) return bootstrapAnalysisRejectReplay("interface dependencies")
     val updated = if (dependentSets != null) dependentSets.get(path)
         else if (scalar == null) bootstrapAnalysisReplayOccurrence(oldSet, splice, added)
@@ -1674,6 +1687,7 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
             bootstrapAnalysisReplayScalarOccurrence(oldSet, checked, splice)
         }
     if (updated == null) return bootstrapAnalysisRejectReplay("occurrence overlaps")
+    bootstrapAnalysisSampleAllocation("replay occurrences")
     val values: array<Json> = []
     val sets: Map<string, BootstrapAnalysisOccurrenceSet> = Map()
     val fingerprints: Map<string, string> = Map()
@@ -1730,6 +1744,7 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
         val symbol = previous.symbols.get(id)
         if (symbol != null) generated.set(id, symbol)
     }
+    bootstrapAnalysisSampleAllocation("replay documents")
     val snapshot = bootstrapAnalysisGraphSnapshotJson(this.revision, values, this.graphModeName(), true, [], entry)
     BootstrapAnalysisReplaySnapshot(snapshot, sets, generated, fingerprints, uris, scalar != null, interfaceEdit != null)
 }
@@ -1808,6 +1823,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     this.graphObserveInputs(project, entry)
     val loadKey = BootstrapAnalysisLoadKey(entry, project.loadedPaths, bootstrapModuleCopyStrings(project.written.compileInputPaths),
         bootstrapModuleCopyStrings(project.written.compileInputContents))
+    bootstrapAnalysisSampleAllocation("inputs observed")
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     // The slot of `cached` is only set when this returns: on the way to a new generation nothing here holds the old one.
     if (this.graphIndexRevision == this.revision) {
@@ -1821,7 +1837,6 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     // is built, not when it is replaced: both were resident for the length of an analysis.
     if (!replay) this.graphQueryIndex = null
     val documents: array<BootstrapAnalysisGraphDocument> = []
-    val names: Map<string, string> = Map()
     val pending: array<Json> = []
     var sourceBytes = 0
     // Only an analysis that follows another holds anything yet: the first has nothing to re-mark, and keeps the compiler's step.
@@ -1859,12 +1874,11 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             documents.append(BootstrapAnalysisGraphDocument(
                 BootstrapAnalysisDocument(uri, module.path, version, source, true), parsed,
                 entryParsed.symbols, entryParsed.rewrite, entryParsed.stable, entryParsed.exported, entryParsed.key, module.hostSource))
-            for (declaration in parsed
-                .declarations) bootstrapAnalysisGraphDeclarationCallNames(declaration, names)
-            for (action in parsed.actions) bootstrapAnalysisGraphCallNames(action, module.path,
-                names)
         }
     }
+    bootstrapAnalysisSampleAllocation("graph documents")
+    // The documents whose calls bootstrapAnalysisGraphNames reads: the project's, not the built-in one appended below.
+    val nameDocuments = documents.size
     // The compiler's heap steps by a fixed 256 MB (orc_main.ab); a service that holds a big project steps by what it holds (unless
     // ABLA_COMPILER_COLLECT_GROWTH_MB says what the step is), from its second analysis on.
     val configuredGrowth = linuxEnvironment("ABLA_COMPILER_COLLECT_GROWTH_MB")
@@ -1910,18 +1924,21 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     if (replay && linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1" && syntax != null) {
         linuxPrintStandardError("abla-analysis-typing capture ready=${replayInputs != null} valid=${syntax.replayable} bytes=${syntax.expansionBytes} errors=${project.written.errors} diagnostics=${project.written.diagnostics.size} pending=${pending.size}\n")
     }
+    bootstrapAnalysisSampleAllocation("replay inputs")
     if (replay && replayInputs != null) {
         val prior = this.graphQueryIndex
         val before = this.graphReplayInputs
         if (prior != null && before != null) {
             val reused = this.graphReplayBody(prior, documents, entry, project, before, replayInputs,
-                setting.value == "2", names, builtinIds)
+                setting.value == "2", nameDocuments, builtinIds)
             if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+            bootstrapAnalysisSampleAllocation("replayed")
             if (reused != null) {
                 this.graphReplayInputs = BootstrapAnalysisReplayInputs(replayInputs.syntax.copy(),
                     bootstrapModuleCopyStrings(replayInputs.metadata),
                     replayInputs.syntaxImportUses, bootstrapModuleCopyStrings(before.checkedImportUses))
                 this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(reused.snapshot, this.revision, reused.sets, reused.generated)
+                bootstrapAnalysisSampleAllocation("query index")
                 this.graphIndexRevision = this.revision
                 this.graphLoadKey = loadKey
                 this.graphRememberGeneration(BootstrapAnalysisGraphGeneration(reused.snapshot.getString("revision"), reused.fingerprints, reused.uris))
@@ -1975,6 +1992,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         for (declaration in builtinDeclarations) {
             bootstrapAnalysisGraphDeclarationAliases(declaration, documents, aliases, lookup)
         }
+        val names = bootstrapAnalysisGraphNames(documents, nameDocuments)
         val semantic = bootstrapAnalysisGraphSemantic(analyzed.semantic, documents, names, lookup, aliases, builtinIds)
         semanticDiagnostics = semantic.diagnostics
         // Only after a front end without errors: one that stopped early never recorded every use (orc_main.ab does the same).
