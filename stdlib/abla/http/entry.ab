@@ -453,10 +453,111 @@ fun httpResponseFramingError(response: HttpResponse, head: bool = false): string
     ""
 }
 
-/** httpResponseFieldsError, then httpResponseFramingError: why `response` cannot be sent as it is, or "". */
-fun httpResponseError(response: HttpResponse, head: bool = false): string {
+/** httpResponseFieldsError, then httpResponseFramingError: why `response` cannot be sent as it is, or "". Every response is checked, so
+ *  the common answer is one native pass over the headers (httpResponseSendableNative); the messages are made only for a refused one. */
+fun httpResponseError(response: HttpResponse, head: bool = false): string =
+    if (ablaCompileTimeNativeHost()) (if (httpResponseSendableNative(response, head)) "" else httpResponseRefusalText(response, head))
+    else if (ablaAtCompileTime()) httpResponseErrorText(response, head)
+    else if (httpResponseSendableNative(response, head)) "" else httpResponseRefusalText(response, head)
+
+// httpResponseError's answer with its message, by checked reads (the compile-time evaluator's path, and a refused response's).
+private fun httpResponseErrorText(response: HttpResponse, head: bool): string {
     val fields = httpResponseFieldsError(response.headers)
     if (fields != "") fields else httpResponseFramingError(response, head)
+}
+
+// The message for a response the native pass refused. The refusal stands even if the checked reads find no reason (they and the native pass
+// state one rule twice): fail closed.
+private fun httpResponseRefusalText(response: HttpResponse, head: bool): string {
+    val text = httpResponseErrorText(response, head)
+    if (text != "") text else "the response's headers cannot be sent as they are"
+}
+
+// Whether httpResponseError is "", in one pass over the headers with their bytes read in place: each name a token (httpNameClasses) and each
+// value free of CR, LF and NUL, as httpResponseFieldsValidNative; at most one Content-Length, equal to the body's size in digits unless the
+// body is not sent, and no Transfer-Encoding, as httpResponseFramingError (the names compared without case: a token byte ORed with 32 is a
+// lowercase letter only when it was that letter in either case, and '-' only when it was '-').
+private trusted fun httpResponseSendableNative(response: HttpResponse, head: bool): bool {
+    // The table first: its first use may flatten it, an allocation that must not fall after a field's address is taken.
+    val classes = ablaUnsafeStringAddress(httpNameClasses)
+    val unsent = head || (response.status >= 100 && response.status < 200) || response.status == 204 || response.status == 304
+    val bodySize = response.body.size
+    var lengths = 0
+    for (header in response.headers) {
+        val name = header.name
+        val nameSize = name.size
+        if (nameSize == 0) return false
+        val nameAt = ablaUnsafeStringAddress(name)
+        var i = 0
+        while (i < nameSize) {
+            if (ablaUnsafeLoadU8(nativePointerFromAddress(classes + ablaUnsafeLoadU8(nativePointerFromAddress(nameAt + i)))) != 0) return false
+            i = i + 1
+        }
+        // 1: Content-Length, 2: Transfer-Encoding, 0: another name.
+        var framing = 0
+        if (nameSize == 14 && httpLowerBytesAre(nameAt, "content-length")) framing = 1
+        else if (nameSize == 17 && httpLowerBytesAre(nameAt, "transfer-encoding")) return false
+        val value = header.value
+        val valueSize = value.size
+        val valueAt = ablaUnsafeStringAddress(value)
+        var j = 0
+        // Eight bytes a step: (x - 0x0e) & ~x has the high bit of a byte below 14 set (a borrow only reaches bytes after one that is), and only such a
+        // word (a tab, or another control byte) is looked at byte by byte.
+        while (j + 8 <= valueSize) {
+            val word = ablaUnsafeLoadI64(nativePointerFromAddress(valueAt + j))
+            if (((word - 1012762419733073422) & ~word & -9187201950435737472) != 0) {
+                var k = j
+                while (k < j + 8) {
+                    val byte = ablaUnsafeLoadU8(nativePointerFromAddress(valueAt + k))
+                    if (byte == 13 || byte == 10 || byte == 0) return false
+                    k = k + 1
+                }
+            }
+            j = j + 8
+        }
+        while (j < valueSize) {
+            val byte = ablaUnsafeLoadU8(nativePointerFromAddress(valueAt + j))
+            if (byte < 14 && (byte == 13 || byte == 10 || byte == 0)) return false
+            j = j + 1
+        }
+        if (framing == 1) {
+            lengths = lengths + 1
+            if (lengths > 1) return false
+            // The value must be the body's size as "${size}" writes it: its digits, no sign, no leading zero, nothing around them.
+            if (!unsent && !httpDecimalBytesAre(valueAt, valueSize, bodySize)) return false
+        }
+    }
+    true
+}
+
+// Whether the `literal.size` bytes at `address`, each ORed with 32, are `literal` (lowercase letters and '-'; see httpResponseSendableNative).
+private trusted fun httpLowerBytesAre(address: int, literal: string): bool {
+    var i = 0
+    while (i < literal.size) {
+        if ((ablaUnsafeLoadU8(nativePointerFromAddress(address + i)) | 32) != literal[i]) return false
+        i = i + 1
+    }
+    true
+}
+
+// Whether the `size` bytes at `address` are `value` (not negative) in decimal as "${value}" writes it.
+private trusted fun httpDecimalBytesAre(address: int, size: int, value: int): bool {
+    if (value < 0) return false
+    var digits = 1
+    var rest = value
+    while (rest >= 10) {
+        rest = rest / 10
+        digits = digits + 1
+    }
+    if (size != digits) return false
+    var at = size - 1
+    rest = value
+    while (at >= 0) {
+        if (ablaUnsafeLoadU8(nativePointerFromAddress(address + at)) != 48 + rest % 10) return false
+        rest = rest / 10
+        at = at - 1
+    }
+    true
 }
 
 /** `response` when it can be sent as it is (httpResponseError), else `httpResponseRefused()` (fail closed: nothing of the refused response is written). */

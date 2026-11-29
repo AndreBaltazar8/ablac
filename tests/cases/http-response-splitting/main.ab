@@ -179,11 +179,22 @@ fun framingPaths(): void {
         HttpResponse(200, [HttpHeader("Content-Length", " 6")], "a body"),
         HttpResponse(200, [HttpHeader("Content-Length", "6"), HttpHeader("content-length", "6")], "a body"),
         HttpResponse(200, [HttpHeader("Transfer-Encoding", "chunked"), HttpHeader("Connection", "keep-alive")], "0\r\n\r\n$smuggled"),
-        HttpResponse(200, [HttpHeader("transfer-encoding", "identity")], "x")
+        HttpResponse(200, [HttpHeader("transfer-encoding", "identity")], "x"),
+        // The length is compared digit by digit in place (httpResponseSendableNative): exactly the digits "${size}" writes, nothing else.
+        HttpResponse(200, [HttpHeader("Content-Length", "06")], "a body"),
+        HttpResponse(200, [HttpHeader("Content-Length", "6 ")], "a body"),
+        HttpResponse(200, [HttpHeader("Content-Length", "+6")], "a body"),
+        HttpResponse(200, [HttpHeader("Content-Length", "")], "a body"),
+        HttpResponse(200, [HttpHeader("Content-Length", "21")], "twelve bytes"),
+        HttpResponse(200, [HttpHeader("Content-Length", "120")], "twelve bytes"),
+        HttpResponse(200, [HttpHeader("Content-Length", "00")], ""),
+        HttpResponse(200, [HttpHeader("CONTENT-LENGTH", "12"), HttpHeader("Content-length", "12")], "twelve bytes"),
+        HttpResponse(200, [HttpHeader("TRANSFER-ENCODING", "chunked")], "x")
     ]
     var index = 0
     for (response in cases) {
         expect(httpResponseFramingError(response) != "", "framing case $index is refused")
+        expect(httpResponseError(response) != "", "framing case $index is refused by httpResponseError")
         expect(response.render() == refusedBytes, "framing case $index: render sends the plain 500")
         val event = httpEventResponse(get, response, true, 1073741824)
         expect(event.startsWith("HTTP/1.1 500 Internal Server Error\r\n") && !event.contains("EVIL"), "framing case $index: the event encoder sends the plain 500")
@@ -200,6 +211,17 @@ fun framingPaths(): void {
     expect(described.renderHead() == "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nConnection: close\r\n\r\n", "a HEAD's Content-Length describes the body not sent")
     expect(httpEventResponse(head, described, true, 1073741824).contains("Content-Length: 1234\r\n"), "the event encoder keeps a HEAD's Content-Length")
     expect(HttpResponse(304, [HttpHeader("Content-Length", "1234")], "").render().startsWith("HTTP/1.1 304"), "a 304 keeps its Content-Length")
+    // Exact lengths of several digits and of an empty body are kept, in any case of the name; a 14-byte name that is not Content-Length is
+    // an ordinary header, whatever its value.
+    var body = ""
+    for (n in 0 until 1234) body = "${body}b"
+    for (kept in [HttpResponse(200, [HttpHeader("content-LENGTH", "1234")], body), HttpResponse(200, [HttpHeader("Content-Length", "12")], "twelve bytes"),
+        HttpResponse(200, [HttpHeader("Content-Length", "0")], ""), HttpResponse(200, [HttpHeader("Content_Length", "99")], "x"),
+        HttpResponse(200, [HttpHeader("Content-Lengti", "99")], "x"), HttpResponse(200, [HttpHeader("Transfer-Encodinf", "chunked")], "x")]) {
+        expect(httpResponseError(kept) == "", "a kept framing case is sendable [${kept.headers[0].name}: ${kept.headers[0].value}]")
+        expect(httpEventResponse(get, kept, true, 1073741824).startsWith("HTTP/1.1 200 OK\r\n${kept.headers[0].name}: ${kept.headers[0].value}\r\n"),
+            "the event encoder keeps ${kept.headers[0].name}: ${kept.headers[0].value}")
+    }
     // httpChunkedResponse frames its body itself: a caller's Content-Length or Transfer-Encoding beside it is refused.
     expect(httpChunkedResponse(["a"], 200, [HttpHeader("Content-Length", "0")]) == refusedBytes, "httpChunkedResponse refuses a Content-Length")
     expect(httpChunkedResponse(["a"], 200, [HttpHeader("Transfer-Encoding", "chunked")]) == refusedBytes, "httpChunkedResponse refuses a Transfer-Encoding")
