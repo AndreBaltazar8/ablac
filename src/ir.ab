@@ -5567,6 +5567,50 @@ fun bootstrapTypeQueryReads(expression: BootstrapExpression, var names: Bootstra
 fun bootstrapIrLocalNames(): BootstrapIrLocalNames =
     BootstrapIrLocalNames(bootstrapIrLookupSlots(16), [], [], [], 0)
 
+// The managed aliases (analysis's managedAliasBegins/Ends) by source range: the first alias with a range, and after each
+// alias the next one with the same range, in the order analysis recorded them. Lowering asked every alias per expression
+// (3.5% of the self-build's lowering). Built on first use, and again whenever the alias count differs from the indexed one.
+class BootstrapIrManagedAliasIndex(
+    var indexed: int,
+    var firsts: Map<int, int>,
+    val nexts: array<int>
+)
+
+fun bootstrapIrManagedAliasIndex(): BootstrapIrManagedAliasIndex =
+    BootstrapIrManagedAliasIndex(-1, Map(), [])
+
+fun bootstrapIrManagedAliasKey(begin: int, end: int): int = begin * 4294967296 + end
+
+// The first alias with the range begin..end, or -1; bootstrapIrManagedAliasNext gives the ones after it.
+fun bootstrapIrManagedAliasFirst(
+    var index: BootstrapIrManagedAliasIndex,
+    begins: array<int>,
+    ends: array<int>,
+    begin: int,
+    end: int
+): int {
+    val count = if (begins.size < ends.size) begins.size else ends.size
+    if (index.indexed != count) {
+        val firsts: Map<int, int> = Map()
+        val lasts: Map<int, int> = Map()
+        index.nexts.truncate(0)
+        var alias = 0
+        while (alias < count) {
+            index.nexts.append(-1)
+            val key = bootstrapIrManagedAliasKey(begins[alias], ends[alias])
+            val last = lasts.get(key)
+            if (last != null) index.nexts[last] = alias else firsts.set(key, alias)
+            lasts.set(key, alias)
+            alias = alias + 1
+        }
+        index.firsts = firsts
+        index.indexed = count
+    }
+    index.firsts.get(bootstrapIrManagedAliasKey(begin, end)) ?? -1
+}
+
+fun bootstrapIrManagedAliasNext(index: BootstrapIrManagedAliasIndex, alias: int): int = index.nexts[alias]
+
 class BootstrapLowerer(
     val instructions: array<BootstrapInstruction>,
     val functions: array<BootstrapIrFunction>,
@@ -5672,7 +5716,9 @@ class BootstrapLowerer(
     // A global's type by name (lowerGlobalValueType). An inferred global's initializer was typed again in every function
     // that read it, since type queries are kept per function and scope: 13% of the client's compile-time lowering (#1022).
     val globalValueTypes: Map<string, string> = Map(),
-    var smallWhileDepth: int = 0
+    var smallWhileDepth: int = 0,
+    // The managed aliases by source range (isManagedAlias, managedAliasSource), shared with the lowerers this one makes.
+    val managedAliasIndex: BootstrapIrManagedAliasIndex = bootstrapIrManagedAliasIndex()
 ) {
     /** The entry of `blockSelections` that holds which statements of `block` its tail's type depends on (the locals
      *  the tail reads, and those their initializers read, transitively: bootstrapBlockTypeSelection), made once per
@@ -5728,6 +5774,12 @@ class BootstrapLowerer(
             this.managedAliasFiles[index] == "" ||
             this.managedAliasFiles[index] == file
 
+    /** Whether managed alias `index` covers exactly `expression`'s range (an indexed entry is checked against the
+     *  aliases themselves, so an index made before they changed at the same count finds nothing wrong). */
+    fun managedAliasAt(index: int, expression: BootstrapExpression): bool =
+        index < this.managedAliasBegins.size && index < this.managedAliasEnds.size &&
+            this.managedAliasBegins[index] == expression.begin && this.managedAliasEnds[index] == expression.end
+
     /** The file of the declaration being lowered, or "" when it has none. */
     fun managedAliasCurrentFile(): string =
         if (bootstrapIrSourceFile >= 0 &&
@@ -5737,13 +5789,12 @@ class BootstrapLowerer(
     fun isManagedAlias(expression: BootstrapExpression): bool {
         val file = this.managedAliasCurrentFile()
         var found = false
-        var index = 0
-        while (!found && index < this.managedAliasBegins.size &&
-               index < this.managedAliasEnds.size) {
-            if (this.managedAliasBegins[index] == expression.begin &&
-                this.managedAliasEnds[index] == expression.end &&
-                this.managedAliasInFile(index, file)) found = true
-            index = index + 1
+        var index = bootstrapIrManagedAliasFirst(
+            this.managedAliasIndex, this.managedAliasBegins, this.managedAliasEnds, expression.begin, expression.end
+        )
+        while (!found && index >= 0) {
+            if (this.managedAliasAt(index, expression) && this.managedAliasInFile(index, file)) found = true
+            index = bootstrapIrManagedAliasNext(this.managedAliasIndex, index)
         }
         found
     }
@@ -5751,16 +5802,16 @@ class BootstrapLowerer(
     fun managedAliasSource(expression: BootstrapExpression): string {
         val file = this.managedAliasCurrentFile()
         var source = ""
-        var index = 0
-        while (index < this.managedAliasBegins.size &&
-               index < this.managedAliasEnds.size &&
-               index < this.managedAliasSources.size) {
-            if (this.managedAliasBegins[index] == expression.begin &&
-                this.managedAliasEnds[index] == expression.end &&
+        // The last matching alias, as the scan over every alias gave.
+        var index = bootstrapIrManagedAliasFirst(
+            this.managedAliasIndex, this.managedAliasBegins, this.managedAliasEnds, expression.begin, expression.end
+        )
+        while (index >= 0) {
+            if (index < this.managedAliasSources.size && this.managedAliasAt(index, expression) &&
                 this.managedAliasInFile(index, file)) {
                 source = this.managedAliasSources[index]
             }
-            index = index + 1
+            index = bootstrapIrManagedAliasNext(this.managedAliasIndex, index)
         }
         source
     }
@@ -9441,7 +9492,8 @@ class BootstrapLowerer(
             this.liftProbe,
             this.inferredResults,
             classFieldPlaces = this.classFieldPlaces,
-            extensionFieldPlaces = this.extensionFieldPlaces
+            extensionFieldPlaces = this.extensionFieldPlaces,
+            managedAliasIndex = this.managedAliasIndex
         )
         functionLowerer.erasedReturnType = this.declarationResultType(declaration)
         if (declaration.resultType == "inferred" && functionLowerer.erasedReturnType == "void" &&
@@ -9682,7 +9734,8 @@ class BootstrapLowerer(
             this.liftProbe,
             this.inferredResults,
             classFieldPlaces = this.classFieldPlaces,
-            extensionFieldPlaces = this.extensionFieldPlaces
+            extensionFieldPlaces = this.extensionFieldPlaces,
+            managedAliasIndex = this.managedAliasIndex
         )
         methodLowerer.erasedReturnType = this.declarationResultType(method)
         if (method.resultType == "inferred" && methodLowerer.erasedReturnType == "void" &&
@@ -10661,7 +10714,8 @@ fun bootstrapLowerOutlinedElement(
         lowerer.liftProbe,
         lowerer.inferredResults,
         classFieldPlaces = lowerer.classFieldPlaces,
-        extensionFieldPlaces = lowerer.extensionFieldPlaces
+        extensionFieldPlaces = lowerer.extensionFieldPlaces,
+        managedAliasIndex = lowerer.managedAliasIndex
     )
     val temporaryMark = elementLowerer.locals.size
     val value = elementLowerer.lowerExpression(expression, true, eraseResult)
@@ -11106,7 +11160,8 @@ fun bootstrapLowerLambdaFunction(
         lowerer.liftProbe,
         lowerer.inferredResults,
         classFieldPlaces = lowerer.classFieldPlaces,
-        extensionFieldPlaces = lowerer.extensionFieldPlaces
+        extensionFieldPlaces = lowerer.extensionFieldPlaces,
+        managedAliasIndex = lowerer.managedAliasIndex
     )
     val lambdaType = lowerer.lowerLambdaType(lowerer.managedAliasCurrentFile(), expression)
     lambdaLowerer.erasedReturnType = bootstrapFunctionResultType(lambdaType)
