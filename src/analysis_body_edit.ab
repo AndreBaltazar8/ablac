@@ -456,6 +456,20 @@ fun bootstrapAnalysisScalarIdentifierNames(expression: BootstrapExpression, var 
     return
 }
 
+fun bootstrapAnalysisScalarWrittenNames(expression: BootstrapExpression, var names: Map<string, int>): void {
+    val kind = expression.kind
+    if (kind == "identifier" || kind == "call" || kind == "member" || kind == "member.call") names.set(expression.text, 0)
+    for (child in expression.children) bootstrapAnalysisScalarWrittenNames(child, names)
+    return
+}
+
+/** Whether `extension`, of a class a checked body takes, leaves what the body names as it was: a plain extension function (not a field,
+ *  operator or annotated one), named by no name, call or member the body writes (`written`, bootstrapAnalysisScalarWrittenNames), so that
+ *  each `p.x` and `p.m()` names the class's own member, as the checker, which is not given the extension, has it. */
+fun bootstrapAnalysisScalarQuietExtension(extension: BootstrapDeclaration, written: Map<string, int>): bool =
+    extension.kind == "fun" && extension.annotations.size == 0 && extension.typeParameters.size == 0 &&
+        !bootstrapIsOperatorDeclaration(extension) && !written.has(bootstrapCanonicalDeclarationSourceName(extension.name))
+
 fun bootstrapAnalysisScalarCallNames(expression: BootstrapExpression, var names: Map<string, int>): void {
     if (expression.kind == "call") names.set(expression.text, 0)
     for (child in expression.children) bootstrapAnalysisScalarCallNames(child, names)
@@ -573,6 +587,11 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
             bootstrapAnalysisBodyStart(before.slice(declaration.begin, oldEnd), old.declarations[0].expression.begin) != start - declaration.begin ||
             bootstrapAnalysisBodyEnd(before.slice(declaration.begin, oldEnd), start - declaration.begin,
                 old.declarations[0].expression.end) != oldEnd - declaration.begin) return null
+        // Every name the body, before or after the edit, writes as a name, a call or a member, which an extension of a class it takes
+        // must not be named (bootstrapAnalysisScalarQuietExtension).
+        val written: Map<string, int> = Map()
+        bootstrapAnalysisScalarWrittenNames(old.declarations[0].expression, written)
+        bootstrapAnalysisScalarWrittenNames(body, written)
         val candidates: Map<string, int> = Map()
         bootstrapAnalysisScalarCallNames(old.declarations[0].expression, candidates)
         bootstrapAnalysisScalarCallNames(body, candidates)
@@ -618,7 +637,7 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
                 candidate.name == "size") || ((candidate.name == "string" || candidate.name == "array") &&
                 candidate.extensionOwner == "" && candidate.kind != "fun"))) return null
             for (method in candidate.methods) if (bootstrapIsOperatorDeclaration(method)) return null
-            if (used.has(candidate.extensionOwner)) return null
+            if (used.has(candidate.extensionOwner) && !bootstrapAnalysisScalarQuietExtension(candidate, written)) return null
             // By source name, the standard library's declarations included: a module-private one is prepared under its mangled name.
             val sourceName = bootstrapCanonicalDeclarationSourceName(candidate.name)
             val known = candidates.get(sourceName)
@@ -683,7 +702,7 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
         bootstrapAnalysisScalarUsedClasses(classes, used)
         // The classes the module's callees take: extended by nothing either, and named by no local.
         for (name in used.keys()) if (locals.has(name)) return null
-        for (candidate in project.declarations) if (used.has(candidate.extensionOwner)) return null
+        for (candidate in project.declarations) if (used.has(candidate.extensionOwner) && !bootstrapAnalysisScalarQuietExtension(candidate, written)) return null
         val splice = BootstrapAnalysisBodyInsert(start, end - start, start, "", 0, 0,
             after.slice(start, end), oldEnd - start, before.slice(start, oldEnd))
         val records: array<BootstrapDeclaration> = []

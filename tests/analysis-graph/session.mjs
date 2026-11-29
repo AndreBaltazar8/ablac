@@ -2291,7 +2291,7 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         'abla.toml': 'name = "checked-scalar"\nentry = "main.ab"\nvisibility = "imports"\n',
         'main.ab': main,
         'dep.ab': head + initial + rest,
-        // An extension of the class: `p.x` is left to full typing.
+        // An extension of the class, which no body names until `p.twice()`: a body that does is left to full typing.
         ...(imported ? { 'point.ab': point } : {}),
         ...(constructors ? { 'box.ab': 'class Box(val w: int, val h: int)\nfun volume(b: Box, d: int): int = b.w * b.h * d\n' } : {}),
         // `hidden` is private, `pair` overloaded, `withDefault` defaulted, and `bitOr` shadows the standard library's.
@@ -2398,15 +2398,15 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
                     : block('var s = right', 'for (i in left..' + n + ') {', '    if (i % 3 == 0) continue', '    s = s + i', '    if (s > 1000) break',
                         '}', 'while (s > ' + n + ') s -= 7', 'do { s += 1 } while (s < left)', 's'))
                 : (i % 2 ? 'right + ' + n : 'left * ' + n + ' + right');
-            await edit(expression, extended ? hits : ++hits);
+            await edit(expression, ++hits);
         }
         // String values: a literal, compared with a string field, a string parameter or a local of written type `string`.
-        if (fields) await edit('(if (p.label == "p") p.x else p.y) + left', extended ? hits : ++hits);
+        if (fields) await edit('(if (p.label == "p") p.x else p.y) + left', ++hits);
         // Member chains on string and scalar-array fields: their size and elements. Another array field's size: full typing.
-        if (fields) await edit('p.label.size + p.weights.size * left', extended ? hits : ++hits);
-        if (fields) await edit('p.weights[left] + p.label[0]', extended ? hits : ++hits);
+        if (fields) await edit('p.label.size + p.weights.size * left', ++hits);
+        if (fields) await edit('p.weights[left] + p.label[0]', ++hits);
         // Through a field of another class: its scalar and string fields.
-        if (fields) await edit('p.inner.k * left + p.inner.tag.size', extended ? hits : ++hits);
+        if (fields) await edit('p.inner.k * left + p.inner.tag.size', ++hits);
         if (strings) await edit('if (text == "abc") left else right', ++hits);
         if (locals) await edit(block('val t: string = "ab"', 'if (t != "ab") left else right'), ++hits);
         // `when` over values: as an expression, and as a statement.
@@ -2417,16 +2417,18 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         // Back to one local: the symbols change again, so full typing.
         if (locals) await edit(block('val t: int = left', 't'), hits);
         // Calls of its scalar methods: rechecked alone.
-        if (fields) await edit('p.total() + p.scaled(left + 1) * right', extended ? hits : ++hits);
-        if (fields) await edit('p.scaled(right) - p.x', extended ? hits : ++hits);
+        if (fields) await edit('p.total() + p.scaled(left + 1) * right', ++hits);
+        if (fields) await edit('p.scaled(right) - p.x', ++hits);
         // A method of a string result, read through its size and bytes: rechecked alone.
-        if (fields) await edit('p.name().size + left', extended ? hits : ++hits);
-        if (fields) await edit('p.name()[0] - left', extended ? hits : ++hits);
+        if (fields) await edit('p.name().size + left', ++hits);
+        if (fields) await edit('p.name()[0] - left', ++hits);
         // Methods of string parameters, and a string result as a value, compared: rechecked alone.
-        if (fields) await edit('if (p.prefixed("a") != "ap") left else p.x', extended ? hits : ++hits);
-        if (fields) await edit('if (p.named(p.label) && p.name() == "p") right else left', extended ? hits : ++hits);
+        if (fields) await edit('if (p.prefixed("a") != "ap") left else p.x', ++hits);
+        if (fields) await edit('if (p.named(p.label) && p.name() == "p") right else left', ++hits);
         // An array-of-strings field's size (after a checked body now, so rechecked alone).
-        if (fields) await edit('p.tags.size + left', extended ? hits : ++hits);
+        if (fields) await edit('p.tags.size + left', ++hits);
+        // The class's extension (ext.ab) changes nothing the body names, until the body names it: full typing.
+        if (extended) await edit('p.twice() + left', hits);
         // (A local that shadows a global: checked_loops, its global `i`.)
         // A global array or Map read through its size (and the array's elements): rechecked alone. An element's own size is not a checked
         // read: full typing, which the edit after it starts from.
@@ -2519,7 +2521,7 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         await edit(initial, hits);
         await edit(records ? block('var s = 0', 'for (e in ps) s += e.missing', 's') : constructors ? 'area(missing) + left' : importedCalls ? 'twice(left) + other(left) + missing(left)' : calls ? 'missing(left)' : arrays ? block('var s = 0', 'for (x in xs) s += missing', 's') : loops ? block('var s = 0', 'for (i in 0 until left) s += missing', 's') : locals ? block('val left = 1', 'left') : returns ? block('if (left < 1) return missing', 'left') : fields ? 'p.z + left' : 'left + missing', hits);
         await edit(calls ? 'step(right)' : locals || returns || loops || arrays || records ? block('right') : 'right', hits);
-        await edit(calls ? 'shift(left)' : locals || returns || loops || arrays || records ? block('return left') : 'left', extended ? hits : ++hits);
+        await edit(calls ? 'shift(left)' : locals || returns || loops || arrays || records ? block('return left') : 'left', ++hits);
         // A field chain through an element: an index's and a loop variable's (`ts[0].tag.k`, `t.tag.k`), rechecked alone. (The locals `s` and
         // `t` are new first: the document's symbols change, so full typing.)
         if (records) await edit(block('var s = 0', 'for (t in ts) s += t.a', 's'), hits);
