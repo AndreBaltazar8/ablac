@@ -2609,6 +2609,14 @@ ends. Only a scalar result (`int`, `bool`, `f64`, ...) may leave it; the
 compiler rejects anything that would let a region-owned value outlive the
 block. See [regions.md](regions.md) for the rules and an example.
 
+Inside the block, a store is allowed when it goes into an object the region
+made and that holds only region memory or memory the region may keep. An
+object made from an outer value, or one whose field was set to an outer
+array, is no longer the region's own, and storing a region string through it
+is refused, since the string would then sit in memory that outlives it.
+[regions.md](regions.md#storing-into-the-regions-own-objects) lists what
+counts as the region's own, through calls, `val` lambdas and block values.
+
 ## Memory management
 
 Ordinary objects, arrays, strings and closures are reclaimed by a precise

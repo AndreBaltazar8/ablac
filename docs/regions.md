@@ -250,6 +250,159 @@ functions and non-capturing lambdas satisfy that slot when their bodies and
 transitive calls prove them non-retaining; opaque callbacks remain
 conservatively retaining.
 
+## Storing into the region's own objects
+
+A store is refused when what it stores into may be outer memory, so the compiler follows, for every container a store
+or a retaining call reaches, whether it is the region's own: made in the region, and holding only what the region made
+or what the region may keep. Storing a region value into the region's own object is always allowed, at any depth:
+
+```abla
+import "abla/io"
+
+class Keeper(var log: array<string>) {
+    fun keep(value: string): void {
+        this.log.append(value)
+        return
+    }
+}
+
+fun main {
+    val n = region {
+        val k = Keeper([])
+        val items: array<string> = []
+        k.log = items
+        k.log.append("a" + "b")
+        k.keep("c" + "d")
+        val rows: array<array<string>> = [items]
+        for (row in rows) row.append("e" + "f")
+        k.log.size
+    }
+    println("$n")
+}
+// output:
+// 3
+```
+
+The region's own are literals, constructor calls whose arguments are the region's own, calls of functions that return
+what they make, the fields and elements of the region's own objects, and the loop variable over one of them.
+An object stops being the region's own as soon as it may hold outer memory, and stores through it are then refused.
+
+**Made from an outer value.** `Keeper(outer)` is made in the region, but its field is the outer array:
+
+```abla error
+class Keeper(var log: array<string>)
+
+fun main {
+    val outer: array<string> = []
+    val n = region {
+        val k = Keeper(outer)
+        k.log.append("a" + "b")
+        0
+    }
+}
+// error: region.escape:append
+```
+
+**A field set to an outer value**, directly (`k.log = outer`), through another object's field that holds one
+(`k3.log = k2.log`), or by a method or function that sets it (`k.adopt(outer)`, `linkInto(k, outer)`). Such a call is
+allowed when it only sets the object's own fields: the object is the region's, so the field store itself frees nothing
+early. What follows is judged with the field holding the outer array:
+
+```abla error
+class Keeper(var log: array<string>) {
+    fun keep(value: string): void {
+        this.log.append(value)
+        return
+    }
+    fun adopt(other: array<string>): void {
+        this.log = other
+        return
+    }
+}
+
+fun main {
+    val outer: array<string> = ["o"]
+    val n = region {
+        val k = Keeper([])
+        k.adopt(outer)
+        k.keep("a" + "b")
+        k.log.size
+    }
+}
+// error: region.receiver-retention:Keeper.keep
+```
+
+A function that sets the field and then appends through it in one call does more than set its own fields, and the call
+is refused (`region.parameter-retention:linkAndKeep#0`).
+
+**A copy of an outer object.** `outer.copy()` is a new object, but its array fields are the outer object's arrays.
+
+**A parameter of a function the region calls.** `fun stash(var box: Box, value: string) = box.items.append(value)`
+keeps `value` in `box`'s array: a call with an outer `box` is refused (`region.parameter-retention:stash#0`), and a
+call with a box the region made, or one that stores only scalars into `box`, is allowed.
+
+A `val` bound to a lambda in the region gives, when called, what its body gives with the call's arguments in place of
+its parameters: `val make = { x: array<string> -> [x] }` makes `make(inner)` the region's own when `inner` is. The
+locals the body reads are those it captured where it was declared, so a call made after one of them was rebound to
+outer memory is judged with the outer value:
+
+```abla error
+class Keeper(var log: array<string>) {
+    fun keep(value: string): void {
+        this.log.append(value)
+        return
+    }
+}
+
+fun main {
+    val outer: array<string> = ["o"]
+    val n = region {
+        var inner: array<string> = ["i" + "j"]
+        val k = Keeper([])
+        val get = { inner }
+        inner = outer
+        k.log = get()
+        k.keep("a" + "b")
+        k.log.size
+    }
+}
+// error: region.receiver-retention:Keeper.keep
+```
+
+A call is not followed, and its result is not the region's own, when the lambda is bound with `var`. A `var` can be
+rebound to another lambda, and in a loop a rebinding later in the body runs before the next call, so no single body
+stands for the call. Bind each lambda to its own `val` instead (`val first = { [made] }` and `val second = { inner }`, then
+call the one you mean). Nor is a call followed when the lambda has parameters and its body declares a local, holds a lambda or a `for`
+loop, or calls one of its parameters, or when the call passes named arguments.
+
+The value of a block (`if`, `when`, `{ ... }`) is judged with that block's own locals: a `val` the block declares
+counts as its initializer, so a block local that shadows a region local of the same name is never mistaken for it. When
+the value still names a block local that cannot be followed, it is not the region's own:
+
+```abla error
+var kept: array<string> = ["o"]
+
+fun pick(): array<string> = kept
+
+fun main {
+    val n = region {
+        val x: array<string> = ["a" + "b"]
+        val y = if (kept.size > 0) {
+            val x = pick()
+            x
+        } else x
+        y.append("r" + "s")
+        y.size
+    }
+}
+// error: region.escape:append
+```
+
+The other direction is checked too: an element or field of the region's own object is region memory, so it cannot be
+stored outward. `for (part in parts) names.append(part)`, with `parts` made in the region and `names` outside it, is
+refused (`region.escape:append`). `tools/test-region-stores.sh` holds one program for each of these forms, the allowed
+ones (`ok-*`) and the refused ones.
+
 ## Control flow and staging
 
 Early `return`, `break`, and `continue` need typed cleanup edges that drop the
