@@ -69,8 +69,10 @@ cp "$abla_root/LICENSE" "$bundle/share/licenses/abla.txt"
 cat > "$bundle/share/licenses/NOTICE-windows.txt" <<'NOTICE'
 bin/ablac.exe is one statically linked executable. Besides Abla's own code (abla.txt) it contains:
   LLVM and lld          Apache License 2.0 with LLVM Exceptions (https://llvm.org/LICENSE.txt)
-  The C and C++ runtime the compiler's C++ parts need, linked statically (/MT): Microsoft's Visual C++ runtime libraries,
-                        redistributable under the terms of the Microsoft Visual Studio license it was built with
+  The parts of Microsoft's Visual C++ runtime libraries the compiler's C++ parts need, linked statically: the C++
+                        standard library, VCRuntime and the /GS stack-cookie handlers, redistributable under the terms of
+                        the Microsoft Visual Studio license it was built with. Its C library is Abla's own (abla.txt): no
+                        Universal CRT is linked
 Programs the compiler builds import only Windows system DLLs (kernel32 and the like): none of them links a C runtime.
 NOTICE
 

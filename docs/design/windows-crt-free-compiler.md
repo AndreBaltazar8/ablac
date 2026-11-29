@@ -6,6 +6,10 @@ decision #104.1 left it as "a later, separate todo"). Inventory by ablac-15 (age
 
 ## What is true today
 
+This section, and the options after it, describe the compiler as it was when the plan was made. Since step 7 (Progress,
+below) ablac.exe links Abla's C library and no UCRT, with `malloc` and `free` on the Windows process heap; `/MT` is the
+control build.
+
 - **Programs** that ablac builds for Windows use no C runtime. Each image imports only system DLLs (kernel32, ws2_32,
   ...), and the import-allowlist lane rejects any `msvcrt`, `ucrtbase`, `vcruntime` or `api-ms-win-crt-*` import
   (docs/design/windows-target.md, test lanes).
@@ -55,9 +59,9 @@ MSVC STL static libraries, just as Linux keeps `libstdc++.a`/`libgcc.a`. Steps:
 
 1. Link with `/NODEFAULTLIB:libucrt.lib /NODEFAULTLIB:libcmt.lib` and list every unresolved symbol, by archive member
    that needed it.
-2. Port the needed `static_libc` parts to Win32. Most map onto code the Windows runtime already has: heap on
-   `VirtualAlloc`, files and handles, time, environment. Plus a CRT-style file-descriptor table for LLVM's
-   `_open`/`_write`/`_close`/`_get_osfhandle`.
+2. Port the needed `static_libc` parts to Win32. Most map onto code the Windows runtime already has: the heap (on
+   the Windows process heap since step 7, Progress), files and handles, time, environment. Plus a CRT-style
+   file-descriptor table for LLVM's `_open`/`_write`/`_close`/`_get_osfhandle`.
 3. Own start-up: run the C++ static initializers (`_initterm` over the `.CRT$XC*` sections, which VCRuntime or the
    linker lays out), then `abla_windows_start`. Exit runs `atexit` and destructors in order.
 4. Keep `/Brepro`, the 128 MiB stack and the fixed-point checks. The new seed is promoted only after both architectures
@@ -178,8 +182,9 @@ and its undefined list. The shipped `ablac.exe` keeps `/MT` until step 7.
 
    **Check:** the candidate starts, and `ablac --version` runs natively on both runners.
 2. **Heap and process** (10 + 13):
-   - `malloc`/`calloc`/`realloc`/`free`/`_aligned_*`/`_strdup`/`_wcsdup` on the runtime heap, and `_heapwalk` as
-     "no more entries";
+   - `malloc`/`calloc`/`realloc`/`free` on the Windows process heap (since step 7: on the ARM64 self-build the
+     runtime heap was 6.2% slower than `/MT`, the process heap 0.2% faster, and it maps about 300 MB less; Progress);
+   - `_aligned_*`/`_strdup`/`_wcsdup` on the runtime heap, and `_heapwalk` as "no more entries";
    - `exit`/`_exit`/`abort`/`signal`/`getenv`/`rand`/`rand_s`/`_errno`/`_invoke_watson`/`_set_abort_behavior`/
      `_set_error_mode`/`terminate`. `abort` and `_invoke_watson` end the process with the panic status.
 3. **Descriptors and stdio** (14 + 9):
@@ -336,6 +341,38 @@ objects leaves exactly CI's 157 / 153 undefined names.
 
   The switch itself is the `c_library` default becoming `abla`. It lands after a green run and the lead's go, and
   today's packages and seed stay until then.
+
+- **Step 7, done.** The `c_library` default is `abla` in both toolchain workflows and in release.yml, so the
+  shipped ablac.exe links Abla's C library on x64 and ARM64. The `/MT` build is the control: it is built with
+  `c_library: msvc` and its artifacts carry a `-msvc` suffix, while the shipped ones carry none.
+
+  `malloc`, `calloc`, `realloc` and `free` are the C library's own (tools/windows/static-compiler/process-heap.cpp,
+  written from the Win32 heap API's documentation). The memory under them comes from the Windows process heap
+  (`HeapAlloc` in kernel32/ntdll, a system DLL the compiler already imports), not from the Abla heap. No UCRT code comes
+  back: the UCRT's own `malloc` is the same thin layer over the process heap. The C library's other allocations
+  (`strdup`, `_wcsdup`, `_aligned_malloc`, its own buffers) stay on the Abla heap, and `free` hands those back to it.
+
+  The switch run (windows-crt-switch.yml, run 46196432887) measured both heaps on ARM64, and the Abla heap on x64.
+  The numbers are medians of the alternating runs, against `/MT`:
+
+  | | x64, Abla heap | ARM64, process heap (ships) | ARM64, Abla heap |
+  |---|---|---|---|
+  | cold hello | 1.497 → 1.434 s (−4.3%) | 1.691 → 1.678 s (−0.8%) | 1.717 → 1.659 s (−3.4%) |
+  | cold JSON | 3.029 → 2.937 s (−3.0%) | 3.414 → 3.394 s (−0.6%) | 3.469 → 3.600 s (+3.8%) |
+  | self-build object | 202.2 → 197.4 s (−2.4%) | 250.2 → 249.8 s (−0.2%) | 248.6 → 264.0 s (+6.2%) |
+  | collections in the self-build | 9 → 9 | 9 → 9 | 9 → 9 |
+  | GC time in the self-build | 1597 → 1795 ms | 1415 → 1378 ms | 1724 → 1601 ms |
+  | heap mapped at the last collection | 834 → 1126 MB | 879 → 919 MB | 880 → 1224 MB |
+  | ablac.exe | 85.05 → 85.24 MB (+0.2%) | 74.07 → 74.23 MB (+0.2%) | 74.07 → 74.23 MB (+0.2%) |
+  | zip | 34.54 → 34.58 MB (+0.1%) | 32.61 → 32.66 MB (+0.1%) | 32.61 → 32.66 MB (+0.2%) |
+
+  On the Abla heap the ARM64 self-build was 6.2% slower, more than the 5% the run allows. With the lazy lookup off it
+  was 7.0% slower, so the collector's page directory is not the cause. GC time is under 2 s out of 250 s in every arm.
+  What remains is the Abla heap under LLVM's own `malloc` and `free` on ARM64: a cost per call (the atomics or the
+  size-class path), or the cost of committing the third more memory it maps. Neither was split further. A per-thread
+  cache in front of the heap's lock did not help (docs/design/native-heap-merge.md). The process heap is within 0.2% of
+  `/MT` there, and maps about 300 MB less than the Abla heap. x64 was faster than `/MT` on either heap, so both
+  architectures use the process heap. The final switch run measures x64 on it before the switch lands.
 
 ### Not changed
 

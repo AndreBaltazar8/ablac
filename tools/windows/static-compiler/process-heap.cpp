@@ -1,7 +1,7 @@
-// malloc, calloc, realloc and free on the Windows process heap (HeapAlloc), for the Abla C library link with
-// ABLA_WINDOWS_PROCESS_HEAP=ON (build-static-compiler.ps1 -CLibrary abla-heap). A measurement arm, not what ships: it puts the
-// allocator the /MT build has (the UCRT's malloc is the process heap) under the Abla C library, so a speed difference between
-// the two links can be split into the allocator's part and the rest (docs/design/windows-crt-free-compiler.md, step 7).
+// malloc, calloc, realloc and free on the Windows process heap (HeapAlloc), in the Abla C library link of ablac.exe
+// (ABLA_C_LIBRARY abla). It is the allocator the /MT build has, as the UCRT's malloc is the process heap. On the ARM64
+// self-build the Abla heap in its place was 6.2% slower than /MT, and this was 0.2% faster and mapped about 300 MB less
+// (docs/design/windows-crt-free-compiler.md, step 7).
 //
 // Written from the Win32 heap API's documentation (HeapAlloc, HeapReAlloc, HeapFree, GetProcessHeap). The Abla C library still
 // allocates for itself on the Abla heap (strdup, _wcsdup, _aligned_malloc), and a caller may free such a block with free: each

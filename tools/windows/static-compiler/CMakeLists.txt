@@ -13,14 +13,11 @@ if(NOT ABLA_WINDOWS_MACHINE MATCHES "^(x64|arm64)$")
 endif()
 # The C library ablac.exe links (docs/design/windows-crt-free-compiler.md, step 7): msvc is the static UCRT and libcmt
 # (/MT); abla is Abla's own Windows C library, in the compiler object of src/orc_windows_main_crtfree.ab, with our
-# start-up (crt-free-start.cpp) and only VCRuntime and Microsoft's /GS handler objects left from Microsoft's runtime.
+# start-up (crt-free-start.cpp), malloc and free on the process heap (process-heap.cpp), and only VCRuntime and
+# Microsoft's /GS handler objects left from Microsoft's runtime.
 set(ABLA_C_LIBRARY "msvc" CACHE STRING "The C library ablac links: msvc (/MT) or abla")
 if(NOT ABLA_C_LIBRARY MATCHES "^(msvc|abla)$")
   message(FATAL_ERROR "ABLA_C_LIBRARY must be msvc or abla")
-endif()
-option(ABLA_WINDOWS_PROCESS_HEAP "With ABLA_C_LIBRARY abla: malloc and free on the process heap (process-heap.cpp), to measure" OFF)
-if(ABLA_WINDOWS_PROCESS_HEAP AND NOT ABLA_C_LIBRARY STREQUAL "abla")
-  message(FATAL_ERROR "ABLA_WINDOWS_PROCESS_HEAP needs ABLA_C_LIBRARY abla")
 endif()
 
 find_package(LLD 23.1.3 EXACT REQUIRED CONFIG PATHS "${ABLA_LLVM_ROOT}/lib/cmake/lld" NO_DEFAULT_PATH)
@@ -116,12 +113,10 @@ function(abla_link_abla_c_library target)
   target_link_options(${target} PRIVATE /nodefaultlib:libucrt.lib /nodefaultlib:libcmt.lib /defaultlib:libvcruntime.lib
     /alternatename:malloc=abla_libc_malloc /alternatename:calloc=abla_libc_calloc /alternatename:free=abla_libc_free
     /alternatename:realloc=abla_libc_realloc /alternatename:atoi=abla_windows_atoi)
-  target_sources(${target} PRIVATE crt-free-start.cpp)
-  # A measurement arm (build-static-compiler.ps1 -CLibrary abla-heap): malloc and free on the process heap, whose
-  # definitions the /alternatename defaults above then give way to.
-  if(ABLA_WINDOWS_PROCESS_HEAP)
-    target_sources(${target} PRIVATE process-heap.cpp)
-  endif()
+  # malloc and free on the process heap: on the ARM64 self-build the Abla heap under LLVM's allocations was 6.2% slower
+  # than /MT, the process heap 0.2% faster (docs/design/windows-crt-free-compiler.md, step 7). Its definitions take
+  # the place of the /alternatename defaults above.
+  target_sources(${target} PRIVATE crt-free-start.cpp process-heap.cpp)
   abla_libcmt_gs_objects(gs_objects)
   target_sources(${target} PRIVATE ${gs_objects})
 endfunction()

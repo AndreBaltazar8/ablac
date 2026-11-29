@@ -6,7 +6,7 @@ param(
     [ValidateSet('interp', 'native')][string]$Tier = 'interp',
     [ValidateSet('x64', 'arm64')][string]$Architecture = 'x64',
     # The C library the self-builds link (build-static-compiler.ps1): abla builds src/orc_windows_main_crtfree.ab.
-    [ValidateSet('msvc', 'abla', 'abla-heap')][string]$CLibrary = 'msvc'
+    [ValidateSet('msvc', 'abla')][string]$CLibrary = 'msvc'
 )
 
 $ErrorActionPreference = 'Stop'
