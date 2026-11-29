@@ -96,6 +96,11 @@ var bootstrapRegionFreshRoots: array<string> = []
 // "name@scope\troot\tdeep|any": a region `val` bound to a lambda without parameters whose body's value was fresh where it
 // was declared, resting on `root`; "name@scope\t\tdeep|any" when it rests on none. A call of it is as fresh (X8).
 var bootstrapRegionLambdas: array<string> = []
+// A region `val` bound to a lambda with parameters: its body, and "name@scope\tp1,p2\tcapture=key,…", the locals its body
+// named where it was declared (key "" for none). A call of it is as fresh as the body with each parameter replaced by the
+// call's argument, when every name the body uses still means what it meant there (X8).
+var bootstrapRegionLambdaBodies: array<BootstrapExpression> = []
+var bootstrapRegionLambdaShapes: array<string> = []
 
 fun bootstrapRegionNameListHas(names: array<string>, key: string): bool {
     for (name in names) if (name == key) return true
@@ -109,6 +114,48 @@ fun bootstrapRegionKeyTainted(key: string): bool = bootstrapRegionNameListHas(bo
 fun bootstrapRegionKeyShallowed(key: string): bool = bootstrapRegionNameListHas(bootstrapRegionShallowed, key)
 
 /** The local of a "local\tdeep|any" entry of bootstrapRegionFreshRoots. */
+/** Whether a lambda body can stand in for its calls (bootstrapRegionLambdaBodies): it declares no local and holds no lambda
+ *  of its own, so every name in it is a parameter or a name from where it was declared. */
+fun bootstrapRegionLambdaBodyIsPlain(expression: BootstrapExpression): bool {
+    if (expression.kind.startsWith("local.") || expression.kind == "lambda" || expression.kind == "lambda.move" ||
+        expression.kind == "for") return false
+    for (child in expression.children) if (!bootstrapRegionLambdaBodyIsPlain(child)) return false
+    true
+}
+
+/** The names `expression` uses (identifiers and the callees of plain calls) that are not in `parameters`, each once. */
+fun bootstrapRegionLambdaNames(expression: BootstrapExpression, parameters: array<string>, var names: array<string>): void {
+    if ((expression.kind == "identifier" || expression.kind == "call") && !bootstrapRegionNameListHas(parameters, expression.text) &&
+        !bootstrapRegionNameListHas(names, expression.text)) names.append(expression.text)
+    for (child in expression.children) bootstrapRegionLambdaNames(child, parameters, names)
+    return
+}
+
+/** Whether `expression` calls something named `name` (`name(…)`). */
+fun bootstrapRegionLambdaCalls(expression: BootstrapExpression, name: string): bool {
+    if (expression.kind == "call" && expression.text == name) return true
+    for (child in expression.children) if (bootstrapRegionLambdaCalls(child, name)) return true
+    false
+}
+
+/** `expression` with each identifier naming parameter i replaced by `arguments[i]`. */
+fun bootstrapRegionLambdaSubstitute(
+    expression: BootstrapExpression,
+    parameters: array<string>,
+    arguments: array<BootstrapExpression>
+): BootstrapExpression {
+    if (expression.kind == "identifier") {
+        var index = 0
+        while (index < parameters.size) {
+            if (parameters[index] == expression.text) return arguments[index]
+            index = index + 1
+        }
+    }
+    val children: array<BootstrapExpression> = []
+    for (child in expression.children) children.append(bootstrapRegionLambdaSubstitute(child, parameters, arguments))
+    BootstrapExpression(expression.kind, expression.text, expression.begin, expression.end, children)
+}
+
 fun bootstrapRegionRootKey(entry: string): string {
     val tab = entry.indexOf("\t")
     if (tab < 0) entry else entry.slice(0, tab)
@@ -10134,6 +10181,31 @@ class BootstrapAnalyzer(
     fun markRegionFreshFrom(name: string, scope: int, initializer: BootstrapExpression, constant: bool = false): void {
         // `val get = { inner }`: a call of it gives what its body gave here, resting on the same locals (X8). Not a `var`
         // (rebound to another lambda, it would still count as made in the region), nor a lambda with parameters.
+        // `val make = { x -> rowsOf(x) }`: kept with its parameters and what each name in it meant here, for its calls.
+        if (constant && initializer.kind == "lambda" && initializer.children.size > 1 &&
+            bootstrapRegionLambdaBodyIsPlain(initializer.children[initializer.children.size - 1])) {
+            val body = initializer.children[initializer.children.size - 1]
+            val parameters: array<string> = []
+            var index = 0
+            while (index + 1 < initializer.children.size) {
+                parameters.append(initializer.children[index].text)
+                index = index + 1
+            }
+            val used: array<string> = []
+            bootstrapRegionLambdaNames(body, [], used)
+            var calledParameter = false
+            val captures: array<string> = []
+            for (item in used) {
+                // A parameter called (`{ f -> f() }`) is not substituted: no answer for such a lambda.
+                if (bootstrapRegionNameListHas(parameters, item)) {
+                    calledParameter = calledParameter || bootstrapRegionLambdaCalls(body, item)
+                } else captures.append("$item=${this.regionLocalKey(item)}")
+            }
+            if (!calledParameter) {
+                bootstrapRegionLambdaBodies.append(body)
+                bootstrapRegionLambdaShapes.append("$name@$scope\t${parameters.join(",")}\t${captures.join(",")}")
+            }
+        }
         if (constant && initializer.kind == "lambda" && initializer.children.size == 1) {
             for (deepBody in [true, false]) {
                 bootstrapRegionFreshRoots = []
@@ -10216,7 +10288,40 @@ class BootstrapAnalyzer(
             if (this.visibleLocalIndex(expression.text) >= 0) {
                 // A region `val` bound to a lambda without parameters whose body was fresh (markRegionFreshFrom).
                 val lambdaKey = this.regionLocalKey(expression.text)
-                if (lambdaKey == "" || expression.children.size != 0) return false
+                if (lambdaKey == "") return false
+                if (expression.children.size != 0) {
+                    // One with parameters (`make(inner)`): its body with the arguments in, when each other name in it
+                    // still means here the local it meant where the lambda was declared.
+                    var shape = 0
+                    while (shape < bootstrapRegionLambdaShapes.size) {
+                        val entry = bootstrapRegionLambdaShapes[shape]
+                        if (bootstrapRegionRootKey(entry) == lambdaKey) {
+                            val rest = entry.slice(lambdaKey.size + 1, entry.size)
+                            val tab = rest.indexOf("\t")
+                            val parameters = rest.slice(0, tab).split(",")
+                            if (parameters.size != expression.children.size) return false
+                            val captures = rest.slice(tab + 1, rest.size)
+                            if (captures != "") for (capture in captures.split(",")) {
+                                val equals = capture.indexOf("=")
+                                if (this.regionLocalKey(capture.slice(0, equals)) != capture.slice(equals + 1, capture.size)) {
+                                    return false
+                                }
+                            }
+                            val arguments: array<BootstrapExpression> = []
+                            for (argument in expression.children) {
+                                // In order only: a named one may name any parameter.
+                                if (argument.kind == "named.argument") return false
+                                arguments.append(bootstrapRegionArgumentValue(argument))
+                            }
+                            return this.regionFreshAs(
+                                bootstrapRegionLambdaSubstitute(bootstrapRegionLambdaBodies[shape], parameters, arguments),
+                                deep
+                            )
+                        }
+                        shape = shape + 1
+                    }
+                    return false
+                }
                 var known = false
                 for (entry in bootstrapRegionLambdas) {
                     if (bootstrapRegionRootKey(entry) != lambdaKey) continue
@@ -16047,6 +16152,8 @@ fun bootstrapInferRegion(
         bootstrapRegionDerived = []
         bootstrapRegionDeferred = []
         bootstrapRegionLambdas = []
+        bootstrapRegionLambdaBodies = []
+        bootstrapRegionLambdaShapes = []
     }
     analyzer.leaveScope(previousScope)
     if (!bootstrapRegionResultIsIndependent(result) &&
