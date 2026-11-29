@@ -6398,6 +6398,9 @@ class BootstrapEvaluator(
             bootstrapEvalStepLimitReached(this)
             return BOOTSTRAP_EVAL_STOPPED
         }
+        // After a stack-depth stop nothing more of the site runs either (no later
+        // statement prints with the failed call's value), until it has unwound.
+        if (bootstrapEvalDepthHalted) return BOOTSTRAP_EVAL_STOPPED
         // Each level of a nested evaluation holds frames on the compiler's own
         // stack: past the depth that stack can take, stop with a diagnostic
         // instead of crashing (deep compile-time recursion).
@@ -6408,7 +6411,7 @@ class BootstrapEvaluator(
                         bootstrapEvalStackBudget()) ||
                    bootstrapEvalDepth >= bootstrapEvalDepthLimit()) {
             bootstrapEvalDepthLimitReached(this, expression)
-            return bootstrapEvalInvalid()
+            return if (bootstrapEvalDepthHalted) BOOTSTRAP_EVAL_STOPPED else bootstrapEvalInvalid()
         }
         bootstrapEvalDepth = bootstrapEvalDepth + 1
         // The cases are @noinline functions of their own, so a nested
@@ -6445,7 +6448,7 @@ class BootstrapEvaluator(
         }
         // A loop or helper may have no value after its child stopped. Preserve the stop
         // through calls and cleanup instead of handing a partial value to its parent.
-        if (this.steps > this.context.stepLimit) result = BOOTSTRAP_EVAL_STOPPED
+        if (this.steps > this.context.stepLimit || bootstrapEvalDepthHalted) result = BOOTSTRAP_EVAL_STOPPED
         var projectionLeaf = this.projectionOwnerLeaves.size - 1
         while (projectionLeaf >= 0) {
             if (this.projectionOwnerLeaves[projectionLeaf] == expression) {
@@ -6489,6 +6492,7 @@ class BootstrapEvaluator(
         val unwinding = bootstrapEvalDepthReported || this.steps > this.context.stepLimit
         if (bootstrapEvalDepth == 0) {
             bootstrapEvalDepthReported = false
+            bootstrapEvalDepthHalted = false
             bootstrapEvalFailedFrames = 0
             if ((bootstrapActionJournalLines.size > 0 ||
                 bootstrapActionJournalUnreplayable != "") && !bootstrapActionJournalReplaying) {
@@ -6972,6 +6976,9 @@ var bootstrapEvalDepthLimitValue: int = 0
 // The limit is reported once per outermost evaluation, not by every level that
 // then unwinds into it again.
 var bootstrapEvalDepthReported: bool = false
+// A stop in a `#` site ends the site: nothing after it runs. A subparser goes on
+// unwinding with invalid values instead, to keep the syntax it built so far.
+var bootstrapEvalDepthHalted: bool = false
 
 // The stack the outermost evaluation started at, and how far below it nested
 // evaluation may go: the stack limit less 1 MB for the compiler's own frames
@@ -7430,6 +7437,7 @@ fun bootstrapEvalDepthLimitReached(var evaluator: BootstrapEvaluator, at: Bootst
         return
     }
     bootstrapEvalDepthReported = true
+    bootstrapEvalDepthHalted = bootstrapSubparserSourceFile == ""
     bootstrapEvalDepthStops = bootstrapEvalDepthStops + 1
     // (The native tier says the same for a site that runs past the end of the compiler's stack, ct_eval.ab.)
     bootstrapEvalRuntimePanic(evaluator, "E_EVAL_STACK_DEPTH", BOOTSTRAP_EVAL_STACK_DEPTH_MESSAGE, at)

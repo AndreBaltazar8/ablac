@@ -90,3 +90,22 @@ for (const result of [semantic, runtime, argument, library, long, atEnd]) {
     assert.ok(JSON.stringify(result.locations).length > 2);
 }
 console.log("playground diagnostics: places, frames, the wrapper's lines, library places and plain data");
+
+// The evaluator's bounds in a playground user's words, and a run stopped with no place of its own placed at the function it was in.
+{
+    const { playgroundBounds } = await import("./host.mjs");
+    const stopped = playgroundBounds([
+        "error[E_EVAL_STEP_LIMIT]: compile-time evaluation ran past 50000000 steps (an endless loop?); adjust ABLA_EVAL_STEP_LIMIT; the native tier has no step limit",
+        `source[frame:${mangled}main]:/work/main.ab:${offset("fun main")}:${bytes.length}`,
+    ].join("\n"));
+    assert.doesNotMatch(stopped, /ABLA_|native tier/);
+    const placed = locateDiagnostics(stopped, files, base);
+    assert.equal(placed.locations[0].message, "the program ran 50000000 steps without finishing (an endless loop?), where the playground stops a run");
+    assert.deepEqual([placed.locations[0].file, placed.locations[0].line, placed.locations[0].start], ["main.ab", 5, main.indexOf("fun main")]);
+    assert.match(playgroundBounds("error[E_EVAL_STACK_DEPTH]: compile-time evaluation used up the compiler's stack (x)"),
+        /^error\[E_EVAL_STACK_DEPTH\]: the program's calls nested deeper than the playground allows/);
+    // The engine's stack gave out first: the same error, once.
+    assert.equal(playgroundBounds("", true).match(/E_EVAL_STACK_DEPTH/g).length, 1);
+    assert.equal(playgroundBounds("error[E_EVAL_STACK_DEPTH]: compile-time evaluation used up the compiler's stack", true).match(/E_EVAL_STACK_DEPTH/g).length, 1);
+    console.log("playground diagnostics: the step and depth bounds in the playground's words");
+}

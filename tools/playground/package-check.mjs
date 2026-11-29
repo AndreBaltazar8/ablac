@@ -120,6 +120,17 @@ try {
         [], "main.ab", 3, 46, [["pick", 3], ["main", 5]]);
     await located("companion file", 'import "pricing.ab" as pricing\nfun main(): int = pricing.price()\n',
         [["pricing.ab", 'fun price(): int {\n    val unused = 1\n    return "seven"\n}\n']], "pricing.ab", 3, 5);
+    // A recursion without end stops at the playground's depth bound as E_EVAL_STACK_DEPTH, placed in the program, in the bounded
+    // module the page runs (the engine's own stack once gave out first, a RangeError with no place); the output streams as written.
+    const streamed = [];
+    const deep = await host.run(boundedModule, base, new Map([["main.ab",
+        'import "abla/io"\n\nfun down(n: int): int = if (n == 0) 0 else 1 + down(n - 1)\n\nfun main {\n    println("started")\n    println("${down(10000000)}")\n}\n']]),
+        { onStdout: (text) => streamed.push(text) });
+    if (deep.ok || !/^error\[E_EVAL_STACK_DEPTH\]: the program's calls nested deeper/m.test(deep.diagnostics) || deep.locations?.[0]?.file !== "main.ab" ||
+        deep.locations[0].line !== 3 || deep.locations[0].frames[0]?.name !== "down") {
+        fail(`a deep recursion did not stop at the depth bound in main.ab: ${JSON.stringify(deep.locations)}\n${deep.diagnostics.slice(0, 600)}`);
+    }
+    if (streamed.join("") !== "started\n" || deep.stdout !== "started\n") fail(`the output did not stream: ${JSON.stringify(streamed)}`);
     const brotli = await compressedSize;
     console.log(`playground package ${manifest.version}: module ${(wasm.length / 1048576).toFixed(2)} MB (${(brotli / 1048576).toFixed(2)} MB brotli), stdlib bundle ${(manifest.stdlib.bytes / 1048576).toFixed(2)} MB; hashes match, the bundle loads over HTTP, a program runs`);
 } finally {

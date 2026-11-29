@@ -41,6 +41,15 @@ a compile-time capability, [authorize that capability in the local project](comp
 line and column as shown, and `start`/`end` the span's offsets in the file's text as JavaScript counts them, so a page selects
 it in its editor. It is plain data (strings, numbers and null), and the page shows it as text.
 
+A run's bounds read as a playground user meets them (`playgroundBounds`): a run past the step limit is `E_EVAL_STEP_LIMIT`, "the
+program ran N steps without finishing", placed at the function it stopped in, with the advice to run it locally. Deep recursion
+stops at `evalDepthLimit` nested evaluations (800; the browser entry reads it from `/.abla-eval-depth-limit`), as
+`E_EVAL_STACK_DEPTH` at the call and its frames: the evaluator's own bound measures the wasm stack, but the engine's stack, which
+holds each level's wasm frames, gives out first (a Chrome worker's near 1000 levels, Node's near 2000), and with no place. As at
+the step limit, nothing of the program runs after the stop (no later output). A depth
+past an engine's stack is still reported as that error, without a place. `run(…, {onStdout})` hears the program's output as it is
+written, so a page shows it before the run ends.
+
 Measured on the suite: of the 190 programs of `tests/cases/*/main.ab` that build and run natively, 145 give the same output and exit status under
 the evaluator (heavy crypto and parsing time out at 40 s, and fork, file system, socket, GC-stress and platform tests need what the page does not
 have). The front end gives the same functions and instructions as the native one on 104 of 106 single-file programs; the other two differ only

@@ -10,6 +10,12 @@ export const outputLimitBytes = 1048576;
 // The most linear memory (64 KiB pages) a compiler instance may grow to: 1 GiB. A program that allocates without end stops at the limit
 // instead of taking the tab's whole memory (the evaluator's step limit comes much later for allocation loops).
 export const compilerMemoryPages = 16384;
+// The evaluator's nesting bound for a run (browser_main.ab reads it from /.abla-eval-depth-limit): the host engine's own stack holds
+// each level's wasm frames and gives out before the wasm stack the evaluator measures. Measured on the release module (2026-11-29):
+// a Chrome worker's stack gave out between 1000 and 1200 levels, Node's between 2000 and 2500; at 800 a Chrome worker stops a plain,
+// a local-heavy, an object-building and a `when` recursion as E_EVAL_STACK_DEPTH, and runs a recursion 250 calls deep. A deeper one
+// past an engine's stack is still reported (compile's stackOverflow).
+export const evalDepthLimit = 800;
 
 // The compiler module with its linear memory bounded: `bytes` are the module's Wasm bytes. Returns what `compile` takes in place of a
 // WebAssembly.Module; each compilation then gets its own memory capped at `pages`.
@@ -45,6 +51,7 @@ export async function compile(module, base, files, options = {}) {
     let outputTruncated = false;
     if (options.entry) vfs.put("/work/entry", encoder.encode(at(options.entry)));
     if (options.emitGuest) vfs.put("/.abla-browser-emit", encoder.encode("wasm"));
+    if (options.evalDepthLimit > 0) vfs.put("/.abla-eval-depth-limit", encoder.encode(String(options.evalDepthLimit)));
     const fileCalls = createSyscalls(vfs, () => memory, { cwd: options.cwd ?? root, stdin: options.stdin, unknown: (n) => { unknown[n] = (unknown[n] ?? 0) + 1; } });
     const heap = () => new Uint8Array(memory.buffer);
     const address = (value) => Number(BigInt.asUintN(32, BigInt(value)));
@@ -57,7 +64,10 @@ export async function compile(module, base, files, options = {}) {
                 if (!(fd in output)) break;
                 const length = Number(a2);
                 const kept = Math.max(0, Math.min(length, outputLimit - outputBytes[fd]));
-                output[fd] += decoder.decode(heap().subarray(address(a1), address(a1) + kept));
+                const text = decoder.decode(heap().subarray(address(a1), address(a1) + kept));
+                output[fd] += text;
+                // The program's output as it is written (a worker posts it to the page), not only at the end.
+                if (fd === 1 && text !== "" && options.onStdout) options.onStdout(text);
                 outputBytes[fd] += kept;
                 if (kept < length) {
                     outputTruncated = true;
@@ -91,13 +101,18 @@ export async function compile(module, base, files, options = {}) {
     memory = instance.exports.memory;
     let status;
     let memoryLimit = false;
+    let stackOverflow = false;
     try { status = instance.exports.main(); } catch (error) {
         if (error instanceof Exit) status = error.code;
         // The compiler trapped with its memory more than half way to the limit: its allocator could not grow it further.
         else if (bounded && error instanceof WebAssembly.RuntimeError && memory.buffer.byteLength >= bounded.maximum * 32768) { status = 1; memoryLimit = true; }
+        // The engine's own stack gave out under a depth the evaluator did not stop first: reported, not thrown.
+        // (V8 throws a RangeError, SpiderMonkey an InternalError, "too much recursion".)
+        else if ((error instanceof RangeError && /call stack/i.test(error.message)) ||
+            (error?.name === "InternalError" && /too much recursion/i.test(error.message))) { status = 1; stackOverflow = true; }
         else throw error;
     }
-    return { status, stdout: output[1], stderr: output[2], stdoutBytes: outputBytes[1], vfs, unknown, memoryBytes: memory.buffer.byteLength, outputTruncated, memoryLimit };
+    return { status, stdout: output[1], stderr: output[2], stdoutBytes: outputBytes[1], vfs, unknown, memoryBytes: memory.buffer.byteLength, outputTruncated, memoryLimit, stackOverflow };
 }
 
 // The compiler's diagnostics as the page shows them, and where each one is. The compiler names a place as `source[kind]:path:begin:end`
@@ -163,6 +178,12 @@ export function locateDiagnostics(diagnostics, files, base = new Map(), { harnes
         if (kind.startsWith("frame:")) {
             const name = demangle(kind.slice(6));
             current.frames.push({ name, file: shown(path), line: begin.line, column: begin.column });
+            // An error with no place of its own (a run past the step limit stops wherever it is) is placed at the function it
+            // stopped in, the innermost.
+            if (current.file === null) {
+                Object.assign(current, { file: shown(path), line: begin.line, column: begin.column, endLine: begin.line,
+                    endColumn: begin.column, start: begin.utf16, end: begin.utf16 });
+            }
             out.push(`  = note: in \`${name}\`, declared at ${where}`);
         } else if (kind === "site") {
             out.push(`  = note: in the \`#\` site at ${where}`);
@@ -188,7 +209,22 @@ export function locateDiagnostics(diagnostics, files, base = new Map(), { harnes
 // Runs a program with the compiler's evaluator: a wrapper module calls the program's `main` at compile time (a `#` site), so the program's
 // output is the compiler's, on descriptor 1 and 2, and its result the exit status. Only the clock, random and process.io grants (standard input; no process can start here): no files or
 // network. `files` has the program's main.ab; `stdin` is a string or bytes. Returns {status, stdout, stderr, diagnostics}.
-export async function run(module, base, files, { stdin = "" } = {}) {
+// The evaluator's two run-time bounds as a playground user meets them: the compiler's wording names its settings and its own stack.
+const stepLimitMessage = /^error\[E_EVAL_STEP_LIMIT\]: compile-time evaluation ran past (\d+) steps.*$/m;
+const stackDepthMessage = /^error\[E_EVAL_STACK_DEPTH\]: .*$/m;
+const stackDepthText = "error[E_EVAL_STACK_DEPTH]: the program's calls nested deeper than the playground allows (a recursion without end?)";
+
+/** The compiler's diagnostics of a run with the evaluator's bounds in a playground user's words; `stackOverflow`: the engine's own
+ *  stack gave out first (compile's result), which adds the same error without a place. */
+export function playgroundBounds(diagnostics, stackOverflow = false) {
+    const text = diagnostics
+        .replace(stepLimitMessage, (_, steps) => `error[E_EVAL_STEP_LIMIT]: the program ran ${steps} steps without finishing (an endless loop?), where the playground stops a run`)
+        .replace(stackDepthMessage, stackDepthText);
+    return stackOverflow && !stackDepthMessage.test(text) ? `${text}\n${stackDepthText}`.trim() : text;
+}
+
+// `onStdout(text)` hears the program's output as it is written; `depthLimit` is the evaluator's nesting bound (evalDepthLimit).
+export async function run(module, base, files, { stdin = "", onStdout, depthLimit = evalDepthLimit } = {}) {
     const source = files.get("main.ab");
     const text = typeof source === "string" ? source : new TextDecoder().decode(source);
     const returnsInt = /^fun\s+main\s*(?:\(\s*\))?\s*:\s*(?:int|i64)\b/m.test(text);
@@ -198,7 +234,8 @@ export async function run(module, base, files, { stdin = "" } = {}) {
     const all = new Map(files);
     all.set("eval.ab", wrapper);
     all.set("abla.toml", 'compileCapabilities = ["clock", "random", "process.io"]\n');
-    const result = await compile(module, base, all, { entry: "eval.ab", stdin: typeof stdin === "string" ? new TextEncoder().encode(stdin) : stdin });
+    const result = await compile(module, base, all, { entry: "eval.ab", stdin: typeof stdin === "string" ? new TextEncoder().encode(stdin) : stdin,
+        onStdout, evalDepthLimit: depthLimit });
     // The compiler can print timing notes between the wrapper's result and its
     // final reports. Keep those notes and ordinary program stderr.
     const lines = result.stderr.split("\n");
@@ -212,13 +249,19 @@ export async function run(module, base, files, { stdin = "" } = {}) {
         lines.splice(lowered ? report - 1 : report, lowered ? 2 : 1);
     }
     if (exit !== null) lines.splice(exitAt, 1);
-    const located = locateDiagnostics(lines.join("\n").trim(), files, base, { harness: "/work/eval.ab" });
+    const located = locateDiagnostics(playgroundBounds(lines.join("\n").trim(), result.stackOverflow), files, base, { harness: "/work/eval.ab" });
     let diagnostics = located.text.trim();
     const ok = result.status === 0 && exit !== null;
     if (result.outputTruncated) diagnostics += `\n\nThe program's output passed ${outputLimitBytes} bytes and the run stopped.`;
     if (result.memoryLimit) diagnostics += `\n\nThe program used more than ${compilerMemoryPages / 16} MiB of memory and the run stopped.`;
     if (!ok && /^error\[E_SEMANTIC\]: compile\.(?:effect-denied|capability-not-authorized):/m.test(diagnostics)) {
         diagnostics += "\n\nThe browser playground supports standard input, clocks and random bytes. Run this program locally with ablac run main.ab. If it requests a compile-time capability, authorize it in your local project.";
+    }
+    if (!ok && /^error\[E_EVAL_STEP_LIMIT\]/m.test(diagnostics)) {
+        diagnostics += "\n\nA longer computation runs with no step limit on your machine: save the source as main.ab and run ablac run main.ab.";
+    }
+    if (!ok && /^error\[E_EVAL_STACK_DEPTH\]/m.test(diagnostics)) {
+        diagnostics += "\n\nA deeper recursion may run on your machine, whose stack is larger: save the source as main.ab and run ablac run main.ab.";
     }
     if (!ok && files.size === 1 && /^error\[E_IMPORT_NOT_FOUND\]: .* \(looked for \/work\/.+\)$/m.test(diagnostics)) {
         diagnostics += "\n\nThis run received only the editor file. If the example has companion files, save them beside main.ab using the paths shown in the example, then run ablac run main.ab locally.";
