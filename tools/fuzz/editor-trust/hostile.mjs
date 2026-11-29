@@ -276,8 +276,12 @@ async function session(workspace, dir, env, timeoutMs, edit, extra = {}, killSer
     const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     let id = 0;
     let peak = 0;
-    const children = (pid) => { try { return fs.readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim().split(/\s+/).filter(Boolean).map(Number); } catch { return []; } };
-    const sampler = setInterval(() => { for (const pid of [child.pid, ...children(child.pid)]) try { const m = /VmHWM:\s+(\d+)/.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8')); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 100);
+    // The compiler may be a launcher (build/ablac: run-limited.sh, timeout, prlimit) whose descendants are the service's two
+    // processes: the one that waits and removes the scratch directory, and the service itself, the one given ABLA_ANALYSIS_SCRATCH.
+    const children = (pid) => { let tasks; try { tasks = fs.readdirSync(`/proc/${pid}/task`); } catch { return []; } return tasks.flatMap((task) => { try { return fs.readFileSync(`/proc/${pid}/task/${task}/children`, 'utf8').trim().split(/\s+/).filter(Boolean).map(Number); } catch { return []; } }); };
+    const descendants = (pid) => children(pid).flatMap((p) => [p, ...descendants(p)]);
+    const isService = (pid) => { try { return fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').some((e) => e.startsWith('ABLA_ANALYSIS_SCRATCH=')); } catch { return false; } };
+    const sampler = setInterval(() => { for (const pid of [child.pid, ...descendants(child.pid)]) try { const m = /VmHWM:\s+(\d+)/.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8')); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 100);
     const rpc = (method, params) => new Promise((resolve) => {
         id += 1;
         const mine = id;
@@ -289,9 +293,10 @@ async function session(workspace, dir, env, timeoutMs, edit, extra = {}, killSer
     const step = async (method, params) => { const r = await rpc(method, params); summary.steps.push(`${method}:${r.timeout ? 'timeout' : r.ended ? 'ended' : r.error ? 'error ' + (r.error.code ?? '') : 'ok'}`); return r; };
     try {
         let r = await step('initialize', { workspaceRoots: [workspace], clientName: 'hostile', clientVersion: '1', analysisMode: 'graph-v2', ...extra });
-        if (killService === 'child' && r.result) { for (const pid of children(child.pid)) try { process.kill(pid, 'SIGKILL'); } catch {} r = await step('analyze', {}); summary.killedService = true; }
+        if (killService === 'child' && r.result) { const services = descendants(child.pid).filter(isService); for (const pid of services) try { process.kill(pid, 'SIGKILL'); } catch {} r = await step('analyze', {}); summary.killedService = services.length > 0; summary.serviceFound = services.length > 0; }
         if (killService === 'parent' && r.result) {
-            const services = children(child.pid);
+            const services = descendants(child.pid).filter(isService);
+            summary.serviceFound = services.length > 0;
             process.kill(child.pid, 'SIGKILL');
             await new Promise((resolve) => setTimeout(resolve, 2000));
             summary.orphans = services.filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
@@ -376,6 +381,7 @@ for (const c of cases) {
     if (summary.peakKiB > 6 * 1024 * 1024) problems.push(`peak ${Math.round(summary.peakKiB / 1024)} MiB`);
     for (const code of c.forbid ?? []) if ((summary.allCodes ?? []).includes(code)) problems.push(`reported ${code}: the project's code ran in the analysis`);
     for (const code of c.require ?? []) if (!(summary.allCodes ?? []).includes(code)) problems.push(`no ${code}: the control's handler did not run`);
+    if (c.killService && !summary.serviceFound) problems.push('no service process (one given ABLA_ANALYSIS_SCRATCH) was found to kill');
     if (c.killService === 'child' && summary.exit?.code === 0) problems.push('the service was killed, yet its process exited 0');
     if (summary.orphans?.length) problems.push(`the service (${summary.orphans.join(',')}) outlived the process the editor killed`);
     // The remap's positive control: a build does run the project's copy (else the editor check proves nothing for it).
