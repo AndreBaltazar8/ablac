@@ -3219,10 +3219,10 @@ only through its buffers: `KernelF32Buffer`, `KernelU32Buffer`,
 count: an index outside it loads 0 and stores nothing, on every backend.
 Besides one element at a time:
 
-- `KernelF32Buffer.load4(i)` reads four elements as an `f32x4`, and
-  `KernelU32Buffer.loadU32x4(i)` and `storeU32x4(i, v)` move four words as a
-  `u32x4`, each one 16-byte access on a GPU when the four are inside the buffer
-  and aligned;
+- `KernelF32Buffer.load4(i)` and `store4(i, v)` move four elements as an
+  `f32x4`, and `KernelU32Buffer.loadU32x4(i)` and `storeU32x4(i, v)` move four
+  words as a `u32x4`, each one 16-byte access on a GPU when the four are inside
+  the buffer and aligned;
 - `KernelU32Buffer.loadU32x2(i)` and `storeU32x2(i, v)` move two words as a
   `u32x2`, one 8-byte access when the two are inside and aligned;
 - `KernelU8Buffer` reads packed data such as GGML blocks at any alignment with
@@ -3475,7 +3475,8 @@ that strides by `kernelGroupSize()` runs on both.
 Every buffer access above is checked, which costs a compare and a branch per
 load. A kernel that shows its indexes are inside can skip them on the unchecked
 fast path: `loadUnchecked(index)` on every buffer, `KernelF32Buffer.load4Aligned`
-(one 16-byte load at a 16-byte-aligned address), `loadU32x4Aligned` and
+and `store4Aligned` (one 16-byte load or store at a 16-byte-aligned address),
+`loadU32x4Aligned` and
 `loadU32x2Aligned` on `KernelU32Buffer` and `KernelU8Buffer` (the same for
 four and two words), and
 `KernelU8Buffer.loadU16Aligned` and `loadU32Aligned`. They are trusted-only

@@ -211,6 +211,55 @@ trusted fun main: int {
     for (k in 0 until (wordThreads - 1) * 4) if (alignedBuffer.load(k) != checkedBuffer.load(k)) wordsEqual = false
     println("words4: $wordThreads u32x4 quads, byte quads and signed-byte sums at offsets 0 and 1, and the aligned forms, GPU equal to CPU ${wordsEqual && negativeSums > 0}")
 
+    // floats4 (#201): f32x4 stores at element offsets 0 (one 16-byte store on the GPU) and 1 (four), the last threads'
+    // stores partly past out's end; floats4Aligned, the trusted one-store form, gives the checked kernel's floats
+    // wherever it runs. The inputs are quarters, so every lane's arithmetic is exact on both backends.
+    val floatThreads = 1000
+    val floatInCount = floatThreads * 4
+    val floatOutCount = floatThreads * 4 - 2
+    val floatIn = floats(floatInCount) { k -> f32FromInt(k % 97 - 48) / f32(4.0) }
+    val cpuFloatIn = KernelF32Buffer(nativePointerAddress(floatIn.address), floatInCount)
+    val dfloatIn = device.allocate(floatInCount * 4)
+    val dfloatOut = device.allocate(floatOutCount * 4)
+    if (dfloatIn == null || dfloatOut == null) { println("kernel-cuda: ${device.error}"); return 1 }
+    if (!device.upload(dfloatIn, floatIn)) { println("kernel-cuda: ${device.error}"); return 1 }
+    var floatsEqual = true
+    val checkedFloats = nativeByteBuffer(floatOutCount * 4)
+    for (offset in [0, 1]) {
+        val cpuOut = nativeByteBuffer(floatOutCount * 4)
+        for (k in 0 until floatOutCount) storeWord(cpuOut, k * 4, 0x55555555)
+        val gpuOut = nativeByteBuffer(floatOutCount * 4)
+        val cpuOutFloats = KernelF32Buffer(nativePointerAddress(cpuOut.address), floatOutCount)
+        kernelRunCpu((floatThreads + 255) / 256, 256) { floats4(cpuFloatIn, cpuOutFloats, floatThreads, offset) }
+        if (!device.upload(dfloatOut, cpuOut) || !device.launch("floats4", (floatThreads + 255) / 256, 256,
+            cudaKernelArguments().buffer(dfloatIn.floats()).buffer(dfloatOut.floats()).integer(floatThreads).integer(offset)) ||
+            !device.download(dfloatOut, gpuOut)) {
+            println("kernel-cuda: floats4: ${device.error}")
+            return 1
+        }
+        val cpuOutWords = KernelU32Buffer(nativePointerAddress(cpuOut.address), floatOutCount)
+        val gpuOutWords = KernelU32Buffer(nativePointerAddress(gpuOut.address), floatOutCount)
+        for (k in 0 until floatOutCount) if (gpuOutWords.load(k) != cpuOutWords.load(k)) floatsEqual = false
+        // The stores partly outside out still write the elements inside, and offset 1 skips element 0.
+        if (cpuOutWords.load(floatOutCount - 1) == 0x55555555) floatsEqual = false
+        if (offset == 1 && cpuOutWords.load(0) != 0x55555555) floatsEqual = false
+        if (offset == 0) for (k in 0 until floatOutCount) storeWord(checkedFloats, k * 4, cpuOutWords.load(k))
+    }
+    val alignedFloats = nativeByteBuffer(floatOutCount * 4)
+    for (k in 0 until floatOutCount) storeWord(alignedFloats, k * 4, 0x55555555)
+    if (!device.upload(dfloatOut, alignedFloats) || !device.launch("floats4Aligned", (floatThreads + 255) / 256, 256,
+        cudaKernelArguments().buffer(dfloatIn.floats()).buffer(dfloatOut.floats()).integer(floatThreads)) ||
+        !device.download(dfloatOut, alignedFloats)) {
+        println("kernel-cuda: floats4Aligned: ${device.error}")
+        return 1
+    }
+    val alignedFloatWords = KernelU32Buffer(nativePointerAddress(alignedFloats.address), floatOutCount)
+    val checkedFloatWords = KernelU32Buffer(nativePointerAddress(checkedFloats.address), floatOutCount)
+    // Every thread but the last (whose quad runs past out's end) takes the one-store path on device memory, which is aligned.
+    for (k in 0 until (floatThreads - 1) * 4) if (alignedFloatWords.load(k) != checkedFloatWords.load(k)) floatsEqual = false
+    if (alignedFloatWords.load(floatOutCount - 1) != 0x55555555) floatsEqual = false
+    println("floats4: $floatThreads f32x4 stores at offsets 0 and 1, and the aligned form, GPU equal to CPU $floatsEqual")
+
     // pairs2 (#1301's u32x2) over the same words and bytes, 2000 threads: the last one's byte pair and store run past the
     // ends; pairs2Aligned gives the checked kernel's words wherever it runs.
     val pairThreads = 2000

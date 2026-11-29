@@ -624,25 +624,45 @@ fun bootstrapKernelVectorFast(var state: BootstrapKernelFunctionState, buffer: B
     fast
 }
 
-/** KernelU32Buffer.storeU32x4: the four lanes as elements index..index + 3, each stored only inside the buffer. When all
- *  four are inside and the address is 16-byte aligned it is one vector store (st.v4.u32), else four checked stores. */
+/** KernelF32Buffer.store4Aligned (the unchecked fast path, #143): the four lanes as elements index..index + 3 in one
+ *  16-byte store (st.v4.f32) with no bounds check: the trusted caller has shown they are inside and aligned. */
+fun bootstrapKernelUncheckedStore4(var emitter: BootstrapKernelEmitter, var state: BootstrapKernelFunctionState,
+    instruction: BootstrapInstruction): void {
+    if (instruction.operands.size < 3) { bootstrapKernelFail(emitter, state.name, "operation", instruction.text); return }
+    val buffer = bootstrapKernelGet(state, instruction.operands[0])
+    if (buffer.type != "buffer.f32") { bootstrapKernelFail(emitter, state.name, "type", buffer.type); return }
+    val index = bootstrapKernelConvert(emitter, state, bootstrapKernelGet(state, instruction.operands[1]), "i64")
+    val value = bootstrapKernelGet(state, instruction.operands[2])
+    if (index == "") return
+    if (value.type != "f32x4") { bootstrapKernelFail(emitter, state.name, "type", value.type); return }
+    val address = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$address = getelementptr inbounds float, ptr ${buffer.operand}, i64 $index")
+    bootstrapKernelLine(state, "store <4 x float> ${value.operand}, ptr $address, align 16")
+    bootstrapKernelSet(state, instruction.result, BootstrapKernelValue("", "void", ""))
+}
+
+/** KernelU32Buffer.storeU32x4/storeU32x2 and KernelF32Buffer.store4: the lanes as elements index..index + lanes - 1, each
+ *  stored only inside the buffer. When all are inside and the address is aligned to the whole vector it is one vector
+ *  store (st.v4.u32, st.v4.f32), else one checked store a lane. */
 fun bootstrapKernelStore4(var emitter: BootstrapKernelEmitter, var state: BootstrapKernelFunctionState, instruction: BootstrapInstruction,
     lanes: int = 4): void {
     if (instruction.operands.size < 3) { bootstrapKernelFail(emitter, state.name, "operation", instruction.text); return }
     val buffer = bootstrapKernelGet(state, instruction.operands[0])
-    if (buffer.type != "buffer.u32") { bootstrapKernelFail(emitter, state.name, "type", buffer.type); return }
+    if (buffer.type != "buffer.u32" && !(buffer.type == "buffer.f32" && lanes == 4)) { bootstrapKernelFail(emitter, state.name, "type", buffer.type); return }
+    val float = buffer.type == "buffer.f32"
+    val element = if (float) "float" else "i32"
     val index = bootstrapKernelConvert(emitter, state, bootstrapKernelGet(state, instruction.operands[1]), "i64")
     val value = bootstrapKernelGet(state, instruction.operands[2])
     if (index == "") return
-    if (value.type != "u32x$lanes") { bootstrapKernelFail(emitter, state.name, "type", value.type); return }
+    if (value.type != (if (float) "f32x4" else "u32x$lanes")) { bootstrapKernelFail(emitter, state.name, "type", value.type); return }
     state.counter = state.counter + 1
     val label = "ks${state.counter}"
     val address = bootstrapKernelFresh(state)
-    val fast = bootstrapKernelVectorFast(state, buffer, "i32", index, address, lanes)
+    val fast = bootstrapKernelVectorFast(state, buffer, element, index, address, lanes)
     bootstrapKernelLine(state, "br i1 $fast, label %$label.vector, label %$label.l0")
     state.terminated = true
     bootstrapKernelBlock(state, "$label.vector")
-    bootstrapKernelLine(state, "store <$lanes x i32> ${value.operand}, ptr $address, align ${lanes * 4}")
+    bootstrapKernelLine(state, "store <$lanes x $element> ${value.operand}, ptr $address, align ${lanes * 4}")
     bootstrapKernelLine(state, "br label %$label.end")
     state.terminated = true
     var lane = 0
@@ -657,10 +677,10 @@ fun bootstrapKernelStore4(var emitter: BootstrapKernelEmitter, var state: Bootst
         state.terminated = true
         bootstrapKernelBlock(state, "$label.l$lane.in")
         val laneAddress = bootstrapKernelFresh(state)
-        bootstrapKernelLine(state, "$laneAddress = getelementptr inbounds i32, ptr ${buffer.operand}, i64 $laneIndex")
+        bootstrapKernelLine(state, "$laneAddress = getelementptr inbounds $element, ptr ${buffer.operand}, i64 $laneIndex")
         val laneValue = bootstrapKernelFresh(state)
-        bootstrapKernelLine(state, "$laneValue = extractelement <$lanes x i32> ${value.operand}, i32 $lane")
-        bootstrapKernelLine(state, "store i32 $laneValue, ptr $laneAddress, align 4")
+        bootstrapKernelLine(state, "$laneValue = extractelement <$lanes x $element> ${value.operand}, i32 $lane")
+        bootstrapKernelLine(state, "store $element $laneValue, ptr $laneAddress, align 4")
         bootstrapKernelLine(state, "br label %$next")
         state.terminated = true
         lane = lane + 1
@@ -1097,6 +1117,12 @@ fun bootstrapKernelBuiltin(
         return true
     } else if (name == "extension_KernelF32Buffer_load4") {
         bootstrapKernelLoad4(emitter, state, instruction)
+        return true
+    } else if (name == "extension_KernelF32Buffer_store4") {
+        bootstrapKernelStore4(emitter, state, instruction)
+        return true
+    } else if (name == "extension_KernelF32Buffer_store4Aligned") {
+        bootstrapKernelUncheckedStore4(emitter, state, instruction)
         return true
     } else if (name == "extension_f32x4_get" || name == "extension_u32x4_get" || name == "extension_u32x2_get") {
         // A lane of an f32x4, u32x4 or u32x2 (the index taken modulo the lanes: a kernel has no panic to stop with).

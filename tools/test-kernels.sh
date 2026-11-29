@@ -146,6 +146,8 @@ status=0
 [[ $status != 0 ]] || fail "refused-unchecked-wide built"
 grep -q "error\[E_SEMANTIC\]: native\.trust:.*loadU32x4Aligned" "$out/refused-unchecked-wide.log" ||
     fail "refused-unchecked-wide: no native.trust error naming loadU32x4Aligned: $(head -3 "$out/refused-unchecked-wide.log")"
+grep -q "error\[E_SEMANTIC\]: native\.trust:.*store4Aligned" "$out/refused-unchecked-wide.log" ||
+    fail "refused-unchecked-wide: no native.trust error naming store4Aligned: $(head -3 "$out/refused-unchecked-wide.log")"
 "$compiler" build "$cases/unchecked-cpu.ab" -o "$out/unchecked-cpu" --fast --no-cache > "$out/unchecked-cpu.log" 2>&1 ||
     fail "unchecked-cpu did not build: $(head -4 "$out/unchecked-cpu.log")"
 status=0
@@ -157,7 +159,7 @@ status=0
 # An index near 2^63 stops each one-load form with its panic, not a fault at a wrapped address (64's review).
 "$compiler" build "$cases/aligned-wrap.ab" -o "$out/aligned-wrap" --fast --no-cache > "$out/aligned-wrap.log" 2>&1 ||
     fail "aligned-wrap did not build: $(head -4 "$out/aligned-wrap.log")"
-for load in load4Aligned loadU32x4Aligned-words loadU16Aligned loadU32Aligned loadU32x4Aligned; do
+for load in load4Aligned loadU32x4Aligned-words loadU16Aligned loadU32Aligned loadU32x4Aligned store4Aligned; do
     status=0
     "$out/aligned-wrap" "$load" > "$out/aligned-wrap-$load.out" 2>&1 || status=$?
     [[ $status == 101 ]] && grep -q "${load%-words}: index 922337203685477580[0-9] outside a buffer" "$out/aligned-wrap-$load.out" ||
@@ -188,7 +190,7 @@ if [[ -n $library ]]; then
         grep -q "GPU equal to CPU true" "$out/kernel-cuda.out" && grep -q "within 1e-5 of CPU true" "$out/kernel-cuda.out" &&
             grep -q "on the GPU and the CPU true" "$out/kernel-cuda.out" &&
             grep -q "within 1e-5 of the CPU true" "$out/kernel-cuda.out" && grep -q "matvecQ8: .* true" "$out/kernel-cuda.out" &&
-            grep -q "kernelExp: .*: true" "$out/kernel-cuda.out" && grep -q "kernelTanh: .*: true" "$out/kernel-cuda.out" && grep -q "kernelSigmoid: .*: true" "$out/kernel-cuda.out" && grep -q "decimal f64 literals: .* true" "$out/kernel-cuda.out" && grep -q "pick4: .* true" "$out/kernel-cuda.out" && grep -q "quad4: .* true" "$out/kernel-cuda.out" && grep -q "words4: .* true" "$out/kernel-cuda.out" && grep -q "pairs2: .* true" "$out/kernel-cuda.out" &&
+            grep -q "kernelExp: .*: true" "$out/kernel-cuda.out" && grep -q "kernelTanh: .*: true" "$out/kernel-cuda.out" && grep -q "kernelSigmoid: .*: true" "$out/kernel-cuda.out" && grep -q "decimal f64 literals: .* true" "$out/kernel-cuda.out" && grep -q "pick4: .* true" "$out/kernel-cuda.out" && grep -q "quad4: .* true" "$out/kernel-cuda.out" && grep -q "words4: .* true" "$out/kernel-cuda.out" && grep -q "floats4: .* true" "$out/kernel-cuda.out" &&grep -q "pairs2: .* true" "$out/kernel-cuda.out" &&
             grep -q "matvecQ8Fast: .* true" "$out/kernel-cuda.out" && grep -q "atomics: .* true" "$out/kernel-cuda.out" && grep -q "shuffle: .* true" "$out/kernel-cuda.out" && grep -q "subgroups: .* true" "$out/kernel-cuda.out" && grep -q "arrays: .* true, in registers true" "$out/kernel-cuda.out" && grep -q "launch: .* true" "$out/kernel-cuda.out" && grep -q "intrinsics: .* true" "$out/kernel-cuda.out" && grep -q "streams: .* true" "$out/kernel-cuda.out" && grep -q "mma: .* true $" "$out/kernel-cuda.out" &&
             grep -q "launch guards: .* true" "$out/kernel-cuda.out" && grep -q "edge indices: .* true" "$out/kernel-cuda.out" &&
             grep -q "half: .* the same bits: true" "$out/kernel-cuda.out" ||
