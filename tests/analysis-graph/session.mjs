@@ -2268,7 +2268,7 @@ const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), quali
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '
-        : fields ? 'fun answer(left: int, right: int, p: Point): int = ' : constructors ? 'fun answer(left: int, right: int, q: Pair): int = ' : 'fun answer(left: int, right: int): int = ');
+        : fields ? 'fun answer(left: int, right: int, p: Point): int = ' : constructors ? 'fun answer(left: int, right: int, q: Pair): int = ' : calls ? '@noinline\nfun answer(left: int, right: int): int = ' : 'fun answer(left: int, right: int): int = ');
     // A field of another type (`tags`) is never read, but does not keep the class from the checker.
     // `inner` is of another plain class, whose fields a chain `p.inner.k` reads.
     const point = 'class Inner(val k: int, val tag: string = "i")\n' +
@@ -2281,7 +2281,7 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         // Global values after the function: their offsets move with each edit. `NAMES` is not a scalar.
         + (globals ? 'val LIMIT: int = 40\nval scale = 3\nvar counter: int = 0\nval NAMES: array<string> = []\nval SEEN: Map<int, bool> = Map()\n' : '') + (calls
         // `stepped`: a function of the module whose body is not a checked one (calls, a loop); its interface is what a caller needs.
-        ? 'fun step(n: int): int = n + 1\nfun shift(n: int): int = n * 2\nfun stepped(n: int): int {\n    var s = step(n)\n    while (s > 100) s -= 7\n    return shift(s)\n}\n' : '') + (fields && !imported ? point : '')
+        ? 'fun step(n: int): int = n + 1\n@noinline\nfun shift(n: int): int = n * 2\nfun stepped(n: int): int {\n    var s = step(n)\n    while (s > 100) s -= 7\n    return shift(s)\n}\n' : '') + (fields && !imported ? point : '')
         // A plain class and a function that takes it; another module's are in box.ab.
         + (constructors || records ? 'class Pair(val a: int, val b: int, val name: string = "pair")\nfun area(q: Pair): int = q.a * q.b\n' : '')
         // A class with a field of another plain class, constructed with that class's constructor as the argument.
