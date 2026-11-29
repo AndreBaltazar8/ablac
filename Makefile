@@ -617,6 +617,7 @@ test-serial: ablac
 	tools/test-hex-native.sh $(COMPILER)
 	tools/test-array-sort.sh $(COMPILER)
 	tools/test-array-mapped.sh $(COMPILER)
+	tools/test-array-append-all.sh $(COMPILER)
 	tools/test-inline-blocks.sh $(COMPILER)
 	tools/test-gzip-inflate-diff.sh $(COMPILER)
 	tools/test-json-encode.sh $(COMPILER)

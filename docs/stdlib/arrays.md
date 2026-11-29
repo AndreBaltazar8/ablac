@@ -50,6 +50,26 @@ fun main {
 // none
 ```
 
+## Appending another array
+
+`values.appendAll(more)` appends each element of `more` to the end of `values`,
+in order, and leaves `more` as it was. The elements must be copyable: moving
+resources from one array to another is a loop that takes each one. An array
+can't be appended to itself (pass a copy).
+
+```abla
+import "abla/array"
+import "abla/io"
+
+fun main {
+    val names = ["ada"]
+    names.appendAll(["alan", "grace"])
+    println("${names.size} ${names[2]}")
+}
+// output:
+// 3 grace
+```
+
 ## Transforming each element
 
 `values.mapped { value -> ... }` returns a fresh array. It calls the block once

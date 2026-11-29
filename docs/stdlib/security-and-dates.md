@@ -365,6 +365,28 @@ fun main {
 The current time comes from `utcNow()` in `abla/process/time`
 ([system.md](system.md#time-ablaprocesstime)).
 
+### Days between dates
+
+`utcIso8601Parse` reads a date alone (`"2026-10-06"`) as its midnight, and a day is 86,400,000 milliseconds, so the days
+between two dates are the difference of their times divided by that. The day number of a date's fields (days since
+1970-01-01, negative before it) is `utcMilliseconds(year, month, day) / 86400000`. None of this needs a date
+algorithm of your own.
+
+```abla
+import "abla/io"
+import "abla/date"
+
+fun main {
+    val start = utcIso8601Parse("2026-10-06") ?? return
+    val end = utcIso8601Parse("2026-11-29") ?? return
+    println("${(end - start) / 86400000} days")
+    println("day ${utcMilliseconds(2026, 11, 29) / 86400000} since 1970-01-01, ${dateDaysInMonth(2026, 2)} days in February")
+}
+// output:
+// 54 days
+// day 20786 since 1970-01-01, 28 days in February
+```
+
 ## `abla/tls/pure`: upgrading streams
 
 `tlsUpgrade(connection, host, caPath = "", timeoutMilliseconds = 5000,
