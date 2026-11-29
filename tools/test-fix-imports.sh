@@ -85,4 +85,18 @@ set -e
 [[ $(cat "$work/victim.txt") == "kept" ]] || fail "planted: a file was written through another user's directory" "$work/planted.log"
 leftover=$(find "$work/shared-tmp" -maxdepth 1 -name 'abla-fix-imports-????????????????????????????????' | wc -l)
 [[ $leftover -eq 0 ]] || fail "planted: the private scratch directory was left behind" "$work/planted.log"
-echo "fix-imports: a program missing project and standard imports builds after one run; reruns, --dry-run, an ambiguous name and a file outside the project change nothing; nothing is written through another user's scratch directory"
+# A temporary directory given through a link (macOS's /tmp is one to /private/tmp): followed, the scratch made in it.
+fresh app
+mkdir -p "$work/real-tmp"
+ln -s "$work/real-tmp" "$work/linked-tmp"
+set +e
+TMPDIR="$work/linked-tmp" TMP="" TEMP="" "$compiler" fix-imports "$work/app/main.ab" --dry-run > "$work/linked.log" 2>&1
+status=$?
+set -e
+[[ $status -eq 0 ]] || fail "linked temporary directory: exit $status, expected 0" "$work/linked.log"
+
+# The only lines written into a source file: one plain import (bootstrapFixImportsIsImportLine).
+"$compiler" build tests/cases/fix-imports/import-line.ab -o "$work/import-line" --fast > "$work/import-line-build.log" 2>&1 ||
+    fail "import-line: the test program does not build" "$work/import-line-build.log"
+[[ $("$work/import-line") == "import lines ok" ]] || fail "import-line: $("$work/import-line")"
+echo "fix-imports: a program missing project and standard imports builds after one run; reruns, --dry-run, an ambiguous name and a file outside the project change nothing; nothing is written through another user's scratch directory; a linked temporary directory works; only plain import lines are written"
