@@ -2297,7 +2297,8 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         // `hidden` is private, `pair` overloaded, `withDefault` defaulted, and `bitOr` shadows the standard library's.
         ...(importedCalls ? {
             'lib.ab': 'fun twice(n: int): int = n * 2\nfun third(n: int): int = n / 3\nprivate fun hidden(n: int): int = n\n' +
-                'fun pair(a: int): int = a\nfun pair(a: int, b: int): int = a + b\nfun withDefault(n: int, k: int = 1): int = n * k\n',
+                'fun pair(a: int): int = a\nfun pair(a: int, b: int): int = a + b\nfun withDefault(n: int, k: int = 1): int = n * k\n' +
+                'val LIB_STEP = 4\nval LIB_NEG = -2.0\nprivate val LIB_HIDDEN = 3\n',
             'other.ab': 'fun other(n: int): int = n - 1\n',
             // Not imported by dep.ab, whose `bitOr` is the standard library's, but the project has two of that name.
             'shadow.ab': 'fun bitOr(left: int, right: int): int = left + right\n',
@@ -2487,6 +2488,13 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
             // typing), the next edit is rechecked alone.
             await edit('(if (fmin(1.0, 2.0) > 0.5) left else right) + other(right) + bitAnd(left, right)', hits);
             await edit('(if (fmax(2.0, 1.0) > 0.5) right else left) + other(right) + bitAnd(left, right)', ++hits);
+            // Another module's global values (a negated literal too): lib.ab's import, unused by the body before, is used again (full
+            // typing); then rechecked alone. Its private one is full typing's, which reports it (and the edit after it).
+            await edit('twice(left) + LIB_STEP + other(right) + bitAnd(left, right)', hits);
+            await edit('twice(right) * LIB_STEP + (if (LIB_NEG < 0.0) 1 else 0) + other(right) + bitAnd(left, right)', ++hits);
+            await edit('LIB_HIDDEN + twice(right) + other(right) + bitAnd(left, right)', hits);
+            await edit('twice(right) + LIB_STEP + other(right) + bitAnd(left, right)', hits);
+            await edit('twice(left) - LIB_STEP + other(right) + bitAnd(left, right)', ++hits);
         }
         // A call of an array's method: full typing (and again from there), then rechecked alone.
         if (arrays) await edit(block('var s = 0', 'for (x in xs) s += x', 'xs.indexOf(s) + s'), hits);

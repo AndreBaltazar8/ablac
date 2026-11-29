@@ -416,8 +416,10 @@ fun bootstrapAnalysisScalarGlobal(declaration: BootstrapDeclaration): bool {
     if (value.kind == "delegate.initializer") return false
     if (bootstrapAnalysisScalarType(declaration.resultType)) return true
     if (bootstrapAnalysisSequenceGlobalType(declaration.resultType)) return true
-    declaration.resultType == "inferred" && value.children.size == 0 &&
-        (value.kind == "integer" || value.kind == "float" || value.kind == "true" || value.kind == "false")
+    // A literal, or a negated number (`val SIZE_FILL = -2.0`).
+    val literal = if (value.kind == "unary-" && value.children.size == 1) value.children[0] else value
+    declaration.resultType == "inferred" && literal.children.size == 0 &&
+        (literal.kind == "integer" || literal.kind == "float" || ((literal.kind == "true" || literal.kind == "false") && value.kind != "unary-"))
 }
 
 /** Whether a global of written type `type` is read through its size: an array of scalars or strings (its elements and a `for` too, as a
@@ -525,10 +527,23 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
     }
     for (name in classes.keys()) if ((names.get(name) ?? 0) != 1) classes.remove(name)
     // The document's global values a checked body may read, as parsed now (their offsets, after the edited body, have moved), each the
-    // only top-level declaration of its name in the project. Another module's would need its import, which the body's reads keep used.
+    // only top-level declaration of its name in the project. Another module's scalar one too, public, of a module this document imports
+    // directly (no alias, not only its contract), as prepared (its document is unchanged): a read of it uses the import by name, and a
+    // first one changes the syntax use facts, which the caller compares, so the import's use is never decided here.
     val globals: Map<string, BootstrapDeclaration> = Map()
     for (candidate in parsed.declarations) {
         if (bootstrapAnalysisScalarGlobal(candidate) && (names.get(candidate.name) ?? 0) == 1) globals.set(candidate.name, candidate)
+    }
+    if (parsed.declarations.size > 0) {
+        val path = parsed.declarations[0].sourceIdentity
+        var imported: Map<string, bool>? = null
+        for (candidate in project.declarations) {
+            if (candidate.sourceIdentity == path || candidate.isPrivate || (candidate.kind != "val" && candidate.kind != "var") ||
+                (names.get(candidate.name) ?? 0) != 1 || !bootstrapAnalysisScalarGlobal(candidate) ||
+                bootstrapAnalysisSequenceGlobalType(candidate.resultType)) continue
+            if (imported == null) imported = bootstrapAnalysisDirectImports(after, path)
+            if (imported?.has(candidate.sourceIdentity) ?? false) globals.set(candidate.name, candidate)
+        }
     }
     for (index in 0 until parsed.declarations.size) {
         val declaration = parsed.declarations[index]
