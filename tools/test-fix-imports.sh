@@ -63,4 +63,26 @@ diff -r "$project_root/tests/cases/fix-imports/outside/shared" "$work/outside/sh
     fail "outside: a file outside the program's directory was changed" "$work/outside.log"
 grep -q 'shared/util.ab: `println` in a file outside the project' "$work/outside.log" ||
     fail "outside: the name in the outside file is not listed" "$work/outside.log"
-echo "fix-imports: a program missing project and standard imports builds after one run; reruns, --dry-run, an ambiguous name and a file outside the project change nothing"
+# Another user's directories under a shared temporary directory, named as a process id's scratch would once have been
+# (abla-fix-imports-<pid>, for the next two thousand process ids), each with a report linking to a file of this user's: the
+# scratch is a new private directory of a random name, so nothing is written through them.
+fresh app
+mkdir -p "$work/shared-tmp"
+echo "kept" > "$work/victim.txt"
+# The ids fix-imports may get: past the newest one by the processes the links below take (one each), the steps above
+# having started many.
+newest=$(sh -c 'echo $$')
+first=$((newest + 2100))
+names=$(seq -f "$work/shared-tmp/abla-fix-imports-%.0f" "$first" $((first + 2000)))
+# shellcheck disable=SC2086
+mkdir -p $names
+for name in $names; do ln -s "$work/victim.txt" "$name/report-0.tsv"; done
+set +e
+TMPDIR="$work/shared-tmp" TMP="" TEMP="" "$compiler" fix-imports "$work/app/main.ab" --dry-run > "$work/planted.log" 2>&1
+status=$?
+set -e
+[[ $status -eq 0 ]] || fail "planted: exit $status, expected 0" "$work/planted.log"
+[[ $(cat "$work/victim.txt") == "kept" ]] || fail "planted: a file was written through another user's directory" "$work/planted.log"
+leftover=$(find "$work/shared-tmp" -maxdepth 1 -name 'abla-fix-imports-????????????????????????????????' | wc -l)
+[[ $leftover -eq 0 ]] || fail "planted: the private scratch directory was left behind" "$work/planted.log"
+echo "fix-imports: a program missing project and standard imports builds after one run; reruns, --dry-run, an ambiguous name and a file outside the project change nothing; nothing is written through another user's scratch directory"
