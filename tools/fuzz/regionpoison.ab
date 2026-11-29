@@ -4,7 +4,9 @@
 // region-store campaign's (fields, elements, maps, adopting methods, helpers, factories, lambdas, branches, loops)
 // and this campaign's own: lambdas with and without parameters, a `var` lambda rebound, a captured local rebound, a
 // lambda made before the region, direct stores into the outer values and an outer map, a `by lazy` global first read
-// in the region, and a global with a user delegate (getValue/setValue) set or linked in it.
+// in the region, and a global with a user delegate (getValue/setValue) set or linked in it. Grow cases link and store
+// nothing the region made: an outer array, int array, map, byte buffer or string grows in it, directly or through a
+// function, a method, an extension, a nested holder, an array element or a lambda made before it.
 //
 // Each case prints, after a second region that churns through new strings, its region's result and every outer
 // value's contents. The reference is the same case with the region's statements inline (no region, so nothing is
@@ -36,7 +38,114 @@ val FUZZ_RP_PRELUDE_EXTRA: array<string> = [
     "        return",
     "    }",
     "}",
+    "fun summed(values: array<int>): int {",
+    "    var total = 0",
+    "    for (value in values) total = total + value",
+    "    total",
+    "}",
+    "fun seenAt(table: Map<string, string>, keys: array<string>): string {",
+    "    var text = \"\"",
+    "    for (key in keys) text = text + \"[\" + (table.get(key) ?? \"-\") + \"]\"",
+    "    text",
+    "}",
     ""]
+
+// Grow cases. A kind: its type, a new one, the statement that grows `@T` by one (`@K` its key, `w` the outer value,
+// `i` the step), how `@V` prints and its size. Text is a string field grown the way a string builder would be, by
+// concatenation.
+class FuzzRpGrowKind(val name: string, val type: string, val make: string, val grow: string, val shown: string,
+    val size: string)
+val FUZZ_RP_GROW_KINDS: array<FuzzRpGrowKind> = [
+    FuzzRpGrowKind("Arr", "array<string>", "[made(0)]", "@T.append(w)", "seen(@V)", "@V.size"),
+    FuzzRpGrowKind("Ints", "array<int>", "[1]", "@T.append(i)", "summed(@V)", "@V.size"),
+    FuzzRpGrowKind("Map", "Map<string, string>", "Map()", "@T.set(@K, w)", "seenAt(@V, keys)", "@V.size"),
+    FuzzRpGrowKind("Bytes", "ByteBuffer", "byteBuffer()", "@T.appendText(w)", "@V.toText()", "@V.size()"),
+    FuzzRpGrowKind("BytesInt", "ByteBuffer", "byteBuffer()", "@T.appendInt(i * 1000003)", "@V.toText()", "@V.size()"),
+    FuzzRpGrowKind("BytesFixed", "ByteBuffer", "byteBuffer()", "@T.appendFixed(i * 977, 2)", "@V.toText()", "@V.size()"),
+    FuzzRpGrowKind("Text", "string", "made(0)", "@T = @T + w", "@V", "@V.size")]
+// direct, a function with a var parameter and a lambda made before the region grow a local; the rest grow an outer
+// object's field: by its method, a method that calls it, an extension, a holder's field, a holder's method, an array
+// element's method, and a lambda made before the region that calls the method
+val FUZZ_RP_GROW_ROUTES: array<string> = ["direct", "function", "lambda", "method", "method-via", "extension", "nested",
+    "nested-method", "element", "lambda-method"]
+
+/** The prelude lines for every kind: its holder class (grow, growVia), extension, nesting holder and function. */
+fun fuzzRpGrowPrelude(): array<string> {
+    val lines: array<string> = []
+    val params = "key: string, w: string, i: int"
+    for (kind in FUZZ_RP_GROW_KINDS) {
+        val n = kind.name
+        lines.append("class Grow$n(var items: ${kind.type}) {")
+        lines.append("    fun grow($params): void {")
+        lines.append("        ${kind.grow.replace("@T", "this.items").replace("@K", "key")}")
+        lines.append("        return")
+        lines.append("    }")
+        lines.append("    fun growVia($params): void {")
+        lines.append("        this.grow(key, w, i)")
+        lines.append("        return")
+        lines.append("    }")
+        lines.append("}")
+        lines.append("fun Grow$n.growBy($params): void {")
+        lines.append("    ${kind.grow.replace("@T", "this.items").replace("@K", "key")}")
+        lines.append("    return")
+        lines.append("}")
+        lines.append("class Nest$n(var inner: Grow$n) {")
+        lines.append("    fun growInner($params): void {")
+        lines.append("        this.inner.grow(key, w, i)")
+        lines.append("        return")
+        lines.append("    }")
+        lines.append("}")
+        // (ownership refuses a var string parameter: a string field has no function route)
+        if (kind.type == "string") continue
+        lines.append("fun grow$n(var t: ${kind.type}, $params): void {")
+        lines.append("    ${kind.grow.replace("@T", "t").replace("@K", "key")}")
+        lines.append("    return")
+        lines.append("}")
+    }
+    lines
+}
+
+/** A grow case: the container, the value and the keys made before the region (all outer), grown `count` times by
+ *  `route` in it, its size the region's result, its contents printed after the churn. */
+fun fuzzRpGrowCase(var r: Prng, index: int): FuzzRpCase {
+    val kind = FUZZ_RP_GROW_KINDS[r.range(0, FUZZ_RP_GROW_KINDS.size - 1)]
+    val picked = r.pick(FUZZ_RP_GROW_ROUTES)
+    val route = if (picked == "function" && kind.type == "string") "method" else picked
+    val count = r.range(8, 64)
+    val n = kind.name
+    val before = ["val w = made(7)", "val keys: array<string> = []", "for (i in 0 until $count) keys.append(made(i + 500))"]
+    val step = "for (i in 0 until $count)"
+    val args = "keys[i], w, i"
+    var view = "h.items"
+    val lines: array<string> = []
+    if (route == "direct" || route == "function" || route == "lambda") {
+        before.append("var grown: ${kind.type} = ${kind.make}")
+        view = "grown"
+        val grow = kind.grow.replace("@T", "grown").replace("@K", "keys[i]")
+        if (route == "direct") lines.append("$step $grow")
+        else if (route == "function") lines.append("$step grow$n(grown, $args)")
+        else {
+            before.append("val grow = { i: int -> $grow }")
+            lines.append("$step grow(i)")
+        }
+    } else if (route == "nested" || route == "nested-method") {
+        before.append("val hh = Nest$n(Grow$n(${kind.make}))")
+        view = "hh.inner.items"
+        lines.append(if (route == "nested") "$step hh.inner.grow($args)" else "$step hh.growInner($args)")
+    } else if (route == "element") {
+        before.append("val hs = [Grow$n(${kind.make})]")
+        view = "hs[0].items"
+        lines.append("$step hs[0].grow($args)")
+    } else {
+        before.append("val h = Grow$n(${kind.make})")
+        if (route == "lambda-method") before.append("val grow = { i: int -> h.grow($args) }")
+        val call = if (route == "method") "h.grow($args)" else if (route == "method-via") "h.growVia($args)"
+            else if (route == "extension") "h.growBy($args)" else "grow(i)"
+        lines.append("$step $call")
+    }
+    lines.append(kind.size.replace("@V", view))
+    FuzzRpCase([], before, lines, " \${${kind.shown.replace("@V", view)}}", "grow-$n-$route/read/outer", true)
+}
 
 val FUZZ_RP_OWN_LINKS: array<string> = ["lambda-param", "lambda-var", "lambda-captured", "lambda-before", "direct",
     "direct-map", "lazy-link", "lazy-read", "box-set", "box-link"]
@@ -93,6 +202,7 @@ fun fuzzRpOwnLink(form: string, source: string, outer: bool, index: int): FuzzRp
 /** One case: a link from the region-store campaign or this one, the source outer or region-made, one or two stores
  *  (none for a read), and the linked array's size as the region's result. */
 fun fuzzRpCase(var r: Prng, index: int): FuzzRpCase {
+    if (r.chance(0.2)) return fuzzRpGrowCase(r, index)
     val outer = r.chance(0.5)
     val own = r.chance(0.45)
     val factory = !own && r.chance(0.35)
@@ -130,8 +240,12 @@ fun fuzzRpCase(var r: Prng, index: int): FuzzRpCase {
  *  reference). `first`/`last` are each listed case's lines, its globals included. */
 fun fuzzRpProgram(cases: array<FuzzRpCase>, indices: array<int>, inline: bool): FuzzRsProgram {
     val lines: array<string> = []
-    for (line in FUZZ_RS_PRELUDE) lines.append(line)
+    for (line in FUZZ_RS_PRELUDE) {
+        lines.append(line)
+        if (line == "import \"abla/io\"") lines.append("import \"abla/bytes\"")
+    }
     for (line in FUZZ_RP_PRELUDE_EXTRA) lines.append(line)
+    for (line in fuzzRpGrowPrelude()) lines.append(line)
     val first: array<int> = []
     val last: array<int> = []
     for (index in indices) {
