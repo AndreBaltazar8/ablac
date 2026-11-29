@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Storage an outer container gets while a region is active outlives the region (tests/cases/region-growth): an array, a
-# map (its rehash and the boxing of a removal) and an object's extension-field overflow declared outside a region and
-# grown inside it, and an outer region's array grown in an inner one, each read after another region reused the memory.
+# map (its rehash and the boxing of a removal), an object's extension-field overflow and a ByteBuffer field (grown through
+# a method) declared outside a region and grown inside it, and an outer region's array grown in an inner one, each read
+# after another region reused the memory.
 # Each program builds fast and for release, and runs plainly, with GC stress and with ABLA_MEMORY_RESET_POISON=1 (a
 # stale read then finds the poison word).
 set -euo pipefail
@@ -11,7 +12,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out="$root/build/region-growth"
 mkdir -p "$out"
 cd "$root"
-for test_case in main nested; do
+for test_case in main nested bytes; do
     source="tests/cases/region-growth/$test_case.ab"
     expected=$(sed -n '/^\/\/ output:$/,$p' "$source" | sed '1d; s|^// ||')
     for mode in --fast ""; do

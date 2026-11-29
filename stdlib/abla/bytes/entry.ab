@@ -4,6 +4,7 @@
 
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
+import "abla/runtime/memory"
 
 // Returns a one-byte string for 0 through 255, or an empty string outside that range.
 noescape extern:"intrinsic" fun ablaByteEncode(value: int): string
@@ -142,6 +143,13 @@ trusted fun ByteBuffer.stageText(text: string): void {
     }
 }
 
+// `size` bytes for a new stage, made where the buffer lives (beside its chunks): a buffer made before a region and
+// grown inside it would otherwise hold a stage the region frees (X12). At compile time the evaluator answers
+// ablaUnsafeAllocate itself and has no regions of the runtime's, so the stage is an ordinary allocation there.
+private trusted fun ByteBuffer.stageStorage(size: int): int =
+    if (runtimeMemoryRegionActive()) runtimeMemoryAllocateBeside(this.chunks, size)
+    else ablaUnsafePointerAddress(ablaUnsafeAllocate(size))
+
 // The address where `bytes` more bytes can be written into the stage, which
 // the caller then counts in `staged` and `byteCount`. A `staged` outside the stage (not one this module wrote: below 0 or past
 // the stage's end) drops the stage first, since every writer writes at the stage's address plus `staged`; the buffer's count
@@ -162,7 +170,7 @@ trusted fun ByteBuffer.stageReserve(bytes: int): int {
             }
             if (capacity > BYTE_BUFFER_STAGE) capacity = BYTE_BUFFER_STAGE
             val replacement = adoptNativeString(
-                ablaUnsafePointerAddress(ablaUnsafeAllocate(capacity + 1)), capacity
+                this.stageStorage(capacity + 1), capacity
             )
             ablaUnsafeCopyMemory(
                 ablaUnsafeStringAddress(replacement),
@@ -179,7 +187,7 @@ trusted fun ByteBuffer.stageReserve(bytes: int): int {
             // buffer holds, ask for one byte more than it, which the allocator refuses.
             if (capacity > BYTE_BUFFER_MAXIMUM) capacity = BYTE_BUFFER_MAXIMUM
             this.stage = adoptNativeString(
-                ablaUnsafePointerAddress(ablaUnsafeAllocate(capacity + 1)), capacity
+                this.stageStorage(capacity + 1), capacity
             )
         }
     }
