@@ -184,7 +184,9 @@ and its undefined list. The shipped `ablac.exe` keeps `/MT` until step 7.
 2. **Heap and process** (10 + 13):
    - `malloc`/`calloc`/`realloc`/`free` on the Windows process heap (since step 7: on the ARM64 self-build the
      runtime heap was 6.2% slower than `/MT`, the process heap 0.2% faster, and it maps about 300 MB less; Progress);
-   - `_aligned_*`/`_strdup`/`_wcsdup` on the runtime heap, and `_heapwalk` as "no more entries";
+   - `_aligned_malloc`/`_aligned_free` on the process heap too (LLVM's aligned `operator new` reaches them, and on the
+     runtime heap they kept the heap about 90 MB larger than the `/MT` build's; Progress), `_strdup`/`_wcsdup` on the
+     runtime heap, and `_heapwalk` as "no more entries";
    - `exit`/`_exit`/`abort`/`signal`/`getenv`/`rand`/`rand_s`/`_errno`/`_invoke_watson`/`_set_abort_behavior`/
      `_set_error_mode`/`terminate`. `abort` and `_invoke_watson` end the process with the panic status.
 3. **Descriptors and stdio** (14 + 9):
@@ -349,8 +351,11 @@ objects leaves exactly CI's 157 / 153 undefined names.
   `malloc`, `calloc`, `realloc` and `free` are the C library's own (tools/windows/static-compiler/process-heap.cpp,
   written from the Win32 heap API's documentation). The memory under them comes from the Windows process heap
   (`HeapAlloc` in kernel32/ntdll, a system DLL the compiler already imports), not from the Abla heap. No UCRT code comes
-  back: the UCRT's own `malloc` is the same thin layer over the process heap. The C library's other allocations
-  (`strdup`, `_wcsdup`, `_aligned_malloc`, its own buffers) stay on the Abla heap, and `free` hands those back to it.
+  back: the UCRT's own `malloc` is the same thin layer over the process heap. So are `_aligned_malloc` and `_aligned_free`,
+  which LLVM's aligned `operator new` reaches for every allocation aligned past 16 bytes: on the Abla heap they left the
+  self-build's heap about 90 MB (10%) larger than the `/MT` build's at its last collection (switch run 46215246923). The
+  C library's other allocations (`strdup`, `_wcsdup`, its own buffers) stay on the Abla heap, and `free` hands those back
+  to it.
 
   The switch run (windows-crt-switch.yml, run 46196432887) measured both heaps on ARM64, and the Abla heap on x64.
   The numbers are medians of the alternating runs, against `/MT`:

@@ -22,7 +22,12 @@ param(
     # collections, how many built the collector's page directory rather than taking the lazy lookup, their time, and the
     # heap mapped at the last one) and one with ABLA_GC_LOOKUP=nomaps, which builds the directory at every collection (its
     # GC time and seconds: what the lazy lookup saves), as information rows under the table and in measure.json.
-    [switch]$GcTrace
+    [switch]$GcTrace,
+    # Also one more self-build of each compiler, not timed, watched from outside: its peak commit and working set
+    # (GetProcessMemoryInfo) and, every half second, a VirtualQueryEx walk of its address space. The walk with the most
+    # private memory committed is kept: committed bytes by type (private, mapped, image), the private reservations
+    # grouped by size, and the largest 25 of them, as information rows and in measure.json (memory).
+    [switch]$MemoryProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,7 +49,7 @@ function Unpack([string]$Label, [string]$Archive) {
     [pscustomobject]@{
         Label = $Label; Ablac = $ablac; Zip = (Get-Item $path).Length; Exe = (Get-Item $ablac).Length
         Hello = [Collections.Generic.List[double]]::new(); Json = [Collections.Generic.List[double]]::new()
-        Self = [Collections.Generic.List[double]]::new(); Gc = $null; GcDirectory = $null
+        Self = [Collections.Generic.List[double]]::new(); Gc = $null; GcDirectory = $null; Memory = $null
     }
 }
 
@@ -64,6 +69,188 @@ function Time-Build([object]$Compiler, [string]$Sample, [string[]]$Arguments, [i
         throw "$($Compiler.Label) $Sample exited $status, not $Expected"
     }
     $clock.Elapsed.TotalSeconds
+}
+
+# The -MemoryProfile watcher: Win32's VirtualQueryEx and K32GetProcessMemoryInfo on the running compiler's handle.
+if ($MemoryProfile) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Runtime.InteropServices;
+
+public static class AblaMemoryProfile
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryInfo
+    {
+        public IntPtr BaseAddress, AllocationBase;
+        public uint AllocationProtect;
+        public ushort PartitionId;
+        public IntPtr RegionSize;
+        public uint State, Protect, Type;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Counters
+    {
+        public uint Size, PageFaultCount;
+        public UIntPtr PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
+        public UIntPtr QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr VirtualQueryEx(IntPtr process, IntPtr address, out MemoryInfo info, IntPtr length);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool K32GetProcessMemoryInfo(IntPtr process, out Counters counters, uint size);
+
+    private const uint Commit = 0x1000, Free = 0x10000, Image = 0x1000000, Mapped = 0x40000, Private = 0x20000;
+
+    public class Reservation
+    {
+        public string Base;
+        public long Reserved, Committed;
+        public int Regions;
+        public string Protect;
+    }
+
+    public class Snapshot
+    {
+        public double Seconds;
+        public long Private, Mapped, Image;
+        public int Reservations;
+        public SortedDictionary<string, long[]> PrivateBySize = new SortedDictionary<string, long[]>();
+        public List<Reservation> Largest = new List<Reservation>();
+    }
+
+    public class Profile
+    {
+        public long PeakCommit, PeakWorkingSet;
+        public int Exit, Samples;
+        public Snapshot Busiest;
+    }
+
+    // The private reservations by reserved size, so the heap's chunks, the stacks and the large blocks show apart.
+    private static string SizeClass(long reserved)
+    {
+        long[] limits = { 64L << 10, 1L << 20, 4L << 20, 16L << 20, 64L << 20, 256L << 20 };
+        string[] names = { "a <= 64 KiB", "b <= 1 MiB", "c <= 4 MiB", "d <= 16 MiB", "e <= 64 MiB", "f <= 256 MiB" };
+        for (int i = 0; i < limits.Length; i++) if (reserved <= limits[i]) return names[i];
+        return "g > 256 MiB";
+    }
+
+    private static Snapshot Walk(IntPtr process)
+    {
+        var snapshot = new Snapshot();
+        var reservations = new Dictionary<long, Reservation>();
+        var types = new Dictionary<long, uint>();
+        long address = 0;
+        var length = new IntPtr(Marshal.SizeOf<MemoryInfo>());
+        MemoryInfo info;
+        while (VirtualQueryEx(process, new IntPtr(address), out info, length) != IntPtr.Zero)
+        {
+            long start = info.BaseAddress.ToInt64(), size = info.RegionSize.ToInt64();
+            if (info.State != Free)
+            {
+                long owner = info.AllocationBase.ToInt64();
+                Reservation reservation;
+                if (!reservations.TryGetValue(owner, out reservation))
+                {
+                    reservation = new Reservation { Base = "0x" + owner.ToString("x") };
+                    reservations[owner] = reservation;
+                    types[owner] = info.Type;
+                }
+                reservation.Reserved += size;
+                reservation.Regions++;
+                if (info.State == Commit)
+                {
+                    reservation.Committed += size;
+                    if (reservation.Protect == null) reservation.Protect = "0x" + info.Protect.ToString("x");
+                    if (info.Type == Private) snapshot.Private += size;
+                    else if (info.Type == Mapped) snapshot.Mapped += size;
+                    else if (info.Type == Image) snapshot.Image += size;
+                }
+            }
+            if (size <= 0 || start + size <= address) break;
+            address = start + size;
+        }
+        var owned = reservations.Where(pair => types[pair.Key] == Private).Select(pair => pair.Value).ToList();
+        snapshot.Reservations = owned.Count;
+        foreach (var reservation in owned)
+        {
+            long[] row;
+            string key = SizeClass(reservation.Reserved);
+            if (!snapshot.PrivateBySize.TryGetValue(key, out row)) snapshot.PrivateBySize[key] = row = new long[3];
+            row[0]++;
+            row[1] += reservation.Reserved;
+            row[2] += reservation.Committed;
+        }
+        snapshot.Largest = owned.OrderByDescending(reservation => reservation.Committed).Take(25).ToList();
+        return snapshot;
+    }
+
+    // Walks the process every intervalMs until it exits; the walk with the most private memory committed is kept.
+    public static Profile Watch(Process process, int intervalMs)
+    {
+        IntPtr handle = process.Handle;
+        var clock = Stopwatch.StartNew();
+        var profile = new Profile();
+        while (!process.WaitForExit(intervalMs))
+        {
+            Snapshot snapshot = Walk(handle);
+            profile.Samples++;
+            if (profile.Busiest == null || snapshot.Private > profile.Busiest.Private)
+            {
+                snapshot.Seconds = clock.Elapsed.TotalSeconds;
+                profile.Busiest = snapshot;
+            }
+        }
+        process.WaitForExit();
+        Counters counters;
+        if (K32GetProcessMemoryInfo(handle, out counters, (uint)Marshal.SizeOf<Counters>()))
+        {
+            profile.PeakCommit = (long)counters.PeakPagefileUsage.ToUInt64();
+            profile.PeakWorkingSet = (long)counters.PeakWorkingSetSize.ToUInt64();
+        }
+        profile.Exit = process.ExitCode;
+        return profile;
+    }
+}
+'@
+}
+
+# The -MemoryProfile self-build: as Time-Build's, watched by AblaMemoryProfile, with its output in a log of its own.
+function Profile-Build([object]$Compiler, [string[]]$Arguments, [string]$Sysroot) {
+    $cache = Join-Path $work "cache-$($Compiler.Label)-memory"
+    $log = Join-Path $work "$($Compiler.Label)-memory"
+    $env:ABLA_CACHE_DIR = $cache
+    $env:ABLA_SYSROOT = $Sysroot
+    $process = Start-Process -FilePath $Compiler.Ablac -ArgumentList $Arguments -NoNewWindow -PassThru `
+        -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.log"
+    $profile = [AblaMemoryProfile]::Watch($process, 500)
+    Remove-Item -Recurse -Force -LiteralPath $cache -ErrorAction Ignore
+    # Status 1, as the timed self-builds: the link stops after the object.
+    if ($profile.Exit -ne 1) { throw "$($Compiler.Label) memory self-build exited $($profile.Exit), not 1" }
+    $busiest = $profile.Busiest
+    $bySize = [ordered]@{}
+    if ($busiest) {
+        foreach ($entry in $busiest.PrivateBySize.GetEnumerator()) {
+            $bySize[$entry.Key] = [ordered]@{ count = $entry.Value[0]; reserved = $entry.Value[1]; committed = $entry.Value[2] }
+        }
+    }
+    [ordered]@{
+        peakCommit = $profile.PeakCommit; peakWorkingSet = $profile.PeakWorkingSet; samples = $profile.Samples
+        busiest = if ($busiest) {
+            [ordered]@{
+                seconds = $busiest.Seconds; private = $busiest.Private; mapped = $busiest.Mapped; image = $busiest.Image
+                reservations = $busiest.Reservations
+                privateBySize = $bySize
+                largest = @($busiest.Largest | ForEach-Object {
+                    [ordered]@{ base = $_.Base; reserved = $_.Reserved; committed = $_.Committed; regions = $_.Regions; protect = $_.Protect } })
+            }
+        } else { $null }
+    }
 }
 
 function Check-Run([string]$Program, [int]$Expected, [string]$Output) {
@@ -142,6 +329,20 @@ try {
             }
         }
     }
+    if ($MemoryProfile) {
+        foreach ($compiler in $compilers) {
+            $self = Join-Path $work "$($compiler.Label)-self/ablac.exe"
+            New-Item -ItemType Directory -Force -Path (Split-Path $self) | Out-Null
+            # Information only: a watcher that fails says why in measure.json, and the verdict stands on the timings.
+            try {
+                $compiler.Memory = Profile-Build $compiler @('build', 'src/orc_windows_main.ab', '--target', $target, '--no-cache', '-o', $self) $root
+            } catch {
+                $compiler.Memory = [ordered]@{ error = "$_" }
+                Write-Warning "$($compiler.Label) memory profile: $_"
+            }
+            Remove-Item -Recurse -Force -LiteralPath (Split-Path $self)
+        }
+    }
 } finally {
     Pop-Location
     $env:PATH = $savedPath
@@ -180,13 +381,24 @@ if ($GcTrace) {
         $table += "| $($row[0]) | $($format -f $b) | $($format -f $c) | $change | info |"
     }
 }
+if ($MemoryProfile) {
+    foreach ($row in @(@('peak commit, memory self-build (bytes)', 'peakCommit', ''), @('peak working set (bytes)', 'peakWorkingSet', ''),
+            @('private committed, busiest walk (bytes)', 'private', 'busiest'), @('private reservations, busiest walk', 'reservations', 'busiest'))) {
+        $b = $base.Memory; $c = $cand.Memory
+        if ($row[2]) { $b = $b.($row[2]); $c = $c.($row[2]) }
+        $b = if ($b) { $b[$row[1]] } else { $null }
+        $c = if ($c) { $c[$row[1]] } else { $null }
+        $change = if ($b -and $c) { '{0:+0.0;-0.0;0.0}%' -f (100 * ($c - $b) / $b) } else { 'n/a' }
+        $table += "| $($row[0]) | $('{0:N0}' -f $b) | $('{0:N0}' -f $c) | $change | info |"
+    }
+}
 $table | Out-Host
 if ($env:GITHUB_STEP_SUMMARY) { ($table + '') | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY }
 [ordered]@{
     architecture = $Architecture; rounds = $Rounds; selfRounds = $SelfRounds; tolerance = $Tolerance; sizeTolerance = $SizeTolerance
-    baseline = [ordered]@{ hello = $base.Hello; json = $base.Json; self = $base.Self; exe = $base.Exe; zip = $base.Zip; gc = $base.Gc; gcDirectory = $base.GcDirectory }
-    candidate = [ordered]@{ hello = $cand.Hello; json = $cand.Json; self = $cand.Self; exe = $cand.Exe; zip = $cand.Zip; gc = $cand.Gc; gcDirectory = $cand.GcDirectory }
-} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $work 'measure.json')
+    baseline = [ordered]@{ hello = $base.Hello; json = $base.Json; self = $base.Self; exe = $base.Exe; zip = $base.Zip; gc = $base.Gc; gcDirectory = $base.GcDirectory; memory = $base.Memory }
+    candidate = [ordered]@{ hello = $cand.Hello; json = $cand.Json; self = $cand.Self; exe = $cand.Exe; zip = $cand.Zip; gc = $cand.Gc; gcDirectory = $cand.GcDirectory; memory = $cand.Memory }
+} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $work 'measure.json')
 if ($failures.Count) { throw "The Abla C library compiler is worse than /MT in: $($failures -join ', ')" }
 Write-Host "Abla C library compiler ($Architecture): no worse than /MT in speed (tolerance $Tolerance) or size (tolerance $SizeTolerance)"
 # A GitHub pwsh step exits with the status of the last native command the script ran (the measured programs and
