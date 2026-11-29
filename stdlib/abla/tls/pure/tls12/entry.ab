@@ -5,6 +5,7 @@
 // AEAD ciphers, no CBC, no RSA key exchange, no compression, no renegotiation, the extended master secret required.
 // Sans-IO: strings in, strings out.
 
+import "abla/bytes"
 import "abla/crypto"
 import "abla/crypto/aes"
 import "abla/crypto/chacha20poly1305"
@@ -121,27 +122,76 @@ fun tls12FinishedData(hash: int, master: string, label: string, messagesHash: st
 
 // ---- the AEAD record layer (RFC 5246 section 6.2.3.3, RFC 5288, RFC 7905) ----
 /** One direction's protection: the suite's AEAD, the key, the fixed IV part, and the next sequence number. */
-class Tls12Protection(val aead: int, val key: string, val iv: string, var sequence: int)
+// gcm: the AES-GCM key expanded once, on the first record (aesGcmKeyOwner; null for ChaCha20-Poly1305, or without AES
+// instructions, and then the key is expanded per record). Key material: only this module and trusted code read or set it.
+@__abla_trusted_fields("gcm")
+class Tls12Protection(val aead: int, val key: string, val iv: string, var sequence: int, var gcm: AesGcmKey? = null)
 
 /// Returns record protection for one direction with its sequence number set to zero.
 fun tls12Protection(suite: Tls12Suite, key: string, iv: string): Tls12Protection =
     Tls12Protection(suite.aead, key, iv, 0)
 
-private fun tls12Sequence(sequence: int): string =
-    cryptoByteString([(sequence >>> 56) & 255, (sequence >>> 48) & 255, (sequence >>> 40) & 255, (sequence >>> 32) & 255,
-        (sequence >>> 24) & 255, (sequence >>> 16) & 255, (sequence >>> 8) & 255, sequence & 255])
+// The record builders write their bytes into a byte buffer as they are computed (an array of ints made into a string
+// was most of a record's cost outside the cipher). None branches on a key, an IV or the content.
+
+// Appends the sequence number, big-endian, 8 bytes.
+private fun tls12AppendSequence(var bytes: ByteBuffer, sequence: int): void {
+    var shift = 56
+    while (shift >= 0) {
+        bytes.appendByteValue((sequence >>> shift) & 255)
+        shift = shift - 8
+    }
+    return
+}
+
+// Appends a record header's type, the version 3.3 and a length.
+private fun tls12AppendHeader(var bytes: ByteBuffer, type: int, length: int): void {
+    bytes.appendByteValue(type & 255)
+    bytes.appendByteValue(3)
+    bytes.appendByteValue(3)
+    bytes.appendByteValue((length >> 8) & 255)
+    bytes.appendByteValue(length & 255)
+    return
+}
+
+private fun tls12Sequence(sequence: int): string {
+    val bytes = byteBuffer()
+    tls12AppendSequence(bytes, sequence)
+    bytes.toText()
+}
 
 /** The additional data: the sequence number, the type, the version 3.3, and the length of the plaintext. */
-private fun tls12Aad(sequence: int, type: int, length: int): string =
-    tls12Sequence(sequence) + cryptoByteString([type, 3, 3, (length >> 8) & 255, length & 255])
+private fun tls12Aad(sequence: int, type: int, length: int): string {
+    val bytes = byteBuffer()
+    tls12AppendSequence(bytes, sequence)
+    tls12AppendHeader(bytes, type, length)
+    bytes.toText()
+}
+
+// A record header.
+private fun tls12Header(type: int, length: int): string {
+    val bytes = byteBuffer()
+    tls12AppendHeader(bytes, type, length)
+    bytes.toText()
+}
 
 /** The ChaCha20-Poly1305 nonce: the 12-byte IV xor the sequence number (big-endian, in the last eight bytes). */
 private fun tls12ChaChaNonce(iv: string, sequence: int): string {
-    val bytes: array<int> = []
-    val seq = tls12Sequence(sequence)
-    for (i in 0 until iv.size) bytes.append(if (i < 4) iv[i] else iv[i] ^ seq[i - 4])
-    cryptoByteString(bytes)
+    val bytes = byteBuffer()
+    for (i in 0 until iv.size) {
+        // Byte i - 4 of the big-endian sequence number from the fifth byte on.
+        val sequenceByte = if (i < 4) 0 else (sequence >>> (56 - (i - 4) * 8)) & 255
+        bytes.appendByteValue(iv[i] ^ sequenceByte)
+    }
+    bytes.toText()
 }
+
+// The kept key is read through a parameter (as the TLS 1.3 record layer does); without one, the key is expanded for this record.
+private fun tls12GcmSeal(gcm: AesGcmKey?, key: string, nonce: string, plaintext: string, aad: string): CryptoResult =
+    gcm?.seal(nonce, plaintext, aad) ?? aesGcmEncrypt(key, nonce, plaintext, aad)
+
+private fun tls12GcmOpen(gcm: AesGcmKey?, key: string, nonce: string, sealed: string, aad: string): CryptoResult =
+    gcm?.open(nonce, sealed, aad) ?? aesGcmDecrypt(key, nonce, sealed, aad)
 
 /** A sequence number never wraps: past 2^62 records (a TLS 1.2 key cannot be renegotiated here) nothing more is sealed or
  *  opened, as in the TLS 1.3 record layer. */
@@ -165,12 +215,13 @@ fun tls12Protect(var protection: Tls12Protection, type: int, content: string): C
         body = sealed.bytes
     } else {
         val explicit = tls12Sequence(protection.sequence)
-        val sealed = aesGcmEncrypt(protection.key, protection.iv + explicit, content, aad)
+        if (protection.gcm == null) protection.gcm = aesGcmKeyOwner(protection.key)
+        val sealed = tls12GcmSeal(protection.gcm, protection.key, protection.iv + explicit, content, aad)
         if (!sealed.ok) return sealed
         body = explicit + sealed.bytes
     }
     protection.sequence = protection.sequence + 1
-    CryptoResult(cryptoByteString([type, 3, 3, (body.size >> 8) & 255, body.size & 255]) + body, true, "")
+    CryptoResult(tls12Header(type, body.size) + body, true, "")
 }
 
 /** Opens one whole record (header included) under `protection`: authenticates (the sequence number and header are
@@ -190,7 +241,8 @@ fun tls12Open(var protection: Tls12Protection, record: string): TlsOpenedRecord 
         plain = opened.bytes
     } else {
         if (header.length < 8 + 16) return TlsOpenedRecord(false, 0, "", "tls: a protected record shorter than its nonce and tag")
-        val opened = aesGcmDecrypt(protection.key, protection.iv + record.slice(5, 13), record.slice(13, record.size),
+        if (protection.gcm == null) protection.gcm = aesGcmKeyOwner(protection.key)
+        val opened = tls12GcmOpen(protection.gcm, protection.key, protection.iv + record.slice(5, 13), record.slice(13, record.size),
             tls12Aad(protection.sequence, header.type, header.length - 8 - 16))
         if (!opened.ok) return TlsOpenedRecord(false, 0, "", "tls: bad record MAC")
         plain = opened.bytes
