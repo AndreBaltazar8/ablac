@@ -91,6 +91,9 @@ var bootstrapRegionRebound: array<string> = []
 var bootstrapRegionDerived: array<string> = []
 // "local\tdeep|any\tdiagnostic": a store or retention allowed because `local` was fresh (deeply, for "deep") and untainted.
 var bootstrapRegionDeferred: array<string> = []
+// The scope of the outermost region being analyzed (-1 outside any): a local declared within it is region memory to
+// any region nested in it too (regionArgumentsAreOuter).
+var bootstrapRegionOutermostScope: int = -1
 // The fresh locals the latest freshness answer rested on (regionExpressionIsFresh records them), each "local\tdeep|any".
 var bootstrapRegionFreshRoots: array<string> = []
 // "name@scope\troot\tdeep|any": a region `val` bound to a lambda without parameters whose body's value was fresh where it
@@ -6591,25 +6594,129 @@ fun bootstrapRegionReachesPast(
     false
 }
 
-/** Whether every method `name` of class `owner` only ever sets its receiver's own fields (bootstrapRegionReachesPast); false
- *  when there is none, or `owner` is no class (an interface's implementers are not known here). */
+/** Every body a call `receiver.name(...)` on a receiver of class `owner` may run: the class's methods `name` and the
+ *  extensions `name` of `owner`. Empty when `owner` is no class (an interface's implementers are not known here). */
+fun bootstrapRegionMemberBodies(
+    declarations: array<BootstrapDeclaration>,
+    owner: string,
+    name: string
+): array<BootstrapDeclaration> {
+    val bodies: array<BootstrapDeclaration> = []
+    var isClass = false
+    for (declaration in declarations) {
+        if (declaration.kind == "class" && declaration.name == owner) {
+            isClass = true
+            for (method in declaration.methods) if (method.name == name) bodies.append(method)
+        }
+    }
+    if (!isClass) return []
+    for (declaration in declarations) {
+        if (declaration.kind == "fun" && declaration.name == name && declaration.extensionOwner != "" &&
+            bootstrapNormalizeType(declaration.extensionOwner) == owner) bodies.append(declaration)
+    }
+    bodies
+}
+
+/** Whether every method or extension `name` of class `owner` only ever sets its receiver's own fields
+ *  (bootstrapRegionReachesPast); false when there is none, or `owner` is no class. */
 fun bootstrapRegionMethodSetsOnlyOwnFields(
     declarations: array<BootstrapDeclaration>,
     summary: BootstrapRegionCallSummary,
     owner: string,
     name: string
 ): bool {
-    var found = false
+    val bodies = bootstrapRegionMemberBodies(declarations, owner, name)
+    for (body in bodies) if (bootstrapRegionReachesPast(body.expression, "this", owner, summary)) return false
+    bodies.size > 0
+}
+
+/** Whether every method or extension `name` of class `owner` stores into what its receiver leads to only its own
+ *  parameters as passed (bootstrapRegionStoresOnlyParameters): given arguments that are not region memory, such a call
+ *  stores no region memory into its receiver, whatever the receiver holds (`rack.take(outer)` appends `outer` to
+ *  `rack.rows`), X8. False when there is none, or `owner` is no class. */
+fun bootstrapRegionMethodStoresOnlyParameters(
+    declarations: array<BootstrapDeclaration>,
+    summary: BootstrapRegionCallSummary,
+    owner: string,
+    name: string
+): bool {
+    // A class's own `append` would be a call this check cannot see into.
     for (declaration in declarations) {
-        if (declaration.kind != "class" || declaration.name != owner) continue
-        for (method in declaration.methods) {
-            if (method.name != name) continue
-            if (bootstrapRegionReachesPast(method.expression, "this", owner, summary)) return false
-            found = true
+        if (declaration.name == "append" && declaration.kind == "fun") return false
+        for (method in declaration.methods) if (method.name == "append") return false
+    }
+    val bodies = bootstrapRegionMemberBodies(declarations, owner, name)
+    for (body in bodies) {
+        // A default is an argument the call does not show (regionArgumentsAreOuter never sees it): `k: Keeper = Keeper(..)`.
+        for (fallback in body.parameterDefaults) if (fallback.kind != "missing") return false
+        // A local, loop variable or lambda parameter may take a parameter's name: the store `this.f = p` would then be of
+        // that binding, not the argument. Such bodies are not followed (bootstrapRegionLambdaBodyIsPlain's test).
+        if (!bootstrapRegionLambdaBodyIsPlain(body.expression)) return false
+        if (!bootstrapRegionStoresOnlyParameters(body.expression, owner, summary, body.parameters)) return false
+    }
+    bodies.size > 0
+}
+
+/** Whether `place` is `this`, one of `owner`'s heap fields, or a field or element place on one (`this.rows[i].log`),
+ *  each index of which mentions nothing of the receiver (bootstrapRegionStoresOnlyParameters). */
+fun bootstrapRegionReceiverPlace(
+    place: BootstrapExpression,
+    owner: string,
+    summary: BootstrapRegionCallSummary,
+    parameters: array<string>
+): bool {
+    if (place.kind == "identifier") return place.text == "this" || bootstrapRegionFieldIsHeap(summary, owner, place.text)
+    if (place.kind == "member" && place.children.size == 1) {
+        return bootstrapRegionReceiverPlace(place.children[0], owner, summary, parameters)
+    }
+    if (place.kind == "index" && place.children.size == 2) {
+        return bootstrapRegionReceiverPlace(place.children[0], owner, summary, parameters) &&
+            bootstrapRegionStoresOnlyParameters(place.children[1], owner, summary, parameters)
+    }
+    false
+}
+
+/** Whether a method body mentions its receiver (`this`, or one of `owner`'s heap fields) only as the place of a store of a
+ *  parameter: `this.f = p`, `f = p`, `this.f[i] = p` or an array's `this.f.append(p)`, where no parameter is ever
+ *  rebound. What such a body stores into what the receiver leads to is only what it was given (X8). */
+fun bootstrapRegionStoresOnlyParameters(
+    expression: BootstrapExpression,
+    owner: string,
+    summary: BootstrapRegionCallSummary,
+    parameters: array<string>
+): bool {
+    val kind = expression.kind
+    if (kind == "identifier") return expression.text != "this" && !bootstrapRegionFieldIsHeap(summary, owner, expression.text)
+    val last = expression.children.size - 1
+    if (kind == "assign" && expression.children.size == 2 && expression.children[0].kind == "identifier") {
+        val target = expression.children[0].text
+        if (bootstrapRegionParameterIndex(parameters, target) >= 0) return false
+        if (bootstrapRegionFieldIsHeap(summary, owner, target)) {
+            return bootstrapRegionIsParameterName(expression.children[1], parameters)
         }
     }
-    found
+    if ((kind == "member.assign" || kind == "index.assign") && last > 0 &&
+        bootstrapRegionReceiverPlace(expression.children[0], owner, summary, parameters)) {
+        var child = 1
+        while (child < last) {
+            if (!bootstrapRegionStoresOnlyParameters(expression.children[child], owner, summary, parameters)) return false
+            child = child + 1
+        }
+        return bootstrapRegionIsParameterName(expression.children[last], parameters)
+    }
+    if (kind == "member.call" && expression.text == "append" && expression.children.size == 2 &&
+        bootstrapRegionReceiverPlace(expression.children[0], owner, summary, parameters)) {
+        return bootstrapRegionIsParameterName(expression.children[1], parameters)
+    }
+    for (child in expression.children) {
+        if (!bootstrapRegionStoresOnlyParameters(child, owner, summary, parameters)) return false
+    }
+    true
 }
+
+/** Whether `expression` is a bare parameter name. */
+fun bootstrapRegionIsParameterName(expression: BootstrapExpression, parameters: array<string>): bool =
+    expression.kind == "identifier" && bootstrapRegionParameterIndex(parameters, expression.text) >= 0
 
 /** Whether every top-level function `name` only ever sets the own fields of its parameter `parameter`
  *  (bootstrapRegionReachesPast): `linkInto(var k: Keeper, other) { k.log = other }`. */
@@ -10824,6 +10931,26 @@ class BootstrapAnalyzer(
             }
             parameter = parameter + 1
         }
+    }
+
+    /** Whether each of `arguments` from `offset` on is surely not region memory, wherever in the region it is evaluated: a
+     *  scalar (not a string: one built in the region is region memory), or a place on a local or global declared outside
+     *  the outermost region. A region local is not, even one that holds outer memory now: in a loop, a later statement may
+     *  rebind it to region memory before the next call; nor is a local of an enclosing region (X8). */
+    fun regionArgumentsAreOuter(arguments: array<BootstrapExpression>, offset: int): bool {
+        var index = offset
+        while (index < arguments.size) {
+            val argument = bootstrapRegionArgumentValue(arguments[index])
+            if (!bootstrapRegionResultIsIndependent(this.infer(argument))) {
+                val root = bootstrapPlaceRootName(argument)
+                if (root == "" || root == "this" || this.regionLocalKey(root) != "") return false
+                // A local of an enclosing region is region memory too: it goes when that region ends.
+                if (this.hasVisibleLocal(root) && bootstrapRegionOutermostScope >= 0 &&
+                    this.scopeIsWithin(this.visibleLocalScope(root), bootstrapRegionOutermostScope)) return false
+            }
+            index = index + 1
+        }
+        true
     }
 
     /** Records that the local `key` is fresh through the locals the latest freshness answer rested on. */
@@ -16299,6 +16426,8 @@ fun bootstrapInferRegion(
     var result = initial
     val previousScope = analyzer.enterScope()
     val previousRegionScope = analyzer.regionScope
+    val previousOutermost = bootstrapRegionOutermostScope
+    if (analyzer.regionDepth == 0) bootstrapRegionOutermostScope = analyzer.currentScope
     analyzer.regionDepth = analyzer.regionDepth + 1
     analyzer.regionScope = analyzer.currentScope
     val deferredBefore = bootstrapRegionDeferred.size
@@ -16312,6 +16441,7 @@ fun bootstrapInferRegion(
         deferred = deferred + 1
     }
     analyzer.regionScope = previousRegionScope
+    bootstrapRegionOutermostScope = previousOutermost
     analyzer.regionDepth = analyzer.regionDepth - 1
     if (analyzer.regionDepth == 0) {
         bootstrapRegionTaints = []
@@ -17565,7 +17695,13 @@ fun bootstrapInferMemberCall(
         analyzer.declarations, analyzer.regionCalls, bootstrapNormalizeType(bootstrapBorrowElementType(receiver)),
         expression.text
     ) && analyzer.regionLocalMadeDeferred(expression.children[0].text, receiverKey, receiverCode)
-    if (receiverRetains && !receiverOwnFields &&
+    // A method that stores into what its receiver leads to only the parameters it is given stores no region memory there
+    // when no argument is region memory: `rack.take(outer)` (X8).
+    val receiverTakesOuter = receiverRetains && !receiverOwnFields && bootstrapRegionMethodStoresOnlyParameters(
+        analyzer.declarations, analyzer.regionCalls, bootstrapNormalizeType(bootstrapBorrowElementType(receiver)),
+        expression.text
+    ) && analyzer.regionArgumentsAreOuter(expression.children, 1)
+    if (receiverRetains && !receiverOwnFields && !receiverTakesOuter &&
         !analyzer.regionFreshDeferred(expression.children[0], receiverCode)) {
         analyzer.fail(
             "region.receiver-retention:${receiver}.${expression.text}"
