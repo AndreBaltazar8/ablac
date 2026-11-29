@@ -10180,9 +10180,9 @@ class BootstrapAnalyzer(
         bootstrapStrictHidden(this.currentSourceIdentity, declaration.sourceIdentity, declaration.extensionOwner != "") == 0
     }
 
-    /** The one name close to `name` that code here can reach, or "": for a call (`calls`: top-level functions and
-     *  classes), else for a value (visible locals and parameters, then top-level values and functions). */
-    fun suggestVisibleName(name: string, calls: bool): string {
+    /** The names code here can reach: for a call (`calls`: top-level functions and classes), else for a value (visible
+     *  locals and parameters, then top-level values and functions). */
+    fun visibleNameCandidates(calls: bool): array<string> {
         val candidates: array<string> = []
         if (!calls) {
             for (local in this.locals) {
@@ -10196,8 +10196,15 @@ class BootstrapAnalyzer(
                 else kind == "val" || kind == "var" || kind == "fun" || kind == "compile.val" || kind == "compile.var"
             if (wanted && this.declarationReachable(declaration)) candidates.append(declaration.name)
         }
-        bootstrapSuggestName(name, candidates)
+        candidates
     }
+
+    /** The one name close to `name` that code here can reach (visibleNameCandidates), or "". */
+    fun suggestVisibleName(name: string, calls: bool): string = bootstrapSuggestName(name, this.visibleNameCandidates(calls))
+
+    /** Like suggestVisibleName, but a tie gives each of the nearest names (at most three) instead of none. */
+    fun suggestVisibleNames(name: string, calls: bool): array<string> =
+        bootstrapSuggestNames(name, this.visibleNameCandidates(calls))
 
     /** The one member of `owner` close to `name` that code here can reach, or "": its methods, extension functions
      *  this module sees, and (`fields`) its fields and constructor properties. */
@@ -15846,6 +15853,12 @@ class BootstrapAnalyzer(
                         actual
                     )) {
                     val defaultPrefix = bootstrapExtensionFieldDefaultName("")
+                    // A body whose last statement gives no value (an `if` with no `else`, a loop) can reach its end
+                    // without a `return`: say so, not that a value is `void`.
+                    if (actual == "void") {
+                        bootstrapPendingTypedHelp = bootstrapMissingReturnHelp(declaration.name,
+                            bootstrapNormalizeType(declaration.resultType), declaration.expression)
+                    }
                     this.fail(
                         if (declaration.extensionOwner != "" &&
                             declaration.name.startsWith(defaultPrefix)) {
@@ -17029,10 +17042,21 @@ fun bootstrapInferCall(
             if (runtimeHelp != "") analyzer.diagnostics = "${analyzer.diagnostics}$runtimeHelp"
             else if (help != "") analyzer.diagnostics = "${analyzer.diagnostics}$help"
             else if (bootstrapRuntimeNeutralTarget == "" || !bootstrapIsRuntimeName(expression.text)) {
-                // A misspelling of a function or class this module can call (`aera` for `area`).
-                val near = analyzer.suggestVisibleName(expression.text, true)
-                if (near != "") analyzer.diagnostics =
-                    "${analyzer.diagnostics}help: no function or class named `${expression.text}` is visible here; did you mean `$near`?\n"
+                val localType = if (analyzer.hasVisibleLocal(expression.text)) analyzer.findType(expression.text) else ""
+                val besideFiles = if (localType != "") [] else bootstrapSiblingDeclarationFiles(
+                    bootstrapGenericSourceFile(analyzer.currentSourceIdentity), expression.text)
+                if (bootstrapIsNullableFunctionType(localType)) {
+                    // A function value that may be null: it is called after a check, not as a declared function.
+                    analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapNullableFunctionCallHelp(expression.text, localType, expression.text)}\n"
+                } else if (besideFiles.size > 0) {
+                    // Declared in a file beside this one that no module of the program imports.
+                    analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapSiblingDeclarationHelp(expression.text, besideFiles)}\n"
+                } else {
+                    // A misspelling of a function or class this module can call (`aera` for `area`); a tie names each.
+                    val near = analyzer.suggestVisibleNames(expression.text, true)
+                    if (near.size > 0) analyzer.diagnostics =
+                        "${analyzer.diagnostics}help: no function or class named `${expression.text}` is visible here; did you mean ${bootstrapNameChoices(near)}?\n"
+                }
             }
         }
     }
@@ -17863,7 +17887,11 @@ fun bootstrapInferMemberCall(
             val module = bootstrapStandardMethodModule(
                 receiver, expression.text
             )
-            if (module != "") {
+            val fieldType = analyzer.fieldType(receiver, expression.text)
+            if (bootstrapIsNullableFunctionType(fieldType)) {
+                // A field holding a function that may be null: no method of that name, and the field is called after a check.
+                analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapNullableFunctionCallHelp("${bootstrapShownType(receiver)}.${expression.text}", fieldType, expression.text)}\n"
+            } else if (module != "") {
                 analyzer.diagnostics =
                     "${analyzer.diagnostics}help: `${expression.text}` is declared in $module; add `import \"$module\"`\n"
                 bootstrapVisibilityReportStandard(
@@ -18369,17 +18397,116 @@ fun bootstrapStandardIndexModule(source: string, module: string): void {
             }
             continue
         }
-        var rest = line
-        for (modifier in ["trusted ", "inline ", "noinline ", "data ", "resource ", "value "]) {
-            if (rest.startsWith(modifier)) rest = rest.slice(modifier.size, rest.size)
-        }
-        val start = if (rest.startsWith("fun ")) 4 else if (rest.startsWith("class ")) 6 else -1
-        if (start < 0) continue
-        val name = bootstrapStandardIndexName(rest, start)
-        if (name == "" || name.startsWith("__") || name.startsWith(".") || name.endsWith(".")) continue
-        bootstrapStandardIndexAdd(name, module)
+        val name = bootstrapDeclaredTopLevelName(line)
+        if (name != "") bootstrapStandardIndexAdd(name, module)
     }
     return
+}
+
+/** The function or class (`name`, or `receiver.method` for an extension) a source line declares at the top level, or ""
+ *  for any other line: a public declaration, after the modifiers that leave it public (a `private` one is ""). */
+fun bootstrapDeclaredTopLevelName(line: string): string {
+    var rest = line
+    for (modifier in ["trusted ", "inline ", "noinline ", "data ", "resource ", "value ", "compile "]) {
+        if (rest.startsWith(modifier)) rest = rest.slice(modifier.size, rest.size)
+    }
+    val start = if (rest.startsWith("fun ")) 4 else if (rest.startsWith("class ")) 6 else -1
+    if (start < 0) return ""
+    val name = bootstrapStandardIndexName(rest, start)
+    if (name == "" || name.startsWith("__") || name.startsWith(".") || name.endsWith(".")) "" else name
+}
+
+// The `.ab` files beside a source file (in its directory) that declare a top-level function or class, by name: for the
+// help line of a call that names one in a file no module of the program imports. Built for a directory on the first
+// such error there and kept for the build, like the standard library's index; a build without one reads nothing.
+var bootstrapSiblingIndexedDirectories: array<string> = []
+var bootstrapSiblingIndex: Map<string, array<string>> = Map()
+val BOOTSTRAP_SIBLING_INDEX_FILES = 512
+val BOOTSTRAP_SIBLING_INDEX_FILE_BYTES = 1048576
+
+/** The files beside `source` (their names, in path order) that declare `name`, other than `source` itself. */
+fun bootstrapSiblingDeclarationFiles(source: string, name: string): array<string> {
+    val directory = Path(if (source == "") "." else source).parent().text
+    val key = if (directory == "") "." else directory
+    var indexed = false
+    for (known in bootstrapSiblingIndexedDirectories) if (known == key) indexed = true
+    if (!indexed) {
+        bootstrapSiblingIndexedDirectories.append(key)
+        val root = Path(key)
+        if (root.info().isDirectory()) {
+            var files = 0
+            for (entry in root.entries()) {
+                if (files >= BOOTSTRAP_SIBLING_INDEX_FILES) break
+                val info = entry.info()
+                if (!info.isFile() || entry.extension() != "ab" || info.size > BOOTSTRAP_SIBLING_INDEX_FILE_BYTES) continue
+                files = files + 1
+                for (line in entry.readText().split("\n")) {
+                    val declared = bootstrapDeclaredTopLevelName(line)
+                    if (declared == "" || declared.contains(".")) continue
+                    val indexKey = "$key\n$declared"
+                    val holders = bootstrapSiblingIndex.get(indexKey) ?? []
+                    var known = false
+                    for (holder in holders) if (holder == entry.name()) known = true
+                    if (!known) holders.append(entry.name())
+                    bootstrapSiblingIndex.set(indexKey, holders)
+                }
+            }
+        }
+    }
+    val own = Path(if (source == "") "." else source).name()
+    val found: array<string> = []
+    for (file in bootstrapSiblingIndex.get("$key\n$name") ?? []) {
+        if (file == own) continue
+        found.append(file)
+        var at = found.size - 1
+        while (at > 0 && bootstrapStandardIndexBefore(found[at], found[at - 1])) {
+            val swap = found[at - 1]
+            found[at - 1] = found[at]
+            found[at] = swap
+            at = at - 1
+        }
+    }
+    found
+}
+
+/** The help for a call of `name`, declared only in `files` beside the calling file, which nothing imports. */
+fun bootstrapSiblingDeclarationHelp(name: string, files: array<string>): string {
+    if (files.size == 1) {
+        return "`$name` is declared in ${files[0]}, beside this file, which no module of the program imports; add `import \"./${files[0]}\"`"
+    }
+    var listed = ""
+    var index = 0
+    while (index < files.size && index < 4) {
+        listed = listed + (if (index == 0) "" else ", ") + "`import \"./${files[index]}\"`"
+        index = index + 1
+    }
+    "`$name` is declared in ${files.size} files beside this one, which no module of the program imports; add the one you mean: $listed"
+}
+
+/** Whether `type` is a nullable function type (`(() -> int)?`). */
+fun bootstrapIsNullableFunctionType(type: string): bool =
+    type != "" && bootstrapIsNullableType(type) && bootstrapIsFunctionType(bootstrapNullableElementType(type))
+
+/** The help for calling `shown` (a local, or `Type.field`), whose type `type` is a nullable function type, as if it
+ *  were a declared function or method. */
+fun bootstrapNullableFunctionCallHelp(shown: string, type: string, name: string): string {
+    val written = "(${bootstrapShownCodeType(bootstrapNullableElementType(type))})?"
+    if (shown.contains(".")) {
+        return "`$shown` is a field of type `$written`, not a method, and it may be null: read it first, `val call = <value>.$name ?? return`, then `call(...)`"
+    }
+    "`$name` has type `$written`, so it may be null: call it after a check, `if ($name != null) $name(...)`, or read it first, `val call = $name ?? return`"
+}
+
+/** `a`, `a` or `b`, or `a`, `b` or `c`: names offered as what a misspelling may have meant. */
+fun bootstrapNameChoices(names: array<string>): string {
+    var text = ""
+    var index = 0
+    while (index < names.size) {
+        val separator = if (index == 0) "" else if (index == names.size - 1) " or " else ", "
+        text = "$text$separator`${names[index]}`"
+        index = index + 1
+    }
+    text
 }
 
 fun bootstrapStandardIndexWalk(directory: Path, module: string): void {
@@ -18494,10 +18621,121 @@ fun bootstrapSuggestName(name: string, candidates: array<string>): string {
     if (bestDistance <= limit && !tied) best else ""
 }
 
+/** Every name in `candidates` at the smallest edit distance from `name` within the misspelling limit, at most three, in
+ *  path order: one when one is nearest, the tied ones when several are (`printl`: `print` and `println`). */
+fun bootstrapSuggestNames(name: string, candidates: array<string>): array<string> {
+    val limit = if (name.size <= 4) 1 else 2
+    var bestDistance = limit + 1
+    val best: array<string> = []
+    for (candidate in candidates) {
+        if (candidate == name) continue
+        val distance = bootstrapEditDistance(name, candidate, limit)
+        if (distance > limit || distance > bestDistance) continue
+        if (distance < bestDistance) {
+            bestDistance = distance
+            best.truncate(0)
+        }
+        var known = false
+        for (already in best) if (already == candidate) known = true
+        if (!known) best.append(candidate)
+    }
+    val sorted: array<string> = []
+    for (candidate in best) {
+        sorted.append(candidate)
+        var at = sorted.size - 1
+        while (at > 0 && bootstrapStandardIndexBefore(sorted[at], sorted[at - 1])) {
+            val swap = sorted[at - 1]
+            sorted[at - 1] = sorted[at]
+            sorted[at] = swap
+            at = at - 1
+        }
+    }
+    if (sorted.size > 3) sorted.truncate(3)
+    sorted
+}
+
 /** A type as the program writes it: `int` for i64, without module prefixes. */
 fun bootstrapShownType(type: string): string {
     val shown = bootstrapSourceVisibleType(type)
     if (shown == "i64") "int" else if (shown == "i64?") "int?" else shown
+}
+
+/** Where the type that starts at `start` in a diagnostic code ends: at the next `:` outside brackets, after any closure
+ *  family (`mut:`, `once:`, `own:`) and a function type's `function:(…)->` with its result type. */
+fun bootstrapCodeTypeEnd(code: string, start: int): int {
+    var at = start
+    var prefixed = true
+    while (prefixed) {
+        prefixed = false
+        for (prefix in ["mut:", "once:", "own:", "function:"]) {
+            if (at + prefix.size <= code.size && code.slice(at, at + prefix.size) == prefix) {
+                at = at + prefix.size
+                prefixed = true
+            }
+        }
+    }
+    var depth = 0
+    while (at < code.size) {
+        val c = code[at]
+        if (c == 40 || c == 60 || c == 91) depth = depth + 1
+        if (c == 41 || c == 62 || c == 93) {
+            // The `>` of `->` closes nothing.
+            if (!(c == 62 && at > start && code[at - 1] == 45)) depth = depth - 1
+        }
+        // A function type's result is a type of its own, which may be a function type.
+        if (depth == 0 && c == 62 && at > start && code[at - 1] == 45) return bootstrapCodeTypeEnd(code, at + 1)
+        if (depth == 0 && c == 58) return at
+        at = at + 1
+    }
+    at
+}
+
+/** A type from a diagnostic code as the program writes it: `() -> int` for `function:()->i64`, `FnMut() -> int` for a
+ *  closure that changes what it captured (`mut:`), `FnOnce` for one that consumes it (`once:`). */
+fun bootstrapShownCodeType(type: string): string {
+    var text = type
+    var family = ""
+    if (text.startsWith("own:")) text = text.slice(4, text.size)
+    if (text.startsWith("mut:")) {
+        family = "FnMut"
+        text = text.slice(4, text.size)
+    } else if (text.startsWith("once:")) {
+        family = "FnOnce"
+        text = text.slice(5, text.size)
+    }
+    if (!text.startsWith("function:")) return "$family${bootstrapShownType(text)}"
+    text = text.slice(9, text.size)
+    // The parameters, each shown, and the result, which may itself be a function type.
+    var close = -1
+    var depth = 0
+    var at = 0
+    while (at < text.size && close < 0) {
+        if (text[at] == 40) depth = depth + 1
+        if (text[at] == 41) {
+            depth = depth - 1
+            if (depth == 0) close = at
+        }
+        at = at + 1
+    }
+    if (close < 0 || !text.slice(close + 1, text.size).startsWith("->")) {
+        return "$family${bootstrapShownType(text)}"
+    }
+    var parameters = ""
+    var begin = 1
+    var nested = 0
+    var index = 1
+    while (index <= close) {
+        val c = text[index]
+        if (c == 40 || c == 60 || c == 91) nested = nested + 1
+        if ((c == 41 && index < close) || c == 62 || c == 93) if (!(c == 62 && text[index - 1] == 45)) nested = nested - 1
+        if ((c == 44 && nested == 0) || index == close) {
+            val parameter = text.slice(begin, index)
+            if (parameter != "") parameters = parameters + (if (parameters == "") "" else ", ") + bootstrapShownCodeType(parameter)
+            begin = index + 1
+        }
+        index = index + 1
+    }
+    "$family($parameters) -> ${bootstrapShownCodeType(text.slice(close + 3, text.size))}"
 }
 
 /** How to turn a value of type `actual` into the `expected` one, for the common pairs, or "". */
@@ -18515,6 +18753,21 @@ fun bootstrapConversionHint(expected: string, actual: string): string {
  *  mismatch the code doesn't carry (an assignment, a local's initializer); `fail` clears it. */
 var bootstrapPendingTypedHelp: string = ""
 
+/** The help for a function declared to return `declared` whose `body` gives no value, when its last statement is one
+ *  that can end without one: an `if` with no `else`, or a loop. "" for any other body (the usual help then says the
+ *  value is `void`). */
+fun bootstrapMissingReturnHelp(name: string, declared: string, body: BootstrapExpression): string {
+    val last = if (body.kind == "block" && body.children.size > 0) body.children[body.children.size - 1] else body
+    val wanted = bootstrapShownType(declared)
+    if (last.kind == "if" && last.children.size == 3 && last.children[2].kind == "missing") {
+        return "not every path through `$name` returns a value: when its last `if` isn't taken, the body ends with no `$wanted`; add a `return` after the `if`, or an `else`"
+    }
+    if (last.kind == "while" || last.kind == "do.while" || last.kind == "for") {
+        return "not every path through `$name` returns a value: after its last loop the body ends with no `$wanted`; add a `return` after the loop"
+    }
+    ""
+}
+
 /** "`name` is declared `int`, and the <what> is `string`" with the usual conversion, for a mismatch whose code names
  *  only the target. */
 fun bootstrapTypedMismatchHelp(name: string, declared: string, given: string, what: string): string =
@@ -18528,9 +18781,15 @@ fun bootstrapEverydayHelp(code: string): string {
         val rest = code.slice(18, code.size)
         val at = rest.indexOf("@")
         if (at < 0) return ""
-        val parts = rest.slice(at + 1, rest.size).split(":")
-        if (parts.size < 3) return ""
-        return "`${rest.slice(0, at)}` takes `${bootstrapShownType(parts[1])}` there, and this argument is `${bootstrapShownType(parts[2])}`${bootstrapConversionHint(parts[1], parts[2])}"
+        // The two types are read whole: a function type's own `:` (`function:()->i64`, `mut:function:…`) is no
+        // separator.
+        val afterOffset = rest.indexOf(":", at)
+        if (afterOffset < 0) return ""
+        val parameterEnd = bootstrapCodeTypeEnd(rest, afterOffset + 1)
+        if (parameterEnd >= rest.size || rest[parameterEnd] != 58) return ""
+        val parameterType = rest.slice(afterOffset + 1, parameterEnd)
+        val argumentType = rest.slice(parameterEnd + 1, bootstrapCodeTypeEnd(rest, parameterEnd + 1))
+        return "`${rest.slice(0, at)}` takes `${bootstrapShownCodeType(parameterType)}` there, and this argument is `${bootstrapShownCodeType(argumentType)}`${bootstrapConversionHint(parameterType, argumentType)}"
     }
     if (code.startsWith("function.result:")) {
         // function.result:<function>:<declared result>:<value type>
