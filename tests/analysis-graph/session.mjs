@@ -2429,6 +2429,11 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
         if (globals) await edit('NAMES.size + left', ++hits);
         if (globals) await edit('SEEN.size + NAMES.size * left', ++hits);
         if (globals) await edit('NAMES[0].size + left', hits);
+        // A Map global's value with a default: rechecked alone, though the parser's local for `??` is named by its offset, which moves
+        // (after the body above, which was not a checked one, full typing first).
+        if (globals) await edit('if (SEEN.get(left) ?? false) left else right', hits);
+        if (globals) await edit('(if (SEEN.get(right + 1) ?? true) 1 else 0) + left', ++hits);
+        if (globals) await edit('if (SEEN.get(left * 2) ?? false) right else left + SEEN.size', ++hits);
         // Another module's function that takes a class of its module: the first use of box.ab changes the import uses, so full typing;
         // the next edit keeps it used and is rechecked alone.
         if (constructors) await edit('volume(Box(left, 1), right) + area(q)', hits);

@@ -182,6 +182,9 @@ fun bootstrapAnalysisScalarExpression(expression: BootstrapExpression, parameter
     if (kind == "integer" || kind == "float" || kind == "true" || kind == "false") return true
     // A plain string literal (a template reads what it interpolates).
     if (kind == "string" && expression.children.size == 0) return true
+    // `m.get(k) ?? d` of a Map global of scalar values (listed as `get:m`), as the parser writes it: a block of the subject's local and an
+    // `if` on it (parser.ab, nullGuard). The local is the parser's, named by the operator's offset (bootstrapAnalysisScalarLocalNames).
+    if (kind == "block" && expression.text == "??") return bootstrapAnalysisScalarMapDefault(expression, parameters, depth + 1, calls, strings, members)
     // A block of statements (bootstrapAnalysisScalarStatement) and a scalar result, which may be a `return`.
     if (kind == "block" && expression.children.size >= 1) {
         val scope: array<string> = []
@@ -291,7 +294,12 @@ fun bootstrapAnalysisScalarFunction(declaration: BootstrapDeclaration, calls: bo
             if (global == null) continue
             // An array global is read as a parameter of its type is; a Map global, through its size (`size:name`).
             if (bootstrapAnalysisScalarArray(global.resultType)) strings.append(name)
-            else if (global.resultType.startsWith("Map<")) members.append("size:$name")
+            else if (global.resultType.startsWith("Map<")) {
+                members.append("size:$name")
+                // Of scalar values: `m.get(k) ?? d` (bootstrapAnalysisScalarMapDefault).
+                val value = global.resultType.slice(global.resultType.indexOf(",") + 1, global.resultType.size - 1).trim()
+                if (bootstrapAnalysisScalarType(value)) members.append("get:$name")
+            }
             else members.append("global:$name")
         }
     }
@@ -848,9 +856,34 @@ fun bootstrapAnalysisBodyEnd(text: string, start: int, end: int): int {
     if (open == 0) closed else end
 }
 
-/** The names of the locals and loop variables in `expression`. */
+/** Whether `expression`, a `??` block (parser.ab, nullGuard), is `m.get(k) ?? d`: `m` a Map global of scalar values (`get:m`), `k` and
+ *  `d` scalar expressions. */
+fun bootstrapAnalysisScalarMapDefault(expression: BootstrapExpression, parameters: array<string>, depth: int, calls: bool,
+    strings: array<string>, members: array<string>): bool {
+    if (depth > 24 || expression.children.size != 2) return false
+    val local = expression.children[0]
+    val choice = expression.children[1]
+    if (local.kind != "local.val" || !local.text.startsWith("__abla_null_default_") || local.children.size != 2 ||
+        local.children[1].kind != "type" || local.children[1].text != "inferred" ||
+        choice.kind != "if" || choice.text != "??" || choice.children.size != 3) return false
+    val subject = local.children[0]
+    val test = choice.children[0]
+    val present = choice.children[1]
+    if (subject.kind != "member.call" || subject.text != "get" || subject.children.size != 2 ||
+        subject.children[0].kind != "identifier" ||
+        test.kind != "!=" || test.children.size != 2 || test.children[0].kind != "identifier" || test.children[0].text != local.text ||
+        test.children[1].kind != "null" || present.kind != "identifier" || present.text != local.text) return false
+    var known = false
+    for (member in members) if (member == "get:${subject.children[0].text}") known = true
+    known && bootstrapAnalysisScalarExpression(subject.children[1], parameters, depth + 1, calls, strings, members) &&
+        bootstrapAnalysisScalarExpression(choice.children[2], parameters, depth + 1, calls, strings, members)
+}
+
+/** The names of the locals and loop variables in `expression`. The parser's own local of a `??` (parser.ab, nullGuard) is named by
+ *  the operator's offset, which an edit before it moves, and no source names it: it is left out. */
 fun bootstrapAnalysisScalarLocalNames(expression: BootstrapExpression, var names: Map<string, int>): void {
-    if (expression.kind == "local.val" || expression.kind == "local.var") names.set(expression.text, 0)
+    if ((expression.kind == "local.val" || expression.kind == "local.var") && !expression.text.startsWith("__abla_null_default_"))
+        names.set(expression.text, 0)
     if (expression.kind == "for") names.set(bootstrapForName(expression), 0)
     for (child in expression.children) bootstrapAnalysisScalarLocalNames(child, names)
     return
