@@ -1952,7 +1952,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
                 this.graphReplayInputs = BootstrapAnalysisReplayInputs(replayInputs.syntax.copy(),
                     bootstrapModuleCopyStrings(replayInputs.metadata),
                     replayInputs.syntaxImportUses, bootstrapModuleCopyStrings(before.checkedImportUses))
-                this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(reused.snapshot, this.revision, reused.sets, reused.generated)
+                this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(reused.snapshot, this.revision, reused.sets, reused.generated,
+                    prior.hierarchy)
                 bootstrapAnalysisSampleAllocation("query index")
                 this.graphIndexRevision = this.revision
                 this.graphLoadKey = loadKey
@@ -1999,6 +2000,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     val fingerprintUris: array<string> = []
     var semanticDiagnostics = ""
     var unusedImports = ""
+    var hierarchy: BootstrapAnalysisGraphHierarchy? = null
     if (analyzed != null) {
         for (declaration in analyzed.parsed.declarations) {
             bootstrapAnalysisGraphDeclarationAliases(declaration, documents, aliases, lookup)
@@ -2070,7 +2072,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             ))
         }
         bootstrapAnalysisGraphExtends(analyzed.parsed.declarations, aliases, supertypesOf, subtypesOf)
-        this.graphHierarchy = BootstrapAnalysisGraphHierarchy(supertypesOf, subtypesOf, extensionsOf)
+        hierarchy = BootstrapAnalysisGraphHierarchy(supertypesOf, subtypesOf, extensionsOf)
     } else {
         for (document in documents) {
             if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
@@ -2092,7 +2094,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     )
     bootstrapAnalysisSampleMemory("answer built")
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
-    this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(result, this.revision, sets, generatedFields)
+    this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(result, this.revision, sets, generatedFields, hierarchy)
     this.graphIndexRevision = this.revision
     this.graphLoadKey = loadKey
     if (this.graphStableIds) this.graphRememberGeneration(BootstrapAnalysisGraphGeneration(
@@ -2100,7 +2102,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     return result
 }
 
-// The type relationships of the last full analysis, by stable id (query/supertypes, query/subtypes, query/implementations).
+// The type relationships of a full analysis, by stable id (query/supertypes, query/subtypes, query/implementations).
 // Built from the whole program's declarations after sema: a class's or interface's `: I, J`, and `extend C : I`, each name
 // resolved to the declaration the program has under it (module prefixes make it unique), and each type's extension
 // functions. A body-only edit replays without sema and keeps these, as no header changed.
@@ -2299,19 +2301,22 @@ class BootstrapAnalysisGraphQueryIndex(
     val documents: Map<string, Json>,
     val symbols: Map<string, Json>,
     // Each document's occurrences by its path (none for a document of an incomplete analysis).
-    val occurrences: Map<string, BootstrapAnalysisOccurrenceSet>
+    val occurrences: Map<string, BootstrapAnalysisOccurrenceSet>,
+    // This answer's own (none when its analysis stopped before typing): a query never reads what a later analysis, of this entry
+    // or another, made.
+    val hierarchy: BootstrapAnalysisGraphHierarchy?
 )
 
 fun bootstrapAnalysisGraphQueryIndex(snapshot: Json, revision: int,
     occurrences: Map<string, BootstrapAnalysisOccurrenceSet>,
-    var symbols: Map<string, Json>): BootstrapAnalysisGraphQueryIndex {
+    var symbols: Map<string, Json>, hierarchy: BootstrapAnalysisGraphHierarchy?): BootstrapAnalysisGraphQueryIndex {
     val documents: Map<string, Json> = Map()
     for (document in snapshot.get("documents").values) {
         val uri = document.getString("uri")
         documents.set(bootstrapAnalysisGraphPath(uri), document)
         for (symbol in document.get("symbols").values) symbols.set(symbol.getString("id"), symbol)
     }
-    BootstrapAnalysisGraphQueryIndex(revision, snapshot, documents, symbols, occurrences)
+    BootstrapAnalysisGraphQueryIndex(revision, snapshot, documents, symbols, occurrences, hierarchy)
 }
 
 /** The locations of every occurrence by the declaration it names (built once for a generation). */
@@ -2528,7 +2533,7 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
     val symbol = index.symbols.get(identity)
     var value = jsonNull()
     if (method == "query/supertypes" || method == "query/subtypes" || method == "query/implementations") {
-        val hierarchy = this.graphHierarchy
+        val hierarchy = index.hierarchy
         value = if (hierarchy == null) jsonArray([]) else bootstrapAnalysisGraphHierarchyValue(index, hierarchy, method, identity)
     } else if (method == "query/definition") {
         if (symbol != null) value = index.withDocumentation(symbol)
@@ -2633,7 +2638,7 @@ fun BootstrapAnalysisService.graphHeldOutsideEdits(entry: string): Json? {
     val restamped = bootstrapAnalysisGraphRestamped(held.snapshot, this.revision)
     val previous = "${held.revision}"
     this.graphQueryIndex = BootstrapAnalysisGraphQueryIndex(this.revision, restamped, held.documents, held.symbols,
-        held.occurrences)
+        held.occurrences, held.hierarchy)
     this.graphIndexRevision = this.revision
     if (this.graphStableIds) {
         for (generation in this.graphGenerations) {

@@ -1881,6 +1881,124 @@ async function outsideDiagnostics(mode) {
 // says `deferred: ["outside-types"]`, and an analyze with nothing changed then carries its type errors. A client that never asks
 // again (an old one) gets its parse errors only and never pays for the typing; over the memory budget nothing is typed and
 // nothing is deferred.
+// The hierarchy queries answer from the analysis they ask about: typing a document outside the entry's graph (which the service
+// does between two analyses) leaves them as they were, in either order of opening, with every typing setting.
+async function outsideHierarchy(mode) {
+    const main = [
+        'interface Shape {',
+        '    fun area(): int',
+        '}',
+        'class Square(val side: int) : Shape {',
+        '    fun area(): int = side * side',
+        '}',
+        'fun add(left: int, right: int): int = left + right',
+        'fun main: int = Square(2).area() + add(1, 2)',
+        '',
+    ].join('\n');
+    const unrelated = 'fun lone: int = 1\n';
+    // The same names with other relationships.
+    const clash = [
+        'interface Shape {',
+        '    fun area(): int',
+        '}',
+        'interface Round {',
+        '    fun area(): int',
+        '}',
+        'class Square(val side: int) : Round {',
+        '    fun area(): int = side',
+        '}',
+        'class Circle(val side: int) : Shape {',
+        '    fun area(): int = side',
+        '}',
+        '',
+    ].join('\n');
+    for (const typing of ['0', '1', '2']) {
+        for (const outsideFirst of [false, true]) {
+            const name = `outside-hierarchy-${mode}-${typing}-${outsideFirst}`;
+            fs.rmSync(path.join(root, name), { recursive: true, force: true });
+            const p = fixture(name, { 'main.ab': main, 'other.ab': unrelated, 'clash.ab': clash });
+            const s = await start(p, { mode, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TYPING: typing } });
+            const mainUri = uri(path.join(p, 'main.ab'));
+            const other = uri(path.join(p, 'other.ab'));
+            const second = uri(path.join(p, 'clash.ab'));
+            const versions = new Map();
+            const put = async (target, text) => {
+                const version = (versions.get(target) ?? 0) + 1;
+                versions.set(target, version);
+                await s.rpc(version === 1 ? 'document/open' : 'document/change', { uri: target, version, text });
+            };
+            // The reply to the change, then the idle analyze that types the outside document.
+            const settle = async () => { await s.analyze(); return s.analyze(); };
+            const at = (spelling) => bytes(main.slice(0, main.indexOf(spelling)));
+            const names = async (method, offset) => (await s.rpc(method, { uri: mainUri, offset })).result.value.map((y) => y.name).sort();
+            const expected = [['Shape'], ['Square'], ['Square']];
+            const check = async (label) => assert.deepEqual([
+                await names('query/supertypes', at('Square(val')),
+                await names('query/subtypes', at('Shape {')),
+                await names('query/implementations', at('Shape {')),
+            ], expected, `${label} (typing=${typing}, outside first: ${outsideFirst})`);
+            if (outsideFirst) await put(other, unrelated);
+            await settle();
+            await check('first');
+            await put(other, unrelated);
+            await settle();
+            await check('an unrelated outside document was typed');
+            await put(other, `${unrelated}// held\n`);
+            await check('the reply that holds the answer');
+            await settle();
+            await check('held, then typed again');
+            // A body edit: replayed or rechecked where the typing setting allows it.
+            await put(mainUri, main.replace('left + right', 'right + left'));
+            await check('body edit');
+            await settle();
+            await check('body edit, then idle');
+            await put(second, clash);
+            await settle();
+            await check('an outside document with the same names');
+            await put(mainUri, main.replace('left + right', 'right * left'));
+            await settle();
+            await check('body edit beside both');
+            await s.rpc('document/close', { uri: second });
+            await settle();
+            await check('the typed outside document closed');
+            fs.unlinkSync(path.join(p, 'clash.ab'));
+            await put(other, `${unrelated}// again\n`);
+            await settle();
+            await check('after it was deleted');
+            await s.rpc('document/close', { uri: other });
+            fs.unlinkSync(path.join(p, 'other.ab'));
+            await settle();
+            await check('no outside documents');
+            // An analysis that stops before typing has no hierarchy of its own, and never the earlier one.
+            await put(mainUri, `${main}fun (\n`);
+            await settle();
+            for (const method of ['query/supertypes', 'query/subtypes', 'query/implementations']) {
+                const reply = await s.rpc(method, { uri: mainUri, offset: at('Square(val') });
+                assert.deepEqual(reply.result?.value ?? [], [], method);
+            }
+            await put(mainUri, main);
+            await settle();
+            await check('typed again after the errors');
+            await s.close();
+        }
+    }
+    // A side typing the memory budget skips changes nothing either; a request out of time answers no hierarchy.
+    for (const env of [{ ABLA_ANALYSIS_SIDE_BUDGET_MB: '1' }, { ABLA_ANALYSIS_BUDGET_MS: '1' }]) {
+        const name = `outside-hierarchy-budget-${mode}-${Object.keys(env)[0]}`;
+        fs.rmSync(path.join(root, name), { recursive: true, force: true });
+        const p = fixture(name, { 'main.ab': main, 'other.ab': unrelated });
+        const s = await start(p, { mode, env: { ...process.env, ...env } });
+        await s.rpc('analyze', {});
+        await s.rpc('document/open', { uri: uri(path.join(p, 'other.ab')), version: 1, text: unrelated });
+        await s.rpc('analyze', {});
+        await s.rpc('analyze', {});
+        const reply = await s.rpc('query/supertypes', { uri: uri(path.join(p, 'main.ab')), offset: bytes(main.slice(0, main.indexOf('Square(val'))) });
+        if (env.ABLA_ANALYSIS_BUDGET_MS) assert.equal(reply.error?.code, 'analysis_incomplete', JSON.stringify(reply));
+        else assert.deepEqual(reply.result.value.map((y) => y.name), ['Shape']);
+        await s.close();
+    }
+}
+
 async function outsideTypes(mode) {
     const name = `outside-types-${mode}`;
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
@@ -2293,7 +2411,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
+const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '
