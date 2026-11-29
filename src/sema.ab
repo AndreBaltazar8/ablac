@@ -104,6 +104,17 @@ var bootstrapRegionLambdas: array<string> = []
 // call's argument, when every name the body uses still means what it meant there (X8).
 var bootstrapRegionLambdaBodies: array<BootstrapExpression> = []
 var bootstrapRegionLambdaShapes: array<string> = []
+// While the body of a plain region `val` lambda with parameters is analyzed: the key ("name@scope") its local gets, the
+// scope it is declared in, and its parameters (bootstrapInferLocal sets them; "" outside such a body).
+var bootstrapRegionLambdaDeclaring: string = ""
+var bootstrapRegionLambdaDeclaringScope: int = -1
+var bootstrapRegionLambdaDeclaringParameters: array<string> = []
+// "lambda\ttarget\ttargetKey\tp1,p2" with its value in bootstrapRegionLambdaPendingValues: a store such a body makes of
+// (a place on) one of its parameters into what the captured region local `target` holds. Nothing is known of the value
+// where the lambda is declared, so the local is not tainted there; each call taints it by what its arguments make of the
+// value, and any other use of the lambda by anything (regionApplyLambdaTaints), X8.
+var bootstrapRegionLambdaPending: array<string> = []
+var bootstrapRegionLambdaPendingValues: array<BootstrapExpression> = []
 
 fun bootstrapRegionNameListHas(names: array<string>, key: string): bool {
     for (name in names) if (name == key) return true
@@ -10891,6 +10902,19 @@ class BootstrapAnalyzer(
     fun regionTaintStore(target: BootstrapExpression, value: BootstrapExpression): void {
         val key = this.regionLocalKey(bootstrapPlaceRootName(target))
         if (key == "") return
+        // In a region lambda's body, a value from one of its parameters is the call's argument: judged at each call.
+        if (bootstrapRegionLambdaDeclaring != "") {
+            val root = bootstrapPlaceRootName(value)
+            if (bootstrapRegionParameterIndex(bootstrapRegionLambdaDeclaringParameters, root) >= 0 && this.hasVisibleLocal(root)) {
+                val scope = this.visibleLocalScope(root)
+                if (scope != bootstrapRegionLambdaDeclaringScope && this.scopeIsWithin(scope, bootstrapRegionLambdaDeclaringScope)) {
+                    bootstrapRegionLambdaPending.append("$bootstrapRegionLambdaDeclaring\t${bootstrapPlaceRootName(target)}\t$key\t" +
+                        bootstrapRegionLambdaDeclaringParameters.join(","))
+                    bootstrapRegionLambdaPendingValues.append(value)
+                    return
+                }
+            }
+        }
         bootstrapRegionFreshRoots = []
         if (this.regionExpressionIsDeepFresh(value)) {
             this.regionDeriveFrom(key)
@@ -10951,6 +10975,34 @@ class BootstrapAnalyzer(
             index = index + 1
         }
         true
+    }
+
+    /** The stores a region lambda's body makes of its parameters (bootstrapRegionLambdaPending), for a use of the local
+     *  `name`: a call (`called`) with positional `arguments` taints each target by its value with the arguments in; any other
+     *  use, a named argument, or a target that no longer means here the local it meant there, may store anything, so the
+     *  target is tainted (X8). */
+    fun regionApplyLambdaTaints(name: string, arguments: array<BootstrapExpression>, called: bool): void {
+        if (bootstrapRegionLambdaPending.size == 0) return
+        val key = this.regionLocalKey(name)
+        if (key == "") return
+        var positional = called
+        val values: array<BootstrapExpression> = []
+        for (argument in arguments) {
+            if (argument.kind == "named.argument") positional = false
+            values.append(bootstrapRegionArgumentValue(argument))
+        }
+        var index = 0
+        while (index < bootstrapRegionLambdaPending.size) {
+            val fields = bootstrapRegionLambdaPending[index].split("\t")
+            if (fields.size == 4 && fields[0] == key) {
+                val parameters = fields[3].split(",")
+                if (positional && parameters.size == values.size && this.regionLocalKey(fields[1]) == fields[2]) {
+                    this.regionTaintStore(BootstrapExpression("identifier", fields[1], 0, 0, []),
+                        bootstrapRegionLambdaSubstitute(bootstrapRegionLambdaPendingValues[index], parameters, values))
+                } else if (!bootstrapRegionKeyTainted(fields[2])) bootstrapRegionTaints.append(fields[2])
+            }
+            index = index + 1
+        }
     }
 
     /** Records that the local `key` is fresh through the locals the latest freshness answer rested on. */
@@ -16452,6 +16504,8 @@ fun bootstrapInferRegion(
         bootstrapRegionLambdas = []
         bootstrapRegionLambdaBodies = []
         bootstrapRegionLambdaShapes = []
+        bootstrapRegionLambdaPending = []
+        bootstrapRegionLambdaPendingValues = []
     }
     analyzer.leaveScope(previousScope)
     if (!bootstrapRegionResultIsIndependent(result) &&
@@ -16542,6 +16596,8 @@ fun bootstrapInferIdentifier(
     var result = initial
     result = analyzer.findType(expression.text)
     val kind = analyzer.findKind(expression.text)
+    // A region lambda taken as a value may be called with anything: its stores of its parameters taint their targets (X8).
+    if (analyzer.regionDepth > 0) analyzer.regionApplyLambdaTaints(expression.text, [], false)
     // A trusted-only standard-library function taken as a value (#1226), which a call through the value would get around.
     if (analyzer.trustedDepth == 0 && (kind == "fun" || kind == "extern") && analyzer.visibleLocalIndex(expression.text) < 0) {
         val trustedOnly = analyzer.trustedOnlySpec(expression.text)
@@ -16996,6 +17052,8 @@ fun bootstrapInferCall(
     // A local or parameter of function type is called as itself: no
     // top-level declaration of the same name describes it.
     val localCallable = analyzer.callsLocal(expression.text, expression.children.size)
+    // A region lambda's stores of its parameters, with this call's arguments (X8).
+    if (localCallable && analyzer.regionDepth > 0) analyzer.regionApplyLambdaTaints(expression.text, expression.children, true)
     if (localCallable) analyzer.recordShadowed(expression)
     else analyzer.validateGlobalVisible(expression)
     if (!localCallable && analyzer.regionDepth > 0 &&
@@ -19152,7 +19210,27 @@ fun bootstrapInferLocal(
                 analyzer.genericExpectedBegin = expression.children[0].begin
                 analyzer.genericExpectedEnd = expression.children[0].end
             }
+            // A plain region `val` lambda with parameters: what its body stores of them is judged at its calls (X8).
+            val previousDeclaring = bootstrapRegionLambdaDeclaring
+            val previousDeclaringScope = bootstrapRegionLambdaDeclaringScope
+            val previousDeclaringParameters = bootstrapRegionLambdaDeclaringParameters
+            val lambda = expression.children[0]
+            if (analyzer.regionDepth > 0 && expression.kind != "local.var" && lambda.kind == "lambda" &&
+                lambda.children.size > 1 && bootstrapRegionLambdaBodyIsPlain(lambda.children[lambda.children.size - 1])) {
+                val parameters: array<string> = []
+                var parameter = 0
+                while (parameter + 1 < lambda.children.size) {
+                    parameters.append(lambda.children[parameter].text)
+                    parameter = parameter + 1
+                }
+                bootstrapRegionLambdaDeclaring = "${expression.text}@${analyzer.currentScope}"
+                bootstrapRegionLambdaDeclaringScope = analyzer.currentScope
+                bootstrapRegionLambdaDeclaringParameters = parameters
+            }
             initializerType = analyzer.infer(expression.children[0])
+            bootstrapRegionLambdaDeclaring = previousDeclaring
+            bootstrapRegionLambdaDeclaringScope = previousDeclaringScope
+            bootstrapRegionLambdaDeclaringParameters = previousDeclaringParameters
             val aliasInitializer = if (expression.children[0].kind == "named.borrow")
             expression.children[0].children[0] else expression.children[0]
             if (!bootstrapIsBorrowType(initializerType) &&
