@@ -1933,6 +1933,26 @@ fun bootstrapAnalysisSideBudget(): int {
     (if (configured > 0) configured else 1536) * 1048576
 }
 
+/** How long the service waits without a request before it gives its free memory back: ABLA_ANALYSIS_IDLE_RELEASE_MS, 2000 by
+ *  default, 0 never. */
+fun bootstrapAnalysisIdleMilliseconds(): int {
+    val configured = linuxEnvironment("ABLA_ANALYSIS_IDLE_RELEASE_MS")
+    if (!configured.found || configured.value == "") return 2000
+    val value = configured.value.parseInt() ?? -1
+    if (value >= 0 && value <= 600000) value else 2000
+}
+
+/** Collects, then hands the heap's free pages back to the system (memoryReleaseFree). With ABLA_ANALYSIS_INCREMENTAL_TRACE=1 it prints
+ *  `abla-analysis-idle released <live bytes> <ms>`. */
+trusted fun bootstrapAnalysisReleaseIdle(): void {
+    val started = linuxMonotonicMilliseconds()
+    memoryCollect()
+    memoryReleaseFree()
+    if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
+        linuxPrintStandardError("abla-analysis-idle released ${memoryLiveBytes()} ${linuxMonotonicMilliseconds() - started}\n")
+    }
+}
+
 /** Answers requests from standard input until it ends; the status the service exits with. */
 fun bootstrapAnalysisServiceLoop(): int {
     val service = BootstrapAnalysisService([], [], 1, false, true)
@@ -1944,7 +1964,17 @@ fun bootstrapAnalysisServiceLoop(): int {
     val standardInput = linuxStandardInput()
     // Analyze requests handled so far (ABLA_COMPILER_GC_STRESS=analysis-edit starts after the first).
     var analyses = 0
+    val idle = bootstrapAnalysisIdleMilliseconds()
+    // An analysis ran since the service last gave its free memory back.
+    var releaseDue = false
     while (service.running) {
+        // No request for `idle` milliseconds after one or more analyses (a burst of edits, then the editor waits): the garbage they
+        // made is collected and the free pages go back to the system, so the resident size falls to what the service holds until the
+        // next edits. (Windows reports standard input always ready: nothing is given back there.)
+        if (releaseDue && idle > 0 && !standardInput.ready(idle)) {
+            bootstrapAnalysisReleaseIdle()
+            releaseDue = false
+        }
         val input = standardInput.readLine()
         if (!input.available) service.running = false
         else if (input.text != "") {
@@ -1972,7 +2002,10 @@ fun bootstrapAnalysisServiceLoop(): int {
                 bootstrapAnalysisSampleAllocation("handled")
                 bootstrapAnalysisDeadline = 0
                 bootstrapCompilerGcStressEnd("analysis $method", stress)
-                if (method == "analyze") analyses = analyses + 1
+                if (method == "analyze") {
+                    analyses = analyses + 1
+                    releaseDue = true
+                }
                 bootstrapLexRequestEnd()
             }
             // The reply can be tens of megabytes. Write the delimiter without
