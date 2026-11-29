@@ -243,6 +243,7 @@ test-serial: ablac
 	tools/test-browser-frontend.sh $(COMPILER)
 	tools/test-playground-build.sh $(COMPILER)
 	node tools/playground/test-stdlib-bundle.mjs stdlib
+	node tools/playground/test-diagnostics.mjs
 	tools/test-release-check-playground.sh
 	tools/test-wasm-panic-message.sh $(COMPILER)
 	tools/test-release-scripts.sh $(COMPILER)

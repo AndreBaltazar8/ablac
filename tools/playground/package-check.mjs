@@ -101,6 +101,25 @@ try {
     if (missingStdlib.ok || !missingStdlib.diagnostics.includes("E_IMPORT_NOT_FOUND") || missingStdlib.diagnostics.includes(hint)) {
         fail(`unexpected companion-file guidance for a missing standard module: ${missingStdlib.diagnostics}`);
     }
+    // Where each error is (host.mjs locateDiagnostics): a parse error, a semantic error, a run-time error with the functions it was in
+    // (at their own declarations, though the wrapper imports main.ab under an alias and so rewrites its names), and an error in a
+    // companion file, each as `--> file:line:column` in the text and as a location; the wrapper's eval.ab never shows.
+    const located = async (label, source, companions, file, line, column, frames = []) => {
+        const result = await run(source, companions);
+        const first = result.locations?.[0];
+        if (result.ok || !first || first.file !== file || first.line !== line || first.column !== column ||
+            JSON.stringify(first.frames.map((frame) => [frame.name, frame.line])) !== JSON.stringify(frames) ||
+            !result.diagnostics.includes(`  --> ${file}:${line}:${column}`) || /eval\.ab|evalWrap|__abla_module_/.test(result.diagnostics)) {
+            fail(`${label}: the error is not placed at ${file}:${line}:${column} ${JSON.stringify(frames)}: ${JSON.stringify(result.locations)}\n${result.diagnostics}`);
+        }
+    };
+    await located("parse error", 'import "abla/io"\n\nfun main {\n    println("a"\n}\n', [], "main.ab", 5, 1);
+    await located("semantic error", 'import "abla/io"\n\nfun main {\n    println(5)\n}\n', [], "main.ab", 4, 13);
+    await located("run-time error",
+        'import "abla/io"\n\nfun pick(values: array<int>, at: int): int = values[at]\n\nfun main {\n    println("${pick([1, 2, 3], 5)}")\n}\n',
+        [], "main.ab", 3, 46, [["pick", 3], ["main", 5]]);
+    await located("companion file", 'import "pricing.ab" as pricing\nfun main(): int = pricing.price()\n',
+        [["pricing.ab", 'fun price(): int {\n    val unused = 1\n    return "seven"\n}\n']], "pricing.ab", 3, 5);
     const brotli = await compressedSize;
     console.log(`playground package ${manifest.version}: module ${(wasm.length / 1048576).toFixed(2)} MB (${(brotli / 1048576).toFixed(2)} MB brotli), stdlib bundle ${(manifest.stdlib.bytes / 1048576).toFixed(2)} MB; hashes match, the bundle loads over HTTP, a program runs`);
 } finally {

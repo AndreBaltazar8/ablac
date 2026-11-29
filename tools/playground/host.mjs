@@ -100,6 +100,88 @@ export async function compile(module, base, files, options = {}) {
     return { status, stdout: output[1], stderr: output[2], stdoutBytes: outputBytes[1], vfs, unknown, memoryBytes: memory.buffer.byteLength, outputTruncated, memoryLimit };
 }
 
+// The compiler's diagnostics as the page shows them, and where each one is. The compiler names a place as `source[kind]:path:begin:end`
+// (byte offsets into the file); this gives it as the command line does (`--> main.ab:4:18`, with the line and a caret under the span),
+// the program's paths without /work/ (the standard library's without /stdlib/), the functions a run-time error was in by their own
+// names (not the `__abla_module_<hex>__` prefix of an imported module), and leaves out the run wrapper's own lines (`harness`, eval.ab).
+// `files`: Map<path under /work, string|Uint8Array>; `base`: createBase's map, for places in the standard library. Returns
+// {text, locations}: each location {severity, code, message, file, line, column, endLine, endColumn, start, end, frames}, with
+// line and column counted from 1 (a column in characters, as the command line counts), `start`/`end` the span's offsets in the file's
+// text as JavaScript counts them (UTF-16, what an editor selects), and `frames` [{name, file, line, column}] innermost first; `file` is
+// null for a diagnostic with no place. Only strings, numbers and null: plain data for a worker's message.
+export function locateDiagnostics(diagnostics, files, base = new Map(), { harness = "" } = {}) {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const sources = new Map();
+    const sourceOf = (path) => {
+        if (!sources.has(path)) {
+            let data = path.startsWith("/work/") ? files.get(path.slice(6)) : path.startsWith("/stdlib/") ? base.get(path) : undefined;
+            if (typeof data === "string") data = encoder.encode(data);
+            sources.set(path, data instanceof Uint8Array ? data : null);
+        }
+        return sources.get(path);
+    };
+    const shown = (path) => path.startsWith("/work/") ? path.slice(6) : path.startsWith("/stdlib/") ? path.slice(8) : path;
+    const demangle = (text) => text.replace(/__abla_module_[0-9a-f]+__/g, "");
+    // Line, column and the UTF-16 offset of byte `offset` in `bytes`.
+    const place = (bytes, offset) => {
+        const at = Math.max(0, Math.min(offset, bytes.length));
+        let line = 1;
+        let lineBegin = 0;
+        for (let index = 0; index < at; index++) if (bytes[index] === 10) { line++; lineBegin = index + 1; }
+        let column = 1;
+        for (let index = lineBegin; index < at; index++) if ((bytes[index] & 192) !== 128) column++;
+        return { line, column, lineBegin, utf16: decoder.decode(bytes.subarray(0, at)).length };
+    };
+    const lines = diagnostics.split("\n");
+    const out = [];
+    const locations = [];
+    let current = null;
+    for (const raw of lines) {
+        const header = /^(error|warning)\[([A-Z0-9_]+)\]: ?(.*)$/.exec(raw);
+        if (header) {
+            current = { severity: header[1], code: header[2], message: demangle(header[3]), file: null, line: null, column: null,
+                endLine: null, endColumn: null, start: null, end: null, frames: [] };
+            locations.push(current);
+            out.push(demangle(raw));
+            continue;
+        }
+        const source = /^source\[([^\]]*)\]:(.*):(\d+):(\d+)$/.exec(raw);
+        if (!source) {
+            // The wrapper's own notes (the time its `#` site took) are not the program's.
+            if (harness && raw.includes(harness)) continue;
+            out.push(demangle(raw));
+            continue;
+        }
+        const [, kind, path, beginText, endText] = source;
+        if (harness && path === harness) continue;
+        const bytes = sourceOf(path);
+        if (!bytes || !current) continue;
+        const begin = place(bytes, Number(beginText));
+        const end = place(bytes, Math.max(Number(beginText), Number(endText)));
+        const where = `${shown(path)}:${begin.line}:${begin.column}`;
+        if (kind.startsWith("frame:")) {
+            const name = demangle(kind.slice(6));
+            current.frames.push({ name, file: shown(path), line: begin.line, column: begin.column });
+            out.push(`  = note: in \`${name}\`, declared at ${where}`);
+        } else if (kind === "site") {
+            out.push(`  = note: in the \`#\` site at ${where}`);
+        } else if (current.file === null) {
+            Object.assign(current, { file: shown(path), line: begin.line, column: begin.column, endLine: end.line, endColumn: end.column,
+                start: begin.utf16, end: end.utf16 });
+            let lineEnd = begin.lineBegin;
+            while (lineEnd < bytes.length && bytes[lineEnd] !== 10) lineEnd++;
+            const text = decoder.decode(bytes.subarray(begin.lineBegin, lineEnd)).replace(/\t/g, " ");
+            const width = Math.max(1, (end.line === begin.line ? end.column : [...text].length + 1) - begin.column);
+            const gutter = " ".repeat(String(begin.line).length);
+            out.push(`  --> ${where}`, `${gutter} |`, `${begin.line} | ${text}`, `${gutter} | ${" ".repeat(begin.column - 1)}${"^".repeat(width)}`);
+        } else {
+            out.push(`  --> ${where}`);
+        }
+    }
+    return { text: out.join("\n"), locations };
+}
+
 // Runs a program with the compiler's evaluator: a wrapper module calls the program's `main` at compile time (a `#` site), so the program's
 // output is the compiler's, on descriptor 1 and 2, and its result the exit status. Only the clock, random and process.io grants (standard input; no process can start here): no files or
 // network. `files` has the program's main.ab; `stdin` is a string or bytes. Returns {status, stdout, stderr, diagnostics}.
@@ -127,7 +209,8 @@ export async function run(module, base, files, { stdin = "" } = {}) {
         lines.splice(lowered ? report - 1 : report, lowered ? 2 : 1);
     }
     if (exit !== null) lines.splice(exitAt, 1);
-    let diagnostics = lines.join("\n").trim();
+    const located = locateDiagnostics(lines.join("\n").trim(), files, base, { harness: "/work/eval.ab" });
+    let diagnostics = located.text.trim();
     const ok = result.status === 0 && exit !== null;
     if (result.outputTruncated) diagnostics += `\n\nThe program's output passed ${outputLimitBytes} bytes and the run stopped.`;
     if (result.memoryLimit) diagnostics += `\n\nThe program used more than ${compilerMemoryPages / 16} MiB of memory and the run stopped.`;
@@ -137,7 +220,8 @@ export async function run(module, base, files, { stdin = "" } = {}) {
     if (!ok && files.size === 1 && /^error\[E_IMPORT_NOT_FOUND\]: .* \(looked for \/work\/.+\)$/m.test(diagnostics)) {
         diagnostics += "\n\nThis run received only the editor file. If the example has companion files, save them beside main.ab using the paths shown in the example, then run ablac run main.ab locally.";
     }
-    return { status: ok ? Number(exit[1]) : 1, stdout: result.stdout, stderr: result.stderr, diagnostics, ok, memoryBytes: result.memoryBytes };
+    return { status: ok ? Number(exit[1]) : 1, stdout: result.stdout, stderr: result.stderr, diagnostics, locations: located.locations, ok,
+        memoryBytes: result.memoryBytes };
 }
 
 // Compile the opt-in subset. Only the resulting Wasm bytes and bounded
@@ -158,7 +242,8 @@ export async function compileGuest(module, base, files) {
     const result = await compile(module, base, project, { entry: "main.ab", emitGuest: true });
     const bytes = result.vfs.read("/.abla-browser-guest.wasm");
     const ok = result.status === 0 && !result.outputTruncated && bytes instanceof Uint8Array;
-    let stderr = result.stderr.split("\n").filter(line => !/^errors=/.test(line)).join("\n");
+    const located = locateDiagnostics(result.stderr.split("\n").filter(line => !/^errors=/.test(line)).join("\n"), project, base);
+    let stderr = located.text;
     if (result.memoryLimit) stderr += "\nThe compiler reached its linear memory limit.";
     if (result.outputTruncated) stderr += "\nThe compiler reached its output limit.";
     if (!ok && !stderr.trim()) stderr = "No playground Wasm module was produced.";
@@ -167,6 +252,7 @@ export async function compileGuest(module, base, files) {
         status: ok ? 0 : result.status || 1,
         stdout: result.stdout,
         stderr,
+        locations: located.locations,
         stdoutBudget: outputLimitBytes - result.stdoutBytes,
         wasm: ok ? bytes.slice().buffer : null,
     };

@@ -1,0 +1,85 @@
+// host.mjs locateDiagnostics, on the compiler's diagnostic lines as the browser front end prints them: a place given as
+// `--> file:line:column` with the line and a caret, columns in characters after multi-byte text, the span's UTF-16 offsets
+// (an editor's selection), a run-time error's frames by their own names, the run wrapper's lines left out, a standard-library
+// place, a diagnostic with no place, and only plain data in the locations.
+//   node tools/playground/test-diagnostics.mjs
+import assert from "node:assert/strict";
+import { locateDiagnostics } from "./host.mjs";
+
+const main = 'import "abla/io"\n\nfun pick(values: array<int>, at: int): int = values[at]\n\nfun main {\n    println("é ☃ $x")\n}\n';
+const bytes = new TextEncoder().encode(main);
+const offset = (text) => new TextEncoder().encode(main.slice(0, main.indexOf(text))).length;
+const files = new Map([["main.ab", main]]);
+const base = new Map([["/stdlib/abla/io/entry.ab", "fun println(text: string) {\n    write(text)\n}\n"]]);
+const mangled = "__abla_module_70726f6a6563742f6d61696e2e6162__";
+
+// A semantic error after multi-byte characters on its line.
+const xAt = offset("$x") + 1;
+const semantic = locateDiagnostics(
+    `error[E_SEMANTIC]: identifier:x@${xAt}\nsource[semantic]:/work/main.ab:${xAt}:${xAt + 1}\nhelp: declare it first`, files, base);
+assert.deepEqual(semantic.locations, [{
+    severity: "error", code: "E_SEMANTIC", message: `identifier:x@${xAt}`, file: "main.ab", line: 6, column: 19, endLine: 6,
+    endColumn: 20, start: main.indexOf("$x") + 1, end: main.indexOf("$x") + 2, frames: [],
+}]);
+assert.equal(semantic.text, [
+    `error[E_SEMANTIC]: identifier:x@${xAt}`,
+    "  --> main.ab:6:19",
+    "  |",
+    '6 |     println("é ☃ $x")',
+    "  |                   ^",
+    "help: declare it first",
+].join("\n"));
+assert.equal(main.slice(semantic.locations[0].start, semantic.locations[0].end), "x", "start/end select the name in the editor's text");
+
+// A run-time error: the failing expression, the functions it was in (module prefix gone), the wrapper's frame, site and note gone.
+const index = offset("values[at]");
+const runtime = locateDiagnostics([
+    "note: the `#` site at /work/eval.ab:288 took 12.6 s (evaluator); ABLA_COMPILE_EVAL_TIMES=1 lists every site's time",
+    "error[E_EVAL_OUT_OF_BOUNDS]: index 5 out of bounds for array of size 3",
+    `source[eval]:/work/main.ab:${index}:${index + 10}`,
+    `source[frame:${mangled}pick]:/work/main.ab:${offset("fun pick")}:${offset("\n\nfun main")}`,
+    `source[frame:${mangled}main]:/work/main.ab:${offset("fun main")}:${bytes.length}`,
+    "source[frame:evalWrap]:/work/eval.ab:146:271",
+    "source[site]:/work/eval.ab:288:299",
+].join("\n"), files, base, { harness: "/work/eval.ab" });
+assert.equal(runtime.text, [
+    "error[E_EVAL_OUT_OF_BOUNDS]: index 5 out of bounds for array of size 3",
+    "  --> main.ab:3:46",
+    "  |",
+    "3 | fun pick(values: array<int>, at: int): int = values[at]",
+    "  |                                              ^^^^^^^^^^",
+    "  = note: in `pick`, declared at main.ab:3:1",
+    "  = note: in `main`, declared at main.ab:5:1",
+].join("\n"));
+assert.deepEqual(runtime.locations[0].frames, [
+    { name: "pick", file: "main.ab", line: 3, column: 1 },
+    { name: "main", file: "main.ab", line: 5, column: 1 },
+]);
+
+// A type named with its module's prefix in a message reads as the type's name.
+const argument = locateDiagnostics(`error[E_SEMANTIC]: function.argument:show@9:${mangled}Named:${mangled}Square`, files, base);
+assert.equal(argument.locations[0].message, "function.argument:show@9:Named:Square");
+assert.equal(argument.locations[0].file, null, "a diagnostic with no source line has no place");
+assert.equal(argument.text, "error[E_SEMANTIC]: function.argument:show@9:Named:Square");
+
+// A place in the standard library: its path under the library, without /stdlib/; a place in a file the host does not have stays out.
+const library = locateDiagnostics("error[E_SEMANTIC]: x\nsource[semantic]:/stdlib/abla/io/entry.ab:32:37\nsource[semantic]:/elsewhere.ab:1:2",
+    files, base);
+assert.equal(library.locations[0].file, "abla/io/entry.ab");
+assert.equal(library.locations[0].line, 2);
+assert.match(library.text, /^ {2}--> abla\/io\/entry\.ab:2:5$/m);
+assert.doesNotMatch(library.text, /elsewhere/);
+
+// A span reaching past its line underlines to the line's end; a span at the end of the file has one caret.
+const long = locateDiagnostics(`error[E_PARSE_X]: x\nsource[parser]:/work/main.ab:${offset("fun main")}:${bytes.length}`, files, base);
+assert.match(long.text, /^ {2}\| \^{10}$/m);
+const atEnd = locateDiagnostics(`error[E_PARSE_X]: x\nsource[parser]:/work/main.ab:${bytes.length}:${bytes.length}`, files, base);
+assert.equal(atEnd.locations[0].line, 8);
+assert.match(atEnd.text, /^ {2}\| \^$/m);
+
+// Plain data only: what a worker posts to the page survives a structured clone unchanged.
+for (const result of [semantic, runtime, argument, library, long, atEnd]) {
+    assert.deepEqual(structuredClone(result.locations), result.locations);
+    assert.ok(JSON.stringify(result.locations).length > 2);
+}
+console.log("playground diagnostics: places, frames, the wrapper's lines, library places and plain data");

@@ -34,6 +34,13 @@ a compile-time capability, [authorize that capability in the local project](comp
 
 `compile()` lowers a program and reports its diagnostics without running it.
 
+`run()` and `compileGuest()` give the diagnostics as the command line places them (`locateDiagnostics`): each error's
+`--> main.ab:4:18`, its line with a caret under the span, and for a run-time error the functions it was in
+(`= note: in `pick`, declared at main.ab:3:1`), named as written, without the run wrapper's own frames. Beside the text,
+`locations` lists each diagnostic's `{severity, code, message, file, line, column, endLine, endColumn, start, end, frames}`:
+line and column as shown, and `start`/`end` the span's offsets in the file's text as JavaScript counts them, so a page selects
+it in its editor. It is plain data (strings, numbers and null), and the page shows it as text.
+
 Measured on the suite: of the 190 programs of `tests/cases/*/main.ab` that build and run natively, 145 give the same output and exit status under
 the evaluator (heavy crypto and parsing time out at 40 s, and fork, file system, socket, GC-stress and platform tests need what the page does not
 have). The front end gives the same functions and instructions as the native one on 104 of 106 single-file programs; the other two differ only
