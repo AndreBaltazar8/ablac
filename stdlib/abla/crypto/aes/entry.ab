@@ -322,24 +322,32 @@ private @noinline trusted fun ghashSoftMultiply(y: int, h: int): void = ghashSof
 /** `y` = (y ^ first) * h^4 ^ second * h^3 ^ third * h^2 ^ fourth * h, the four blocks of 16 bytes at `input` taken at once: the carry-less products are added before the one
  *  reduction (`powers` holds h^2, h^3 and h^4, 48 bytes). The same result as four ghashHardwareMultiply calls. */
 
-// Folds the input bytes into the GHASH accumulator, padding the final partial block with zeros.
-private trusted fun ghashUpdate(y: int, h: int, input: int, size: int, hardware: bool): void {
+// Writes h^2, h^3 and h^4 (48 bytes) at `powers`, by the carry-less multiply.
+private trusted fun ghashPowers(powers: int, h: int): void {
+    ablaUnsafeCopyMemory(powers, h, 16)
+    ghashHardwareMultiply(powers, h)
+    ablaUnsafeCopyMemory(powers + 16, powers, 16)
+    ghashHardwareMultiply(powers + 16, h)
+    ablaUnsafeCopyMemory(powers + 32, powers + 16, 16)
+    ghashHardwareMultiply(powers + 32, h)
+}
+
+// Folds the input bytes into the GHASH accumulator, padding the final partial block with zeros. `kept` is a kept key's h^2, h^3 and
+// h^4 (aesGcmKeyNew), or 0 to compute them here.
+private trusted fun ghashUpdate(y: int, h: int, input: int, size: int, hardware: bool, kept: int = 0): void {
     var at = 0
     if (hardware && size >= 64) {
         // Four blocks per reduction: h^2, h^3 and h^4 first (wiped after: they are the key's).
-        val powers = ablaUnsafePointerAddress(ablaUnsafeAllocate(48))
-        ablaUnsafeCopyMemory(powers, h, 16)
-        ghashHardwareMultiply(powers, h)
-        ablaUnsafeCopyMemory(powers + 16, powers, 16)
-        ghashHardwareMultiply(powers + 16, h)
-        ablaUnsafeCopyMemory(powers + 32, powers + 16, 16)
-        ghashHardwareMultiply(powers + 32, h)
+        val powers = if (kept != 0) kept else ablaUnsafePointerAddress(ablaUnsafeAllocate(48))
+        if (kept == 0) ghashPowers(powers, h)
         while (size - at >= 64) {
             ghashHardwareFour(y, h, powers, input + at)
             at = at + 64
         }
-        aesWipe(powers, 48)
-        ablaUnsafeFree(aesPointer(powers))
+        if (kept == 0) {
+            aesWipe(powers, 48)
+            ablaUnsafeFree(aesPointer(powers))
+        }
     }
     while (at < size) {
         val take = if (size - at < 16) size - at else 16
@@ -557,27 +565,37 @@ private @noinline trusted fun aesGcmDecryptWork(key: string, nonce: string, ciph
 /** The expanded key of `key` (16, 24 or 32 bytes) for hardware AES-GCM as memory the caller frees with aesGcmKeyFree, or 0 when the CPU has no AES instructions or the key's size is wrong. */
 private trusted fun aesGcmKeyNew(key: string): int {
     if (!aesHardwareAvailable() || aesKeySizeError(key) != "") return 0
-    val memory = aesAllocateMemory(key.size)
+    // After the schedules, the hash subkey H and (with the carry-less multiply) h^2, h^3 and h^4: the same for every record under
+    // the key, so they are not made again for each record.
+    val memory = cryptoAllocate(aesKeyBytes(key.size) + AES_GCM_KEPT_BYTES)
     aesExpandSchedule(memory, aesStringAddress(key), key.size, true)
+    val kept = memory + aesKeyBytes(key.size)
+    aesWipe(kept, AES_GCM_KEPT_BYTES)
+    aesHardwareEncryptAt(memory + AES_SCRATCH_BYTES, key.size / 4 + 6, kept, kept, 1)
+    if (cpuHas("clmul")) ghashPowers(kept + 16, kept)
     memory
 }
 
+// The bytes after a kept key's schedules: H, then h^2, h^3 and h^4.
+private val AES_GCM_KEPT_BYTES = 64
+
 /** Wipes and frees what aesGcmKeyNew returned for a key of `keySize` bytes. */
 private trusted fun aesGcmKeyFree(memory: int, keySize: int): void {
-    aesWipe(memory, aesKeyBytes(keySize))
+    aesWipe(memory, aesKeyBytes(keySize) + AES_GCM_KEPT_BYTES)
     ablaUnsafeFree(aesPointer(memory))
 }
 
-private trusted fun aesGcmStartHw(schedule: int, rounds: int, nonce: string, associatedData: string, hardware: bool): AesGcmState {
+// `kept` is the key's H then h^2, h^3 and h^4 (aesGcmKeyNew).
+private trusted fun aesGcmStartHw(schedule: int, rounds: int, kept: int, nonce: string, associatedData: string, hardware: bool): AesGcmState {
     val memory = ablaUnsafePointerAddress(ablaUnsafeAllocate(96))
     aesWipe(memory, 96)
     val state = AesGcmState(memory)
-    aesHardwareEncryptAt(schedule, rounds, state.h(), state.h(), 1)
+    ablaUnsafeCopyMemory(state.h(), kept, 16)
     ablaUnsafeCopyMemory(state.counter(), ablaUnsafeStringAddress(nonce), if (nonce.size < 12) nonce.size else 12)
     aesStoreBig(state.counter() + 12, secretU32(u32(1)))
     ablaUnsafeCopyMemory(state.tagMask(), state.counter(), 16)
     aesHardwareEncryptAt(schedule, rounds, state.tagMask(), state.tagMask(), 1)
-    ghashUpdate(state.y(), state.h(), ablaUnsafeStringAddress(associatedData), associatedData.size, hardware)
+    ghashUpdate(state.y(), state.h(), ablaUnsafeStringAddress(associatedData), associatedData.size, hardware, kept + 16)
     state
 }
 
@@ -586,20 +604,20 @@ private trusted fun aesGcmCryptHw(schedule: int, rounds: int, counter: int, inpu
 
 /** aesGcmEncrypt with the expanded key at `memory` (aesGcmKeyNew of a key of `keySize` bytes). */
 private trusted fun aesGcmSealWithKey(memory: int, keySize: int, nonce: string, plaintext: string, associatedData: string = ""): CryptoResult {
-    val result = aesGcmSealHw(memory + AES_SCRATCH_BYTES, keySize / 4 + 6, nonce, plaintext, associatedData)
+    val result = aesGcmSealHw(memory + AES_SCRATCH_BYTES, keySize / 4 + 6, memory + aesKeyBytes(keySize), nonce, plaintext, associatedData)
     ctScrubStack2048()
     return result
 }
 
-private @noinline trusted fun aesGcmSealHw(schedule: int, rounds: int, nonce: string, plaintext: string, associatedData: string): CryptoResult {
+private @noinline trusted fun aesGcmSealHw(schedule: int, rounds: int, kept: int, nonce: string, plaintext: string, associatedData: string): CryptoResult {
     if (nonce.size != 12) return cryptoFailed("an AES-GCM nonce here has 12 bytes")
     if (!aesGcmLengthValid(plaintext.size)) return cryptoFailed("the plaintext is too long for one nonce")
     val hardware = aesGcmHardware()
-    val state = aesGcmStartHw(schedule, rounds, nonce, associatedData, hardware)
+    val state = aesGcmStartHw(schedule, rounds, kept, nonce, associatedData, hardware)
     val buffer = nativeByteBuffer(plaintext.size + 17)
     val address = ablaUnsafePointerAddress(buffer.pointerAt(0))
     aesGcmCryptHw(schedule, rounds, state.counter(), ablaUnsafeStringAddress(plaintext), address, plaintext.size)
-    ghashUpdate(state.y(), state.h(), address, plaintext.size, hardware)
+    ghashUpdate(state.y(), state.h(), address, plaintext.size, hardware, kept + 16)
     aesGcmTag(state, associatedData.size, plaintext.size, hardware, address + plaintext.size)
     CryptoResult(buffer.adoptString(plaintext.size + 16), true, "")
 }
@@ -609,17 +627,17 @@ private trusted fun aesGcmOpenWithKey(memory: int, keySize: int, nonce: string, 
     if (nonce.size != 12) return cryptoFailed("an AES-GCM nonce here has 12 bytes")
     if (ciphertext.size < 16) return cryptoFailed("the ciphertext is shorter than its tag")
     if (!aesGcmLengthValid(ciphertext.size - 16)) return cryptoFailed("the ciphertext is too long for one nonce")
-    val result = aesGcmOpenHw(memory + AES_SCRATCH_BYTES, keySize / 4 + 6, nonce, ciphertext, associatedData)
+    val result = aesGcmOpenHw(memory + AES_SCRATCH_BYTES, keySize / 4 + 6, memory + aesKeyBytes(keySize), nonce, ciphertext, associatedData)
     ctScrubStack2048()
     return result
 }
 
-private @noinline trusted fun aesGcmOpenHw(schedule: int, rounds: int, nonce: string, ciphertext: string, associatedData: string): CryptoResult {
+private @noinline trusted fun aesGcmOpenHw(schedule: int, rounds: int, kept: int, nonce: string, ciphertext: string, associatedData: string): CryptoResult {
     val failure = "authentication failed: the data, key, nonce or associated data is wrong"
     val hardware = aesGcmHardware()
-    val state = aesGcmStartHw(schedule, rounds, nonce, associatedData, hardware)
+    val state = aesGcmStartHw(schedule, rounds, kept, nonce, associatedData, hardware)
     val size = ciphertext.size - 16
-    ghashUpdate(state.y(), state.h(), ablaUnsafeStringAddress(ciphertext), size, hardware)
+    ghashUpdate(state.y(), state.h(), ablaUnsafeStringAddress(ciphertext), size, hardware, kept + 16)
     val tag = nativeByteBuffer(17)
     val tagAddress = ablaUnsafePointerAddress(tag.pointerAt(0))
     val counter = ablaUnsafePointerAddress(ablaUnsafeAllocate(32))
