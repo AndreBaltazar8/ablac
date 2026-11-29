@@ -825,6 +825,9 @@ var bootstrapModuleFreezeSnapshots: bool = false
 // little to save on later collections and would pay that cost on every load.
 val BOOTSTRAP_ANALYSIS_FREEZE_MIN_BYTES = 4096
 
+// The editor's other module state (analysis graphSwapSide): the held parses acquireParsed may take from it.
+var bootstrapModuleSharedHeld: BootstrapModuleState? = null
+
 fun bootstrapModuleSnapshotFrozen(snapshot: BootstrapModuleSnapshot): BootstrapModuleSnapshot =
     if (bootstrapModuleFreezeSnapshots && snapshot.source.size >= BOOTSTRAP_ANALYSIS_FREEZE_MIN_BYTES &&
         !bootstrapAnalysisBudgetExpired())
@@ -1259,7 +1262,11 @@ class BootstrapModuleState(
             }
         }
         val parsed = if (!this.syntaxOnly) bootstrapModuleDiscovery(source, modulePath) else {
-            val full = bootstrapParseWithIdentity(source, modulePath)
+            // The other entry's held parse of the same source when it has one (bootstrapModuleSharedHeld): not parsed again.
+            val sharedState = bootstrapModuleSharedHeld
+            val shared = if (sharedState != null) sharedState.heldParses.get(modulePath) else null
+            val full = if (shared != null && shared.source == source && shared.hostSource == "") shared.parsed
+                else bootstrapParseWithIdentity(source, modulePath)
             this.discoveredParses.set(modulePath, BootstrapModuleHeldParse(source, "", full, false))
             bootstrapModuleDiscoveryOf(full, true)
         }
@@ -1433,6 +1440,18 @@ class BootstrapModuleState(
                     this.reusedParsed = this.reusedParsed + 1
                     if (held.hasLambda) this.copiedParses = this.copiedParses + 1
                     return bootstrapModuleParseForSema(held)
+                }
+                // The editor's other entry (the side one, or the main one while the side is typed) may hold it: a module both
+                // reach (the runtime's, the standard library's) is parsed once for both.
+                val other = bootstrapModuleSharedHeld
+                if (other != null) {
+                    val shared = other.heldParses.get(snapshot.path)
+                    if (shared != null && shared.source == snapshot.source && shared.hostSource == snapshot.hostSource) {
+                        this.discoveredParses.remove(snapshot.path)
+                        this.reusedParsed = this.reusedParsed + 1
+                        if (shared.hasLambda) this.copiedParses = this.copiedParses + 1
+                        return bootstrapModuleParseForSema(shared)
+                    }
                 }
                 val discovered = this.discoveredParses.get(snapshot.path)
                 this.discoveredParses.remove(snapshot.path)

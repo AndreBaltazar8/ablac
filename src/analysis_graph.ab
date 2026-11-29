@@ -48,8 +48,10 @@ val BOOTSTRAP_ANALYSIS_HELD_PER_SOURCE_BYTE = 120
 val BOOTSTRAP_ANALYSIS_GROWTH_FLOOR = 268435456
 val BOOTSTRAP_ANALYSIS_GROWTH_CEILING = 805306368
 
-/** The collection step for a project of `sourceBytes` of source. */
+/** The collection step for a project of `sourceBytes` of source (ABLA_ANALYSIS_COLLECTION_GROWTH_MB sets it, for measurements). */
 fun bootstrapAnalysisCollectionGrowth(sourceBytes: int): int {
+    val configured = bootstrapAnalysisConfiguredGrowth()
+    if (configured > 0) return configured
     val held = sourceBytes * BOOTSTRAP_ANALYSIS_HELD_PER_SOURCE_BYTE
     if (held < BOOTSTRAP_ANALYSIS_GROWTH_FLOOR) BOOTSTRAP_ANALYSIS_GROWTH_FLOOR
     else if (held > BOOTSTRAP_ANALYSIS_GROWTH_CEILING) BOOTSTRAP_ANALYSIS_GROWTH_CEILING
@@ -774,6 +776,7 @@ fun BootstrapAnalysisService.graphSwapSide(): void {
     if (sideModules != null) bootstrapAnalysisGraphModules = sideModules
     else bootstrapAnalysisGraphModules = bootstrapModuleState()
     bootstrapAnalysisGraphSideModules = modules
+    bootstrapModuleSharedHeld = modules
     val keptGenerations: array<BootstrapAnalysisGraphGeneration> = []
     for (value in this.graphGenerations) keptGenerations.append(value)
     this.graphGenerations.truncate(0)
@@ -830,6 +833,7 @@ fun BootstrapAnalysisService.graphSwapSide(): void {
 fun BootstrapAnalysisService.graphDropSide(): void {
     this.graphSideEntry = ""
     bootstrapAnalysisGraphSideModules = null
+    bootstrapModuleSharedHeld = null
     this.graphSideGenerations.truncate(0)
     this.graphSideInputPaths.truncate(0)
     this.graphSideInputValues.truncate(0)
@@ -1823,7 +1827,9 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             val source = if (module.source !=
                 "") module.source else bootstrapAnalysisGraphModules.acquire(module.path).source
             val full = project.fullModules.has(module.path)
-            val cached = this.graphParsed.get(module.path)
+            // The other entry's (graphSwapSide) when this one has none: a module both reach is parsed and held once.
+            val own = this.graphParsed.get(module.path)
+            val cached = if (own != null) own else this.graphSideParsed.get(module.path)
             // The parser's only effect outside its result is recording the module's source rewrites: the cached ones are put back.
             val entryParsed = if (cached != null && cached.source == source && cached.uri == uri &&
                 cached.full == full && cached.hostSource == module.hostSource) bootstrapAnalysisGraphReuse(cached)
@@ -2349,6 +2355,62 @@ fun BootstrapAnalysisService.graphMissingImports(id: int, params: Json): string 
     }, true)
     if (!validation.get("valid").asBoolean()) return bootstrapAnalysisResponse(id, jsonNull())
     bootstrapAnalysisResponse(id, $json {"offset": insertion.at, "newText": insertion.newText})
+}
+
+fun bootstrapAnalysisHeapStep(var steps: array<Json>, name: string): void {
+    memoryCollect()
+    steps.append($json {"step": name, "live": memoryLiveBytes()})
+}
+
+/** `debug/heap` (ABLA_ANALYSIS_DEBUG_HEAP=1 only): what the service holds, measured by letting each holder go in turn and
+ *  collecting: the live bytes before, the free lists, the census by layout, then after each step the live bytes that remain
+ *  (a value two holders share is counted at the second). It leaves the service empty: the last request of a measurement. */
+fun BootstrapAnalysisService.graphDebugHeap(): Json {
+    val steps: array<Json> = []
+    memoryCollect()
+    val census = memoryCensus()
+    val counts: array<Json> = []
+    val bytes: array<Json> = []
+    for (index in 0 until census.counts.size) {
+        counts.append(jsonInteger(census.counts[index]))
+        bytes.append(jsonInteger(census.bytes[index]))
+    }
+    val start = $json {
+        "live": memoryLiveBytes(), "kept": memoryHeapStat(13), "smallFree": memoryHeapStat(2), "largeFree": memoryHeapStat(3),
+        "counts": counts, "bytes": bytes, "overhead": census.overhead
+    }
+    bootstrapAnalysisHeapStep(steps, "start")
+    bootstrapAnalysisGraphSideModules = null
+    this.graphDropSide()
+    bootstrapAnalysisHeapStep(steps, "side entry")
+    this.graphReferences = Map()
+    bootstrapAnalysisHeapStep(steps, "references")
+    this.graphGenerations.truncate(0)
+    bootstrapAnalysisHeapStep(steps, "generations")
+    this.graphReplayInputs = null
+    bootstrapAnalysisHeapStep(steps, "replay inputs")
+    this.graphQueryIndex = null
+    bootstrapAnalysisHeapStep(steps, "query index")
+    this.graphOutside = Map()
+    bootstrapAnalysisHeapStep(steps, "outside documents")
+    this.graphParsed = Map()
+    bootstrapAnalysisHeapStep(steps, "graphParsed")
+    this.graphLoadKey = null
+    bootstrapAnalysisHeapStep(steps, "load key")
+    for (path in bootstrapAnalysisGraphModules.heldParses.keys()) bootstrapAnalysisGraphModules.heldParses.remove(path)
+    bootstrapAnalysisHeapStep(steps, "held parses")
+    bootstrapAnalysisGraphModules.frontends.truncate(0)
+    bootstrapAnalysisHeapStep(steps, "frontends")
+    bootstrapAnalysisGraphModules.snapshots.truncate(0)
+    bootstrapAnalysisHeapStep(steps, "snapshots")
+    bootstrapAnalysisGraphModules = bootstrapModuleState()
+    bootstrapAnalysisGraphActiveEntry = ""
+    bootstrapAnalysisHeapStep(steps, "module state")
+    this.overlays.truncate(0)
+    bootstrapAnalysisHeapStep(steps, "overlays")
+    bootstrapLexMemoEnd()
+    bootstrapAnalysisHeapStep(steps, "lexer memo")
+    $json {"start": start, "steps": steps}
 }
 
 /** `query/resolve` (analysis-resolve-v1): the symbol an id names, with its documentation, at the current revision. A client
