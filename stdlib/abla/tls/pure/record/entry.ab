@@ -6,6 +6,7 @@
 // AES-128-GCM and AES-256-GCM (abla/crypto/aes) and ChaCha20-Poly1305 (abla/crypto/chacha20poly1305). A state that fails to open a record is finished: the caller
 // closes the connection (a bad record is fatal in TLS 1.3), so the sequence only advances on success.
 
+import "abla/bytes"
 import "abla/crypto"
 import "abla/crypto/aes"
 import "abla/crypto/chacha20poly1305"
@@ -83,22 +84,38 @@ fun tlsAeadKeyLength(aead: int): int =
 
 /** The per-record nonce: the IV with the sequence number (big-endian, left-padded to 12 bytes) xored in. */
 fun tlsRecordNonce(iv: string, sequence: int): string {
-    val bytes: array<int> = []
+    // Written into a byte buffer as it is computed: an array of the bytes, then a string made from it, were a record's most
+    // costly part outside the cipher. The same bytes; no branch on the IV.
+    val bytes = byteBuffer()
     var index = 0
     while (index < iv.size) {
         val shift = (iv.size - 1 - index) * 8
         val sequenceByte = if (shift < 64) (sequence >>> shift) & 255 else 0
-        bytes.append(iv[index] ^ sequenceByte)
+        bytes.appendByteValue(iv[index] ^ sequenceByte)
         index = index + 1
     }
-    cryptoByteString(bytes)
+    bytes.toText()
+}
+
+// `count` zero bytes (a record's padding).
+private fun tlsZeros(count: int): string {
+    val bytes = byteBuffer()
+    for (i in 0 until count) bytes.appendByteValue(0)
+    bytes.toText()
 }
 
 /** A record header: type, legacy version, payload length. */
 class TlsRecordHeader(val ok: bool, val type: int, val version: int, val length: int)
 
-private fun tlsHeaderBytes(type: int, version: int, length: int): string =
-    cryptoByteString([type, (version >> 8) & 255, version & 255, (length >> 8) & 255, length & 255])
+private fun tlsHeaderBytes(type: int, version: int, length: int): string {
+    val bytes = byteBuffer()
+    bytes.appendByteValue(type & 255)
+    bytes.appendByteValue((version >> 8) & 255)
+    bytes.appendByteValue(version & 255)
+    bytes.appendByteValue((length >> 8) & 255)
+    bytes.appendByteValue(length & 255)
+    bytes.toText()
+}
 
 /** A plaintext record (used before the handshake keys exist): a header with the legacy version
  *  (0x0301 on a first ClientHello for compatibility, else 0x0303), then the content as is. */
@@ -138,9 +155,8 @@ fun tlsProtectRecord(var protection: TlsRecordProtection, contentType: int, cont
         return cryptoFailed("tls: record padding out of range")
     }
     if (protection.sequence >= TLS_MAX_SEQUENCE) return cryptoFailed("tls: the record sequence number is exhausted")
-    val zeros: array<int> = []
-    while (zeros.size < padding) zeros.append(0)
-    val inner = content + cryptoByteString([contentType]) + cryptoByteString(zeros)
+    // The content, its type byte, and the padding zeros (none unless asked for).
+    val inner = if (padding == 0) content + byteEncode(contentType & 255) else content + byteEncode(contentType & 255) + tlsZeros(padding)
     val header = tlsHeaderBytes(TLS_APPLICATION_DATA, 771, inner.size + 16)
     val sealed = tlsSeal(protection, tlsRecordNonce(protection.iv, protection.sequence),
         inner, header)
