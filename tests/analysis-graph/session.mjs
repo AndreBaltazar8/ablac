@@ -1999,6 +1999,104 @@ async function outsideHierarchy(mode) {
     }
 }
 
+// query/missingImports answers from the analysis it asks about, after the service typed a document outside the entry's graph
+// too (whatever that document imports). No query is sent while it is typed: one makes the entry load again.
+async function outsideImportFix(mode) {
+    const files = {
+        'main.ab': 'import "./dep.ab"\nimport "./second.ab"\nimport "./lib1.ab"\nimport "./lib2.ab"\nimport "abla/io"\n' +
+            'fun main: int {\n    println("start")\n    missing() + again() + helper() + other()\n}\n',
+        'dep.ab': 'import "abla/io"\nimport "./lib1.ab"\nimport "./lib2.ab"\nfun missing(): int = helper() + other()\n',
+        'second.ab': 'import "./lib1.ab"\nimport "./lib2.ab"\nfun again(): int = other() + helper()\n',
+        'lib1.ab': 'fun helper(): int = 1\n',
+        'lib2.ab': 'fun other(): int = 2\n',
+        'nothing.ab': 'fun lone: int = 1\n',
+        'libs.ab': 'import "./lib1.ab"\nimport "./lib2.ab"\nfun lone: int = helper() + other()\n',
+    };
+    const manifest = 'name = "analysis-fixture"\nentry = "main.ab"\nvisibility = "imports"\n';
+    const open = async (name, typing) => {
+        fs.rmSync(path.join(root, name), { recursive: true, force: true });
+        const p = fixture(name, files, manifest);
+        const s = await start(p, { mode, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TYPING: typing } });
+        const versions = new Map();
+        const put = async (file, text) => {
+            const version = (versions.get(file) ?? 0) + 1;
+            versions.set(file, version);
+            await s.rpc(version === 1 ? 'document/open' : 'document/change', { uri: uri(path.join(p, file)), version, text });
+        };
+        let revision = '';
+        const settle = async () => { await s.analyze(); revision = (await s.analyze()).revision; };
+        const ask = async (file) => (await s.rpc('query/missingImports', { uri: uri(path.join(p, file)), revision })).result;
+        return { p, s, put, settle, ask };
+    };
+    // One document broken at a time: a fix is offered only when it leaves the whole program complete. dep.ab misses two names of
+    // the project's modules (one of them used twice) and one of the standard library; second.ab, two of the project's.
+    const broken = {
+        'dep.ab': 'fun missing(): int {\n    println("here")\n    helper() + helper() + other()\n}\n',
+        'second.ab': 'fun again(): int = other() + helper()\n',
+    };
+    // What a session that never types an outside document answers.
+    const expected = {};
+    for (const file of Object.keys(broken)) {
+        const alone = await open(`outside-imports-${mode}-alone-${file}`, '0');
+        await alone.put(file, broken[file]);
+        await alone.settle();
+        expected[file] = await alone.ask(file);
+        await alone.s.close();
+        assert.ok(expected[file]?.newText.includes('lib1.ab') && expected[file].newText.includes('lib2.ab'), `${file}: ${JSON.stringify(expected)}`);
+    }
+    assert.ok(expected['dep.ab'].newText.includes('abla/io'), JSON.stringify(expected));
+    const cases = [];
+    for (const typing of ['0', '1', '2']) {
+        for (const outsideFirst of [false, true]) {
+            for (const outside of ['nothing.ab', 'libs.ab']) cases.push({ typing, outsideFirst, outside, file: 'dep.ab' });
+        }
+        cases.push({ typing, outsideFirst: false, outside: 'nothing.ab', file: 'second.ab' });
+    }
+    for (const { typing, outsideFirst, outside, file } of cases) {
+        const w = await open(`outside-imports-${mode}-${typing}-${outsideFirst}-${outside}-${file}`, typing);
+        const check = async (label) => assert.deepEqual(await w.ask(file), expected[file],
+            `${label}: ${file} (typing=${typing}, outside first: ${outsideFirst}, ${outside})`);
+        await w.put(file, broken[file]);
+        if (outsideFirst) await w.put(outside, files[outside]);
+        else { await w.settle(); await w.put(outside, files[outside]); }
+        await w.settle();
+        await check('an outside document was typed');
+        // Asked again: the query's own validation loaded another program in between.
+        await check('asked twice');
+        await w.put(outside, `${files[outside]}// held\n`);
+        await w.settle();
+        await check('held, then typed again');
+        await w.s.rpc('document/close', { uri: uri(path.join(w.p, outside)) });
+        await w.settle();
+        await check('closed');
+        await w.put(outside, files[outside]);
+        await w.settle();
+        fs.unlinkSync(path.join(w.p, outside));
+        await w.settle();
+        await check('deleted while open');
+        // An old answer's lines never outlive it: with the imports written there is nothing to add, and a body edit after that
+        // may be replayed or rechecked.
+        const repaired = `${broken[file].slice(0, expected[file].offset)}${expected[file].newText}${broken[file].slice(expected[file].offset)}`;
+        await w.put(file, repaired);
+        await w.settle();
+        assert.equal(await w.ask(file), null, 'repaired');
+        await w.put(file, repaired.replace('other() + helper()', 'helper() + other()').replace('helper() + helper() + other()', 'other() + helper() + helper()'));
+        await w.settle();
+        assert.equal(await w.ask(file), null, 'after a body edit');
+        // Broken again, then a source that stops before typing.
+        await w.put(file, broken[file]);
+        await w.settle();
+        await check('broken again');
+        await w.put(file, `${broken[file]}fun (\n`);
+        await w.settle();
+        assert.equal(await w.ask(file), null, 'a parse error');
+        await w.put(file, broken[file]);
+        await w.settle();
+        await check('parsed again');
+        await w.s.close();
+    }
+}
+
 async function outsideTypes(mode) {
     const name = `outside-types-${mode}`;
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
@@ -2411,7 +2509,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
+const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

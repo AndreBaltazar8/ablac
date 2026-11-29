@@ -1620,6 +1620,8 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     if (!previous.snapshot.get("complete").asBoolean() ||
         previous.snapshot.getString("entry") != entry ||
         previous.snapshot.get("documents").values.size != documents.size) return bootstrapAnalysisRejectReplay("old snapshot")
+    // A replayed answer has none of its own: an old answer with some has errors and is typed again.
+    if (previous.importLines.size != 0) return bootstrapAnalysisRejectReplay("old import lines")
     var changed = -1
     for (index in 0 until documents.size) {
         val document = documents[index].document
@@ -1953,7 +1955,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
                     bootstrapModuleCopyStrings(replayInputs.metadata),
                     replayInputs.syntaxImportUses, bootstrapModuleCopyStrings(before.checkedImportUses))
                 this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(reused.snapshot, this.revision, reused.sets, reused.generated,
-                    prior.hierarchy)
+                    prior.hierarchy, Map())
                 bootstrapAnalysisSampleAllocation("query index")
                 this.graphIndexRevision = this.revision
                 this.graphLoadKey = loadKey
@@ -2001,6 +2003,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     var semanticDiagnostics = ""
     var unusedImports = ""
     var hierarchy: BootstrapAnalysisGraphHierarchy? = null
+    val importLines: Map<string, string> = Map()
     if (analyzed != null) {
         for (declaration in analyzed.parsed.declarations) {
             bootstrapAnalysisGraphDeclarationAliases(declaration, documents, aliases, lookup)
@@ -2058,6 +2061,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
                 document.document.text, document.parsed, set)
             val diagnostics = bootstrapAnalysisGraphDiagnostics(document, project, semanticDiagnostics, unusedImports,
                 if (this.idiomSource(document.document.path, stdlib)) set else null, mappedProvider)
+            bootstrapAnalysisGraphImportLines(importLines, document.document.uri, diagnostics)
             val imports = bootstrapAnalysisGraphImportsOf(project, document.document.path)
             if (this.graphStableIds) {
                 fingerprints.set(document.document.uri,
@@ -2077,6 +2081,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         for (document in documents) {
             if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
             val diagnostics = bootstrapAnalysisGraphDiagnostics(document, project, "")
+            bootstrapAnalysisGraphImportLines(importLines, document.document.uri, diagnostics)
             val imports = bootstrapAnalysisGraphImportsOf(project, document.document.path)
             if (this.graphStableIds) {
                 fingerprints.set(document.document.uri,
@@ -2094,7 +2099,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     )
     bootstrapAnalysisSampleMemory("answer built")
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
-    this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(result, this.revision, sets, generatedFields, hierarchy)
+    this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(result, this.revision, sets, generatedFields, hierarchy, importLines)
     this.graphIndexRevision = this.revision
     this.graphLoadKey = loadKey
     if (this.graphStableIds) this.graphRememberGeneration(BootstrapAnalysisGraphGeneration(
@@ -2304,19 +2309,22 @@ class BootstrapAnalysisGraphQueryIndex(
     val occurrences: Map<string, BootstrapAnalysisOccurrenceSet>,
     // This answer's own (none when its analysis stopped before typing): a query never reads what a later analysis, of this entry
     // or another, made.
-    val hierarchy: BootstrapAnalysisGraphHierarchy?
+    val hierarchy: BootstrapAnalysisGraphHierarchy?,
+    // The import lines query/missingImports needs that no diagnostic carries itself (bootstrapAnalysisGraphImportLines).
+    val importLines: Map<string, string>
 )
 
 fun bootstrapAnalysisGraphQueryIndex(snapshot: Json, revision: int,
     occurrences: Map<string, BootstrapAnalysisOccurrenceSet>,
-    var symbols: Map<string, Json>, hierarchy: BootstrapAnalysisGraphHierarchy?): BootstrapAnalysisGraphQueryIndex {
+    var symbols: Map<string, Json>, hierarchy: BootstrapAnalysisGraphHierarchy?,
+    importLines: Map<string, string>): BootstrapAnalysisGraphQueryIndex {
     val documents: Map<string, Json> = Map()
     for (document in snapshot.get("documents").values) {
         val uri = document.getString("uri")
         documents.set(bootstrapAnalysisGraphPath(uri), document)
         for (symbol in document.get("symbols").values) symbols.set(symbol.getString("id"), symbol)
     }
-    BootstrapAnalysisGraphQueryIndex(revision, snapshot, documents, symbols, occurrences, hierarchy)
+    BootstrapAnalysisGraphQueryIndex(revision, snapshot, documents, symbols, occurrences, hierarchy, importLines)
 }
 
 /** The locations of every occurrence by the declaration it names (built once for a generation). */
@@ -2344,6 +2352,50 @@ fun bootstrapAnalysisGraphBuildReferences(index: BootstrapAnalysisGraphQueryInde
     references
 }
 
+/** The import line a diagnostic carries: its one import fix, else, for E_NAME_NOT_IMPORTED, its `add:` help; "" when neither. */
+fun bootstrapAnalysisGraphCarriedImport(diagnostic: Json): string {
+    var line = ""
+    val fixes = diagnostic.get("fixes").values
+    if (fixes.size == 1 && fixes[0].getString("kind") == "import") {
+        val edits = fixes[0].get("edits").values
+        if (edits.size == 1) line = edits[0].getString("newText").trim()
+    }
+    if (line == "" && diagnostic.getString("code") == "E_NAME_NOT_IMPORTED") {
+        for (help in diagnostic.get("help").values) {
+            val sample = help.asString()
+            if (sample.startsWith("add: import \"")) line = sample.slice(5, sample.size)
+        }
+    }
+    line
+}
+
+/** The module an E_NAME_NOT_IMPORTED message says declares the name, "" when it doesn't say. */
+fun bootstrapAnalysisGraphNotImportedFrom(message: string): string {
+    val from = "` is declared in "
+    val to = ", which this module doesn't import"
+    val start = message.indexOf(from)
+    if (start >= 0 && message.endsWith(to)) message.slice(start + from.size, message.size - to.size) else ""
+}
+
+fun bootstrapAnalysisGraphImportLineKey(path: string, declaring: string): string = "$path\t$declaring"
+
+/** Adds to `lines` the import line of each of a document's E_NAME_NOT_IMPORTED diagnostics that carries none (the strict-import
+ *  scan's: its help comes before the source location). Made while the load that found them is the latest: the visibility table
+ *  bootstrapStrictImportLine reads is that load's, and the next load of any entry replaces it. */
+fun bootstrapAnalysisGraphImportLines(var lines: Map<string, string>, uri: string, diagnostics: Json): void {
+    // Decoded once for the document, and only when it needs a line: every keystroke makes these.
+    var path = ""
+    for (diagnostic in diagnostics.values) {
+        if (diagnostic.getString("code") != "E_NAME_NOT_IMPORTED" || bootstrapAnalysisGraphCarriedImport(diagnostic) != "") continue
+        val declaring = bootstrapAnalysisGraphNotImportedFrom(diagnostic.getString("message"))
+        if (declaring == "") continue
+        if (path == "") path = bootstrapAnalysisGraphPath(uri)
+        val key = bootstrapAnalysisGraphImportLineKey(path, declaring)
+        if (!lines.has(key)) lines.set(key, bootstrapStrictImportLine(path, declaring))
+    }
+    return
+}
+
 fun BootstrapAnalysisService.graphMissingImports(id: int, params: Json): string {
     val uri = params.getString("uri")
     if (!bootstrapAnalysisGraphUriValid(uri)) return bootstrapAnalysisError(id, "invalid_params",
@@ -2363,27 +2415,10 @@ fun BootstrapAnalysisService.graphMissingImports(id: int, params: Json): string 
         if (bootstrapAnalysisBudgetExpired()) return bootstrapAnalysisError(id, "analysis_incomplete", "request time budget exceeded")
         val code = diagnostic.getString("code")
         if (code != "E_NAME_NOT_IMPORTED" && code != "E_SEMANTIC") continue
-        val fixes = diagnostic.get("fixes").values
-        var line = ""
-        if (fixes.size == 1 && fixes[0].getString("kind") == "import") {
-            val edits = fixes[0].get("edits").values
-            if (edits.size == 1) line = edits[0].getString("newText").trim()
-        }
+        var line = bootstrapAnalysisGraphCarriedImport(diagnostic)
         if (line == "" && code == "E_NAME_NOT_IMPORTED") {
-            for (help in diagnostic.get("help").values) {
-                val sample = help.asString()
-                if (sample.startsWith("add: import \"")) line = sample.slice(5, sample.size)
-            }
-            // The strict-import scan emits its help before the source
-            // location. Recover the same spelling from its declaring module.
-            val message = diagnostic.getString("message")
-            val from = "` is declared in "
-            val to = ", which this module doesn't import"
-            val start = message.indexOf(from)
-            if (line == "" && start >= 0 && message.endsWith(to)) {
-                val declaring = message.slice(start + from.size, message.size - to.size)
-                line = bootstrapStrictImportLine(bootstrapAnalysisGraphPath(uri), declaring)
-            }
+            val declaring = bootstrapAnalysisGraphNotImportedFrom(diagnostic.getString("message"))
+            if (declaring != "") line = index.importLines.get(bootstrapAnalysisGraphImportLineKey(bootstrapAnalysisGraphPath(uri), declaring)) ?? ""
         }
         // An unambiguous stdlib import can be attached to E_SEMANTIC.
         // A name without an import choice must remain an explicit fix.
@@ -2638,7 +2673,7 @@ fun BootstrapAnalysisService.graphHeldOutsideEdits(entry: string): Json? {
     val restamped = bootstrapAnalysisGraphRestamped(held.snapshot, this.revision)
     val previous = "${held.revision}"
     this.graphQueryIndex = BootstrapAnalysisGraphQueryIndex(this.revision, restamped, held.documents, held.symbols,
-        held.occurrences, held.hierarchy)
+        held.occurrences, held.hierarchy, held.importLines)
     this.graphIndexRevision = this.revision
     if (this.graphStableIds) {
         for (generation in this.graphGenerations) {
