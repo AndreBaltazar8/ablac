@@ -951,6 +951,33 @@ fun bootstrapLlvmRuntimeBridgeUsed(
     used
 }
 
+// Set for the release runtime's producer (ABLA_RELEASE_RUNTIME_PRODUCE): bootstrapLlvmBridgeValuesByPointer.
+var bootstrapLlvmAttributesReachAll: bool = false
+
+// An external function that stores the address of every local function definition, so a call-graph pass visits each
+// of them; the caller deletes it again. (Instructions, not a constant array: a constant stays a use of each function
+// after its global is deleted, and the bridges would no longer be only called.)
+fun bootstrapLlvmReachAllDefinitions(backend: BootstrapLlvmBackend): i64* {
+    val definitions: array<i64*> = []
+    var function = LLVMGetFirstFunction(backend.module)
+    while (!pointerIsNull(function)) {
+        if (LLVMIsDeclaration(function) == i32(0) && LLVMGetLinkage(function) == llvmInternalLinkage()) {
+            definitions.append(function)
+        }
+        function = LLVMGetNextFunction(function)
+    }
+    if (definitions.size == 0) return nativeNullPointer()
+    val type = LLVMFunctionType(backend.voidType, nativeNullPointer(), i32(0), i32(0))
+    val reach = LLVMAddFunction(backend.module, "abla.attributes.reach", type)
+    val builder = LLVMCreateBuilderInContext(backend.context)
+    LLVMPositionBuilderAtEnd(builder, LLVMAppendBasicBlockInContext(backend.context, reach, "entry"))
+    val slot = LLVMBuildAlloca(builder, backend.pointerType, "slot")
+    for (definition in definitions) LLVMBuildStore(builder, definition, slot)
+    LLVMBuildRetVoid(builder)
+    LLVMDisposeBuilder(builder)
+    reach
+}
+
 // A self-hosted runtime bridge forwards its value arguments to a direct
 // function. When LLVM finds every value parameter of the bridge read-only
 // (function-attrs follows the forwarding calls; an `own` parameter the callee
@@ -958,13 +985,19 @@ fun bootstrapLlvmRuntimeBridgeUsed(
 // each. Only a bridge whose every use is a direct call changes, since caller
 // and callee must agree on byval (on native targets it changes how the
 // argument is passed).
+// function-attrs visits only the functions something reaches, so a bridge the program never calls keeps its byval
+// copies. The release runtime's producer (bootstrapLlvmAttributesReachAll) reaches every local definition for the
+// pass, so its bridges take the form they have in a program that calls them (src/release_runtime.ab compares them).
 fun bootstrapLlvmBridgeValuesByPointer(
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram
 ): void {
+    var reach = nativeNullPointer()
+    if (bootstrapLlvmAttributesReachAll) reach = bootstrapLlvmReachAllDefinitions(backend)
     val options = LLVMCreatePassBuilderOptions()
     val error = LLVMRunPasses(backend.module, "cgscc(function-attrs)", nativeNullPointer(), options)
     LLVMDisposePassBuilderOptions(options)
+    if (!pointerIsNull(reach)) LLVMDeleteFunction(reach)
     if (!pointerIsNull(error)) {
         LLVMConsumeError(error)
         return

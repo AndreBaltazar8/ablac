@@ -136,9 +136,42 @@ Not chosen:
   54% slower). It also leaves the 91 reached runtime functions to be optimized in every build (their share of the 92%
 is to measure in the hold).
 
-## Next
+## Status: built behind `ABLA_RELEASE_RUNTIME_OBJECT=1`, off by default
 
-1. One combined hold (slot 4): a master stage 2, then the table above (hello and JSON,
-   release and `--fast`) and the `opt`/`llc` split on its modules, so the bar is checked against what v0.2.80 ships.
-2. If it still clears 10% of a release hello: build the object and `inline.bc` behind `ABLA_RELEASE_RUNTIME_OBJECT` (off, then on), check
-   the eight benchmarks, the server, the reproducibility of the executable with and without the cache, and the suite.
+`src/release_runtime.ab` and `bootstrapReleaseRuntimePlan` (`src/toolchain.ab`), checked by
+`tools/test-release-runtime.sh` (hello: 437 functions taken from the object, the same output and the same executable,
+each runtime variable defined once). Rules found while building it, beyond the design above:
+
+- **The producer prints a line.** With an empty `main`, LLVM infers none of the runtime's parameter and memory
+  attributes that function-attrs gives a program that prints, so most digests would differ.
+- **The producer's attribute pass reaches every local function.** `cgscc(function-attrs)` visits only functions
+  reachable from an entry, so `bootstrapLlvmBridgeValuesByPointer` left `byval` on the bridges hello never calls, and
+  their digests differed from programs that do call them. The producer adds a temporary function that stores the
+  address of every local definition, runs the pass, and deletes it (stores, not a constant array: a constant stays a use
+  of each function after its global is deleted).
+- **Constants only read are shared**; others stay in the program (one definition per runtime variable).
+- **A function called once is exported marked `alwaysinline`.** Kept local (in the program's module) it costs about a
+  third of the compile saving; exported plain it loses the last-call bonus (binary-trees +5.4% instructions per run).
+  Marked, the object folds it into its caller as before, and the program's `available_externally` copy drops the mark.
+- **Where it applies**: release executables on x86-64 Linux with no native libraries, OpenSSL, platform runtime imports
+  or collector region. The compiler's own build links LLVM, so it never takes from the object: the self-build is the
+  same with the flag on and off (byte-identical stage 2, 109.8 s against 110.1 s).
+
+Measured (stage 1 of the branch, pinned to one core, instructions; outputs identical on every arm):
+
+| Program | Compile, off | Compile, on | Change | Stripped size, off → on | Run, off → on |
+|---|---:|---:|---:|---:|---:|
+| hello | 4,537–4,620M | 3,084–3,167M | −32% | 54,200 → 58,264 B | — |
+| JSON | 13,310–13,357M | 12,198–12,232M | −8% | 134,392 → 146,928 B | noise (3,065–3,531M) |
+| binary-trees 18 | 6,216–6,661M | 5,553–5,629M | −15% | 57,032 → 73,344 B | 15,724M → 15,750M |
+| regex-redux | | | | | 556M → 556M, 48 ms both |
+
+The bench suite (`tools/bench-languages/run`, five samples, on a loaded machine) has run time within noise on
+binary-trees, fannkuch, n-body, spectral-norm, mandelbrot, fasta and JSON (wall /C 2.064 → 2.066, 1.318 → 1.319,
+1.142 → 1.138, 1.027 → 1.027, 1.003 → 0.997, 1.289 → 1.251, 1.125 → 1.105). Its cold builds clear the cache before
+every compile, so with the flag on each one also pays the producer (about twice the compile time): the saving is for
+builds after the first per compiler and cache, or a toolchain that ships the object. Size grows mostly by one function
+of about 9 KB present twice (the program's copy and the object's).
+
+Left: default on in a commit of its own (with the server's per-request instructions, and the producer's cost on a cold
+cache weighed or the object shipped in the toolchain), then the size duplicates.

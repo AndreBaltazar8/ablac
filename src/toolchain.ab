@@ -42,6 +42,7 @@ import "abla/unsafe/memory/raw"
 import "backend/llvm/debug.ab"
 import "backend/llvm/bindings.ab"
 import "codegen_units.ab"
+import "release_runtime.ab"
 import "wasm_panic.ab"
 import "abla/process/exit"
 import "sema.ab"
@@ -3288,6 +3289,9 @@ trusted fun bootstrapOptimizeHeldWholeProgram(
     val module = bootstrapLlvmHeldModule
     var status = if (pointerIsNull(module)) 165 else 0
     if (status == 0 && llvmInitializeNativeTarget() != 0) status = 166
+    // A release runtime producer's directory (bootstrapReleaseRuntimePlan), and the record it makes.
+    val producing = linuxEnvironment("ABLA_RELEASE_RUNTIME_PRODUCE").value
+    var produced = ""
     val visible: Map<string, bool> = Map()
     for (symbol in bootstrapNativeAbiExportSymbols(abiManifest)) visible.set(symbol, true)
     visible.set("main", true)
@@ -3347,6 +3351,20 @@ trusted fun bootstrapOptimizeHeldWholeProgram(
             if (collector.seed) status = bootstrapSeedReleaseCollector(collector, module, passes, machine, options)
             else collector.used = bootstrapReleaseCollectorHook(module, collector.directory, 0, passes, machine, options) == 1
         }
+        // The prebuilt release runtime: the producer exports what it records; a program takes what matches.
+        if (status == 0 && producing != "") {
+            val header = bootstrapReleaseRuntimeHeader(llvmTriple)
+            produced = if (header == "") "" else bootstrapReleaseRuntimeProduceBefore(module, header, visible)
+        } else if (status == 0 && bootstrapReleaseRuntimeDirectory != "" && !collector.used) {
+            val directory = Path(bootstrapReleaseRuntimeDirectory)
+            val taken = bootstrapReleaseRuntimeApply(module,
+                bootstrapReleaseCollectorFile(directory.child("record"), 16777216),
+                bootstrapReleaseRuntimeHeader(llvmTriple), directory.child("inline.bc").text)
+            if (taken > 0) {
+                bootstrapReleaseRuntimeLinkObject = directory.child("runtime.o").text
+                bootstrapFrontendTraceMemory("release-runtime.hit:$taken")
+            }
+        }
         if (status == 0) status = llvmConsumeError(LLVMRunPasses(module, passes, machine, options), 167)
         // (A pipeline LLVM can't parse fails before any pass runs.)
         if (status == 0 && LLVMGetNamedMetadataNumOperands(
@@ -3364,7 +3382,13 @@ trusted fun bootstrapOptimizeHeldWholeProgram(
     }
     // --backtrace: the table of the functions the optimizer left (debug.ab).
     if (status == 0) bootstrapLlvmDefineBacktraceTable(module, bootstrapLlvmHeldContext)
-    val parts = if (status == 0 &&
+    // The producer: the optimized bodies as inline.bc, then the object without the producer program's `main`.
+    if (status == 0 && produced != "") {
+        if (LLVMWriteBitcodeToFile(module, Path(producing).child("inline.bc").text) != 0) produced = ""
+        val main = LLVMGetNamedFunction(module, "main")
+        if (!pointerIsNull(main) && LLVMIsDeclaration(main) == i32(0)) bootstrapCodegenDeclareFunction(module, main)
+    }
+    val parts = if (status == 0 && produced == "" &&
         bootstrapCodegenModuleSize(module) >= BOOTSTRAP_RELEASE_PARTS_MINIMUM) {
         BOOTSTRAP_RELEASE_PARTS
     } else 1
@@ -3382,6 +3406,12 @@ trusted fun bootstrapOptimizeHeldWholeProgram(
     if (status == 0) {
         status = if (parts > 1) bootstrapEmitReleaseParts(optimizedPath, parts, objectPath)
             else bootstrapEmitWholeProgramObject(optimizedPath, objectPath)
+    }
+    // (The record last: bootstrapReleaseRuntimeComplete reads a directory with a record as finished. The empty
+    // program's own link then fails, without `main`: its object is the producer's output, not a program.)
+    if (status == 0 && produced != "" &&
+        bootstrapCopyNativeObject(objectPath, Path(producing).child("runtime.o").text) == 0) {
+        Path(producing).child("record").writeText(produced)
     }
     status
 }
@@ -4766,6 +4796,66 @@ private fun bootstrapReleaseCollectorPlan(
     BootstrapReleaseCollector(path.text, bootstrapFastRuntimeDigest(recorded))
 }
 
+// ---- The prebuilt release runtime (docs/design/precompiled-release-runtime.md, src/release_runtime.ab) ----
+// A release executable on x86-64 Linux takes from a runtime object, optimized once, every runtime function its module
+// has unchanged; ABLA_RELEASE_RUNTIME_OBJECT=1 turns it on (off by default until the benchmarks say otherwise). The
+// object, its inline.bc and its record are made by a child of this compiler (ABLA_RELEASE_RUNTIME_PRODUCE) that builds
+// a program that prints a line, and kept in the cache under a key of this compiler's image and LLVM: an object of another compiler
+// is never used, and what it holds is checked function by function against the program's own module.
+
+/** The record directory this build takes runtime functions from ("" none), set when the build is planned. */
+var bootstrapReleaseRuntimeDirectory = ""
+/** The object this build links ("" none), set when the module took something from it. */
+var bootstrapReleaseRuntimeLinkObject = ""
+
+/** The record's first line for this compiler: the header and the key, so another compiler's record never matches. */
+trusted fun bootstrapReleaseRuntimeHeader(target: string): string {
+    val image = bootstrapDiscoveryImageIdentity()
+    if (image == "") return ""
+    val key = bootstrapFastRuntimeDigest("abla-release-runtime-v1\n$image\n$target\n${llvmLibraryVersion()}")
+    "$BOOTSTRAP_RELEASE_RUNTIME_HEADER $key"
+}
+
+/** The record directory for a build (bootstrapReleaseRuntimeDirectory), made by a producer child when the cache has
+ *  none; "" when the build is not one that takes from it or no object can be made. */
+private fun bootstrapReleaseRuntimePlan(target: BootstrapTargetDescriptor, artifact: string, profile: string): string {
+    if (linuxEnvironment("ABLA_RELEASE_RUNTIME_OBJECT").value != "1" || artifact != "executable" ||
+        profile != "inprocess-o2" || !target.hosted || target.libcFree ||
+        !bootstrapLlvmTargetIsX8664Linux(target.llvmTriple) || ablaHostIsMacOS() ||
+        bootstrapLlvmDebugInfo || bootstrapKeepLlvmText() || bootstrapLlvmOutOfProcess() || bootstrapLlvmValgrind ||
+        linuxEnvironment("ABLA_RELEASE_RUNTIME_PRODUCE").value != "") return ""
+    val header = bootstrapReleaseRuntimeHeader(target.llvmTriple)
+    if (header == "") return ""
+    val directory = Path(bootstrapCacheDirectory()).child("release-runtime-v1").child(header.slice(header.lastIndexOf(" ") + 1, header.size))
+    if (bootstrapReleaseRuntimeComplete(directory, header)) return directory.text
+    // The producer writes into a directory of its own, renamed into place once complete (a concurrent build's
+    // producer may get there first: then its directory is the one kept).
+    val scratch = Path("${directory.text}.${linuxProcessId()}")
+    scratch.removeTree()
+    // (A program that prints a line, not an empty one: with an empty main, LLVM infers none of the runtime's parameter
+    // and memory attributes the frontend's function-attrs gives a program that prints, so most digests would differ.)
+    val source = "import \"abla/io\"\n\nfun main {\n    println(\"\")\n}\n"
+    if (!scratch.createDirectories() || !scratch.child("producer.ab").writeText(source)) return ""
+    bootstrapFrontendTraceMemory("release-runtime.produce")
+    linuxCommand("/proc/self/exe").argument("build").argument(scratch.child("producer.ab").text)
+        .argument("-o").argument(scratch.child("empty").text).argument("--no-cache")
+        .environment("ABLA_RELEASE_RUNTIME_PRODUCE", scratch.text).environment("ABLA_RELEASE_RUNTIME_OBJECT", "0")
+        .output(scratch.child("log").text).errors(scratch.child("log").text).run()
+    if (bootstrapReleaseRuntimeComplete(scratch, header) && !bootstrapReleaseRuntimeComplete(directory, header)) {
+        directory.removeTree()
+        scratch.moveTo(directory)
+    }
+    scratch.removeTree()
+    if (bootstrapReleaseRuntimeComplete(directory, header)) directory.text else ""
+}
+
+/** Whether `directory` holds a producer's three files and its record is this compiler's (the record is written last). */
+private fun bootstrapReleaseRuntimeComplete(directory: Path, header: string): bool {
+    if (!directory.child("runtime.o").info().isFile() || !directory.child("inline.bc").info().isFile()) return false
+    val record = bootstrapReleaseCollectorFile(directory.child("record"), 16777216)
+    record.startsWith("$header\n")
+}
+
 private trusted fun bootstrapSeedReleaseCollector(
     collector: BootstrapReleaseCollector, module: i64*, passes: string, machine: i64*, options: i64*
 ): int {
@@ -5322,6 +5412,10 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     var collector = if (!importsRuntimePlatform && !linkOpenSsl && nativeLibraries.size == 0)
         bootstrapReleaseCollectorPlan(target, artifact, cacheProfile, orderedSnapshots)
         else BootstrapReleaseCollector()
+    // (Not beside the collector: where both would apply, the collector's split is the one made.)
+    bootstrapReleaseRuntimeLinkObject = ""
+    bootstrapReleaseRuntimeDirectory = if (collector.directory == "" && !importsRuntimePlatform && !linkOpenSsl &&
+        nativeLibraries.size == 0) bootstrapReleaseRuntimePlan(target, artifact, cacheProfile) else ""
     val paths = bootstrapModulePaths(graph)
     val llvmPath = "$outputPath.ll"
     val sidecarPath = "$outputPath.o"
@@ -5377,8 +5471,11 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         "\nabla-debug-directory:${currentDirectory().text}" else ""
     val runtimeIdentity = if (fastRuntime.key == "") "" else "\nabla-fast-runtime:${fastRuntime.key}"
     val collectorIdentity = if (collector.identity == "") "" else "\nabla-release-collector:${collector.identity}"
+    // (The record directory is named by its key: bootstrapReleaseRuntimePlan.)
+    val releaseRuntimeIdentity = if (bootstrapReleaseRuntimeDirectory == "") ""
+        else "\nabla-release-runtime:${Path(bootstrapReleaseRuntimeDirectory).name()}"
     val sourceIdentity =
-        "$graphIdentity$runtimeIdentity$collectorIdentity\nabla-manifest:${manifest.size}\n$manifest\nabla-target:$targetIdentity\nabla-artifact:$artifact\nabla-debug:$bootstrapLlvmDebugInfo$debugDirectory\nabla-backtrace:$bootstrapLlvmBacktrace${if (bootstrapLlvmWasmNames) "\nabla-wasm-names:true" else ""}\nabla-prune:$bootstrapLlvmPruneRuntime\nabla-background-free-default:$bootstrapLlvmBackgroundFreeDefault${if (bootstrapLlvmValgrind) "\nabla-valgrind:true" else ""}\nabla-compile-eval:${bootstrapCtCacheIdentity()}\nabla-warn-unused-imports:${bootstrapUnusedImportsWanted()}"
+        "$graphIdentity$runtimeIdentity$collectorIdentity$releaseRuntimeIdentity\nabla-manifest:${manifest.size}\n$manifest\nabla-target:$targetIdentity\nabla-artifact:$artifact\nabla-debug:$bootstrapLlvmDebugInfo$debugDirectory\nabla-backtrace:$bootstrapLlvmBacktrace${if (bootstrapLlvmWasmNames) "\nabla-wasm-names:true" else ""}\nabla-prune:$bootstrapLlvmPruneRuntime\nabla-background-free-default:$bootstrapLlvmBackgroundFreeDefault${if (bootstrapLlvmValgrind) "\nabla-valgrind:true" else ""}\nabla-compile-eval:${bootstrapCtCacheIdentity()}\nabla-warn-unused-imports:${bootstrapUnusedImportsWanted()}"
     // Release hosted executables may keep their ordinary relocatable sidecar
     // (on request), but the executable itself is optimized across the
     // generated program and runtime boundary. LLVM-backed compiler programs
@@ -5591,6 +5688,9 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         if ((!compiledInfo.isFile() || compiledInfo.size <= 0) &&
             collector.directory != "" && !collector.seed) {
             compiledInfo = Path("$compiled.release-collector.o").info()
+        }
+        if ((!compiledInfo.isFile() || compiledInfo.size <= 0) && bootstrapReleaseRuntimeDirectory != "") {
+            compiledInfo = Path("$compiled.release-runtime.o").info()
         }
         if (!compiledInfo.isFile() || compiledInfo.size <= 0) cached = false
     }
@@ -6284,6 +6384,13 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 bootstrapCopyNativeObject(collectorCache, ltoObjectPath) == 0
             ltoReused = collector.used
         }
+        // A module that took from the prebuilt release runtime links its object: so named in the cache too.
+        if (!ltoReused && bootstrapReleaseRuntimeDirectory != "") {
+            val runtimeInfo = Path("$ltoCache.release-runtime.o").info()
+            ltoReused = runtimeInfo.isFile() && runtimeInfo.size > 0 &&
+                bootstrapCopyNativeObject("$ltoCache.release-runtime.o", ltoObjectPath) == 0
+            if (ltoReused) bootstrapReleaseRuntimeLinkObject = Path(bootstrapReleaseRuntimeDirectory).child("runtime.o").text
+        }
         if (!ltoReused) {
             val ltoCacheInfo = Path(ltoCache).info()
             ltoReused = ltoCacheInfo.isFile() && ltoCacheInfo.size > 0 &&
@@ -6298,7 +6405,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             target.llvmTriple, ltoPreparedPath, ltoObjectPath, abiManifest, collector, !hostImports
         ) else bootstrapOptimizeWholeProgram(llvmPath, ltoPreparedPath, ltoObjectPath, abiManifest)
         if (status == 0 && ltoCache != "" && Path(cacheDirectory).createDirectories()) {
-            bootstrapPublishCacheFile(ltoObjectPath, if (collector.used) collectorCache else ltoCache)
+            bootstrapPublishCacheFile(ltoObjectPath, if (collector.used) collectorCache
+                else if (bootstrapReleaseRuntimeLinkObject != "") "$ltoCache.release-runtime.o" else ltoCache)
         }
     }
     if (status == 0 && collector.used) bootstrapFrontendTraceMemory("release-collector.hit")
@@ -6520,6 +6628,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             else link.argument(linkedObject)
             if (fastRuntime.objectPath != "") link.argument(fastRuntime.objectPath)
             if (collector.used) link.argument("${collector.directory}/collector.o")
+            if (bootstrapReleaseRuntimeLinkObject != "") link.argument(bootstrapReleaseRuntimeLinkObject)
             if (macTarget) link.argument(hostPath)
             if (staticLlvm) {
                 // LLVM's static archives (the three targets the compiler initialises and the core), libstdc++, libz and libgcc, after the

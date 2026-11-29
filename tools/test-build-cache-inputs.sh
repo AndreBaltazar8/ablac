@@ -178,6 +178,7 @@ test_case() {
         inprocess-link) after_env=(ABLA_LINK_INPROCESS=0) ;;
         bundled-codegen) after_env=(ABLA_CODEGEN_INPROCESS=0) ;;
         collector) before_flags=(); after_flags=(); after_env=(ABLA_RELEASE_COLLECTOR_OBJECT=0) ;;
+        release-runtime) before_flags=(); after_flags=(); after_env=(ABLA_RELEASE_RUNTIME_OBJECT=1) ;;
         wasm-units|wasm-minimum|wasm-text|wasm-out-of-process|wasm-names|wasm-names-env|wasm-stack|wasm-imports|inline-threshold|cross-tools)
             before_flags+=(--target wasm32-wasi)
             after_flags+=(--target wasm32-wasi)

@@ -1,0 +1,431 @@
+// The prebuilt release runtime (docs/design/precompiled-release-runtime.md), its LLVM side: a release build's module
+// holds the whole runtime, and almost all of it is the same in every program, so a producer optimizes it once
+// (runtime.o, and inline.bc of the same optimized bodies) and records a digest of each of its definitions as they
+// were before optimization. A program then takes from the object every function whose digest matches and whose
+// local references all match too (they were optimized together): its body becomes a declaration, an
+// `available_externally` copy from inline.bc lets the inliner see the same optimized body, and everything else stays
+// in the program's module, optimized there as before. toolchain.ab decides when, keys the object and links it.
+import "abla/bytes"
+import "abla/llvm/orc"
+import "abla/text"
+import "abla/sys/linux/fs"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "backend/llvm/bindings.ab"
+import "backend/llvm/debug.ab"
+import "codegen_units.ab"
+import "module.ab"
+
+private noescape extern:"c" fun LLVMIsAFunction(value: i64*): i64*
+private noescape extern:"c" fun LLVMIsALoadInst(value: i64*): i64*
+private noescape extern:"c" fun LLVMParseBitcodeInContext2(context: i64*, buffer: i64*, module: i64*): i32
+
+// (LLVMLinkage: 0 external, 1 available_externally.)
+
+/** The record's first line: what wrote it and for which compiler (toolchain.ab's key). */
+val BOOTSTRAP_RELEASE_RUNTIME_HEADER = "ABLA-RELEASE-RUNTIME-1"
+
+/** Each definition's text in `module`'s printed form, by name: a function's `define` to its closing brace, with the
+ *  `; Function Attrs:` line above it, and a global variable's line. The module is printed once: printing each value on
+ *  its own numbers the whole module again for each. */
+trusted fun bootstrapReleaseRuntimeTexts(module: i64*): Map<string, string> {
+    val printed = LLVMPrintModuleToString(module)
+    val text = nativeCString(printed)
+    LLVMDisposeMessage(printed)
+    val texts: Map<string, string> = Map()
+    var at = 0
+    var attributes = -1
+    while (at < text.size) {
+        var end = text.indexOf("\n", at)
+        if (end < 0) end = text.size
+        if (bootstrapReleaseRuntimeAt(text, at, "; Function Attrs:")) attributes = at
+        else if (bootstrapReleaseRuntimeAt(text, at, "define ")) {
+            val name = bootstrapReleaseRuntimeDefinedName(text, at, end)
+            var close = text.indexOf("\n}\n", end)
+            close = if (close < 0) text.size else close + 2
+            if (name != "") texts.set(name, text.slice(if (attributes >= 0) attributes else at, close))
+            attributes = -1
+            end = close
+        } else {
+            if (bootstrapReleaseRuntimeAt(text, at, "@")) {
+                val name = bootstrapReleaseRuntimeDefinedName(text, at, end)
+                if (name != "") texts.set(name, text.slice(at, end))
+            }
+            if (end > at) attributes = -1
+        }
+        at = end + 1
+    }
+    texts
+}
+
+/** The name the line `text[at until end]` defines: the first `@name` (or `@"name"`) on it, "" when there is none. */
+fun bootstrapReleaseRuntimeDefinedName(text: string, at: int, end: int): string {
+    val sign = text.indexOf("@", at)
+    if (sign < 0 || sign >= end) return ""
+    if (sign + 1 < end && text[sign + 1] == 34) {
+        val quote = text.indexOf("\"", sign + 2)
+        return if (quote < 0 || quote >= end) "" else text.slice(sign + 2, quote)
+    }
+    var stop = sign + 1
+    while (stop < end && bootstrapReleaseRuntimeNameByte(text[stop])) stop = stop + 1
+    text.slice(sign + 1, stop)
+}
+
+/** A digest of one definition's text (bootstrapReleaseRuntimeTexts): its signature and attributes, its body or
+ *  initializer, without the module's own numbering of attribute groups and metadata (` #12`, `!7`), which another
+ *  module numbers differently. The references it makes, `@name` tokens, are appended to `references`. */
+fun bootstrapReleaseRuntimeDigest(text: string, var references: array<string>): string {
+    val normal = byteBuffer()
+    var at = 0
+    var copied = 0
+    while (at < text.size) {
+        val byte = text[at]
+        if ((byte == 35 || byte == 33) && at + 1 < text.size && text[at + 1] >= 48 && text[at + 1] <= 57) {
+            // `#12` (an attribute group) or `!7` (metadata): the number is the module's.
+            normal.appendText(text.slice(copied, at + 1))
+            at = at + 1
+            while (at < text.size && text[at] >= 48 && text[at] <= 57) at = at + 1
+            copied = at
+            continue
+        }
+        if (byte == 64 && at + 1 < text.size) {
+            // `@name` or `@"name"`: a global this definition refers to (its own name, the first, included).
+            var end = at + 1
+            if (text[end] == 34) {
+                end = end + 1
+                while (end < text.size && text[end] != 34) end = end + 1
+                if (end < text.size) references.append(text.slice(at + 2, end))
+            } else {
+                while (end < text.size && bootstrapReleaseRuntimeNameByte(text[end])) end = end + 1
+                if (end > at + 1) references.append(text.slice(at + 1, end))
+            }
+            at = end
+            continue
+        }
+        at = at + 1
+    }
+    normal.appendText(text.slice(copied, text.size))
+    val whole = normal.toText()
+    "${bootstrapCodegenHex(bootstrapCodegenTextHash(whole, 3))}${bootstrapCodegenHex(bootstrapCodegenTextHash(whole, 5))}"
+}
+
+/** Whether `byte` continues an unquoted LLVM name (letters, digits, `.`, `_`, `$`, `-`). */
+fun bootstrapReleaseRuntimeNameByte(byte: int): bool =
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) ||
+        byte == 46 || byte == 95 || byte == 36 || byte == 45
+
+/** Whether `value`, a definition, has local linkage (internal or private): only those can differ from the object's. */
+trusted fun bootstrapReleaseRuntimeLocal(value: i64*): bool {
+    val linkage = LLVMGetLinkage(value)
+    linkage == llvmInternalLinkage() || linkage == i32(9)
+}
+
+/** The definitions of `module` (functions, then global variables), each once, by name; LLVM's own are left out. */
+trusted fun bootstrapReleaseRuntimeDefinitions(module: i64*): Map<string, int> {
+    val found: Map<string, int> = Map()
+    var function = LLVMGetFirstFunction(module)
+    while (!pointerIsNull(function)) {
+        val name = bootstrapLlvmDebugValueName(function)
+        if (LLVMIsDeclaration(function) == i32(0) && name != "" && !bootstrapCodegenLlvmName(name)) {
+            found.set(name, nativePointerAddress(function))
+        }
+        function = LLVMGetNextFunction(function)
+    }
+    var global = LLVMGetFirstGlobal(module)
+    while (!pointerIsNull(global)) {
+        val name = bootstrapLlvmDebugValueName(global)
+        if (LLVMIsDeclaration(global) == i32(0) && name != "" && !bootstrapCodegenLlvmName(name)) {
+            found.set(name, nativePointerAddress(global))
+        }
+        global = LLVMGetNextGlobal(global)
+    }
+    found
+}
+
+/** Turns the global variable `global` into a declaration of the same name, external and hidden: the object defines it. */
+trusted fun bootstrapReleaseRuntimeDeclareGlobal(global: i64*): void {
+    LLVMSetInitializer(global, nativeNullPointer())
+    LLVMSetLinkage(global, i32(0))
+    LLVMSetVisibility(global, llvmHiddenVisibility())
+    return
+}
+
+/** Turns the function `function` into a declaration of the same name, external and hidden. */
+trusted fun bootstrapReleaseRuntimeDeclareFunction(module: i64*, function: i64*): void {
+    val name = bootstrapLlvmDebugValueName(function)
+    bootstrapCodegenDeclareFunction(module, function)
+    val declaration = LLVMGetNamedFunction(module, name)
+    if (!pointerIsNull(declaration)) LLVMSetVisibility(declaration, llvmHiddenVisibility())
+    return
+}
+
+/** Whether `function`, a local function definition, has one use and it is a call of it: the inliner folds such a
+ *  function into its caller and drops it (a large bonus for the last call of a local function), which an exported one
+ *  loses; the producer marks it alwaysinline, so the object still folds it (bootstrapReleaseRuntimeProduceBefore). */
+trusted fun bootstrapReleaseRuntimeSingleCall(function: i64*): bool {
+    if (pointerIsNull(LLVMIsAFunction(function)) || !bootstrapReleaseRuntimeLocal(function)) return false
+    val use = LLVMGetFirstUse(function)
+    if (pointerIsNull(use) || !pointerIsNull(LLVMGetNextUse(use))) return false
+    val call = LLVMIsACallInst(LLVMGetUser(use))
+    !pointerIsNull(call) && nativePointerAddress(LLVMGetCalledValue(call)) == nativePointerAddress(function)
+}
+
+/** Whether `global`, a local global variable, is only loaded: no store, no address taken. A whole-program build
+ *  folds such a variable to its initial value; the producer makes it a local constant of the object, so the object's
+ *  code folds it too, and a program whose module also only loads it can take that code. */
+trusted fun bootstrapReleaseRuntimeOnlyRead(global: i64*): bool {
+    if (!pointerIsNull(LLVMIsAFunction(global)) || !bootstrapReleaseRuntimeLocal(global)) return false
+    var use = LLVMGetFirstUse(global)
+    while (!pointerIsNull(use)) {
+        val load = LLVMIsALoadInst(LLVMGetUser(use))
+        if (pointerIsNull(load) || nativePointerAddress(LLVMGetOperand(load, i32(0))) != nativePointerAddress(global)) return false
+        use = LLVMGetNextUse(use)
+    }
+    true
+}
+
+/** The producer's half, before the release pipeline runs on the module of a program whose `main` prints a line: every
+ *  definition but the externally visible ones (`visible`: main, the ABI's and the assembly's symbols, which the program
+ *  defines), the functions called once that already carry an inlining mark and the variables only loaded
+ *  (bootstrapReleaseRuntimeOnlyRead, made constants), which stay local, is exported hidden under its own name (the
+ *  other functions called once marked alwaysinline: bootstrapReleaseRuntimeSingleCall), the visible ones become
+ *  declarations, and the module's inline assembly and constructors go (the program has its own). Returns the record:
+ *  the header line, then one "name\tdigest" line a definition, with a third field "local" for the ones kept local (a
+ *  program never takes those, but its callers of them can be taken) or "inline" for the ones marked (a program's copy
+ *  of one drops the mark: bootstrapReleaseRuntimeCopies). */
+trusted fun bootstrapReleaseRuntimeProduceBefore(module: i64*, header: string, visible: Map<string, bool>): string {
+    bootstrapCodegenNameConstants(module)
+    val record = byteBuffer()
+    record.appendText("$header\n")
+    val definitions = bootstrapReleaseRuntimeDefinitions(module)
+    val alwaysInline = LLVMGetEnumAttributeKindForName("alwaysinline", 12)
+    val noInline = LLVMGetEnumAttributeKindForName("noinline", 8)
+    val context = LLVMGetModuleContext(module)
+    val texts = bootstrapReleaseRuntimeTexts(module)
+    val names: array<string> = []
+    for (name in definitions.keys()) names.append(name)
+    for (name in names) {
+        val value = nativePointerFromAddress(definitions.get(name) ?? 0)
+        if (visible.has(name)) {
+            if (!pointerIsNull(LLVMIsAFunction(value))) bootstrapCodegenDeclareFunction(module, value)
+            else LLVMSetInitializer(value, nativeNullPointer())
+            continue
+        }
+        val ignored: array<string> = []
+        val digest = bootstrapReleaseRuntimeDigest(texts.get(name) ?? "", ignored)
+        var suffix = ""
+        if (bootstrapReleaseRuntimeSingleCall(value)) {
+            // (One already marked either way keeps its mark, and stays local.)
+            val marked = !pointerIsNull(LLVMGetEnumAttributeAtIndex(value, i32(-1), alwaysInline)) ||
+                !pointerIsNull(LLVMGetEnumAttributeAtIndex(value, i32(-1), noInline))
+            if (marked) {
+                record.appendText("$name\t$digest\tlocal\n")
+                continue
+            }
+            LLVMAddAttributeAtIndex(value, i32(-1), LLVMCreateEnumAttribute(context, alwaysInline, 0))
+            suffix = "\tinline"
+        }
+        if (bootstrapReleaseRuntimeOnlyRead(value)) {
+            LLVMSetGlobalConstant(value, i32(1))
+            record.appendText("$name\t$digest\tlocal\n")
+            continue
+        }
+        record.appendText("$name\t$digest$suffix\n")
+        LLVMSetLinkage(value, i32(0))
+        LLVMSetVisibility(value, llvmHiddenVisibility())
+    }
+    for (special in ["llvm.global_ctors", "llvm.global_dtors"]) {
+        val array = LLVMGetNamedGlobal(module, special)
+        if (!pointerIsNull(array)) LLVMDeleteGlobal(array)
+    }
+    LLVMSetModuleInlineAsm2(module, "", 0)
+    record.toText()
+}
+
+/** The digests of a record (bootstrapReleaseRuntimeProduceBefore), by name, each followed by "\tlocal" for a
+ *  definition the object keeps local; empty when its header is not `header`. */
+fun bootstrapReleaseRuntimeRecordDigests(record: string, header: string): Map<string, string> {
+    val digests: Map<string, string> = Map()
+    val lines = record.split("\n")
+    if (lines.size < 2 || lines[0] != header) return digests
+    for (index in 1 until lines.size) {
+        val tab = lines[index].indexOf("\t")
+        if (tab > 0) digests.set(lines[index].slice(0, tab), lines[index].slice(tab + 1, lines[index].size))
+    }
+    digests
+}
+
+/** What the program takes from the object: the names of its local definitions whose digest the record has and whose
+ *  local references are all taken too (a function's body in the object was optimized with the object's callees and
+ *  data, so it can stand for the program's only if they are the same). A definition the object keeps local counts as
+ *  taken for its callers when it matches the same way, but stays in the program (its other callers, if any, use it;
+ *  otherwise it is dropped as unused). */
+trusted fun bootstrapReleaseRuntimeTaken(module: i64*, digests: Map<string, string>): Map<string, bool> {
+    val taken: Map<string, bool> = Map()
+    val kept: Map<string, bool> = Map()
+    val definitions = bootstrapReleaseRuntimeDefinitions(module)
+    val references: Map<string, array<string>> = Map()
+    val texts = bootstrapReleaseRuntimeTexts(module)
+    for (name in definitions.keys()) {
+        var expected = digests.get(name) ?? ""
+        if (expected == "") continue
+        if (expected.endsWith("\tlocal")) {
+            expected = expected.slice(0, expected.size - 6)
+            kept.set(name, true)
+        }
+        if (expected.endsWith("\tinline")) expected = expected.slice(0, expected.size - 7)
+        val value = nativePointerFromAddress(definitions.get(name) ?? 0)
+        if (!bootstrapReleaseRuntimeLocal(value)) continue
+        val named: array<string> = []
+        if (bootstrapReleaseRuntimeDigest(texts.get(name) ?? "", named) != expected) {
+            bootstrapFrontendTraceMemory("release-runtime.differs:$name")
+            continue
+        }
+        // An unnamed global (`@3`) is numbered by its module: the object's `@3` can be other data.
+        var anonymous = false
+        for (reference in named) {
+            if (reference.size > 0 && reference[0] >= 48 && reference[0] <= 57) anonymous = true
+        }
+        if (anonymous) {
+            bootstrapFrontendTraceMemory("release-runtime.anonymous:$name")
+            continue
+        }
+        // (A variable the object made a constant stands for the program's only while the program never changes it.)
+        if (kept.has(name) && pointerIsNull(LLVMIsAFunction(value)) && !bootstrapReleaseRuntimeOnlyRead(value)) {
+            bootstrapFrontendTraceMemory("release-runtime.written:$name")
+            continue
+        }
+        taken.set(name, true)
+        references.set(name, named)
+    }
+    // Drop, until nothing changes, each taken definition that refers to a local definition not taken.
+    var changed = true
+    while (changed) {
+        changed = false
+        val dropped: array<string> = []
+        for (name in taken.keys()) {
+            for (reference in references.get(name) ?? []) {
+                if (taken.has(reference)) continue
+                val target = definitions.get(reference)
+                if (target != null && bootstrapReleaseRuntimeLocal(nativePointerFromAddress(target))) {
+                    bootstrapFrontendTraceMemory("release-runtime.dropped:$name<-$reference")
+                    dropped.append(name)
+                    break
+                }
+            }
+        }
+        for (name in dropped) {
+            taken.remove(name)
+            changed = true
+        }
+    }
+    for (name in kept.keys()) taken.remove(name)
+    taken
+}
+
+/** The program's half, before the release pipeline: each taken definition (bootstrapReleaseRuntimeTaken) becomes a
+ *  hidden external declaration, so the object provides it, and the optimized bodies of the taken functions are linked
+ *  in from `inlinePath` as `available_externally` copies for the inliner. Returns how many definitions the object
+ *  provides, 0 when it provides none (the module is then as it was), -1 when inline.bc could not be read (the module
+ *  then stays as it was too). */
+trusted fun bootstrapReleaseRuntimeApply(module: i64*, record: string, header: string, inlinePath: string): int {
+    bootstrapCodegenNameConstants(module)
+    val digests = bootstrapReleaseRuntimeRecordDigests(record, header)
+    if (digests.size == 0) return 0
+    val taken = bootstrapReleaseRuntimeTaken(module, digests)
+    if (taken.size == 0) return 0
+    val context = LLVMGetModuleContext(module)
+    val marked: Map<string, bool> = Map()
+    for (name in digests.keys()) {
+        if ((digests.get(name) ?? "").endsWith("\tinline")) marked.set(name, true)
+    }
+    val copies = bootstrapReleaseRuntimeCopies(context, inlinePath, taken, marked)
+    if (pointerIsNull(copies)) return -1
+    val definitions = bootstrapReleaseRuntimeDefinitions(module)
+    for (name in taken.keys()) {
+        val value = nativePointerFromAddress(definitions.get(name) ?? 0)
+        if (!pointerIsNull(LLVMIsAFunction(value))) bootstrapReleaseRuntimeDeclareFunction(module, value)
+        else bootstrapReleaseRuntimeDeclareGlobal(value)
+    }
+    // (LLVMLinkModules2 consumes `copies`.)
+    if (LLVMLinkModules2(module, copies) != i32(0)) return -1
+    taken.size
+}
+
+/** inline.bc read into `context` and cut to the copies a program wants: the taken functions as `available_externally`
+ *  definitions, the local ones as they are, every other function and every global variable a declaration (the object
+ *  defines them), the unused declarations and local functions gone. Null when it cannot be read. */
+trusted fun bootstrapReleaseRuntimeCopies(context: i64*, inlinePath: string, taken: Map<string, bool>,
+    marked: Map<string, bool>): i64* {
+    val alwaysInline = LLVMGetEnumAttributeKindForName("alwaysinline", 12)
+    val nullPointer = nativeNullPointer()
+    val buffer = nativePointerCell(nullPointer)
+    val message = nativePointerCell(nullPointer)
+    val copies = nativePointerCell(nullPointer)
+    var status = LLVMCreateMemoryBufferWithContentsOfFile(inlinePath, buffer.address, message.address)
+    if (status == 0) status = LLVMParseBitcodeInContext2(context, buffer.load(), copies.address)
+    if (!pointerIsNull(buffer.load())) LLVMDisposeMemoryBuffer(buffer.load())
+    if (!pointerIsNull(message.load())) LLVMDisposeMessage(message.load())
+    val module = copies.load()
+    buffer.close()
+    message.close()
+    copies.close()
+    if (status != 0 || pointerIsNull(module)) return nullPointer
+    val functions: array<int> = []
+    var function = LLVMGetFirstFunction(module)
+    while (!pointerIsNull(function)) {
+        functions.append(nativePointerAddress(function))
+        function = LLVMGetNextFunction(function)
+    }
+    for (address in functions) {
+        val value = nativePointerFromAddress(address)
+        // (A function the object kept local, and did not fold into its caller, stays a local definition: the copy
+        // of its caller calls it.)
+        if (LLVMIsDeclaration(value) != i32(0) || bootstrapReleaseRuntimeLocal(value)) continue
+        val name = bootstrapLlvmDebugValueName(value)
+        if (taken.has(name)) {
+            LLVMSetLinkage(value, i32(1))
+            // (The producer's alwaysinline was for the object's one caller; the program's callers decide as usual.)
+            if (marked.has(name)) LLVMRemoveEnumAttributeAtIndex(value, i32(-1), alwaysInline)
+        } else bootstrapCodegenDeclareFunction(module, value)
+    }
+    var global = LLVMGetFirstGlobal(module)
+    while (!pointerIsNull(global)) {
+        // (A constant the object keeps local stays a definition, for the copies that read it to fold.)
+        if (LLVMIsDeclaration(global) == i32(0) && !bootstrapCodegenLlvmName(bootstrapLlvmDebugValueName(global)) &&
+            !bootstrapReleaseRuntimeLocal(global)) {
+            bootstrapReleaseRuntimeDeclareGlobal(global)
+        }
+        global = LLVMGetNextGlobal(global)
+    }
+    // The declarations and local functions nothing kept uses.
+    var unused = true
+    while (unused) {
+        unused = false
+        val gone: array<int> = []
+        function = LLVMGetFirstFunction(module)
+        while (!pointerIsNull(function)) {
+            if ((LLVMIsDeclaration(function) != i32(0) || bootstrapReleaseRuntimeLocal(function)) &&
+                pointerIsNull(LLVMGetFirstUse(function))) {
+                gone.append(nativePointerAddress(function))
+            }
+            function = LLVMGetNextFunction(function)
+        }
+        for (address in gone) {
+            LLVMDeleteFunction(nativePointerFromAddress(address))
+            unused = true
+        }
+    }
+    module
+}
+
+/** Whether `text` has `prefix` at `at`. */
+fun bootstrapReleaseRuntimeAt(text: string, at: int, prefix: string): bool {
+    if (at + prefix.size > text.size) return false
+    var index = 0
+    while (index < prefix.size) {
+        if (text[at + index] != prefix[index]) return false
+        index = index + 1
+    }
+    true
+}
