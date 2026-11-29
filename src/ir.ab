@@ -2400,20 +2400,15 @@ fun bootstrapIrInstructionUsesBorrow(
     instruction.opcode == "parameter.load" ||
     instruction.opcode == "place.root") && instruction.text == storage
 
-fun bootstrapIrInstructionInvalidatesBorrow(
-    instruction: BootstrapInstruction,
-    source: string
-): bool {
-    var changed = ""
+// The local or place `instruction` moves, assigns, sets, clears or mutates, or "".
+fun bootstrapIrInstructionChangedPlace(instruction: BootstrapInstruction): string =
     if (instruction.opcode == "local.move" ||
         instruction.opcode == "local.assign" ||
         instruction.opcode == "local.set" ||
         instruction.opcode == "resource.clear" ||
         instruction.opcode == "place.move" ||
         instruction.opcode == "place.set" ||
-        instruction.opcode == "borrow.mutate") changed = instruction.text
-    changed != "" && bootstrapIrPlacesConflict(source, changed)
-}
+        instruction.opcode == "borrow.mutate") instruction.text else ""
 
 fun bootstrapBuildBorrowReturnCallNames(
     declarations: array<BootstrapDeclaration>
@@ -2633,7 +2628,23 @@ fun bootstrapIrBorrowConflicts(
         instructionIndex = instructionIndex + 1
     }
 
+    if (bindings.size == 0) return conflicts
     val successorBlocks = bootstrapIrSuccessorBlocks(blocks)
+    // Each instruction's part in a binding's liveness, taken once: the storage a borrow.bind binds, the local a load
+    // reads, and the place a write changes ("" for none). Every binding's rounds asked again, slicing each bind's text.
+    val boundStorages: array<string> = []
+    val readLocals: array<string> = []
+    val changedPlaces: array<string> = []
+    instructionIndex = 0
+    while (instructionIndex < instructions.size) {
+        val instruction = instructions[instructionIndex]
+        boundStorages.append(if (instruction.opcode == "borrow.bind")
+            bootstrapIrBorrowStorage(instruction.text) else "")
+        readLocals.append(if (bootstrapIrInstructionUsesBorrow(instruction, instruction.text))
+            instruction.text else "")
+        changedPlaces.append(bootstrapIrInstructionChangedPlace(instruction))
+        instructionIndex = instructionIndex + 1
+    }
     var bindingIndex = 0
     while (bindingIndex < bindings.size) {
         val binding = bindings[bindingIndex]
@@ -2662,16 +2673,10 @@ fun bootstrapIrBorrowConflicts(
                 instructionIndex = blocks[block].end
                 while (instructionIndex > blocks[block].begin) {
                     instructionIndex = instructionIndex - 1
-                    val instruction = instructions[instructionIndex]
-                    if (instruction.opcode == "borrow.bind" &&
-                        bootstrapIrBorrowStorage(instruction.text) ==
-                            binding.storage) {
+                    if (boundStorages[instructionIndex] == binding.storage) {
                         live = false
                         bootstrapSemanticUnit()
-                    } else if (bootstrapIrInstructionUsesBorrow(
-                        instruction,
-                        binding.storage
-                    )) {
+                    } else if (readLocals[instructionIndex] == binding.storage) {
                         live = true
                         bootstrapSemanticUnit()
                     }
@@ -2690,24 +2695,16 @@ fun bootstrapIrBorrowConflicts(
             instructionIndex = blocks[block].end
             while (instructionIndex > blocks[block].begin) {
                 instructionIndex = instructionIndex - 1
-                val instruction = instructions[instructionIndex]
-                if (bootstrapIrInstructionInvalidatesBorrow(
-                    instruction,
-                    binding.source
-                ) && live) {
+                if (live && changedPlaces[instructionIndex] != "" &&
+                    bootstrapIrPlacesConflict(binding.source, changedPlaces[instructionIndex])) {
                     conflicts.append(
                         "${binding.storage}\t${binding.source}\t$instructionIndex\t${binding.instruction}"
                     )
                 }
-                if (instruction.opcode == "borrow.bind" &&
-                    bootstrapIrBorrowStorage(instruction.text) ==
-                        binding.storage) {
+                if (boundStorages[instructionIndex] == binding.storage) {
                     live = false
                     bootstrapSemanticUnit()
-                } else if (bootstrapIrInstructionUsesBorrow(
-                    instruction,
-                    binding.storage
-                )) {
+                } else if (readLocals[instructionIndex] == binding.storage) {
                     live = true
                     bootstrapSemanticUnit()
                 }
