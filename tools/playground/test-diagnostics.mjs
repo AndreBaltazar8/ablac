@@ -77,6 +77,13 @@ const atEnd = locateDiagnostics(`error[E_PARSE_X]: x\nsource[parser]:/work/main.
 assert.equal(atEnd.locations[0].line, 8);
 assert.match(atEnd.text, /^ {2}\| \^$/m);
 
+// A note's second place (`source[related]`) is printed under the note, and is never the diagnostic's own place.
+const pickAt = offset("fun pick");
+const noted = locateDiagnostics(`error[E_SEMANTIC]: x\nnote: \`pick\` is first declared here\nsource[related]:/work/main.ab:${pickAt}:${pickAt + 1}`,
+    files, base);
+assert.equal(noted.locations[0].file, null);
+assert.match(noted.text, /^note: `pick` is first declared here\n {2}--> main\.ab:3:1$/m);
+
 // Plain data only: what a worker posts to the page survives a structured clone unchanged.
 for (const result of [semantic, runtime, argument, library, long, atEnd]) {
     assert.deepEqual(structuredClone(result.locations), result.locations);

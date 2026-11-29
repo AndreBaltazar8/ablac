@@ -166,6 +166,9 @@ export function locateDiagnostics(diagnostics, files, base = new Map(), { harnes
             out.push(`  = note: in \`${name}\`, declared at ${where}`);
         } else if (kind === "site") {
             out.push(`  = note: in the \`#\` site at ${where}`);
+        } else if (kind === "related") {
+            // A note's own place (the `note:` line just before it): never where the diagnostic itself is.
+            out.push(`  --> ${where}`);
         } else if (current.file === null) {
             Object.assign(current, { file: shown(path), line: begin.line, column: begin.column, endLine: end.line, endColumn: end.column,
                 start: begin.utf16, end: end.utf16 });

@@ -1,7 +1,8 @@
 // Structured compiler source locations, independent of any editor protocol.
 // The compiler still produces textual diagnostics; this adapter preserves the
 // existing analysis-service interpretation while giving clients typed records.
-// Producer-side related locations/origins remain a separate diagnostic API gap.
+// A diagnostic's second places (where a name is first declared, the declaration a trusted-only
+// use is about, what a borrow comes from) are its `note:` lines with a source record under each.
 import "abla/json"
 import "abla/text"
 import "json_construction.ab"
@@ -20,6 +21,17 @@ class BootstrapFrontendFix(
     val more: array<BootstrapFrontendFix> = []
 )
 
+// One second place of a diagnostic: a `note:` line and the `source[kind]:path:begin:end` record under it (sema.ab,
+// bootstrapRelatedRecord; ownership and import notes have the same form). The place can be in another file: the analysis
+// gives its uri (analysis_graph.ab fills `uri` in from `path`).
+class BootstrapFrontendRelated(
+    val message: string,
+    val path: string,
+    val begin: int,
+    val end: int,
+    var uri: string = ""
+)
+
 class BootstrapFrontendDiagnostic(
     val code: string,
     val message: string,
@@ -31,7 +43,9 @@ class BootstrapFrontendDiagnostic(
     // The edits that fix it (optional; a help line states them in words, these state them for a client).
     val fixes: array<BootstrapFrontendFix> = [],
     // "warning" for a `warning[...]` (W_UNUSED_IMPORT, W_UNUSED_LOCAL), else "error".
-    val severity: string = "error"
+    val severity: string = "error",
+    // Its second places, in the order the compiler gives them (optional).
+    val related: array<BootstrapFrontendRelated> = []
 )
 
 /** Where a new import line goes: after the last top-level `import` line, else after the file's leading comment lines. */
@@ -173,8 +187,47 @@ fun bootstrapFrontendDiagnosticJson(value: BootstrapFrontendDiagnostic): Json {
         if (value.severity != "error") "severity": value.severity,
         if (unnecessary) "tags": ["unnecessary"],
         if (help.size > 0) "help": help,
-        if (fixes.size > 0) "fixes": fixes
+        if (fixes.size > 0) "fixes": fixes,
+        if (value.related.size > 0) "related": bootstrapFrontendRelatedJson(value.related)
     }
+}
+
+fun bootstrapFrontendRelatedJson(related: array<BootstrapFrontendRelated>): Json {
+    val entries: array<Json> = []
+    for (place in related) entries.append($json {
+        "message": place.message,
+        "uri": place.uri,
+        "range": {"start": place.begin, "end": place.end}
+    })
+    jsonArray(entries)
+}
+
+/** The place a `source[kind]:path:begin:end` record names (the path runs from after `]:` to the second colon from the end), or
+ *  null when the line isn't one. */
+fun bootstrapFrontendRelatedPlace(message: string, line: string): BootstrapFrontendRelated? {
+    if (!line.startsWith("source[")) return null
+    val close = line.indexOf("]:")
+    if (close < 0) return null
+    var last = line.size - 1
+    while (last > close + 1 && line[last] != 58) last = last - 1
+    var middle = last - 1
+    while (middle > close + 1 && line[middle] != 58) middle = middle - 1
+    if (middle <= close + 2) return null
+    var begin = 0
+    var digit = middle + 1
+    while (digit < last && line[digit] >= 48 && line[digit] <= 57) {
+        begin = begin * 10 + line[digit] - 48
+        digit = digit + 1
+    }
+    if (digit != last || last == middle + 1) return null
+    var end = 0
+    digit = last + 1
+    while (digit < line.size && line[digit] >= 48 && line[digit] <= 57) {
+        end = end * 10 + line[digit] - 48
+        digit = digit + 1
+    }
+    if (digit != line.size || last + 1 == line.size) return null
+    BootstrapFrontendRelated(message, line.slice(close + 2, middle), begin, if (end < begin) begin else end)
 }
 
 fun bootstrapFrontendDiagnosticCode(diagnostics: string): string {
@@ -206,6 +259,8 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
     var previousError = ""
     // The diagnostic this call appended last, which the `help:` lines that follow belong to; -1 after a new error.
     var helpTarget = -1
+    // A `note:` line of that diagnostic, whose place is the record on the next line.
+    var note = ""
     while (lineBegin < diagnostics.size) {
         var lineEnd = lineBegin
         while (lineEnd < diagnostics.size &&
@@ -300,12 +355,20 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
             helpTarget = values.size - 1
         } else if ((line.size >= 6 && line.slice(0, 6) == "error[") || (line.size >= 8 && line.slice(0, 8) == "warning[")) {
             helpTarget = -1
+        } else if (helpTarget >= 0 && line.startsWith("note: ")) {
+            note = line.slice(6, line.size)
+            lineBegin = lineEnd + 1
+            continue
+        } else if (helpTarget >= 0 && note != "" && line.startsWith("source[")) {
+            val place = bootstrapFrontendRelatedPlace(note, line)
+            if (place != null) values[helpTarget].related.append(place)
         } else if (helpTarget >= 0 && line.size > 6 && line.slice(0, 6) == "help: ") {
             // The help lines after an error's location are its own (every occurrence keeps them: the editor shows one
             // error at a time; the command line prints a repeated one once).
             values[helpTarget].help.append(line.slice(6, line.size))
             for (fix in bootstrapFrontendHelpFix(line, values[helpTarget].begin, values[helpTarget].end, text)) values[helpTarget].fixes.append(fix)
         }
+        note = ""
         lineBegin = lineEnd + 1
     }
 }

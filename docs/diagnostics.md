@@ -25,6 +25,12 @@ help: ...
   (columns count characters, from 1); it is left out when the file can't be
   read, as for a generated module.
 - `help:` lines, when present, suggest a fix.
+- `note:` lines give a second place that explains the error, each with its
+  own `source[...]` record and `-->` line: where a duplicate name is first
+  declared, where a moved value was moved, what a borrow comes from, the
+  variable that outlives a region, or the standard library declaration that
+  only trusted code may use. The place can be in another file. The editor
+  shows these as the diagnostic's related locations (analyze `related`).
 - `context[...]` lines add the module or declaration involved.
 - The last line counts the errors per phase:
   `LLVM compilation failed: 0 parser, 0 extension, 1 semantic, 0 IR, 1 total error(s)`; when every error is a

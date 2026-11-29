@@ -181,6 +181,7 @@ test-serial: ablac
 	tools/test-coverage.sh $(COMPILER)
 	tools/test-analysis-service.sh $(COMPILER)
 	tools/test-analysis-format.sh $(COMPILER)
+	tools/test-diagnostic-related.sh $(COMPILER)
 	tools/test-analysis-refactor-session.sh $(COMPILER)
 	tools/test-frontend-analysis.sh $(COMPILER)
 	tools/test-analysis-graph.sh $(COMPILER)

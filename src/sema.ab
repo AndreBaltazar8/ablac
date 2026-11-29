@@ -8534,6 +8534,11 @@ fun bootstrapInternIdentity(identity: string): string {
 /** A short id for a path, in every mode: for keys that only have to tell sources apart within one analysis. */
 var bootstrapPathIds: Map<string, string> = Map()
 
+/** A diagnostic's second place: its `note:` line and the `source[related]` record under it (BootstrapAnalyzer.noteRelated), or
+ *  "" for a place that isn't known. */
+fun bootstrapRelatedRecord(note: string, source: string, begin: int, end: int = -1): string =
+    if (source == "" || begin < 0) "" else "note: $note\nsource[related]:$source:$begin:${if (end > begin) end else begin + 1}\n"
+
 fun bootstrapSourceKey(path: string): string {
     if (bootstrapSemanticRecordNames) return path
     val known = bootstrapSourceKeys.get(path)
@@ -9588,6 +9593,87 @@ class BootstrapAnalyzer(
         if (bootstrapTextContains(code, "__abla_safe_call_")) this.diagnostics =
             "${this.diagnostics}help: `a?.b` keeps `a` in a hidden `val` unless it is a parameter or a `val`, so a resource there would be moved into it: read it through a parameter or a `val`\n"
         bootstrapSemanticUnit()
+    }
+
+    /** A second place for the error just reported: a `note:` line and its `source[related]` record. The command line
+     *  prints the record as `--> path:line:column` under the note; the editor's analysis gives it as the diagnostic's
+     *  `related` entry (frontend_diagnostics.ab). Nothing for a place it doesn't know (`begin` below 0). */
+    fun noteRelated(note: string, source: string, begin: int, end: int): void {
+        this.diagnostics = "${this.diagnostics}${bootstrapRelatedRecord(note, source, begin, end)}"
+    }
+
+    /** Where local `index` is declared in the current source: the offset its identity records
+     *  (`abla:<source>:<begin>:local:<name>`, `for`, `field`, or `parameter:<index>:<name>`, whose offset is its function's), or -1. */
+    fun localDeclaredAt(index: int): int {
+        if (index < 0 || index >= this.locals.size) return -1
+        val identity = this.locals[index].identity
+        var kindColon = -1
+        for (kind in [":local:", ":for:", ":parameter:", ":field:"]) {
+            val at = identity.lastIndexOf(kind)
+            if (at > kindColon) kindColon = at
+        }
+        val beginColon = if (kindColon > 0) identity.slice(0, kindColon).lastIndexOf(":") else -1
+        if (beginColon < 0) return -1
+        bootstrapIrDecimal(identity.slice(beginColon + 1, kindColon))
+    }
+
+    /** Where a borrowed `value` that an `ownership.borrow-store` refuses to keep comes from: the local or parameter its place
+     *  starts at (`p` of `p.name`), when it is one. */
+    fun noteBorrowedValue(value: BootstrapExpression): void {
+        val root = bootstrapPlaceRootName(value)
+        if (root == "" || this.visibleLocalIndex(root) < 0) return
+        val kind = this.visibleLocalKind(root)
+        this.noteLocalRelated(root, if (kind == "parameter" || kind == "mutable.parameter")
+            "the value is borrowed through the parameter `$root`, declared here"
+            else "the value is borrowed through `$root`, declared here")
+    }
+
+    /** Where a borrow that would escape comes from: the place's root local (`p` of `p.name`), else the local the escape's
+     *  detail names last (`local.tickets:ticket`). */
+    fun noteBorrowEscape(value: BootstrapExpression, detail: string): void {
+        val root = bootstrapPlaceRootName(value)
+        val colon = detail.lastIndexOf(":")
+        val named = if (colon >= 0) detail.slice(colon + 1, detail.size) else detail
+        if (root != "" && this.visibleLocalIndex(root) >= 0) this.noteBorrowedValue(value)
+        else if (named != "" && this.visibleLocalIndex(named) >= 0) {
+            val kind = this.visibleLocalKind(named)
+            this.noteLocalRelated(named, if (kind == "parameter" || kind == "mutable.parameter")
+                "the value is borrowed through the parameter `$named`, declared here"
+                else "the value is borrowed through `$named`, declared here")
+        }
+    }
+
+    /** noteRelated at the declaration of function `name`, or of method `Owner.name`, when there is one. */
+    fun noteFunctionRelated(name: string, note: string): void {
+        val function = this.functionIndexOf(name)
+        if (function >= 0) {
+            this.noteRelated(note, this.declarations[function].sourceIdentity, this.declarations[function].begin, -1)
+            return
+        }
+        val dot = name.lastIndexOf(".")
+        if (dot <= 0) return
+        val entry = this.methodDeclarations.find(name.slice(0, dot), name.slice(dot + 1, name.size))
+        if (entry >= 0) this.noteRelated(note, this.methodDeclarations.declarations[entry].sourceIdentity,
+            this.methodDeclarations.declarations[entry].begin, -1)
+    }
+
+    /** noteRelated at the declaration of the visible local `name`, when there is one. */
+    fun noteLocalRelated(name: string, note: string): void {
+        val index = this.visibleLocalIndex(name)
+        if (index >= 0) {
+            this.noteRelated(note, this.currentSourceIdentity, this.localDeclaredAt(index), -1)
+            return
+        }
+        // Else a top-level `val` or `var` of that name.
+        var node = this.declarationNames.first(name)
+        while (node >= 0) {
+            val candidate = this.declarations[this.declarationNames.nodeDeclarations[node]]
+            if (candidate.name == name && candidate.extensionOwner == "" && bootstrapDeclarationIsValue(candidate.kind)) {
+                this.noteRelated(note, candidate.sourceIdentity, candidate.begin, -1)
+                return
+            }
+            node = this.declarationNames.nodeNexts[node]
+        }
     }
 
     // Keep location-rich scalar diagnostics out of the recursive inference
@@ -10767,6 +10853,8 @@ class BootstrapAnalyzer(
         if (this.regionExpressionIsOwned(value)) {
             if (this.regionTargetIsOutside(target)) {
                 this.fail("region.escape:$context")
+                val root = bootstrapPlaceRootName(target)
+                if (root != "") this.noteLocalRelated(root, "stored into `$root`, which outlives the region; it is declared here")
             } else if (!rebinding && key != "" && target.kind == "identifier") {
                 // Into the local's own object (`k.log = v`, `rows.append(v)`): that object is region memory when the local
                 // was made fresh in the region and never rebound since, whatever its fields have come to hold.
@@ -11980,13 +12068,35 @@ class BootstrapAnalyzer(
         if (phase != "warn") {
             bootstrapPendingTypedHelp = help
             this.fail("native.trust:$name")
+            this.diagnostics = "${this.diagnostics}${this.trustedOnlyRelated(qualified)}"
             return
         }
         val timing = if (release != "") "from $release" else "in a later release"
         bootstrapStrictImportWarning(
             "error[E_SEMANTIC]: native.trust:$name: `$name` can be used only from trusted code $timing\n" +
-            "source[semantic]:${this.currentSourceIdentity}:$begin:${if (end > begin) end else begin + 1}\nhelp: $help\n"
+            "source[semantic]:${this.currentSourceIdentity}:$begin:${if (end > begin) end else begin + 1}\nhelp: $help\n" +
+            this.trustedOnlyRelated(qualified)
         )
+    }
+
+    /** The `note:` and `source[related]` record of the declaration a trusted-only diagnostic of `qualified` (`name`,
+     *  `Owner.member` or `Type.field`) is about, or "" when none is found (noteRelated's form). */
+    fun trustedOnlyRelated(qualified: string): string {
+        val shown = bootstrapCanonicalDeclarationSourceName(qualified)
+        val function = this.functionIndexOf(qualified)
+        if (function >= 0) return bootstrapRelatedRecord("`$shown` is declared trusted-only here",
+            this.declarations[function].sourceIdentity, this.declarations[function].begin)
+        val dot = qualified.lastIndexOf(".")
+        val owner = if (dot > 0) qualified.slice(0, dot) else qualified
+        if (dot > 0) {
+            val entry = this.methodDeclarations.find(owner, qualified.slice(dot + 1, qualified.size))
+            if (entry >= 0) return bootstrapRelatedRecord("`$shown` is declared trusted-only here",
+                this.methodDeclarations.declarations[entry].sourceIdentity, this.methodDeclarations.declarations[entry].begin)
+        }
+        val type = this.typeDeclarations.find(owner)
+        if (type < 0) return ""
+        bootstrapRelatedRecord("`${bootstrapCanonicalDeclarationSourceName(owner)}` is declared here",
+            this.declarations[type].sourceIdentity, this.declarations[type].begin)
     }
 
     fun functionExternalLibrary(name: string): string {
@@ -12660,6 +12770,8 @@ class BootstrapAnalyzer(
                 this.scopeIsVisible(local.scope) &&
                 local.borrowSource.slice(8, local.borrowSource.size) == root) {
                 this.fail("ownership.borrow-mutation:$context:$root")
+                this.noteRelated("`${local.name}` borrows an element of `$root` until this iteration ends; the loop begins here",
+                    this.currentSourceIdentity, this.localDeclaredAt(loan), -1)
                 break
             }
             loan = loan + 1
@@ -12788,6 +12900,8 @@ class BootstrapAnalyzer(
             // abla/lazy's delegates fill their own value once (bootstrapBuildMutableReceiverSummary leaves them out).
             !(root == "this" && this.ownerIsLazyModuleClass())) {
             this.fail("ownership.borrow-mutation:$context:$root")
+            this.noteLocalRelated(root, if (this.visibleLocalKind(root) == "parameter")
+                "`$root` is a borrowed parameter; it is declared here" else "`$root` is borrowed from the loop here")
         }
     }
 
@@ -12824,6 +12938,7 @@ class BootstrapAnalyzer(
                 this.fail(
                     "ownership.borrow-escape:$context:${expression.text}"
                 )
+                this.noteBorrowEscape(expression, expression.text)
             }
             // A module global cannot give up its value: the global would still
             // be live (and dropped again at exit) after the receiver drops it.
@@ -13840,6 +13955,7 @@ class BootstrapAnalyzer(
                 if (!this.returnedBorrowIsOwned(expression) &&
                     !this.managedReferenceIsStatic(expression)) {
                     this.fail("ownership.borrow-escape:$context")
+                    this.noteBorrowEscape(expression, context)
                 }
             } else {
                 var source = this.borrowExpressionSource(expression)
@@ -13886,6 +14002,7 @@ class BootstrapAnalyzer(
             if (source == "") source = "nonfresh"
             if (context == "lambda") {
                 this.fail("ownership.borrow-escape:lambda:$source")
+                this.noteBorrowEscape(expression, source)
             } else {
                 this.fail(
                     "ownership.managed-return-borrow-contract:$context:$source"
@@ -14362,6 +14479,7 @@ class BootstrapAnalyzer(
                 val stored = this.infer(expression.children[2])
                 if (bootstrapIsBorrowType(stored)) {
                     this.fail("ownership.borrow-store:map.set")
+                    this.noteBorrowedValue(expression.children[2])
                 }
                 if (!bootstrapTypesCompatible(value, stored)) {
                     this.fail("map.set.value:$value:$stored")
@@ -15083,6 +15201,7 @@ class BootstrapAnalyzer(
             var overload = false
             if (publish && this.hasSymbol(symbolName)) {
                 var previousSource = "unknown"
+                var previousBegin = -1
                 var previous = 0
                 while (previous < index && previousSource == "unknown") {
                     val candidate = parsed.declarations[previous]
@@ -15093,6 +15212,7 @@ class BootstrapAnalyzer(
                     }
                     if (candidateName == symbolName) {
                         previousSource = candidate.sourceIdentity
+                        previousBegin = candidate.begin
                         overload = bootstrapDeclarationsOverload(candidate, declaration)
                     }
                     previous = previous + 1
@@ -15105,6 +15225,7 @@ class BootstrapAnalyzer(
                     this.fail(
                         "symbol.duplicate:$symbolName@${declaration.begin}:$previousSource:${declaration.sourceIdentity}"
                     )
+                    if (previousSource != "unknown") this.noteRelated("`$symbolName` is first declared here", previousSource, previousBegin, -1)
                     this.diagnostics = "${this.diagnostics}${bootstrapModuleClashNotes(
                         this.moduleImports, this.clashesExplained,
                         previousSource, declaration.sourceIdentity
@@ -16242,6 +16363,7 @@ fun bootstrapInferArray(
         val found = analyzer.infer(expression.children[element])
         if (bootstrapIsBorrowType(found)) {
             analyzer.fail("ownership.borrow-store:array")
+            analyzer.noteBorrowedValue(expression.children[element])
         }
         if (typed) {
             if (!analyzer.typesOrUpcast(elementType, found)) analyzer.fail("array.element-type")
@@ -16555,6 +16677,7 @@ fun bootstrapInferCallShared(
         val element = analyzer.infer(expression.children[0])
         if (bootstrapIsBorrowType(element)) {
             analyzer.fail("ownership.borrow-store:Shared")
+            analyzer.noteBorrowedValue(expression.children[0])
         }
         if (!analyzer.typeIsAffine(element)) {
             analyzer.fail("shared.element-affine:$element")
@@ -16750,6 +16873,7 @@ fun bootstrapInferCall(
             expression.text
         )) {
         analyzer.fail("region.call-retention:${expression.text}")
+        analyzer.noteFunctionRelated(expression.text, "`${expression.text}` may keep a value past the region; it is declared here")
     }
     if (!localCallable && analyzer.regionDepth > 0) {
         var retainedParameter = 0
@@ -16776,6 +16900,7 @@ fun bootstrapInferCall(
                 analyzer.fail(
                     "region.parameter-retention:${expression.text}#$retainedParameter"
                 )
+                analyzer.noteFunctionRelated(expression.text, "`${expression.text}` keeps this argument; it is declared here")
             }
             retainedParameter = retainedParameter + 1
         }
@@ -17349,6 +17474,7 @@ fun bootstrapInferIndexAssign(
     val value = analyzer.infer(expression.children[2])
     if (bootstrapIsBorrowType(value)) {
         analyzer.fail("ownership.borrow-store:index.assign")
+        analyzer.noteBorrowedValue(expression.children[2])
     }
     if (index != "i64" && analyzer.scalarTypeUnderlying(index) != "i64") {
         analyzer.fail("index.assign-index")
@@ -17408,6 +17534,8 @@ fun bootstrapInferMemberCall(
             expression.text
         )) {
         analyzer.fail("region.call-retention:${expression.text}")
+        analyzer.noteFunctionRelated("${bootstrapNormalizeType(bootstrapBorrowElementType(receiver))}.${expression.text}",
+            "`${expression.text}` may keep a value past the region; it is declared here")
     }
     val receiverRetains = analyzer.regionDepth > 0 &&
         (bootstrapRegionReceiverCallIsRetaining(
@@ -17461,6 +17589,7 @@ fun bootstrapInferMemberCall(
                 analyzer.fail(
                     "region.parameter-retention:$methodName#${retainedParameter - 1}"
                 )
+                analyzer.noteFunctionRelated(methodName, "`${expression.text}` keeps this argument; it is declared here")
             }
             retainedParameter = retainedParameter + 1
         }
@@ -17592,6 +17721,7 @@ fun bootstrapInferMemberCall(
             val value = analyzer.infer(expression.children[1])
             if (bootstrapIsBorrowType(value)) {
                 analyzer.fail("ownership.borrow-store:append")
+                analyzer.noteBorrowedValue(expression.children[1])
             }
             if (!analyzer.typesOrUpcast(
                 bootstrapArrayElementType(receiver),
@@ -17939,6 +18069,7 @@ fun bootstrapInferMemberAssign(
     }
     if (bootstrapIsBorrowType(actual)) {
         analyzer.fail("ownership.borrow-store:field.${expression.text}")
+        analyzer.noteBorrowedValue(rhs)
     }
     if (expected == "unknown" ||
         !analyzer.typesOrUpcast(expected, actual)) {
@@ -18584,8 +18715,10 @@ fun bootstrapInferLocal(
     var result = initial
     if (analyzer.hasLocal(expression.text)) {
         analyzer.fail("local.duplicate:${expression.text}")
+        analyzer.noteLocalRelated(expression.text, "`${expression.text}` is first declared here")
     } else if (analyzer.redeclaresParameter(expression.text)) {
         analyzer.fail("local.shadows-parameter:${expression.text}")
+        analyzer.noteLocalRelated(expression.text, "the parameter `${expression.text}` is declared here")
     }
     val delegated = expression.children.size > 0 &&
         expression.children[0].kind == "delegate.initializer"
@@ -18819,6 +18952,7 @@ fun bootstrapInferAssign(
     }
     if (bootstrapIsBorrowType(value)) {
         analyzer.fail("ownership.borrow-store:assignment.${expression.text}")
+        analyzer.noteBorrowedValue(expression.children[0])
     }
     val property = delegated && analyzer.namesDelegatedField(expression.text)
     var propertyAction = "self.assign"
