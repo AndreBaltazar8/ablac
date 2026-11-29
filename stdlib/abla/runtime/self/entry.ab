@@ -423,8 +423,18 @@ trusted fun __ablaRuntimeMapPlace(slots: any, hash: int, entry: int): int {
     0
 }
 
-// Rebuilds the map from its live entries with room for `extra` more.
+// Rebuilds the map from its live entries with room for `extra` more. The new tables are the map's: made where it lives,
+// never in a region it does not belong to (a map outside a region that grows inside it would keep tables the region
+// frees, X12).
 trusted fun __ablaRuntimeMapRehash(map: any, extra: int): int {
+    val left = __ablaRuntimePlatformRegionLeaveFor(__ablaRuntimeArrayAddress(map))
+    val result = __ablaRuntimeMapRehashHere(map, extra)
+    __ablaRuntimePlatformRegionResume(left)
+    result
+}
+
+/// Rebuilds the map's tables in the current allocation context (__ablaRuntimeMapRehash picks it).
+trusted fun __ablaRuntimeMapRehashHere(map: any, extra: int): int {
     val keys = __ablaRuntimeMapPart(map, 0)
     val values = __ablaRuntimeMapPart(map, 1)
     val live = __ablaRuntimeAsI64(__ablaRuntimeMapPart(map, 3))
@@ -2188,7 +2198,7 @@ trusted fun __ablaRuntimeArrayBox(array: int): void {
         val capacity = __ablaRuntimeArrayCapacity(array)
         val values = ablaRuntimeLoadI64(array + 16)
         val boxed = if (capacity == 0) 0
-            else __ablaRuntimeAllocateOutOfLine(capacity * 24, 8)
+            else __ablaRuntimePlatformAllocateOwned(capacity * 24, 8, array)
         var index: int = 0
         while (index < length) {
             ablaRuntimeStoreI32(boxed + index * 24, kind + 1)
@@ -2226,7 +2236,9 @@ trusted fun __ablaRuntimeArrayAppend(value: any, element: any): any {
 
 // Append when the array must grow or change its storage first: a fresh array
 // takes the storage of its first element; a dense one is boxed before it
-// stores anything else.
+// stores anything else. New storage is made where the array lives
+// (__ablaRuntimePlatformAllocateOwned): an array declared outside a region and
+// grown inside it would otherwise point at storage the region frees (X12).
 @noinline
 trusted fun __ablaRuntimeArrayAppendGrowing(array: int, element: any): void {
     val length = ablaRuntimeLoadI64(array)
@@ -2245,8 +2257,8 @@ trusted fun __ablaRuntimeArrayAppendGrowing(array: int, element: any): void {
     var values: int = ablaRuntimeLoadI64(array + 16)
     if (length == capacity) {
         val next = if (capacity == 0) 4 else capacity * 2
-        val replacement = __ablaRuntimeAllocateOutOfLine(
-            next * width, if (kind == 0) 8 else 1
+        val replacement = __ablaRuntimePlatformAllocateOwned(
+            next * width, if (kind == 0) 8 else 1, array
         )
         var offset: int = 0
         while (offset < length * width) {
@@ -2804,7 +2816,7 @@ trusted fun __ablaRuntimeOverflowAdd(object: int, symbol: int, fieldValue: any):
     val threads = __ablaRuntimePlatformThreadsEnabled()
     if (used == room) {
         val next: int = if (room == 0) 2 else room * 2
-        val grown: int = __ablaRuntimeAllocateOutOfLine((next + 1) * 32, 3)
+        val grown: int = __ablaRuntimePlatformAllocateOwned((next + 1) * 32, 3, object)
         var at: int = 0
         while (at < (next + 1) * 4) {
             ablaRuntimeStoreI64(grown + at * 8, 0)

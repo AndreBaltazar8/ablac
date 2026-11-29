@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Storage an outer container gets while a region is active outlives the region (tests/cases/region-growth): an array, a
+# map (its rehash and the boxing of a removal) and an object's extension-field overflow declared outside a region and
+# grown inside it, and an outer region's array grown in an inner one, each read after another region reused the memory.
+# Each program builds fast and for release, and runs plainly, with GC stress and with ABLA_MEMORY_RESET_POISON=1 (a
+# stale read then finds the poison word).
+set -euo pipefail
+compiler=${1:-build/ablac}
+[[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+out="$root/build/region-growth"
+mkdir -p "$out"
+cd "$root"
+for test_case in main nested; do
+    source="tests/cases/region-growth/$test_case.ab"
+    expected=$(sed -n '/^\/\/ output:$/,$p' "$source" | sed '1d; s|^// ||')
+    for mode in --fast ""; do
+        # shellcheck disable=SC2086
+        "$compiler" build "$source" -o "$out/program" $mode --no-cache \
+            >"$out/build.log" 2>&1 || { cat "$out/build.log" >&2; exit 1; }
+        for environment in ABLA_GC_STRESS=0 ABLA_GC_STRESS=1 ABLA_MEMORY_RESET_POISON=1; do
+            result=$(env "$environment" "$root/tools/run-limited.sh" "$out/program" 2>&1) || result="failed: $result"
+            [[ $result == "$expected" ]] || {
+                echo "$test_case (mode '$mode', $environment): got" >&2
+                echo "$result" >&2
+                exit 1
+            }
+        done
+    done
+done
+echo 'region growth: outer containers keep the storage they grew inside regions'
