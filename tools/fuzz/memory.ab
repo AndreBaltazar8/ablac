@@ -1,0 +1,45 @@
+// Runs for the region_poison campaign: program output and compiler messages are compared in memory.
+// A fault has the case's number, exit statuses, match or MISMATCH, and lengths; its seed makes the program again.
+import "abla/text"
+import "abla/fs"
+import "abla/sys/linux/process"
+import "./modes.ab"
+
+// The most output a run may have: past it, the run counts as having printed nothing.
+val FUZZ_MEMORY_LIMIT: int = 1048576
+
+/** Runs a command with one of its streams (`redirect` picks it) in this process's memory only and the other nowhere,
+ *  under a time and a size limit; past either, nothing it printed is used. On Linux prlimit sets both core limits to
+ *  one byte before anything else starts, and nothing runs if it cannot. Elsewhere it sets no limit. */
+fun fuzzMemoryCapture(runner: FuzzRunner, arguments: array<string>, redirect: string, poison: bool): LinuxProcessResult {
+    val linux = Path("/proc/self/limits").exists()
+    val command = linuxCommand(if (linux) "prlimit" else "timeout")
+    if (linux) {
+        for (argument in ["--core=1:1", "timeout"]) command.argument(argument)
+    }
+    for (argument in ["-k", "5", "${runner.timeout}", "bash", "-c",
+        "set -o pipefail; \"\$@\" $redirect | head -c ${FUZZ_MEMORY_LIMIT + 1}", "run"]) command.argument(argument)
+    for (argument in arguments) command.argument(argument)
+    command.removeEnvironment("ABLA_COMPILE_EVAL")
+    if (poison) command.environment("ABLA_MEMORY_RESET_POISON", "1")
+    command.directory(runner.root)
+    command.errors("/dev/null")
+    val result = command.capture((runner.timeout + 15) * 1000)
+    if (result.timedOut) return LinuxProcessResult(124, "")
+    if (result.status == 124 || result.status == 137) return LinuxProcessResult(result.status, "")
+    if (result.output.size > FUZZ_MEMORY_LIMIT) return LinuxProcessResult(141, "")
+    result
+}
+
+/** One compiler run: status 0 is a build and 1 a refusal. Its messages are kept only with status 1, so no other status,
+ *  0 included, can count a case as refused; a status that is neither is a fault wherever it is seen. */
+fun fuzzMemoryCompile(runner: FuzzRunner, compiler: string, arguments: array<string>): LinuxProcessResult {
+    val command = [compiler, "build"]
+    for (argument in arguments) command.append(argument)
+    val result = fuzzMemoryCapture(runner, command, "2>&1 >/dev/null", false)
+    if (result.status == 1) result else LinuxProcessResult(result.status, "")
+}
+
+/** The fault of a build whose status is neither 0 nor 1: "" for those. */
+fun fuzzMemoryStatusFault(what: string, status: int): string =
+    if (status == 0 || status == 1) "" else "$what: the compiler's status is $status"

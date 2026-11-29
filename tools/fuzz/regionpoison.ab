@@ -14,11 +14,15 @@
 // region; a line that differs from the reference is a finding. A case the candidate refuses is built by the baseline
 // compiler (--baseline, master) and run the same two ways: if it then prints the reference, the refusal is an
 // over-refusal, a finding too. Cases share a program and are built alone only to attribute a refusal or a difference.
+//
+// The output of each run is compared in memory (memory.ab). A fault has the case's number, each run's exit status, match
+// or MISMATCH, and the line's length; its seed makes the program again.
 import "abla/io"
 import "abla/text"
 import "abla/fs"
 import "./prng.ab"
 import "./modes.ab"
+import "./memory.ab"
 import "./regionstores.ab"
 
 // made's padding keeps every value out of the short inline string form, so a value made in a region lives in its
@@ -284,16 +288,22 @@ fun fuzzRpProgram(cases: array<FuzzRpCase>, indices: array<int>, inline: bool): 
     FuzzRsProgram(textJoin(lines, "\n") + "\n", first, last)
 }
 
-/** One build by `compiler` and, when it builds, a plain run and a poisoned one. */
-fun fuzzRpJob(runner: FuzzRunner, compiler: string, source: string, out: string, poison: bool): FuzzJob {
-    val steps = [runner.step([compiler, "build", source, "-o", out, "--no-cache", "--fast"], [], [], "$out.build.out",
-        "$out.build.err", true), runner.step([out], [], [], "$out.stdout", "$out.stderr", false)]
-    if (poison) steps.append(runner.step([out], ["ABLA_MEMORY_RESET_POISON"], ["1"], "$out.poison.stdout", "$out.poison.stderr", false))
-    FuzzJob(steps, 0, 0, [])
+/** A run's exit status (128 and the signal for one that ended it, 124 for the time limit) and its case lines. */
+class FuzzRpOutput(val status: int, val lines: Map<string, string>)
+
+fun fuzzRpRun(runner: FuzzRunner, program: string, poison: bool): FuzzRpOutput {
+    val result = fuzzMemoryCapture(runner, [program], "2>/dev/null", poison)
+    FuzzRpOutput(result.status, fuzzRpLines(result.output))
 }
 
-/** What one build of some cases gave: whether it built, its errors, and each case's line in each run ("" if missing). */
-class FuzzRpRun(val built: bool, val errors: string, val plain: Map<string, string>, val poisoned: Map<string, string>)
+/** What one build of some cases gave: whether it built, its errors, and its runs (no lines if it did not run). */
+class FuzzRpRun(val built: bool, val buildStatus: int, val errors: string, val plain: FuzzRpOutput, val poisoned: FuzzRpOutput)
+
+/** A case's line in one run, for a fault: the run's status, whether the line is the reference's, and its length. */
+fun fuzzRpDescribe(mode: string, output: FuzzRpOutput, index: int, want: string): string {
+    val line = output.lines.get("c$index") ?? ""
+    "$mode status ${output.status} ${if (line == want) "match" else "MISMATCH"} length ${line.size}"
+}
 
 fun fuzzRpLines(text: string): Map<string, string> {
     val found: Map<string, string> = Map()
@@ -304,24 +314,21 @@ fun fuzzRpLines(text: string): Map<string, string> {
     found
 }
 
-/** Builds and runs each group of cases (each a program in `directory`/`label`<n>), all at once. */
+/** Builds and runs each group of cases (each a program in `directory`/`label`<n>), one after another. The compiler's
+ *  messages stay in memory too: they only say where a refusal is. */
 fun fuzzRpRunGroups(runner: FuzzRunner, compiler: string, cases: array<FuzzRpCase>, groups: array<array<int>>,
     directory: string, label: string, inline: bool, poison: bool): array<FuzzRpRun> {
-    val jobs: array<FuzzJob> = []
-    val outs: array<string> = []
+    val runs: array<FuzzRpRun> = []
     for (at in 0 until groups.size) {
         val place = "${runner.root}/$directory/$label$at"
         Path(place).createDirectories()
         Path("$place/program.ab").writeText(fuzzRpProgram(cases, groups[at], inline).text)
-        jobs.append(fuzzRpJob(runner, compiler, "$place/program.ab", "$place/fast", poison))
-        outs.append("$place/fast")
-    }
-    runner.runJobs(jobs)
-    val runs: array<FuzzRpRun> = []
-    for (at in 0 until groups.size) {
-        val built = jobs[at].statuses.size > 0 && jobs[at].statuses[0] == 0
-        runs.append(FuzzRpRun(built, fuzzReadText("${outs[at]}.build.err"), fuzzRpLines(fuzzReadText("${outs[at]}.stdout")),
-            fuzzRpLines(fuzzReadText("${outs[at]}.poison.stdout"))))
+        val out = "$place/fast"
+        val build = fuzzMemoryCompile(runner, compiler, ["$place/program.ab", "-o", out, "--no-cache", "--fast"])
+        val built = build.status == 0
+        val none = FuzzRpOutput(-1, Map())
+        runs.append(FuzzRpRun(built, build.status, build.output, if (built) fuzzRpRun(runner, out, false) else none,
+            if (built && poison) fuzzRpRun(runner, out, true) else none))
     }
     runs
 }
@@ -336,7 +343,7 @@ fun fuzzRpAlone(indices: array<int>): array<array<int>> {
 fun fuzzRpCompare(run: FuzzRpRun, indices: array<int>, reference: Map<string, string>, var differing: array<int>): void {
     for (index in indices) {
         val want = reference.get("c$index") ?? "?"
-        if ((run.plain.get("c$index") ?? "") != want || (run.poisoned.get("c$index") ?? "") != want) differing.append(index)
+        if ((run.plain.lines.get("c$index") ?? "") != want || (run.poisoned.lines.get("c$index") ?? "") != want) differing.append(index)
     }
     return
 }
@@ -359,15 +366,20 @@ fun fuzzRunRegionPoison(runner: FuzzRunner, seed: int, count: int, baseline: str
     val first = fuzzRpRunGroups(runner, runner.compiler, cases, [all], directory, "reference", true, false)
     val merged = fuzzRpProgram(cases, all, false)
     val together = fuzzRpRunGroups(runner, runner.compiler, cases, [all], directory, "together", false, true)
-    var reference = first[0].plain
+    for (at in 0 until 2) {
+        val run = if (at == 0) first[0] else together[0]
+        val fault = fuzzMemoryStatusFault(if (at == 0) "reference together" else "cases together", run.buildStatus)
+        if (fault != "") faults.append(fault)
+    }
+    var reference = first[0].plain.lines
     if (!first[0].built || reference.size != count) {
         val alone = fuzzRpRunGroups(runner, runner.compiler, cases, fuzzRpAlone(all), directory, "reference-", true, false)
         reference = Map()
         for (at in 0 until count) {
-            val line = alone[at].plain.get("c$at") ?? ""
+            val line = alone[at].plain.lines.get("c$at") ?? ""
             if (line != "") reference.set("c$at", line)
-            else faults.append("generator: the inline reference of ${cases[at].name} gave no line: " +
-                textJoin(fuzzFirstLines(alone[at].errors, 2), " | ") + ", $directory/reference-$at")
+            else faults.append("generator: case $at: its inline reference gave no line (" +
+                (if (alone[at].built) "built, status ${alone[at].plain.status}" else "not built, compiler status ${alone[at].buildStatus}") + ")")
         }
     }
     val usable: array<int> = []
@@ -390,6 +402,8 @@ fun fuzzRunRegionPoison(runner: FuzzRunner, seed: int, count: int, baseline: str
     if (accepted.size > 0) {
         val rest = if (together[0].built) together else fuzzRpRunGroups(runner, runner.compiler, cases, [accepted], directory,
             "accepted", false, true)
+        val restFault = if (together[0].built) "" else fuzzMemoryStatusFault("accepted cases together", rest[0].buildStatus)
+        if (restFault != "") faults.append(restFault)
         val differing: array<int> = []
         if (rest[0].built) {
             fuzzRpCompare(rest[0], accepted, reference, differing)
@@ -402,14 +416,14 @@ fun fuzzRunRegionPoison(runner: FuzzRunner, seed: int, count: int, baseline: str
                 val index = differing[at]
                 val want = reference.get("c$index") ?? ""
                 if (!alone[at].built) {
+                    val fault = fuzzMemoryStatusFault("case $index", alone[at].buildStatus)
+                    if (fault != "") faults.append(fault)
                     refused.append(index)
                     continue
                 }
-                val plain = alone[at].plain.get("c$index") ?? "(no line)"
-                val poisoned = alone[at].poisoned.get("c$index") ?? "(no line)"
-                if (plain != want || poisoned != want) {
-                    faults.append("${cases[index].name} built and read freed memory: printed ${fuzzQuote(plain)}, poisoned " +
-                        "${fuzzQuote(poisoned)}, not ${fuzzQuote(want)}, $directory/case$at")
+                if ((alone[at].plain.lines.get("c$index") ?? "") != want || (alone[at].poisoned.lines.get("c$index") ?? "") != want) {
+                    faults.append("case $index: " + fuzzRpDescribe("fast", alone[at].plain, index, want) + ", " +
+                        fuzzRpDescribe("fast with reset poison", alone[at].poisoned, index, want))
                 }
             }
         }
@@ -426,6 +440,8 @@ fun fuzzRunRegionPoison(runner: FuzzRunner, seed: int, count: int, baseline: str
         for (at in 0 until refused.size) {
             val index = refused[at]
             if (!base[at].built) {
+                val fault = fuzzMemoryStatusFault("baseline case $index", base[at].buildStatus)
+                if (fault != "") faults.append(fault)
                 bothRefuse = bothRefuse + 1
                 continue
             }
@@ -435,8 +451,10 @@ fun fuzzRunRegionPoison(runner: FuzzRunner, seed: int, count: int, baseline: str
                 escapes = escapes + 1
             } else {
                 val located = fuzzRsRefusedAt(together[0].errors, "program.ab", merged.first[index], merged.last[index])
-                faults.append("over-refusal: ${cases[index].name} is refused, but the baseline builds it and it prints its " +
-                    "reference plainly and poisoned${if (located) "" else " (refused alone)"}, $directory/baseline$at")
+                val want = reference.get("c$index") ?? ""
+                faults.append("over-refusal: case $index${if (located) "" else " (refused alone)"}: baseline " +
+                    fuzzRpDescribe("fast", base[at].plain, index, want) + ", " +
+                    fuzzRpDescribe("fast with reset poison", base[at].poisoned, index, want))
             }
         }
     }
