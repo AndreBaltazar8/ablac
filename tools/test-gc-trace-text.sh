@@ -28,6 +28,12 @@ for mode in release fast; do
         LC_ALL=C grep -a -- "^$line" "$out/trace-$mode.txt" > /dev/null ||
             { echo "gc trace text ($mode): the trace has no \"$line\" line" >&2; exit 1; }
     done
+    # Every collection, by either collector, says how it found its pointers, so tools/windows/measure-crt-switch.ps1 can
+    # count the lazy lookups: one reason line per live line (the background collector once printed none).
+    lives=$(LC_ALL=C grep -a -c -- "^gc: live " "$out/trace-$mode.txt" || true)
+    reasons=$(LC_ALL=C grep -a -c -- "^gc: directory reason [0-9]*$" "$out/trace-$mode.txt" || true)
+    [[ $reasons -eq $lives ]] ||
+        { echo "gc trace text ($mode): $reasons directory reason lines for $lives collections" >&2; exit 1; }
     other=$(LC_ALL=C tr -d '\t\n -~' < "$out/trace-$mode.txt" | wc -c)
     [[ $other -eq 0 ]] ||
         { echo "gc trace text ($mode): $other bytes that are not printable text in the trace" >&2; exit 1; }

@@ -126,8 +126,8 @@ try {
                     Remove-Item Env:ABLA_GC_LOOKUP -ErrorAction Ignore
                 }
                 Remove-Item -Recurse -Force -LiteralPath (Split-Path $self)
-                # Every collection traces "gc: live ... <ms> ms, mapped <bytes> ..."; a serial one also "gc: directory reason <n>" (0: the
-                # lazy lookup), and a parallel mark (an adaptive collection of a large heap), which always builds the directory, none.
+                # Every collection traces "gc: directory reason <n>" (0: the lazy lookup; 8: a parallel mark, an adaptive collection of
+                # a large heap, which always builds the directory) and "gc: live ... <ms> ms, mapped <bytes> ...".
                 # The log is read whole with any NUL dropped (a trace from before the runtime's lengths were fixed wrote one).
                 $trace = Join-Path $work "$($compiler.Label)-$sample.log"
                 $lines = ([IO.File]::ReadAllText($trace, [Text.Encoding]::UTF8) -replace "`0", '') -split "`r?`n"
