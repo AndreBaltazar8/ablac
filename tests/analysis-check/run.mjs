@@ -117,14 +117,27 @@ for (const request of lines) {
     const result = full.result;
     if (!result || !Array.isArray(result.documents)) { problems.push(`an analyze answer without documents: ${JSON.stringify(full).slice(0, 200)}`); continue; }
     if (!compareSince) continue;
-    const docs = new Map(result.documents.map((document) => [document.uri, JSON.stringify(document)]));
+    let docs = new Map(result.documents.map((document) => [document.uri, JSON.stringify(document)]));
     if (compareSince && !selfTest && held !== null && result.complete !== undefined) {
         const delta = await exchange({ ...request, id: request.id + 1000000, params: { ...request.params, since: held.revision } });
         const cut = delta.result;
+        // An answer that defers an outside document's typing ("deferred": ["outside-types"]) is followed by an idle analyze, which this
+        // since request is (the same revision asked again): it types that document and carries its diagnostics, by design
+        // (docs/design/analysis-graph.md). Compared with a full answer asked after it, which is idle too and has that document typed.
+        if (cut && (result.deferred ?? []).includes("outside-types")) {
+            const again = (await exchange({ ...request, id: request.id + 1500000 })).result;
+            if (!again || !Array.isArray(again.documents)) problems.push("the full answer after an idle since request has no documents");
+            else docs = new Map(again.documents.map((document) => [document.uri, JSON.stringify(document)]));
+        }
         if (!cut) problems.push(`the since request failed: ${JSON.stringify(delta.error)}`);
         else if (cut.full === false) {
             const carried = new Map(cut.documents.map((document) => [document.uri, JSON.stringify(document)]));
-            for (const [uri, text] of carried) if (docs.get(uri) !== text) problems.push(`carried ${uri} differs from the full answer`);
+            for (const [uri, text] of carried) if (docs.get(uri) !== text) {
+                const full = docs.get(uri) ?? "";
+                let at = 0;
+                while (at < full.length && full[at] === text[at]) at++;
+                problems.push(`carried ${uri} differs from the full answer at ${at} of ${full.length}/${text.length}\n  full:  ${full.slice(Math.max(0, at - 300), at + 300)}\n  since: ${text.slice(Math.max(0, at - 300), at + 300)}`);
+            }
             const unchanged = new Set(cut.unchanged);
             for (const uri of unchanged) {
                 if (carried.has(uri)) problems.push(`${uri} is carried and unchanged`);
