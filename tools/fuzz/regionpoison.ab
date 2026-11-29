@@ -1,0 +1,339 @@
+// The region-poison campaign (e2's standing item for the region rules, through f0): random small programs whose
+// region links a value into something and stores strings the region made through it. The link's source is the outer
+// value or one the region made, drawn at random, so a case is not labelled: what it does decides. Links are the
+// region-store campaign's (fields, elements, maps, adopting methods, helpers, factories, lambdas, branches, loops)
+// and this campaign's own: lambdas with and without parameters, a `var` lambda rebound, a captured local rebound, a
+// lambda made before the region, direct stores into the outer values and an outer map, a `by lazy` global first read
+// in the region, and a global with a user delegate (getValue/setValue) set or linked in it.
+//
+// Each case prints, after a second region that churns through new strings, its region's result and every outer
+// value's contents. The reference is the same case with the region's statements inline (no region, so nothing is
+// freed): what a case must print. A case the candidate compiler builds runs twice, plainly (a later region reuses the
+// memory) and with ABLA_MEMORY_RESET_POISON=1 (a reset poisons what it frees and never reuses it); a line that
+// differs from the reference is a read of freed memory, a finding. A case the candidate refuses is built by the
+// baseline compiler (--baseline, master) and run the same two ways: if it then prints the reference, the refusal is an
+// over-refusal, a finding too. Cases share a program and are built alone only to attribute a refusal or a difference.
+import "abla/io"
+import "abla/text"
+import "abla/fs"
+import "./prng.ab"
+import "./modes.ab"
+import "./regionstores.ab"
+
+// made's padding keeps every value out of the short inline string form, so a value made in a region lives in its
+// memory: "m49" alone stored into an outer array read back intact after the reset and hid the escape.
+val FUZZ_RP_PRELUDE_EXTRA: array<string> = [
+    "fun made(n: int): string = \"m\" + \"\${n}\" + \"-padding-to-leave-any-inline-string-form\"",
+    "fun seen(values: array<string>): string {",
+    "    var text = \"\"",
+    "    for (value in values) text = text + \"[\" + value + \"]\"",
+    "    text",
+    "}",
+    "class Box(var held: array<string>) {",
+    "    fun getValue(): array<string> = held",
+    "    fun setValue(next: array<string>): void {",
+    "        held = next",
+    "        return",
+    "    }",
+    "}",
+    ""]
+
+val FUZZ_RP_OWN_LINKS: array<string> = ["lambda-param", "lambda-var", "lambda-captured", "lambda-before", "direct",
+    "direct-map", "lazy-link", "lazy-read", "box-set", "box-link"]
+
+/** One case: globals before its function, lines before its region, the region's statements (the last its result),
+ *  what it prints besides the outer values, and its form's name. */
+class FuzzRpCase(val globals: array<string>, val before: array<string>, val lines: array<string>, val extra: string,
+    val name: string, val outer: bool)
+
+/** The region's link, as FuzzRsLink, with what this campaign adds around it. */
+class FuzzRpLink(val link: FuzzRsLink, val globals: array<string>, val before: array<string>, val extra: string)
+
+fun fuzzRpOwnLink(form: string, source: string, outer: bool, index: int): FuzzRpLink {
+    // (ownership refuses, without a region, a lambda that returns its parameter or a captured local, or mutates its
+    // parameter: the parameter is linked into a captured Keeper, the captured local stored into)
+    if (form == "lambda-param") return FuzzRpLink(FuzzRsLink(["val k = Keeper([])",
+        "val link = { x: array<string> -> k.adopt(x) }", "link($source)"], "k.log", "k"), [], [], "")
+    if (form == "lambda-var") return FuzzRpLink(FuzzRsLink(["val k = Keeper([])",
+        "var get: () -> array<string> = { [made(5)] }", "get = { $source }", "k.log = get()"], "k.log", "k"), [], [], "")
+    if (form == "lambda-captured") return FuzzRpLink(FuzzRsLink(["var src: array<string> = [made(6)]",
+        "val put = { w: string -> src.append(w) }", "src = $source", "put(made(12))"], "src", ""), [], [], "")
+    if (form == "lambda-before") {
+        // made before the region: it returns the outer value, or an array it makes when called (in the region)
+        if (outer) return FuzzRpLink(FuzzRsLink(["val k = Keeper([])", "k.log = fetch()"], "k.log", "k"), [],
+            ["val fetch = { outer }"], "")
+        return FuzzRpLink(FuzzRsLink(["val k = Keeper([])", "k.log = fresh()"], "k.log", "k"), [],
+            ["val fresh = { [made(13)] }"], "")
+    }
+    if (form == "direct") return FuzzRpLink(FuzzRsLink([], source, ""), [], [], "")
+    if (form == "direct-map") {
+        val map = if (outer) "outerM" else "innerM"
+        val lines: array<string> = []
+        if (!outer) lines.append("val innerM: Map<string, array<string>> = Map()")
+        lines.append("$map.set(\"k\", [made(7)])")
+        lines.append("val got = $map.get(\"k\") ?? []")
+        return FuzzRpLink(FuzzRsLink(lines, "got", ""), [], ["val outerM: Map<string, array<string>> = Map()"],
+            " \${seen(outerM.get(\"k\") ?? [])}")
+    }
+    if (form == "lazy-link" || form == "lazy-read") {
+        val global = "lazy$index"
+        val globals = ["val $global: array<string> by lazy { [made(8)] }"]
+        // a region-made source: the lazy value is read once before the region, so the region only stores into it
+        val before: array<string> = if (outer) [] else ["val warm = $global.size"]
+        val lines = if (form == "lazy-read") ["val k = Keeper([made(9)])", "val first = $global.size"]
+            else ["val k = Keeper([])", "k.log = $global"]
+        return FuzzRpLink(FuzzRsLink(lines, "k.log", "k"), globals, before, " \${seen($global)}")
+    }
+    val global = "box$index"
+    val globals = ["var $global: array<string> by Box([made(10)])"]
+    if (form == "box-set") return FuzzRpLink(FuzzRsLink(["$global = $source"], global, ""), globals, [], " \${seen($global)}")
+    FuzzRpLink(FuzzRsLink(["val k = Keeper([])", "k.log = $global"], "k.log", "k"), globals, [], " \${seen($global)}")
+}
+
+/** One case: a link from the region-store campaign or this one, the source outer or region-made, one or two stores
+ *  (none for a read), and the linked array's size as the region's result. */
+fun fuzzRpCase(var r: Prng, index: int): FuzzRpCase {
+    val outer = r.chance(0.5)
+    val own = r.chance(0.45)
+    val factory = !own && r.chance(0.35)
+    val keeperLink = !own && r.chance(if (factory) 0.35 else 0.2)
+    val form = if (own) r.pick(FUZZ_RP_OWN_LINKS) else if (factory && keeperLink) r.pick(FUZZ_RS_FACTORY_KEEPER_LINKS)
+        else if (factory) r.pick(FUZZ_RS_FACTORY_LINKS) else if (keeperLink) r.pick(FUZZ_RS_KEEPER_LINKS)
+        else r.pick(FUZZ_RS_ARRAY_LINKS)
+    val lines: array<string> = []
+    var source = ""
+    if (keeperLink) {
+        if (!outer) lines.append("val innerK = Keeper([made(2)])")
+        source = if (outer) "outerK" else "innerK"
+    } else {
+        if (!outer) lines.append("val inner: array<string> = [made(1)]")
+        source = if (outer) "outer" else "inner"
+    }
+    val made = if (own) fuzzRpOwnLink(form, source, outer, index)
+        else FuzzRpLink(if (factory) fuzzRsFactoryLink(form, source) else if (keeperLink) fuzzRsKeeperLink(form, source)
+            else fuzzRsArrayLink(form, source), [], [], "")
+    for (line in made.link.lines) lines.append(line)
+    val stores: array<string> = []
+    if (form != "lazy-read" && !r.chance(0.15)) {
+        for (step in 0 until r.range(1, 2)) {
+            val store = fuzzRsPickStore(r, made.link, stores)
+            stores.append(store)
+            for (line in fuzzRsStore(r, store, made.link, step).lines) lines.append(line)
+        }
+    }
+    lines.append("${made.link.view}.size")
+    val name = "$form/${if (stores.size == 0) "read" else textJoin(stores, "+")}/${if (outer) "outer" else "inner"}"
+    FuzzRpCase(made.globals, made.before, lines, made.extra, name, outer)
+}
+
+/** A program of some cases; with `inline` each region's statements run in the case's own scope instead (the
+ *  reference). `first`/`last` are each listed case's lines, its globals included. */
+fun fuzzRpProgram(cases: array<FuzzRpCase>, indices: array<int>, inline: bool): FuzzRsProgram {
+    val lines: array<string> = []
+    for (line in FUZZ_RS_PRELUDE) lines.append(line)
+    for (line in FUZZ_RP_PRELUDE_EXTRA) lines.append(line)
+    val first: array<int> = []
+    val last: array<int> = []
+    for (index in indices) {
+        val item = cases[index]
+        first.append(lines.size + 1)
+        for (line in item.globals) lines.append(line)
+        lines.append("fun case$index(): void {")
+        lines.append("    val outer: array<string> = [made(0)]")
+        lines.append("    val outerK = Keeper([made(0)])")
+        for (line in item.before) lines.append("    $line")
+        if (inline) {
+            for (at in 0 until item.lines.size - 1) lines.append("    ${item.lines[at]}")
+            lines.append("    val n = ${item.lines[item.lines.size - 1]}")
+        } else {
+            lines.append("    val n = region {")
+            for (line in item.lines) lines.append("        $line")
+            lines.append("    }")
+        }
+        // a later region churns through new strings, so freed memory is reused when nothing poisons it
+        lines.append("    val churn = region {")
+        lines.append("        val ct: array<string> = []")
+        lines.append("        for (ci in 0 until 300) ct.append(made(ci + 1000))")
+        lines.append("        ct.size")
+        lines.append("    }")
+        lines.append("    println(\"c$index=\${n} \${churn} \${seen(outer)} \${seen(outerK.log)}${item.extra}\")")
+        lines.append("}")
+        last.append(lines.size)
+    }
+    lines.append("")
+    lines.append("@export(\"run\")")
+    lines.append("fun run(): int {")
+    for (index in indices) lines.append("    case$index()")
+    lines.append("    0")
+    lines.append("}")
+    lines.append("")
+    lines.append("fun main: int = run()")
+    FuzzRsProgram(textJoin(lines, "\n") + "\n", first, last)
+}
+
+/** One build by `compiler` and, when it builds, a plain run and a poisoned one. */
+fun fuzzRpJob(runner: FuzzRunner, compiler: string, source: string, out: string, poison: bool): FuzzJob {
+    val steps = [runner.step([compiler, "build", source, "-o", out, "--no-cache", "--fast"], [], [], "$out.build.out",
+        "$out.build.err", true), runner.step([out], [], [], "$out.stdout", "$out.stderr", false)]
+    if (poison) steps.append(runner.step([out], ["ABLA_MEMORY_RESET_POISON"], ["1"], "$out.poison.stdout", "$out.poison.stderr", false))
+    FuzzJob(steps, 0, 0, [])
+}
+
+/** What one build of some cases gave: whether it built, its errors, and each case's line in each run ("" if missing). */
+class FuzzRpRun(val built: bool, val errors: string, val plain: Map<string, string>, val poisoned: Map<string, string>)
+
+fun fuzzRpLines(text: string): Map<string, string> {
+    val found: Map<string, string> = Map()
+    for (line in text.split("\n")) {
+        val equals = line.indexOf("=")
+        if (line.startsWith("c") && equals > 1) found.set(line.slice(0, equals), line)
+    }
+    found
+}
+
+/** Builds and runs each group of cases (each a program in `directory`/`label`<n>), all at once. */
+fun fuzzRpRunGroups(runner: FuzzRunner, compiler: string, cases: array<FuzzRpCase>, groups: array<array<int>>,
+    directory: string, label: string, inline: bool, poison: bool): array<FuzzRpRun> {
+    val jobs: array<FuzzJob> = []
+    val outs: array<string> = []
+    for (at in 0 until groups.size) {
+        val place = "${runner.root}/$directory/$label$at"
+        Path(place).createDirectories()
+        Path("$place/program.ab").writeText(fuzzRpProgram(cases, groups[at], inline).text)
+        jobs.append(fuzzRpJob(runner, compiler, "$place/program.ab", "$place/fast", poison))
+        outs.append("$place/fast")
+    }
+    runner.runJobs(jobs)
+    val runs: array<FuzzRpRun> = []
+    for (at in 0 until groups.size) {
+        val built = jobs[at].statuses.size > 0 && jobs[at].statuses[0] == 0
+        runs.append(FuzzRpRun(built, fuzzReadText("${outs[at]}.build.err"), fuzzRpLines(fuzzReadText("${outs[at]}.stdout")),
+            fuzzRpLines(fuzzReadText("${outs[at]}.poison.stdout"))))
+    }
+    runs
+}
+
+fun fuzzRpAlone(indices: array<int>): array<array<int>> {
+    val groups: array<array<int>> = []
+    for (index in indices) groups.append([index])
+    groups
+}
+
+/** Whether every case in `indices` printed its reference line in both runs of `run`; the rest go to `differing`. */
+fun fuzzRpCompare(run: FuzzRpRun, indices: array<int>, reference: Map<string, string>, var differing: array<int>): void {
+    for (index in indices) {
+        val want = reference.get("c$index") ?? "?"
+        if ((run.plain.get("c$index") ?? "") != want || (run.poisoned.get("c$index") ?? "") != want) differing.append(index)
+    }
+    return
+}
+
+/** The counts of one seed, and its findings. */
+class FuzzRpOutcome(val faults: array<string>, val built: int, val refused: int, val escapes: int, val bothRefuse: int)
+
+/** One seed: `count` cases. `baseline` is the compiler a refusal is checked against ("" skips that check). */
+fun fuzzRunRegionPoison(runner: FuzzRunner, seed: int, count: int, baseline: string, keep: bool): FuzzRpOutcome {
+    fuzzRsMadeValues = true
+    val r = prngSeeded(seed)
+    val directory = "build/fuzz-abla/region-poison-$seed"
+    Path("${runner.root}/$directory").createDirectories()
+    val cases: array<FuzzRpCase> = []
+    for (index in 0 until count) cases.append(fuzzRpCase(r, index))
+    val all: array<int> = []
+    for (index in 0 until count) all.append(index)
+    val faults: array<string> = []
+    // the reference (inline, no region) and the candidate's build of every case, at once
+    val first = fuzzRpRunGroups(runner, runner.compiler, cases, [all], directory, "reference", true, false)
+    val merged = fuzzRpProgram(cases, all, false)
+    val together = fuzzRpRunGroups(runner, runner.compiler, cases, [all], directory, "together", false, true)
+    var reference = first[0].plain
+    if (!first[0].built || reference.size != count) {
+        val alone = fuzzRpRunGroups(runner, runner.compiler, cases, fuzzRpAlone(all), directory, "reference-", true, false)
+        reference = Map()
+        for (at in 0 until count) {
+            val line = alone[at].plain.get("c$at") ?? ""
+            if (line != "") reference.set("c$at", line)
+            else faults.append("generator: the inline reference of ${cases[at].name} gave no line: " +
+                textJoin(fuzzFirstLines(alone[at].errors, 2), " | ") + ", $directory/reference-$at")
+        }
+    }
+    val usable: array<int> = []
+    for (index in all) {
+        if (reference.get("c$index") != null) usable.append(index)
+    }
+    // which cases the candidate refuses: those with a diagnostic in their lines; the rest built together
+    val refused: array<int> = []
+    val accepted: array<int> = []
+    if (together[0].built) {
+        for (index in usable) accepted.append(index)
+    } else {
+        for (at in 0 until count) {
+            if (reference.get("c$at") == null) continue
+            if (fuzzRsRefusedAt(together[0].errors, "program.ab", merged.first[at], merged.last[at])) refused.append(at)
+            else accepted.append(at)
+        }
+    }
+    var builtCount = 0
+    if (accepted.size > 0) {
+        val rest = if (together[0].built) together else fuzzRpRunGroups(runner, runner.compiler, cases, [accepted], directory,
+            "accepted", false, true)
+        val differing: array<int> = []
+        if (rest[0].built) {
+            fuzzRpCompare(rest[0], accepted, reference, differing)
+        } else {
+            for (index in accepted) differing.append(index)
+        }
+        if (differing.size > 0) {
+            val alone = fuzzRpRunGroups(runner, runner.compiler, cases, fuzzRpAlone(differing), directory, "case", false, true)
+            for (at in 0 until differing.size) {
+                val index = differing[at]
+                val want = reference.get("c$index") ?? ""
+                if (!alone[at].built) {
+                    refused.append(index)
+                    continue
+                }
+                val plain = alone[at].plain.get("c$index") ?? "(no line)"
+                val poisoned = alone[at].poisoned.get("c$index") ?? "(no line)"
+                if (plain != want || poisoned != want) {
+                    faults.append("${cases[index].name} built and read freed memory: printed ${fuzzQuote(plain)}, poisoned " +
+                        "${fuzzQuote(poisoned)}, not ${fuzzQuote(want)}, $directory/case$at")
+                }
+            }
+        }
+        builtCount = accepted.size
+        for (index in accepted) {
+            if (fuzzRpHas(refused, index)) builtCount = builtCount - 1
+        }
+    }
+    // a refusal is an over-refusal when the baseline builds the case and it reads nothing freed there
+    var escapes = 0
+    var bothRefuse = 0
+    if (refused.size > 0 && baseline != "") {
+        val base = fuzzRpRunGroups(runner, baseline, cases, fuzzRpAlone(refused), directory, "baseline", false, true)
+        for (at in 0 until refused.size) {
+            val index = refused[at]
+            if (!base[at].built) {
+                bothRefuse = bothRefuse + 1
+                continue
+            }
+            val differing: array<int> = []
+            fuzzRpCompare(base[at], [index], reference, differing)
+            if (differing.size > 0) {
+                escapes = escapes + 1
+            } else {
+                val located = fuzzRsRefusedAt(together[0].errors, "program.ab", merged.first[index], merged.last[index])
+                faults.append("over-refusal: ${cases[index].name} is refused, but the baseline builds it and it prints its " +
+                    "reference plainly and poisoned${if (located) "" else " (refused alone)"}, $directory/baseline$at")
+            }
+        }
+    }
+    if (faults.size == 0 && !keep) Path("${runner.root}/$directory").removeTree()
+    FuzzRpOutcome(faults, builtCount, refused.size, escapes, bothRefuse)
+}
+
+fun fuzzRpHas(values: array<int>, value: int): bool {
+    for (each in values) {
+        if (each == value) return true
+    }
+    false
+}

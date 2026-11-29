@@ -5,7 +5,7 @@
 # wrong expectation that each oracle (drop logs, gzip, JSON, YAML) must report in every mode, and one seed of each
 # campaign (hosted tasks, panics, hostless capabilities, shared globals, compile-time tiers, strict-versus-flat imports, integer stores,
 # module and subparser graphs with their cache
-# phases, cross-target tiers, subparser refusals, runtime seals, formatter), and the regex campaign: abla/regex against the independent oracle on
+# phases, cross-target tiers, subparser refusals, runtime seals, formatter, region poison), and the regex campaign: abla/regex against the independent oracle on
 # two fixed seeds, the oracle against the recorded Python results, and a planted oracle fault; and the editor's checked scalar bodies
 # against full typing (tools/fuzz/analysis-scalar.mjs). Long
 # campaigns run outside the suite (tools/fuzz/run --seeds ...).
@@ -85,6 +85,9 @@ fuzz --check-subparser-refusals
 fuzz --runtime-seals --seeds 100000 --checks 8 --keep
 fuzz --runtime-seals --seeds 100000 --checks 8
 fuzz --formatter --seeds 100000
+# Region programs that build run with a churn region and with reset poisoning: none prints other than its region-free
+# reference (a freed read). Without --baseline, refusals are only counted.
+fuzz --region-poison --seeds 100000 --checks 8
 fuzz --regex --seeds 100000-100001 --cases 1000
 fuzz --control-regex
 regex_corpus=build/fuzz-abla/regex-corpus.tsv

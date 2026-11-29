@@ -20,6 +20,9 @@
 //   tools/fuzz/run --seeds ... --cross-target-tiers one Wasm child built at compile time under interp, jit and auto
 //   tools/fuzz/run --seeds ... --integer-stores     an int stored into a narrower integer: refused or exact, in every site
 //   tools/fuzz/run --seeds ... --region-stores      an outer value linked into a fresh region object, then a store through it: refused
+//   tools/fuzz/run --seeds ... --region-poison [--baseline C]  random region programs: a build that reads freed memory
+//                                                (plain and ABLA_MEMORY_RESET_POISON=1 runs against an inline reference),
+//                                                or a refusal C builds and runs clean: findings
 //   tools/fuzz/run --seeds ... --runtime-seals      calls and references into the runtime's own functions from outside the stdlib: refused
 //   tools/fuzz/run --seeds ... --formatter          ablac fmt on generated and corpus files, mutated: idempotent, whitespace only, same IR
 //   tools/fuzz/run --seeds ... --compile-time-tiers the same checks behind `#` in interp, jit and the default tier
@@ -51,6 +54,7 @@ import "./graphs.ab"
 import "./gen_regex.ab"
 import "./stores.ab"
 import "./regionstores.ab"
+import "./regionpoison.ab"
 import "./seals.ab"
 import "./formatter.ab"
 import "./strictflat.ab"
@@ -98,7 +102,9 @@ class FuzzOptions(
     var recordCompilerSha256: string,
     var recordCompilerVersion: string,
     var recordCommand: string,
-    var recordCompiler: string
+    var recordCompiler: string,
+    var regionPoison: bool = false,
+    var baseline: string = ""
 )
 
 val FUZZ_WORK = "build/fuzz-abla"
@@ -155,6 +161,8 @@ fun fuzzOptions(root: string): FuzzOptions {
             options.controlOracle = value
         } else if (argument == "--cases") {
             options.regexCases = fuzzParseInt(value)
+        } else if (argument == "--baseline") {
+            options.baseline = value
         } else if (argument == "--regex-corpus") {
             options.regexCorpus = value
         } else if (argument == "--record") {
@@ -207,6 +215,8 @@ fun fuzzOptions(root: string): FuzzOptions {
                 options.runtimeSeals = true
             } else if (argument == "--region-stores") {
                 options.regionStores = true
+            } else if (argument == "--region-poison") {
+                options.regionPoison = true
             } else if (argument == "--compile-time-tiers") {
                 options.compileTimeTiers = true
             } else if (argument == "--libc") {
@@ -244,7 +254,7 @@ fun fuzzOptions(root: string): FuzzOptions {
     }
     var campaigns = 0
     for (on in [options.sharedGlobals, options.moduleGraphs, options.subparserGraphs, options.crossTargetTiers,
-        options.hostedTasks, options.checkRefusals, options.checkHostless, options.integerStores, options.regionStores, options.runtimeSeals, options.formatter, options.compileTimeTiers,
+        options.hostedTasks, options.checkRefusals, options.checkHostless, options.integerStores, options.regionStores, options.regionPoison, options.runtimeSeals, options.formatter, options.compileTimeTiers,
         options.strictFlat, options.libc]) {
         if (on) campaigns = campaigns + 1
     }
@@ -569,6 +579,7 @@ fun fuzzRecordEnd(var record: FuzzRecord, status: int): int {
 fun fuzzCampaignName(options: FuzzOptions): string =
     if (options.moduleGraphs) "module-graphs" else if (options.subparserGraphs) "subparser-graphs"
     else if (options.crossTargetTiers) "cross-target-tiers" else if (options.integerStores) "integer-stores" else if (options.regionStores) "region-stores"
+    else if (options.regionPoison) "region-poison"
     else if (options.runtimeSeals) "runtime-seals"
     else if (options.formatter) "formatter"
     else if (options.compileTimeTiers) "compile-time-tiers" else if (options.strictFlat) "strict-flat"
@@ -688,6 +699,27 @@ fun main: int {
             if (found != "") {
                 failed = failed + 1
                 println(found)
+            }
+        }
+        return fuzzRecordEnd(record, if (failed == 0) 0 else 1)
+    }
+    if (options.regionPoison) {
+        var failed = 0
+        for (seed in options.seeds) {
+            val outcome = fuzzRunRegionPoison(runner, seed, options.checks, options.baseline, options.keep)
+            fuzzSawMode("fast")
+            fuzzRecordNote(record.seed(seed, outcome.faults.size == 0))
+            val counts = "${options.checks} cases: ${outcome.built} built and read nothing freed, ${outcome.refused} refused (" +
+                (if (options.baseline == "") "no baseline" else "the baseline reads freed memory in ${outcome.escapes}, refuses ${outcome.bothRefuse}") + ")"
+            if (outcome.faults.size > 0) {
+                failed = failed + 1
+                val shown: array<string> = []
+                for (fault in outcome.faults) {
+                    if (shown.size < 12) shown.append(fault)
+                }
+                println("region poison seed $seed (${outcome.faults.size} faults; $counts): " + textJoin(shown, "; "))
+            } else {
+                println("region poison seed $seed: $counts")
             }
         }
         return fuzzRecordEnd(record, if (failed == 0) 0 else 1)
