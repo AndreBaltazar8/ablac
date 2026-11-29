@@ -51,6 +51,9 @@
 #   PARITY_LONG_BUILDS
 #                   a file of case names whose sides get three times PARITY_SECONDS
 #                   (default tests/cases/parity/long-builds.txt)
+#   PARITY_BACKEND_BUILDS
+#                   a file of case names whose sides get five times PARITY_SECONDS
+#                   (default tests/cases/parity/backend-builds.txt)
 #   PARITY_GRANTS   a file of module cases and the compile capabilities their `#` side starts with, so a long build
 #                   is not built again for each it is denied (default tests/cases/parity/grants.txt)
 #   PARITY_BUILD_FLAGS
@@ -97,6 +100,7 @@ expect=${PARITY_EXPECT:-$project_root/tests/cases/parity/expected-pass.txt}
 output=${PARITY_OUTPUT:-$project_root/build/compile-time-parity}
 order=${PARITY_ORDER:-$project_root/tests/cases/parity/slow-first.txt}
 long_builds=${PARITY_LONG_BUILDS:-$project_root/tests/cases/parity/long-builds.txt}
+backend_builds=${PARITY_BACKEND_BUILDS:-$project_root/tests/cases/parity/backend-builds.txt}
 grants=${PARITY_GRANTS:-$project_root/tests/cases/parity/grants.txt}
 build_flags=${PARITY_BUILD_FLAGS:-}
 [[ $output == /* ]] || output=$PWD/$output
@@ -263,9 +267,12 @@ case_dir() { # kind name
 # <output>/cases/<mode>/<name>.
 # The wall limit of a side of case `name`: PARITY_SECONDS, three times that for a case in PARITY_LONG_BUILDS (a
 # file of case names, one a line; `#` starts a comment), whose builds are long by nature (a program that imports
-# the compiler's own sources builds in about a minute alone, and past the limit under a loaded suite).
+# the compiler's own sources builds in about a minute alone, and past the limit under a loaded suite), and five times
+# for one in PARITY_BACKEND_BUILDS, which imports the compiler's LLVM backend (about three minutes alone).
 case_seconds() { # name
-    if [[ -f $long_builds ]] && grep -qxF "$1" "$long_builds"; then echo $((seconds * 3)); else echo "$seconds"; fi
+    if [[ -f $backend_builds ]] && grep -qxF "$1" "$backend_builds"; then echo $((seconds * 5))
+    elif [[ -f $long_builds ]] && grep -qxF "$1" "$long_builds"; then echo $((seconds * 3))
+    else echo "$seconds"; fi
 }
 
 run_case() { # kind name source
@@ -523,7 +530,7 @@ publish_mode() { # kind name mode seconds runtime-seconds
 export -f run_case run_mode grant_staged publish_mode build_and_run first_error limited case_dir \
     expected_status by_design_status by_design_reason sources_match starts_thread \
     has_compile_time_code case_seconds
-export output compiler seconds long_builds grants known_timeout_seconds known_step_limit modes expected project_root \
+export output compiler seconds long_builds backend_builds grants known_timeout_seconds known_step_limit modes expected project_root \
     by_design build_flags
 
 # The cases known to take longest start first (PARITY_ORDER, a file of case
