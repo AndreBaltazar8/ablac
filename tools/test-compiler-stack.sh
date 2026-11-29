@@ -40,8 +40,9 @@ for path in in-place reexec; do
         { cat "$output_directory/deep-$path.err" >&2; echo "compiler stack: 2000 levels did not compile from an 8 MB soft limit ($path)" >&2; exit 1; }
 done
 # On Linux the limit is raised in place: the dynamic loader starts once (LD_DEBUG=statistics prints its startup time
-# once a start), against twice down the re-exec path. (A statically linked compiler has no loader to count.)
-if [[ $(uname -s) == Linux ]] && ldd "$payload" > /dev/null 2>&1; then
+# once a start), against twice down the re-exec path. (A statically linked compiler has no loader to count. ldd
+# accepts a static PIE, so the test asks for a program interpreter instead.)
+if [[ $(uname -s) == Linux ]] && LC_ALL=C readelf -l "$payload" 2>/dev/null | grep 'Requesting program interpreter' > /dev/null; then
     starts() { (ulimit -S -s 8192; env "$@" LD_DEBUG=statistics "$payload" --version 2>&1 >/dev/null | grep -c 'total startup time in dynamic loader') || true; }
     in_place=$(starts)
     again=$(starts ABLA_COMPILER_STACK_REEXEC=1)
