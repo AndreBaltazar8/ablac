@@ -2548,8 +2548,13 @@ fun main {
   `for` over `a until b` or `a .. b` with integer literals. It is a hint, on
   the CPU and in a [kernel](#gpu-kernels) alike (CUDA's `#pragma unroll`): it
   never changes what the loop computes, an unoptimized (`--fast`) build
-  ignores it, and `@unroll(1)` keeps a loop rolled. A count that is not a
-  whole number from 1 to 9999 is `E_PARSE_UNROLL_COUNT`, `@unroll` on a loop
+  ignores it, and `@unroll(1)` keeps a loop rolled. Between the parentheses,
+  spaces and comments, also comments over several lines, are allowed around the
+  count. Outside comments, the count must start on the line of the `(`: a line
+  end before it is `E_PARSE_UNROLL_COUNT`, and so are any other text after the
+  count and a count that is not a whole number from 1 to 9999. After the count,
+  a line end that is not inside a comment or a string, or the end of the file,
+  before the `)` is `E_PARSE_EXPECTED_TOKEN`. `@unroll` on a loop
   without a constant trip count is `unroll.trip-count`, and `@unroll` before
   anything but a loop is `E_PARSE_UNROLL_TARGET`:
 
