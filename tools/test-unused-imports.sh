@@ -9,8 +9,10 @@
 # one of a module with an @export function; a package's entry gets the `export import` line instead, and a module that
 # runs compile code or defines syntax (a subparser) keeps its imports. Another project's module, a
 # vendored package and a checkout linked in get none, nor does any module after a front end that stopped at an error.
-# In a strict or strict-warning module, the tested imports of a module whose own names carry an alias prefix keep their
-# place when used only for a bare name it passes on through unaliased `export import`s, or for a template's `$name`.
+# The tests expect: in a strict or strict-warning module, the tested imports of a module whose own names carry an alias
+# prefix keep their place when used only for a bare name it passes on through unaliased `export import`s, or for a
+# template's `$name`. Not tested: the limit to strict and strict-warning modules, the flat `--visibility-report` rule, and
+# following the other modules after skipping the importing file.
 # `ablac fix-imports --prune` removes the warned imports, leaves the entry's, keeps the abla/compiler import a
 # #compilerGrant uses, refuses a build that fails before every use is known, reaches the project's other directories
 # from a test file's root, and the pruned programs still build.
@@ -271,9 +273,10 @@ done
 
 # Imports of modules whose names carry an alias prefix (passed/aliases.ab aliases outer.ab, ringa.ab and own.ab;
 # unaliased/ is passed/ without those aliases). Each user file imports a facade, or own.ab, for one kind of use: a class,
-# a type, a value, a function value or a template's `$name` (`${name}` is the control), through one `export import`,
-# two, a cycle, or two imports that share it, in either order. idle.ab uses nothing: the one warning, and the only
-# import the prune removes. What runs, and how each program is meant to end:
+# a type, a value, a function value, a template's `$name` or a `${name}`, through one `export import`, two, a cycle,
+# or two imports that share it, in either order. idle.ab uses nothing: the tests expect its warning to be the only one,
+# and its import the only one the prune removes. How the base or an earlier commit does on any one of these cases isn't
+# shown. What runs, and how each program is meant to end:
 #   passed, unaliased   built and run (exit 42), checked in the editor, pruned, built and run again (exit 42)
 #   warned              passed built with --strict-imports=warn and run (exit 42); not pruned
 #   edited              passed analyzed in one editor session; not built
@@ -294,8 +297,8 @@ exits() {
     (cd "$work/$case" && "./$program") > "$work/$case-$program.out" || status=$?
     [[ $status -eq $want ]] || fail "$case: the program '$program' exits $status, expected $want" "$work/$case-$program.log"
 }
-printed() { # case program line: all that run of the program wrote to standard output
-    [[ $(cat "$work/$1-$2.out") == "$3" ]] || fail "$1: the program '$2' didn't print '$3' alone" "$work/$1-$2.out"
+printed() { # case program line: that run's standard output is the line (newlines at its end aren't compared)
+    [[ $(cat "$work/$1-$2.out") == "$3" ]] || fail "$1: the program '$2' didn't print '$3'" "$work/$1-$2.out"
 }
 only_idle() { # log
     [[ $(grep '^warning\[W_UNUSED_IMPORT\]' "$1") == "$idle" ]] || fail "$1: the warnings aren't idle.ab's alone" "$1"
@@ -350,9 +353,9 @@ const got = [2, 4, 6, 8].map((id) => answers.find((a) => a.id === id).result.doc
 const idle = ["idle.ab W_UNUSED_IMPORT"];
 if (JSON.stringify(got) !== JSON.stringify([idle, idle, [], idle])) { console.error(JSON.stringify(got)); process.exit(1); }
 ' "$work/edited.out" || fail "the editor's warnings don't follow idle.ab's only use" "$work/edited.out"
-# A needed import whose removal still builds: facade.ab passes on a class named Cell, which hides the built-in one in
-# main.ab (docs/language.md). No warning, and the prune keeps it; without the line the program still builds, gets the
-# built-in Cell, prints another result and exits 7.
+# A needed import whose removal is meant to still build: facade.ab passes on a class named Cell, which hides the built-in
+# one in main.ab (docs/language.md). The test expects no warning and the prune to keep it; without the line it expects the
+# program to build, get the built-in Cell, print another result and exit 7.
 cp -r "$work/retarget" "$work/without"
 sed -i '/^import "\.\/facade\.ab"$/d' "$work/without/main.ab"
 exits retarget program 42 --warn-unused-imports
@@ -367,7 +370,7 @@ printed retarget pruned 'retarget result 42'
 exits without program 7
 printed without program 'retarget result 7'
 # A loop that passes the importing file back: a.ab imports b.ab and uses nothing it gives; b.ab passes a.ab on, and
-# other.ab's alias of b.ab prefixes both. a.ab's own `local` is no use of the import: it is warned.
+# other.ab's alias of b.ab prefixes both. a.ab's own `local` is no use of the import: the test expects the warning.
 exits loopback program 42 --warn-unused-imports
 [[ $(grep '^warning\[W_UNUSED_IMPORT\]' "$work/loopback-program.log") == 'warning[W_UNUSED_IMPORT]: a.ab: nothing `import "./b.ab"` declares is used here' ]] ||
     fail "loopback: not the one warning for a.ab's unused import" "$work/loopback-program.log"
