@@ -25,6 +25,8 @@
 # result; it refuses a refused form with status 2, the same errors, and leaves the file as it was.
 # `--report` (first argument) prints the results without checking them. UNROLL_COUNT_ONLY="name ..." runs only those
 # cases; a filtered run says so and never claims the whole test.
+# Cases run in workers, each in its own folder: 2 at once under the suite, else one per CPU up to 8
+# (UNROLL_COUNT_JOBS=N sets it). Their output comes in the cases' order; a worker that ends early fails the test.
 set -euo pipefail
 set -f
 report=0
@@ -35,17 +37,54 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 mkdir -p build
 out=$(mktemp -d "$root/build/unroll-count.XXXXXX")
-trap 'rm -rf "$out"' EXIT
+trap 'wait; rm -rf "$out"' EXIT
 export LC_ALL=C
 only=${UNROLL_COUNT_ONLY:-}
 matched=' '
 ran=0
 failures=0
+waited=0
+workers=${UNROLL_COUNT_JOBS:-}
+if [[ -z $workers && -n ${ABLA_SUITE_JOBS:-} ]]; then
+    workers=2
+elif [[ -z $workers ]]; then
+    workers=$(nproc 2> /dev/null || echo 2)
+    ((workers <= 8)) || workers=8
+fi
+[[ $workers =~ ^[1-9][0-9]*$ ]] || { echo "unroll count: UNROLL_COUNT_JOBS must be a positive number" >&2; exit 2; }
 fail_case() { echo "unroll count: $1" >&2; failures=$((failures + 1)); }
 selected() { # NAME: whether the case runs
     [[ -z $only || " $only " == *" $1 "* ]] || return 1
     matched="$matched$1 "
     ran=$((ran + 1))
+}
+# collect: waits for the oldest running case, prints its output and adds its failures.
+collect() {
+    waited=$((waited + 1))
+    local dir=$out/case-$waited status=0
+    wait "${pids[waited]}" || status=$?
+    cat "$dir/stdout"
+    cat "$dir/stderr" >&2
+    if [[ $status != 0 || ! -s $dir/failures ]]; then
+        fail_case "case $waited: its worker ended early (status $status)"
+    else
+        failures=$((failures + $(cat "$dir/failures")))
+    fi
+}
+# in_worker FUNCTION NAME ...: if NAME is selected, runs FUNCTION NAME ... in a worker, in a folder of its own.
+pids=()
+in_worker() {
+    selected "$2" || return 0
+    while ((ran - 1 - waited >= workers)); do collect; done
+    local dir=$out/case-$ran
+    mkdir "$dir"
+    (
+        out=$dir
+        failures=0
+        "$@"
+        echo "$failures" > "$dir/failures"
+    ) > "$dir/stdout" 2> "$dir/stderr" &
+    pids[ran]=$!
 }
 
 # source_of LOOP ANNOTATION CALL: f's loop adds 1 seven times under the annotation. `inline-` loops start on the
@@ -190,9 +229,9 @@ check() {
 # form NAME LOOP ANNOTATION OWN [ENDING [PARSE [TYPE]]]: OWN is "exit N" or the form's errors. PARSE and TYPE are the
 # errors with the later parse or type error added, `-` for the default. Default PARSE: OWN (a refused form's) and the
 # later error's two. Default TYPE: E_SEMANTIC at its place for a valid form, OWN for a refused one.
-form() {
+form() { in_worker form_case "$@"; }
+form_case() {
     local name=$1 loop=$2 annotation=$3 own=$4 ending=${5:-lf} parse=${6:--} type=${7:--} mode call got file
-    selected "$name" || return 0
     local later_errors='E_PARSE_EXPECTED_TOKEN@¶ E_PARSE_STATEMENT_SEPARATOR@‡'
     if [[ $parse == - ]]; then
         parse=$later_errors
@@ -253,8 +292,8 @@ form() {
 }
 # carries NAME ANNOTATION COUNT: g and f each have a loop; only f's, which adds 7411, is under ANNOTATION. The emitted
 # IR must ask for COUNT on that loop's branches only, and without the annotation must not have it at all.
-carries() {
-    selected "$1" || return 0
+carries() { in_worker carries_case "$@"; }
+carries_case() {
     local with status=0 got
     for with in yes no; do
         local annotation=$2
@@ -286,8 +325,8 @@ carries() {
 # generated NAME ROUTE ANNOTATION EXPECTED: compile-time code that supplies a loop under ANNOTATION, by one documented
 # route (compile-time.md and compiler-api.md): a replaced function body; a generated module, from a transform or as a
 # literal action; a `declare { ... }` block, whose emitted program is the one run. Each in all four ways.
-generated() {
-    selected "$1" || return 0
+generated() { in_worker generated_case "$@"; }
+generated_case() {
     local route=$2 annotation=$3 want=$4 mode got name=generated.ab line=$1
     local body="{\\n    var total = 0\\n    $annotation\\n    for (i in 0 until 7) { total += 1 }\\n    return total\\n}"
     case $route in
@@ -502,6 +541,7 @@ generated module-action-extra module-action '@unroll(4 total += 100)' 'E_PARSE_U
 generated declare-block-valid declare-block '@unroll(4)' 'exit 7'
 generated declare-block-extra declare-block "$for_extra" 'E_PARSE_UNROLL_COUNT@§'
 
+while ((waited < ran)); do collect; done
 if [[ -n $only ]]; then
     for name in $only; do
         [[ $matched == *" $name "* ]] || fail_case "UNROLL_COUNT_ONLY names no such case: $name"
