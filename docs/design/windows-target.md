@@ -1,6 +1,6 @@
 # Windows target: design
 
-Status: proposal, 2026-11-21, before code (todo #1046, André's decision #96 A). Owner: ablac-60. Written against master aaef105a (v0.2.65).
+Status: proposal, 2026-11-21, before code (todo #1046). Written against master aaef105a (v0.2.65).
 
 Sizes are S / M / L / XL by the code they touch, not by time (no durations anywhere in this plan). The order is the dependency order; one owner can run any part, and parts 2 to 4 below can run in parallel once part 1 has landed.
 

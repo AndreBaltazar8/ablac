@@ -184,7 +184,7 @@ slice 1 alone, and the saving also lowers the allocation that drives the collect
 does not grow with the program the edit did not touch).
 
 The slice-1 figure is bounded by what stays whole-program: the project load (2.4 s, which needs the per-module caches that only
-pay once the long-lived heap is not re-marked: see `frozen-heap.md` on ablac-4e's branch) and the fixed cost of keeping the
+pay once the long-lived heap is not re-marked: see [frozen-heap.md](frozen-heap.md)) and the fixed cost of keeping the
 program-wide tables consistent.
 
 ## Cost and risk
@@ -238,7 +238,7 @@ generic_types.ab, call_targets.ab, named_overload.ab, analysis_service.ab, analy
 | `bootstrapLexMemoActive/Memo/Bytes` | lexer.ab | token memo of a build, off in the editor | none (inactive) |
 | `bootstrapExpectedIndexCheckValue`, `bootstrapModuleIndexCheckValue` | expected_types.ab, module.ab | debug-check switches read once | keep |
 | `bootstrapAnalysisGraphActiveEntry`, `bootstrapAnalysisGraphModules` | analysis_graph.ab | the entry the service holds and its module state (snapshots by path, acquisition counters, overlays) | keep; the snapshot of the edited module is replaced, as today |
-| `bootstrapFrontendSiteCache` | frontend.ab | a module's compile-time sites by source (the editor-load-cache branch) | keep, entry replaced per edited module |
+| `bootstrapFrontendSiteCache` | frontend.ab | a module's compile-time sites by source | keep, entry replaced per edited module |
 | the service's `graphParsed`, `graphQueryIndex`, `graphGenerations`, `graphReferences` | analysis_service.ab | the per-module parse and symbols cache; the current answer's index; the last eight generations' fingerprints; the references memo (filled on the first query of a revision) | `graphParsed` keep (it is the model of what slice 1 adds for sema); the others are replaced per analysis as today, `graphReferences` refilled lazily |
 
 Not tables but the same kind of state, **inside** `BootstrapAnalyzer`, which slice 1 must build from per-module rows instead of
@@ -262,12 +262,12 @@ gone: the service's collection step and the frozen heap landed first, and an edi
 - **The effect log is sound.** After a body edit in a hub module, what each of the 36,788 bodies of the other modules appended to 15 of the
   analyzer's accumulators (typed calls, resolved names, diagnostics, init edges, ...) was identical, in the same order. A demand inference
   rolls everything back except the result type it sets (`ct_infer.ab`), so the bodies do not contaminate each other.
-- **A replay was built and checked** (src/body_replay.ab on the branch incremental-sema-1, wip commits): each body's effect recorded with a
+- **A replay was built and checked** (`src/body_replay.ab`, in wip commits that did not land): each body's effect recorded with a
   hash of its prepared tree, put back when the hash and a fingerprint of everything outside the bodies (signatures, symbol types, summaries)
   are unchanged, ids of moved declarations rewritten, a changed inferred result type falling back to the full analysis. ABLA_ANALYSIS_CHECK
   agreed with a cold analysis on a hub edit (5,989 and 6,005 of 6,019 bodies put back). Held as ordinary objects the rows cost +460 MB of
   peak and all the saving (the collector marks them at every collection); frozen per module (the frozen heap) an edit costs 6.15 s against
-  6.70 s (-8%), the cold analysis 1.6 s more (the copy), the peak 50-100 MB more. Not worth its risk: the branch is a reference.
+  6.70 s (-8%), the cold analysis 1.6 s more (the copy), the peak 50-100 MB more. Not worth its risk: those commits are a reference.
 - **What did pay**: the collection step at 1.5 times what the service holds, up to 768 MB (editor-growth-768): an edit 6.8 -> 5.2 s (-24%),
   peak 2.25 -> 2.45-2.65 GB (2.87-2.98 GB in the memory test's loop of four); and the allocator's merge-and-split churn (~20% of an edit,
   and of builds) is the next item, in the runtime.

@@ -168,7 +168,7 @@ Do not silently change the source pin to include that independent fix.
    peak RSS. check-source includes host IR/native tests; it is not itself proof
    that every firmware object passed through the companion.
 5. Usual compiler gates: stages 2/3 fixed point, pure self-rebuild, full suite,
-   macOS CI and the NovaKind tool checks for build-path changes. Source and
+   macOS CI and the downstream tool checks for build-path changes. Source and
    stdlib changes pass fmt. Coordinate local work around the quiet window and
    use at most four CPUs outside the authorized full-suite gate.
 
@@ -438,7 +438,7 @@ The pure self-rebuild also passes its IR comparison and native child check.
 - Frozen `abla-embedded da5a939` full `tools/check-source`: passes, peak
   **3,132,076 KiB**, 158.72 s, under the 4 GiB launcher. Its default package-import
   object has the exact SDK hash above. These are source/codegen tests, not hardware.
-- NovaKind: android-plan, tool-rebuild, native-build-roots and operation-log-unit
+- Downstream tool checks: android-plan, tool-rebuild, native-build-roots and operation-log-unit
   pass against frozen `da132731`, using a separate FIFO retained build-focus lease
   per program, released after each run. No DB/full-test lease or consumer edit.
 - [Three-host installed routing](https://github.com/AndreBaltazar8/ablac/actions/runs/42289218049):
@@ -530,9 +530,9 @@ The first attempt stopped at a host build because the inherited Nix-shell
 successful attempt used a new owned temporary directory visible inside FHS; no
 compiler or consumer source was changed.
 
-Usual compiler gates and the four NovaKind programs are inherited from the exact
+Usual compiler gates and the four downstream programs are inherited from the exact
 same source/tests/tools, as verified against `26c10687` and `4b944cfc`; they were
-not repeated for this documentation-only follow-up. NovaKind's assertion counts
+not repeated for this documentation-only follow-up. The downstream programs' assertion counts
 are 52 / 23 / 2 / 31, total 108. The runner's first three raw counters include a
 PASS-summary line as well.
 

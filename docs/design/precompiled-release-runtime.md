@@ -1,6 +1,6 @@
 # Release builds re-optimize the same runtime every time: measurement and design (2026-11-28)
 
-Question (ablac-e2, from a5's profile): how much of a small release build's time goes into optimizing and generating
+Question (from a profile): how much of a small release build's time goes into optimizing and generating
 code for runtime functions that are the same in every program, and is there a way to stop redoing that work while the
 program's own code still gets the same runtime code inlined into it? The bar: build it if it saves more than 10% of a
 release hello's CPU. The `--fast` side of the same question is [precompiled-fast-runtime.md](precompiled-fast-runtime.md),
@@ -96,9 +96,9 @@ release builds. A release runtime is the third instance:
 2. **The object's identity.** Keyed like the fast runtime (compiler image, LLVM version, target, the runtime's sources)
    plus the release policy set (inline threshold, stack guard, background freeing, float demand); cached in
    `release-runtime-v1` and shipped in the toolchain beside the fast runtime's. It sits beside the release collector with
-   a record of its own, not inside it (ablac-49): their keys change for different reasons (the program set against the
+   a record of its own, not inside it: their keys change for different reasons (the program set against the
    runtime source), so one does not invalidate the other, and each can be turned off alone when bisecting; where both
-   apply, the collector's region is not taken from the runtime object. From the fast runtime's split (ablac-49): a
+   apply, the collector's region is not taken from the runtime object. From the fast runtime's split: a
    mutable runtime global both sides would define is defined in the object and declared hidden in the program
    (`bootstrapLlvmShareFastRuntimeGlobals`, `tools/test-fast-runtime-globals.sh`); everything not exported is
    internalized.
@@ -107,7 +107,7 @@ release builds. A release runtime is the third instance:
    `available_externally` definitions: the inliner sees the same optimized bodies (`EliminateAvailableExternally` drops
    the copies after inlining, so they cost no code generation), and every call not inlined goes to the object. Which
    bodies: every runtime function today's module inlines into a single caller, whatever its size, and the others up to
-   a size set from the run-time benchmarks (ablac-e2); the worst case, all of them, still saves 78% of LLVM's work above.
+   a size set from the run-time benchmarks; the worst case, all of them, still saves 78% of LLVM's work above.
 
 What it keeps and what it changes:
 
@@ -121,7 +121,7 @@ What it keeps and what it changes:
   *internal* runtime function with one caller in the program is inlined whole (LLVM's last-call-to-static bonus); with
   the object it is a call. So every runtime function that today's module inlines into a single caller goes into
   `inline.bc` whatever its size (or stays in the program's module), and the size threshold for the others is set from
-  the run-time benchmarks, not fixed. The bar (ablac-e2): the programs' run time stays within noise, on the eight perf
+  the run-time benchmarks, not fixed. The bar: the programs' run time stays within noise, on the eight perf
   benchmarks and abla-compare's server (instructions per run and per request); faster builds do not pay for slower
   programs.
 - **Code size**: an object linked with `--gc-sections` keeps only what the program reaches, as the fast runtime does.

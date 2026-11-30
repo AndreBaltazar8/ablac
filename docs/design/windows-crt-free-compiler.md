@@ -1,8 +1,8 @@
 # Windows compiler without the C runtime: options
 
 Status: André chose B (decision #163); the plan is at the end. First written as a proposal (todo #1046 follow-up;
-decision #104.1 left it as "a later, separate todo"). Inventory by ablac-15 (agents-memory
-`abla/ablac-windows-crt-inventory.md`), note by ablac-a5. Written against master 648cf072a (v0.2.78).
+it had been left as "a later, separate todo").
+Written against master 648cf072a (v0.2.78).
 
 ## What is true today
 

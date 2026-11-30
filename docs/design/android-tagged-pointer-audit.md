@@ -1,7 +1,7 @@
 # Android top-byte heap pointer audit
 
 Status: device-free validation complete on the e58429b0 base; on-device validation remains separate.
-The Mobile manifest workaround remains in place until NovaKind performs its
+The Mobile manifest workaround remains in place until a downstream app performs its
 on-device gate. This is a TBI audit, not an MTE or HWASan certification.
 
 ## Address rules
@@ -130,4 +130,4 @@ compiler ever ships. No Android-host compiler is currently shipped.
 - Source formatting, actionlint and the source-fixture/leak scaffold checks pass;
   excluded-source guard digests are unchanged.
 - On-device Android validation and removal of Mobile's manifest workaround by
-  NovaKind, separately; no device result is implied by emulation.
+  a downstream app, separately; no device result is implied by emulation.

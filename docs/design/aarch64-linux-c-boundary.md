@@ -44,7 +44,7 @@ The nine `nobuild-a64` lines of tools/libc-free-programs-allowlist.txt are three
 **Who hits it outside the tests** (sibling repositories, 2026-11-28):
 - abla-graphics, abla-doom and abla-one's desktop gallery name `vulkan`, `X11`, `EGL` and `GL`.
 - abla-grad names `cuda` and `nvrtc`.
-- mono-life has an `extern` declaration in src/net.ab.
+- Another project has an `extern` declaration in src/net.ab.
 
 All of those are shared libraries the system provides, and the Vulkan and GL drivers are loaded by their loaders at run time.
 None can be linked statically, so on AArch64 (ARM laptops, a Raspberry Pi with a desktop, Jetson, Graviton) they need the

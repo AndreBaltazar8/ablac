@@ -70,7 +70,7 @@ Consolidate would walk each list a batch at a time (say 16 blocks).
   frees with __ablaRuntimeHostHeapVerify).
 - **Tried, did not help.** There is no prefetch intrinsic (a new one needs the bootstrap seed to know it), so the walk ran
   four blocks ahead with plain reads instead. While it merged block 0, it read block 3's link, the header after block 2
-  and the one after that for block 1, and kept what it read in a global nobody reads (branch heap-merge-ahead,
+  and the one after that for block 1, and kept what it read in a global nobody reads (commit
   352cf776b). It was measured against master 243d7b329, both compilers built by the same base package from the same
   tree:
 
@@ -111,5 +111,5 @@ A thread-local free list per small class (32 blocks, 128 KiB a thread, refilled 
 thread end) to skip the uncontended `lock cmpxchg` and `lock decq` per malloc and free made a cold, threaded JSON build
 with the static compiler 1.2% worse in instructions (11.46 to 11.60 G, 3 runs, pinned) and 2.8% in cycles: LLVM frees
 many blocks on threads other than the ones that allocated them, so every cache fills and flushes too often to pay for
-its lookup and upkeep. Binary-trees is single-threaded and never takes the lock. The patch is archived
-(~/archive/ablac-tcache-80); do not retry it in this form.
+its lookup and upkeep. Binary-trees is single-threaded and never takes the lock. The patch is archived;
+do not retry it in this form.

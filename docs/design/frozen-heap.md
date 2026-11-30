@@ -1,10 +1,10 @@
 # A heap the collector skips: freezing a long-lived cache
 
-Status: design for review (ablac-4e, 2026-11-17), for ablac-74 and ablac-89. Nothing here is built.
+Status: design for review (2026-11-17). Nothing here is built.
 
 ## The cost
 
-ablac-89 measured the editor's analysis service on the compiler's own source: about 541 MB of module parse and symbol
+Measured on the editor's analysis service with the compiler's own source: about 541 MB of module parse and symbol
 cache, snapshots and query index stay live between analyses. One edit analysis runs 4 collections, and each re-marks and
 re-sweeps that same unchanged 541 MB (67% of all marked bytes). Mark and sweep are 45 to 50% of the CPU: about 4 s of a
 13 s edit. If a collection never touched the unchanged part, the ceiling is about 0.67 x 0.475 = 32% of the CPU of an edit
@@ -95,10 +95,10 @@ Option A, as: `memoryFreeze` for the layouts above, the window and group table, 
 live-byte accounting, a panic on an unfreezable object, and the fault report. Tests: unit programs (a graph with sharing and
 a cycle survives 10,000 collections, a write faults with the message, an unfreezable object is named, group reclaimed after
 its last reference dies, two groups referencing each other), `test-gc-threads.sh` and the fork tests with a live group,
-`ABLA_GC_STRESS=1` over all of it. Measured on ablac-89's edit loop (`tools/test-analysis-memory.sh`'s service and edit
+`ABLA_GC_STRESS=1` over all of it. Measured on the edit loop (`tools/test-analysis-memory.sh`'s service and edit
 sequence), against option 0, for CPU (instructions and wall) and peak RSS.
 
-Order of work: (1) measure option 0 and, with ablac-89's help, find out what the cache mutates after construction (a write
+Order of work: (1) measure option 0 and find out what the cache mutates after construction (a write
 counter on a read-only mapping answers it); (2) build A in the runtime and test it standalone; (3) have the service
 freeze its caches and measure; (4) only if (1) shows the cache is mutated pervasively, revisit B.
 

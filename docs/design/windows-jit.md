@@ -115,7 +115,7 @@ to the thread. The design:
   jumps on its way out. In JIT'd code: `SuspendThread`, `GetThreadContext`, and if Rip is still in JIT memory, the same CONTEXT
   change as for a fault with 3, `SetThreadContext`, `ResumeThread`. A suspended thread may hold a lock only in the compiler's
   or the runtime's code, which is exactly the deferred case, so the redirect never leaves a lock held.
-- **The redirect's conditions** (ablac-60's review; the technique Go's asynchronous preemption and .NET use; Win64 has no red
+- **The redirect's conditions** (the technique Go's asynchronous preemption and .NET use; Win64 has no red
   zone, so lowering Rsp and pointing Rip at the jump routine is safe and the old frame is never resumed):
   1. only when Rip is inside a JIT allocation: in ntdll, kernel32 or the runtime (JIT'd code in the middle of a system call),
      the thread is resumed and the watchdog tries again about a millisecond later, since a redirect there could leave a loader,

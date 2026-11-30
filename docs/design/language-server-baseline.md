@@ -2,7 +2,7 @@
 
 Measured 2026-11-05, before any code edits, on CPU 8 (one CPU), in the compiler
 Nix shell. Three fresh service processes, each given a private fresh
-ABLA_CACHE_DIR. Compiler: copied `ablac-cv-keep.bin`, stage 2 of `e597422f`;
+ABLA_CACHE_DIR. Compiler: a copy of stage 2 of `e597422f`;
 lead confirms the only difference from Prepare `144a3c1f` is the compiler version
 string. Sysroot: this `144a3c1f` worktree. No full suite or build ran for this
 measurement. These are warm-filesystem, fresh-process runs, not an OS page-cache
@@ -71,6 +71,6 @@ index semantic locations/identities once per snapshot and answer positional
 queries without exporting all workspace occurrences. This does not remove the
 separate missing-module-graph correctness gap.
 
-Raw phase intervals and response:
-`worktrees/ablac-lsp-profile/build/lsp-lab/{phases.json,phases.log,response.jsonl}`;
-probe compiler and harness are in that scratch worktree only, not the refactor.
+The raw phase intervals and response (`phases.json`, `phases.log` and
+`response.jsonl`), the probe compiler and the harness are in a scratch
+worktree only, not the refactor.

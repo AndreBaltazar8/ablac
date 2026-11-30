@@ -53,7 +53,7 @@ allocation or mapping, not merely rename GC pressure arithmetic.
    device/simulator archives with xcodebuild -create-xcframework and headers.
 3. Reachable forbidden-operation negatives; native build-path compatibility,
    cache separation and no LLVM/ORC archive members.
-4. Two-stage compiler fixed point, self-rebuild, full suite and NovaKind gate,
+4. Two-stage compiler fixed point, self-rebuild, full suite and downstream gate,
    followed by macOS CI. No Xcode or SDK download on the Linux development host.
 
 ## Apple references

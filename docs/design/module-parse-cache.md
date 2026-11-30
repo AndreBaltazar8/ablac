@@ -14,8 +14,8 @@ is 2 lines (hello) and 18 lines (JSON) against 11 486 and 24 294 lines of standa
 front-end phases are almost entirely standard library work. The compiler was a build tree's, not a release package, so the
 standard library's discovery records were not shipped next to it: in a package the graph-load row is smaller.
 
-A `--fast` cold build on master also runs a nested build of the precompiled fast runtime object when it misses (ablac-49's
-`fastrt-ship-49` ships that object instead). The `--fast` figures are therefore given for the program's own build only.
+A `--fast` cold build on master also runs a nested build of the precompiled fast runtime object when it misses (a
+later change ships that object instead). The `--fast` figures are therefore given for the program's own build only.
 
 Share of the build's instructions:
 
@@ -99,15 +99,15 @@ Neither was judged worth it against the whole-program part of the front end (the
 ## Stage 2: typed results (after #1132)
 
 The larger part (pre-semantic pipeline and sema, 7% to 28%) is whole-program. A persistent typed cache needs what
-docs/design/incremental-sema.md designs for the editor (#1132, now owned by ablac-3f): typed results per declaration, reused when the
+docs/design/incremental-sema.md designs for the editor (#1132): typed results per declaration, reused when the
 declaration's checking interface and its dependencies are unchanged. Once that exists in memory, writing its frozen results for
 the standard library to disk, keyed like stage 1 plus the program-wide inputs it depends on (generic instantiations requested,
 target), is the cache. Designing it before #1132 lands would duplicate that work, so it is left until then.
 
-## Interaction with the prebuilt runtimes (ablac-49)
+## Interaction with the prebuilt runtimes
 
 Neither the release collector object (6e72e0e04; it replaces LLVM optimisation and code generation of a runtime region, after
-lowering) nor the fast runtime object (6409fa461, `fastrt-ship-49`; a program build parses and checks a reduced view of host.ab)
+lowering) nor the fast runtime object (6409fa461; a program build parses and checks a reduced view of host.ab)
 removes the front end of the standard library from a program's build. A parse cache stacks with both.
 
 ## Measuring a stage

@@ -1,7 +1,6 @@
 # Compile-time network handles as capabilities (#1320, #1310 follow-up)
 
-Status: reviewed (ablac-e2, ablac-e6, 2026-11-28) and built on branch cthandle-64; the differences from the first draft are
-marked "As built".
+Status: reviewed (2026-11-28) and built; the differences from the first draft are marked "As built".
 
 ## Today
 
@@ -29,8 +28,8 @@ and error, the build cache and input journal files, a job-server pipe, the LLVM 
 calls are refused (effect 64), so that is the precondition. In a compiled program the same functions are an int-level
 door to every descriptor, which #1310 seals everywhere else.
 
-Callers: the standard library has none outside platform/host itself; no sibling repo (abla-web, abla-graphics,
-abla-testrunner, NovaKind) and no compiler code calls them. Tests: tests/cases/compile-native/host/main.ab (TCP echo,
+Callers: the standard library has none outside platform/host itself; no compiler code and none of the other projects
+checked for this design calls them. Tests: tests/cases/compile-native/host/main.ab (TCP echo,
 UDP, at compile time and at run time, compared), and the compile-time parity sample that covers it.
 ablaHostTls* (platform/host/tls) are handles into abla/tls's own session table, not descriptors: out of scope here, see
 the end.
@@ -44,7 +43,7 @@ handle impossible to write by hand in either.
 
 ```abla fragment
 /** A socket or poller the host API opened. Only the opening functions make one. */
-@__abla_trusted_only("warn 0.2.81: a HostSocket comes from ablaHostNetConnect, Listen, Accept, UdpBind or PollerCreate")
+@__abla_trusted_only("error: a descriptor number is a capability: get a HostSocket from ablaHostNetConnect, ablaHostNetListen, ablaHostNetAccept, ablaHostNetUdpBind or ablaHostNetPollerCreate, in a program or in compile-time code; to use a number from elsewhere, use a small trusted wrapper that owns it")
 class HostSocket(val descriptor: int) {
     /** Whether the open that made it succeeded. */
     fun ok(): bool = descriptor >= 0
@@ -54,7 +53,7 @@ class HostSocket(val descriptor: int) {
 Every `ablaHostNet*` that takes or returns a descriptor takes or returns a `HostSocket` (a failed open returns one
 whose `ok()` is false, as `closedTcpConnection()` does, instead of -1). The functions themselves stay public and
 untrusted: holding a HostSocket is the capability. Inside platform/host, private trusted views turn it into the
-descriptor for the sealed abla/sys calls, as c6's #1310 steps do.
+descriptor for the sealed abla/sys calls, as the other #1310 steps do.
 
 PollerWait's text result names ready descriptors today. As built it keeps its encoding (waitCompact's 12-byte records),
 and each record names its socket by `descriptor`: in a program the descriptor, at compile time the handle (the bridge
@@ -63,9 +62,10 @@ rewrites the records, and drops one for a descriptor compile-time code doesn't o
 
 Source compatibility: every known caller only passes values that the API returned (`val listener =
 ablaHostNetListen(...)` then `ablaHostNetLocalPort(listener)`), so tests/cases/compile-native/host/main.ab compiles
-unchanged; code comparing a result with `< 0` changes to `.ok()`. Writing `HostSocket(1)` is a native.trust warning in
-0.2.81 and an error after, like the rest of #1310. Passing a bare int is a type error at once: there are no callers that
-do, so no int overloads are kept (they would need their own warn phase and a second bridge path for no user).
+unchanged; code comparing a result with `< 0` changes to `.ok()`. Writing `HostSocket(1)` outside trusted code
+is a native.trust error from v0.2.81, at run time and at compile time, like the rest of #1310.
+`HostSocket` isn't in v0.2.79, so no published release accepts it. Passing a bare int is a type error: there are no callers that do, so no int overloads are kept
+(they would need a second bridge path for no user).
 
 ### 2. The bridge issues and checks compile-time handles
 
@@ -90,18 +90,18 @@ At compile time a HostSocket's field is not a descriptor but a handle from a tab
   compile-time code holds the same handles and goes through the same checks. The bridge accepts a handle as either the
   object or the integer; both are only looked up.
 - As built, the lifetime is the site: ir.ab marks the table before each `#` site, and the site closes every socket it
-  opened when it ends, however it ends (e6: handles are sequential numbers, so a socket one site left open could be
+  opened when it ends, however it ends (handles are sequential numbers, so a socket one site left open could be
   named by a later site, another package's included). bootstrapBeginCompileOutputs and bootstrapDiscardCompileOutputs
   (eval.ab) also close them all and start the handles again. A socket in a `compile val` is closed when its site ends.
 - Not tested: that a site that fails (a panic, a time limit) closes its sockets. A failing site fails the build, so a
   test in the same build can't see it; the analysis service could, once a site there can open a socket.
-- Close-on-exec (e6): every opener already sets it on Linux (socket(2) with SOCK_CLOEXEC, accept4 with SOCK_CLOEXEC,
+- Close-on-exec: every opener already sets it on Linux (socket(2) with SOCK_CLOEXEC, accept4 with SOCK_CLOEXEC,
   epoll_create1(EPOLL_CLOEXEC); stdlib/abla/sys/linux/net), so a process compile-time code starts with the process grant
   inherits none of them.
-- Threads (e6): compile-time code runs on the compiler's thread, one site at a time (the interpreter and the native
+- Threads: compile-time code runs on the compiler's thread, one site at a time (the interpreter and the native
   tier's slices alike; ct_native already keeps per-site state in plain globals such as ctNativeSiteFile and the
   deadline), so the table has no lock. A compile-time `thread { }` can't capture a HostSocket (thread.capture-type).
-- The range (e6): RLIMIT_NOFILE can't exceed /proc/sys/fs/nr_open (2^20 by default, and the kernel's ceiling is below
+- The range: RLIMIT_NOFILE can't exceed /proc/sys/fs/nr_open (2^20 by default, and the kernel's ceiling is below
   2^30), so no real descriptor is a handle. ctNativeNetIssue still refuses a descriptor at or above the base (closes it,
   EMFILE) rather than issue an ambiguous handle.
 - The descriptor-level forms (ablaHostNet*Descriptor) are public but `@__abla_trusted_only("error")` for the bridge
@@ -129,7 +129,8 @@ why the table, not the type, is the guarantee at compile time.
 - PollerWait returns a socket that then reads.
 - A HostSocket opened in one `#` evaluation and left open is closed when the compile ends (a second `ablac build` in
   the same analysis service sees no leaked descriptor: /proc/self/fd count before and after, Linux only).
-- Untrusted `HostSocket(1)` gives the native.trust warning (tests/cases/trusted-only/, as c6's descriptor-forge case).
+- Untrusted `HostSocket(-1)` is refused with native.trust, in a program (tests/cases/trusted-only/descriptor-forge.ab) and in
+  `#` code (descriptor-routes.ab).
 
 ## Out of scope, noted
 

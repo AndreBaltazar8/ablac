@@ -1,6 +1,6 @@
 # A precompiled runtime for `--fast` builds: measurement and design (2026-11-09)
 
-Question (ablac-45): in a small `--fast` build, how much of the LLVM time goes to runtime and standard-library
+Question: in a small `--fast` build, how much of the LLVM time goes to runtime and standard-library
 functions that are the same in every program, and would a runtime object built once per compiler identity and linked
 instead of recompiled pay? Measured first; the design below is a note, no code.
 
@@ -113,8 +113,8 @@ the ablac side lowers and emits them) would remove it without an object, an ABI 
 1. Where the empty program's 0.26 G libLLVM instructions go: module construction and verification, the fast
    passes over 216 functions, bitcode write and read, code generation of the 6 that survive, target setup (a phase
    counter in the compiler, or `perf` with call graphs on a `-g` compiler; the flat symbol profile gives no answer).
-2. Prune the runtime functions the program cannot reach before LLVM sees them (and before lowering), as the local
-   `prune-dead-functions` branch did for release builds in 2026-11 (hello world 374 to 91 functions, 6 to 19% less CPU
+2. Prune the runtime functions the program cannot reach before LLVM sees them (and before lowering), as a
+   local change did for release builds in 2026-11 (hello world 374 to 91 functions, 6 to 19% less CPU
    on small release builds, but `readInteger` 54% slower from different inlining): measure small `--fast` builds
    (CPU, run instructions on the eight benchmarks).
 3. B's premise: skip `bootstrapLlvmBridgeValuesByPointer`, force units for small programs
@@ -135,7 +135,7 @@ construction, serialization and verification of a module in which 96% of the fun
 emission of the same functions (about 4 to 5% by the earlier profile). That is the case for pruning before emission:
 about 13% of a small build if all dead functions are never built.
 
-Experiment (branch `fast-prune`, `ABLA_FAST_PRUNE=1`, not for merge): treat a runtime implementation as a root only when
+Experiment (`ABLA_FAST_PRUNE=1`, not for merge): treat a runtime implementation as a root only when
 its bridge is used, and emit only reachable functions, as closed targets already do. Result: 150 of 157 functions
 are still emitted, because the bridges (`abla_void`, `abla_add`, ... the value-runtime group, all non-optional in
 `bootstrapLlvmDeclareRuntime`) and the implementations they call are emitted whether or not the program uses them;
