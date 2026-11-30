@@ -21,7 +21,7 @@ everything else.
 | The runtime's own functions are for the standard library | `native.trust:` build error | [10](#10-the-runtimes-own-functions-are-for-the-standard-library) |
 | `x86_64-windows` is the hosted Windows target | runtime-name build errors for a freestanding Windows program | [11](#11-x86_64-windows-is-the-hosted-windows-target) |
 | `abla/llvm/orc` and `abla/llvm/aot` are trusted-only | `native.trust:` build error | [12](#12-ablallvmorc-and-ablallvmaot-are-trusted-only) |
-| A descriptor number is no longer a connection | a `native.trust:` warning now, an error from v0.2.81 | [13](#13-a-descriptor-number-is-no-longer-a-connection) |
+| A descriptor number is no longer a connection | `native.trust:` build error from v0.2.81 | [13](#13-a-descriptor-number-is-no-longer-a-connection) |
 | A standard-library file that isn't a module's entry can't be imported by its path or through a remap | `E_IMPORT_INTERNAL` or `E_IMPORT_REMAP_INVALID` | [14](#14-the-standard-librarys-own-files-are-not-imported-by-path) |
 | `main` with parameters is refused | `main.parameters` build error, where the program crashed at start | [15](#15-main-takes-no-parameters) |
 | Two declarations the built program would name alike are refused, and so is a kernel named `abla_…` | `symbol.lowered:` or `kernel.name:` build error | [16](#16-declarations-the-built-program-would-name-alike) |
@@ -550,37 +550,58 @@ descriptor, and only its owner should close or write to it. Ordinary
 code could wrap any descriptor number in one of these classes, or pass a
 number to the `abla/sys` functions that take a `descriptor: int`, and so
 close or write to a socket or file that another part of the program
-owns. These now need trusted code:
+owns. From v0.2.81, these need trusted code:
 
 - building `TcpConnection`, `TcpListener`, `UdpSocket`, `SocketPoller`,
-  `UnixListener`, `UnixConnection` or `DeviceConnection` from a number,
-  and writing their `descriptor` field;
+  `UnixListener`, `UnixConnection` or `DeviceConnection` from a number;
 - the same for `HostedTcpConnection`, `HostedTcpListener`,
   `HostedUdpSocket` and `HostedSocketPoller`;
 - building `SecureDirectory`, `SecureFile`, `FileEvents`, `SignalWatch`,
   `LinuxFileDescriptor`, `FileLock` or `LinuxInput` from a number
-  (`linuxStandardInput()` gives standard input's reader);
-- the `abla/sys` and other standard-library functions that take a bare
-  descriptor number, such as `tlsSessionClient`, `tlsServerSession`,
-  `httpAsyncPlainRead`, `linuxReadSize` and `linuxFileSync`.
+  (`linuxStandardInput()` gives standard input's reader, and
+  `linuxStandardInputDescriptor()` its descriptor);
+- building `HostSocket`, the socket type of the `ablaHostNet` functions,
+  from a number, at run time or in `#` code. Use the one that
+  `ablaHostNetConnect`, `ablaHostNetListen`, `ablaHostNetAccept`,
+  `ablaHostNetUdpBind` or `ablaHostNetPollerCreate` returns;
+- 17 standard-library functions that take a bare descriptor number,
+  including `tlsSessionClient`, `tlsServerSession`, `httpAsyncPlainRead`,
+  `linuxReadSize` and `linuxFileSync`.
 
-A WebSocket TLS backend's `start` now takes a `WebSocketServerTlsSocket`,
-which only the server makes from the connection it accepted, instead of
-a descriptor number. This one is a type change, so code that sets
-`WebSocketServerTls.start` itself must take the new type now; the
+Writing **any** field of one of these classes, not only `descriptor`, also
+needs trusted code. The error names the class and the field, such as
+`native.trust:TcpConnection.descriptor`.
+
+From v0.2.81, a WebSocket TLS backend's `start` takes a
+`WebSocketServerTlsSocket`, which only the server makes from the connection
+it accepted, instead of a descriptor number. This one is a type change, so
+code that sets `WebSocketServerTls.start` itself must take the new type; the
 backends the standard library makes (`webSocketServerTlsPem` and the
-others) need no change.
+others) need no change. Building a `WebSocketServerTlsSocket` yourself
+is a `native.trust:` error. The `ablaHostNet` functions change type in
+the same way: they take and return a `HostSocket`, so passing a plain
+number is a type error, and a check for a failed open changes from
+`< 0` to `.ok()`.
 
-In v0.2.80 each such use is a warning and the program still builds. From
-v0.2.81 it is an error:
+This covers 37 classes and functions. From v0.2.81 each use of one outside
+trusted code is an error. 35 of them exist in v0.2.79, which accepts them
+without a warning, so code coming from v0.2.79 meets the error the first
+time it is built. The other two, `HostSocket` and
+`WebSocketServerTlsSocket`, are new and have the rule from the start:
 
 ```abla fragment
-// warning in v0.2.80, error from v0.2.81
+// errors from v0.2.81, accepted by v0.2.79 without a warning
+// error[E_SEMANTIC]: native.trust:TcpConnection
 var connection = TcpConnection(this.descriptor)
 val result = connection.writeCompact(this.output, this.outputOffset)
+// error[E_SEMANTIC]: native.trust:TcpConnection.descriptor
 connection.descriptor = -1
-// native.trust:TcpConnection: `TcpConnection` can be used only
-// from trusted code from 0.2.81
+```
+
+The first error's `help:` names a replacement where there is one:
+
+```text
+help: a descriptor number is a capability: get a TcpConnection from tcpConnect or TcpListener.accept, keep that one, and give the number back with release(); to use a number from elsewhere, use a small trusted wrapper that owns it
 ```
 
 **Fix:** keep the connection itself, not its number, and use it in place.
@@ -595,6 +616,33 @@ To hand the descriptor to code that really needs the number, such as a
 C library, call `release()`, which returns it and leaves the connection
 empty, so dropping it no longer closes the descriptor. Adopting a number
 back into a connection stays trusted-only.
+
+For some of these functions, such as `tlsSessionClient` (a TLS session you
+poll yourself) and `linuxReadAtDescriptor`, the help names no replacement.
+Call them from a small trusted wrapper: one
+`trusted fun` that opens the connection or file, owns it until it is done,
+and returns only the result. [tls.md](tls.md#tlssession-a-client-over-a-socket-you-poll-yourself)
+has a complete one.
+
+A program writes its own trusted functions freely. A **package** that
+defines one needs the `trusted.native` grant from the program that uses it,
+in the root project's `abla.toml`:
+
+```toml
+[dependencyCompileCapabilities]
+my-driver = ["trusted.native"]
+```
+
+Without it, the build stops with `E_PACKAGE_TRUSTED_DENIED`:
+
+```text
+error[E_PACKAGE_TRUSTED_DENIED]: dependency 'my-driver' defines trusted or extern code ('handshakeWith' at .abla/packages/my-driver/source/src/driver.ab:1) without a grant; to allow it, add to the root manifest 'abla.toml' under [dependencyCompileCapabilities]: my-driver = ["trusted.native"]
+```
+
+Give it only to packages you trust: their trusted and `extern` code can reach
+raw memory and make system calls, so this rule no longer limits what that code does with a descriptor.
+[packages.md](packages.md#trusted-and-extern-code-in-a-dependency) says
+what else the grant allows.
 
 ## 14. The standard library's own files are not imported by path
 
@@ -666,8 +714,8 @@ to abla/simd.
   `compile.effect-denied:trusted.native`. Use the documented compile-time
   APIs instead.
 - abla/platform/host's network functions take and return a `HostSocket`
-  instead of a descriptor number. Its constructor is trusted-only, in the
-  same warn phase as section 13. At compile time a handle from another site,
+  instead of a descriptor number. Its constructor is trusted-only, as
+  section 13 says. At compile time a handle from another site,
   or one already closed, fails like a bad descriptor (EBADF), and a site's
   sockets are closed when it ends.
 - A `#` site reaches only the TLS connections and listeners it opened

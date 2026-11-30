@@ -16,6 +16,8 @@
 #     `native.trust:<class>.<field>` (decision #161 A; a warning in the warn phase), and the same write in a trusted function and a
 #     read of the field from ordinary code are accepted, except a read of a field the class lists in `@__abla_trusted_fields` (ByteBuffer's
 #     stage, which its appends change in place: #1309, decision #193 A), which is `native.trust:<class>.<field>` outside trusted code;
+#   - the 37 descriptor declarations listed in tools/descriptor-trusted-only.tsv (#1310) are all at
+#     "error" and refused, some also in the other ways descriptor-routes.ab reaches them, while trusted code, the opening functions and release() are accepted;
 #   - the marker on a program's own declaration is annotation.reserved;
 #   - abla/memory's raw memoryCheckpoint and memoryReset are refused outside trusted code, with the region { } help.
 set -euo pipefail
@@ -63,31 +65,83 @@ grep -q 'from 0.2.73' "$out/plain-call.log" || fail 'plain-call: the warning doe
 build "$out/warn-stdlib" field-write
 [[ $status == 0 ]] && grep -q 'warning\[E_SEMANTIC\]: native.trust:NativeByteBuffer.closed' "$out/field-write.log" ||
     fail "field-write: the warn phase did not build with a warning: $(head -4 "$out/field-write.log")"
-# Descriptors are capabilities (#1310, decision #195 A), in their warn phase in the standard library as it is: wrapping a number in
-# one of abla/sys/linux/net's six resource classes, or writing a descriptor field, warns and builds; the programs below, which use
-# the modules that keep descriptor numbers in their slots (http/event, websocket/event, dns/async, net/hosted, tls/pure), do not.
-build "$root/stdlib" descriptor-forge
-[[ $status == 0 ]] || fail "descriptor-forge did not build in the warn phase: $(head -4 "$out/descriptor-forge.log")"
-for what in TcpConnection TcpConnection.descriptor TcpListener UdpSocket SocketPoller UnixConnection UnixListener \
-    HostedTcpConnection HostedTcpConnection.descriptor HostedTcpListener HostedUdpSocket HostedSocketPoller DeviceConnection \
-    DeviceConnection.descriptor SecureDirectory SecureFile FileEvents SignalWatch LinuxFileDescriptor FileLock \
-    WebSocketServerTlsSocket HostSocket; do
-    grep "^warning\[E_SEMANTIC\]: native.trust:$what: .* from 0.2.81$" "$out/descriptor-forge.log" > /dev/null ||
-        fail "descriptor-forge: no warning for $what: $(head -4 "$out/descriptor-forge.log")"
-done
-[[ $(grep -c 'native.trust:TcpConnection.descriptor:' "$out/descriptor-forge.log") -ge 3 ]] ||
-    fail "descriptor-forge: not every descriptor write warns: $(grep -c 'native.trust:TcpConnection.descriptor:' "$out/descriptor-forge.log")"
-grep -q 'help: a descriptor number is a capability' "$out/descriptor-forge.log" || fail "descriptor-forge: no help: $(head -5 "$out/descriptor-forge.log")"
-# abla/sys's functions that read, write, close or reconfigure a descriptor given by number: each call from ordinary code warns
-# (built only: run, it would act on standard error).
-build "$root/stdlib" descriptor-call
-[[ $status == 0 ]] || fail "descriptor-call did not build in the warn phase: $(head -4 "$out/descriptor-call.log")"
-for what in linuxWrite linuxWriteAll ablaLinuxTcpWriteCompact ablaLinuxTcpReadCompact linuxTcpReceiveDescriptor linuxReadAtDescriptor \
-    linuxSocketSetNonblocking linuxSocketSetTimeouts linuxSocketSetTimeout linuxSocketPendingError linuxTcpCloseDescriptor \
-    linuxReadSize linuxFileSync LinuxInput httpAsyncPlainRead tlsSessionClient webSocketServerTlsStart; do
-    grep "^warning\[E_SEMANTIC\]: native.trust:$what: .* from 0.2.81$" "$out/descriptor-call.log" > /dev/null ||
-        fail "descriptor-call: no warning for $what: $(head -4 "$out/descriptor-call.log")"
-done
+# Descriptors are capabilities (#1310): the 37 declarations of tools/descriptor-trusted-only.tsv (classes that wrap
+# a descriptor number, functions that take one) are refused outside trusted code. Their marks are checked against the list, and each
+# one put back to a warning is caught. A refused program reports exactly the errors expected, writes no file and is never run.
+tools/check-descriptor-marks.sh > "$out/descriptor-marks.log" || fail "the descriptor marks do not match their list"
+# (First the unchanged copy passes. Then each changed one must fail with the message for that declaration alone, so another
+# failure, such as a missing tool or file, does not count.)
+mkdir -p "$out/marks-stdlib"
+cp -R stdlib/. "$out/marks-stdlib/"
+marks_pass() { [[ $(tools/check-descriptor-marks.sh "$out/marks-stdlib" 2>&1) == "descriptor marks: 37 declarations are trusted-only, as errors" ]]; }
+marks_pass || fail "the marks check does not pass on an unchanged copy of the standard library"
+changed=0
+while IFS=$'\t' read -r file _ name _; do
+    line=$(grep -nE "^(private |trusted |resource )*(class|fun) $name[(<]" "stdlib/$file" | head -1 | cut -d: -f1)
+    sed "$((line - 1))s/@__abla_trusted_only(\"error: /@__abla_trusted_only(\"warn 0.2.99: /" "stdlib/$file" > "$out/marks-stdlib/$file"
+    ! cmp -s "stdlib/$file" "$out/marks-stdlib/$file" || fail "$name: no mark to put back to a warning"
+    status=0
+    message=$(tools/check-descriptor-marks.sh "$out/marks-stdlib" 2>&1 > /dev/null) || status=$?
+    [[ $status == 1 && $message == "descriptor marks: $file: $name is marked 'warn ', not once as error" ]] ||
+        fail "$name: its warning gave status $status and: $message"
+    cp "stdlib/$file" "$out/marks-stdlib/$file"
+    changed=$((changed + 1))
+done < <(tail -n +2 tools/descriptor-trusted-only.tsv)
+[[ $changed == 37 ]] || fail "$changed marks were put back to a warning, not 37"
+marks_pass || fail "the marks check does not pass once every mark is restored"
+
+# refused <name> <expected errors, one per line, sorted>: the program's errors are exactly these.
+refused() {
+    local found
+    rm -f "$out/$1"
+    build "$root/stdlib" "$1"
+    [[ $status != 0 ]] || fail "$1 built"
+    [[ ! -e "$out/$1" ]] || fail "$1 was refused but wrote its output"
+    ! grep '^warning' "$out/$1.log" > /dev/null || fail "$1 warned: $(grep -m2 '^warning' "$out/$1.log")"
+    # (Every error line counts. Only its last `@<position>` is dropped, so one of another form doesn't match.)
+    found=$(sed -nE '/^error/{s/^error\[([A-Z_]+)\]: /\1 /;s/@[0-9]+$//;p;}' "$out/$1.log" | sort)
+    [[ $found == "$2" ]] || fail "$1: the errors differ: $(diff <(echo "$2") <(echo "$found") | head -8)"
+    # (What refuses a use now, not when.)
+    ! grep -E 'from [0-9]+\.[0-9]+\.[0-9]+|later release' "$out/$1.log" > /dev/null || fail "$1 gives a release: $(head -6 "$out/$1.log")"
+}
+trust() { printf 'E_SEMANTIC native.trust:%s\n' "$@" | sort; }
+names() { awk -F'\t' -v pattern="$1" 'NR > 1 && $2 ~ pattern { print $3 }' tools/descriptor-trusted-only.tsv; }
+# Every listed class, and five descriptor field writes; then every listed function.
+mapfile -t classes < <(names class$)
+mapfile -t functions < <(names fun$)
+refused descriptor-forge "$(trust "${classes[@]}" TcpConnection.descriptor TcpConnection.descriptor TcpConnection.descriptor \
+    HostedTcpConnection.descriptor DeviceConnection.descriptor)"
+refused descriptor-call "$(trust "${functions[@]}")"
+# A value, an aliased import, a generic (its own body and its instance), a lambda, a method, an extension's field write, another
+# module and compile-time code.
+refused descriptor-routes "$(trust linuxWrite TcpConnection linuxFileSync linuxFileSync linuxSocketPendingError \
+    linuxTcpCloseDescriptor HostedTcpConnection.descriptor SocketPoller linuxReadSize HostSocket)"
+# Each of the 37 errors gives its own listed help (the first help line after it, before the next error), and a field write gives its own.
+helps() { awk '/^error\[/ { name = $0; sub(/^error\[[A-Z_]+\]: native\.trust:/, "", name); sub(/@[0-9]+$/, "", name); next }
+    /^help: / && name != "" { sub(/^help: /, ""); print name "\t" $0; name = "" }' "$@"; }
+[[ $(helps "$out/descriptor-forge.log" "$out/descriptor-call.log" | grep -vE $'^[A-Za-z]+\\.descriptor\t' | sort) == \
+    "$(awk -F'\t' 'NR > 1 { print $3 "\t" $4 }' tools/descriptor-trusted-only.tsv | sort)" ]] ||
+    fail "the 37 errors do not give the listed help: $(diff <(helps "$out/descriptor-forge.log" "$out/descriptor-call.log" | sort) \
+        <(awk -F'\t' 'NR > 1 { print $3 "\t" $4 }' tools/descriptor-trusted-only.tsv | sort) | head -6)"
+grep -F '`TcpConnection`'"'"'s own functions change its fields' "$out/descriptor-forge.log" > /dev/null ||
+    fail "descriptor-forge: no help for a field write"
+# The same uses in trusted functions are accepted (descriptor-release, below: the opening functions, release() and a placeholder).
+# The case uses each of the 37, outside comments, and commenting out any one of them is caught.
+unused() { # <source>: the listed names it doesn't use, one per line
+    comm -23 <(tail -n +2 tools/descriptor-trusted-only.tsv | cut -f3 | sort) \
+        <(sed 's|//.*||' "$1" | grep -oE '[A-Za-z_][A-Za-z0-9_]*\(' | tr -d '(' | sort -u)
+}
+[[ -z $(unused "$cases/descriptor-trusted.ab") ]] || fail "descriptor-trusted.ab doesn't use: $(unused "$cases/descriptor-trusted.ab" | tr '\n' ' ')"
+while IFS=$'\t' read -r _ _ name _; do
+    sed -E "/(^|[^A-Za-z0-9_])$name\(/s|^|//|" "$cases/descriptor-trusted.ab" > "$out/descriptor-unused.ab"
+    [[ $(unused "$out/descriptor-unused.ab") == "$name" ]] || fail "$name: its missing use in descriptor-trusted.ab is not caught"
+done < <(tail -n +2 tools/descriptor-trusted-only.tsv)
+build "$root/stdlib" descriptor-trusted
+[[ $status == 0 ]] || fail "descriptor-trusted was refused: $(head -4 "$out/descriptor-trusted.log")"
+! grep 'native.trust' "$out/descriptor-trusted.log" > /dev/null || fail "descriptor-trusted warned: $(head -3 "$out/descriptor-trusted.log")"
+[[ $("$out/descriptor-trusted") == "wrapped -3" ]] || fail "descriptor-trusted did not print 'wrapped -3'"
+# The programs below use the modules that keep descriptor numbers in their slots (http/event, websocket/event, dns/async, net/hosted,
+# tls/pure); the standard library's own uses are in trusted functions.
 for program in tests/cases/modules/bytes.ab tests/cases/modules/linux-net.ab tests/cases/modules/http-async.ab \
     tests/cases/modules/http-event.ab tests/cases/modules/websocket-event.ab tests/cases/modules/dns-async.ab \
     tests/cases/modules/hosted-network.ab tests/cases/modules/tls.ab tests/cases/modules/websocket-server.ab \
@@ -223,4 +277,4 @@ build "$out/probe-stdlib" trusted-member
 build "$root/stdlib" reserved
 [[ $status != 0 ]] && grep -q 'annotation.reserved:__abla_trusted_only' "$out/reserved.log" ||
     fail "reserved: status $status: $(head -3 "$out/reserved.log")"
-echo "unsafe trusted-only: $count marks agree with the lists; warn phase warns and builds (forged descriptors too), the standard library does not warn; at error a call, a constructor, a reference, a raw system call and a member call or operator reaching a marked extension are refused, trusted code, factories, checked methods and abla/sys's wrappers are not; the marker is the standard library's"
+echo "unsafe trusted-only: $count marks agree with the lists; warn phase warns and builds, the standard library does not warn; the 37 descriptor declarations are refused and accepted in trusted code; at error a call, a constructor, a reference, a raw system call and a member call or operator reaching a marked extension are refused, trusted code, factories, checked methods and abla/sys's wrappers are not; the marker is the standard library's"

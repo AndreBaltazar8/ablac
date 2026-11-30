@@ -1,16 +1,16 @@
 # Migrating to v0.2.81
 
-This page lists every change in v0.2.81 that can stop a build or change what
-a program does, each with code that hits it and the fix. The
-[release notes](https://github.com/AndreBaltazar8/ablac/releases) list
-everything else.
+This page is for changes in v0.2.81 that can stop a build or change what a
+program does. More are added as they land, so it isn't a complete list yet.
+The [release notes](https://github.com/AndreBaltazar8/ablac/releases) cover
+the release.
 
-v0.2.80 was not released, so v0.2.81 is the next release after v0.2.79. Coming
-from v0.2.79, read [migrating to v0.2.80](migrating-to-v0.2.80.md) first: its
-changes are in v0.2.81 too.
+v0.2.80 was never published. If you are coming from v0.2.79, you need
+[the v0.2.80 page](migrating-to-v0.2.80.md) as well as this one.
 
 | Change | What you may see | Section |
 |---|---|---|
+| A descriptor number is no longer a connection | `native.trust:` build error | [Descriptor numbers](#descriptor-numbers-need-trusted-code) |
 | `by lazy` values, and class bodies may now declare lazy vals | nothing breaks | [1](#1-by-lazy-and-class-bodies-may-now-declare-lazy-vals) |
 | HTTP/1.1 servers read request heads of at most 16 KiB by default, and frame some requests more strictly | a 400 or a closed connection for requests that were served before | [2](#2-http11-servers-16-kib-heads-and-stricter-framing) |
 | WebSocket servers close a connection that breaks the protocol with its RFC 6455 close code, and `readMessage` closes on text that is not UTF-8 | a 1002, 1007 or 1009 close where a 1000 came before; an invalid text message ends the connection | [3](#3-websocket-protocol-errors-close-with-their-code) |
@@ -25,6 +25,44 @@ changes are in v0.2.81 too.
 | A truncated DNS reply is asked again over TCP; the async resolver fails it | a lookup over TCP, or `dns answer truncated` from `DnsAsyncResolver` | [12](#12-a-truncated-dns-reply) |
 | Compile-time authority comes from the entry's nearest `abla.toml`, also for a relative entry outside the working directory, and an invalid manifest stops the build | `compile.effect-denied:` where a grant was taken from another manifest, or `E_PACKAGE_MANIFEST` | [13](#13-compile-time-authority-from-the-entrys-manifest) |
 | `package update` refuses a dependency whose modules import outside it, as the build already did | `E_PACKAGE_IMPORT_OUTSIDE` from `package update` | [14](#14-package-update-refuses-imports-out-of-a-dependency) |
+
+## Descriptor numbers need trusted code
+
+From v0.2.81, 37 standard-library classes and functions that wrap or take an
+operating-system descriptor number can be used only from trusted code. Any
+other use is an error:
+
+```abla error
+import "abla/sys/linux/net"
+
+fun main {
+    // error: native.trust:TcpConnection
+    val connection = TcpConnection(-1)
+}
+```
+
+Writing any field of one of these classes also needs trusted code, and has
+an error of its own:
+
+```abla error
+import "abla/sys/linux/net"
+
+fun main {
+    var connection = closedTcpConnection()
+    // error: native.trust:TcpConnection.descriptor
+    connection.descriptor = -1
+}
+```
+
+35 of the 37 are in v0.2.79, which accepts these uses without a warning. The
+other two, `HostSocket` and `WebSocketServerTlsSocket`, are new.
+
+**Fix:** keep the connection, file or other value that the opening function
+returns, or put the use in a small trusted wrapper. A package that defines its
+own wrapper also needs the `trusted.native` grant.
+[Section 13 of the v0.2.80 page](migrating-to-v0.2.80.md#13-a-descriptor-number-is-no-longer-a-connection)
+says what is covered and shows the fixes. It also covers two related type
+changes, to `HostSocket` and `WebSocketServerTls.start`.
 
 ## 1. `by lazy`, and class bodies may now declare lazy vals
 

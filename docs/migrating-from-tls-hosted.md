@@ -24,7 +24,7 @@ Use certificates with a matching DNS or IP subject alternative name. The pure TL
 | `tlsControlPointer` | Use the typed API. For client auth use `tlsListenWithClientCa`; for peer identity use `peerCertificate()`, `peerChain()` and `peerCertificateVerified()`. OpenSSL context and session pointers have no replacement. |
 | `hostedTlsErrorSlot`, `hostedTlsSetError`, `HostedTlsWait` | Use the connection’s timeout and error APIs. The implementation’s error slot and wait state have no replacement. |
 
-For a nonblocking socket you already own, use `tlsSessionClient` or `tlsServerSession` and drive handshake and I/O readiness from your poller.
+For a nonblocking socket you already own, use `tlsSessionClient` or `tlsServerSession` and drive handshake and I/O readiness from your poller. Both need trusted code: call them from a small trusted wrapper ([tls.md](tls.md#tlssession-a-client-over-a-socket-you-poll-yourself) has one for a client).
 
 ### Client
 

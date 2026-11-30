@@ -87,7 +87,7 @@ server whose `alpn` is `[]` accepts any client. A server that shares one certifi
 must set `alpn` to the protocols it speaks: then a client that offers protocols and none of them match is refused with
 `no_application_protocol`, (a client that offers no ALPN at all is still accepted:
 require ALPN in the application if that matters). A client that sends ALPN refuses a server's answer that it did not offer.
-A session client offers protocols with `tlsSessionClient(descriptor, host, mode, caPath, sessions, alpn)` (for example `["h2", "http/1.1"]`; `abla/http/async` does this for
+A session client offers protocols with `tlsSessionClient(descriptor, host, mode, caPath, sessions, alpn)` (from trusted code, see [below](#tlssession-a-client-over-a-socket-you-poll-yourself); for example `["h2", "http/1.1"]`; `abla/http/async` does this for
 `HttpAsyncOptions.http2`) and reads the server's choice with `TlsSession.alpn()` once the handshake is done ("" if none). A server offers its list with `tlsServerConfigWithAlpn(config, alpn)` and
 reads the client's pick with `TlsServerSession.alpn()` (`abla/http/event/tls` serves `h2` and `http/1.1` this way).
 
@@ -190,40 +190,56 @@ list of what fails today and why).
 
 ## TlsSession: a client over a socket you poll yourself
 
-`abla/tls/pure` also has `TlsSession`, for a program that owns the descriptor and its event loop (a database
-driver that has done its own plaintext exchange on the socket first, such as PostgreSQL's SSLRequest). Nothing in it
-blocks or sets a timeout; it tells you what it needs from the socket:
+`abla/tls/pure` also has `TlsSession`, for a program that runs its own event loop over a socket (a database driver that has done
+its own plaintext exchange first, such as PostgreSQL's SSLRequest). Nothing in it blocks or sets a timeout; it tells you what it
+needs from the socket. `tlsSessionClient` takes the socket's descriptor number, so only [trusted code](language.md#trusted-native-implementations)
+can call it. Keep that code to one small wrapper that opens the connection, owns it for the whole session and returns only the
+result, so no other code gets the connection or the session from it:
 
 ```abla build
 import "abla/sys/linux/net"
 import "abla/tls/pure"
 
-// `descriptor`: a connected, non-blocking TCP socket (here the caller made it; a driver would hand over the one it used
-// for its own plaintext exchange). The poll is your event loop's.
-fun handshakeOn(descriptor: int): bool {
-    val session = tlsSessionClient(descriptor, "db.example.com", TLS_VERIFY_HOST, "")
+// Whether a TLS handshake with the server at `address` succeeds. Neither the connection nor the session is returned or stored.
+trusted fun handshakeWith(address: Ipv6SocketAddress): bool {
+    val connection = tcpConnectIpv6(address, 1000)
+    if (connection.descriptor < 0 || !connection.setNonblocking(true)) return false
+    val session = tlsSessionClient(connection.descriptor, "db.example.com", TLS_VERIFY_HOST, "")
     var status = session.handshake()
     while (status == TLS_IO_WANT_READ || status == TLS_IO_WANT_WRITE) {
-        linuxPollSocket(descriptor, status == TLS_IO_WANT_READ, status == TLS_IO_WANT_WRITE, 5000)
+        val ready = connection.poll(5000, status == TLS_IO_WANT_READ, status == TLS_IO_WANT_WRITE)
+        if (ready.timedOut || ready.failed()) return false
         status = session.handshake()
     }
-    // status 1: connected; -1: failed, session.detail() says why.
-    status == 1
+    // After a handshake: tries to send close_notify, then shuts the connection down.
+    // After a failure (-1) it does nothing more; session.detail() says why.
+    session.close()
+    status == TLS_IO_DONE
 }
 
-fun main: int {
-    val socket = tcpConnectIpv6(ipv6Loopback(5432), 1000)
-    if (socket.descriptor < 0) return 1
-    socket.setNonblocking(true)
-    if (handshakeOn(socket.descriptor)) 0 else 1
+fun main: int = if (handshakeWith(ipv6Loopback(5432))) 0 else 1
+```
+
+The same call outside trusted code doesn't build:
+
+```abla error
+import "abla/tls/pure"
+
+fun main {
+    // error: native.trust:tlsSessionClient
+    val session = tlsSessionClient(-1, "db.example.com", TLS_VERIFY_HOST, "")
 }
 ```
+
+A package that defines its own wrapper needs the `trusted.native` grant from the program that uses it
+([packages.md](packages.md#trusted-and-extern-code-in-a-dependency)).
 
 - `handshake()` returns 1 (done), 2 (wait for the socket to be readable), 3 (writable) or -1.
 - `readReady(max)` returns a `TlsIo`: status 1 with `bytes`, 2/3 as above, 0 when the peer closed the stream cleanly, -1.
 - `writeReady(bytes, offset)` takes at most 16 KiB from `offset` and reports `written` only when those bytes are through to
   the socket; on 3, call again with the same arguments once the socket is writable. A write never raises SIGPIPE.
-- `close()` sends close_notify once without blocking and shuts the connection down; the descriptor stays yours.
+- `close()` tries once, without blocking, to send close_notify, then shuts the connection down. After a failure (-1) it does
+  nothing more. The descriptor stays yours either way.
 - Verification: `TLS_VERIFY_NONE` encrypts only (the handshake signature is still checked), `TLS_VERIFY_CHAIN` requires a
   chain to a root in `caPath` ("" or "system": the system bundle, or what `SSL_CERT_FILE` names), `TLS_VERIFY_HOST` also
   requires the host (a DNS name, or an IP address matched against the certificate's IP entries). The server name is sent in
