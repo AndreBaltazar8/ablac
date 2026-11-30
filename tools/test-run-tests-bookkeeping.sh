@@ -216,10 +216,13 @@ echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the l
 #  E9  A cp for the history that fails. [runner] It can leave part of the update [known].
 #  E10 That a run with a filter does not update the history.
 #  E22 That a run with a shard and no command file does not update the history.
-#  E11 A run with RUN_TESTS_EXCLUDE. [runner] The update of the history does not check it, so such a run can update it when it
-#      has no filter, command file or shard.
-#  E23 That a completed run with a filter, a command file, a shard or any mix of them leaves a history file that is already there
-#      unchanged. (The checks before these cases do not look at one.)
+#  E11 Anything about a run with RUN_TESTS_EXCLUDE set, even to an empty value, that the checks of the cases below do not show.
+#      That includes normal and list mode runs, and runs that stop early. Examples of a normal run that goes on to start
+#      commands with an exclusion that is not empty are: one that also has a filter, a command file, a shard or any mix of
+#      them, one whose exclusion leaves out no command, one with a failed command, and one with an error that the runner
+#      counts. Another example is a whole run with an empty exclusion.
+#  E23 That a completed run with a filter, a command file, a shard or any mix of them, with or without RUN_TESTS_EXCLUDE, leaves
+#      a history file that is already there unchanged. (The checks before these cases do not look at one.)
 #  E24 A run with a RUN_TESTS_HISTORY file that is not empty.
 #  E25 The update of the history in a completed whole run with a failed command.
 #  E12 TMOUT in the details of failures.
@@ -230,7 +233,8 @@ echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the l
 #  E17 [runner] Hard links.
 #  E18 [runner] Changes, files or links after a check, or other races.
 #  E19 INCOMPLETE marks after a signal. [runner] It can end the run first [known], so the saved files can be without them.
-#  E20 A real error in the update in the last history case, if a wrong runner went on to it there. No step of it is made to fail.
+#  E20 A real error in the update in the history case with an error before the update, if a wrong runner went on to it there. No
+#      step of it is made to fail.
 #  E21 [runner] A hard link to results.tsv or failures.txt has its INCOMPLETE mark too [known], and a command can write that text
 #      elsewhere.
 # The fake tools. Where an item is a check or step of a fake tool, no case need fail with a correct runner if only that is removed:
@@ -321,7 +325,8 @@ echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the l
 #      last newline is missing [known], or that results.tsv is a link [known]. (A missing column is like an empty one to it
 #      [known], but each call expects text in the columns that it prints.)
 #  V31 records_rows: columns other than 1 and the one that it prints, and more columns than the runner writes. In its calls, that
-#      leaves out the command always, the time in all but three cases, the CPU seconds in all but the six CPU cases, and the
+#      leaves out the command in all but the two history cases that exclude a command, the time in all but three cases, the CPU
+#      seconds in all but the six CPU cases, and the
 #      status in those six. (Only in the three cases where the fake cmp is called for results.tsv does it check each column, and
 #      that there are no more, at that comparison. It checks only the form of the time and the CPU seconds. F36 and F37 are
 #      limits of that check.)
@@ -338,7 +343,7 @@ echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the l
 #      cat, and a type of 1.done from which cat reads the same text.
 #  V18 After the log that cannot be set up: a link to nothing at ran or failures.txt.
 #  V19 records_tree_is_planned: newlines at the end of the output of ls.
-#  V20 records_tree_is_planned: modes, times and hard links.
+#  V20 records_tree_is_planned: modes that it does not find, times and hard links.
 #  V21 records_tree_is_planned: files elsewhere, such as temporary ones, whose names can vary.
 #  V22 records_tree_is_planned: a change that was undone.
 #  V23 noclobber: newlines at the end of the names in the results directory, modes and types of its files that no other check of
@@ -347,9 +352,12 @@ echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the l
 #  V25 The first link to failures.txt: newlines at the end of its target, a link in place of the target, and the status of cat.
 #  V26 The second one: a link to nothing in place of its target.
 #  V27 Files whose names are not those of records: only two of the eight are looked for, and a link to a file counts as one.
-#  V28 The first history case: a link to nothing at the history's directory. (The next case then uses mkdir -p there. Whether
-#      that finds the link is not shown.)
-#  V29 The other history cases: whether a compared file is a link.
+#  V29 The history cases: whether a compared file is a link. (The last one checks this only for the history, before its run and
+#      just before it compares it.)
+#  V33 The last history case: times, hard links and modes of the history that no other check of this case finds.
+#  V34 The history cases that exclude a command: links in the path to the history's directory, and to the history in the last one.
+#  V35 The history cases that exclude a command: a change of the history that was undone.
+#  V36 The history cases that exclude a command: more than one total, and what follows "in " in the total.
 #  V30 Other failed command substitutions whose output still passes a check.
 # Time, this test's own shell, and platforms:
 #  T1  The limit of 120 seconds for a run counts the start of each fake tool, the subshell of each claim and the output marks.
@@ -1340,6 +1348,18 @@ records_run 'a dirname of the history that fails' 2 RUN_TESTS_COMMANDS= MAKE_STA
 records_says stderr 'cannot find the directory of the history'
 records_one_error
 [[ ! -e ${records_history%/*} ]] || fail "$records_name: the history changed"
+# A run that leaves out a command does not make a history. (The checks before and after it also find a link to
+# nothing.)
+records_name='before the run that excludes a command, with no history'
+[[ ! -e ${records_history%/*} && ! -L ${records_history%/*} ]] || fail "$records_name: something is at the history's directory"
+records_new 'echo one\necho two\n'
+records_make
+records_run 'a run that excludes a command, with no history' 0 RUN_TESTS_COMMANDS= MAKE_STATUS=0 'RUN_TESTS_EXCLUDE=^echo one$'
+grep -E '^1 passed, 0 failed in ' "$records_stdout" > /dev/null || fail "$records_name: its total is not one pass" "$records_stdout"
+records_rows '2:0 '
+records_rows '2:echo two ' 4
+[[ ! -e $records_dir/out/1.log && ! -L $records_dir/out/1.log ]] || fail "$records_name: the excluded command has a log"
+[[ ! -e ${records_history%/*} && ! -L ${records_history%/*} ]] || fail "$records_name: something is at the history's directory"
 records_new 'echo one\n'
 records_make
 records_run 'a valid whole run, which updates the history' 0 RUN_TESTS_COMMANDS= MAKE_STATUS=0
@@ -1354,4 +1374,22 @@ records_says stderr "a record is left over: $records_dir/out/9.done"
 records_one_error
 records_rows '1:0 '
 cmp -s "$records_before" "$records_history" || fail "$records_name: the history changed"
+# A run that leaves out a command also leaves a history that is there as it was. Its own results have another command, so they
+# must differ from the history, also when the time and the CPU seconds are the same.
+records_new 'echo one\necho two\n'
+records_make
+records_name='before the run that excludes a command, with a history'
+[[ -f $records_history && ! -L $records_history ]] || fail "$records_name: the history is not a plain file"
+cp "$records_history" "$records_dir/history" || fail "$records_name: the history could not be copied"
+cmp -s "$records_history" "$records_dir/history" || fail "$records_name: the copy of the history is not the same"
+records_run 'a run that excludes a command, with a history' 0 RUN_TESTS_COMMANDS= MAKE_STATUS=0 'RUN_TESTS_EXCLUDE=^echo one$'
+grep -E '^1 passed, 0 failed in ' "$records_stdout" > /dev/null || fail "$records_name: its total is not one pass" "$records_stdout"
+records_rows '2:0 '
+records_rows '2:echo two ' 4
+[[ ! -e $records_dir/out/1.log && ! -L $records_dir/out/1.log ]] || fail "$records_name: the excluded command has a log"
+how=0
+cmp -s "$records_dir/out/results.tsv" "$records_dir/history" || how=$?
+[[ $how == 1 ]] || fail "$records_name: its results are the same as the history before it, or cmp failed (status $how)"
+[[ -f $records_history && ! -L $records_history ]] || fail "$records_name: the history is not a plain file"
+cmp -s "$records_dir/history" "$records_history" || fail "$records_name: the history changed"
 echo "run-tests bookkeeping: $records_starts more runs ended as they should ($records_count more made-up command lists were made; some of these runs did not use theirs)"

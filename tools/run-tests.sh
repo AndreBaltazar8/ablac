@@ -799,13 +799,13 @@ records_check
 records_ended=$(seconds_now) || records_error "cannot read the time the run ended"
 elapsed=$(awk -v b="$started_at" -v e="$records_ended" 'BEGIN { printf "%d", e - b }') && [[ $elapsed =~ ^-?[0-9]+$ ]] ||
     records_error "cannot work out how long the run took"
-# Not when RUN_TESTS_FILTER, RUN_TESTS_COMMANDS (make test-quick sets it when it starts this runner) or RUN_TESTS_SHARD is not
-# empty. Such a run can have only some of the commands, so a later run that uses this history could have no times to order the
-# others by. (RUN_TESTS_EXCLUDE is not checked here, so a run that leaves commands out can still update the history.)
+# Not when RUN_TESTS_FILTER, RUN_TESTS_EXCLUDE, RUN_TESTS_COMMANDS (make test-quick sets it when it starts this runner) or
+# RUN_TESTS_SHARD is not empty. Such a run can have only some of the commands, so a later run that uses this history could have
+# no times to order the others by.
 # (After an error counted before this point, the history is not updated here. An update that fails can have changed part or all
 # of it. The total can be printed only after this step. If that print fails, a history that was updated here stays updated.)
 if ((records_bad_count == 0)) &&
-    [[ -z $filter && -z ${RUN_TESTS_COMMANDS:-} && -z ${RUN_TESTS_SHARD:-} && -s $output/results.tsv ]]; then
+    [[ -z $filter && -z $exclude && -z ${RUN_TESTS_COMMANDS:-} && -z ${RUN_TESTS_SHARD:-} && -s $output/results.tsv ]]; then
     if ! records_history_folder=$(dirname "$history_file"); then
         records_error "cannot find the directory of the history $history_file"
     else
