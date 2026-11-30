@@ -29,7 +29,8 @@
 #                        under this percentage, unless none is running
 #                        (default 25; 0 turns the check off)
 #   RUN_TESTS_OUTPUT     the results directory (default build/test-results/suite;
-#                        emptied first)
+#                        emptied first, so do not use a directory that has
+#                        anything to keep, such as the saved history)
 #   RUN_TESTS_COMMANDS   a file of commands, one per line, to run instead of the
 #                        recipe (with $(COMPILER) already substituted)
 #   RUN_TESTS_FILTER     an extended regex: run only the commands it matches
