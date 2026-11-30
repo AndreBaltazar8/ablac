@@ -1620,7 +1620,7 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     if (!previous.snapshot.get("complete").asBoolean() ||
         previous.snapshot.getString("entry") != entry ||
         previous.snapshot.get("documents").values.size != documents.size) return bootstrapAnalysisRejectReplay("old snapshot")
-    // A replayed answer has none of its own: an old answer with some has errors and is typed again.
+    // A safeguard: a replayed answer keeps none, and an old answer with some also has errors the checks below refuse.
     if (previous.importLines.size != 0) return bootstrapAnalysisRejectReplay("old import lines")
     var changed = -1
     for (index in 0 until documents.size) {
@@ -2061,7 +2061,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
                 document.document.text, document.parsed, set)
             val diagnostics = bootstrapAnalysisGraphDiagnostics(document, project, semanticDiagnostics, unusedImports,
                 if (this.idiomSource(document.document.path, stdlib)) set else null, mappedProvider)
-            bootstrapAnalysisGraphImportLines(importLines, document.document.uri, diagnostics)
+            // (Not for an outside file typed on its own, graphTypeOutside: only its diagnostics are read.)
+            if (this.graphEntryOverride == "") bootstrapAnalysisGraphImportLines(importLines, document.document.uri, diagnostics)
             val imports = bootstrapAnalysisGraphImportsOf(project, document.document.path)
             if (this.graphStableIds) {
                 fingerprints.set(document.document.uri,
@@ -2081,7 +2082,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         for (document in documents) {
             if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
             val diagnostics = bootstrapAnalysisGraphDiagnostics(document, project, "")
-            bootstrapAnalysisGraphImportLines(importLines, document.document.uri, diagnostics)
+            // (Not for an outside file typed on its own, graphTypeOutside: only its diagnostics are read.)
+            if (this.graphEntryOverride == "") bootstrapAnalysisGraphImportLines(importLines, document.document.uri, diagnostics)
             val imports = bootstrapAnalysisGraphImportsOf(project, document.document.path)
             if (this.graphStableIds) {
                 fingerprints.set(document.document.uri,
@@ -2307,8 +2309,8 @@ class BootstrapAnalysisGraphQueryIndex(
     val symbols: Map<string, Json>,
     // Each document's occurrences by its path (none for a document of an incomplete analysis).
     val occurrences: Map<string, BootstrapAnalysisOccurrenceSet>,
-    // This answer's own (none when its analysis stopped before typing): a query never reads what a later analysis, of this entry
-    // or another, made.
+    // This answer's own (none when its analysis stopped before typing): a hierarchy query never reads another answer's
+    // hierarchy.
     val hierarchy: BootstrapAnalysisGraphHierarchy?,
     // The import lines query/missingImports needs that no diagnostic carries itself (bootstrapAnalysisGraphImportLines).
     val importLines: Map<string, string>
@@ -2380,10 +2382,10 @@ fun bootstrapAnalysisGraphNotImportedFrom(message: string): string {
 fun bootstrapAnalysisGraphImportLineKey(path: string, declaring: string): string = "$path\t$declaring"
 
 /** Adds to `lines` the import line of each of a document's E_NAME_NOT_IMPORTED diagnostics that carries none (the strict-import
- *  scan's: its help comes before the source location). Made while the load that found them is the latest: the visibility table
- *  bootstrapStrictImportLine reads is that load's, and the next load of any entry replaces it. */
+ *  scan's: its help comes before the source location). Made in the analysis that found them, not when a query asks:
+ *  bootstrapStrictImportLine reads the visibility table a load makes. */
 fun bootstrapAnalysisGraphImportLines(var lines: Map<string, string>, uri: string, diagnostics: Json): void {
-    // Decoded once for the document, and only when it needs a line: every keystroke makes these.
+    // Decoded once for the document, and only when it needs a line: every full analysis runs this.
     var path = ""
     for (diagnostic in diagnostics.values) {
         if (diagnostic.getString("code") != "E_NAME_NOT_IMPORTED" || bootstrapAnalysisGraphCarriedImport(diagnostic) != "") continue

@@ -27,8 +27,8 @@ whole program's declarations after the front end (where module prefixes make eac
 type's name unique), and each type's extension functions by the type their
 receiver names. A type argument or a parameter's type is not a supertype. Only symbols of the analysed
 documents are returned (a supertype in the standard library is left out). The
-relationships are those of the last full analysis: an edit that replays only a
-body keeps them, as no header changed.
+relationships are those of the full analysis behind the answer: an edit that
+replays only a body keeps them, as no header changed.
 
 Parameters are a local absolute file `uri`, a nonnegative integer UTF-8 byte
 `offset`, and optionally the last observed `revision` string. Ranges are half

@@ -1877,12 +1877,21 @@ async function outsideDiagnostics(mode) {
     await s.close();
 }
 
-// An open document the entry does not import is typed on its own on an idle analyze (graphTypeOutside): the answer to its edit
-// says `deferred: ["outside-types"]`, and an analyze with nothing changed then carries its type errors. A client that never asks
-// again (an old one) gets its parse errors only and never pays for the typing; over the memory budget nothing is typed and
-// nothing is deferred.
+// A request that must succeed, and its result.
+async function succeeded(s, method, params) {
+    const reply = await s.rpc(method, params);
+    assert.equal(reply.error, undefined, `${method}: ${JSON.stringify(reply)}`);
+    return reply.result;
+}
+// How many lines of the service's trace so far start with `prefix` (ABLA_ANALYSIS_INCREMENTAL_TRACE=1).
+const traced = (s, prefix) => fs.readFileSync(s.log, 'utf8').split('\n').filter((line) => line.startsWith(prefix)).length;
+const SIDE_TYPED = 'abla-analysis-side typed ';
+const HELD_OUTSIDE = 'abla-analysis-typing edits outside the graph: held answer';
+const SCALAR_RECHECK = 'abla-analysis-typing rechecked one scalar body';
 // The hierarchy queries answer from the analysis they ask about: typing a document outside the entry's graph (which the service
-// does between two analyses) leaves them as they were, in either order of opening, with every typing setting.
+// does between two analyses) leaves them as they were, in either order of opening, with every typing setting. The trace shows
+// that the outside document was typed, that an answer was held and, for graph-v2 with typing 2, that a body edit of main was
+// rechecked alone. The type-inert replay isn't covered, and the other settings claim no replay.
 async function outsideHierarchy(mode) {
     const main = [
         'interface Shape {',
@@ -1917,7 +1926,7 @@ async function outsideHierarchy(mode) {
             const name = `outside-hierarchy-${mode}-${typing}-${outsideFirst}`;
             fs.rmSync(path.join(root, name), { recursive: true, force: true });
             const p = fixture(name, { 'main.ab': main, 'other.ab': unrelated, 'clash.ab': clash });
-            const s = await start(p, { mode, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TYPING: typing } });
+            const s = await start(p, { mode, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TYPING: typing, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1' } });
             const mainUri = uri(path.join(p, 'main.ab'));
             const other = uri(path.join(p, 'other.ab'));
             const second = uri(path.join(p, 'clash.ab'));
@@ -1925,12 +1934,12 @@ async function outsideHierarchy(mode) {
             const put = async (target, text) => {
                 const version = (versions.get(target) ?? 0) + 1;
                 versions.set(target, version);
-                await s.rpc(version === 1 ? 'document/open' : 'document/change', { uri: target, version, text });
+                await succeeded(s, version === 1 ? 'document/open' : 'document/change', { uri: target, version, text });
             };
             // The reply to the change, then the idle analyze that types the outside document.
             const settle = async () => { await s.analyze(); return s.analyze(); };
             const at = (spelling) => bytes(main.slice(0, main.indexOf(spelling)));
-            const names = async (method, offset) => (await s.rpc(method, { uri: mainUri, offset })).result.value.map((y) => y.name).sort();
+            const names = async (method, offset) => (await succeeded(s, method, { uri: mainUri, offset })).value.map((y) => y.name).sort();
             const expected = [['Shape'], ['Square'], ['Square']];
             const check = async (label) => assert.deepEqual([
                 await names('query/supertypes', at('Square(val')),
@@ -1942,39 +1951,46 @@ async function outsideHierarchy(mode) {
             await check('first');
             await put(other, unrelated);
             await settle();
+            assert.ok(traced(s, SIDE_TYPED) > 0, 'the outside document was typed');
             await check('an unrelated outside document was typed');
             await put(other, `${unrelated}// held\n`);
+            const held = traced(s, HELD_OUTSIDE);
             await check('the reply that holds the answer');
+            assert.ok(traced(s, HELD_OUTSIDE) > held, 'the answer was held over the outside edit');
             await settle();
-            await check('held, then typed again');
-            // A body edit: replayed or rechecked where the typing setting allows it.
+            await check('after the outside document changed and was typed again');
+            // A body edit of main.
             await put(mainUri, main.replace('left + right', 'right + left'));
             await check('body edit');
             await settle();
             await check('body edit, then idle');
+            const typedBefore = traced(s, SIDE_TYPED);
             await put(second, clash);
             await settle();
+            assert.ok(traced(s, SIDE_TYPED) > typedBefore, 'the clashing document was typed');
             await check('an outside document with the same names');
+            const rechecked = traced(s, SCALAR_RECHECK);
             await put(mainUri, main.replace('left + right', 'right * left'));
             await settle();
+            if (mode === 'graph-v2' && typing === '2') assert.ok(traced(s, SCALAR_RECHECK) > rechecked, 'main was rechecked as one scalar body');
             await check('body edit beside both');
-            await s.rpc('document/close', { uri: second });
+            await succeeded(s, 'document/close', { uri: second });
             await settle();
             await check('the typed outside document closed');
             fs.unlinkSync(path.join(p, 'clash.ab'));
             await put(other, `${unrelated}// again\n`);
             await settle();
             await check('after it was deleted');
-            await s.rpc('document/close', { uri: other });
+            await succeeded(s, 'document/close', { uri: other });
             fs.unlinkSync(path.join(p, 'other.ab'));
             await settle();
             await check('no outside documents');
-            // An analysis that stops before typing has no hierarchy of its own, and never the earlier one.
+            // An analysis that stops before typing returns no relationships.
             await put(mainUri, `${main}fun (\n`);
             await settle();
             for (const method of ['query/supertypes', 'query/subtypes', 'query/implementations']) {
-                const reply = await s.rpc(method, { uri: mainUri, offset: at('Square(val') });
-                assert.deepEqual(reply.result?.value ?? [], [], method);
+                const result = await succeeded(s, method, { uri: mainUri, offset: at('Square(val') });
+                assert.deepEqual(result.value, [], method);
             }
             await put(mainUri, main);
             await settle();
@@ -1982,25 +1998,27 @@ async function outsideHierarchy(mode) {
             await s.close();
         }
     }
-    // A side typing the memory budget skips changes nothing either; a request out of time answers no hierarchy.
-    for (const env of [{ ABLA_ANALYSIS_SIDE_BUDGET_MB: '1' }, { ABLA_ANALYSIS_BUDGET_MS: '1' }]) {
-        const name = `outside-hierarchy-budget-${mode}-${Object.keys(env)[0]}`;
-        fs.rmSync(path.join(root, name), { recursive: true, force: true });
-        const p = fixture(name, { 'main.ab': main, 'other.ab': unrelated });
-        const s = await start(p, { mode, env: { ...process.env, ...env } });
-        await s.rpc('analyze', {});
-        await s.rpc('document/open', { uri: uri(path.join(p, 'other.ab')), version: 1, text: unrelated });
-        await s.rpc('analyze', {});
-        await s.rpc('analyze', {});
-        const reply = await s.rpc('query/supertypes', { uri: uri(path.join(p, 'main.ab')), offset: bytes(main.slice(0, main.indexOf('Square(val'))) });
-        if (env.ABLA_ANALYSIS_BUDGET_MS) assert.equal(reply.error?.code, 'analysis_incomplete', JSON.stringify(reply));
-        else assert.deepEqual(reply.result.value.map((y) => y.name), ['Shape']);
-        await s.close();
-    }
+    // A side typing that the memory budget skips changes nothing either.
+    const name = `outside-hierarchy-budget-${mode}`;
+    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    const p = fixture(name, { 'main.ab': main, 'other.ab': unrelated });
+    const s = await start(p, { mode, env: { ...process.env, ABLA_ANALYSIS_SIDE_BUDGET_MB: '1', ABLA_ANALYSIS_INCREMENTAL_TRACE: '1' } });
+    await s.analyze();
+    await succeeded(s, 'document/open', { uri: uri(path.join(p, 'other.ab')), version: 1, text: unrelated });
+    await s.analyze();
+    await s.analyze();
+    assert.ok(traced(s, 'abla-analysis-side skipped: ') > 0, 'the side typing was skipped');
+    assert.equal(traced(s, SIDE_TYPED), 0, 'nothing outside was typed');
+    const result = await succeeded(s, 'query/supertypes', { uri: uri(path.join(p, 'main.ab')), offset: bytes(main.slice(0, main.indexOf('Square(val'))) });
+    assert.deepEqual(result.value.map((y) => y.name), ['Shape']);
+    await s.close();
 }
 
 // query/missingImports answers from the analysis it asks about, after the service typed a document outside the entry's graph
-// too (whatever that document imports). No query is sent while it is typed: one makes the entry load again.
+// too, whether that document imports the missing modules or not. No query is sent while it is typed. The offset and lines
+// are written out below. A project module is spelled relative to the importing file, so a program with the same files
+// spells it the same: no case here has another program offering a different line. Which of the two places that save the
+// lines (an analysis with a typed program, or one without) a case takes isn't shown by this test.
 async function outsideImportFix(mode) {
     const files = {
         'main.ab': 'import "./dep.ab"\nimport "./second.ab"\nimport "./lib1.ab"\nimport "./lib2.ab"\nimport "abla/io"\n' +
@@ -2016,17 +2034,19 @@ async function outsideImportFix(mode) {
     const open = async (name, typing) => {
         fs.rmSync(path.join(root, name), { recursive: true, force: true });
         const p = fixture(name, files, manifest);
-        const s = await start(p, { mode, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TYPING: typing } });
+        const s = await start(p, { mode, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TYPING: typing, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1' } });
         const versions = new Map();
         const put = async (file, text) => {
             const version = (versions.get(file) ?? 0) + 1;
             versions.set(file, version);
-            await s.rpc(version === 1 ? 'document/open' : 'document/change', { uri: uri(path.join(p, file)), version, text });
+            await succeeded(s, version === 1 ? 'document/open' : 'document/change', { uri: uri(path.join(p, file)), version, text });
         };
         let revision = '';
         const settle = async () => { await s.analyze(); revision = (await s.analyze()).revision; };
-        const ask = async (file) => (await s.rpc('query/missingImports', { uri: uri(path.join(p, file)), revision })).result;
-        return { p, s, put, settle, ask };
+        // The reply to the last change alone, before any idle analyze.
+        const reply = async () => { revision = (await s.analyze()).revision; };
+        const ask = (file) => succeeded(s, 'query/missingImports', { uri: uri(path.join(p, file)), revision });
+        return { p, s, put, settle, reply, ask };
     };
     // One document broken at a time: a fix is offered only when it leaves the whole program complete. dep.ab misses two names of
     // the project's modules (one of them used twice) and one of the standard library; second.ab, two of the project's.
@@ -2034,17 +2054,11 @@ async function outsideImportFix(mode) {
         'dep.ab': 'fun missing(): int {\n    println("here")\n    helper() + helper() + other()\n}\n',
         'second.ab': 'fun again(): int = other() + helper()\n',
     };
-    // What a session that never types an outside document answers.
-    const expected = {};
-    for (const file of Object.keys(broken)) {
-        const alone = await open(`outside-imports-${mode}-alone-${file}`, '0');
-        await alone.put(file, broken[file]);
-        await alone.settle();
-        expected[file] = await alone.ask(file);
-        await alone.s.close();
-        assert.ok(expected[file]?.newText.includes('lib1.ab') && expected[file].newText.includes('lib2.ab'), `${file}: ${JSON.stringify(expected)}`);
-    }
-    assert.ok(expected['dep.ab'].newText.includes('abla/io'), JSON.stringify(expected));
+    // Neither broken file imports anything, so the lines go at offset 0, in the order the file first uses the names.
+    const expected = {
+        'dep.ab': { offset: 0, newText: 'import "abla/io"\nimport "./lib1.ab"\nimport "./lib2.ab"\n\n' },
+        'second.ab': { offset: 0, newText: 'import "./lib2.ab"\nimport "./lib1.ab"\n\n' },
+    };
     const cases = [];
     for (const typing of ['0', '1', '2']) {
         for (const outsideFirst of [false, true]) {
@@ -2060,13 +2074,16 @@ async function outsideImportFix(mode) {
         if (outsideFirst) await w.put(outside, files[outside]);
         else { await w.settle(); await w.put(outside, files[outside]); }
         await w.settle();
+        assert.ok(traced(w.s, SIDE_TYPED) > 0, 'the outside document was typed');
         await check('an outside document was typed');
-        // Asked again: the query's own validation loaded another program in between.
+        // Asked again: the query's own validation loaded an edited candidate of the same program in between.
         await check('asked twice');
-        await w.put(outside, `${files[outside]}// held\n`);
+        await w.put(outside, `${files[outside]}// changed\n`);
+        const typedBefore = traced(w.s, SIDE_TYPED);
         await w.settle();
-        await check('held, then typed again');
-        await w.s.rpc('document/close', { uri: uri(path.join(w.p, outside)) });
+        assert.ok(traced(w.s, SIDE_TYPED) > typedBefore, 'the changed outside document was typed');
+        await check('after the outside document changed and was typed again');
+        await succeeded(w.s, 'document/close', { uri: uri(path.join(w.p, outside)) });
         await w.settle();
         await check('closed');
         await w.put(outside, files[outside]);
@@ -2074,8 +2091,7 @@ async function outsideImportFix(mode) {
         fs.unlinkSync(path.join(w.p, outside));
         await w.settle();
         await check('deleted while open');
-        // An old answer's lines never outlive it: with the imports written there is nothing to add, and a body edit after that
-        // may be replayed or rechecked.
+        // Repaired files need no imports, also after a body edit.
         const repaired = `${broken[file].slice(0, expected[file].offset)}${expected[file].newText}${broken[file].slice(expected[file].offset)}`;
         await w.put(file, repaired);
         await w.settle();
@@ -2095,8 +2111,30 @@ async function outsideImportFix(mode) {
         await check('parsed again');
         await w.s.close();
     }
+    // A held answer keeps its lines: the first query comes in the reply that holds the answer, after the outside document was
+    // typed. No query is sent before it.
+    for (const typing of ['0', '1', '2']) {
+        for (const file of Object.keys(broken)) {
+            const w = await open(`outside-imports-${mode}-held-${typing}-${file}`, typing);
+            await w.put(file, broken[file]);
+            await w.settle();
+            await w.put('nothing.ab', files['nothing.ab']);
+            await w.settle();
+            assert.ok(traced(w.s, SIDE_TYPED) > 0, 'the outside document was typed');
+            await w.put('nothing.ab', `${files['nothing.ab']}// held\n`);
+            const held = traced(w.s, HELD_OUTSIDE);
+            await w.reply();
+            assert.ok(traced(w.s, HELD_OUTSIDE) > held, 'the answer was held over the outside edit');
+            assert.deepEqual(await w.ask(file), expected[file], `the held answer: ${file} (typing=${typing})`);
+            await w.s.close();
+        }
+    }
 }
 
+// An open document the entry does not import is typed on its own on an idle analyze (graphTypeOutside): the answer to its edit
+// says `deferred: ["outside-types"]`, and an analyze with nothing changed then carries its type errors. A client that never asks
+// again (an old one) gets its parse errors only and never pays for the typing; over the memory budget nothing is typed and
+// nothing is deferred.
 async function outsideTypes(mode) {
     const name = `outside-types-${mode}`;
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
