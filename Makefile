@@ -116,6 +116,7 @@ test-serial: ablac
 	tools/test-ios-simulator-control.sh
 	tools/test-shell-wait-guard.sh
 	tools/test-run-limited.sh
+	tools/test-seed-fast-runtime-root.sh
 	tools/test-libc-imports.sh $(COMPILER)
 	LIBC_FREE_TARGETS=x86 tools/test-libc-free-programs.sh $(COMPILER) --part 1/3
 	LIBC_FREE_TARGETS=x86 tools/test-libc-free-programs.sh $(COMPILER) --part 2/3
