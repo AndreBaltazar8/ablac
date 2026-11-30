@@ -213,6 +213,12 @@ SH
     asset=$arm_asset top=$arm_top
 
     "$project_root/tools/release-sbom.sh" v9.9.9 "$directory" "$work/windows-arm64.spdx.json"
+    # Its time is the release commit's, in UTC whatever the time zone, so a second one is the same byte for byte.
+    commit_seconds=$(git -C "$project_root" show -s --no-show-signature --format=%ct HEAD)
+    jq --argjson seconds "$commit_seconds" -e '.creationInfo.created == ($seconds | todate)' "$work/windows-arm64.spdx.json" >/dev/null ||
+        fail "the SBOM's time is not the release commit's"
+    TZ=EST5 "$project_root/tools/release-sbom.sh" v9.9.9 "$directory" "$work/windows-arm64-again.spdx.json"
+    cmp "$work/windows-arm64.spdx.json" "$work/windows-arm64-again.spdx.json" || fail 'two SBOMs of the same commit and assets differ'
     sdk_pin=$project_root/nix/llvm-windows-arm64-static-pin.json
     jq --slurpfile pin "$sdk_pin" -e '
         any(.packages[]; .SPDXID == "SPDXRef-llvm-windows-arm64"

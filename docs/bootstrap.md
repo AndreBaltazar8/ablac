@@ -127,7 +127,7 @@ is the secret `ABLA_RELEASE_SIGNING_KEY` of the GitHub environment `release` (ma
 `.github/workflows/release.yml` signs with `tools/sign-release.sh`, which verifies the result against the committed
 public key before anything is published. The release also ships `ablac-<version>.spdx.json`, an SPDX 2.3 bill of
 materials (`tools/release-sbom.sh`: the assets with their sha256, the LLVM fork commit and patch, the prebuilt LLVM
-archives, the Xtensa companion, the nixpkgs commit and the bootstrap seed), and a GitHub build-provenance attestation
+archives, the Xtensa companion, the nixpkgs commit and the bootstrap seed; its `created` time is the release commit's), and a GitHub build-provenance attestation
 for every asset (`gh attestation verify <asset> --repo AndreBaltazar8/ablac`).
 
 When a release is made locally (the publish-off run's artifacts are checked, then uploaded with `gh release create`),

@@ -60,7 +60,10 @@ for required in nix_installer_sha nix_version windows_url windows_sha windows_ta
     [[ -n ${!required} ]] || { echo "release-sbom: could not read $required from the checkout" >&2; exit 1; }
 done
 
-created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# The release commit's own time, in UTC (not when this runs): the same commit and assets give the same bytes.
+created=$(TZ=UTC0 git -C "$root" show -s --no-show-signature --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ HEAD)
+[[ $created =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+    { echo "release-sbom: could not read the time of commit $commit" >&2; exit 1; }
 {
     printf '{\n  "spdxVersion": "SPDX-2.3",\n  "dataLicense": "CC0-1.0",\n  "SPDXID": "SPDXRef-DOCUMENT",\n'
     printf '  "name": "ablac-%s",\n' "$version"
