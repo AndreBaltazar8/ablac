@@ -9,7 +9,7 @@
 # one of a module with an @export function; a package's entry gets the `export import` line instead, and a module that
 # runs compile code or defines syntax (a subparser) keeps its imports. Another project's module, a
 # vendored package and a checkout linked in get none, nor does any module after a front end that stopped at an error.
-# An import used only for what it passes on keeps its place when another module's alias prefixes those names.
+# An import used only for what it passes on keeps its place when its own module's names carry an alias prefix.
 # `ablac fix-imports --prune` removes the warned imports, leaves the entry's, keeps the abla/compiler import a
 # #compilerGrant uses, refuses a build that fails before every use is known, reaches the project's other directories
 # from a test file's root, and the pruned programs still build.
@@ -268,16 +268,37 @@ for case in witness aliased; do
     ! grep -F W_UNUSED_IMPORT "$work/$case-editor.out" >/dev/null || fail "$case: the editor calls an import unused" "$work/$case-editor.out"
 done
 
-# An import used only for what it passes on (`export import`, one deep, two deep and in a cycle), by a class, a type or
-# a value: used, whether or not another module imports the facade under an alias. idle.ab uses none of it: the one
-# warning, and the only import the prune removes (exit 42 before and after).
+# An import used only for what it passes on (`export import`: one step, two, in a cycle, and shared by two imports in
+# either order), or for a name another module's alias prefixes: used by a class, a type, a value, a function value or a
+# template's `$name` (`${name}` is the control), with the aliases or without. idle.ab uses nothing: the one warning (also
+# under --strict-imports=warn and in the editor) and the only import the prune removes. Each program exits 42 before
+# and after the prune.
 cp -r "$work/passed" "$work/unaliased"
 printf 'fun aliased(): int = 17\n' > "$work/unaliased/aliases.ab"
+cp -r "$work/passed" "$work/warned"
+cp -r "$work/passed" "$work/edited"
+idle='warning[W_UNUSED_IMPORT]: idle.ab: nothing `import "./outer.ab"` declares is used here'
+# exits CASE PROGRAM STATUS FLAG...: CASE/main.ab builds as PROGRAM, and that program exits STATUS.
+exits() {
+    local case=$1 program=$2 want=$3 status=0
+    shift 3
+    (cd "$work/$case" && "$compiler" build main.ab -o "$program" --fast --no-cache "$@") > "$work/$case-$program.log" 2>&1 ||
+        fail "$case: the build of '$program' failed" "$work/$case-$program.log"
+    (cd "$work/$case" && "./$program") || status=$?
+    [[ $status -eq $want ]] || fail "$case: the program '$program' exits $status, expected $want" "$work/$case-$program.log"
+}
+only_idle() { # log
+    [[ $(grep '^warning\[W_UNUSED_IMPORT\]' "$1") == "$idle" ]] || fail "$1: the warnings aren't idle.ab's alone" "$1"
+}
+pruned_line() { # case removed files
+    grep -qxF "fix-imports: removed $2 unused import(s) in $3 file(s); 0 restored, 0 left" "$work/$1-prune.log" ||
+        fail "$1: the prune's counts differ" "$work/$1-prune.log"
+}
+exits warned program 42 --strict-imports=warn
+only_idle "$work/warned-program.log"
 for case in passed unaliased; do
-    (cd "$work/$case" && "$compiler" build main.ab -o program --fast --warn-unused-imports --no-cache) > "$work/$case.log" 2>&1 ||
-        fail "$case/main.ab didn't build" "$work/$case.log"
-    [[ $(grep '^warning\[W_UNUSED_IMPORT\]' "$work/$case.log") == 'warning[W_UNUSED_IMPORT]: idle.ab: nothing `import "./outer.ab"` declares is used here' ]] ||
-        fail "$case: the warnings aren't idle.ab's alone" "$work/$case.log"
+    exits "$case" program 42 --warn-unused-imports
+    only_idle "$work/$case-program.log"
     editor "$work/$case" main.ab true "$work/$case-editor.out"
     node -e '
 const answers = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse);
@@ -286,24 +307,51 @@ if (JSON.stringify(warned) !== JSON.stringify(["idle.ab W_UNUSED_IMPORT"])) { co
 ' "$work/$case-editor.out" || fail "$case: the editor's warnings aren't idle.ab's alone"
     (cd "$work/$case" && "$compiler" fix-imports main.ab --prune) > "$work/$case-prune.log" 2>&1 ||
         fail "the $case prune failed" "$work/$case-prune.log"
-    grep -qxF 'fix-imports: removed 1 unused import(s) in 1 file(s); 0 restored, 0 left' "$work/$case-prune.log" ||
-        fail "the $case prune removed (or restored) a needed import" "$work/$case-prune.log"
+    pruned_line "$case" 1 1
     ! grep -qxF 'import "./outer.ab"' "$work/$case/idle.ab" || fail "$case: the prune left idle.ab's import" "$work/$case/idle.ab"
-    for user in class_one:inner type_one:inner value_one:inner class_two:outer type_two:outer value_two:outer ring:ringa; do
+    for user in class_one:inner type_one:inner value_one:inner class_two:outer type_two:outer value_two:outer \
+        ring:ringa text_direct:own text_one:inner text_two:outer braced:inner fnvalue:outer shared:inner shared:outer \
+        shared_reversed:inner shared_reversed:outer; do
         grep -qxF "import \"./${user#*:}.ab\"" "$work/$case/${user%:*}.ab" ||
-            fail "$case: the prune removed ${user%:*}.ab's import" "$work/$case-prune.log"
+            fail "$case: the prune removed ${user%:*}.ab's import of ${user#*:}.ab" "$work/$case-prune.log"
     done
-    status=0
-    (cd "$work/$case" && "$compiler" build main.ab -o pruned --fast --no-cache > "$work/$case-after.log" 2>&1 && ./pruned) || status=$?
-    [[ $status -eq 42 ]] || fail "$case: the pruned program exits $status, expected 42" "$work/$case-after.log"
+    exits "$case" pruned 42 --warn-unused-imports
+    ! grep -q W_UNUSED_IMPORT "$work/$case-pruned.log" || fail "$case: a warning after the prune" "$work/$case-pruned.log"
 done
-# A needed import whose removal still builds, with another module's same-named value: the prune keeps it.
+# One editor session: edits add idle.ab's only use (a template's `$name`), then take it away.
+node -e '
+const fs = require("fs"), { pathToFileURL } = require("url");
+const [dir, out] = process.argv.slice(1);
+const uri = pathToFileURL(dir + "/idle.ab").href, original = fs.readFileSync(dir + "/idle.ab", "utf8");
+const used = original.replace("fun idle(): int = 0", "fun idle(): int = \"$limit\".size - 1");
+if (used === original) process.exit(1);
+const analyze = ["analyze", { roots: [dir + "/main.ab"] }];
+const calls = [["initialize", { workspaceRoots: [dir], clientName: "unused-imports", clientVersion: "1", analysisMode: "graph-v2", unusedImports: true }],
+  analyze, ["document/open", { uri, version: 1, text: original }], analyze,
+  ["document/change", { uri, version: 2, text: used }], analyze,
+  ["document/change", { uri, version: 3, text: original }], analyze, ["shutdown", {}]];
+fs.writeFileSync(out, calls.map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join("\n") + "\n");
+' "$work/edited" "$work/edited.jsonl"
+"$compiler" analyze --stdio < "$work/edited.jsonl" > "$work/edited.out" 2> "$work/edited.err" ||
+    fail "the editor service failed on the edits" "$work/edited.err"
+node -e '
+const answers = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse);
+const got = [2, 4, 6, 8].map((id) => answers.find((a) => a.id === id).result.documents.flatMap((d) => d.diagnostics.map((x) => d.uri.split("/").pop() + " " + x.code)));
+const idle = ["idle.ab W_UNUSED_IMPORT"];
+if (JSON.stringify(got) !== JSON.stringify([idle, idle, [], idle])) { console.error(JSON.stringify(got)); process.exit(1); }
+' "$work/edited.out" || fail "the editor's warnings don't follow idle.ab's only use" "$work/edited.out"
+# A needed import whose removal still builds: facade.ab passes on a class named Cell, which hides the built-in one in
+# main.ab (docs/language.md). No warning, and the prune keeps it; without the line the program builds and exits 1.
+cp -r "$work/retarget" "$work/without"
+sed -i '/^import "\.\/facade\.ab"$/d' "$work/without/main.ab"
+exits retarget program 42 --warn-unused-imports
+! grep -q W_UNUSED_IMPORT "$work/retarget-program.log" || fail "a warning in the retarget case" "$work/retarget-program.log"
 (cd "$work/retarget" && "$compiler" fix-imports main.ab --prune) > "$work/retarget-prune.log" 2>&1 ||
     fail "the retarget prune failed" "$work/retarget-prune.log"
-grep -qxF 'import "./facade.ab"' "$work/retarget/main.ab" || fail "the prune removed the facade main.ab's answer comes from" "$work/retarget-prune.log"
-status=0
-(cd "$work/retarget" && "$compiler" build main.ab -o pruned --fast --no-cache > "$work/retarget-after.log" 2>&1 && ./pruned) || status=$?
-[[ $status -eq 42 ]] || fail "retarget: the pruned program exits $status, expected 42" "$work/retarget-after.log"
+pruned_line retarget 0 0
+grep -qxF 'import "./facade.ab"' "$work/retarget/main.ab" || fail "the prune removed main.ab's facade" "$work/retarget-prune.log"
+exits retarget pruned 42
+exits without program 1
 
 # The prune.
 (cd "$work" && "$compiler" fix-imports main.ab --prune) > "$work/prune.log" 2>&1 || fail "prune failed" "$work/prune.log"
