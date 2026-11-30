@@ -40,7 +40,7 @@ fun main {
 `javascript:`, `vbscript:` or `data:` value, however its scheme is spelled,
 becomes `about:invalid#abla-unsafe-url`. An event handler such as `onclick`
 is written in the template, never filled from Abla; pass data to it through
-a `data-` attribute. These checks need v0.2.80 or a current source build.
+a `data-` attribute. These checks need a current source build.
 See [URLs and event handlers](../subparsers.md#urls-and-event-handlers).
 
 [Runnable source](../../tests/cases/tour/html-links.ab):

@@ -42,7 +42,7 @@ an `is` arm for each class, and `null ->` for a nullable value, needs no
 `else`. In an arm with one `is`, the value has that class's type
 (`shape.side`). An arm can name several classes (`is Rectangle, is Dot`); there
 the value keeps the interface's type, not null, so the arm calls what `Shape`
-declares. Shared arms like this need v0.2.80 or a current source build. See
+declares. Shared arms like this need a current source build. See
 [interfaces](../language.md#interfaces).
 
 [Runnable source](../../tests/cases/tour/04-sealed.ab):
