@@ -9,6 +9,7 @@
 # one of a module with an @export function; a package's entry gets the `export import` line instead, and a module that
 # runs compile code or defines syntax (a subparser) keeps its imports. Another project's module, a
 # vendored package and a checkout linked in get none, nor does any module after a front end that stopped at an error.
+# An import used only for what it passes on keeps its place when another module's alias prefixes those names.
 # `ablac fix-imports --prune` removes the warned imports, leaves the entry's, keeps the abla/compiler import a
 # #compilerGrant uses, refuses a build that fails before every use is known, reaches the project's other directories
 # from a test file's root, and the pruned programs still build.
@@ -266,6 +267,43 @@ for case in witness aliased; do
     editor "$work/$case" main.ab true "$work/$case-editor.out"
     ! grep -F W_UNUSED_IMPORT "$work/$case-editor.out" >/dev/null || fail "$case: the editor calls an import unused" "$work/$case-editor.out"
 done
+
+# An import used only for what it passes on (`export import`, one deep, two deep and in a cycle), by a class, a type or
+# a value: used, whether or not another module imports the facade under an alias. idle.ab uses none of it: the one
+# warning, and the only import the prune removes (exit 42 before and after).
+cp -r "$work/passed" "$work/unaliased"
+printf 'fun aliased(): int = 17\n' > "$work/unaliased/aliases.ab"
+for case in passed unaliased; do
+    (cd "$work/$case" && "$compiler" build main.ab -o program --fast --warn-unused-imports --no-cache) > "$work/$case.log" 2>&1 ||
+        fail "$case/main.ab didn't build" "$work/$case.log"
+    [[ $(grep '^warning\[W_UNUSED_IMPORT\]' "$work/$case.log") == 'warning[W_UNUSED_IMPORT]: idle.ab: nothing `import "./outer.ab"` declares is used here' ]] ||
+        fail "$case: the warnings aren't idle.ab's alone" "$work/$case.log"
+    editor "$work/$case" main.ab true "$work/$case-editor.out"
+    node -e '
+const answers = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse);
+const warned = answers.find((a) => a.id === 2).result.documents.flatMap((d) => d.diagnostics.map((x) => d.uri.split("/").pop() + " " + x.code));
+if (JSON.stringify(warned) !== JSON.stringify(["idle.ab W_UNUSED_IMPORT"])) { console.error(JSON.stringify(warned)); process.exit(1); }
+' "$work/$case-editor.out" || fail "$case: the editor's warnings aren't idle.ab's alone"
+    (cd "$work/$case" && "$compiler" fix-imports main.ab --prune) > "$work/$case-prune.log" 2>&1 ||
+        fail "the $case prune failed" "$work/$case-prune.log"
+    grep -qxF 'fix-imports: removed 1 unused import(s) in 1 file(s); 0 restored, 0 left' "$work/$case-prune.log" ||
+        fail "the $case prune removed (or restored) a needed import" "$work/$case-prune.log"
+    ! grep -qxF 'import "./outer.ab"' "$work/$case/idle.ab" || fail "$case: the prune left idle.ab's import" "$work/$case/idle.ab"
+    for user in class_one:inner type_one:inner value_one:inner class_two:outer type_two:outer value_two:outer ring:ringa; do
+        grep -qxF "import \"./${user#*:}.ab\"" "$work/$case/${user%:*}.ab" ||
+            fail "$case: the prune removed ${user%:*}.ab's import" "$work/$case-prune.log"
+    done
+    status=0
+    (cd "$work/$case" && "$compiler" build main.ab -o pruned --fast --no-cache > "$work/$case-after.log" 2>&1 && ./pruned) || status=$?
+    [[ $status -eq 42 ]] || fail "$case: the pruned program exits $status, expected 42" "$work/$case-after.log"
+done
+# A needed import whose removal still builds, with another module's same-named value: the prune keeps it.
+(cd "$work/retarget" && "$compiler" fix-imports main.ab --prune) > "$work/retarget-prune.log" 2>&1 ||
+    fail "the retarget prune failed" "$work/retarget-prune.log"
+grep -qxF 'import "./facade.ab"' "$work/retarget/main.ab" || fail "the prune removed the facade main.ab's answer comes from" "$work/retarget-prune.log"
+status=0
+(cd "$work/retarget" && "$compiler" build main.ab -o pruned --fast --no-cache > "$work/retarget-after.log" 2>&1 && ./pruned) || status=$?
+[[ $status -eq 42 ]] || fail "retarget: the pruned program exits $status, expected 42" "$work/retarget-after.log"
 
 # The prune.
 (cd "$work" && "$compiler" fix-imports main.ab --prune) > "$work/prune.log" 2>&1 || fail "prune failed" "$work/prune.log"
