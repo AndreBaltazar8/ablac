@@ -15,9 +15,12 @@
 # For thirteen refused forms the later parse error is not reported; their errors are listed exactly instead:
 # - three leave a string or comment open to the end of the file: their end-of-file errors are checked at the new end,
 #   and closed strings and comments are the controls that do report it;
-# - for the other ten the test only shows that it is not reported; why is not proved: five with a `)` left over or on a
-#   later line, one with a line end before the count and the `)` after it, and four where the file ends after the count
-#   (for these four the later type error is not reported either).
+# - six leave a `)` over. After the statement-separator error, the parser's skip starts on it, its parenthesis depth
+#   goes below zero and it runs to the end of the file: five with a `)` left over or on a later line, and one with
+#   a line end before the count and the `)` after it;
+# - in four the file ends after the count, so an added declaration is read where the loop belongs. The parse
+#   trailer's bad line is inside the text the recovery skips. Only later errors go unreported: each of these ten
+#   forms already has errors, and no refused form reports the later type error.
 # `fmt` keeps a valid form's annotation, count and comments (whitespace aside), is stable and leaves the program's
 # result; it refuses a refused form with status 2, the same errors, and leaves the file as it was.
 # `--report` (first argument) prints the results without checking them. UNROLL_COUNT_ONLY="name ..." runs only those
@@ -428,7 +431,7 @@ form underscore for '    @unroll(§1_0)' "$ONE"
 form missing-close for '    @unroll(4' 'E_PARSE_EXPECTED_TOKEN@60'
 form missing-close-junk for '    @unroll(4 §junk' "$ONE E_PARSE_EXPECTED_TOKEN@65"
 
-# The five forms whose later parse error is not reported, with a `)` left over or on a later line. Why is not proved.
+# Five forms whose later parse error is not reported: a `)` is left over, and the skip from it runs to the end.
 NESTED="$ONE E_PARSE_EXPRESSION@64 E_PARSE_STATEMENT_SEPARATOR@64 E_PARSE_UNROLL_TARGET@64 E_PARSE_EXPECTED_TOKEN@end"
 form nested-parens for '    @unroll(4 §(5))' "$NESTED" lf "$NESTED"
 CALL="$ONE E_PARSE_EXPRESSION@65 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@65 E_PARSE_EXPECTED_TOKEN@end"
@@ -452,7 +455,7 @@ COMMENT='E_PARSE_EXPECTED_TOKEN@61 E_PARSE_UNTERMINATED_COMMENT@61 E_PARSE_EXPEC
 form eof-comment for '    @unroll(4 /*' "$COMMENT" lf "$COMMENT"
 
 # The file ends after the count: no `)`, no loop, no closing `}`. A declaration added after it follows on the next
-# line, and neither later error is reported; why is not proved.
+# line. It is read where the loop belongs, and recovery skips its bad line (see the header).
 ENDS='E_PARSE_EXPECTED_TOKEN@60 E_PARSE_EXPECTED_TOKEN@end E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end'
 ADDED='E_PARSE_EXPECTED_TOKEN@60 E_PARSE_EXPRESSION@61 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@61'
 form end-after-count end '    @unroll(4' "$ENDS" none "$ADDED" "$ADDED E_PARSE_EXPECTED_TOKEN@end"
@@ -466,7 +469,7 @@ form end-after-count-comment end '    @unroll(4 /* c */' "$NOTE_ENDS" none "$NOT
 # Before the count: a word, or a comment over two lines. After such a comment: a word.
 form word-before-count for '    @unroll(§junk 4)' "$ONE"
 # A line end before the count is not a space: the count is refused there. With the `)` on the later line, the later
-# parse error is not reported either; why is not proved.
+# parse error is not reported either: the skip from that `)` runs to the end.
 BEFORE='E_PARSE_UNROLL_COUNT@59 E_PARSE_EXPECTED_TOKEN@59 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@64 E_PARSE_EXPECTED_TOKEN@end'
 form line-end-before-count for '    @unroll(
     4)' "$BEFORE" lf "$BEFORE"
