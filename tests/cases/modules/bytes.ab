@@ -114,9 +114,123 @@ fun byteBufferValueAppendChecks(): bool {
     true
 }
 
+// Every byte value stays one byte and keeps its place, zero and values above
+// 127 included. Values outside 0 through 255 encode as an empty string.
+fun byteValueRangeChecks(): bool {
+    if (byteEncode(-1) != "" || byteEncode(256) != "") return false
+    val buffer = bytes("")
+    for (value in 0 until 256) {
+        val encoded = byteEncode(value)
+        if (encoded.size != 1 || encoded[0] != value) return false
+        buffer.appendText(encoded)
+        if (buffer.size() != value + 1) return false
+    }
+    for (index in 0 until 256) if (buffer.byteAt(index) != index) return false
+    buffer.byteAt(-1) == -1 && buffer.byteAt(256) == -1
+}
+
+fun byteBufferEmptyChecks(): bool {
+    val buffer = bytes("")
+    buffer.appendText("")
+    buffer.appendBuffer(bytes(""))
+    if (buffer.size() != 0 || buffer.toText() != "") return false
+    if (buffer.byteAt(-1) != -1 || buffer.byteAt(0) != -1) return false
+    val view = buffer.slice(0, 0)
+    val past = buffer.slice(0, 1)
+    view.isValid() && view.size() == 0 && view.toText() == "" &&
+        view.byteAt(0) == -1 && !past.isValid() && past.toText() == "" &&
+        past.byteAt(0) == -1
+}
+
+// Zero padding, the point's place, and the smallest and largest int.
+fun byteBufferFixedChecks(): bool {
+    val largest = 9223372036854775807
+    val smallest = -9223372036854775807 - 1
+    val buffer = bytes("")
+    buffer.appendFixed(0, 2)
+    buffer.appendText(" ")
+    buffer.appendFixed(5, 3)
+    buffer.appendText(" ")
+    buffer.appendFixed(-25, 2)
+    buffer.appendText(" ")
+    buffer.appendFixed(99, 2)
+    buffer.appendText(" ")
+    buffer.appendFixed(-100, 2)
+    buffer.appendText(" ")
+    buffer.appendFixed(smallest, 18)
+    buffer.appendText(" ")
+    buffer.appendFixed(smallest, 19)
+    buffer.appendText(" ")
+    buffer.appendFixed(largest, 20)
+    buffer.toText() == "0.00 0.005 -0.25 0.99 -1.00 -9.223372036854775808 -0.9223372036854775808 0.09223372036854775807"
+}
+
+// 300 bytes counting up from zero (so byte 256 is zero again), then 0, 195 and
+// 169: a zero byte and "é".
+fun byteBufferMixedSource(): ByteBuffer {
+    var large = ""
+    for (index in 0 until 300) large = large + byteEncode(index % 256)
+    val buffer = bytes(large)
+    buffer.appendText(byteEncode(0))
+    buffer.appendText("é")
+    buffer
+}
+
+fun byteSliceEdgeChecks(): bool {
+    val buffer = byteBufferMixedSource()
+    val whole = buffer.slice(0, 303)
+    if (!whole.isValid() || whole.size() != 303 || whole.toText() != buffer.toText() ||
+        whole.byteAt(-1) != -1 || whole.byteAt(0) != 0 || whole.byteAt(255) != 255 ||
+        whole.byteAt(256) != 0 || whole.byteAt(302) != 169 ||
+        whole.byteAt(303) != -1) return false
+    // One byte at each end, and an empty view just after the last byte.
+    val first = buffer.slice(0, 1)
+    val last = buffer.slice(302, 303)
+    val end = buffer.slice(303, 303)
+    if (first.toText() != byteEncode(0) || last.toText() != byteEncode(169) ||
+        !end.isValid() || end.size() != 0 || end.toText() != "" ||
+        end.byteAt(0) != -1) return false
+    // A view may cut "é" in two: 299 % 256 is 43.
+    val across = buffer.slice(299, 302)
+    val text = across.toText()
+    if (text.size != 3 || text[0] != 43 || text[1] != 0 || text[2] != 195 ||
+        across.byteAt(0) != 43 || across.byteAt(1) != 0 || across.byteAt(2) != 195 ||
+        across.byteAt(3) != -1) return false
+    // size() is the span even when the view is out of bounds, but zero when
+    // its ends are reversed. Neither kind of view gives any bytes.
+    val past = buffer.slice(302, 304)
+    val negative = buffer.slice(-1, 1)
+    val reversed = buffer.slice(2, 1)
+    !past.isValid() && past.size() == 2 && past.toText() == "" && past.byteAt(0) == -1 &&
+        !negative.isValid() && negative.size() == 2 && negative.toText() == "" &&
+        negative.byteAt(1) == -1 &&
+        !reversed.isValid() && reversed.size() == 0 && reversed.toText() == "" &&
+        reversed.byteAt(0) == -1
+}
+
+// Appends a buffer's bytes in order and checks that the source is unchanged.
+fun byteBufferAppendBufferChecks(): bool {
+    val source = byteBufferMixedSource()
+    val before = source.toText()
+    if (before.size != 303) return false
+    for (index in 0 until 300) if (before[index] != index % 256) return false
+    if (before[300] != 0 || before[301] != 195 || before[302] != 169) return false
+    val target = bytes("A")
+    target.appendBuffer(source)
+    target.appendBuffer(bytes(""))
+    target.appendText("z")
+    if (target.size() != 305 || target.byteAt(0) != 65 || target.byteAt(305) != -1) return false
+    for (index in 0 until 300) if (target.byteAt(index + 1) != index % 256) return false
+    target.byteAt(301) == 0 && target.byteAt(302) == 195 && target.byteAt(303) == 169 &&
+        target.byteAt(304) == 122 && target.toText() == "A" + before + "z" &&
+        source.size() == 303 && source.toText() == before
+}
+
 fun main: int {
     val compileAppend = #byteBufferSmallAppendChecks()
     val compileHash = #stableTextHash("Abla bytes")
+    val compileRange = #byteValueRangeChecks()
+    val compileFixed = #byteBufferFixedChecks()
     val buffer = bytes("Abla")
     buffer.appendText(" bytes")
     val appended = buffer.appendByte("!")
@@ -161,6 +275,9 @@ fun main: int {
     if (
         compileAppend && byteBufferStagedAppendChecks() && byteBufferValueAppendChecks() &&
         written && long && growthValid && byteChunksCopyChecks() &&
+        compileRange && byteValueRangeChecks() && byteBufferEmptyChecks() &&
+        compileFixed && byteBufferFixedChecks() && byteSliceEdgeChecks() &&
+        byteBufferAppendBufferChecks() &&
         appended && rejected &&
         buffer.size() == 11 &&
         buffer.byteAt(0) == 65 &&
