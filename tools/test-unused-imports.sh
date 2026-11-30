@@ -9,7 +9,8 @@
 # one of a module with an @export function; a package's entry gets the `export import` line instead, and a module that
 # runs compile code or defines syntax (a subparser) keeps its imports. Another project's module, a
 # vendored package and a checkout linked in get none, nor does any module after a front end that stopped at an error.
-# An import used only for what it passes on keeps its place when its own module's names carry an alias prefix.
+# In a strict or strict-warning module, the tested imports of a module whose own names carry an alias prefix keep their
+# place when used only for a bare name it passes on through unaliased `export import`s, or for a template's `$name`.
 # `ablac fix-imports --prune` removes the warned imports, leaves the entry's, keeps the abla/compiler import a
 # #compilerGrant uses, refuses a build that fails before every use is known, reaches the project's other directories
 # from a test file's root, and the pruned programs still build.
@@ -268,11 +269,17 @@ for case in witness aliased; do
     ! grep -F W_UNUSED_IMPORT "$work/$case-editor.out" >/dev/null || fail "$case: the editor calls an import unused" "$work/$case-editor.out"
 done
 
-# An import used only for what it passes on (`export import`: one step, two, in a cycle, and shared by two imports in
-# either order), or for a name another module's alias prefixes: used by a class, a type, a value, a function value or a
-# template's `$name` (`${name}` is the control), with the aliases or without. idle.ab uses nothing: the one warning (also
-# under --strict-imports=warn and in the editor) and the only import the prune removes. Each program exits 42 before
-# and after the prune.
+# Imports of modules whose names carry an alias prefix (passed/aliases.ab aliases outer.ab, ringa.ab and own.ab;
+# unaliased/ is passed/ without those aliases). Each user file imports a facade, or own.ab, for one kind of use: a class,
+# a type, a value, a function value or a template's `$name` (`${name}` is the control), through one `export import`,
+# two, a cycle, or two imports that share it, in either order. idle.ab uses nothing: the one warning, and the only
+# import the prune removes. What runs, and how each program is meant to end:
+#   passed, unaliased   built and run (exit 42), checked in the editor, pruned, built and run again (exit 42)
+#   warned              passed built with --strict-imports=warn and run (exit 42); not pruned
+#   edited              passed analyzed in one editor session; not built
+#   retarget            built and run, pruned, built and run again (prints "retarget result 42", exit 42, both times)
+#   without             retarget with its facade import removed by hand, built and run once ("retarget result 7", exit 7)
+#   loopback            built and run once (exit 42)
 cp -r "$work/passed" "$work/unaliased"
 printf 'fun aliased(): int = 17\n' > "$work/unaliased/aliases.ab"
 cp -r "$work/passed" "$work/warned"
@@ -284,8 +291,11 @@ exits() {
     shift 3
     (cd "$work/$case" && "$compiler" build main.ab -o "$program" --fast --no-cache "$@") > "$work/$case-$program.log" 2>&1 ||
         fail "$case: the build of '$program' failed" "$work/$case-$program.log"
-    (cd "$work/$case" && "./$program") || status=$?
+    (cd "$work/$case" && "./$program") > "$work/$case-$program.out" || status=$?
     [[ $status -eq $want ]] || fail "$case: the program '$program' exits $status, expected $want" "$work/$case-$program.log"
+}
+printed() { # case program line: all that run of the program wrote to standard output
+    [[ $(cat "$work/$1-$2.out") == "$3" ]] || fail "$1: the program '$2' didn't print '$3' alone" "$work/$1-$2.out"
 }
 only_idle() { # log
     [[ $(grep '^warning\[W_UNUSED_IMPORT\]' "$1") == "$idle" ]] || fail "$1: the warnings aren't idle.ab's alone" "$1"
@@ -341,17 +351,26 @@ const idle = ["idle.ab W_UNUSED_IMPORT"];
 if (JSON.stringify(got) !== JSON.stringify([idle, idle, [], idle])) { console.error(JSON.stringify(got)); process.exit(1); }
 ' "$work/edited.out" || fail "the editor's warnings don't follow idle.ab's only use" "$work/edited.out"
 # A needed import whose removal still builds: facade.ab passes on a class named Cell, which hides the built-in one in
-# main.ab (docs/language.md). No warning, and the prune keeps it; without the line the program builds and exits 1.
+# main.ab (docs/language.md). No warning, and the prune keeps it; without the line the program still builds, gets the
+# built-in Cell, prints another result and exits 7.
 cp -r "$work/retarget" "$work/without"
 sed -i '/^import "\.\/facade\.ab"$/d' "$work/without/main.ab"
 exits retarget program 42 --warn-unused-imports
+printed retarget program 'retarget result 42'
 ! grep -q W_UNUSED_IMPORT "$work/retarget-program.log" || fail "a warning in the retarget case" "$work/retarget-program.log"
 (cd "$work/retarget" && "$compiler" fix-imports main.ab --prune) > "$work/retarget-prune.log" 2>&1 ||
     fail "the retarget prune failed" "$work/retarget-prune.log"
 pruned_line retarget 0 0
 grep -qxF 'import "./facade.ab"' "$work/retarget/main.ab" || fail "the prune removed main.ab's facade" "$work/retarget-prune.log"
 exits retarget pruned 42
-exits without program 1
+printed retarget pruned 'retarget result 42'
+exits without program 7
+printed without program 'retarget result 7'
+# A loop that passes the importing file back: a.ab imports b.ab and uses nothing it gives; b.ab passes a.ab on, and
+# other.ab's alias of b.ab prefixes both. a.ab's own `local` is no use of the import: it is warned.
+exits loopback program 42 --warn-unused-imports
+[[ $(grep '^warning\[W_UNUSED_IMPORT\]' "$work/loopback-program.log") == 'warning[W_UNUSED_IMPORT]: a.ab: nothing `import "./b.ab"` declares is used here' ]] ||
+    fail "loopback: not the one warning for a.ab's unused import" "$work/loopback-program.log"
 
 # The prune.
 (cd "$work" && "$compiler" fix-imports main.ab --prune) > "$work/prune.log" 2>&1 || fail "prune failed" "$work/prune.log"

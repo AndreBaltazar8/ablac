@@ -4217,14 +4217,15 @@ fun bootstrapUnusedImportIsPackageEntry(module: string): bool {
 }
 
 /** Marks in `uses` each of `modules` (places in `snapshots`) that has a public top-level declaration `snapshot`'s source
- *  names, bare (not after a `.`), as a word or as a template's `$name`: a use for W_UNUSED_IMPORT. Any such word with
- *  that name counts, whatever it means here (a local or a parameter, the file's own function, method or other
- *  declaration, a named argument's label, an import alias), so it can lose a warning. One pass over the tokens for
- *  these names, however many modules. */
+ *  names, bare (not after a `.`), as a word or, with `templates`, as a template's `$name`: a use for W_UNUSED_IMPORT.
+ *  Any such word with that name counts, whatever it means here (a local or a parameter, the file's own function,
+ *  method or other declaration, a named argument's label, an import alias), so it can lose a warning. One pass over the
+ *  tokens for these names, however many modules. */
 fun bootstrapUnusedImportMarkNamed(
     snapshot: BootstrapModuleSnapshot,
     snapshots: array<BootstrapModuleSnapshot>,
     modules: array<int>,
+    templates: bool,
     var uses: array<bool>
 ): void {
     val declared = bootstrapStringSet()
@@ -4246,7 +4247,7 @@ fun bootstrapUnusedImportMarkNamed(
     var index = 0
     while (index < tokens.size) {
         if ((tokens[index].kind() == BOOTSTRAP_TOKEN_IDENTIFIER ||
-                tokens[index].kind() == BOOTSTRAP_TOKEN_INTERPOLATION_IDENTIFIER) &&
+                templates && tokens[index].kind() == BOOTSTRAP_TOKEN_INTERPOLATION_IDENTIFIER) &&
             (index == 0 || tokens[index - 1].kind() != BOOTSTRAP_TOKEN_DOT)) {
             val name = declared.indexOf(bootstrapTokenText(snapshot.source, tokens[index]))
             if (name >= 0) for (module in declaring[name]) uses[module] = true
@@ -4406,19 +4407,28 @@ fun bootstrapValidateStrictImports(
                 independent, uses
             )
             if (checkUses) {
-                // A plain import of a module another module imports under an alias: that module's names, and those it
-                // passes on (`export import`, followed), carry their prefixes, so the scan above (of unprefixed
-                // modules' names) never sees a use of them here.
+                // A plain import of a module another module imports under an alias: its names carry its prefix, so the
+                // scan above (of unprefixed modules' names) never sees a use of them here. In a strict or
+                // strict-warning module the names it passes on (`export import`, followed) count too, and so does a
+                // template's `$name`; a flat module checked only for `--visibility-report` counts the imported module's
+                // own names, as words. A loop of `export import`s can pass this module back: it is skipped, since its
+                // own declarations make no import of it used.
+                val passesOn = strict[module] || warned[module]
                 val prefixedModules: array<int> = []
                 for (edge in aliases) {
                     if (edge.importer != snapshot.path || edge.alias != "" ||
                         strictSummary.targetPrefix(edge.target) == "") continue
-                    for (reached in bootstrapAliasReachedModules(edge.target, aliases, strictSummary)) {
+                    val reachedModules = if (passesOn)
+                        bootstrapAliasReachedModules(edge.target, aliases, strictSummary)
+                        else [edge.target]
+                    for (reached in reachedModules) {
                         val target = tableModules.get(reached)
-                        if (target != null && !uses[target]) prefixedModules.append(target)
+                        if (target != null && !uses[target] && !(passesOn && reached == snapshot.path))
+                            prefixedModules.append(target)
                     }
                 }
-                if (prefixedModules.size > 0) bootstrapUnusedImportMarkNamed(snapshot, snapshots, prefixedModules, uses)
+                if (prefixedModules.size > 0)
+                    bootstrapUnusedImportMarkNamed(snapshot, snapshots, prefixedModules, passesOn, uses)
                 bootstrapUnusedImportChecked.set(bootstrapGenericSourceFile(snapshot.path), true)
                 var used = 0
                 while (used < uses.size) {
