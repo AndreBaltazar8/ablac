@@ -9,6 +9,7 @@ everything else.
 |---|---|---|
 | `by lazy` values, and class bodies may now declare lazy vals | nothing breaks | [1](#1-by-lazy-and-class-bodies-may-now-declare-lazy-vals) |
 | HTTP/1.1 servers read request heads of at most 16 KiB by default, and frame some requests more strictly | a 400 or a closed connection for requests that were served before | [2](#2-http11-servers-16-kib-heads-and-stricter-framing) |
+| WebSocket servers close a connection that breaks the protocol with its RFC 6455 close code, and `readMessage` closes on text that is not UTF-8 | a 1002, 1007 or 1009 close where a 1000 came before; an invalid text message ends the connection | [3](#3-websocket-protocol-errors-close-with-their-code) |
 
 ## 1. `by lazy`, and class bodies may now declare lazy vals
 
@@ -54,3 +55,17 @@ a proxy in front of the server may read them differently:
 - a second `Content-Length` field, even one with the same value;
 - a tab after `chunked` in `Transfer-Encoding` (spaces are still allowed, and so is whitespace before it);
 - a space or tab after the `;` of a chunk extension (`5; name=value`).
+## 3. WebSocket protocol errors close with their code
+
+A WebSocket peer that breaks the protocol now gets the close code RFC 6455
+7.4.1 gives it, from all three servers (`readMessage` and the blocking server,
+`abla/websocket/event`, `abla/websocket/server`): 1009 for a frame or message
+over the limit, 1007 for text or a close reason that is not UTF-8, and 1002
+for the rest. Before, the blocking server closed such a connection with 1000.
+
+`readMessage` itself now fails the connection when it reads a protocol error.
+For a text message that is not UTF-8 it sends 1007 and closes the
+connection, then returns the message with `available` false and its error as
+before. A handler that used to read on after such a message now finds the
+connection closed. A client also refuses a masked frame from its server
+(RFC 6455 5.1).
