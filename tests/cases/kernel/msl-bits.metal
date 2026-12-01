@@ -44,8 +44,8 @@ kernel void bits(constant bits_args& args [[buffer(0)]], uint abla_gtid [[thread
         l7 = v7;
         const long v11 = (((unsigned long)(l5) < args.b_count) ? (long)(args.b[l5]) : 0L);
         l8 = v11;
-        const long v19 = (l5 * 1000);
-        const long v21 = (v19 - 500000);
+        const long v19 = (l5 * 1000L);
+        const long v21 = (v19 - 500000L);
         const long v22 = abla_dp4a(((uint)(l7)), ((uint)(l8)), ((uint)(v21)));
         if (((unsigned long)(l5) < args.dots_count)) args.dots[l5] = ((uint)(v22));
         const long v30 = ((long)((unsigned long)(l5) * 2654435761UL));

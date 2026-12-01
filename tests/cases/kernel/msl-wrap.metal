@@ -49,7 +49,7 @@ kernel void hashes(constant hashes_args& args [[buffer(0)]], uint abla_gtid [[th
     const long v10 = ((long)((int)(v8) + (int)(l5)));
     const long v12 = ((long)((int)(v10) - (int)(1)));
     l6 = v12;
-    const long v16 = (l3 * 3);
+    const long v16 = (l3 * 3L);
     l7 = v16;
     l8 = 0;
     const bool v20 = (l3 < args.n);

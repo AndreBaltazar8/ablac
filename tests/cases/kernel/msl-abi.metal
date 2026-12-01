@@ -88,10 +88,14 @@ kernel void pairs(constant pairs_args& args [[buffer(0)]], uint abla_gtid [[thre
 
 [[max_total_threads_per_threadgroup(256)]]
 kernel void pick(constant pick_args& args [[buffer(0)]], uint abla_gtid [[thread_position_in_grid]]) {
+    device float* abla_kb12 = (device float*)0;
+    unsigned long abla_kb12_count = 0UL;
     long l3 = 0;
     l3 = ((long)abla_gtid);
     const float v8 = (((unsigned long)(l3) < args.xs_0_count) ? args.xs_0[l3] : 0.0f);
-    const float v14 = (((unsigned long)(l3) < ((args.k) == 0 ? args.xs_0_count : ((args.k) == 1 ? args.xs_1_count : 0UL))) ? ((args.k) == 0 ? args.xs_0 : ((args.k) == 1 ? args.xs_1 : (device float*)0))[l3] : 0.0f);
+    abla_kb12 = ((args.k) == 0 ? args.xs_0 : ((args.k) == 1 ? args.xs_1 : (device float*)0));
+    abla_kb12_count = ((args.k) == 0 ? args.xs_0_count : ((args.k) == 1 ? args.xs_1_count : 0UL));
+    const float v14 = (((unsigned long)(l3) < abla_kb12_count) ? abla_kb12[l3] : 0.0f);
     const float v15 = (v8 + v14);
     if (((unsigned long)(l3) < args.out_count)) args.out[l3] = v15;
     return;

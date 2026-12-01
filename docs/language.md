@@ -3782,7 +3782,11 @@ For Metal, a kernel's parameters travel in one `constant <name>_args&`
 argument struct at `[[buffer(0)]]`: fields in source order, a buffer as a
 (`device` pointer, `unsigned long` element count) pair, a
 `KernelBuffers<B, N>` as N of those pairs, an `int` or `u64` as 8 bytes, a
-`u32`, `i32` or `f32` as 4, with natural alignment. The host fills it with
+`u32`, `i32` or `f32` as 4, with natural alignment. A field is named after
+its parameter (a buffer's count `<name>_count`, the pairs of a group
+`<name>_<k>` and `<name>_<k>_count`), with `_1`, `_2`, ... after it where an
+earlier parameter's field has that name (a scalar `out_count` after a buffer
+`out` is the field `out_count_1`). The host fills it with
 `setBytes` (up to 4 KB) or an argument buffer, each pointer being its
 buffer's `gpuAddress`, which needs Metal 3 (Apple silicon, macOS 13 or
 later). The ids arrive as Metal's
@@ -3827,7 +3831,10 @@ Metal's `precise::` forms and `kernelFma` is `fma`, within a few ulp of
 CUDA's rather than its bits. Signed `+`, `-` and `*` wrap as on the CPU and
 in CUDA (computed in the unsigned type where overflow is not proven away,
 signed overflow being undefined in Metal) and narrow to 32 bits where the
-compiler proves operands and result fit. A `KernelArray` is a `thread` array
+compiler proves operands and result fit; an `int` operation on two literals
+is done in `long`. A `KernelBuffers` group's `get` picks its buffer where it
+runs, and a local is read where the program reads it (copied when a write in
+the same expression could follow). A `KernelArray` is a `thread` array
 and `@unroll` a `#pragma unroll`. A helper called with both device and
 threadgroup memory is emitted once per address-space combination of its
 buffer parameters (Metal pointers carry their address space). Control flow

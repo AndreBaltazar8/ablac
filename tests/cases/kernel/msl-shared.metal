@@ -183,8 +183,8 @@ kernel void sumGroups(constant sumGroups_args& args [[buffer(0)]], uint abla_lti
         return;
     }
     l4 = ((long)abla_tgid);
-    const long v10 = (7 * l4);
-    const long v12 = (v10 + 1);
+    const long v10 = (7L * l4);
+    const long v12 = (v10 + 1L);
     if (((unsigned long)(l4) < args.partial_count)) args.partial[l4] = ((uint)(v12));
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     const long v18 = (((unsigned long)(0) < args.counter_count) ? (long)atomic_fetch_add_explicit((device atomic_uint*)&(args.counter)[0], ((uint)(1)), memory_order_relaxed) : 0L);

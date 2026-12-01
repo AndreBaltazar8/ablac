@@ -259,7 +259,13 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    `KernelArray` as a thread array, `@unroll` as `#pragma unroll`, const
    parameters, the `precise::` math, and integer arithmetic that wraps as on
    the CPU (in the unsigned type where the range pre-pass does not prove the
-   operation in range; in 32 bits where it proves operands and result fit).
+   operation in range; in 32 bits where it proves operands and result fit;
+   the pre-pass keeps a negation in its type's range and gives a constant
+   shift of at least the width 0). A `KernelBuffers` selection is a pointer
+   and count set where `get` runs and declared at the function's top (in
+   scope after the loop that chose it), a local load a write could follow
+   before its use is copied where it runs, and fields and helper parameters
+   whose expanded names clash take `_1`, `_2`, ... suffixes.
    Helpers called with both device and threadgroup memory are specialised per
    address-space combination. Only what Metal has no place for is refused,
    with `kernel.metal-unsupported:<feature>` and its source line: f64 values,

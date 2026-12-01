@@ -97,20 +97,22 @@ kernel void labelled(constant labelled_args& args [[buffer(0)]], uint abla_gtid 
     l4 = 0;
     l4 = 0;
     while (true) {
-        const bool v7 = (l4 < args.n);
+        const long v6 = l4;
+        const bool v7 = (v6 < args.n);
         if (!(v7)) {
             abla_exit = 2;
             break;
         }
-        l5 = l4;
+        l5 = v6;
         l6 = 0;
         l6 = 0;
         while (true) {
-            const bool v12 = (l6 < args.n);
+            const long v11 = l6;
+            const bool v12 = (v11 < args.n);
             if (!(v12)) {
                 break;
             }
-            l7 = l6;
+            l7 = v11;
             const bool v16 = (l7 > l5);
             if (v16) {
                 break;

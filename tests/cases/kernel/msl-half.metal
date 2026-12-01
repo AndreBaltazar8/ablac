@@ -134,10 +134,10 @@ kernel void halfFromF32(constant halfFromF32_args& args [[buffer(0)]], uint abla
         const float v9 = abla_k_f32FromBits(((uint)(v7)));
         l5 = v9;
         l6 = 0;
-        const long v14 = (l3 + 1);
+        const long v14 = (l3 + 1L);
         const bool v16 = (v14 < args.n);
         if (v16) {
-            const long v19 = (l3 + 1);
+            const long v19 = (l3 + 1L);
             l6 = v19;
         } else {
             l6 = 0;
@@ -145,19 +145,19 @@ kernel void halfFromF32(constant halfFromF32_args& args [[buffer(0)]], uint abla
         const long v22 = (((unsigned long)(l6) < args.x_count) ? (long)(args.x[l6]) : 0L);
         const float v24 = abla_k_f32FromBits(((uint)(v22)));
         l7 = v24;
-        const long v29 = (4 * l3);
+        const long v29 = (4L * l3);
         const long v31 = ((long)abla_f32_to_bf16(l5));
         if (((unsigned long)(v29) < args.out_count)) args.out[v29] = ((uint)(v31));
-        const long v36 = (4 * l3);
-        const long v38 = (v36 + 1);
+        const long v36 = (4L * l3);
+        const long v38 = (v36 + 1L);
         const long v40 = ((long)abla_f32_to_f16(l5));
         if (((unsigned long)(v38) < args.out_count)) args.out[v38] = ((uint)(v40));
-        const long v45 = (4 * l3);
-        const long v47 = (v45 + 2);
+        const long v45 = (4L * l3);
+        const long v47 = (v45 + 2L);
         const long v49 = abla_round_to_int(l5);
         if (((unsigned long)(v47) < args.out_count)) args.out[v47] = ((uint)(v49));
-        const long v54 = (4 * l3);
-        const long v56 = (v54 + 3);
+        const long v54 = (4L * l3);
+        const long v56 = (v54 + 3L);
         const long v59 = ((long)((abla_f32_to_e4m3(l5) << 8) | abla_f32_to_e4m3(l7)));
         if (((unsigned long)(v56) < args.out_count)) args.out[v56] = ((uint)(v59));
     } else {
@@ -194,13 +194,13 @@ kernel void halfFma(constant halfFma_args& args [[buffer(0)]], uint abla_gtid [[
     l4 = 0;
     const bool v4 = (l3 < args.n);
     if (v4) {
-        const long v10 = (3 * l3);
+        const long v10 = (3L * l3);
         const long v11 = (((unsigned long)(v10) < args.abc_count) ? (long)(args.abc[v10]) : 0L);
-        const long v15 = (3 * l3);
-        const long v17 = (v15 + 1);
+        const long v15 = (3L * l3);
+        const long v17 = (v15 + 1L);
         const long v18 = (((unsigned long)(v17) < args.abc_count) ? (long)(args.abc[v17]) : 0L);
-        const long v22 = (3 * l3);
-        const long v24 = (v22 + 2);
+        const long v22 = (3L * l3);
+        const long v24 = (v22 + 2L);
         const long v25 = (((unsigned long)(v24) < args.abc_count) ? (long)(args.abc[v24]) : 0L);
         const long v26 = ((long)abla_f16x2_fma(((uint)(v11)), ((uint)(v18)), ((uint)(v25))));
         if (((unsigned long)(l3) < args.out_count)) args.out[l3] = ((uint)(v26));

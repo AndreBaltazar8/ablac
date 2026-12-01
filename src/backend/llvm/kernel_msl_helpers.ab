@@ -388,9 +388,14 @@ fun bootstrapKernelMslDecimal(text: string): array<int> {
     [if (negative) -value else value]
 }
 
-/** The range of `left op right` from the operands' ranges (each [] when unknown), as [low, high] or []. */
-fun bootstrapKernelMslBinaryRange(op: string, left: array<int>, right: array<int>): array<int> {
+/** The range of `left op right` from the operands' ranges (each [] when unknown), as [low, high] or []; `bits` is the
+ *  operation type's width (0 when it has none). */
+fun bootstrapKernelMslBinaryRange(op: string, left: array<int>, right: array<int>,
+    bits: int): array<int> {
     val limit = bootstrapKernelMslRangeLimit()
+    // A shift by a count below 0 or at least the width gives 0, as on the CPU, whatever it shifts.
+    if ((op == "<<" || op == ">>" || op == ">>>") && bits > 0 && right.size == 2 &&
+        right[0] == right[1] && (right[0] < 0 || right[0] >= bits)) return [0, 0]
     if (op == "&") {
         val leftNonNegative = left.size == 2 && left[0] >= 0
         val rightNonNegative = right.size == 2 && right[0] >= 0
@@ -520,7 +525,19 @@ fun bootstrapKernelMslRangesOf(program: BootstrapIrProgram, functionIndex: int,
                 } else range = target
             } else if (op == "neg") {
                 if (bootstrapKernelMslRangeKnown(ranges, instruction.left)) {
-                    range = [-ranges.high[instruction.left], -ranges.low[instruction.left]]
+                    val low = ranges.low[instruction.left]
+                    val high = ranges.high[instruction.left]
+                    var type = if (id < types.size) types[id] else "unknown"
+                    if (type == "int") type = "i64"
+                    val bounds = bootstrapKernelMslTypeRange(type)
+                    // A negation wraps in its type: a signed type's minimum negates to itself, an unsigned value other
+                    // than 0 to another value of the type.
+                    if (bootstrapKernelUnsigned(type)) range = if (low == 0 && high ==
+                        0) [0, 0] else bounds
+                    else {
+                        val outside = bounds.size == 2 && (-high < bounds[0] || -low > bounds[1])
+                        range = if (outside) bounds else [-high, -low]
+                    }
                 }
             } else if (op == "call") {
                 range = bootstrapKernelMslBuiltinRange(instruction.text)
@@ -544,7 +561,11 @@ fun bootstrapKernelMslRangesOf(program: BootstrapIrProgram, functionIndex: int,
                 if (bootstrapKernelMslRangeKnown(ranges,
                     instruction.right)) right = [ranges.low[instruction.right],
                         ranges.high[instruction.right]]
-                range = bootstrapKernelMslBinaryRange(op, left, right)
+                val type = if (id < types.size) types[id] else "unknown"
+                val sized = bootstrapKernelMslTypeRange(type).size == 2 || type == "i64" || type ==
+                    "int" || type == "u64"
+                val bits = if (sized && type != "bool") bootstrapKernelBits(type) else 0
+                range = bootstrapKernelMslBinaryRange(op, left, right, bits)
                 arithmetic = true
             }
             if (range.size == 2) {

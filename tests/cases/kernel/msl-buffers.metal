@@ -99,7 +99,7 @@ kernel void fill(constant fill_args& args [[buffer(0)]], uint abla_ltid [[thread
     l3 = 0;
     const bool v8 = (l2 < args.n);
     if (v8) {
-        const long v13 = (l2 * 3);
+        const long v13 = (l2 * 3L);
         if (((unsigned long)(l2) < args.out_count)) args.out[l2] = ((uint)(v13));
     } else {
         l3 = 0;
@@ -108,10 +108,14 @@ kernel void fill(constant fill_args& args [[buffer(0)]], uint abla_ltid [[thread
 }
 
 kernel void pickSum(constant pickSum_args& args [[buffer(0)]], uint abla_gtid [[thread_position_in_grid]]) {
+    device uint* abla_kb11 = (device uint*)0;
+    unsigned long abla_kb11_count = 0UL;
     long l3 = 0;
     l3 = ((long)abla_gtid);
     const long v8 = (((unsigned long)(l3) < args.xs_1_count) ? (long)(args.xs_1[l3]) : 0L);
-    const long v13 = (((unsigned long)(l3) < ((args.k) == 0 ? args.xs_0_count : ((args.k) == 1 ? args.xs_1_count : ((args.k) == 2 ? args.xs_2_count : 0UL)))) ? (long)(((args.k) == 0 ? args.xs_0 : ((args.k) == 1 ? args.xs_1 : ((args.k) == 2 ? args.xs_2 : (device uint*)0)))[l3]) : 0L);
+    abla_kb11 = ((args.k) == 0 ? args.xs_0 : ((args.k) == 1 ? args.xs_1 : ((args.k) == 2 ? args.xs_2 : (device uint*)0)));
+    abla_kb11_count = ((args.k) == 0 ? args.xs_0_count : ((args.k) == 1 ? args.xs_1_count : ((args.k) == 2 ? args.xs_2_count : 0UL)));
+    const long v13 = (((unsigned long)(l3) < abla_kb11_count) ? (long)(abla_kb11[l3]) : 0L);
     const long v14 = (v8 + v13);
     if (((unsigned long)(l3) < args.out_count)) args.out[l3] = ((uint)(v14));
     return;

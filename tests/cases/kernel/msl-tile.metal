@@ -64,7 +64,7 @@ kernel void tileGemmF16(constant tileGemmF16_args& args [[buffer(0)]], uint abla
     simdgroup_half8x8 l13 = make_filled_simdgroup_matrix<half, 8, 8>((half)(0.0f));
     simdgroup_half8x8 l14 = make_filled_simdgroup_matrix<half, 8, 8>((half)(0.0f));
     const long v2 = ((8) == 0 ? 0 : ((8) == -1 ? ((long)(0UL - (unsigned long)(((long)abla_tgid)))) : (((long)abla_tgid)) / (8)));
-    const long v4 = (v2 * 8);
+    const long v4 = (v2 * 8L);
     l4 = v4;
     const long v8 = ((8) == 0 ? 0 : ((8) == -1 ? 0 : (((long)abla_tgid)) % (8)));
     const long v10 = ((long)((int)(v8) * (int)(8)));
@@ -78,7 +78,7 @@ kernel void tileGemmF16(constant tileGemmF16_args& args [[buffer(0)]], uint abla
             if (!(v24)) {
                 break;
             }
-            const long v30 = (l4 * 64);
+            const long v30 = (l4 * 64L);
             const long v32 = ((long)((unsigned long)(v30) + (unsigned long)(l7)));
             const long v33 = (((unsigned long)(v32) < args.a_count) ? (long)(args.a[v32]) : 0L);
             if (((unsigned long)(l7) < 512UL)) abla_tg0[l7] = ((ushort)(v33));
@@ -92,11 +92,12 @@ kernel void tileGemmF16(constant tileGemmF16_args& args [[buffer(0)]], uint abla
     l9 = 0;
     l9 = 0;
     while (true) {
-        const bool v48 = (l9 < 8);
+        const long v47 = l9;
+        const bool v48 = (v47 < 8);
         if (!(v48)) {
             break;
         }
-        l10 = l9;
+        l10 = v47;
         l11 = make_filled_simdgroup_matrix<half, 8, 8>((half)(0.0f));
         const long v52 = ((2) == 0 ? 0 : ((2) == -1 ? 0 : (args.mode) % (2)));
         const bool v54 = (v52 == 1);
@@ -106,7 +107,7 @@ kernel void tileGemmF16(constant tileGemmF16_args& args [[buffer(0)]], uint abla
             if (abla_tile_inside(v58, 64, 512UL)) simdgroup_load(v61, ((threadgroup half*)(abla_tg0)) + (v58), (ulong)(64), ulong2(0), false);
             l11 = v61;
         } else {
-            const long v65 = (l4 * 64);
+            const long v65 = (l4 * 64L);
             const long v68 = ((long)((unsigned long)(l10) * 8UL));
             const long v69 = ((long)((unsigned long)(v65) + (unsigned long)(v68)));
             simdgroup_half8x8 v72 = make_filled_simdgroup_matrix<half, 8, 8>((half)(0.0f));
@@ -138,7 +139,7 @@ kernel void tileGemmF16(constant tileGemmF16_args& args [[buffer(0)]], uint abla
         const long v109 = ((long)((unsigned long)(l9) + 1UL));
         l9 = v109;
     }
-    const long v114 = (l4 * 64);
+    const long v114 = (l4 * 64L);
     const long v116 = (v114 + l5);
     if (abla_tile_inside(v116, 64, args.c_count)) simdgroup_store(l8, args.c + (v116), (ulong)(64));
     return;
@@ -157,7 +158,7 @@ kernel void tileGemmBf16(constant tileGemmBf16_args& args [[buffer(0)]], uint ab
     simdgroup_bfloat8x8 l13 = make_filled_simdgroup_matrix<bfloat, 8, 8>((bfloat)(0.0f));
     simdgroup_bfloat8x8 l14 = make_filled_simdgroup_matrix<bfloat, 8, 8>((bfloat)(0.0f));
     const long v2 = ((8) == 0 ? 0 : ((8) == -1 ? ((long)(0UL - (unsigned long)(((long)abla_tgid)))) : (((long)abla_tgid)) / (8)));
-    const long v4 = (v2 * 8);
+    const long v4 = (v2 * 8L);
     l4 = v4;
     const long v8 = ((8) == 0 ? 0 : ((8) == -1 ? 0 : (((long)abla_tgid)) % (8)));
     const long v10 = ((long)((int)(v8) * (int)(8)));
@@ -171,7 +172,7 @@ kernel void tileGemmBf16(constant tileGemmBf16_args& args [[buffer(0)]], uint ab
             if (!(v24)) {
                 break;
             }
-            const long v30 = (l4 * 64);
+            const long v30 = (l4 * 64L);
             const long v32 = ((long)((unsigned long)(v30) + (unsigned long)(l7)));
             const long v33 = (((unsigned long)(v32) < args.a_count) ? (long)(args.a[v32]) : 0L);
             if (((unsigned long)(l7) < 512UL)) abla_tg1[l7] = ((ushort)(v33));
@@ -185,11 +186,12 @@ kernel void tileGemmBf16(constant tileGemmBf16_args& args [[buffer(0)]], uint ab
     l9 = 0;
     l9 = 0;
     while (true) {
-        const bool v48 = (l9 < 8);
+        const long v47 = l9;
+        const bool v48 = (v47 < 8);
         if (!(v48)) {
             break;
         }
-        l10 = l9;
+        l10 = v47;
         l11 = make_filled_simdgroup_matrix<bfloat, 8, 8>((bfloat)(0.0f));
         const long v52 = ((2) == 0 ? 0 : ((2) == -1 ? 0 : (args.mode) % (2)));
         const bool v54 = (v52 == 1);
@@ -199,7 +201,7 @@ kernel void tileGemmBf16(constant tileGemmBf16_args& args [[buffer(0)]], uint ab
             if (abla_tile_inside(v58, 64, 512UL)) simdgroup_load(v61, ((threadgroup bfloat*)(abla_tg1)) + (v58), (ulong)(64), ulong2(0), false);
             l11 = v61;
         } else {
-            const long v65 = (l4 * 64);
+            const long v65 = (l4 * 64L);
             const long v68 = ((long)((unsigned long)(l10) * 8UL));
             const long v69 = ((long)((unsigned long)(v65) + (unsigned long)(v68)));
             simdgroup_bfloat8x8 v72 = make_filled_simdgroup_matrix<bfloat, 8, 8>((bfloat)(0.0f));
@@ -231,7 +233,7 @@ kernel void tileGemmBf16(constant tileGemmBf16_args& args [[buffer(0)]], uint ab
         const long v109 = ((long)((unsigned long)(l9) + 1UL));
         l9 = v109;
     }
-    const long v114 = (l4 * 64);
+    const long v114 = (l4 * 64L);
     const long v116 = (v114 + l5);
     if (abla_tile_inside(v116, 64, args.c_count)) simdgroup_store(l8, args.c + (v116), (ulong)(64));
     return;
@@ -250,7 +252,7 @@ kernel void tileGemmF32(constant tileGemmF32_args& args [[buffer(0)]], uint abla
     simdgroup_float8x8 l13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 l14 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     const long v2 = ((8) == 0 ? 0 : ((8) == -1 ? ((long)(0UL - (unsigned long)(((long)abla_tgid)))) : (((long)abla_tgid)) / (8)));
-    const long v4 = (v2 * 8);
+    const long v4 = (v2 * 8L);
     l4 = v4;
     const long v8 = ((8) == 0 ? 0 : ((8) == -1 ? 0 : (((long)abla_tgid)) % (8)));
     const long v10 = ((long)((int)(v8) * (int)(8)));
@@ -264,7 +266,7 @@ kernel void tileGemmF32(constant tileGemmF32_args& args [[buffer(0)]], uint abla
             if (!(v24)) {
                 break;
             }
-            const long v30 = (l4 * 64);
+            const long v30 = (l4 * 64L);
             const long v32 = ((long)((unsigned long)(v30) + (unsigned long)(l7)));
             const float v33 = (((unsigned long)(v32) < args.a_count) ? args.a[v32] : 0.0f);
             if (((unsigned long)(l7) < 512UL)) abla_tg2[l7] = v33;
@@ -278,11 +280,12 @@ kernel void tileGemmF32(constant tileGemmF32_args& args [[buffer(0)]], uint abla
     l9 = 0;
     l9 = 0;
     while (true) {
-        const bool v48 = (l9 < 8);
+        const long v47 = l9;
+        const bool v48 = (v47 < 8);
         if (!(v48)) {
             break;
         }
-        l10 = l9;
+        l10 = v47;
         l11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         const long v52 = ((2) == 0 ? 0 : ((2) == -1 ? 0 : (args.mode) % (2)));
         const bool v54 = (v52 == 1);
@@ -292,7 +295,7 @@ kernel void tileGemmF32(constant tileGemmF32_args& args [[buffer(0)]], uint abla
             if (abla_tile_inside(v58, 64, 512UL)) simdgroup_load(v61, abla_tg2 + (v58), (ulong)(64), ulong2(0), false);
             l11 = v61;
         } else {
-            const long v65 = (l4 * 64);
+            const long v65 = (l4 * 64L);
             const long v68 = ((long)((unsigned long)(l10) * 8UL));
             const long v69 = ((long)((unsigned long)(v65) + (unsigned long)(v68)));
             simdgroup_float8x8 v72 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -324,7 +327,7 @@ kernel void tileGemmF32(constant tileGemmF32_args& args [[buffer(0)]], uint abla
         const long v109 = ((long)((unsigned long)(l9) + 1UL));
         l9 = v109;
     }
-    const long v114 = (l4 * 64);
+    const long v114 = (l4 * 64L);
     const long v116 = (v114 + l5);
     if (abla_tile_inside(v116, 64, args.c_count)) simdgroup_store(l8, args.c + (v116), (ulong)(64));
     return;
@@ -333,7 +336,7 @@ kernel void tileGemmF32(constant tileGemmF32_args& args [[buffer(0)]], uint abla
 kernel void tileEdges(constant tileEdges_args& args [[buffer(0)]]) {
     simdgroup_float8x8 l2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 l3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    const long v4 = (((long)(args.x_count)) - 63);
+    const long v4 = (((long)(args.x_count)) - 63L);
     simdgroup_float8x8 v7 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     if (abla_tile_inside(v4, 8, args.x_count)) simdgroup_load(v7, args.x + (v4), (ulong)(8), ulong2(0), false);
     l2 = v7;
@@ -343,11 +346,11 @@ kernel void tileEdges(constant tileEdges_args& args [[buffer(0)]]) {
     simdgroup_float8x8 v21;
     simdgroup_multiply_accumulate(v21, l2, l3, v20);
     if (abla_tile_inside(0, 8, args.out_count)) simdgroup_store(v21, args.out + (0), (ulong)(8));
-    const long v30 = (((long)(args.x_count)) - 64);
+    const long v30 = (((long)(args.x_count)) - 64L);
     simdgroup_float8x8 v33 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     if (abla_tile_inside(v30, 8, args.x_count)) simdgroup_load(v33, args.x + (v30), (ulong)(8), ulong2(0), true);
     if (abla_tile_inside(64, 8, args.out_count)) simdgroup_store(v33, args.out + (64), (ulong)(8));
-    const long v39 = (((long)(args.out_count)) - 63);
+    const long v39 = (((long)(args.out_count)) - 63L);
     const simdgroup_float8x8 v43 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.4000000000000p+2f);
     if (abla_tile_inside(v39, 8, args.out_count)) simdgroup_store(v43, args.out + (v39), (ulong)(8));
     const simdgroup_float8x8 v50 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.8000000000000p+2f);

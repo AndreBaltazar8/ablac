@@ -52,12 +52,13 @@ kernel void arrays4(constant arrays4_args& args [[buffer(0)]], uint abla_gtid [[
         l14 = 0;
         #pragma unroll
         while (true) {
-            const bool v32 = (l14 < 4);
+            const long v31 = l14;
+            const bool v32 = (v31 < 4);
             if (!(v32)) {
                 break;
             }
-            l15 = l14;
-            const long v39 = (l3 * 4);
+            l15 = v31;
+            const long v39 = (l3 * 4L);
             const long v41 = ((long)((unsigned long)(v39) + (unsigned long)(l15)));
             const float v42 = (((unsigned long)(v41) < args.x_count) ? args.x[v41] : 0.0f);
             const float v46 = (v42 * 0x1.0000000000000p+1f);
@@ -73,11 +74,12 @@ kernel void arrays4(constant arrays4_args& args [[buffer(0)]], uint abla_gtid [[
         l16 = 0;
         #pragma unroll
         while (true) {
-            const bool v65 = (l16 < 2);
+            const long v64 = l16;
+            const bool v65 = (v64 < 2);
             if (!(v65)) {
                 break;
             }
-            l17 = l16;
+            l17 = v64;
             const long v72 = ((long)((unsigned long)(l17) * 2UL));
             const long v74 = ((long)((unsigned long)(v72) + 1UL));
             const float v75 = (((unsigned long)(v74) < 4UL) ? abla_ka11[v74] : 0.0f);
@@ -94,11 +96,12 @@ kernel void arrays4(constant arrays4_args& args [[buffer(0)]], uint abla_gtid [[
         l19 = 1;
         #pragma unroll(2)
         while (true) {
-            const bool v94 = (l19 < 3);
+            const long v93 = l19;
+            const bool v94 = (v93 < 3);
             if (!(v94)) {
                 break;
             }
-            l20 = l19;
+            l20 = v93;
             const float v100 = (((unsigned long)(1) < 4UL) ? abla_ka11[1] : 0.0f);
             const long v104 = (((unsigned long)(2) < 4UL) ? (long)(abla_ka19[2]) : 0L);
             const long v106 = ((7) == 0 ? 0 : ((7) == -1 ? 0 : (v104) % (7)));

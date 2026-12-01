@@ -1,0 +1,102 @@
+// kernelMsl(): what the emitted MSL could get wrong where Metal's scopes, C++'s evaluation and its types differ from the
+// lowered IR (#1233). A KernelBuffers selection is a pair of named locals set where get runs: the buffer stays the one
+// chosen then, and it is in scope after the loop it was chosen in. A mutable local is copied where it is loaded when a
+// write could reach it before the use. Fields and helper parameters stay apart when one's expanded name is another's
+// own. An i64 operation on two literals is done in long, a negation keeps its type's range (the minimum negates to
+// itself, an unsigned value to another unsigned one), and a constant shift at least the width gives 0. A jump out of a
+// loop past the code after it runs none of that code. tools/test-kernels.sh keeps the golden .metal, and msl-run.ab runs
+// each kernel on the CPU-thread runner against the CPU backend's results (orderOfLoads against the GPU's too).
+import "abla/kernel"
+import "abla/io"
+
+/** The first row from 0 holding more than 500 in buffer row % 2, marked there: the selection is used after the loop. */
+@kernel
+fun selectInLoop(xs: KernelBuffers<KernelU32Buffer, 2>, out: KernelU32Buffer, n: int) {
+    var row = 0
+    while (row < n) {
+        val b = xs.get(row % 2)
+        if (b.load(row) > 500) {
+            b.store(row, 7 + row)
+            out.store(1, b.size())
+            break
+        }
+        row = row + 1
+    }
+    out.store(0, row)
+}
+
+/** Buffer k0 of the pair, written after the index it was chosen by changes. */
+@kernel
+fun selectSnapshot(bufs: KernelBuffers<KernelU32Buffer, 2>, k0: int) {
+    var k = k0
+    val b = bufs.get(k)
+    k = 1 - k
+    b.store(0, 5 + k)
+    b.store(1, b.size())
+}
+
+/** x loaded before an arm of the same expression changes it. */
+@kernel
+fun orderOfLoads(out: KernelU32Buffer, initial: int, change: int) {
+    var x = initial
+    val y = x + (if (change > 0) { x = 9; x } else x)
+    out.store(0, y)
+    out.store(1, x)
+}
+
+fun storeCount(out: KernelU32Buffer, out_count: int) {
+    out.store(2, out_count)
+}
+
+/** Parameters whose names are those of other parameters' count fields. */
+@kernel
+fun namedFields(out: KernelU32Buffer, out_count: int, xs: KernelBuffers<KernelU32Buffer, 2>,
+    xs_1_count: u32) {
+    out.store(0, out_count)
+    out.store(1, out.size())
+    storeCount(out, out_count + 1)
+    out.store(3, xs.get(1).size() + int(xs_1_count))
+    xs.get(0).store(0, int(xs_1_count))
+}
+
+/** i64 products and sums of literals past 32 bits, and a literal shifted by a count past 32. */
+@kernel
+fun wideLiterals(out: KernelU32Buffer, k: int) {
+    val t = 65536 * 65536
+    out.store(0, t >> 32)
+    out.store(1, (2147483647 + 1) >> 31)
+    out.store(2, 4096 >> (k + 40))
+    out.store(3, (t * 3 + 5) >> 32)
+}
+
+/** Negations at the edges of their types, and constant shifts at least the width, each used where a wrong range would
+ *  put the next sum in 32 bits. */
+@kernel
+fun rangeEdges(out: KernelU32Buffer, p: i32, w: u32) {
+    out.store(0, (int(-p) - 1 + 0) >> 32)
+    out.store(1, (int(-(w & u32(7))) + 1) >> 32)
+    out.store(2, int(-p - i32(1)))
+    out.store(3, (int((i32(-1) - (p & i32(7))) >> i32(40)) + 2147483647 + 1) >> 31)
+    out.store(4, (int((i32(-1) - (p & i32(7))) >>> i32(32)) + 2147483647 + 1) >> 31)
+    out.store(5, int(u32(3) << u32(31)))
+}
+
+/** A loop left three ways past code after it, each running only its own code. */
+@kernel
+fun exitFlags(out: KernelU32Buffer, start: int, n: int) {
+    var i = start
+    while (i < n) {
+        val s = i * 3
+        when (i % 4) {
+            1 -> { out.store(0, s); break }
+            2 -> { out.store(1, s); break }
+            else -> { if (i > 5) { out.store(2, s + 1); break } }
+        }
+        i = i + 1
+    }
+    out.store(3, i)
+}
+
+fun main {
+    print(kernelMsl())
+}

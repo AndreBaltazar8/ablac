@@ -20,6 +20,7 @@ import "msl-array.ab" as arrayCase
 import "msl-const.ab" as constCase
 import "msl-math.ab" as mathCase
 import "msl-wrap.ab" as wrapCase
+import "msl-hazards.ab" as hazardsCase
 import "../kernel-cuda/src/tilegemm.ab"
 import "../kernel-cuda/src/msldiverge.ab"
 import "../kernel-cuda/src/mslrun.ab"
@@ -542,6 +543,109 @@ fun runWrap(): void {
     mslResult("hashes.out", out)
 }
 
+fun runSelectInLoop(key: string, n: int): void {
+    val xs0 = mslInput("$key.xs0", mslMemory(4, 16) { i -> mslNoise(61, i, 400) })
+    val xs1 = mslInput("$key.xs1",
+        mslMemory(4, 12) { i -> if (i == 5) 900 else mslNoise(62, i, 400) })
+    val out = mslInput("$key.out", mslZeros(4, 4))
+    mslPrintInt("$key.n", n)
+    val xs0View = xs0.u32s()
+    val xs1View = xs1.u32s()
+    val outView = out.u32s()
+    kernelRunCpu(1, 1) {
+        hazardsCase.selectInLoop(KernelBuffers<KernelU32Buffer, 2>([xs0View, xs1View]), outView, n)
+    }
+    mslLaunch(key, 1, 1, 1, 0, 1)
+    mslResult("$key.xs0", xs0)
+    mslResult("$key.xs1", xs1)
+    mslResult("$key.out", out)
+}
+
+fun runSelectSnapshot(key: string, k0: int): void {
+    val bufs0 = mslInput("$key.bufs0", mslZeros(4, 4))
+    val bufs1 = mslInput("$key.bufs1", mslZeros(4, 6))
+    mslPrintInt("$key.k0", k0)
+    val bufs0View = bufs0.u32s()
+    val bufs1View = bufs1.u32s()
+    kernelRunCpu(1, 1) {
+        hazardsCase.selectSnapshot(KernelBuffers<KernelU32Buffer, 2>([bufs0View, bufs1View]), k0)
+    }
+    mslLaunch(key, 1, 1, 1, 0, 1)
+    mslResult("$key.bufs0", bufs0)
+    mslResult("$key.bufs1", bufs1)
+}
+
+fun runOrderOfLoads(key: string, initial: int, change: int): void {
+    val out = mslInput("$key.out", mslZeros(4, 2))
+    mslPrintInt("$key.initial", initial)
+    mslPrintInt("$key.change", change)
+    val outView = out.u32s()
+    kernelRunCpu(1, 1) { hazardsCase.orderOfLoads(outView, initial, change) }
+    mslLaunch(key, 1, 1, 1, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runRangeEdges(key: string, p: int, w: int): void {
+    val out = mslInput("$key.out", mslZeros(4, 6))
+    mslPrintWord("$key.p", u32(p & 4294967295))
+    mslPrintWord("$key.w", u32(w))
+    val outView = out.u32s()
+    kernelRunCpu(1, 1) { hazardsCase.rangeEdges(outView, i32(p), u32(w)) }
+    mslLaunch(key, 1, 1, 1, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runExitFlags(key: string, start: int, n: int): void {
+    val out = mslInput("$key.out", mslMemory(4, 4) { i -> 99 })
+    mslPrintInt("$key.start", start)
+    mslPrintInt("$key.n", n)
+    val outView = out.u32s()
+    kernelRunCpu(1, 1) { hazardsCase.exitFlags(outView, start, n) }
+    mslLaunch(key, 1, 1, 1, 0, 1)
+    mslResult("$key.out", out)
+}
+
+/** msl-hazards' kernels: a selection used after its loop and after its index changes, a load before a write in the
+ *  same expression, fields named like others' counts (packed as the host packs them), i64 literals past 32 bits,
+ *  negations and shifts at their types' edges, and each way out of a loop. */
+fun runHazards(): void {
+    runSelectInLoop("selectInLoop.0", 10)
+    runSelectInLoop("selectInLoop.1", 4)
+    runSelectSnapshot("selectSnapshot.0", 0)
+    runSelectSnapshot("selectSnapshot.1", 1)
+    runOrderOfLoads("orderOfLoads.0", 1, 1)
+    runOrderOfLoads("orderOfLoads.1", 1, 0)
+    val out = mslInput("namedFields.out", mslZeros(4, 8))
+    val xs0 = mslInput("namedFields.xs0", mslZeros(4, 4))
+    val xs1 = mslInput("namedFields.xs1", mslZeros(4, 6))
+    mslPrintInt("namedFields.out_count", 40)
+    mslPrintWord("namedFields.xs_1_count", u32(3))
+    val outView = out.u32s()
+    val xs0View = xs0.u32s()
+    val xs1View = xs1.u32s()
+    kernelRunCpu(1, 1) {
+        hazardsCase.namedFields(outView, 40, KernelBuffers<KernelU32Buffer, 2>([xs0View, xs1View]),
+            u32(3))
+    }
+    mslLaunch("namedFields", 1, 1, 1, 0, 1)
+    mslResult("namedFields.out", out)
+    mslResult("namedFields.xs0", xs0)
+    mslResult("namedFields.xs1", xs1)
+    val wide = mslInput("wideLiterals.out", mslZeros(4, 4))
+    mslPrintInt("wideLiterals.k", 0)
+    val wideView = wide.u32s()
+    kernelRunCpu(1, 1) { hazardsCase.wideLiterals(wideView, 0) }
+    mslLaunch("wideLiterals", 1, 1, 1, 0, 1)
+    mslResult("wideLiterals.out", wide)
+    runRangeEdges("rangeEdges.0", -2147483648, 5)
+    runRangeEdges("rangeEdges.1", 5, 0)
+    runExitFlags("exitFlags.0", 0, 1)
+    runExitFlags("exitFlags.1", 1, 9)
+    runExitFlags("exitFlags.2", 2, 9)
+    runExitFlags("exitFlags.3", 7, 9)
+    runExitFlags("exitFlags.4", 3, 4)
+}
+
 /** diverge on 4 subgroups of 32 lanes against divergeModel, for two lane limits. */
 fun runDiverge(): void {
     for (run in 0 until 2) {
@@ -596,6 +700,7 @@ trusted fun main {
     runConst()
     runMath()
     runWrap()
+    runHazards()
     runDiverge()
     runTiles()
     print(kernelMsl())

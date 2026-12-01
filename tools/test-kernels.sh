@@ -115,11 +115,11 @@ done
 # layout, scalar semantics, structured control flow, bounds-checked buffers, ids and SIMD-group operations, threadgroup
 # memory and barriers, atomics, vector and narrow accesses, half precision on packed bits, dp4a and byte permutes,
 # KernelArray with @unroll, const parameters, the math builtins, wrapping arithmetic, SIMD-group tiles as simdgroup_matrix
-# loads, products and stores), its manifest lines match
+# loads, products and stores, and the hazards of Metal's scopes, C++'s evaluation and its types), its manifest lines match
 # kernelPtx()'s for the same program, and what the Metal lowering does not have is refused with
 # kernel.metal-unsupported:<feature> at its source line.
 for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-atomics msl-vector msl-narrow \
-    msl-half msl-bits msl-array msl-const msl-math msl-wrap msl-tile; do
+    msl-half msl-bits msl-array msl-const msl-math msl-wrap msl-tile msl-hazards; do
     "$compiler" build "$cases/$case.ab" -o "$out/$case" --fast --no-cache > "$out/$case.log" 2>&1 ||
         fail "$case did not build: $(head -4 "$out/$case.log")"
     "$out/$case" > "$out/$case.metal" 2>&1 || fail "$case: $(cat "$out/$case.metal")"
@@ -184,7 +184,7 @@ if command -v clang++ > /dev/null 2>&1; then
             fail "$name: the stub metal_stdlib rejects the emitted MSL: $(grep -A2 error "$out/$name.stub.log" | head -12)"
         checked=$((checked + 1))
     done
-    [[ $checked -ge 17 ]] || fail "the stub check found $checked MSL programs, not the 16 goldens and msl-run"
+    [[ $checked -ge 18 ]] || fail "the stub check found $checked MSL programs, not the 17 goldens and msl-run"
     for bad in space:"pass pointer to address space .1. as a pointer to address space .3." double:MSL_HAS_NO_DOUBLE; do
         IFS=: read -r name expected <<< "$bad"
         status=0

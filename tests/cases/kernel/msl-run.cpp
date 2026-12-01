@@ -186,6 +186,28 @@ void more(Reference &r) {
     Case(r, "wrap", "hashes").buffer("out").i64("n").i64("seed").KERNEL(hashes, id.gtid, id.ltid, id.lane);
 }
 
+void hazards(Reference &r) {
+    for (const char *key : {"selectInLoop.0", "selectInLoop.1"})
+        Case(r, "hazards", key).buffer("xs0").buffer("xs1").buffer("out").i64("n").KERNEL(selectInLoop);
+    for (const char *key : {"selectSnapshot.0", "selectSnapshot.1"})
+        Case(r, "hazards", key).buffer("bufs0").buffer("bufs1").i64("k0").KERNEL(selectSnapshot);
+    for (const char *key : {"orderOfLoads.0", "orderOfLoads.1"})
+        Case(r, "hazards", key).buffer("out").i64("initial").i64("change").KERNEL(orderOfLoads);
+    // The scalar out_count and xs_1_count take the names after the fields of out's and xs's counts.
+    Case(r, "hazards", "namedFields")
+        .buffer("out").i64("out_count").buffer("xs0").buffer("xs1").u32("xs_1_count")
+        .layout({offsetof(namedFields_args, out), offsetof(namedFields_args, out_count), offsetof(namedFields_args, out_count_1),
+                    offsetof(namedFields_args, xs_0), offsetof(namedFields_args, xs_0_count), offsetof(namedFields_args, xs_1),
+                    offsetof(namedFields_args, xs_1_count), offsetof(namedFields_args, xs_1_count_1)},
+            sizeof(namedFields_args))
+        .KERNEL(namedFields);
+    Case(r, "hazards", "wideLiterals").buffer("out").i64("k").KERNEL(wideLiterals);
+    for (const char *key : {"rangeEdges.0", "rangeEdges.1"})
+        Case(r, "hazards", key).buffer("out").u32("p").u32("w").KERNEL(rangeEdges);
+    for (const char *key : {"exitFlags.0", "exitFlags.1", "exitFlags.2", "exitFlags.3", "exitFlags.4"})
+        Case(r, "hazards", key).buffer("out").i64("start").i64("n").KERNEL(exitFlags);
+}
+
 void diverging(Reference &r, const char *group) {
     for (const char *key : {"diverge.0", "diverge.1"})
         Case(r, group, key).buffer("x").buffer("trips").buffer("out").buffer("words").i64("k").KERNEL(diverge, id.gtid, id.lane);
@@ -197,6 +219,8 @@ void subgroup(Reference &gpu) {
         Case(gpu, "subgroup", key).buffer("x").buffer("words").buffer("out").buffer("wide").i64("d").KERNEL(shuffles, id.gtid, id.lane);
     Case(gpu, "subgroup", "votes").buffer("x").buffer("out").KERNEL(votes, id.gtid);
     diverging(gpu, "diverge");
+    for (const char *key : {"orderOfLoads.0", "orderOfLoads.1"})
+        Case(gpu, "hazards", key).buffer("out").i64("initial").i64("change").KERNEL(orderOfLoads);
 }
 
 // An input element of tilegemm.ab's kind (0 f16, 1 bf16, 2 f32).
@@ -274,6 +298,7 @@ int main(int argc, char **argv) {
     buffers(cpu);
     shared(cpu);
     more(cpu);
+    hazards(cpu);
     diverging(cpu, "diverge (model)");
     tiles(cpu);
     int status = cpu.finish();
