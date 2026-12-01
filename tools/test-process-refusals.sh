@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/cases/process-refusals: a NUL byte in an argument, environment value or path refuses the command (-22), and a child poll() already
+# tests/cases/process-refusals: a NUL byte in an argument, environment value or path, or an environment name that is empty or holds `=`, refuses the command (-22), and a child poll() already
 # collected is not signalled by stop() or stopTree() (checked under strace, where the host has it: no kill of its id or its group). Linux and macOS.
 set -euo pipefail
 compiler=${1:-build/ablac}
