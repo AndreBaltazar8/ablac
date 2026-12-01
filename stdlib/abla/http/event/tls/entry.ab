@@ -753,9 +753,11 @@ private fun HttpsEventServer.h1Feed(slot: int): void {
             // chunked
             val phase = this.exchanges[index].reqPhase
             if (phase == 0) {
+                // A chunk-size line (with its extensions) is held to the head limit, whole or still arriving, and its extensions to
+                // httpChunkExtensionsValid, as the buffered servers' httpDecodeChunked does.
                 val lineEnd = textFindSequence(input, "\r\n", 0, input.size)
                 if (lineEnd < 0) {
-                    if (input.size > 4096) {
+                    if (input.size > this.options.base.maximumHeaderBytes) {
                         this.closeSlot(slot)
                         return
                     }
@@ -765,7 +767,8 @@ private fun HttpsEventServer.h1Feed(slot: int): void {
                     val semicolon = digits.indexOf(";")
                     if (semicolon >= 0) digits = digits.slice(0, semicolon)
                     var size = 0
-                    var valid = digits.size > 0
+                    var valid = digits.size > 0 && lineEnd <= this.options.base.maximumHeaderBytes &&
+                        httpChunkExtensionsValid(input, if (semicolon >= 0) semicolon else lineEnd, lineEnd)
                     for (i in 0 until digits.size) {
                         val c = digits[i]
                         val digit = if (c >= 48 && c <= 57) c - 48 else if (c >= 97 && c <= 102) c - 87 else if (c >= 65 && c <= 70) c - 55 else -1
@@ -808,13 +811,17 @@ private fun HttpsEventServer.h1Feed(slot: int): void {
                     this.inputs[slot] = input
                     this.h1RequestEnded(id)
                 } else {
+                    // The trailer section is held to the head limit, whole or still arriving, and each line to httpTrailerLineValid.
                     val end = textFindSequence(input, "\r\n\r\n", 0, input.size)
                     if (end < 0) {
-                        if (input.size > 65536) {
+                        if (input.size > this.options.base.maximumHeaderBytes) {
                             this.closeSlot(slot)
                             return
                         }
                         more = false
+                    } else if (end + 4 > this.options.base.maximumHeaderBytes || !httpsTrailerLinesValid(input, end + 2)) {
+                        this.closeSlot(slot)
+                        return
                     } else {
                         this.exchanges[index].requestTrailers = httpParseResponseBounded("HTTP/1.1 200 OK\r\n" + input.slice(0, end + 4), 0).response.headers
                         input = input.slice(end + 4, input.size)
@@ -828,6 +835,17 @@ private fun HttpsEventServer.h1Feed(slot: int): void {
     }
     this.inputs[slot] = input
     return
+}
+
+// Whether every line of the trailer section `input[0, end)` (each ending with CRLF) is a valid trailer field (httpTrailerLineValid).
+private fun httpsTrailerLinesValid(input: string, end: int): bool {
+    var begin = 0
+    while (begin < end) {
+        val lineEnd = textFindSequence(input, "\r\n", begin, end)
+        if (lineEnd < 0 || !httpTrailerLineValid(input, begin, lineEnd)) return false
+        begin = lineEnd + 2
+    }
+    true
 }
 
 // The request is whole: the handler hears of it (unless the response is over already).

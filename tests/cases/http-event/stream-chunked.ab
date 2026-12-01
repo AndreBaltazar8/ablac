@@ -1,0 +1,80 @@
+// A chunked request body for a streaming route of the HTTPS event server (abla/http/event/tls, here without TLS) is framed as the buffered
+// servers frame one (httpDecodeChunked): a chunk-size line's extensions must pass httpChunkExtensionsValid (no space or tab after the semicolon,
+// no bare CR), each trailer line httpTrailerLineValid, and a chunk-size line and the trailer section are each held to the head limit (16 KiB by
+// default). A body framed another way closes the connection before the handler hears of its end.
+// One program, server and client in one thread over loopback. Prints "http-event stream-chunked ok".
+import "abla/io"
+import "abla/text"
+import "abla/net"
+import "abla/http"
+import "abla/http/event/tls"
+
+var seenBody = ""
+var seenEnd = "-"
+
+class Collector : HttpStreamHandler {
+    fun onRequest(exchange: HttpStreamExchange): HttpStreamStep = HttpStreamStep()
+    fun onData(exchange: HttpStreamExchange, chunk: string): HttpStreamStep {
+        seenBody = seenBody + chunk
+        HttpStreamStep()
+    }
+    fun onEnd(exchange: HttpStreamExchange, trailers: array<HttpHeader>): HttpStreamStep {
+        seenEnd = "ended with ${trailers.size} trailers"
+        HttpStreamStep(respond = true, status = 200, headers = [HttpHeader("content-type", "text/plain")], length = 3, write = "ok\n", finish = true)
+    }
+    fun onWritable(exchange: HttpStreamExchange): HttpStreamStep = HttpStreamStep()
+    fun onAbort(exchange: HttpStreamExchange, reason: string): void {
+        return
+    }
+}
+
+fun answer(request: HttpRequest): HttpResponse = HttpResponse(200, [HttpHeader("Content-Type", "text/plain")], "plain\n")
+
+// The status line the client read ("(nothing)" when the connection closed without one), the body the handler took, and whether it ended.
+fun exchange(body: string): string {
+    seenBody = ""
+    seenEnd = "-"
+    val router = httpRouter()
+    router.get("/", answer)
+    val server = httpsEventServer(router, ipv4Loopback(0), null)
+    server.streamRoute("POST", "/up", Collector())
+    var client = tcpConnectIpv4("127.0.0.1", server.listener.localPort(), 2000)
+    client.setNonblocking()
+    client.write("POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n$body")
+    var reply = ""
+    for (k in 0 until 40) {
+        server.step(10)
+        reply = reply + client.readCompact(65536)
+    }
+    client.close()
+    val lineEnd = reply.indexOf("\r\n")
+    "${if (lineEnd > 0) reply.slice(0, lineEnd) else "(nothing)"}; body ${seenBody.size}; $seenEnd"
+}
+
+var failures = 0
+
+fun expect(label: string, body: string, wanted: string): void {
+    val got = exchange(body)
+    if (got != wanted) {
+        failures = failures + 1
+        println("FAIL $label: $got (wanted $wanted)")
+    }
+    return
+}
+
+fun main: int {
+    val ok = "HTTP/1.1 200 OK; body 5; ended with 0 trailers"
+    val closed = "(nothing); body 0; -"
+    expect("a plain chunked body", "5\r\nhello\r\n0\r\n\r\n", ok)
+    expect("an extension", "5;name=value\r\nhello\r\n0\r\n\r\n", ok)
+    expect("a space after the semicolon", "5; name=value\r\nhello\r\n0\r\n\r\n", closed)
+    expect("a tab after the semicolon", "5;\tname\r\nhello\r\n0\r\n\r\n", closed)
+    expect("a bare CR in an extension", "5;a\rb\r\nhello\r\n0\r\n\r\n", closed)
+    expect("an 8 KiB extension (under the head limit)", "5;n=${"v".repeat(8192)}\r\nhello\r\n0\r\n\r\n", ok)
+    expect("a 17 KiB extension (over the head limit)", "5;n=${"v".repeat(17000)}\r\nhello\r\n0\r\n\r\n", closed)
+    expect("a trailer", "5\r\nhello\r\n0\r\nX-Check: yes\r\n\r\n", "HTTP/1.1 200 OK; body 5; ended with 1 trailers")
+    expect("a trailer line without a colon", "5\r\nhello\r\n0\r\nnot a field\r\n\r\n", "(nothing); body 5; -")
+    expect("trailers over the head limit", "5\r\nhello\r\n0\r\nX-A: ${"t".repeat(9000)}\r\nX-B: ${"t".repeat(9000)}\r\n\r\n", "(nothing); body 5; -")
+    if (failures == 0) println("http-event stream-chunked ok")
+    if (failures == 0) 0 else 1
+}

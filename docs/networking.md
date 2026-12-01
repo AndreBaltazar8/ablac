@@ -745,7 +745,7 @@ accepted. A service behind a proxy that wants to keep connections to its
 origin open (a CDN, a load balancer) moves to
 `httpEventServer(router, address, options).run()` with the same router and
 handlers; `options` sets the connection ceiling (1023), header and body
-limits (64 KiB, 1 MiB), the requests allowed on one connection (1000), the idle
+limits (16 KiB, 1 MiB), the requests allowed on one connection (1000), the idle
 timeout (30 s), the gzip threshold (256 bytes; a huge value turns gzip off)
 and the drain time at SIGTERM. Handlers still run on the one loop thread, so
 a handler that blocks holds every connection, as it does in the blocking
@@ -754,7 +754,7 @@ server.
 The blocking server reads one connection at a time, so a connection that sends nothing, or a byte now and then, would hold every other peer. It closes
 such a connection without an answer: `HttpServeOptions` (`httpServeOptions()` are the defaults, `serveHttpWith`, `serveHttpOnListenerWith` and
 `serveHttpOnceWith` take them) gives 10 s from accept to the first byte, 30 s from the first byte to the end of the head, 120 s to the end of the request and
-30 s to take the response (0 turns a deadline off), and bounds the head (64 KiB) and body (1 MiB). A deadline limits one connection, not the server: it still
+30 s to take the response (0 turns a deadline off), and bounds the head (16 KiB) and body (1 MiB). A deadline limits one connection, not the server: it still
 serves one at a time, so a service that faces the open network wants a proxy that limits connections per address, or the event server, which reads many
 connections at once and has the same deadlines (`HttpEventServerOptions`).
 

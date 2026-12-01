@@ -1,0 +1,58 @@
+// The blocking server's request reader (httpReadRequestWithin, what httpServe reads each connection with) frames a request as the event servers do:
+// a head that does not end within the head limit, or before the stream does, is refused (a partial head is not routed: its framing fields were
+// never looked at); an HTTP/1.0 request with Transfer-Encoding is refused; and the request ends where its framing says, so the bytes after its body
+// (a pipelined request) are not part of it. Also, a client reads a chunked response whose trailers are past the servers' 16 KiB (up to 64 KiB, as
+// its head). Each stream is written to a loopback connection that then closes, and read whole. Prints one line per claim.
+import "abla/io"
+import "abla/text"
+import "abla/net"
+import "abla/http"
+
+fun hexOf(s: string): string {
+    if (s.size == 0) return "-"
+    var out = ""
+    for (b in s) out = out + "0123456789abcdef".slice(b / 16, b / 16 + 1) + "0123456789abcdef".slice(b % 16, b % 16 + 1)
+    out
+}
+
+// What the reader returns for `stream`: "refused" (empty text), or the method, path and body httpServe would dispatch.
+fun readOne(var listener: TcpListener, stream: string): string {
+    var client = tcpConnect(ipv4Loopback(listener.localPort()), 2000)
+    client.write(stream)
+    client.close()
+    var server = listener.accept()
+    val read = httpReadRequestWithin(server, HttpServeOptions(1000, 1000, 2000, 1000, 16384, 1048576))
+    server.close()
+    if (read.timedOut) return "timed out"
+    if (read.request == "") return "refused"
+    val request = httpParseRequest(read.request)
+    "${request.method} ${request.path} body '${request.body}'"
+}
+
+fun main {
+    var listener = tcpListen(0)
+    val next = "GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
+    println("body, then a pipelined request: ${readOne(listener, "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello$next")}")
+    println("no body, then a pipelined request: ${readOne(listener, "GET /p HTTP/1.1\r\nHost: x\r\n\r\n$next")}")
+    println("chunked: ${readOne(listener, "POST /p HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")}")
+    println("chunked after a tab: ${readOne(listener, "POST /p HTTP/1.1\r\nHost: x\r\nTransfer-Encoding:\tchunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")}")
+    println("HTTP/1.0 with Transfer-Encoding: ${readOne(listener, "POST /p HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")}")
+    // Content-Length and Transfer-Encoding together, in a head 17 KiB long: refused whole, not routed as the first 16 KiB of it.
+    println("a head over the limit: ${readOne(listener, "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nX-Long: ${"v".repeat(17000)}\r\n\r\nhello")}")
+    println("a head the stream cuts off: ${readOne(listener, "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n")}")
+    println("a body the stream cuts off: ${readOne(listener, "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhel")}")
+    listener.close()
+    val trailers = "X-A: ${"t".repeat(10000)}\r\nX-B: ${"t".repeat(10000)}\r\n"
+    val response = httpParseResponse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n$trailers\r\n")
+    println("a client, trailers of 20 KiB: complete ${response.complete} body '${response.response.body}'")
+}
+// output:
+// body, then a pipelined request: POST /p body 'hello'
+// no body, then a pipelined request: GET /p body ''
+// chunked: POST /p body 'hello'
+// chunked after a tab: POST /p body 'hello'
+// HTTP/1.0 with Transfer-Encoding: refused
+// a head over the limit: refused
+// a head the stream cuts off: refused
+// a body the stream cuts off: POST /p body 'hel'
+// a client, trailers of 20 KiB: complete true body 'hello'

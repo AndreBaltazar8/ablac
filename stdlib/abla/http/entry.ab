@@ -680,13 +680,14 @@ fun httpFinalResponseOffset(input: string): int {
     offset
 }
 
-// Whether a Transfer-Encoding value is exactly the one coding "chunked" (spaces around it allowed, a tab not: a peer
-// that doesn't take the tab as whitespace frames the body another way). Anything else (identity, gzip, "chunked, gzip",
-// an unknown coding) is a body this server cannot frame.
+// Whether a Transfer-Encoding value is exactly the one coding "chunked": spaces and tabs before it (the whitespace after
+// the field's colon) and spaces after it are allowed, a tab after it is not (a peer that doesn't take that tab as
+// whitespace frames the body another way; llhttp refuses it). Anything else (identity, gzip, "chunked, gzip", an unknown
+// coding) is a body this server cannot frame.
 private fun httpTransferIsChunkedOnly(value: string): bool {
     var left = 0
     var right = value.size
-    while (left < right && value[left] == 32) left = left + 1
+    while (left < right && (value[left] == 32 || value[left] == 9)) left = left + 1
     while (right > left && value[right - 1] == 32) right = right - 1
     right - left == 7 && httpAsciiEqualInsensitive(value.slice(left, right), "chunked")
 }
@@ -1469,7 +1470,8 @@ private fun httpParseFinalResponseBounded(
         status == 204 || status == 304
     if (noBody) body = ""
     else if (chunked) {
-        val decoded = httpCoreDecodeChunked(body, maximumBodyBytes)
+        // A response's chunk-size lines and trailers are held to 64 KiB, as its head is (the 16 KiB limit is the servers').
+        val decoded = httpCoreDecodeChunked(body, maximumBodyBytes, 65536)
         complete = complete && decoded.complete && decoded.valid
         body = decoded.body
     } else if (transferEncoding == "" && encodedLength != "") {
@@ -1997,7 +1999,7 @@ class HttpServeOptions(
 )
 
 /// The options `serveHttp` uses: ten seconds to a first byte, thirty to the end of the head, two minutes to the end of the request, thirty to take the response, a
-/// 64 KiB head and a 1 MiB body.
+/// 16 KiB head and a 1 MiB body.
 fun httpServeOptions(): HttpServeOptions = HttpServeOptions()
 
 /// A request read from a connection (empty when its framing was refused, or when the stream ended before its head), and whether a deadline ended the reading.
@@ -2027,8 +2029,9 @@ private fun httpServeWait(options: HttpServeOptions, accepted: int, firstByte: i
 
 /// Reads one request from `connection` within the deadlines and bounds of `options`. The head is looked for only in the bytes that arrived since the last read, a
 /// body of known length is appended to one buffer, and a chunked body is decoded as its chunks complete (a chunk still arriving is not looked at until all of it has),
-/// so the work is proportional to the bytes received, however they are split. The text is empty when the framing is refused, a chunked body is not complete when the
-/// stream ends, or a deadline ended the reading; a body of known length that the stream ended early is returned as far as it came.
+/// so the work is proportional to the bytes received, however they are split. The text is empty when the framing is refused, the head does not end within
+/// `maximumHeaderBytes` or before the stream does, a chunked body is not complete when the stream ends, or a deadline ended the reading; a body of known length
+/// that the stream ended early is returned as far as it came, and bytes after a body (or after a head without one) are not part of the request.
 fun httpReadRequestWithin(connection: TcpConnection, options: HttpServeOptions): HttpReadOutcome {
     val maximumHeader = options.maximumHeaderBytes
     val maximumBody = options.maximumBodyBytes
@@ -2059,11 +2062,15 @@ fun httpReadRequestWithin(connection: TcpConnection, options: HttpServeOptions):
         }
     }
     if (timedOut) return HttpReadOutcome("", true)
+    // A head that does not end within the limit, or a stream that ends before the head does, is not a request: nothing is
+    // returned, so it is refused (a partial head would be routed with framing fields that were never looked at).
+    if (headerEnd < 0) return HttpReadOutcome("", false)
     var request = buffer.toText()
     if (headerEnd >= 0) {
         val preliminary = httpParseRequest(request)
-        val framing = httpRequestFraming(preliminary, false, maximumBody)
-        if (framing == -1 || httpRequestLineVersion(request, preliminary, headerEnd) < 0) {
+        val version = httpRequestLineVersion(request, preliminary, headerEnd)
+        val framing = httpRequestFraming(preliminary, version == 0, maximumBody)
+        if (framing == -1 || version < 0) {
             // Malformed framing or a line that is not a request (an empty or non-token method, no `HTTP/1.x`): nothing of what was
             // read is returned, so the request is refused, as the event servers refuse it.
             request = ""
@@ -2127,7 +2134,10 @@ fun httpReadRequestWithin(connection: TcpConnection, options: HttpServeOptions):
                     } else if (!incoming.timedOut()) ended = true
                 }
             }
-            request = if (timedOut) "" else body.toText()
+            // Only this request: bytes after its body (a pipelined request) are not part of it. This server answers one request per
+            // connection, so they are not read as another either.
+            val text = body.toText()
+            request = if (timedOut) "" else if (text.size > expected) text.slice(0, expected) else text
         }
     }
     HttpReadOutcome(request, timedOut)

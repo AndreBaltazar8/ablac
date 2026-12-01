@@ -39,9 +39,10 @@ calls that one, as any `by` does, and the standard library's isn't loaded
 
 ## 2. HTTP/1.1 servers: 16 KiB heads, and stricter framing
 
-The HTTP/1.1 servers (`httpServe`, `abla/http/event`, and HTTP/1.1 on
-`abla/http/event/tls`) now take a request head of at most **16 KiB** by
-default, as Node's server does, instead of 64 KiB. The same limit applies
+The HTTP/1.1 servers (`httpServe`, `abla/http/event`, HTTP/1.1 on
+`abla/http/event/tls`, and the WebSocket servers' upgrade requests:
+`serveWebSockets`, `serveWebSocketOnce`) now take a request head of at most
+**16 KiB** by default, as Node's server does, instead of 64 KiB. The same limit applies
 to each chunk-size line (with its extensions) and to a chunked request's
 trailer section. A larger request is refused. A server that takes longer
 heads sets the limit itself: `HttpServeOptions(maximumHeaderBytes = 65536)`,
@@ -51,5 +52,5 @@ These requests are now refused (400, then the connection closes), because
 a proxy in front of the server may read them differently:
 
 - a second `Content-Length` field, even one with the same value;
-- a tab around `chunked` in `Transfer-Encoding` (spaces are still allowed);
+- a tab after `chunked` in `Transfer-Encoding` (spaces are still allowed, and so is whitespace before it);
 - a space or tab after the `;` of a chunk extension (`5; name=value`).
