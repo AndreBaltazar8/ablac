@@ -1,0 +1,205 @@
+// call_args_check (#648): default and named arguments (docs/language.md, Functions). Each check declares a function, a
+// class whose constructor takes the parameters, a method and an extension function on int, each with two to four int
+// parameters. A default may be a literal or use earlier parameters, an extension's default may use `this`, and a default
+// may name a global that a local of the caller hides (the default keeps the global). Calls pass a positional prefix and
+// then some of the remaining parameters by name, in parameter order, so source order and parameter order are the same.
+// Every argument and receiver that is a call logs a number when it is evaluated: the receiver comes first, then each
+// argument once, in source order. The generator works out each parameter's value and the log itself, and the check
+// compares both with that. Defaults are pure, so when they are evaluated doesn't change the result.
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+
+/** A parameter. form 0: no default (required); 1: a literal c; 2: p<a> op c; 3: p<a> op p<b>; 4: `this` op c (an
+ *  extension's only). `global`: the default adds caK<index>. */
+class CaParam(val form: int, val a: int, val b: int, val c: int, val op: string, val global: bool)
+
+/** A callable: kind "fun", "ctor", "method" or "ext". */
+class CaCallable(val kind: string, val params: array<CaParam>)
+
+fun caLiteral(value: int): string = if (value < 0) "($value)" else "$value"
+
+fun caApply(op: string, left: int, right: int): int = when (op) {
+    "+" -> left + right
+    "-" -> left - right
+    else -> left * right
+}
+
+fun FuzzGen.caCallable(kind: string): CaCallable {
+    val count = this.r.range(2, 4)
+    val required = this.r.below(2)
+    val params: array<CaParam> = []
+    for (j in 0 until count) {
+        if (j < required) {
+            params.append(CaParam(0, 0, 0, 0, "", false))
+            continue
+        }
+        val forms: array<int> = [1]
+        if (j > 0) {
+            forms.append(2)
+            forms.append(3)
+        }
+        if (kind == "ext") forms.append(4)
+        val form = this.r.pickInt(forms)
+        val a = if (j > 0) this.r.below(j) else 0
+        val b = if (j > 0) this.r.below(j) else 0
+        params.append(CaParam(form, a, b, this.r.range(-9, 9), this.r.pick(["+", "-", "*"]), this.r.chance(0.25)))
+    }
+    CaCallable(kind, params)
+}
+
+fun caDefaultText(param: CaParam, index: int): string {
+    var text = when (param.form) {
+        1 -> caLiteral(param.c)
+        2 -> "p${param.a} ${param.op} ${caLiteral(param.c)}"
+        3 -> "p${param.a} ${param.op} p${param.b}"
+        else -> "this ${param.op} ${caLiteral(param.c)}"
+    }
+    if (param.global) text = "$text + caK$index"
+    text
+}
+
+/** The parameter list's text; `fields`: as constructor fields (`val p0: int`). */
+fun caParamsText(callable: CaCallable, index: int, fields: bool): string {
+    val parts: array<string> = []
+    for (j in 0 until callable.params.size) {
+        val param = callable.params[j]
+        var text = if (fields) "val p$j: int" else "p$j: int"
+        if (param.form != 0) text = "$text = ${caDefaultText(param, index)}"
+        parts.append(text)
+    }
+    textJoin(parts, ", ")
+}
+
+/** "$p0/$p1/..." in a function body. */
+fun caValuesTemplate(count: int): string {
+    val parts: array<string> = []
+    for (j in 0 until count) parts.append("\$p$j")
+    textJoin(parts, "/")
+}
+
+/** Each parameter's value: given ones, then defaults from earlier values, `self` and the global. */
+fun caValues(callable: CaCallable, given: array<int>, has: array<bool>, self: int, global: int): array<int> {
+    val values: array<int> = []
+    for (j in 0 until callable.params.size) {
+        val param = callable.params[j]
+        if (has[j]) {
+            values.append(given[j])
+            continue
+        }
+        var value = when (param.form) {
+            1 -> param.c
+            2 -> caApply(param.op, values[param.a], param.c)
+            3 -> caApply(param.op, values[param.a], values[param.b])
+            else -> caApply(param.op, self, param.c)
+        }
+        if (param.global) value = value + global
+        values.append(value)
+    }
+    values
+}
+
+fun caJoinValues(values: array<int>): string {
+    val parts: array<string> = []
+    for (value in values) parts.append("$value")
+    textJoin(parts, "/")
+}
+
+fun FuzzGen.callArgsCheck(index: int): FuzzCheck {
+    val global = this.r.range(100, 999)
+    val local = this.r.range(10, 99)
+    val callables = [this.caCallable("fun"), this.caCallable("ctor"), this.caCallable("method"), this.caCallable("ext")]
+    val fn = callables[0]
+    val ctor = callables[1]
+    val method = callables[2]
+    val ext = callables[3]
+    val lines: array<string> = [
+        "val caLog$index: array<string> = []",
+        "val caK$index = $global",
+        "fun caA${index}(k: int, v: int): int {",
+        "    caLog$index.append(\"a\$k\")",
+        "    v",
+        "}",
+        "fun caF${index}(${caParamsText(fn, index, false)}): string = \"${caValuesTemplate(fn.params.size)}\"",
+        "class CaC${index}(${caParamsText(ctor, index, true)})",
+        "class CaR${index}(val base: int) {",
+        "    fun m(${caParamsText(method, index, false)}): string = \"\${this.base}:${caValuesTemplate(method.params.size)}\"",
+        "}",
+        "fun caR${index}(k: int, base: int): CaR${index} {",
+        "    caLog$index.append(\"r\$k\")",
+        "    CaR${index}(base)",
+        "}",
+        "fun int.caE${index}(${caParamsText(ext, index, false)}): string = \"\${this}:${caValuesTemplate(ext.params.size)}\"",
+        "fun c${index}(): string {",
+        "    val caK$index = $local",
+        "    val out: array<string> = []"]
+    val log: array<string> = []
+    val outs: array<string> = []
+    var counter = 0
+    val calls = this.r.range(4, 8)
+    for (call in 0 until calls) {
+        val callable = callables[this.r.below(4)]
+        val count = callable.params.size
+        var required = 0
+        while (required < count && callable.params[required].form == 0) required = required + 1
+        // the receiver, first
+        var receiver = ""
+        var self = 0
+        if (callable.kind == "method" || callable.kind == "ext") {
+            self = this.r.range(-9, 9)
+            if (callable.kind == "method" || this.r.chance(0.6)) {
+                counter = counter + 1
+                log.append(if (callable.kind == "method") "r$counter" else "a$counter")
+                receiver = if (callable.kind == "method") "caR${index}($counter, ${caLiteral(self)})" else "caA${index}($counter, ${caLiteral(self)})"
+            } else {
+                receiver = caLiteral(self)
+            }
+        }
+        // a positional prefix, then some of the rest by name, in parameter order; a required one is always given
+        val positional = this.r.range(required, count)
+        val given: array<int> = []
+        val has: array<bool> = []
+        val arguments: array<string> = []
+        for (j in 0 until count) {
+            val pass = j < positional || this.r.chance(0.5)
+            val value = this.r.range(-9, 9)
+            given.append(value)
+            has.append(pass)
+            if (!pass) continue
+            var text = caLiteral(value)
+            if (this.r.chance(0.75)) {
+                counter = counter + 1
+                log.append("a$counter")
+                text = "caA${index}($counter, ${caLiteral(value)})"
+            }
+            arguments.append(if (j < positional) text else "p$j = $text")
+        }
+        val values = caValues(callable, given, has, self, global)
+        val argumentText = textJoin(arguments, ", ")
+        if (callable.kind == "fun") {
+            lines.append("    out.append(caF${index}($argumentText))")
+            outs.append(caJoinValues(values))
+        } else if (callable.kind == "ctor") {
+            val fields: array<string> = []
+            for (j in 0 until count) fields.append("\${made$call.p$j}")
+            lines.append("    val made$call = CaC${index}($argumentText)")
+            lines.append("    out.append(\"${textJoin(fields, "/")}\")")
+            outs.append(caJoinValues(values))
+        } else if (callable.kind == "method") {
+            lines.append("    out.append(${receiver}.m($argumentText))")
+            outs.append("$self:${caJoinValues(values)}")
+        } else {
+            lines.append("    out.append(${receiver}.caE${index}($argumentText))")
+            outs.append("$self:${caJoinValues(values)}")
+        }
+    }
+    // the caller's local named like the global keeps its own value
+    lines.append("    out.append(\"k\$caK$index\")")
+    outs.append("k$local")
+    val expected = textJoin(log, ",") + "|" + textJoin(outs, ";")
+    lines.append("    val actual = textJoin(caLog$index, \",\") + \"|\" + textJoin(out, \";\")")
+    lines.append("    if (actual != \"$expected\") return \"FUZZ_ORACLE_FAILURE:\" + actual")
+    lines.append("    actual")
+    lines.append("}")
+    FuzzCheck(lines, "c${index}()", "str", index)
+}
