@@ -13,21 +13,31 @@ import "abla/runtime/memory"
 @__abla_trusted_only("error: write `val name: T by lazy { body }`, or call lazy { body }; a hand-made one could keep its value in any array")
 @__abla_trusted_fields("init, state, slot")
 class AblaLazy<T>(val init: () -> T, val state: array<int>, val slot: array<T>) {
-    /** The value: computed at the first read, kept after. */
+    /** The value: computed at the first read, kept after. A read after the first is a check and a load; the first
+     *  is lazyFirstValue, out of line. */
     trusted fun getValue(): T {
         if (runtimeMemoryOnceDone(state)) return this.slot[0]
-        val claim = runtimeMemoryOnceClaim(state)
-        if (claim == 1) {
-            __ablaRuntimePanic("a `by lazy` value was read while its body was computing it")
-        }
-        if (claim == 0) {
-            val saved = runtimeMemoryRegionSuspend()
-            slot.append(init())
-            runtimeMemoryRegionResume(saved)
-            runtimeMemoryOncePublish(state)
-        }
-        this.slot[0]
+        lazyFirstValue(this)
     }
+}
+
+/** The first read of an AblaLazy, kept out of line so that the later reads are small enough to be inlined. */
+@noinline
+trusted fun <T> lazyFirstValue(lazy: AblaLazy<T>): T = lazy.firstValue()
+
+/** Claims the computation and runs the body, or waits for the thread that does. */
+trusted fun <T> AblaLazy<T>.firstValue(): T {
+    val claim = runtimeMemoryOnceClaim(this.state)
+    if (claim == 1) {
+        __ablaRuntimePanic("a `by lazy` value was read while its body was computing it")
+    }
+    if (claim == 0) {
+        val saved = runtimeMemoryRegionSuspend()
+        this.slot.append(this.init())
+        runtimeMemoryRegionResume(saved)
+        runtimeMemoryOncePublish(this.state)
+    }
+    this.slot[0]
 }
 
 /** `by lazy { body }`: a value computed by `body` at its first read and kept (AblaLazy). */

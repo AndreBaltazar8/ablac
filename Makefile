@@ -749,6 +749,7 @@ test-serial: ablac
 	tools/test-managed-alias-files.sh $(COMPILER)
 	tools/test-delegated-properties.sh $(COMPILER)
 	tools/test-lazy.sh $(COMPILER)
+	tools/test-lazy-read-ir.sh $(COMPILER)
 	tools/test-null-operators.sh $(COMPILER)
 	tools/test-resource-temporaries.sh $(COMPILER)
 	tools/test-transactions.sh $(COMPILER)
