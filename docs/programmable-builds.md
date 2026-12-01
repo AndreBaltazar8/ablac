@@ -123,7 +123,7 @@ each evaluation may submit at most 32
 nodes, and the complete recursively expanded graph is capped at 64 nodes.
 Each file a build publishes (an artifact, its ABI/LLVM/object sidecars, a
 compile-time generated file) is written beside its name, as
-`<name>.tmp.<pid>` (or under its final name in `<artifact>.publish.<pid>/` where
+`<name>.tmp.<pid>` or `<name>.tmp.<pid>.<n>` (or under its final name in `<artifact>.publish.<pid>/` where
 the linker records the name), and renamed over it, so every file is always
 whole: the earlier build's or the new one's. Each node publishes when it builds.
 A node that fails leaves its earlier artifact and ABI manifest, or none, and

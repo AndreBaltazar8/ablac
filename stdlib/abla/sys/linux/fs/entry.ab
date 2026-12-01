@@ -386,20 +386,29 @@ trusted fun Path.appendText(contents: string): bool {
     success
 }
 
+// The name of one write's temporary beside `text`: `.tmp.`, the process id, then a random number, so writes from several threads of one
+// process never share a temporary (the process id stays first for the clean-up of stopped builds' temporaries).
+private fun linuxTemporaryName(text: string): string = "$text.tmp.${linuxProcessId()}.${linuxRandomInteger(281474976710656)}"
+
 // New files use mode (default 0o666), filtered by umask. A replacement
 // inherits the existing mode on its empty temporary FD before any write.
+// Each write has its own temporary, so writes of one file from several
+// threads each replace the file whole.
 trusted fun Path.writeTextAtomic(contents: string, mode: int = 0o666): bool {
     if (mode < 0 || mode > 0o777) return false // 0o777 maximum.
     val existingMode = this.permissions()
     val createMode = if (existingMode >= 0) existingMode else mode
     var success = linuxCreateDirectories(linuxParentPath(this.text))
-    val temporary = Path("${this.text}.tmp.${linuxProcessId()}")
+    var temporary = Path(linuxTemporaryName(this.text))
     var descriptor = -1
     // O_WRONLY | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC.
     if (success) descriptor = linuxOpen(temporary.text, 524993, createMode).descriptor
-    if (success && descriptor < 0) {
-        temporary.remove()
+    // A name that is taken (EEXIST) belongs to another write: a new name, never removing that one.
+    var attempts = 0
+    while (success && descriptor == -17 && attempts < 8) {
+        temporary = Path(linuxTemporaryName(this.text))
         descriptor = linuxOpen(temporary.text, 524993, createMode).descriptor
+        attempts = attempts + 1
     }
     if (descriptor < 0) success = false
     if (success && existingMode >= 0) {
@@ -415,7 +424,8 @@ trusted fun Path.writeTextAtomic(contents: string, mode: int = 0o666): bool {
             nativeCStringAddress(this.text)
         ) == 0
     }
-    if (!success) temporary.remove()
+    // Only a temporary this write made is removed.
+    if (!success && descriptor >= 0) temporary.remove()
     success
 }
 
@@ -1374,17 +1384,25 @@ fun AnchoredPath.writeTextAtomic(contents: string, mode: int = 0o666): bool {
     this.replace(contents, mode, false, true, true)
 }
 
-// The replacement writeTextAtomic and a build's own files share: a new temporary named like the file's with the process id, O_EXCL, written, optionally
-// synced, renamed over the file. `exactMode` gives the file `mode` whatever it had; otherwise an existing file keeps its permissions
-// when `preserveExisting`. Not for an absolute path or a system with no directory-relative calls: those use the Path implementation.
+// The replacement writeTextAtomic and a build's own files share: a new temporary named like the file's with the process id and a random number
+// (linuxTemporaryName, one per write), O_EXCL, written, optionally synced, renamed over the file. `exactMode` gives the file `mode` whatever it
+// had; otherwise an existing file keeps its permissions when `preserveExisting`.
+// Not for an absolute path or a system with no directory-relative calls: those use the Path implementation.
 trusted fun AnchoredPath.replace(contents: string, mode: int, exactMode: bool, preserveExisting: bool, sync: bool): bool {
     if (mode < 0 || mode > 0o777) return false
     val leaf = anchoredLeaf(this.text, true)
     if (leaf.descriptor < 0) return false
     val existingMode = if (preserveExisting) linuxExistingMode(leaf.descriptor, leaf.name) else -1
     val keptMode = if (exactMode) mode else if (existingMode >= 0) existingMode else mode
-    val temporary = "${leaf.name}.tmp.${linuxProcessId()}"
+    var temporary = linuxTemporaryName(leaf.name)
     var descriptor = linuxSyscall4(257, leaf.descriptor, nativeCStringAddress(temporary), 705 + anchoredLeafFlags, keptMode)
+    // A name that is taken (EEXIST) belongs to another write: a new name.
+    var attempts = 0
+    while (descriptor == -17 && attempts < 8) {
+        temporary = linuxTemporaryName(leaf.name)
+        descriptor = linuxSyscall4(257, leaf.descriptor, nativeCStringAddress(temporary), 705 + anchoredLeafFlags, keptMode)
+        attempts = attempts + 1
+    }
     var success = descriptor >= 0
     if (success && (exactMode || existingMode >= 0)) success = linuxSyscall2(91, descriptor, keptMode) == 0
     if (success) success = linuxWriteAll(descriptor, contents)
