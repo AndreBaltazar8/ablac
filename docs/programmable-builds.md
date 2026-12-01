@@ -121,9 +121,8 @@ order. A child program may register more programs, enabling an extension-owned
 unique, paths are build-file-relative and project-contained as described above,
 each evaluation may submit at most 32
 nodes, and the complete recursively expanded graph is capped at 64 nodes.
-A build that can't partition its object makes an artifact, its LLVM, object and
-debug sidecars and everything it is made from in a directory of its own,
-`<artifact>.tmp.<pid>.<n>/`, and renames
+A build makes an artifact, its LLVM, object and debug sidecars and everything it
+is made from in a directory of its own, `<artifact>.tmp.<pid>.<n>/`, and renames
 each published file over its name once the node is done, the artifact after its
 sidecars. (The ABI manifest and a compile-time generated file are written beside
 their names, as `<name>.tmp.<pid>`, and renamed after it.) So every file is always
@@ -135,18 +134,14 @@ A macOS executable or library with debug information is the exception: its debug
 map names the object it was linked from, so `<artifact>.o` is published before the
 link, and stays if the link fails. A build whose object another one replaced
 before it was published fails (`E_BUILD_CONCURRENT`); build again.
-That covers builds with `--no-cache`, Linux `--fast` builds, macOS, WebAssembly
-and Windows targets, targets without an operating system, and builds whose
-compile-time actions can't be cached. **Other builds still keep the older layout,**
-writing each file beside its name (`<name>.tmp.<pid>`) and renaming it over it,
-because they may split their object into cached partitions whose file names
-LLVM records: cached release and `--o1` builds of hosted Linux targets (an
-ordinary `ablac build` of a Linux program), cached `--fast` builds with
-`ABLA_KEEP_LLVM_TEXT=1` or `ABLA_LLVM_OUT_OF_PROCESS=1`, and cached Linux
-objects and libraries. Two of those builds of one artifact at once can still
-overwrite each other's intermediate files: build them one at a time, or give one
-`--no-cache`. (`tools/test-build-concurrent-cached-known-failure.sh` shows it. It
-isn't in the suite, and its exit status 0 means the failure still shows.)
+The other exception is an object split into cached partitions (a small cached
+build of a hosted Linux target that keeps its LLVM text, emits a sidecar or
+calls LLVM): its partitions' files (`<artifact>.o.prepartition.ll`, `.root.*`,
+`.part.*`) are made beside the artifact under those names, because LLVM records
+them. **Two such builds of one artifact at once can still overwrite each other's
+partition files;** build them one at a time, or give one `--no-cache`. The
+object they make, and everything else, is each build's own.
+(`tools/test-build-concurrent-cached.sh` checks two cached release builds.)
 Each node publishes when it builds.
 A node that fails leaves its earlier artifact and ABI manifest, or none, and
 the nodes built before it keep their new outputs; the build fails and says

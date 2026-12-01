@@ -2759,18 +2759,6 @@ fun bootstrapPublishBuildFile(path: string, name: string, var published: Map<str
 
 // Makes the directory. mkdir fails on one that exists, so no two builds share one, even two whose process ids are equal
 // (in different pid namespaces); the next number is tried then, or when a cleanup took it before its lock was held.
-/** Whether a build can't reach bootstrapEmitPartitionedObject, from what is known before it writes a file: the route
- *  needs the cache, cacheable compile inputs, a hosted ELF target and no held module, and a Linux --fast build without
- *  ABLA_KEEP_LLVM_TEXT or ABLA_LLVM_OUT_OF_PROCESS always holds its module (nativeFastHeld: --fast is never an LTO
- *  build). Each condition alone rules the route out; what isn't known yet (a program that calls LLVM, the text's
- *  size) is taken as "may partition". */
-fun bootstrapBuildCannotPartition(
-    allowCache: bool, compileInputsCacheable: bool, target: BootstrapTargetDescriptor, cacheProfile: string
-): bool =
-    !allowCache || !compileInputsCacheable || !target.hosted || target.objectFormat != "elf" ||
-        (!ablaHostIsMacOS() && cacheProfile == "inprocess-fast" && !bootstrapKeepLlvmText() &&
-         !bootstrapLlvmOutOfProcess())
-
 trusted fun bootstrapOpenBuildScratch(outputPath: string): BootstrapBuildScratch {
     var number = 0
     while (number < 1000) {
@@ -3231,7 +3219,7 @@ val BOOTSTRAP_COMPILER_RELEASE_PASSES =
 // wrote, before LLVM's preparation (tools/test-playground-build.sh compares the browser compiler's). A program built
 // some other way (not a large LLVM-linked release executable or a release Wasm module) never writes this bitcode, so
 // it keeps no copy and does not stop.
-fun bootstrapKeepCompilerBitcode(bitcodePath: string, outputPath: string, scratch: BootstrapBuildScratch): void {
+fun bootstrapKeepCompilerBitcode(bitcodePath: string, scratch: BootstrapBuildScratch): void {
     val requested = linuxEnvironment("ABLA_COMPILER_BITCODE")
     if (!requested.found || requested.value == "") return
     val only = linuxEnvironment("ABLA_COMPILER_BITCODE_ONLY")
@@ -3243,11 +3231,7 @@ fun bootstrapKeepCompilerBitcode(bitcodePath: string, outputPath: string, scratc
         )
     }
     if (!stop) return
-    if (scratch.directory != "") bootstrapCloseBuildScratch(scratch)
-    else {
-        Path(bitcodePath).remove()
-        bootstrapRemoveBuildTemporaries(outputPath)
-    }
+    bootstrapCloseBuildScratch(scratch)
     if (status == 0) linuxPrintStandardError("note: the compiler's bitcode is at ${requested.value}; stopped there (ABLA_COMPILER_BITCODE_ONLY=1)\n")
     exit(if (status == 0) 0 else 1)
 }
@@ -5523,21 +5507,15 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     bootstrapReleaseRuntimeDirectory = if (collector.directory == "" && !importsRuntimePlatform && !linkOpenSsl &&
         nativeLibraries.size == 0) bootstrapReleaseRuntimePlan(target, artifact, cacheProfile) else ""
     val paths = bootstrapModulePaths(graph)
-    // A build that can't partition writes everything in a directory of its own beside the output (so on its file
-    // system), and renames each file over its published name once the whole build is done: a build that is stopped or
-    // fails leaves every published file as it was, and two such builds of one output never share a file. (Compile-time
-    // code's files and the ABI manifest, bootstrapCommitCompileOutputs, are written beside their names instead.)
-    // A build that may partition (bootstrapEmitPartitionedObject) keeps the old layout, beside the output: LLVM gets
-    // its partitions' file names, which the partition cache's key doesn't hold. Whether it partitions is known only
-    // after compiling (a program that calls LLVM), so the layout is chosen from what makes partitioning impossible.
-    // Those builds of one output can still overwrite each other's files (SHARED-BUILD-INPUTS stays open for them):
-    // cached release and --o1 builds of hosted ELF targets, cached --fast ones with ABLA_KEEP_LLVM_TEXT or
-    // ABLA_LLVM_OUT_OF_PROCESS, and cached ELF objects and libraries.
-    val privateLayout = bootstrapBuildCannotPartition(allowCache, compileInputsCacheable, target, cacheProfile)
+    // Everything this build writes goes in a directory of its own beside the output (so on its file system), and is
+    // renamed over its published name once the whole build is done: a build that is stopped or fails leaves every
+    // published file as it was, and two builds of one output never share a file. (Compile-time code's files and the ABI
+    // manifest, bootstrapCommitCompileOutputs, are written beside their names instead.) The one exception is a
+    // partitioned object's own files (bootstrapEmitPartitionedObject, below).
     Path(outputPath).parent().createDirectories()
     bootstrapRemoveBuildTemporaries(outputPath)
-    val scratch = if (privateLayout) bootstrapOpenBuildScratch(outputPath) else BootstrapBuildScratch("", FileLock(-1))
-    if (privateLayout && scratch.directory == "") {
+    val scratch = bootstrapOpenBuildScratch(outputPath)
+    if (scratch.directory == "") {
         linuxPrintStandardError("error[E_BUILD_IO]: cannot make and lock a directory for this build beside '$outputPath'\n")
         bootstrapDiscardCompileOutputs()
         if (fastRuntime.descriptor >= 0) linuxSyscall1(3, fastRuntime.descriptor)
@@ -5546,13 +5524,11 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         bootstrapFloatBridgeAvailable = enclosingFloatAvailable
         return BootstrapNativeBuild(145, [], false, 0, 0, 0, 0, 0, 0, 0, 0)
     }
-    // The build's files are named after `stem`: the artifact's final name in its own directory, or the output itself.
-    // (Darwin's linker signs an image with its file name as the identifier, and a Wasm module's name section records
-    // it: those targets always have their own directory.)
-    val stem = if (privateLayout) "${scratch.directory}/${Path(outputPath).name()}" else outputPath
-    val publishPath = if (privateLayout) stem else "$outputPath.tmp.${linuxProcessId()}"
+    // The build's files are named after the artifact's final name in its own directory: Darwin's linker signs an image
+    // with its file name as the identifier, and a Wasm module's name section records it.
+    val stem = "${scratch.directory}/${Path(outputPath).name()}"
+    val publishPath = stem
     val llvmPath = "$stem.ll"
-    val sidecarPath = "$outputPath.o"
     // (The temporary name carries `.tmp.` so bootstrapPublishedObjectName still finds the published one.)
     val objectTemporary = "$stem.o.tmp.${linuxProcessId()}"
     // With the fast runtime object, the program's object is one of the two the sidecar is combined from.
@@ -5561,7 +5537,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     val ltoObjectPath = "$stem.lto-program.o"
     val ltoPreparedPath = "$stem.lto-prepared.bc"
     val combinedObjectPath = "$objectTemporary.combined.o"
-    val optimizedWasmPath = if (privateLayout) "$stem.wasm-opt" else "$outputPath.wasm-opt.tmp.${linuxProcessId()}"
+    val optimizedWasmPath = "$stem.wasm-opt"
     val manifestPath = rootManifestPath
     val manifest = manifestPath.readText()
     val baseTargetIdentity =
@@ -5822,18 +5798,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     var abiManifest = ""
     var reusedNativePartitions = 0
     var refreshedNativePartitions = 0
-    if (!privateLayout) {
-        // Remove the legacy runtime sidecar name and every target-specific object
-        // before publishing a fresh build.
-        Path("$outputPath.runtime.o").remove()
-        Path(hostPath).remove()
-        Path(ltoObjectPath).remove()
-        Path(ltoPreparedPath).remove()
-        Path(combinedObjectPath).remove()
-        Path(publishPath).remove()
-        Path(optimizedWasmPath).remove()
-        Path(compilerBitcodePath).remove()
-    }
     val emittedObjectPath = objectTemporary
     // Earlier files that no longer describe this build's artifact go once it is
     // published: a failed build leaves the earlier ones as they were.
@@ -6083,7 +6047,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                         if (status != 0) {
                             status = 145
                             failureKind = "io"
-                        } else bootstrapKeepCompilerBitcode(compilerBitcodePath, outputPath, scratch)
+                        } else bootstrapKeepCompilerBitcode(compilerBitcodePath, scratch)
                     } else {
                         heldText = bootstrapRenderHeldModule()
                     }
@@ -6154,16 +6118,16 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 target.hosted && target.objectFormat == "elf" &&
                 Path(llvmPath).info().size <= 2097152 &&
                 Path(cacheDirectory).createDirectories()) {
-                // (bootstrapBuildCannotPartition said this build can't get here: its files aren't named as the
-                // partition cache's key needs.)
-                if (privateLayout) {
-                    linuxPrintStandardError("error[E_INTERNAL]: a build in its own directory reached the partitioned object route\n")
-                    status = 145
-                    failureKind = "reported"
-                }
-                val partitioned = if (privateLayout) BootstrapPartitionEmission(status, 0, 0) else bootstrapEmitPartitionedObject(
+                // The partitions' files are beside the output, named as an older compiler named them: LLVM gets their
+                // names, which the partition cache's key holds only through their text, so the same program gives
+                // the same text, key and objects in every build of that output. Two builds of one output that both
+                // partition can still overwrite these files (SHARED-BUILD-INPUTS stays open for them); the object they
+                // make is the build's own.
+                val partitionObjectPath = if (fastRuntime.objectPath == "") "$outputPath.o"
+                    else "$outputPath.o.tmp.${linuxProcessId()}.program.o"
+                val partitioned = bootstrapEmitPartitionedObject(
                     llvmPath,
-                    objectPath,
+                    partitionObjectPath,
                     emittedObjectPath,
                     emitObject,
                     cacheProfile,
@@ -6540,7 +6504,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     if (status == 0 && ltoEligible && !linkLlvm && !wholeProgram && !ltoReused) {
         // A release Wasm module keeps its text as the front end wrote it, before LLVM sees it, on the same request
         // (bootstrapKeepCompilerBitcode): tools/test-playground-build.sh compares the browser compiler's twice.
-        if (target.objectFormat == "wasm") bootstrapKeepCompilerBitcode(llvmPath, outputPath, scratch)
+        if (target.objectFormat == "wasm") bootstrapKeepCompilerBitcode(llvmPath, scratch)
         status = bootstrapPrepareLtoLlvm(llvmPath, ltoPreparedPath, target.objectFormat == "wasm")
         // Preparing read and rewrote the module's text (well over 100 MB for a large
         // program): garbage now, while the LTO compile and link run beside this process.
@@ -6596,7 +6560,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         status = bootstrapLinkWindowsExecutable(target, objectPath, publishPath, linkLlvm, outputPath)
         if (status != 0) failureKind = "reported"
         if (status == 0 && bootstrapLlvmBacktraceSplit) {
-            status = bootstrapSplitBacktraceDebug(publishPath, if (privateLayout) publishPath else outputPath, true)
+            status = bootstrapSplitBacktraceDebug(publishPath, publishPath, true)
             if (status != 0) failureKind = "io"
         }
     }
@@ -6961,10 +6925,10 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             linuxPrintStandardError("note: $outputPath links libc: $libcReason\n")
         }
         if (status == 0 && macDebugBundle) {
-            status = bootstrapMacDebugBundle(publishPath, if (privateLayout) publishPath else outputPath, "$publishPath.lto.o", bootstrapLlvmBacktraceSplit)
+            status = bootstrapMacDebugBundle(publishPath, publishPath, "$publishPath.lto.o", bootstrapLlvmBacktraceSplit)
             if (status != 0) failureKind = "io"
         } else if (status == 0 && bootstrapLlvmBacktraceSplit) {
-            status = bootstrapSplitBacktraceDebug(publishPath, if (privateLayout) publishPath else outputPath, false)
+            status = bootstrapSplitBacktraceDebug(publishPath, publishPath, false)
             if (status != 0) failureKind = "io"
         }
     }
@@ -6976,9 +6940,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // A fast build with the fast runtime object links the program's object and the runtime's as two inputs, so its sidecar
     // is a third object, the two merged (a second lld run, `-r`), that nothing in the build reads: it is built only on
     // request (`--sidecar`, ABLA_SIDECAR=1), as a release executable's is, and a build without it removes a stale one.
-    if (!privateLayout && status == 0 && fastRuntime.objectPath != "" && !bootstrapNativeSidecarWanted()) {
-        Path(sidecarPath).remove()
-    }
     // Keep the fast build's relocatable sidecar self-contained. The program
     // cache still stores the program-only object and the final link receives
     // the runtime as a separate input, regardless of sidecar publication.
@@ -6999,11 +6960,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             if (status == 0 && cachedSidecar != "") {
                 bootstrapPublishCacheFile(combinedObjectPath, cachedSidecar)
             }
-        }
-        // (In its own directory, the build publishes it with the rest, below.)
-        if (!privateLayout && status == 0 && !Path(combinedObjectPath).moveTo(Path(sidecarPath))) {
-            status = 145
-            failureKind = "io"
         }
     }
     Path(ltoPreparedPath).remove()
@@ -7317,20 +7273,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     val sidecarKept = if (fastRuntime.objectPath != "") bootstrapNativeSidecarWanted()
         else !(wasmObjectUnused || (sidecarDeclined && !linkLlvm))
     val published: Map<string, bool> = Map()
-    if (!privateLayout) {
-        // The old layout: the artifact is renamed over its name, and what else the build made already has its own.
-        if (status == 0) {
-            if (!Path(publishPath).moveTo(Path(outputPath))) {
-                status = 143
-                failureKind = "io"
-            }
-        }
-        if (status == 0 && (wasmObjectUnused || (sidecarDeclined && !linkLlvm))) {
-            Path(objectPath).remove()
-        }
-        if (status == 0 && staleLlvm) Path(llvmPath).remove()
-    }
-    if (privateLayout && status == 0) {
+    if (status == 0) {
         val sidecar = if (fastRuntime.objectPath != "") combinedObjectPath else objectPath
         if (sidecarKept && !bootstrapPublishBuildFile(sidecar, "$outputPath.o", published)) status = 143
         for (suffix in [".ll", ".host.o", ".debug", ".dSYM", ".debug.wasm", ".map"]) {
@@ -7341,9 +7284,9 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         if (status != 0) failureKind = "io"
     }
     // (Text asked for with ABLA_KEEP_LLVM_TEXT is for reading when opt, llc or the link fails, too.)
-    if (privateLayout && status != 0 && bootstrapKeepLlvmText() && !staleLlvm) bootstrapPublishBuildFile(llvmPath, "$outputPath.ll", published)
+    if (status != 0 && bootstrapKeepLlvmText() && !staleLlvm) bootstrapPublishBuildFile(llvmPath, "$outputPath.ll", published)
     // Earlier files that don't describe the published artifact go after it.
-    if (privateLayout && status == 0) {
+    if (status == 0) {
         if (!sidecarKept) Path("$outputPath.o").remove()
         if (staleLlvm) Path("$outputPath.ll").remove()
         // (`.runtime.o`: what earlier compilers named the runtime's object.)
@@ -7368,16 +7311,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // The source marker commits the complete native entry. A downstream
     // tool/link failure must not leave a hit from its earlier frontend phase.
     if (status != 0 && cacheEnabled && compileInputsCacheable) Path(cacheSourcePath).remove()
-    if (privateLayout) bootstrapCloseBuildScratch(scratch)
-    else {
-        if (status != 0) Path(publishPath).remove()
-        Path(optimizedWasmPath).remove()
-        Path(compilerBitcodePath).remove()
-        if (status != 0) Path(combinedObjectPath).remove()
-        if (status != 0) Path(ltoObjectPath).remove()
-        if (status != 0) Path(ltoPreparedPath).remove()
-        bootstrapRemoveBuildTemporaries(outputPath)
-    }
+    bootstrapCloseBuildScratch(scratch)
     if (status != 0 && failureKind == "io") {
         linuxPrintStandardError(
             "error[E_BUILD_IO]: native build could not publish an intermediate or output artifact (status $status)\n"
