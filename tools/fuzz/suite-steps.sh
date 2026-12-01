@@ -68,7 +68,7 @@ case $step in
         fuzz --replay
         ;;
     control-oracle)
-        fuzz --control-oracle default_owner_check,ownership_lifetime_check,fresh_select_check,json_check,yaml_check,gzip_check,region_member_check,logical_assign_check,static_concat_check,gc_churn_check,sealed_when_check,dense_local_check,unroll_check,kernel_ops_check,call_args_check
+        fuzz --control-oracle default_owner_check,ownership_lifetime_check,fresh_select_check,json_check,yaml_check,gzip_check,region_member_check,logical_assign_check,static_concat_check,gc_churn_check,sealed_when_check,dense_local_check,unroll_check,kernel_ops_check,call_args_check,label_jump_check
         ;;
     hosted-tasks)
         fuzz --hosted-tasks --seeds 100000 --checks 8

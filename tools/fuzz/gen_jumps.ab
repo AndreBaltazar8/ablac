@@ -1,0 +1,164 @@
+// label_jump_check (#648): labelled and plain `break` and `continue` (docs/language.md, Control flow). Each check is a
+// random nest of up to three loops (`for` over `0 until n`, `while` and `do ... while` on a counter raised first in the
+// body), each labelled, with records and conditional jumps between them: a plain jump leaves or continues the innermost
+// loop, `break@name` leaves the named loop and `continue@name` starts its next iteration (a `do ... while` tests its
+// condition first), from any loop inside it. The generator runs the same tree and the check compares the record log.
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+
+/** A statement. kind "loop" (loopKind "for", "while" or "do"; `id`, `bound`, `body`), "rec" (records `id` and the
+ *  loop variables in scope), "jump" (`isBreak`; `target` the loop id; `labelled`; the condition `jv<cond> <op> <c>`). */
+class LjStmt(val kind: string, val loopKind: string, val id: int, val bound: int, val body: array<LjStmt>,
+    val isBreak: bool, val target: int, val labelled: bool, val cond: int, val op: string, val c: int)
+
+/** What a statement list ended with: kind 0 normally, 1 a break, 2 a continue; `target` the loop id. */
+class LjSignal(val kind: int, val target: int)
+
+val LJ_NORMAL = LjSignal(0, -1)
+
+/** A body inside the loops `scope` (outermost first; their ids) whose bounds are `bounds`. */
+fun FuzzGen.ljBody(scope: array<int>, bounds: array<int>, depth: int, var counter: array<int>): array<LjStmt> {
+    val body: array<LjStmt> = []
+    val count = this.r.range(1, 4)
+    for (k in 0 until count) {
+        val pick = this.r.below(10)
+        if (pick < 3 && depth < 3) {
+            body.append(this.ljLoop(scope, bounds, depth, counter))
+        } else if (pick < 6) {
+            // a jump to the innermost loop (plain or labelled) or to an outer one (labelled)
+            val which = this.r.below(scope.size)
+            val target = scope[which]
+            val labelled = which != scope.size - 1 || this.r.chance(0.5)
+            val condition = this.r.below(scope.size)
+            val op = this.r.pick(["==", "<", ">="])
+            val c = this.r.range(0, bounds[condition])
+            body.append(LjStmt("jump", "", 0, 0, [], this.r.chance(0.5), target, labelled, scope[condition], op, c))
+        } else {
+            counter[0] = counter[0] + 1
+            body.append(LjStmt("rec", "", counter[0], 0, [], false, -1, false, -1, "", 0))
+        }
+    }
+    // every body records something last, so a pass that skips its body is seen
+    counter[0] = counter[0] + 1
+    body.append(LjStmt("rec", "", counter[0], 0, [], false, -1, false, -1, "", 0))
+    body
+}
+
+fun FuzzGen.ljLoop(scope: array<int>, bounds: array<int>, depth: int, var counter: array<int>): LjStmt {
+    counter[1] = counter[1] + 1
+    val id = counter[1]
+    val bound = this.r.range(1, 4)
+    val inner: array<int> = []
+    for (s in scope) inner.append(s)
+    inner.append(id)
+    val innerBounds: array<int> = []
+    for (b in bounds) innerBounds.append(b)
+    innerBounds.append(bound)
+    val kind = this.r.pick(["for", "for", "while", "do"])
+    LjStmt("loop", kind, id, bound, this.ljBody(inner, innerBounds, depth + 1, counter), false, -1, false, -1, "", 0)
+}
+
+fun ljEmit(body: array<LjStmt>, scope: array<int>, indent: string, var lines: array<string>): void {
+    for (stmt in body) {
+        if (stmt.kind == "rec") {
+            var text = "r${stmt.id}"
+            for (s in scope) text = "$text.\${jv$s}"
+            lines.append("${indent}ljLog.append(\"$text\")")
+        } else if (stmt.kind == "jump") {
+            val word = if (stmt.isBreak) "break" else "continue"
+            val jump = if (stmt.labelled) "$word@lj${stmt.target}" else word
+            lines.append("${indent}if (jv${stmt.cond} ${stmt.op} ${stmt.c}) $jump")
+        } else {
+            val id = stmt.id
+            val inner: array<int> = []
+            for (s in scope) inner.append(s)
+            inner.append(id)
+            if (stmt.loopKind == "for") {
+                lines.append("${indent}lj$id@ for (jv$id in 0 until ${stmt.bound}) {")
+            } else if (stmt.loopKind == "while") {
+                lines.append("${indent}var jv$id = 0")
+                lines.append("${indent}lj$id@ while (jv$id < ${stmt.bound}) {")
+                lines.append("$indent    jv$id += 1")
+            } else {
+                lines.append("${indent}var jv$id = 0")
+                lines.append("${indent}lj$id@ do {")
+                lines.append("$indent    jv$id += 1")
+            }
+            ljEmit(stmt.body, inner, "$indent    ", lines)
+            lines.append(if (stmt.loopKind == "do") "$indent} while (jv$id < ${stmt.bound})" else "$indent}")
+        }
+    }
+    return
+}
+
+fun ljTest(op: string, left: int, right: int): bool = when (op) {
+    "==" -> left == right
+    "<" -> left < right
+    else -> left >= right
+}
+
+/** Runs a body; `values[id]` is loop id's variable. */
+fun ljRun(body: array<LjStmt>, scope: array<int>, var values: array<int>, var log: array<string>): LjSignal {
+    for (stmt in body) {
+        if (stmt.kind == "rec") {
+            var text = "r${stmt.id}"
+            for (s in scope) text = "$text.${values[s]}"
+            log.append(text)
+        } else if (stmt.kind == "jump") {
+            if (ljTest(stmt.op, values[stmt.cond], stmt.c)) return LjSignal(if (stmt.isBreak) 1 else 2, stmt.target)
+        } else {
+            val signal = ljLoopRun(stmt, scope, values, log)
+            if (signal.kind != 0) return signal
+        }
+    }
+    LJ_NORMAL
+}
+
+/** Runs a loop: a break or continue of this loop is handled here, one of an outer loop is passed on. */
+fun ljLoopRun(stmt: LjStmt, scope: array<int>, var values: array<int>, var log: array<string>): LjSignal {
+    val id = stmt.id
+    val inner: array<int> = []
+    for (s in scope) inner.append(s)
+    inner.append(id)
+    if (stmt.loopKind == "for") {
+        for (v in 0 until stmt.bound) {
+            values[id] = v
+            val signal = ljRun(stmt.body, inner, values, log)
+            if (signal.kind != 0 && signal.target != id) return signal
+            if (signal.kind == 1) return LJ_NORMAL
+        }
+        return LJ_NORMAL
+    }
+    values[id] = 0
+    // a while tests its condition before each pass; a do ... while after each one, a continue included
+    var going = stmt.loopKind == "do" || values[id] < stmt.bound
+    while (going) {
+        values[id] = values[id] + 1
+        val signal = ljRun(stmt.body, inner, values, log)
+        if (signal.kind != 0 && signal.target != id) return signal
+        if (signal.kind == 1) return LJ_NORMAL
+        going = values[id] < stmt.bound
+    }
+    LJ_NORMAL
+}
+
+fun FuzzGen.labelJumpCheck(index: int): FuzzCheck {
+    // counter[0]: record ids, counter[1]: loop ids
+    val counter = [0, 0]
+    val loops: array<LjStmt> = []
+    val count = this.r.range(1, 2)
+    for (k in 0 until count) loops.append(this.ljLoop([], [], 0, counter))
+    val lines: array<string> = ["fun c${index}(): string {", "    val ljLog: array<string> = []"]
+    ljEmit(loops, [], "    ", lines)
+    val values: array<int> = []
+    for (k in 0 .. counter[1]) values.append(0)
+    val log: array<string> = []
+    ljRun(loops, [], values, log)
+    val expected = textJoin(log, ",")
+    lines.append("    val actual = textJoin(ljLog, \",\")")
+    lines.append("    if (actual != \"$expected\") return \"FUZZ_ORACLE_FAILURE:\" + actual")
+    lines.append("    actual")
+    lines.append("}")
+    FuzzCheck(lines, "c${index}()", "str", index)
+}
