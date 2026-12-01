@@ -220,7 +220,7 @@ fun Path.readText(): string {
     val info = this.info()
     var result = ""
     if (info.isFile()) {
-        val descriptor = linuxOpen(this.text)
+        val descriptor = linuxOpen(this.text, 524288)
         if (descriptor.descriptor >= 0) {
             val read = linuxReadDescriptorText(descriptor.descriptor, info.size)
             descriptor.close()
@@ -241,7 +241,7 @@ class FileReadResult(
 
 // Opens the path and reads through EOF. Returns the bytes and success flag, or an empty string and a positive system error code. A directory is reported with error 21.
 fun Path.readTextResult(): FileReadResult {
-    val descriptor = linuxOpen(this.text)
+    val descriptor = linuxOpen(this.text, 524288)
     if (descriptor.descriptor < 0) {
         return FileReadResult("", false, -descriptor.descriptor)
     }
@@ -365,7 +365,8 @@ trusted fun Path.writeText(contents: string, mode: int = 0o666): bool {
     if (mode < 0 || mode > 0o777) return false // 0o777 maximum.
     var success = linuxCreateDirectories(linuxParentPath(this.text))
     var descriptor = -1
-    if (success) descriptor = linuxOpen(this.text, 577, mode).descriptor
+    // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC: a process started meanwhile by another thread does not inherit it.
+    if (success) descriptor = linuxOpen(this.text, 524865, mode).descriptor
     if (descriptor < 0) success = false
     if (success) success = linuxWriteAll(descriptor, contents)
     if (descriptor >= 0 && linuxSyscall1(3, descriptor) != 0) success = false
@@ -377,8 +378,8 @@ trusted fun Path.writeText(contents: string, mode: int = 0o666): bool {
 trusted fun Path.appendText(contents: string): bool {
     var success = linuxCreateDirectories(linuxParentPath(this.text))
     var descriptor = -1
-    // O_WRONLY | O_CREAT | O_APPEND.
-    if (success) descriptor = linuxOpen(this.text, 1089, 0o666).descriptor
+    // O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC.
+    if (success) descriptor = linuxOpen(this.text, 525377, 0o666).descriptor
     if (descriptor < 0) success = false
     if (success) success = linuxWriteAll(descriptor, contents)
     if (descriptor >= 0 && linuxSyscall1(3, descriptor) != 0) success = false
@@ -394,10 +395,11 @@ trusted fun Path.writeTextAtomic(contents: string, mode: int = 0o666): bool {
     var success = linuxCreateDirectories(linuxParentPath(this.text))
     val temporary = Path("${this.text}.tmp.${linuxProcessId()}")
     var descriptor = -1
-    if (success) descriptor = linuxOpen(temporary.text, 705, createMode).descriptor
+    // O_WRONLY | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC.
+    if (success) descriptor = linuxOpen(temporary.text, 524993, createMode).descriptor
     if (success && descriptor < 0) {
         temporary.remove()
-        descriptor = linuxOpen(temporary.text, 705, createMode).descriptor
+        descriptor = linuxOpen(temporary.text, 524993, createMode).descriptor
     }
     if (descriptor < 0) success = false
     if (success && existingMode >= 0) {
@@ -1013,7 +1015,8 @@ private trusted fun linuxDirectoryEntryName(
 // Returns immediate child paths in filesystem order, excluding dot and dot-dot. Returns an empty array if the directory cannot be opened and may return a partial list on a read error.
 trusted fun Path.entries(): array<Path> {
     val entries: array<Path> = []
-    val descriptor = linuxOpen(this.text, 65536).descriptor
+    // O_RDONLY | O_DIRECTORY | O_CLOEXEC.
+    val descriptor = linuxOpen(this.text, 589824).descriptor
     if (descriptor >= 0) {
         val buffer = nativeByteBuffer(65536)
         var reading = true
