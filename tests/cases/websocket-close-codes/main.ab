@@ -1,0 +1,200 @@
+// A peer that breaks the protocol fails the connection with RFC 6455 7.4.1's close code on each of the three WebSocket servers: the blocking
+// one (readMessage, serveWebSocketOnce), abla/websocket/event and abla/websocket/server. Each stream is sent after the upgrade to a server
+// that echoes every message (abla/websocket/server's messages are read from its events, M:), and what came back is printed: T:/B:hex echoes,
+// P:hex pongs, C:code for the close. Also, a client refuses a masked frame from its server, and webSocketErrorCloseCode maps decoder errors.
+import "abla/io"
+import "abla/text"
+import "abla/bytes"
+import "abla/http"
+import "abla/sys/linux/net"
+import "abla/websocket"
+import "abla/websocket/event"
+import "abla/websocket/server"
+
+resource class Link(var done: bool)
+resource class Job(val port: int, val frames: string)
+
+fun linkDone(var link: Link): bool = link.done
+fun linkFinish(var link: Link): bool {
+    link.done = true
+    true
+}
+
+fun hexOf(s: string): string {
+    if (s.size == 0) return "-"
+    var out = ""
+    for (b in s) out = out + "0123456789abcdef".slice(b / 16, b / 16 + 1) + "0123456789abcdef".slice(b % 16, b % 16 + 1)
+    out
+}
+
+// The server's frames after its 101 head, as tokens; X when the bytes end without a close frame.
+fun tokens(response: string): string {
+    val headerEnd = httpHeaderEnd(response)
+    if (headerEnd <= 0 || response.size < 12 || response.slice(0, 12) != "HTTP/1.1 101") return "no-upgrade"
+    var rest = response.slice(headerEnd, response.size)
+    var out = ""
+    var closed = false
+    while (!closed && rest.size > 0) {
+        val decoded = webSocketDecodeFrame(rest, 1048576, false)
+        if (!decoded.succeeded()) {
+            out = out + (if (out == "") "" else " ") + "bad-frame:" + decoded.error
+            rest = ""
+        } else {
+            val f = decoded.frame
+            rest = rest.slice(decoded.consumed, rest.size)
+            var token = ""
+            if (f.opcode == 1) token = "T:" + hexOf(f.payload)
+            if (f.opcode == 2) token = "B:" + hexOf(f.payload)
+            if (f.opcode == 10) token = "P:" + hexOf(f.payload)
+            if (f.opcode == 9) token = ""
+            if (f.opcode == 8) {
+                token = if (f.payload.size >= 2) "C:${f.payload[0] * 256 + f.payload[1]}" else "C:none"
+                closed = true
+            }
+            if (token != "") out = out + (if (out == "") "" else " ") + token
+        }
+    }
+    if (!closed) out = out + (if (out == "") "" else " ") + "X"
+    out
+}
+
+fun client(link: Mutex<Link>, job: Shared<Job>): string {
+    val connection = tcpConnectIpv4("127.0.0.1", job.get().port, 1000)
+    if (connection.descriptor < 0) {
+        link.with(linkFinish)
+        return "connect-failed"
+    }
+    val request = "GET /e HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    connection.write(request)
+    // The frames go once the 101 head is in (a client waits for the handshake's answer, RFC 6455 4.1).
+    var response = ""
+    var waited = 0
+    while (httpHeaderEnd(response) <= 0 && waited < 20) {
+        val head = connection.readWithTimeoutResult(65536, 100)
+        if (head.hasData()) response = "${response}${head.bytes}" else waited = waited + 1
+    }
+    connection.write(job.get().frames)
+    var reading = true
+    while (reading) {
+        val incoming = connection.readWithTimeoutResult(65536, 400)
+        if (incoming.hasData()) response = "${response}${incoming.bytes}"
+        else reading = false
+    }
+    connection.close()
+    link.with(linkFinish)
+    tokens(response)
+}
+
+fun blockingEcho(request: HttpRequest, var connection: WebSocketConnection): void {
+    var going = true
+    while (going) {
+        val m = connection.readMessage(65536, 1500)
+        if (m.available) {
+            if (m.kind == "text") connection.sendText(m.payload) else connection.sendBinary(m.payload)
+        } else going = false
+    }
+    return
+}
+
+fun eventEcho(path: string, kind: string, payload: string): WebSocketEventReply = webSocketEventReply(payload, kind, false)
+
+fun runBlocking(frames: string): string {
+    val router = webSocketRouter()
+    router.route("/e", blockingEcho)
+    var listener = tcpListen(0)
+    val link = Mutex(Link(false))
+    val job = Shared(Job(listener.localPort(), frames))
+    val forClient = link.clone()
+    val worker = thread { client(forClient, job) }
+    serveWebSocketOnce(router, listener, 16384, 65536)
+    listener.close()
+    await worker
+}
+
+fun runEvent(var server: WebSocketEventServer, frames: string): string {
+    val link = Mutex(Link(false))
+    val job = Shared(Job(server.listener.localPort(), frames))
+    val forClient = link.clone()
+    val worker = thread { client(forClient, job) }
+    while (!link.with(linkDone)) server.step(20)
+    await worker
+}
+
+// The messages the application was given (M: tokens, as T:/B:), then what the server sent: this server may close in the same step it reads a
+// message, before an echo could go out, so its messages are taken from its events.
+fun runServer(var server: WebSocketServer, frames: string): string {
+    val link = Mutex(Link(false))
+    val job = Shared(Job(server.listener.localPort(), frames))
+    val forClient = link.clone()
+    val worker = thread { client(forClient, job) }
+    var delivered = ""
+    while (!link.with(linkDone)) {
+        server.step(20)
+        for (event in server.takeEvents()) {
+            if (event.isMessage()) delivered = delivered + (if (event.binary) "M:B:" else "M:T:") + hexOf(event.payload) + " "
+        }
+    }
+    val wire = await worker
+    "$delivered$wire"
+}
+
+// Bytes from a list of values.
+fun bytesOf(values: array<int>): string {
+    val out = byteBuffer()
+    for (v in values) out.appendByteValue(v)
+    out.toText()
+}
+
+fun masked(payload: string, opcode: int, final: bool = true): string = webSocketEncodeFrame(payload, opcode, final, "mask")
+
+fun closeFrame(code: int, reason: string): string = masked(bytesOf([code / 256, code % 256]) + reason, 8)
+
+fun streams(): array<string> = [
+    masked("hi", 1) + closeFrame(1000, ""),
+    webSocketEncodeFrame("hi", 1),
+    masked(bytesOf([192, 128]), 1),
+    masked("x".repeat(65537), 2),
+    masked("x".repeat(40000), 2, false) + masked("y".repeat(40000), 0),
+    masked("c", 0),
+    closeFrame(1005, ""),
+    masked(bytesOf([3]), 8),
+    closeFrame(1000, bytesOf([195, 40])),
+    bytesOf([137, 254, 0, 1]) + "mask" + bytesOf([112 ^ 109])
+]
+
+fun names(): array<string> = ["a message, then close 1000", "an unmasked frame", "text that is not UTF-8", "a frame over the limit",
+    "a fragmented message over the limit", "a continuation without a message", "close code 1005 on the wire", "a one-byte close payload",
+    "a close reason that is not UTF-8", "a ping with a 16-bit length"]
+
+fun main: int {
+    val eventRouter = webSocketEventRouter()
+    eventRouter.route("/e", eventEcho)
+    var eventServer = webSocketEventServer(eventRouter, ipv4Loopback(0), WebSocketEventOptions(1023, 16384, 65536, 2097152, 5000))
+    var server = webSocketServer(ipv4Loopback(0), WebSocketServerOptions(maximumMessageBytes = 65536))
+    val all = streams()
+    val labels = names()
+    for (i in 0 until all.size) {
+        println("${labels[i]}: blocking ${runBlocking(all[i])} | event ${runEvent(eventServer, all[i])} | server ${runServer(server, all[i])}")
+    }
+    eventServer.stop()
+    eventServer.drain()
+    server.stop()
+    server.drain()
+    val fromServer = webSocketDecodeFrame(masked("hi", 1), 1024, false, true)
+    println("a client reading a masked frame: ${fromServer.error}")
+    println("close codes: ${webSocketErrorCloseCode("payload exceeds configured limit")} ${webSocketErrorCloseCode("invalid close reason")} ${webSocketErrorCloseCode("invalid opcode")}")
+    0
+}
+// output:
+// a message, then close 1000: blocking T:6869 C:1000 | event T:6869 C:1000 | server M:T:6869 C:1000
+// an unmasked frame: blocking C:1002 | event C:1002 | server C:1002
+// text that is not UTF-8: blocking C:1007 | event C:1007 | server C:1007
+// a frame over the limit: blocking C:1009 | event C:1009 | server C:1009
+// a fragmented message over the limit: blocking C:1009 | event C:1009 | server C:1009
+// a continuation without a message: blocking C:1002 | event C:1002 | server C:1002
+// close code 1005 on the wire: blocking C:1002 | event C:1002 | server C:1002
+// a one-byte close payload: blocking C:1002 | event C:1002 | server C:1002
+// a close reason that is not UTF-8: blocking C:1007 | event C:1007 | server C:1007
+// a ping with a 16-bit length: blocking C:1002 | event C:1002 | server C:1002
+// a client reading a masked frame: server frame must not be masked
+// close codes: 1009 1007 1002

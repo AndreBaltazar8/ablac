@@ -224,9 +224,17 @@ fun main {
 ```
 
 See [websocket-echo-server.ab](../examples/websocket-echo-server.ab) for a
-complete echo service. Server peers must send masked frames.
+complete echo service. Server peers must send masked frames, and a client
+refuses a masked frame from its server (RFC 6455 5.1).
 `abla/websocket/client` obtains a fresh four-byte masking key from the bounded
-`abla/random` secure-entropy facade.
+`abla/random` secure-entropy facade. A peer that breaks the protocol fails the
+connection with the close code RFC 6455 7.4.1 gives it, on all three servers
+(`readMessage`, `abla/websocket/event`, `abla/websocket/server`): 1009 for a
+frame or message over the limit, 1007 for text or a close reason that is not
+UTF-8, 1002 for the rest (a close code that may not be sent, a one-byte close
+payload, a control frame that is fragmented or longer than 125 bytes, a
+continuation without a message, reserved bits or opcodes, an unmasked client
+frame). `webSocketErrorCloseCode` maps a decoder error to its code.
 
 The blocking server (`serveWebSockets`, `serveWebSocketOnce`, with `...With(router, ..., options)` forms and `webSocketServeOptions()` for the defaults) runs each
 handler on the thread that accepts, so a session holds the server until it ends. `WebSocketServeOptions` closes what would hold it for ever: a connection that

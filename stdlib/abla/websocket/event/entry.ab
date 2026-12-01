@@ -251,11 +251,10 @@ fun WebSocketEventServer.handleMessage(
     opcode: int,
     payload: string
 ): void {
-    var valid = payload.size <= this.options.maximumMessageBytes
-    if (opcode == 1) valid = valid && webSocketUtf8Valid(payload)
-    if (!valid) {
+    val tooLarge = payload.size > this.options.maximumMessageBytes
+    if (tooLarge || (opcode == 1 && !webSocketUtf8Valid(payload))) {
         this.queue(slot, webSocketEncodeFrame(
-            webSocketClosePayload(1007, "invalid message"), 8
+            webSocketClosePayload(if (tooLarge) 1009 else 1007, if (tooLarge) "message too large" else "invalid utf-8"), 8
         ))
         this.closing[slot] = true
     } else {
@@ -288,8 +287,10 @@ fun WebSocketEventServer.processFrames(slot: int): void {
             this.inputs[slot], this.options.maximumMessageBytes, true
         )
         if (decoded.error != "") {
+            // 1009 for a frame over the limit, 1007 for a close reason that is not UTF-8, 1002 for the rest (webSocketErrorCloseCode).
+            val code = webSocketErrorCloseCode(decoded.error)
             this.queue(slot, webSocketEncodeFrame(
-                webSocketClosePayload(1002, "protocol error"), 8
+                webSocketClosePayload(code, if (code == 1009) "message too large" else if (code == 1007) "invalid utf-8" else "protocol error"), 8
             ))
             this.closing[slot] = true
             processing = false
@@ -323,6 +324,10 @@ fun WebSocketEventServer.processFrames(slot: int): void {
                 }
             } else if (frame.opcode == 0) {
                 if (this.fragmentedOpcodes[slot] == 0) {
+                    // A continuation with no message to continue: the connection fails with 1002, as for any other protocol error.
+                    this.queue(slot, webSocketEncodeFrame(
+                        webSocketClosePayload(1002, "protocol error"), 8
+                    ))
                     this.closing[slot] = true
                     processing = false
                 } else {
@@ -330,6 +335,10 @@ fun WebSocketEventServer.processFrames(slot: int): void {
                         "${this.fragmentedPayloads[slot]}${frame.payload}"
                     if (this.fragmentedPayloads[slot].size >
                         this.options.maximumMessageBytes) {
+                        // A fragmented message over the limit: 1009.
+                        this.queue(slot, webSocketEncodeFrame(
+                            webSocketClosePayload(1009, "message too large"), 8
+                        ))
                         this.closing[slot] = true
                         processing = false
                     } else if (frame.final) {

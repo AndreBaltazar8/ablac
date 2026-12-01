@@ -166,11 +166,14 @@ fun webSocketEncodeFrame(
     if (valid) output.toText() else ""
 }
 
-// Decodes one frame from the start of `input`, capping its payload at `maximumPayload` and requiring masking when `requireMasked` is true. The result separates a complete frame, incomplete input, and a protocol error.
+// Decodes one frame from the start of `input`, capping its payload at `maximumPayload`, requiring masking when `requireMasked` is true (a
+// server reading a client) and refusing it when `refuseMasked` is (a client reading a server, RFC 6455 5.1). The result separates a complete
+// frame, incomplete input, and a protocol error.
 fun webSocketDecodeFrame(
     input: string,
     maximumPayload: int = 1048576,
-    requireMasked: bool = false
+    requireMasked: bool = false,
+    refuseMasked: bool = false
 ): WebSocketFrameDecode {
     var frame = webSocketEmptyFrame()
     var consumed = 0
@@ -191,6 +194,9 @@ fun webSocketDecodeFrame(
         }
         if (error == "" && requireMasked && !masked) {
             error = "client frame must be masked"
+        }
+        if (error == "" && refuseMasked && masked) {
+            error = "server frame must not be masked"
         }
         if (error == "" && length == 126) {
             if (input.size < 4) length = -1
@@ -254,6 +260,15 @@ fun webSocketDecodeFrame(
     if (error != "") complete = true
     WebSocketFrameDecode(frame, consumed, complete, error)
 }
+
+/** The close code that fails a connection for a frame or message error (RFC 6455 7.4.1): 1009 for a frame or message over the
+ *  limit, 1007 for text (or a close reason) that is not UTF-8, 1002 for any other protocol error (webSocketDecodeFrame's errors, a
+ *  continuation without a message, a data frame inside a fragmented one). */
+fun webSocketErrorCloseCode(error: string): int =
+    if (error == "payload exceeds configured limit" || error == "payload length exceeds signed range" ||
+        error == "buffer exceeds configured limit" || error == "message exceeds configured limit") 1009
+    else if (error == "invalid close reason" || error == "invalid UTF-8 text message") 1007
+    else 1002
 
 // Returns true if the input is a valid UTF-8 encoding.
 fun webSocketUtf8Valid(value: string): bool {
@@ -440,7 +455,7 @@ fun WebSocketConnection.readFrame(
     timeoutMilliseconds: int = -1
 ): WebSocketReadResult {
     var decoded = webSocketDecodeFrame(
-        this.buffered, maximumPayload, this.expectMasked
+        this.buffered, maximumPayload, this.expectMasked, !this.expectMasked
     )
     var timedOut = false
     var peerClosed = this.closed
@@ -465,7 +480,7 @@ fun WebSocketConnection.readFrame(
             if (frameStarted == 0) frameStarted = linuxMonotonicMilliseconds()
             this.buffered = "${this.buffered}${incoming.bytes}"
             decoded = webSocketDecodeFrame(
-                this.buffered, maximumPayload, this.expectMasked
+                this.buffered, maximumPayload, this.expectMasked, !this.expectMasked
             )
             // Only the bytes of a frame still being read are bounded (header 14 + payload): the end of a whole frame may arrive with the next ones.
             if (!decoded.complete && this.buffered.size > maximumPayload + 14) {
@@ -491,7 +506,7 @@ fun WebSocketConnection.readFrame(
     )
 }
 
-// Reads a complete text or binary message, handling fragmentation and control frames. Uses `maximumPayload` to bound frame and message size and `timeoutMilliseconds` for reads. The result distinguishes a message, closure, timeout, and protocol or I/O errors.
+// Reads a complete text or binary message, handling fragmentation and control frames. Uses `maximumPayload` to bound frame and message size and `timeoutMilliseconds` for reads. The result distinguishes a message, closure, timeout, and protocol or I/O errors; a protocol error (also text that is not UTF-8, or a message over the limit) has already failed the connection with its close code (1002, 1007 or 1009).
 fun WebSocketConnection.readMessage(
     maximumPayload: int = 1048576,
     timeoutMilliseconds: int = -1
@@ -577,6 +592,11 @@ fun WebSocketConnection.readMessage(
                 }
             }
         }
+    }
+    // Something the peer got wrong (a frame, a fragment sequence, text that is not UTF-8, a size over the limit) fails the connection with its
+    // close code, RFC 6455 7.1.7; a read failure, a timeout, the peer's own close or a pong that could not be sent do not.
+    if (result.error != "" && !this.closed && result.error != "socket read failed" && result.error != "cannot send pong") {
+        this.close(webSocketErrorCloseCode(result.error))
     }
     result
 }

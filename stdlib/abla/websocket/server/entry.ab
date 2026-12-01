@@ -749,6 +749,15 @@ fun WebSocketServer.deliver(slot: int, opcode: int, payload: string): void {
     return
 }
 
+// 0 when a close frame's payload is one to echo: empty, or a code that may be sent (webSocketCloseCodeValid) and a UTF-8 reason; else the
+// code that fails the connection, 1002 or 1007 (RFC 6455 5.5.1, 7.4).
+private fun webSocketServerCloseError(payload: string): int {
+    if (payload.size == 0) return 0
+    if (payload.size == 1 || !webSocketCloseCodeValid(payload[0] * 256 + payload[1])) return 1002
+    if (!webSocketUtf8Valid(payload.slice(2, payload.size))) return 1007
+    0
+}
+
 private fun webSocketServerClosePayloadCode(payload: string): int =
     if (payload.size >= 2) payload[0] * 256 + payload[1] else 1005
 
@@ -794,7 +803,9 @@ fun WebSocketServer.processFrames(slot: int, data: string, begin: int): int {
                 }
             }
             if (error == 0 && length > limit) error = 1009
-            if (error == 0 && opcode >= 8 && (!final || length > 125)) {
+            // A control frame is final and says its length in the first byte (125 or less): a 16- or 64-bit length field is refused even
+            // when the length it carries is small, as other servers refuse it.
+            if (error == 0 && opcode >= 8 && (!final || (second & 127) > 125)) {
                 error = 1002
             }
             if (error == 0 && opcode != 0 && opcode != 1 && opcode != 2 &&
@@ -845,6 +856,13 @@ fun WebSocketServer.processFrames(slot: int, data: string, begin: int): int {
                             this.deliver(slot, fragmentOpcode, joined)
                         } else this.fragmentPayloads[slot] = joined
                     }
+                } else if (opcode == 8 && webSocketServerCloseError(payload) != 0) {
+                    // A close frame with one byte, a code that may not be sent (1005, 1006, 1015, an unassigned one) or a reason that is
+                    // not UTF-8 fails the connection (1002, 1007) instead of being echoed.
+                    val failure = webSocketServerCloseError(payload)
+                    this.startClose(slot, failure, if (failure == 1007) "invalid utf-8" else "protocol error")
+                    this.peerClosed[slot] = true
+                    processing = false
                 } else if (opcode == 8) {
                     this.peerClosed[slot] = true
                     if (this.states[slot] == webSocketServerOpen) {
