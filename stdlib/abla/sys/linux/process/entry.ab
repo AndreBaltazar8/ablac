@@ -87,12 +87,19 @@ trusted fun linuxEnvironment(name: string): LinuxEnvironmentValue {
 }
 
 // Returns the first executable match in PATH's absolute directories, the original text for a path containing a slash, or ""
-// for a name with no match. A bare name never resolves against the working directory: not through an empty PATH entry
-// ("a::b", a leading or trailing ':'), nor "." or another relative entry, nor by handing the bare name to execve when PATH
-// has no match (execve reads a name without a slash against the working directory). The compiler starts its tools by bare
-// name (ld.lld, clang, llvm-config, codesign, ...) in the directory of the tree it builds, which may carry a file of that
-// name; an empty result makes the exec fail (ENOENT) instead.
+// for a name with no match. A match is a regular file the process may execute: a directory of that name (which access(X_OK)
+// also accepts) is passed over, as execvp does, so a later PATH entry's program is found. A bare name never resolves against
+// the working directory: not through an empty PATH entry ("a::b", a leading or trailing ':'), nor "." or another relative
+// entry, nor by handing the bare name to execve when PATH has no match (execve reads a name without a slash against the
+// working directory). The compiler starts its tools by bare name (ld.lld, clang, llvm-config, codesign, ...) in the
+// directory of the tree it builds, which may carry a file of that name; an empty result makes the exec fail (ENOENT) instead.
 trusted fun linuxExecutablePath(executable: string): string {
+    val configured = linuxEnvironment("PATH")
+    linuxExecutablePathIn(executable, configured.value, configured.found)
+}
+
+// linuxExecutablePath with `search` as PATH (`found` false: PATH is not set, and the default list is searched).
+private trusted fun linuxExecutablePathIn(executable: string, configured: string, found: bool): string {
     // Windows searches PATH itself (CreateProcessW, with its ";" separators, drive letters and ".exe"): the name goes through as given
     if (linuxIsWindows()) return executable
     var hasSlash = false
@@ -104,9 +111,8 @@ trusted fun linuxExecutablePath(executable: string): string {
     var result = executable
     if (!hasSlash) {
         result = ""
-        val configured = linuxEnvironment("PATH")
         var search = "/usr/local/bin:/usr/bin:/bin"
-        if (configured.found) search = configured.value
+        if (found) search = configured
         var begin = 0
         var searching = executable != ""
         while (searching && begin <= search.size) {
@@ -114,11 +120,9 @@ trusted fun linuxExecutablePath(executable: string): string {
             while (end < search.size && search[end] != 58) end = end + 1
             val directory = search.slice(begin, end)
             val candidate = "$directory/$executable"
-            if (directory.size > 0 && directory[0] == 47 && linuxSyscall2(
-                21,
-                nativeCStringAddress(candidate),
-                1
-            ) == 0) {
+            // access(X_OK), then a regular file (newfstatat, links followed, as exec follows them).
+            if (directory.size > 0 && directory[0] == 47 && linuxSyscall2(21, nativeCStringAddress(candidate), 1) == 0 &&
+                linuxRegularFile(candidate)) {
                 result = candidate
                 searching = false
             }
@@ -127,6 +131,15 @@ trusted fun linuxExecutablePath(executable: string): string {
         }
     }
     result
+}
+
+// Whether `path` names a regular file, a link followed.
+private trusted fun linuxRegularFile(path: string): bool {
+    val status = nativeByteBuffer(144)
+    val measured = linuxSyscall4(262, -100, nativeCStringAddress(path), nativePointerAddress(status.address), 0)
+    val regular = measured == 0 && (status.loadI64(24) & 61440) == 32768
+    status.close()
+    regular
 }
 
 // argv for an exec: the pointer table, then each argument's bytes and a NUL, in
