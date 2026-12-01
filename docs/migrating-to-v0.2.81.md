@@ -11,6 +11,8 @@ everything else.
 | HTTP/1.1 servers read request heads of at most 16 KiB by default, and frame some requests more strictly | a 400 or a closed connection for requests that were served before | [2](#2-http11-servers-16-kib-heads-and-stricter-framing) |
 | WebSocket servers close a connection that breaks the protocol with its RFC 6455 close code, and `readMessage` closes on text that is not UTF-8 | a 1002, 1007 or 1009 close where a 1000 came before; an invalid text message ends the connection | [3](#3-websocket-protocol-errors-close-with-their-code) |
 | An IPv4 address with a leading zero in an octet is refused; an IPv6 address may end in dotted IPv4 | an invalid address for text such as `192.168.001.001` | [4](#4-ipv4-octets-with-a-leading-zero-are-refused) |
+| `Path.fileLock` does not lock through a link and creates a new lock file as mode 600 | a lock on a link path now fails, and other users can no longer open a new lock file | [5](#5-pathfilelock-does-not-follow-a-link-and-creates-mode-600) |
+| A command with an environment name that is empty or holds `=` refuses to start | `run()` gives -22 where it ran with another variable set | [6](#6-an-environment-name-that-is-empty-or-holds--is-refused) |
 
 ## 1. `by lazy`, and class bodies may now declare lazy vals
 
@@ -85,3 +87,23 @@ without leading zeros (`0` itself is fine).
 An IPv6 address may now end in a dotted IPv4 address, as RFC 4291 allows:
 `::ffff:192.0.2.1` and `64:ff9b::192.0.2.33` are valid, with the same IPv4
 rules for the dotted part.
+
+## 5. `Path.fileLock` does not follow a link, and creates mode 600
+
+`path("app.lock").fileLock()` opened its file with `O_WRONLY | O_CREAT` and mode
+0666: when `app.lock` was a symbolic link, the lock was taken on whatever the link
+named (a dangling link even created its target), and a lock file the call created was
+open to every user (mode 666 minus the umask, 644 with the usual one). It now opens the
+file without following a link, so a lock path that is a link gives a `FileLock` with a
+negative `descriptor`, and it creates the file for its owner only (mode 600).
+
+If you lock a path that is a link, lock the file it names instead. A lock file that other
+users have to open must be given its mode by the program that creates it (a `chmod` of the
+file, or create it before the first `fileLock`): an existing file keeps its mode.
+
+## 6. An environment name that is empty or holds `=` is refused
+
+`command("true").environment("A=B", "x")` set the variable A to `B=x`, and an empty name
+set nothing that was meant. The call now sets nothing and the command refuses to start:
+`run()` and `start()` give -22, as they do for a NUL byte in an argument. A value that holds
+`=` is still set as given (`environment("A", "x=y")`). Pass the name without the `=`.
