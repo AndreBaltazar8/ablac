@@ -43,6 +43,179 @@ val DER_OID = 6
 /// Identifies a DER SEQUENCE.
 val DER_SEQUENCE = 48
 
+/** An OID's dotted text, or "" if its bytes are not a well formed one. */
+fun derOidText(der: string, item: DerItem): string {
+    if (!item.ok || item.tag != DER_OID || item.end == item.start) return ""
+    val first = int(der[item.start])
+    var text = ""
+    var value = 0
+    var count = 0
+    var starting = true
+    for (at in item.start until item.end) {
+        val byte = int(der[at])
+        if (starting && byte == 128) return ""
+        starting = false
+        count = count + 1
+        if (count > 8) return ""
+        value = (value << 7) | (byte & 127)
+        if (byte < 128) {
+            if (text == "") {
+                val a = if (value < 40) 0 else if (value < 80) 1 else 2
+                text = "$a.${value - a * 40}"
+            } else text = text + "." + "${value}"
+            value = 0
+            count = 0
+            starting = true
+        }
+    }
+    if (!starting) return ""
+    text
+}
+
+
+/** Whether the bytes are well formed UTF-8: no overlong form, no surrogate, nothing above U+10FFFF (what OpenSSL checks in a name). */
+fun derValidUtf8(text: string): bool {
+    var at = 0
+    while (at < text.size) {
+        val b = int(text[at])
+        if (b < 128) {
+            at = at + 1
+            continue
+        }
+        var extra = 0
+        var low = 0
+        if (b >= 194 && b <= 223) {
+            extra = 1
+            low = 128
+        } else if (b >= 224 && b <= 239) {
+            extra = 2
+            low = 2048
+        } else if (b >= 240 && b <= 244) {
+            extra = 3
+            low = 65536
+        } else return false
+        if (at + extra >= text.size) return false
+        var value = if (extra == 1) b & 31 else if (extra == 2) b & 15 else b & 7
+        for (i in 1 until extra + 1) {
+            val c = int(text[at + i])
+            if ((c & 192) != 128) return false
+            value = (value << 6) | (c & 63)
+        }
+        if (value < low || value > 1114111 || (value >= 55296 && value <= 57343)) return false
+        at = at + extra + 1
+    }
+    true
+}
+
+/** Whether the bytes are a well formed BMPString (UTF-16BE: even length, surrogates in pairs). */
+fun derValidBmp(text: string): bool {
+    if (text.size % 2 != 0) return false
+    var at = 0
+    while (at < text.size) {
+        val unit = int(text[at]) * 256 + int(text[at + 1])
+        if (unit >= 56320 && unit <= 57343) return false
+        if (unit >= 55296 && unit <= 56319) {
+            if (at + 3 >= text.size) return false
+            val next = int(text[at + 2]) * 256 + int(text[at + 3])
+            if (next < 56320 || next > 57343) return false
+            at = at + 2
+        }
+        at = at + 2
+    }
+    true
+}
+
+/** Whether the bytes are a well formed UniversalString (UCS-4: four bytes a character, none above U+10FFFF or a surrogate). */
+fun derValidUniversal(text: string): bool {
+    if (text.size % 4 != 0) return false
+    var at = 0
+    while (at < text.size) {
+        val value = ((int(text[at]) * 256 + int(text[at + 1])) * 256 + int(text[at + 2])) * 256 + int(text[at + 3])
+        if (value > 1114111 || (value >= 55296 && value <= 57343)) return false
+        at = at + 4
+    }
+    true
+}
+
+/** Whether the item is a well formed value of its type, as far as a decoder of ANY looks (OpenSSL's refuses the others): an OID with
+ *  valid arcs, a NULL without content, a one byte BOOLEAN, a minimal INTEGER, a BIT STRING with 0 to 7 unused bits, strings that
+ *  are well formed, and every constructed value with well formed parts. */
+fun derValidAny(der: string, item: DerItem, depth: int): bool {
+    if (!item.ok || depth > 16 || item.tag == 0) return false
+    val tag = item.tag
+    val size = item.end - item.start
+    if ((tag & 32) != 0) {
+        var at = item.start
+        while (at < item.end) {
+            val part = derItem(der, at, item.end)
+            if (!derValidAny(der, part, depth + 1)) return false
+            at = part.end
+        }
+        return true
+    }
+    if (tag >= 128) return true
+    if (tag == 6) return derOidText(der, item) != ""
+    if (tag == 5) return size == 0
+    if (tag == 1) return size == 1
+    if (tag == 2 || tag == 10) {
+        if (size == 0) return false
+        if (size > 1 && ((int(der[item.start]) == 0 && int(der[item.start + 1]) < 128) || (int(der[item.start]) == 255 && int(der[item.start + 1]) >= 128))) return false
+        return true
+    }
+    if (tag == 3) return size >= 1 && int(der[item.start]) <= 7 && (size > 1 || int(der[item.start]) == 0)
+    if (tag == 12) return derValidUtf8(der.slice(item.start, item.end))
+    if (tag == 30) return derValidBmp(der.slice(item.start, item.end))
+    if (tag == 28) return derValidUniversal(der.slice(item.start, item.end))
+    if (tag == 23 || tag == 24) {
+        // digits (YYMMDDHHMM[SS] or YYYYMMDDHHMM[SS]) then Z: the forms RFC 5280 uses, which is also what a decoder looks at.
+        if (int(der[item.end - 1]) != 90) return false
+        val digits = size - 1
+        if (!(tag == 23 && (digits == 10 || digits == 12)) && !(tag == 24 && (digits == 12 || digits == 14))) return false
+        for (i in 0 until digits) {
+            val c = int(der[item.start + i])
+            if (c < 48 || c > 57) return false
+        }
+    }
+    true
+}
+
+/** An AlgorithmIdentifier: an OID, then nothing or one well formed value (the parameters) and nothing after it. */
+fun derValidAlgorithm(der: string, item: DerItem): bool {
+    if (!item.ok || item.tag != DER_SEQUENCE) return false
+    val oid = derItem(der, item.start, item.end)
+    if (derOidText(der, oid) == "") return false
+    if (oid.end == item.end) return true
+    val parameters = derItem(der, oid.end, item.end)
+    parameters.ok && parameters.end == item.end && derValidAny(der, parameters, 0)
+}
+
+/** PrivateKeyInfo's frame (RFC 5958): version 0 or 1, a well formed AlgorithmIdentifier, the key in an OCTET STRING, then only the optional
+ *  attributes [0] and, in version 1, the public key [1], each once and in this order. Gives the OCTET STRING, or a failed item. */
+fun derPkcs8Key(der: string, outer: DerItem): DerItem {
+    if (!outer.ok || outer.tag != DER_SEQUENCE) return derFailed()
+    val version = derItem(der, outer.start, outer.end)
+    if (!version.ok || version.tag != DER_INTEGER || version.end - version.start != 1 || int(der[version.start]) > 1) return derFailed()
+    val algorithm = derItem(der, version.end, outer.end)
+    if (!derValidAlgorithm(der, algorithm)) return derFailed()
+    val key = derItem(der, algorithm.end, outer.end)
+    if (!key.ok || key.tag != DER_OCTET_STRING) return derFailed()
+    var at = key.end
+    var last = -1
+    while (at < outer.end) {
+        val part = derItem(der, at, outer.end)
+        val number = part.tag & 31
+        if (!part.ok || number <= last) return derFailed()
+        last = number
+        if (part.tag == 160) {
+            if (!derValidAny(der, part, 0)) return derFailed()
+        } else if (part.tag == 129 && int(der[version.start]) == 1) {
+            if (!derValidAny(der, DerItem(DER_BIT_STRING, part.start, part.end, true), 0)) return derFailed()
+        } else return derFailed()
+        at = part.end
+    }
+    key
+}
+
 /** An INTEGER's value with no leading zero, or "" if it isn't a positive one in its shortest form. */
 fun derPositiveInteger(data: string, item: DerItem): string {
     if (item.tag != DER_INTEGER || item.end == item.start) return ""

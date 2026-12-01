@@ -5,6 +5,10 @@
 // "tls-pure identity ok". Arguments: a directory with <kind>.pem (certificate), <kind>.key (PKCS#8),
 // <kind>-alt.key (the other encoding, rsa and p256 only), <kind>-enc.key with passphrase "secret" (rsa).
 import "abla/io"
+import "abla/crypto"
+import "abla/bytes"
+import "abla/crypto/der"
+import "abla/text"
 import "abla/crypto/x509"
 import "abla/process/arguments"
 import "abla/sys/linux"
@@ -88,6 +92,7 @@ fun main: int {
     val mismatch256 = tlsIdentityFromPem(read("$directory/p256.pem"), read("$directory/p384.key"))
     if (mismatch256.ok()) fail("a P-384 key for a P-256 certificate was accepted")
     ownership(directory)
+    damagedKeys(directory)
     val mismatchRsa = tlsIdentityFromPem(read("$directory/p256.pem"), read("$directory/rsa.key"))
     if (mismatchRsa.ok()) fail("an RSA key for an EC certificate was accepted")
     if (tlsIdentityFromPem("", read("$directory/rsa.key")).ok()) fail("no certificate was accepted")
@@ -96,6 +101,62 @@ fun main: int {
     if (failures > 0) return 1
     println("tls-pure identity ok")
     0
+}
+
+/** A key PEM of the same label with the DER `der`. */
+fun rePem(label: string, der: string): string = "-----BEGIN $label-----\n" + base64Encode(der) + "\n-----END $label-----\n"
+
+/** The PEM `key` with the first `from` of its DER (found by its bytes) replaced by `to` (the same length, so the framing stays well formed). */
+fun changed(key: string, from: string, to: string): string {
+    val label = pemLabel(key)
+    val der = pemBase64Decode(pemBody(key, label))
+    val at = der.indexOf(from)
+    if (at < 0) return ""
+    rePem(label, der.slice(0, at) + to + der.slice(at + from.size, der.size))
+}
+
+/** Keys that OpenSSL cannot read (found by the structural fuzz, tools/test-key-node-fuzz.sh) are not loaded: a version that is not one,
+ *  a curve that is not the key's, an OID with a bad encoding, trailing bytes, a SEC1 key that does not name its curve. */
+fun damagedKeys(directory: string): void {
+    var cases = 0
+    val p256 = read("$directory/p256.pem")
+    val p256Pkcs8 = read("$directory/p256.key")
+    val p256Sec1 = read("$directory/p256-alt.key")
+    val ed25519 = read("$directory/ed25519.pem")
+    val ed25519Key = read("$directory/ed25519.key")
+    val rsa = read("$directory/rsa.pem")
+    val rsaKey = read("$directory/rsa.key")
+    val rsaAlt = read("$directory/rsa-alt.key")
+    val bad: array<string> = []
+    // a PKCS#8 version that is neither 0 nor 1, and a PKCS#1 one that is not 0 or 1
+    bad.append(changed(p256Pkcs8, "\x02\x01\x00", "\x02\x01\x05"))
+    bad.append(changed(ed25519Key, "\x02\x01\x00", "\x02\x01\x05"))
+    bad.append(changed(rsaKey, "\x02\x01\x00", "\x02\x01\x05"))
+    // a SEC1 version that is not 1
+    bad.append(changed(p256Sec1, "\x02\x01\x01", "\x02\x01\x02"))
+    // the curve of the algorithm (prime256v1, 1.2.840.10045.3.1.7) changed to another OID of the same length; a bad arc encoding
+    bad.append(changed(p256Pkcs8, "\x2a\x86\x48\xce\x3d\x03\x01\x07", "\x2a\x86\x48\xce\x3d\x03\x01\x08"))
+    bad.append(changed(p256Pkcs8, "\x2a\x86\x48\xce\x3d\x03\x01\x07", "\x2a\x86\x48\xce\x3d\x03\x01\x87"))
+    bad.append(changed(p256Sec1, "\x2a\x86\x48\xce\x3d\x03\x01\x07", "\x2a\x86\x48\xce\x3d\x03\x01\x08"))
+    for (key in bad) {
+        cases = cases + 1
+        if (key == "") fail("a damaged key could not be made (its bytes were not found)")
+        else if (tlsIdentityFromPem(p256, key).ok() || tlsIdentityFromPem(ed25519, key).ok() || tlsIdentityFromPem(rsa, key).ok()) fail("damaged key $cases was loaded")
+    }
+    // trailing bytes after the DER, and a public key in a SEC1 key that is not the private key's (its last byte changed)
+    val sec1Der = pemBase64Decode(pemBody(p256Sec1, pemLabel(p256Sec1)))
+    if (tlsIdentityFromPem(p256, rePem("EC PRIVATE KEY", sec1Der + "\x00")).ok()) fail("a SEC1 key with a byte after it was loaded")
+    if (tlsIdentityFromPem(p256, rePem("EC PRIVATE KEY", sec1Der.slice(0, sec1Der.size - 1) + byteEncode(int(sec1Der[sec1Der.size - 1]) ^ 1))).ok()) {
+        fail("a SEC1 key whose public key is not its private key's was loaded")
+    }
+    val ed25519Der = pemBase64Decode(pemBody(ed25519Key, pemLabel(ed25519Key)))
+    if (tlsIdentityFromPem(ed25519, rePem("PRIVATE KEY", ed25519Der + "\x00")).ok()) fail("an Ed25519 key with a byte after it was loaded")
+    val rsaDer = pemBase64Decode(pemBody(rsaAlt, pemLabel(rsaAlt)))
+    if (tlsIdentityFromPem(rsa, rePem("RSA PRIVATE KEY", rsaDer + "\x00")).ok()) fail("a PKCS#1 key with a byte after it was loaded")
+    // and the undamaged ones still load
+    if (!tlsIdentityFromPem(p256, rePem("EC PRIVATE KEY", sec1Der)).ok()) fail("the undamaged SEC1 key does not load")
+    if (!tlsIdentityFromPem(p256, changed(p256Pkcs8, "\x02\x01\x00", "\x02\x01\x00")).ok()) fail("the undamaged PKCS#8 key does not load")
+    return
 }
 
 /** An EC identity's scalar is a buffer of its own: wiping the key's DER (its keys' `key`) does not change what it signs with, and

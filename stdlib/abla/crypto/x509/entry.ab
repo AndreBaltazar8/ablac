@@ -131,35 +131,6 @@ fun x509Failed(error: string): X509Certificate {
 
 // --- DER helpers -------------------------------------------------------------------------------------------------
 
-/** An OID's dotted text, or "" if its bytes are not a well formed one. */
-fun x509OidText(der: string, item: DerItem): string {
-    if (!item.ok || item.tag != DER_OID || item.end == item.start) return ""
-    val first = int(der[item.start])
-    var text = ""
-    var value = 0
-    var count = 0
-    var starting = true
-    for (at in item.start until item.end) {
-        val byte = int(der[at])
-        if (starting && byte == 128) return ""
-        starting = false
-        count = count + 1
-        if (count > 8) return ""
-        value = (value << 7) | (byte & 127)
-        if (byte < 128) {
-            if (text == "") {
-                val a = if (value < 40) 0 else if (value < 80) 1 else 2
-                text = "$a.${value - a * 40}"
-            } else text = text + "." + "${value}"
-            value = 0
-            count = 0
-            starting = true
-        }
-    }
-    if (!starting) return ""
-    text
-}
-
 /** The positive or zero INTEGER of at most 31 bits at `item`, or -1. */
 private fun x509SmallInteger(der: string, item: DerItem): int {
     if (!item.ok || item.tag != DER_INTEGER || item.end == item.start || item.end - item.start > 5) return -1
@@ -200,121 +171,8 @@ private fun x509NormalText(text: string): string {
 
 private fun x509IsTextTag(tag: int): bool = tag == 12 || tag == 19 || tag == 22 || tag == 20 || tag == 18 || tag == 25 || tag == 26
 
-/** Whether the bytes are well formed UTF-8: no overlong form, no surrogate, nothing above U+10FFFF (what OpenSSL checks in a name). */
-private fun x509ValidUtf8(text: string): bool {
-    var at = 0
-    while (at < text.size) {
-        val b = int(text[at])
-        if (b < 128) {
-            at = at + 1
-            continue
-        }
-        var extra = 0
-        var low = 0
-        if (b >= 194 && b <= 223) {
-            extra = 1
-            low = 128
-        } else if (b >= 224 && b <= 239) {
-            extra = 2
-            low = 2048
-        } else if (b >= 240 && b <= 244) {
-            extra = 3
-            low = 65536
-        } else return false
-        if (at + extra >= text.size) return false
-        var value = if (extra == 1) b & 31 else if (extra == 2) b & 15 else b & 7
-        for (i in 1 until extra + 1) {
-            val c = int(text[at + i])
-            if ((c & 192) != 128) return false
-            value = (value << 6) | (c & 63)
-        }
-        if (value < low || value > 1114111 || (value >= 55296 && value <= 57343)) return false
-        at = at + extra + 1
-    }
-    true
-}
-
-/** Whether the bytes are a well formed BMPString (UTF-16BE: even length, surrogates in pairs). */
-private fun x509ValidBmp(text: string): bool {
-    if (text.size % 2 != 0) return false
-    var at = 0
-    while (at < text.size) {
-        val unit = int(text[at]) * 256 + int(text[at + 1])
-        if (unit >= 56320 && unit <= 57343) return false
-        if (unit >= 55296 && unit <= 56319) {
-            if (at + 3 >= text.size) return false
-            val next = int(text[at + 2]) * 256 + int(text[at + 3])
-            if (next < 56320 || next > 57343) return false
-            at = at + 2
-        }
-        at = at + 2
-    }
-    true
-}
-
-/** Whether the bytes are a well formed UniversalString (UCS-4: four bytes a character, none above U+10FFFF or a surrogate). */
-private fun x509ValidUniversal(text: string): bool {
-    if (text.size % 4 != 0) return false
-    var at = 0
-    while (at < text.size) {
-        val value = ((int(text[at]) * 256 + int(text[at + 1])) * 256 + int(text[at + 2])) * 256 + int(text[at + 3])
-        if (value > 1114111 || (value >= 55296 && value <= 57343)) return false
-        at = at + 4
-    }
-    true
-}
-
-/** Whether the item is a well formed value of its type, as far as a decoder of ANY looks (OpenSSL's refuses the others): an OID with
- *  valid arcs, a NULL without content, a one byte BOOLEAN, a minimal INTEGER, a BIT STRING with 0 to 7 unused bits, strings that
- *  are well formed, and every constructed value with well formed parts. */
-private fun x509ValidAny(der: string, item: DerItem, depth: int): bool {
-    if (!item.ok || depth > 16 || item.tag == 0) return false
-    val tag = item.tag
-    val size = item.end - item.start
-    if ((tag & 32) != 0) {
-        var at = item.start
-        while (at < item.end) {
-            val part = derItem(der, at, item.end)
-            if (!x509ValidAny(der, part, depth + 1)) return false
-            at = part.end
-        }
-        return true
-    }
-    if (tag >= 128) return true
-    if (tag == 6) return x509OidText(der, item) != ""
-    if (tag == 5) return size == 0
-    if (tag == 1) return size == 1
-    if (tag == 2 || tag == 10) {
-        if (size == 0) return false
-        if (size > 1 && ((int(der[item.start]) == 0 && int(der[item.start + 1]) < 128) || (int(der[item.start]) == 255 && int(der[item.start + 1]) >= 128))) return false
-        return true
-    }
-    if (tag == 3) return size >= 1 && int(der[item.start]) <= 7 && (size > 1 || int(der[item.start]) == 0)
-    if (tag == 12) return x509ValidUtf8(der.slice(item.start, item.end))
-    if (tag == 30) return x509ValidBmp(der.slice(item.start, item.end))
-    if (tag == 28) return x509ValidUniversal(der.slice(item.start, item.end))
-    if (tag == 23 || tag == 24) {
-        // digits (YYMMDDHHMM[SS] or YYYYMMDDHHMM[SS]) then Z: the forms RFC 5280 uses, which is also what a decoder looks at.
-        if (int(der[item.end - 1]) != 90) return false
-        val digits = size - 1
-        if (!(tag == 23 && (digits == 10 || digits == 12)) && !(tag == 24 && (digits == 12 || digits == 14))) return false
-        for (i in 0 until digits) {
-            val c = int(der[item.start + i])
-            if (c < 48 || c > 57) return false
-        }
-    }
-    true
-}
-
-/** An AlgorithmIdentifier: an OID, then nothing or one well formed value (the parameters) and nothing after it. */
-private fun x509ValidAlgorithm(der: string, item: DerItem): bool {
-    if (!item.ok || item.tag != DER_SEQUENCE) return false
-    val oid = derItem(der, item.start, item.end)
-    if (x509OidText(der, oid) == "") return false
-    if (oid.end == item.end) return true
-    val parameters = derItem(der, oid.end, item.end)
-    parameters.ok && parameters.end == item.end && x509ValidAny(der, parameters, 0)
-}
+/** An OID's dotted text, or "" if its bytes are not a well formed one. */
+fun x509OidText(der: string, item: DerItem): string = derOidText(der, item)
 
 /** A Name at `item` (a SEQUENCE), or an empty one with `ok` false. */
 private class X509NameResult(val name: X509Name, val ok: bool)
@@ -335,12 +193,12 @@ private fun x509ParseName(der: string, item: DerItem): X509NameResult {
             val pair = derItem(der, inner, set.end)
             if (!pair.ok || pair.tag != DER_SEQUENCE) return none
             val oid = derItem(der, pair.start, pair.end)
-            val oidText = x509OidText(der, oid)
+            val oidText = derOidText(der, oid)
             if (oidText == "") return none
             val value = derItem(der, oid.end, pair.end)
             if (!value.ok || value.end != pair.end) return none
             // A value is a string (its contents well formed where OpenSSL looks) or, for the few attributes that are not, a BIT STRING.
-            if (!(x509IsTextTag(value.tag) || value.tag == 28 || value.tag == 30 || value.tag == 3) || !x509ValidAny(der, value, 0)) return none
+            if (!(x509IsTextTag(value.tag) || value.tag == 28 || value.tag == 30 || value.tag == 3) || !derValidAny(der, value, 0)) return none
             val text = der.slice(value.start, value.end)
             attributes.append(X509Attribute(oidText, value.tag, text))
             if (oidText == "2.5.4.3" && common == "") common = text
@@ -443,7 +301,7 @@ private fun x509Time(der: string, item: DerItem): int {
 
 private fun x509AlgorithmOid(der: string, item: DerItem): string {
     if (!item.ok || item.tag != DER_SEQUENCE) return ""
-    x509OidText(der, derItem(der, item.start, item.end))
+    derOidText(der, derItem(der, item.start, item.end))
 }
 
 private fun x509AlgorithmParameters(der: string, item: DerItem): string {
@@ -455,11 +313,11 @@ private fun x509AlgorithmParameters(der: string, item: DerItem): string {
 /** otherName ::= SEQUENCE { type-id OBJECT IDENTIFIER, value [0] EXPLICIT ANY }, at `item` (the [0] of the GeneralName, its content). */
 private fun x509ValidOtherName(der: string, item: DerItem): bool {
     val oid = derItem(der, item.start, item.end)
-    if (!oid.ok || oid.tag != DER_OID || x509OidText(der, oid) == "") return false
+    if (!oid.ok || oid.tag != DER_OID || derOidText(der, oid) == "") return false
     val wrapped = derItem(der, oid.end, item.end)
     if (!wrapped.ok || wrapped.tag != 160 || wrapped.end != item.end) return false
     val inner = derItem(der, wrapped.start, wrapped.end)
-    inner.ok && inner.end == wrapped.end && x509ValidAny(der, inner, 0)
+    inner.ok && inner.end == wrapped.end && derValidAny(der, inner, 0)
 }
 
 /** EDIPartyName ::= SEQUENCE { nameAssigner [0] DirectoryString OPTIONAL, partyName [1] DirectoryString }, at `item` (the [5] of the GeneralName). */
@@ -472,7 +330,7 @@ private fun x509ValidEdiParty(der: string, item: DerItem): bool {
         if (!part.ok || (part.tag != 160 && part.tag != 161) || part.tag <= last) return false
         last = part.tag
         val text = derItem(der, part.start, part.end)
-        if (!text.ok || text.end != part.end || !(x509IsTextTag(text.tag) || text.tag == 28 || text.tag == 30) || !x509ValidAny(der, text, 0)) return false
+        if (!text.ok || text.end != part.end || !(x509IsTextTag(text.tag) || text.tag == 28 || text.tag == 30) || !derValidAny(der, text, 0)) return false
         if (part.tag == 161) seenParty = true
         at = part.end
     }
@@ -498,7 +356,7 @@ private fun x509ValidAuthorityKeyId(der: string, body: DerItem): bool {
                 o = name.end
             }
         } else if (part.tag == 130) {
-            if (!x509ValidAny(der, DerItem(DER_INTEGER, part.start, part.end, true), 0)) return false
+            if (!derValidAny(der, DerItem(DER_INTEGER, part.start, part.end, true), 0)) return false
         } else if (part.tag != 128) return false
         at = part.end
     }
@@ -541,7 +399,7 @@ private fun x509ValidSequenceOf(der: string, body: DerItem, kind: int): bool {
 /** AccessDescription ::= SEQUENCE { accessMethod OBJECT IDENTIFIER, accessLocation GeneralName } (the item is the SEQUENCE). */
 private fun x509ValidAccessDescription(der: string, item: DerItem): bool {
     val method = derItem(der, item.start, item.end)
-    if (!method.ok || method.tag != DER_OID || x509OidText(der, method) == "") return false
+    if (!method.ok || method.tag != DER_OID || derOidText(der, method) == "") return false
     val location = x509ParseGeneralName(der, method.end, item.end, false)
     location.ok && location.end == item.end
 }
@@ -549,7 +407,7 @@ private fun x509ValidAccessDescription(der: string, item: DerItem): bool {
 /** PolicyInformation ::= SEQUENCE { policyIdentifier OID, policyQualifiers SEQUENCE SIZE (1..MAX) OF PolicyQualifierInfo OPTIONAL }. */
 private fun x509ValidPolicyInformation(der: string, item: DerItem): bool {
     val policy = derItem(der, item.start, item.end)
-    if (!policy.ok || policy.tag != DER_OID || x509OidText(der, policy) == "") return false
+    if (!policy.ok || policy.tag != DER_OID || derOidText(der, policy) == "") return false
     if (policy.end == item.end) return true
     val qualifiers = derItem(der, policy.end, item.end)
     if (!qualifiers.ok || qualifiers.tag != DER_SEQUENCE || qualifiers.end != item.end || qualifiers.start == qualifiers.end) return false
@@ -558,10 +416,10 @@ private fun x509ValidPolicyInformation(der: string, item: DerItem): bool {
         val qualifier = derItem(der, at, qualifiers.end)
         if (!qualifier.ok || qualifier.tag != DER_SEQUENCE) return false
         val id = derItem(der, qualifier.start, qualifier.end)
-        if (!id.ok || id.tag != DER_OID || x509OidText(der, id) == "") return false
+        if (!id.ok || id.tag != DER_OID || derOidText(der, id) == "") return false
         if (id.end != qualifier.end) {
             val value = derItem(der, id.end, qualifier.end)
-            if (!value.ok || value.end != qualifier.end || !x509ValidAny(der, value, 0)) return false
+            if (!value.ok || value.end != qualifier.end || !derValidAny(der, value, 0)) return false
         }
         at = qualifier.end
     }
@@ -583,10 +441,10 @@ private fun x509ValidDistributionPoint(der: string, item: DerItem): bool {
             if (name.tag == 160) {
                 if (!x509ValidGeneralNames(der, name.start, name.end)) return false
             } else if (name.tag == 161) {
-                if (name.start == name.end || !x509ValidAny(der, DerItem(49, name.start, name.end, true), 0)) return false
+                if (name.start == name.end || !derValidAny(der, DerItem(49, name.start, name.end, true), 0)) return false
             } else return false
         } else if (part.tag == 129) {
-            if (!x509ValidAny(der, DerItem(DER_BIT_STRING, part.start, part.end, true), 0)) return false
+            if (!derValidAny(der, DerItem(DER_BIT_STRING, part.start, part.end, true), 0)) return false
         } else if (part.tag == 162) {
             if (!x509ValidGeneralNames(der, part.start, part.end)) return false
         } else return false
@@ -605,7 +463,7 @@ private fun x509ValidPolicyConstraints(der: string, body: DerItem): bool {
         val number = part.tag & 31
         if (!part.ok || (part.tag != 128 && part.tag != 129) || number <= last) return false
         last = number
-        if (!x509ValidAny(der, DerItem(DER_INTEGER, part.start, part.end, true), 0) || int(der[part.start]) >= 128) return false
+        if (!derValidAny(der, DerItem(DER_INTEGER, part.start, part.end, true), 0) || int(der[part.start]) >= 128) return false
         at = part.end
     }
     true
@@ -626,8 +484,8 @@ private fun x509ParseGeneralName(der: string, at: int, limit: int, constraint: b
     if (!known) return none
     // The choices that carry structure are decoded too (a decoder of GeneralNames does).
     if (item.tag == 160 && !x509ValidOtherName(der, item)) return none
-    if (item.tag == 136 && x509OidText(der, DerItem(DER_OID, item.start, item.end, true)) == "") return none
-    if (item.tag == 163 && !x509ValidAny(der, item, 0)) return none
+    if (item.tag == 136 && derOidText(der, DerItem(DER_OID, item.start, item.end, true)) == "") return none
+    if (item.tag == 163 && !derValidAny(der, item, 0)) return none
     if (item.tag == 165 && !x509ValidEdiParty(der, item)) return none
     if (item.tag == 130 || item.tag == 129 || item.tag == 134) {
         // dNSName, rfc822Name, URI: IA5String, ASCII with no control characters.
@@ -685,7 +543,7 @@ fun x509ParseDer(der: string): X509Certificate {
     val tbsItem = derItem(der, outer.start, outer.end)
     if (!tbsItem.ok || tbsItem.tag != DER_SEQUENCE) return x509Failed("not a certificate: bad tbsCertificate")
     val outerAlgorithm = derItem(der, tbsItem.end, outer.end)
-    if (!x509ValidAlgorithm(der, outerAlgorithm)) return x509Failed("not a certificate: bad signatureAlgorithm")
+    if (!derValidAlgorithm(der, outerAlgorithm)) return x509Failed("not a certificate: bad signatureAlgorithm")
     val signatureItem = derItem(der, outerAlgorithm.end, outer.end)
     if (!signatureItem.ok || signatureItem.tag != DER_BIT_STRING || signatureItem.end != outer.end ||
         signatureItem.end - signatureItem.start < 1 || int(der[signatureItem.start]) != 0) {
@@ -712,7 +570,7 @@ fun x509ParseDer(der: string): X509Certificate {
         return x509Failed("bad serial number")
     }
     val innerAlgorithm = derItem(der, serialItem.end, tbsItem.end)
-    if (!x509ValidAlgorithm(der, innerAlgorithm)) return x509Failed("bad signature algorithm")
+    if (!derValidAlgorithm(der, innerAlgorithm)) return x509Failed("bad signature algorithm")
     if (der.slice(innerAlgorithm.start - x509HeaderSize(innerAlgorithm), innerAlgorithm.end) !=
         der.slice(outerAlgorithm.start - x509HeaderSize(outerAlgorithm), outerAlgorithm.end) &&
         (x509AlgorithmOid(der, innerAlgorithm) != x509AlgorithmOid(der, outerAlgorithm) ||
@@ -743,7 +601,7 @@ fun x509ParseDer(der: string): X509Certificate {
         return x509Failed("bad subjectPublicKeyInfo")
     }
     val keyOid = x509AlgorithmOid(der, keyAlgorithm)
-    if (keyOid == "" || !x509ValidAlgorithm(der, keyAlgorithm)) return x509Failed("bad public key algorithm")
+    if (keyOid == "" || !derValidAlgorithm(der, keyAlgorithm)) return x509Failed("bad public key algorithm")
     val spki = der.slice(spkiItem.start - x509HeaderSize(spkiItem), spkiItem.end)
     at = spkiItem.end
     // Unique IDs (v2 and v3) then extensions (v3).
@@ -783,7 +641,7 @@ fun x509ParseDer(der: string): X509Certificate {
             if (!extension.ok || extension.tag != DER_SEQUENCE) return x509Failed("bad extension")
             position = extension.end
             val oidItem = derItem(der, extension.start, extension.end)
-            val oid = x509OidText(der, oidItem)
+            val oid = derOidText(der, oidItem)
             if (oid == "") return x509Failed("bad extension identifier")
             for (s in seen) if (s == oid) return x509Failed("extension $oid appears twice")
             seen.append(oid)
@@ -836,7 +694,7 @@ fun x509ParseDer(der: string): X509Certificate {
                 var o = body.start
                 while (o < body.end) {
                     val purpose = derItem(der, o, body.end)
-                    val text = x509OidText(der, purpose)
+                    val text = derOidText(der, purpose)
                     if (text == "") return x509Failed("bad extendedKeyUsage")
                     eku.append(text)
                     o = purpose.end
@@ -898,9 +756,9 @@ fun x509ParseDer(der: string): X509Certificate {
             } else if (oid == "2.5.29.36") {
                 if (!x509ValidPolicyConstraints(der, body) || body.end != valueItem.end) return x509Failed("bad policyConstraints")
             } else if (oid == "2.5.29.54") {
-                if (!body.ok || body.tag != DER_INTEGER || body.end != valueItem.end || !x509ValidAny(der, body, 0) || int(der[body.start]) >= 128) return x509Failed("bad inhibitAnyPolicy")
+                if (!body.ok || body.tag != DER_INTEGER || body.end != valueItem.end || !derValidAny(der, body, 0) || int(der[body.start]) >= 128) return x509Failed("bad inhibitAnyPolicy")
             } else if (oid == "2.16.840.1.113730.1.1") {
-                if (!body.ok || body.tag != DER_BIT_STRING || body.end != valueItem.end || !x509ValidAny(der, body, 0)) return x509Failed("bad nsCertType")
+                if (!body.ok || body.tag != DER_BIT_STRING || body.end != valueItem.end || !derValidAny(der, body, 0)) return x509Failed("bad nsCertType")
             } else if (critical && !x509KnownIgnorable(oid) && unknownCritical == "") {
                 unknownCritical = oid
             }
@@ -1009,7 +867,7 @@ private val X509_CURVE_P384 = "x\x06\x05\x2b\x81\x04\x00\x22"
 private fun x509PssHash(der: string, item: DerItem): int {
     if (!item.ok || item.tag != DER_SEQUENCE) return 0
     val oid = derItem(der, item.start, item.end)
-    val text = x509OidText(der, oid)
+    val text = derOidText(der, oid)
     if (oid.end != item.end) {
         val parameters = derItem(der, oid.end, item.end)
         if (!parameters.ok || parameters.tag != 5 || parameters.start != parameters.end || parameters.end != item.end) return 0
@@ -1040,7 +898,7 @@ private fun x509CheckPss(parameters: string, tbs: string, signature: string, iss
     if (item.ok && item.tag == 161) {
         val algorithm = derItem(der, item.start, item.end)
         val oid = derItem(der, algorithm.start, algorithm.end)
-        if (!algorithm.ok || x509OidText(der, oid) != "1.2.840.113549.1.1.8") return bad
+        if (!algorithm.ok || derOidText(der, oid) != "1.2.840.113549.1.1.8") return bad
         mask = x509PssHash(der, derItem(der, oid.end, algorithm.end))
         at = item.end
         item = derItem(der, at, outer.end)
