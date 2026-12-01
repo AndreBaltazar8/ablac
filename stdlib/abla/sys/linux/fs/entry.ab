@@ -387,8 +387,14 @@ trusted fun Path.appendText(contents: string): bool {
 }
 
 // The name of one write's temporary beside `text`: `.tmp.`, the process id, then a random number, so writes from several threads of one
-// process never share a temporary (the process id stays first for the clean-up of stopped builds' temporaries).
-private fun linuxTemporaryName(text: string): string = "$text.tmp.${linuxProcessId()}.${linuxRandomInteger(281474976710656)}"
+// process never share a temporary (the process id stays first for the clean-up of stopped builds' temporaries). The suffix is at most 32
+// bytes, so a file name over 223 bytes is cut to 223 for its temporary, which then fits a directory entry (255 bytes).
+private fun linuxTemporaryName(text: string): string {
+    var slash = text.size - 1
+    while (slash >= 0 && text[slash] != 47 && !(pathHostIsWindows() && text[slash] == 92)) slash = slash - 1
+    val stem = if (text.size - (slash + 1) > 223) text.slice(0, slash + 1 + 223) else text
+    "$stem.tmp.${linuxProcessId()}.${linuxRandomInteger(281474976710656)}"
+}
 
 // New files use mode (default 0o666), filtered by umask. A replacement
 // inherits the existing mode on its empty temporary FD before any write.
@@ -917,7 +923,10 @@ private trusted fun linuxTreeCopy(source: Path, destination: Path, followLinks: 
  *  the directory above it without following a link, so a directory swapped
  *  for a link while the removal runs is never entered. The removal stays on
  *  the path's own filesystem: a directory that is a mount point is left with
- *  what it holds (and the answer is false). One descriptor is held per
+ *  what it holds (and the answer is false). On Linux a directory whose mount
+ *  cannot be told (neither statx nor name_to_handle_at gives its mount id) is
+ *  refused, so a bind mount inside it is never crossed; macOS and Windows,
+ *  which have no bind mounts, tell a mount point by its device. One descriptor is held per
  *  directory level, so a tree deeper than the open-file limit is left (false).
  *  Refused, removing nothing (false): the root, a path whose last part is
  *  `.` or `..`, and a system without the directory-relative calls (WASI). */
@@ -949,21 +958,41 @@ private trusted fun linuxTreeRemove(target: Path): bool {
     status.close()
     var gone = looked == -2
     if (looked == 0) {
-        linuxTreeRemoveEntry(parent, name, named.device, linuxTreeMount(parent, name, 256))
+        val mount = linuxTreeMount(parent, name, 256)
+        // A directory whose mount cannot be told on Linux (a bind mount inside would not be seen) is refused, nothing removed.
+        if (named.kind == 2 && mount < 0 && !ablaHostIsMacOS() && !pathHostIsWindows()) {
+            linuxTreeClose(parent)
+            return false
+        }
+        linuxTreeRemoveEntry(parent, name, named.device, mount)
         gone = linuxTreeLook(parent, name) == -2
     }
     linuxTreeClose(parent)
     gone
 }
 
-// The mount id of `name` in `directory` (statx's STATX_MNT_ID; `flags` AT_SYMLINK_NOFOLLOW, or AT_EMPTY_PATH with "" for the descriptor itself),
-// or -1 where statx or that field is unknown: then the device alone tells a mount point, which misses a bind mount of the same filesystem.
+// The mount id of `name` in `directory` (`flags` AT_SYMLINK_NOFOLLOW, or AT_EMPTY_PATH with "" for the descriptor itself, no link followed either way):
+// statx's STATX_MNT_ID (Linux 5.8), else on Linux name_to_handle_at's mount id (2.6.39; a filesystem without file handles has none), else -1.
+// Without it only the device tells a mount point, which misses a bind mount of the same filesystem: removeTree refuses a directory then on
+// Linux, while macOS and Windows have no bind mounts and keep the device check.
 private trusted fun linuxTreeMount(directory: int, name: string, flags: int): int {
     val status = nativeByteBuffer(256)
     val measured = linuxSyscall5(332, directory, nativeCStringAddress(name), flags, 4096, nativePointerAddress(status.address))
     var mount = -1
     if (measured == 0 && (linuxLoadU32(status, 0) & 4096) != 0) mount = status.loadI64(144)
     status.close()
+    if (mount < 0 && !ablaHostIsMacOS() && !pathHostIsWindows()) {
+        // struct file_handle with room for MAX_HANDLE_SZ (128) bytes, and the int the mount id is written to.
+        val handle = nativeByteBuffer(136)
+        handle.storeI64(0, 128)
+        val identity = nativeByteBuffer(8)
+        identity.storeI64(0, -1)
+        val named = linuxSyscall5(303, directory, nativeCStringAddress(name), nativePointerAddress(handle.address),
+            nativePointerAddress(identity.address), if (name == "") 4096 else 0)
+        if (named == 0 || named == -75) mount = linuxLoadU32(identity, 0)
+        handle.close()
+        identity.close()
+    }
     mount
 }
 

@@ -53,6 +53,14 @@ if command -v strace > /dev/null && strace -o /dev/null true 2>/dev/null; then
     [[ $single == 'single: false' ]] || fail "fstatat ENOSYS: $single"
     [[ -f $work/victim/sub/v.txt ]] || fail "fstatat ENOSYS: something was removed"
     extra="$extra, ENOSYS refused"
+    # statx failing ENOSYS: the mount id comes from name_to_handle_at instead, and the tree is removed.
+    single=$(cd "$work" && timeout 60 strace -f -o /dev/null -e trace=statx -e inject=statx:error=ENOSYS "$out/program" single 2>&1) || single="failed: $single"
+    [[ $single == 'single: true' && ! -e $work/victim ]] || fail "statx ENOSYS: $single"
+    # Neither statx nor name_to_handle_at: no mount id, so the directory is refused, nothing removed (Linux).
+    mkdir -p "$work/victim/sub"; printf 'v' > "$work/victim/sub/v.txt"
+    single=$(cd "$work" && timeout 60 strace -f -o /dev/null -e trace=statx,name_to_handle_at -e inject=statx,name_to_handle_at:error=ENOSYS "$out/program" single 2>&1) || single="failed: $single"
+    [[ $single == 'single: false' && -f $work/victim/sub/v.txt ]] || fail "no mount id: $single"
+    extra="$extra, statx fallback and no-mount-id refusal"
 else
     extra="$extra, ENOSYS skipped (no strace)"
 fi
