@@ -1,0 +1,60 @@
+// abla/http/h2/hpack's tables (the Huffman tree and the table that decodes four bits at a time, the static table's fields,
+// and its entries by name) are globals made when the program starts, so they outlive a region: the first decode and encode
+// run inside `region { }`, other regions then reuse that memory, and a decode and an encode after them still give the
+// right fields. (While the tables were globals filled at the first use, a call into hpack inside a region was refused,
+// region.call-retention.)
+import "abla/io"
+import "abla/crypto"
+import "abla/http/h2/hpack"
+
+// RFC 7541 C.4.1: a request with Huffman-coded strings, decoded through the static table's fields and the nibble table.
+val request = "828684418cf1e3c2e5f23a6ba0ab90f4ff"
+
+fun fields(block: HpackBlock): string {
+    if (!block.ok) return "error ${block.error}"
+    var text = ""
+    for (field in block.fields) text = "$text${field.name}=${field.value};"
+    text
+}
+
+// The encoder looks names up in the static table's entries by name, and Huffman-codes values that get shorter.
+fun roundTrip(): string {
+    var encoder = hpackEncoderNew(0)
+    var decoder = hpackDecoderNew(4096, 65536, 16384, 256)
+    val sent = encoder.encode([HpackField(":method", "POST", false), HpackField("accept-encoding", "gzip, deflate", false),
+        HpackField("x-region", "outlives-it", false)])
+    fields(decoder.decode(sent))
+}
+
+fun firstUse(): int {
+    var decoder = hpackDecoderNew(4096, 65536, 16384, 256)
+    val decoded = fields(decoder.decode(hexDecode(request)))
+    val again = roundTrip()
+    decoded.size * 1000 + again.size
+}
+
+// Allocates a few thousand small strings and arrays: inside a region, it reuses whatever memory an earlier region freed.
+fun churn(): int {
+    var total = 0
+    var round = 0
+    while (round < 2000) {
+        val junk = ["x" + "$round", "y" + "$round", "z" + "$round"]
+        val numbers = [round, round + 1, round + 2, round + 3]
+        total = total + junk.size + numbers.size
+        round = round + 1
+    }
+    total
+}
+
+fun main {
+    val first = region { firstUse() }
+    val churned = region { churn() } + region { churn() }
+    var decoder = hpackDecoderNew(4096, 65536, 16384, 256)
+    println("first: $first after $churned")
+    println("decode: ${fields(decoder.decode(hexDecode(request)))}")
+    println("round trip: ${roundTrip()}")
+}
+// output:
+// first: 60064 after 28000
+// decode: :method=GET;:scheme=http;:path=/;:authority=www.example.com;
+// round trip: :method=POST;accept-encoding=gzip, deflate;x-region=outlives-it;
