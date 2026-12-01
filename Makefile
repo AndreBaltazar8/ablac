@@ -263,6 +263,7 @@ test-serial: ablac
 	tools/test-build-killed.sh $(COMPILER)
 	tools/test-build-concurrent.sh $(COMPILER)
 	tools/test-build-concurrent-cached.sh $(COMPILER)
+	tools/test-build-same-bytes.sh $(COMPILER)
 	tools/test-value-slot-addresses.sh $(COMPILER)
 	tools/test-build-same-process.sh $(COMPILER)
 	tools/test-float-interpolation.sh $(COMPILER)
