@@ -43,34 +43,52 @@ pids+=("$!")
 pids+=("$!")
 "$programs/peer" server $((base + 2)) "$cert" "$key" hold "${go_auth[@]}" > "$out/go.log" 2>&1 &
 pids+=("$!")
+# Node.js (tools/tls-diff/peer.mjs) is a fourth server when node is on the PATH (CFLIGHT_NODE=0 leaves it out).
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+indices=(0 1 2)
+servers=3
+if [[ ${CFLIGHT_NODE:-1} != 0 ]] && command -v node > /dev/null; then
+    indices=(0 1 2 3)
+    servers=4
+    node "$here/peer.mjs" server $((base + 3)) "$cert" "$key" hold "${go_auth[@]}" > "$out/node.log" 2>&1 &
+    pids+=("$!")
+fi
 for ((w = 0; w < 100; w++)); do
-    grep -q listening "$out/ours.log" 2> /dev/null && grep -q listening "$out/go.log" 2> /dev/null && break
+    grep -q listening "$out/ours.log" 2> /dev/null && grep -q listening "$out/go.log" 2> /dev/null && { ((servers == 3)) || grep -q listening "$out/node.log" 2> /dev/null; } && break
     sleep 0.1
 done
 sleep 1
-for index in 0 1 2; do
+for index in "${indices[@]}"; do
     "$programs/$client_program" $((base + index)) "$seed" "$count" "${client_auth[@]}" > "$out/cf-$index.out" 2>&1 &
     pids+=("$!")
 done
-wait "${pids[@]:3}" || true
-for index in 0 1 2; do
+wait "${pids[@]:servers}" || true
+for index in "${indices[@]}"; do
     served=$(grep -c '^CASE' "$out/cf-$index.out" || true)
     [[ $served -eq $count ]] || echo "cflight: the client for port $((base + index)) printed $served of $count cases" >&2
 done
+node_column=()
+((servers == 4)) && { grep "^CASE" "$out/cf-3.out" | sort -k2,2n | awk "{print \$NF}" > "$out/node-column.txt"; node_column=("$out/node-column.txt"); }
 paste -d' ' <(grep '^CASE' "$out/cf-0.out" | sort -k2,2n) <(grep '^CASE' "$out/cf-1.out" | sort -k2,2n | awk '{print $NF}') \
-    <(grep '^CASE' "$out/cf-2.out" | sort -k2,2n | awk '{print $NF}') | awk '{print $2, $3, $4, $5, $6}' > "$out/cflight.txt"
+    <(grep '^CASE' "$out/cf-2.out" | sort -k2,2n | awk '{print $NF}') "${node_column[@]}" | awk '{print $2, $3, $4, $5, $6, $7}' > "$out/cflight.txt"
 if [[ -n $resume ]]; then
     # Resumption: R = the ServerHello selected the PSK (ticket and binder were taken), anything else is not a resumption. LENIENT here is a forged or damaged
     # resumption that ours accepts and both others do not: read those first.
     awk 'function cls(x) { if (x ~ /^R\//) return "R"; return "n" }
         { o = cls($3); s = cls($4); g = cls($5); key = o "/" s "/" g; n[key]++; if (!(key in first)) first[key] = $0
           if (o == "R" && s == "n" && g == "n") print "LENIENT", $0
-          if (o == "n" && s == "R" && g == "R") print "STRICT", $0 }
-        END { for (k in n) print "COUNT", k, n[k], "e.g.", first[k] }' "$out/cflight.txt" | sort
+          if (o == "n" && s == "R" && g == "R") print "STRICT", $0
+          if (NF >= 6) { v = cls($6); k4 = key "/" v; n4[k4]++; if (!(k4 in first4)) first4[k4] = $0
+            if (o == "R" && v == "n") print "NODE-LENIENT", $0
+            if (o == "n" && v == "R") print "NODE-STRICT", $0 } }
+        END { for (k in n) print "COUNT", k, n[k], "e.g.", first[k]; for (k in n4) print "COUNTN", k, n4[k], "e.g.", first4[k] }' "$out/cflight.txt" | sort
     exit 0
 fi
 awk 'function cls(x) { if (x == "F/ok") return "take"; if (x ~ /^F\/A/ || x ~ /^F\/C/ || x ~ /^A/ || x == "C") return "refuse"; return "other" }
     { o = cls($3); s = cls($4); g = cls($5); key = o "/" s "/" g; n[key]++; if (!(key in first)) first[key] = $0
       if (o == "take" && s == "refuse" && g == "refuse") print "LENIENT", $0
-      if (o == "refuse" && s == "take" && g == "take") print "STRICT", $0 }
-    END { for (k in n) print "COUNT", k, n[k], "e.g.", first[k] }' "$out/cflight.txt" | sort
+      if (o == "refuse" && s == "take" && g == "take") print "STRICT", $0
+      if (NF >= 6) { v = cls($6); k4 = key "/" v; n4[k4]++; if (!(k4 in first4)) first4[k4] = $0
+        if (o == "take" && v == "refuse") print "NODE-LENIENT", $0
+        if (o == "refuse" && v == "take") print "NODE-STRICT", $0 } }
+    END { for (k in n) print "COUNT", k, n[k], "e.g.", first[k]; for (k in n4) print "COUNTN", k, n4[k], "e.g.", first4[k] }' "$out/cflight.txt" | sort

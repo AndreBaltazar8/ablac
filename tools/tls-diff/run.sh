@@ -92,17 +92,20 @@ elif [[ $mode == flight || $mode == flight12 || $mode == cflight || $mode == cfl
     done
     for pid in "${runs[@]}"; do wait "$pid" || true; done
     echo "$mode: ours alone against both others, one change at a time (LENIENT: ours takes what both refuse; STRICT: ours refuses what both take):"
-    { cat "$out"/$mode-*.sum | grep -E '^(LENIENT|STRICT)' || true; } | awk '{ tags = $3; n[$1 " " tags " " $4 " " $5 " " $6]++ } END { for (k in n) print "  " n[k] " " k }' | sort -rn
+    { cat "$out"/$mode-*.sum | grep -E '^(LENIENT|STRICT|NODE-LENIENT|NODE-STRICT)' || true; } | awk '{ tags = $3; n[$1 " " tags " " $4 " " $5 " " $6 " " $7]++ } END { for (k in n) print "  " n[k] " " k }' | sort -rn
     echo "$mode: $(cat "$out"/$mode-*/*.txt | wc -l) cases joined (the lines are in $out/$mode-K/*.txt)"
 else
     build hello-server
     build client
     n=$count
     rm -f "$out"/hs-*.out
+    # Node.js (tools/tls-diff/peer.mjs) is a fourth client when node is on the PATH (SERVERHELLO_NODE=0 leaves it out).
+    have_node=
+    if [[ ${SERVERHELLO_NODE:-1} != 0 ]] && command -v node > /dev/null; then have_node=node; fi
     for k in $(seq 0 $((instances - 1))); do
         port=$((26000 + k * 10)); seed=$((first + k))
-        for who in ours openssl go; do
-            case $who in ours) p=$port ;; openssl) p=$((port + 1)) ;; go) p=$((port + 2)) ;; esac
+        for who in ours openssl go $have_node; do
+            case $who in ours) p=$port ;; openssl) p=$((port + 1)) ;; go) p=$((port + 2)) ;; node) p=$((port + 3)) ;; esac
             "$out/hello-server" $p $seed $n > "$out/hs-$k-$who.out" 2>&1 & pids+=($!)
         done
     done
@@ -112,17 +115,23 @@ else
         port=$((26000 + k * 10))
         ("$out/client" $port $n; "$out/peer" client $((port + 2)) $n) > /dev/null 2>&1 & runs+=($!)
         (for i in $(seq 1 $n); do timeout 1 openssl s_client -connect 127.0.0.1:$((port + 1)) -tls1_3 < /dev/null > /dev/null 2>&1 || true; done) > /dev/null 2>&1 & runs+=($!)
+        if [[ -n $have_node ]]; then node tools/tls-diff/peer.mjs client $((port + 3)) $n > /dev/null 2>&1 & runs+=($!); fi
     done
     for pid in "${runs[@]}"; do wait "$pid" || true; done
     : > "$out/serverhello.txt"
     for k in $(seq 0 $((instances - 1))); do
+        node_column=()
+        if [[ -n $have_node ]]; then grep '^CASE' "$out/hs-$k-node.out" | sort -k2,2n | awk '{print $NF}' > "$out/hs-$k-node.col"; node_column=("$out/hs-$k-node.col"); fi
         paste -d' ' <(grep '^CASE' "$out/hs-$k-ours.out" | sort -k2,2n) <(grep '^CASE' "$out/hs-$k-openssl.out" | sort -k2,2n | awk '{print $NF}') \
-            <(grep '^CASE' "$out/hs-$k-go.out" | sort -k2,2n | awk '{print $NF}') | awk -v k=$k '{print k ":" $2, $3, $4, $5, $6}' >> "$out/serverhello.txt"
+            <(grep '^CASE' "$out/hs-$k-go.out" | sort -k2,2n | awk '{print $NF}') "${node_column[@]}" | awk -v k=$k '{print k ":" $2, $3, $4, $5, $6, $7}' >> "$out/serverhello.txt"
     done
     awk '
     function cls(x) { if (x ~ /^A/ || x == "C") return "rej"; return "ok" }
     { o=cls($3); s=cls($4); g=cls($5); t=o "/" s "/" g; n[t]++; fam=$2; sub(/[+].*/, "", fam)
-      if (s==g && o!=s && $2 !~ /[+]/) c[t " " fam]++ }
+      if (s==g && o!=s && $2 !~ /[+]/) c[t " " fam]++
+      if (NF >= 6) { v=cls($6); n4[t "/" v]++; if (o == "ok" && v == "rej") { nl[fam]++; if (!(fam in nlfirst)) nlfirst[fam] = $0 } } }
     END { print "serverhello: " NR " cases"; for (k in n) print "  ours/openssl/go " k ": " n[k]
-          print "ours alone against both others, one change at a time (rej/ok/ok: stricter, ok/rej/rej: lenient):"; for (k in c) print "  " c[k] " " k }' "$out/serverhello.txt" | sort
+          print "ours alone against both others, one change at a time (rej/ok/ok: stricter, ok/rej/rej: lenient):"; for (k in c) print "  " c[k] " " k
+          for (k in n4) print "  ours/openssl/go/node " k ": " n4[k]
+          print "NODE-LENIENT (ours takes what node refuses), by change:"; for (k in nl) print "  NODE-LENIENT " nl[k] " " k " e.g. " nlfirst[k] }' "$out/serverhello.txt" | sort
 fi
