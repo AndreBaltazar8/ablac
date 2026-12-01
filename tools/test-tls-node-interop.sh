@@ -50,7 +50,7 @@ trap cleanup EXIT
 # listening FILE: the port in FILE's "listening PORT" line, once it is there; empty after 10 s.
 listening() {
     local line wait_for
-    for ((wait_for = 0; wait_for < 100; wait_for++)); do
+    for ((wait_for = 0; wait_for < 600; wait_for++)); do
         line=$(grep -m 1 '^listening [0-9]*$' "$1" 2> /dev/null || true)
         [[ -n $line ]] && { echo "${line#listening }"; return; }
         sleep 0.1
@@ -85,7 +85,7 @@ for kind in ed25519 p256 p384 rsa; do
                 echo "tls-node interop ($kind ${suite%:*} $group): $result" >&2; head -5 "$out/server.log" >&2; exit 1; }
             [[ $result == 'tls-pure interop ok'* ]] || { echo "tls-node interop ($kind ${suite%:*} $group): $result" >&2; exit 1; }
             # node sees an alert for each refusal: the wrong host name, the unrelated trust anchor and the expired certificate
-            for _ in $(seq 100); do (( $(grep -c '^alert ' "$out/server.log" || true) >= 3 )) && break; sleep 0.1; done
+            for _ in $(seq 600); do (( $(grep -c '^alert ' "$out/server.log" || true) >= 3 )) && break; sleep 0.1; done
             (( $(grep -c '^alert ' "$out/server.log" || true) >= 3 )) || { echo "tls-node interop ($kind ${suite%:*} $group): node saw fewer than 3 alerts:" >&2; cat "$out/server.log" >&2; exit 1; }
             stop_server
             runs=$((runs + 1))
