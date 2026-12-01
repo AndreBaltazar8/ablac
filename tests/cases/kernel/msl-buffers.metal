@@ -53,7 +53,7 @@ static inline float abla_k_totalOf(device float* a_x, unsigned long a_x_count, l
         const float v12 = (((unsigned long)(l3) < a_x_count) ? a_x[l3] : 0.0f);
         const float v13 = (l2 + v12);
         l2 = v13;
-        const long v17 = (l3 + 1);
+        const long v17 = ((long)((unsigned long)(l3) + 1UL));
         l3 = v17;
     }
     return l2;

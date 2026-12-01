@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-static inline float abla_k_f32_from_i64(long v) {
+static inline float abla_f32_from_i64(long v) {
     if (v > -9007199254740992L && v < 9007199254740992L) return (float)v;
     return (float)((v >> 11) | ((v & 2047L) != 0 ? 1L : 0L)) * 2048.0f;
 }
@@ -81,7 +81,7 @@ kernel void pairs(constant pairs_args& args [[buffer(0)]], uint abla_gtid [[thre
     l3 = ((long)abla_gtid);
     const long v6 = (((unsigned long)(l3) < args.h_count) ? (long)(args.h[l3]) : 0L);
     const long v9 = (((unsigned long)(l3) < args.b_count) ? (long)(args.b[l3]) : 0L);
-    const long v10 = (v6 + v9);
+    const long v10 = ((long)((int)(v6) + (int)(v9)));
     if (((unsigned long)(l3) < args.out_count)) args.out[l3] = ((uint)(v10));
     return;
 }
@@ -100,7 +100,7 @@ kernel void pick(constant pick_args& args [[buffer(0)]], uint abla_gtid [[thread
 kernel void plane(constant plane_args& args [[buffer(0)]], uint3 abla_tgid [[threadgroup_position_in_grid]]) {
     long l1 = 0;
     l1 = ((long)abla_tgid.y);
-    if (((unsigned long)(l1) < args.out_count)) args.out[l1] = abla_k_f32_from_i64(l1);
+    if (((unsigned long)(l1) < args.out_count)) args.out[l1] = abla_f32_from_i64(l1);
     return;
 }
 

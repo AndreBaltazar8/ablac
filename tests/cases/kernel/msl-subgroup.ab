@@ -1,0 +1,51 @@
+// kernelMsl(): the subgroup ids and operations (Metal slice 1, #1233): lane and size, sum and max, the four shuffles of
+// an f32 and of an int (its two 32-bit halves) at literal distances (Metal's own simd_shuffle_xor/up/down) and at a
+// parameter's (a lane picked per thread, keeping its own value where CUDA's would), votes, a ballot's lowest lane and the
+// subgroup barrier.
+import "abla/kernel"
+import "abla/io"
+
+@kernel
+fun reduce(x: KernelF32Buffer, out: KernelF32Buffer, lanes: KernelU32Buffer) {
+    val i = kernelGlobalId()
+    val v = x.load(i)
+    val total = kernelSubgroupSum(v)
+    val largest = kernelSubgroupMax(v)
+    val lane = kernelSubgroupLane()
+    if (lane == 0) out.store(i / kernelSubgroupSize(), total + largest)
+    lanes.store(i, lane)
+}
+
+@kernel
+fun shuffles(x: KernelF32Buffer, words: KernelU32Buffer, out: KernelF32Buffer,
+    wide: KernelU32Buffer, d: int) {
+    val i = kernelGlobalId()
+    val v = x.load(i)
+    val w = words.load(i) | (i << 40)
+    val near = kernelSubgroupShuffle(v, 3) + kernelSubgroupShuffleXor(v,
+        16) + kernelSubgroupShuffleUp(v, 1) +
+        kernelSubgroupShuffleDown(v, 2)
+    val far = kernelSubgroupShuffle(v, d) + kernelSubgroupShuffleXor(v,
+        d) + kernelSubgroupShuffleUp(v, d) +
+        kernelSubgroupShuffleDown(v, d)
+    out.store(i, near + far)
+    val mixed = kernelSubgroupShuffleInt(w, 0) ^ kernelSubgroupShuffleXorInt(w,
+        1) ^ kernelSubgroupShuffleUpInt(w, d) ^
+        kernelSubgroupShuffleDownInt(w, 4)
+    wide.store(i, mixed >> 40)
+}
+
+@kernel
+fun votes(x: KernelF32Buffer, out: KernelU32Buffer) {
+    val i = kernelGlobalId()
+    val positive = x.load(i) > f32(0.0)
+    val mask = kernelSubgroupBallot(positive)
+    val first = kernelCountTrailingZeros(mask)
+    kernelSubgroupBarrier()
+    if (kernelSubgroupAny(positive) && !kernelSubgroupAll(positive)) out.store(i,
+        first) else out.store(i, mask)
+}
+
+fun main {
+    print(kernelMsl())
+}

@@ -1,0 +1,35 @@
+// kernelMsl(): relaxed atomic adds (Metal slice 1, #1233) on u32 and f32 elements of device and of threadgroup memory,
+// bounds-checked as loads are (outside, nothing is added and the result is 0): atomic_uint and atomic_float in device
+// memory, atomic_uint in threadgroup memory, and a compare-and-swap loop for a threadgroup float (Metal adds floats
+// atomically in threadgroup memory only from Metal 4.1).
+import "abla/kernel"
+import "abla/io"
+
+@kernel
+fun histogram(values: KernelU32Buffer, x: KernelF32Buffer, bins: KernelU32Buffer,
+    sums: KernelF32Buffer, n: int) {
+    val counts = kernelSharedU32(16)
+    val totals = kernelSharedF32(16)
+    val i = kernelGlobalId()
+    val t = kernelLocalId()
+    if (t < 16) {
+        counts.store(t, 0)
+        totals.store(t, f32(0.0))
+    }
+    kernelBarrier()
+    if (i < n) {
+        val bin = values.load(i) & 15
+        val before = counts.atomicAdd(bin, 1)
+        val sum = totals.atomicAdd(bin, x.load(i))
+        if (before > 1000 || sum < f32(0.0)) bins.store(16, before)
+    }
+    kernelBarrier()
+    if (t < 16) {
+        bins.atomicAdd(t, counts.load(t))
+        sums.atomicAdd(t, totals.load(t))
+    }
+}
+
+fun main {
+    print(kernelMsl())
+}

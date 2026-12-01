@@ -1,19 +1,19 @@
 #include <metal_stdlib>
 using namespace metal;
 
-static inline float abla_k_f32_from_i64(long v) {
+static inline float abla_f32_from_i64(long v) {
     if (v > -9007199254740992L && v < 9007199254740992L) return (float)v;
     return (float)((v >> 11) | ((v & 2047L) != 0 ? 1L : 0L)) * 2048.0f;
 }
 
-static inline int abla_k_sat_i32(float x) {
+static inline int abla_sat_i32(float x) {
     if (x != x) return 0;
     if (x >= 2147483648.0f) return 2147483647;
     if (x < -2147483648.0f) return (-2147483647 - 1);
     return (int)x;
 }
 
-static inline uint abla_k_sat_u32(float x) {
+static inline uint abla_sat_u32(float x) {
     if (x != x) return 0u;
     if (x >= 4294967296.0f) return 4294967295u;
     if (x <= 0.0f) return 0u;
@@ -69,11 +69,11 @@ static inline float abla_k_f32FromBits(uint a_value) {
 }
 
 static inline int abla_k_f32ToI32(float a_value) {
-    return abla_k_sat_i32(a_value);
+    return abla_sat_i32(a_value);
 }
 
 static inline uint abla_k_f32ToU32(float a_value) {
-    return abla_k_sat_u32(a_value);
+    return abla_sat_u32(a_value);
 }
 
 static inline float abla_k_f32FromU32(uint a_value) {
@@ -85,7 +85,7 @@ kernel void divide(constant divide_args& args [[buffer(0)]], uint abla_gtid [[th
     l3 = ((long)abla_gtid);
     const long v6 = ((args.b) == 0 ? 0 : ((args.b) == -1 ? ((long)(0UL - (unsigned long)(args.a))) : (args.a) / (args.b)));
     const long v9 = ((args.b) == 0 ? 0 : ((args.b) == -1 ? 0 : (args.a) % (args.b)));
-    const long v10 = (v6 + v9);
+    const long v10 = ((long)((unsigned long)(v6) + (unsigned long)(v9)));
     if (((unsigned long)(l3) < args.out_count)) args.out[l3] = ((uint)(v10));
     return;
 }
@@ -95,9 +95,9 @@ kernel void shifts(constant shifts_args& args [[buffer(0)]], uint abla_gtid [[th
     l3 = ((long)abla_gtid);
     const long v6 = (((args.k) < 0 || (args.k) >= 64) ? 0 : (long)((((unsigned long)(args.v))) << (args.k)));
     const long v9 = (((args.k) < 0 || (args.k) >= 64) ? 0 : (args.v) >> (args.k));
-    const long v10 = (v6 + v9);
+    const long v10 = ((long)((unsigned long)(v6) + (unsigned long)(v9)));
     const long v13 = (((args.k) < 0 || (args.k) >= 64) ? 0 : (((unsigned long)(args.v))) >> (args.k));
-    const long v14 = (v10 + v13);
+    const long v14 = ((long)((unsigned long)(v10) + (unsigned long)(v13)));
     if (((unsigned long)(l3) < args.out_count)) args.out[l3] = ((uint)(v14));
     return;
 }
@@ -144,7 +144,7 @@ kernel void logic(constant logic_args& args [[buffer(0)]], uint abla_gtid [[thre
     l7 = l6;
     const long v21 = ((long)(0UL - (unsigned long)(args.a)));
     const long v23 = (~(args.b));
-    const long v24 = (v21 + v23);
+    const long v24 = ((long)((unsigned long)(v21) + (unsigned long)(v23)));
     l8 = v24;
     l10 = false;
     if (l5) {
@@ -193,7 +193,7 @@ kernel void conversions(constant conversions_args& args [[buffer(0)]], uint abla
     int l7 = 0;
     uint l8 = 0;
     l4 = ((long)abla_gtid);
-    l5 = abla_k_f32_from_i64(args.v);
+    l5 = abla_f32_from_i64(args.v);
     const long v7 = (((unsigned long)(l4) < args.bits_count) ? (long)(args.bits[l4]) : 0L);
     const float v9 = abla_k_f32FromBits(((uint)(v7)));
     l6 = v9;
@@ -202,7 +202,7 @@ kernel void conversions(constant conversions_args& args [[buffer(0)]], uint abla
     const uint v15 = abla_k_f32ToU32(args.x);
     l8 = v15;
     const float v22 = (l5 + l6);
-    const float v27 = (v22 + abla_k_f32_from_i64(((long)(l7))));
+    const float v27 = (v22 + abla_f32_from_i64(((long)(l7))));
     const float v30 = abla_k_f32FromU32(l8);
     const float v31 = (v27 + v30);
     if (((unsigned long)(l4) < args.out_count)) args.out[l4] = v31;

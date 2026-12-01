@@ -1,0 +1,36 @@
+// kernelMsl(): integer arithmetic that wraps as on the CPU and in CUDA (Metal slice 1, #1233). A signed +, - or * whose
+// operands' ranges do not prove it in range is done in the unsigned type (a signed overflow is undefined in Metal, as
+// in C++); one the ranges keep in 32 bits (a thread's local id, a lane) is done in 32 bits; one that cannot overflow
+// stays a plain operation. hashOf's FNV-1a of i64 words overflows on almost every step: tools/test-kernels.sh runs the
+// emitted abla_k_hashOf on the host and checks it against this program's own result.
+import "abla/kernel"
+import "abla/io"
+
+/** FNV-1a (64-bit, wrapping) of the words seed, seed + 1, ..., seed + count - 1. */
+fun hashOf(seed: int, count: int): int {
+    var hash = -3750763034362895579
+    var k = 0
+    while (k < count) {
+        hash = (hash ^ (seed + k)) * 1099511628211
+        k = k + 1
+    }
+    hash
+}
+
+/** A 32-bit multiply that overflows (i32 wraps too). */
+fun mix32(a: i32, b: i32): i32 = a * b + i32(7)
+
+@kernel
+fun hashes(out: KernelU32Buffer, n: int, seed: int) {
+    val i = kernelGlobalId()
+    val local = kernelLocalId()
+    val lane = kernelSubgroupLane()
+    val slot = local * 4 + lane - 1
+    val product = i * 3
+    if (i < n) out.store(slot, hashOf(seed + i, 8) + product + int(mix32(i32(seed), i32(i))))
+}
+
+fun main {
+    println("// hashOf(5, 8) = ${hashOf(5, 8)}")
+    print(kernelMsl())
+}

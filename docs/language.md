@@ -3763,11 +3763,42 @@ argument struct at `[[buffer(0)]]`: fields in source order, a buffer as a
 `KernelBuffers<B, N>` as N of those pairs, an `int` or `u64` as 8 bytes, a
 `u32`, `i32` or `f32` as 4, with natural alignment. The ids arrive as Metal's
 `[[thread_position_in_grid]]`, `[[thread_position_in_threadgroup]]`,
-`[[threadgroup_position_in_grid]]` and `[[threads_per_threadgroup]]`
-attributes, `@launchBounds` becomes
-`[[max_total_threads_per_threadgroup(N)]]`, and the text ends with the same
-`// abla-kernel` and `// abla-kernel-bounds` manifest lines as the PTX.
-Control flow is structured (Metal has no `goto`): loops are `while (true)`
+`[[threadgroup_position_in_grid]]`, `[[threads_per_threadgroup]]`,
+`[[thread_index_in_simdgroup]]` and `[[threads_per_simdgroup]]` attributes,
+`@launchBounds` becomes `[[max_total_threads_per_threadgroup(N)]]`, and the
+text ends with the same `// abla-kernel` and `// abla-kernel-bounds` manifest
+lines as the PTX. The subgroup operations are Metal's own `simd_sum`,
+`simd_max`, `simd_shuffle`/`simd_shuffle_xor`/`simd_shuffle_up`/
+`simd_shuffle_down` (a distance that is not a literal picks the lane at run
+time, keeping a lane's own value where CUDA's would), `simd_ballot`,
+`simd_any`, `simd_all` and `simdgroup_barrier`, an `Int` shuffle moving its
+two 32-bit halves separately. `kernelSharedF32`/`kernelSharedU32` are
+`threadgroup` arrays at the top of the kernel (declared in each kernel that
+reaches them and passed down to the helpers that use them: Metal has
+threadgroup variables only in a kernel's own scope); the dynamic block is a
+`threadgroup uchar* [[threadgroup(0)]]` parameter with its byte count at
+`[[buffer(1)]]`. `kernelBarrier()` is
+`threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)`,
+`kernelFence()` a device-scope fence; the atomic adds are
+`atomic_fetch_add_explicit(..., memory_order_relaxed)` on `device` or
+`threadgroup` `atomic_uint` and on `device atomic_float` (a threadgroup
+float add is a compare-and-swap loop, Metal adding floats atomically in
+threadgroup memory only from Metal 4.1). The vector, narrow and aligned
+loads and stores are packed `float4`/`uint4`/`uint2` accesses or byte-by-byte
+little-endian reads, bounds-checked as the scalar loads are. The
+half-precision and FP8 conversions, `kernelDp4a` and `kernelBytePerm` are
+small integer helpers giving the CPU backend's bits (bf16 by shifts; no MSL
+`bfloat`); `kernelF16x2Fma` is Metal's own `fma` on `half2`.
+`kernelExp`/`kernelTanh`/`kernelSigmoid`/`kernelRsqrt`/`kernelSqrt` are
+Metal's `precise::` forms and `kernelFma` is `fma`, within a few ulp of
+CUDA's rather than its bits. Signed `+`, `-` and `*` wrap as on the CPU and
+in CUDA (computed in the unsigned type where overflow is not proven away,
+signed overflow being undefined in Metal) and narrow to 32 bits where the
+compiler proves operands and result fit. A `KernelArray` is a `thread` array
+and `@unroll` a `#pragma unroll`. A helper called with both device and
+threadgroup memory is emitted once per address-space combination of its
+buffer parameters (Metal pointers carry their address space). Control flow
+is structured (Metal has no `goto`): loops are `while (true)`
 with `break` and `continue`, and a labelled `break@` or `continue@` across
 loop levels sets a flag the loops it leaves test as they end. What the Metal
 lowering does not have is refused when the program is built, only for a
@@ -3778,7 +3809,8 @@ program that calls `kernelMsl()`:
 | `kernel.metal-unsupported:irreducible-cfg` | a loop entered other than through its header |
 | `kernel.metal-unsupported:f64` | an f64 value, which Metal does not have |
 | `kernel.metal-unsupported:name` | a kernel named after a C++ or Metal keyword (`device`, `kernel`, `unsigned`, ...) |
-| `kernel.metal-unsupported:<feature>` | a builtin the Metal lowering does not have yet (`subgroup`, `threadgroup-memory`, `barrier`, `fence`, `atomic`, `vector`, `wide-access`, `unchecked-access`, `is-aligned`, `kernel-array`, `math`, `half`, `dp4a`, `byte-perm`, `mma-sync`, `ctz`): the kernel still builds for CUDA with `kernelPtx()` |
+| `kernel.metal-unsupported:mma-sync` | `kernelMmaF16`/`kernelMmaBf16`/`kernelMmaS8`: PTX's mma.sync fragment layouts, which Metal's simdgroup matrices do not share |
+| `kernel.metal-unsupported:<feature>` | anything else the Metal lowering cannot express: the kernel still builds for CUDA with `kernelPtx()` |
 
 A `@kernel` entry may declare `@launchBounds(threads)` or
 `@launchBounds(threads, minGroups)` (CUDA's `__launch_bounds__`): the most

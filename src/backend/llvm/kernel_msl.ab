@@ -1,11 +1,15 @@
 // The Metal lowering of @kernel functions (#1233, docs/design/gpu-kernels.md): the same lowered IR kernel.ab turns into
 // PTX for CUDA, emitted as Metal Shading Language for abla/kernel's kernelMsl(). A kernel's parameters travel in one
 // `constant <name>_args&` struct at [[buffer(0)]]: a buffer is a (device pointer, element count) pair, a KernelBuffers
-// group N of them, a scalar its natural Metal type (int/u64 8-byte, u32/i32/f32 4-byte). Control flow is structured
-// (kernel_structure.ab): no goto, and a CFG that will not structure is refused. What Metal has no place for (f64,
-// SIMD-group operations, threadgroup memory, barriers, atomics, vectors, ...) is refused with
-// kernel.metal-unsupported:<feature>, only when the program calls kernelMsl(); the CUDA build is untouched.
+// group N of them, a scalar its natural Metal type (int/u64 8-byte, u32/i32/f32 4-byte); a kernel using the dynamic
+// threadgroup block takes it at [[threadgroup(0)]] and its size in bytes at [[buffer(1)]]. Control flow is structured
+// (kernel_structure.ab): no goto, and a CFG that will not structure is refused. What Metal has no place for (f64, PTX's
+// mma.sync fragments) is refused with kernel.metal-unsupported:<feature> at its source line, only when the program calls
+// kernelMsl(); the CUDA build is untouched. Signed integer arithmetic wraps as on the CPU and in CUDA (in the unsigned
+// type, a signed overflow being undefined in Metal) unless the range pre-pass (kernel_msl_helpers.ab) shows it in range,
+// and is done in 32 bits where it shows operands and result fit.
 import "kernel_front.ab"
+import "kernel_msl_helpers.ab"
 import "kernel_structure.ab"
 import "../../ir.ab"
 import "abla/text"
@@ -19,12 +23,14 @@ class BootstrapKernelMslValue(val text: string, val type: string, val count: str
 /** What building the program's kernels for Metal found: the MSL text, or diagnostics (error[...] lines) and how many errors. */
 class BootstrapKernelMslModule(val text: string, val diagnostics: string, val errors: int)
 
-/** The locals of one function after the typing pre-pass: each local's type ("unknown" where never typed) and the names
- *  of locals holding a buffer or a KernelBuffers group (aliases, not declared). */
-class BootstrapKernelMslLocals(val types: array<string>, val aliases: array<string>)
+/** The locals of one function after the typing pre-pass: each local's type ("unknown" where never typed), the names of
+ *  locals holding a buffer, a KernelBuffers group or a KernelArray (aliases, not declared), and each IR result's type. */
+class BootstrapKernelMslLocals(val types: array<string>, val aliases: array<string>,
+    val values: array<string>)
 
 /** One function being emitted: its text so far, its values by IR result, its locals (which are declared), the locals
- *  aliasing a buffer or group and what they hold, its parameters, result and the builtin ids it needs. */
+ *  aliasing a buffer or group and what they hold, its parameters, result and the builtin ids it needs, its index in the
+ *  program, its integer values' ranges, and the address space of each buffer expression not in device memory. */
 class BootstrapKernelMslFunction(
     val name: string,
     val entry: bool,
@@ -38,11 +44,28 @@ class BootstrapKernelMslFunction(
     val parameterNames: array<string>,
     val parameterTypes: array<string>,
     val resultType: string,
-    val ids: array<bool>
+    val ids: array<bool>,
+    val functionIndex: int,
+    val ranges: BootstrapKernelMslRanges,
+    val spaceTexts: array<string>,
+    val spaceNames: array<string>
 )
 
-/** The module being built: helpers, kernels, the floating helpers (saturating conversions) they use, diagnostics, the
- *  functions lowered or being lowered, and the builtin ids each function needs (own use plus transitive calls). */
+/** The program's static threadgroup arrays (kernelSharedF32/U32 calls): each one's name, element type, count, owning
+ *  function and IR result, and for each function the arrays it reaches (its own and its callees'), which the kernel
+ *  declares and passes down: Metal has threadgroup variables only in a kernel's own scope. */
+class BootstrapKernelMslShared(
+    val names: array<string>,
+    val elements: array<string>,
+    val counts: array<string>,
+    val owners: array<int>,
+    val results: array<int>,
+    val sets: array<array<int>>
+)
+
+/** The module being built: helpers, kernels, the library helpers they use, diagnostics, the helpers lowered (by name
+ *  and address spaces) or being lowered, the builtin ids each function needs (own use plus transitive calls), the
+ *  threadgroup arrays, and the source position of the instruction being lowered with those of the calls reaching it. */
 class BootstrapKernelMslEmitter(
     val program: BootstrapIrProgram,
     val front: BootstrapKernelFront,
@@ -54,23 +77,47 @@ class BootstrapKernelMslEmitter(
     var errors: int,
     val done: array<string>,
     val active: array<string>,
-    val idSets: array<array<bool>>
+    val idSets: array<array<bool>>,
+    val shared: BootstrapKernelMslShared,
+    var position: int,
+    val sites: array<int>
 )
 
-/** Reports `feature` for `detail` in function `function`: the kernel leaves the Metal lowering's subset. */
+/** Whether source `position` says little about a kernel: unknown, or in the standard library. */
+fun bootstrapKernelMslLibraryPosition(position: int): bool {
+    val file = bootstrapIrSourcePositionFile(position)
+    if (file < 0 || file >= bootstrapIrSourceFiles.size) return true
+    bootstrapIrSourceFiles[file].contains("/stdlib/abla/")
+}
+
+/** Reports `feature` for `detail` in function `function`: the kernel leaves the Metal lowering's subset. The source
+ *  line is the instruction being lowered, or when that is in the standard library (f32ToF64's conversion, say) the
+ *  innermost call reaching it from the program's own code. */
 fun bootstrapKernelMslFail(var emitter: BootstrapKernelMslEmitter, function: string,
     feature: string, detail: string): void {
     emitter.diagnostics =
         "${emitter.diagnostics}error[E_SEMANTIC]: kernel.metal-unsupported:$feature:$function: $detail\n"
+    var position = emitter.position
+    var site = emitter.sites.size - 1
+    while (bootstrapKernelMslLibraryPosition(position) && site >= 0) {
+        position = emitter.sites[site]
+        site = site - 1
+    }
+    val file = bootstrapIrSourcePositionFile(position)
+    if (file >= 0 && file < bootstrapIrSourceFiles.size) {
+        val offset = bootstrapIrSourcePositionOffset(position)
+        emitter.diagnostics =
+            "${emitter.diagnostics}source[kernel]:${bootstrapIrSourceFiles[file]}:$offset:${offset + 1}\n"
+    }
     emitter.errors = emitter.errors + 1
 }
 
-/** Adds the floating helper `text`, keyed `name`, to the module once. */
-fun bootstrapKernelMslExtra(var emitter: BootstrapKernelMslEmitter, name: string,
-    text: string): void {
+/** Adds library helper `name` (kernel_msl_helpers.ab) to the module once, after the helpers it calls. */
+fun bootstrapKernelMslNeed(var emitter: BootstrapKernelMslEmitter, name: string): void {
     for (existing in emitter.extraNames) if (existing == name) return
+    for (need in bootstrapKernelMslHelperNeeds(name)) bootstrapKernelMslNeed(emitter, need)
     emitter.extraNames.append(name)
-    emitter.extras = "${emitter.extras}$text"
+    emitter.extras = "${emitter.extras}${bootstrapKernelMslHelperText(name)}"
 }
 
 /** Records `value` as the IR result `id`. */
@@ -93,8 +140,11 @@ fun bootstrapKernelMslLine(var state: BootstrapKernelMslFunction, indent: int, l
     state.text = "$text$line\n"
 }
 
-/** The Metal type of the Abla scalar `type`, or "" when a kernel cannot hold it (f64, vectors, anything else). */
+/** The Metal type of the Abla scalar or vector `type`, or "" when a kernel cannot hold it (f64, anything else). */
 fun bootstrapKernelMslType(type: string): string {
+    if (type == "f32x4") return "float4"
+    if (type == "u32x4") return "uint4"
+    if (type == "u32x2") return "uint2"
     if (type == "i64" || type == "int") return "long"
     if (type == "u64") return "unsigned long"
     if (type == "i32") return "int"
@@ -108,14 +158,20 @@ fun bootstrapKernelMslType(type: string): string {
     ""
 }
 
-/** The Metal element type of a kernel buffer type. */
+/** The Metal element type of a kernel buffer type (buffer.i64 is a KernelArray<int>'s). */
 fun bootstrapKernelMslElement(type: string): string =
     if (type == "buffer.f32") "float" else if (type == "buffer.u16") "ushort" else if (type ==
-        "buffer.u8") "uchar" else "uint"
+        "buffer.u8") "uchar" else if (type == "buffer.i64") "long" else "uint"
 
-/** The zero of the Abla scalar `type` as a Metal literal. */
+/** Whether `type` is one of abla/simd's vectors. */
+fun bootstrapKernelMslVector(type: string): bool = type == "f32x4" || type == "u32x4" || type ==
+    "u32x2"
+
+/** The zero of the Abla scalar or vector `type` as a Metal literal. */
 fun bootstrapKernelMslZero(type: string): string =
-    if (type == "bool") "false" else if (bootstrapKernelFloat(type)) "0.0f" else "0"
+    if (type ==
+        "bool") "false" else if (bootstrapKernelMslVector(type)) "${bootstrapKernelMslType(type)}(0)"
+    else if (bootstrapKernelFloat(type)) "0.0f" else "0"
 
 /** Whether `symbol` is a C++ or Metal keyword or scalar type name (a struct field or kernel named one would not compile);
  *  Abla's own keywords cannot reach here. */
@@ -156,56 +212,25 @@ fun bootstrapKernelMslParameter(state: BootstrapKernelMslFunction, name: string)
     -1
 }
 
-/** The floating helper converting a float to the Abla integer `to` with the CPU's saturating semantics (LLVM's
- *  fptosi.sat: NaN gives 0, out of range clamps, else truncation toward zero), registered once. */
-fun bootstrapKernelMslSat(var emitter: BootstrapKernelMslEmitter, to: string): void {
-    val name = "abla_k_sat_$to"
-    for (existing in emitter.extraNames) if (existing == name) return
-    emitter.extraNames.append(name)
-    var text = ""
-    if (to == "i64") {
-        text = "static inline long abla_k_sat_i64(float x) {\n    if (x != x) return 0L;\n" +
-            "    if (x >= 9223372036854775808.0f) return 9223372036854775807L;\n" +
-            "    if (x < -9223372036854775808.0f) return (-9223372036854775807L - 1L);\n    return (long)x;\n}\n\n"
-    } else if (to == "u64") {
-        text =
-            "static inline unsigned long abla_k_sat_u64(float x) {\n    if (x != x) return 0UL;\n" +
-            "    if (x >= 18446744073709551616.0f) return 18446744073709551615UL;\n" +
-            "    if (x <= 0.0f) return 0UL;\n    return (unsigned long)x;\n}\n\n"
-    } else if (to == "i32") {
-        text = "static inline int abla_k_sat_i32(float x) {\n    if (x != x) return 0;\n" +
-            "    if (x >= 2147483648.0f) return 2147483647;\n    if (x < -2147483648.0f) return (-2147483647 - 1);\n" +
-            "    return (int)x;\n}\n\n"
-    } else if (to == "u32") {
-        text = "static inline uint abla_k_sat_u32(float x) {\n    if (x != x) return 0u;\n" +
-            "    if (x >= 4294967296.0f) return 4294967295u;\n    if (x <= 0.0f) return 0u;\n    return (uint)x;\n}\n\n"
-    } else if (to == "i16") {
-        text = "static inline short abla_k_sat_i16(float x) {\n    if (x != x) return 0;\n" +
-            "    if (x >= 32767.0f) return 32767;\n    if (x < -32768.0f) return -32768;\n    return (short)x;\n}\n\n"
-    } else if (to == "u16") {
-        text = "static inline ushort abla_k_sat_u16(float x) {\n    if (x != x) return 0;\n" +
-            "    if (x >= 65535.0f) return 65535;\n    if (x <= 0.0f) return 0;\n    return (ushort)x;\n}\n\n"
-    } else if (to == "i8") {
-        text = "static inline char abla_k_sat_i8(float x) {\n    if (x != x) return 0;\n" +
-            "    if (x >= 127.0f) return 127;\n    if (x < -128.0f) return -128;\n    return (char)x;\n}\n\n"
-    } else {
-        text = "static inline uchar abla_k_sat_u8(float x) {\n    if (x != x) return 0;\n" +
-            "    if (x >= 255.0f) return 255;\n    if (x <= 0.0f) return 0;\n    return (uchar)x;\n}\n\n"
+/** The address space of buffer `value` in `state`: "threadgroup" for threadgroup memory (kernelShared*, or a helper's
+ *  parameter its call site passed one), "thread" for a KernelArray, else "device". */
+fun bootstrapKernelMslSpace(state: BootstrapKernelMslFunction,
+    value: BootstrapKernelMslValue): string {
+    var index = 0
+    while (index < state.spaceTexts.size) {
+        if (state.spaceTexts[index] == value.text) return state.spaceNames[index]
+        index = index + 1
     }
-    emitter.extras = "${emitter.extras}$text"
+    "device"
 }
 
-/** The f32 nearest the i64 `v`, as abla/float's f32FromInt: past 2^53 the shifted-down value keeps its dropped bits as
- *  one sticky bit, so the single rounding to float lands where rounding the full value would (scaling by 2048.0f is
- *  exact and preserves it); registered once. */
-fun bootstrapKernelMslFromInt(var emitter: BootstrapKernelMslEmitter): void {
-    for (existing in emitter.extraNames) if (existing == "abla_k_f32_from_i64") return
-    emitter.extraNames.append("abla_k_f32_from_i64")
-    emitter.extras = "${emitter.extras}static inline float abla_k_f32_from_i64(long v) {\n" +
-        "    if (v > -9007199254740992L && v < 9007199254740992L) return (float)v;\n" +
-        "    return (float)((v >> 11) | ((v & 2047L) != 0 ? 1L : 0L)) * 2048.0f;\n}\n\n"
+/** Records that buffer expression `text` of `state` is in address space `space`. */
+fun bootstrapKernelMslSetSpace(var state: BootstrapKernelMslFunction, text: string,
+    space: string): void {
+    if (space == "device") return
+    state.spaceTexts.append(text)
+    state.spaceNames.append(space)
 }
-
 /** `value` converted to the Abla scalar `to`, as a Metal expression (wrapping between integers, saturating from floats,
  *  as the CPU backend does), or "" after reporting why it cannot be. */
 fun bootstrapKernelMslConvert(var emitter: BootstrapKernelMslEmitter,
@@ -225,6 +250,10 @@ fun bootstrapKernelMslConvert(var emitter: BootstrapKernelMslEmitter,
     }
     if (value.type == target || (fromType == toType && (value.type == "bool") == (target ==
         "bool"))) return value.text
+    if (bootstrapKernelMslVector(value.type) || bootstrapKernelMslVector(target)) {
+        bootstrapKernelMslFail(emitter, state.name, "type", "${value.type} as $target")
+        return ""
+    }
     val fromFloat = bootstrapKernelFloat(value.type)
     val toFloat = bootstrapKernelFloat(target)
     if (!fromFloat && !toFloat) {
@@ -234,8 +263,8 @@ fun bootstrapKernelMslConvert(var emitter: BootstrapKernelMslEmitter,
     if (!fromFloat) return "((float)(${value.text}))"
     if (toFloat) return value.text
     if (target == "bool") return "((${value.text}) >= 1.0f || (${value.text}) <= -1.0f)"
-    bootstrapKernelMslSat(emitter, target)
-    return "abla_k_sat_$target(${value.text})"
+    bootstrapKernelMslNeed(emitter, "abla_sat_$target")
+    return "abla_sat_$target(${value.text})"
 }
 
 /** The float constant `text` as lowered IR writes it (C99 hexadecimal, a decimal literal from the source, "inf" or
@@ -259,13 +288,35 @@ fun bootstrapKernelMslFloatConstant(text: string): string {
     "${text}f"
 }
 
-/** The builtin ids (0 global id, 1 local id, 2 group id, 3 group id y, 4 group size) each function needs, its own uses
- *  plus those of the functions it calls. */
+/** Whether the shuffle `instruction` (a call of kernelSubgroupShuffle*) takes its distance from a literal, Metal's own
+ *  simd_shuffle_* taking it (else a helper picks the lane at run time, from the lane's index). */
+fun bootstrapKernelMslLiteralDistance(instructions: array<BootstrapInstruction>,
+    instruction: BootstrapInstruction): bool {
+    if (instruction.operands.size < 2) return false
+    val literal = bootstrapKernelLiteral(instructions, instruction.operands[1])
+    bootstrapKernelIsDigits(literal) && literal.size <= 18
+}
+
+/** The shuffle mode (xor, idx, up, down) of abla/kernel's subgroup shuffle `name`, or "" for another name. */
+fun bootstrapKernelMslShuffleMode(name: string): string {
+    if (name == "kernelSubgroupShuffleXor" || name == "kernelSubgroupShuffleXorInt") return "xor"
+    if (name == "kernelSubgroupShuffle" || name == "kernelSubgroupShuffleInt") return "idx"
+    if (name == "kernelSubgroupShuffleUp" || name == "kernelSubgroupShuffleUpInt") return "up"
+    if (name == "kernelSubgroupShuffleDown" || name == "kernelSubgroupShuffleDownInt") return "down"
+    ""
+}
+
+/** Whether `name` is one of abla/kernel's subgroup shuffles. */
+fun bootstrapKernelMslShuffle(name: string): bool = bootstrapKernelMslShuffleMode(name) != ""
+
+/** The builtin ids (0 global id, 1 local id, 2 group id, 3 group id y, 4 group size, 5 lane in the subgroup, 6 subgroup
+ *  size, 7 the dynamic threadgroup block and its size) each function needs, its own uses plus those of the functions it
+ *  calls. */
 fun bootstrapKernelMslIdsOf(program: BootstrapIrProgram): array<array<bool>> {
     val sets: array<array<bool>> = []
     val callees: array<array<int>> = []
     for (function in program.functions) {
-        val ids: array<bool> = [false, false, false, false, false]
+        val ids: array<bool> = [false, false, false, false, false, false, false, false]
         val calls: array<int> = []
         for (instruction in function.instructions) {
             if (instruction.opcode != "call") continue
@@ -275,7 +326,14 @@ fun bootstrapKernelMslIdsOf(program: BootstrapIrProgram): array<array<bool>> {
             else if (name == "kernelGroupId") ids[2] = true
             else if (name == "kernelGroupIdY") { ids[2] = true; ids[3] = true }
             else if (name == "kernelGroupSize") ids[4] = true
-            else {
+            else if (name == "kernelSubgroupLane") ids[5] = true
+            else if (name == "kernelSubgroupSize") ids[6] = true
+            else if (name == "kernelSharedF32Dynamic" || name == "kernelSharedU32Dynamic") ids[7] =
+                true
+            else if (bootstrapKernelMslShuffle(name)) {
+                if (!bootstrapKernelMslLiteralDistance(function.instructions,
+                    instruction)) ids[5] = true
+            } else {
                 val index = bootstrapKernelFunctionIndex(program, name)
                 if (index >= 0) calls.append(index)
             }
@@ -288,7 +346,7 @@ fun bootstrapKernelMslIdsOf(program: BootstrapIrProgram): array<array<bool>> {
         changed = false
         for (index in 0 until sets.size) {
             for (callee in callees[index]) {
-                for (id in 0 until 5) {
+                for (id in 0 until 8) {
                     if (sets[callee][id] && !sets[index][id]) {
                         sets[index][id] = true
                         changed = true
@@ -300,34 +358,121 @@ fun bootstrapKernelMslIdsOf(program: BootstrapIrProgram): array<array<bool>> {
     sets
 }
 
+/** The program's static threadgroup arrays, one per kernelSharedF32/U32 call with a literal count (another count the
+ *  CUDA lowering has refused already), and the arrays each function reaches. */
+fun bootstrapKernelMslSharedOf(program: BootstrapIrProgram): BootstrapKernelMslShared {
+    val shared = BootstrapKernelMslShared([], [], [], [], [], [])
+    val callees: array<array<int>> = []
+    var functionIndex = 0
+    while (functionIndex < program.functions.size) {
+        val function = program.functions[functionIndex]
+        val own: array<int> = []
+        val calls: array<int> = []
+        for (instruction in function.instructions) {
+            if (instruction.opcode != "call") continue
+            val name = instruction.text
+            if (name == "kernelSharedF32" || name == "kernelSharedU32") {
+                val count = if (instruction.operands.size >
+                    0) bootstrapKernelLiteral(function.instructions,
+                        instruction.operands[0]) else ""
+                if (!bootstrapKernelIsDigits(count)) continue
+                own.append(shared.names.size)
+                shared.names.append("abla_tg${shared.names.size}")
+                shared.elements.append(if (name == "kernelSharedF32") "float" else "uint")
+                shared.counts.append(count)
+                shared.owners.append(functionIndex)
+                shared.results.append(instruction.result)
+            } else {
+                val index = bootstrapKernelFunctionIndex(program, name)
+                if (index >= 0) calls.append(index)
+            }
+        }
+        shared.sets.append(own)
+        callees.append(calls)
+        functionIndex = functionIndex + 1
+    }
+    var changed = true
+    while (changed) {
+        changed = false
+        for (index in 0 until shared.sets.size) {
+            for (callee in callees[index]) {
+                for (array in shared.sets[callee]) {
+                    if (!bootstrapKernelMslHasInt(shared.sets[index], array)) {
+                        shared.sets[index].append(array)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    shared
+}
+
+/** Whether `values` holds `value`. */
+fun bootstrapKernelMslHasInt(values: array<int>, value: int): bool {
+    for (each in values) if (each == value) return true
+    false
+}
+
+/** The arrays of `set` (indices into `shared`) in ascending order. */
+fun bootstrapKernelMslSorted(set: array<int>): array<int> {
+    val sorted: array<int> = []
+    for (value in set) {
+        var position = sorted.size
+        sorted.append(value)
+        while (position > 0 && sorted[position - 1] > value) {
+            sorted[position] = sorted[position - 1]
+            position = position - 1
+        }
+        sorted[position] = value
+    }
+    sorted
+}
+
 /** The builtin id parameters of a kernel entry (with their attributes) or a helper (plain), in canonical order. */
 fun bootstrapKernelMslIdParameters(ids: array<bool>, entry: bool): string {
-    var text = ""
-    if (ids[0]) text = if (text == "") "uint abla_gtid" else "$text, uint abla_gtid"
-    if (ids[0] && entry) text = "$text [[thread_position_in_grid]]"
-    if (ids[1]) text = if (text == "") "uint abla_ltid" else "$text, uint abla_ltid"
-    if (ids[1] && entry) text = "$text [[thread_position_in_threadgroup]]"
+    val parts: array<string> = []
+    if (ids[0]) parts
+        .append(if (entry) "uint abla_gtid [[thread_position_in_grid]]" else "uint abla_gtid")
+    if (ids[1]) parts
+        .append(if (entry) "uint abla_ltid [[thread_position_in_threadgroup]]" else "uint abla_ltid")
     if (ids[2]) {
-        val wide = ids[3]
-        text = if (text == "") (if (wide) "uint3 abla_tgid" else "uint abla_tgid")
-            else "$text, ${if (wide) "uint3 abla_tgid" else "uint abla_tgid"}"
-        if (entry) text = "$text [[threadgroup_position_in_grid]]"
+        val type = if (ids[3]) "uint3" else "uint"
+        parts
+            .append(if (entry) "$type abla_tgid [[threadgroup_position_in_grid]]" else "$type abla_tgid")
     }
-    if (ids[4]) text = if (text == "") "uint abla_tgsz" else "$text, uint abla_tgsz"
-    if (ids[4] && entry) text = "$text [[threads_per_threadgroup]]"
-    text
-}
-
-/** The builtin id arguments a call passes to a callee needing `ids`, in the order of bootstrapKernelMslIdParameters. */
-fun bootstrapKernelMslIdArguments(ids: array<bool>): string {
+    if (ids[4]) parts
+        .append(if (entry) "uint abla_tgsz [[threads_per_threadgroup]]" else "uint abla_tgsz")
+    if (ids[5]) parts
+        .append(if (entry) "uint abla_lane [[thread_index_in_simdgroup]]" else "uint abla_lane")
+    if (ids[6]) parts
+        .append(if (entry) "uint abla_simdsz [[threads_per_simdgroup]]" else "uint abla_simdsz")
+    if (ids[7]) {
+        parts
+            .append(if (entry) "threadgroup uchar* abla_dyn ABLA_TG0" else "threadgroup uchar* abla_dyn")
+        parts
+            .append(if (entry) "constant uint& abla_dyn_bytes [[buffer(1)]]" else "uint abla_dyn_bytes")
+    }
     var text = ""
-    if (ids[0]) text = "abla_gtid"
-    if (ids[1]) text = if (text == "") "abla_ltid" else "$text, abla_ltid"
-    if (ids[2]) text = if (text == "") "abla_tgid" else "$text, abla_tgid"
-    if (ids[4]) text = if (text == "") "abla_tgsz" else "$text, abla_tgsz"
+    for (part in parts) text = if (text == "") part else "$text, $part"
     text
 }
 
+/** The builtin id arguments a caller holding `callerIds` passes to a callee needing `ids`, in the order of
+ *  bootstrapKernelMslIdParameters (the group id's x when only the caller has it as a uint3). */
+fun bootstrapKernelMslIdArguments(callerIds: array<bool>, ids: array<bool>): string {
+    val parts: array<string> = []
+    if (ids[0]) parts.append("abla_gtid")
+    if (ids[1]) parts.append("abla_ltid")
+    if (ids[2]) parts.append(if (callerIds[3] && !ids[3]) "abla_tgid.x" else "abla_tgid")
+    if (ids[4]) parts.append("abla_tgsz")
+    if (ids[5]) parts.append("abla_lane")
+    if (ids[6]) parts.append("abla_simdsz")
+    if (ids[7]) { parts.append("abla_dyn"); parts.append("abla_dyn_bytes") }
+    var text = ""
+    for (part in parts) text = if (text == "") part else "$text, $part"
+    text
+}
 /** The type a call's result has for the typing pre-pass (only what the Metal lowering supports must be exact; refused
  *  builtins keep their PTX types so the locals around them stay consistent, but their function fails on them anyway). */
 fun bootstrapKernelMslCallType(program: BootstrapIrProgram,
@@ -390,15 +535,15 @@ fun bootstrapKernelMslCallType(program: BootstrapIrProgram,
         name == "extension_KernelU16Buffer_isAligned" || name ==
         "extension_KernelU8Buffer_isAligned") return "bool"
     if (name == "extension_KernelF32Buffer_atomicAdd") return "f32"
-    if (name == "extension_KernelU32Buffer_atomicAdd") return "u32"
+    if (name == "extension_KernelU32Buffer_atomicAdd") return "i64"
     if (name == "extension_f32x4_get") return "f32"
     if (name == "extension_u32x4_get" || name == "extension_u32x2_get") return "u32"
     if (name.startsWith("extension_KernelBuffers") && name.indexOf("__abla_generic_") == 24 &&
         name.indexOf("_get") > 39) {
         return bootstrapKernelBufferType(name.slice(39, name.size - 4))
     }
-    if (name.startsWith("extension_KernelArray__abla_generic_") && name.indexOf("_get") > 35) {
-        return if (name.slice(36, name.size - 4) == "f32") "f32" else "i64"
+    if (name.startsWith("extension_KernelArray__abla_generic_") && name.indexOf("_get") > 36) {
+        return if (name.slice(37, name.size - 4) == "f32") "f32" else "i64"
     }
     if (name.startsWith("extension_KernelArray__abla_generic_") && name.indexOf("_set") >
         35) return "void"
@@ -425,71 +570,16 @@ fun bootstrapKernelMslIntrinsicType(name: string): string {
 }
 
 /** The Metal refusal feature of a known GPU builtin the Metal lowering does not have, or "" (its kernel still builds
- *  for CUDA with kernelPtx()). */
+ *  for CUDA with kernelPtx()): PTX's mma.sync, whose fragment layouts Metal's simdgroup matrices do not share. */
 fun bootstrapKernelMslUnsupported(name: string): string {
-    if (name == "kernelSubgroupLane" || name == "kernelSubgroupSize" || name ==
-        "kernelSubgroupSum" ||
-        name == "kernelSubgroupMax" || name == "kernelSubgroupAny" || name == "kernelSubgroupAll" ||
-        name == "kernelSubgroupBallot" || name == "kernelSubgroupBarrier" || name ==
-        "kernelSubgroupShuffle" ||
-        name == "kernelSubgroupShuffleUp" || name == "kernelSubgroupShuffleDown" || name ==
-        "kernelSubgroupShuffleXor" ||
-        name == "kernelSubgroupShuffleInt" || name == "kernelSubgroupShuffleUpInt" ||
-        name == "kernelSubgroupShuffleDownInt" || name ==
-        "kernelSubgroupShuffleXorInt") return "subgroup"
-    if (name == "kernelSharedF32" || name == "kernelSharedU32" || name ==
-        "kernelSharedF32Dynamic" ||
-        name == "kernelSharedU32Dynamic") return "threadgroup-memory"
-    if (name == "kernelBarrier") return "barrier"
-    if (name == "kernelFence") return "fence"
-    if (name == "kernelDp4a") return "dp4a"
-    if (name == "kernelBytePerm") return "byte-perm"
     if (name == "kernelMmaF16" || name == "kernelMmaBf16" || name ==
         "kernelMmaS8") return "mma-sync"
-    if (name == "kernelCountTrailingZeros") return "ctz"
-    if (name == "kernelExp" || name == "kernelRsqrt" || name == "kernelSigmoid" || name ==
-        "kernelSqrt" ||
-        name == "kernelTanh" || name == "kernelFma") return "math"
-    if (name == "kernelF16ToF32" || name == "kernelBf16ToF32" || name == "kernelF32ToBf16" ||
-        name == "kernelF32ToF16" ||
-        name == "kernelF16x2Fma" || name == "kernelF32ToE4m3x2" || name == "kernelE4m3x2ToF16x2" ||
-        name == "kernelRoundToInt") return "half"
-    if (name == "extension_KernelF32Buffer_atomicAdd" || name ==
-        "extension_KernelU32Buffer_atomicAdd") return "atomic"
-    if (name == "extension_KernelF32Buffer_load4" || name ==
-        "extension_KernelF32Buffer_load4Aligned" ||
-        name == "extension_KernelU32Buffer_loadU32x4" || name ==
-        "extension_KernelU32Buffer_loadU32x4Aligned" ||
-        name == "extension_KernelU32Buffer_storeU32x4" || name ==
-        "extension_KernelU32Buffer_loadU32x2" ||
-        name == "extension_KernelU32Buffer_loadU32x2Aligned" || name ==
-        "extension_KernelU32Buffer_storeU32x2" ||
-        name == "extension_KernelU8Buffer_loadU32x4Aligned" || name ==
-        "extension_KernelU8Buffer_loadU32x2Aligned" ||
-        name == "extension_f32x4_get" || name == "extension_u32x4_get" || name ==
-        "extension_u32x2_get") return "vector"
-    if (name == "extension_KernelU8Buffer_loadU16" || name == "extension_KernelU8Buffer_loadU32" ||
-        name == "extension_KernelU8Buffer_loadU16Aligned" || name ==
-        "extension_KernelU8Buffer_loadU32Aligned") {
-        return "wide-access"
-    }
-    if (name == "extension_KernelF32Buffer_loadUnchecked" || name ==
-        "extension_KernelU32Buffer_loadUnchecked" ||
-        name == "extension_KernelU16Buffer_loadUnchecked" || name ==
-        "extension_KernelU8Buffer_loadUnchecked") {
-        return "unchecked-access"
-    }
-    if (name == "extension_KernelF32Buffer_isAligned" || name ==
-        "extension_KernelU32Buffer_isAligned" ||
-        name == "extension_KernelU16Buffer_isAligned" || name ==
-        "extension_KernelU8Buffer_isAligned") return "is-aligned"
-    if (name.startsWith("extension_KernelArray__abla_generic_")) return "kernel-array"
     ""
 }
 
 /** The locals of the program's function `functionIndex` after the typing pre-pass: the type each local ends with
  *  (the frontend's, `local.zero.<type>`'s, or the first scalar stored in an untyped one, as the CUDA lowering's dynamic
- *  typing does) and the locals holding a buffer or a KernelBuffers group. */
+ *  typing does), the locals holding a buffer, a KernelBuffers group or a KernelArray, and each IR result's type. */
 fun bootstrapKernelMslLocalTypes(program: BootstrapIrProgram,
     functionIndex: int): BootstrapKernelMslLocals {
     val function = program.functions[functionIndex]
@@ -597,7 +687,7 @@ fun bootstrapKernelMslLocalTypes(program: BootstrapIrProgram,
             types[instruction.result] = result
         }
     }
-    BootstrapKernelMslLocals(localTypes, aliasNames)
+    BootstrapKernelMslLocals(localTypes, aliasNames, types)
 }
 
 /** `-(operand)` of the Abla scalar `type`, wrapping as on the CPU: a 32- or 64-bit signed integer is negated in its
@@ -606,6 +696,43 @@ fun bootstrapKernelMslNegate(type: string, operand: string): string {
     if (type == "i64" || type == "int") return "((long)(0UL - (unsigned long)($operand)))"
     if (type == "i32") return "((int)(0u - (uint)($operand)))"
     "(-($operand))"
+}
+
+/** `operand` in the unsigned Metal type `unsigned` (a decimal literal as an unsigned literal). */
+fun bootstrapKernelMslUnsignedOperand(operand: string, unsigned: string): string {
+    if (bootstrapKernelIsDigits(operand)) return if (unsigned ==
+        "uint") "${operand}u" else "${operand}UL"
+    "($unsigned)($operand)"
+}
+
+/** `a op b` (+, - or *) of the Abla integer `type` as the CPU computes it: a signed 64- or 32-bit operation the range
+ *  pre-pass does not show in range is done in the unsigned type, where it wraps (a signed overflow being undefined in
+ *  Metal); a 64-bit one whose operands and result it shows inside 32 bits is done in 32 bits, Apple GPUs' native width;
+ *  a 16-bit unsigned product goes through uint (ushort operands promote to int, where 65535 * 65535 overflows). */
+fun bootstrapKernelMslArithmetic(state: BootstrapKernelMslFunction,
+    instruction: BootstrapInstruction, type: string, a: string, b: string): string {
+    val op = instruction.opcode
+    val ranges = state.ranges
+    val fits = bootstrapKernelMslRangeFits(ranges, instruction.result)
+    if (type == "i64") {
+        val low = -2147483648
+        val high = 2147483647
+        if (fits && bootstrapKernelMslRangeWithin(ranges, instruction.result, low, high) &&
+            bootstrapKernelMslRangeWithin(ranges, instruction.left, low, high) &&
+            bootstrapKernelMslRangeWithin(ranges, instruction.right, low, high)) {
+            return "((long)((int)($a) $op (int)($b)))"
+        }
+        if (fits) return "($a $op $b)"
+        return "((long)(${bootstrapKernelMslUnsignedOperand(a, "unsigned long")} $op " +
+            "${bootstrapKernelMslUnsignedOperand(b, "unsigned long")}))"
+    }
+    if (type == "i32") {
+        if (fits) return "($a $op $b)"
+        return "((int)(${bootstrapKernelMslUnsignedOperand(a, "uint")} $op ${bootstrapKernelMslUnsignedOperand(b,
+            "uint")}))"
+    }
+    if (type == "u16" && op == "*") return "((ushort)((uint)($a) * (uint)($b)))"
+    "($a $op $b)"
 }
 
 /** A binary operator of lowered IR, as one `const` temporary. */
@@ -629,7 +756,9 @@ fun bootstrapKernelMslBinary(var emitter: BootstrapKernelMslEmitter,
     val unsigned = bootstrapKernelUnsigned(type)
     var resultType = type
     var expression = ""
-    if (op == "+" || op == "-" || op == "*") {
+    if ((op == "+" || op == "-" || op == "*") && !float) {
+        expression = bootstrapKernelMslArithmetic(state, instruction, type, a, b)
+    } else if (op == "+" || op == "-" || op == "*") {
         expression = "($a $op $b)"
     } else if (op == "/" && float) {
         expression = "($a / $b)"
@@ -692,7 +821,8 @@ fun bootstrapKernelMslBufferAccess(var emitter: BootstrapKernelMslEmitter,
         val stored = bootstrapKernelMslConvert(emitter, state, bootstrapKernelMslGet(state,
             instruction.operands[2]),
             if (buffer.type == "buffer.f32") "f32" else if (buffer.type == "buffer.u16") "u16"
-            else if (buffer.type == "buffer.u8") "u8" else "u32")
+            else if (buffer.type == "buffer.u8") "u8" else if (buffer.type ==
+                "buffer.i64") "i64" else "u32")
         if (stored == "") return
         bootstrapKernelMslLine(state, indent, "if ($check) ${buffer.text}[$index] = $stored;")
         bootstrapKernelMslSet(state, instruction.result, BootstrapKernelMslValue("", "void", ""))
@@ -753,8 +883,437 @@ fun bootstrapKernelMslBuffersGet(var emitter: BootstrapKernelMslEmitter,
     bootstrapKernelMslSet(state, instruction.result, BootstrapKernelMslValue(address, buffer, size))
 }
 
+/** Operand `position` of `instruction` converted to the Abla scalar `type`, or "" after reporting why it cannot be. */
+fun bootstrapKernelMslOperand(var emitter: BootstrapKernelMslEmitter,
+    var state: BootstrapKernelMslFunction,
+    instruction: BootstrapInstruction, position: int, type: string): string {
+    if (position >= instruction.operands.size) {
+        bootstrapKernelMslFail(emitter, state.name, "operation", instruction.text)
+        return ""
+    }
+    bootstrapKernelMslConvert(emitter, state, bootstrapKernelMslGet(state,
+        instruction.operands[position]), type)
+}
+
+/** The buffer `instruction` acts on (operand 0), of type `wanted` ("" for any buffer), or null after reporting why. */
+fun bootstrapKernelMslBufferOperand(var emitter: BootstrapKernelMslEmitter,
+    var state: BootstrapKernelMslFunction,
+    instruction: BootstrapInstruction, wanted: string): BootstrapKernelMslValue? {
+    if (instruction.operands.size < 1) {
+        bootstrapKernelMslFail(emitter, state.name, "operation", instruction.text)
+        return null
+    }
+    val buffer = bootstrapKernelMslGet(state, instruction.operands[0])
+    if (!buffer.type.startsWith("buffer.") || (wanted != "" && buffer.type != wanted)) {
+        bootstrapKernelMslFail(emitter, state.name, "type",
+            "${buffer.type} for ${instruction.text}")
+        return null
+    }
+    buffer
+}
+
+/** `expression` of the Abla `type` as the `const` temporary of `instruction`'s result. */
+fun bootstrapKernelMslTemporary(var state: BootstrapKernelMslFunction, indent: int,
+    instruction: BootstrapInstruction, type: string, expression: string): void {
+    bootstrapKernelMslLine(state, indent,
+        "const ${bootstrapKernelMslType(type)} v${instruction.result} = $expression;")
+    bootstrapKernelMslSet(state, instruction.result,
+        BootstrapKernelMslValue("v${instruction.result}", type, ""))
+}
+
+/** `line`, a statement with no value, for `instruction`. */
+fun bootstrapKernelMslStatement(var state: BootstrapKernelMslFunction, indent: int,
+    instruction: BootstrapInstruction, line: string): void {
+    bootstrapKernelMslLine(state, indent, line)
+    bootstrapKernelMslSet(state, instruction.result, BootstrapKernelMslValue("", "void", ""))
+}
+
+/** abla/kernel's subgroup operations: lane and size, sum, max, votes, the barrier and the four shuffles (a literal
+ *  distance Metal's own simd_shuffle_*, taken modulo 32 as PTX's shfl does; another a helper picking the lane, which
+ *  keeps its own value where CUDA's would); an int moves as its two 32-bit halves. Each is a statement where the code
+ *  reaches it, never folded into a later expression, so every lane that reaches it takes part. False for any other. */
+fun bootstrapKernelMslSubgroup(var emitter: BootstrapKernelMslEmitter,
+    var state: BootstrapKernelMslFunction,
+    instruction: BootstrapInstruction, indent: int): bool {
+    val name = instruction.text
+    if (name == "kernelSubgroupLane") {
+        bootstrapKernelMslSet(state, instruction.result,
+            BootstrapKernelMslValue("((long)abla_lane)",
+                "i64", ""))
+        return true
+    }
+    if (name == "kernelSubgroupSize") {
+        bootstrapKernelMslSet(state, instruction.result,
+            BootstrapKernelMslValue("((long)abla_simdsz)", "i64", ""))
+        return true
+    }
+    if (name == "kernelSubgroupSum" || name == "kernelSubgroupMax") {
+        val x = bootstrapKernelMslOperand(emitter, state, instruction, 0, "f32")
+        if (x == "") return true
+        bootstrapKernelMslTemporary(state, indent, instruction, "f32",
+            "${if (name == "kernelSubgroupSum") "simd_sum" else "simd_max"}($x)")
+        return true
+    }
+    if (name == "kernelSubgroupBallot" || name == "kernelSubgroupAny" || name ==
+        "kernelSubgroupAll") {
+        val condition = bootstrapKernelMslOperand(emitter, state, instruction, 0, "bool")
+        if (condition == "") return true
+        if (name == "kernelSubgroupBallot") {
+            // The mask of the subgroup's 32 lanes, 0 to 2^32 - 1 as CUDA's __ballot_sync.
+            bootstrapKernelMslTemporary(state, indent, instruction, "i64",
+                "((long)((unsigned long)simd_ballot($condition) & 0xffffffffUL))")
+        } else {
+            bootstrapKernelMslTemporary(state, indent, instruction, "bool",
+                "${if (name == "kernelSubgroupAny") "simd_any" else "simd_all"}($condition)")
+        }
+        return true
+    }
+    if (name == "kernelSubgroupBarrier") {
+        bootstrapKernelMslStatement(state, indent, instruction,
+            "simdgroup_barrier(mem_flags::mem_threadgroup);")
+        return true
+    }
+    val mode = bootstrapKernelMslShuffleMode(name)
+    if (mode == "") return false
+    val wide = name.endsWith("Int")
+    val value = bootstrapKernelMslOperand(emitter, state, instruction, 0,
+        if (wide) "i64" else "f32")
+    if (value == "") return true
+    val instructions = emitter.program.functions[state.functionIndex].instructions
+    if (bootstrapKernelMslLiteralDistance(instructions, instruction)) {
+        val distance = bootstrapKernelMslDecimal(bootstrapKernelLiteral(instructions,
+            instruction.operands[1]))[0] % 32
+        val shuffle = if (mode == "idx") "simd_shuffle" else "simd_shuffle_$mode"
+        if (!wide) {
+            bootstrapKernelMslTemporary(state, indent, instruction, "f32",
+                "$shuffle($value, $distance)")
+        } else {
+            bootstrapKernelMslNeed(emitter, "abla_join64")
+            bootstrapKernelMslTemporary(state, indent, instruction, "i64",
+                "abla_join64($shuffle((uint)($value), $distance), " +
+                "$shuffle((uint)((unsigned long)($value) >> 32), $distance))")
+        }
+        return true
+    }
+    val distance = bootstrapKernelMslOperand(emitter, state, instruction, 1, "i64")
+    if (distance == "") return true
+    val helper = "abla_shuffle_${mode}_${if (wide) "i64" else "f32"}"
+    bootstrapKernelMslNeed(emitter, helper)
+    bootstrapKernelMslTemporary(state, indent, instruction, if (wide) "i64" else "f32",
+        "$helper($value, $distance, abla_lane)")
+    true
+}
+
+/** abla/kernel's threadgroup memory, barrier and fence, relaxed atomic adds and the arithmetic builtins (math, dp4a,
+ *  byte permutes, trailing zeros, half precision and FP8 on packed bits); false for any other. */
+fun bootstrapKernelMslMemoryAndMath(var emitter: BootstrapKernelMslEmitter,
+    var state: BootstrapKernelMslFunction,
+    instruction: BootstrapInstruction, indent: int): bool {
+    val name = instruction.text
+    if (name == "kernelSharedF32" || name == "kernelSharedU32") {
+        val shared = emitter.shared
+        var found = -1
+        for (index in 0 until shared.names.size) {
+            if (shared.owners[index] == state.functionIndex && shared.results[index] ==
+                instruction.result) found = index
+        }
+        if (found < 0) {
+            bootstrapKernelMslFail(emitter, state.name, "operation", "$name needs a constant count")
+            return true
+        }
+        bootstrapKernelMslSetSpace(state, shared.names[found], "threadgroup")
+        bootstrapKernelMslSet(state, instruction.result,
+            BootstrapKernelMslValue(shared.names[found],
+                if (name == "kernelSharedF32") "buffer.f32" else "buffer.u32",
+                "${shared.counts[found]}UL"))
+        return true
+    }
+    if (name == "kernelSharedF32Dynamic" || name == "kernelSharedU32Dynamic") {
+        // The launch's dynamic block at [[threadgroup(0)]], its size in bytes at [[buffer(1)]], in 4-byte elements.
+        val text =
+            "((threadgroup ${if (name == "kernelSharedF32Dynamic") "float" else "uint"}*)abla_dyn)"
+        bootstrapKernelMslSetSpace(state, text, "threadgroup")
+        bootstrapKernelMslSet(state, instruction.result, BootstrapKernelMslValue(text,
+            if (name == "kernelSharedF32Dynamic") "buffer.f32" else "buffer.u32",
+            "((unsigned long)(abla_dyn_bytes >> 2))"))
+        return true
+    }
+    if (name == "kernelBarrier") {
+        // CUDA's __syncthreads: the group's threads meet, their earlier threadgroup and device writes seen by all of them.
+        bootstrapKernelMslStatement(state, indent, instruction,
+            "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);")
+        return true
+    }
+    if (name == "kernelFence") {
+        // CUDA's __threadfence: this thread's earlier device writes are seen by every group before its later ones. A
+        // threadgroup_barrier orders memory only within the group (and needs the group's every thread), so this is
+        // Metal 3.2's device-scope fence.
+        bootstrapKernelMslStatement(state, indent, instruction,
+            "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);")
+        return true
+    }
+    if (name == "extension_KernelU32Buffer_atomicAdd" || name ==
+        "extension_KernelF32Buffer_atomicAdd") {
+        // One indivisible relaxed add, checked as a load is: outside the buffer it adds nothing and gives 0.
+        val float = name == "extension_KernelF32Buffer_atomicAdd"
+        val buffer = bootstrapKernelMslBufferOperand(emitter, state, instruction,
+            if (float) "buffer.f32" else "buffer.u32") ?? return true
+        val index = bootstrapKernelMslOperand(emitter, state, instruction, 1, "i64")
+        val addend = bootstrapKernelMslOperand(emitter, state, instruction, 2, if (float) "f32" else
+            "u32")
+        if (index == "" || addend == "") return true
+        val space = bootstrapKernelMslSpace(state, buffer)
+        val address = "&(${buffer.text})[$index]"
+        val check = "((unsigned long)($index) < ${buffer.count})"
+        if (!float) {
+            bootstrapKernelMslTemporary(state, indent, instruction, "i64",
+                "($check ? (long)atomic_fetch_add_explicit(($space atomic_uint*)$address, $addend, " +
+                "memory_order_relaxed) : 0L)")
+        } else if (space == "threadgroup") {
+            bootstrapKernelMslNeed(emitter, "abla_atomic_add_f32_threadgroup")
+            bootstrapKernelMslTemporary(state, indent, instruction, "f32",
+                "($check ? abla_atomic_add_f32_threadgroup($address, $addend) : 0.0f)")
+        } else {
+            bootstrapKernelMslTemporary(state, indent, instruction, "f32",
+                "($check ? atomic_fetch_add_explicit((device atomic_float*)$address, $addend, " +
+                "memory_order_relaxed) : 0.0f)")
+        }
+        return true
+    }
+    if (name == "kernelExp" || name == "kernelTanh" || name == "kernelSigmoid" || name ==
+        "kernelRsqrt" || name == "kernelSqrt") {
+        // Metal's precise:: forms whatever the compiler's fast-math setting: within a few ulp of CUDA's, not its bits.
+        val x = bootstrapKernelMslOperand(emitter, state, instruction, 0, "f32")
+        if (x == "") return true
+        val expression = if (name == "kernelExp") "precise::exp($x)" else if (name ==
+            "kernelTanh") "precise::tanh($x)"
+            else if (name ==
+                "kernelSigmoid") "(1.0f / (1.0f + precise::exp(-($x))))" else if (name ==
+                    "kernelRsqrt") "precise::rsqrt($x)" else "precise::sqrt($x)"
+        bootstrapKernelMslTemporary(state, indent, instruction, "f32", expression)
+        return true
+    }
+    if (name == "kernelFma") {
+        val x = bootstrapKernelMslOperand(emitter, state, instruction, 0, "f32")
+        val y = bootstrapKernelMslOperand(emitter, state, instruction, 1, "f32")
+        val z = bootstrapKernelMslOperand(emitter, state, instruction, 2, "f32")
+        if (x == "" || y == "" || z == "") return true
+        bootstrapKernelMslTemporary(state, indent, instruction, "f32", "fma($x, $y, $z)")
+        return true
+    }
+    if (name == "kernelCountTrailingZeros") {
+        val x = bootstrapKernelMslOperand(emitter, state, instruction, 0, "i64")
+        if (x == "") return true
+        bootstrapKernelMslNeed(emitter, "abla_ctz")
+        bootstrapKernelMslTemporary(state, indent, instruction, "i64", "abla_ctz($x)")
+        return true
+    }
+    if (name == "kernelDp4a" || name == "kernelBytePerm" || name == "kernelF16x2Fma") {
+        // On the operands' low 32 bits, as CUDA's dp4a.s32.s32, prmt.b32 and fma.rn.f16x2.
+        val operands: array<string> = []
+        for (position in 0 until 3) {
+            val operand = bootstrapKernelMslOperand(emitter, state, instruction, position, "u32")
+            if (operand == "") return true
+            operands.append(operand)
+        }
+        val helper = if (name == "kernelDp4a") "abla_dp4a" else if (name ==
+            "kernelBytePerm") "abla_byte_perm" else "abla_f16x2_fma"
+        bootstrapKernelMslNeed(emitter, helper)
+        val call = "$helper(${operands[0]}, ${operands[1]}, ${operands[2]})"
+        bootstrapKernelMslTemporary(state, indent, instruction, "i64",
+            if (name == "kernelF16x2Fma") "((long)$call)" else call)
+        return true
+    }
+    if (name == "kernelF16ToF32" || name == "kernelE4m3x2ToF16x2") {
+        val bits = bootstrapKernelMslOperand(emitter, state, instruction, 0, "u16")
+        if (bits == "") return true
+        if (name == "kernelF16ToF32") {
+            bootstrapKernelMslNeed(emitter, "abla_f16_to_f32")
+            bootstrapKernelMslTemporary(state, indent, instruction, "f32", "abla_f16_to_f32($bits)")
+        } else {
+            // The low byte becomes the low half, as PTX's cvt.rn.f16x2.e4m3x2.
+            bootstrapKernelMslNeed(emitter, "abla_e4m3_to_f16")
+            bootstrapKernelMslTemporary(state, indent, instruction, "i64",
+                "((long)(abla_e4m3_to_f16((uint)($bits) & 255u) | (abla_e4m3_to_f16((uint)($bits) >> 8) << 16)))")
+        }
+        return true
+    }
+    if (name == "kernelBf16ToF32") {
+        val bits = bootstrapKernelMslOperand(emitter, state, instruction, 0, "u32")
+        if (bits == "") return true
+        bootstrapKernelMslTemporary(state, indent, instruction, "f32",
+            "as_type<float>(($bits) << 16)")
+        return true
+    }
+    if (name == "kernelF32ToBf16" || name == "kernelF32ToF16" || name == "kernelRoundToInt") {
+        val x = bootstrapKernelMslOperand(emitter, state, instruction, 0, "f32")
+        if (x == "") return true
+        val helper = if (name == "kernelF32ToBf16") "abla_f32_to_bf16" else if (name ==
+            "kernelF32ToF16") "abla_f32_to_f16" else "abla_round_to_int"
+        bootstrapKernelMslNeed(emitter, helper)
+        bootstrapKernelMslTemporary(state, indent, instruction, "i64",
+            if (name == "kernelRoundToInt") "$helper($x)" else "((long)$helper($x))")
+        return true
+    }
+    if (name == "kernelF32ToE4m3x2") {
+        // The first operand lands in the high byte, as PTX's cvt.rn.satfinite.e4m3x2.f32 d, a, b.
+        val a = bootstrapKernelMslOperand(emitter, state, instruction, 0, "f32")
+        val b = bootstrapKernelMslOperand(emitter, state, instruction, 1, "f32")
+        if (a == "" || b == "") return true
+        bootstrapKernelMslNeed(emitter, "abla_f32_to_e4m3")
+        bootstrapKernelMslTemporary(state, indent, instruction, "i64",
+            "((long)((abla_f32_to_e4m3($a) << 8) | abla_f32_to_e4m3($b)))")
+        return true
+    }
+    false
+}
+
+/** The vector, narrow, unchecked and alignment forms of the kernel buffers' accesses, and a vector's lane; false for any
+ *  other call. A bounds-checked vector or narrow access is a library helper of the buffer's address space; an
+ *  Aligned or Unchecked one, which trusted code has shown inside and aligned, one plain access. */
+fun bootstrapKernelMslWideAccess(var emitter: BootstrapKernelMslEmitter,
+    var state: BootstrapKernelMslFunction,
+    instruction: BootstrapInstruction, indent: int): bool {
+    val name = instruction.text
+    if (name == "extension_f32x4_get" || name == "extension_u32x4_get" || name ==
+        "extension_u32x2_get") {
+        // The lane index taken modulo the lanes (a kernel has no panic to stop with).
+        val wanted = if (name == "extension_f32x4_get") "f32x4" else if (name ==
+            "extension_u32x2_get") "u32x2" else "u32x4"
+        if (instruction.operands.size < 2) { bootstrapKernelMslFail(emitter, state.name,
+            "operation", name); return true }
+        val vector = bootstrapKernelMslGet(state, instruction.operands[0])
+        if (vector.type != wanted) { bootstrapKernelMslFail(emitter, state.name, "type",
+            "${vector.type} for $name"); return true }
+        val lane = bootstrapKernelMslOperand(emitter, state, instruction, 1, "i64")
+        if (lane == "") return true
+        val mask = if (wanted == "u32x2") 1 else 3
+        val literal = bootstrapKernelMslDecimal(lane)
+        val component = if (literal.size == 1) ".${["x", "y", "z", "w"][literal[0] & mask]}"
+            else "[(int)(($lane) & ${mask}L)]"
+        bootstrapKernelMslTemporary(state, indent, instruction, if (wanted == "f32x4") "f32" else
+            "u32", "${vector.text}$component")
+        return true
+    }
+    val vectorLoad = name == "extension_KernelF32Buffer_load4" || name ==
+        "extension_KernelU32Buffer_loadU32x4" || name == "extension_KernelU32Buffer_loadU32x2"
+    val vectorStore = name == "extension_KernelU32Buffer_storeU32x4" || name ==
+        "extension_KernelU32Buffer_storeU32x2"
+    val aligned = name == "extension_KernelF32Buffer_load4Aligned" || name ==
+        "extension_KernelU32Buffer_loadU32x4Aligned" ||
+        name == "extension_KernelU32Buffer_loadU32x2Aligned" || name ==
+        "extension_KernelU8Buffer_loadU32x4Aligned" ||
+        name == "extension_KernelU8Buffer_loadU32x2Aligned" || name ==
+        "extension_KernelU8Buffer_loadU16Aligned" ||
+        name == "extension_KernelU8Buffer_loadU32Aligned"
+    val narrow = name == "extension_KernelU8Buffer_loadU16" || name ==
+        "extension_KernelU8Buffer_loadU32"
+    val unchecked = name.startsWith("extension_Kernel") && name.endsWith("Buffer_loadUnchecked")
+    val alignment = name.startsWith("extension_Kernel") && name.endsWith("Buffer_isAligned")
+    if (!vectorLoad && !vectorStore && !aligned && !narrow && !unchecked && !alignment) return false
+    val buffer = bootstrapKernelMslBufferOperand(emitter, state, instruction, "") ?? return true
+    val index = bootstrapKernelMslOperand(emitter, state, instruction, 1, "i64")
+    if (index == "") return true
+    val space = bootstrapKernelMslSpace(state, buffer)
+    val pointer = buffer.text
+    if (vectorLoad || vectorStore) {
+        val lanes = if (name.endsWith("x2")) 2 else 4
+        if (vectorStore) {
+            if (instruction.operands.size < 3) { bootstrapKernelMslFail(emitter, state.name,
+                "operation", name); return true }
+            val value = bootstrapKernelMslGet(state, instruction.operands[2])
+            if (value.type != "u32x$lanes") { bootstrapKernelMslFail(emitter, state.name, "type",
+                "${value.type} for $name"); return true }
+            val helper = "abla_store${lanes}_u32_$space"
+            bootstrapKernelMslNeed(emitter, helper)
+            bootstrapKernelMslStatement(state, indent, instruction,
+                "$helper($pointer, ${buffer.count}, $index, ${value.text});")
+            return true
+        }
+        val float = name == "extension_KernelF32Buffer_load4"
+        val helper = "abla_load${lanes}_${if (float) "f32" else "u32"}_$space"
+        bootstrapKernelMslNeed(emitter, helper)
+        bootstrapKernelMslTemporary(state, indent, instruction,
+            if (float) "f32x4" else "u32x$lanes",
+            "$helper($pointer, ${buffer.count}, $index)")
+        return true
+    }
+    if (aligned) {
+        val vector = if (name.endsWith("load4Aligned")) "float4" else if (name.endsWith(
+            "x4Aligned")) "uint4"
+            else if (name.endsWith("x2Aligned")) "uint2" else if (name
+                .endsWith("U16Aligned")) "ushort" else
+            "uint"
+        val access = "(*($space $vector*)($pointer + $index))"
+        if (vector == "float4") bootstrapKernelMslTemporary(state, indent, instruction, "f32x4",
+            access)
+        else if (vector == "uint4") bootstrapKernelMslTemporary(state, indent, instruction, "u32x4",
+            access)
+        else if (vector == "uint2") bootstrapKernelMslTemporary(state, indent, instruction, "u32x2",
+            access)
+        else bootstrapKernelMslTemporary(state, indent, instruction, "i64", "((long)$access)")
+        return true
+    }
+    if (narrow) {
+        val helper = "abla_load_u${if (name.endsWith("U16")) 16 else 32}_$space"
+        bootstrapKernelMslNeed(emitter, helper)
+        bootstrapKernelMslTemporary(state, indent, instruction, "i64",
+            "$helper($pointer, ${buffer.count}, $index)")
+        return true
+    }
+    if (unchecked) {
+        if (buffer.type == "buffer.f32") bootstrapKernelMslTemporary(state, indent, instruction,
+            "f32", "$pointer[$index]")
+        else bootstrapKernelMslTemporary(state, indent, instruction, "i64",
+            "((long)($pointer[$index]))")
+        return true
+    }
+    // Whether element `index`'s address is a multiple of `bytes` (a power of two): no memory is read.
+    val bytes = bootstrapKernelMslOperand(emitter, state, instruction, 2, "i64")
+    if (bytes == "") return true
+    bootstrapKernelMslTemporary(state, indent, instruction, "bool",
+        "((((unsigned long)($pointer + $index)) & ((unsigned long)($bytes) - 1UL)) == 0UL)")
+    true
+}
+
+/** Whether `function` is abla/simd's constructor of vector `name` (f32x4, u32x4 or u32x2), its one intrinsic. */
+fun bootstrapKernelMslVectorConstructor(function: BootstrapIrFunction, name: string): bool {
+    if (!bootstrapKernelMslVector(name)) return false
+    for (instruction in function.instructions) {
+        if (instruction.opcode == "extern.intrinsic" && instruction.text ==
+            "ablaSimd_make_$name") return true
+    }
+    false
+}
+
+/** The vector `name` (f32x4, u32x4 or u32x2) of `instruction`'s operands, each converted to the lane type. */
+fun bootstrapKernelMslMakeVector(var emitter: BootstrapKernelMslEmitter,
+    var state: BootstrapKernelMslFunction,
+    instruction: BootstrapInstruction, name: string, indent: int): void {
+    val lanes = if (name == "u32x2") 2 else 4
+    var text = ""
+    for (position in 0 until lanes) {
+        val lane = bootstrapKernelMslOperand(emitter, state, instruction, position, if (name ==
+            "f32x4") "f32" else "u32")
+        if (lane == "") return
+        text = if (text == "") lane else "$text, $lane"
+    }
+    bootstrapKernelMslTemporary(state, indent, instruction, name,
+        "${bootstrapKernelMslType(name)}($text)")
+}
+
+/** The suffix of a helper lowered for the address spaces `spaces` of its parameters: "" when every buffer is in device
+ *  memory, else "__tg<k>" for each parameter k in threadgroup memory. */
+fun bootstrapKernelMslSuffix(spaces: array<string>): string {
+    var suffix = ""
+    for (index in 0 until spaces.size) if (spaces[index] == "threadgroup") suffix =
+        "${suffix}__tg$index"
+    suffix
+}
+
 /** A call from a kernel: a builtin id, a buffer's size, load or store, a KernelBuffers get, abla/float's f32FromInt
- *  (exact on Metal, see abla_k_f32_from_i64), or a call to another function, lowered once; anything else is refused. */
+ *  (exact on Metal, see abla_f32_from_i64), abla/kernel's other builtins, or a call to another function, lowered once
+ *  for each address-space combination of its buffers (Metal pointers carry theirs); anything else is refused. */
 fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
     var state: BootstrapKernelMslFunction,
     instruction: BootstrapInstruction, indent: int): void {
@@ -775,11 +1334,7 @@ fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
         BootstrapKernelMslValue("((long)abla_tgsz)", "i64", "")); return }
     if (name == "extension_KernelF32Buffer_size" || name == "extension_KernelU32Buffer_size" ||
         name == "extension_KernelU16Buffer_size" || name == "extension_KernelU8Buffer_size") {
-        if (instruction.operands.size < 1) { bootstrapKernelMslFail(emitter, state.name,
-            "operation", name); return }
-        val buffer = bootstrapKernelMslGet(state, instruction.operands[0])
-        if (!buffer.type.startsWith("buffer.")) { bootstrapKernelMslFail(emitter, state.name,
-            "type", buffer.type); return }
+        val buffer = bootstrapKernelMslBufferOperand(emitter, state, instruction, "") ?? return
         bootstrapKernelMslSet(state, instruction.result,
             BootstrapKernelMslValue("((long)(${buffer.count}))", "i64", ""))
         return
@@ -794,22 +1349,30 @@ fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
         bootstrapKernelMslBufferAccess(emitter, state, instruction, true, indent)
         return
     }
+    if (name.startsWith("extension_KernelArray__abla_generic_") && (name.indexOf("_get") > 35 ||
+        name.indexOf("_set") > 35)) {
+        // A thread array's element: a bounds-checked access, folded once the index is constant (the CUDA lowering has
+        // refused any other index already).
+        bootstrapKernelMslBufferAccess(emitter, state, instruction, name.indexOf("_set") > 35,
+            indent)
+        return
+    }
     if (name.startsWith("extension_KernelBuffers") && name.indexOf("__abla_generic_") == 24 &&
         name.indexOf("_get") > 39) {
         bootstrapKernelMslBuffersGet(emitter, state, instruction)
         return
     }
     if (name == "f32FromInt") {
-        if (instruction.operands.size < 1) { bootstrapKernelMslFail(emitter, state.name,
-            "operation", name); return }
-        val argument = bootstrapKernelMslConvert(emitter, state, bootstrapKernelMslGet(state,
-            instruction.operands[0]), "i64")
+        val argument = bootstrapKernelMslOperand(emitter, state, instruction, 0, "i64")
         if (argument == "") return
-        bootstrapKernelMslFromInt(emitter)
+        bootstrapKernelMslNeed(emitter, "abla_f32_from_i64")
         bootstrapKernelMslSet(state, instruction.result,
-            BootstrapKernelMslValue("abla_k_f32_from_i64($argument)", "f32", ""))
+            BootstrapKernelMslValue("abla_f32_from_i64($argument)", "f32", ""))
         return
     }
+    if (bootstrapKernelMslSubgroup(emitter, state, instruction, indent)) return
+    if (bootstrapKernelMslMemoryAndMath(emitter, state, instruction, indent)) return
+    if (bootstrapKernelMslWideAccess(emitter, state, instruction, indent)) return
     val feature = bootstrapKernelMslUnsupported(name)
     if (feature != "") {
         bootstrapKernelMslFail(emitter, state.name, feature,
@@ -823,17 +1386,17 @@ fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
         return
     }
     val callee = emitter.program.functions[index]
+    if (bootstrapKernelMslVectorConstructor(callee, name)) {
+        bootstrapKernelMslMakeVector(emitter, state, instruction, name, indent)
+        return
+    }
     if (bootstrapKernelHas(emitter.active, name)) {
         bootstrapKernelMslFail(emitter, state.name, "recursion",
             "$name calls itself, which a GPU has no call stack for")
         return
     }
-    if (!bootstrapKernelHas(emitter.done, name)) {
-        emitter.done.append(name)
-        bootstrapKernelMslEmit(emitter, index, false)
-    }
-    if (emitter.errors > 0) return
     var arguments = ""
+    val spaces: array<string> = []
     var position = 0
     while (position < callee.parameters.size) {
         val parameterType = if (position <
@@ -843,6 +1406,7 @@ fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
             else BootstrapKernelMslValue("", "none", "")
         val buffer = bootstrapKernelBufferType(parameterType)
         val group = bootstrapKernelBuffersOf(parameterType)
+        var space = "device"
         if (group.count > 0) {
             if (argument.type != "group:${group.buffer}" || argument.count != "${group.count}") {
                 bootstrapKernelMslFail(emitter, state.name, "type",
@@ -859,6 +1423,12 @@ fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
                 bootstrapKernelMslFail(emitter, state.name, "type", "${argument.type} for $buffer")
                 return
             }
+            space = bootstrapKernelMslSpace(state, argument)
+            if (space == "thread") {
+                bootstrapKernelMslFail(emitter, state.name, "type",
+                    "a KernelArray passed as $buffer")
+                return
+            }
             arguments = if (arguments == "") argument.text else "$arguments, ${argument.text}"
             arguments = "$arguments, ${argument.count}"
         } else {
@@ -866,23 +1436,34 @@ fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
             if (converted == "") return
             arguments = if (arguments == "") converted else "$arguments, $converted"
         }
+        spaces.append(space)
         position = position + 1
     }
-    val ids = bootstrapKernelMslIdArguments(emitter.idSets[index])
+    val suffix = bootstrapKernelMslSuffix(spaces)
+    if (!bootstrapKernelHas(emitter.done, "$name$suffix")) {
+        emitter.done.append("$name$suffix")
+        val site = emitter.position
+        emitter.sites.append(site)
+        bootstrapKernelMslEmit(emitter, index, false, spaces)
+        val _site = emitter.sites.removeLast()
+        emitter.position = site
+    }
+    if (emitter.errors > 0) return
+    val ids = bootstrapKernelMslIdArguments(state.ids, emitter.idSets[index])
     if (ids != "") arguments = if (arguments == "") ids else "$arguments, $ids"
-    val symbol = "abla_k_${bootstrapKernelSymbol(name)}"
+    for (array in bootstrapKernelMslSorted(emitter.shared.sets[index])) {
+        arguments = if (arguments ==
+            "") emitter.shared.names[array] else "$arguments, ${emitter.shared.names[array]}"
+    }
+    val symbol = "abla_k_${bootstrapKernelSymbol(name)}$suffix"
     val resultMsl = bootstrapKernelMslType(callee.resultType)
     if (resultMsl == "") {
-        bootstrapKernelMslLine(state, indent, "$symbol($arguments);")
-        bootstrapKernelMslSet(state, instruction.result, BootstrapKernelMslValue("", "void", ""))
+        bootstrapKernelMslStatement(state, indent, instruction, "$symbol($arguments);")
     } else {
-        bootstrapKernelMslLine(state, indent,
-            "const $resultMsl v${instruction.result} = $symbol($arguments);")
-        bootstrapKernelMslSet(state, instruction.result,
-            BootstrapKernelMslValue("v${instruction.result}", callee.resultType, ""))
+        bootstrapKernelMslTemporary(state, indent, instruction, callee.resultType,
+            "$symbol($arguments)")
     }
 }
-
 /** An abla/float or abla/core conversion intrinsic a kernel may reach; false for any other. The i64->f64 conversion is
  *  kept as its i64 operand (type "f64") and only its use by the f64->f32 conversion is accepted, as one exact rounding
  *  (abla/float's f32FromInt, which rounds huge values correctly through its sticky path, is a call: see bootstrapKernelMslCall). */
@@ -890,9 +1471,19 @@ fun bootstrapKernelMslIntrinsic(var emitter: BootstrapKernelMslEmitter,
     var state: BootstrapKernelMslFunction,
     instruction: BootstrapInstruction): bool {
     val name = instruction.text
-    if (name.startsWith("ablaSimd_make_")) {
-        bootstrapKernelMslFail(emitter, state.name, "vector",
-            "$name is not part of the Metal lowering (the kernel still builds for CUDA with kernelPtx())")
+    if (name.startsWith("ablaSimd_make_") && bootstrapKernelMslVector(name.slice(14, name.size))) {
+        val vector = name.slice(14, name.size)
+        val lanes = if (vector == "u32x2") 2 else 4
+        var text = ""
+        for (position in 0 until lanes) {
+            val lane = bootstrapKernelMslOperand(emitter, state, instruction, position,
+                if (vector ==
+                    "f32x4") "f32" else "u32")
+            if (lane == "") return true
+            text = if (text == "") lane else "$text, $lane"
+        }
+        bootstrapKernelMslSet(state, instruction.result,
+            BootstrapKernelMslValue("${bootstrapKernelMslType(vector)}($text)", vector, ""))
         return true
     }
     if (name == "ablaConvertF32ToF64" || name == "ablaConvertF64ToI64" || name ==
@@ -952,6 +1543,21 @@ fun bootstrapKernelMslIntrinsic(var emitter: BootstrapKernelMslEmitter,
         return true
     }
     false
+}
+
+/** The buffer type, count and zero of the KernelArray `instruction` (an object.create in `function`) makes, or []
+ *  for a count the CUDA lowering refuses (it is not a literal from 1 to 1024). */
+fun bootstrapKernelMslArrayOf(function: BootstrapIrFunction,
+    instruction: BootstrapInstruction): array<string> {
+    val lane = instruction.text.slice(26, instruction.text.size)
+    val count = if (instruction.operands.size > 0) bootstrapKernelLiteral(function.instructions,
+        instruction.operands[0]) else ""
+    if (!bootstrapKernelIsDigits(count) || count.size > 4 || count == "0" ||
+        bootstrapKernelDigitsValue(count) > 1024) return []
+    if (lane == "f32") return ["buffer.f32", count, "0.0f"]
+    if (lane == "u32") return ["buffer.u32", count, "0u"]
+    if (lane == "i64" || lane == "int") return ["buffer.i64", count, "0L"]
+    []
 }
 
 /** Emits one IR instruction inside a "code" step. */
@@ -1061,8 +1667,19 @@ fun bootstrapKernelMslInstruction(var emitter: BootstrapKernelMslEmitter,
     } else if (op == "borrow.mutate") {
         // An ownership marker (a KernelArray's set): no code.
     } else if (op == "object.create" && instruction.text.startsWith("KernelArray__abla_generic_")) {
-        bootstrapKernelMslFail(emitter, state.name, "kernel-array",
-            "KernelArray is not part of the Metal lowering (the kernel still builds for CUDA with kernelPtx())")
+        // A thread array declared at the top of the function (bootstrapKernelMslEmit), zeroed where it is made.
+        val array = bootstrapKernelMslArrayOf(emitter.program.functions[state.functionIndex],
+            instruction)
+        if (array.size != 3) {
+            bootstrapKernelMslFail(emitter, state.name, "type", instruction.text)
+            return
+        }
+        val name = "abla_ka${instruction.result}"
+        bootstrapKernelMslLine(state, indent,
+            "for (uint abla_z = 0u; abla_z < ${array[1]}u; abla_z++) $name[abla_z] = ${array[2]};")
+        bootstrapKernelMslSetSpace(state, name, "thread")
+        bootstrapKernelMslSet(state, instruction.result, BootstrapKernelMslValue(name, array[0],
+            "${array[1]}UL"))
     } else if (op == "array.create" && instruction.operands.size == 0) {
         // An empty array: the CPU backend's storage of a KernelArray, which a GPU has no use for.
         bootstrapKernelMslSet(state, instruction.result, BootstrapKernelMslValue("",
@@ -1086,10 +1703,21 @@ fun bootstrapKernelMslInstruction(var emitter: BootstrapKernelMslEmitter,
     }
 }
 
-/** Emits the structured steps of a function (kernel_structure.ab) with braces and indentation. */
+/** Emits the structured steps of a function (kernel_structure.ab) with braces and indentation; an `@unroll` loop's
+ *  `while (true)` follows `#pragma unroll` (`#pragma unroll(n)` for @unroll(n)). */
 fun bootstrapKernelMslSteps(var emitter: BootstrapKernelMslEmitter,
     var state: BootstrapKernelMslFunction,
     shape: BootstrapKernelShape, instructions: array<BootstrapInstruction>): void {
+    val unrollHeaders: array<int> = []
+    val unrollSpecs: array<string> = []
+    for (instruction in instructions) {
+        if (instruction.opcode != "branch") continue
+        val unroll = bootstrapIrUnrollOf(instruction.text)
+        if (unroll.header >= 0) {
+            unrollHeaders.append(unroll.header)
+            unrollSpecs.append(unroll.spec)
+        }
+    }
     var indent = 1
     for (step in shape.steps) {
         if (emitter.errors > 0) return
@@ -1097,10 +1725,20 @@ fun bootstrapKernelMslSteps(var emitter: BootstrapKernelMslEmitter,
         if (kind == "code") {
             val block = shape.blocks[step.block]
             for (position in block.begin until block.end) {
+                if (instructions[position].position >= 0) emitter.position =
+                    instructions[position].position
                 bootstrapKernelMslInstruction(emitter, state, instructions[position], indent)
                 if (emitter.errors > 0) return
             }
         } else if (kind == "loop") {
+            for (label in shape.blocks[step.block].labels) {
+                for (index in 0 until unrollHeaders.size) {
+                    if (unrollHeaders[index] == label) {
+                        bootstrapKernelMslLine(state, indent, if (unrollSpecs[index] ==
+                            "full") "#pragma unroll" else "#pragma unroll(${unrollSpecs[index]})")
+                    }
+                }
+            }
             bootstrapKernelMslLine(state, indent, "while (true) {")
             indent = indent + 1
         } else if (kind == "end") {
@@ -1146,11 +1784,16 @@ fun bootstrapKernelMslSteps(var emitter: BootstrapKernelMslEmitter,
     }
 }
 
-/** Emits the program's function `functionIndex`: a kernel entry (its parameters in its `<name>_args` struct) when
- *  `entry`, else a static helper a kernel calls. */
+/** Emits the program's function `functionIndex`: a kernel entry (its parameters in its `<name>_args` struct, the
+ *  threadgroup arrays it reaches declared at its top) when `entry`, else a static helper a kernel calls, its buffer
+ *  parameters in the address spaces `spaces` (by parameter; "device" where missing) and the threadgroup arrays it
+ *  reaches passed in after its builtin ids. */
 fun bootstrapKernelMslEmit(var emitter: BootstrapKernelMslEmitter, functionIndex: int,
-    entry: bool): void {
+    entry: bool, spaces: array<string>): void {
     val function = emitter.program.functions[functionIndex]
+    if (entry && function.instructions.size > 0 && function.instructions[0].position >= 0) {
+        emitter.position = function.instructions[0].position
+    }
     val shape = bootstrapKernelStructure(function.instructions)
     if (shape.error != "") {
         if (shape.error == "irreducible-cfg") {
@@ -1186,13 +1829,14 @@ fun bootstrapKernelMslEmit(var emitter: BootstrapKernelMslEmitter, functionIndex
         index = index + 1
     }
     val ids = if (functionIndex < emitter.idSets.size) emitter.idSets[functionIndex] else [false,
-        false, false, false, false]
+        false, false, false, false, false, false, false]
     val state = BootstrapKernelMslFunction(function.name, entry, "", [], localNames, locals.types,
         declared, [], [],
-        function.parameters, parameterTypes, function.resultType, ids)
+        function.parameters, parameterTypes, function.resultType, ids, functionIndex,
+        bootstrapKernelMslRangesOf(emitter.program, functionIndex, locals.values), [], [])
     val symbol = bootstrapKernelSymbol(function.name)
     var head = ""
-    var parameters = ""
+    val parameters: array<string> = []
     if (entry) {
         if (bootstrapKernelMslKeyword(symbol)) {
             bootstrapKernelMslFail(emitter, function.name, "name",
@@ -1210,7 +1854,8 @@ fun bootstrapKernelMslEmit(var emitter: BootstrapKernelMslEmitter, functionIndex
                 emitter.front.boundThreads[position]
         }
         if (bound > 0) head = "[[max_total_threads_per_threadgroup($bound)]]\n"
-        head = "${head}kernel void $symbol(constant ${symbol}_args& args [[buffer(0)]]"
+        head = "${head}kernel void $symbol("
+        parameters.append("constant ${symbol}_args& args [[buffer(0)]]")
     } else {
         index = 0
         while (index < function.parameters.size) {
@@ -1218,25 +1863,25 @@ fun bootstrapKernelMslEmit(var emitter: BootstrapKernelMslEmitter, functionIndex
             val name = "a_${bootstrapKernelSymbol(function.parameters[index])}"
             val buffer = bootstrapKernelBufferType(type)
             val group = bootstrapKernelBuffersOf(type)
-            var text = ""
             if (group.count > 0) {
                 val element = bootstrapKernelMslElement(group.buffer)
                 for (k in 0 until group.count) {
-                    val pair = "device $element* ${name}_$k, unsigned long ${name}_${k}_count"
-                    text = if (text == "") pair else "$text, $pair"
+                    parameters
+                        .append("device $element* ${name}_$k, unsigned long ${name}_${k}_count")
                 }
             } else if (buffer != "") {
-                text =
-                    "device ${bootstrapKernelMslElement(buffer)}* $name, unsigned long ${name}_count"
+                val space = if (index < spaces.size) spaces[index] else "device"
+                bootstrapKernelMslSetSpace(state, name, space)
+                parameters.append(
+                    "$space ${bootstrapKernelMslElement(buffer)}* $name, unsigned long ${name}_count")
             } else if (bootstrapKernelMslType(type) != "") {
-                text = "${bootstrapKernelMslType(type)} $name"
+                parameters.append("${bootstrapKernelMslType(type)} $name")
             } else {
                 bootstrapKernelMslFail(emitter, function.name, if (type == "f64") "f64" else "type",
                     if (type ==
                         "f64") "Metal has no f64 values" else "parameter ${function.parameters[index]}: $type")
                 return
             }
-            parameters = if (parameters == "") text else "$parameters, $text"
             index = index + 1
         }
         val resultMsl = bootstrapKernelMslType(function.resultType)
@@ -1247,12 +1892,25 @@ fun bootstrapKernelMslEmit(var emitter: BootstrapKernelMslEmitter, functionIndex
                     "f64") "Metal has no f64 values" else "result ${function.resultType}")
             return
         }
-        head =
-            "static inline ${if (resultMsl == "") "void" else resultMsl} abla_k_$symbol($parameters"
+        head = "static inline ${if (resultMsl == "") "void" else resultMsl} " +
+            "abla_k_$symbol${bootstrapKernelMslSuffix(spaces)}("
     }
+    if (entry && ids[7]) bootstrapKernelMslNeed(emitter, "abla_threadgroup")
     val idParameters = bootstrapKernelMslIdParameters(ids, entry)
-    if (parameters == "" && idParameters != "" && !entry) head = "$head$idParameters"
-    else if (idParameters != "") head = "$head, $idParameters"
+    if (idParameters != "") parameters.append(idParameters)
+    val arrays = bootstrapKernelMslSorted(if (functionIndex <
+        emitter.shared.sets.size) emitter.shared.sets[functionIndex] else [])
+    for (array in arrays) {
+        val name = emitter.shared.names[array]
+        bootstrapKernelMslSetSpace(state, name, "threadgroup")
+        if (entry) {
+            bootstrapKernelMslNeed(emitter, "abla_threadgroup")
+            bootstrapKernelMslLine(state, 1,
+                "ABLA_THREADGROUP ${emitter.shared.elements[array]} $name[${emitter.shared.counts[array]}];")
+        } else parameters.append("threadgroup ${emitter.shared.elements[array]}* $name")
+    }
+    for (parameter in parameters) head =
+        if (head.endsWith("(")) "$head$parameter" else "$head, $parameter"
     head = "$head) {\n"
     emitter.active.append(function.name)
     val errorsBefore = emitter.errors
@@ -1264,6 +1922,15 @@ fun bootstrapKernelMslEmit(var emitter: BootstrapKernelMslEmitter, functionIndex
         }
         index = index + 1
     }
+    for (instruction in function.instructions) {
+        if (instruction.opcode != "object.create" ||
+            !instruction.text.startsWith("KernelArray__abla_generic_")) continue
+        val array = bootstrapKernelMslArrayOf(function, instruction)
+        if (array.size == 3) {
+            bootstrapKernelMslLine(state, 1,
+                "${bootstrapKernelMslElement(array[0])} abla_ka${instruction.result}[${array[1]}];")
+        }
+    }
     if (shape.exits > 0) bootstrapKernelMslLine(state, 1, "int abla_exit = 0;")
     bootstrapKernelMslSteps(emitter, state, shape, function.instructions)
     val _active = emitter.active.removeLast()
@@ -1274,7 +1941,6 @@ fun bootstrapKernelMslEmit(var emitter: BootstrapKernelMslEmitter, functionIndex
     }
     emitter.helpers = "${emitter.helpers}$head${state.text}}\n\n"
 }
-
 /** The `struct <name>_args` of kernel `name`: its parameters in source order, a buffer as a (device pointer, unsigned
  *  long count) pair, a KernelBuffers<B, N> group as N of them, a scalar its natural Metal type. */
 fun bootstrapKernelMslStruct(var emitter: BootstrapKernelMslEmitter, name: string): string {
@@ -1317,7 +1983,7 @@ fun bootstrapKernelMslStruct(var emitter: BootstrapKernelMslEmitter, name: strin
 fun bootstrapKernelMslModule(program: BootstrapIrProgram, names: array<string>,
     front: BootstrapKernelFront): BootstrapKernelMslModule {
     val emitter = BootstrapKernelMslEmitter(program, front, "", "", "", [], "", 0, [], [],
-        bootstrapKernelMslIdsOf(program))
+        bootstrapKernelMslIdsOf(program), bootstrapKernelMslSharedOf(program), -1, [])
     var structs = ""
     for (name in names) structs = "$structs${bootstrapKernelMslStruct(emitter, name)}"
     if (emitter.errors == 0) {
@@ -1329,7 +1995,7 @@ fun bootstrapKernelMslModule(program: BootstrapIrProgram, names: array<string>,
                 continue
             }
             emitter.done.append(name)
-            bootstrapKernelMslEmit(emitter, index, true)
+            bootstrapKernelMslEmit(emitter, index, true, [])
         }
     }
     if (emitter.errors > 0) return BootstrapKernelMslModule("", emitter.diagnostics, emitter.errors)

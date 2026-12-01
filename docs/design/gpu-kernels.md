@@ -245,4 +245,23 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    `kernelMsl()` returns the MSL source of the program's kernels, written by
    the compiler's own emitter from the same lowered IR as the PTX (a shared
    front, then a structurizer and the Metal text): no Xcode toolchain at
-   build time, no C++ at run time.
+   build time, no C++ at run time. The emitter lowers the full kernel
+   subset: the builtin ids and SIMD-group operations (`simd_*`, an `Int`
+   shuffle as two 32-bit ones, a non-literal shuffle distance picked per
+   lane), static `threadgroup` arrays (declared in each kernel that reaches
+   them and passed down, Metal keeping threadgroup variables in a kernel's
+   own scope) and the `[[threadgroup(0)]]` dynamic block,
+   `threadgroup_barrier` and a device-scope `atomic_thread_fence`, relaxed
+   atomics (a threadgroup float add as a compare-and-swap loop), the vector
+   and narrow buffer accesses, half/bf16 and FP8 on packed bits (integer
+   helpers giving the CPU's bits; no MSL `bfloat`), `dp4a` and byte permutes,
+   `KernelArray` as a thread array, `@unroll` as `#pragma unroll`, const
+   parameters, the `precise::` math, and integer arithmetic that wraps as on
+   the CPU (in the unsigned type where the range pre-pass does not prove the
+   operation in range; in 32 bits where it proves operands and result fit).
+   Helpers called with both device and threadgroup memory are specialised per
+   address-space combination. Only what Metal has no place for is refused,
+   with `kernel.metal-unsupported:<feature>` and its source line: f64 values,
+   the PTX-only `kernelMma*` (mma.sync fragment layouts) and irreducible
+   control flow; a program that never calls `kernelMsl()` builds its PTX
+   unchanged.

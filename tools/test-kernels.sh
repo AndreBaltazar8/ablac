@@ -9,8 +9,11 @@
 #     (same-spelled-helpers.ab);
 #   - a kernel outside the subset is refused when the program is built, naming the rule: a string (kernel.operation), a
 #     recursive call (kernel.recursion), a result (kernel.signature), native code (kernel.call);
-#   - kernelMsl() (the Metal emitter): four golden .metal outputs (the argument struct's layout, scalar semantics,
-#     structured control flow, bounds-checked buffers) and four kernel.metal-unsupported:<feature> refusals;
+#   - kernelMsl() (the Metal emitter): golden .metal outputs (the argument struct's layout, scalar semantics,
+#     structured control flow, bounds-checked buffers, ids and SIMD-group operations, threadgroup memory, atomics,
+#     vector and narrow accesses, half precision, dp4a and byte permutes, KernelArray and @unroll, const parameters,
+#     math, wrapping arithmetic), kernel.metal-unsupported:<feature> refusals, and a host run of the emitted wrapping
+#     hash;
 #   - on CUDA (tests/cases/kernel-cuda, the compiler's PTX through abla/kernel/cuda): vadd equals the CPU's result and the
 #     NVFP4 matvec agrees with it, where the machine has the CUDA driver (libcuda) and a GPU; skipped with a message
 #     otherwise. The GPU run takes abla-grad's GPU lock (/tmp/abla-grad-gpu.lock), which its model runs share.
@@ -96,9 +99,13 @@ done
     fail "same-spelled-helpers: not exactly one sameSpelled entry in the PTX"
 
 # Metal (the MSL emitter, #1233): kernelMsl()'s text matches each golden .metal byte for byte (the argument struct's
-# layout, scalar semantics, structured control flow, bounds-checked buffers), its manifest lines match kernelPtx()'s
-# for the same program, and what the Metal lowering does not have is refused with kernel.metal-unsupported:<feature>.
-for case in msl-abi msl-scalar msl-flow msl-buffers; do
+# layout, scalar semantics, structured control flow, bounds-checked buffers, ids and SIMD-group operations, threadgroup
+# memory and barriers, atomics, vector and narrow accesses, half precision on packed bits, dp4a and byte permutes,
+# KernelArray with @unroll, const parameters, the math builtins, wrapping arithmetic), its manifest lines match
+# kernelPtx()'s for the same program, and what the Metal lowering does not have is refused with
+# kernel.metal-unsupported:<feature> at its source line.
+for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-atomics msl-vector msl-narrow \
+    msl-half msl-bits msl-array msl-const msl-math msl-wrap; do
     "$compiler" build "$cases/$case.ab" -o "$out/$case" --fast --no-cache > "$out/$case.log" 2>&1 ||
         fail "$case did not build: $(head -4 "$out/$case.log")"
     "$out/$case" > "$out/$case.metal" 2>&1 || fail "$case: $(cat "$out/$case.metal")"
@@ -106,6 +113,21 @@ for case in msl-abi msl-scalar msl-flow msl-buffers; do
         fail "$case: kernelMsl() differs from the golden .metal: $(head -20 "$out/$case.diff")"
     ! grep -q goto "$out/$case.metal" || fail "$case: the Metal lowering emitted a goto"
 done
+# The emitted abla_k_hashOf wraps its i64 arithmetic as the CPU does: run it on the host (the emitted MSL is C++ with a
+# stub metal_stdlib; hashOf touches no Metal builtins) and compare with the program's own CPU result, printed first.
+if command -v clang++ > /dev/null 2>&1; then
+    mkdir -p "$out/wrap-stub"
+    printf '#pragma once\n#define kernel\n#define device\n#define constant\n#define threadgroup\nnamespace metal { typedef unsigned int uint; }\n' \
+        > "$out/wrap-stub/metal_stdlib"
+    cp "$out/msl-wrap.metal" "$out/wrap-host.cpp"
+    printf '#include <stdio.h>\nint main() { printf("%%ld\\n", abla_k_hashOf(5, 8)); return 0; }\n' >> "$out/wrap-host.cpp"
+    clang++ -std=c++20 -DABLA_MSL_CHECK -I "$out/wrap-stub" "$out/wrap-host.cpp" -o "$out/wrap-host" \
+        > "$out/wrap-host.log" 2>&1 || fail "msl-wrap: the host build of the emitted MSL failed: $(head -6 "$out/wrap-host.log")"
+    expected=$(sed -n 's|^// hashOf(5, 8) = ||p' "$out/msl-wrap.metal")
+    actual=$("$out/wrap-host")
+    [[ $actual == "$expected" ]] ||
+        fail "msl-wrap: the emitted abla_k_hashOf(5, 8) gives $actual on the host, the CPU gives $expected"
+fi
 "$compiler" build "$cases/msl-abi-ptx.ab" -o "$out/msl-abi-ptx" --fast --no-cache > "$out/msl-abi-ptx.log" 2>&1 ||
     fail "msl-abi-ptx did not build: $(head -4 "$out/msl-abi-ptx.log")"
 "$out/msl-abi-ptx" > "$out/msl-abi.ptx" 2>&1 || fail "msl-abi-ptx: $(cat "$out/msl-abi.ptx")"
@@ -113,17 +135,27 @@ grep '^// abla-kernel' "$out/msl-abi.ptx" > "$out/msl-abi.ptx.lines"
 grep '^// abla-kernel' "$out/msl-abi.metal" > "$out/msl-abi.metal.lines"
 diff "$out/msl-abi.ptx.lines" "$out/msl-abi.metal.lines" > /dev/null ||
     fail "msl-abi: kernelMsl()'s manifest lines differ from kernelPtx()'s"
-for refused in barrier f64 subgroup name; do
+for refused in f64:f64 name:name mma:mma-sync; do
+    IFS=: read -r name feature <<< "$refused"
     status=0
-    "$compiler" build "$cases/refused-msl-$refused.ab" -o "$out/refused-msl-$refused" --fast --no-cache \
-        > "$out/refused-msl-$refused.log" 2>&1 || status=$?
-    [[ $status != 0 ]] || fail "refused-msl-$refused built"
-    grep -q "error\[E_SEMANTIC\]: kernel\.metal-unsupported:$refused:" "$out/refused-msl-$refused.log" ||
-        fail "refused-msl-$refused: no kernel.metal-unsupported:$refused: $(head -3 "$out/refused-msl-$refused.log")"
+    "$compiler" build "$cases/refused-msl-$name.ab" -o "$out/refused-msl-$name" --fast --no-cache \
+        > "$out/refused-msl-$name.log" 2>&1 || status=$?
+    [[ $status != 0 ]] || fail "refused-msl-$name built"
+    grep -q "error\[E_SEMANTIC\]: kernel\.metal-unsupported:$feature:" "$out/refused-msl-$name.log" ||
+        fail "refused-msl-$name: no kernel.metal-unsupported:$feature: $(head -3 "$out/refused-msl-$name.log")"
+    grep -q "source\[kernel\]:[^ ]*refused-msl-$name\.ab:" "$out/refused-msl-$name.log" ||
+        fail "refused-msl-$name: no source line in the program's own code: $(head -4 "$out/refused-msl-$name.log")"
+    # Without kernelMsl() the same kernels still build for CUDA (their kernelPtx() variants).
+    if [[ -f $cases/refused-msl-$name-ptx.ab ]]; then
+        "$compiler" build "$cases/refused-msl-$name-ptx.ab" -o "$out/refused-msl-$name-ptx" --fast --no-cache \
+            > "$out/refused-msl-$name-ptx.log" 2>&1 ||
+            fail "refused-msl-$name-ptx did not build: $(head -4 "$out/refused-msl-$name-ptx.log")"
+    fi
 done
 # The committed stub metal_stdlib comes with the Linux MSL helpers (tools/msl); type-check the emitted MSL when it is here.
 if [[ -f $root/tools/msl/metal_stdlib ]] && command -v clang++ > /dev/null 2>&1; then
-    for case in msl-abi msl-scalar msl-flow msl-buffers; do
+    for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-atomics msl-vector msl-narrow \
+        msl-half msl-bits msl-array msl-const msl-math msl-wrap; do
         clang++ -std=c++20 -fsyntax-only -x c++ -DABLA_MSL_CHECK -I "$root/tools/msl" "$out/$case.metal" ||
             fail "$case: the stub metal_stdlib rejects the emitted MSL"
     done
@@ -263,4 +295,4 @@ if [[ -n $library ]]; then
         cuda="vadd, the NVFP4 and Q8_0 matvecs (and Q8_0 on the unchecked fast path), rmsnorm (shared memory, barriers), kernelExp, kernelTanh, kernelSigmoid, decimal f64 literals, the buffer edges and the half-precision conversions agree on the GPU and the CPU"
     fi
 fi
-echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold and its manifest lines match kernelPtx()'s; CUDA: $cuda"
+echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; CUDA: $cuda"

@@ -1,0 +1,573 @@
+// The Metal lowering's library (kernel_msl.ab): the MSL text of the static helpers emitted kernels call (saturating
+// conversions, half precision and FP8 on packed bits as the CPU backend computes them, byte products and permutes,
+// subgroup shuffles at any distance, bounds-checked vector and narrow loads, a threadgroup float atomic add) and the
+// range pre-pass that decides where integer arithmetic may be done plainly or in 32 bits, and where it must wrap.
+// Library helpers are named abla_<name> with no `k_`, so they never meet a lowered function (abla_k_<symbol>).
+import "kernel_front.ab"
+import "../../ir.ab"
+import "abla/text"
+
+/** The helpers library helper `name` calls, each emitted before it. */
+fun bootstrapKernelMslHelperNeeds(name: string): array<string> {
+    if (name == "abla_round_binary" || name == "abla_round_to_int") return ["abla_shift_round"]
+    if (name == "abla_f32_to_f16" || name == "abla_f32_to_e4m3") return ["abla_shift_round",
+        "abla_round_binary"]
+    if (name.startsWith("abla_shuffle_") && name.endsWith("_i64")) return ["abla_join64"]
+    []
+}
+
+/** The saturating float to `to` conversion abla_sat_<to> (LLVM's fptosi.sat, as the CPU backend: NaN gives 0, out of
+ *  range clamps, else truncation toward zero). */
+fun bootstrapKernelMslSatText(to: string): string {
+    if (to == "i64") {
+        return "static inline long abla_sat_i64(float x) {\n    if (x != x) return 0L;\n" +
+            "    if (x >= 9223372036854775808.0f) return 9223372036854775807L;\n" +
+            "    if (x < -9223372036854775808.0f) return (-9223372036854775807L - 1L);\n    return (long)x;\n}\n\n"
+    }
+    if (to == "u64") {
+        return "static inline unsigned long abla_sat_u64(float x) {\n    if (x != x) return 0UL;\n" +
+            "    if (x >= 18446744073709551616.0f) return 18446744073709551615UL;\n" +
+            "    if (x <= 0.0f) return 0UL;\n    return (unsigned long)x;\n}\n\n"
+    }
+    if (to == "i32") {
+        return "static inline int abla_sat_i32(float x) {\n    if (x != x) return 0;\n" +
+            "    if (x >= 2147483648.0f) return 2147483647;\n    if (x < -2147483648.0f) return (-2147483647 - 1);\n" +
+            "    return (int)x;\n}\n\n"
+    }
+    if (to == "u32") {
+        return "static inline uint abla_sat_u32(float x) {\n    if (x != x) return 0u;\n" +
+            "    if (x >= 4294967296.0f) return 4294967295u;\n    if (x <= 0.0f) return 0u;\n    return (uint)x;\n}\n\n"
+    }
+    if (to == "i16") {
+        return "static inline short abla_sat_i16(float x) {\n    if (x != x) return 0;\n" +
+            "    if (x >= 32767.0f) return 32767;\n    if (x < -32768.0f) return -32768;\n    return (short)x;\n}\n\n"
+    }
+    if (to == "u16") {
+        return "static inline ushort abla_sat_u16(float x) {\n    if (x != x) return 0;\n" +
+            "    if (x >= 65535.0f) return 65535;\n    if (x <= 0.0f) return 0;\n    return (ushort)x;\n}\n\n"
+    }
+    if (to == "i8") {
+        return "static inline char abla_sat_i8(float x) {\n    if (x != x) return 0;\n" +
+            "    if (x >= 127.0f) return 127;\n    if (x < -128.0f) return -128;\n    return (char)x;\n}\n\n"
+    }
+    "static inline uchar abla_sat_u8(float x) {\n    if (x != x) return 0;\n" +
+        "    if (x >= 255.0f) return 255;\n    if (x <= 0.0f) return 0;\n    return (uchar)x;\n}\n\n"
+}
+
+/** A subgroup shuffle at a distance only known when the kernel runs (`mode` xor, idx, up or down; an f32 or an int as
+ *  its two 32-bit halves): the other lane's value by simd_shuffle, this lane's own where CUDA's shfl.sync would keep it
+ *  (a lane outside the subgroup). Every lane shuffles, so the subgroup stays converged. */
+fun bootstrapKernelMslShuffleText(mode: string, wide: bool): string {
+    val type = if (wide) "long" else "float"
+    val suffix = if (wide) "i64" else "f32"
+    var from = "(lane ^ k) & 31u"
+    var valid = "k < 32u"
+    if (mode == "idx") { from = "k & 31u"; valid = "" }
+    else if (mode == "up") { from = "(lane - k) & 31u"; valid = "k <= lane" }
+    else if (mode == "down") { from = "(lane + k) & 31u"; valid = "k < 32u && lane + k < 32u" }
+    var text = "static inline $type abla_shuffle_${mode}_$suffix($type v, long d, uint lane) {\n" +
+        "    const uint k = (uint)d;\n    const ushort from = (ushort)($from);\n"
+    text = if (wide) "$text    const long other = abla_join64(simd_shuffle((uint)v, from), " +
+        "simd_shuffle((uint)((unsigned long)v >> 32), from));\n"
+        else "$text    const float other = simd_shuffle(v, from);\n"
+    if (valid == "") return "$text    return other;\n}\n\n"
+    "$text    return ($valid) ? other : v;\n}\n\n"
+}
+
+/** KernelF32Buffer.load4, KernelU32Buffer.loadU32x4 and loadU32x2 (`lanes` 4 or 2), or storeU32x4 and storeU32x2 when
+ *  `store`, on a buffer in address space `space`: one packed access when every lane is inside the buffer (packed vectors
+ *  need only the element's alignment), else lane by lane, each lane outside loading 0 and storing nothing. The lanes'
+ *  indices wrap as the CPU's i64 index + lane does. */
+fun bootstrapKernelMslVectorText(lanes: int, float: bool, store: bool, space: string): string {
+    val element = if (float) "float" else "uint"
+    val vector = "$element$lanes"
+    val zero = if (float) "0.0f" else "0u"
+    val name =
+        if (store) "abla_store${lanes}_u32_$space" else "abla_load${lanes}_${if (float) "f32" else "u32"}_$space"
+    val components = ["x", "y", "z", "w"]
+    val last = "u + ${lanes - 1}UL < n"
+    if (store) {
+        var text =
+            "static inline void $name($space uint* p, unsigned long n, long i, $vector v) {\n" +
+            "    const unsigned long u = (unsigned long)i;\n" +
+            "    if (i >= 0 && $last) {\n        *($space packed_$vector*)(p + u) = packed_$vector(v);\n" +
+            "        return;\n    }\n"
+        for (lane in 0 until lanes) {
+            val at = if (lane == 0) "u" else "u + ${lane}UL"
+            text = "$text    if ($at < n) p[$at] = v.${components[lane]};\n"
+        }
+        return "$text}\n\n"
+    }
+    var text = "static inline $vector $name($space $element* p, unsigned long n, long i) {\n" +
+        "    const unsigned long u = (unsigned long)i;\n" +
+        "    if (i >= 0 && $last) return $vector(*($space packed_$vector*)(p + u));\n    return $vector("
+    for (lane in 0 until lanes) {
+        val at = if (lane == 0) "u" else "u + ${lane}UL"
+        text = "$text${if (lane == 0) "" else ", "}$at < n ? p[$at] : $zero"
+    }
+    "$text);\n}\n\n"
+}
+
+/** KernelU8Buffer.loadU16 and loadU32 (`bytes` 2 or 4) on a byte buffer in address space `space`: the little-endian
+ *  value at byte i, byte by byte, each byte outside the buffer 0. */
+fun bootstrapKernelMslNarrowText(bytes: int, space: string): string {
+    var text =
+        "static inline long abla_load_u${bytes * 8}_$space($space uchar* p, unsigned long n, long i) {\n" +
+        "    const unsigned long u = (unsigned long)i;\n    return (long)("
+    for (byte in 0 until bytes) {
+        val at = if (byte == 0) "u" else "u + ${byte}UL"
+        val part = "($at < n ? (uint)p[$at] : 0u)"
+        text =
+            "$text${if (byte == 0) "" else " | "}${if (byte == 0) part else "($part << ${byte * 8})"}"
+    }
+    "$text);\n}\n\n"
+}
+
+/** The MSL text of library helper `name` (static inline), "" for a name the library does not have. */
+fun bootstrapKernelMslHelperText(name: string): string {
+    if (name.startsWith("abla_sat_")) return bootstrapKernelMslSatText(name.slice(9, name.size))
+    if (name == "abla_f32_from_i64") {
+        // abla/float's f32FromInt: past 2^53 the shifted-down value keeps its dropped bits as one sticky bit, so the single
+        // rounding to float lands where rounding the full value would (scaling by 2048.0f is exact and preserves it).
+        return "static inline float abla_f32_from_i64(long v) {\n" +
+            "    if (v > -9007199254740992L && v < 9007199254740992L) return (float)v;\n" +
+            "    return (float)((v >> 11) | ((v & 2047L) != 0 ? 1L : 0L)) * 2048.0f;\n}\n\n"
+    }
+    if (name == "abla_threadgroup") {
+        // A host compiler type-checking the MSL (tools/msl's stub metal_stdlib) has no automatic threadgroup variables,
+        // and its threadgroup macro cannot sit inside the [[threadgroup(0)]] attribute.
+        return "#ifdef ABLA_MSL_CHECK\n#define ABLA_THREADGROUP static threadgroup\n#define ABLA_TG0\n#else\n" +
+            "#define ABLA_THREADGROUP threadgroup\n#define ABLA_TG0 [[threadgroup(0)]]\n#endif\n\n"
+    }
+    if (name == "abla_join64") {
+        return "static inline long abla_join64(uint low, uint high) {\n" +
+            "    return as_type<long>(((unsigned long)high << 32) | (unsigned long)low);\n}\n\n"
+    }
+    if (name.startsWith("abla_shuffle_")) {
+        val rest = name.slice(13, name.size)
+        val mark = rest.indexOf("_")
+        if (mark < 0) return ""
+        return bootstrapKernelMslShuffleText(rest.slice(0, mark), rest.endsWith("_i64"))
+    }
+    if (name.startsWith("abla_load4_f32_")) return bootstrapKernelMslVectorText(4, true, false,
+        name.slice(15, name.size))
+    if (name.startsWith("abla_load4_u32_")) return bootstrapKernelMslVectorText(4, false, false,
+        name.slice(15, name.size))
+    if (name.startsWith("abla_load2_u32_")) return bootstrapKernelMslVectorText(2, false, false,
+        name.slice(15, name.size))
+    if (name.startsWith("abla_store4_u32_")) return bootstrapKernelMslVectorText(4, false, true,
+        name.slice(16, name.size))
+    if (name.startsWith("abla_store2_u32_")) return bootstrapKernelMslVectorText(2, false, true,
+        name.slice(16, name.size))
+    if (name.startsWith("abla_load_u16_")) return bootstrapKernelMslNarrowText(2, name.slice(14,
+        name.size))
+    if (name.startsWith("abla_load_u32_")) return bootstrapKernelMslNarrowText(4, name.slice(14,
+        name.size))
+    if (name == "abla_atomic_add_f32_threadgroup") {
+        // Metal adds floats atomically in threadgroup memory only from Metal 4.1: a compare-and-swap loop on the bits.
+        return "static inline float abla_atomic_add_f32_threadgroup(threadgroup float* p, float v) {\n" +
+            "    threadgroup atomic_uint* word = (threadgroup atomic_uint*)p;\n" +
+            "    uint expected = atomic_load_explicit(word, memory_order_relaxed);\n" +
+            "    while (!atomic_compare_exchange_weak_explicit(word, &expected, as_type<uint>(as_type<float>(expected) + v),\n" +
+            "        memory_order_relaxed, memory_order_relaxed)) {\n    }\n" +
+            "    return as_type<float>(expected);\n}\n\n"
+    }
+    if (name == "abla_shift_round") {
+        return "static inline uint abla_shift_round(uint bits, uint shift) {\n" +
+            "    const uint result = bits >> shift;\n    const uint remainder = bits & ((1u << shift) - 1u);\n" +
+            "    const uint halfway = 1u << (shift - 1u);\n" +
+            "    return (remainder > halfway || (remainder == halfway && (result & 1u) == 1u)) ? result + 1u : result;\n}\n\n"
+    }
+    if (name == "abla_round_binary") {
+        // The f32 magnitude (2^23 + fraction) * 2^(exponent - 23) rounded to nearest even in a binary format of `mantissa`
+        // stored bits and exponent bias `bias`, subnormals included (abla/kernel's kernelCpuRoundBinary).
+        return "static inline uint abla_round_binary(int exponent, uint fraction, int mantissa, int bias) {\n" +
+            "    const int biased = exponent + bias;\n    const uint significand = 0x800000u | fraction;\n" +
+            "    if (biased >= 1) return ((uint)(biased - 1) << mantissa) + abla_shift_round(significand, (uint)(23 - mantissa));\n" +
+            "    const int shift = 23 - mantissa + 1 - biased;\n" +
+            "    return shift > 24 ? 0u : abla_shift_round(significand, (uint)shift);\n}\n\n"
+    }
+    if (name == "abla_f32_to_f16") {
+        return "static inline uint abla_f32_to_f16(float value) {\n    const uint bits = as_type<uint>(value);\n" +
+            "    const uint sign = (bits >> 16) & 0x8000u;\n    const int exponent = (int)((bits >> 23) & 255u);\n" +
+            "    const uint fraction = bits & 0x7fffffu;\n" +
+            "    if (exponent == 255) return fraction != 0u ? 0x7fffu : (sign | 0x7c00u);\n" +
+            "    if (exponent == 0) return sign;\n" +
+            "    const uint magnitude = abla_round_binary(exponent - 127, fraction, 10, 15);\n" +
+            "    return sign | (magnitude > 0x7c00u ? 0x7c00u : magnitude);\n}\n\n"
+    }
+    if (name == "abla_f32_to_bf16") {
+        return "static inline uint abla_f32_to_bf16(float value) {\n    const uint bits = as_type<uint>(value);\n" +
+            "    if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fffu;\n" +
+            "    return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;\n}\n\n"
+    }
+    if (name == "abla_f16_to_f32") {
+        return "static inline float abla_f16_to_f32(uint bits) {\n    const uint sign = (bits & 0x8000u) << 16;\n" +
+            "    const uint exponent = (bits >> 10) & 31u;\n    const uint mantissa = bits & 1023u;\n" +
+            "    if (exponent == 31u) return as_type<float>(sign | (mantissa == 0u ? 0x7f800000u : 0x7fc00000u));\n" +
+            "    if (exponent != 0u) return as_type<float>(sign | ((exponent + 112u) << 23) | (mantissa << 13));\n" +
+            "    return as_type<float>(sign | as_type<uint>((float)mantissa * as_type<float>(0x33800000u)));\n}\n\n"
+    }
+    if (name == "abla_f32_to_e4m3") {
+        return "static inline uint abla_f32_to_e4m3(float value) {\n    const uint bits = as_type<uint>(value);\n" +
+            "    const uint sign = (bits >> 24) & 0x80u;\n    const int exponent = (int)((bits >> 23) & 255u);\n" +
+            "    const uint fraction = bits & 0x7fffffu;\n    if (exponent == 255 && fraction != 0u) return 0x7fu;\n" +
+            "    if (exponent == 255 || exponent > 127 + 8) return sign | 0x7eu;\n    if (exponent == 0) return sign;\n" +
+            "    const uint magnitude = abla_round_binary(exponent - 127, fraction, 3, 7);\n" +
+            "    return sign | (magnitude > 0x7eu ? 0x7eu : magnitude);\n}\n\n"
+    }
+    if (name == "abla_e4m3_to_f16") {
+        return "static inline uint abla_e4m3_to_f16(uint code) {\n    const uint sign = (code & 0x80u) << 8;\n" +
+            "    const uint exponent = (code >> 3) & 15u;\n    const uint mantissa = code & 7u;\n" +
+            "    if (exponent == 15u && mantissa == 7u) return 0x7fffu;\n" +
+            "    if (exponent > 0u) return sign | ((exponent + 8u) << 10) | (mantissa << 7);\n" +
+            "    if (mantissa == 0u) return sign;\n" +
+            "    const uint top = mantissa >= 4u ? 2u : (mantissa >= 2u ? 1u : 0u);\n" +
+            "    return sign | ((top + 6u) << 10) | ((mantissa - (1u << top)) << (10u - top));\n}\n\n"
+    }
+    if (name == "abla_round_to_int") {
+        return "static inline long abla_round_to_int(float value) {\n    const uint bits = as_type<uint>(value);\n" +
+            "    const bool negative = (bits & 0x80000000u) != 0u;\n    const int exponent = (int)((bits >> 23) & 255u);\n" +
+            "    const uint fraction = bits & 0x7fffffu;\n    if (exponent == 255 && fraction != 0u) return 0L;\n" +
+            "    if (exponent < 126) return 0L;\n" +
+            "    if (exponent >= 127 + 31) return negative ? (-2147483647L - 1L) : 2147483647L;\n" +
+            "    const uint significand = fraction | 0x800000u;\n" +
+            "    const long magnitude = exponent >= 127 + 23 ? (long)significand << (exponent - 127 - 23)\n" +
+            "        : (long)abla_shift_round(significand, (uint)(127 + 23 - exponent));\n" +
+            "    return negative ? -magnitude : magnitude;\n}\n\n"
+    }
+    if (name == "abla_f16x2_fma") {
+        // Metal's fma on half2 rounds each lane once, as fma.rn.f16x2; a NaN lane becomes the GPU's 0x7fff.
+        return "static inline uint abla_f16x2_fma(uint a, uint b, uint c) {\n" +
+            "    const half2 r = fma(as_type<half2>(a), as_type<half2>(b), as_type<half2>(c));\n" +
+            "    uint low = (uint)as_type<ushort>(r.x);\n    uint high = (uint)as_type<ushort>(r.y);\n" +
+            "    if ((low & 0x7fffu) > 0x7c00u) low = 0x7fffu;\n    if ((high & 0x7fffu) > 0x7c00u) high = 0x7fffu;\n" +
+            "    return low | (high << 16);\n}\n\n"
+    }
+    if (name == "abla_dp4a") {
+        return "static inline long abla_dp4a(uint a, uint b, uint c) {\n" +
+            "    const char4 x = as_type<char4>(a);\n    const char4 y = as_type<char4>(b);\n" +
+            "    const uint sum = c + (uint)((int)x.x * (int)y.x) + (uint)((int)x.y * (int)y.y) +\n" +
+            "        (uint)((int)x.z * (int)y.z) + (uint)((int)x.w * (int)y.w);\n" +
+            "    return (long)as_type<int>(sum);\n}\n\n"
+    }
+    if (name == "abla_byte_perm") {
+        return "static inline long abla_byte_perm(uint a, uint b, uint selector) {\n    uint result = 0u;\n" +
+            "    for (uint n = 0u; n < 4u; n++) {\n        const uint pick = (selector >> (4u * n)) & 7u;\n" +
+            "        const uint word = pick < 4u ? a : b;\n" +
+            "        result = result | (((word >> (8u * (pick & 3u))) & 255u) << (8u * n));\n    }\n" +
+            "    return (long)result;\n}\n\n"
+    }
+    if (name == "abla_ctz") {
+        return "static inline long abla_ctz(long value) {\n    const uint low = (uint)value;\n" +
+            "    const uint high = (uint)((unsigned long)value >> 32);\n" +
+            "    if (low != 0u) return (long)ctz(low);\n    return high != 0u ? 32L + (long)ctz(high) : 64L;\n}\n\n"
+    }
+    ""
+}
+
+/** What the range pre-pass knows of a function's integer values, by IR result: whether its value lies in low..high
+ *  (both within +-2^62, so a sum or difference of two never leaves 64 bits), and for an arithmetic result whether the
+ *  operation's exact result fits its type (no wrap). */
+class BootstrapKernelMslRanges(
+    val known: array<bool>,
+    val low: array<int>,
+    val high: array<int>,
+    val fits: array<bool>
+)
+
+/** The bound every known range stays within, 2^62. */
+fun bootstrapKernelMslRangeLimit(): int = 4611686018427387904
+
+/** Whether `id` has a known range. */
+fun bootstrapKernelMslRangeKnown(ranges: BootstrapKernelMslRanges, id: int): bool =
+    id >= 0 && id < ranges.known.size && ranges.known[id]
+
+/** Whether `id`'s known range lies within `low`..`high`. */
+fun bootstrapKernelMslRangeWithin(ranges: BootstrapKernelMslRanges, id: int, low: int,
+    high: int): bool =
+    bootstrapKernelMslRangeKnown(ranges, id) && ranges.low[id] >= low && ranges.high[id] <= high
+
+/** Whether the arithmetic result `id` is exact in its type. */
+fun bootstrapKernelMslRangeFits(ranges: BootstrapKernelMslRanges, id: int): bool =
+    id >= 0 && id < ranges.fits.size && ranges.fits[id]
+
+/** Records `low`..`high` for `id` (unknown when outside the limit). */
+fun bootstrapKernelMslRangeSet(var ranges: BootstrapKernelMslRanges, id: int, low: int,
+    high: int): void {
+    if (id < 0) return
+    while (ranges.known.size <= id) {
+        ranges.known.append(false)
+        ranges.low.append(0)
+        ranges.high.append(0)
+        ranges.fits.append(false)
+    }
+    val limit = bootstrapKernelMslRangeLimit()
+    if (low < -limit || high > limit || low > high) {
+        ranges.known[id] = false
+        return
+    }
+    ranges.known[id] = true
+    ranges.low[id] = low
+    ranges.high[id] = high
+}
+
+/** The range [low, high] of the Abla integer type `type`, or [] for i64, u64 and anything not an integer. */
+fun bootstrapKernelMslTypeRange(type: string): array<int> {
+    if (type == "i32") return [-2147483648, 2147483647]
+    if (type == "u32") return [0, 4294967295]
+    if (type == "i16") return [-32768, 32767]
+    if (type == "u16") return [0, 65535]
+    if (type == "i8") return [-128, 127]
+    if (type == "u8") return [0, 255]
+    if (type == "bool") return [0, 1]
+    []
+}
+
+/** The range of what abla/kernel's builtin `name` gives, or [] when the pre-pass knows none. A thread's local id and its
+ *  group's size stay below Metal's 1024 threads per threadgroup, ids in the grid fit the uint Metal gives them, a lane
+ *  and a subgroup's size are below 32, and a buffer holds fewer than 2^48 elements (no device has that much memory). */
+fun bootstrapKernelMslBuiltinRange(name: string): array<int> {
+    if (name == "kernelLocalId") return [0, 1023]
+    if (name == "kernelGroupSize") return [1, 1024]
+    if (name == "kernelSubgroupLane") return [0, 31]
+    if (name == "kernelSubgroupSize") return [1, 32]
+    if (name == "kernelGlobalId" || name == "kernelGroupId" || name == "kernelGroupIdY" || name ==
+        "kernelSubgroupBallot" ||
+        name == "kernelBytePerm" || name == "kernelF16x2Fma" || name == "kernelE4m3x2ToF16x2" ||
+        name == "extension_KernelU32Buffer_load" || name ==
+        "extension_KernelU32Buffer_loadUnchecked" ||
+        name == "extension_KernelU8Buffer_loadU32" || name ==
+        "extension_KernelU8Buffer_loadU32Aligned" ||
+        name == "extension_KernelU32Buffer_atomicAdd" || name == "extension_u32x4_get" || name ==
+        "extension_u32x2_get" ||
+        name == "extension_KernelArray__abla_generic_u32_get") return [0, 4294967295]
+    if (name == "kernelCountTrailingZeros") return [0, 64]
+    if (name == "kernelDp4a" || name == "kernelRoundToInt") return [-2147483648, 2147483647]
+    if (name == "kernelF32ToBf16" || name == "kernelF32ToF16" || name == "kernelF32ToE4m3x2" ||
+        name == "extension_KernelU16Buffer_load" || name ==
+        "extension_KernelU16Buffer_loadUnchecked" ||
+        name == "extension_KernelU8Buffer_loadU16" || name ==
+        "extension_KernelU8Buffer_loadU16Aligned") return [0, 65535]
+    if (name == "extension_KernelU8Buffer_load" || name ==
+        "extension_KernelU8Buffer_loadUnchecked") return [0, 255]
+    if (name == "extension_KernelF32Buffer_size" || name == "extension_KernelU32Buffer_size" ||
+        name == "extension_KernelU16Buffer_size" || name == "extension_KernelU8Buffer_size") {
+        return [0, 281474976710656]
+    }
+    []
+}
+
+/** The magnitude bound of a range, max(|low|, |high|). */
+fun bootstrapKernelMslMagnitude(low: int, high: int): int {
+    val a = if (low < 0) -low else low
+    val b = if (high < 0) -high else high
+    if (a > b) a else b
+}
+
+/** The value of the decimal integer `text` (an optional minus, up to 18 digits) as [value], or []. */
+fun bootstrapKernelMslDecimal(text: string): array<int> {
+    var index = 0
+    var negative = false
+    if (text.size > 0 && text[0] == 45) { negative = true; index = 1 }
+    if (index >= text.size || text.size - index > 18) return []
+    var value = 0
+    while (index < text.size) {
+        val byte = text[index]
+        if (byte < 48 || byte > 57) return []
+        value = value * 10 + byte - 48
+        index = index + 1
+    }
+    [if (negative) -value else value]
+}
+
+/** The range of `left op right` from the operands' ranges (each [] when unknown), as [low, high] or []. */
+fun bootstrapKernelMslBinaryRange(op: string, left: array<int>, right: array<int>): array<int> {
+    val limit = bootstrapKernelMslRangeLimit()
+    if (op == "&") {
+        val leftNonNegative = left.size == 2 && left[0] >= 0
+        val rightNonNegative = right.size == 2 && right[0] >= 0
+        if (leftNonNegative && rightNonNegative) return [0,
+            if (left[1] < right[1]) left[1] else right[1]]
+        if (leftNonNegative) return [0, left[1]]
+        if (rightNonNegative) return [0, right[1]]
+        return []
+    }
+    if (op == "%") {
+        if (right.size != 2) return []
+        var most = bootstrapKernelMslMagnitude(right[0], right[1]) - 1
+        if (most < 0) most = 0
+        if (left.size == 2 && left[0] >= 0) return [0, if (left[1] < most) left[1] else most]
+        return [-most, most]
+    }
+    if (left.size != 2) return []
+    if (op == "/") {
+        if (right.size == 2 && right[0] >= 1 && left[0] >= 0) return [left[0] / right[1], left[1] /
+            right[0]]
+        val most = bootstrapKernelMslMagnitude(left[0], left[1])
+        return [-most, most]
+    }
+    if (op == ">>" || op == ">>>") {
+        if (right.size == 2 && right[0] == right[1] && right[0] >= 0 && right[0] <= 62) {
+            if (left[0] >= 0 || op == ">>") return [left[0] >> right[0], left[1] >> right[0]]
+            return []
+        }
+        if (right.size == 2 && right[0] >= 0 && left[0] >= 0) return [0, left[1]]
+        return []
+    }
+    if (right.size != 2) return []
+    if (op == "+") return [left[0] + right[0], left[1] + right[1]]
+    if (op == "-") return [left[0] - right[1], left[1] - right[0]]
+    if (op == "*") {
+        val a = bootstrapKernelMslMagnitude(left[0], left[1])
+        val b = bootstrapKernelMslMagnitude(right[0], right[1])
+        if (a != 0 && b > limit / a) return []
+        var low = left[0] * right[0]
+        var high = low
+        for (product in [left[0] * right[1], left[1] * right[0], left[1] * right[1]]) {
+            if (product < low) low = product
+            if (product > high) high = product
+        }
+        return [low, high]
+    }
+    if (op == "|" || op == "^") {
+        if (left[0] < 0 || right[0] < 0) return []
+        val most = if (left[1] > right[1]) left[1] else right[1]
+        var mask = 0
+        while (mask < most) mask = mask * 2 + 1
+        return [0, mask]
+    }
+    if (op == "<<") {
+        if (right[0] != right[1] || right[0] < 0 || right[0] > 62 || left[0] < 0) return []
+        if (left[1] > (limit >> right[0])) return []
+        return [left[0] << right[0], left[1] << right[0]]
+    }
+    []
+}
+
+/** The ranges of function `functionIndex`'s integer values, `types` its values' types from the typing pre-pass
+ *  (bootstrapKernelMslLocalTypes): from literals, builtin ids, narrow loads, typed parameters and results, operators and
+ *  locals assigned once (whose range takes in the 0 they start at). */
+fun bootstrapKernelMslRangesOf(program: BootstrapIrProgram, functionIndex: int,
+    types: array<string>): BootstrapKernelMslRanges {
+    val function = program.functions[functionIndex]
+    val ranges = BootstrapKernelMslRanges([], [], [], [])
+    val localNames: array<string> = []
+    val localWrites: array<int> = []
+    val localValues: array<int> = []
+    for (instruction in function.instructions) {
+        val op = instruction.opcode
+        if (op == "local.declare" || op == "local.assign" || op == "local.set") {
+            var found = -1
+            for (index in 0 until localNames.size) if (localNames[index] ==
+                instruction.text) found = index
+            if (found < 0) {
+                localNames.append(instruction.text)
+                localWrites.append(1)
+                localValues.append(instruction.left)
+            } else localWrites[found] = localWrites[found] + 1
+        }
+    }
+    // A local's range comes from a value that may come later in the function (in a loop): a few passes settle them, a
+    // range only ever going from unknown to known.
+    for (pass in 0 until 3) {
+        for (instruction in function.instructions) {
+            val id = instruction.result
+            if (id < 0) continue
+            val op = instruction.opcode
+            var range: array<int> = []
+            var arithmetic = false
+            if (op.startsWith("const.") && op != "const.f32" && op != "const.f64" && op !=
+                "const.bool") {
+                val value = bootstrapKernelMslDecimal(instruction.text)
+                if (value.size == 1) range = [value[0], value[0]]
+            } else if (op == "parameter.load") {
+                var position = 0
+                while (position < function.parameters.size) {
+                    if (function.parameters[position] == instruction.text &&
+                        position < function.parameterTypes.size) {
+                        range = bootstrapKernelMslTypeRange(function.parameterTypes[position])
+                    }
+                    position = position + 1
+                }
+            } else if (op == "local.load") {
+                for (index in 0 until localNames.size) {
+                    if (localNames[index] == instruction.text && localWrites[index] == 1 &&
+                        bootstrapKernelMslRangeKnown(ranges, localValues[index])) {
+                        val low = ranges.low[localValues[index]]
+                        val high = ranges.high[localValues[index]]
+                        range = [if (low < 0) low else 0, if (high > 0) high else 0]
+                    }
+                }
+            } else if (op == "scalar.cast") {
+                val target = bootstrapKernelMslTypeRange(instruction.text)
+                val held = instruction.left
+                if (bootstrapKernelMslRangeKnown(ranges, held) && (target.size == 0 ||
+                    (ranges.low[held] >= target[0] && ranges.high[held] <= target[1]))) {
+                    if (instruction.text == "i64" || instruction.text == "int" ||
+                        instruction.text ==
+                        "u64" || target.size == 2) {
+                        range = [ranges.low[held], ranges.high[held]]
+                        if (instruction.text == "u64" && range[0] < 0) range = []
+                    }
+                } else range = target
+            } else if (op == "neg") {
+                if (bootstrapKernelMslRangeKnown(ranges, instruction.left)) {
+                    range = [-ranges.high[instruction.left], -ranges.low[instruction.left]]
+                }
+            } else if (op == "call") {
+                range = bootstrapKernelMslBuiltinRange(instruction.text)
+                if (range.size == 0) {
+                    val callee = bootstrapKernelFunctionIndex(program, instruction.text)
+                    if (callee >= 0) range =
+                        bootstrapKernelMslTypeRange(program.functions[callee].resultType)
+                }
+            } else if (op == "extern.intrinsic") {
+                if (instruction.text == "ablaConvertF32ToU32") range = [0, 4294967295]
+                else if (instruction.text == "ablaConvertF32ToI32" || instruction.text ==
+                    "ablaBitF32ToI32") range = [-2147483648, 2147483647]
+            } else if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" ||
+                op == "|" || op == "^" ||
+                op == "<<" || op == ">>" || op == ">>>") {
+                var left: array<int> = []
+                var right: array<int> = []
+                if (bootstrapKernelMslRangeKnown(ranges,
+                    instruction.left)) left = [ranges.low[instruction.left],
+                        ranges.high[instruction.left]]
+                if (bootstrapKernelMslRangeKnown(ranges,
+                    instruction.right)) right = [ranges.low[instruction.right],
+                        ranges.high[instruction.right]]
+                range = bootstrapKernelMslBinaryRange(op, left, right)
+                arithmetic = true
+            }
+            if (range.size == 2) {
+                val limit = bootstrapKernelMslRangeLimit()
+                if (range[0] < -limit || range[1] > limit) range = []
+            }
+            var fits = false
+            if (arithmetic) {
+                // An operation's result wraps in its type: a narrow type keeps its own range where the exact one leaves it.
+                var type = if (id < types.size) types[id] else "unknown"
+                if (type == "int") type = "i64"
+                val bounds = bootstrapKernelMslTypeRange(type)
+                if (type == "i64") {
+                    fits = range.size == 2
+                } else if (type == "u64") {
+                    fits = range.size == 2 && range[0] >= 0
+                    if (!fits) range = []
+                } else if (bounds.size == 2 && type != "bool") {
+                    fits = range.size == 2 && range[0] >= bounds[0] && range[1] <= bounds[1]
+                    if (!fits) range = bounds
+                } else range = []
+            }
+            if (range.size == 2) {
+                bootstrapKernelMslRangeSet(ranges, id, range[0], range[1])
+                ranges.fits[id] = fits
+            } else if (id < ranges.known.size) {
+                ranges.known[id] = false
+                ranges.fits[id] = false
+            }
+        }
+    }
+    ranges
+}

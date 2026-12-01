@@ -1,0 +1,83 @@
+// kernelMsl(): threadgroup memory and barriers (Metal slice 1, #1233): kernelSharedF32/U32 arrays (ABLA_THREADGROUP at
+// the top of the kernel, one per call; a helper's own array is declared in each kernel that reaches it and passed down),
+// the dynamic block at [[threadgroup(0)]] with its byte count at [[buffer(1)]], a helper called with threadgroup memory
+// and with device memory (one specialisation per address space), kernelBarrier and kernelFence.
+import "abla/kernel"
+import "abla/io"
+import "abla/float"
+
+/** The sum of x[0..n) over the group's threads, through partial (one slot per thread). */
+fun groupSum(x: KernelF32Buffer, n: int, partial: KernelF32Buffer): f32 {
+    val local = kernelLocalId()
+    val size = kernelGroupSize()
+    var total = f32(0.0)
+    var k = local
+    while (k < n) {
+        total = total + x.load(k)
+        k = k + size
+    }
+    partial.store(local, total)
+    kernelBarrier()
+    var sum = f32(0.0)
+    var j = 0
+    while (j < size) {
+        sum = sum + partial.load(j)
+        j = j + 1
+    }
+    kernelBarrier()
+    sum
+}
+
+/** groupSum through an array of the helper's own. */
+fun scratchSum(x: KernelF32Buffer, n: int): f32 {
+    val scratch = kernelSharedF32(256)
+    groupSum(x, n, scratch)
+}
+
+@kernel
+fun sums(x: KernelF32Buffer, partial: KernelF32Buffer, out: KernelF32Buffer, n: int) {
+    val shared = kernelSharedF32(256)
+    val flags = kernelSharedU32(1)
+    if (kernelLocalId() == 0) flags.store(0, 1)
+    val inShared = groupSum(x, n, shared)
+    val inDevice = groupSum(x, n, partial)
+    val inScratch = scratchSum(x, n)
+    if (kernelLocalId() == 0) out.store(kernelGroupId(),
+        inShared + inDevice + inScratch + f32FromInt(flags.load(0)))
+}
+
+@kernel
+fun dynamic(x: KernelF32Buffer, out: KernelU32Buffer) {
+    val floats = kernelSharedF32Dynamic()
+    val words = kernelSharedU32Dynamic()
+    val i = kernelLocalId()
+    floats.store(i, x.load(kernelGlobalId()))
+    kernelBarrier()
+    out.store(kernelGlobalId(), words.load(i) + floats.size())
+}
+
+/** Each group's first thread writes its partial, fences and counts itself in; the last to arrive sums them all. */
+@kernel
+fun sumGroups(partial: KernelU32Buffer, counter: KernelU32Buffer, total: KernelU32Buffer,
+    groups: int) {
+    if (kernelLocalId() != 0) return
+    val group = kernelGroupId()
+    partial.store(group, 7 * group + 1)
+    kernelFence()
+    val arrived = counter.atomicAdd(0, 1)
+    if (arrived == groups - 1) {
+        kernelFence()
+        var sum = 0
+        var g = 0
+        while (g < groups) {
+            sum = sum + partial.load(g)
+            g = g + 1
+        }
+        total.store(0, sum)
+        counter.store(0, 0)
+    }
+}
+
+fun main {
+    print(kernelMsl())
+}

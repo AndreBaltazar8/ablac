@@ -63,21 +63,21 @@ kernel void nested(constant nested_args& args [[buffer(0)]], uint abla_gtid [[th
             if (!(v13)) {
                 break;
             }
-            const long v16 = (l5 + 1);
+            const long v16 = ((long)((unsigned long)(l5) + 1UL));
             l5 = v16;
             const bool v20 = (l5 == 3);
             if (v20) {
                 continue;
             }
-            const long v24 = (l5 * l4);
+            const long v24 = ((long)((unsigned long)(l5) * (unsigned long)(l4)));
             const bool v26 = (v24 > l2);
             if (v26) {
                 break;
             }
-            const long v30 = (l3 + l5);
+            const long v30 = ((long)((unsigned long)(l3) + (unsigned long)(l5)));
             l3 = v30;
         }
-        const long v35 = (l4 + 1);
+        const long v35 = ((long)((unsigned long)(l4) + 1UL));
         l4 = v35;
     }
     if (((unsigned long)(l2) < args.out_count)) args.out[l2] = ((uint)(l3));
@@ -115,27 +115,27 @@ kernel void labelled(constant labelled_args& args [[buffer(0)]], uint abla_gtid 
             if (v16) {
                 break;
             }
-            const long v20 = (l5 * l7);
+            const long v20 = ((long)((unsigned long)(l5) * (unsigned long)(l7)));
             const bool v22 = (v20 == l2);
             if (v22) {
                 abla_exit = 1;
                 break;
             }
-            const long v32 = (l6 + 1);
+            const long v32 = ((long)((unsigned long)(l6) + 1UL));
             l6 = v32;
         }
         if (abla_exit == 1) {
             abla_exit = 0;
             break;
         }
-        const long v36 = (l4 + 1);
+        const long v36 = ((long)((unsigned long)(l4) + 1UL));
         l4 = v36;
     }
     if (abla_exit == 2) {
         abla_exit = 0;
     } else {
-        const long v25 = (l5 * 100);
-        const long v27 = (v25 + l7);
+        const long v25 = ((long)((unsigned long)(l5) * 100UL));
+        const long v27 = ((long)((unsigned long)(v25) + (unsigned long)(l7)));
         l3 = v27;
     }
     if (((unsigned long)(l2) < args.out_count)) args.out[l2] = ((uint)(l3));
@@ -160,26 +160,26 @@ kernel void early(constant early_args& args [[buffer(0)]], uint abla_gtid [[thre
             if (!(v11)) {
                 break;
             }
-            const long v15 = (l4 + l5);
+            const long v15 = ((long)((unsigned long)(l4) + (unsigned long)(l5)));
             const float v16 = (((unsigned long)(v15) < args.x_count) ? args.x[v15] : 0.0f);
             const bool v21 = (v16 < 0x0p+0f);
             if (v21) {
                 abla_exit = 1;
                 break;
             }
-            const long v29 = (l5 + 1);
+            const long v29 = ((long)((unsigned long)(l5) + 1UL));
             l5 = v29;
         }
         if (abla_exit == 1) {
             break;
         }
-        const long v34 = (l4 + 4);
+        const long v34 = ((long)((unsigned long)(l4) + 4UL));
         l4 = v34;
     }
     if (abla_exit == 1) {
         abla_exit = 0;
     } else {
-        const long v41 = (args.n + 1);
+        const long v41 = ((long)((unsigned long)(args.n) + 1UL));
         if (((unsigned long)(l3) < args.out_count)) args.out[l3] = ((uint)(v41));
         return;
     }
@@ -215,7 +215,7 @@ kernel void choose(constant choose_args& args [[buffer(0)]], uint abla_gtid [[th
     if (v19) {
         l8 = true;
     } else {
-        const long v23 = (args.n - 1);
+        const long v23 = ((long)((unsigned long)(args.n) - 1UL));
         const bool v24 = (l4 == v23);
         l8 = v24;
     }
@@ -258,7 +258,7 @@ kernel void forever(constant forever_args& args [[buffer(0)]], uint abla_gtid [[
             abla_exit = 1;
             break;
         }
-        const long v20 = (l4 + 1);
+        const long v20 = ((long)((unsigned long)(l4) + 1UL));
         l4 = v20;
         const bool v24 = (l4 > args.n);
         if (v24) {
@@ -268,7 +268,7 @@ kernel void forever(constant forever_args& args [[buffer(0)]], uint abla_gtid [[
     if (abla_exit == 1) {
         abla_exit = 0;
     } else {
-        const long v31 = (l4 + 100);
+        const long v31 = ((long)((unsigned long)(l4) + 100UL));
         if (((unsigned long)(l3) < args.out_count)) args.out[l3] = ((uint)(v31));
         return;
     }
@@ -282,7 +282,7 @@ kernel void doit(constant doit_args& args [[buffer(0)]], uint abla_gtid [[thread
     l2 = ((long)abla_gtid);
     l3 = 0;
     while (true) {
-        const long v6 = (l3 + 2);
+        const long v6 = ((long)((unsigned long)(l3) + 2UL));
         l3 = v6;
         const bool v10 = (l3 < args.n);
         if (v10) {
