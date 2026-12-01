@@ -900,13 +900,85 @@ private trusted fun linuxTreeCopy(source: Path, destination: Path, followLinks: 
 }
 
 /** Removes a file, or a directory and everything in it. A symbolic link is
- *  removed itself, never what it points to. Whether the path is gone. */
+ *  removed itself, never what it points to. Every name below the path is
+ *  opened from the directory above it without following a link, so a
+ *  directory swapped for a link while the removal runs is never entered.
+ *  Whether the path is gone. */
 fun Path.removeTree(): bool {
-    if (linuxLinkKind(this) == 2) {
-        for (entry in this.entries()) entry.removeTree()
-    }
-    this.remove()
+    if (!linuxTreeRemove(this)) linuxTreeRemoveByPath(this)
     linuxLinkKind(this) == 0
+}
+
+// ---- removeTree: every name through the descriptor of its directory ---------------------------------------------------------------------------
+// Each name is looked at with fstatat (no link followed) in the directory above it; a directory is opened with O_NOFOLLOW from there and emptied
+// through that descriptor, then removed with unlinkat. A directory swapped for a link after the look fails the open (ELOOP, ENOTDIR) and the link
+// itself is removed, so nothing outside the tree is listed or removed. One descriptor is held per directory level.
+
+// Removes `target` through descriptors. False when the system has no directory-relative calls (ENOSYS, or WASI's EBADF for a descriptor other
+// than the working directory's); nothing was removed then.
+private trusted fun linuxTreeRemove(target: Path): bool {
+    val name = target.name()
+    if (name == "" || name == "." || name == "..") {
+        // A path that is no name in a directory ("/", ".", ".."): what it holds goes, through its own descriptor; the directory itself stays.
+        val directory = linuxSyscall4(257, -100, nativeCStringAddress(target.text), 589824, 0)
+        if (directory == -38) return false
+        if (directory >= 0) {
+            linuxTreeRemoveContents(directory)
+            linuxTreeClose(directory)
+        }
+        return true
+    }
+    var parentText = linuxParentPath(target.text)
+    if (parentText == "") parentText = "."
+    // O_PATH | O_DIRECTORY | O_CLOEXEC: the parent only needs searching; where O_PATH is unknown (EINVAL) it is opened for reading.
+    var parent = linuxSyscall4(257, -100, nativeCStringAddress(parentText), 2686976, 0)
+    if (parent == -22) parent = linuxSyscall4(257, -100, nativeCStringAddress(parentText), 589824, 0)
+    if (parent == -38) return false
+    if (parent < 0) return true
+    val status = nativeByteBuffer(144)
+    val looked = linuxSyscall4(262, parent, nativeCStringAddress(name), nativePointerAddress(status.address), 256)
+    status.close()
+    if (looked == -38 || looked == -9) {
+        linuxTreeClose(parent)
+        return false
+    }
+    linuxTreeRemoveEntry(parent, name)
+    linuxTreeClose(parent)
+    true
+}
+
+// Removes the name `name` of `directory`: a file or a link is unlinked, a directory emptied through its own descriptor and then removed. What
+// cannot be removed stays; the caller's final look says whether the path is gone.
+private trusted fun linuxTreeRemoveEntry(directory: int, name: string): void {
+    val named = linuxTreeStatName(directory, name, 256)
+    if (named.kind == 0) return
+    if (named.kind != 2 && linuxSyscall3(263, directory, nativeCStringAddress(name), 0) == 0) return
+    // A directory, or a name that became one since the look: O_NOFOLLOW, so a link swapped in fails here and only the link is removed.
+    val inner = linuxSyscall4(257, directory, nativeCStringAddress(name), linuxTreeDirectoryFlags, 0)
+    if (inner < 0) {
+        linuxSyscall3(263, directory, nativeCStringAddress(name), 0)
+        return
+    }
+    linuxTreeRemoveContents(inner)
+    linuxTreeClose(inner)
+    // AT_REMOVEDIR.
+    linuxSyscall3(263, directory, nativeCStringAddress(name), 512)
+    return
+}
+
+// Removes everything in the open directory `directory`, names listed first so removing does not disturb the listing.
+private trusted fun linuxTreeRemoveContents(directory: int): void {
+    val listing = linuxTreeNames(directory)
+    for (name in listing.names) linuxTreeRemoveEntry(directory, name)
+}
+
+// The previous walk by path, for a system with no directory-relative calls.
+private fun linuxTreeRemoveByPath(target: Path): void {
+    if (linuxLinkKind(target) == 2) {
+        for (entry in target.entries()) linuxTreeRemoveByPath(entry)
+    }
+    target.remove()
+    return
 }
 
 // Unlinks a file or symbolic link, or removes an empty directory. Returns false when removal fails, including when the path is already missing.
