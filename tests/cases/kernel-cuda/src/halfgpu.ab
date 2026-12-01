@@ -1,5 +1,5 @@
 // The half-precision conversions (half.ab) on the GPU against the CPU backend, word for word, on the whole input set: the
-// PTX cvt and fma.rn.f16x2 forms and the CPU's integer versions give the same bits (the CPU's are CUDA C's: half-cpu.ab).
+// PTX cvt, fma.rn.f16x2 and fma.rn.bf16x2 forms and the CPU's integer versions give the same bits (the CPU's are CUDA C's: half-cpu.ab).
 import "half.ab"
 import "abla/kernel"
 import "abla/kernel/cuda"
@@ -24,22 +24,27 @@ trusted fun halfCases(var device: CudaKernelDevice): int {
     val gpu = halfResults(inputs)
     val n = inputs.floats.capacity / 4
     val m = inputs.triples.capacity / 12
+    val mb = inputs.bf16Triples.capacity / 12
     val dx = device.allocate(inputs.floats.capacity)
     val dabc = device.allocate(inputs.triples.capacity)
     val dF32 = device.allocate(gpu.fromF32.capacity)
     val dBits = device.allocate(gpu.fromBits.capacity)
     val dFma = device.allocate(gpu.fma.capacity)
-    if (dx == null || dabc == null || dF32 == null || dBits == null || dFma == null) { println("half: ${device.error}"); return -1 }
-    if (!device.upload(dx, inputs.floats) || !device.upload(dabc, inputs.triples) ||
+    val dabcb = device.allocate(inputs.bf16Triples.capacity)
+    val dBf16Fma = device.allocate(gpu.bf16Fma.capacity)
+    if (dx == null || dabc == null || dF32 == null || dBits == null || dFma == null || dabcb == null || dBf16Fma == null) { println("half: ${device.error}"); return -1 }
+    if (!device.upload(dx, inputs.floats) || !device.upload(dabc, inputs.triples) || !device.upload(dabcb, inputs.bf16Triples) ||
         !device.launch("halfFromF32", (n + 255) / 256, 256, cudaKernelArguments().buffer(dx.words()).buffer(dF32.words()).integer(n)) ||
         !device.launch("halfFromBits", HALF_PAIRS / 256, 256, cudaKernelArguments().buffer(dBits.words()).integer(HALF_PAIRS)) ||
         !device.launch("halfFma", (m + 255) / 256, 256, cudaKernelArguments().buffer(dabc.words()).buffer(dFma.words()).integer(m)) ||
-        !device.download(dF32, gpu.fromF32) || !device.download(dBits, gpu.fromBits) || !device.download(dFma, gpu.fma)) {
+        !device.launch("halfBf16Fma", (mb + 255) / 256, 256, cudaKernelArguments().buffer(dabcb.words()).buffer(dBf16Fma.words()).integer(mb)) ||
+        !device.download(dF32, gpu.fromF32) || !device.download(dBits, gpu.fromBits) || !device.download(dFma, gpu.fma) ||
+        !device.download(dBf16Fma, gpu.bf16Fma)) {
         println("half: ${device.error}")
         return -1
     }
     val different = halfDifferences(cpu.fromF32, gpu.fromF32) + halfDifferences(cpu.fromBits, gpu.fromBits) +
-        halfDifferences(cpu.fma, gpu.fma)
-    println("half: bf16, f16, e4m3x2 (both ways), rounded ints and f16x2 fma on ${n + 2 * HALF_PAIRS + m} inputs, ${halfSummary(inputs, gpu)} on the GPU, words different from the CPU: $different, the same bits: ${different == 0}")
+        halfDifferences(cpu.fma, gpu.fma) + halfDifferences(cpu.bf16Fma, gpu.bf16Fma)
+    println("half: bf16, f16, e4m3x2 (both ways), rounded ints, f16x2 and bf16x2 fma on ${n + 2 * HALF_PAIRS + m + mb} inputs, ${halfSummary(inputs, gpu)} on the GPU, words different from the CPU: $different, the same bits: ${different == 0}")
     different
 }

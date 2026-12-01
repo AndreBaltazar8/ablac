@@ -928,7 +928,7 @@ fun bootstrapKernelSetBits(
 
 /**
  * abla/kernel's half-precision conversions on packed bits (#1302), each the GPU's own instruction: cvt.rn.bf16.f32,
- * cvt.rn.f16.f32, fma.rn.f16x2, cvt.rn.satfinite.e4m3x2.f32, cvt.rn.f16x2.e4m3x2 and cvt.rni.s32.f32 (the e4m3 two need
+ * cvt.rn.f16.f32, fma.rn.f16x2, fma.rn.bf16x2, cvt.rn.satfinite.e4m3x2.f32, cvt.rn.f16x2.e4m3x2 and cvt.rni.s32.f32 (the e4m3 two need
  * sm_89, which bootstrapKernelCompilePtx then targets). False when `instruction` calls none of them.
  */
 fun bootstrapKernelHalfBuiltin(
@@ -938,8 +938,8 @@ fun bootstrapKernelHalfBuiltin(
 ): bool {
     val name = instruction.text
     if (name != "kernelBf16ToF32" && name != "kernelF32ToBf16" && name != "kernelF32ToF16" && name != "kernelF16x2Fma" &&
-        name != "kernelF32ToE4m3x2" && name != "kernelE4m3x2ToF16x2" && name != "kernelRoundToInt") return false
-    val arity = if (name == "kernelF16x2Fma") 3 else if (name == "kernelF32ToE4m3x2") 2 else 1
+        name != "kernelBf16x2Fma" && name != "kernelF32ToE4m3x2" && name != "kernelE4m3x2ToF16x2" && name != "kernelRoundToInt") return false
+    val arity = if (name == "kernelF16x2Fma" || name == "kernelBf16x2Fma") 3 else if (name == "kernelF32ToE4m3x2") 2 else 1
     if (instruction.operands.size < arity) return false
     val floats = name == "kernelF32ToBf16" || name == "kernelF32ToF16" || name == "kernelF32ToE4m3x2" || name == "kernelRoundToInt"
     val width = if (floats) "f32" else if (name == "kernelE4m3x2ToF16x2") "u16" else "u32"
@@ -961,17 +961,19 @@ fun bootstrapKernelHalfBuiltin(
         bootstrapKernelLine(state, "$narrow = fptrunc float ${operands[0]} to $half")
         bootstrapKernelLine(state, "$value = bitcast $half $narrow to i16")
         bootstrapKernelSetBits(state, instruction, value, "i16")
-    } else if (name == "kernelF16x2Fma") {
-        bootstrapKernelDeclare(emitter, "declare <2 x half> @llvm.fma.v2f16(<2 x half>, <2 x half>, <2 x half>)")
+    } else if (name == "kernelF16x2Fma" || name == "kernelBf16x2Fma") {
+        val pair = if (name == "kernelF16x2Fma") "<2 x half>" else "<2 x bfloat>"
+        val intrinsic = if (name == "kernelF16x2Fma") "llvm.fma.v2f16" else "llvm.fma.v2bf16"
+        bootstrapKernelDeclare(emitter, "declare $pair @$intrinsic($pair, $pair, $pair)")
         var lanes: array<string> = []
         for (operand in operands) {
             val lane = bootstrapKernelFresh(state)
-            bootstrapKernelLine(state, "$lane = bitcast i32 $operand to <2 x half>")
+            bootstrapKernelLine(state, "$lane = bitcast i32 $operand to $pair")
             lanes.append(lane)
         }
         val fused = bootstrapKernelFresh(state)
-        bootstrapKernelLine(state, "$fused = call <2 x half> @llvm.fma.v2f16(<2 x half> ${lanes[0]}, <2 x half> ${lanes[1]}, <2 x half> ${lanes[2]})")
-        bootstrapKernelLine(state, "$value = bitcast <2 x half> $fused to i32")
+        bootstrapKernelLine(state, "$fused = call $pair @$intrinsic($pair ${lanes[0]}, $pair ${lanes[1]}, $pair ${lanes[2]})")
+        bootstrapKernelLine(state, "$value = bitcast $pair $fused to i32")
         bootstrapKernelSetBits(state, instruction, value, "i32")
     } else if (name == "kernelF32ToE4m3x2") {
         // The first operand lands in the high byte, as PTX's cvt.rn.satfinite.e4m3x2.f32 d, a, b.

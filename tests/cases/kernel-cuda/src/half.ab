@@ -1,7 +1,7 @@
 // abla/kernel's half-precision conversions (#1302) over a fixed input set, the one tools/probe-kernel-half.cu gives CUDA C:
 // f32 specials (zeros, infinities, NaNs with payloads, subnormals, the bf16/f16/e4m3 rounding and saturation edges), every
 // sign and exponent with mantissas at those edges, and xorshift32 patterns; every e4m3 pair; and f16x2 fma on crossed f16
-// specials and xorshift32 words. Each section hashes (FNV-1a, 32-bit, over each entry's words) to CUDA C's own results.
+// specials and xorshift32 words; and bf16x2 fma the same way. Each section hashes (FNV-1a, 32-bit, over each entry's words) to CUDA C's own results.
 import "abla/kernel"
 import "abla/float"
 import "abla/unsafe/memory"
@@ -38,6 +38,13 @@ fun halfFma(abc: KernelU32Buffer, out: KernelU32Buffer, n: int) {
     if (i < n) out.store(i, kernelF16x2Fma(abc.load(3 * i), abc.load(3 * i + 1), abc.load(3 * i + 2)))
 }
 
+/** kernelBf16x2Fma of the words abc[3i], abc[3i + 1] and abc[3i + 2] in out[i]. */
+@kernel
+fun halfBf16Fma(abc: KernelU32Buffer, out: KernelU32Buffer, n: int) {
+    val i = kernelGlobalId()
+    if (i < n) out.store(i, kernelBf16x2Fma(abc.load(3 * i), abc.load(3 * i + 1), abc.load(3 * i + 2)))
+}
+
 /** The pairs of e4m3 bytes (all of them). */
 val HALF_PAIRS = 65536
 
@@ -61,6 +68,14 @@ val HALF_MANTISSAS: array<int> = [
 val HALF_F16_SPECIALS: array<int> = [0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x3c00, 0xbc00, 0x3800, 0x7bff,
     0xfbff, 0x7c00, 0xfc00, 0x7e00, 0x7c01, 0xfe01, 0x7fff, 0x0003, 0x3555, 0x5bff, 0x1400]
 
+/**
+ * bf16 specials for the fma: zeros, subnormal ends, smallest normal, +-1, 0.5, the largest, infinities, NaNs, 2^64 and
+ * 2^-64, and 1.375 (+-) and 1.09375, whose product 385/256 is a bf16 tie: with the smallest subnormal added, the exact sum
+ * is just past the tie, so a sum rounded twice (to f64, then to bf16) gives the even neighbour instead.
+ */
+val HALF_BF16_SPECIALS: array<int> = [0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x807f, 0x0080, 0x3f80, 0xbf80, 0x3f00,
+    0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x7fc0, 0x7f81, 0xffc1, 0x7fff, 0x0003, 0x3eab, 0x3fb0, 0xbfb0, 0x3f8c, 0x5f80, 0x1f80]
+
 /** The xorshift32 words after each section's fixed inputs. */
 val HALF_RANDOM = 262144
 
@@ -82,8 +97,24 @@ trusted fun halfWords(count: int): NativeByteBuffer = nativeByteBuffer(count * 4
 trusted fun halfView(buffer: NativeByteBuffer): KernelU32Buffer =
     KernelU32Buffer(nativePointerAddress(buffer.address), buffer.capacity / 4)
 
-/** The f32 input patterns, then the f16x2 fma triples (3 words each), drawing from one generator in that order. */
-class HalfInputs(val floats: NativeByteBuffer, val triples: NativeByteBuffer)
+/** The f32 input patterns, then the f16x2 and bf16x2 fma triples (3 words each), drawing from one generator in that order. */
+class HalfInputs(val floats: NativeByteBuffer, val triples: NativeByteBuffer, val bf16Triples: NativeByteBuffer)
+
+/** The crossed triples of `s`, then 3 * HALF_RANDOM words of `random`, in a fresh buffer. */
+trusted fun halfTriples(s: array<int>, var random: HalfRandom): NativeByteBuffer {
+    val crossed = s.size * s.size * s.size
+    val triples = halfWords(3 * (crossed + HALF_RANDOM))
+    val t = halfView(triples)
+    var k = 0
+    for (i in 0 until s.size) for (j in 0 until s.size) for (l in 0 until s.size) {
+        t.store(k, s[i] | (s[j] << 16))
+        t.store(k + 1, s[j] | (s[l] << 16))
+        t.store(k + 2, s[l] | (s[i] << 16))
+        k = k + 3
+    }
+    for (r in 0 until 3 * HALF_RANDOM) { t.store(k, random.next()); k = k + 1 }
+    triples
+}
 
 /** The inputs, as tools/probe-kernel-half.cu makes them. */
 trusted fun halfInputs(): HalfInputs {
@@ -98,19 +129,9 @@ trusted fun halfInputs(): HalfInputs {
         k = k + 1
     }
     for (r in 0 until HALF_RANDOM) { f.store(k, random.next()); k = k + 1 }
-    val s = HALF_F16_SPECIALS
-    val crossed = s.size * s.size * s.size
-    val triples = halfWords(3 * (crossed + HALF_RANDOM))
-    val t = halfView(triples)
-    k = 0
-    for (i in 0 until s.size) for (j in 0 until s.size) for (l in 0 until s.size) {
-        t.store(k, s[i] | (s[j] << 16))
-        t.store(k + 1, s[j] | (s[l] << 16))
-        t.store(k + 2, s[l] | (s[i] << 16))
-        k = k + 3
-    }
-    for (r in 0 until 3 * HALF_RANDOM) { t.store(k, random.next()); k = k + 1 }
-    HalfInputs(move(floats), move(triples))
+    val triples = halfTriples(HALF_F16_SPECIALS, random)
+    val bf16Triples = halfTriples(HALF_BF16_SPECIALS, random)
+    HalfInputs(move(floats), move(triples), move(bf16Triples))
 }
 
 /** FNV-1a (32-bit) of `hash` and the four little-endian bytes of `word`. */
@@ -130,14 +151,15 @@ fun halfHex(value: int, digits: int): string {
     text
 }
 
-/** The results of the three kernels for `inputs`: 4 words per f32, 2 * HALF_PAIRS for the pairs and bf16s, 1 per triple. */
-class HalfResults(val fromF32: NativeByteBuffer, val fromBits: NativeByteBuffer, val fma: NativeByteBuffer)
+/** The results of the four kernels for `inputs`: 4 words per f32, 2 * HALF_PAIRS for the pairs and bf16s, 1 per triple. */
+class HalfResults(val fromF32: NativeByteBuffer, val fromBits: NativeByteBuffer, val fma: NativeByteBuffer, val bf16Fma: NativeByteBuffer)
 
 /** Fresh result buffers for `inputs`. */
 trusted fun halfResults(inputs: HalfInputs): HalfResults =
-    HalfResults(halfWords(4 * (inputs.floats.capacity / 4)), halfWords(2 * HALF_PAIRS), halfWords(inputs.triples.capacity / 12))
+    HalfResults(halfWords(4 * (inputs.floats.capacity / 4)), halfWords(2 * HALF_PAIRS), halfWords(inputs.triples.capacity / 12),
+        halfWords(inputs.bf16Triples.capacity / 12))
 
-/** The three kernels on the CPU backend. */
+/** The four kernels on the CPU backend. */
 trusted fun halfRunCpu(inputs: HalfInputs, results: HalfResults): void {
     val n = inputs.floats.capacity / 4
     val m = inputs.triples.capacity / 12
@@ -149,11 +171,16 @@ trusted fun halfRunCpu(inputs: HalfInputs, results: HalfResults): void {
     kernelRunCpu((n + 255) / 256, 256) { halfFromF32(x, a, n) }
     kernelRunCpu(HALF_PAIRS / 256, 256) { halfFromBits(b, HALF_PAIRS) }
     kernelRunCpu((m + 255) / 256, 256) { halfFma(abc, c, m) }
+    val mb = inputs.bf16Triples.capacity / 12
+    val abcb = halfView(inputs.bf16Triples)
+    val g = halfView(results.bf16Fma)
+    kernelRunCpu((mb + 255) / 256, 256) { halfBf16Fma(abcb, g, mb) }
 }
 
 /**
- * The section hashes of `results`, "f <count> <hash> e <count> <hash> h <count> <hash>", each entry's words as the CUDA C
- * reference prints them: f: x, bf16, f16, rounded int, e4m3x2; e: pair, f16x2; h: a, b, c, fma. Also checks that bf16 i
+ * The section hashes of `results`, "f <count> <hash> e <count> <hash> h <count> <hash> g <count> <hash>", each entry's
+ * words as the CUDA C reference prints them: f: x, bf16, f16, rounded int, e4m3x2; e: pair, f16x2; h and g: a, b, c, fma
+ * (f16x2, then bf16x2). Also checks that bf16 i
  * read back gives its own bits, false in `bf16Exact` otherwise.
  */
 trusted fun halfSummary(inputs: HalfInputs, results: HalfResults): string {
@@ -178,5 +205,12 @@ trusted fun halfSummary(inputs: HalfInputs, results: HalfResults): string {
         for (k in 0 until 3) h = halfHash(h, abc.load(3 * i + k))
         h = halfHash(h, c.load(i))
     }
-    "f ${x.size()} ${halfHex(f, 8)} e $HALF_PAIRS ${halfHex(e, 8)} h ${c.size()} ${halfHex(h, 8)} bf16 exact $bf16Exact"
+    val abcb = halfView(inputs.bf16Triples)
+    val gb = halfView(results.bf16Fma)
+    var g = 2166136261
+    for (i in 0 until gb.size()) {
+        for (k in 0 until 3) g = halfHash(g, abcb.load(3 * i + k))
+        g = halfHash(g, gb.load(i))
+    }
+    "f ${x.size()} ${halfHex(f, 8)} e $HALF_PAIRS ${halfHex(e, 8)} h ${c.size()} ${halfHex(h, 8)} g ${gb.size()} ${halfHex(g, 8)} bf16 exact $bf16Exact"
 }

@@ -735,6 +735,43 @@ fun kernelF16x2Fma(a: int, b: int, c: int): int {
     result
 }
 
+/** The bfloat16 bits of the f64 `value` rounded to nearest even, past the largest infinity, NaN 0x7fff. */
+private fun kernelCpuF64ToBf16(value: f64): int {
+    val bits = f64ToBits(value)
+    val sign = if (bits < 0) 0x8000 else 0
+    val exponent = (bits >> 52) & 0x7ff
+    val fraction = bits & 0xfffffffffffff
+    if (exponent == 0x7ff) return if (fraction != 0) 0x7fff else sign | 0x7f80
+    if (exponent == 0) return sign
+    val magnitude = kernelCpuRoundBinary(exponent - 1023, fraction, 52, 7, 127)
+    sign | (if (magnitude > 0x7f80) 0x7f80 else magnitude)
+}
+
+/**
+ * a * b + c on two bfloat16 lanes packed in the low 32 bits of each operand (lane 0 in the low half), each rounded once to
+ * nearest even: CUDA C's `__hfma2` on `__nv_bfloat162`, `fma.rn.bf16x2`. bfloat16 has f32's exponent range, so the CPU's
+ * f64 sum can be inexact: it keeps the sum's rounding error and, when the error isn't zero, makes the sum's last bit odd
+ * (rounding to odd) before rounding to bfloat16, so a sum that lands on a bfloat16 tie still rounds the right way.
+ */
+fun kernelBf16x2Fma(a: int, b: int, c: int): int {
+    var result = 0
+    for (lane in 0 until 2) {
+        val x = ablaConvertF32ToF64(kernelBf16ToF32((a >> (16 * lane)) & 0xffff))
+        val y = ablaConvertF32ToF64(kernelBf16ToF32((b >> (16 * lane)) & 0xffff))
+        val z = ablaConvertF32ToF64(kernelBf16ToF32((c >> (16 * lane)) & 0xffff))
+        // The product is exact: two 8-bit significands, exponents far inside f64's range.
+        val p = x * y
+        var sum = p + z
+        val back = sum - p
+        val error = (p - (sum - back)) + (z - back)
+        val bits = f64ToBits(sum)
+        if (sum - sum == 0.0 && error != 0.0 && (bits & 1) == 0)
+            sum = f64FromBits(if ((error < 0.0) == (bits < 0)) bits + 1 else bits - 1)
+        result = result | (kernelCpuF64ToBf16(sum) << (16 * lane))
+    }
+    result
+}
+
 /** The FP8 E4M3 byte of `value` rounded to nearest even and saturated: past 448 (infinity too) +-448 (0x7e), NaN 0x7f. */
 private fun kernelCpuF32ToE4m3(value: f32): int {
     val bits = int(f32ToBits(value))

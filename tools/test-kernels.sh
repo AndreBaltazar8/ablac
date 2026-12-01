@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # `@kernel` functions (#1233, docs/language.md#gpu-kernels):
 #   - abla-grad's NVFP4 matvec as a kernel on the CPU backend agrees with an independent f64 reference (nvfp4-cpu.ab);
-#   - the half-precision conversions (bf16, f16, FP8 E4M3, f16x2 fma, rounded ints) give CUDA C's bits on the CPU (half-cpu.ab);
+#   - the half-precision conversions (bf16, f16, FP8 E4M3, f16x2 and bf16x2 fma, rounded ints) give CUDA C's bits on the CPU
+#     (half-cpu.ab), and the two fmas are the GPU's fma.rn.f16x2 and fma.rn.bf16x2 in the PTX (half-fma-ptx.ab);
 #   - decimal f64 literals in a kernel keep their f64 bits in the PTX, on any host (literal-ptx.ab);
 #   - a kernel outside the subset is refused when the program is built, naming the rule: a string (kernel.operation), a
 #     recursive call (kernel.recursion), a result (kernel.signature), native code (kernel.call);
@@ -41,6 +42,13 @@ fi
 "$compiler" build "$cases/half-cpu.ab" -o "$out/half-cpu" --fast --no-cache > "$out/half-cpu.log" 2>&1 ||
     fail "half-cpu did not build: $(head -4 "$out/half-cpu.log")"
 "$out/half-cpu" > "$out/half-cpu.out" 2>&1 || fail "half-cpu: $(cat "$out/half-cpu.out")"
+
+# The packed fmas are the GPU's own instructions in the PTX (half-fma-ptx.ab), on any host.
+"$compiler" build "$cases/half-fma-ptx.ab" -o "$out/half-fma-ptx" --fast --no-cache > "$out/half-fma-ptx.log" 2>&1 ||
+    fail "half-fma-ptx did not build: $(head -4 "$out/half-fma-ptx.log")"
+"$out/half-fma-ptx" > "$out/half-fma.ptx" 2> "$out/half-fma-ptx.err" || fail "half-fma-ptx: $(cat "$out/half-fma-ptx.err")"
+grep -q "fma.rn.f16x2" "$out/half-fma.ptx" && grep -q "fma.rn.bf16x2" "$out/half-fma.ptx" ||
+    fail "half-fma-ptx: no fma.rn.f16x2 or fma.rn.bf16x2 in the PTX: $(grep -E "fma|cvt" "$out/half-fma.ptx" | head -3)"
 
 # Decimal f64 literals keep their value in the PTX (literal-ptx.ab), on any host: the lowering once read every one as 0.
 "$compiler" build "$cases/literal-ptx.ab" -o "$out/literal-ptx" --fast --no-cache > "$out/literal-ptx.log" 2>&1 ||

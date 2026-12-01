@@ -3408,7 +3408,8 @@ A kernel, and every function it calls, may use:
   `kernelCountTrailingZeros` (64 for 0) and abla/float's bit and conversion
   functions; the half-precision conversions on packed bits in ints (no f16 or
   bf16 type): `kernelBf16ToF32`, `kernelF32ToBf16` and `kernelF32ToF16` (round
-  to nearest even), `kernelF16x2Fma` (two binary16 lanes, `__hfma2`),
+  to nearest even), `kernelF16x2Fma` and `kernelBf16x2Fma` (two binary16 or
+  bfloat16 lanes, each rounded once, `__hfma2`),
   `kernelF32ToE4m3x2(high, low)` and `kernelE4m3x2ToF16x2` (FP8 E4M3,
   saturating like `cvt.rn.satfinite.e4m3x2.f32`; a module using them targets
   sm_89, Ada) and `kernelRoundToInt` (`__float2int_rn`), each the GPU's
