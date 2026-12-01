@@ -386,14 +386,22 @@ trusted fun Path.appendText(contents: string): bool {
     success
 }
 
-// The name of one write's temporary beside `text`: `.tmp.`, the process id, then a random number, so writes from several threads of one
-// process never share a temporary (the process id stays first for the clean-up of stopped builds' temporaries). The suffix is at most 32
-// bytes, so a file name over 223 bytes is cut to 223 for its temporary, which then fits a directory entry (255 bytes).
-private fun linuxTemporaryName(text: string): string {
+// The process's count of temporaries named so far, in one static word: not a `var`, which a thread could not reach.
+private trusted fun linuxTemporaryCell(): i64* = nativePointerFromAddress(nativeStaticAllocate(8))
+
+// The name of one write's temporary beside `text`: `.tmp.`, the process id, then the process's next count, so writes from several
+// threads of one process never share a temporary (two threads that read the same count get EEXIST for one of them, which takes the
+// next). The process id stays first for the clean-up of stopped builds' temporaries. Nothing random: a write needs no host import on
+// WebAssembly. The suffix is at most 32 bytes, so a file name over 223 bytes is cut to 223 for its temporary, which then fits a directory
+// entry (255 bytes).
+private trusted fun linuxTemporaryName(text: string): string {
+    val cell = linuxTemporaryCell()
+    val count = ablaUnsafeLoadI64(cell) + 1
+    ablaUnsafeStoreI64(cell, count)
     var slash = text.size - 1
     while (slash >= 0 && text[slash] != 47 && !(pathHostIsWindows() && text[slash] == 92)) slash = slash - 1
     val stem = if (text.size - (slash + 1) > 223) text.slice(0, slash + 1 + 223) else text
-    "$stem.tmp.${linuxProcessId()}.${linuxRandomInteger(281474976710656)}"
+    "$stem.tmp.${linuxProcessId()}.$count"
 }
 
 // New files use mode (default 0o666), filtered by umask. A replacement
@@ -1426,7 +1434,7 @@ fun AnchoredPath.writeTextAtomic(contents: string, mode: int = 0o666): bool {
     this.replace(contents, mode, false, true, true)
 }
 
-// The replacement writeTextAtomic and a build's own files share: a new temporary named like the file's with the process id and a random number
+// The replacement writeTextAtomic and a build's own files share: a new temporary named like the file's with the process id and the process's next count
 // (linuxTemporaryName, one per write), O_EXCL, written, optionally synced, renamed over the file. `exactMode` gives the file `mode` whatever it
 // had; otherwise an existing file keeps its permissions when `preserveExisting`.
 // Not for an absolute path or a system with no directory-relative calls: those use the Path implementation.
