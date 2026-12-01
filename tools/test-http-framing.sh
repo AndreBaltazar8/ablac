@@ -3,9 +3,9 @@
 # name and value bytes, bare CR and LF, obs-fold, Content-Length and Transfer-Encoding in every combination, chunk sizes,
 # extensions and trailers, pipelining, incomplete input, oversize heads) are framed the way the event server does it
 # (httpEventFrame, request after request) and compared with what llhttp makes of the same bytes (oracle.mjs, recorded in
-# llhttp.expected, from the Node of shell.nix, so the test also runs without node; another Node's llhttp may differ on a few streams and is then used instead). Abla may refuse more than llhttp; a stream on which it frames a
-# request llhttp refuses, or frames it differently, must be listed in exceptions.txt with the reason, and a listed
-# exception that no longer differs is an error. Ordinary code and # (interpreter, JIT) must agree and print cases.expected.
+# llhttp.expected, from the Node of shell.nix, so the test also runs without node; another Node's llhttp may differ on a few streams and is then used instead). Abla may refuse more than llhttp, but
+# each such stream, and each on which it frames a request llhttp refuses or frames it differently, must be listed in
+# exceptions.txt with the reason (an unlisted one fails), and a listed exception that no longer differs is an error. Ordinary code and # (interpreter, JIT) must agree and print cases.expected.
 set -euo pipefail
 
 compiler=${1:-build/ablac}
