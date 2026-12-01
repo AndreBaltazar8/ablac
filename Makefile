@@ -133,6 +133,7 @@ test-serial: ablac
 	tools/test-libc-strftime.sh $(COMPILER)
 	tools/test-libc-strings.sh $(COMPILER)
 	tools/test-f64-boundary.sh $(COMPILER)
+	tools/test-text-differential.sh $(COMPILER)
 	tools/test-image-identity.sh $(COMPILER)
 	tools/test-libcall-coverage.sh
 	tools/test-release-check-static.sh
