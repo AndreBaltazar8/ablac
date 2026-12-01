@@ -110,6 +110,10 @@ fun bootstrapKernelConvert(
     val from = value.type
     val fromLlvm = bootstrapKernelLlvmType(from)
     val toLlvm = bootstrapKernelLlvmType(to)
+    if (from != to && (bootstrapKernelTileType(from) || bootstrapKernelTileType(to))) {
+        bootstrapKernelFail(emitter, state.name, "type", "$from as $to")
+        return ""
+    }
     if (fromLlvm == "" || toLlvm == "") {
         bootstrapKernelFail(emitter, state.name, "type", if (fromLlvm == "") from else to)
         return ""
@@ -664,6 +668,385 @@ fun bootstrapKernelHalfBuiltin(
     true
 }
 
+/** This lane's row of a tile (lane / 4) and its pair of columns (lane % 4) as i64 values: on CUDA lane 4g + t holds tile
+ *  elements (g, 2t) and (g, 2t + 1), the layout of mma.sync's f32 accumulator rows 0 to 7. */
+fun bootstrapKernelTileLane(
+    var emitter: BootstrapKernelEmitter,
+    var state: BootstrapKernelFunctionState
+): array<string> {
+    val lane = bootstrapKernelRegister(emitter, state, "laneid")
+    val row = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$row = lshr i64 $lane, 2")
+    val pair = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$pair = and i64 $lane, 3")
+    val column = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$column = shl i64 $pair, 1")
+    val next = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$next = or i64 $column, 1")
+    [row, pair, column, next]
+}
+
+/** The buffer element `index + row * rowStep + column * columnStep` (all i64 operands). */
+fun bootstrapKernelTileOffset(
+    var state: BootstrapKernelFunctionState,
+    index: string,
+    rowStep: string,
+    columnStep: string,
+    row: string,
+    column: string
+): string {
+    val down = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$down = mul i64 $row, $rowStep")
+    val across = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$across = mul i64 $column, $columnStep")
+    val both = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$both = add i64 $down, $across")
+    val offset = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$offset = add i64 $index, $both")
+    offset
+}
+
+/** Whether all 64 elements of the tile at `index`, rows `stride` apart, are inside `count` elements (an i1): abla/kernel's
+ *  kernelTileInside, the same test on every lane, so the subgroup branches together. */
+fun bootstrapKernelTileInside(
+    var state: BootstrapKernelFunctionState,
+    index: string,
+    stride: string,
+    count: string
+): string {
+    val nonNegative = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$nonNegative = icmp sge i64 $stride, 0")
+    val limit = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$limit = sdiv i64 $count, 7")
+    val small = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$small = icmp sle i64 $stride, $limit")
+    val rows = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$rows = mul i64 $stride, 7")
+    val room = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$room = sub i64 $count, 8")
+    val last = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$last = sub i64 $room, $rows")
+    val low = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$low = icmp sge i64 $index, 0")
+    val high = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$high = icmp sle i64 $index, $last")
+    val strideFits = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$strideFits = and i1 $nonNegative, $small")
+    val indexFits = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$indexFits = and i1 $low, $high")
+    val inside = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$inside = and i1 $strideFits, $indexFits")
+    inside
+}
+
+/** The i32 word of halves `low` (bits 0-15) and `high` (bits 16-31), both i16 operands. */
+fun bootstrapKernelTileWord(
+    var state: BootstrapKernelFunctionState,
+    low: string,
+    high: string
+): string {
+    val lowWide = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$lowWide = zext i16 $low to i32")
+    val highWide = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$highWide = zext i16 $high to i32")
+    val placed = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$placed = shl i32 $highWide, 16")
+    val word = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$word = or i32 $placed, $lowWide")
+    word
+}
+
+/** The two-element vector of LLVM type `vector` (of `element`s) holding `first` and `second`. */
+fun bootstrapKernelTilePair(
+    var state: BootstrapKernelFunctionState,
+    vector: string,
+    element: string,
+    first: string,
+    second: string
+): string {
+    val half = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$half = insertelement $vector poison, $element $first, i64 0")
+    val pair = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$pair = insertelement $vector $half, $element $second, i64 1")
+    pair
+}
+
+/** Element `lane` (0 or 1) of the two-element tile `value`. */
+fun bootstrapKernelTilePart(
+    var state: BootstrapKernelFunctionState,
+    value: BootstrapKernelValue,
+    lane: int
+): string {
+    val part = bootstrapKernelFresh(state)
+    val vector = bootstrapKernelLlvmType(value.type)
+    bootstrapKernelLine(state, "$part = extractelement $vector ${value.operand}, i64 $lane")
+    part
+}
+
+/** The f32 tile of `first` and `second`, this lane's two elements. */
+fun bootstrapKernelTileF32(
+    var state: BootstrapKernelFunctionState,
+    first: string,
+    second: string
+): string = bootstrapKernelTilePair(state, "<2 x float>", "float", first, second)
+
+/** The operand of the call `instruction`'s operand `index` converted to `type`, "" (reported) when it cannot be. */
+fun bootstrapKernelTileOperand(
+    var emitter: BootstrapKernelEmitter,
+    var state: BootstrapKernelFunctionState,
+    instruction: BootstrapInstruction,
+    index: int,
+    type: string
+): string {
+    val operand = bootstrapKernelGet(state, instruction.operands[index])
+    bootstrapKernelConvert(emitter, state, operand, type)
+}
+
+/** c + a b of f32 tiles: element (g, j) is the sum over k of a(g, k), on lane 4g + k / 2, times b(k, j), on lane
+ *  4k + t, each moved by shfl.sync and added by one fma, in order of k. Gives this lane's two sums. */
+fun bootstrapKernelTileMmaF32(
+    var emitter: BootstrapKernelEmitter,
+    var state: BootstrapKernelFunctionState,
+    a: BootstrapKernelValue,
+    b: BootstrapKernelValue,
+    c: BootstrapKernelValue
+): array<string> {
+    val shuffle = "call float @llvm.nvvm.shfl.sync.idx.f32(i32 -1, float"
+    val fma = "call float @llvm.fma.f32(float"
+    val shuffleType = "float @llvm.nvvm.shfl.sync.idx.f32(i32, float, i32, i32)"
+    bootstrapKernelDeclare(emitter, "declare $shuffleType")
+    bootstrapKernelDeclare(emitter, "declare float @llvm.fma.f32(float, float, float)")
+    val lanes = bootstrapKernelTileLane(emitter, state)
+    val row = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$row = trunc i64 ${lanes[0]} to i32")
+    val pair = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$pair = trunc i64 ${lanes[1]} to i32")
+    val rowLane = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$rowLane = shl i32 $row, 2")
+    val aParts = [bootstrapKernelTilePart(state, a, 0), bootstrapKernelTilePart(state, a, 1)]
+    val bFirst = bootstrapKernelTilePart(state, b, 0)
+    val bSecond = bootstrapKernelTilePart(state, b, 1)
+    var first = bootstrapKernelTilePart(state, c, 0)
+    var second = bootstrapKernelTilePart(state, c, 1)
+    for (k in 0 until 8) {
+        val aLane = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$aLane = add i32 $rowLane, ${k / 2}")
+        val aValue = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$aValue = $shuffle ${aParts[k % 2]}, i32 $aLane, i32 31)")
+        val bLane = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$bLane = add i32 $pair, ${4 * k}")
+        val bValue = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$bValue = $shuffle $bFirst, i32 $bLane, i32 31)")
+        val bNext = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$bNext = $shuffle $bSecond, i32 $bLane, i32 31)")
+        val firstSum = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$firstSum = $fma $aValue, float $bValue, float $first)")
+        val secondSum = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$secondSum = $fma $aValue, float $bNext, float $second)")
+        first = firstSum
+        second = secondSum
+    }
+    [first, second]
+}
+
+/** c + a b of f16 or bf16 (`kind`) tiles: one mma.sync m16n8k8 with A's row word, B's column word and C's two sums as
+ *  accumulator rows 0 to 7. Gives this lane's two sums. */
+fun bootstrapKernelTileMmaHalf(
+    var state: BootstrapKernelFunctionState,
+    kind: string,
+    a: BootstrapKernelValue,
+    b: BootstrapKernelValue,
+    c: BootstrapKernelValue
+): array<string> {
+    val rowWord = bootstrapKernelTilePart(state, a, 0)
+    val columnWord = bootstrapKernelTilePart(state, b, 1)
+    val first = bootstrapKernelTilePart(state, c, 0)
+    val second = bootstrapKernelTilePart(state, c, 1)
+    val sums = "{ float, float, float, float }"
+    val instruction = "mma.sync.aligned.m16n8k8.row.col.f32.$kind.$kind.f32"
+    val operands = "{\$0, \$1, \$2, \$3}, {\$4, \$5}, {\$6}, {\$7, \$8, \$9, \$10};"
+    val constraints = "=f,=f,=f,=f,r,r,r,f,f,f,f"
+    val accumulator = "float $first, float $second, float 0.0, float 0.0"
+    val arguments = "i32 $rowWord, i32 0, i32 $columnWord, $accumulator"
+    val raw = bootstrapKernelFresh(state)
+    // convergent, as clang marks CUDA's inline asm: every lane of the subgroup takes part. The accumulator's rows 8 to 15
+    // (A's zero rows) are dropped.
+    bootstrapKernelLine(state,
+        "$raw = call $sums asm sideeffect \"$instruction $operands\", \"$constraints\"($arguments) convergent")
+    val low = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$low = extractvalue $sums $raw, 0")
+    val high = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$high = extractvalue $sums $raw, 1")
+    [low, high]
+}
+
+/** A tile load or store (abla/kernel's KernelF32Buffer.loadTile/storeTile, KernelU16Buffer.loadTileF16/loadTileBf16)
+ *  of a `tile`: one whole-tile test, the same on every lane, then this lane's elements read or written. */
+fun bootstrapKernelTileAccess(
+    var emitter: BootstrapKernelEmitter,
+    var state: BootstrapKernelFunctionState,
+    instruction: BootstrapInstruction,
+    tile: string,
+    store: bool
+): bool {
+    val name = instruction.text
+    if (instruction.operands.size < 4) return false
+    val buffer = bootstrapKernelGet(state, instruction.operands[0])
+    val wanted = if (tile == "KernelTileF32") "buffer.f32" else "buffer.u16"
+    if (buffer.type != wanted) {
+        bootstrapKernelFail(emitter, state.name, "type", buffer.type, "$name takes a $wanted")
+        return true
+    }
+    val index = bootstrapKernelTileOperand(emitter, state, instruction, 1, "i64")
+    val stride = bootstrapKernelTileOperand(emitter, state, instruction, 2, "i64")
+    if (index == "" || stride == "") return true
+    var stored = BootstrapKernelValue("", "none", "")
+    var rowStep = stride
+    var columnStep = "1"
+    if (store) {
+        stored = bootstrapKernelGet(state, instruction.operands[3])
+        if (stored.type != "KernelTileF32") {
+            val help = "$name stores a KernelTileF32"
+            bootstrapKernelFail(emitter, state.name, "type", stored.type, help)
+            return true
+        }
+    } else {
+        val transposed = bootstrapKernelTileOperand(emitter, state, instruction, 3, "bool")
+        if (transposed == "") return true
+        rowStep = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$rowStep = select i1 $transposed, i64 1, i64 $stride")
+        columnStep = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$columnStep = select i1 $transposed, i64 $stride, i64 1")
+    }
+    val inside = bootstrapKernelTileInside(state, index, stride, buffer.count)
+    val lanes = bootstrapKernelTileLane(emitter, state)
+    state.counter = state.counter + 1
+    val label = "kt${state.counter}"
+    val before = state.block
+    bootstrapKernelLine(state, "br i1 $inside, label %$label.in, label %$label.end")
+    state.terminated = true
+    bootstrapKernelBlock(state, "$label.in")
+    val element = if (tile == "KernelTileF32") "float" else "i16"
+    val align = if (tile == "KernelTileF32") 4 else 2
+    // The elements this lane holds: (row, column) pairs of i64 operands.
+    val rows = [lanes[0], lanes[0]]
+    val columns = [lanes[2], lanes[3]]
+    if (tile != "KernelTileF32") {
+        rows.append(lanes[2])
+        rows.append(lanes[3])
+        columns.append(lanes[0])
+        columns.append(lanes[0])
+    }
+    val values: array<string> = []
+    for (k in 0 until rows.size) {
+        val offset = bootstrapKernelTileOffset(state, index, rowStep, columnStep, rows[k],
+            columns[k])
+        val address = bootstrapKernelFresh(state)
+        val at = "ptr ${buffer.operand}, i64 $offset"
+        bootstrapKernelLine(state, "$address = getelementptr inbounds $element, $at")
+        if (store) {
+            val part = bootstrapKernelTilePart(state, stored, k)
+            bootstrapKernelLine(state, "store float $part, ptr $address, align 4")
+        } else {
+            val loaded = bootstrapKernelFresh(state)
+            bootstrapKernelLine(state, "$loaded = load $element, ptr $address, align $align")
+            values.append(loaded)
+        }
+    }
+    if (store) {
+        bootstrapKernelBlock(state, "$label.end")
+        bootstrapKernelSet(state, instruction.result, BootstrapKernelValue("", "void", ""))
+        return true
+    }
+    var loadedTile = ""
+    if (tile == "KernelTileF32") {
+        loadedTile = bootstrapKernelTileF32(state, values[0], values[1])
+    } else {
+        val rowWord = bootstrapKernelTileWord(state, values[0], values[1])
+        val columnWord = bootstrapKernelTileWord(state, values[2], values[3])
+        loadedTile = bootstrapKernelTilePair(state, "<2 x i32>", "i32", rowWord, columnWord)
+    }
+    val vector = bootstrapKernelLlvmType(tile)
+    bootstrapKernelBlock(state, "$label.end")
+    val joined = bootstrapKernelFresh(state)
+    val incoming = "[ $loadedTile, %$label.in ], [ zeroinitializer, %$before ]"
+    bootstrapKernelLine(state, "$joined = phi $vector $incoming")
+    bootstrapKernelSet(state, instruction.result, BootstrapKernelValue(joined, tile, ""))
+    true
+}
+
+/**
+ * abla/kernel's SIMD-group tiles on CUDA (#1233), false when `instruction` calls none of them. Lane 4g + t holds an f32
+ * tile's elements (g, 2t) and (g, 2t + 1); an f16 or bf16 tile is two words, its row halves (g, 2t), (g, 2t + 1) (the A
+ * operand of mma.sync m16n8k8, rows 8 to 15 zero) and its column halves (2t, g), (2t + 1, g) (the B operand), so either
+ * operand comes from the same tile. Loads and stores test the whole tile once (the same answer on every lane) and branch
+ * around the memory access; f16 and bf16 products are one mma.sync, f32 products eight fused multiply-adds whose operands
+ * come from other lanes by shfl.sync.
+ */
+fun bootstrapKernelTile(
+    var emitter: BootstrapKernelEmitter,
+    var state: BootstrapKernelFunctionState,
+    instruction: BootstrapInstruction
+): bool {
+    val name = instruction.text
+    val f32Load = name == "extension_KernelF32Buffer_loadTile"
+    val f16Load = name == "extension_KernelU16Buffer_loadTileF16"
+    val bf16Load = name == "extension_KernelU16Buffer_loadTileBf16"
+    val store = name == "extension_KernelF32Buffer_storeTile"
+    val fill = name == "kernelTileFillF32" || name == "kernelTileFillF16" ||
+        name == "kernelTileFillBf16"
+    val mma = name == "kernelTileMmaF16" || name == "kernelTileMmaBf16" ||
+        name == "kernelTileMmaF32"
+    if (!f32Load && !f16Load && !bf16Load && !fill && !mma && !store) return false
+    var tile = "KernelTileF32"
+    if (name.endsWith("F16")) tile = "KernelTileF16"
+    if (name.endsWith("Bf16")) tile = "KernelTileBf16"
+    if (!fill && !mma) return bootstrapKernelTileAccess(emitter, state, instruction, tile, store)
+    if (fill) {
+        if (instruction.operands.size < 1) return false
+        val value = bootstrapKernelTileOperand(emitter, state, instruction, 0, "f32")
+        if (value == "") return true
+        if (tile == "KernelTileF32") {
+            val filled = bootstrapKernelTileF32(state, value, value)
+            bootstrapKernelSet(state, instruction.result, BootstrapKernelValue(filled, tile, ""))
+            return true
+        }
+        val half = if (tile == "KernelTileF16") "half" else "bfloat"
+        val narrow = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$narrow = fptrunc float $value to $half")
+        val bits = bootstrapKernelFresh(state)
+        bootstrapKernelLine(state, "$bits = bitcast $half $narrow to i16")
+        val word = bootstrapKernelTileWord(state, bits, bits)
+        val filled = bootstrapKernelTilePair(state, "<2 x i32>", "i32", word, word)
+        bootstrapKernelSet(state, instruction.result, BootstrapKernelValue(filled, tile, ""))
+        return true
+    }
+    if (instruction.operands.size < 3) return false
+    val a = bootstrapKernelGet(state, instruction.operands[0])
+    val b = bootstrapKernelGet(state, instruction.operands[1])
+    val c = bootstrapKernelGet(state, instruction.operands[2])
+    if (a.type != tile || b.type != tile || c.type != "KernelTileF32") {
+        val got = "${a.type}, ${b.type}, ${c.type}"
+        val help = "$name takes ($tile, $tile, KernelTileF32)"
+        bootstrapKernelFail(emitter, state.name, "type", got, help)
+        return true
+    }
+    val kind = if (tile == "KernelTileF16") "f16" else "bf16"
+    val sums = if (tile == "KernelTileF32") bootstrapKernelTileMmaF32(emitter, state, a, b, c)
+        else bootstrapKernelTileMmaHalf(state, kind, a, b, c)
+    val product = bootstrapKernelTileF32(state, sums[0], sums[1])
+    val result = BootstrapKernelValue(product, "KernelTileF32", "")
+    bootstrapKernelSet(state, instruction.result, result)
+    true
+}
+
+/** The LLVM element type of abla/kernel's fixed-size shared memory call `name`, "" for any other call. */
+fun bootstrapKernelSharedElement(name: string): string {
+    if (name == "kernelSharedF32") return "float"
+    if (name == "kernelSharedU32") return "i32"
+    if (name == "kernelSharedU16") return "i16"
+    ""
+}
 /** A call to abla/kernel's ids, subgroup operations and fma, which each backend answers itself; false when `name` is
  *  none of them. */
 fun bootstrapKernelBuiltin(
@@ -808,7 +1191,7 @@ fun bootstrapKernelBuiltin(
         bootstrapKernelSet(state, instruction.result,
             BootstrapKernelValue(address, if (name == "kernelSharedF32Dynamic") "buffer.f32" else "buffer.u32", count))
         return true
-    } else if (name == "kernelSharedF32" || name == "kernelSharedU32") {
+    } else if (bootstrapKernelSharedElement(name) != "") {
         // A group's shared memory: an addrspace(3) array per call, its size the constant count.
         if (instruction.operands.size < 1) return false
         val count = bootstrapKernelGet(state, instruction.operands[0]).operand
@@ -816,14 +1199,18 @@ fun bootstrapKernelBuiltin(
             bootstrapKernelFail(emitter, state.name, "operation", "$name needs a constant count")
             return true
         }
-        val element = if (name == "kernelSharedF32") "float" else "i32"
+        val element = bootstrapKernelSharedElement(name)
         state.counter = state.counter + 1
         val global = "@abla_shared_${bootstrapKernelSymbol(state.name)}_${state.counter}"
         bootstrapKernelDeclare(emitter, "$global = internal addrspace(3) global [$count x $element] undef, align 16")
         result = bootstrapKernelFresh(state)
         bootstrapKernelLine(state, "$result = addrspacecast ptr addrspace(3) $global to ptr")
-        bootstrapKernelSet(state, instruction.result,
-            BootstrapKernelValue(result, if (element == "float") "buffer.f32" else "buffer.u32", count))
+        var kind = "buffer.u32"
+        if (element == "float") kind = "buffer.f32"
+        if (element == "i16") kind = "buffer.u16"
+        bootstrapKernelSet(state, instruction.result, BootstrapKernelValue(result, kind, count))
+        return true
+    } else if (bootstrapKernelTile(emitter, state, instruction)) {
         return true
     } else if (name == "kernelBarrier") {
         bootstrapKernelDeclare(emitter, "declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32)")
@@ -1544,6 +1931,13 @@ fun bootstrapKernelEmitFunction(var emitter: BootstrapKernelEmitter, functionInd
         val buffer = bootstrapKernelBufferType(type)
         val group = bootstrapKernelBuffersOf(type)
         var text = ""
+        if (entry && bootstrapKernelTileType(type)) {
+            val parameter = "parameter ${function.parameters[index]}: $type"
+            val help = "a tile lives in a subgroup's registers: " +
+                "a kernel takes buffers and scalars, and loads its tiles"
+            bootstrapKernelFail(emitter, function.name, "type", parameter, help)
+            return
+        }
         if (group.count > 0) {
             // N buffers: N (address, count) parameters, %p.<name>.<k>, as N single ones are.
             for (k in 0 until group.count) {

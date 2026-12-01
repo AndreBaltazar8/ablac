@@ -265,3 +265,17 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    the PTX-only `kernelMma*` (mma.sync fragment layouts) and irreducible
    control flow; a program that never calls `kernelMsl()` builds its PTX
    unchanged.
+5. SIMD-group tiles (slice 2): `KernelTileF32`, `KernelTileF16` and
+   `KernelTileBf16` are 8 x 8 matrices a subgroup holds together, with no
+   fragment layout in the language, so one kernel runs on both GPUs: Metal's
+   `simdgroup_matrix` with `simdgroup_load`/`simdgroup_store`/
+   `simdgroup_multiply_accumulate`, and on CUDA two elements a lane (lane
+   4g + t holds row g, columns 2t and 2t + 1, as `<2 x float>`; a half tile is
+   two words, its row pair and its column pair, so either operand of a product
+   is one register), multiplied with `mma.sync.aligned.m16n8k8` (f16, bf16;
+   rows 8 to 15 of A are zero) or for f32 with eight shuffle pairs and fused
+   multiply-adds. Loads come from device or shared memory, row-major with a
+   stride or transposed, each checked as a whole tile (outside: zeros, a store
+   does nothing). On the CPU the one-thread subgroup holds each whole tile in
+   an `array<f32>` and computes it in f64, so the CPU path is implemented, not
+   refused.

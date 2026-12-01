@@ -1,0 +1,70 @@
+// SIMD-group tiles on CUDA (#1233): tilegemm.ab's 64 x 64 x 64 GEMMs (f16, bf16 and f32 inputs, A from device and from
+// shared memory, B plain and transposed) and its edge cases on the GPU, one subgroup of 32 lanes per tile of C, against an
+// FP64 product of the same inputs.
+import "tilegemm.ab"
+import "abla/kernel/cuda"
+
+/** The arguments of tileGemm of `kind` (2 for f32, else halves): the device memory `a`, `b` and `c`, and `mode`. */
+trusted fun tileArguments(
+    kind: int,
+    a: CudaKernelMemory,
+    b: CudaKernelMemory,
+    c: CudaKernelMemory,
+    mode: int
+): CudaKernelArguments {
+    if (kind == 2) {
+        return cudaKernelArguments().buffer(a.floats()).buffer(b.floats())
+            .buffer(c.floats()).integer(mode)
+    }
+    cudaKernelArguments().buffer(a.halves()).buffer(b.halves())
+        .buffer(c.floats()).integer(mode)
+}
+
+/** tilegemm.ab's GEMMs in each of their four modes and tileEdges on the GPU: a line with each input kind's largest error
+ *  (as a fraction of the sum of |a b|, and absolute), ending in ": true" when every C is within 1e-5 of that sum and the
+ *  edges are right, else in ": false" or what went wrong. */
+trusted fun tileCheck(var device: CudaKernelDevice): string {
+    val names = ["F16", "Bf16", "F32"]
+    val labels = ["f16", "bf16", "f32"]
+    var text = "tiles: 64 x 64 x 64 GEMMs, A in device and shared memory, " +
+        "B plain and transposed, largest error against FP64"
+    var right = true
+    for (kind in 0 until 3) {
+        var worst = 0.0
+        var absolute = 0.0
+        val bytes = if (kind == 2) 4 else 2
+        val da = device.allocate(4096 * bytes)
+        val db = device.allocate(4096 * bytes)
+        val dc = device.allocate(4096 * 4)
+        if (da == null || db == null || dc == null) return "tiles: ${device.error}"
+        for (mode in 0 until 4) {
+            val inputs = tileInputs(kind, mode)
+            val c = tileOutput()
+            val name = "tileGemm${names[kind]}"
+            val launch = tileArguments(kind, da, db, dc, mode)
+            if (!device.upload(da, inputs.a) || !device.upload(db, inputs.b) ||
+                !device.upload(dc, c) || !device.launch(name, 64, 32, launch) ||
+                !device.download(dc, c)) {
+                return "tiles: $name in mode $mode: ${device.error}"
+            }
+            val error = tileError(inputs, c)
+            if (error > worst) worst = error
+            val difference = tileAbsoluteError(inputs, c)
+            if (difference > absolute) absolute = difference
+        }
+        text = "$text, ${labels[kind]} ${worst} of the sum of |a b| (${absolute} absolute)"
+        if (!(worst <= 0.00001)) right = false
+    }
+    val x = tileEdgesInput()
+    val out = tileEdgesOutput()
+    val dx = device.allocate(400)
+    val dout = device.allocate(640)
+    if (dx == null || dout == null) return "tiles: ${device.error}"
+    val edgeArguments = cudaKernelArguments().buffer(dx.floats()).buffer(dout.floats())
+    if (!device.upload(dx, x) || !device.upload(dout, out) ||
+        !device.launch("tileEdges", 1, 32, edgeArguments) || !device.download(dout, out)) {
+        return "tiles: tileEdges: ${device.error}"
+    }
+    val edges = tileEdgesRight(out)
+    "$text; at most 1e-5, edges $edges: ${right && edges}"
+}

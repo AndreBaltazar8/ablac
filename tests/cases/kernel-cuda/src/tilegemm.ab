@@ -1,0 +1,252 @@
+// SIMD-group tiles (#1233): C = A B + 0.25 for 64 x 64 matrices through 8 x 8 tiles, one subgroup (a group of 32
+// threads on a GPU, of one on the CPU) per tile of C, with f16, bf16 and f32 inputs and f32 sums. `mode` picks where A
+// comes from (bit 0: shared memory the group stages first, else device memory) and how B is stored (bit 1: transposed,
+// N x K, loaded with `transposed`; else K x N). tileEdges checks tiles partly outside their buffer. tiles.ab runs them on
+// CUDA, tests/cases/kernel/tile-cpu.ab on the CPU backend, and tests/cases/kernel/msl-tile.ab prints their Metal; the
+// runs compare C with an FP64 product of the same inputs.
+import "abla/kernel"
+import "abla/float"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+/** C = A B + 0.25 over f16 tiles (see the file comment for `mode`). */
+@kernel
+fun tileGemmF16(a: KernelU16Buffer, b: KernelU16Buffer, c: KernelF32Buffer, mode: int) {
+    val row = kernelGroupId() / 8 * 8
+    val column = kernelGroupId() % 8 * 8
+    val staged = kernelSharedU16(512)
+    if (mode % 2 == 1) {
+        var i = kernelLocalId()
+        while (i < 512) {
+            staged.store(i, a.load(row * 64 + i))
+            i = i + kernelGroupSize()
+        }
+    }
+    kernelBarrier()
+    var sums = kernelTileFillF32(f32(0.25))
+    for (k in 0 until 8) {
+        val left = if (mode % 2 == 1) staged.loadTileF16(k * 8, 64, false)
+            else a.loadTileF16(row * 64 + k * 8, 64, false)
+        val right = if (mode / 2 == 1) b.loadTileF16(column * 64 + k * 8, 64, true)
+            else b.loadTileF16(k * 512 + column, 64, false)
+        sums = kernelTileMmaF16(left, right, sums)
+    }
+    c.storeTile(row * 64 + column, 64, sums)
+}
+
+/** C = A B + 0.25 over bf16 tiles. */
+@kernel
+fun tileGemmBf16(a: KernelU16Buffer, b: KernelU16Buffer, c: KernelF32Buffer, mode: int) {
+    val row = kernelGroupId() / 8 * 8
+    val column = kernelGroupId() % 8 * 8
+    val staged = kernelSharedU16(512)
+    if (mode % 2 == 1) {
+        var i = kernelLocalId()
+        while (i < 512) {
+            staged.store(i, a.load(row * 64 + i))
+            i = i + kernelGroupSize()
+        }
+    }
+    kernelBarrier()
+    var sums = kernelTileFillF32(f32(0.25))
+    for (k in 0 until 8) {
+        val left = if (mode % 2 == 1) staged.loadTileBf16(k * 8, 64, false)
+            else a.loadTileBf16(row * 64 + k * 8, 64, false)
+        val right = if (mode / 2 == 1) b.loadTileBf16(column * 64 + k * 8, 64, true)
+            else b.loadTileBf16(k * 512 + column, 64, false)
+        sums = kernelTileMmaBf16(left, right, sums)
+    }
+    c.storeTile(row * 64 + column, 64, sums)
+}
+
+/** C = A B + 0.25 over f32 tiles. */
+@kernel
+fun tileGemmF32(a: KernelF32Buffer, b: KernelF32Buffer, c: KernelF32Buffer, mode: int) {
+    val row = kernelGroupId() / 8 * 8
+    val column = kernelGroupId() % 8 * 8
+    val staged = kernelSharedF32(512)
+    if (mode % 2 == 1) {
+        var i = kernelLocalId()
+        while (i < 512) {
+            staged.store(i, a.load(row * 64 + i))
+            i = i + kernelGroupSize()
+        }
+    }
+    kernelBarrier()
+    var sums = kernelTileFillF32(f32(0.25))
+    for (k in 0 until 8) {
+        val left = if (mode % 2 == 1) staged.loadTile(k * 8, 64, false)
+            else a.loadTile(row * 64 + k * 8, 64, false)
+        val right = if (mode / 2 == 1) b.loadTile(column * 64 + k * 8, 64, true)
+            else b.loadTile(k * 512 + column, 64, false)
+        sums = kernelTileMmaF32(left, right, sums)
+    }
+    c.storeTile(row * 64 + column, 64, sums)
+}
+
+/** `x` has 100 elements and `out` 160 (all -1): a tile ending one past x loads as zeros, so out's first tile is 0 * 1 + 2;
+ *  the second is x's last 64 elements transposed; a tile reaching past out, and one with a negative stride, store
+ *  nothing. */
+@kernel
+fun tileEdges(x: KernelF32Buffer, out: KernelF32Buffer) {
+    val past = x.loadTile(x.size() - 63, 8, false)
+    val ones = kernelTileFillF32(f32(1.0))
+    out.storeTile(0, 8, kernelTileMmaF32(past, ones, kernelTileFillF32(f32(2.0))))
+    out.storeTile(64, 8, x.loadTile(x.size() - 64, 8, true))
+    out.storeTile(out.size() - 63, 8, kernelTileFillF32(f32(5.0)))
+    out.storeTile(128, -8, kernelTileFillF32(f32(6.0)))
+}
+
+/** The bits of input `i` of matrix `seed` (1 for A, 2 for B) for tileGemm of `kind` (0 f16, 1 bf16, 2 f32): a value
+ *  from -1 to 1 rounded to the kind's type. */
+fun tileBits(kind: int, seed: int, i: int): int {
+    val raw = f32FromInt(((i * 2654435761 + seed * 40503) >> 9) % 2001 - 1000) / f32(1000.0)
+    if (kind == 0) kernelF32ToF16(raw)
+    else if (kind == 1) kernelF32ToBf16(raw)
+    else int(f32ToBits(raw))
+}
+
+/** The value of the input bits `bits` of `kind`. */
+fun tileValue(kind: int, bits: int): f64 =
+    f32ToF64(if (kind == 0) kernelF16ToF32(bits)
+        else if (kind == 1) kernelBf16ToF32(bits)
+        else f32FromBits(u32(bits)))
+
+/** Stores `bits` as element `index` of `buffer` (2 bytes for kind 0 and 1, 4 for kind 2), little endian. */
+fun tileStore(var buffer: NativeByteBuffer, kind: int, index: int, bits: int): void {
+    val bytes = if (kind == 2) 4 else 2
+    for (k in 0 until bytes) buffer.store(index * bytes + k, (bits >> (8 * k)) & 255)
+}
+
+/** One run's inputs as tileGemm of their kind reads them (B as K x N, or N x K when transposed) and the expected C:
+ *  each element's FP64 value and the sum of |a b| over its products plus 0.25, the scale of its rounding. */
+class TileInputs(
+    val a: NativeByteBuffer,
+    val b: NativeByteBuffer,
+    val expected: array<f64>,
+    val scale: array<f64>
+)
+
+/** The inputs of tileGemm of `kind` in `mode`. */
+fun tileInputs(kind: int, mode: int): TileInputs {
+    val bytes = if (kind == 2) 4 else 2
+    val a = nativeByteBuffer(4096 * bytes)
+    val b = nativeByteBuffer(4096 * bytes)
+    val aValues: array<f64> = []
+    val bValues: array<f64> = []
+    for (i in 0 until 4096) {
+        tileStore(a, kind, i, tileBits(kind, 1, i))
+        aValues.append(tileValue(kind, tileBits(kind, 1, i)))
+        bValues.append(tileValue(kind, tileBits(kind, 2, i)))
+    }
+    for (k in 0 until 64) {
+        for (n in 0 until 64) {
+            val at = if (mode / 2 == 1) n * 64 + k else k * 64 + n
+            tileStore(b, kind, at, tileBits(kind, 2, k * 64 + n))
+        }
+    }
+    val expected: array<f64> = []
+    val scale: array<f64> = []
+    for (i in 0 until 64) {
+        for (j in 0 until 64) {
+            var sum = 0.25
+            var size = 0.25
+            for (k in 0 until 64) {
+                val product = aValues[i * 64 + k] * bValues[k * 64 + j]
+                sum = sum + product
+                size = size + (if (product < 0.0) -product else product)
+            }
+            expected.append(sum)
+            scale.append(size)
+        }
+    }
+    TileInputs(move(a), move(b), expected, scale)
+}
+
+/** Element `index` of a buffer of f32 values. */
+trusted fun tileFloatAt(buffer: NativeByteBuffer, index: int): f32 =
+    KernelF32Buffer(nativePointerAddress(buffer.address), buffer.capacity / 4).load(index)
+
+/** The largest error of the C in `c` against `inputs`' FP64 product, as a fraction of each element's scale (1 for a
+ *  NaN or an element left at its fill). */
+fun tileError(inputs: TileInputs, c: NativeByteBuffer): f64 {
+    var worst = 0.0
+    for (i in 0 until 4096) {
+        val got = f32ToF64(tileFloatAt(c, i))
+        val want = inputs.expected[i]
+        val difference = if (got > want) got - want else want - got
+        val error = difference / inputs.scale[i]
+        if (!(error <= 1.0)) worst = 1.0 else if (error > worst) worst = error
+    }
+    worst
+}
+
+/** The largest absolute error of the C in `c` against `inputs`' FP64 product. */
+fun tileAbsoluteError(inputs: TileInputs, c: NativeByteBuffer): f64 {
+    var worst = 0.0
+    for (i in 0 until 4096) {
+        val got = f32ToF64(tileFloatAt(c, i))
+        val want = inputs.expected[i]
+        val difference = if (got > want) got - want else want - got
+        if (!(difference <= worst)) worst = difference
+    }
+    worst
+}
+
+/** A buffer of 4096 f32 values, all -1 (an element the kernel never stores keeps it). */
+fun tileOutput(): NativeByteBuffer {
+    val buffer = nativeByteBuffer(4096 * 4)
+    for (i in 0 until 4096) tileStore(buffer, 2, i, int(f32ToBits(f32(-1.0))))
+    buffer
+}
+
+/** tileGemm of `kind` in `mode` on the CPU backend (64 groups of one thread, each its own subgroup) into `c`. */
+trusted fun tileRunCpu(inputs: TileInputs, kind: int, mode: int, c: NativeByteBuffer): void {
+    val out = KernelF32Buffer(nativePointerAddress(c.address), 4096)
+    if (kind == 2) {
+        val a = KernelF32Buffer(nativePointerAddress(inputs.a.address), 4096)
+        val b = KernelF32Buffer(nativePointerAddress(inputs.b.address), 4096)
+        kernelRunCpu(64, 1) { tileGemmF32(a, b, out, mode) }
+    } else {
+        val a = KernelU16Buffer(nativePointerAddress(inputs.a.address), 4096)
+        val b = KernelU16Buffer(nativePointerAddress(inputs.b.address), 4096)
+        if (kind == 0) kernelRunCpu(64, 1) { tileGemmF16(a, b, out, mode) }
+        else kernelRunCpu(64, 1) { tileGemmBf16(a, b, out, mode) }
+    }
+}
+
+/** tileEdges' input: 100 f32 values, 1 to 100. */
+fun tileEdgesInput(): NativeByteBuffer {
+    val buffer = nativeByteBuffer(400)
+    for (i in 0 until 100) tileStore(buffer, 2, i, int(f32ToBits(f32FromInt(i + 1))))
+    buffer
+}
+
+/** tileEdges' output, 160 f32 values, all -1. */
+fun tileEdgesOutput(): NativeByteBuffer {
+    val buffer = nativeByteBuffer(640)
+    for (i in 0 until 160) tileStore(buffer, 2, i, int(f32ToBits(f32(-1.0))))
+    buffer
+}
+
+/** Whether tileEdges' output `out` is right: 2 in the first tile, x[36 + 8 c + r] (37 + 8 c + r) at 64 + 8 r + c, -1
+ *  past 128. */
+fun tileEdgesRight(out: NativeByteBuffer): bool {
+    for (i in 0 until 160) {
+        val r = (i - 64) / 8
+        val c = (i - 64) % 8
+        val want = if (i < 64) f32(2.0) else if (i < 128) f32FromInt(37 + 8 * c + r) else f32(-1.0)
+        if (tileFloatAt(out, i) != want) return false
+    }
+    true
+}
+
+/** tileEdges on the CPU backend: whether its output is right. */
+trusted fun tileEdgesCpu(): bool {
+    val x = tileEdgesInput()
+    val out = tileEdgesOutput()
+    val xs = KernelF32Buffer(nativePointerAddress(x.address), 100)
+    val outs = KernelF32Buffer(nativePointerAddress(out.address), 160)
+    kernelRunCpu(1, 1) { tileEdges(xs, outs) }
+    tileEdgesRight(out)
+}

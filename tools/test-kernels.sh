@@ -3,6 +3,7 @@
 #   - abla-grad's NVFP4 matvec as a kernel on the CPU backend agrees with an independent f64 reference (nvfp4-cpu.ab);
 #   - the half-precision conversions (bf16, f16, FP8 E4M3, f16x2 and bf16x2 fma, rounded ints) give CUDA C's bits on the CPU
 #     (half-cpu.ab), and the two fmas are the GPU's fma.rn.f16x2 and fma.rn.bf16x2 in the PTX (half-fma-ptx.ab);
+#   - SIMD-group tiles on the CPU: f16, bf16 and f32 64 x 64 x 64 GEMMs match an FP64 product (tile-cpu.ab);
 #   - decimal f64 literals in a kernel keep their f64 bits in the PTX, on any host (literal-ptx.ab);
 #   - `f64(n)`, `int(x)` and the other number conversions in a kernel are the PTX's cvt, saturating for a float to an integer (convert-ptx.ab);
 #   - an extension method and a free function spelled alike (int.twice, int_twice) keep their own bodies in one kernel
@@ -12,11 +13,11 @@
 #   - kernelMsl() (the Metal emitter): golden .metal outputs (the argument struct's layout, scalar semantics,
 #     structured control flow, bounds-checked buffers, ids and SIMD-group operations, threadgroup memory, atomics,
 #     vector and narrow accesses, half precision, dp4a and byte permutes, KernelArray and @unroll, const parameters,
-#     math, wrapping arithmetic), kernel.metal-unsupported:<feature> refusals, and a host run of the emitted wrapping
-#     hash;
+#     math, wrapping arithmetic, SIMD-group tiles), kernel.metal-unsupported:<feature> refusals, and a host run of the
+#     emitted wrapping hash;
 #   - on CUDA (tests/cases/kernel-cuda, the compiler's PTX through abla/kernel/cuda): vadd equals the CPU's result and the
-#     NVFP4 matvec agrees with it, where the machine has the CUDA driver (libcuda) and a GPU; skipped with a message
-#     otherwise. The GPU run takes abla-grad's GPU lock (/tmp/abla-grad-gpu.lock), which its model runs share.
+#     NVFP4 matvec agrees with it and the tile GEMMs match an FP64 product, where the machine has the CUDA driver
+#     (libcuda) and a GPU; skipped with a message otherwise. The GPU run takes abla-grad's GPU lock (/tmp/abla-grad-gpu.lock), which its model runs share.
 set -euo pipefail
 compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
@@ -75,6 +76,13 @@ if grep -E 'st(\.global)?\.(f32|b32)' "$out/store4-aligned.ptx" > /dev/null; the
     fail "store4-ptx: store4Aligned stores lane by lane: $(grep -E 'st(\.global)?\.(f32|b32)' "$out/store4-aligned.ptx" | head -3)"
 fi
 
+# SIMD-group tiles (#1233) on the CPU backend, a subgroup of one thread holding each whole tile: tilegemm.ab's GEMMs
+# match an FP64 product, and tiles partly outside a buffer load zeros and store nothing.
+"$compiler" build "$cases/tile-cpu.ab" -o "$out/tile-cpu" --fast --no-cache > "$out/tile-cpu.log" 2>&1 ||
+    fail "tile-cpu did not build: $(head -4 "$out/tile-cpu.log")"
+"$out/tile-cpu" > "$out/tile-cpu.out" 2>&1 && grep -q "^tile-cpu: .*: true$" "$out/tile-cpu.out" ||
+    fail "tile-cpu: $(cat "$out/tile-cpu.out")"
+
 # Decimal f64 literals keep their value in the PTX (literal-ptx.ab), on any host: the lowering once read every one as 0.
 "$compiler" build "$cases/literal-ptx.ab" -o "$out/literal-ptx" --fast --no-cache > "$out/literal-ptx.log" 2>&1 ||
     fail "literal-ptx did not build: $(head -4 "$out/literal-ptx.log")"
@@ -101,11 +109,12 @@ done
 # Metal (the MSL emitter, #1233): kernelMsl()'s text matches each golden .metal byte for byte (the argument struct's
 # layout, scalar semantics, structured control flow, bounds-checked buffers, ids and SIMD-group operations, threadgroup
 # memory and barriers, atomics, vector and narrow accesses, half precision on packed bits, dp4a and byte permutes,
-# KernelArray with @unroll, const parameters, the math builtins, wrapping arithmetic), its manifest lines match
+# KernelArray with @unroll, const parameters, the math builtins, wrapping arithmetic, SIMD-group tiles as simdgroup_matrix
+# loads, products and stores), its manifest lines match
 # kernelPtx()'s for the same program, and what the Metal lowering does not have is refused with
 # kernel.metal-unsupported:<feature> at its source line.
 for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-atomics msl-vector msl-narrow \
-    msl-half msl-bits msl-array msl-const msl-math msl-wrap; do
+    msl-half msl-bits msl-array msl-const msl-math msl-wrap msl-tile; do
     "$compiler" build "$cases/$case.ab" -o "$out/$case" --fast --no-cache > "$out/$case.log" 2>&1 ||
         fail "$case did not build: $(head -4 "$out/$case.log")"
     "$out/$case" > "$out/$case.metal" 2>&1 || fail "$case: $(cat "$out/$case.metal")"
@@ -155,7 +164,7 @@ done
 # The committed stub metal_stdlib comes with the Linux MSL helpers (tools/msl); type-check the emitted MSL when it is here.
 if [[ -f $root/tools/msl/metal_stdlib ]] && command -v clang++ > /dev/null 2>&1; then
     for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-atomics msl-vector msl-narrow \
-        msl-half msl-bits msl-array msl-const msl-math msl-wrap; do
+        msl-half msl-bits msl-array msl-const msl-math msl-wrap msl-tile; do
         clang++ -std=c++20 -fsyntax-only -x c++ -DABLA_MSL_CHECK -I "$root/tools/msl" "$out/$case.metal" ||
             fail "$case: the stub metal_stdlib rejects the emitted MSL"
     done
@@ -288,11 +297,11 @@ if [[ -n $library ]]; then
             grep -q "on the GPU and the CPU true" "$out/kernel-cuda.out" &&
             grep -q "within 1e-5 of the CPU true" "$out/kernel-cuda.out" && grep -q "matvecQ8: .* true" "$out/kernel-cuda.out" &&
             grep -q "kernelExp: .*: true" "$out/kernel-cuda.out" && grep -q "kernelTanh: .*: true" "$out/kernel-cuda.out" && grep -q "kernelSigmoid: .*: true" "$out/kernel-cuda.out" && grep -q "decimal f64 literals: .* true" "$out/kernel-cuda.out" && grep -q "pick4: .* true" "$out/kernel-cuda.out" && grep -q "quad4: .* true" "$out/kernel-cuda.out" && grep -q "words4: .* true" "$out/kernel-cuda.out" && grep -q "floats4: .* true" "$out/kernel-cuda.out" &&grep -q "pairs2: .* true" "$out/kernel-cuda.out" &&
-            grep -q "matvecQ8Fast: .* true" "$out/kernel-cuda.out" && grep -q "atomics: .* true" "$out/kernel-cuda.out" && grep -q "shuffle: .* true" "$out/kernel-cuda.out" && grep -q "subgroups: .* true" "$out/kernel-cuda.out" && grep -q "arrays: .* true, in registers true" "$out/kernel-cuda.out" && grep -q "launch: .* true" "$out/kernel-cuda.out" && grep -q "intrinsics: .* true" "$out/kernel-cuda.out" && grep -q "streams: .* true" "$out/kernel-cuda.out" && grep -q "mma: .* true $" "$out/kernel-cuda.out" &&
+            grep -q "matvecQ8Fast: .* true" "$out/kernel-cuda.out" && grep -q "atomics: .* true" "$out/kernel-cuda.out" && grep -q "shuffle: .* true" "$out/kernel-cuda.out" && grep -q "subgroups: .* true" "$out/kernel-cuda.out" && grep -q "arrays: .* true, in registers true" "$out/kernel-cuda.out" && grep -q "launch: .* true" "$out/kernel-cuda.out" && grep -q "intrinsics: .* true" "$out/kernel-cuda.out" && grep -q "streams: .* true" "$out/kernel-cuda.out" && grep -q "mma: .* true $" "$out/kernel-cuda.out" && grep -q "tiles: .*: true$" "$out/kernel-cuda.out" &&
             grep -q "launch guards: .* true" "$out/kernel-cuda.out" && grep -q "edge indices: .* true" "$out/kernel-cuda.out" &&
             grep -q "half: .* the same bits: true" "$out/kernel-cuda.out" ||
             fail "kernel-cuda: $(cat "$out/kernel-cuda.out")"
-        cuda="vadd, the NVFP4 and Q8_0 matvecs (and Q8_0 on the unchecked fast path), rmsnorm (shared memory, barriers), kernelExp, kernelTanh, kernelSigmoid, decimal f64 literals, the buffer edges and the half-precision conversions agree on the GPU and the CPU"
+        cuda="vadd, the NVFP4 and Q8_0 matvecs (and Q8_0 on the unchecked fast path), rmsnorm (shared memory, barriers), kernelExp, kernelTanh, kernelSigmoid, decimal f64 literals, the buffer edges and the half-precision conversions agree on the GPU and the CPU, and the tile GEMMs match an FP64 product"
     fi
 fi
-echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; CUDA: $cuda"
+echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; the tile GEMMs match an FP64 product on the CPU; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; CUDA: $cuda"

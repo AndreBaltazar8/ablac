@@ -3723,6 +3723,27 @@ A kernel, and every function it calls, may use:
   `mma.sync` with every lane of the subgroup calling them together, each holding
   its `u32x4` A, `u32x2` B and C fragments in the PTX ISA's layout (their doc
   comments give it); GPU only: on the CPU backend they stop the program;
+- the SIMD-group tiles `KernelTileF32`, `KernelTileF16` and `KernelTileBf16`
+  (an 8 x 8 matrix that the 32 lanes of a subgroup hold together, each lane a
+  part of it in a layout no kernel sees), in `val` and `var` locals:
+  `KernelF32Buffer.loadTile(index, stride, transposed)`,
+  `KernelU16Buffer.loadTileF16` and `loadTileBf16` (element
+  (r, c) is the buffer's `index + r * stride + c`, or `index + c * stride + r`
+  when `transposed`, from device memory or from shared memory such as
+  `kernelSharedU16(count)`), `KernelF32Buffer.storeTile(index, stride, tile)`,
+  `kernelTileFillF32(value)`, `kernelTileFillF16` and `kernelTileFillBf16`,
+  and the products `kernelTileMmaF16(a, b, c)`, `kernelTileMmaBf16` (exact
+  products, f32 sums) and `kernelTileMmaF32`, each `c + a b`. Every lane of
+  the subgroup calls them together with the same arguments, as the subgroup
+  operations above. A load or store is checked as a whole: a tile any of whose
+  64 elements is outside the buffer, or a negative stride, loads as zeros and
+  stores nothing. On CUDA a lane holds two elements, the f16 and bf16 products
+  are `mma.sync` m16n8k8 and the f32 product moves its operands with shuffles;
+  on Metal they are `simdgroup_matrix` values; on the CPU, where a subgroup is
+  one thread, that thread holds each whole tile and sums every element's
+  products in f64, rounding once. The sums are within f32 rounding of the exact
+  product on every backend, but not the same bits. A kernel's own parameters
+  cannot be tiles (`kernel.type`);
 - `KernelU32Buffer.atomicAdd` and `KernelF32Buffer.atomicAdd` (one indivisible
   add, giving the old value) and `kernelFence()` (CUDA's `__threadfence`), with
   which the last group to finish can combine every group's results.
@@ -3788,7 +3809,13 @@ loads and stores are packed `float4`/`uint4`/`uint2` accesses or byte-by-byte
 little-endian reads, bounds-checked as the scalar loads are. The
 half-precision and FP8 conversions, `kernelDp4a` and `kernelBytePerm` are
 small integer helpers giving the CPU backend's bits (bf16 by shifts; no MSL
-`bfloat`); `kernelF16x2Fma` is Metal's own `fma` on `half2`.
+`bfloat`); `kernelF16x2Fma` is Metal's own `fma` on `half2`. The tiles are
+`simdgroup_float8x8`, `simdgroup_half8x8` and `simdgroup_bfloat8x8` (bfloat
+needs Metal 3.1): a fill is `make_filled_simdgroup_matrix`, a load a
+`simdgroup_load` behind the whole-tile check (a `half` or `bfloat` pointer
+over the `ushort` buffer, with Metal's own transpose flag), a store a checked
+`simdgroup_store` and a product `simdgroup_multiply_accumulate` into an f32
+matrix.
 `kernelExp`/`kernelTanh`/`kernelSigmoid`/`kernelRsqrt`/`kernelSqrt` are
 Metal's `precise::` forms and `kernelFma` is `fma`, within a few ulp of
 CUDA's rather than its bits. Signed `+`, `-` and `*` wrap as on the CPU and
@@ -3809,7 +3836,7 @@ program that calls `kernelMsl()`:
 | `kernel.metal-unsupported:irreducible-cfg` | a loop entered other than through its header |
 | `kernel.metal-unsupported:f64` | an f64 value, which Metal does not have |
 | `kernel.metal-unsupported:name` | a kernel named after a C++ or Metal keyword (`device`, `kernel`, `unsigned`, ...) |
-| `kernel.metal-unsupported:mma-sync` | `kernelMmaF16`/`kernelMmaBf16`/`kernelMmaS8`: PTX's mma.sync fragment layouts, which Metal's simdgroup matrices do not share |
+| `kernel.metal-unsupported:mma-sync` | `kernelMmaF16`/`kernelMmaBf16`/`kernelMmaS8`: PTX's mma.sync fragment layouts, which Metal's simdgroup matrices do not share (the tiles run on both) |
 | `kernel.metal-unsupported:<feature>` | anything else the Metal lowering cannot express: the kernel still builds for CUDA with `kernelPtx()` |
 
 A `@kernel` entry may declare `@launchBounds(threads)` or

@@ -155,8 +155,16 @@ fun bootstrapKernelMslType(type: string): string {
     if (type == "u8") return "uchar"
     if (type == "bool") return "bool"
     if (type == "f32") return "float"
+    if (type == "KernelTileF32") return "simdgroup_float8x8"
+    if (type == "KernelTileF16") return "simdgroup_half8x8"
+    if (type == "KernelTileBf16") return "simdgroup_bfloat8x8"
     ""
 }
+
+/** The element type of abla/kernel's tile `type` (float, half or bfloat), or "" for another type. */
+fun bootstrapKernelMslTileElement(type: string): string =
+    if (type == "KernelTileF32") "float" else if (type == "KernelTileF16") "half" else if (type ==
+        "KernelTileBf16") "bfloat" else ""
 
 /** The Metal element type of a kernel buffer type (buffer.i64 is a KernelArray<int>'s). */
 fun bootstrapKernelMslElement(type: string): string =
@@ -169,7 +177,8 @@ fun bootstrapKernelMslVector(type: string): bool = type == "f32x4" || type == "u
 
 /** The zero of the Abla scalar or vector `type` as a Metal literal. */
 fun bootstrapKernelMslZero(type: string): string =
-    if (type ==
+    if (bootstrapKernelTileType(type)) bootstrapKernelMslTileFill(type, "0.0f")
+    else if (type ==
         "bool") "false" else if (bootstrapKernelMslVector(type)) "${bootstrapKernelMslType(type)}(0)"
     else if (bootstrapKernelFloat(type)) "0.0f" else "0"
 
@@ -250,7 +259,8 @@ fun bootstrapKernelMslConvert(var emitter: BootstrapKernelMslEmitter,
     }
     if (value.type == target || (fromType == toType && (value.type == "bool") == (target ==
         "bool"))) return value.text
-    if (bootstrapKernelMslVector(value.type) || bootstrapKernelMslVector(target)) {
+    if (bootstrapKernelMslVector(value.type) || bootstrapKernelMslVector(target) ||
+        bootstrapKernelTileType(value.type) || bootstrapKernelTileType(target)) {
         bootstrapKernelMslFail(emitter, state.name, "type", "${value.type} as $target")
         return ""
     }
@@ -371,14 +381,16 @@ fun bootstrapKernelMslSharedOf(program: BootstrapIrProgram): BootstrapKernelMslS
         for (instruction in function.instructions) {
             if (instruction.opcode != "call") continue
             val name = instruction.text
-            if (name == "kernelSharedF32" || name == "kernelSharedU32") {
+            val fixed = name == "kernelSharedF32" || name == "kernelSharedU32"
+            if (fixed || name == "kernelSharedU16") {
                 val count = if (instruction.operands.size >
                     0) bootstrapKernelLiteral(function.instructions,
                         instruction.operands[0]) else ""
                 if (!bootstrapKernelIsDigits(count)) continue
                 own.append(shared.names.size)
                 shared.names.append("abla_tg${shared.names.size}")
-                shared.elements.append(if (name == "kernelSharedF32") "float" else "uint")
+                shared.elements.append(if (name == "kernelSharedF32") "float" else if (name ==
+                    "kernelSharedU16") "ushort" else "uint")
                 shared.counts.append(count)
                 shared.owners.append(functionIndex)
                 shared.results.append(instruction.result)
@@ -504,6 +516,14 @@ fun bootstrapKernelMslCallType(program: BootstrapIrProgram,
         name == "kernelF16x2Fma" || name == "kernelE4m3x2ToF16x2") return "i64"
     if (name == "kernelMmaF16" || name == "kernelMmaBf16") return "f32x4"
     if (name == "kernelMmaS8") return "u32x4"
+    if (name == "kernelSharedU16") return "buffer.u16"
+    if (name == "extension_KernelF32Buffer_loadTile" || name == "kernelTileFillF32" ||
+        name.startsWith("kernelTileMma")) return "KernelTileF32"
+    if (name == "extension_KernelU16Buffer_loadTileF16" || name ==
+        "kernelTileFillF16") return "KernelTileF16"
+    if (name == "extension_KernelU16Buffer_loadTileBf16" || name ==
+        "kernelTileFillBf16") return "KernelTileBf16"
+    if (name == "extension_KernelF32Buffer_storeTile") return "void"
     if (name == "extension_KernelF32Buffer_size" || name == "extension_KernelU32Buffer_size" ||
         name == "extension_KernelU16Buffer_size" || name ==
         "extension_KernelU8Buffer_size") return "i64"
@@ -1010,7 +1030,7 @@ fun bootstrapKernelMslMemoryAndMath(var emitter: BootstrapKernelMslEmitter,
     var state: BootstrapKernelMslFunction,
     instruction: BootstrapInstruction, indent: int): bool {
     val name = instruction.text
-    if (name == "kernelSharedF32" || name == "kernelSharedU32") {
+    if (name == "kernelSharedF32" || name == "kernelSharedU32" || name == "kernelSharedU16") {
         val shared = emitter.shared
         var found = -1
         for (index in 0 until shared.names.size) {
@@ -1024,7 +1044,8 @@ fun bootstrapKernelMslMemoryAndMath(var emitter: BootstrapKernelMslEmitter,
         bootstrapKernelMslSetSpace(state, shared.names[found], "threadgroup")
         bootstrapKernelMslSet(state, instruction.result,
             BootstrapKernelMslValue(shared.names[found],
-                if (name == "kernelSharedF32") "buffer.f32" else "buffer.u32",
+                if (name == "kernelSharedF32") "buffer.f32" else if (name ==
+                    "kernelSharedU16") "buffer.u16" else "buffer.u32",
                 "${shared.counts[found]}UL"))
         return true
     }
@@ -1276,6 +1297,91 @@ fun bootstrapKernelMslWideAccess(var emitter: BootstrapKernelMslEmitter,
     true
 }
 
+/** The tile `type` with every element the f32 expression `value` (rounded to half or bfloat for those tiles). */
+fun bootstrapKernelMslTileFill(type: string, value: string): string {
+    val element = bootstrapKernelMslTileElement(type)
+    if (element == "float") return "make_filled_simdgroup_matrix<float, 8, 8>($value)"
+    "make_filled_simdgroup_matrix<$element, 8, 8>(($element)($value))"
+}
+
+/** abla/kernel's SIMD-group tiles: simdgroup_matrix values filled, loaded and stored with simdgroup_load and
+ *  simdgroup_store (a half or bfloat tile from a ushort buffer through a half or bfloat pointer of its address space)
+ *  and multiplied with simdgroup_multiply_accumulate. A load or store tests the whole tile once (abla_tile_inside, the
+ *  same answer on every lane, as abla/kernel's kernelTileInside); a load outside gives zeros. False for any other call. */
+fun bootstrapKernelMslTile(var emitter: BootstrapKernelMslEmitter,
+    var state: BootstrapKernelMslFunction,
+    instruction: BootstrapInstruction, indent: int): bool {
+    val name = instruction.text
+    val load = name == "extension_KernelF32Buffer_loadTile" || name ==
+        "extension_KernelU16Buffer_loadTileF16" || name == "extension_KernelU16Buffer_loadTileBf16"
+    val fill = name == "kernelTileFillF32" || name == "kernelTileFillF16" || name ==
+        "kernelTileFillBf16"
+    val mma = name == "kernelTileMmaF16" || name == "kernelTileMmaBf16" || name ==
+        "kernelTileMmaF32"
+    val store = name == "extension_KernelF32Buffer_storeTile"
+    if (!load && !fill && !mma && !store) return false
+    val tile = if (name.endsWith("Bf16")) "KernelTileBf16" else if (name.endsWith(
+        "F16")) "KernelTileF16" else "KernelTileF32"
+    if (fill) {
+        val value = bootstrapKernelMslOperand(emitter, state, instruction, 0, "f32")
+        if (value == "") return true
+        bootstrapKernelMslTemporary(state, indent, instruction, tile,
+            bootstrapKernelMslTileFill(tile, value))
+        return true
+    }
+    if (mma) {
+        if (instruction.operands.size < 3) { bootstrapKernelMslFail(emitter, state.name,
+            "operation", name); return true }
+        val a = bootstrapKernelMslGet(state, instruction.operands[0])
+        val b = bootstrapKernelMslGet(state, instruction.operands[1])
+        val c = bootstrapKernelMslGet(state, instruction.operands[2])
+        if (a.type != tile || b.type != tile || c.type != "KernelTileF32") {
+            bootstrapKernelMslFail(emitter, state.name, "type",
+                "${a.type}, ${b.type}, ${c.type} for $name")
+            return true
+        }
+        bootstrapKernelMslLine(state, indent, "simdgroup_float8x8 v${instruction.result};")
+        bootstrapKernelMslStatement(state, indent, instruction,
+            "simdgroup_multiply_accumulate(v${instruction.result}, ${a.text}, ${b.text}, ${c.text});")
+        bootstrapKernelMslSet(state, instruction.result,
+            BootstrapKernelMslValue("v${instruction.result}", "KernelTileF32", ""))
+        return true
+    }
+    val buffer = bootstrapKernelMslBufferOperand(emitter, state, instruction,
+        if (tile == "KernelTileF32") "buffer.f32" else "buffer.u16") ?? return true
+    val space = bootstrapKernelMslSpace(state, buffer)
+    if (space == "thread") {
+        bootstrapKernelMslFail(emitter, state.name, "type", "a KernelArray for $name")
+        return true
+    }
+    val index = bootstrapKernelMslOperand(emitter, state, instruction, 1, "i64")
+    val stride = bootstrapKernelMslOperand(emitter, state, instruction, 2, "i64")
+    if (index == "" || stride == "") return true
+    val element = bootstrapKernelMslTileElement(tile)
+    val cast = "(($space $element*)(${buffer.text}))"
+    val pointer = if (tile == "KernelTileF32") buffer.text else cast
+    bootstrapKernelMslNeed(emitter, "abla_tile_inside")
+    val inside = "abla_tile_inside($index, $stride, ${buffer.count})"
+    if (store) {
+        if (instruction.operands.size < 4) { bootstrapKernelMslFail(emitter, state.name,
+            "operation", name); return true }
+        val value = bootstrapKernelMslGet(state, instruction.operands[3])
+        if (value.type != "KernelTileF32") { bootstrapKernelMslFail(emitter, state.name, "type",
+            "${value.type} for $name"); return true }
+        bootstrapKernelMslStatement(state, indent, instruction,
+            "if ($inside) simdgroup_store(${value.text}, $pointer + ($index), (ulong)($stride));")
+        return true
+    }
+    val transposed = bootstrapKernelMslOperand(emitter, state, instruction, 3, "bool")
+    if (transposed == "") return true
+    val result = "v${instruction.result}"
+    bootstrapKernelMslLine(state, indent,
+        "${bootstrapKernelMslType(tile)} $result = ${bootstrapKernelMslTileFill(tile, "0.0f")};")
+    bootstrapKernelMslLine(state, indent,
+        "if ($inside) simdgroup_load($result, $pointer + ($index), (ulong)($stride), ulong2(0), $transposed);")
+    bootstrapKernelMslSet(state, instruction.result, BootstrapKernelMslValue(result, tile, ""))
+    true
+}
 /** Whether `function` is abla/simd's constructor of vector `name` (f32x4, u32x4 or u32x2), its one intrinsic. */
 fun bootstrapKernelMslVectorConstructor(function: BootstrapIrFunction, name: string): bool {
     if (!bootstrapKernelMslVector(name)) return false
@@ -1373,6 +1479,7 @@ fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
     if (bootstrapKernelMslSubgroup(emitter, state, instruction, indent)) return
     if (bootstrapKernelMslMemoryAndMath(emitter, state, instruction, indent)) return
     if (bootstrapKernelMslWideAccess(emitter, state, instruction, indent)) return
+    if (bootstrapKernelMslTile(emitter, state, instruction, indent)) return
     val feature = bootstrapKernelMslUnsupported(name)
     if (feature != "") {
         bootstrapKernelMslFail(emitter, state.name, feature,
