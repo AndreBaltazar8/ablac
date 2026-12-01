@@ -1776,9 +1776,14 @@ fun bootstrapDiscoverImportProviders(
 fun bootstrapModuleState(): BootstrapModuleState =
     BootstrapModuleState([], [], 0, 0, 0, 0, 0, Map())
 
-fun bootstrapManifestCompileCapabilities(
+/** What the manifest that authorizes `modulePath`'s compile-time code says: the manifest found (the nearest at or above the module, "" when there is none), the
+ *  grammar problem as a diagnostic when it is outside the grammar (then no names: an invalid manifest grants nothing and the build stops), and the names of its
+ *  `compileCapabilities`, in order. Missing and Present-empty both give no names. */
+class BootstrapCompileRead(val manifest: string, val problem: string, val names: array<string>)
+
+fun bootstrapManifestCompileRead(
     modulePath: string
-): array<string> {
+): BootstrapCompileRead {
     val capabilities: array<string> = []
     var manifestPath = Path(modulePath).parent().child("abla.toml")
     var directory = Path(modulePath).parent()
@@ -1796,6 +1801,9 @@ fun bootstrapManifestCompileCapabilities(
         depth = depth + 1
     }
     val source = bootstrapManifestText(manifestPath.text, false)
+    val found = if (manifestPath.exists()) manifestPath.text else ""
+    val problem = bootstrapManifestProblem(manifestPath.text, false)
+    if (problem != "") return BootstrapCompileRead(found, problem, capabilities)
     var lineBegin = 0
     var arrayCursor = -1
     while (lineBegin < source.size && arrayCursor < 0) {
@@ -1871,7 +1879,14 @@ fun bootstrapManifestCompileCapabilities(
             } else complete = true
         } else complete = true
     }
-    capabilities
+    BootstrapCompileRead(found, "", capabilities)
+}
+
+/** The `compileCapabilities` of the manifest that authorizes `modulePath` (see bootstrapManifestCompileRead; a manifest outside the grammar gives none). */
+fun bootstrapManifestCompileCapabilities(modulePath: string): array<string> {
+    val names: array<string> = []
+    for (name in bootstrapManifestCompileRead(modulePath).names) names.append(name)
+    names
 }
 
 // --- compile capabilities per package (#1142 F1) -------------------------------------------------------------------
@@ -5348,6 +5363,9 @@ class BootstrapModuleGraphIndex(
     // makes redundant.
     val transitiveEdges: Map<string, int>,
     var entryPath: string = "",
+    // Whose compile-time authority this graph carries: the entry module that owns it, or "-" for a graph that has none (a runtime-only graph); "" until
+    // it is recorded, once, before any module loads (setCompileAuthority).
+    var authorityOwner: string = "",
     var runtimeSimdScan: bool = false,
     var runtimeStmIdle: bool = false,
     // The program never reaches a freeze: host.ab's ./frozen.ab import loads frozen-idle.ab (bootstrapNativeGraphNeedsFrozen).
@@ -5962,6 +5980,29 @@ class BootstrapModuleGraph(
         bootstrapImportRemapEntries = entries
     }
 
+    /** Records, once, whose manifest authorizes this graph's compile-time code: the entry module `entry` (its nearest manifest's `compileCapabilities`, none
+     *  when there is no manifest or the list is empty), or "-" for a graph that has none. A load never chooses it: the loader that knows the entry calls this
+     *  before the first module loads (a runtime that loads first would otherwise take the authority of its own manifest). A manifest outside the grammar
+     *  stops the build with its diagnostic; a second call for another owner is an error. */
+    fun setCompileAuthority(entry: string): void {
+        if (this.index.authorityOwner != "") {
+            if (this.index.authorityOwner != entry) {
+                this.errors = this.errors + 1
+                this.diagnostics = "${this.diagnostics}error[E_COMPILE_AUTHORITY]: this graph's compile-time authority belongs to `${this.index.authorityOwner}`, not `$entry`\n"
+            }
+            return
+        }
+        this.index.authorityOwner = entry
+        if (entry == "-") return
+        val read = bootstrapManifestCompileRead(entry)
+        if (read.problem != "") {
+            this.errors = this.errors + 1
+            this.diagnostics = "${this.diagnostics}${read.problem}"
+            return
+        }
+        for (capability in read.names) this.authorizedCompileCapabilities.append(capability)
+    }
+
     /** An `[imports]` table in `modulePath`'s manifest, unless that is the
      *  root's, is an error (once per manifest). */
     fun checkModuleManifest(modulePath: string): void {
@@ -6025,17 +6066,10 @@ class BootstrapModuleGraph(
             this.useRootManifest(identity)
         }
         bootstrapImportRemapEntries = this.index.remapEntries
-        if (this.modules.size == 0 &&
-            this.authorizedCompileCapabilities.size == 0) {
-            val capabilities = bootstrapManifestCompileCapabilities(identity)
+        // The first module a graph loads is the entry unless the caller recorded the authority already (setCompileAuthority).
+        if (this.modules.size == 0 && this.index.authorityOwner == "") {
+            this.setCompileAuthority(identity)
             ctNativeSetEntry(identity)
-            var capability = 0
-            while (capability < capabilities.size) {
-                this.authorizedCompileCapabilities.append(
-                    capabilities[capability]
-                )
-                capability = capability + 1
-            }
         }
         var output = ""
         val known = this.contains(identity)

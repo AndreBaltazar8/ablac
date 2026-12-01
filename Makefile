@@ -463,6 +463,7 @@ test-serial: ablac
 	tools/test-ir-finalization.sh $(COMPILER)
 	tools/test-determinism.sh $(COMPILER)
 	tools/test-compile-effects.sh $(COMPILER)
+	tools/test-compile-authority.sh $(COMPILER)
 	tools/test-ct-interp-intrinsics.sh $(COMPILER)
 	tools/test-emit-capabilities.sh $(COMPILER)
 	tools/test-compiler-capture-process.sh $(COMPILER)

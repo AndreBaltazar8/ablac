@@ -461,6 +461,10 @@ denied by default. A capability needs two things:
 compileCapabilities = ["filesystem.read"]
 ```
 
+Only that manifest authorizes: the standard library's own `abla.toml`, or the manifest beside the runtime modules a build loads first, grants
+nothing to a program, and a missing manifest or an empty list grants nothing. An `abla.toml` outside the grammar the compiler reads (one-line
+values, no multi-line strings, the known keys at the top, once) stops the build with `E_PACKAGE_MANIFEST` instead of reading as one with no list.
+
 ```text file=greeting.txt
 hello from a file
 ```
