@@ -98,7 +98,7 @@ fun main {
 | `p.createDirectories(mode = 0o777)`, `p.createParentDirectories()` | `mkdir -p`; `mode` applies to each new directory and is filtered by the process umask |
 | `p.entries()` | the entries of a directory, as `Path`s |
 | `p.copyTo(destination)`, `p.copyTreeTo(destination, followLinks = false)`, `p.moveTo(destination)` | copy a file; copy a tree into `destination`, merging with what is there, and return the number of files and links copied; move |
-| `p.remove()`, `p.removeTree()` | delete a file or empty directory, or a whole tree (a link in it is removed itself, never followed, even if swapped in while the removal runs) |
+| `p.remove()`, `p.removeTree()` | delete a file or empty directory, or a whole tree: a link in it is removed itself, never followed, even if swapped in while the removal runs; it stays on the path's filesystem (a mount point inside is left); it refuses `/`, a path ending in `.` or `..`, and systems without directory-relative calls (WASI) |
 | `watchFile(p)`, `watchFiles(paths)` | a `FileWatch`; `changed()` reports a change since the last `refresh()` |
 
 `copyTreeTo` opens every name from the directory above it without following a link, so a link planted in the destination is never
