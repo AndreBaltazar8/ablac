@@ -1,0 +1,31 @@
+// Our HTTP/2 client (abla/http/async over abla/http/h2, h2c with prior knowledge) as the client under test of tools/http2-node/client-differential.mjs:
+//   client PORT [COUNT]    makes COUNT (default 1) GET requests to http://127.0.0.1:PORT/ one after the other on one client, and prints one line each:
+//                          "RESULT ok STATUS BODY_BYTES PROTOCOL" or "RESULT error TEXT"
+import "abla/io"
+import "abla/http"
+import "abla/http/async"
+import "abla/integer"
+import "abla/process/arguments"
+import "abla/sys/linux/process"
+
+fun main: int {
+    val port = processArgument(0).parseInt() ?? 0
+    val count = if (processArgumentCount() > 1) (processArgument(1).parseInt() ?? 1) else 1
+    val client = httpAsyncClient(HttpAsyncOptions(http2PriorKnowledge = true, maximumResponseBytes = 4194304, idleTimeoutMilliseconds = 6000))
+    for (i in 0 until count) {
+        val id = client.get("http://127.0.0.1:$port/?i=$i", [], 8000)
+        var finished = false
+        val deadline = linuxMonotonicMilliseconds() + 12000
+        while (!finished && linuxMonotonicMilliseconds() < deadline) {
+            client.step(20)
+            for (c in client.takeCompletions()) {
+                if (c.id != id) continue
+                finished = true
+                if (c.succeeded()) println("RESULT ok ${c.status} ${c.body.size} ${c.protocol}")
+                else println("RESULT error ${c.error}")
+            }
+        }
+        if (!finished) println("RESULT error no completion")
+    }
+    0
+}
