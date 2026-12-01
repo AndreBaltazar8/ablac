@@ -1,3 +1,4 @@
+import fs from "node:fs";
 // Randomized cases for abla/text's byte and UTF-8 functions (tests/cases/text-differential), with the results Node gives for
 // them. Abla strings are bytes; a byte string here is a JavaScript string of latin1 characters (one per byte), so String's
 // own split, indexOf, lastIndexOf, includes, startsWith, endsWith and replaceAll answer the byte-level questions, and
@@ -5,14 +6,19 @@
 // separator or `old`, `from` past the end, ASCII-only whitespace and case), the reference follows that rule, named below.
 //   node text-differential.mjs cases SEED COUNT   one case per line: "<op> <args>" (strings as hex, "-" when empty, ints decimal)
 //   node text-differential.mjs expected SEED COUNT   the answer for each of those cases, in the format main.ab prints
+//   node text-differential.mjs compare CASES EXPECTED ANSWERS   the cases whose answer differs from Node's (exit 1 if any)
 // Output formats: a string as hex ("-" when empty), an int in decimal, a bool as true/false, a string array as its size then
 // each piece's hex, Utf8Info as "<valid> <codePoints> <errorOffset>". join's parts are one argument: "none", or each piece's hex
-// ("-" when empty) separated by commas.
+// ("-" when empty) separated by commas. percentDecode prints "null" for no result. A parsed JSON value prints as a tree:
+// n, t, f, s<hex> for a string, d<signed bits of its double>:<its int, or - when it has none> for a number, [a,b] for an
+// array, {k<hex>=value,...} for an object (in its members' order), and "fail" when the parse fails.
 const [mode, seedText = "1", countText = "1000"] = process.argv.slice(2);
 let seed = Number(seedText) >>> 0 || 1;
 const next = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed; };
 const below = (n) => next() % n;
 const pick = (items) => items[below(items.length)];
+// A seeded number in [0, 1): every random choice comes from the one xorshift stream, so cases and expected agree.
+const unit = () => next() / 4294967296;
 
 // Pieces a string is made of: ASCII letters from a small alphabet (so needles match often), whitespace that Abla trims
 // (9-13, 32) and look-alikes it doesn't (0x85, 0xa0, 0x1c), valid UTF-8 at every length edge, and invalid UTF-8: lone
@@ -50,7 +56,7 @@ function needle(s) {
 }
 
 const hex = (s) => s.length === 0 ? "-" : Buffer.from(s, "latin1").toString("hex");
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const decodes = (s) => { try { decoder.decode(Buffer.from(s, "latin1")); return true; } catch { return false; } };
 // The longest prefix that is whole valid UTF-8, and its code points.
 function validPrefix(s) {
@@ -106,9 +112,199 @@ const ops = {
         }
         return [[S(s), I(o)], I(want)]; },
 };
+// Abla's padding: `pad` repeated a whole code point at a time (a byte not in a valid sequence is a unit of its own) until
+// `length` bytes, stopping at a unit that would not fit (stdlib/abla/text textPadding). With an ASCII pad that is String's
+// own padStart and padEnd.
+function padding(s, length, pad) {
+    let out = "", missing = length - s.length, at = 0;
+    while (missing > 0 && pad.length > 0) {
+        if (at >= pad.length) at = 0;
+        let unit = 1;
+        for (let k = 1; k <= 4 && at + k <= pad.length; k++) {
+            const part = pad.slice(at, at + k);
+            if (decodes(part) && [...decoder.decode(Buffer.from(part, "latin1"))].length === 1) { unit = k; break; }
+        }
+        if (unit > missing) break;
+        out += pad.slice(at, at + unit); missing -= unit; at += unit;
+    }
+    return out;
+}
+const ascii = (s) => /^[\x00-\x7f]*$/.test(s);
+// Percent encoding keeps A-Z, a-z, 0-9 and -._~ and writes every other byte as %XX (uppercase); with `query` a space is +.
+// On valid UTF-8 that is encodeURIComponent with !'()* escaped too.
+function percentEncode(s, query) {
+    if (decodes(s)) {
+        const e = encodeURIComponent(decoder.decode(Buffer.from(s, "latin1"))).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+        return query ? e.replace(/%20/g, "+") : e;
+    }
+    let out = "";
+    for (const c of s) { const b = c.charCodeAt(0); out += /[A-Za-z0-9._~-]/.test(c) ? c : query && b === 32 ? "+" : "%" + b.toString(16).toUpperCase().padStart(2, "0"); }
+    return out;
+}
+// Percent decoding: null for a % without two hex digits after it or a result that isn't valid UTF-8; with `query` a raw +
+// is a space. On ASCII input that is decodeURIComponent (after the + rule).
+function percentDecode(s, query) {
+    if (ascii(s)) { try { return Buffer.from(decodeURIComponent(query ? s.replace(/\+/g, " ") : s), "utf8").toString("latin1"); } catch { return null; } }
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+        if (s[i] === "%") { if (!/^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) return null; out += String.fromCharCode(parseInt(s.slice(i + 1, i + 3), 16)); i += 2; }
+        else out += query && s[i] === "+" ? " " : s[i];
+    }
+    return decodes(out) ? out : null;
+}
+function percentText() {
+    let s = "";
+    const n = below(8);
+    for (let i = 0; i < n; i++) {
+        const r = below(9);
+        if (r === 0) s += "%" + pick("0123456789abcdefABCDEF") + pick("0123456789abcdefABCDEF");
+        else if (r === 1) s += pick(["%20", "%2B", "%25", "%C3%A9", "%e2%82%ac", "%F0%9F%98%80", "%C3", "%80", "%ED%A0%80", "%C0%AF", "%FF"]);
+        else if (r === 2) s += pick(["%", "%G1", "%4", "%%", "+", "+", " "]);
+        else s += piece(["letter", "letter", "space", "valid", "invalid"]);
+    }
+    return s;
+}
+
+// JSON texts: values built at random, with string escapes of every kind (lone surrogates included), number spellings at
+// the edges of int and double, nesting near the 256-level limit, whitespace JSON allows and some it doesn't, and
+// damage: trailing input, a trailing comma, a missing colon, a cut, a byte order mark.
+const numberTexts = ["0", "-0", "1", "-1", "0.0", "-0.0", "1e2", "1E+2", "1e-2", "1.5e-3", "9007199254740993", "9223372036854775807",
+    "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "1e400", "-1e400", "1e-400", "-1e-400", "4.9e-324",
+    "2.4703282292062327e-324", "2.4703282292062328e-324", "2.2250738585072011e-308", "1.7976931348623157e308",
+    "1.7976931348623158e308", "0.1", "123456789012345678901234567890", "1e21", "1e-7"];
+const badNumbers = ["01", "1.", "-", ".5", "+1", "1e", "0x10", "NaN", "Infinity", "--1", "1.e2", "-.1", "00"];
+function jsonNumber() {
+    const r = below(10);
+    if (r < 4) return pick(numberTexts);
+    if (r < 6) return `${below(2) ? "-" : ""}${below(1000000)}`;
+    if (r < 9) { const x = (unit() - 0.5) * 10 ** (below(40) - 20); return `${x}`; }
+    return pick(badNumbers);
+}
+const jsonEscapes = ["\\\"", "\\\\", "\\/", "\\b", "\\f", "\\n", "\\r", "\\t", "\\u0041", "\\u00e9", "\\u00E9", "\\u20ac", "\\uFFFF",
+    "\\u0000", "\\u001f", "\\ud83d\\ude00", "\\uD83D\\uDE00", "\\ud800", "\\udc00", "\\ud800\\u0041", "\\udbff\\udfff", "\\ud800x"];
+const badEscapes = ["\\x41", "\\u12", "\\u12g4", "\\", "\\a", "\\U0041"];
+function jsonStringText(key) {
+    let s = key ? "k" : "";
+    const n = below(6);
+    for (let i = 0; i < n; i++) {
+        const r = below(20);
+        if (r < 8) s += pick(letters);
+        else if (r < 13) s += pick(jsonEscapes);
+        else if (r < 16) s += pick(valid);
+        else if (r === 16) s += pick([bytes(0x7f), " "]);
+        else if (r === 17) s += pick([bytes(0x1f), bytes(0x0a), bytes(0x09)]);
+        else if (r === 18) s += pick(invalid);
+        else s += pick(badEscapes);
+    }
+    return `"${s}"`;
+}
+const space = () => below(4) ? "" : pick([" ", "\n", "\t", "\r", " \n ", bytes(0x0b), bytes(0x0c), bytes(0xa0)]);
+function jsonValue(depth) {
+    const r = below(depth > 4 ? 6 : 10);
+    if (r === 0) return pick(["null", "true", "false", "nul", "True"]);
+    if (r < 3) return jsonNumber();
+    if (r < 6) return jsonStringText(false);
+    if (r < 8) { const n = below(4); return "[" + Array.from({ length: n }, () => space() + jsonValue(depth + 1) + space()).join(",") + "]"; }
+    const n = below(4);
+    // A repeated key now and then: JSON.parse keeps its first position and its last value, as Abla's merging limits do.
+    const keys = Array.from({ length: n }, () => jsonStringText(true));
+    if (n > 1 && below(4) === 0) keys[n - 1] = keys[0];
+    return "{" + keys.map((k) => space() + k + space() + ":" + space() + jsonValue(depth + 1)).join(",") + "}";
+}
+function jsonText() {
+    const r = below(20);
+    if (r === 0) { const n = pick([255, 256, 257, 300]), inner = below(2) ? "" : "1"; return "[".repeat(n) + inner + "]".repeat(n); }
+    let t = space() + jsonValue(0) + space();
+    const damage = below(12);
+    if (damage === 0) t += pick(["x", "1", ",", "]", "}", " null"]);
+    else if (damage === 1) t = t.slice(0, below(t.length + 1));
+    else if (damage === 2) t = t.replace(/\]$/, ",]").replace(/\}$/, ",}");
+    else if (damage === 3) t = t.replace(":", "");
+    else if (damage === 4) t = utf8(0xfeff) + t;
+    return t;
+}
+// Whether any string in the JSON text (keys, and values a repeated key later replaces, included) holds a lone surrogate:
+// its characters and escapes as UTF-16, checked string by string. Only for text JSON.parse accepts.
+function loneSurrogate(json) {
+    let inString = false, units = "";
+    for (let i = 0; i < json.length; i++) {
+        const c = json[i];
+        if (!inString) { if (c === "\"") { inString = true; units = ""; } continue; }
+        if (c === "\"") { if (!units.isWellFormed()) return true; inString = false; }
+        else if (c === "\\") { const e = json[i + 1]; if (e === "u") { units += String.fromCharCode(parseInt(json.slice(i + 2, i + 6), 16)); i += 5; } else { units += e; i += 1; } }
+        else units += c;
+    }
+    return false;
+}
+// The tree of a JSON.parse result, as main.ab prints it, or "fail" where Abla must refuse: a parse JSON.parse refuses, a
+// lone surrogate in any string of the text (an Abla string holds UTF-8, which has none), or a value nested deeper than 256
+// levels (jsonParse's limit, the top value being level 1).
+class Num { constructor(value, source) { this.value = value; this.source = source; } }
+const view = new DataView(new ArrayBuffer(8));
+const doubleBits = (x) => { view.setFloat64(0, x); return view.getBigInt64(0).toString(); };
+function jsonTree(text) {
+    if (!decodes(text)) return "fail";
+    let value;
+    const json = decoder.decode(Buffer.from(text, "latin1"));
+    try { value = JSON.parse(json, (k, v, context) => typeof v === "number" ? new Num(v, context.source) : v); }
+    catch { return "fail"; }
+    let deep = false, lone = false;
+    const tree = (v, depth) => {
+        if (depth > 256) deep = true;
+        if (v === null) return "n";
+        if (v === true) return "t";
+        if (v === false) return "f";
+        if (v instanceof Num) {
+            const int = /^-?(0|[1-9][0-9]*)$/.test(v.source) && BigInt(v.source) >= -(2n ** 63n) && BigInt(v.source) < 2n ** 63n ? BigInt(v.source).toString() : "-";
+            return `d${doubleBits(v.value)}:${int}`;
+        }
+        if (typeof v === "string") { if (!v.isWellFormed()) lone = true; return "s" + hex(Buffer.from(v, "utf8").toString("latin1")); }
+        if (Array.isArray(v)) return "[" + v.map((x) => tree(x, depth + 1)).join(",") + "]";
+        return "{" + Object.keys(v).map((k) => { if (!k.isWellFormed()) lone = true; return "k" + hex(Buffer.from(k, "utf8").toString("latin1")) + "=" + tree(v[k], depth + 1); }).join(",") + "}";
+    };
+    const out = tree(value, 1);
+    return deep || lone || loneSurrogate(json) ? "fail" : out;
+}
+const jsonFloats = () => {
+    const r = below(6);
+    if (r === 0) return pick(["0", "-9223372036854775808", "9218868437227405312", "-4503599627370496", "9221120237041090560", "1", "4890909195324358656", "4372995238176751616", "4503599627370495", "9218868437227405311"]);
+    if (r === 1) return doubleBits(pick([1e21, 1e-7, 1e20, 1e-6, 0.1, -0.5, 2 ** 53, 2 ** 53 + 2, 5e-324, 1.7976931348623157e308, 123456.789]));
+    if (r < 4) return doubleBits((unit() - 0.5) * 10 ** (below(60) - 30));
+    view.setUint32(0, next()); view.setUint32(4, next()); return view.getBigInt64(0).toString();
+};
+const fromBits = (b) => { view.setBigInt64(0, BigInt(b)); return view.getFloat64(0); };
+Object.assign(ops, {
+    padStart: () => { const s = text(4), length = below(s.length + 10) - 2, pad = below(5) ? text(2) : ""; return [[S(s), I(length), S(pad)], hex(ascii(pad) ? (length < 0 ? s : s.padStart(length, pad)) : padding(s, length, pad) + s)]; },
+    padEnd: () => { const s = text(4), length = below(s.length + 10) - 2, pad = below(5) ? text(2) : ""; return [[S(s), I(length), S(pad)], hex(ascii(pad) ? (length < 0 ? s : s.padEnd(length, pad)) : s + padding(s, length, pad))]; },
+    // A count below 1 gives "" (String.repeat throws for a negative one).
+    repeat: () => { const s = text(3), c = below(8) - 2; return [[S(s), I(c)], hex(c <= 0 ? "" : s.repeat(c))]; },
+    percentEncode: () => { const s = text(6), q = below(2) === 1; return [[S(s), `${q}`], hex(percentEncode(s, q))]; },
+    percentDecode: () => { const s = percentText(), q = below(2) === 1; const d = percentDecode(s, q); return [[S(s), `${q}`], d === null ? "null" : hex(d)]; },
+    jsonParse: () => { const t = jsonText(); return [[S(t)], jsonTree(t)]; },
+    jsonParse2: () => { const t = jsonText(); return [[S(t)], jsonTree(t)]; },
+    // A string as JSON text: JSON.stringify's escapes on valid UTF-8, the text null on invalid UTF-8 (jsonStringify's rule).
+    jsonQuote: () => { const s = below(3) ? text(6) : text(6, true); return [[S(s)], decodes(s) ? hex(Buffer.from(JSON.stringify(decoder.decode(Buffer.from(s, "latin1"))), "utf8").toString("latin1")) : hex("null")]; },
+    // A double as JSON text: JSON.stringify's exact text (f64Text writes Number#toString's, "0" for both zeros), null for NaN
+    // and the infinities.
+    jsonFloat: () => { const b = jsonFloats(); return [[b], hex(JSON.stringify(fromBits(b)))]; },
+});
 const names = Object.keys(ops);
 const count = Number(countText);
-if (mode !== "cases" && mode !== "expected") { console.error("usage: node text-differential.mjs cases|expected SEED COUNT"); process.exit(2); }
+if (mode === "compare") {
+    // compare CASES EXPECTED ANSWERS
+    const [casesFile, expectedFile, answersFile] = process.argv.slice(3);
+    const lines = (f) => fs.readFileSync(f, "utf8").split("\n").slice(0, -1);
+    const cases = lines(casesFile), expected = lines(expectedFile), answers = lines(answersFile);
+    let differ = 0;
+    for (let i = 0; i < cases.length; i++) {
+        const want = expected[i], got = answers[i];
+        if (want !== got) { differ += 1; if (differ <= 8) console.log(`${cases[i].slice(0, 300)}\tnode ${want}\tabla ${got}`); }
+    }
+    if (cases.length !== answers.length) { console.log(`${answers.length} answers for ${cases.length} cases`); differ += 1; }
+    console.log(differ === 0 ? `all ${cases.length} equal` : `${differ} of ${cases.length} differ`);
+    process.exit(differ === 0 ? 0 : 1);
+}
+if (mode !== "cases" && mode !== "expected") { console.error("usage: node text-differential.mjs cases|expected SEED COUNT, or compare CASES EXPECTED ANSWERS"); process.exit(2); }
 for (let i = 0; i < count; i++) {
     const name = names[i % names.length];
     const [args, want] = ops[name]();

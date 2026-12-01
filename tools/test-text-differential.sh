@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# abla/text against Node (tools/fuzz/text-differential.mjs): split, replace, indexOf (empty needles, `from` at and past the
-# ends), lastIndexOf, contains, startsWith, endsWith, trim (ASCII whitespace only), case mapping (ASCII only), join, UTF-8
-# validation, utf8Info, code point counts, positions, offsets and slices across invalid sequences, utf8Encode and
-# utf8DecodeAt, on random byte strings mixing ASCII, whitespace look-alikes, valid UTF-8 at each length edge and invalid
-# UTF-8. Every answer must equal Node's. `tools/test-text-differential.sh COMPILER [SEEDS [COUNT]]` (SEEDS as FIRST-LAST).
+# abla/text and abla/json against Node (tools/fuzz/text-differential.mjs): split, replace, indexOf (empty needles, `from` at
+# and past the ends), lastIndexOf, contains, startsWith, endsWith, trim (ASCII whitespace only), case mapping (ASCII only), join,
+# padStart, padEnd, repeat, percent encoding and decoding, UTF-8 validation, utf8Info, code point counts, positions, offsets and
+# slices across invalid sequences, utf8Encode and utf8DecodeAt, on random byte strings mixing ASCII, whitespace look-alikes,
+# valid UTF-8 at each length edge and invalid UTF-8; and jsonParse (JSON.parse's limits) of random JSON texts with every
+# escape, lone surrogates, number spellings at the int and double edges, nesting at the 256-level limit and damage, and
+# jsonStringify of strings and doubles. Every answer must equal Node's (a double: read back as the same double). `tools/test-text-differential.sh COMPILER [SEEDS [COUNT]]` (SEEDS as FIRST-LAST).
 set -euo pipefail
 compiler=${1:-build/ablac}
 seeds=${2:-1-3}
-count=${3:-4400}
+count=${3:-6200}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
@@ -24,11 +26,9 @@ for ((seed = first; seed <= last; seed++)); do
     node tools/fuzz/text-differential.mjs expected "$seed" "$count" > "$out/node-$seed.txt"
     "$out/abla" < "$out/cases-$seed.txt" > "$out/abla-$seed.txt"
     [[ $(wc -l < "$out/abla-$seed.txt") == "$count" ]] || { echo "text differential: seed $seed: $(wc -l < "$out/abla-$seed.txt") answers for $count cases" >&2; exit 1; }
-    paste -d'\t' "$out/cases-$seed.txt" "$out/node-$seed.txt" "$out/abla-$seed.txt" |
-        awk -F'\t' '$2 != $3 { print $1 "\tnode " $2 "\tabla " $3 }' > "$out/differences-$seed.txt"
-    if [[ -s $out/differences-$seed.txt ]]; then
-        head -8 "$out/differences-$seed.txt" >&2
-        echo "text differential: seed $seed: $(wc -l < "$out/differences-$seed.txt") of $count cases differ from Node" >&2
+    if ! node tools/fuzz/text-differential.mjs compare "$out/cases-$seed.txt" "$out/node-$seed.txt" "$out/abla-$seed.txt" > "$out/differences-$seed.txt"; then
+        cat "$out/differences-$seed.txt" >&2
+        echo "text differential: seed $seed differs from Node" >&2
         exit 1
     fi
     total=$((total + count))

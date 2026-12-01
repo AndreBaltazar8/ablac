@@ -1,4 +1,4 @@
-// abla/text's byte and UTF-8 functions on the cases tools/fuzz/text-differential.mjs makes: one case per input line,
+// abla/text's byte and UTF-8 functions, and abla/json's parse and stringify, on the cases tools/fuzz/text-differential.mjs makes: one case per input line,
 // "<op> <args>" (strings as hex, "-" when empty, ints in decimal; join's parts are "none" or comma-separated hex), and one
 // answer per output line in the format that script's `expected` mode prints, so tools/test-text-differential.sh can compare
 // them line by line with Node's.
@@ -6,6 +6,9 @@ import "abla/io"
 import "abla/text"
 import "abla/integer"
 import "abla/bytes"
+import "abla/json"
+import "abla/float"
+import "abla/float/text"
 
 /** The bytes of `value`, written as pairs of hex digits ("-" for none). */
 fun fromHex(value: string): string {
@@ -37,6 +40,27 @@ fun toHex(value: string): string {
 /** A decimal argument. */
 fun number(value: string): int = value.parseInt() ?? 0
 
+/** A parsed JSON value as a tree: n, t, f, s<hex>, d<bits of its double>:<its int or ->, [..] and {k<hex>=..}. */
+fun jsonTree(value: Json): string {
+    if (value.isNull()) return "n"
+    if (value.isBoolean()) return if (value.asBoolean()) "t" else "f"
+    if (value.isString()) return "s${toHex(value.asString())}"
+    if (value.isNumber()) {
+        val number = value.numberValue
+        return "d${f64ToBits(f64Parse(number.text))}:${if (number.intAvailable) "${number.intValue}" else "-"}"
+    }
+    val buffer = byteBuffer()
+    val object = value.isObject()
+    buffer.appendText(if (object) "{" else "[")
+    for (i in 0 until value.values.size) {
+        if (i > 0) buffer.appendText(",")
+        if (object) buffer.appendText("k${toHex(value.keys[i])}=")
+        buffer.appendText(jsonTree(value.values[i]))
+    }
+    buffer.appendText(if (object) "}" else "]")
+    buffer.toText()
+}
+
 /** The answer to one case. */
 fun answer(fields: array<string>): string {
     val op = fields[0]
@@ -46,6 +70,7 @@ fun answer(fields: array<string>): string {
         return toHex(parts.join(fromHex(fields[2])))
     }
     if (op == "utf8Encode") return toHex(utf8Encode(number(fields[1])))
+    if (op == "jsonFloat") return toHex(jsonStringify(ablaJsonValue(f64FromBits(number(fields[1])))))
     val s = fromHex(fields[1])
     if (op == "split") {
         val pieces = s.split(fromHex(fields[2]))
@@ -74,6 +99,19 @@ fun answer(fields: array<string>): string {
     if (op == "utf8ByteOffset") return "${utf8ByteOffset(s, number(fields[2]))}"
     if (op == "codePointSlice") return toHex(s.codePointSlice(number(fields[2]), number(fields[3])))
     if (op == "slice") return toHex(s.slice(number(fields[2]), number(fields[3])))
+    if (op == "padStart") return toHex(s.padStart(number(fields[2]), fromHex(fields[3])))
+    if (op == "padEnd") return toHex(s.padEnd(number(fields[2]), fromHex(fields[3])))
+    if (op == "repeat") return toHex(s.repeat(number(fields[2])))
+    if (op == "percentEncode") return toHex(percentEncode(s, fields[2] == "true"))
+    if (op == "percentDecode") {
+        val decoded = percentDecode(s, fields[2] == "true")
+        return if (decoded == null) "null" else toHex(decoded)
+    }
+    if (op == "jsonParse" || op == "jsonParse2") {
+        val parsed = jsonParse(s, jsonPermissiveLimits)
+        return if (parsed.succeeded) jsonTree(parsed.value) else "fail"
+    }
+    if (op == "jsonQuote") return toHex(jsonStringify(jsonString(s)))
     if (op == "utf8DecodeAt") return "${utf8DecodeAt(s, number(fields[2]))}"
     "unknown op $op"
 }
