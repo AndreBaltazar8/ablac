@@ -3438,7 +3438,23 @@ what and where:
 | `kernel.type:<type>` | a value of a type a kernel cannot hold (a buffer in a `var`, a class) |
 | `kernel.signature:<detail>` | a kernel that returns a value, or that the program does not lower |
 | `kernel.launch-bounds:<name>` | an `@launchBounds` on a function that is not a `@kernel`, or with an argument that is not a literal in range |
+| `kernel.name:<name>` | a `@kernel` entry whose name starts with `abla_` |
 | `kernel.toolchain:cuda` | `opt` or `llc` failed to build the PTX |
+
+A kernel's name is its PTX symbol, and names starting with `abla_` are the compiler's own (its helpers' symbols are
+`abla_k_<name>`), so a `@kernel` entry named with the `abla_` prefix is refused with `kernel.name:` and its name.
+The tested case, `tests/cases/kernel/refused-name.ab`, is this one entry point, which `tools/test-kernels.sh` builds
+and expects to fail with that diagnostic naming `abla_k_answer`:
+
+```abla error
+import "abla/kernel"
+
+@kernel
+fun abla_k_answer(out: KernelU32Buffer) {
+    out.store(kernelGlobalId(), 1)
+}
+// error: kernel.name:abla_k_answer
+```
 
 A `@kernel` entry may declare `@launchBounds(threads)` or
 `@launchBounds(threads, minGroups)` (CUDA's `__launch_bounds__`): the most
