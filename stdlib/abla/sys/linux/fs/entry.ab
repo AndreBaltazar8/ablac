@@ -556,19 +556,339 @@ fun Path.copyTo(destination: Path): bool =
         destination.writeText(this.readText())
 
 /** Copies a directory and everything in it (or a file) to `destination`:
- *  directories are created, files copied, symbolic links followed. The
- *  number of files copied, or -1 when one could not be. */
-fun Path.copyTreeTo(destination: Path): int {
-    val info = this.info()
-    if (info.isFile()) return if (this.copyTo(destination)) 1 else -1
-    if (!info.isDirectory() || !destination.createDirectories()) return -1
-    var count = 0
-    for (entry in this.entries()) {
-        val copied = entry.copyTreeTo(destination.child(entry.name()))
-        if (copied < 0) return -1
-        count = count + copied
+ *  directories are created and files copied, merging into what is already
+ *  there. A symbolic link is copied as a link holding the same target, as
+ *  `cp -a` does, so what it names is not copied; with `followLinks` it is
+ *  copied as what it names, and a link back to a directory being copied (a
+ *  loop) fails the copy. Every name is opened from the directory above it
+ *  without following a link, so a link planted in the destination is never
+ *  written through. New files and directories are made private first and get
+ *  the source's permission bits (never setuid, setgid or sticky) when written.
+ *  Owner, times, ACLs, extended attributes, hard links and holes are not kept.
+ *  The copy fails (-1) when the destination is the source or inside it, when
+ *  the source is inside the destination, when the tree is deeper than 256
+ *  directories, and where links cannot be copied safely (macOS and Windows:
+ *  only with `followLinks`). A failed copy is not undone. The number of files
+ *  and links copied, or -1 when one could not be. */
+fun Path.copyTreeTo(destination: Path, followLinks: bool = false): int = linuxTreeCopy(this, destination, followLinks)
+
+// ---- copyTreeTo: every step through a descriptor ---------------------------------------------------------------------------------------------
+// The source is opened first; each name below is looked at with fstatat (no link followed unless asked) and opened with O_NOFOLLOW from the
+// descriptor of the directory it is in, then its type is read from the opened descriptor, so a name swapped for a link or a special file while
+// the copy runs fails the copy instead of leading elsewhere. A directory is never entered twice on one path (device and inode), and the
+// destination's own directory and its parents are never entered as a source.
+
+// The most directories deep a copy goes.
+private val linuxTreeDepthLimit = 256
+// O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY, and without O_NOFOLLOW (followLinks).
+private val linuxTreeDirectoryFlags = 720896
+private val linuxTreeDirectoryFollowFlags = 589824
+// O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, and without O_NOFOLLOW.
+private val linuxTreeReadFlags = 657408
+private val linuxTreeReadFollowFlags = 526336
+// O_WRONLY | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW.
+private val linuxTreeWriteFlags = 657473
+
+// What fstat or fstatat says: kind (0 failed, 1 file, 2 directory, 3 other, 4 link), permission bits and identity (device, inode; 0 when unknown).
+private class LinuxTreeStat(val kind: int, val mode: int, val device: int, val inode: int)
+
+private trusted fun linuxTreeStatus(status: NativeByteBuffer, measured: int): LinuxTreeStat {
+    var result = LinuxTreeStat(0, 0, 0, 0)
+    if (measured == 0) {
+        val mode = linuxLoadU32(status, 24)
+        var kind = 3
+        if (mode / 4096 == 8) kind = 1
+        if (mode / 4096 == 4) kind = 2
+        if (mode / 4096 == 10) kind = 4
+        result = LinuxTreeStat(kind, mode & 4095, status.loadI64(0), status.loadI64(8))
     }
+    result
+}
+
+private trusted fun linuxTreeStatDescriptor(descriptor: int): LinuxTreeStat {
+    val status = nativeByteBuffer(144)
+    val measured = linuxSyscall2(5, descriptor, nativePointerAddress(status.address))
+    val result = linuxTreeStatus(status, measured)
+    status.close()
+    result
+}
+
+private trusted fun linuxTreeStatName(directory: int, name: string, flags: int): LinuxTreeStat {
+    val status = nativeByteBuffer(144)
+    val measured = linuxSyscall4(262, directory, nativeCStringAddress(name), nativePointerAddress(status.address), flags)
+    val result = linuxTreeStatus(status, measured)
+    status.close()
+    result
+}
+
+private trusted fun linuxTreeClose(descriptor: int): void {
+    if (descriptor >= 0) linuxSyscall1(3, descriptor)
+}
+// The names in a directory (not . and ..); `complete` is false when a read failed or a record was malformed.
+private class LinuxTreeNames(val names: array<string>, val complete: bool)
+
+private trusted fun linuxTreeNames(directory: int): LinuxTreeNames {
+    val names: array<string> = []
+    val buffer = nativeByteBuffer(65536)
+    var complete = true
+    var reading = true
+    while (reading) {
+        val measured = linuxSyscall3(217, directory, nativePointerAddress(buffer.address), buffer.capacity)
+        if (measured == 0) reading = false
+        if (measured < 0 && measured != -4) {
+            complete = false
+            reading = false
+        }
+        var offset = 0
+        while (offset + 19 <= measured) {
+            val recordLength = linuxLoadU16(buffer, offset + 16)
+            if (recordLength < 20 || offset + recordLength > measured) {
+                complete = false
+                reading = false
+                offset = measured
+            } else {
+                val name = linuxDirectoryEntryName(buffer, offset + 19, offset + recordLength)
+                if (name != "." && name != "..") names.append(name)
+                offset = offset + recordLength
+            }
+        }
+    }
+    buffer.close()
+    LinuxTreeNames(names, complete)
+}
+
+// The device and inode of every directory on the way from a directory to the root (the directory itself first); `complete` is false when one
+// could not be read or has no identity, and a copy then refuses.
+private class LinuxTreeChain(val devices: array<int>, val inodes: array<int>, val complete: bool)
+
+private trusted fun linuxTreeChain(directory: int): LinuxTreeChain {
+    val devices: array<int> = []
+    val inodes: array<int> = []
+    var current = directory
+    var owned = false
+    var complete = true
+    var walking = true
+    while (walking) {
+        val status = linuxTreeStatDescriptor(current)
+        if (status.kind != 2 || status.inode == 0) {
+            complete = false
+            walking = false
+        } else if (devices.size > 0 && devices[devices.size - 1] == status.device && inodes[inodes.size - 1] == status.inode) {
+            walking = false
+        } else if (devices.size >= 4096) {
+            complete = false
+            walking = false
+        } else {
+            devices.append(status.device)
+            inodes.append(status.inode)
+            val parent = linuxSyscall4(257, current, nativeCStringAddress(".."), 589824, 0)
+            if (owned) linuxTreeClose(current)
+            owned = true
+            current = parent
+            if (parent < 0) {
+                complete = false
+                walking = false
+                current = -1
+            }
+        }
+    }
+    if (owned) linuxTreeClose(current)
+    LinuxTreeChain(devices, inodes, complete)
+}
+
+private fun linuxTreeChainHas(chain: LinuxTreeChain, device: int, inode: int): bool {
+    var found = false
+    var index = 0
+    while (index < chain.devices.size) {
+        if (chain.devices[index] == device && chain.inodes[index] == inode) found = true
+        index = index + 1
+    }
+    found
+}
+
+// The state of one copy: whether links are followed, the destination's directory chain (never entered as a source), and the identities of the
+// source directories being copied above the current one.
+private class LinuxTreeState(
+    val follow: bool,
+    val hasLinks: bool,
+    val avoid: LinuxTreeChain
+)
+
+// Whether the directory (device, inode) is among the source directories being copied (`devices`, `inodes`).
+private fun linuxTreeInStack(devices: array<int>, inodes: array<int>, device: int, inode: int): bool {
+    var found = false
+    var index = 0
+    while (index < devices.size) {
+        if (devices[index] == device && inodes[index] == inode) found = true
+        index = index + 1
+    }
+    found
+}
+
+// Whether the source directory is one being copied above this one, or one the destination lies in (its directory, its parents, itself).
+private fun linuxTreeEntered(state: LinuxTreeState, devices: array<int>, inodes: array<int>, device: int, inode: int): bool =
+    linuxTreeChainHas(state.avoid, device, inode) || linuxTreeInStack(devices, inodes, device, inode)
+
+// Copies what `source` has to its end into `destination` (open for writing): bytes in chunks, ending with the source's permission bits.
+private trusted fun linuxTreeCopyFile(source: int, destinationDirectory: int, name: string, mode: int): bool {
+    val destination = linuxSyscall4(257, destinationDirectory, nativeCStringAddress(name), linuxTreeWriteFlags, 0o600)
+    if (destination < 0) return false
+    var ok = linuxTreeStatDescriptor(destination).kind == 1
+    // Private while it is written, whatever it was before; not widened until the bytes are in.
+    if (ok) ok = linuxSyscall2(91, destination, 0o600) == 0
+    if (ok) ok = linuxSyscall2(77, destination, 0) == 0
+    val buffer = nativeByteBuffer(65536)
+    val base = nativePointerAddress(buffer.address)
+    var reading = ok
+    while (ok && reading) {
+        val amount = linuxSyscall3(0, source, base, buffer.capacity)
+        if (amount == 0) reading = false
+        if (amount < 0 && amount != -4) ok = false
+        if (amount > 0) {
+            var written = 0
+            while (ok && written < amount) {
+                val put = linuxSyscall3(1, destination, base + written, amount - written)
+                if (put > 0) written = written + put
+                if (put <= 0 && put != -4) ok = false
+            }
+        }
+    }
+    buffer.close()
+    // The source's bits, without setuid, setgid or the sticky bit.
+    if (ok) ok = linuxSyscall2(91, destination, mode & 0o777) == 0
+    if (linuxSyscall1(3, destination) != 0) ok = false
+    ok
+}
+
+// What the link `name` in `directory` holds; "" when it is not a link, holds nothing or does not fit (4096 bytes is a full buffer).
+private trusted fun linuxTreeReadLink(directory: int, name: string): string {
+    val buffer = nativeByteBuffer(4097)
+    val measured = linuxSyscall4(267, directory, nativeCStringAddress(name), nativePointerAddress(buffer.address), 4096)
+    var result = ""
+    if (measured > 0 && measured < 4096) result = buffer.adoptString(measured)
+    else buffer.close()
+    result
+}
+
+// Copies the link `name` of `directory` to `name` of `destinationDirectory` as a link with the same target. Whether it is there afterwards: an
+// existing link with the same target counts, anything else in its place fails.
+private trusted fun linuxTreeCopyLink(directory: int, name: string, destinationDirectory: int, destinationName: string): bool {
+    val target = linuxTreeReadLink(directory, name)
+    if (target == "") return false
+    var made = linuxSyscall3(266, nativeCStringAddress(target), destinationDirectory, nativeCStringAddress(destinationName))
+    if (made == -17) {
+        val held = linuxTreeReadLink(destinationDirectory, destinationName)
+        if (held == target) made = 0
+    }
+    made == 0
+}
+
+// Copies the entry `name` of `directory` (a path when `directory` is -100, the working directory) to `destinationName` in `destinationDirectory`:
+// the number of files and links copied, or -1.
+private trusted fun linuxTreeCopyEntry(
+    directory: int,
+    name: string,
+    destinationDirectory: int,
+    destinationName: string,
+    state: LinuxTreeState,
+    devices: array<int>,
+    inodes: array<int>,
+    depth: int
+): int {
+    if (depth > linuxTreeDepthLimit) return -1
+    val named = linuxTreeStatName(directory, name, if (state.follow) 0 else 256)
+    if (named.kind == 4) {
+        // Only without followLinks, which looks through one.
+        if (!state.hasLinks) return -1
+        return if (linuxTreeCopyLink(directory, name, destinationDirectory, destinationName)) 1 else -1
+    }
+    if (named.kind == 1) {
+        val source = linuxSyscall4(257, directory, nativeCStringAddress(name), if (state.follow) linuxTreeReadFollowFlags else linuxTreeReadFlags, 0)
+        if (source < 0) return -1
+        // What was opened, not what was looked at: a name swapped for a device or a pipe is not copied.
+        val opened = linuxTreeStatDescriptor(source)
+        var copied = false
+        if (opened.kind == 1) copied = linuxTreeCopyFile(source, destinationDirectory, destinationName, opened.mode)
+        linuxTreeClose(source)
+        return if (copied) 1 else -1
+    }
+    if (named.kind != 2) return -1
+    val source = linuxSyscall4(257, directory, nativeCStringAddress(name), if (state.follow) linuxTreeDirectoryFollowFlags else linuxTreeDirectoryFlags, 0)
+    if (source < 0) return -1
+    val opened = linuxTreeStatDescriptor(source)
+    if (opened.kind != 2 || opened.inode == 0 || linuxTreeEntered(state, devices, inodes, opened.device, opened.inode)) {
+        linuxTreeClose(source)
+        return -1
+    }
+    val made = linuxSyscall3(258, destinationDirectory, nativeCStringAddress(destinationName), 0o700)
+    var target = -1
+    if (made == 0 || made == -17) target = linuxSyscall4(257, destinationDirectory, nativeCStringAddress(destinationName), linuxTreeDirectoryFlags, 0)
+    var count = -1
+    if (target >= 0) {
+        val there = linuxTreeStatDescriptor(target)
+        // The directory made here or found there must not be the one being copied or one above it (a mount or an alias of it).
+        val within: array<int> = []
+        val withinInodes: array<int> = []
+        var above = 0
+        while (above < devices.size) {
+            within.append(devices[above])
+            withinInodes.append(inodes[above])
+            above = above + 1
+        }
+        within.append(opened.device)
+        withinInodes.append(opened.inode)
+        if (there.kind == 2 && there.inode != 0 && !linuxTreeInStack(within, withinInodes, there.device, there.inode)) {
+            val listing = linuxTreeNames(source)
+            count = if (listing.complete) 0 else -1
+            var index = 0
+            while (count >= 0 && index < listing.names.size) {
+                val copied = linuxTreeCopyEntry(source, listing.names[index], target, listing.names[index], state, within, withinInodes, depth + 1)
+                if (copied < 0) count = -1
+                else count = count + copied
+                index = index + 1
+            }
+            // A directory made here gets the source's bits, once its entries are in.
+            if (count >= 0 && made == 0 && linuxSyscall2(91, target, opened.mode & 0o777) != 0) count = -1
+        }
+    }
+    linuxTreeClose(target)
+    linuxTreeClose(source)
     count
+}
+
+private trusted fun linuxTreeCopy(source: Path, destination: Path, followLinks: bool): int {
+    val destinationName = destination.name()
+    if (destinationName == "" || destinationName == "." || destinationName == "..") return -1
+    var parentText = linuxParentPath(destination.text)
+    if (parentText == "") parentText = "."
+    if (!Path(parentText).createDirectories()) return -1
+    val parent = linuxSyscall4(257, -100, nativeCStringAddress(parentText), 589824, 0)
+    if (parent < 0) return -1
+    // Never entered as a source: the destination's directory, its parents and the destination itself when it exists.
+    val chain = linuxTreeChain(parent)
+    var result = -1
+    if (chain.complete) {
+        val existing = linuxTreeStatName(parent, destinationName, 256)
+        var overlaps = false
+        if (existing.kind == 2) {
+            chain.devices.append(existing.device)
+            chain.inodes.append(existing.inode)
+            // The source inside the destination: a directory of the source's own chain is the destination.
+            val root = linuxSyscall4(257, -100, nativeCStringAddress(source.text), 589824, 0)
+            if (root >= 0) {
+                val above = linuxTreeChain(root)
+                if (!above.complete || (existing.inode != 0 && linuxTreeChainHas(above, existing.device, existing.inode))) overlaps = true
+                linuxTreeClose(root)
+            }
+        }
+        if (!overlaps) {
+            val hasLinks = !ablaHostIsMacOS() && !pathHostIsWindows()
+            val state = LinuxTreeState(followLinks, hasLinks, chain)
+            result = linuxTreeCopyEntry(-100, source.text, parent, destinationName, state, [], [], 0)
+        }
+    }
+    linuxTreeClose(parent)
+    result
 }
 
 /** Removes a file, or a directory and everything in it. A symbolic link is

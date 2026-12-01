@@ -97,9 +97,18 @@ fun main {
 | `p.writeTextAtomic(text, mode = 0o666)` | write a temporary file and rename it over `p`, so readers never see a partial file |
 | `p.createDirectories(mode = 0o777)`, `p.createParentDirectories()` | `mkdir -p`; `mode` applies to each new directory and is filtered by the process umask |
 | `p.entries()` | the entries of a directory, as `Path`s |
-| `p.copyTo(destination)`, `p.copyTreeTo(destination)`, `p.moveTo(destination)` | copy a file, copy a tree (returns the number of files), move |
+| `p.copyTo(destination)`, `p.copyTreeTo(destination, followLinks = false)`, `p.moveTo(destination)` | copy a file; copy a tree into `destination`, merging with what is there, and return the number of files and links copied; move |
 | `p.remove()`, `p.removeTree()` | delete a file or empty directory, or a whole tree |
 | `watchFile(p)`, `watchFiles(paths)` | a `FileWatch`; `changed()` reports a change since the last `refresh()` |
+
+`copyTreeTo` opens every name from the directory above it without following a link, so a link planted in the destination is never
+written through. A symbolic link in the source is copied as a link holding the same target (as `cp -a` does; the target is not
+checked and may point outside the copy), or as what it names with `followLinks = true`, where a link back to a directory being
+copied fails the copy. It merges into a destination that exists (files are rewritten, an existing link must hold the same
+target) and keeps each file's and directory's permission bits, never setuid, setgid or the sticky bit, creating them private
+first; owner, times, ACLs, extended attributes, hard links and holes are not kept. It returns -1, leaving what it copied, when the
+destination is the source or inside it, or the source is inside the destination, when the tree is more than 256 directories
+deep, for a pipe, device or socket, and on macOS and Windows for a link unless `followLinks` is set.
 
 A `FileWatch` made by `watchFile` compares each file's modification time, size, inode and
 change time from one stat, so a rewrite inside one clock tick is still seen when it changes

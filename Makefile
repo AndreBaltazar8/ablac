@@ -345,6 +345,7 @@ test-serial: ablac
 	tools/test-any-text-panic.sh $(COMPILER)
 	tools/test-compiler-stack.sh $(COMPILER)
 	tools/test-fs-tree.sh $(COMPILER)
+	tools/test-copy-tree.sh $(COMPILER)
 	tools/test-compile-time-floats.sh $(COMPILER)
 	tools/test-eval-parity.sh $(COMPILER)
 	tools/test-lang-parity.sh $(COMPILER)
