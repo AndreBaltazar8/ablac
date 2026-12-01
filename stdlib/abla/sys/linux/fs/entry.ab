@@ -565,7 +565,7 @@ fun Path.copyTo(destination: Path): bool =
  *  written through. New files and directories are made private first and get
  *  the source's permission bits (never setuid, setgid or sticky) when written.
  *  Owner, times, ACLs, extended attributes, hard links and holes are not kept.
- *  The copy fails (-1) when the destination is the source or inside it, when
+ *  The copy fails (-1) when the destination is the source or inside it, a file onto itself or a hard link to it, when
  *  the source is inside the destination, when the tree is deeper than 256
  *  directories, and where links cannot be copied safely (macOS and Windows:
  *  only with `followLinks`). A failed copy is not undone. The number of files
@@ -681,7 +681,10 @@ private trusted fun linuxTreeChain(directory: int): LinuxTreeChain {
         } else {
             devices.append(status.device)
             inodes.append(status.inode)
-            val parent = linuxSyscall4(257, current, nativeCStringAddress(".."), 589824, 0)
+            var parent = linuxSyscall4(257, current, nativeCStringAddress(".."), 2686976, 0)
+            // O_PATH: only search permission on the directory, not read, is needed to go up (a parent with mode 311 still works); a system with no O_PATH
+            // (EINVAL) opens it for reading.
+            if (parent == -22) parent = linuxSyscall4(257, current, nativeCStringAddress(".."), 589824, 0)
             if (owned) linuxTreeClose(current)
             owned = true
             current = parent
@@ -731,10 +734,15 @@ private fun linuxTreeEntered(state: LinuxTreeState, devices: array<int>, inodes:
 
 // Copies what `source` has to its end into `destination` (open for writing): bytes in chunks, ending with the source's permission bits.
 private trusted fun linuxTreeCopyFile(source: int, destinationDirectory: int, name: string, mode: int): bool {
+    // What is already at the name decides before anything opens it: only a regular file (or nothing) is written to, so a planted pipe is never opened.
+    val there = linuxTreeStatName(destinationDirectory, name, 256)
+    if (there.kind != 0 && there.kind != 1) return false
     val destination = linuxSyscall4(257, destinationDirectory, nativeCStringAddress(name), linuxTreeWriteFlags, 0o600)
     if (destination < 0) return false
-    var ok = linuxTreeStatDescriptor(destination).kind == 1
-    // Private while it is written, whatever it was before; not widened until the bytes are in.
+    val made = linuxTreeStatDescriptor(destination)
+    val from = linuxTreeStatDescriptor(source)
+    // The file being read is not the one being written (the same file, or a hard link to it): truncating it would empty the source.
+    var ok = made.kind == 1 && from.kind == 1 && made.inode != 0 && !(made.device == from.device && made.inode == from.inode)
     if (ok) ok = linuxSyscall2(91, destination, 0o600) == 0
     if (ok) ok = linuxSyscall2(77, destination, 0) == 0
     val buffer = nativeByteBuffer(65536)

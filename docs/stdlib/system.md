@@ -104,10 +104,10 @@ fun main {
 `copyTreeTo` opens every name from the directory above it without following a link, so a link planted in the destination is never
 written through. A symbolic link in the source is copied as a link holding the same target (as `cp -a` does; the target is not
 checked and may point outside the copy), or as what it names with `followLinks = true`, where a link back to a directory being
-copied fails the copy. It merges into a destination that exists (files are rewritten, an existing link must hold the same
+copied fails the copy. It merges into a destination that exists (a file is rewritten in place, through a hard link too, as `cp` does; an existing link must hold the same
 target) and keeps each file's and directory's permission bits, never setuid, setgid or the sticky bit, creating them private
 first; owner, times, ACLs, extended attributes, hard links and holes are not kept. It returns -1, leaving what it copied, when the
-destination is the source or inside it, or the source is inside the destination, when the tree is more than 256 directories
+destination is the source or inside it, the source is inside the destination, or a file is copied onto itself (or a hard link to it), when the tree is more than 256 directories
 deep, for a pipe, device or socket, and on macOS and Windows for a link unless `followLinks` is set.
 
 A `FileWatch` made by `watchFile` compares each file's modification time, size, inode and

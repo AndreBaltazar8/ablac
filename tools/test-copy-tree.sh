@@ -7,6 +7,7 @@ compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out="$root/build/copy-tree"
+chmod -R u+rwx "$out" 2>/dev/null || true
 rm -rf "$out"
 mkdir -p "$out/work"
 work="$out/work"
@@ -24,6 +25,8 @@ printf 'x' > "$work/outer/inner/x.txt"
 ln -s .. "$work/loop/sub/one"; ln -s .. "$work/loop/sub/two"
 mkdir -p "$work/planted-file" "$work/planted-dir" && ln -s ../victim.txt "$work/planted-file/a.txt" && ln -s ../victim-dir "$work/planted-dir/sub"
 ln -s victim-dir "$work/planted-root"
+mkdir -p "$work/hl"; printf a > "$work/hl/a.txt"; ln "$work/hl/a.txt" "$work/hl/hard.txt"
+mkdir -p "$work/planted-pipe" "$work/xonly/dest" && mkfifo "$work/planted-pipe/a.txt" && chmod 311 "$work/xonly"
 mkfifo "$work/pipes/p"; printf 'z' > "$work/pipes/z.txt"
 printf 'u' > "$work/unreadable/u.txt"; chmod 000 "$work/unreadable/u.txt"
 deep="$work/deep"; mkdir -p "$deep"; path="$deep"
@@ -45,5 +48,5 @@ result=$(cd "$work" && timeout 120 "$out/program" 2>&1) || result="failed: $resu
 [[ $(stat -c %a "$work/plain/special.sh") == 755 ]] || fail "setuid was copied: $(stat -c %a "$work/plain/special.sh")"
 [[ -d $work/plain/closed && ! -L $work/plain/closed ]] || fail "plain/closed is not a directory"
 [[ -L $work/plain/secret && ! -e $work/followed/secret/x && -f $work/followed/secret ]] || fail "links: default must keep the link, followLinks must copy the file"
-chmod 600 "$work/unreadable/u.txt" 2>/dev/null || true
+chmod -R u+rwx "$work/xonly" "$work/unreadable" 2>/dev/null || true
 echo 'copy tree: links as links, never through a planted link, no copy into itself or onto its source, modes kept, what cannot be copied fails'
