@@ -125,7 +125,8 @@ A build makes an artifact, its LLVM, object and debug sidecars and everything it
 is made from in a directory of its own, `<artifact>.tmp.<pid>.<n>/`, and renames
 each published file over its name once the node is done, the artifact after its
 sidecars. (The ABI manifest and a compile-time generated file are written beside
-their names, as `<name>.tmp.<pid>`, and renamed after it.) So every file is always
+their names, as `<name>.tmp.<pid>` or
+`<name>.tmp.<pid>.<n>`, and renamed after it.) So every file is always
 whole: the earlier build's or the new one's. Builds of one artifact that run at
 once share none of these intermediate files. Each published file is one of
 theirs, though the sidecars may be another build's than the artifact. (A
