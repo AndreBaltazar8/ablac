@@ -56,6 +56,7 @@ a proxy in front of the server may read them differently:
 - a second `Content-Length` field, even one with the same value;
 - a tab after `chunked` in `Transfer-Encoding` (spaces are still allowed, and so is whitespace before it);
 - a space or tab after the `;` of a chunk extension (`5; name=value`).
+
 ## 3. WebSocket protocol errors close with their code
 
 A WebSocket peer that breaks the protocol now gets the close code RFC 6455
@@ -70,6 +71,7 @@ connection, then returns the message with `available` false and its error as
 before. A handler that used to read on after such a message now finds the
 connection closed. A client also refuses a masked frame from its server
 (RFC 6455 5.1).
+
 ## 4. IPv4 octets with a leading zero are refused
 
 A numeric IPv4 address (`ipv4SocketAddress`, every IPv4 connect, bind and
