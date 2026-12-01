@@ -1,0 +1,84 @@
+// abla/compression/gzip as the side under test of tools/gzip-node/differential.mjs (which makes the files and knows what node:zlib does with them):
+//   diff DIR MODE [ARG]
+// DIR holds list.txt, one case a line: "NAME LIMIT" (the file DIR/NAME and the output limit). MODE:
+//   whole      gzipDecompress(file, LIMIT)
+//   piece      the streaming reader over a source that hands out ARG bytes at a time (ARG 1: every byte is a split)
+//   count      the streaming reader, the output only counted (no copy kept): for the memory of a decompression bomb
+//   compress   gzipCompress of the file with search limit ARG, printed as hex
+// One line a case: "NAME ok SIZE SHA256", "NAME error KIND" (invalid or limit), "NAME count SIZE", or "NAME gz HEX".
+import "abla/io"
+import "abla/crypto"
+import "abla/compression/gzip"
+import "abla/integer"
+import "abla/process/arguments"
+import "abla/sys/linux"
+import "abla/text"
+
+resource class Pieces(val input: string, val piece: int, var position: int = 0): GzipSource {
+    fun readChunk(maxBytes: int): GzipInputChunk {
+        val remaining = this.input.size - this.position
+        var count = if (remaining < this.piece) remaining else this.piece
+        if (count > maxBytes) count = maxBytes
+        val data = this.input.slice(this.position, this.position + count)
+        this.position += count
+        GzipInputChunk(data, this.position == this.input.size)
+    }
+}
+
+fun main: int {
+    val directory = processArgument(0)
+    val mode = processArgument(1)
+    val argument = if (processArgumentCount() > 2) (processArgument(2).parseInt() ?? 1) else 1
+    val list = linuxReadFile("$directory/list.txt", 67108864).split("\n")
+    for (line in list) {
+        if (line.size == 0) continue
+        val fields = line.split(" ")
+        val name = fields[0]
+        val limit = fields[1].parseInt() ?? 0
+        val bytes = linuxReadFile("$directory/$name", 1610612736)
+        if (mode == "whole") {
+            val r = gzipDecompress(bytes, limit)
+            if (r.error != "") println("$name error ${r.error}") else println("$name ok ${r.data.size} ${hexEncode(sha256(r.data))}")
+        } else if (mode == "piece") {
+            val source = Pieces(bytes, argument)
+            val stream = gzipStream(source, bytes.size, limit)
+            var out = ""
+            var parts: array<string> = []
+            var failure = ""
+            var done = false
+            var guard = 0
+            while (!done && failure == "" && guard < 100000000) {
+                val chunk = stream.read(source, 65536)
+                guard += 1
+                if (chunk.error != "") failure = chunk.error
+                else {
+                    if (chunk.data.size > 0) parts.append(chunk.data)
+                    done = chunk.done
+                }
+            }
+            if (failure != "") println("$name error $failure")
+            else {
+                for (p in parts) out = out + p
+                println("$name ok ${out.size} ${hexEncode(sha256(out))}")
+            }
+        } else if (mode == "count") {
+            val source = Pieces(bytes, 65536)
+            val stream = gzipStream(source, bytes.size, limit)
+            var total = 0
+            var failure = ""
+            var done = false
+            while (!done && failure == "") {
+                val chunk = stream.read(source, 65536)
+                if (chunk.error != "") failure = chunk.error
+                else {
+                    total += chunk.data.size
+                    done = chunk.done
+                }
+            }
+            if (failure != "") println("$name error $failure after $total") else println("$name count $total")
+        } else if (mode == "compress") {
+            println("$name gz ${hexEncode(gzipCompress(bytes, argument))}")
+        }
+    }
+    0
+}
