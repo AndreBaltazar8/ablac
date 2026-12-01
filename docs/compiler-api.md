@@ -704,7 +704,7 @@ IR construction.
 ## Effects and generated modules
 
 `compilerGrant(capability)` requests a staged ambient effect. The entry
-module's sibling `abla.toml` must also list it in `compileCapabilities`; source
+module's nearest `abla.toml` (at or above its directory) must also list it in `compileCapabilities`; source
 cannot forge the compiler's internal authorization marker. The request is
 source- and manifest-fingerprinted. Read-only filesystem staging journals each
 observed path and a dual content identity, which is revalidated before object
