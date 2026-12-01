@@ -194,19 +194,6 @@ trusted fun linuxWaitProcess(process: int, noHang: bool = false): LinuxProcessRe
     LinuxProcessResult(status, state)
 }
 
-private trusted fun linuxExecPrepared(
-    executable: int,
-    vector: NativeByteBuffer
-): int {
-    linuxSyscall3(
-        59,
-        executable,
-        nativePointerAddress(vector.address),
-        nativePointerAddress(linuxEnvironmentPointer())
-    )
-    linuxSyscall1(60, 127)
-}
-
 // The stack limits (RLIMIT_STACK) in bytes: [soft, hard], -1 for unlimited,
 // or [] when they cannot be read.
 trusted fun linuxStackLimits(): array<int> {
@@ -759,9 +746,12 @@ trusted fun LinuxCommand.start(): LinuxChildProcess {
 }
 
 // Starts a process in its own process group. Environment entries override the
-// inherited environment through the system `env` utility, while directory and
-// descriptor setup happen directly in the forked child. Keeping this in Abla
-// makes hosted build tools independent of a project-specific C launcher.
+// inherited environment in the child's own environment (built here, as for
+// LinuxCommand), while directory and descriptor setup happen directly in the
+// forked child. A bare program name is looked up in the PATH the child gets (an
+// override of PATH included). A name that is empty or holds `=` or a NUL is
+// refused (a negative process ID). Keeping this in Abla makes hosted build tools
+// independent of a project-specific C launcher.
 trusted fun linuxStartConfiguredProcess(
     directory: string,
     arguments: array<string>,
@@ -769,64 +759,66 @@ trusted fun linuxStartConfiguredProcess(
     environmentValues: array<string> = [],
     outputPath: string = ""
 ): LinuxChildProcess {
+    if (arguments.size == 0 || environmentNames.size != environmentValues.size) return LinuxChildProcess(-1)
+    for (name in environmentNames) if (!linuxEnvironmentName(name)) return LinuxChildProcess(-22)
     if (linuxIsWindows()) return linuxWindowsStartConfigured(directory, arguments, environmentNames, environmentValues, outputPath)
-    var process = -1
-    if (arguments.size > 0 &&
-        environmentNames.size == environmentValues.size) {
-        val launched: array<string> = []
-        var executable = arguments[0]
-        if (environmentNames.size > 0) {
-            executable = linuxExecutablePath("env")
-            launched.append(executable)
-            var environmentIndex = 0
-            while (environmentIndex < environmentNames.size) {
-                launched.append(
-                    "${environmentNames[environmentIndex]}=${environmentValues[environmentIndex]}"
-                )
-                environmentIndex = environmentIndex + 1
-            }
-        }
-        var argumentIndex = 0
-        while (argumentIndex < arguments.size) {
-            launched.append(arguments[argumentIndex])
-            argumentIndex = argumentIndex + 1
-        }
-        if (environmentNames.size == 0) {
-            executable = linuxExecutablePath(arguments[0])
-        }
-        val vector = linuxArgumentVector(launched)
-        // In native memory, as LinuxExecAddresses says why.
-        val strings = linuxArgumentVector([executable, directory, outputPath])
-        val executableAddress = strings.loadI64(0)
-        val directoryAddress = if (directory != "") strings.loadI64(8) else 0
-        val outputAddress = if (outputPath != "") strings.loadI64(16) else 0
-        process = linuxFork()
-        if (process == 0) {
-            // setpgid(0, 0): the whole test process tree can be terminated on
-            // timeout without affecting the parent test runner.
-            linuxChildSetProcessGroup(0)
-            linuxExecUnblockSignals()
-            var ready = true
-            if (directoryAddress != 0) {
-                ready = linuxSyscall1(80, directoryAddress) == 0
-            }
-            if (ready && outputAddress != 0) {
-                val output = linuxSyscall4(257, -100, outputAddress, 577, 0o666)
-                ready = output >= 0
-                if (ready) {
-                    ready = linuxSyscall2(33, output, 1) >= 0 &&
-                        linuxSyscall2(33, output, 2) >= 0
-                }
-                if (output > 2) linuxSyscall1(3, output)
-            }
-            if (ready) linuxExecPrepared(executableAddress, vector)
-            linuxSyscall1(60, 127)
-        }
-        if (process > 0) linuxSyscall2(109, process, process)
-        vector.close()
-        strings.close()
+    val command = linuxCommand(arguments[0])
+    var index = 1
+    while (index < arguments.size) {
+        command.argument(arguments[index])
+        index = index + 1
     }
+    var search = linuxEnvironment("PATH")
+    index = 0
+    while (index < environmentNames.size) {
+        val name = environmentNames[index]
+        command.environment(name, environmentValues[index])
+        if (name == "PATH") search = LinuxEnvironmentValue(environmentValues[index], true)
+        index = index + 1
+    }
+    val vector = linuxArgumentVector(command.arguments)
+    val environment = command.environmentVector()
+    // In native memory, as LinuxExecAddresses says why.
+    val strings = linuxArgumentVector([linuxExecutablePathIn(arguments[0], search.value, search.found), directory, outputPath])
+    val executableAddress = strings.loadI64(0)
+    val directoryAddress = if (directory != "") strings.loadI64(8) else 0
+    val outputAddress = if (outputPath != "") strings.loadI64(16) else 0
+    val process = linuxFork()
+    if (process == 0) {
+        // setpgid(0, 0): the whole test process tree can be terminated on
+        // timeout without affecting the parent test runner.
+        linuxChildSetProcessGroup(0)
+        linuxExecUnblockSignals()
+        var ready = true
+        if (directoryAddress != 0) {
+            ready = linuxSyscall1(80, directoryAddress) == 0
+        }
+        if (ready && outputAddress != 0) {
+            val output = linuxSyscall4(257, -100, outputAddress, 577, 0o666)
+            ready = output >= 0
+            if (ready) {
+                ready = linuxSyscall2(33, output, 1) >= 0 &&
+                    linuxSyscall2(33, output, 2) >= 0
+            }
+            if (output > 2) linuxSyscall1(3, output)
+        }
+        if (ready) {
+            linuxSyscall3(59, executableAddress, nativePointerAddress(vector.address), nativePointerAddress(environment.address))
+        }
+        linuxSyscall1(60, 127)
+    }
+    if (process > 0) linuxSyscall2(109, process, process)
+    environment.close()
+    vector.close()
+    strings.close()
     LinuxChildProcess(process)
+}
+
+// Whether `name` can name an environment variable: not empty, and no `=` or NUL in it.
+private fun linuxEnvironmentName(name: string): bool {
+    if (name.size == 0) return false
+    for (byte in name) if (byte == 61 || byte == 0) return false
+    true
 }
 
 // Checks the child without blocking. Returns its exit status if collected, or -1 while pending or on wait failure. A completed status is consumed.
@@ -1611,8 +1603,8 @@ trusted fun LinuxRunningPipeline.stop(graceMilliseconds: int = 5000): LinuxPipel
     this.wait()
 }
 
-// linuxStartConfiguredProcess on Windows: the environment overrides are built into the child's environment (there is no `env` to
-// launch), the output path takes standard output and error, and the child has a process group of its own (as always on Windows).
+// linuxStartConfiguredProcess on Windows: the environment overrides are built into the child's environment (as on the other
+// hosts), the output path takes standard output and error, and the child has a process group of its own (as always on Windows).
 private fun linuxWindowsStartConfigured(
     directory: string,
     arguments: array<string>,

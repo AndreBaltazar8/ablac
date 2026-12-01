@@ -154,6 +154,7 @@ test-serial: ablac
 	tools/test-thread-local-image.sh $(COMPILER)
 	tools/test-process-exec-strings.sh $(COMPILER)
 	tools/test-process-path-search.sh $(COMPILER)
+	tools/test-process-start-configured.sh $(COMPILER)
 	tools/test-gc-stress-io.sh $(COMPILER)
 	tools/test-bootstrap-cases.sh $(COMPILER)
 	tools/test-ct-stop-threads.sh $(COMPILER)
