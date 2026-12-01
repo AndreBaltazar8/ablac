@@ -1,10 +1,13 @@
-// The handler of a streaming route of the HTTPS event server (abla/http/event/tls, here without TLS) hears onAbort once for an exchange whose
-// HTTP/1.1 request body passes the route's limit before anything was answered: the server answers 413, throws away the rest of the body, and
-// closes the connection after. A Content-Length past the limit is refused from the head, before the handler hears of the request, so these
-// requests are chunked:
-//   - the client stops after the 413 and closes: the connection ends with the exchange still throwing away its body, and its handler must not
-//     hear onAbort a second time ("the connection closed");
-//   - the client sends the rest of the body: the exchange ends when the body does, still with one onAbort.
+// The handler of a streaming route of the HTTPS event server (abla/http/event/tls, here without TLS) hears onAbort at most once for an HTTP/1.1
+// exchange, and not for an abort it asked for, as over HTTP/2:
+//   - a request body past the route's limit before anything was answered gets 413, the rest of the body is thrown away, and the connection
+//     closes after. A Content-Length past the limit is refused from the head, before the handler hears of the request, so these requests are
+//     chunked. When the client then closes, the connection ends with the exchange still throwing away its body, and its handler must not hear
+//     onAbort a second time ("the connection closed"). When the client sends the rest of the body, the exchange ends with the body, still with one;
+//   - after that onAbort, the exchange is not live: server.streamStep(id, step) is false;
+//   - a handler whose onData step is `abort` doesn't hear onAbort when the connection closes for it;
+//   - an exchange that was never aborted hears one onAbort when the client closes mid-body, and one at forceStop();
+//   - dropping the server calls no handler: an open exchange hears nothing.
 // One program, server and client in one thread over loopback. Prints "http-event stream-abort ok".
 import "abla/io"
 import "abla/text"
@@ -14,13 +17,16 @@ import "abla/http/event/tls"
 
 var requests = 0
 var aborts = 0
+var lastId = -1
+var abortOnData = false
 
 class Counter : HttpStreamHandler {
     fun onRequest(exchange: HttpStreamExchange): HttpStreamStep {
         requests = requests + 1
+        lastId = exchange.id
         HttpStreamStep()
     }
-    fun onData(exchange: HttpStreamExchange, chunk: string): HttpStreamStep = HttpStreamStep()
+    fun onData(exchange: HttpStreamExchange, chunk: string): HttpStreamStep = HttpStreamStep(abort = abortOnData)
     fun onEnd(exchange: HttpStreamExchange, trailers: array<HttpHeader>): HttpStreamStep = HttpStreamStep()
     fun onWritable(exchange: HttpStreamExchange): HttpStreamStep = HttpStreamStep()
     fun onAbort(exchange: HttpStreamExchange, reason: string): void {
@@ -34,14 +40,24 @@ fun answer(request: HttpRequest): HttpResponse = HttpResponse(200, [HttpHeader("
 // A chunk of 32 bytes: twice the route's limit of 16.
 val HEAD = "POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
 val PAST = "20\r\nabcdefghijklmnopqrstuvwxyz012345\r\n"
+// A chunk of 4 bytes: under the limit.
+val SMALL = "4\r\nabcd\r\n"
 
-class Outcome(val status: string, val requests: int, val aborts: int)
+class Outcome(val status: string, val requests: int, val stepTaken: bool)
+
+// How each exchange ends after its first reads.
+val CLOSE = 0
+val STEP = 1
+val FORCE = 2
+val DROP = 3
 
 // Sends `first`, reads for a while, then sends `rest` (if any) and reads again, or closes at once when `rest` is empty; the server then has
-// more passes to notice the end of the connection.
-fun exchange(first: string, rest: string): Outcome {
+// more passes to notice the end of the connection. STEP gives a step to the exchange by id after the first reads, FORCE calls forceStop()
+// there, and DROP returns at once, so the server is dropped with the exchange open. `aborts` is read after the call, once the server is gone.
+fun exchange(first: string, rest: string, mode: int): Outcome {
     requests = 0
     aborts = 0
+    lastId = -1
     val router = httpRouter()
     router.get("/", answer)
     val server = httpsEventServer(router, ipv4Loopback(0), null)
@@ -54,6 +70,12 @@ fun exchange(first: string, rest: string): Outcome {
         server.step(10)
         answer = answer + client.readCompact(4096)
     }
+    var stepTaken = false
+    if (mode == STEP) stepTaken = server.streamStep(lastId, HttpStreamStep(write = "late", finish = true))
+    if (mode == FORCE) server.forceStop()
+    val lineEnd = answer.indexOf("\r\n")
+    val status = if (lineEnd > 0) answer.slice(0, lineEnd) else "(nothing)"
+    if (mode == DROP) return Outcome(status, requests, stepTaken)
     if (rest.size > 0) {
         client.write(rest)
         for (k in 0 until 30) {
@@ -63,24 +85,32 @@ fun exchange(first: string, rest: string): Outcome {
     }
     client.close()
     for (k in 0 until 30) server.step(10)
-    val lineEnd = answer.indexOf("\r\n")
-    Outcome(if (lineEnd > 0) answer.slice(0, lineEnd) else "(nothing)", requests, aborts)
+    val end = answer.indexOf("\r\n")
+    Outcome(if (end > 0) answer.slice(0, end) else "(nothing)", requests, stepTaken)
 }
 
 var failures = 0
 
-fun expect(label: string, first: string, rest: string): void {
-    val o = exchange(first, rest)
-    if (!o.status.startsWith("HTTP/1.1 413") || o.requests != 1 || o.aborts != 1) {
+fun expect(label: string, first: string, rest: string, mode: int, status: string, wantAborts: int): void {
+    val o = exchange(first, rest, mode)
+    if (!o.status.startsWith(status) || o.requests != 1 || aborts != wantAborts || o.stepTaken) {
         failures = failures + 1
-        println("FAIL $label: ${o.status}, ${o.requests} request(s), ${o.aborts} onAbort call(s) (wanted 413, 1, 1)")
+        println("FAIL $label: ${o.status}, ${o.requests} request(s), $aborts onAbort call(s), step taken ${o.stepTaken} (wanted $status, 1, $wantAborts, false)")
     }
     return
 }
 
 fun main: int {
-    expect("past the limit, then the client closes", HEAD + PAST, "")
-    expect("past the limit, then the rest of the body", HEAD + PAST, PAST + "0\r\n\r\n")
+    abortOnData = false
+    expect("past the limit, then the client closes", HEAD + PAST, "", CLOSE, "HTTP/1.1 413", 1)
+    expect("past the limit, then the rest of the body", HEAD + PAST, PAST + "0\r\n\r\n", CLOSE, "HTTP/1.1 413", 1)
+    expect("past the limit, then a step by id", HEAD + PAST, "", STEP, "HTTP/1.1 413", 1)
+    abortOnData = true
+    expect("the handler aborts", HEAD + SMALL, "", CLOSE, "(nothing)", 0)
+    abortOnData = false
+    expect("never aborted, then the client closes mid-body", HEAD + SMALL, "", CLOSE, "(nothing)", 1)
+    expect("never aborted, then forceStop", HEAD + SMALL, "", FORCE, "(nothing)", 1)
+    expect("never aborted, then the server is dropped", HEAD + SMALL, "", DROP, "(nothing)", 0)
     if (failures == 0) println("http-event stream-abort ok")
     if (failures == 0) 0 else 1
 }
