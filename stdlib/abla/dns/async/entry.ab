@@ -24,8 +24,10 @@
 // without records of the type, moves to the next candidate at once; NXDOMAIN
 // for the last fails with "dns name not found". Replies with another
 // identifier, another server error or a malformed body are ignored until a
-// valid one or the candidate's deadline, which ends the query. The
-// configuration and the hosts file are read once, at the first query.
+// valid one or the candidate's deadline, which ends the query. A truncated
+// reply (TC) fails the query with "dns answer truncated": this resolver does
+// not ask again over TCP (dnsResolve does). The configuration and the hosts
+// file are read once, at the first query.
 
 import "abla/dns"
 import "abla/fs"
@@ -375,6 +377,12 @@ fun DnsAsyncResolver.receive(descriptor: int): bool {
     // A reply counts only from the server asked, to this question (identifier, name, type, class); anything else is ignored (RFC 5452).
     if (datagram.source.address != this.nameserver || datagram.source.port != this.options.nameserverPort ||
         !dnsReplyQuestionMatches(datagram.bytes, identifier, this.candidate(slot), this.queryTypes[slot])) return false
+    // TC: the answer did not fit a datagram, and what came is not all of it. This resolver has no TCP to ask again, so the query fails
+    // instead of taking part of an answer (or none, which would read as "no records" and move on); dnsResolve asks again over TCP.
+    if ((dnsReadU16(datagram.bytes, 2) & 512) != 0) {
+        this.finish(slot, DnsResolution([], false, false, 74), "dns answer truncated")
+        return true
+    }
     val resolution = dnsParseResponse(datagram.bytes, identifier, 32, this.candidate(slot))
     if (resolution.succeeded && resolution.addresses.size > 0) {
         this.finish(slot, resolution, "")

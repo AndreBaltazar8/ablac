@@ -578,6 +578,7 @@ test-serial: ablac
 	tools/test-websocket-pipelined.sh $(COMPILER)
 	tools/test-websocket-close-codes.sh $(COMPILER)
 	tools/test-dns-hardening.sh $(COMPILER)
+	tools/test-dns-malformed.sh $(COMPILER)
 	tools/test-tls-resume-review.sh $(COMPILER)
 	tools/test-jwt-keys.sh $(COMPILER)
 	tools/test-tar-entry-count.sh $(COMPILER)

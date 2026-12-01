@@ -50,6 +50,9 @@ fun dnsReadU16(input: string, offset: int): int =
         input[offset] * 256 + input[offset + 1]
     else -1
 
+// A record's TTL: a value with the top bit set is read as 0 (RFC 2181 8).
+private fun dnsTtl(value: int): int = if (value >= 2147483648) 0 else value
+
 private fun dnsReadU32(input: string, offset: int): int =
     if (offset >= 0 && offset + 3 < input.size)
         input[offset] * 16777216 + input[offset + 1] * 65536 +
@@ -96,6 +99,20 @@ fun dnsQuery(host: string, recordType: int, identifier: int): string {
     output.toText()
 }
 
+// A label as text: a dot or a backslash in it is escaped (\. and \\, as in a zone file), so a label that holds a dot is never read as two
+// labels and an answer for "a.b" in one label is never taken for the name a.b.
+private fun dnsLabelText(label: string): string {
+    var plain = true
+    for (byte in label) if (byte == 46 || byte == 92) plain = false
+    if (plain) return label
+    val output = byteBuffer()
+    for (byte in label) {
+        if (byte == 46 || byte == 92) output.appendByteValue(92)
+        output.appendByteValue(byte)
+    }
+    output.toText()
+}
+
 // Returns the name and next offset from a possibly compressed DNS name, marking invalid pointers or truncated labels as failure. A pointer must point
 // before itself (RFC 1035 4.1.4: to a prior occurrence of a name), so a loop is an error and not a name after 128 hops; the name's wire form is at most 255 bytes.
 fun dnsDecodeName(input: string, start: int): DnsDecodedName {
@@ -130,7 +147,7 @@ fun dnsDecodeName(input: string, start: int): DnsDecodedName {
                 if (wire > 255) valid = false
                 else {
                     if (name != "") name = "$name."
-                    name = "$name${input.slice(offset + 1, offset + 1 + length)}"
+                    name = "$name${dnsLabelText(input.slice(offset + 1, offset + 1 + length))}"
                     offset = offset + 1 + length
                     labels = labels + 1
                 }
@@ -182,8 +199,9 @@ private fun dnsIpv6Text(input: string, offset: int): string {
 }
 
 // Returns the addresses from a bounded DNS response or a failure for malformed data or a mismatched transaction identifier. With a non-empty `queryName`
-// only the records whose owner is that name (ASCII case ignored) or a name reached from it by CNAME records earlier in the answer (at most eight links) count; the
-// others, which a server has no business sending for this question, are skipped. An empty `queryName` keeps every address record.
+// only the records whose owner is that name (ASCII case ignored) or a name reached from it by CNAME records in the answer (at most eight links, in
+// whatever order the records come) count; the others, which a server has no business sending for this question, are skipped. An empty `queryName`
+// keeps every address record. A TTL with its top bit set is 0 (RFC 2181 8).
 fun dnsParseResponse(
     input: string,
     identifier: int,
@@ -191,7 +209,6 @@ fun dnsParseResponse(
     queryName: string = ""
 ): DnsResolution {
     val addresses: array<DnsAddress> = []
-    val owners: array<string> = [dnsAsciiLower(queryName)]
     var valid = input.size >= 12 && dnsReadU16(input, 0) == identifier
     val flags = dnsReadU16(input, 2)
     if ((flags & 32768) == 0 || (flags & 15) != 0) valid = false
@@ -208,31 +225,60 @@ fun dnsParseResponse(
         if (valid) offset = name.nextOffset + 4
         question = question + 1
     }
+    // The answer records, each read whole first (a malformed one fails the response): owner, type, class, TTL and where its data is.
+    val owners: array<string> = []
+    val types: array<int> = []
+    val classes: array<int> = []
+    val ttls: array<int> = []
+    val bodies: array<int> = []
+    val lengths: array<int> = []
     var answer = 0
-    while (valid && answer < answers && addresses.size < maximumAddresses) {
+    while (valid && answer < answers) {
         val name = dnsDecodeName(input, offset)
         valid = name.valid && name.nextOffset + 10 <= input.size
         if (valid) {
-            val recordType = dnsReadU16(input, name.nextOffset)
-            val recordClass = dnsReadU16(input, name.nextOffset + 2)
-            val ttl = dnsReadU32(input, name.nextOffset + 4)
             val length = dnsReadU16(input, name.nextOffset + 8)
             val body = name.nextOffset + 10
             valid = length >= 0 && body + length <= input.size
-            val owned = queryName == "" || dnsNameListed(owners, dnsAsciiLower(name.name))
-            if (valid && owned && recordClass == 1 && recordType == 5 && queryName != "" && owners.size < 9) {
-                val target = dnsDecodeName(input, body)
-                if (target.valid && target.nextOffset <= body + length) owners.append(dnsAsciiLower(target.name))
+            if (valid) {
+                owners.append(dnsAsciiLower(name.name))
+                types.append(dnsReadU16(input, name.nextOffset))
+                classes.append(dnsReadU16(input, name.nextOffset + 2))
+                ttls.append(dnsTtl(dnsReadU32(input, name.nextOffset + 4)))
+                bodies.append(body)
+                lengths.append(length)
+                offset = body + length
             }
-            if (valid && owned && recordClass == 1 && recordType == 1 && length == 4) {
-                addresses.append(DnsAddress(4, dnsIpv4Text(input, body), ttl))
-            }
-            if (valid && owned && recordClass == 1 && recordType == 28 && length == 16) {
-                addresses.append(DnsAddress(6, dnsIpv6Text(input, body), ttl))
-            }
-            if (valid) offset = body + length
         }
         answer = answer + 1
+    }
+    // The names that count: the query's, then each CNAME target from a name that counts, in any order, at most eight links.
+    val chain: array<string> = [dnsAsciiLower(queryName)]
+    var growing = valid && queryName != ""
+    while (growing && chain.size < 9) {
+        growing = false
+        var index = 0
+        while (index < owners.size && chain.size < 9) {
+            if (types[index] == 5 && classes[index] == 1 && dnsNameListed(chain, owners[index])) {
+                val target = dnsDecodeName(input, bodies[index])
+                if (target.valid && target.nextOffset <= bodies[index] + lengths[index] && !dnsNameListed(chain, dnsAsciiLower(target.name))) {
+                    chain.append(dnsAsciiLower(target.name))
+                    growing = true
+                }
+            }
+            index = index + 1
+        }
+    }
+    var index = 0
+    while (valid && index < owners.size && addresses.size < maximumAddresses) {
+        val owned = queryName == "" || dnsNameListed(chain, owners[index])
+        if (owned && classes[index] == 1 && types[index] == 1 && lengths[index] == 4) {
+            addresses.append(DnsAddress(4, dnsIpv4Text(input, bodies[index]), ttls[index]))
+        }
+        if (owned && classes[index] == 1 && types[index] == 28 && lengths[index] == 16) {
+            addresses.append(DnsAddress(6, dnsIpv6Text(input, bodies[index]), ttls[index]))
+        }
+        index = index + 1
     }
     DnsResolution(addresses, valid, false, if (valid) 0 else 74)
 }
@@ -506,6 +552,11 @@ private fun dnsExchange(
                         ), false)
                         waiting = false
                     } else if (response.source.address == nameserver && response.source.port == port &&
+                        dnsReplyQuestionMatches(response.bytes, identifier, name, recordType) && (dnsReadU16(response.bytes, 2) & 512) != 0) {
+                        // TC: the answer did not fit a datagram; it is asked again over TCP, where it is whole (RFC 7766 5), within the time left.
+                        result = dnsTcpExchange(query, identifier, name, recordType, nameserver, port, deadline - linuxMonotonicMilliseconds())
+                        waiting = false
+                    } else if (response.source.address == nameserver && response.source.port == port &&
                         dnsReplyQuestionMatches(response.bytes, identifier, name, recordType)) {
                         val resolution = dnsParseResponse(response.bytes, identifier, 32, name)
                         val notFound = !resolution.succeeded &&
@@ -520,6 +571,59 @@ private fun dnsExchange(
         )
         socket.close()
     }
+    result
+}
+
+// The same query over TCP to the same server, after a truncated (TC) reply: two length bytes, then the message, each way. The reply must answer the
+// question as a datagram must (identifier, name, type, class); anything else, a closed connection or the time running out fails the exchange.
+private fun dnsTcpExchange(
+    query: string,
+    identifier: int,
+    name: string,
+    recordType: int,
+    nameserver: string,
+    port: int,
+    timeoutMilliseconds: int
+): DnsExchange {
+    val failed = DnsExchange(DnsResolution([], false, false, 74), false)
+    if (timeoutMilliseconds <= 0) return DnsExchange(DnsResolution([], false, true, 110), false)
+    val deadline = linuxMonotonicMilliseconds() + timeoutMilliseconds
+    var connection = tcpConnectIpv4(nameserver, port, timeoutMilliseconds)
+    if (connection.descriptor < 0) return failed
+    val framed = byteBuffer()
+    dnsAppendU16(framed, query.size)
+    framed.appendText(query)
+    var result = failed
+    if (connection.write(framed.toText()) == query.size + 2) {
+        var received = ""
+        var reading = true
+        var timedOut = false
+        while (reading) {
+            val expected = if (received.size >= 2) 2 + dnsReadU16(received, 0) else 2
+            val left = deadline - linuxMonotonicMilliseconds()
+            if (received.size >= expected && received.size >= 2) reading = false
+            else if (left <= 0) {
+                timedOut = true
+                reading = false
+            } else {
+                val incoming = connection.readWithTimeoutResult(expected - received.size, left)
+                if (incoming.hasData()) received = "$received${incoming.bytes}"
+                else {
+                    if (incoming.timedOut()) timedOut = true
+                    reading = false
+                }
+            }
+        }
+        if (timedOut) result = DnsExchange(DnsResolution([], false, true, 110), false)
+        else if (received.size >= 2 && received.size == 2 + dnsReadU16(received, 0)) {
+            val message = received.slice(2, received.size)
+            if (dnsReplyQuestionMatches(message, identifier, name, recordType)) {
+                val resolution = dnsParseResponse(message, identifier, 32, name)
+                result = DnsExchange(resolution, !resolution.succeeded && dnsResponseCode(message, identifier, name) == 3)
+            }
+        }
+    }
+    connection.close()
     result
 }
 
