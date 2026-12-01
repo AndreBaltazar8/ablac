@@ -3782,7 +3782,10 @@ For Metal, a kernel's parameters travel in one `constant <name>_args&`
 argument struct at `[[buffer(0)]]`: fields in source order, a buffer as a
 (`device` pointer, `unsigned long` element count) pair, a
 `KernelBuffers<B, N>` as N of those pairs, an `int` or `u64` as 8 bytes, a
-`u32`, `i32` or `f32` as 4, with natural alignment. The ids arrive as Metal's
+`u32`, `i32` or `f32` as 4, with natural alignment. The host fills it with
+`setBytes` (up to 4 KB) or an argument buffer, each pointer being its
+buffer's `gpuAddress`, which needs Metal 3 (Apple silicon, macOS 13 or
+later). The ids arrive as Metal's
 `[[thread_position_in_grid]]`, `[[thread_position_in_threadgroup]]`,
 `[[threadgroup_position_in_grid]]`, `[[threads_per_threadgroup]]`,
 `[[thread_index_in_simdgroup]]` and `[[threads_per_simdgroup]]` attributes,
@@ -3799,7 +3802,9 @@ two 32-bit halves separately. `kernelSharedF32`/`kernelSharedU32` are
 reaches them and passed down to the helpers that use them: Metal has
 threadgroup variables only in a kernel's own scope); the dynamic block is a
 `threadgroup uchar* [[threadgroup(0)]]` parameter with its byte count at
-`[[buffer(1)]]`. `kernelBarrier()` is
+`[[buffer(1)]]` (the host sets the block's size with
+`setThreadgroupMemoryLength` and the 4-byte count with `setBytes`).
+`kernelBarrier()` is
 `threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)`,
 `kernelFence()` a device-scope fence; the atomic adds are
 `atomic_fetch_add_explicit(..., memory_order_relaxed)` on `device` or

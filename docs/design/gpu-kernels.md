@@ -241,7 +241,8 @@ Scalar and subgroup kernels on Vulkan are unaffected.
 1. The source form: A (`@kernel` annotation, recommended), B (`kernel fun` keyword), or C (`$kernel` subparser).
 2. Bounds checks in kernels on by default, with a status word, as above. Yes or no.
 3. f16 and bf16 as language-wide scalar types, decided separately.
-4. Metal: (b) our own MSL emitter, or (a) MoltenVK first. **Decided: (b).**
+4. Metal: (b) our own MSL emitter, or (a) MoltenVK first. **Decided by André:
+   (b), our own MSL emitter.**
    `kernelMsl()` returns the MSL source of the program's kernels, written by
    the compiler's own emitter from the same lowered IR as the PTX (a shared
    front, then a structurizer and the Metal text): no Xcode toolchain at
