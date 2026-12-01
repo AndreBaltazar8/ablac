@@ -149,7 +149,7 @@ grep '^// abla-kernel' "$out/msl-abi.ptx" > "$out/msl-abi.ptx.lines"
 grep '^// abla-kernel' "$out/msl-abi.metal" > "$out/msl-abi.metal.lines"
 diff "$out/msl-abi.ptx.lines" "$out/msl-abi.metal.lines" > /dev/null ||
     fail "msl-abi: kernelMsl()'s manifest lines differ from kernelPtx()'s"
-for refused in f64:f64 name:name mma:mma-sync; do
+for refused in f64:f64 name:name mma:mma-sync bf16fma:bf16x2-fma; do
     IFS=: read -r name feature <<< "$refused"
     status=0
     "$compiler" build "$cases/refused-msl-$name.ab" -o "$out/refused-msl-$name" --fast --no-cache \

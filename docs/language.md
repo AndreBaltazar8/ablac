@@ -3843,6 +3843,7 @@ program that calls `kernelMsl()`:
 | `kernel.metal-unsupported:f64` | an f64 value, which Metal does not have |
 | `kernel.metal-unsupported:name` | a kernel named after a C++ or Metal keyword (`device`, `kernel`, `unsigned`, ...) |
 | `kernel.metal-unsupported:mma-sync` | `kernelMmaF16`/`kernelMmaBf16`/`kernelMmaS8`: PTX's mma.sync fragment layouts, which Metal's simdgroup matrices do not share (the tiles run on both) |
+| `kernel.metal-unsupported:bf16x2-fma` | `kernelBf16x2Fma`: the Metal lowering has no bfloat16 pair fma rounded once yet (`kernelF16x2Fma` it has) |
 | `kernel.metal-unsupported:<feature>` | anything else the Metal lowering cannot express: the kernel still builds for CUDA with `kernelPtx()` |
 
 The emitted MSL can be checked on Linux, without Xcode, with the helpers in

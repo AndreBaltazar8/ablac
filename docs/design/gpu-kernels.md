@@ -263,8 +263,8 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    Helpers called with both device and threadgroup memory are specialised per
    address-space combination. Only what Metal has no place for is refused,
    with `kernel.metal-unsupported:<feature>` and its source line: f64 values,
-   the PTX-only `kernelMma*` (mma.sync fragment layouts) and irreducible
-   control flow; a program that never calls `kernelMsl()` builds its PTX
+   the PTX-only `kernelMma*` (mma.sync fragment layouts), `kernelBf16x2Fma`
+   (not lowered for Metal yet) and irreducible control flow; a program that never calls `kernelMsl()` builds its PTX
    unchanged.
 5. SIMD-group tiles (slice 2): `KernelTileF32`, `KernelTileF16` and
    `KernelTileBf16` are 8 x 8 matrices a subgroup holds together, with no
