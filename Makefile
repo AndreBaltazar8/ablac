@@ -135,6 +135,7 @@ test-serial: ablac
 	tools/test-f64-boundary.sh $(COMPILER)
 	tools/test-text-differential.sh $(COMPILER)
 	tools/test-codec-differential.sh $(COMPILER)
+	tools/test-date-differential.sh $(COMPILER)
 	tools/test-image-identity.sh $(COMPILER)
 	tools/test-libcall-coverage.sh
 	tools/test-release-check-static.sh
