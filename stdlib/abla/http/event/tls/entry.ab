@@ -159,6 +159,7 @@ class HttpsExchange(
     var blockedWrite: bool = false,
     // HTTP/1.1 (stream 0): the request body's framing (0 none, 1 Content-Length with `reqLeft` to come, 2 chunked with `reqPhase`), the response's (chunked when its length is unknown), and whether the
     // connection stays for another request. `discarding`: the response ended before the request did, the rest of the request is thrown away.
+    // `abortHeard`: the handler was already told of an abort; the exchange stays only to throw away the rest of the request, and is not aborted again.
     var h1: bool = false,
     var reqFraming: int = 0,
     var reqLeft: int = 0,
@@ -169,6 +170,7 @@ class HttpsExchange(
     var responseDone: bool = false,
     var keepAlive: bool = true,
     var discarding: bool = false,
+    var abortHeard: bool = false,
     var requestTrailers: array<HttpHeader> = [],
     var trailers: array<HttpHeader> = []
 )
@@ -877,6 +879,7 @@ private fun HttpsEventServer.h1OverLimit(id: int): void {
             this.xWrite(index, "request body too large")
             this.xEnd(index, [])
         }
+        this.exchanges[index].abortHeard = true
         handler.onAbort(this.exchanges[index].exchange, "the request body passed the route's limit")
         this.flush(slot)
     } else {
@@ -887,14 +890,14 @@ private fun HttpsEventServer.h1OverLimit(id: int): void {
     return
 }
 
-// The connection ended: every exchange of the slot hears of it.
+// The connection ended: every exchange of the slot hears of it, once (one told already, past its body limit, is only taken).
 private fun HttpsEventServer.abortExchanges(slot: int, reason: string): void {
     var index = 0
     while (index < this.exchanges.size) {
         if (this.exchanges[index].slot == slot) {
             val handler = this.streamRoutes[this.exchanges[index].route].handler
             val taken = this.exchanges.takeAt(index)
-            handler.onAbort(taken.exchange, reason)
+            if (!taken.abortHeard) handler.onAbort(taken.exchange, reason)
         } else index = index + 1
     }
     return

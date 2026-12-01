@@ -3,7 +3,8 @@
 # the plain server (tests/cases/http-event/drip.ab) and the HTTPS server, here without TLS (drip-https.ab); and the request, head and response deadlines
 # (deadlines.ab, deadlines-https.ab); and the server-wide budget of buffered request bytes, HTTP/1 and HTTP/2 (budget.ab); and the request line of a streaming
 # route's head (stream-line.ab); and a graceful shutdown (SIGTERM) ending run() (shutdown.ab); and a pass looking at the timeouts of the connections it
-# served, not of every open one (pass-cost.ab).
+# served, not of every open one (pass-cost.ab); and one onAbort for a streaming exchange whose body passes the route's limit, when the client then
+# closes or sends the rest (stream-abort.ab).
 # Usage: tools/test-http-event-drip.sh [compiler]
 set -euo pipefail
 compiler=${1:-build/ablac}
@@ -13,7 +14,7 @@ cd "$root"
 out=build/http-event-drip
 rm -rf "$out"
 mkdir -p "$out"
-for case in "drip:http-event drip ok" "drip-https:http-event-tls drip ok" "deadlines:http-event deadlines ok" "deadlines-https:http-event-tls deadlines ok" "budget:http-event budget ok" "stream-line:http-event stream-line ok" "shutdown:http-event shutdown ok" "pass-cost:http-event pass-cost ok"; do
+for case in "drip:http-event drip ok" "drip-https:http-event-tls drip ok" "deadlines:http-event deadlines ok" "deadlines-https:http-event-tls deadlines ok" "budget:http-event budget ok" "stream-line:http-event stream-line ok" "shutdown:http-event shutdown ok" "pass-cost:http-event pass-cost ok" "stream-abort:http-event stream-abort ok"; do
     name=${case%%:*} expected=${case#*:}
     "$compiler" build "tests/cases/http-event/$name.ab" -o "$out/$name" --no-cache
     # A shutdown that is never seen leaves run() running: 30 s, not the runner's default 600, says so.

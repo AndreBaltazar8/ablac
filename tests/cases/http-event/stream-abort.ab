@@ -1,0 +1,86 @@
+// The handler of a streaming route of the HTTPS event server (abla/http/event/tls, here without TLS) hears onAbort once for an exchange whose
+// HTTP/1.1 request body passes the route's limit before anything was answered: the server answers 413, throws away the rest of the body, and
+// closes the connection after. A Content-Length past the limit is refused from the head, before the handler hears of the request, so these
+// requests are chunked:
+//   - the client stops after the 413 and closes: the connection ends with the exchange still throwing away its body, and its handler must not
+//     hear onAbort a second time ("the connection closed");
+//   - the client sends the rest of the body: the exchange ends when the body does, still with one onAbort.
+// One program, server and client in one thread over loopback. Prints "http-event stream-abort ok".
+import "abla/io"
+import "abla/text"
+import "abla/net"
+import "abla/http"
+import "abla/http/event/tls"
+
+var requests = 0
+var aborts = 0
+
+class Counter : HttpStreamHandler {
+    fun onRequest(exchange: HttpStreamExchange): HttpStreamStep {
+        requests = requests + 1
+        HttpStreamStep()
+    }
+    fun onData(exchange: HttpStreamExchange, chunk: string): HttpStreamStep = HttpStreamStep()
+    fun onEnd(exchange: HttpStreamExchange, trailers: array<HttpHeader>): HttpStreamStep = HttpStreamStep()
+    fun onWritable(exchange: HttpStreamExchange): HttpStreamStep = HttpStreamStep()
+    fun onAbort(exchange: HttpStreamExchange, reason: string): void {
+        aborts = aborts + 1
+        return
+    }
+}
+
+fun answer(request: HttpRequest): HttpResponse = HttpResponse(200, [HttpHeader("Content-Type", "text/plain")], "plain\n")
+
+// A chunk of 32 bytes: twice the route's limit of 16.
+val HEAD = "POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+val PAST = "20\r\nabcdefghijklmnopqrstuvwxyz012345\r\n"
+
+class Outcome(val status: string, val requests: int, val aborts: int)
+
+// Sends `first`, reads for a while, then sends `rest` (if any) and reads again, or closes at once when `rest` is empty; the server then has
+// more passes to notice the end of the connection.
+fun exchange(first: string, rest: string): Outcome {
+    requests = 0
+    aborts = 0
+    val router = httpRouter()
+    router.get("/", answer)
+    val server = httpsEventServer(router, ipv4Loopback(0), null)
+    server.streamRoute("POST", "/up", Counter(), maximumStreamBodyBytes = 16)
+    var client = tcpConnectIpv4("127.0.0.1", server.listener.localPort(), 2000)
+    client.setNonblocking()
+    client.write(first)
+    var answer = ""
+    for (k in 0 until 30) {
+        server.step(10)
+        answer = answer + client.readCompact(4096)
+    }
+    if (rest.size > 0) {
+        client.write(rest)
+        for (k in 0 until 30) {
+            server.step(10)
+            answer = answer + client.readCompact(4096)
+        }
+    }
+    client.close()
+    for (k in 0 until 30) server.step(10)
+    val lineEnd = answer.indexOf("\r\n")
+    Outcome(if (lineEnd > 0) answer.slice(0, lineEnd) else "(nothing)", requests, aborts)
+}
+
+var failures = 0
+
+fun expect(label: string, first: string, rest: string): void {
+    val o = exchange(first, rest)
+    if (!o.status.startsWith("HTTP/1.1 413") || o.requests != 1 || o.aborts != 1) {
+        failures = failures + 1
+        println("FAIL $label: ${o.status}, ${o.requests} request(s), ${o.aborts} onAbort call(s) (wanted 413, 1, 1)")
+    }
+    return
+}
+
+fun main: int {
+    expect("past the limit, then the client closes", HEAD + PAST, "")
+    expect("past the limit, then the rest of the body", HEAD + PAST, PAST + "0\r\n\r\n")
+    if (failures == 0) println("http-event stream-abort ok")
+    if (failures == 0) 0 else 1
+}
