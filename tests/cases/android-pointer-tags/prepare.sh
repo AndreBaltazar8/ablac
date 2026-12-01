@@ -6,13 +6,23 @@
 # bionic, real TLS interoperability or an Android device.
 # Usage: prepare.sh ROOT SYSROOT OUTPUT
 set -euo pipefail
+# setup_failed labels these, with status 2; its fixed text prints no case line (a path in it is printed as given): SYSROOT
+# not a directory; its bignum/core.ab not a file; either RSA marker not exactly one whole line; its host.ab not a file;
+# main.ab without exactly one line holding "@HOST_PLATFORM@", the double quotes included; OUTPUT not under ROOT; the
+# generated start file, tagged-base.s, without exactly one whole line calling simd_checks. Errors from other commands
+# (mkdir, cp, cat, awk, grep, sed, rm, tagged.awk's own), a missing argument and a bad ROOT are not labelled; nor is a
+# build driver's input, release-build.ab.in or fast-build.ab.in beside this script, that cat can't read. If setup_failed
+# can't write its message, the script ends with status 1.
+setup_failed() { echo "tagged pointers: setup failed: $1" >&2; exit 2; }
 root=$(cd "$1" && pwd)
+[[ -d $2 ]] || setup_failed "no library root at $2"
 sysroot=$(cd "$2" && pwd)
 mkdir -p "$3"
 out=$(cd "$3" && pwd)
 here=$root/tests/cases/android-pointer-tags
 printf 'compileCapabilities = ["filesystem.write"]\n' > "$out/abla.toml"
 # The raw bignum engine of the sysroot's library (a file of its own that no program can import by name) as a module beside the fixture.
+[[ -f $sysroot/stdlib/abla/crypto/bignum/core.ab ]] || setup_failed "no $sysroot/stdlib/abla/crypto/bignum/core.ab"
 cp "$sysroot/stdlib/abla/crypto/bignum/core.ab" "$out/bignum-core.ab"
 
 # The RSA secret bignum primitives of the sysroot's library, between their markers.
@@ -20,11 +30,11 @@ source=$sysroot/stdlib/abla/crypto/rsa/entry.ab
 begin='// BEGIN RSA SECRET BIGNUM PRIMITIVES'
 end='// END RSA SECRET BIGNUM PRIMITIVES'
 [[ $(grep -cxF "$begin" "$source") == 1 && $(grep -cxF "$end" "$source") == 1 ]] ||
-    { echo "prepare.sh: the RSA primitive markers must each occur once in $source" >&2; exit 1; }
+    setup_failed "each RSA primitive marker must be exactly one line of $source"
 host=$sysroot/stdlib/abla/runtime/platform/host.ab
-[[ -f $host ]] || { echo "prepare.sh: no $host" >&2; exit 1; }
+[[ -f $host ]] || setup_failed "no $host"
 [[ $(grep -cF '"@HOST_PLATFORM@"' "$here/main.ab") == 1 ]] ||
-    { echo 'prepare.sh: main.ab must name "@HOST_PLATFORM@" once' >&2; exit 1; }
+    setup_failed 'main.ab must hold "@HOST_PLATFORM@", quotes included, on exactly one line'
 # The platform path as a string literal (backslash and quote escaped).
 escaped=${host//\\/\\\\}
 escaped=${escaped//\"/\\\"}
@@ -36,27 +46,15 @@ escaped=${escaped//\"/\\\"}
 
 # Relative to the repository root, as the driver names them.
 relative=${out#"$root"/}
-[[ $relative != "$out" ]] || { echo "prepare.sh: $out is not under $root" >&2; exit 1; }
+[[ $relative != "$out" ]] || setup_failed "$out is not under $root"
 for profile in release fast; do
-    fast=false
-    [[ $profile != fast ]] || fast=true
-    cat > "$out/$profile-build.ab" <<DRIVER
-import "abla/build"
-import "abla/compiler"
-#compilerGrant("filesystem.write")
-compile fun taggedObject(): bool {
-    val target = defineTarget("tagged-arm64", "aarch64-unknown-linux-gnu", "elf", "none", "none", false, false)
-    target && buildProgram("tagged-pointers", "fixture.ab", "$profile.o", "tagged-arm64", "object", $fast, false)
-}
-val built = #taggedObject()
-fun main: int = if (built) 0 else 1
-DRIVER
+    cat "$here/$profile-build.ab.in" > "$out/$profile-build.ab"
 done
 
 awk -v fragments="$here" -f "$here/tagged.awk" "$root/tests/cases/simd/aarch64-start.s" > "$out/tagged-base.s"
 for entry in values pages descriptor rsa bad_free bad_realloc; do
     [[ $(grep -cx '    bl simd_checks' "$out/tagged-base.s") == 1 ]] ||
-        { echo 'prepare.sh: the start file must call simd_checks once' >&2; exit 1; }
+        setup_failed 'the generated start file must call simd_checks on exactly one line'
     sed "s/^    bl simd_checks\$/    bl tagged_$entry/" "$out/tagged-base.s" > "$out/$entry-start.s"
 done
 rm -f "$out/tagged-base.s"

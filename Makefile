@@ -290,6 +290,7 @@ test-serial: ablac
 	tools/test-builder-chain.sh $(COMPILER)
 	tools/test-collection-modes.sh $(COMPILER)
 	tools/test-android-pointer-tags.sh $(COMPILER)
+	tools/test-android-pointer-tags-setup.sh $(COMPILER)
 	tools/test-arrays-dense.sh $(COMPILER)
 	tools/test-table-search-bound.sh $(COMPILER)
 	tools/test-json-limits.sh $(COMPILER)
