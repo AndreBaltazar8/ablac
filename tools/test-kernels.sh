@@ -52,6 +52,23 @@ fi
 grep -q "fma.rn.f16x2" "$out/half-fma.ptx" && grep -q "fma.rn.bf16x2" "$out/half-fma.ptx" ||
     fail "half-fma-ptx: no fma.rn.f16x2 or fma.rn.bf16x2 in the PTX: $(grep -E "fma|cvt" "$out/half-fma.ptx" | head -3)"
 
+# The f32x4 stores are one 16-byte store in the PTX (store4-ptx.ab), on any host: store4 has it beside its checked
+# per-lane stores, and store4Aligned is that store alone. The GPU's floats4 case compares values, which four scalar
+# stores also get right.
+"$compiler" build "$cases/store4-ptx.ab" -o "$out/store4-ptx" --fast --no-cache > "$out/store4-ptx.log" 2>&1 ||
+    fail "store4-ptx did not build: $(head -4 "$out/store4-ptx.log")"
+"$out/store4-ptx" > "$out/store4.ptx" 2> "$out/store4-ptx.err" || fail "store4-ptx: $(cat "$out/store4-ptx.err")"
+# Each kernel's own lines: from its .entry to the next one.
+awk '/\.entry store4Ptx/{on=1} /\.entry store4AlignedPtx/{on=0} on' "$out/store4.ptx" > "$out/store4-checked.ptx"
+awk '/\.entry store4AlignedPtx/{on=1} /\.entry store4Ptx/{on=0} on' "$out/store4.ptx" > "$out/store4-aligned.ptx"
+grep -E 'st(\.global)?\.v4\.(f32|b32)' "$out/store4-checked.ptx" > /dev/null ||
+    fail "store4-ptx: store4 has no 16-byte store: $(grep -E 'st(\.global)?\.' "$out/store4-checked.ptx" | head -3)"
+grep -E 'st(\.global)?\.v4\.(f32|b32)' "$out/store4-aligned.ptx" > /dev/null ||
+    fail "store4-ptx: store4Aligned has no 16-byte store: $(grep -E 'st(\.global)?\.' "$out/store4-aligned.ptx" | head -3)"
+if grep -E 'st(\.global)?\.(f32|b32)' "$out/store4-aligned.ptx" > /dev/null; then
+    fail "store4-ptx: store4Aligned stores lane by lane: $(grep -E 'st(\.global)?\.(f32|b32)' "$out/store4-aligned.ptx" | head -3)"
+fi
+
 # Decimal f64 literals keep their value in the PTX (literal-ptx.ab), on any host: the lowering once read every one as 0.
 "$compiler" build "$cases/literal-ptx.ab" -o "$out/literal-ptx" --fast --no-cache > "$out/literal-ptx.log" 2>&1 ||
     fail "literal-ptx did not build: $(head -4 "$out/literal-ptx.log")"
