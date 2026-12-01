@@ -360,6 +360,7 @@ test-serial: ablac
 	tools/test-remove-tree.sh $(COMPILER)
 	tools/test-remove-tree-race.sh $(COMPILER)
 	tools/test-fs-cloexec.sh $(COMPILER)
+	tools/test-fs-lock-link.sh $(COMPILER)
 	tools/test-fs-atomic-threads.sh $(COMPILER)
 	tools/test-compile-time-floats.sh $(COMPILER)
 	tools/test-eval-parity.sh $(COMPILER)
