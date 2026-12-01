@@ -374,6 +374,7 @@ test-serial: ablac
 	tools/test-format-edges.sh $(COMPILER)
 	tools/test-http-framing.sh $(COMPILER)
 	tools/test-http-blocking-read.sh $(COMPILER)
+	tools/test-http-decimal-length.sh $(COMPILER)
 	tools/test-percent-base64.sh $(COMPILER)
 	tools/test-yaml-edges.sh $(COMPILER)
 	tools/test-date-edges.sh $(COMPILER)
