@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # abla/dns's resolvers against a mock name server in a forked child and
 # written resolv.conf/hosts files (tests/cases/modules/dns-async.ab: literals,
-# A and AAAA, the resend, stray and spoofed replies, NXDOMAIN, timeouts,
+# A and AAAA, the resend, stray and spoofed replies, NXDOMAIN, a truncated (TC) reply, timeouts,
 # cancel, an outside poll loop, search domains/ndots, the hosts file, the
 # blocking resolver and HttpAsyncClient on top), then the HttpAsyncClient
 # conformance case, which resolves through the same resolver.

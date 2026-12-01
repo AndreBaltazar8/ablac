@@ -24,7 +24,8 @@ import "abla/sys/linux"
 // wrongsource.test; SERVFAIL for servfail.test; no A record for v6only.test;
 // 127.0.0.1 for web.test and web.ns.svc.cluster.local; 10.2.2.2 for
 // redis.ns.svc.cluster.local, 10.3.3.3 for api.svc.cluster.local; nothing
-// for a name starting with "silent"; NXDOMAIN for any other name.
+// for a name starting with "silent"; a reply with TC set (and one address)
+// for truncated.test; NXDOMAIN for any other name.
 
 fun mockQuestion(var output: ByteBuffer, name: string, recordType: int): void {
     output.appendText(dnsEncodeName(name))
@@ -56,6 +57,17 @@ fun mockReply(
         dnsAppendU16(output, 30) // TTL 30 seconds
         dnsAppendU16(output, data.size)
         for (byte in data) output.appendByteValue(byte)
+    }
+    output.toText()
+}
+
+// `reply` with the TC bit set: the answer did not fit a datagram.
+fun mockTruncated(reply: string): string {
+    val output = byteBuffer()
+    var index = 0
+    for (byte in reply) {
+        output.appendByteValue(if (index == 2) byte | 2 else byte)
+        index = index + 1
     }
     output.toText()
 }
@@ -93,6 +105,8 @@ fun mockServe(socket: UdpSocket, other: UdpSocket): int {
             } else if (name == "wrongsource.test") {
                 other.sendTo(mockReply(id, name, kind, 3, none), request.source)
                 reply = mockReply(id, name, kind, 0, [10, 6, 6, 6])
+            } else if (name == "truncated.test") {
+                reply = mockTruncated(mockReply(id, name, kind, 0, [10, 7, 7, 7]))
             } else if (name == "servfail.test") {
                 reply = mockReply(id, name, kind, 2, none)
             } else if (name == "v6only.test") {
@@ -364,6 +378,10 @@ trusted fun programMain(): int {
     val nx = resolveOne(dns, "nx.test", 1)
     expect(tally, "NXDOMAIN fails fast", nx != null && nx.error == "dns name not found" &&
         nx.resolution.nameNotFound && nx.resolution.errorCode == 2)
+    // A truncated reply (TC) fails the query: this resolver has no TCP to ask again, and part of an answer is not taken for all of it.
+    val truncated = resolveOne(dns, "truncated.test", 1)
+    expect(tally, "TC fails the query", truncated != null && truncated.error == "dns answer truncated" &&
+        truncated.resolution.addresses.size == 0)
     val nodata = resolveOne(dns, "v6only.test", 1)
     expect(tally, "no records", nodata != null && nodata.succeeded() &&
         nodata.resolution.addresses.size == 0)
