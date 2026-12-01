@@ -452,6 +452,165 @@ private fun x509AlgorithmParameters(der: string, item: DerItem): string {
     "x" + der.slice(oid.end, item.end)
 }
 
+/** otherName ::= SEQUENCE { type-id OBJECT IDENTIFIER, value [0] EXPLICIT ANY }, at `item` (the [0] of the GeneralName, its content). */
+private fun x509ValidOtherName(der: string, item: DerItem): bool {
+    val oid = derItem(der, item.start, item.end)
+    if (!oid.ok || oid.tag != DER_OID || x509OidText(der, oid) == "") return false
+    val wrapped = derItem(der, oid.end, item.end)
+    if (!wrapped.ok || wrapped.tag != 160 || wrapped.end != item.end) return false
+    val inner = derItem(der, wrapped.start, wrapped.end)
+    inner.ok && inner.end == wrapped.end && x509ValidAny(der, inner, 0)
+}
+
+/** EDIPartyName ::= SEQUENCE { nameAssigner [0] DirectoryString OPTIONAL, partyName [1] DirectoryString }, at `item` (the [5] of the GeneralName). */
+private fun x509ValidEdiParty(der: string, item: DerItem): bool {
+    var at = item.start
+    var seenParty = false
+    var last = -1
+    while (at < item.end) {
+        val part = derItem(der, at, item.end)
+        if (!part.ok || (part.tag != 160 && part.tag != 161) || part.tag <= last) return false
+        last = part.tag
+        val text = derItem(der, part.start, part.end)
+        if (!text.ok || text.end != part.end || !(x509IsTextTag(text.tag) || text.tag == 28 || text.tag == 30) || !x509ValidAny(der, text, 0)) return false
+        if (part.tag == 161) seenParty = true
+        at = part.end
+    }
+    seenParty
+}
+
+/** AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] OCTET STRING OPTIONAL, authorityCertIssuer [1] GeneralNames OPTIONAL,
+ *  authorityCertSerialNumber [2] INTEGER OPTIONAL }, each at most once and in this order. */
+private fun x509ValidAuthorityKeyId(der: string, body: DerItem): bool {
+    var at = body.start
+    var last = -1
+    while (at < body.end) {
+        val part = derItem(der, at, body.end)
+        val number = part.tag & 31
+        if (!part.ok || number <= last) return false
+        last = number
+        if (part.tag == 161) {
+            if (part.start == part.end) return false
+            var o = part.start
+            while (o < part.end) {
+                val name = x509ParseGeneralName(der, o, part.end, false)
+                if (!name.ok) return false
+                o = name.end
+            }
+        } else if (part.tag == 130) {
+            if (!x509ValidAny(der, DerItem(DER_INTEGER, part.start, part.end, true), 0)) return false
+        } else if (part.tag != 128) return false
+        at = part.end
+    }
+    true
+}
+
+/** GeneralNames at `begin` to `end`: at least one GeneralName, nothing after the last. */
+private fun x509ValidGeneralNames(der: string, begin: int, end: int): bool {
+    if (begin >= end) return false
+    var at = begin
+    while (at < end) {
+        val name = x509ParseGeneralName(der, at, end, false)
+        if (!name.ok) return false
+        at = name.end
+    }
+    true
+}
+
+/** A SEQUENCE at `body` of one or more elements that each satisfy `kind`: 1 AccessDescription, 2 PolicyInformation, 3 DistributionPoint, 4 GeneralName. */
+private fun x509ValidSequenceOf(der: string, body: DerItem, kind: int): bool {
+    if (!body.ok || body.tag != DER_SEQUENCE || body.start == body.end) return false
+    var at = body.start
+    while (at < body.end) {
+        if (kind == 4) {
+            val name = x509ParseGeneralName(der, at, body.end, false)
+            if (!name.ok) return false
+            at = name.end
+            continue
+        }
+        val element = derItem(der, at, body.end)
+        if (!element.ok || element.tag != DER_SEQUENCE) return false
+        if (kind == 1 && !x509ValidAccessDescription(der, element)) return false
+        if (kind == 2 && !x509ValidPolicyInformation(der, element)) return false
+        if (kind == 3 && !x509ValidDistributionPoint(der, element)) return false
+        at = element.end
+    }
+    true
+}
+
+/** AccessDescription ::= SEQUENCE { accessMethod OBJECT IDENTIFIER, accessLocation GeneralName } (the item is the SEQUENCE). */
+private fun x509ValidAccessDescription(der: string, item: DerItem): bool {
+    val method = derItem(der, item.start, item.end)
+    if (!method.ok || method.tag != DER_OID || x509OidText(der, method) == "") return false
+    val location = x509ParseGeneralName(der, method.end, item.end, false)
+    location.ok && location.end == item.end
+}
+
+/** PolicyInformation ::= SEQUENCE { policyIdentifier OID, policyQualifiers SEQUENCE SIZE (1..MAX) OF PolicyQualifierInfo OPTIONAL }. */
+private fun x509ValidPolicyInformation(der: string, item: DerItem): bool {
+    val policy = derItem(der, item.start, item.end)
+    if (!policy.ok || policy.tag != DER_OID || x509OidText(der, policy) == "") return false
+    if (policy.end == item.end) return true
+    val qualifiers = derItem(der, policy.end, item.end)
+    if (!qualifiers.ok || qualifiers.tag != DER_SEQUENCE || qualifiers.end != item.end || qualifiers.start == qualifiers.end) return false
+    var at = qualifiers.start
+    while (at < qualifiers.end) {
+        val qualifier = derItem(der, at, qualifiers.end)
+        if (!qualifier.ok || qualifier.tag != DER_SEQUENCE) return false
+        val id = derItem(der, qualifier.start, qualifier.end)
+        if (!id.ok || id.tag != DER_OID || x509OidText(der, id) == "") return false
+        if (id.end != qualifier.end) {
+            val value = derItem(der, id.end, qualifier.end)
+            if (!value.ok || value.end != qualifier.end || !x509ValidAny(der, value, 0)) return false
+        }
+        at = qualifier.end
+    }
+    true
+}
+
+/** DistributionPoint ::= SEQUENCE { distributionPoint [0] DistributionPointName OPTIONAL, reasons [1] BIT STRING OPTIONAL, cRLIssuer [2] GeneralNames OPTIONAL }. */
+private fun x509ValidDistributionPoint(der: string, item: DerItem): bool {
+    var at = item.start
+    var last = -1
+    while (at < item.end) {
+        val part = derItem(der, at, item.end)
+        val number = part.tag & 31
+        if (!part.ok || number <= last) return false
+        last = number
+        if (part.tag == 160) {
+            val name = derItem(der, part.start, part.end)
+            if (!name.ok || name.end != part.end) return false
+            if (name.tag == 160) {
+                if (!x509ValidGeneralNames(der, name.start, name.end)) return false
+            } else if (name.tag == 161) {
+                if (name.start == name.end || !x509ValidAny(der, DerItem(49, name.start, name.end, true), 0)) return false
+            } else return false
+        } else if (part.tag == 129) {
+            if (!x509ValidAny(der, DerItem(DER_BIT_STRING, part.start, part.end, true), 0)) return false
+        } else if (part.tag == 162) {
+            if (!x509ValidGeneralNames(der, part.start, part.end)) return false
+        } else return false
+        at = part.end
+    }
+    true
+}
+
+/** PolicyConstraints ::= SEQUENCE { requireExplicitPolicy [0] INTEGER OPTIONAL, inhibitPolicyMapping [1] INTEGER OPTIONAL }. */
+private fun x509ValidPolicyConstraints(der: string, body: DerItem): bool {
+    if (!body.ok || body.tag != DER_SEQUENCE) return false
+    var at = body.start
+    var last = -1
+    while (at < body.end) {
+        val part = derItem(der, at, body.end)
+        val number = part.tag & 31
+        if (!part.ok || (part.tag != 128 && part.tag != 129) || number <= last) return false
+        last = number
+        if (!x509ValidAny(der, DerItem(DER_INTEGER, part.start, part.end, true), 0) || int(der[part.start]) >= 128) return false
+        at = part.end
+    }
+    true
+}
+
 /** A GeneralName at `at` (to `limit`), or a failure. */
 private class X509GeneralResult(val name: X509GeneralName, val end: int, val ok: bool)
 
@@ -465,6 +624,11 @@ private fun x509ParseGeneralName(der: string, at: int, limit: int, constraint: b
     val known = item.tag == 160 || item.tag == 129 || item.tag == 130 || item.tag == 163 || item.tag == 164 || item.tag == 165 ||
         item.tag == 134 || item.tag == 135 || item.tag == 136
     if (!known) return none
+    // The choices that carry structure are decoded too (a decoder of GeneralNames does).
+    if (item.tag == 160 && !x509ValidOtherName(der, item)) return none
+    if (item.tag == 136 && x509OidText(der, DerItem(DER_OID, item.start, item.end, true)) == "") return none
+    if (item.tag == 163 && !x509ValidAny(der, item, 0)) return none
+    if (item.tag == 165 && !x509ValidEdiParty(der, item)) return none
     if (item.tag == 130 || item.tag == 129 || item.tag == 134) {
         // dNSName, rfc822Name, URI: IA5String, ASCII with no control characters.
         for (i in 0 until content.size) {
@@ -710,7 +874,7 @@ fun x509ParseDer(der: string): X509Certificate {
                 if (!body.ok || body.tag != DER_OCTET_STRING || body.end != valueItem.end) return x509Failed("bad subjectKeyIdentifier")
                 subjectKeyId = der.slice(body.start, body.end)
             } else if (oid == "2.5.29.35") {
-                if (!body.ok || body.tag != DER_SEQUENCE || body.end != valueItem.end) return x509Failed("bad authorityKeyIdentifier")
+                if (!body.ok || body.tag != DER_SEQUENCE || body.end != valueItem.end || !x509ValidAuthorityKeyId(der, body)) return x509Failed("bad authorityKeyIdentifier")
                 val id = derItem(der, body.start, body.end)
                 if (id.ok && id.tag == 128) authorityKeyId = der.slice(id.start, id.end)
             } else if (oid == "1.3.6.1.5.5.7.1.24") {
@@ -723,6 +887,20 @@ fun x509ParseDer(der: string): X509Certificate {
                     if (x509SmallInteger(der, number) == 5) mustStaple = true
                     feature = number.end
                 }
+            } else if (oid == "1.3.6.1.5.5.7.1.1" || oid == "1.3.6.1.5.5.7.1.11") {
+                if (!x509ValidSequenceOf(der, body, 1) || body.end != valueItem.end) return x509Failed("bad authorityInfoAccess")
+            } else if (oid == "2.5.29.31" || oid == "2.5.29.46") {
+                if (!x509ValidSequenceOf(der, body, 3) || body.end != valueItem.end) return x509Failed("bad crlDistributionPoints")
+            } else if (oid == "2.5.29.32") {
+                if (!x509ValidSequenceOf(der, body, 2) || body.end != valueItem.end) return x509Failed("bad certificatePolicies")
+            } else if (oid == "2.5.29.18") {
+                if (!x509ValidSequenceOf(der, body, 4) || body.end != valueItem.end) return x509Failed("bad issuerAltName")
+            } else if (oid == "2.5.29.36") {
+                if (!x509ValidPolicyConstraints(der, body) || body.end != valueItem.end) return x509Failed("bad policyConstraints")
+            } else if (oid == "2.5.29.54") {
+                if (!body.ok || body.tag != DER_INTEGER || body.end != valueItem.end || !x509ValidAny(der, body, 0) || int(der[body.start]) >= 128) return x509Failed("bad inhibitAnyPolicy")
+            } else if (oid == "2.16.840.1.113730.1.1") {
+                if (!body.ok || body.tag != DER_BIT_STRING || body.end != valueItem.end || !x509ValidAny(der, body, 0)) return x509Failed("bad nsCertType")
             } else if (critical && !x509KnownIgnorable(oid) && unknownCritical == "") {
                 unknownCritical = oid
             }
