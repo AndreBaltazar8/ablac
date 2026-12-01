@@ -178,7 +178,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$o
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$out/chain-leaf.key" -out "$out/chain-leaf.csr" -subj /CN=chain-leaf 2> /dev/null
 openssl x509 -req -in "$out/chain-leaf.csr" -CA "$out/chain-ca.pem" -CAkey "$out/chain-ca.key" -CAcreateserial -out "$out/chain-leaf.pem" -days 2 2> /dev/null
 openssl pkcs12 -export -inkey "$out/chain-leaf.key" -in "$out/chain-leaf.pem" -certfile "$out/chain-ca.pem" -out "$out/chain.p12" -passout pass:secret 2> /dev/null
-result=$("$root/tools/run-limited.sh" "$out/identity" "$out") || { echo "tls-pure identity: $result" >&2; exit 1; }
+result=$("$root/tools/run-limited.sh" "$out/identity" "$out" "$root/tests/vectors/crypto") || { echo "tls-pure identity: $result" >&2; exit 1; }
 [[ $result == 'tls-pure identity ok' ]] || { echo "tls-pure identity: $result" >&2; exit 1; }
 echo "$result"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$out/client-rsa.key" 2> /dev/null

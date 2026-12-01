@@ -172,7 +172,7 @@ for (let i = 0; i < cases.length; i++) {
   const c = cases[i]; const ours = oursLines[i]; if (ours === "CRASH") continue; const o = opensslView(c.pfx);
   if (o.timeout) { tally.oracleTimeouts++; continue; }
   const takes = ours.startsWith("OK ");
-  // A certificate in a bag whose bytes are not an X.509 certificate: the reader (abla/crypto/pbe, below abla/crypto/x509) hands the certificates over as DER; the TLS identity loader parses them and leaves out the ones that do not parse.
+  // A certificate in a bag whose bytes are not an X.509 certificate: the reader (abla/crypto/pbe, below abla/crypto/x509) hands the certificates over as DER; the TLS identity loader parses them and refuses the container if one does not parse.
   if (takes && !o.ok && o.certificateOnly) { tally.certificatesNotParsed = (tally.certificatesNotParsed ?? 0) + 1; continue; }
   if (takes && !o.ok) { tally.oursOpensOnly++; findings.push(`FINDING [accepted] ours opens ${c.kind || "?"}, OpenSSL refuses (${o.err}): ${c.pfx.toString("hex")}`); continue; }
   if (takes && o.ok) { const theirs = o.certs.join(","); const mine = ours.split(" ")[2] ?? ""; if (mine !== theirs && !(o.keys !== 1)) { tally.certDiffs++; findings.push(`FINDING [certs] ${c.kind}: ours ${mine.slice(0, 80)} OpenSSL ${theirs.slice(0, 80)}: ${c.pfx.toString("hex")}`); } else tally.bothOpen++; continue; }
