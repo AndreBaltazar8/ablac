@@ -170,7 +170,11 @@ entry = "src/abla-mvc.ab"
 ```
 
 The entry is a library module and does not need `main`. Relative imports stay
-inside the materialized package. Provider imports in dependency entries are
+inside the materialized package: a dependency's module (its entry included) that
+an absolute or `../` path, or a symbolic link, leads out of the package is not
+read, by a build or by `package update` (`E_PACKAGE_IMPORT_OUTSIDE`), so a file
+elsewhere on the machine is never taken for the dependency's source or providers.
+Provider imports in dependency entries are
 discovered transitively; incompatible duplicate names and cycles are rejected.
 
 A package's modules are [strict](language.md#strict-imports) unless it says

@@ -131,8 +131,25 @@ class BootstrapPackageProviderCollector(
     var errors: int,
     var diagnostic: string,
     val overlayPath: string = "",
-    val overlaySource: string = ""
+    val overlaySource: string = "",
+    // The directory of the dependency whose modules are read ("" for the root project's): see leavesPackage.
+    val packageRoot: string = ""
 ) {
+    // Whether `modulePath` is a file the dependency at packageRoot may have read as one of its modules: the build's rule
+    // (bootstrapResolveImport) for a module of a dependency copy, applied to the pass that finds its import providers, which
+    // reads the same modules from the cache checkout (package update) or the prepared copy (a build's lock check) first.
+    // Its own files, by text and by real path through any link, and the standard library; nothing else of the machine.
+    // "" when it may, else why not, in the words of the build's own refusal.
+    fun leavesPackage(modulePath: string): string {
+        if (this.packageRoot == "") return ""
+        val path = bootstrapBuildCallAbsolute(modulePath)
+        if (bootstrapPathUnder(bootstrapBuildCallAbsolute(bootstrapStandardLibraryRoot()), path)) return ""
+        val root = bootstrapBuildCallAbsolute(this.packageRoot)
+        if (bootstrapPackageImportLeavesCopy(root, path)) return "an import out of its package"
+        if (bootstrapPackageLinkLeavesRoot(root, path)) return "a symbolic link out of its package"
+        ""
+    }
+
     fun contains(path: string): bool {
         var found = false
         var index = 0
@@ -144,7 +161,14 @@ class BootstrapPackageProviderCollector(
     }
 
     fun collect(modulePath: string): void {
-        if (!this.contains(modulePath)) {
+        val outside = if (this.contains(modulePath)) "" else this.leavesPackage(modulePath)
+        if (outside != "") {
+            // Not read: a file of the machine is not the dependency's source, and its providers are not the dependency's.
+            this.paths.append(modulePath)
+            this.errors = this.errors + 1
+            this.diagnostic =
+                "${this.diagnostic}error[E_PACKAGE_IMPORT_OUTSIDE]: $modulePath ($outside): a dependency's module imports only its own files, other packages by name and the standard library (package ${this.packageRoot})\n"
+        } else if (!this.contains(modulePath)) {
             this.paths.append(modulePath)
             val source = if (modulePath == this.overlayPath) this.overlaySource
                 else Path(modulePath).readText()
@@ -193,9 +217,10 @@ fun bootstrapPackageDiscoverImportProviders(
     resolve: bool = false,
     resolveEffects: int = 0,
     overlayPath: string = "",
-    overlaySource: string = ""
+    overlaySource: string = "",
+    packageRoot: string = ""
 ): BootstrapPackageDependencies {
-    val collector = BootstrapPackageProviderCollector([], [], [], 0, "", overlayPath, overlaySource)
+    val collector = BootstrapPackageProviderCollector([], [], [], 0, "", overlayPath, overlaySource, packageRoot)
     collector.collect(entry)
     val dependencies: array<BootstrapPackageDependency> = []
     var index = 0
@@ -1086,6 +1111,13 @@ fun bootstrapPackagePublishEntry(temporary: string, root: string, package: Boots
 fun bootstrapPackageImportThroughEscapingLink(path: string): bool {
     val root = bootstrapPackageCopyRootOf(path)
     if (root == "") return false
+    bootstrapPackageLinkLeavesRoot(root, path)
+}
+
+/** Whether `path`, under the package directory `root` by its text, leaves it through a symbolic link: the check of
+ *  bootstrapPackageImportThroughEscapingLink for a root given by the caller (a dependency's cache checkout, which is no copy). */
+fun bootstrapPackageLinkLeavesRoot(root: string, path: string): bool {
+    if (path.size <= root.size || !path.startsWith(root) || path[root.size] != 47) return false
     val relative = path.slice(root.size + 1, path.size)
     var linked = false
     var prefix = 0
@@ -1780,7 +1812,7 @@ fun bootstrapPackageResolveSubpaths(
         val found = bootstrapPackageFindSubpath(cacheSource, dependency.name, subpath)
         if (found.diagnostic != "") return BootstrapPackageResult(1, found.diagnostic)
         val imported = bootstrapPackageDiscoverImportProviders(
-            found.path, true, bootstrapPackageDependencyResolveEffects(cacheSource, resolveEffects)
+            found.path, true, bootstrapPackageDependencyResolveEffects(cacheSource, resolveEffects), "", "", cacheSource
         )
         if (imported.errors != 0) return BootstrapPackageResult(1, imported.diagnostic)
         for (transitive in imported.values) {
@@ -1926,7 +1958,7 @@ fun bootstrapPackageResolveOne(
             Path("$cacheRoot/digest").writeText(digest)
             val declared = bootstrapPackageManifestDependencies(manifest)
             val imported = bootstrapPackageDiscoverImportProviders(
-                "$cacheSource/$entry", true, bootstrapPackageDependencyResolveEffects(cacheSource, resolveEffects)
+                "$cacheSource/$entry", true, bootstrapPackageDependencyResolveEffects(cacheSource, resolveEffects), "", "", cacheSource
             )
             val transitive = bootstrapPackageMergeDependencies(
                 declared, imported
@@ -2081,7 +2113,7 @@ fun bootstrapPackageValidateDependencies(
                 "$source/abla.toml"
             )
             val imported = bootstrapPackageDiscoverImportProviders(
-                "$source/${package.entry}"
+                "$source/${package.entry}", false, 0, "", "", source
             )
             val nestedDependencies = bootstrapPackageMergeDependencies(
                 declared, imported
@@ -2109,7 +2141,8 @@ fun bootstrapPackageValidateDependencies(
                         for (name in stack) nestedStack.append(name)
                         nestedStack.append(dependency.name)
                         val nested = bootstrapPackageValidateDependencies(
-                            projectRoot, bootstrapPackageDiscoverImportProviders(found.path),
+                            projectRoot, bootstrapPackageDiscoverImportProviders(found.path, false, 0, "", "",
+                                "$projectRoot/.abla/packages/${dependency.name}/source"),
                             packages, visited, nestedStack, walkedSubpaths
                         )
                         status = nested.status
