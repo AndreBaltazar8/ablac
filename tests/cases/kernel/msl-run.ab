@@ -1,0 +1,591 @@
+// The MSL differential (#1233): the kernels of the msl-* golden cases (each mapping group), diverge's SIMD-group
+// operations under divergence, tilegemm.ab's tiles and a float remainder, run on inputs printed here as `// msl` lines
+// (kernel-cuda/src/mslrun.ab) with their expected results: kernelRunCpu's where the CPU backend's semantics hold for the
+// runner's launch, else a model's (threadgroups whose barriers the CPU backend runs one thread at a time, 32-lane SIMD
+// groups). The program prints kernelMsl() after them, and tools/test-kernels.sh runs that MSL on CPU threads
+// (msl-run.cpp, tools/msl/cpu/metal_stdlib) against these lines. msl-subgroup's kernels are compared with the GPU's
+// results instead (kernel-cuda/src/mslgpu.ab); the tile GEMMs with an FP64 product the runner's driver computes.
+import "msl-abi.ab" as abiCase
+import "msl-scalar.ab" as scalarCase
+import "msl-flow.ab" as flowCase
+import "msl-buffers.ab" as buffersCase
+import "msl-subgroup.ab" as subgroupCase
+import "msl-shared.ab" as sharedCase
+import "msl-atomics.ab" as atomicsCase
+import "msl-vector.ab" as vectorCase
+import "msl-narrow.ab" as narrowCase
+import "msl-half.ab" as halfCase
+import "msl-bits.ab" as bitsCase
+import "msl-array.ab" as arrayCase
+import "msl-const.ab" as constCase
+import "msl-math.ab" as mathCase
+import "msl-wrap.ab" as wrapCase
+import "../kernel-cuda/src/tilegemm.ab"
+import "../kernel-cuda/src/msldiverge.ab"
+import "../kernel-cuda/src/mslrun.ab"
+import "abla/kernel"
+import "abla/float"
+import "abla/io"
+import "abla/unsafe/memory/raw"
+
+/** x % y for f32 (C's fmod: the sign of x), and the remainder of a negated x. */
+@kernel
+fun remainders(x: KernelF32Buffer, y: KernelF32Buffer, out: KernelF32Buffer, n: int) {
+    val i = kernelGlobalId()
+    if (i < n) {
+        out.store(2 * i, x.load(i) % y.load(i))
+        out.store(2 * i + 1, -x.load(i) % y.load(i))
+    }
+}
+
+/** `count` zero words. */
+fun mslZeros(width: int, count: int): MslMemory = mslMemory(width, count) { i -> 0 }
+
+/** `count` f32 values, small multiples of 1/4 from -`range`/4 to `range`/4 picked by `seed`. */
+fun mslQuarters(seed: int, count: int, range: int): MslMemory =
+    mslFloats(count) { i -> f32FromInt(mslNoise(seed, i, 2 * range + 1) - range) * f32(0.25) }
+
+fun runAbi(): void {
+    val sx = mslInput("saxpy.x", mslQuarters(11, 100, 40))
+    val sy = mslInput("saxpy.y", mslQuarters(12, 100, 40))
+    mslPrintFloat("saxpy.a", f32(1.5))
+    mslPrintInt("saxpy.n", 100)
+    val sxView = sx.f32s()
+    val syView = sy.f32s()
+    kernelRunCpu(4, 32) { abiCase.saxpy(sxView, syView, f32(1.5), 100) }
+    mslLaunch("saxpy", 4, 1, 32, 0, 1)
+    mslResult("saxpy.y", sy)
+
+    val win = mslInput("words.input", mslMemory(4, 64) { i -> mslNoise(13, i, 1 << 30) })
+    val wout = mslInput("words.output", mslZeros(4, 64))
+    mslPrintInt("words.shift", 3)
+    val winView = win.u32s()
+    val woutView = wout.u32s()
+    kernelRunCpu(2, 32) { abiCase.words(winView, woutView, 3) }
+    mslLaunch("words", 2, 1, 32, 0, 1)
+    mslResult("words.output", wout)
+
+    val ph = mslInput("pairs.h", mslMemory(2, 64) { i -> mslNoise(14, i, 65536) })
+    val pb = mslInput("pairs.b", mslMemory(1, 60) { i -> mslNoise(15, i, 256) })
+    val po = mslInput("pairs.out", mslZeros(4, 64))
+    val phView = ph.u16s()
+    val pbView = pb.u8s()
+    val poView = po.u32s()
+    kernelRunCpu(2, 32) { abiCase.pairs(phView, pbView, poView) }
+    mslLaunch("pairs", 2, 1, 32, 0, 1)
+    mslResult("pairs.out", po)
+
+    val x0 = mslInput("pick.xs0", mslQuarters(16, 64, 40))
+    val x1 = mslInput("pick.xs1", mslQuarters(17, 60, 40))
+    val pko = mslInput("pick.out", mslZeros(4, 64))
+    mslPrintInt("pick.k", 1)
+    val x0View = x0.f32s()
+    val x1View = x1.f32s()
+    val pkoView = pko.f32s()
+    kernelRunCpu(2, 32) { abiCase.pick(KernelBuffers<KernelF32Buffer, 2>([x0View, x1View]), pkoView, 1) }
+    mslLaunch("pick", 2, 1, 32, 0, 1)
+    mslResult("pick.out", pko)
+
+    val plo = mslInput("plane.out", mslFloats(4) { i -> f32(-1.0) })
+    val ploView = plo.f32s()
+    kernelRunCpuGrid(2, 3, 32) { abiCase.plane(ploView) }
+    mslLaunch("plane", 2, 3, 32, 0, 1)
+    mslResult("plane.out", plo)
+}
+
+fun runDivide(key: string, a: int, b: int): void {
+    val out = mslInput("$key.out", mslZeros(4, 32))
+    mslPrintInt("$key.a", a)
+    mslPrintInt("$key.b", b)
+    val outView = out.u32s()
+    kernelRunCpu(1, 32) { scalarCase.divide(outView, a, b) }
+    mslLaunch(key, 1, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runShifts(key: string, v: int, k: int): void {
+    val out = mslInput("$key.out", mslZeros(4, 32))
+    mslPrintInt("$key.v", v)
+    mslPrintInt("$key.k", k)
+    val outView = out.u32s()
+    kernelRunCpu(1, 32) { scalarCase.shifts(outView, v, k) }
+    mslLaunch(key, 1, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runUnsigned(key: string, v: u32, k: int): void {
+    val out = mslInput("$key.out", mslZeros(4, 32))
+    mslPrintWord("$key.v", v)
+    mslPrintInt("$key.k", k)
+    val outView = out.u32s()
+    kernelRunCpu(1, 32) { scalarCase.unsignedOps(outView, v, k) }
+    mslLaunch(key, 1, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runLogic(key: string, a: int, b: int): void {
+    val out = mslInput("$key.out", mslZeros(4, 32))
+    mslPrintInt("$key.a", a)
+    mslPrintInt("$key.b", b)
+    val outView = out.u32s()
+    kernelRunCpu(1, 32) { scalarCase.logic(outView, a, b) }
+    mslLaunch(key, 1, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runFloats(key: string, x: f32, y: f32): void {
+    val out = mslInput("$key.out", mslZeros(4, 32))
+    mslPrintFloat("$key.x", x)
+    mslPrintFloat("$key.y", y)
+    val outView = out.f32s()
+    kernelRunCpu(1, 32) { scalarCase.floats(outView, x, y) }
+    mslLaunch(key, 1, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runConversions(key: string, v: int, x: f32): void {
+    val out = mslInput("$key.out", mslZeros(4, 32))
+    val bits = mslInput("$key.bits", mslMemory(4, 32) { i -> mslNoise(18, i, 1 << 30) })
+    mslPrintInt("$key.v", v)
+    mslPrintFloat("$key.x", x)
+    val outView = out.f32s()
+    val bitsView = bits.u32s()
+    kernelRunCpu(1, 32) { scalarCase.conversions(outView, bitsView, v, x) }
+    mslLaunch(key, 1, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runScalar(): void {
+    runDivide("divide.0", 17, 5)
+    runDivide("divide.1", -17, 5)
+    runDivide("divide.2", -9223372036854775807 - 1, -1)
+    runShifts("shifts.0", -12345, 3)
+    runShifts("shifts.1", 5, 64)
+    runShifts("shifts.2", 5, -1)
+    runUnsigned("unsignedOps.0", u32(4000000000), 7)
+    runUnsigned("unsignedOps.1", u32(99), 40)
+    runLogic("logic.0", 3, 4)
+    runLogic("logic.1", 0, -2)
+    runLogic("logic.2", -5, 7)
+    runFloats("floats.0", f32(1.5), f32(-2.25))
+    runFloats("floats.1", f32(3.0), f32(0.0))
+    runConversions("conversions.0", 123456789, f32(3000000000.0))
+    runConversions("conversions.1", -77, f32(-7.75))
+    runConversions("conversions.2", 5, f32(10000000000.0))
+}
+
+fun runNested(key: string, n: int): void {
+    val out = mslInput("$key.out", mslZeros(4, 64))
+    mslPrintInt("$key.n", n)
+    val outView = out.u32s()
+    kernelRunCpu(2, 32) { flowCase.nested(outView, n) }
+    mslLaunch(key, 2, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runLabelled(key: string, n: int): void {
+    val out = mslInput("$key.out", mslZeros(4, 64))
+    mslPrintInt("$key.n", n)
+    val outView = out.u32s()
+    kernelRunCpu(2, 32) { flowCase.labelled(outView, n) }
+    mslLaunch(key, 2, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runEarly(key: string, negative: int, n: int): void {
+    val x = mslInput("$key.x", mslFloats(30) { i -> if (i == negative) f32(-1.0) else f32FromInt(i) })
+    val out = mslInput("$key.out", mslZeros(4, 64))
+    mslPrintInt("$key.n", n)
+    val xView = x.f32s()
+    val outView = out.u32s()
+    kernelRunCpu(2, 32) { flowCase.early(xView, outView, n) }
+    mslLaunch(key, 2, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runForever(key: string, negative: int, n: int): void {
+    val x = mslInput("$key.x", mslFloats(20) { i -> if (i == negative) f32(-2.0) else f32FromInt(i + 1) })
+    val out = mslInput("$key.out", mslZeros(4, 64))
+    mslPrintInt("$key.n", n)
+    val xView = x.f32s()
+    val outView = out.u32s()
+    kernelRunCpu(2, 32) { flowCase.forever(xView, outView, n) }
+    mslLaunch(key, 2, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runDoit(key: string, n: int): void {
+    val out = mslInput("$key.out", mslZeros(4, 32))
+    mslPrintInt("$key.n", n)
+    val outView = out.u32s()
+    kernelRunCpu(1, 32) { flowCase.doit(outView, n) }
+    mslLaunch(key, 1, 1, 32, 0, 1)
+    mslResult("$key.out", out)
+}
+
+fun runFlow(): void {
+    runNested("nested.0", 7)
+    runNested("nested.1", 12)
+    runLabelled("labelled.0", 9)
+    runLabelled("labelled.1", 3)
+    runEarly("early.0", 13, 24)
+    runEarly("early.1", 40, 24)
+    runEarly("early.2", 2, 0)
+    val x = mslInput("choose.x", mslQuarters(19, 64, 8))
+    val out = mslInput("choose.out", mslZeros(4, 64))
+    mslPrintInt("choose.n", 50)
+    mslPrintFloat("choose.limit", f32(0.75))
+    val xView = x.f32s()
+    val outView = out.f32s()
+    kernelRunCpu(2, 32) { flowCase.choose(xView, outView, 50, f32(0.75)) }
+    mslLaunch("choose", 2, 1, 32, 0, 1)
+    mslResult("choose.out", out)
+    runForever("forever.0", 9, 15)
+    runForever("forever.1", 40, 12)
+    runForever("forever.2", 40, 30)
+    runDoit("doit.0", 3)
+    runDoit("doit.1", 0)
+    runDoit("doit.2", 8)
+}
+
+fun runBuffers(): void {
+    for (run in 0 until 2) {
+        val key = "gather.$run"
+        val n = if (run == 0) 20 else 30
+        val x = mslInput("$key.x", mslQuarters(20, 20, 40))
+        val out = mslInput("$key.out", mslZeros(4, 32))
+        mslPrintInt("$key.n", n)
+        val xView = x.f32s()
+        val outView = out.f32s()
+        kernelRunCpu(1, 32) { buffersCase.gather(xView, outView, n) }
+        mslLaunch(key, 1, 1, 32, 0, 1)
+        mslResult("$key.out", out)
+    }
+    val f = mslInput("sizes.f", mslZeros(4, 5))
+    val w = mslInput("sizes.w", mslZeros(4, 7))
+    val h = mslInput("sizes.h", mslZeros(2, 9))
+    val b = mslInput("sizes.b", mslZeros(1, 11))
+    val so = mslInput("sizes.out", mslZeros(4, 32))
+    val fView = f.f32s()
+    val wView = w.u32s()
+    val hView = h.u16s()
+    val bView = b.u8s()
+    val soView = so.u32s()
+    kernelRunCpu(1, 32) { buffersCase.sizes(fView, wView, hView, bView, soView) }
+    mslLaunch("sizes", 1, 1, 32, 0, 1)
+    mslResult("sizes.out", so)
+    val fo = mslInput("fill.out", mslMemory(4, 70) { i -> 7 })
+    mslPrintInt("fill.n", 60)
+    val foView = fo.u32s()
+    kernelRunCpu(3, 32) { buffersCase.fill(foView, 60) }
+    mslLaunch("fill", 3, 1, 32, 0, 1)
+    mslResult("fill.out", fo)
+    for (k in 0 until 3) {
+        val key = "pickSum.$k"
+        val x0 = mslInput("$key.xs0", mslMemory(4, 32) { i -> mslNoise(21, i, 1000) })
+        val x1 = mslInput("$key.xs1", mslMemory(4, 30) { i -> mslNoise(22, i, 1000) })
+        val x2 = mslInput("$key.xs2", mslMemory(4, 28) { i -> mslNoise(23, i, 1000) })
+        val out = mslInput("$key.out", mslZeros(4, 32))
+        mslPrintInt("$key.k", k)
+        val x0View = x0.u32s()
+        val x1View = x1.u32s()
+        val x2View = x2.u32s()
+        val outView = out.u32s()
+        kernelRunCpu(1, 32) { buffersCase.pickSum(KernelBuffers<KernelU32Buffer, 3>([x0View, x1View, x2View]), outView, k) }
+        mslLaunch(key, 1, 1, 32, 0, 1)
+        mslResult("$key.out", out)
+    }
+}
+
+/** sums, dynamic and sumGroups: the CPU backend runs groups of one thread (its barriers need them), the runner groups of
+ *  32 threads, whose results are the same: groupSum's total does not depend on the group's size (small integers: exact
+ *  in any order), dynamic's thread reads back only its own slot, and sumGroups' first threads alone work. */
+trusted fun runShared(): void {
+    val x = mslInput("sums.x", mslFloats(100) { i -> f32FromInt(mslNoise(24, i, 101) - 50) })
+    val partial = mslInput("sums.partial", mslZeros(4, 256))
+    val out = mslInput("sums.out", mslZeros(4, 2))
+    mslPrintInt("sums.n", 100)
+    val xView = x.f32s()
+    val partialView = partial.f32s()
+    val outView = out.f32s()
+    kernelRunCpu(2, 1) { sharedCase.sums(xView, partialView, outView, 100) }
+    mslLaunch("sums", 2, 1, 32, 0, 32)
+    mslResult("sums.out", out)
+
+    val dx = mslInput("dynamic.x", mslQuarters(25, 64, 400))
+    val dout = mslInput("dynamic.out", mslZeros(4, 64))
+    val dxView = dx.f32s()
+    val doutView = dout.u32s()
+    kernelRunCpuShared(64, 1, 128) { sharedCase.dynamic(dxView, doutView) }
+    mslLaunch("dynamic", 2, 1, 32, 128, 32)
+    mslResult("dynamic.out", dout)
+
+    val gp = mslInput("sumGroups.partial", mslZeros(4, 5))
+    val gc = mslInput("sumGroups.counter", mslZeros(4, 1))
+    val gt = mslInput("sumGroups.total", mslZeros(4, 1))
+    mslPrintInt("sumGroups.groups", 5)
+    val gpView = gp.u32s()
+    val gcView = gc.u32s()
+    val gtView = gt.u32s()
+    kernelRunCpu(5, 1) { sharedCase.sumGroups(gpView, gcView, gtView, 5) }
+    mslLaunch("sumGroups", 5, 1, 32, 0, 32)
+    mslResult("sumGroups.partial", gp)
+    mslResult("sumGroups.counter", gc)
+    mslResult("sumGroups.total", gt)
+}
+
+/** histogram's barriers need the runner's groups of 32 threads: the expected bins and sums are counted here (x is not
+ *  negative, so no running sum is, and bins[16] stays 0). */
+fun runAtomics(): void {
+    val n = 100
+    val values = mslInput("histogram.values", mslMemory(4, 128) { i -> mslNoise(26, i, 1000) })
+    val x = mslInput("histogram.x", mslFloats(128) { i -> f32FromInt(mslNoise(27, i, 21)) })
+    mslPrint("histogram.bins", mslZeros(4, 17))
+    mslPrint("histogram.sums", mslZeros(4, 16))
+    mslPrintInt("histogram.n", n)
+    mslLaunch("histogram", 4, 1, 32, 0, 32)
+    val counts: array<int> = []
+    val totals: array<f32> = []
+    for (t in 0 until 16) {
+        counts.append(0)
+        totals.append(f32(0.0))
+    }
+    for (i in 0 until n) {
+        val bin = values.element(i) & 15
+        counts[bin] = counts[bin] + 1
+        totals[bin] = totals[bin] + x.f32At(i)
+    }
+    mslResult("histogram.bins", mslMemory(4, 17) { t -> if (t < 16) counts[t] else 0 })
+    mslResult("histogram.sums", mslFloats(16) { t -> totals[t] })
+}
+
+fun runVector(): void {
+    for (run in 0 until 2) {
+        val key = "quads.$run"
+        val k = if (run == 0) 1 else 0
+        val x = mslInput("$key.x", mslQuarters(28, 50, 400))
+        val src = mslInput("$key.src", mslMemory(4, 50) { i -> mslNoise(29, i, 1 << 30) })
+        val dst = mslInput("$key.dst", mslZeros(4, 48))
+        val out = mslInput("$key.out", mslZeros(4, 16))
+        mslPrintInt("$key.n", 13)
+        mslPrintInt("$key.k", k)
+        val xView = x.f32s()
+        val srcView = src.u32s()
+        val dstView = dst.u32s()
+        val outView = out.f32s()
+        kernelRunCpu(1, 32) { vectorCase.quads(xView, srcView, dstView, outView, 13, k) }
+        mslLaunch(key, 1, 1, 32, 0, 1)
+        mslResult("$key.dst", dst)
+        mslResult("$key.out", out)
+    }
+    val x = mslInput("quadsAligned.x", mslQuarters(30, 48, 400))
+    val src = mslInput("quadsAligned.src", mslMemory(4, 48) { i -> mslNoise(31, i, 1 << 30) })
+    val bytes = mslInput("quadsAligned.bytes", mslMemory(1, 190) { i -> mslNoise(32, i, 256) })
+    val dst = mslInput("quadsAligned.dst", mslZeros(4, 48))
+    val out = mslInput("quadsAligned.out", mslZeros(4, 16))
+    mslPrintInt("quadsAligned.n", 14)
+    val xView = x.f32s()
+    val srcView = src.u32s()
+    val bytesView = bytes.u8s()
+    val dstView = dst.u32s()
+    val outView = out.f32s()
+    kernelRunCpu(1, 32) { vectorCase.quadsAligned(xView, srcView, bytesView, dstView, outView, 14) }
+    mslLaunch("quadsAligned", 1, 1, 32, 0, 1)
+    mslResult("quadsAligned.dst", dst)
+    mslResult("quadsAligned.out", out)
+}
+
+/** narrow reads halves[i + 1], which thread i + 1 writes: one thread per group keeps the CPU backend's order. */
+fun runNarrow(): void {
+    val bytes = mslInput("narrow.bytes", mslMemory(1, 64) { i -> mslNoise(33, i, 256) })
+    val halves = mslInput("narrow.halves", mslMemory(2, 20) { i -> mslNoise(34, i, 65536) })
+    val out = mslInput("narrow.out", mslZeros(4, 20))
+    mslPrintInt("narrow.n", 17)
+    val bytesView = bytes.u8s()
+    val halvesView = halves.u16s()
+    val outView = out.u32s()
+    kernelRunCpu(20, 1) { narrowCase.narrow(bytesView, halvesView, outView, 17) }
+    mslLaunch("narrow", 20, 1, 1, 0, 1)
+    mslResult("narrow.halves", halves)
+    mslResult("narrow.out", out)
+    val ab = mslInput("narrowAligned.bytes", mslMemory(1, 126) { i -> mslNoise(35, i, 256) })
+    val ah = mslInput("narrowAligned.halves", mslMemory(2, 15) { i -> mslNoise(36, i, 65536) })
+    val ao = mslInput("narrowAligned.out", mslZeros(4, 16))
+    mslPrintInt("narrowAligned.n", 16)
+    val abView = ab.u8s()
+    val ahView = ah.u16s()
+    val aoView = ao.u32s()
+    kernelRunCpu(1, 32) { narrowCase.narrowAligned(abView, ahView, aoView, 16) }
+    mslLaunch("narrowAligned", 1, 1, 32, 0, 1)
+    mslResult("narrowAligned.out", ao)
+}
+
+/** f32 bits for halfFromF32: zeros, f16 and bf16 subnormals and overflow, rounding ties, infinities, NaNs and noise. */
+fun halfInput(i: int): int {
+    val special = [0, 0x80000000, 0x3f800000, 0xbf800000, 0x33800000, 0x33000000, 0x387fc000, 0x477fe000, 0x477ff000,
+        0x47800000, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc12345, 0x3f808000, 0x3f818000, 0x00000001,
+        0x43e00000, 0x43f00000, 0xc3e80000, 0x3b000000, 0x3a800000, 0x40e00000]
+    if (i < special.size) special[i] else mslNoise(37, i, 1 << 32)
+}
+
+fun runHalf(): void {
+    val x = mslInput("halfFromF32.x", mslMemory(4, 64) { i -> halfInput(i) })
+    val out = mslInput("halfFromF32.out", mslZeros(4, 256))
+    mslPrintInt("halfFromF32.n", 64)
+    val xView = x.u32s()
+    val outView = out.u32s()
+    kernelRunCpu(2, 32) { halfCase.halfFromF32(xView, outView, 64) }
+    mslLaunch("halfFromF32", 2, 1, 32, 0, 1)
+    mslResult("halfFromF32.out", out)
+    // Every FP8 pair's low byte, every bf16 and f16 below 2^16 in steps of 61 (with the first 256 whole).
+    for (run in 0 until 2) {
+        val key = "halfFromBits.$run"
+        val n = if (run == 0) 256 else 65536
+        val bo = mslInput("$key.out", mslZeros(4, 2 * n))
+        val bf = mslInput("$key.f", mslZeros(4, n))
+        mslPrintInt("$key.n", n)
+        val boView = bo.u32s()
+        val bfView = bf.f32s()
+        kernelRunCpu(n / 256, 256) { halfCase.halfFromBits(boView, bfView, n) }
+        mslLaunch(key, n / 256, 1, 256, 0, 1)
+        mslResult("$key.out", bo)
+        mslResult("$key.f", bf)
+    }
+    val abc = mslInput("halfFma.abc", mslMemory(4, 192) { i -> mslNoise(38, i, 1 << 32) })
+    val fo = mslInput("halfFma.out", mslZeros(4, 64))
+    mslPrintInt("halfFma.n", 64)
+    val abcView = abc.u32s()
+    val foView = fo.u32s()
+    kernelRunCpu(2, 32) { halfCase.halfFma(abcView, foView, 64) }
+    mslLaunch("halfFma", 2, 1, 32, 0, 1)
+    mslResult("halfFma.out", fo)
+}
+
+fun runBits(): void {
+    val a = mslInput("bits.a", mslMemory(4, 64) { i -> mslNoise(39, i, 1 << 32) })
+    val b = mslInput("bits.b", mslMemory(4, 64) { i -> mslNoise(40, i, 1 << 32) })
+    val dots = mslInput("bits.dots", mslZeros(4, 64))
+    val perms = mslInput("bits.perms", mslZeros(4, 64))
+    mslPrintInt("bits.n", 64)
+    val aView = a.u32s()
+    val bView = b.u32s()
+    val dotsView = dots.u32s()
+    val permsView = perms.u32s()
+    kernelRunCpu(2, 32) { bitsCase.bits(aView, bView, dotsView, permsView, 64) }
+    mslLaunch("bits", 2, 1, 32, 0, 1)
+    mslResult("bits.dots", dots)
+    mslResult("bits.perms", perms)
+}
+
+fun runArray(): void {
+    val x = mslInput("arrays4.x", mslQuarters(41, 128, 40))
+    val out = mslInput("arrays4.out", mslZeros(4, 32))
+    mslPrintInt("arrays4.n", 30)
+    val xView = x.f32s()
+    val outView = out.f32s()
+    kernelRunCpu(1, 32) { arrayCase.arrays4(xView, outView, 30) }
+    mslLaunch("arrays4", 1, 1, 32, 0, 1)
+    mslResult("arrays4.out", out)
+}
+
+fun runConst(): void {
+    val x = mslInput("scaleBy3.x", mslQuarters(42, 64, 400))
+    val y = mslInput("scaleBy3.y", mslZeros(4, 64))
+    mslPrintInt("scaleBy3.n", 50)
+    val xView = x.f32s()
+    val yView = y.f32s()
+    kernelRunCpu(2, 32) { constCase.scaleBy3(xView, yView, 50) }
+    mslLaunch("scaleBy3", 2, 1, 32, 0, 1)
+    mslResult("scaleBy3.y", y)
+}
+
+fun runMath(): void {
+    val x = mslInput("math.x", mslFloats(64) { i -> f32FromInt(mslNoise(43, i, 4000) + 1) * f32(0.002) })
+    val out = mslInput("math.out", mslZeros(4, 64))
+    mslPrintInt("math.n", 64)
+    val xView = x.f32s()
+    val outView = out.f32s()
+    kernelRunCpu(2, 32) { mathCase.math(xView, outView, 64) }
+    mslLaunch("math", 2, 1, 32, 0, 1)
+    mslResult("math.out", out)
+    val rx = mslInput("remainders.x", mslFloats(64) { i -> f32FromInt(mslNoise(44, i, 20001) - 10000) * f32(0.01) })
+    val ry = mslInput("remainders.y", mslFloats(64) { i -> f32FromInt(mslNoise(45, i, 2001) - 1000) * f32(0.003) + f32(0.0015) })
+    val ro = mslInput("remainders.out", mslZeros(4, 128))
+    mslPrintInt("remainders.n", 64)
+    val rxView = rx.f32s()
+    val ryView = ry.f32s()
+    val roView = ro.f32s()
+    kernelRunCpu(2, 32) { remainders(rxView, ryView, roView, 64) }
+    mslLaunch("remainders", 2, 1, 32, 0, 1)
+    mslResult("remainders.out", ro)
+}
+
+/** hashes stores at local * 4 + lane - 1: the runner's SIMD groups of one thread keep the CPU backend's lane 0. */
+fun runWrap(): void {
+    val out = mslInput("hashes.out", mslZeros(4, 128))
+    mslPrintInt("hashes.n", 48)
+    mslPrintInt("hashes.seed", 5)
+    val outView = out.u32s()
+    kernelRunCpu(2, 32) { wrapCase.hashes(outView, 48, 5) }
+    mslLaunch("hashes", 2, 1, 32, 0, 1)
+    mslResult("hashes.out", out)
+}
+
+/** diverge on 4 subgroups of 32 lanes against divergeModel, for two lane limits. */
+fun runDiverge(): void {
+    for (run in 0 until 2) {
+        val key = "diverge.$run"
+        val k = if (run == 0) 13 else 32
+        mslPrint("$key.x", mslFloats(128) { i -> divergeX(i) })
+        mslPrint("$key.trips", mslMemory(4, 128) { i -> divergeTrips(i) })
+        mslPrint("$key.out", mslZeros(4, 512))
+        mslPrint("$key.words", mslZeros(4, 256))
+        mslPrintInt("$key.k", k)
+        mslLaunch(key, 2, 1, 64, 0, 32)
+        val model = divergeModel(128, k)
+        mslResult("$key.out", mslFloats(512) { i -> model.out[i] })
+        mslResult("$key.words", mslMemory(4, 256) { i -> model.words[i] })
+    }
+}
+
+/** tilegemm.ab's inputs, A and B (K x N, and N x K for the transposed modes) of each kind: the runner's driver computes
+ *  the FP64 product; and tileEdges' output on the CPU backend. */
+trusted fun runTiles(): void {
+    for (kind in 0 until 3) {
+        val width = if (kind == 2) 4 else 2
+        for (mode in 0 until 3) {
+            if (mode != 1) {
+                val inputs = tileInputs(kind, mode)
+                if (mode == 0) mslPrint("tile$kind.a", MslMemory(width, 4096, move(inputs.a)))
+                mslPrint("tile$kind.b${mode / 2}", MslMemory(width, 4096, move(inputs.b)))
+            }
+        }
+    }
+    val x = mslInput("tileEdges.x", mslFloats(100) { i -> f32FromInt(i + 1) })
+    val out = mslInput("tileEdges.out", mslFloats(160) { i -> f32(-1.0) })
+    val xView = x.f32s()
+    val outView = out.f32s()
+    kernelRunCpu(1, 1) { tileEdges(xView, outView) }
+    mslLaunch("tileEdges", 1, 1, 32, 0, 32)
+    mslResult("tileEdges.out", out)
+}
+
+trusted fun main {
+    runAbi()
+    runScalar()
+    runFlow()
+    runBuffers()
+    runShared()
+    runAtomics()
+    runVector()
+    runNarrow()
+    runHalf()
+    runBits()
+    runArray()
+    runConst()
+    runMath()
+    runWrap()
+    runDiverge()
+    runTiles()
+    print(kernelMsl())
+}

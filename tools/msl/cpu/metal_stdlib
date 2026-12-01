@@ -1,0 +1,650 @@
+// Runs emitted Metal (MSL) kernels on CPU threads, for differential tests on Linux, where there is no Metal: in place of
+// Metal's <metal_stdlib> (-I tools/msl/cpu), the emitted source compiles as C++20 with -DABLA_MSL_CHECK, and a test's
+// driver packs each kernel's <name>_args struct as the host does (Args), launches it (dispatch) and compares its buffers
+// with the lines a test program printed (Reference). Link with -pthread (-static-libstdc++ where these headers are newer
+// than the host's libstdc++).
+//
+// One std::thread per thread of a threadgroup and one threadgroup at a time, so the kernel's threadgroup arrays (static
+// under ABLA_MSL_CHECK) are the group's. threadgroup_barrier waits for the group's threads, the simd_* functions exchange
+// values between the lanes of a SIMD group (32 threads), and each simdgroup_matrix operation is done in full by every
+// lane (a store by the lowest one). Every such collective operation checks that the threads taking part reach the same
+// operation (the same kind, at the same source line, as the same count of earlier ones): Metal gives no reconvergence
+// guarantee, so a lane that skips an operation or meets it in another iteration fails the run instead of mixing values.
+// A thread that has returned from the kernel no longer takes part; a run with no progress for 20 seconds (a barrier some
+// thread never reaches) fails too.
+#pragma once
+#include <algorithm>
+#include <atomic>
+#include <barrier>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <source_location>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+#include "../metal_vectors.h"
+
+namespace abla_msl {
+
+[[noreturn]] inline void fail(const char *format, ...) {
+    std::va_list list;
+    va_start(list, format);
+    std::fflush(stdout);
+    std::fputs("msl-cpu: ", stderr);
+    std::vfprintf(stderr, format, list);
+    std::fputc('\n', stderr);
+    va_end(list);
+    std::fflush(stderr);
+    std::_Exit(3);
+}
+
+// A collective operation: its kind and its line in the emitted source.
+struct Site {
+    const char *what;
+    unsigned line;
+};
+
+// Threads meeting in phases (a threadgroup, or the lanes of a SIMD group): a phase ends when every member that has not
+// returned from the kernel has arrived, and all of one phase must be at the same operation.
+class Rendezvous {
+public:
+    void reset(unsigned count, const char *kind_, unsigned index_) {
+        std::lock_guard<std::mutex> guard(lock);
+        members = count;
+        kind = kind_;
+        index = index_;
+        left = arrived = 0;
+        mask = 0;
+    }
+    // Waits for the end of the phase; gives the members that took part, bit n for member n (the first 64).
+    uint64_t arrive(unsigned member, Site site, unsigned long operation) {
+        std::unique_lock<std::mutex> guard(lock);
+        if (arrived == 0) {
+            first = site;
+            first_operation = operation;
+            first_member = member;
+        } else if (site.line != first.line || std::strcmp(site.what, first.what) != 0 || operation != first_operation) {
+            fail("%s %u: thread %u reaches %s at line %u as its operation %lu, while thread %u waits in %s at line %u as "
+                 "its operation %lu: the threads of a collective operation must reach it together",
+                kind, index, member, site.what, site.line, operation, first_member, first.what, first.line, first_operation);
+        }
+        ++arrived;
+        if (member < 64) mask |= uint64_t(1) << member;
+        if (arrived == members - left) {
+            complete();
+            return ended;
+        }
+        const unsigned long mine = phase;
+        while (phase == mine) {
+            if (cv.wait_for(guard, std::chrono::seconds(20)) == std::cv_status::timeout && phase == mine) {
+                fail("%s %u: no progress for 20 s in %s at line %u: %u of %u threads arrived, %u returned (a thread waits "
+                     "elsewhere)", kind, index, first.what, first.line, arrived, members, left);
+            }
+        }
+        return ended;
+    }
+    // The member returned from the kernel: the phases go on without it.
+    void leave() {
+        std::lock_guard<std::mutex> guard(lock);
+        ++left;
+        if (arrived > 0 && arrived == members - left) complete();
+    }
+
+private:
+    void complete() {
+        ended = mask;
+        mask = 0;
+        arrived = 0;
+        ++phase;
+        cv.notify_all();
+    }
+    std::mutex lock;
+    std::condition_variable cv;
+    const char *kind = "";
+    unsigned index = 0, members = 0, left = 0, arrived = 0;
+    unsigned long phase = 0;
+    uint64_t mask = 0, ended = 0;
+    Site first{"", 0};
+    unsigned long first_operation = 0;
+    unsigned first_member = 0;
+};
+
+struct Simd {
+    Rendezvous meet;
+    uint64_t slots[32];
+};
+
+struct Group {
+    Rendezvous meet;
+    std::vector<std::unique_ptr<Simd>> simds;
+};
+
+// The thread a kernel runs on: its group, SIMD group and place in them, and how many collective operations of each it has
+// done in this group.
+struct Lane {
+    Group *group;
+    Simd *simd;
+    unsigned local, lane;
+    unsigned long simd_operations, group_operations;
+};
+
+inline thread_local Lane *lane_now = nullptr;
+
+inline Lane &current() {
+    if (lane_now == nullptr) fail("a Metal builtin was called outside dispatch");
+    return *lane_now;
+}
+
+inline Site site(const char *what, const std::source_location &where) { return Site{what, unsigned(where.line())}; }
+
+inline uint64_t simd_meet(Site at) {
+    Lane &lane = current();
+    return lane.simd->meet.arrive(lane.lane, at, lane.simd_operations++);
+}
+
+inline void group_meet(Site at) {
+    Lane &lane = current();
+    lane.group->meet.arrive(lane.local, at, lane.group_operations++);
+}
+
+template <class T> T slot(const Simd &simd, unsigned lane) {
+    T value;
+    std::memcpy(&value, &simd.slots[lane], sizeof value);
+    return value;
+}
+
+// Every lane of the SIMD group writes `value`, all read what `pick` makes of the slots of the lanes taking part, and the
+// slots stay until every lane has read them.
+template <class T, class F> T simd_exchange(T value, Site at, F pick) {
+    static_assert(sizeof(T) <= 8, "a SIMD-group value has at most 8 bytes");
+    Lane &lane = current();
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof value);
+    lane.simd->slots[lane.lane] = bits;
+    const uint64_t active = simd_meet(at);
+    const T result = pick(*lane.simd, lane.lane, active);
+    simd_meet(at);
+    return result;
+}
+
+inline unsigned lowest(uint64_t mask) { return unsigned(__builtin_ctzll(mask)); }
+
+} // namespace abla_msl
+
+namespace metal {
+enum class mem_flags { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_texture = 4 };
+constexpr mem_flags operator|(mem_flags a, mem_flags b) { return mem_flags(unsigned(a) | unsigned(b)); }
+enum memory_order { memory_order_relaxed, memory_order_seq_cst };
+enum thread_scope { thread_scope_thread, thread_scope_threadgroup, thread_scope_device };
+
+inline void threadgroup_barrier(mem_flags, std::source_location where = std::source_location::current()) {
+    abla_msl::group_meet(abla_msl::site("threadgroup_barrier", where));
+}
+inline void simdgroup_barrier(mem_flags, std::source_location where = std::source_location::current()) {
+    abla_msl::simd_meet(abla_msl::site("simdgroup_barrier", where));
+}
+inline void atomic_thread_fence(mem_flags, memory_order, thread_scope) { std::atomic_thread_fence(std::memory_order_seq_cst); }
+
+template <class T> T simd_sum(T value, std::source_location where = std::source_location::current()) {
+    return abla_msl::simd_exchange(value, abla_msl::site("simd_sum", where), [](const abla_msl::Simd &s, unsigned, uint64_t active) {
+        T total = T(0);
+        for (unsigned n = 0; n < 32; n++)
+            if (active >> n & 1) total += abla_msl::slot<T>(s, n);
+        return total;
+    });
+}
+template <class T> T simd_max(T value, std::source_location where = std::source_location::current()) {
+    return abla_msl::simd_exchange(value, abla_msl::site("simd_max", where), [](const abla_msl::Simd &s, unsigned, uint64_t active) {
+        T best = abla_msl::slot<T>(s, abla_msl::lowest(active));
+        for (unsigned n = 0; n < 32; n++) {
+            if (!(active >> n & 1)) continue;
+            const T other = abla_msl::slot<T>(s, n);
+            if constexpr (std::is_floating_point_v<T>) best = std::fmax(best, other);
+            else best = other > best ? other : best;
+        }
+        return best;
+    });
+}
+// A shuffle reads lane `from` of the SIMD group; a lane outside it, or one that takes no part, gives the lane its own value.
+template <class T> T simd_shuffle_from(T value, long from, const char *what, std::source_location where) {
+    return abla_msl::simd_exchange(value, abla_msl::site(what, where), [value, from](const abla_msl::Simd &s, unsigned, uint64_t active) {
+        return from >= 0 && from < 32 && (active >> from & 1) ? abla_msl::slot<T>(s, unsigned(from)) : value;
+    });
+}
+template <class T> T simd_shuffle(T value, ushort lane, std::source_location where = std::source_location::current()) {
+    return simd_shuffle_from(value, long(lane), "simd_shuffle", where);
+}
+template <class T> T simd_shuffle_xor(T value, ushort mask, std::source_location where = std::source_location::current()) {
+    return simd_shuffle_from(value, long(abla_msl::current().lane ^ mask), "simd_shuffle_xor", where);
+}
+template <class T> T simd_shuffle_up(T value, ushort delta, std::source_location where = std::source_location::current()) {
+    return simd_shuffle_from(value, long(abla_msl::current().lane) - long(delta), "simd_shuffle_up", where);
+}
+template <class T> T simd_shuffle_down(T value, ushort delta, std::source_location where = std::source_location::current()) {
+    return simd_shuffle_from(value, long(abla_msl::current().lane) + long(delta), "simd_shuffle_down", where);
+}
+
+struct simd_vote {
+    uint64_t bits;
+    explicit operator bool() const { return bits != 0; }
+    explicit operator unsigned long() const { return bits; }
+};
+inline simd_vote simd_ballot(bool condition, std::source_location where = std::source_location::current()) {
+    return simd_vote{abla_msl::simd_exchange(uint64_t(condition), abla_msl::site("simd_ballot", where),
+        [](const abla_msl::Simd &s, unsigned, uint64_t active) {
+            uint64_t bits = 0;
+            for (unsigned n = 0; n < 32; n++)
+                if ((active >> n & 1) && abla_msl::slot<uint64_t>(s, n) != 0) bits |= uint64_t(1) << n;
+            return bits;
+        })};
+}
+inline bool simd_any(bool condition, std::source_location where = std::source_location::current()) {
+    return abla_msl::simd_exchange(uint64_t(condition), abla_msl::site("simd_any", where), [](const abla_msl::Simd &s, unsigned, uint64_t active) {
+        for (unsigned n = 0; n < 32; n++)
+            if ((active >> n & 1) && abla_msl::slot<uint64_t>(s, n) != 0) return uint64_t(1);
+        return uint64_t(0);
+    }) != 0;
+}
+inline bool simd_all(bool condition, std::source_location where = std::source_location::current()) {
+    return abla_msl::simd_exchange(uint64_t(condition), abla_msl::site("simd_all", where), [](const abla_msl::Simd &s, unsigned, uint64_t active) {
+        for (unsigned n = 0; n < 32; n++)
+            if ((active >> n & 1) && abla_msl::slot<uint64_t>(s, n) == 0) return uint64_t(0);
+        return uint64_t(1);
+    }) != 0;
+}
+
+inline uint ctz(uint x) { return x == 0 ? 32u : uint(__builtin_ctz(x)); }
+inline ulong ctz(ulong x) { return x == 0 ? 64ul : ulong(__builtin_ctzl(x)); }
+inline uint clz(uint x) { return x == 0 ? 32u : uint(__builtin_clz(x)); }
+inline uint popcount(uint x) { return uint(__builtin_popcount(x)); }
+inline float fma(float a, float b, float c) { return std::fma(a, b, c); }
+// One rounding to half: the f64 product of two halves is exact, the f64 sum rounds at most once far below half's ulp.
+inline half2 fma(half2 a, half2 b, half2 c) {
+    half2 r;
+    for (int n = 0; n < 2; n++) r[n] = half(double(a[n]) * double(b[n]) + double(c[n]));
+    return r;
+}
+inline float fmod(float a, float b) { return std::fmod(a, b); }
+inline float rsqrt(float x) { return 1.0f / std::sqrt(x); }
+inline float exp(float x) { return std::exp(x); }
+inline float exp2(float x) { return std::exp2(x); }
+inline float log(float x) { return std::log(x); }
+inline float tanh(float x) { return std::tanh(x); }
+inline float sqrt(float x) { return std::sqrt(x); }
+inline float abs(float x) { return std::fabs(x); }
+inline float fabs(float x) { return std::fabs(x); }
+inline float floor(float x) { return std::floor(x); }
+inline float ceil(float x) { return std::ceil(x); }
+inline float trunc(float x) { return std::trunc(x); }
+inline float rint(float x) { return std::rint(x); }
+inline float max(float a, float b) { return std::fmax(a, b); }
+inline float min(float a, float b) { return std::fmin(a, b); }
+namespace fast {
+inline float exp(float x) { return std::exp(x); }
+inline float exp2(float x) { return std::exp2(x); }
+inline float rsqrt(float x) { return 1.0f / std::sqrt(x); }
+inline float tanh(float x) { return std::tanh(x); }
+inline float sqrt(float x) { return std::sqrt(x); }
+} // namespace fast
+namespace precise {
+inline float exp(float x) { return std::exp(x); }
+inline float exp2(float x) { return std::exp2(x); }
+inline float rsqrt(float x) { return float(1.0 / std::sqrt(double(x))); }
+inline float tanh(float x) { return std::tanh(x); }
+inline float sqrt(float x) { return std::sqrt(x); }
+} // namespace precise
+template <class T> T select(T a, T b, bool c) { return c ? b : a; }
+template <class T, class U> T as_type(U value) {
+    static_assert(sizeof(T) == sizeof(U), "as_type keeps the size");
+    T result;
+    std::memcpy(&result, &value, sizeof result);
+    return result;
+}
+
+struct atomic_uint {
+    uint value;
+};
+struct atomic_int {
+    int value;
+};
+struct atomic_float {
+    float value;
+};
+inline uint atomic_fetch_add_explicit(atomic_uint *object, uint operand, memory_order) {
+    return std::atomic_ref<uint>(object->value).fetch_add(operand, std::memory_order_relaxed);
+}
+inline int atomic_fetch_add_explicit(atomic_int *object, int operand, memory_order) {
+    return std::atomic_ref<int>(object->value).fetch_add(operand, std::memory_order_relaxed);
+}
+inline float atomic_fetch_add_explicit(atomic_float *object, float operand, memory_order) {
+    return std::atomic_ref<float>(object->value).fetch_add(operand, std::memory_order_relaxed);
+}
+inline uint atomic_load_explicit(atomic_uint *object, memory_order) {
+    return std::atomic_ref<uint>(object->value).load(std::memory_order_relaxed);
+}
+inline void atomic_store_explicit(atomic_uint *object, uint value, memory_order) {
+    std::atomic_ref<uint>(object->value).store(value, std::memory_order_relaxed);
+}
+inline bool atomic_compare_exchange_weak_explicit(atomic_uint *object, uint *expected, uint desired, memory_order, memory_order) {
+    return std::atomic_ref<uint>(object->value).compare_exchange_weak(*expected, desired, std::memory_order_relaxed);
+}
+
+// An 8 x 8 SIMD-group matrix, held whole by every lane. Metal leaves a declared one undefined: here it is NaN.
+template <class T, int Cols, int Rows> struct simdgroup_matrix {
+    T elements[Rows * Cols];
+    simdgroup_matrix() {
+        for (T &e : elements) e = T(std::numeric_limits<float>::quiet_NaN());
+    }
+};
+typedef simdgroup_matrix<float, 8, 8> simdgroup_float8x8;
+typedef simdgroup_matrix<half, 8, 8> simdgroup_half8x8;
+typedef simdgroup_matrix<bfloat, 8, 8> simdgroup_bfloat8x8;
+
+template <class T, int Cols, int Rows> simdgroup_matrix<T, Cols, Rows> make_filled_simdgroup_matrix(T value) {
+    simdgroup_matrix<T, Cols, Rows> m;
+    for (T &e : m.elements) e = value;
+    return m;
+}
+// Element (r, c) is src[(origin.y + r) * elements_per_row + origin.x + c]; transposed, the source's (c, r).
+template <class T, int Cols, int Rows>
+void simdgroup_load(simdgroup_matrix<T, Cols, Rows> &d, const T *src, ulong elements_per_row = Cols, ulong2 origin = ulong2(0),
+    bool transpose = false, std::source_location where = std::source_location::current()) {
+    abla_msl::simd_meet(abla_msl::site("simdgroup_load", where));
+    for (int r = 0; r < Rows; r++)
+        for (int c = 0; c < Cols; c++) {
+            const ulong row = transpose ? ulong(c) : ulong(r), column = transpose ? ulong(r) : ulong(c);
+            d.elements[r * Cols + c] = src[(origin.y + row) * elements_per_row + origin.x + column];
+        }
+}
+template <class T, int Cols, int Rows>
+void simdgroup_store(simdgroup_matrix<T, Cols, Rows> m, T *dst, ulong elements_per_row = Cols, ulong2 origin = ulong2(0),
+    bool transpose = false, std::source_location where = std::source_location::current()) {
+    const abla_msl::Site at = abla_msl::site("simdgroup_store", where);
+    const uint64_t active = abla_msl::simd_meet(at);
+    if (abla_msl::current().lane == abla_msl::lowest(active)) {
+        for (int r = 0; r < Rows; r++)
+            for (int c = 0; c < Cols; c++) {
+                const ulong row = transpose ? ulong(c) : ulong(r), column = transpose ? ulong(r) : ulong(c);
+                dst[(origin.y + row) * elements_per_row + origin.x + column] = m.elements[r * Cols + c];
+            }
+    }
+    abla_msl::simd_meet(at);
+}
+// d = a b + c with f32 sums, k in order.
+template <class T, class U, class V, class W, int M, int N, int K>
+void simdgroup_multiply_accumulate(simdgroup_matrix<T, N, M> &d, const simdgroup_matrix<U, K, M> &a,
+    const simdgroup_matrix<V, N, K> &b, const simdgroup_matrix<W, N, M> &c,
+    std::source_location where = std::source_location::current()) {
+    abla_msl::simd_meet(abla_msl::site("simdgroup_multiply_accumulate", where));
+    simdgroup_matrix<T, N, M> result;
+    for (int i = 0; i < M; i++)
+        for (int j = 0; j < N; j++) {
+            float sum = float(c.elements[i * N + j]);
+            for (int k = 0; k < K; k++) sum += float(a.elements[i * K + k]) * float(b.elements[k * N + j]);
+            result.elements[i * N + j] = T(sum);
+        }
+    d = result;
+}
+} // namespace metal
+
+namespace abla_msl {
+
+// A thread's ids, which the driver passes to the kernel's builtin parameters (abla_gtid for thread_position_in_grid, ...).
+struct Ids {
+    metal::uint gtid, ltid, tgid, tgsz, lane, simdsz;
+    metal::uint3 tgid3;
+    metal::uchar *dyn;
+    metal::uint dyn_bytes;
+};
+
+// groups x groups_y threadgroups of `threads` threads, each with `dynamic_bytes` of [[threadgroup(0)]] memory, in SIMD
+// groups of `simd` threads (32 as on Apple GPUs, or 1 as on the CPU backend, where each thread is its own subgroup).
+struct Launch {
+    unsigned groups = 1, groups_y = 1, threads = 32, dynamic_bytes = 0, simd = 32;
+};
+
+inline void dispatch(const Launch &launch, const std::function<void(const Ids &)> &body) {
+    const unsigned size = launch.threads;
+    if (size == 0 || size > 1024) fail("a threadgroup has 1 to 1024 threads, not %u", size);
+    const unsigned width = launch.simd;
+    if (width != 1 && width != 32) fail("a SIMD group has 1 or 32 threads, not %u", width);
+    const unsigned total = launch.groups * launch.groups_y;
+    if (total == 0) return;
+    Group group;
+    const unsigned simds = (size + width - 1) / width;
+    for (unsigned s = 0; s < simds; s++) group.simds.push_back(std::make_unique<Simd>());
+    std::vector<uint64_t> dynamic(launch.dynamic_bytes / 8 + 8);
+    metal::uchar *dyn = reinterpret_cast<metal::uchar *>(dynamic.data());
+    auto start = [&](unsigned index) {
+        group.meet.reset(size, "threadgroup", index);
+        for (unsigned s = 0; s < simds; s++)
+            group.simds[s]->meet.reset(std::min(width, size - width * s), "SIMD group", index * simds + s);
+        // Metal's threadgroup memory starts undefined.
+        std::memset(dyn, 0xa5, launch.dynamic_bytes);
+    };
+    start(0);
+    unsigned next = 0;
+    std::barrier end(std::ptrdiff_t(size), [&]() noexcept {
+        if (++next < total) start(next);
+    });
+    std::vector<std::thread> threads;
+    for (unsigned local = 0; local < size; local++) {
+        threads.emplace_back([&, local] {
+            Lane lane{&group, group.simds[local / width].get(), local, local % width, 0, 0};
+            lane_now = &lane;
+            for (unsigned index = 0; index < total; index++) {
+                const unsigned x = index % launch.groups, y = index / launch.groups;
+                Ids ids{x * size + local, local, x, size, local % width, width, metal::uint3{x, y, 0}, dyn, launch.dynamic_bytes};
+                lane.simd_operations = lane.group_operations = 0;
+                body(ids);
+                lane.simd->meet.leave();
+                group.meet.leave();
+                end.arrive_and_wait();
+            }
+            lane_now = nullptr;
+        });
+    }
+    for (std::thread &t : threads) t.join();
+}
+
+// Device memory: `count` elements of `width` bytes (1, 2, 4 or 8), 64-byte aligned (Metal's buffers are page aligned).
+class Memory {
+public:
+    Memory(unsigned width = 4, size_t count = 0) : width_(width), count_(count), storage_((width * count + 7) / 8 + 8) {}
+    unsigned width() const { return width_; }
+    size_t count() const { return count_; }
+    void *data() { return align(storage_.data()); }
+    const void *data() const { return align(const_cast<uint64_t *>(storage_.data())); }
+    template <class T> T *as() {
+        if (sizeof(T) != width_) fail("memory of %u-byte elements read as %zu-byte ones", width_, sizeof(T));
+        return static_cast<T *>(data());
+    }
+    uint64_t element(size_t i) const {
+        uint64_t value = 0;
+        std::memcpy(&value, static_cast<const unsigned char *>(data()) + i * width_, width_);
+        return value;
+    }
+    void set(size_t i, uint64_t value) { std::memcpy(static_cast<unsigned char *>(data()) + i * width_, &value, width_); }
+
+private:
+    static void *align(uint64_t *p) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        return reinterpret_cast<void *>((at + 63) / 64 * 64);
+    }
+    unsigned width_;
+    size_t count_;
+    std::vector<uint64_t> storage_;
+};
+
+// A kernel's <name>_args struct as the host packs it (docs/design/gpu-kernels.md): the parameters in order, each at the
+// next offset that is a multiple of its size, a buffer as its address and its element count (8 bytes each), an int as 8
+// bytes, an f32, u32 or i32 as 4. as<S>() reads the bytes through the emitted struct S; offsets() are the fields' offsets.
+class Args {
+public:
+    Args &buffer(Memory &memory) {
+        put(uint64_t(reinterpret_cast<uintptr_t>(memory.data())));
+        return put(uint64_t(memory.count()));
+    }
+    Args &i64(long value) { return put(value); }
+    Args &u64(unsigned long value) { return put(value); }
+    Args &f32(float value) { return put(value); }
+    Args &u32(metal::uint value) { return put(value); }
+    Args &i32(int value) { return put(value); }
+    template <class S> const S &as() const {
+        const size_t padded = (size_ + alignof(S) - 1) / alignof(S) * alignof(S);
+        if (padded != sizeof(S)) fail("the host packed %zu bytes of arguments for a struct of %zu", size_, sizeof(S));
+        return *reinterpret_cast<const S *>(words_.data());
+    }
+    const std::vector<size_t> &offsets() const { return offsets_; }
+
+private:
+    template <class T> Args &put(T value) {
+        size_ = (size_ + sizeof(T) - 1) / sizeof(T) * sizeof(T);
+        offsets_.push_back(size_);
+        words_.resize((size_ + sizeof(T) + 7) / 8);
+        std::memcpy(reinterpret_cast<unsigned char *>(words_.data()) + size_, &value, sizeof value);
+        size_ += sizeof(T);
+        return *this;
+    }
+    std::vector<uint64_t> words_;
+    std::vector<size_t> offsets_;
+    size_t size_ = 0;
+};
+
+// The lines `// msl <name> <bytes> <count> <elements>` a test program printed (comments, so that they can go with the
+// program's MSL in one file): the inputs of its runs and their results (kernelRunCpu's, a model's or the GPU's), each
+// element unsigned, but an 8-byte one signed.
+class Reference {
+public:
+    Reference(const char *path, const char *label_) : label(label_) {
+        std::ifstream in(path);
+        if (!in) fail("%s: cannot read %s", label, path);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("// msl ", 0) != 0) continue;
+            std::istringstream words(line.substr(7));
+            std::string name;
+            Entry entry;
+            size_t count = 0;
+            if (!(words >> name >> entry.width >> count) || (entry.width != 1 && entry.width != 2 && entry.width != 4 && entry.width != 8))
+                fail("%s: a malformed line in %s: %s", label, path, line.c_str());
+            for (size_t i = 0; i < count; i++) {
+                std::string word;
+                if (!(words >> word)) fail("%s: %s has fewer than %zu elements in %s", label, name.c_str(), count, path);
+                entry.values.push_back(entry.width == 8 ? uint64_t(std::stoll(word)) : uint64_t(std::stoull(word)));
+            }
+            entries[name] = entry;
+        }
+    }
+    // Memory holding the elements of `name`.
+    Memory memory(const std::string &name) const {
+        const Entry &entry = find(name);
+        Memory memory(entry.width, entry.values.size());
+        for (size_t i = 0; i < entry.values.size(); i++) memory.set(i, entry.values[i]);
+        return memory;
+    }
+    long i64(const std::string &name) const { return long(scalar(name, 8)); }
+    metal::uint u32(const std::string &name) const { return metal::uint(scalar(name, 4)); }
+    float f32(const std::string &name) const {
+        const metal::uint bits = u32(name);
+        float value;
+        std::memcpy(&value, &bits, sizeof value);
+        return value;
+    }
+    bool has(const std::string &name) const { return entries.count(name) != 0; }
+    const std::vector<uint64_t> &values(const std::string &name) const { return find(name).values; }
+    // Whether `got` holds the elements of `name`: the same bits, or for f32 elements within `tolerance` of each (relative,
+    // but absolute below 1; NaN matches NaN). The line printed names it `shown_as` (else `name`).
+    bool check(const std::string &name, const Memory &got, double tolerance = 0, const std::string &shown_as = "") {
+        const Entry &want = find(name);
+        const char *what = shown_as.empty() ? name.c_str() : shown_as.c_str();
+        checks++;
+        std::string problem;
+        if (got.width() != want.width || got.count() != want.values.size()) {
+            problem = "has " + std::to_string(got.count()) + " elements of " + std::to_string(got.width()) + " bytes, not " +
+                std::to_string(want.values.size()) + " of " + std::to_string(want.width);
+        }
+        double worst = 0;
+        int shown = 0;
+        for (size_t i = 0; problem.empty() && i < want.values.size(); i++) {
+            const uint64_t g = got.element(i), w = want.values[i] & (want.width == 8 ? ~uint64_t(0) : (uint64_t(1) << (8 * want.width)) - 1);
+            bool same = g == w;
+            if (!same && tolerance > 0 && want.width == 4) {
+                const float gf = bits_float(uint32_t(g)), wf = bits_float(uint32_t(w));
+                const double error = std::fabs(double(gf) - double(wf)) / std::max(1.0, std::fabs(double(wf)));
+                same = (std::isnan(gf) && std::isnan(wf)) || error <= tolerance;
+                if (same && error > worst) worst = error;
+            }
+            if (!same && shown++ < 4) {
+                problem += (problem.empty() ? "" : ", ") + std::string("element ") + std::to_string(i) + " is " +
+                    std::to_string(g) + " (expected " + std::to_string(w) + ")";
+            }
+        }
+        if (problem.empty()) {
+            if (tolerance > 0) std::printf("%s %s: agree (%zu elements, within %.3g)\n", label, what, want.values.size(), worst);
+            else std::printf("%s %s: agree (%zu elements)\n", label, what, want.values.size());
+            return true;
+        }
+        failures++;
+        std::printf("%s %s: DISAGREE: %s\n", label, what, problem.c_str());
+        return false;
+    }
+    void note(bool right, const std::string &what) {
+        checks++;
+        if (!right) failures++;
+        std::printf("%s %s: %s\n", label, what.c_str(), right ? "agree" : "DISAGREE");
+    }
+    // Prints the count of checks and gives the exit status.
+    int finish() const {
+        if (checks == 0) std::printf("%s: DISAGREE: no checks\n", label);
+        else std::printf("%s: %d of %d checks agree\n", label, checks - failures, checks);
+        return checks > 0 && failures == 0 ? 0 : 1;
+    }
+
+private:
+    struct Entry {
+        unsigned width = 0;
+        std::vector<uint64_t> values;
+    };
+    static float bits_float(uint32_t bits) {
+        float value;
+        std::memcpy(&value, &bits, sizeof value);
+        return value;
+    }
+    const Entry &find(const std::string &name) const {
+        const auto at = entries.find(name);
+        if (at == entries.end()) fail("%s: the reference has no %s", label, name.c_str());
+        return at->second;
+    }
+    uint64_t scalar(const std::string &name, unsigned width) const {
+        const Entry &entry = find(name);
+        if (entry.width != width || entry.values.size() != 1) fail("%s: %s is no %u-byte scalar", label, name.c_str(), width);
+        return entry.values[0];
+    }
+    const char *label;
+    std::map<std::string, Entry> entries;
+    int checks = 0, failures = 0;
+};
+
+} // namespace abla_msl
+
+// Metal's address-space and function qualifiers last, so that the standard headers above see none of them.
+#define kernel
+#define device
+#define constant const
+#define threadgroup
+#define thread

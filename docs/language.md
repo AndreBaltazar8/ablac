@@ -3791,7 +3791,8 @@ text ends with the same `// abla-kernel` and `// abla-kernel-bounds` manifest
 lines as the PTX. The subgroup operations are Metal's own `simd_sum`,
 `simd_max`, `simd_shuffle`/`simd_shuffle_xor`/`simd_shuffle_up`/
 `simd_shuffle_down` (a distance that is not a literal picks the lane at run
-time, keeping a lane's own value where CUDA's would), `simd_ballot`,
+time, modulo 32 as CUDA's `shfl.sync` takes it, keeping a lane's own value
+where CUDA's would), `simd_ballot`,
 `simd_any`, `simd_all` and `simdgroup_barrier`, an `Int` shuffle moving its
 two 32-bit halves separately. `kernelSharedF32`/`kernelSharedU32` are
 `threadgroup` arrays at the top of the kernel (declared in each kernel that
@@ -3838,6 +3839,16 @@ program that calls `kernelMsl()`:
 | `kernel.metal-unsupported:name` | a kernel named after a C++ or Metal keyword (`device`, `kernel`, `unsigned`, ...) |
 | `kernel.metal-unsupported:mma-sync` | `kernelMmaF16`/`kernelMmaBf16`/`kernelMmaS8`: PTX's mma.sync fragment layouts, which Metal's simdgroup matrices do not share (the tiles run on both) |
 | `kernel.metal-unsupported:<feature>` | anything else the Metal lowering cannot express: the kernel still builds for CUDA with `kernelPtx()` |
+
+The emitted MSL can be checked on Linux, without Xcode, with the helpers in
+`tools/msl` (C++20, used only by the compiler's tests). `tools/msl/metal_stdlib`
+is a stub of Metal's header (`device`, `constant` and `threadgroup` as clang
+address spaces, the Metal types and builtins, the SIMD-group matrices, and no
+`double`): `clang++ -std=c++20 -fsyntax-only -x c++ -nostdinc++
+-DABLA_MSL_CHECK -I tools/msl kernels.metal` type-checks a program's
+`kernelMsl()` text. `tools/msl/cpu/metal_stdlib` runs that text on the CPU,
+one thread per lane, a barrier per threadgroup and 32-lane SIMD groups (its
+use is in `tests/cases/kernel/msl-run.cpp`; link with `-pthread`).
 
 A `@kernel` entry may declare `@launchBounds(threads)` or
 `@launchBounds(threads, minGroups)` (CUDA's `__launch_bounds__`): the most

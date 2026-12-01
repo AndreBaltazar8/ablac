@@ -1,0 +1,100 @@
+// The GPU's side of the MSL differential (#1233): msl-subgroup's kernels and diverge (msldiverge.ab) need SIMD groups of
+// 32 lanes, which the CPU backend does not have, so their PTX runs here and the inputs and the GPU's results are printed
+// as `// msl` lines (mslrun.ab). tools/test-kernels.sh runs the same kernels' Metal on the CPU-thread runner against
+// them (tests/cases/kernel/msl-run.cpp).
+import "../../kernel/msl-subgroup.ab"
+import "msldiverge.ab"
+import "mslrun.ab"
+import "abla/kernel"
+import "abla/kernel/cuda"
+import "abla/float"
+import "abla/unsafe/memory"
+
+/** Device memory holding `memory`, or null (with the device's error). */
+trusted fun mslUpload(var device: CudaKernelDevice, memory: MslMemory): CudaKernelMemory? {
+    val placed = device.allocate(memory.count * memory.width)
+    if (placed == null) return null
+    if (!device.upload(placed, memory.data)) return null
+    placed
+}
+
+/** Prints the `count` elements of `width` bytes of `placed` as the results of `name`; whether the download worked. */
+trusted fun mslDownload(var device: CudaKernelDevice, placed: CudaKernelMemory, width: int, count: int, name: string): bool {
+    val bytes = nativeByteBuffer(width * count)
+    if (!device.download(placed, bytes)) return false
+    mslResult(name, MslMemory(width, count, move(bytes)))
+    true
+}
+
+/** `count` f32 inputs, quarters from -5 to 5 picked by `seed`, plus `lift` from element `from` on. */
+fun mslGpuFloats(seed: int, count: int, from: int, lift: f32): MslMemory =
+    mslFloats(count) { i -> f32FromInt(mslNoise(seed, i, 41) - 20) * f32(0.25) + (if (i >= from) lift else f32(0.0)) }
+
+/** msl-subgroup's reduce on 2 subgroups. */
+trusted fun mslGpuReduce(var device: CudaKernelDevice): bool {
+    val x = mslInput("reduce.x", mslGpuFloats(51, 64, 64, f32(0.0)))
+    val out = mslInput("reduce.out", mslZeroWords(2))
+    val lanes = mslInput("reduce.lanes", mslZeroWords(64))
+    val dx = mslUpload(device, x)
+    val dout = mslUpload(device, out)
+    val dlanes = mslUpload(device, lanes)
+    if (dx == null || dout == null || dlanes == null) return false
+    if (!device.launch("reduce", 2, 32, cudaKernelArguments().buffer(dx.floats()).buffer(dout.floats()).buffer(dlanes.words()))) return false
+    mslLaunch("reduce", 2, 1, 32, 0, 32)
+    mslDownload(device, dout, 4, 2, "reduce.out") && mslDownload(device, dlanes, 4, 64, "reduce.lanes")
+}
+
+/** msl-subgroup's shuffles on 2 subgroups at distance `d`, as `key`. */
+trusted fun mslGpuShuffles(var device: CudaKernelDevice, key: string, d: int): bool {
+    val x = mslInput("$key.x", mslGpuFloats(52, 64, 64, f32(0.0)))
+    val words = mslInput("$key.words", mslMemory(4, 64) { i -> mslNoise(53, i, 1 << 32) })
+    val out = mslInput("$key.out", mslZeroWords(64))
+    val wide = mslInput("$key.wide", mslZeroWords(64))
+    mslPrintInt("$key.d", d)
+    val dx = mslUpload(device, x)
+    val dwords = mslUpload(device, words)
+    val dout = mslUpload(device, out)
+    val dwide = mslUpload(device, wide)
+    if (dx == null || dwords == null || dout == null || dwide == null) return false
+    if (!device.launch("shuffles", 2, 32, cudaKernelArguments().buffer(dx.floats()).buffer(dwords.words())
+        .buffer(dout.floats()).buffer(dwide.words()).integer(d))) return false
+    mslLaunch(key, 2, 1, 32, 0, 32)
+    mslDownload(device, dout, 4, 64, "$key.out") && mslDownload(device, dwide, 4, 64, "$key.wide")
+}
+
+/** msl-subgroup's votes on 2 subgroups, the second all above 0. */
+trusted fun mslGpuVotes(var device: CudaKernelDevice): bool {
+    val x = mslInput("votes.x", mslGpuFloats(54, 64, 32, f32(10.0)))
+    val out = mslInput("votes.out", mslZeroWords(64))
+    val dx = mslUpload(device, x)
+    val dout = mslUpload(device, out)
+    if (dx == null || dout == null) return false
+    if (!device.launch("votes", 2, 32, cudaKernelArguments().buffer(dx.floats()).buffer(dout.words()))) return false
+    mslLaunch("votes", 2, 1, 32, 0, 32)
+    mslDownload(device, dout, 4, 64, "votes.out")
+}
+
+/** diverge on 2 groups of 2 subgroups, as `key`, at lane limit `k`. */
+trusted fun mslGpuDiverge(var device: CudaKernelDevice, key: string, k: int): bool {
+    val x = mslInput("$key.x", mslFloats(128) { i -> divergeX(i) })
+    val trips = mslInput("$key.trips", mslMemory(4, 128) { i -> divergeTrips(i) })
+    val out = mslInput("$key.out", mslZeroWords(512))
+    val words = mslInput("$key.words", mslZeroWords(256))
+    mslPrintInt("$key.k", k)
+    val dx = mslUpload(device, x)
+    val dtrips = mslUpload(device, trips)
+    val dout = mslUpload(device, out)
+    val dwords = mslUpload(device, words)
+    if (dx == null || dtrips == null || dout == null || dwords == null) return false
+    if (!device.launch("diverge", 2, 64, cudaKernelArguments().buffer(dx.floats()).buffer(dtrips.words())
+        .buffer(dout.floats()).buffer(dwords.words()).integer(k))) return false
+    mslLaunch(key, 2, 1, 64, 0, 32)
+    mslDownload(device, dout, 4, 512, "$key.out") && mslDownload(device, dwords, 4, 256, "$key.words")
+}
+
+/** msl-subgroup's reduce, shuffles (at three distances, one past the subgroup) and votes, and diverge at two lane
+ *  limits, on the GPU: whether every run worked. */
+trusted fun mslGpuReferences(var device: CudaKernelDevice): bool =
+    mslGpuReduce(device) && mslGpuShuffles(device, "shuffles.0", 7) && mslGpuShuffles(device, "shuffles.1", 19) &&
+        mslGpuShuffles(device, "shuffles.2", 40) && mslGpuVotes(device) && mslGpuDiverge(device, "diverge.0", 13) &&
+        mslGpuDiverge(device, "diverge.1", 32)

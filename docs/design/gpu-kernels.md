@@ -279,3 +279,19 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    does nothing). On the CPU the one-thread subgroup holds each whole tile in
    an `array<f32>` and computes it in f64, so the CPU path is implemented, not
    refused.
+6. Linux MSL test helpers (slice 3, C++20, test-only): `tools/msl/metal_stdlib`
+   is a stub Metal header for `clang++ -fsyntax-only -nostdinc++
+   -DABLA_MSL_CHECK` (the address spaces as clang's 1, 2 and 3, so a device
+   pointer passed as a threadgroup one fails, and `double` poisoned), and
+   `tools/msl/cpu/metal_stdlib` runs emitted MSL on CPU threads: one
+   `std::thread` per lane, a `std::barrier` per threadgroup, the `simd_*`
+   operations as an exchange among each 32 lanes, and the tile operations
+   computed directly. `tools/test-kernels.sh` stub-checks every MSL program
+   it builds and two seeded bad ones, and `tests/cases/kernel/msl-run.ab`
+   with its driver `msl-run.cpp` compares the runner with `kernelRunCpu` (the
+   argument struct packed at the host's offsets, every structurizer case, each
+   mapping group, the threadgroup helper, float `%` as `fmod`), the tile GEMMs
+   with an FP64 product, and the 32-lane SIMD-group kernels (also after
+   divergent branches and in data-dependent loops) with the 4090's results,
+   where the CPU's one-lane subgroup has nothing to compare. A non-literal
+   shuffle distance is taken modulo 32, as `shfl.sync` takes it.

@@ -1,0 +1,126 @@
+// SIMD-group operations after a divergent region and in loops whose trip counts come from data (#1233): every lane of a
+// subgroup must reach each operation together, in the same iteration, for the sums, maxima, shuffles and ballots to mix
+// the right lanes. tests/cases/kernel/msl-run.ab runs its Metal on the CPU-thread runner against divergeModel, and
+// mslgpu.ab runs its PTX on the GPU for the same comparison. Every value is a small multiple of 1/8, so each sum is
+// exact in any order.
+import "mslrun.ab"
+import "abla/kernel"
+import "abla/float"
+
+/** Thread i writes four floats at out[4i] (its subgroup's sum and maximum after the divergent region, the value of the
+ *  lane 5 apart, the sums of a loop that runs while any lane has trips left, the result of a loop that runs lane 0's
+ *  trip count % 4 times) and two words at words[2i] (the ballot of value > 0, and the loop's ballots mixed). */
+@kernel
+fun diverge(x: KernelF32Buffer, trips: KernelU32Buffer, out: KernelF32Buffer, words: KernelU32Buffer, k: int) {
+    val i = kernelGlobalId()
+    val lane = kernelSubgroupLane()
+    var v = x.load(i)
+    if (lane < k) {
+        v = v * f32(2.0) + f32(1.0)
+        if (v > f32(3.0)) v = v - f32(5.0)
+    } else {
+        v = f32(0.5) - v
+    }
+    val total = kernelSubgroupSum(v)
+    val top = kernelSubgroupMax(v)
+    val partner = kernelSubgroupShuffleXor(v, 5)
+    val ballot = kernelSubgroupBallot(v > f32(0.0))
+    val mine = trips.load(i)
+    var t = 0
+    var acc = f32(0.0)
+    var mixed = 0
+    while (kernelSubgroupAny(t < mine)) {
+        acc = acc + kernelSubgroupSum(if (t < mine) v + f32FromInt(t) else f32(0.0))
+        mixed = mixed * 3 + kernelSubgroupBallot(t < mine)
+        t = t + 1
+    }
+    val rounds = trips.load(i - lane) % 4
+    var spread = v
+    var r = 0
+    while (r < rounds) {
+        spread = kernelSubgroupMax(spread) - kernelSubgroupShuffleXor(spread, r + 1) * f32(0.5)
+        r = r + 1
+    }
+    out.store(i * 4, total + top)
+    out.store(i * 4 + 1, partner)
+    out.store(i * 4 + 2, acc)
+    out.store(i * 4 + 3, spread)
+    words.store(i * 2, ballot)
+    words.store(i * 2 + 1, mixed)
+}
+
+/** diverge's x[i]: halves from -3 to 3. */
+fun divergeX(i: int): f32 = f32FromInt(mslNoise(1, i, 13) - 6) * f32(0.5)
+
+/** diverge's trips[i]: 0 to 6. */
+fun divergeTrips(i: int): int = mslNoise(2, i, 7)
+
+/** diverge's results for `threads` threads (whole subgroups of 32) and `k`, lane by lane: out, then words. */
+class DivergeResults(val out: array<f32>, val words: array<int>)
+
+/** What diverge computes, subgroup by subgroup of 32 lanes. */
+fun divergeModel(threads: int, k: int): DivergeResults {
+    val out: array<f32> = []
+    val words: array<int> = []
+    for (i in 0 until threads * 4) out.append(f32(0.0))
+    for (i in 0 until threads * 2) words.append(0)
+    var base = 0
+    while (base < threads) {
+        val v: array<f32> = []
+        for (lane in 0 until 32) {
+            var value = divergeX(base + lane)
+            if (lane < k) {
+                value = value * f32(2.0) + f32(1.0)
+                if (value > f32(3.0)) value = value - f32(5.0)
+            } else {
+                value = f32(0.5) - value
+            }
+            v.append(value)
+        }
+        var total = f32(0.0)
+        var top = v[0]
+        var ballot = 0
+        var most = 0
+        for (lane in 0 until 32) {
+            total = total + v[lane]
+            if (v[lane] > top) top = v[lane]
+            if (v[lane] > f32(0.0)) ballot = ballot | (1 << lane)
+            if (divergeTrips(base + lane) > most) most = divergeTrips(base + lane)
+        }
+        val acc: array<f32> = []
+        for (lane in 0 until 32) acc.append(f32(0.0))
+        var mixed = 0
+        for (t in 0 until most) {
+            var sum = f32(0.0)
+            var active = 0
+            for (lane in 0 until 32) {
+                if (t < divergeTrips(base + lane)) {
+                    sum = sum + v[lane] + f32FromInt(t)
+                    active = active | (1 << lane)
+                }
+            }
+            for (lane in 0 until 32) acc[lane] = acc[lane] + sum
+            mixed = mixed * 3 + active
+        }
+        val spread: array<f32> = []
+        for (lane in 0 until 32) spread.append(v[lane])
+        for (r in 0 until divergeTrips(base) % 4) {
+            var largest = spread[0]
+            for (lane in 0 until 32) if (spread[lane] > largest) largest = spread[lane]
+            val before: array<f32> = []
+            for (lane in 0 until 32) before.append(spread[lane])
+            for (lane in 0 until 32) spread[lane] = largest - before[lane ^ (r + 1)] * f32(0.5)
+        }
+        for (lane in 0 until 32) {
+            val i = base + lane
+            out[i * 4] = total + top
+            out[i * 4 + 1] = v[lane ^ 5]
+            out[i * 4 + 2] = acc[lane]
+            out[i * 4 + 3] = spread[lane]
+            words[i * 2] = ballot
+            words[i * 2 + 1] = mixed
+        }
+        base = base + 32
+    }
+    DivergeResults(out, words)
+}

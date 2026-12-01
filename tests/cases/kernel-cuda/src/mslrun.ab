@@ -1,0 +1,89 @@
+// The Abla side of the MSL differential tests (#1233): a run's inputs, launch and results as comment lines that the
+// CPU-thread runner (tools/msl/cpu/metal_stdlib) reads back, `// msl <name> <bytes> <count> <elements>` with each element
+// unsigned (an 8-byte one signed). The emitted Metal then runs on the same inputs and its results are compared with the
+// ones printed here: kernelRunCpu's, a model's, or the GPU's (mslgpu.ab).
+import "abla/kernel"
+import "abla/float"
+import "abla/io"
+import "abla/process/exit"
+import "abla/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+/** `count` elements of `width` bytes (1, 2 or 4) in native memory, as a kernel buffer of that element type reads them. */
+class MslMemory(val width: int, val count: int, val data: NativeByteBuffer)
+
+/** Stores the low `width` bytes of `value` at byte `offset` of `buffer`, little endian. */
+fun mslStore(var buffer: NativeByteBuffer, offset: int, width: int, value: int): void {
+    for (k in 0 until width) buffer.store(offset + k, (value >> (8 * k)) & 255)
+}
+
+/** Memory of `count` elements of `width` bytes, element i the low bytes of value(i). Its address is a multiple of 16,
+ *  so that isAligned answers as for the runner's memory (64-byte aligned). */
+trusted fun mslMemory(width: int, count: int, value: (int) -> int): MslMemory {
+    val data = nativeByteBuffer(if (count > 0) count * width else 4)
+    if (nativePointerAddress(data.address) % 16 != 0) panic("mslMemory: native memory at an address that is no multiple of 16")
+    for (i in 0 until count) mslStore(data, i * width, width, value(i))
+    MslMemory(width, count, move(data))
+}
+
+/** `count` zero words. */
+fun mslZeroWords(count: int): MslMemory = mslMemory(4, count) { i -> 0 }
+
+/** Memory of `count` f32 values, value(i) each. */
+fun mslFloats(count: int, value: (int) -> f32): MslMemory = mslMemory(4, count) { i -> int(f32ToBits(value(i))) }
+
+/** Element `index`, unsigned. */
+trusted fun MslMemory.element(index: int): int {
+    var value = 0
+    for (k in 0 until this.width) value = value | (this.data.load(index * this.width + k) << (8 * k))
+    value
+}
+
+/** Element `index` of f32 memory. */
+fun MslMemory.f32At(index: int): f32 = f32FromBits(u32(this.element(index)))
+
+/** The memory as an f32 buffer. */
+trusted fun MslMemory.f32s(): KernelF32Buffer = KernelF32Buffer(nativePointerAddress(this.data.address), this.count)
+
+/** The memory as a u32 buffer. */
+trusted fun MslMemory.u32s(): KernelU32Buffer = KernelU32Buffer(nativePointerAddress(this.data.address), this.count)
+
+/** The memory as a u16 buffer. */
+trusted fun MslMemory.u16s(): KernelU16Buffer = KernelU16Buffer(nativePointerAddress(this.data.address), this.count)
+
+/** The memory as a byte buffer. */
+trusted fun MslMemory.u8s(): KernelU8Buffer = KernelU8Buffer(nativePointerAddress(this.data.address), this.count)
+
+/** Prints `memory` as the line `// msl <name> <width> <count> <elements>`. */
+fun mslPrint(name: string, memory: MslMemory): void {
+    val parts: array<string> = ["// msl", name, "${memory.width}", "${memory.count}"]
+    for (i in 0 until memory.count) parts.append("${memory.element(i)}")
+    println(parts.join(" "))
+}
+
+/** Prints `memory` as input `name` and gives it back. */
+fun mslInput(name: string, own memory: MslMemory): MslMemory {
+    mslPrint(name, memory)
+    move(memory)
+}
+
+/** Prints `memory` as the expected contents of `name` after the run (`<name>.out`). */
+fun mslResult(name: string, memory: MslMemory): void = mslPrint("$name.out", memory)
+
+/** Prints an int as `// msl <name> 8 1 <value>`. */
+fun mslPrintInt(name: string, value: int): void = println("// msl $name 8 1 $value")
+
+/** Prints a u32 as `// msl <name> 4 1 <value>`. */
+fun mslPrintWord(name: string, value: u32): void = println("// msl $name 4 1 ${int(value)}")
+
+/** Prints an f32 as its bits, `// msl <name> 4 1 <bits>`. */
+fun mslPrintFloat(name: string, value: f32): void = println("// msl $name 4 1 ${int(f32ToBits(value))}")
+
+/** Prints the runner's launch of `key`: `groups` x `groupsY` threadgroups of `threads` threads with `dynamicBytes` of
+ *  dynamic threadgroup memory, in SIMD groups of `simd` threads (1 as on the CPU backend, or 32). */
+fun mslLaunch(key: string, groups: int, groupsY: int, threads: int, dynamicBytes: int, simd: int): void =
+    println("// msl $key.launch 8 5 $groups $groupsY $threads $dynamicBytes $simd")
+
+/** A pseudo-random value from 0 to `range` - 1 for element `i` of input `seed`. */
+fun mslNoise(seed: int, i: int, range: int): int = ((i * 2654435761 + seed * 40503 + 12345) >> 9) % range

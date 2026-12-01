@@ -15,6 +15,11 @@
 #     vector and narrow accesses, half precision, dp4a and byte permutes, KernelArray and @unroll, const parameters,
 #     math, wrapping arithmetic, SIMD-group tiles), kernel.metal-unsupported:<feature> refusals, and a host run of the
 #     emitted wrapping hash;
+#   - the Linux MSL helpers (tools/msl, where there is a clang++): the stub metal_stdlib type-checks the MSL of every MSL
+#     program and rejects seeded bad MSL (an address-space mismatch, a double), and the CPU-thread runner runs msl-run.ab's
+#     MSL (each mapping group's kernels, every structurizer case, SIMD-group operations after divergence and in
+#     data-dependent loops, the tile GEMMs) against kernelRunCpu, models, an FP64 product and, for 32-lane SIMD groups,
+#     the GPU's results;
 #   - on CUDA (tests/cases/kernel-cuda, the compiler's PTX through abla/kernel/cuda): vadd equals the CPU's result and the
 #     NVFP4 matvec agrees with it and the tile GEMMs match an FP64 product, where the machine has the CUDA driver
 #     (libcuda) and a GPU; skipped with a message otherwise. The GPU run takes abla-grad's GPU lock (/tmp/abla-grad-gpu.lock), which its model runs share.
@@ -161,13 +166,34 @@ for refused in f64:f64 name:name mma:mma-sync; do
             fail "refused-msl-$name-ptx did not build: $(head -4 "$out/refused-msl-$name-ptx.log")"
     fi
 done
-# The committed stub metal_stdlib comes with the Linux MSL helpers (tools/msl); type-check the emitted MSL when it is here.
-if [[ -f $root/tools/msl/metal_stdlib ]] && command -v clang++ > /dev/null 2>&1; then
-    for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-atomics msl-vector msl-narrow \
-        msl-half msl-bits msl-array msl-const msl-math msl-wrap msl-tile; do
-        clang++ -std=c++20 -fsyntax-only -x c++ -DABLA_MSL_CHECK -I "$root/tools/msl" "$out/$case.metal" ||
-            fail "$case: the stub metal_stdlib rejects the emitted MSL"
+# The MSL differential (msl-run.ab): the golden cases' kernels, diverge's SIMD-group operations under divergence, the tile
+# GEMMs and a float remainder, their inputs and expected results printed as comments before the program's kernelMsl().
+"$compiler" build "$cases/msl-run.ab" -o "$out/msl-run" --fast --no-cache > "$out/msl-run.log" 2>&1 ||
+    fail "msl-run did not build: $(head -4 "$out/msl-run.log")"
+"$out/msl-run" > "$out/msl-run.metal" 2> "$out/msl-run.err" || fail "msl-run: $(cat "$out/msl-run.err")"
+# The Linux MSL helpers (tools/msl) need a clang++: the stub metal_stdlib type-checks the MSL of every MSL program here
+# (device, constant and threadgroup as address spaces, no double), and rejects the seeded bad programs msl-bad-*.metal.
+msl="the stub check and the CPU-thread runner skipped (no clang++ on this machine)"
+stub=(clang++ -std=c++20 -fsyntax-only -x c++ -nostdinc++ -DABLA_MSL_CHECK -Wno-unknown-attributes
+    -Wno-unused-command-line-argument -I "$root/tools/msl")
+if command -v clang++ > /dev/null 2>&1; then
+    checked=0
+    for metal in "$out"/msl-*.metal; do
+        name=$(basename "$metal" .metal)
+        "${stub[@]}" "$metal" > "$out/$name.stub.log" 2>&1 ||
+            fail "$name: the stub metal_stdlib rejects the emitted MSL: $(grep -A2 error "$out/$name.stub.log" | head -12)"
+        checked=$((checked + 1))
     done
+    [[ $checked -ge 17 ]] || fail "the stub check found $checked MSL programs, not the 16 goldens and msl-run"
+    for bad in space:"pass pointer to address space .1. as a pointer to address space .3." double:MSL_HAS_NO_DOUBLE; do
+        IFS=: read -r name expected <<< "$bad"
+        status=0
+        "${stub[@]}" "$cases/msl-bad-$name.metal" > "$out/msl-bad-$name.log" 2>&1 || status=$?
+        [[ $status != 0 ]] || fail "msl-bad-$name: the stub metal_stdlib accepts it"
+        grep -q "$expected" "$out/msl-bad-$name.log" ||
+            fail "msl-bad-$name: no error naming $expected: $(grep error "$out/msl-bad-$name.log" | head -3)"
+    done
+    echo "kernels: the stub metal_stdlib type-checks the MSL of $checked programs and rejects 2 seeded bad ones (an address-space mismatch, a double)"
 fi
 
 for refused in string:operation:string recursion:recursion:depth result:signature native:call:ablaLinuxSyscall launch-target:launch-bounds:helper launch-range:launch-bounds:wide array-index:array-index:index array-size:array-size:count buffers-index:buffers-index:2 name:name:abla_k_answer; do
@@ -297,11 +323,31 @@ if [[ -n $library ]]; then
             grep -q "on the GPU and the CPU true" "$out/kernel-cuda.out" &&
             grep -q "within 1e-5 of the CPU true" "$out/kernel-cuda.out" && grep -q "matvecQ8: .* true" "$out/kernel-cuda.out" &&
             grep -q "kernelExp: .*: true" "$out/kernel-cuda.out" && grep -q "kernelTanh: .*: true" "$out/kernel-cuda.out" && grep -q "kernelSigmoid: .*: true" "$out/kernel-cuda.out" && grep -q "decimal f64 literals: .* true" "$out/kernel-cuda.out" && grep -q "pick4: .* true" "$out/kernel-cuda.out" && grep -q "quad4: .* true" "$out/kernel-cuda.out" && grep -q "words4: .* true" "$out/kernel-cuda.out" && grep -q "floats4: .* true" "$out/kernel-cuda.out" &&grep -q "pairs2: .* true" "$out/kernel-cuda.out" &&
-            grep -q "matvecQ8Fast: .* true" "$out/kernel-cuda.out" && grep -q "atomics: .* true" "$out/kernel-cuda.out" && grep -q "shuffle: .* true" "$out/kernel-cuda.out" && grep -q "subgroups: .* true" "$out/kernel-cuda.out" && grep -q "arrays: .* true, in registers true" "$out/kernel-cuda.out" && grep -q "launch: .* true" "$out/kernel-cuda.out" && grep -q "intrinsics: .* true" "$out/kernel-cuda.out" && grep -q "streams: .* true" "$out/kernel-cuda.out" && grep -q "mma: .* true $" "$out/kernel-cuda.out" && grep -q "tiles: .*: true$" "$out/kernel-cuda.out" &&
+            grep -q "matvecQ8Fast: .* true" "$out/kernel-cuda.out" && grep -q "atomics: .* true" "$out/kernel-cuda.out" && grep -q "shuffle: .* true" "$out/kernel-cuda.out" && grep -q "subgroups: .* true" "$out/kernel-cuda.out" && grep -q "msl references: .* true" "$out/kernel-cuda.out" && grep -q "arrays: .* true, in registers true" "$out/kernel-cuda.out" && grep -q "launch: .* true" "$out/kernel-cuda.out" && grep -q "intrinsics: .* true" "$out/kernel-cuda.out" && grep -q "streams: .* true" "$out/kernel-cuda.out" && grep -q "mma: .* true $" "$out/kernel-cuda.out" && grep -q "tiles: .*: true$" "$out/kernel-cuda.out" &&
             grep -q "launch guards: .* true" "$out/kernel-cuda.out" && grep -q "edge indices: .* true" "$out/kernel-cuda.out" &&
             grep -q "half: .* the same bits: true" "$out/kernel-cuda.out" ||
             fail "kernel-cuda: $(cat "$out/kernel-cuda.out")"
         cuda="vadd, the NVFP4 and Q8_0 matvecs (and Q8_0 on the unchecked fast path), rmsnorm (shared memory, barriers), kernelExp, kernelTanh, kernelSigmoid, decimal f64 literals, the buffer edges and the half-precision conversions agree on the GPU and the CPU, and the tile GEMMs match an FP64 product"
     fi
 fi
-echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; the tile GEMMs match an FP64 product on the CPU; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; CUDA: $cuda"
+
+# The CPU-thread runner (tools/msl/cpu/metal_stdlib): msl-run's MSL as C++ on one thread per lane, its driver
+# (msl-run.cpp) packing each <name>_args struct as the host does and comparing every buffer with msl-run's expected
+# results, and msl-subgroup's kernels and diverge with the GPU's (kernel-cuda's "// msl" lines) where it ran.
+if command -v clang++ > /dev/null 2>&1; then
+    # A kernel of an aliased import has its module's prefix in its name: the driver calls it by its short one.
+    sed -n 's/^kernel void \(__abla_module_[0-9a-f]*__\)\([A-Za-z0-9_]*\)(.*/#define \2 \1\2\n#define \2_args \1\2_args/p' \
+        "$out/msl-run.metal" > "$out/msl-run-names.h"
+    clang++ -std=c++20 -O1 -DABLA_MSL_CHECK -Wno-unknown-attributes -Wno-unused-command-line-argument -I "$root/tools/msl/cpu" \
+        -I "$out" "$cases/msl-run.cpp" -o "$out/msl-run-cpu" -pthread -static-libstdc++ > "$out/msl-run-cpu.log" 2>&1 ||
+        fail "msl-run: the runner did not build: $(grep -A2 error "$out/msl-run-cpu.log" | head -12)"
+    gpu=""
+    [[ -f $out/kernel-cuda.out ]] && grep -q "^msl references: .* true$" "$out/kernel-cuda.out" && gpu=$out/kernel-cuda.out
+    status=0
+    timeout 300 "$out/msl-run-cpu" "$out/msl-run.metal" ${gpu:+"$gpu"} > "$out/msl-run.out" 2>&1 || status=$?
+    [[ $status == 0 ]] || fail "msl-run exited $status: $(grep -v ': agree' "$out/msl-run.out" | head -20)"
+    sed 's/^/kernels: /' "$out/msl-run.out"
+    msl="the stub check holds and the CPU-thread runner agrees: $(grep -E '^msl-run( \(GPU\))?: ' "$out/msl-run.out" | tr '\n' ' ')"
+    [[ -n $gpu ]] || msl="$msl(the subgroup kernels skipped: no GPU results)"
+fi
+echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; the tile GEMMs match an FP64 product on the CPU; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; MSL on Linux: $msl; CUDA: $cuda"

@@ -2,31 +2,31 @@
 using namespace metal;
 
 static inline float abla_shuffle_idx_f32(float v, long d, uint lane) {
-    const uint k = (uint)d;
-    const ushort from = (ushort)(k & 31u);
+    const uint k = (uint)d & 31u;
+    const ushort from = (ushort)(k);
     const float other = simd_shuffle(v, from);
     return other;
 }
 
 static inline float abla_shuffle_xor_f32(float v, long d, uint lane) {
-    const uint k = (uint)d;
-    const ushort from = (ushort)((lane ^ k) & 31u);
+    const uint k = (uint)d & 31u;
+    const ushort from = (ushort)(lane ^ k);
     const float other = simd_shuffle(v, from);
-    return (k < 32u) ? other : v;
+    return other;
 }
 
 static inline float abla_shuffle_up_f32(float v, long d, uint lane) {
-    const uint k = (uint)d;
+    const uint k = (uint)d & 31u;
     const ushort from = (ushort)((lane - k) & 31u);
     const float other = simd_shuffle(v, from);
     return (k <= lane) ? other : v;
 }
 
 static inline float abla_shuffle_down_f32(float v, long d, uint lane) {
-    const uint k = (uint)d;
+    const uint k = (uint)d & 31u;
     const ushort from = (ushort)((lane + k) & 31u);
     const float other = simd_shuffle(v, from);
-    return (k < 32u && lane + k < 32u) ? other : v;
+    return (lane + k < 32u) ? other : v;
 }
 
 static inline long abla_join64(uint low, uint high) {
@@ -34,7 +34,7 @@ static inline long abla_join64(uint low, uint high) {
 }
 
 static inline long abla_shuffle_up_i64(long v, long d, uint lane) {
-    const uint k = (uint)d;
+    const uint k = (uint)d & 31u;
     const ushort from = (ushort)((lane - k) & 31u);
     const long other = abla_join64(simd_shuffle((uint)v, from), simd_shuffle((uint)((unsigned long)v >> 32), from));
     return (k <= lane) ? other : v;
