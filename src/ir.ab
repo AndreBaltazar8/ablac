@@ -10917,6 +10917,40 @@ fun bootstrapLowerRegion(
     result
 }
 
+/** Whether a read of the delegated name is a read of a top-level lazy value that has a cache global. */
+fun bootstrapLazyReadCached(var lowerer: BootstrapLowerer, name: string): bool =
+    lowerer.isGlobal(name) && !lowerer.isLocal(name) && !lowerer.isParameter(name) && !lowerer.isField(name) &&
+    lowerer.valueDeclarations.find(bootstrapLazyCacheName(name)) >= 0 &&
+    lowerer.lowerStorageType(name).startsWith("AblaLazy")
+
+/** A read of a top-level lazy value: the cache global if it holds the value, else AblaLazy.getValue, which keeps it
+ *  there for the reads after (the same value, whichever thread keeps it first). */
+@noinline
+fun bootstrapLowerLazyRead(var lowerer: BootstrapLowerer, expression: BootstrapExpression): int {
+    val cache = bootstrapLazyCacheName(expression.text)
+    val temporary = "lazy_read_${lowerer.allocateLabel()}"
+    lowerer.emitControl(
+        bootstrapIrLocalZeroOpcode(lowerer.lowerRuntimeType(lowerer.lowerExpressionType(expression))),
+        -1, -1, -1, temporary
+    )
+    val cached = lowerer.emit("global.load", -1, -1, cache)
+    val present = lowerer.emit("value.is.not.null", cached, -1, "")
+    val hitLabel = lowerer.allocateLabel()
+    val missLabel = lowerer.allocateLabel()
+    val mergeLabel = lowerer.allocateLabel()
+    lowerer.emitControl("branch", present, hitLabel, missLabel, "")
+    lowerer.emitControl("label", -1, hitLabel, -1, "")
+    lowerer.emitControl("local.set", cached, -1, -1, temporary)
+    lowerer.emitControl("jump", -1, mergeLabel, -1, "")
+    lowerer.emitControl("label", -1, missLabel, -1, "")
+    val kept = lowerer.emitDelegatedMethod(expression.text, "getValue", [], expression.begin, expression.end)
+    lowerer.emit("global.assign", kept, -1, cache)
+    lowerer.emitControl("local.set", kept, -1, -1, temporary)
+    lowerer.emitControl("jump", -1, mergeLabel, -1, "")
+    lowerer.emitControl("label", -1, mergeLabel, -1, "")
+    lowerer.emit("local.load", -1, -1, temporary)
+}
+
 @noinline
 fun bootstrapLowerIdentifier(
     var lowerer: BootstrapLowerer,
@@ -10925,7 +10959,8 @@ fun bootstrapLowerIdentifier(
 ): int {
     var result = initial
     if (lowerer.lowerNameIsDelegated(expression.text)) {
-        result = lowerer.emitDelegatedMethod(
+        result = if (bootstrapLazyReadCached(lowerer, expression.text)) bootstrapLowerLazyRead(lowerer, expression)
+        else lowerer.emitDelegatedMethod(
             expression.text,
             "getValue",
             [],
@@ -14011,6 +14046,74 @@ fun bootstrapParsedHasContractCall(parsed: BootstrapParseResult): bool {
     found
 }
 
+/** The cache of a top-level `val name: T by lazy { ... }` (docs/design/by-lazy.md, Cost): a `var` of its own, null until a
+ *  read has kept the value, that a read of `name` looks at first (bootstrapLowerLazyRead): a global load and a null test.
+ *  Only the first read, and a read by a thread that has not seen the value yet, go on to AblaLazy.getValue. */
+fun bootstrapLazyCacheName(name: string): string = "__abla_lazy_cache_$name"
+
+/** Whether a value of `type` is one a lazy read can cache as `T?`: a string, an array or an object of a class that is not a
+ *  resource. (Not a number, a nullable, a function or a borrow, nor a type this can't see the class of.) */
+fun bootstrapLazyCacheableType(type: string, declarations: array<BootstrapDeclaration>): bool {
+    val normalized = bootstrapNormalizeType(type)
+    if (normalized == "inferred" || bootstrapIsNullableType(normalized) || bootstrapIsBorrowType(normalized) ||
+        bootstrapIsFunctionType(normalized)) return false
+    var end = 0
+    // A type is written `array<int>` and normalized `array:i64`; a class is its name, or `Name<...>`.
+    while (end < normalized.size && normalized[end] != 60 && normalized[end] != 58) end = end + 1
+    val head = normalized.slice(0, end)
+    if (head == "string" || head == "array") return true
+    var index = 0
+    while (index < declarations.size) {
+        val candidate = declarations[index]
+        if (candidate.kind == "class" && candidate.name == head && !candidate.isResource) return true
+        index = index + 1
+    }
+    false
+}
+
+fun bootstrapLazyCacheCandidate(declaration: BootstrapDeclaration, declarations: array<BootstrapDeclaration>): bool =
+    declaration.kind == "val" && declaration.expression.kind == "delegate.initializer" &&
+    declaration.expression.children.size > 1 && declaration.expression.children[0].kind == "call" &&
+    declaration.expression.children[0].text.startsWith("lazy") &&
+    bootstrapLazyCacheableType(declaration.expression.children[1].text, declarations)
+
+/** `parsed` with, after each top-level lazy value of a type a lazy read can cache, its cache global. */
+fun bootstrapAddLazyCaches(parsed: BootstrapParseResult): BootstrapParseResult {
+    var found = false
+    for (declaration in parsed.declarations) {
+        if (bootstrapLazyCacheCandidate(declaration, parsed.declarations)) found = true
+    }
+    if (!found) return parsed
+    val declarations: array<BootstrapDeclaration> = []
+    for (declaration in parsed.declarations) {
+        declarations.append(declaration)
+        if (bootstrapLazyCacheCandidate(declaration, parsed.declarations)) {
+            declarations.append(BootstrapDeclaration(
+                "var",
+                bootstrapLazyCacheName(declaration.name),
+                declaration.begin,
+                declaration.end,
+                BootstrapExpression("null", "", declaration.begin, declaration.begin, []),
+                [], [],
+                "${bootstrapNormalizeType(declaration.expression.children[1].text)}?",
+                [], [], "", [], "", false, false, false,
+                declaration.generatedNamespace, declaration.generatedOriginBegin, declaration.generatedOriginEnd,
+                [], [], [], [],
+                declaration.sourceIdentity, [], false, declaration.isPrivate, []
+            ))
+        }
+    }
+    BootstrapParseResult(
+        declarations,
+        parsed.actions,
+        parsed.errors,
+        parsed.extensionErrors,
+        parsed.compileInputPaths,
+        parsed.compileInputContents,
+        parsed.diagnostics, [], parsed.stackDepthStoppedSources
+    )
+}
+
 fun bootstrapLowerParsedCached(
     analyzedParse: BootstrapParseResult,
     analyzed: BootstrapSemanticResult,
@@ -14018,9 +14121,9 @@ fun bootstrapLowerParsedCached(
     pruneUnused: bool = false
 ): BootstrapIrProgram {
     // The literals analysis typed from an inferred receiver lower as typed.
-    val parsed = bootstrapLowerInterfaceDispatchers(
+    val parsed = bootstrapAddLazyCaches(bootstrapLowerInterfaceDispatchers(
         bootstrapApplyContextualLiterals(analyzedParse, analyzed.contextualLiterals)
-    )
+    ))
     ctNativeSetLoweringGrants(parsed, analyzed.errors)
     val instructions: array<BootstrapInstruction> = []
     val functions: array<BootstrapIrFunction> = []

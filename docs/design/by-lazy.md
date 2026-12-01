@@ -161,6 +161,21 @@ a load of the value, all inlined; the first read is a call. That is what the han
 without the `-1`/empty-array conventions. The #172 numbers don't apply here: they measured the cost of keeping a request
 head for later, not of the lazy machinery.
 
+As built (#1324): the state word and the slot are fields of the AblaLazy holder, and the compiler reads fields of a
+class object through the runtime's field access (about 20 instructions each), so a read through `getValue` costs about 50
+instructions (measured, release: 52 for a read in a loop, against 12 for an eager value). A top-level `val name: T by lazy
+{ body }` whose written type is a string, an array or a class that is not a resource therefore has a cache global of its
+own, `__abla_lazy_cache_name`, a `var T?` that is null until a read has kept the value (ir.ab: bootstrapAddLazyCaches
+adds it after the value's declaration, before lowering, so analysis, `#` evaluation and the editor never see it;
+bootstrapLowerLazyRead reads it). A read is a load of the cache and a test of its tag, about 30 instructions in a loop;
+a read that finds it null calls `getValue` (whose first computation is out of line, `lazyFirstValue`) and stores the value
+it returns. Every thread that finds it null stores the same kept value, so the cache needs no lock of its own, and a
+thread that sees the pointer sees the object, which was published before (an address dependency orders the loads, as it
+does for the old hand-written caches). The value is computed outside any region, so what the cache holds outlives one. Not
+cached, and still read through `getValue`: a value of a number, nullable, function or resource type, a lazy value without
+a written type, a `var`, and a class property. A bare check and load (a few instructions) needs an acquire load of a
+flag on a global in the backend and a typed value global; that is not built.
+
 ## What it would replace first
 
 The standard-library index in sema.ab (a flag and a Map), the 12 environment-variable flags in src, `hpackTreeCache`,
