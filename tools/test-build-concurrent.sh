@@ -3,8 +3,8 @@ set -euo pipefail
 # Two builds of one output at once share no intermediate file: each makes everything in a directory of its own
 # (`<output>.tmp.<pid>.<n>`) and renames what it publishes into place. One build is held just before its link while
 # another of the same output, of a different program, runs from start to end: both succeed, each published file is
-# that of the build that published last, and nothing is left. A build that fails leaves the published files as they
-# were. A build removes another's directory only when its process has gone and nothing holds its lock: a process id
+# that of the build that published last, and nothing is left. A build that fails leaves the published artifact as it
+# was (only its own .ll and .o are beside it). A build removes another's directory only when its process has gone and nothing holds its lock: a process id
 # that can't be seen (another pid namespace) is not enough. Then both builds really run at once.
 
 compiler=${1:-build/ablac}
@@ -30,7 +30,7 @@ build() { # program option...
 temporaries() { compgen -G "out/*.tmp.*" || compgen -G "out/*.publish.*" || true; }
 # The published files are exactly those that program's build alone gives.
 same_set() { # set
-    diff -r "sets/$1" out > differ.log 2>&1
+    diff -r ${2:+-x app.ll -x app.o} "sets/$1" out > differ.log 2>&1
 }
 
 # The link through clang: says it is there (its output's path in `ready`), then waits for `go`, or fails at once.
@@ -120,10 +120,11 @@ round() { # option...
     same_set one || fail "the first build published last, but not only its own files ($*): $(cat differ.log)"
     [[ -z $(temporaries) ]] || fail "the first build left $(temporaries) ($*)"
 
-    # A failed build changes nothing.
+    # A failed build changes no artifact: it leaves its own module and object (app.ll, app.o) beside the output, as builds did before they had a
+    # directory of their own, for reading and a later link.
     ABLA_CONCURRENT_TEST_FAIL=1 "${linking[@]}" "$compiler" build "$cases/two.ab" -o out/app --no-cache "$@" \
         > failed.log 2>&1 && fail "a build whose link fails succeeded ($*)"
-    same_set one || fail "a failed build changed what was published ($*): $(cat differ.log)"
+    same_set one failed || fail "a failed build changed what was published ($*): $(cat differ.log)"
 
     # Both at once.
     local first second
