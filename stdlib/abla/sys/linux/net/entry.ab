@@ -380,8 +380,33 @@ private fun linuxIpv6ParseSide(side: string): array<int> {
     words
 }
 
-// Returns the eight words of a numeric IPv6 address, or an empty array if the spelling is invalid.
+// Returns the eight words of a numeric IPv6 address, or an empty array if the spelling is invalid. The last 32 bits may be written as a
+// dotted IPv4 address (RFC 4291 2.2: ::ffff:192.0.2.1, 64:ff9b::192.0.2.33), with the IPv4 rules (four decimal octets, no leading zeros).
+// A zone (%eth0) is not part of the address: the scope is the separate scopeId.
 fun linuxIpv6Words(address: string): array<int> {
+    var dot = false
+    for (byte in address) if (byte == 46) dot = true
+    if (dot) {
+        var colon = address.size - 1
+        while (colon >= 0 && address[colon] != 58) colon = colon - 1
+        if (colon < 0) return []
+        val octets = linuxIpv4Octets(address.slice(colon + 1, address.size))
+        if (octets.size != 4) return []
+        // The IPv4 address as the two hexadecimal words it stands for; "::" before it keeps its colons.
+        val hex = "0123456789abcdef"
+        var tail = ""
+        for (half in 0 until 2) {
+            val word = octets[half * 2] * 256 + octets[half * 2 + 1]
+            if (half > 0) tail = "$tail:"
+            tail = "$tail${hex.slice(word / 4096, word / 4096 + 1)}${hex.slice(word / 256 % 16, word / 256 % 16 + 1)}${hex.slice(word / 16 % 16, word / 16 % 16 + 1)}${hex.slice(word % 16, word % 16 + 1)}"
+        }
+        return linuxIpv6WordsHex("${address.slice(0, colon + 1)}$tail")
+    }
+    linuxIpv6WordsHex(address)
+}
+
+// linuxIpv6Words for an address written in hexadecimal words only.
+private fun linuxIpv6WordsHex(address: string): array<int> {
     val result: array<int> = []
     var compression = -1
     var duplicateCompression = false
@@ -555,7 +580,8 @@ fun linuxIpv4Octets(address: string): array<int> {
             }
         } else {
             val digit = address[index] - 48
-            if (digit < 0 || digit > 9 || digits >= 3) valid = false
+            // A leading zero is refused ("010" is 10 here, 8 to inet_aton, which reads it as octal): one reading for every reader.
+            if (digit < 0 || digit > 9 || digits >= 3 || (digits == 1 && value == 0)) valid = false
             else {
                 value = value * 10 + digit
                 digits = digits + 1
