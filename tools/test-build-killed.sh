@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# A build writes each file it publishes beside its name and renames it over it,
+# A build makes what it publishes in a directory of its own beside the output and renames it into place,
 # so a build stopped anywhere (killed, or stopped by a panic) leaves each output
 # whole, the earlier build's file or its own, and temporaries the next build of
 # that output removes. Builds are killed at several points; then every output is
@@ -77,7 +77,7 @@ while (($#)); do
     shift
 done
 case $output in
-    out/app.tmp.*|out/app.publish.*/app)
+    out/app.tmp.*/app)
         [[ -f $output ]] || exit 1
         printf '%s\n' "$output" >"$ABLA_KILL_TEST_READY"
         kill -STOP "$$"
@@ -94,7 +94,8 @@ reached() { # point
     case $1 in
         started) (($(date +%s%N) - started_at > 50000000)) ;;
         app.tmp) [[ -f link-ready ]] && [[ -f $(cat link-ready) ]] ;;
-        app.o.tmp) compgen -G "out/app.o.tmp.*" > /dev/null ;;
+        app.o.tmp) compgen -G "out/app.tmp.*/app.o.tmp.*" > /dev/null ;;
+        app.ll) compgen -G "out/app.tmp.*/app.ll" > /dev/null ;;
         *) [[ out/$1 -nt stamp ]] ;;
     esac
 }

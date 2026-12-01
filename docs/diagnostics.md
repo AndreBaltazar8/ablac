@@ -603,6 +603,7 @@ quick fix. They leave comments and code with uncertain types or effects alone.
 | `E_BUILD_TARGET_*`, `E_BUILD_ARTIFACT_UNSUPPORTED` | an unknown target, artifact or target definition ([programmable-builds.md](programmable-builds.md)) |
 | `E_TARGET_HOST_LINK` | a hosted Linux executable or shared library built on macOS, which has no Linux sysroot to link against |
 | `E_BUILD_GRAPH_*`, `E_BUILD_PROGRAM_REQUEST`, `E_BUILD_OUTPUT`, `E_BUILD_IO` | a programmable build graph that is invalid or couldn't be published |
+| `E_BUILD_CONCURRENT` | another build of the same output replaced the object a macOS build with debug information was linking ([programmable-builds.md](programmable-builds.md)): build again |
 | `E_SOURCE_NOT_FOUND` (a build call's program) | a program a build file requests whose entry is not there ([programmable-builds.md](programmable-builds.md)) |
 | `E_BUILD_PATH_OUTSIDE` | a path compile-time code names (a build call's entry or output, a file operation) outside its source file's project (the nearest `abla.toml` with a `name`, else the repository root, else the working directory) ([programmable-builds.md](programmable-builds.md), [compile-time.md](compile-time.md#paths-at-compile-time)) |
 | `E_ARTIFACT_*` | artifact roots and slices ([programmable-builds.md](programmable-builds.md)) |
