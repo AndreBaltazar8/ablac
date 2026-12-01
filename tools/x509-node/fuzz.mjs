@@ -44,6 +44,15 @@ function seedCerts() {
   const r = sh("openssl", ["x509", "-req", "-in", "leaf.csr", "-CA", "p256.pem", "-CAkey", "p256.key", "-outform", "DER", "-out", "leaf.der", "-days", "30", "-extfile", "leaf.cnf", "-extensions", "ext", "-set_serial", "0x7f"]);
   if (r.status !== 0) throw new Error("openssl x509: " + r.stderr);
   out.push({ name: "leaf", der: fs.readFileSync(path.join(dir, "leaf.der")) });
+  // a certificate with the other extensions too: CRL distribution points, authority information access with both methods, policies with qualifiers, issuer alternative name, policy
+  // constraints, inhibitAnyPolicy, TLS feature, an authority key identifier with issuer and serial, subject alternative names of every kind
+  const rich = `[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ext\n[dn]\nC=PT\nO=Rich Org\nCN=rich.example.com\n[ext]\nbasicConstraints=critical,CA:TRUE,pathlen:2\nkeyUsage=critical,digitalSignature,keyCertSign\nextendedKeyUsage=serverAuth,clientAuth,1.3.6.1.5.5.7.3.9\nsubjectAltName=DNS:rich.example.com,IP:2001:db8::1,URI:https://rich.example.com/,otherName:1.2.3.4;UTF8:other,dirName:dn_alt,RID:1.2.3.5,email:r@rich.example.com\nissuerAltName=email:ca@rich.example.com,DNS:ca.example.com\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer:always\nnameConstraints=critical,permitted;DNS:example.com,permitted;IP:10.0.0.0/255.0.0.0,excluded;DNS:bad.example.com,permitted;email:example.com\ncrlDistributionPoints=URI:http://crl.example.com/a.crl,URI:http://crl.example.com/b.crl\nauthorityInfoAccess=OCSP;URI:http://ocsp.example.com,caIssuers;URI:http://ca.example.com/ca.der\ncertificatePolicies=@pol\npolicyConstraints=requireExplicitPolicy:1,inhibitPolicyMapping:2\ninhibitAnyPolicy=3\n1.3.6.1.5.5.7.1.24=DER:30:03:02:01:05\nnsCertType=server\n[pol]\npolicyIdentifier=2.23.140.1.2.1\nCPS.1=http://cps.example.com/\nuserNotice.1=@notice\n[notice]\nexplicitText=Fuzz notice\n[dn_alt]\nCN=alt\nO=Alt Org\n`;
+  fs.writeFileSync(path.join(dir, "rich.cnf"), rich);
+  for (const [name, algorithm] of [["rich-p256", ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]], ["rich-rsa", ["-newkey", "rsa:2048"]]]) {
+    const r = sh("openssl", ["req", "-x509", ...algorithm, "-nodes", "-keyout", `${name}.key`, "-out", `${name}.der`, "-outform", "DER", "-config", "rich.cnf", "-days", "3650", "-set_serial", "0x42"]);
+    if (r.status !== 0) throw new Error("openssl req (rich): " + r.stderr);
+    out.push({ name, der: fs.readFileSync(path.join(dir, `${name}.der`)) });
+  }
   return out;
 }
 
@@ -119,13 +128,20 @@ const mutations = [
   ["trailing", () => "trailing"],
   ["byte-flip", () => "byte-flip"], ["byte-insert", () => "byte-insert"], ["byte-delete", () => "byte-delete"],
 ];
+const extensionNames = { "551d13": "basicConstraints", "551d0f": "keyUsage", "551d25": "extendedKeyUsage", "551d11": "subjectAltName", "551d12": "issuerAltName", "551d1e": "nameConstraints", "551d0e": "subjectKeyId", "551d23": "authorityKeyId", "2b06010505070101": "authorityInfoAccess", "551d1f": "crlDistributionPoints", "551d20": "certificatePolicies", "551d24": "policyConstraints", "551d36": "inhibitAnyPolicy", "2b06010505070118": "tlsFeature", "6086480186f8420101": "nsCertType" };
 // where in the certificate a mutation landed: the child of the TBSCertificate it is in
 const regions = ["version", "serial", "tbs-signature", "issuer", "validity", "subject", "spki", "issuerUniqueID/subjectUniqueID/extensions"];
 function region(n, root) {
   if (!n || !root.children || !root.children[0]) return "?"; let a = n; const tbs = root.children[0];
   while (a && a.parent !== tbs && a.parent !== root && a.parent) a = a.parent;
   if (!a) return "?"; if (a === root) return "root"; if (a.parent === root) return ["tbs", "signatureAlgorithm", "signatureValue"][root.children.indexOf(a)] ?? "outer";
-  const i = tbs.children.indexOf(a); const r = regions[i] ?? (a.cls === 2 ? "ctx" + a.tagNumber : "tbs-" + i); return r;
+  const i = tbs.children.indexOf(a); let r = regions[i] ?? (a.cls === 2 ? "ctx" + a.tagNumber : "tbs-" + i);
+  if (a.cls === 2 && a.tagNumber === 3) { // inside the extensions: which one
+    let e = n; while (e && !(e.parent && e.parent.parent === a)) e = e.parent;
+    if (e && e.children && e.children[0] && e.children[0].content) r = "ext:" + (extensionNames[e.children[0].content.toString("hex")] ?? "other");
+    else r = "extensions";
+  }
+  return r;
 }
 
 const seeds = seedCerts();
@@ -134,7 +150,10 @@ for (const s of seeds) cases.push({ der: s.der, kind: `seed-${s.name}` });
 for (const s of seeds.slice(0, 3)) for (let i = 1; i < s.der.length; i++) cases.push({ der: s.der.subarray(0, i), kind: `truncate-${s.name}` }); // (a prefix of 0 bytes is an empty line for the program)
 for (let i = 0; i < seeds[1].der.length; i++) cases.push({ der: Buffer.concat([seeds[1].der.subarray(0, i), seeds[1].der.subarray(i + 1)]), kind: "delete-byte-p256" });
 for (let m = 0; m < count; m++) {
-  const s = pick(seeds); const tree = parse(s.der, 0, s.der.length); const all = flatten(tree);
+  const s = pick(seeds); const tree = parse(s.der, 0, s.der.length); const everything = flatten(tree);
+  // half of the mutations are confined to the extensions (the inside of the [3] element of the TBSCertificate)
+  const insideExtensions = (n) => { for (let p = n; p; p = p.parent) if (p.cls === 2 && p.tagNumber === 3 && p.parent === tree[0].children[0]) return p !== n; return false; };
+  const all = rnd(4) !== 0 ? everything.filter(insideExtensions) : everything; if (!all.length) continue;
   const [name, apply] = pick(mutations); let label; lastPicked = null;
   try { label = apply(all); } catch (e) { continue; } if (!label) continue;
   if (lastPicked) label += "@" + region(lastPicked, tree[0]);
@@ -169,7 +188,21 @@ function nodeView(der) {
   try { const cn = /(?:^|\n)CN=(.*)/.exec(x.subject); view.cn = cn ? cn[1].split(" + ")[0] : ""; } catch (e) {}   // (the first value of a multi-valued RDN, which is the one ours reads)
   return view;
 }
-const cli = (der) => { const r = spawnSync("openssl", ["x509", "-inform", "DER", "-noout", "-serial", "-subject", "-dates"], { input: der, encoding: "utf8" }); return r.status === 0; };
+// `openssl x509 -text`: whether it parses, and which extensions it could not decode (it prints their bytes with the unprintable ones as dots)
+function cliView(der) {
+  const r = spawnSync("openssl", ["x509", "-inform", "DER", "-noout", "-text", "-serial", "-subject", "-dates"], { input: der, encoding: "utf8", maxBuffer: 1 << 26 });
+  const raw = []; let header = null, flagged = false;
+  const lines = (r.stdout ?? "").split("\n"); const at = lines.findIndex((x) => x.includes("X509v3 extensions:"));
+  if (at >= 0) for (const line of lines.slice(at + 1)) {
+    if (/^    \S/.test(line)) break;
+    if (/^ {12}\S/.test(line)) { header = line.trim().replace(/:.*$/, ""); flagged = false; continue; }
+    if (header && !flagged && (/\.\./.test(line) || /<[A-Za-z ]*(error|invalid)[A-Za-z ]*>/i.test(line))) { raw.push(header); flagged = true; }
+  }
+  return { ok: r.status === 0, raw };
+}
+// the extensions this parser decodes (and so must refuse when OpenSSL cannot decode them); the others it skips
+const decodedByOurs = new Set(["X509v3 Basic Constraints", "X509v3 Key Usage", "X509v3 Extended Key Usage", "X509v3 Subject Alternative Name", "X509v3 Name Constraints", "X509v3 Subject Key Identifier", "X509v3 Authority Key Identifier", "TLS Feature"]);
+const skippedByOurs = new Map();
 const tally = { cases: cases.length, bothTake: 0, bothRefuse: 0, oursStricter: 0, oursLenient: 0, fieldDiffs: 0, crashes };
 const stricter = new Map(), lenient = new Map(), examples = new Map();
 for (let i = 0; i < cases.length; i++) {
@@ -180,7 +213,12 @@ for (let i = 0; i < cases.length; i++) {
   if (!oursTakes && nodeTakes) { tally.oursStricter++; stricter.set(c.kind, (stricter.get(c.kind) ?? 0) + 1); if (!examples.has("s" + kind)) examples.set("s" + kind, `${c.kind}: ${ours.slice(0, 90)}`); continue; }
   if (oursTakes && !nodeTakes) { tally.oursLenient++; lenient.set(c.kind, (lenient.get(c.kind) ?? 0) + 1); findings.push(`FINDING [accepted] ours takes ${c.kind} (${c.der.length} bytes), node's X509Certificate refuses it: ${c.der.toString("hex")}`); continue; }
   tally.bothTake++;
-  if (!cli(c.der)) findings.push(`FINDING [accepted-cli] ours and node take ${c.kind}, \`openssl x509\` refuses it: ${c.der.toString("hex")}`);
+  const cv = cliView(c.der);
+  if (!cv.ok) findings.push(`FINDING [accepted-cli] ours and node take ${c.kind}, \`openssl x509\` refuses it: ${c.der.toString("hex")}`);
+  for (const header of cv.raw) {
+    if (decodedByOurs.has(header)) findings.push(`FINDING [extension] ours takes ${c.kind} whose ${header} OpenSSL cannot decode: ${c.der.toString("hex")}`);
+    else skippedByOurs.set(header, (skippedByOurs.get(header) ?? 0) + 1);
+  }
   const f = Object.fromEntries(ours.slice(3).split(" ").map((p) => { const k = p.indexOf("="); return [p.slice(0, k), p.slice(k + 1)]; }));
   const hexText = (s) => Buffer.from(s, "hex").toString("latin1");
   const diffs = [];
@@ -194,6 +232,7 @@ for (let i = 0; i < cases.length; i++) {
   if (diffs.length) { tally.fieldDiffs++; findings.push(`FINDING [field] ${c.kind}: ${diffs.join("; ")} (${c.der.toString("hex")})`); }
 }
 console.log(JSON.stringify(tally));
+console.log("extensions ours does not decode that OpenSSL cannot decode in a certificate ours takes (not findings), by extension:", JSON.stringify([...skippedByOurs]));
 console.log("ours stricter (OpenSSL takes, ours refuses), by mutation:"); for (const [k, v] of [...stricter].sort((a, b) => b[1] - a[1]).slice(0, 25)) console.log(`  ${v} x ${k}`);
 for (const [k, v] of examples) if (k.startsWith("s")) console.log("  e.g. " + v);
 if (process.env.X509_NODE_DUMP) fs.writeFileSync(process.env.X509_NODE_DUMP, findings.map((x) => x.replace(/\.\.\.$/, "")).join("\n") + "\n");
