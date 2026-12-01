@@ -76,6 +76,25 @@ fun main: int {
     42
 }
 ABLA
+# A raw target is freestanding: no runtime, so no standard library module that allocates. The raw-target case
+# builds this program of its own, which imports nothing, so the other cases' input can import any module.
+cat > "$out/freestanding.ab" <<'ABLA'
+fun measure(text: string): int {
+    val values = [10]
+    values.append(text[0])
+    values.append(text.size)
+    values.size + values[0] + values[1] - values[2] - 34
+}
+
+fun main: int {
+    val compileResult = #measure("AZ")
+    if (
+        measure("AZ") == compileResult &&
+        "AZ".slice(1, 2) == "Z" &&
+        #"bootstrap".slice(0, 4) == "boot"
+    ) 42 else 0
+}
+ABLA
 cat > "$out/warnings.ab" <<'ABLA'
 private fun unused(): int = 1
 fun answer(ignored: int): int {
@@ -116,7 +135,8 @@ test_case() {
         emit-object) after_flags+=(--emit object) ;;
         emit-library) after_flags+=(--emit static-library) ;;
         named-target) after_flags+=(--target wasm32-wasi) ;;
-        raw-target) before_flags+=(--target-triple x86_64-unknown-linux-gnu --object-format elf)
+        raw-target) input="$out/freestanding.ab"
+            before_flags+=(--target-triple x86_64-unknown-linux-gnu --object-format elf)
             after_flags+=(--target-triple aarch64-unknown-linux-gnu --object-format elf) ;;
         prefix-map) before_flags+=(-g); after_flags+=(-g --path-prefix-map "$root=/cache-inputs"); sidecar=.o ;;
         coverage) after_flags+=(--coverage-functions) ;;
