@@ -708,6 +708,7 @@ test-serial: ablac
 	tools/test-x64-library.sh $(COMPILER)
 	tools/test-host-fold.sh $(COMPILER)
 	tools/test-android-rpc-example.sh $(COMPILER)
+	tools/test-examples.sh $(COMPILER)
 	tools/test-hot-reload.sh $(COMPILER)
 	tools/test-orc-session.sh $(COMPILER)
 	tools/test-orc-dispose-orders.sh $(COMPILER)
