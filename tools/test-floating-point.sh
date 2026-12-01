@@ -42,6 +42,15 @@ f32_status=$?
 set -e
 test "$f32_status" -eq 42
 
+"$compiler" build \
+    "$project_root/tests/cases/modules/floating-f32-rounding.ab" \
+    -o "$output_root/floating-f32-rounding"
+set +e
+"$output_root/floating-f32-rounding"
+f32_rounding_status=$?
+set -e
+test "$f32_rounding_status" -eq 42
+
 "$compiler" build --project \
     "$project_root/tests/cases/floating-native" \
     -o "$output_root/floating-native"
