@@ -84,3 +84,13 @@ set +e
 compile_time_status=$?
 set -e
 [[ $compile_time_status -eq 42 ]] || exit 1
+
+# pow's special cases, as its comment in abla/math promises.
+"$compiler" build \
+    "$project_root/tests/cases/modules/floating-pow-special.ab" \
+    -o "$output_root/floating-pow-special"
+set +e
+"$output_root/floating-pow-special"
+pow_status=$?
+set -e
+[[ $pow_status -eq 42 ]] || exit 1
