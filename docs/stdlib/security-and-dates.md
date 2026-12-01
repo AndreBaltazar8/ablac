@@ -359,7 +359,8 @@ fun main {
 | `date.milliseconds()`, `date.dayOfYear()` | back to a time; the day number (1-366) |
 | `date.isoDate()`, `date.isoTime()`, `date.iso8601()`, `utcIso8601(ms)` | `2024-02-29`, `13:05:09.000`, `2024-02-29T13:05:09.000Z`; a year outside 0000 to 9999 is written as JavaScript does, with a sign and six digits (`-000001-12-31T23:59:59.999Z`, `+010000-01-01T00:00:00.000Z`) |
 | `date.httpDate()`, `httpDate(ms)` | `Thu, 29 Feb 2024 13:05:09 GMT` |
-| `utcIso8601Parse(text)`, `httpDateParse(text)` | `int?`: the time, or `null` for invalid text; `utcIso8601Parse` also reads a year written with a sign and six digits, as `iso8601()` writes one outside 0000 to 9999 and as ES2015 allows for any year (`+002026-10-06` is `2026-10-06`; `-000000` is not a year), `httpDateParse` only four-digit years |
+| `utcIso8601Parse(text)`, `httpDateParse(text)` | `int?`: the time, or `null` for invalid text; `utcIso8601Parse` also reads a year written with a sign and six digits, as `iso8601()` writes one outside 0000 to 9999 and as ES2015 allows for any year (`+002026-10-06` is `2026-10-06`; `-000000` is not a year); `httpDateParse` reads RFC 9110's IMF-fixdate (`Thu, 29 Feb 2024 13:05:09 GMT`) and asctime (`Thu Feb 29 13:05:09 2024`) forms, with four-digit years and a weekday that matches |
+| `httpDateParseAt(text, now)` | `httpDateParse`, and also the RFC 850 form (`Thursday, 29-Feb-24 13:05:09 GMT`): its two-digit year is the latest year with those digits that isn't more than 50 years after the time `now`, as RFC 9110 says |
 | `dateLeapYear(year)`, `dateDaysInMonth(year, month)`, `dateWeekdayName(weekday)`, `dateMonthName(month)` | calendar facts |
 
 The current time comes from `utcNow()` in `abla/process/time`

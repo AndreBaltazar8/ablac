@@ -76,11 +76,44 @@ for (const text of ["+010000-01-01T00:00:00.000Z", "-000001-12-31T23:59:59.999Z"
 const http = [];
 const httpGood = [0, 951782400000, 1709164800000, 1583020800000, 253402300799000, -2208988800000, 86399000, -1000, 1234567890000];
 for (const t of httpGood) { const f = fields(t); http.push([`${names[f.wd]}, ${pad(f.d, 2)} ${months[f.mo - 1]} ${pad(f.y, 4)} ${pad(f.h, 2)}:${pad(f.mi, 2)}:${pad(f.s, 2)} GMT`, String(t)]); }
-for (const bad of ["Mon, 01 Jan 1970 00:00:00 GMT", "Thu, 01 Jan 1970 00:00:00 GMT ", " Thu, 01 Jan 1970 00:00:00 GMT", "Thu, 1 Jan 1970 00:00:00 GMT", "Thu, 01 jan 1970 00:00:00 GMT", "Thu, 01 Foo 1970 00:00:00 GMT", "Thu, 32 Jan 1970 00:00:00 GMT", "Thu, 01 Jan 1970 24:00:00 GMT", "Thu, 01 Jan 1970 00:00:00 UTC", "Thu, 01 Jan 1970 00:00:00 +0000", "Thu 01 Jan 1970 00:00:00 GMT", "Thursday, 01-Jan-70 00:00:00 GMT", "Thu Jan  1 00:00:00 1970", "Thu, 30 Feb 2024 00:00:00 GMT", "Thu, 29 Feb 2023 00:00:00 GMT", "", "GMT"]) http.push([bad, "null"]);
+for (const bad of ["Mon, 01 Jan 1970 00:00:00 GMT", "Thu, 01 Jan 1970 00:00:00 GMT ", " Thu, 01 Jan 1970 00:00:00 GMT", "Thu, 1 Jan 1970 00:00:00 GMT", "Thu, 01 jan 1970 00:00:00 GMT", "Thu, 01 Foo 1970 00:00:00 GMT", "Thu, 32 Jan 1970 00:00:00 GMT", "Thu, 01 Jan 1970 24:00:00 GMT", "Thu, 01 Jan 1970 00:00:00 UTC", "Thu, 01 Jan 1970 00:00:00 +0000", "Thu 01 Jan 1970 00:00:00 GMT", "Thursday, 01-Jan-70 00:00:00 GMT", "Thu, 30 Feb 2024 00:00:00 GMT", "Thu, 29 Feb 2023 00:00:00 GMT", "", "GMT"]) http.push([bad, "null"]);
+// RFC 9110's asctime form (httpDateParse reads it too): the day as a space and one digit, or two digits.
+const asctime = (f) => `${names[f.wd]} ${months[f.mo - 1]} ${f.d < 10 ? " " + f.d : f.d} ${pad(f.h, 2)}:${pad(f.mi, 2)}:${pad(f.s, 2)} ${pad(f.y, 4)}`;
+for (const t of httpGood) http.push([asctime(fields(t)), String(t)]);
+http.push(["Thu Jan 01 00:00:00 1970", "0"]);
+for (const bad of ["Fri Jan  1 00:00:00 1970", "Thu Jan 1 00:00:00 1970", "Thu Jan  1 00:00:00 70", "Thu Jan  1 00:00:00 1970 ", " Thu Jan  1 00:00:00 1970", "thu Jan  1 00:00:00 1970", "Thu jan  1 00:00:00 1970", "Thu Jan  1 24:00:00 1970", "Thu Jan  1 00:00:60 1970", "Thu Jan 32 00:00:00 1970", "Thu Jan  0 00:00:00 1970", "Thu Feb 29 00:00:00 1900", "Thu Jan  1 00:00:00 197a", "Thu Jan  1 00-00-00 1970", "Thu Jan  x 00:00:00 1970"]) http.push([bad, "null"]);
+// RFC 850's form through httpDateParseAt(text, now): its two-digit year is the latest year with those digits that isn't
+// more than 50 years after now. Checked here with Date by searching down from now's year plus 50.
+const longNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const at = [];
+const utc = (y, mo, d, h, mi, s) => { const t = new Date(0); t.setUTCFullYear(y, mo - 1, d); t.setUTCHours(h, mi, s, 0); return t; };
+const rfc850 = (now, yy, [mo, d, h, mi, s]) => {
+    const n = new Date(now);
+    const limit = new Date(now); limit.setUTCFullYear(n.getUTCFullYear() + 50);
+    for (let y = n.getUTCFullYear() + 50; ; y--) if (((y % 100) + 100) % 100 === yy && utc(y, mo, d, h, mi, s).getTime() <= limit.getTime()) return y;
+};
+const nows = [0, Date.UTC(2026, 11, 1), -62167219200000, Date.UTC(1999, 11, 31, 23, 59, 59, 999), Date.UTC(2000, 1, 29, 12)];
+for (const now of nows) {
+    const n = new Date(now);
+    const edge = [n.getUTCMonth() + 1, n.getUTCDate(), n.getUTCHours(), n.getUTCMinutes(), n.getUTCSeconds()];
+    const after = new Date(now - n.getUTCMilliseconds() + 1000);
+    const later = [after.getUTCMonth() + 1, after.getUTCDate(), after.getUTCHours(), after.getUTCMinutes(), after.getUTCSeconds()];
+    for (const yy of [0, 20, 49, 50, 51, 99]) for (const when of [[1, 1, 0, 0, 0], [12, 31, 23, 59, 59], [2, 29, 0, 0, 0], edge, later]) {
+        const y = rfc850(now, yy, when);
+        const t = utc(y, ...when);
+        const valid = t.getUTCMonth() + 1 === when[0] && t.getUTCDate() === when[1];
+        const text = (weekday) => `${longNames[weekday]}, ${pad(when[1], 2)}-${months[when[0] - 1]}-${pad(yy, 2)} ${pad(when[2], 2)}:${pad(when[3], 2)}:${pad(when[4], 2)} GMT`;
+        at.push([text(t.getUTCDay()), now, valid ? String(t.getTime()) : "null"]);
+        if (valid) at.push([text((t.getUTCDay() + 1) % 7), now, "null"]);
+    }
+}
+for (const t of httpGood) { const f = fields(t); at.push([`${names[f.wd]}, ${pad(f.d, 2)} ${months[f.mo - 1]} ${pad(f.y, 4)} ${pad(f.h, 2)}:${pad(f.mi, 2)}:${pad(f.s, 2)} GMT`, 0, String(t)], [asctime(f), 0, String(t)]); }
+for (const bad of ["Thu, 01-Jan-70 00:00:00 GMT", "Thursday, 01-Jan-1970 00:00:00 GMT", "Thursday, 1-Jan-70 00:00:00 GMT", "thursday, 01-Jan-70 00:00:00 GMT", "Thursday, 01-jan-70 00:00:00 GMT", "Thursday, 01-Jan-70 00:00:00 UTC", "Thursday, 01-Jan-7x 00:00:00 GMT", "Thursday, 01 Jan 70 00:00:00 GMT", "Thursday, 01-Jan-70 00:00:60 GMT", "Thursday, 01-Jan-70 24:00:00 GMT", "Thursday,01-Jan-70 00:00:00 GMT ", "Thursday, 01-Jan-70 00:00:00 GMT ", "Thursdayx 01-Jan-70 00:00:00 GMT", "Sunday, 01-Jan-70 00:00:00 GMT", ""]) at.push([bad, 0, "null"]);
 
 const enc = (s) => { let o = ""; for (const x of Buffer.from(s, "utf8")) o += (x >= 32 && x < 127 && x !== 34 && x !== 92 && x !== 36) ? String.fromCharCode(x) : "\\x" + x.toString(16).padStart(2, "0"); return o; };
 let src = `// Generated by gen.mjs: do not edit.\nimport "abla/io"\nimport "abla/text"\nimport "abla/date"\n\nfun times(): array<int> = [\n${unique.map((t) => "    " + (t < 0 ? `-${-t}` : t) + ",").join("\n").replace(/-9223372036854775808/, "-9223372036854775807 - 1")}\n]\n\n`;
 src += `fun isoTexts(): array<string> = [\n${parseCases.map(([t]) => `    "${enc(t)}",`).join("\n")}\n]\n\nfun httpTexts(): array<string> = [\n${http.map(([t]) => `    "${enc(t)}",`).join("\n")}\n]\n\n`;
+src += `fun httpAtTexts(): array<string> = [\n${at.map(([t]) => `    "${enc(t)}",`).join("\n")}\n]\n\nfun httpAtNows(): array<int> = [\n${at.map(([, now]) => "    " + (now < 0 ? `-${-now}` : now) + ",").join("\n")}\n]\n\n`;
 src += `fun nullable(v: int?): string = if (v == null) "null" else "\${v}"
 fun flat(s: string): string = s.replace(" ", "_")
 
@@ -99,6 +132,9 @@ fun cases(): array<string> {
     }
     for (s in isoTexts()) out.append("iso \${nullable(utcIso8601Parse(s))}")
     for (s in httpTexts()) out.append("http \${nullable(httpDateParse(s))}")
+    val atTexts = httpAtTexts()
+    val atNows = httpAtNows()
+    for (i in 0 until atTexts.size) out.append("at \${nullable(httpDateParseAt(atTexts[i], atNows[i]))}")
     return out
 }
 
@@ -117,7 +153,7 @@ fun main: int {
     bad
 }
 `;
-const node = lines.concat(parseCases.map(([, ms]) => "iso " + ms), http.map(([, ms]) => "http " + ms));
+const node = lines.concat(parseCases.map(([, ms]) => "iso " + ms), http.map(([, ms]) => "http " + ms), at.map(([, , ms]) => "at " + ms));
 writeFileSync(process.argv[2], src);
 writeFileSync(process.argv[3], node.join("\n") + "\n");
-console.log(unique.length, parseCases.length, http.length);
+console.log(unique.length, parseCases.length, http.length, at.length);

@@ -221,9 +221,105 @@ fun utcIso8601Parse(text: string): int? {
     utcMilliseconds(year, month, day, hour, minute, second, millisecond)
 }
 
-// The time of an HTTP date ("Tue, 06 Oct 2026 08:30:05 GMT"), or null.
-// Only this form is accepted, not other HTTP date forms, and second 60 is refused.
-fun httpDateParse(text: string): int? {
+// The time of an HTTP date, or null: RFC 9110's IMF-fixdate ("Tue, 06 Oct 2026 08:30:05 GMT") or the older
+// asctime form ("Tue Oct  6 08:30:05 2026", the day as two digits or a space and one). The RFC 850 form needs the
+// current time for its two-digit year: see httpDateParseAt. The weekday must match the date, and second 60 is refused.
+fun httpDateParse(text: string): int? =
+    if (text.size == 24) dateAsctimeParse(text) else dateFixdateParse(text)
+
+// httpDateParse, and also RFC 9110's older RFC 850 form, "Tuesday, 06-Oct-26 08:30:05 GMT". Its two-digit year is
+// the latest year with those digits that isn't more than 50 years after `now` (milliseconds since 1970-01-01T00:00:00Z),
+// so a year that would be further ahead is the most recent past one, as RFC 9110 says.
+fun httpDateParseAt(text: string, now: int): int? =
+    if (text.size == 24) dateAsctimeParse(text)
+    else if (text.size == 29) dateFixdateParse(text)
+    else dateRfc850Parse(text, now)
+
+// "Sunday" to "Saturday", for weekdays 0 to 6.
+private fun dateWeekdayLongName(weekday: int): string = when (weekday) {
+    0 -> "Sunday"
+    1 -> "Monday"
+    2 -> "Tuesday"
+    3 -> "Wednesday"
+    4 -> "Thursday"
+    5 -> "Friday"
+    else -> "Saturday"
+}
+
+// Whether text holds `word` from `index` on.
+private fun dateTextAt(text: string, index: int, word: string): bool {
+    var k = 0
+    while (k < word.size && dateByteIs(text, index + k, word[k])) k = k + 1
+    k == word.size
+}
+
+// The month whose English abbreviation starts at text[index], or 0.
+private fun dateMonthAt(text: string, index: int): int {
+    var month = 0
+    var candidate = 1
+    while (candidate <= 12) {
+        if (dateTextAt(text, index, dateMonthName(candidate))) month = candidate
+        candidate = candidate + 1
+    }
+    month
+}
+
+// "Sun Nov  6 08:49:37 1994" or "Sun Nov 06 08:49:37 1994".
+private fun dateAsctimeParse(text: string): int? {
+    if (text.size != 24 || !dateByteIs(text, 3, 32) || !dateByteIs(text, 7, 32) ||
+        !dateByteIs(text, 10, 32) || !dateByteIs(text, 13, 58) ||
+        !dateByteIs(text, 16, 58) || !dateByteIs(text, 19, 32)) return null
+    val month = dateMonthAt(text, 4)
+    val day = if (dateByteIs(text, 8, 32)) dateNumber(text, 9, 1) else dateNumber(text, 8, 2)
+    val hour = dateNumber(text, 11, 2)
+    val minute = dateNumber(text, 14, 2)
+    val second = dateNumber(text, 17, 2)
+    val year = dateNumber(text, 20, 4)
+    if (year < 0 || !dateValid(year, month, day, hour, minute, second)) return null
+    val time = utcMilliseconds(year, month, day, hour, minute, second)
+    if (!dateTextAt(text, 0, dateWeekdayName(utcDate(time).weekday))) return null
+    time
+}
+
+// "Sunday, 06-Nov-94 08:49:37 GMT", its year chosen from `now` (httpDateParseAt).
+private fun dateRfc850Parse(text: string, now: int): int? {
+    var weekday = -1
+    var candidate = 0
+    while (candidate < 7) {
+        val name = dateWeekdayLongName(candidate)
+        if (text.size == name.size + 24 && dateTextAt(text, 0, name)) weekday = candidate
+        candidate = candidate + 1
+    }
+    if (weekday < 0) return null
+    // the comma after the weekday; the rest is ", DD-Mon-YY HH:MM:SS GMT"
+    val c = text.size - 24
+    if (!dateByteIs(text, c, 44) || !dateByteIs(text, c + 1, 32) ||
+        !dateByteIs(text, c + 4, 45) || !dateByteIs(text, c + 8, 45) ||
+        !dateByteIs(text, c + 11, 32) || !dateByteIs(text, c + 14, 58) ||
+        !dateByteIs(text, c + 17, 58) || !dateTextAt(text, c + 20, " GMT")) return null
+    val month = dateMonthAt(text, c + 5)
+    val day = dateNumber(text, c + 2, 2)
+    val lastDigits = dateNumber(text, c + 9, 2)
+    val hour = dateNumber(text, c + 12, 2)
+    val minute = dateNumber(text, c + 15, 2)
+    val second = dateNumber(text, c + 18, 2)
+    if (lastDigits < 0) return null
+    // The latest year with these last two digits up to 50 years after now, one century earlier if that is later than
+    // now plus 50 years.
+    val clock = utcDate(now)
+    val latest = clock.year + 50
+    val back = latest - lastDigits
+    var year = latest - (back - dateFloorDivide(back, 100) * 100)
+    if (utcMilliseconds(year, month, day, hour, minute, second) > utcMilliseconds(latest,
+        clock.month, clock.day, clock.hour, clock.minute, clock.second, clock.millisecond)) year = year - 100
+    if (!dateValid(year, month, day, hour, minute, second)) return null
+    val time = utcMilliseconds(year, month, day, hour, minute, second)
+    if (utcDate(time).weekday != weekday) return null
+    time
+}
+
+// "Sun, 06 Nov 1994 08:49:37 GMT".
+private fun dateFixdateParse(text: string): int? {
     if (text.size != 29 || text.slice(25, 29) != " GMT" ||
         !dateByteIs(text, 3, 44) || !dateByteIs(text, 4, 32) ||
         !dateByteIs(text, 7, 32) || !dateByteIs(text, 11, 32) ||
