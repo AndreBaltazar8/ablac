@@ -36,6 +36,11 @@ if [[ -n ${FLIGHT_TLS12:-} ]]; then
     server_program=flight12-server
     client_mode=flight12
     openssl_version=-tls1_2
+    # FLIGHT_OFFER13=1: the other clients offer TLS 1.3 too (as ours does), so a TLS 1.2 ServerHello with the downgrade sentinel (RFC 8446 section 4.1.3) is one they must refuse.
+    if [[ -n ${FLIGHT_OFFER13:-} ]]; then
+        client_mode=flight12o
+        openssl_version="-min_protocol TLSv1.2"
+    fi
 fi
 pids=()
 trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null || true; done' EXIT

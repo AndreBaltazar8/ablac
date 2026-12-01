@@ -24,9 +24,11 @@ func main() {
 	case "client":
 		client(os.Args[2], os.Args[3:])
 	case "flight":
-		flightClient(os.Args[2], os.Args[3:], tls.VersionTLS13)
+		flightClient(os.Args[2], os.Args[3:], tls.VersionTLS13, tls.VersionTLS13)
+	case "flight12o":
+		flightClient(os.Args[2], os.Args[3:], tls.VersionTLS12, tls.VersionTLS13)
 	case "flight12":
-		flightClient(os.Args[2], os.Args[3:], tls.VersionTLS12)
+		flightClient(os.Args[2], os.Args[3:], tls.VersionTLS12, tls.VersionTLS12)
 	default:
 		os.Exit(2)
 	}

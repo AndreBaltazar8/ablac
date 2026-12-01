@@ -56,6 +56,7 @@ switch (mode) {
   case "client": await client(Number(rest[0] ?? 1), { minVersion: "TLSv1.2" }, 450, 0); break;
   case "flight": await client(Number(rest[0] ?? 1), { minVersion: "TLSv1.3", maxVersion: "TLSv1.3" }, 900, 300); break;
   case "flight12": await client(Number(rest[0] ?? 1), { minVersion: "TLSv1.2", maxVersion: "TLSv1.2" }, 900, 300); break;
+  case "flight12o": await client(Number(rest[0] ?? 1), { minVersion: "TLSv1.2", maxVersion: "TLSv1.3" }, 900, 300); break;
   case "server": server(rest[0], rest[1], rest[2] === "hold", rest[3]); break;
   default: console.error("usage: peer.mjs client|flight|flight12 PORT COUNT | peer.mjs server PORT CERT KEY [hold [CLIENT_CA]]"); process.exit(2);
 }

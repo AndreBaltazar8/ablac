@@ -38,7 +38,7 @@ class FlMessage(var name: string, var bytes: string)
 
 class FlParts(var eeExts: array<DiffExt>, var certContext: string, var certExts: array<DiffExt>, var chainMode: int, var certDelta: int, var listDelta: int,
     var scheme: int, var sigMode: int, var finMode: int, var order: array<string>, var inserted: array<FlMessage>, var lengthDelta: string, var typeChange: string,
-    var packing: int, var padding: int, var before: array<string>, var postMode: int, var eeBodyDelta: int, var trailing: string, var fragmentAt: int)
+    var packing: int, var padding: int, var before: array<string>, var postMode: int, var eeBodyDelta: int, var trailing: string, var fragmentAt: int, var afterHello: string)
 
 fun flExtensions(exts: array<DiffExt>): string {
     var out = byteBuffer()
@@ -56,7 +56,7 @@ fun flRandomBytes(count: int): string = diffBytes(flGenerator, count)
 
 fun flPickText(var r: Prng, values: array<string>): string = values[r.below(values.size)]
 
-fun flBase(scheme: int): FlParts = FlParts([], "", [], 0, 0, 0, scheme, 0, 0, ["EE", "CT", "CV", "FIN"], [], "", "", 0, 0, [], 0, 0, "", -1)
+fun flBase(scheme: int): FlParts = FlParts([], "", [], 0, 0, 0, scheme, 0, 0, ["EE", "CT", "CV", "FIN"], [], "", "", 0, 0, [], 0, 0, "", -1, "")
 
 /** An extension type a flight message may or may not carry, with a plausible body. */
 fun flExtensionFor(var r: Prng): DiffExt {
@@ -67,7 +67,7 @@ fun flExtensionFor(var r: Prng): DiffExt {
 }
 
 fun flMutate(var r: Prng, var parts: FlParts, signatureSchemes: array<int>): string {
-    val kind = r.below(44)
+    val kind = r.below(45)
     if (kind == 0) {
         val e = flExtensionFor(r)
         parts.eeExts.append(e)
@@ -230,6 +230,17 @@ fun flMutate(var r: Prng, var parts: FlParts, signatureSchemes: array<int>): str
         val which_names: array<string> = ["EE", "CT", "CV", "FIN"]
         parts.lengthDelta = which_names[which] + ":-99999"
         return "empty-message-$which"
+    }
+    if (kind == 44) {
+        // Bytes after the ServerHello in the same plaintext record: garbage, a cut handshake header, a plaintext EncryptedExtensions or Finished, a second ServerHello.
+        val which = r.below(6)
+        if (which == 0) parts.afterHello = diffBytes(r, 1 + r.below(8))
+        else if (which == 1) parts.afterHello = "\x08\x00\x00"
+        else if (which == 2) parts.afterHello = "\x08\x00\x00\x02\x00\x00"
+        else if (which == 3) parts.afterHello = "\x08\x00\x00\x05\x00"
+        else if (which == 4) parts.afterHello = "\x14\x00\x00\x20" + "\x00".repeat(32)
+        else parts.afterHello = "\x02"
+        return "after-hello-$which"
     }
     // The rest: more post-handshake variants (weights the campaign toward the tickets and key updates).
     parts.postMode = 1 + r.below(30)
@@ -437,7 +448,6 @@ fun main: int {
         }
         transcript.add(helloMessage)
         transcript.add(serverHello)
-        connection.write(tlsPlaintextRecord(22, 771, serverHello) + tlsPlaintextRecord(20, 771, "\x01"))
         val early = tlsEarlySecret(hash, "")
         val secrets = tlsDeriveHandshakeSecrets(hash, early, exchange.secret, transcript.hash(hash))
         var write = tlsRecordProtection(aead, tlsTrafficKey(hash, secrets.serverTraffic, keyLength), tlsTrafficIv(hash, secrets.serverTraffic))
@@ -446,6 +456,8 @@ fun main: int {
         val rounds = 1 + (if (r.below(5) == 0) 1 else 0)
         var tags = ""
         for (k in 0 until rounds) tags = tags + (if (k > 0) "+" else "") + flMutate(r, parts, [])
+        // The ServerHello (and, for a change of it, the bytes after it in its record) and the compatibility ChangeCipherSpec.
+        connection.write(tlsPlaintextRecord(22, 771, serverHello + parts.afterHello) + tlsPlaintextRecord(20, 771, "\x01"))
         // The messages, in order, each from the transcript so far.
         val flight: array<string> = []
         for (name in parts.order) {
