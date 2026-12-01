@@ -445,6 +445,12 @@ fun responseRules(): void {
         headerBlock([hf(":status", "20")]),
         headerBlock([hf(":status", "200"), hf(":path", "/")]),
         headerBlock([hf(":status", "200"), hf("content-length", "1"), hf("content-length", "2")]),
+        headerBlock([hf(":status", "200"), hf("content-length", "0"), hf("content-length", "0")]),
+        headerBlock([hf(":status", "200"), hf("content-length", "+0")]),
+        headerBlock([hf(":status", "200"), hf("content-length", "-0")]),
+        headerBlock([hf(":status", "000")]),
+        headerBlock([hf(":status", "099")]),
+        headerBlock([hf(":status", "600")]),
         headerBlock([hf(":status", "200"), hf("transfer-encoding", "chunked")]),
         // RFC 9113 8.2.1 (#1139 area 4, round 7): what a caller could forward to an HTTP/1.1 peer as written.
         headerBlock([hf(":status", "200"), hf("x-a", "1\r\nset-cookie: a=1")]),
@@ -475,6 +481,35 @@ fun responseRules(): void {
     g.takeOutput()
     g.feed(frame(1, 5, gid, response("200", [hf("content-length", "5")])), 0)
     expect(kinds(g.takeEvents()) == "1,3,", "HEAD with content-length and no body")
+    // Content on a response that has none (RFC 9110 15.3.5, 15.4.5): a stream error, the connection stays.
+    for (code in ["204", "304"]) {
+        var nb = ready()
+        val nbid = get(nb)
+        nb.takeOutput()
+        nb.feed(frame(1, 4, nbid, response(code, [])) + frame(0, 1, nbid, "xyz"), 0)
+        val nbEvents = nb.takeEvents()
+        var reset = false
+        var gotData = false
+        for (e in nbEvents) {
+            if (e.kind == H2_EVENT_RESET) reset = true
+            if (e.kind == H2_EVENT_DATA) gotData = true
+        }
+        expect(reset && !gotData && !nb.isClosed(), "a $code with a body is a stream error: ${kinds(nbEvents)}")
+        var ok = ready()
+        val okid = get(ok)
+        ok.takeOutput()
+        ok.feed(frame(1, 5, okid, response(code, [])), 0)
+        expect(kinds(ok.takeEvents()) == "1,3,", "a $code with no body is a response")
+    }
+    var hb = ready()
+    val hbid = hb.request("HEAD", "https", "example.com", "/", [], "")
+    hb.takeOutput()
+    hb.feed(frame(1, 4, hbid, response("200", [])) + frame(0, 1, hbid, "xyz"), 0)
+    var hbReset = false
+    for (e in hb.takeEvents()) {
+        if (e.kind == H2_EVENT_RESET) hbReset = true
+    }
+    expect(hbReset && !hb.isClosed(), "a HEAD response with a body is a stream error")
     // DATA before HEADERS.
     var h = ready()
     val hid = get(h)
@@ -547,6 +582,9 @@ fun settingsRules(): void {
     var c = ready()
     c.feed(frame(4, 0, 0, cryptoByteString([0, 2, 0, 0, 0, 2])), 0)
     expect(c.isClosed(), "ENABLE_PUSH 2")
+    var push1 = ready()
+    push1.feed(frame(4, 0, 0, cryptoByteString([0, 2, 0, 0, 0, 1])), 0)
+    expect(push1.isClosed(), "a server's ENABLE_PUSH 1 (RFC 9113 6.5.2)")
     var d = ready()
     d.feed(frame(4, 0, 0, cryptoByteString([0, 5, 0, 0, 0, 100])), 0)
     expect(d.isClosed(), "MAX_FRAME_SIZE below 16384")

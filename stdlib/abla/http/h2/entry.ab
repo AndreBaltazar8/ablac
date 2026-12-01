@@ -621,7 +621,7 @@ private fun H2Client.onSettings(flags: int, stream: int, payload: string): void 
         if (id == 1) {
             this.encoder.setPeerTableSize(value)
         } else if (id == 2) {
-            if (value > 1) { this.fail(H2_PROTOCOL_ERROR, "ENABLE_PUSH is not 0 or 1"); return }
+            if (value != 0) { this.fail(H2_PROTOCOL_ERROR, "a server's ENABLE_PUSH is not 0"); return }
         } else if (id == 3) {
             this.peerMaxConcurrent = if (value > H2_MAX_WINDOW) H2_MAX_WINDOW else value
         } else if (id == 4) {
@@ -772,6 +772,15 @@ fun h2HasUpper(name: string): bool {
     false
 }
 
+/** A content-length value (RFC 9110 8.6): one or more decimal digits, no sign (parseInt takes a leading + or -). */
+private fun h2LengthDigits(value: string): bool {
+    if (value.size == 0) return false
+    for (i in 0 until value.size) {
+        if (value[i] < 48 || value[i] > 57) return false
+    }
+    true
+}
+
 private fun h2ParseStatus(value: string): int {
     if (value.size != 3) return -1
     var n = 0
@@ -779,6 +788,7 @@ private fun h2ParseStatus(value: string): int {
         if (value[i] < 48 || value[i] > 57) return -1
         n = n * 10 + (value[i] - 48)
     }
+    if (n < 100 || n > 599) return -1
     n
 }
 
@@ -818,8 +828,8 @@ private fun H2Client.finishBlock(): void {
         if (!h2ResponseFieldValid(f.name, f.value)) { this.streamError(stream, H2_PROTOCOL_ERROR, "a header name or value that is not allowed"); return }
         if (h2Forbidden(f.name) || (f.name == "te" && f.value != "trailers")) { this.streamError(stream, H2_PROTOCOL_ERROR, "a connection-specific header in a response"); return }
         if (f.name == "content-length") {
-            val parsed = f.value.parseInt()
-            if (parsed == null || parsed < 0 || (contentLength >= 0 && contentLength != parsed)) { this.streamError(stream, H2_PROTOCOL_ERROR, "a bad content-length"); return }
+            val parsed = if (h2LengthDigits(f.value)) f.value.parseInt() else null
+            if (parsed == null || parsed < 0 || contentLength >= 0) { this.streamError(stream, H2_PROTOCOL_ERROR, "a bad or repeated content-length"); return }
             contentLength = parsed
         }
         headers.append(f)
@@ -901,6 +911,8 @@ private fun H2Client.onData(flags: int, stream: int, payload: string, now: int):
     this.streams[at].recvWindow = this.streams[at].recvWindow - payload.size
     if (this.streams[at].recvWindow < 0) { this.streamError(stream, H2_FLOW_CONTROL_ERROR, "the server sent more than the stream window"); return }
     val size = end - begin
+    // RFC 9110 15.3.5, 15.4.5: a 204 or a 304 (and the answer to a HEAD) has no content.
+    if (size > 0 && (this.streams[at].head || this.streams[at].status == 204 || this.streams[at].status == 304)) { this.streamError(stream, H2_PROTOCOL_ERROR, "content on a response that has none"); return }
     this.streams[at].received = this.streams[at].received + size
     if (!this.streams[at].streaming && this.streams[at].received > this.maximumResponseBytes) {
         this.queue(h2Frame(3, 0, stream, h2Be32(H2_CANCEL)))
