@@ -40,6 +40,25 @@ done
 emit own "$out/sysroot" || fail "own: the program's own list did not authorize it: $(head -3 "$out/own/emit.log")"
 emit own "$root/stdlib" || fail "own, plain standard library: $(head -3 "$out/own/emit.log")"
 
+# A relative entry is read against the working directory: the manifest is the one nearest the program, not the working directory's own.
+mkdir -p "$out/par/sub1" "$out/par/sub2" "$out/rel/cwd" "$out/rel/other"
+printf 'compileCapabilities = ["environment"]\n' > "$out/par/abla.toml"
+cp "$root/tests/cases/capabilities/environment.ab" "$out/par/sub2/main.ab"
+printf 'compileCapabilities = ["environment"]\n' > "$out/rel/cwd/abla.toml"
+cp "$root/tests/cases/capabilities/environment.ab" "$out/rel/other/main.ab"
+relative() { # DIR ENTRY: --emit-llvm of ENTRY from DIR, log in DIR/rel.log; the exit status
+    local status=0
+    (cd "$out/$1" && ABLA_STDLIB="$root/stdlib" ABLA_COMPILE_TEST_INPUT=first timeout 120 "$compiler" --emit-llvm "$2" > rel.ll 2> rel.log) || status=$?
+    return $status
+}
+# The working directory grants, the program lies beside it with no manifest of its own: refused, however the path is written.
+if relative rel/cwd ../other/main.ab; then fail "rel: ../other/main.ab took the working directory's manifest"; fi
+grep -q 'compile.capability-not-authorized' "$out/rel/cwd/rel.log" || fail "rel: no compile.capability-not-authorized: $(head -3 "$out/rel/cwd/rel.log")"
+if relative rel/cwd ../cwd/../other/main.ab; then fail "rel: ../cwd/../other/main.ab took the working directory's manifest"; fi
+# The nearest manifest above a relative entry is found: from par/sub2 as main.ab, and from par/sub1 as ../sub2/main.ab.
+relative par/sub2 main.ab || fail "par/sub2: main.ab did not find par's manifest: $(head -3 "$out/par/sub2/rel.log")"
+relative par/sub1 ../sub2/main.ab || fail "par/sub1: ../sub2/main.ab did not find par's manifest: $(head -3 "$out/par/sub1/rel.log")"
+
 # A manifest outside the grammar stops the build, naming the problem; the same keys inside the grammar build.
 if emit bad "$root/stdlib"; then fail "bad: --emit-llvm built with a manifest outside the grammar"; fi
 grep -q 'E_PACKAGE_MANIFEST' "$out/bad/emit.log" || fail "bad: no E_PACKAGE_MANIFEST: $(head -3 "$out/bad/emit.log")"
