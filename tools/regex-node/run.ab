@@ -1,0 +1,113 @@
+// abla/regex as the side under test of tools/regex-node/differential.mjs (which knows what JavaScript's RegExp does):
+//   run match FILE     FILE has a case a line, "PATTERN_HEX TEXT_HEX"; one line out each:
+//                      "C" (the pattern does not compile), or "OK FIND | ALL | FULL | REPLACE_HEX"
+//                        FIND, FULL: "none" or "start,end;group1start,group1end;..." in bytes (-1,-1 for a group that did not take part)
+//                        ALL: the spans "start,end" of findAll, separated by spaces   REPLACE_HEX: replace(text, "[$0]") in hex
+//   run redos          times the patterns that make a backtracking engine take exponential time on long inputs: one line each, "NAME OUTCOME MILLISECONDS"
+import "abla/io"
+import "abla/crypto"
+import "abla/regex"
+import "abla/process/arguments"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/text"
+
+fun spans(m: RegexMatch?, groups: int): string {
+    if (m == null) return "none"
+    var out = "${m.groupStart(0)},${m.groupEnd(0)}"
+    for (i in 1 until groups + 1) out = out + ";${m.groupStart(i)},${m.groupEnd(i)}"
+    out
+}
+
+fun matchLine(patternHex: string, textHex: string): string {
+    val pattern = hexDecode(patternHex)
+    val text = hexDecode(textHex)
+    val compiled = regexCompile(pattern)
+    if (!compiled.succeeded) return "C"
+    val re = compiled.regex
+    val found = spans(re.find(text), re.groupCount)
+    var all = ""
+    for (m in re.findAll(text)) all = all + (if (all.size > 0) " " else "") + "${m.start()},${m.end()}"
+    val full = spans(re.matchFull(text), re.groupCount)
+    "OK $found | $all | $full | ${hexEncode(re.replace(text, "[$0]"))}"
+}
+
+fun timed(name: string, pattern: string, text: string): void {
+    val started = linuxMonotonicMilliseconds()
+    val compiled = regexCompile(pattern)
+    if (!compiled.succeeded) {
+        println("$name refused ${compiled.error.message} ${linuxMonotonicMilliseconds() - started}")
+        return
+    }
+    val found = compiled.regex.find(text)
+    val took = linuxMonotonicMilliseconds() - started
+    println("$name ${if (found == null) "nomatch" else "match ${found.start()}-${found.end()}"} $took")
+}
+
+fun withinLine(name: string, pattern: string, text: string, budget: int): void {
+    val compiled = regexCompile(pattern)
+    if (!compiled.succeeded) {
+        println("$name refused")
+        return
+    }
+    val started = linuxMonotonicMilliseconds()
+    val result = compiled.regex.findWithin(text, budget)
+    val outcome = when (result) {
+        is RegexSearchMatch -> "match"
+        is RegexSearchMiss -> "miss"
+        is RegexSearchExhausted -> "exhausted"
+    }
+    println("$name within $budget $outcome ${linuxMonotonicMilliseconds() - started}")
+}
+
+fun main: int {
+    val mode = processArgument(0)
+    if (mode == "match") {
+        for (line in linuxReadFile(processArgument(1), 268435456).split("\n")) {
+            if (line.size == 0) continue
+            val fields = line.split(" ")
+            println(matchLine(fields[0], if (fields.size > 1) fields[1] else ""))
+        }
+    } else if (mode == "redos") {
+        val a = "a".repeat(100000)
+        timed("(a+)+$ on a*100000 then b", "(a+)+$", a + "b")
+        timed("(a|aa)*b on a*100000", "(a|aa)*b", a)
+        timed("(a*)*b on a*100000", "(a*)*b", a)
+        timed("(a|a)*b on a*100000", "(a|a)*b", a)
+        timed("(x+x+)+y on x*100000", "(x+x+)+y", "x".repeat(100000))
+        timed("(a|b|ab)*c on ab*50000", "(a|b|ab)*c", "ab".repeat(50000))
+        timed("(a+)*$ on a*100000 then !", "(a+)*$", a + "!")
+        timed("^(([a-z])+.)+[A-Z]([a-z])+$ on a*30000", "^(([a-z])+.)+[A-Z]([a-z])+$", "a".repeat(30000) + "!")
+        timed("(.*a){20} on a*2000", "(.*a){20}", "a".repeat(2000) + "b")
+        timed("(?:a*){1000}b on a*3000", "(?:a*){1000}b", "a".repeat(3000))
+        timed("(a{1,30}){1,30}b on a*20000", "(a{1,30}){1,30}b", "a".repeat(20000))
+        timed("\\d+\\.\\d+ on digits*100000", "\\d+\\.\\d+", "1".repeat(100000))
+        timed("((a{1000}){1000}){1000}", "((a{1000}){1000}){1000}", "a")
+        timed("(a{1000}){1000}", "(a{1000}){1000}", "a")
+        timed("[a-z]{1000}{1000}", "[a-z]{1000}{1000}", "a")
+        timed("a{1001}", "a{1001}", "a")
+        timed("(((((((((((((((((((((a)))))))))))))))))))))", "(((((((((((((((((((((a)))))))))))))))))))))", "a")
+        val deep = "(".repeat(300) + "a" + ")".repeat(300)
+        timed("300 nested groups", deep, "a")
+        val groups = "(a)".repeat(600)
+        timed("600 groups", groups, "a".repeat(600))
+        withinLine("(a+)+$ findWithin 100000 steps on a*100000 b", "(a+)+$", "a".repeat(100000) + "b", 100000)
+        withinLine("(a|aa)*b findWithin 1000 steps on a*100000", "(a|aa)*b", "a".repeat(100000), 1000)
+        withinLine("a+b|a findWithin 10000 steps on a*20000", "a+b|a", "a".repeat(20000), 10000)
+        withinLine("zero budget", "a", "a", 0)
+        withinLine("negative budget", "a", "a", -5)
+        val quad = regexCompile("a+b|a").regex
+        val text = "a".repeat(20000)
+        val started = linuxMonotonicMilliseconds()
+        val all = quad.findAllWithin(text, 5000000)
+        val outcome = when (all) {
+            is RegexFindAllDone -> "done ${all.matches.size}"
+            is RegexFindAllExhausted -> "exhausted at ${all.resumeAt}"
+        }
+        println("a+b|a findAllWithin 5000000 steps on a*20000 $outcome ${linuxMonotonicMilliseconds() - started}")
+        val started2 = linuxMonotonicMilliseconds()
+        val total = quad.findAll("a".repeat(5000)).size
+        println("a+b|a findAll (unbounded) on a*5000 matches $total ${linuxMonotonicMilliseconds() - started2}")
+    }
+    0
+}
