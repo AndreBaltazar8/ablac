@@ -208,28 +208,27 @@ private @inline trusted fun pbeShaBlock(state: int, input: int, words: int, sha1
 }
 // Workspace: state0, schedule32, block352, ipad416, opad448,
 // inner digest480, U512, accumulator544, normalized key576, pad608.
-private @inline trusted fun pbeDigest(state: int, out: int, sha1: bool): void {
-    for (i in 0 until (if (sha1) 5 else 8)) pbeBigStore(out + i * 4, pbeLoad(state + i * 4))
+private @inline trusted fun pbeDigest(state: int, out: int, size: int): void {
+    for (i in 0 until size / 4) pbeBigStore(out + i * 4, pbeLoad(state + i * 4))
 }
-private @inline trusted fun pbeDigestBlock(block: int, digest: int, sha1: bool): void {
-    val size = if (sha1) 20 else 32
+private @inline trusted fun pbeDigestBlock(block: int, digest: int, size: int): void {
     pbeCopy(block, digest, size)
     pbeZero(block + size, 64 - size)
     pbeByteStore(block + size, secretU32(u32(128)))
     pbeBigStore(block + 60, secretU32(u32((64 + size) * 8)))
 }
-private @inline trusted fun pbeHmacFixedBody(memory: int, sha1: bool): void {
+private @inline trusted fun pbeHmacFixedBody(memory: int, sha1: bool, size: int): void {
     pbeCopy(memory, memory + 416, 32)
-    pbeDigestBlock(memory + 352, memory + 512, sha1)
+    pbeDigestBlock(memory + 352, memory + 512, size)
     pbeShaBlock(memory, memory + 352, memory + 32, sha1)
-    pbeDigest(memory, memory + 480, sha1)
+    pbeDigest(memory, memory + 480, size)
     pbeCopy(memory, memory + 448, 32)
-    pbeDigestBlock(memory + 352, memory + 480, sha1)
+    pbeDigestBlock(memory + 352, memory + 480, size)
     pbeShaBlock(memory, memory + 352, memory + 32, sha1)
-    pbeDigest(memory, memory + 512, sha1)
+    pbeDigest(memory, memory + 512, size)
 }
-private @inline trusted fun pbeAccumulate(memory: int, sha1: bool): void {
-    for (i in 0 until (if (sha1) 5 else 8)) pbeStore(memory + 544 + i * 4,
+private @inline trusted fun pbeAccumulate(memory: int, size: int): void {
+    for (i in 0 until size / 4) pbeStore(memory + 544 + i * 4,
         pbeLoad(memory + 544 + i * 4) ^ pbeLoad(memory + 512 + i * 4))
 }
 private @inline trusted fun pbePadBody(pad: int, key: int, size: int, mask: int): void {
@@ -245,15 +244,19 @@ private @inline trusted fun pbeMacBad(actual: int, expected: int, size: int): se
 }
 // END PBE SECRET CORES
 
-private resource class PbeHash(val bytes: NativeByteBuffer, val sha1: bool, var total: int = 0,
+/** The digest size in bytes of a hash kind: 1 SHA-1 (20), 224 (28), 256 (32), 384 (48), 512 (64). */
+private fun pbeDigestSize(kind: int): int = if (kind == 1) 20 else if (kind == 224) 28 else if (kind == 256) 32 else if (kind == 384) 48 else 64
+
+// `kind`: 1 SHA-1, 224 and 256 (the engine of this class; SHA-224 is SHA-256 with another start and a shorter digest). 384 and 512 are not run here: see pbeDeriveWide.
+private resource class PbeHash(val bytes: NativeByteBuffer, val kind: int, var total: int = 0,
     var pending: int = 0) {
     /// Wipes and frees the owned password buffers.
     trusted fun drop(): void { pbeWipe(ablaUnsafePointerAddress(this.bytes.address),
         this.bytes.capacity); this.bytes.close(); return }
     trusted fun memory(): int = ablaUnsafePointerAddress(this.bytes.address)
 }
-private trusted fun pbeHash(sha1: bool): PbeHash {
-    val hash = PbeHash(nativeByteBuffer(704), sha1)
+private trusted fun pbeHash(kind: int): PbeHash {
+    val hash = PbeHash(nativeByteBuffer(704), kind)
     pbeZero(hash.memory(), 704)
     hash.reset()
     hash
@@ -262,14 +265,14 @@ private trusted fun PbeHash.reset(): void {
     this.total = 0; this.pending = 0
     val m = this.memory()
     val initial =
-        if (this
-                .sha1) nativeStaticBytes("\x67\x45\x23\x01\xef\xcd\xab\x89\x98\xba\xdc\xfe\x10\x32\x54\x76\xc3\xd2\xe1\xf0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+        if (this.kind == 224) nativeStaticBytes("\xc1\x05\x9e\xd8\x36\x7c\xd5\x07\x30\x70\xdd\x17\xf7\x0e\x59\x39\xff\xc0\x0b\x31\x68\x58\x15\x11\x64\xf9\x8f\xa7\xbe\xfa\x4f\xa4")
+        else if (this.kind == 1) nativeStaticBytes("\x67\x45\x23\x01\xef\xcd\xab\x89\x98\xba\xdc\xfe\x10\x32\x54\x76\xc3\xd2\xe1\xf0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
         else nativeStaticBytes("\x6a\x09\xe6\x67\xbb\x67\xae\x85\x3c\x6e\xf3\x72\xa5\x4f\xf5\x3a\x51\x0e\x52\x7f\x9b\x05\x68\x8c\x1f\x83\xd9\xab\x5b\xe0\xcd\x19")
     for (i in 0 until 8) pbeStore(m + i * 4, pbeBig(initial + i * 4))
 }
 private trusted fun PbeHash.process(var budget: PbeBudget): void {
     if (budget.spend(1)) pbeShaBlock(this.memory(), this.memory() + 352, this.memory() + 32,
-        this.sha1)
+        this.kind == 1)
     this.pending = 0
 }
 private trusted fun PbeHash.update(address: int, size: int, var budget: PbeBudget): void {
@@ -292,7 +295,7 @@ private trusted fun PbeHash.finish(out: int, var budget: PbeBudget): void {
     pbeBigStore(block + 56, secretU32(u32((this.total * 8) >>> 32)))
     pbeBigStore(block + 60, secretU32(u32(this.total * 8)))
     this.process(budget)
-    pbeDigest(this.memory(), out, this.sha1)
+    pbeDigest(this.memory(), out, pbeDigestSize(this.kind))
 }
 private trusted fun PbeHash.prepareHmac(password: CryptoPassword, var budget: PbeBudget): void =
     this.prepareHmacAddress(password.passwordMemory, password.passwordSize, budget)
@@ -303,7 +306,7 @@ private trusted fun PbeHash.prepareHmacAddress(address: int, count: int,
     var size = count
     if (size > 64) {
         this.reset(); this.update(key, size, budget); this.finish(m + 576, budget)
-        key = m + 576; size = if (this.sha1) 20 else 32
+        key = m + 576; size = pbeDigestSize(this.kind)
     }
     pbePadBody(m + 608, key, size, 54)
     this.reset(); this.update(m + 608, 64, budget); pbeCopy(m + 416, m, 32)
@@ -315,17 +318,61 @@ private trusted fun PbeHash.hmac(address: int, size: int, var budget: PbeBudget)
     pbeCopy(m, m + 416, 32); this.total = 64; this.pending = 0
     this.update(address, size, budget); this.finish(m + 480, budget)
     pbeCopy(m, m + 448, 32); this.total = 64; this.pending = 0
-    this.update(m + 480, if (this.sha1) 20 else 32, budget); this.finish(m + 512, budget)
+    this.update(m + 480, pbeDigestSize(this.kind), budget); this.finish(m + 512, budget)
+}
+/** An owned copy of the `size` bytes at `address` as a string (a buffer of its own: wipe it with cryptoWipeString). */
+private trusted fun pbeOwnedBytes(address: int, size: int): string {
+    val buffer = nativeByteBuffer(size + 1)
+    pbeCopy(ablaUnsafePointerAddress(buffer.address), address, size)
+    ablaUnsafeStoreU8(buffer.pointerAt(size), 0)
+    buffer.adoptString(size)
+}
+private fun pbeHmacWide(kind: int, key: string, message: string): string = if (kind == 384) hmacSha384(key, message) else hmacSha512(key, message)
+private fun pbeHashWide(kind: int, value: string): string = if (kind == 384) sha384OfSecret(value) else sha512OfSecret(value)
+
+/** PBKDF2 with HMAC-SHA-384 or -512, on abla/crypto's HMAC (its pads are buffers of their own that it wipes): the password is a buffer of
+ *  its own too, wiped at the end; the digests of the rounds are strings that stay until they are collected. */
+private trusted fun pbeDeriveWide(password: CryptoPassword, salt: string, iterations: int, kind: int,
+    var output: NativeByteBuffer, var budget: PbeBudget): bool {
+    val key = pbeOwnedBytes(password.passwordMemory, password.passwordSize)
+    val digest = pbeDigestSize(kind)
+    val accumulator = nativeByteBuffer(digest)
+    val base = ablaUnsafePointerAddress(accumulator.address)
+    var at = 0
+    var block = 1
+    while (at < output.capacity && budget.error == "") {
+        var u = ""
+        if (budget.spend(2 + salt.size / 128)) {
+            u = pbeHmacWide(kind, key, salt + cryptoByteString([(block >> 24) & 255, (block >> 16) & 255, (block >> 8) & 255, block & 255]))
+            for (i in 0 until digest) pbeByteStore(base + i, secretU32(u32(int(u[i]))))
+        }
+        var round = 1
+        while (round < iterations && budget.error == "") {
+            if (budget.spend(2)) {
+                u = pbeHmacWide(kind, key, u)
+                for (i in 0 until digest) pbeByteStore(base + i, pbeByte(base + i) ^ secretU32(u32(int(u[i]))))
+            }
+            round += 1
+        }
+        val take = if (output.capacity - at < digest) output.capacity - at else digest
+        pbeCopy(ablaUnsafePointerAddress(output.address) + at, base, take)
+        at += take; block += 1
+    }
+    pbeWipe(base, accumulator.capacity)
+    cryptoWipeString(key)
+    budget.error == ""
 }
 private trusted fun pbeDerive(password: CryptoPassword, salt: string, iterations: int,
-    sha1: bool, var output: NativeByteBuffer, var budget: PbeBudget): bool {
-    val hash = pbeHash(sha1)
+    kind: int, var output: NativeByteBuffer, var budget: PbeBudget): bool {
+    if (kind >= 384) return pbeDeriveWide(password, salt, iterations, kind, output, budget)
+    val sha1 = kind == 1
+    val hash = pbeHash(kind)
     val message = nativeByteBuffer(salt.size + 4)
     val input = ablaUnsafePointerAddress(message.address)
     ablaUnsafeCopyMemory(input, ablaUnsafeStringAddress(salt), salt.size)
     hash.prepareHmac(password, budget)
     val m = hash.memory()
-    val digest = if (sha1) 20 else 32
+    val digest = pbeDigestSize(kind)
     var at = 0
     var block = 1
     while (at < output.capacity && budget.error == "") {
@@ -334,7 +381,7 @@ private trusted fun pbeDerive(password: CryptoPassword, salt: string, iterations
         pbeCopy(m + 544, m + 512, digest)
         var round = 1
         while (round < iterations && budget.error == "") {
-            if (budget.spend(2)) { pbeHmacFixedBody(m, sha1); pbeAccumulate(m, sha1) }
+            if (budget.spend(2)) { pbeHmacFixedBody(m, sha1, digest); pbeAccumulate(m, digest) }
             round += 1
         }
         val take = if (output.capacity - at < digest) output.capacity - at else digest
@@ -346,9 +393,9 @@ private trusted fun pbeDerive(password: CryptoPassword, salt: string, iterations
 
 // `scheme`: 0 PBES2 with AES-CBC, 1 PBES2 with 3DES-CBC, 2 PKCS#12 3-key 3DES, 3 PKCS#12 2-key 3DES, 4 PKCS#12 RC2-128, 5 PKCS#12 RC2-40.
 // The PKCS#12 schemes (read only: nothing here writes them) derive their key and IV with the PKCS#12 SHA-1 KDF.
-private class PbeCipher(val salt: string, val iterations: int, val sha1: bool,
+private class PbeCipher(val salt: string, val iterations: int, val hash: int,
     val keyBytes: int, val iv: string, val ciphertext: string, val error: string, val scheme: int = 0)
-private fun pbeFailed(error: string): PbeCipher = PbeCipher("", 0, false, 0, "", "", error)
+private fun pbeFailed(error: string): PbeCipher = PbeCipher("", 0, 0, 0, "", "", error)
 private fun pbeOid(data: string, item: DerItem, oid: string): bool =
     item.ok && item.tag == DER_OID && data.slice(item.start, item.end) == oid
 private fun pbeCount(data: string, item: DerItem, maximum: int): int {
@@ -390,7 +437,7 @@ private fun pbeLegacyParameters(data: string, algorithm: DerItem, oid: DerItem, 
     if (ciphertext.size == 0 || ciphertext.size % 8 != 0) return pbeFailed("invalid 8-byte-block ciphertext length")
     // N: 3 = 3-key 3DES (24 bytes), 4 = 2-key 3DES (16), 5 = RC2 128 bit (16), 6 = RC2 40 bit (5).
     val keyBytes = if (kind == 3) 24 else if (kind == 4 || kind == 5) 16 else 5
-    PbeCipher(data.slice(salt.start, salt.end), count, true, keyBytes, "", ciphertext, "", kind - 1)
+    PbeCipher(data.slice(salt.start, salt.end), count, 1, keyBytes, "", ciphertext, "", kind - 1)
 }
 private fun pbeParameters(data: string, algorithm: DerItem, ciphertext: string,
     limits: RsaKeyReadLimits): PbeCipher {
@@ -430,15 +477,18 @@ private fun pbeParameters(data: string, algorithm: DerItem, ciphertext: string,
         if (keyLength <= 0) return pbeFailed("invalid PBKDF2 keyLength")
         at = lengthItem.end
     }
-    var sha1 = true
+    var hash = 1
     if (at < kdfParams.end) {
         val prf = derItem(data, at, kdfParams.end)
         if (!prf.ok || prf.tag != DER_SEQUENCE || prf.end !=
             kdfParams.end) return pbeFailed(malformed)
         val prfOid = derItem(data, prf.start, prf.end)
-        if (pbeOid(data, prfOid, "\x2a\x86\x48\x86\xf7\x0d\x02\x07")) sha1 = true
-        else if (pbeOid(data, prfOid, "\x2a\x86\x48\x86\xf7\x0d\x02\x09")) sha1 = false
-        else return pbeFailed("unsupported PBKDF2 PRF (only HMAC-SHA1/SHA256 are supported)")
+        if (pbeOid(data, prfOid, "\x2a\x86\x48\x86\xf7\x0d\x02\x07")) hash = 1
+        else if (pbeOid(data, prfOid, "\x2a\x86\x48\x86\xf7\x0d\x02\x08")) hash = 224
+        else if (pbeOid(data, prfOid, "\x2a\x86\x48\x86\xf7\x0d\x02\x09")) hash = 256
+        else if (pbeOid(data, prfOid, "\x2a\x86\x48\x86\xf7\x0d\x02\x0a")) hash = 384
+        else if (pbeOid(data, prfOid, "\x2a\x86\x48\x86\xf7\x0d\x02\x0b")) hash = 512
+        else return pbeFailed("unsupported PBKDF2 PRF (only HMAC-SHA1/224/256/384/512 are supported)")
         if (prfOid.end != prf.end) {
             val absent = derItem(data, prfOid.end, prf.end)
             if (!absent.ok || absent.tag != 5 || absent.start != absent.end || absent.end !=
@@ -468,7 +518,7 @@ private fun pbeParameters(data: string, algorithm: DerItem, ciphertext: string,
         cipher.end) return pbeFailed(if (scheme == 1) "invalid 3DES-CBC IV (expected 8 bytes)" else "invalid AES-CBC IV (expected16 bytes)")
     if (ciphertext.size == 0 || ciphertext.size % blockSize !=
         0) return pbeFailed(if (scheme == 1) "invalid 3DES-CBC ciphertext length" else "invalid AES-CBC ciphertext length")
-    PbeCipher(data.slice(saltItem.start, saltItem.end), count, sha1, bytes, data.slice(iv.start,
+    PbeCipher(data.slice(saltItem.start, saltItem.end), count, hash, bytes, data.slice(iv.start,
         iv.end), ciphertext, "", scheme)
 }
 private fun pbeEncryptedInfo(data: string, limits: RsaKeyReadLimits): PbeCipher {
@@ -492,8 +542,8 @@ private trusted fun pbeDecrypt(cipher: PbeCipher, password: CryptoPassword,
         if (password.passwordBmpError != "") result = cryptoFailed(password.passwordBmpError)
         else {
             var ivBuffer = nativeByteBuffer(8)
-            if (pbePkcs12Derive(password, cipher.salt, cipher.iterations, 1, true, derived, budget) &&
-                pbePkcs12Derive(password, cipher.salt, cipher.iterations, 2, true, ivBuffer, budget)) {
+            if (pbePkcs12Derive(password, cipher.salt, cipher.iterations, 1, 1, derived, budget) &&
+                pbePkcs12Derive(password, cipher.salt, cipher.iterations, 2, 1, ivBuffer, budget)) {
                 var ivText = nativeByteBuffer(9)
                 pbeCopy(ablaUnsafePointerAddress(ivText.address), ablaUnsafePointerAddress(ivBuffer.address), 8)
                 val iv = ivText.adoptString(8)
@@ -505,7 +555,7 @@ private trusted fun pbeDecrypt(cipher: PbeCipher, password: CryptoPassword,
             pbeWipe(ablaUnsafePointerAddress(ivBuffer.address), ivBuffer.capacity)
             ivBuffer.close()
         }
-    } else if (pbeDerive(password, cipher.salt, cipher.iterations, cipher.sha1, derived, budget)) {
+    } else if (pbeDerive(password, cipher.salt, cipher.iterations, cipher.hash, derived, budget)) {
         val opened = if (cipher.scheme == 1) legacyDes3CbcDecrypt(derived, cipher.iv, cipher.ciphertext)
             else aesCbcDecryptPkcs7BufferKey(derived, cipher.iv, cipher.ciphertext)
         if (opened.ok) result = opened
@@ -577,10 +627,66 @@ private @noinline trusted fun pbeOpenPkcs8Work(data: string, password: CryptoPas
 // PKCS#12 Appendix B: the key (ID 1), IV (ID 2) and MAC key (ID 3) derivation of the container, with SHA-1 or SHA-256, for any
 // output length. One hash block (the MAC key, and every key or IV of at most one block) needs no carry update; a longer
 // output (a 24-byte 3DES key from SHA-1's 20-byte blocks) adds B+1 into each 64-byte piece of I between blocks, as the RFC says.
+/** The PKCS#12 KDF (RFC 7292 appendix B) with SHA-384 or SHA-512 (blocks of 128 bytes), as pbePkcs12Derive is with the others: the input is a buffer of its
+ *  own, wiped at the end; the digests are strings that stay until they are collected. */
+private trusted fun pbePkcs12DeriveWide(password: CryptoPassword, salt: string,
+    rounds: int, id: int, kind: int, var output: NativeByteBuffer, var budget: PbeBudget): bool {
+    val digest = pbeDigestSize(kind)
+    val saltBytes = if (salt.size == 0) 0 else ((salt.size + 127) / 128) * 128
+    val passwordBytes = ((password.passwordBmpSize + 127) / 128) * 128
+    val inputSize = saltBytes + passwordBytes
+    val input = nativeByteBuffer(128 + inputSize + 128)
+    val address = ablaUnsafePointerAddress(input.address)
+    val i = address + 128
+    val b = address + 128 + inputSize
+    for (at in 0 until 128) pbeByteStore(address + at, secretU32(u32(id)))
+    for (at in 0 until saltBytes) pbeByteStore(i + at, secretU32(u32(salt[at % salt.size])))
+    for (at in 0 until passwordBytes) pbeByteStore(i + saltBytes + at,
+        pbeByte(password.passwordBmpMemory + at % password.passwordBmpSize))
+    var produced = 0
+    while (produced < output.capacity && budget.error == "") {
+        var a = ""
+        if (budget.spend(1 + (128 + inputSize) / 128)) {
+            val text = pbeOwnedBytes(address, 128 + inputSize)
+            a = pbeHashWide(kind, text)
+            cryptoWipeString(text)
+        }
+        var round = 1
+        while (round < rounds && budget.error == "") {
+            if (budget.spend(1)) a = pbeHashWide(kind, a)
+            round += 1
+        }
+        if (budget.error != "") break
+        val take = if (output.capacity - produced < digest) output.capacity - produced else digest
+        ablaUnsafeCopyMemory(ablaUnsafePointerAddress(output.address) + produced, ablaUnsafeStringAddress(a), take)
+        produced += take
+        if (produced < output.capacity) {
+            for (at in 0 until 128) pbeByteStore(b + at, secretU32(u32(int(a[at % digest]))))
+            var piece = 0
+            while (piece < inputSize) {
+                var carry = secretU32(u32(1))
+                var at = 127
+                while (at >= 0) {
+                    val sum = pbeByte(i + piece + at) + pbeByte(b + at) + carry
+                    pbeByteStore(i + piece + at, sum)
+                    carry = sum >> 8
+                    at -= 1
+                }
+                piece += 128
+            }
+        }
+        cryptoWipeString(a)
+    }
+    pbeWipe(address, input.capacity)
+    input.close()
+    budget.error == ""
+}
+
 private trusted fun pbePkcs12Derive(password: CryptoPassword, salt: string,
-    rounds: int, id: int, sha1: bool, var output: NativeByteBuffer, var budget: PbeBudget): bool {
-    val hash = pbeHash(sha1)
-    val digest = if (sha1) 20 else 32
+    rounds: int, id: int, kind: int, var output: NativeByteBuffer, var budget: PbeBudget): bool {
+    if (kind >= 384) return pbePkcs12DeriveWide(password, salt, rounds, id, kind, output, budget)
+    val hash = pbeHash(kind)
+    val digest = pbeDigestSize(kind)
     val saltBytes = if (salt.size == 0) 0 else ((salt.size + 63) / 64) * 64
     val passwordBytes = ((password.passwordBmpSize + 63) / 64) * 64
     val inputSize = saltBytes + passwordBytes
@@ -638,19 +744,22 @@ private trusted fun pbePkcs12CheckMac(data: string, safe: string, item: DerItem,
     val algorithm = derItem(data, digestInfo.start, digestInfo.end)
     if (!algorithm.ok || algorithm.tag != DER_SEQUENCE) return malformed
     val oid = derItem(data, algorithm.start, algorithm.end)
-    var sha1 = false
-    if (pbeOid(data, oid, "\x2b\x0e\x03\x02\x1a")) sha1 = true
+    var kind = 256
+    if (pbeOid(data, oid, "\x2b\x0e\x03\x02\x1a")) kind = 1
+    else if (pbeOid(data, oid, "\x60\x86\x48\x01\x65\x03\x04\x02\x04")) kind = 224
+    else if (pbeOid(data, oid, "\x60\x86\x48\x01\x65\x03\x04\x02\x02")) kind = 384
+    else if (pbeOid(data, oid, "\x60\x86\x48\x01\x65\x03\x04\x02\x03")) kind = 512
     else if (pbeOid(data, oid,
         "\x2a\x86\x48\x86\xf7\x0d\x01\x05\x0e")) return "unsupported PKCS#12 PBMAC1 MAC"
     else if (!pbeOid(data, oid,
-        "\x60\x86\x48\x01\x65\x03\x04\x02\x01")) return "unsupported PKCS#12 MAC (only SHA1/SHA256 are supported)"
+        "\x60\x86\x48\x01\x65\x03\x04\x02\x01")) return "unsupported PKCS#12 MAC (only SHA1/224/256/384/512 are supported)"
     if (oid.end != algorithm.end) {
         val absent = derItem(data, oid.end, algorithm.end)
         if (!absent.ok || absent.tag != 5 || absent.start != absent.end || absent.end !=
             algorithm.end) return malformed
     }
     val tag = derItem(data, algorithm.end, digestInfo.end)
-    val digestSize = if (sha1) 20 else 32
+    val digestSize = pbeDigestSize(kind)
     if (!tag.ok || tag.tag != DER_OCTET_STRING || tag.end != digestInfo.end || tag.end -
         tag.start != digestSize) return malformed
     val salt = derItem(data, digestInfo.end, item.end)
@@ -667,16 +776,29 @@ private trusted fun pbePkcs12CheckMac(data: string, safe: string, item: DerItem,
     }
     val key = nativeByteBuffer(digestSize)
     var result = "wrong password or corrupt key"
-    if (pbePkcs12Derive(password, data.slice(salt.start, salt.end), rounds, 3, sha1, key, budget)) {
-        val hash = pbeHash(sha1)
-        hash.prepareHmacAddress(ablaUnsafePointerAddress(key.address), key.capacity, budget)
-        hash.hmac(ablaUnsafeStringAddress(safe), safe.size, budget)
-        if (budget.error != "") result = budget.error
-        else {
-            // All allocating work is over before borrowing this string address.
-            val expected = ablaUnsafeStringAddress(data) + tag.start
-            val bad = pbeMacBad(hash.memory() + 512, expected, digestSize)
-            if (bad.declassify() == u32(0)) result = ""
+    if (pbePkcs12Derive(password, data.slice(salt.start, salt.end), rounds, 3, kind, key, budget)) {
+        if (kind >= 384) {
+            // HMAC-SHA-384 or -512 of abla/crypto: the key is a buffer of its own, wiped after, and so are the pads inside.
+            if (!budget.spend(2 + safe.size / 128)) result = budget.error
+            else {
+                val macKey = pbeOwnedBytes(ablaUnsafePointerAddress(key.address), key.capacity)
+                val mac = pbeHmacWide(kind, macKey, safe)
+                cryptoWipeString(macKey)
+                val expected = ablaUnsafeStringAddress(data) + tag.start
+                val bad = pbeMacBad(ablaUnsafeStringAddress(mac), expected, digestSize)
+                if (bad.declassify() == u32(0)) result = ""
+            }
+        } else {
+            val hash = pbeHash(kind)
+            hash.prepareHmacAddress(ablaUnsafePointerAddress(key.address), key.capacity, budget)
+            hash.hmac(ablaUnsafeStringAddress(safe), safe.size, budget)
+            if (budget.error != "") result = budget.error
+            else {
+                // All allocating work is over before borrowing this string address.
+                val expected = ablaUnsafeStringAddress(data) + tag.start
+                val bad = pbeMacBad(hash.memory() + 512, expected, digestSize)
+                if (bad.declassify() == u32(0)) result = ""
+            }
         }
     } else result = budget.error
     pbeWipe(ablaUnsafePointerAddress(key.address), key.capacity)

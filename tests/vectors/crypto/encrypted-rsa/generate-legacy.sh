@@ -40,7 +40,7 @@ p12 key-plain -keypbe NONE -iter 2048
 openssl pkcs12 -export -legacy -inkey "$key" -in "$cert" -name fixture -iter 2048 -passout pass: -out "$out/legacy-empty-password.p12"
 openssl pkcs12 -export -legacy -inkey "$key" -in "$cert" -name fixture -iter 2048 -passout 'pass:tést-only-password' -out "$out/legacy-utf8-password.p12"
 # Refused on purpose: SHA-512 and PBMAC1 MACs, RC4 bags.
-p12 refused-sha512-mac -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha512 -iter 2048
+p12 3des-sha512-mac -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha512 -iter 2048
 p12 refused-pbmac1 -pbmac1_pbkdf2 -iter 2048
 p12 refused-rc4 -legacy -certpbe PBE-SHA1-RC4-128 -keypbe PBE-SHA1-RC4-128 -iter 2048
 # Standalone PKCS#8 under the PKCS#12 PBE schemes (openssl pkcs8 -v1).

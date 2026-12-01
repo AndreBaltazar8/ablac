@@ -120,8 +120,9 @@ function macOptions(damaged) {
     else if (k === 4) m.digestLength = pickBy([0, 1, 19, 20, 31, 32, 33, 64, 65]); else if (k === 5) m.oid = pickBy(["1.2.3.4", "1.3.14.3.2.26", "2.16.840.1.101.3.4.2.1", "2.16.840.1.101.3.4.2.7"]); }
   return m;
 }
+let lastLabel = "";
 function mutateTree(buffer) { // a generic mutation of a DER structure; falls back to the original if it does not apply
-  try { const tree = parse(buffer, 0, buffer.length); const all = flatten(tree); const [name, apply] = pick(mutations); const label = apply(all); if (!label) return buffer;
+  try { const tree = parse(buffer, 0, buffer.length); const all = flatten(tree); const [name, apply] = pick(mutations); const label = apply(all); if (!label) return buffer; lastLabel = `${name}:${label}`;
     let der = Buffer.from(encode(tree[0])); if (name === "trailing") der = Buffer.concat([der, Buffer.from([0])]); else if (name === "byte-flip") der[rnd(der.length)] ^= 1 << rnd(8); else if (name === "byte-insert") { const i = rnd(der.length + 1); der = Buffer.concat([der.subarray(0, i), Buffer.from([rnd(256)]), der.subarray(i)]); } else if (name === "byte-delete") { const i = rnd(der.length); der = Buffer.concat([der.subarray(0, i), der.subarray(i + 1)]); }
     return der; } catch (e) { return buffer; }
 }
@@ -132,8 +133,8 @@ for (let i = 0; i < count; i++) {
   const damaged = rnd(10) < 7; const safes = model(damaged); const mac = macOptions(damaged && rnd(2) === 0);
   const kind = []; let pfx;
   const contentMutate = damaged && rnd(3) === 0 ? mutateTree : null; if (contentMutate) kind.push("contents");
-  const infoMutate = damaged && rnd(3) === 0 ? mutateTree : null; if (infoMutate) kind.push("authsafe");
-  try { pfx = assemble(safes, mac, contentMutate, infoMutate); } catch (e) { continue; }
+  const infoMutate = damaged && rnd(3) === 0 ? mutateTree : null;
+  lastLabel = ""; try { pfx = assemble(safes, mac, contentMutate, infoMutate); } catch (e) { continue; } if (infoMutate && lastLabel) kind.push(`authsafe=${lastLabel}`);
   if (damaged && rnd(8) === 0) pfx = mutateTree(pfx), kind.push("pfx");
   for (const s of safes) { if (s.params.iter > 2048 || s.params.iter < 1) kind.push(`iter:${s.params.iter}`); if (s.params.salt.length !== 8 && s.params.salt.length !== 16 && s.params.salt.length !== 32) kind.push(`salt:${s.params.salt.length}`); if (s.params.garbage) kind.push("garbage"); if (s.params.keyLength !== undefined) kind.push(`keylen:${s.params.keyLength}`); if (s.params.prfAbsent) kind.push("prf-absent"); if (s.params.iv) kind.push(`iv:${s.params.iv.length}`); }
   if (mac.absent) kind.push("mac-absent"); if (mac.stale) kind.push("mac-stale"); if (mac.iter !== 2048 && mac.iter !== 1) kind.push(`mac-iter:${mac.iter}`); if (mac.salt.length > 20 || mac.salt.length < 8) kind.push(`mac-salt:${mac.salt.length}`); if (mac.digestLength !== undefined) kind.push("mac-digest-length"); if (mac.oid) kind.push("mac-oid");
@@ -160,7 +161,7 @@ function opensslView(pfx) {
   const file = path.join(dir, "case.p12"); fs.writeFileSync(file, pfx);
   const r = spawnSync("openssl", ["pkcs12", "-in", file, "-passin", `pass:${PASSWORD}`, "-nodes"], { encoding: "utf8", timeout: 20000, maxBuffer: 1 << 26 });
   if (r.error) return { timeout: true };
-  if (r.status !== 0) return { ok: false, err: (r.stderr ?? "").split("\n").find((l) => /error|Error|invalid|mac/i.test(l))?.slice(0, 100) ?? "" };
+  if (r.status !== 0) return { ok: false, certificateOnly: /Type=X509\b|Type=X509_/.test(r.stderr ?? "") && !/PKCS8|PKCS12_SAFEBAG|keybag/.test(r.stderr ?? ""), err: (r.stderr ?? "").split("\n").find((l) => /error|Error|invalid|mac/i.test(l))?.slice(0, 100) ?? "" };
   const blocks = [...(r.stdout ?? "").matchAll(/-----BEGIN CERTIFICATE-----\n([\s\S]*?)-----END CERTIFICATE-----/g)].map((m) => crypto.createHash("sha256").update(Buffer.from(m[1].replace(/\s+/g, ""), "base64")).digest("hex")).sort();
   const keys = (r.stdout ?? "").match(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g)?.length ?? 0;
   return { ok: true, certs: blocks, keys };
@@ -171,6 +172,8 @@ for (let i = 0; i < cases.length; i++) {
   const c = cases[i]; const ours = oursLines[i]; if (ours === "CRASH") continue; const o = opensslView(c.pfx);
   if (o.timeout) { tally.oracleTimeouts++; continue; }
   const takes = ours.startsWith("OK ");
+  // A certificate in a bag whose bytes are not an X.509 certificate: the reader (abla/crypto/pbe, below abla/crypto/x509) hands the certificates over as DER; the TLS identity loader parses them and leaves out the ones that do not parse.
+  if (takes && !o.ok && o.certificateOnly) { tally.certificatesNotParsed = (tally.certificatesNotParsed ?? 0) + 1; continue; }
   if (takes && !o.ok) { tally.oursOpensOnly++; findings.push(`FINDING [accepted] ours opens ${c.kind || "?"}, OpenSSL refuses (${o.err}): ${c.pfx.toString("hex")}`); continue; }
   if (takes && o.ok) { const theirs = o.certs.join(","); const mine = ours.split(" ")[2] ?? ""; if (mine !== theirs && !(o.keys !== 1)) { tally.certDiffs++; findings.push(`FINDING [certs] ${c.kind}: ours ${mine.slice(0, 80)} OpenSSL ${theirs.slice(0, 80)}: ${c.pfx.toString("hex")}`); } else tally.bothOpen++; continue; }
   if (!takes && o.ok) { tally.oursStricter++; const why = ours.slice(2, 70) + (o.keys !== 1 ? ` [OpenSSL: ${o.keys} keys]` : ""); const key = why; stricter.set(key, (stricter.get(key) ?? 0) + 1); if (!stricterExample.has(key)) stricterExample.set(key, `${c.kind}: ${c.pfx.toString("hex")}`); continue; }
@@ -179,6 +182,7 @@ for (let i = 0; i < cases.length; i++) {
 console.log(JSON.stringify(tally));
 console.log("ours refuses what OpenSSL opens, by reason:"); for (const [k, v] of [...stricter].sort((a, b) => b[1] - a[1]).slice(0, 30)) console.log(`  ${v} x ${k}   e.g. ${(stricterExample.get(k) ?? "").slice(0, process.env.P12_EXAMPLES ? 4000 : 60)}`);
 const byKind = new Map(); for (const f of findings) { const key = f.replace(/^(FINDING \[[a-z-]+\] (?:ours opens )?)([A-Za-z0-9:,_.-]*).*/, "$1$2"); if (!byKind.has(key)) byKind.set(key, []); byKind.get(key).push(f); }
+if (process.env.P12_NODE_DUMP) fs.writeFileSync(process.env.P12_NODE_DUMP, findings.join("\n") + "\n");
 console.log("findings by kind:"); for (const [k, v] of byKind) { console.log(`  ${v.length} x ${k}`); for (const e of v.slice(0, 2)) console.log("     " + e.slice(0, 3000)); }
 console.log(`p12-node: ${tally.cases} containers, ${tally.bothOpen} opened by both, ${tally.bothRefuse} refused by both, ${tally.oursStricter} stricter, ${findings.length} FINDING`);
 fs.rmSync(dir, { recursive: true, force: true });

@@ -1,8 +1,9 @@
 # Encrypted RSA private keys
 
 `abla/crypto/rsa` reads encrypted PKCS#8 (`BEGIN ENCRYPTED PRIVATE KEY`) without
-OpenSSL. The supported encryption is PBES2 with PBKDF2-HMAC-SHA256 or
-HMAC-SHA1 and AES-128-CBC or AES-256-CBC. An omitted PBKDF2 PRF means SHA1.
+OpenSSL. The supported encryption is PBES2 with PBKDF2 over HMAC-SHA1,
+SHA-224, SHA-256, SHA-384 or SHA-512 and AES-128-CBC, AES-192-CBC or
+AES-256-CBC (and 3DES-CBC). An omitted PBKDF2 PRF means SHA1.
 The optional derived-key length must match the selected cipher.
 
 The original one-argument PEM/DER functions continue to read unencrypted PKCS#1
@@ -88,7 +89,7 @@ protocol, and its complete execution time is not claimed to be constant-time.
 ## PKCS#12 key bags
 
 `rsaPrivateKeyFromPkcs12(der, password, limits)` reads DER PFXv3 using the same
-`CryptoPassword` resource and limits. It requires a SHA256 or SHA1 `MacData`
+`CryptoPassword` resource and limits. It requires a `MacData` with SHA-1, SHA-224, SHA-256, SHA-384 or SHA-512
 and verifies it **before traversing or decrypting any bag**. The MAC key uses
 RFC7292 Appendix B (diversifier 3); PBES2 encryption uses PBKDF2 as above.
 The work budget is shared by MAC verification and every encrypted safe or key.
@@ -136,6 +137,13 @@ same `wrong password or corrupt key` result. No alternate password encoding or
 legacy cipher is retried after failure.
 
 ## Timing and portability
+
+SHA-1, SHA-224 and SHA-256 run in the secret-word cores below (SHA-224 is SHA-256 with its own start
+value and a shorter digest). SHA-384 and SHA-512 (the PBKDF2 PRF, and the PKCS#12 MAC and its key
+derivation) are built on `hmacSha384`, `hmacSha512` and `sha384OfSecret`/`sha512OfSecret` of
+`abla/crypto`: the password and the derived key are buffers of their own that are wiped when the
+call ends, and so are the pads inside those functions, but the digest of each round is a string
+that stays in memory until it is collected, and the checks of `tools/test-ct.sh` read the narrow cores only.
 
 The new cryptographic cores use `secretU8`/`secretU32` for password/key bytes,
 SHA1/SHA256 state, HMAC and PBKDF2 arithmetic. Their memory indexes, block counts,
