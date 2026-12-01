@@ -10,6 +10,7 @@ everything else.
 | `by lazy` values, and class bodies may now declare lazy vals | nothing breaks | [1](#1-by-lazy-and-class-bodies-may-now-declare-lazy-vals) |
 | HTTP/1.1 servers read request heads of at most 16 KiB by default, and frame some requests more strictly | a 400 or a closed connection for requests that were served before | [2](#2-http11-servers-16-kib-heads-and-stricter-framing) |
 | WebSocket servers close a connection that breaks the protocol with its RFC 6455 close code, and `readMessage` closes on text that is not UTF-8 | a 1002, 1007 or 1009 close where a 1000 came before; an invalid text message ends the connection | [3](#3-websocket-protocol-errors-close-with-their-code) |
+| An IPv4 address with a leading zero in an octet is refused; an IPv6 address may end in dotted IPv4 | an invalid address for text such as `192.168.001.001` | [4](#4-ipv4-octets-with-a-leading-zero-are-refused) |
 
 ## 1. `by lazy`, and class bodies may now declare lazy vals
 
@@ -69,3 +70,16 @@ connection, then returns the message with `available` false and its error as
 before. A handler that used to read on after such a message now finds the
 connection closed. A client also refuses a masked frame from its server
 (RFC 6455 5.1).
+## 4. IPv4 octets with a leading zero are refused
+
+A numeric IPv4 address (`ipv4SocketAddress`, every IPv4 connect, bind and
+send, and a literal host given to the resolver) may no longer write an octet
+with a leading zero: `010.0.0.1` or `192.168.001.001` is now an invalid
+address, where it was read as decimal before. Some readers (`inet_aton`,
+`ping`, many URL parsers) take a leading zero as octal, so the same text named
+another address for them (10.0.0.1 here, 8.0.0.1 there). Write each octet
+without leading zeros (`0` itself is fine).
+
+An IPv6 address may now end in a dotted IPv4 address, as RFC 4291 allows:
+`::ffff:192.0.2.1` and `64:ff9b::192.0.2.33` are valid, with the same IPv4
+rules for the dotted part.
