@@ -10,7 +10,7 @@ set -euo pipefail
 #   1  it no longer shows: both builds succeeded and the output is the first program. The bug may be fixed: make this
 #      an ordinary test (tools/test-build-concurrent.sh) and add it to the suite
 #   2  the test itself couldn't run
-# The --no-cache form of the same check passes: tools/test-build-concurrent.sh.
+# The --no-cache form of the same check passes: tools/test-build-concurrent.sh. Listed in tools/tests-outside-suite.txt.
 
 compiler=${1:-build/ablac}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

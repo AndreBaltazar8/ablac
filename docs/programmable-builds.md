@@ -145,8 +145,8 @@ ordinary `ablac build` of a Linux program), cached `--fast` builds with
 `ABLA_KEEP_LLVM_TEXT=1` or `ABLA_LLVM_OUT_OF_PROCESS=1`, and cached Linux
 objects and libraries. Two of those builds of one artifact at once can still
 overwrite each other's intermediate files: build them one at a time, or give one
-`--no-cache`. (`tools/test-build-concurrent-cached.sh` shows it, and is not in
-the suite.)
+`--no-cache`. (`tools/test-build-concurrent-cached-known-failure.sh` shows it. It
+isn't in the suite, and its exit status 0 means the failure still shows.)
 Each node publishes when it builds.
 A node that fails leaves its earlier artifact and ABI manifest, or none, and
 the nodes built before it keep their new outputs; the build fails and says
