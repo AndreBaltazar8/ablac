@@ -1,0 +1,120 @@
+// Malformed values inside an otherwise well formed certificate (found by the structural fuzz against OpenSSL, tools/test-x509-node-fuzz.sh):
+// the contents of the strings in a name (UTF8String, BMPString, UniversalString), the types a name may hold, the parameters of an
+// AlgorithmIdentifier (they are decoded: one well formed value and nothing after it), the seconds of a time, and a GeneralName with a
+// tag that is not one of the nine choices. The certificates are built here, with
+// a signature that is not checked by parsing; each well formed variant is taken and each malformed one is refused.
+// Prints "x509 der ok" and the counts.
+import "abla/io"
+import "abla/crypto"
+import "abla/crypto/x509"
+import "abla/text"
+
+var failures = 0
+var taken = 0
+var refused = 0
+
+fun check(ok: bool, what: string): void {
+    if (!ok) {
+        failures = failures + 1
+        println("FAIL $what")
+    }
+    return
+}
+
+fun byte(value: int): string = cryptoByteString([value])
+fun length(n: int): string = if (n < 128) byte(n) else if (n < 256) byte(129) + byte(n) else byte(130) + byte(n / 256) + byte(n % 256)
+fun tlv(tag: int, content: string): string = byte(tag) + length(content.size) + content
+
+val NULL_PARAMETERS = "\x05\x00"
+val CURVE = "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+
+fun name(tag: int, value: string): string = tlv(48, tlv(49, tlv(48, tlv(6, "\x55\x04\x03") + tlv(tag, value))))
+fun algorithm(oid: string, parameters: string): string = tlv(48, tlv(6, oid) + parameters)
+fun signatureAlgorithm(parameters: string): string = algorithm("\x2a\x86\x48\xce\x3d\x04\x03\x02", parameters)
+fun keyInfo(parameters: string): string = tlv(48, algorithm("\x2a\x86\x48\xce\x3d\x02\x01", parameters) + tlv(3, "\x00" + "k".repeat(65)))
+fun extension(oid: string, value: string): string = tlv(48, tlv(6, oid) + tlv(4, value))
+
+/** A certificate with the given subject value (of type `tag`), notAfter text, key and signature parameters, and extensions. */
+fun certificate(tag: int, value: string, notAfter: string, keyParameters: string, signatureParameters: string, extensions: string): string {
+    val validity = tlv(48, tlv(23, "251201000000Z") + tlv(23, notAfter))
+    val body = tlv(160, tlv(2, "\x02")) + tlv(2, "\x01") + signatureAlgorithm(signatureParameters) + name(12, "issuer") + validity +
+        name(tag, value) + keyInfo(keyParameters) + (if (extensions == "") "" else tlv(163, tlv(48, extensions)))
+    tlv(48, tlv(48, body) + signatureAlgorithm(signatureParameters) + tlv(3, "\x00" + "s".repeat(8)))
+}
+
+fun permitted(choice: int): string = extension("\x55\x1d\x1e", tlv(48, tlv(160, tlv(48, tlv(choice, "example.com")))))
+fun alternative(choice: int): string = extension("\x55\x1d\x11", tlv(48, tlv(choice, "example.com")))
+
+fun simple(tag: int, value: string): string = certificate(tag, value, "261201000000Z", CURVE, "", "")
+fun good(label: string, der: string): void {
+    val c = x509ParseDer(der)
+    check(c.ok, "$label is taken (${c.error})")
+    taken = taken + 1
+}
+fun bad(label: string, der: string): void {
+    check(!x509ParseDer(der).ok, "$label is refused")
+    refused = refused + 1
+}
+
+fun badName(tag: int, value: string): void = bad("a name value of tag ${tag} and content ${hexEncode(value)}", simple(tag, value))
+
+fun main: int {
+    good("the base certificate", simple(12, "subject"))
+    // UTF8String
+    good("UTF8String with two, three and four byte characters", simple(12, "a\xc3\xa9\xe2\x82\xac\xf0\x90\x80\x80"))
+    for (value in ["\xc0\xaf", "\xe0\x80\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "a\xc3", "\xff", "\x80", "\xf8\x88\x80\x80\x80", "\xef\xbf", "\xc1\xbf", "\xf0\x80\x80\x80"]) {
+        bad("a UTF8String of the bytes ${hexEncode(value)}", simple(12, value))
+    }
+    // BMPString
+    good("BMPString", simple(30, "\x00a\x00b"))
+    good("BMPString with a surrogate pair", simple(30, "\xd8\x00\xdc\x00"))
+    for (value in ["\x00a\x00", "\xd8\x00\x00A", "\xdc\x00\x00A", "\xd8\x00\xd8\x00", "\xd8\x00", "\xdc\x00\xd8\x00"]) {
+        bad("a BMPString of the bytes ${hexEncode(value)}", simple(30, value))
+    }
+    // UniversalString
+    good("UniversalString", simple(28, "\x00\x00\x00a\x00\x10\xff\xff"))
+    for (value in ["\x00\x00a", "\x00\x11\x00\x00", "\x00\x00\xd8\x00", "\x00\x00\x00a\x00"]) {
+        bad("a UniversalString of the bytes ${hexEncode(value)}", simple(28, value))
+    }
+    // the types a name holds
+    good("PrintableString", simple(19, "subject"))
+    good("IA5String", simple(22, "subject"))
+    good("a BIT STRING value", simple(3, "\x00ab"))
+    badName(2, "\x01")
+    badName(6, "\x55\x04\x03")
+    badName(1, "\xff")
+    badName(5, "")
+    badName(23, "Fuzz Org")
+    badName(24, "Fuzz Org")
+    badName(0, "ab")
+    badName(4, "ab")
+    badName(49, "")
+    badName(48, "")
+    badName(3, "\x08ab")
+    badName(3, "\x01")
+    badName(3, "")
+    // the seconds of a time
+    good("a time with 59 seconds", certificate(12, "s", "261201000059Z", CURVE, "", ""))
+    bad("a time with 60 seconds", certificate(12, "s", "261201000060Z", CURVE, "", ""))
+    bad("a time with 61 seconds", certificate(12, "s", "261201000061Z", CURVE, "", ""))
+    // the parameters of an AlgorithmIdentifier, in the key and in the signature
+    good("key parameters: NULL", certificate(12, "s", "261201000000Z", NULL_PARAMETERS, "", ""))
+    good("key parameters: none", certificate(12, "s", "261201000000Z", "", "", ""))
+    good("signature parameters: NULL", certificate(12, "s", "261201000000Z", CURVE, NULL_PARAMETERS, ""))
+    good("signature parameters: a SEQUENCE with parts", certificate(12, "s", "261201000000Z", CURVE, tlv(48, tlv(160, tlv(48, tlv(6, "\x55\x04\x03"))) + tlv(161, tlv(2, "\x14"))), ""))
+    for (parameters in ["\x06\x03\x55\x04\x83", "\x06\x03\x55\x04\x80", "\x06\x00", "\x30\x03\x02", "\x05\x00\x05\x00", "\x05\x01\x00", "\x02\x00", "\x01\x00", "\x01\x01\x01\x01",
+                        "\x17\x04abcd", "\x18\x0e" + "2025120100000x", "\x03\x00", "\x03\x01\x08", "\x0c\x01\xff", "\x30\x03\x05\x01\x00", "\x30\x06\x06\x03\x55\x04\x83", "\x8a\x05\x00", "\x00\x00"]) {
+        bad("key parameters ${hexEncode(parameters)}", certificate(12, "s", "261201000000Z", parameters, "", ""))
+        bad("signature parameters ${hexEncode(parameters)}", certificate(12, "s", "261201000000Z", CURVE, parameters, ""))
+    }
+    // GeneralName tags in a name constraint and in a subject alternative name
+    good("a name constraint of dNSName", certificate(12, "s", "261201000000Z", CURVE, "", permitted(130)))
+    good("an alternative name of dNSName", certificate(12, "s", "261201000000Z", CURVE, "", alternative(130)))
+    for (choice in [194, 66, 130 + 64, 137, 138, 175, 128 + 31, 2, 12, 1]) {
+        bad("a name constraint of tag $choice", certificate(12, "s", "261201000000Z", CURVE, "", permitted(choice)))
+        bad("an alternative name of tag $choice", certificate(12, "s", "261201000000Z", CURVE, "", alternative(choice)))
+    }
+    println("x509 der: $taken taken, $refused refused, $failures failures")
+    if (failures == 0) println("x509 der ok")
+    if (failures == 0) 0 else 1
+}

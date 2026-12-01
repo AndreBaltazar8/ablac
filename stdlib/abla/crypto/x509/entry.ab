@@ -200,6 +200,122 @@ private fun x509NormalText(text: string): string {
 
 private fun x509IsTextTag(tag: int): bool = tag == 12 || tag == 19 || tag == 22 || tag == 20 || tag == 18 || tag == 25 || tag == 26
 
+/** Whether the bytes are well formed UTF-8: no overlong form, no surrogate, nothing above U+10FFFF (what OpenSSL checks in a name). */
+private fun x509ValidUtf8(text: string): bool {
+    var at = 0
+    while (at < text.size) {
+        val b = int(text[at])
+        if (b < 128) {
+            at = at + 1
+            continue
+        }
+        var extra = 0
+        var low = 0
+        if (b >= 194 && b <= 223) {
+            extra = 1
+            low = 128
+        } else if (b >= 224 && b <= 239) {
+            extra = 2
+            low = 2048
+        } else if (b >= 240 && b <= 244) {
+            extra = 3
+            low = 65536
+        } else return false
+        if (at + extra >= text.size) return false
+        var value = if (extra == 1) b & 31 else if (extra == 2) b & 15 else b & 7
+        for (i in 1 until extra + 1) {
+            val c = int(text[at + i])
+            if ((c & 192) != 128) return false
+            value = (value << 6) | (c & 63)
+        }
+        if (value < low || value > 1114111 || (value >= 55296 && value <= 57343)) return false
+        at = at + extra + 1
+    }
+    true
+}
+
+/** Whether the bytes are a well formed BMPString (UTF-16BE: even length, surrogates in pairs). */
+private fun x509ValidBmp(text: string): bool {
+    if (text.size % 2 != 0) return false
+    var at = 0
+    while (at < text.size) {
+        val unit = int(text[at]) * 256 + int(text[at + 1])
+        if (unit >= 56320 && unit <= 57343) return false
+        if (unit >= 55296 && unit <= 56319) {
+            if (at + 3 >= text.size) return false
+            val next = int(text[at + 2]) * 256 + int(text[at + 3])
+            if (next < 56320 || next > 57343) return false
+            at = at + 2
+        }
+        at = at + 2
+    }
+    true
+}
+
+/** Whether the bytes are a well formed UniversalString (UCS-4: four bytes a character, none above U+10FFFF or a surrogate). */
+private fun x509ValidUniversal(text: string): bool {
+    if (text.size % 4 != 0) return false
+    var at = 0
+    while (at < text.size) {
+        val value = ((int(text[at]) * 256 + int(text[at + 1])) * 256 + int(text[at + 2])) * 256 + int(text[at + 3])
+        if (value > 1114111 || (value >= 55296 && value <= 57343)) return false
+        at = at + 4
+    }
+    true
+}
+
+/** Whether the item is a well formed value of its type, as far as a decoder of ANY looks (OpenSSL's refuses the others): an OID with
+ *  valid arcs, a NULL without content, a one byte BOOLEAN, a minimal INTEGER, a BIT STRING with 0 to 7 unused bits, strings that
+ *  are well formed, and every constructed value with well formed parts. */
+private fun x509ValidAny(der: string, item: DerItem, depth: int): bool {
+    if (!item.ok || depth > 16 || item.tag == 0) return false
+    val tag = item.tag
+    val size = item.end - item.start
+    if ((tag & 32) != 0) {
+        var at = item.start
+        while (at < item.end) {
+            val part = derItem(der, at, item.end)
+            if (!x509ValidAny(der, part, depth + 1)) return false
+            at = part.end
+        }
+        return true
+    }
+    if (tag >= 128) return true
+    if (tag == 6) return x509OidText(der, item) != ""
+    if (tag == 5) return size == 0
+    if (tag == 1) return size == 1
+    if (tag == 2 || tag == 10) {
+        if (size == 0) return false
+        if (size > 1 && ((int(der[item.start]) == 0 && int(der[item.start + 1]) < 128) || (int(der[item.start]) == 255 && int(der[item.start + 1]) >= 128))) return false
+        return true
+    }
+    if (tag == 3) return size >= 1 && int(der[item.start]) <= 7 && (size > 1 || int(der[item.start]) == 0)
+    if (tag == 12) return x509ValidUtf8(der.slice(item.start, item.end))
+    if (tag == 30) return x509ValidBmp(der.slice(item.start, item.end))
+    if (tag == 28) return x509ValidUniversal(der.slice(item.start, item.end))
+    if (tag == 23 || tag == 24) {
+        // digits (YYMMDDHHMM[SS] or YYYYMMDDHHMM[SS]) then Z: the forms RFC 5280 uses, which is also what a decoder looks at.
+        if (int(der[item.end - 1]) != 90) return false
+        val digits = size - 1
+        if (!(tag == 23 && (digits == 10 || digits == 12)) && !(tag == 24 && (digits == 12 || digits == 14))) return false
+        for (i in 0 until digits) {
+            val c = int(der[item.start + i])
+            if (c < 48 || c > 57) return false
+        }
+    }
+    true
+}
+
+/** An AlgorithmIdentifier: an OID, then nothing or one well formed value (the parameters) and nothing after it. */
+private fun x509ValidAlgorithm(der: string, item: DerItem): bool {
+    if (!item.ok || item.tag != DER_SEQUENCE) return false
+    val oid = derItem(der, item.start, item.end)
+    if (x509OidText(der, oid) == "") return false
+    if (oid.end == item.end) return true
+    val parameters = derItem(der, oid.end, item.end)
+    parameters.ok && parameters.end == item.end && x509ValidAny(der, parameters, 0)
+}
+
 /** A Name at `item` (a SEQUENCE), or an empty one with `ok` false. */
 private class X509NameResult(val name: X509Name, val ok: bool)
 
@@ -223,6 +339,8 @@ private fun x509ParseName(der: string, item: DerItem): X509NameResult {
             if (oidText == "") return none
             val value = derItem(der, oid.end, pair.end)
             if (!value.ok || value.end != pair.end) return none
+            // A value is a string (its contents well formed where OpenSSL looks) or, for the few attributes that are not, a BIT STRING.
+            if (!(x509IsTextTag(value.tag) || value.tag == 28 || value.tag == 30 || value.tag == 3) || !x509ValidAny(der, value, 0)) return none
             val text = der.slice(value.start, value.end)
             attributes.append(X509Attribute(oidText, value.tag, text))
             if (oidText == "2.5.4.3" && common == "") common = text
@@ -314,7 +432,7 @@ private fun x509Time(der: string, item: DerItem): int {
     val second = x509Digits(text, at + 8, 2)
     if (int(text[text.size - 1]) != 90) return bad
     if (year < 0 || month < 1 || month > 12 || day < 1 || hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
-        second < 0 || second > 60) return bad
+        second < 0 || second > 59) return bad
     val leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
     val limit = if (month == 2) (if (leap) 29 else 28) else if (month == 4 || month == 6 || month == 9 || month == 11) 30 else 31
     if (day > limit) return bad
@@ -342,6 +460,11 @@ private fun x509ParseGeneralName(der: string, at: int, limit: int, constraint: b
     val none = X509GeneralResult(X509GeneralName(0, "", x509EmptyName()), 0, false)
     if (!item.ok) return none
     val content = der.slice(item.start, item.end)
+    // Only the nine GeneralName choices (RFC 5280 4.2.1.6): [0] otherName, [1] rfc822Name, [2] dNSName, [3] x400Address, [4] directoryName,
+    // [5] ediPartyName, [6] URI, [7] iPAddress, [8] registeredID, in the context class. Another tag is not a GeneralName.
+    val known = item.tag == 160 || item.tag == 129 || item.tag == 130 || item.tag == 163 || item.tag == 164 || item.tag == 165 ||
+        item.tag == 134 || item.tag == 135 || item.tag == 136
+    if (!known) return none
     if (item.tag == 130 || item.tag == 129 || item.tag == 134) {
         // dNSName, rfc822Name, URI: IA5String, ASCII with no control characters.
         for (i in 0 until content.size) {
@@ -398,7 +521,7 @@ fun x509ParseDer(der: string): X509Certificate {
     val tbsItem = derItem(der, outer.start, outer.end)
     if (!tbsItem.ok || tbsItem.tag != DER_SEQUENCE) return x509Failed("not a certificate: bad tbsCertificate")
     val outerAlgorithm = derItem(der, tbsItem.end, outer.end)
-    if (!outerAlgorithm.ok || outerAlgorithm.tag != DER_SEQUENCE) return x509Failed("not a certificate: bad signatureAlgorithm")
+    if (!x509ValidAlgorithm(der, outerAlgorithm)) return x509Failed("not a certificate: bad signatureAlgorithm")
     val signatureItem = derItem(der, outerAlgorithm.end, outer.end)
     if (!signatureItem.ok || signatureItem.tag != DER_BIT_STRING || signatureItem.end != outer.end ||
         signatureItem.end - signatureItem.start < 1 || int(der[signatureItem.start]) != 0) {
@@ -425,7 +548,7 @@ fun x509ParseDer(der: string): X509Certificate {
         return x509Failed("bad serial number")
     }
     val innerAlgorithm = derItem(der, serialItem.end, tbsItem.end)
-    if (!innerAlgorithm.ok || innerAlgorithm.tag != DER_SEQUENCE) return x509Failed("bad signature algorithm")
+    if (!x509ValidAlgorithm(der, innerAlgorithm)) return x509Failed("bad signature algorithm")
     if (der.slice(innerAlgorithm.start - x509HeaderSize(innerAlgorithm), innerAlgorithm.end) !=
         der.slice(outerAlgorithm.start - x509HeaderSize(outerAlgorithm), outerAlgorithm.end) &&
         (x509AlgorithmOid(der, innerAlgorithm) != x509AlgorithmOid(der, outerAlgorithm) ||
@@ -456,7 +579,7 @@ fun x509ParseDer(der: string): X509Certificate {
         return x509Failed("bad subjectPublicKeyInfo")
     }
     val keyOid = x509AlgorithmOid(der, keyAlgorithm)
-    if (keyOid == "") return x509Failed("bad public key algorithm")
+    if (keyOid == "" || !x509ValidAlgorithm(der, keyAlgorithm)) return x509Failed("bad public key algorithm")
     val spki = der.slice(spkiItem.start - x509HeaderSize(spkiItem), spkiItem.end)
     at = spkiItem.end
     // Unique IDs (v2 and v3) then extensions (v3).
