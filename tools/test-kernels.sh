@@ -4,6 +4,8 @@
 #   - the half-precision conversions (bf16, f16, FP8 E4M3, f16x2 and bf16x2 fma, rounded ints) give CUDA C's bits on the CPU
 #     (half-cpu.ab), and the two fmas are the GPU's fma.rn.f16x2 and fma.rn.bf16x2 in the PTX (half-fma-ptx.ab);
 #   - decimal f64 literals in a kernel keep their f64 bits in the PTX, on any host (literal-ptx.ab);
+#   - an extension method and a free function spelled alike (int.twice, int_twice) keep their own bodies in one kernel
+#     (same-spelled-helpers.ab);
 #   - a kernel outside the subset is refused when the program is built, naming the rule: a string (kernel.operation), a
 #     recursive call (kernel.recursion), a result (kernel.signature), native code (kernel.call);
 #   - on CUDA (tests/cases/kernel-cuda, the compiler's PTX through abla/kernel/cuda): vadd equals the CPU's result and the
@@ -56,6 +58,14 @@ grep -q "fma.rn.f16x2" "$out/half-fma.ptx" && grep -q "fma.rn.bf16x2" "$out/half
 "$out/literal-ptx" > "$out/literal.ptx" 2> "$out/literal-ptx.err" || fail "literal-ptx: $(cat "$out/literal-ptx.err")"
 grep -q 0d40A0000000000000 "$out/literal.ptx" && grep -q 0d3FB999999999999A "$out/literal.ptx" ||
     fail "literal-ptx: 2048.0 or 0.1 lost its value in the PTX: $(grep -E "0d[0-9A-F]{16}" "$out/literal.ptx" | head -3)"
+
+# Helpers spelled alike apart from . and _ stay apart (#1317): the CPU's values, and one entry in the PTX.
+"$compiler" build "$cases/same-spelled-helpers.ab" -o "$out/same-spelled-helpers" --fast --no-cache > "$out/same-spelled-helpers.log" 2>&1 ||
+    fail "same-spelled-helpers did not build: $(head -4 "$out/same-spelled-helpers.log")"
+"$out/same-spelled-helpers" > "$out/same-spelled.ptx" 2> "$out/same-spelled-helpers.err" ||
+    fail "same-spelled-helpers: $(cat "$out/same-spelled-helpers.err")"
+[[ $(grep -c "\.entry sameSpelled(" "$out/same-spelled.ptx") == 1 ]] ||
+    fail "same-spelled-helpers: not exactly one sameSpelled entry in the PTX"
 
 for refused in string:operation:string recursion:recursion:depth result:signature native:call:ablaLinuxSyscall launch-target:launch-bounds:helper launch-range:launch-bounds:wide array-index:array-index:index array-size:array-size:count buffers-index:buffers-index:2 name:name:abla_k_answer; do
     IFS=: read -r name rule detail <<< "$refused"

@@ -1,0 +1,36 @@
+// An extension method and a free function whose names differ only by `.` and `_` (`int.twice`, `int_twice`), both called
+// from one @kernel, keep their own bodies (#1317). A kernel helper's symbol is abla_k_<name> with every byte outside
+// [A-Za-z0-9_] turned into `_`, which would merge such a pair, but no name a kernel can call has those bytes: an extension's
+// IR name is extension_<owner>_<name> (and a free function of that name is refused, symbol.lowered), generic instances and
+// module-private names are escaped into identifier bytes. So this guards the IR naming: it fails only if that changes, and
+// there is no switch that turns the case on. Prints the PTX; exits 1 when the CPU's values are wrong.
+import "abla/kernel"
+import "abla/io"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+fun int.twice(): int = this * 2
+fun int_twice(x: int): int = x * 2 + 1000
+
+@kernel
+fun sameSpelled(out: KernelU32Buffer, n: int) {
+    val i = kernelGlobalId()
+    if (i < n) {
+        out.store(2 * i, i.twice())
+        out.store(2 * i + 1, int_twice(i))
+    }
+}
+
+trusted fun main: int {
+    print(kernelPtx())
+    val buffer = nativeByteBuffer(4 * 8)
+    val out = KernelU32Buffer(nativePointerAddress(buffer.address), 8)
+    kernelRunCpu(1, 4) { sameSpelled(out, 4) }
+    for (i in 0 until 4) {
+        if (out.load(2 * i) != 2 * i || out.load(2 * i + 1) != 2 * i + 1000) {
+            eprintln("same-spelled-helpers: thread $i gave ${out.load(2 * i)} and ${out.load(2 * i + 1)}")
+            return 1
+        }
+    }
+    0
+}
