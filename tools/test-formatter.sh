@@ -170,6 +170,15 @@ sed 's/^class BootstrapExpression(/&\n    val driftProbe: int,/' "$root/src/pars
 [[ $(check_fields "$out/parser-drift.ab" "$root/src/formatter.ab") == 'BootstrapExpression.driftProbe' ]] \
     || fail "the parser-field guard missed an added field"
 
+# A string left open at the end of a line of code is a syntax error, as on a line of its own (the parser skips the rest of a one-line declaration
+# unread, so the formatter once called it "significant tokens changed").
+for text in 'fun main: int = 0 "open' 'fun main: int = 0 "open\n' 'val text = "open'; do
+    printf "$text" > "$out/open-string.ab"
+    status=0
+    "$compiler" fmt - < "$out/open-string.ab" > "$out/open-string.out" 2> "$out/open-string.err" || status=$?
+    [[ $status -eq 2 && ! -s "$out/open-string.out" ]] || fail "an open string ($text) returned $status"
+    grep -q 'input has syntax errors' "$out/open-string.err" || fail "an open string ($text): $(head -2 "$out/open-string.err")"
+done
 program="$out/guard"
 "$compiler" build "$cases/guard.ab" -o "$program" --fast --no-cache
 expected_files=$(find "$root/src" "$root/stdlib" -name '*.ab' | wc -l | tr -d ' ')
