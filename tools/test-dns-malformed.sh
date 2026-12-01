@@ -16,7 +16,7 @@ mkdir -p "$out"
 "$compiler" build "$root/tests/cases/dns-malformed/main.ab" -o "$out/program" --fast > "$out/build.log" 2>&1 || { cat "$out/build.log" >&2; exit 1; }
 "$node" "$root/tools/fuzz/dns/fake-dns.mjs" "$out" & fake=$!
 trap 'touch "$out/stop"; wait "$fake" 2>/dev/null || true' EXIT
-for _ in $(seq 100); do [[ -s $out/port ]] && break; sleep 0.1; done
+for _ in $(seq 600); do [[ -s $out/port ]] && break; sleep 0.1; done
 [[ -s $out/port ]] || { echo "dns-malformed: the fake server did not start" >&2; exit 1; }
 timeout 200 "$out/program" "$out/expected.tsv" "$(cat "$out/port")" > "$out/got.tsv"
 result=$(join -t $'\t' <(sort -k1,1 "$out/expected.tsv") <(sort -k1,1 "$out/got.tsv") | awk -F'\t' '
