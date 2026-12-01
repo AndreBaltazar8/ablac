@@ -24,7 +24,7 @@ random_hex() { head -c "$1" /dev/urandom | od -An -vtx1 | tr -d ' \n'; }
 
 # (At once: each writes only its own files.)
 pids=()
-programs=(vectors edge tool kat-native wycheproof-tls wycheproof-more wycheproof-hashes aead-random rng-safety heap-residue signatures sha3 mlkem p384 wipe-views)
+programs=(vectors edge tool kat-native wycheproof-tls wycheproof-more wycheproof-hashes aead-random rng-safety heap-residue signatures sha3 mlkem p12 p384 wipe-views)
 for program in "${programs[@]}"; do
     "$compiler" build "$cases/$program.ab" -o "$out/$program" --no-cache \
         > "$out/$program.build.log" 2>&1 &
@@ -154,6 +154,13 @@ if "$out/mlkem" tests/vectors/crypto > "$out/mlkem.log" 2>&1; then
     echo "ok   ml-kem-768: $(grep '^vectors' "$out/mlkem.log")"
 else
     fail mlkem; tail -20 "$out/mlkem.log"
+fi
+
+# PKCS#12: containers with a right MAC and contents OpenSSL cannot read are refused; a well formed one opens.
+if "$out/p12" tests/vectors/crypto > "$out/p12.log" 2>&1 && grep -qx 'crypto-pure p12 ok' "$out/p12.log"; then
+    echo "ok   PKCS#12: damaged containers refused, a well formed one opened"
+else
+    fail p12; tail -20 "$out/p12.log"
 fi
 
 # P-384: scalar 1 and 2, the refusals, and random keys against openssl (the public key of a private key, and the ECDH secret with

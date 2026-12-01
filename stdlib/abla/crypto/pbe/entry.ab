@@ -717,6 +717,27 @@ private fun PbeSafeWalk.attribute(data: string, item: DerItem, depth: int): bool
     }
     true
 }
+/** SET OF Attribute (RFC 7292 4.2): each a SEQUENCE of an OID with valid arcs and a SET of well formed values, nothing after it. */
+private fun pbeValidAttributes(data: string, set: DerItem): bool {
+    var at = set.start
+    while (at < set.end) {
+        val attribute = derItem(data, at, set.end)
+        if (!attribute.ok || attribute.tag != DER_SEQUENCE) return false
+        val id = derItem(data, attribute.start, attribute.end)
+        if (!id.ok || id.tag != DER_OID || derOidText(data, id) == "") return false
+        val values = derItem(data, id.end, attribute.end)
+        if (!values.ok || values.tag != 49 || values.end != attribute.end || !derValidAny(data, values, 0)) return false
+        at = attribute.end
+    }
+    true
+}
+
+/** A PKCS#8 PrivateKeyInfo, whole: the frame of RFC 5958 (what a key bag and a decrypted shrouded key hold). */
+private fun pbeValidPrivateKeyInfo(key: string): bool {
+    val root = derItem(key, 0, key.size)
+    root.ok && root.end == key.size && derPkcs8Key(key, root).ok
+}
+
 private trusted fun PbeSafeWalk.contents(data: string, password: CryptoPassword,
     var budget: PbeBudget, depth: int): void {
     if (this.error != "") return
@@ -743,7 +764,7 @@ private trusted fun PbeSafeWalk.contents(data: string, password: CryptoPassword,
         if (value.end != bag.end) {
             val attributes = derItem(data, value.end, bag.end)
             if (!attributes.ok || attributes.tag != 49 || attributes.end != bag.end ||
-                !this.attribute(data, attributes, depth)) {
+                !this.attribute(data, attributes, depth) || !pbeValidAttributes(data, attributes)) {
                 this.fail("wrong password or corrupt key"); return
             }
         }
@@ -752,14 +773,17 @@ private trusted fun PbeSafeWalk.contents(data: string, password: CryptoPassword,
         if (keyBag || shrouded) {
             this.keys += 1
             if (this.keys > 1) { this.fail("PKCS#12 contains multiple private keys"); return }
-            if (keyBag) this.key = data.slice(value.start, value.end)
-            else {
+            if (keyBag) {
+                this.key = data.slice(value.start, value.end)
+                if (!pbeValidPrivateKeyInfo(this.key)) { this.fail("wrong password or corrupt key"); return }
+            } else {
                 val cipher = pbeEncryptedInfo(data.slice(value.start, value.end), this.limits)
                 if (cipher.error != "") { this.fail(cipher.error); return }
                 val decrypted = pbeDecrypt(cipher, password, budget)
                 if (!decrypted.ok) { this.fail(decrypted.error); return }
                 this.made.append(decrypted.bytes)
                 this.key = decrypted.bytes
+                if (!pbeValidPrivateKeyInfo(this.key)) { this.fail("wrong password or corrupt key"); return }
             }
         } else if (pbeOid(data, oid, "\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01\x03")) {
             // Certificate is not an identity selection or trust decision.
@@ -773,6 +797,8 @@ private trusted fun PbeSafeWalk.contents(data: string, password: CryptoPassword,
             if (!explicit.ok || explicit.tag != 160 || explicit.end != payload.end ||
                 !certificate.ok || certificate.tag != DER_OCTET_STRING || certificate.end !=
                 explicit.end) { this.fail("wrong password or corrupt key"); return }
+            val certificateRoot = derItem(data, certificate.start, certificate.end)
+            if (!certificateRoot.ok || certificateRoot.tag != DER_SEQUENCE || certificateRoot.end != certificate.end) { this.fail("wrong password or corrupt key"); return }
             // A copy: `data` may be a decrypted SafeContents, which finish wipes.
             this.certificates.append(cryptoOwnedCopy(data.slice(certificate.start, certificate.end)))
         } else if (pbeOid(data, oid, "\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01\x06")) {
