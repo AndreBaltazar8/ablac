@@ -588,6 +588,7 @@ test-serial: ablac
 	tools/test-ed25519.sh $(COMPILER)
 	tools/test-tls-pure.sh $(COMPILER)
 	tools/test-tls-pure-interop.sh $(COMPILER)
+	tools/test-tls-node-interop.sh $(COMPILER)
 	tools/test-tls-ocsp.sh $(COMPILER)
 	tools/test-tls-binding.sh $(COMPILER)
 	tools/test-tls-client-ca.sh $(COMPILER)
