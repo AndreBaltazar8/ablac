@@ -112,10 +112,13 @@ fun httpChunkEnd(trailers: array<HttpHeader> = []): string {
     "$output\r\n"
 }
 
-/// Decodes a bounded chunked body, distinguishing incomplete input from invalid framing or lengths.
+/// Decodes a bounded chunked body, distinguishing incomplete input from invalid framing or lengths. A chunk-size line
+/// (with its extensions) and the trailer section may each be at most `maximumElement` bytes, whole or still arriving,
+/// as a request head may (a server passes its head limit).
 fun httpDecodeChunked(
     input: string,
-    maximumBody: int = 1048576
+    maximumBody: int = 1048576,
+    maximumElement: int = 16384
 ): HttpChunkDecode {
     var output = ""
     var offset = 0
@@ -127,9 +130,11 @@ fun httpDecodeChunked(
         val elementStart = offset
         val lineEnd = httpLineEnd(input, offset)
         if (lineEnd >= input.size) {
+            if (input.size - elementStart > maximumElement) error = "chunk line too long"
             offset = input.size
             resume = elementStart
         }
+        else if (lineEnd - elementStart > maximumElement) error = "chunk line too long"
         else {
             var extension = offset
             while (extension < lineEnd && input[extension] != 59) {
@@ -155,10 +160,12 @@ fun httpDecodeChunked(
                         }
                     }
                 }
-                if (trailerEnd >= 0) {
+                val trailers = (if (trailerEnd >= 0) trailerEnd else input.size) - (lineEnd + 2)
+                if (error == "" && trailers > maximumElement) error = "trailers too long"
+                if (error == "" && trailerEnd >= 0) {
                     offset = trailerEnd
                     complete = true
-                } else {
+                } else if (error == "") {
                     offset = input.size
                     resume = elementStart
                 }

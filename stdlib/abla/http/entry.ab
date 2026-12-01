@@ -680,21 +680,22 @@ fun httpFinalResponseOffset(input: string): int {
     offset
 }
 
-// Whether a Transfer-Encoding value is exactly the one coding "chunked" (spaces and tabs around it allowed).
-// Anything else (identity, gzip, "chunked, gzip", an unknown coding) is a body this server cannot frame.
+// Whether a Transfer-Encoding value is exactly the one coding "chunked" (spaces around it allowed, a tab not: a peer
+// that doesn't take the tab as whitespace frames the body another way). Anything else (identity, gzip, "chunked, gzip",
+// an unknown coding) is a body this server cannot frame.
 private fun httpTransferIsChunkedOnly(value: string): bool {
     var left = 0
     var right = value.size
-    while (left < right && (value[left] == 32 || value[left] == 9)) left = left + 1
-    while (right > left && (value[right - 1] == 32 || value[right - 1] == 9)) right = right - 1
+    while (left < right && value[left] == 32) left = left + 1
+    while (right > left && value[right - 1] == 32) right = right - 1
     right - left == 7 && httpAsciiEqualInsensitive(value.slice(left, right), "chunked")
 }
 
 /** How a request's body is framed: -1 when its framing is malformed and the request is to be refused (400, then
  *  close, nothing of the buffer read again), -2 when it is chunked, else the Content-Length (0 when there is none).
  *  Strict on purpose: a request read with a different length than its sender (or a proxy in front) meant makes the
- *  bytes after it a different request. Refused: an empty or non-digit Content-Length or one over `maximumBody`; two
- *  Content-Lengths that differ; Content-Length together with Transfer-Encoding; a Transfer-Encoding other than exactly
+ *  bytes after it a different request. Refused: an empty or non-digit Content-Length or one over `maximumBody`; a second
+ *  Content-Length, even with the same value; Content-Length together with Transfer-Encoding; a Transfer-Encoding other than exactly
  *  "chunked" (identity, gzip, "chunked, gzip", unknown) or given twice, and any in an HTTP/1.0 request; the look-alike
  *  names Content_Length and Transfer_Encoding (some backends map the underscore to a hyphen); and, whatever the header is
  *  named, whitespace before its colon or a folded line (RFC 9112 5.1, 6.1, 6.3). A refused request is a 400 on purpose,
@@ -702,7 +703,6 @@ private fun httpTransferIsChunkedOnly(value: string): bool {
 fun httpRequestFraming(request: HttpRequest, http10: bool, maximumBody: int): int {
     var length = 0
     var lengths = 0
-    var first = ""
     var transfers = 0
     var hosts = 0
     for (header in request.headers) {
@@ -716,10 +716,9 @@ fun httpRequestFraming(request: HttpRequest, http10: bool, maximumBody: int): in
             if (httpAsciiEqualInsensitive(name, "Content-Length")) {
                 lengths = lengths + 1
                 if (lengths == 1) {
-                    first = header.value
-                    length = httpDecimalLength(first, maximumBody)
+                    length = httpDecimalLength(header.value, maximumBody)
                     if (length < 0) return -1
-                } else if (header.value != first) return -1
+                } else return -1
             }
             else if (httpAsciiEqualInsensitive(name, "Content_Length")) return -1
         } else if (size == 4) {
@@ -860,9 +859,9 @@ fun httpCoreHeaderTokenContains(value: string, wanted: string): bool {
 }
 
 // Whether `input[begin, end)` is what may follow a chunk size on its line: nothing, or extensions `;name`, `;name=token`
-// and `;name="quoted string"` (RFC 9112 7.1.1, tabs and spaces allowed after a semicolon). A bare CR, any other control
-// byte, an empty name or a value that is neither a token nor a quoted string makes the chunked body malformed: a peer
-// that ends the line at a bare CR or LF reads the bytes after it as something else.
+// and `;name="quoted string"` (RFC 9112 7.1.1), with nothing between the semicolon and the name. A space or tab there,
+// a bare CR, any other control byte, an empty name or a value that is neither a token nor a quoted string makes the
+// chunked body malformed: a peer that ends the line at a bare CR or LF reads the bytes after it as something else.
 fun httpChunkExtensionsValid(input: string, begin: int, end: int): bool {
     var at = begin
     var valid = true
@@ -871,7 +870,6 @@ fun httpChunkExtensionsValid(input: string, begin: int, end: int): bool {
             valid = false
         } else {
             at = at + 1
-            while (at < end && (input[at] == 32 || input[at] == 9)) at = at + 1
             val nameBegin = at
             while (at < end && httpTokenByte(input[at])) at = at + 1
             if (at == nameBegin) valid = false
@@ -932,9 +930,12 @@ fun httpTrailerLineValid(input: string, begin: int, end: int): bool {
 }
 
 // Decodes a chunked HTTP body from `input`, limiting decoded data to `maximumBody` bytes. The result includes the body, bytes consumed, and separate flags for valid framing and a complete body.
+// A chunk-size line (with its extensions) and the trailer section may each be at most `maximumElement` bytes, whole or
+// still arriving, as a head may (a server passes its head limit).
 fun httpCoreDecodeChunked(
     input: string,
-    maximumBody: int = 1048576
+    maximumBody: int = 1048576,
+    maximumElement: int = 16384
 ): HttpCoreChunkDecode {
     var output = ""
     var offset = 0
@@ -946,9 +947,11 @@ fun httpCoreDecodeChunked(
         val elementStart = offset
         val lineEnd = httpLineEnd(input, offset)
         if (lineEnd >= input.size) {
+            if (input.size - elementStart > maximumElement) valid = false
             offset = input.size
             resume = elementStart
         }
+        else if (lineEnd - elementStart > maximumElement) valid = false
         else {
             var extension = offset
             while (extension < lineEnd && input[extension] != 59) {
@@ -973,10 +976,11 @@ fun httpCoreDecodeChunked(
                         }
                     }
                 }
-                if (trailerEnd >= 0) {
+                if ((if (trailerEnd >= 0) trailerEnd else input.size) - (lineEnd + 2) > maximumElement) valid = false
+                if (valid && trailerEnd >= 0) {
                     offset = trailerEnd
                     complete = true
-                } else {
+                } else if (valid) {
                     offset = input.size
                     resume = elementStart
                 }
@@ -1002,7 +1006,7 @@ fun httpCoreDecodeChunked(
 // Reads request bytes within the supplied bounds and the default deadlines of `httpServeOptions()`, returning empty text for rejected framing or a deadline, or partial bytes when the stream ends early.
 fun httpReadRequest(
     connection: TcpConnection,
-    maximumHeader: int = 65536,
+    maximumHeader: int = 16384,
     maximumBody: int = 1048576
 ): string {
     val options = httpServeOptions()
@@ -1988,7 +1992,7 @@ class HttpServeOptions(
     val requestHeadTimeoutMilliseconds: int = 30000,
     val requestTimeoutMilliseconds: int = 120000,
     val responseTimeoutMilliseconds: int = 30000,
-    val maximumHeaderBytes: int = 65536,
+    val maximumHeaderBytes: int = 16384,
     val maximumBodyBytes: int = 1048576
 )
 
@@ -2076,7 +2080,7 @@ fun httpReadRequestWithin(connection: TcpConnection, options: HttpServeOptions):
             while (valid && !complete && !timedOut && !ended) {
                 if (decodeNow) {
                     val text = pending.toText()
-                    val decoded = httpCoreDecodeChunked(text, maximumBody - decodedBody.size())
+                    val decoded = httpCoreDecodeChunked(text, maximumBody - decodedBody.size(), maximumHeader)
                     if (!decoded.valid) valid = false
                     else {
                         decodedBody.appendText(decoded.body)

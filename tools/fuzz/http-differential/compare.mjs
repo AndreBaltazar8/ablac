@@ -15,13 +15,9 @@ const reference = rows(process.argv[3]), abla = rows(process.argv[4]);
 const show = Number(process.argv[process.argv.indexOf("--show") + 1] || 10);
 
 // With --known, a "looser" stream is explained when it falls in one of the differences Abla keeps on purpose (tests/cases/http-framing/exceptions.txt
-// has the reasons): identical duplicate Content-Length values, tab around chunked in Transfer-Encoding, whitespace after the semicolon of a
-// chunk extension, a method that is any token (llhttp knows registered ones), a request target passed on as received (bytes above 127).
+// has the reasons): a method that is any token (llhttp knows registered ones), a request target passed on as received (bytes above 127).
 // Findings are the unexplained ones and every "different".
 const known_rules = [
-    (refusal, tags) => refusal === "E:HPE_UNEXPECTED_CONTENT_LENGTH" && tags.includes("mode-twocl"),
-    (refusal, tags, stream) => refusal === "E:HPE_INVALID_TRANSFER_ENCODING" && /chunked[ ]*\t|\t[ ]*chunked/.test(stream),
-    (refusal, tags) => refusal === "E:HPE_STRICT" && tags.includes("ch-ext"),
     // Go's net/http parses an absolute-form target's authority and refuses a port that is not a number; the target is passed on as received here (target-8bit), the framing is the same.
     (refusal) => /^E:parse_.*invalid_port/.test(refusal),
     (refusal, tags) => (refusal === "E:HPE_INVALID_METHOD" || refusal === "E:HPE_INVALID_URL") && tags.includes("mut"),

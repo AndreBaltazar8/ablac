@@ -43,6 +43,14 @@ export const requests = [
     ["inc-reqline", "GET / HT"], ["inc-headers", "GET / HTTP/1.1\r\nHost: x\r\n"], ["inc-headers2", "GET / HTTP/1.1\r\nHost: x"], ["inc-body", post(`Content-Length: 10${CRLF}`, "hello")], ["inc-chunk", chunked(`5${CRLF}hel`)], ["inc-empty", ""], ["inc-cr", "\r"], ["inc-crlf", "\r\n"],
     // oversize lines
     ["big-reqline", `GET /${"a".repeat(70000)} HTTP/1.1${CRLF}${CRLF}`], ["big-header", get("/", `A: ${"x".repeat(70000)}${CRLF}`)], ["big-header-name", get("/", `${"A".repeat(70000)}: v${CRLF}`)], ["big-total", get("/", Array.from({ length: 3000 }, (_, i) => `H${i}: ${"v".repeat(20)}${CRLF}`).join(""))], ["big-method", `${"A".repeat(70000)} / HTTP/1.1${CRLF}${CRLF}`],
+    // the 16 KiB limits: a head, a chunk-size line with its extensions, the trailer section (one field, or several that only add
+    // up past it), just under and just over; and whitespace around chunked or a second Content-Length, which a peer may read another way
+    ["head-16k-under", get("/", `A: ${"x".repeat(16000)}${CRLF}`)], ["head-16k-over", get("/", `A: ${"x".repeat(16500)}${CRLF}`)],
+    ["ch-ext-16k-under", chunked(`5;${"e".repeat(16000)}${CRLF}hello${CRLF}0${CRLF}${CRLF}`)], ["ch-ext-16k-over", chunked(`5;${"e".repeat(16500)}${CRLF}hello${CRLF}0${CRLF}${CRLF}`)],
+    ["trailer-16k-under", chunked(`5${CRLF}hello${CRLF}0${CRLF}X-T: ${"t".repeat(16000)}${CRLF}${CRLF}`)], ["trailer-16k-over", chunked(`5${CRLF}hello${CRLF}0${CRLF}X-T: ${"t".repeat(16500)}${CRLF}${CRLF}`)],
+    ["trailers-sum-over", chunked(`5${CRLF}hello${CRLF}0${CRLF}${[0, 1, 2].map((i) => `X-T${i}: ${"t".repeat(6000)}${CRLF}`).join("")}${CRLF}`)],
+    ["te-tab-leading", post(`Transfer-Encoding:\tchunked${CRLF}`, `0${CRLF}${CRLF}`)], ["te-tab-trailing", post(`Transfer-Encoding: chunked\t${CRLF}`, `0${CRLF}${CRLF}`)],
+    ["cl-dup-space", post(`Content-Length: 5${CRLF}Content-Length:  5${CRLF}`, "hello")],
     // upgrade / expect
     ["upgrade", get("/", `Connection: Upgrade${CRLF}Upgrade: websocket${CRLF}`)], ["expect", post(`Expect: 100-continue${CRLF}Content-Length: 5${CRLF}`, "hello")], ["connection-close", get("/", `Connection: close${CRLF}`)],
 ];

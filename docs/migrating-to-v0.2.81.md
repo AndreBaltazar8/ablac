@@ -8,6 +8,7 @@ everything else.
 | Change | What you may see | Section |
 |---|---|---|
 | `by lazy` values, and class bodies may now declare lazy vals | nothing breaks | [1](#1-by-lazy-and-class-bodies-may-now-declare-lazy-vals) |
+| HTTP/1.1 servers read request heads of at most 16 KiB by default, and frame some requests more strictly | a 400 or a closed connection for requests that were served before | [2](#2-http11-servers-16-kib-heads-and-stricter-framing) |
 
 ## 1. `by lazy`, and class bodies may now declare lazy vals
 
@@ -35,3 +36,20 @@ fun main {
 A program that declares its own `lazy` keeps it: a top-level `by lazy` then
 calls that one, as any `by` does, and the standard library's isn't loaded
 (a class body's lazy property then needs it, and fails to build).
+
+## 2. HTTP/1.1 servers: 16 KiB heads, and stricter framing
+
+The HTTP/1.1 servers (`httpServe`, `abla/http/event`, and HTTP/1.1 on
+`abla/http/event/tls`) now take a request head of at most **16 KiB** by
+default, as Node's server does, instead of 64 KiB. The same limit applies
+to each chunk-size line (with its extensions) and to a chunked request's
+trailer section. A larger request is refused. A server that takes longer
+heads sets the limit itself: `HttpServeOptions(maximumHeaderBytes = 65536)`,
+or the second argument of `HttpEventServerOptions`.
+
+These requests are now refused (400, then the connection closes), because
+a proxy in front of the server may read them differently:
+
+- a second `Content-Length` field, even one with the same value;
+- a tab around `chunked` in `Transfer-Encoding` (spaces are still allowed);
+- a space or tab after the `;` of a chunk extension (`5; name=value`).

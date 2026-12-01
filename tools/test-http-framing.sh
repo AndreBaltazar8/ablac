@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# HTTP/1.1 request framing against Node's llhttp (tests/cases/http-framing): 237 raw request streams (request line, header
+# HTTP/1.1 request framing against Node's llhttp (tests/cases/http-framing): 274 raw request streams (request line, header
 # name and value bytes, bare CR and LF, obs-fold, Content-Length and Transfer-Encoding in every combination, chunk sizes,
 # extensions and trailers, pipelining, incomplete input, oversize heads) are framed the way the event server does it
 # (httpEventFrame, request after request) and compared with what llhttp makes of the same bytes (oracle.mjs, recorded in

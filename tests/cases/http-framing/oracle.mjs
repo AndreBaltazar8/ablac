@@ -11,7 +11,7 @@ import { requests } from "./requests.mjs";
 const results = [];
 const stream = new WeakMap(); // server-side socket -> index in results
 const verdictOf = (socket) => results[stream.get(socket) ?? results.length - 1];
-const server = http.createServer({ maxHeaderSize: 65536, keepAliveTimeout: 5000, requireHostHeader: false }, (req, res) => {
+const server = http.createServer({ maxHeaderSize: 16384, keepAliveTimeout: 5000, requireHostHeader: false }, (req, res) => {
     const chunks = [];
     const verdict = verdictOf(req.socket);
     req.on("data", (c) => chunks.push(c));

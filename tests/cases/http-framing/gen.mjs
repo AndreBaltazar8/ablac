@@ -17,7 +17,7 @@ fun verdict(stream: string): string {
     var out = ""
     var more = true
     while (more) {
-        val frame = httpEventFrame(input, 65536, 1048576)
+        val frame = httpEventFrame(input, 16384, 1048576)
         if (frame.length < 0) {
             out = out + (if (out == "") "" else " | ") + "E"
             more = false
