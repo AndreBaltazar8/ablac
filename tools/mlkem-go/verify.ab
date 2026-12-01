@@ -1,0 +1,101 @@
+// abla/crypto/mlkem against the cases tools/mlkem-go/gen.go wrote from Go's crypto/mlkem (the format is in gen.go): verify CASES_FILE. Prints a "FAIL" line for every case
+// that differs (the first 20) and "mlkem-go: K keys, E encapsulations, D decapsulations, F flipped ciphertexts, V key checks, W wrong lengths, N failures".
+import "abla/io"
+import "abla/integer"
+import "abla/crypto"
+import "abla/crypto/mlkem"
+import "abla/crypto/sha3"
+import "abla/process/arguments"
+import "abla/sys/linux"
+import "abla/text"
+
+var failures = 0
+var shown = 0
+
+fun fail(what: string): void {
+    failures = failures + 1
+    if (shown < 20) {
+        shown = shown + 1
+        println("FAIL $what")
+    }
+}
+
+var lastSeeds = ""
+var lastKey = ""
+
+fun keyOf(d: string, z: string): string {
+    if (lastSeeds != d + z) {
+        val made = mlkem768KeyGenFromSeeds(d, z)
+        lastKey = if (made.ok) made.bytes else ""
+        lastSeeds = d + z
+    }
+    lastKey
+}
+
+fun flip(value: string, at: int, mask: int): string {
+    val bytes: array<int> = []
+    for (i in 0 until value.size) bytes.append(int(value[i]))
+    bytes[at] = bytes[at] ^ mask
+    cryptoByteString(bytes)
+}
+
+fun main: int {
+    var keys = 0
+    var encs = 0
+    var decs = 0
+    var flips = 0
+    var checks = 0
+    var wrongs = 0
+    for (line in linuxReadFile(processArgument(0), 1073741824).split("\n")) {
+        if (line.size == 0) continue
+        val f = line.split(" ")
+        val tag = f[0]
+        if (tag == "K") {
+            keys = keys + 1
+            val d = hexDecode(f[1])
+            val z = hexDecode(f[2])
+            val dk = keyOf(d, z)
+            if (dk.size != 2400) fail("K key generation gave ${dk.size} bytes")
+            else {
+                if (dk.slice(1152, 2336) != hexDecode(f[3])) fail("K encapsulation key differs for the seeds ${f[1]} ${f[2]}")
+                if (dk.slice(2336, 2368) != sha3256(hexDecode(f[3]))) fail("K the hash in the decapsulation key is not H(ek)")
+                if (dk.slice(2368, 2400) != z) fail("K the last 32 bytes of the decapsulation key are not z")
+                if (!mlkem768CheckDecapsulationKey(dk)) fail("K our own decapsulation key fails its check")
+            }
+        } else if (tag == "E") {
+            encs = encs + 1
+            val enc = mlkem768EncapsulateWithMessage(hexDecode(f[1]), hexDecode(f[2]))
+            if (!enc.ok) fail("E encapsulation refused a key Go made")
+            else {
+                if (enc.ciphertext != hexDecode(f[3])) fail("E ciphertext differs for the message ${f[2]}")
+                if (enc.sharedSecret != hexDecode(f[4])) fail("E shared secret differs for the message ${f[2]}")
+            }
+        } else if (tag == "D") {
+            decs = decs + 1
+            val got = mlkem768Decapsulate(keyOf(hexDecode(f[1]), hexDecode(f[2])), hexDecode(f[3]))
+            if (!got.ok || got.bytes != hexDecode(f[4])) fail("D decapsulation differs for the seeds ${f[1]} ${f[2]} ciphertext ${f[3].slice(0, 32)}...")
+        } else if (tag == "F") {
+            flips = flips + 1
+            val ct = hexDecode(f[3])
+            val pos = f[4].parseInt() ?? -1
+            val x = f[5].parseInt() ?? 0
+            val changed = flip(ct, pos, x)
+            val got = mlkem768Decapsulate(keyOf(hexDecode(f[1]), hexDecode(f[2])), changed)
+            if (!got.ok || got.bytes != hexDecode(f[6])) fail("F implicit rejection differs: byte $pos xor $x of a ciphertext of ${f[1].slice(0, 16)}")
+        } else if (tag == "V") {
+            checks = checks + 1
+            val ek = hexDecode(f[1])
+            val accept = f[2] == "1"
+            val ours = mlkem768CheckEncapsulationKey(ek)
+            val enc = mlkem768EncapsulateWithMessage(ek, "m".repeat(32))
+            if (ours != accept) fail("V the key check says $ours where Go says $accept (${ek.size} bytes, ${f[1].slice(0, 24)}...)")
+            if (enc.ok != accept) fail("V encapsulation says ${enc.ok} where Go says $accept (${ek.size} bytes)")
+        } else if (tag == "W") {
+            wrongs = wrongs + 1
+            val got = mlkem768Decapsulate(keyOf(hexDecode(f[1]), hexDecode(f[2])), hexDecode(f[3]))
+            if (got.ok) fail("W a ciphertext of ${hexDecode(f[3]).size} bytes was taken")
+        }
+    }
+    println("mlkem-go: $keys keys, $encs encapsulations, $decs decapsulations, $flips flipped ciphertexts, $checks key checks, $wrongs wrong lengths, $failures failures")
+    if (failures == 0) 0 else 1
+}
