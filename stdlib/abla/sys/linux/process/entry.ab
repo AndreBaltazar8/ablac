@@ -318,14 +318,16 @@ fun LinuxCommand.directory(path: string): LinuxCommand {
     this
 }
 
-// Standard input read from this file.
+// Standard input read from this file. A relative path is read in the command's
+// `directory` when one is set (the child changes to it before opening its redirects).
 fun LinuxCommand.input(path: string): LinuxCommand {
     this.inputPath = path
     this
 }
 
 // Standard output written to this file, created if missing (with the mode a
-// file already there has) and emptied. "/dev/null" discards it.
+// file already there has) and emptied. "/dev/null" discards it. A relative path
+// is read in the command's `directory` when one is set, as for `input`.
 fun LinuxCommand.output(path: string): LinuxCommand {
     this.outputPath = path
     this
@@ -335,6 +337,21 @@ fun LinuxCommand.output(path: string): LinuxCommand {
 fun LinuxCommand.errors(path: string): LinuxCommand {
     this.errorPath = path
     this
+}
+
+// Whether `text` holds a NUL byte, which a C string (an argument, an environment entry, a path) would end at.
+private fun linuxHoldsNul(text: string): bool {
+    for (byte in text) if (byte == 0) return true
+    false
+}
+
+// Whether any argument, environment override or removed name, the directory or a redirect path holds a NUL byte: the command is then
+// refused (-22, EINVAL) instead of being started with what comes before it, as Rust's Command refuses it.
+private fun LinuxCommand.holdsNul(): bool {
+    for (argument in this.arguments) if (linuxHoldsNul(argument)) return true
+    for (entry in this.overrides) if (linuxHoldsNul(entry)) return true
+    for (name in this.removed) if (linuxHoldsNul(name)) return true
+    linuxHoldsNul(this.workingDirectory) || linuxHoldsNul(this.inputPath) || linuxHoldsNul(this.outputPath) || linuxHoldsNul(this.errorPath)
 }
 
 // The inherited environment with this command's overrides on top, as an envp.
@@ -554,9 +571,10 @@ private trusted fun LinuxCommand.execPrepared(
     127
 }
 
-// Forks the configured command and waits for its status. Returns 127 on launch or child setup failure and -1 when waiting fails.
+// Forks the configured command and waits for its status. Returns 127 on launch or child setup failure and -1 when waiting fails. A NUL byte in an argument, environment entry or path is refused (-22), here and in execute, capture (status -22) and start (process -22).
 trusted fun LinuxCommand.run(): int {
     var result = 127
+    if (this.holdsNul()) return -22
     if (this.arguments.size > 0) {
         val strings = this.execStrings(linuxExecutablePath(this.arguments[0]))
         val addresses = this.execAddresses(strings)
@@ -580,6 +598,7 @@ trusted fun LinuxCommand.run(): int {
 // fails, when it returns 127.
 fun LinuxCommand.execute(): int {
     var result = 127
+    if (this.holdsNul()) return -22
     if (this.arguments.size > 0) {
         val strings = this.execStrings(linuxExecutablePath(this.arguments[0]))
         val addresses = this.execAddresses(strings)
@@ -658,6 +677,7 @@ private trusted fun linuxCaptureWithin(
 // On Linux and macOS a positive timeoutMilliseconds bounds the capture and child wait. Expiry kills the process group and returns timedOut with empty output.
 // For a bounded capture, a nonnegative interruptDescriptor reads signal records. An interrupt kills the group and returns 128 plus the signal.
 trusted fun LinuxCommand.capture(timeoutMilliseconds: int = 0, interruptDescriptor: int = -1): LinuxProcessResult {
+    if (this.holdsNul()) return LinuxProcessResult(-22, "")
     var result = LinuxProcessResult(127, "")
     if (this.arguments.size > 0) {
         val strings = this.execStrings(linuxExecutablePath(this.arguments[0]))
@@ -726,6 +746,7 @@ fun LinuxCommand.captureText(): string = this.capture().output
 
 // Forks the configured command and returns a child handle. A failed fork gives a negative process ID. Setup or exec errors in the child exit with status 127.
 trusted fun LinuxCommand.start(): LinuxChildProcess {
+    if (this.holdsNul()) return LinuxChildProcess(-22)
     var process = -1
     if (this.arguments.size > 0) {
         val strings = this.execStrings(linuxExecutablePath(this.arguments[0]))
@@ -749,8 +770,9 @@ trusted fun LinuxCommand.start(): LinuxChildProcess {
 // inherited environment in the child's own environment (built here, as for
 // LinuxCommand), while directory and descriptor setup happen directly in the
 // forked child. A bare program name is looked up in the PATH the child gets (an
-// override of PATH included). A name that is empty or holds `=` or a NUL is
-// refused (a negative process ID). Keeping this in Abla makes hosted build tools
+// override of PATH included). A name that is empty or holds `=` or a NUL, and a
+// NUL byte in a value, an argument, the directory or the output path, are
+// refused (process ID -22). Keeping this in Abla makes hosted build tools
 // independent of a project-specific C launcher.
 trusted fun linuxStartConfiguredProcess(
     directory: string,
@@ -761,6 +783,9 @@ trusted fun linuxStartConfiguredProcess(
 ): LinuxChildProcess {
     if (arguments.size == 0 || environmentNames.size != environmentValues.size) return LinuxChildProcess(-1)
     for (name in environmentNames) if (!linuxEnvironmentName(name)) return LinuxChildProcess(-22)
+    for (value in environmentValues) if (linuxHoldsNul(value)) return LinuxChildProcess(-22)
+    for (argument in arguments) if (linuxHoldsNul(argument)) return LinuxChildProcess(-22)
+    if (linuxHoldsNul(directory) || linuxHoldsNul(outputPath)) return LinuxChildProcess(-22)
     if (linuxIsWindows()) return linuxWindowsStartConfigured(directory, arguments, environmentNames, environmentValues, outputPath)
     val command = linuxCommand(arguments[0])
     var index = 1
@@ -825,10 +850,20 @@ private fun linuxEnvironmentName(name: string): bool {
 fun LinuxChildProcess.poll(): int =
     linuxWaitProcess(this.process, true).status
 
-// Signals the child's process group with TERM and waits up to `graceMilliseconds` before escalating to KILL for the group. Use with a child started in its own group. Returns the child's status or -1 on failure.
+// Whether `process` is a child of this process that has not been collected: waitid(P_PID, process, WEXITED | WNOHANG | WNOWAIT) leaves
+// it as it is, and ECHILD means it is not (poll or another wait collected it, or it was never ours), so its id may be another process's by
+// now and nothing is signalled. Where waitid is not known (ENOSYS) the answer is yes, as before.
+private trusted fun linuxChildUncollected(process: int): bool {
+    val information = nativeByteBuffer(128)
+    val status = linuxSyscall5(247, 1, process, nativePointerAddress(information.address), 16777221, 0)
+    information.close()
+    status != -10
+}
+
+// Signals the child's process group with TERM and waits up to `graceMilliseconds` before escalating to KILL for the group. Use with a child started in its own group. Returns the child's status or -1 on failure. A child already collected (by poll) is not signalled (-1): its id may be another process's by now.
 trusted fun LinuxChildProcess.stopTree(graceMilliseconds: int = 100): int {
     var result = -1
-    if (this.process > 0) {
+    if (this.process > 0 && linuxChildUncollected(this.process)) {
         linuxSyscall2(62, 0 - this.process, 15)
         var remaining = graceMilliseconds
         var waiting = true
@@ -853,10 +888,10 @@ trusted fun LinuxChildProcess.stopTree(graceMilliseconds: int = 100): int {
     result
 }
 
-// Signals the child with TERM and waits up to `graceMilliseconds` before escalating to KILL. Returns the collected status, or -1 for an invalid child or failed wait.
+// Signals the child with TERM and waits up to `graceMilliseconds` before escalating to KILL. Returns the collected status, or -1 for an invalid child or failed wait. A child already collected (by poll) is not signalled (-1): its id may be another process's by now.
 trusted fun LinuxChildProcess.stop(graceMilliseconds: int = 5000): int {
     var result = -1
-    if (this.process > 0) {
+    if (this.process > 0 && linuxChildUncollected(this.process)) {
         linuxSyscall2(62, this.process, 15)
         var remaining = graceMilliseconds
         var waiting = true
@@ -1388,6 +1423,7 @@ private fun linuxPipelineConflict(commands: array<LinuxCommand>, capture: bool,
         if (capture && index + 1 == commands.size && command.outputPath !=
             "") return "capture output conflicts with redirect"
         if (errors && command.errorPath != "") return "capture stderr conflicts with redirect"
+        if (command.holdsNul()) return "a NUL byte in an argument, environment entry or path"
         index = index + 1
     }
     ""
