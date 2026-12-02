@@ -401,6 +401,15 @@ func (g *gen) manifest() string {
 		g.tag("bare-cr")
 		out = strings.Replace(out, g.nl, "\r", 1)
 	}
+	if g.chance(3) {
+		// A byte that is never UTF-8, an overlong form or a surrogate inside the first string.
+		g.tag("not-utf8")
+		out = strings.Replace(out, "\"", "\""+g.pick([]string{"\xff", "\xc0\xaf", "\xed\xa0\x80", "\x80"}), 1)
+	}
+	if g.chance(3) {
+		g.tag("leading-zero")
+		out = strings.Replace(out, g.nl, g.nl+"count = 0"+fmt.Sprint(1+g.r.Intn(9))+g.nl, 1)
+	}
 	return out
 }
 
@@ -452,6 +461,10 @@ func (g *gen) lock() string {
 	}
 	var parts []string
 	parts = append(parts, "# lock")
+	if g.chance(5) {
+		g.tag("lock-version-leading-zero")
+		parts = append(parts, "version = 0"+fmt.Sprint(1+g.r.Intn(9)))
+	}
 	for n := 1 + g.r.Intn(3); n > 0; n-- {
 		var lines []string
 		lines = append(lines, "[[package]]")
