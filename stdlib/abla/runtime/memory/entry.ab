@@ -109,8 +109,7 @@ trusted fun runtimeMemoryRegionResume(saved: int): void = __ablaRuntimePlatformR
 
 // A `by lazy` value's state (abla/lazy's AblaLazy, through runtimeMemoryOnce* below): the one element of a dense
 // int array. 0 before the first read, 2 once the value is kept, and while the body computes it the computing thread's
-// token + 1 (__ablaRuntimePlatformThreadToken is even), or 4 when a checked export contained a panic of the body (a read then
-// panics: the value is still being computed, by a body that will not finish). A first reader claims it under one runtime-wide lock; another
+// token + 1 (__ablaRuntimePlatformThreadToken is even). A first reader claims it under one runtime-wide lock; another
 // first reader waits on that lock's condition, in native state (a collection can stop it), until the claimer
 // publishes. After the first read a read is one acquire load (a plain load on x86-64, ldar on AArch64).
 var __ablaRuntimeOnceShared: int = 0
@@ -134,9 +133,6 @@ trusted fun __ablaRuntimeOnceSharedCreate(): int {
         __ablaRuntimePlatformMutexInitialize(shared)
         __ablaRuntimePlatformConditionInitialize(shared + mutexBytes)
         ablaRuntimeFenceRelease()
-        // The host runtime's copy first: a thread that sees the shared block here claims, and a panic of its body that a checked
-        // export contains must find the block there (an abandon that sees none would leave the value claimed).
-        __ablaRuntimePlatformOnceSharedSet(shared)
         __ablaRuntimeOnceShared = shared
     }
     __ablaRuntimePlatformGlobalUnlock(lock)
@@ -155,9 +151,8 @@ trusted fun __ablaRuntimeOnceDone(state: any): bool =
 trusted fun __ablaRuntimeOnceClaim(state: any): int {
     val word = __ablaRuntimeOnceWord(state)
     val mine = __ablaRuntimePlatformThreadToken() + 1
-    if (__ablaRuntimePlatformOnlyTransactor()) {
-        // No other thread runs, none can start but from this one, and no library export has been entered (its callers are
-        // threads the runtime does not count): the word is this thread's.
+    if (__ablaRuntimePlatformOnlyThread()) {
+        // No other thread runs, and none can start but from this one: the word is this thread's.
         val seen = ablaRuntimeLoadI64(word)
         if (seen == 2) return 2
         if (seen != 0) return 1
@@ -166,9 +161,6 @@ trusted fun __ablaRuntimeOnceClaim(state: any): int {
     }
     val shared = if (__ablaRuntimeOnceShared != 0) __ablaRuntimeOnceShared else __ablaRuntimeOnceSharedCreate()
     val condition = shared + __ablaRuntimePlatformMutexBytes()
-    // The claim's record (what a contained panic of the body finds, __ablaRuntimeHostOnceAbandon), made before the lock is taken:
-    // an allocation made while holding it could be refused and leave it held.
-    val record = __ablaRuntimePlatformRawAllocate(24)
     // Against __ablaRuntimeOncePublish: either it sees the block (and wakes this thread) or this load sees its 2.
     ablaRuntimeFence()
     __ablaRuntimePlatformMutexLockBlocking(shared)
@@ -178,13 +170,11 @@ trusted fun __ablaRuntimeOnceClaim(state: any): int {
         if (seen == 2) outcome = 2
         else if (seen == 0) {
             ablaRuntimeAtomicStoreI64(word, mine)
-            __ablaRuntimePlatformOnceRecordAdd(record, word, mine)
             outcome = 0
-        } else if (seen == mine || seen == 4) outcome = 1
+        } else if (seen == mine) outcome = 1
         else __ablaRuntimePlatformConditionWait(condition, shared)
     }
     __ablaRuntimePlatformMutexUnlock(shared)
-    if (outcome != 0) __ablaRuntimePlatformRawFree(record)
     outcome
 }
 
@@ -198,12 +188,8 @@ trusted fun __ablaRuntimeOncePublish(state: any): void {
     val shared = __ablaRuntimeOnceShared
     if (shared != 0) {
         __ablaRuntimePlatformMutexLockBlocking(shared)
-        // The claim's record goes (a claim made on the single-thread path has none; one a contained panic marked failed
-        // has been taken already).
-        val record = __ablaRuntimePlatformOnceRecordTake(word)
         __ablaRuntimePlatformConditionBroadcast(shared + __ablaRuntimePlatformMutexBytes())
         __ablaRuntimePlatformMutexUnlock(shared)
-        if (record != 0) __ablaRuntimePlatformRawFree(record)
     }
     return
 }
