@@ -141,7 +141,7 @@ if [[ -n $artifacts ]]; then
 else
     source_dir=$(mktemp -d)
     trap 'rm -rf -- "$source_dir"' EXIT
-    # Use the publish job's artifact set. Fixed-point logs and other diagnostics are checked separately.
+    # Use the sign job's artifact set. Fixed-point logs and other diagnostics are checked separately.
     if ! gh run download "$run_id" -R "$repo" --pattern 'ablac-*' -D "$source_dir" >/dev/null 2>&1; then
         echo "release-check: gh run download $run_id -R $repo failed" >&2
         exit 2
@@ -180,7 +180,7 @@ toolchain_switched=0
 playground_present=0
 ! grep -qxF "abla-playground-$version.tar.gz" "$actual" || playground_present=1
 # The Windows toolchain zips (tools/package-windows-toolchain.sh) are optional the same way: check 11 judges them.
-# The publish job adds SHA256SUMS, its signature and the SBOM: they are not build artifacts, so they are neither expected here
+# The sign job adds SHA256SUMS, its signature and the SBOM: they are not build artifacts, so they are neither expected here
 # nor counted as extras (check 9, signature, judges them where they exist).
 grep -vE "^(SHA256SUMS(\.sig)?|ablac-[0-9.]+\.spdx\.json)\$" "$actual" > "$actual.generated" || true
 mv -f "$actual.generated" "$actual"
@@ -243,7 +243,7 @@ for file in "$out"/*; do
             checked=$((checked + 1))
         fi
     elif [[ $name == SHA256SUMS || $name == SHA256SUMS.sig || $name == ablac-*.spdx.json ]]; then
-        : # made by the publish job, judged by check 2b
+        : # made by the sign job, judged by check 2b
     elif [[ ! -f $out/$name.sha256 ]]; then
         bad="$bad $name(no .sha256)"
     fi
@@ -254,7 +254,7 @@ else
     report FAIL sha256 "${bad# }"
 fi
 
-# 2b. signature: SHA256SUMS is made and signed by the publish job, so a run's artifacts have none (SKIP); a directory that
+# 2b. signature: SHA256SUMS is made and signed by the sign job, so a run's artifacts have none (SKIP); a directory that
 # has them (a published release downloaded with --artifacts) must verify, assets and all, under the key that
 # tools/release-signing-keys gives this tag, and be this tag's (its bill of materials is ablac-VERSION.spdx.json).
 if [[ -f $out/SHA256SUMS || -f $out/SHA256SUMS.sig ]]; then
@@ -264,10 +264,10 @@ if [[ -f $out/SHA256SUMS || -f $out/SHA256SUMS.sig ]]; then
         report FAIL signature "$(tr '\n' ' ' <<< "$verification")"
     fi
 else
-    report SKIP signature "unsigned before publish (the publish job signs SHA256SUMS)"
+    report SKIP signature "unsigned before publish (the sign job signs SHA256SUMS)"
 fi
 
-# 2c. sbom: the bill of materials (made by the publish job, so SKIP before it) names this version and lists exactly the
+# 2c. sbom: the bill of materials (made by the sign job, so SKIP before it) names this version and lists exactly the
 # release's assets, each with its sha256: a file it does not list, one it lists that is not there, or another hash is a FAIL.
 sbom=$out/ablac-$version.spdx.json
 if [[ -f $sbom ]]; then
@@ -292,7 +292,7 @@ if [[ -f $sbom ]]; then
     fi
     rm -f "$out.sbom-files" "$out.sbom-assets"
 else
-    report SKIP sbom "no ablac-$version.spdx.json before publish (the publish job makes it)"
+    report SKIP sbom "no ablac-$version.spdx.json before publish (the sign job makes it)"
 fi
 # Verify all collected files before adding the marker that lets a later run reuse --out.
 [[ -f $out/.release-check ]] || : >"$out/.release-check"

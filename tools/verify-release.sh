@@ -51,7 +51,7 @@ else
     [[ -f $key ]] || fail "no public key at $key"
     key_line=$(head -n 1 "$key")
 fi
-[[ -f $dir/SHA256SUMS ]] || fail "no SHA256SUMS in $dir (download it and SHA256SUMS.sig with the assets; a draft has neither until its publish job signs it, and releases before $(cat "$here/first-signed-release" 2>/dev/null || echo the first signed one) are not signed)"
+[[ -f $dir/SHA256SUMS ]] || fail "no SHA256SUMS in $dir (download it and SHA256SUMS.sig with the assets; a draft has neither until its sign job signs it, and releases before $(cat "$here/first-signed-release" 2>/dev/null || echo the first signed one) are not signed)"
 [[ -f $dir/SHA256SUMS.sig ]] || fail "no SHA256SUMS.sig in $dir"
 command -v ssh-keygen >/dev/null 2>&1 || fail "ssh-keygen is needed to verify the signature"
 

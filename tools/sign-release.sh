@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Signs a release's assets, in CI (the publish job) or locally (the release flow that checks a publish-off run's
+# Signs a release's assets, in CI (the sign job) or locally (the release flow that checks a publish-off run's
 # artifacts and uploads them with `gh release create`): writes the SBOM, then DIR/SHA256SUMS (every file in DIR, sorted,
 # as `<sha256>  <name>`) and signs it with ssh-keygen -Y sign (namespace abla-release) into DIR/SHA256SUMS.sig, and
 # verifies the result against release-signing.pub (tools/verify-release.sh) so a wrong key never ships.
@@ -28,7 +28,7 @@ done
 [[ -n $dir && -n $key ]] || usage
 [[ -d $dir ]] || { echo "sign-release: $dir is not a directory" >&2; exit 2; }
 [[ -f $key ]] || { echo "sign-release: no key file $key" >&2; exit 2; }
-# The publish job removes this marker of the static suite before signing; a local directory must not keep it either
+# The sign job removes this marker of the static suite before signing; a local directory must not keep it either
 # (it would be signed and uploaded as an asset).
 [[ ! -e $dir/static-suite-source.sha ]] || { echo "sign-release: remove $dir/static-suite-source.sha first (it is not an asset)" >&2; exit 2; }
 marker=$dir/.release-check

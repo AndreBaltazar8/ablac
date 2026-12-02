@@ -101,7 +101,7 @@ Evidence: `saved evidence/release-check.log`; SHA-256 `f20aca011c98ac9e9491efa88
     release-check v0.2.79  run 46029964816  /home/andre/archive/ablac-release-v0.2.79/check
     PASS  assets   24 files, the names of v0.2.78
     PASS  sha256   12 files match their .sha256
-    SKIP  signature unsigned before publish (the publish job signs SHA256SUMS)
+    SKIP  signature unsigned before publish (the sign job signs SHA256SUMS)
     PASS  version  prints 'ablac 0.2.79'
     PASS  stage2   ablac-dynamic-x86_64-linux cmp equal to build/gate/stage2 (d12a85450f4c)
     PASS  convergence v0.2.78 seeds (A v0.2.78, B v0.2.77) both reach 64f6d2034790 at ba5d6b7d5c26 (https://github.com/AndreBaltazar8/ablac/actions/runs/46030062723)
