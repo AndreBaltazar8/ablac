@@ -2406,6 +2406,8 @@ trusted fun __ablaRuntimeRecoveryLeave(frame: int): int {
 // frame's again, and a transaction it was in is rolled back.
 trusted fun __ablaRuntimeRecoveryRestore(frame: int): int {
     __ablaRuntimeStmRecover()
+    // A refusal of memory that was recovered is over: the next one reports and panics again (it ended the program).
+    __ablaRuntimeHostOutOfMemorySeen = 0
     __ablaRuntimeHostRootFrameStore(ablaRuntimeLoadI64(frame + 8))
     __ablaRuntimeHostRegionStore(ablaRuntimeLoadI64(frame + 16))
     ablaRuntimeStoreI64(__ablaRuntimeHostRecoveryAddress(), ablaRuntimeLoadI64(frame))
@@ -2431,7 +2433,7 @@ trusted fun __ablaRuntimeHostRegistryGrow(): void {
     val old = __ablaRuntimeHostRegistry
     val oldBytes = __ablaRuntimeHostRegistryCapacity * 8
     val registry = ablaRuntimePointerAddress(__ablaRuntimeHostCalloc(1, capacity * 8))
-    if (registry == 0) __ablaRuntimeHostOutOfMemory()
+    if (registry == 0) __ablaRuntimeHostOutOfMemoryLocked()
     if (old != 0) ablaUnsafeCopyMemory(registry, old, oldBytes)
     __ablaRuntimeHostRegistry = registry
     __ablaRuntimeHostRegistryCapacity = capacity
@@ -2594,7 +2596,7 @@ trusted fun __ablaRuntimeHostRegionPageAcquire(minimum: int): int {
         if (minimum > capacity) capacity = minimum
         if (capacity > 4611686018427387871) ablaRuntimeTrap()
         page = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(capacity + 32))
-        if (page == 0) __ablaRuntimeHostOutOfMemory()
+        if (page == 0) __ablaRuntimeHostOutOfMemoryLocked()
         ablaRuntimeStoreI64(page + 8, capacity)
     }
     ablaRuntimeStoreI64(page, 0)
@@ -2724,7 +2726,7 @@ trusted fun __ablaRuntimeHostBlockAllocate(size: int, width: int): int {
     }
     val header = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(if (total <=
         512) total else size + width))
-    if (header == 0) __ablaRuntimeHostOutOfMemory()
+    if (header == 0) __ablaRuntimeHostOutOfMemoryLocked()
     // Memory a freed object's payload had may come back here (a list keeps blocks by total size, and the two header widths
     // split it differently): the header is the allocator's again.
     if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindHeader(header, width)
@@ -2893,6 +2895,8 @@ trusted fun __ablaRuntimePlatformMemoryCheckpoint(): int {
     val mutex = __ablaRuntimeHostHeapLock()
     var marker = __ablaRuntimeHostRegistryLast()
     if (marker == 0 || (ablaRuntimeLoadI64(marker - 8) & 63) != 12) {
+        // Room first: a refused allocation (a recovered panic) must not leave a marker the list lacks.
+        __ablaRuntimeHostMarkerReserve()
         marker = __ablaRuntimeHostTrackedAllocate(8, 12)
         __ablaRuntimeHostMarkerAdd(marker)
     }
@@ -2909,12 +2913,12 @@ var __ablaRuntimeHostMarkerCount: int = 0
 // How many markers __ablaRuntimeHostMarkers has room for before it grows.
 var __ablaRuntimeHostMarkerCapacity: int = 0
 
-/// Adds a new marker (the latest allocation) to the end of the marker list, under the heap lock.
-trusted fun __ablaRuntimeHostMarkerAdd(marker: int): void {
+/// Makes room for one more marker in the list, under the heap lock.
+trusted fun __ablaRuntimeHostMarkerReserve(): void {
     if (__ablaRuntimeHostMarkerCount == __ablaRuntimeHostMarkerCapacity) {
         val capacity = if (__ablaRuntimeHostMarkerCapacity == 0) 16 else __ablaRuntimeHostMarkerCapacity * 2
         val grown = ablaRuntimePointerAddress(__ablaRuntimeHostCalloc(capacity, 8))
-        if (grown == 0) __ablaRuntimeHostOutOfMemory()
+        if (grown == 0) __ablaRuntimeHostOutOfMemoryLocked()
         if (__ablaRuntimeHostMarkers != 0) {
             ablaUnsafeCopyMemory(grown, __ablaRuntimeHostMarkers, __ablaRuntimeHostMarkerCount * 8)
             __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(__ablaRuntimeHostMarkers))
@@ -2922,6 +2926,11 @@ trusted fun __ablaRuntimeHostMarkerAdd(marker: int): void {
         __ablaRuntimeHostMarkers = grown
         __ablaRuntimeHostMarkerCapacity = capacity
     }
+}
+
+/// Adds a new marker (the latest allocation) to the end of the marker list, under the heap lock.
+trusted fun __ablaRuntimeHostMarkerAdd(marker: int): void {
+    __ablaRuntimeHostMarkerReserve()
     ablaRuntimeStoreI64(__ablaRuntimeHostMarkers + __ablaRuntimeHostMarkerCount * 8, marker)
     __ablaRuntimeHostMarkerCount = __ablaRuntimeHostMarkerCount + 1
 }
@@ -3050,7 +3059,7 @@ trusted fun __ablaRuntimePlatformMemoryCensusTake(): void {
         __ablaRuntimeHostCensus = ablaRuntimePointerAddress(
             __ablaRuntimeHostCalloc(__ablaRuntimeMemoryCensusWords(), 8)
         )
-        if (__ablaRuntimeHostCensus == 0) __ablaRuntimeHostOutOfMemory()
+        if (__ablaRuntimeHostCensus == 0) __ablaRuntimeHostOutOfMemoryLocked()
     }
     __ablaRuntimeMemoryCensusClear(__ablaRuntimeHostCensus)
     var slot = 0
@@ -3196,7 +3205,7 @@ trusted fun __ablaRuntimeHostCollectionPageSlot(table: int, mask: int, page: int
 /// Grows the page directory and returns the address of the replacement containing its existing entries.
 trusted fun __ablaRuntimeHostCollectionPagesGrow(table: int, capacity: int): int {
     val grown = ablaRuntimePointerAddress(__ablaRuntimeHostCalloc(capacity * 4, 8))
-    if (grown == 0) __ablaRuntimeHostOutOfMemory()
+    if (grown == 0) __ablaRuntimeHostOutOfMemoryFatal()
     var slot = 0
     while (slot < capacity) {
         val key = ablaRuntimeLoadI64(table + slot * 16)
@@ -3284,7 +3293,7 @@ trusted fun __ablaRuntimeHostCollectionMappingsLoad(): bool {
     // the snapshot, and a stale word into a range that was unmapped would fault the lookup.
     val capacity = 266240
     val buffer = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(capacity))
-    if (buffer == 0) __ablaRuntimeHostOutOfMemory()
+    if (buffer == 0) __ablaRuntimeHostOutOfMemoryFatal()
     var length = 0
     var reading = true
     var failed = false
@@ -3310,7 +3319,7 @@ trusted fun __ablaRuntimeHostCollectionMappingsLoad(): bool {
     ablaRuntimeStoreU8(buffer + length, 0)
     // A line is at least 16 bytes, so there are at most length / 16 + 1 ranges.
     val pairs = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc((length / 16 + 2) * 16))
-    if (pairs == 0) __ablaRuntimeHostOutOfMemory()
+    if (pairs == 0) __ablaRuntimeHostOutOfMemoryFatal()
     var count = 0
     var at = 0
     var good = true
@@ -3396,9 +3405,9 @@ trusted fun __ablaRuntimeHostCollectionMappingsQuery(): bool {
     if (__ablaRuntimeHostCollectionForce == 4) return false
     val capacity = 16384
     val scratch = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(64))
-    if (scratch == 0) __ablaRuntimeHostOutOfMemory()
+    if (scratch == 0) __ablaRuntimeHostOutOfMemoryFatal()
     val pairs = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(capacity * 16))
-    if (pairs == 0) __ablaRuntimeHostOutOfMemory()
+    if (pairs == 0) __ablaRuntimeHostOutOfMemoryFatal()
     val count = __ablaRuntimeOsMappedRanges(pairs, capacity, scratch)
     if (count <= 0) {
         __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(scratch))
@@ -3472,14 +3481,14 @@ trusted fun __ablaRuntimeHostCollectionRegistryMapped(): bool {
 trusted fun __ablaRuntimeHostCollectionPagesBuild(): void {
     var capacity = 4096
     var table = ablaRuntimePointerAddress(__ablaRuntimeHostCalloc(capacity * 2, 8))
-    if (table == 0) __ablaRuntimeHostOutOfMemory()
+    if (table == 0) __ablaRuntimeHostOutOfMemoryFatal()
     var pages = 0
     var bitmapCapacity = 256
     var bitmaps = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(bitmapCapacity * 512))
-    if (bitmaps == 0) __ablaRuntimeHostOutOfMemory()
+    if (bitmaps == 0) __ablaRuntimeHostOutOfMemoryFatal()
     var largeCapacity = 64
     var list = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(largeCapacity * 8))
-    if (list == 0) __ablaRuntimeHostOutOfMemory()
+    if (list == 0) __ablaRuntimeHostOutOfMemoryFatal()
     var listed = 0
     // Allocations next to each other in the registry mostly share a page: the
     // page entered last needs no probe.
@@ -3496,7 +3505,7 @@ trusted fun __ablaRuntimeHostCollectionPagesBuild(): void {
                 list = ablaRuntimePointerAddress(__ablaRuntimeHostRealloc(
                     ablaRuntimePointerFromAddress(list), largeCapacity * 8
                 ))
-                if (list == 0) __ablaRuntimeHostOutOfMemory()
+                if (list == 0) __ablaRuntimeHostOutOfMemoryFatal()
             }
             ablaRuntimeStoreI64(list + listed * 8, entry - 1)
             listed = listed + 1
@@ -3510,7 +3519,7 @@ trusted fun __ablaRuntimeHostCollectionPagesBuild(): void {
                         bitmaps = ablaRuntimePointerAddress(__ablaRuntimeHostRealloc(
                             ablaRuntimePointerFromAddress(bitmaps), bitmapCapacity * 512
                         ))
-                        if (bitmaps == 0) __ablaRuntimeHostOutOfMemory()
+                        if (bitmaps == 0) __ablaRuntimeHostOutOfMemoryFatal()
                     }
                     lastBitmap = pages * 512
                     var word = 0
@@ -4723,7 +4732,7 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
     __ablaRuntimeHostCollectionWorklist = ablaRuntimePointerAddress(
         __ablaRuntimeHostMalloc(allocationCount * 8)
     )
-    if (__ablaRuntimeHostCollectionWorklist == 0) __ablaRuntimeHostOutOfMemory()
+    if (__ablaRuntimeHostCollectionWorklist == 0) __ablaRuntimeHostOutOfMemoryFatal()
     __ablaRuntimeHostCollectionCount = allocationCount
     __ablaRuntimeHostCollected = true
     __ablaRuntimeHostCollectionWorklistCount = 0
@@ -4884,7 +4893,7 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
     __ablaRuntimeHostCollectionWorklist = ablaRuntimePointerAddress(
         __ablaRuntimeHostMalloc(allocationCount * 8)
     )
-    if (__ablaRuntimeHostCollectionWorklist == 0) __ablaRuntimeHostOutOfMemory()
+    if (__ablaRuntimeHostCollectionWorklist == 0) __ablaRuntimeHostOutOfMemoryFatal()
     __ablaRuntimeHostCollectionCount = allocationCount
     __ablaRuntimeHostCollected = true
     __ablaRuntimeHostCollectionWorklistCount = 0
@@ -5631,7 +5640,7 @@ trusted fun __ablaRuntimePlatformRegionBegin(): int {
             __ablaRuntimeHostRegionCacheCount - 1
     } else {
         regionAddress = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(24))
-        if (regionAddress == 0) __ablaRuntimeHostOutOfMemory()
+        if (regionAddress == 0) __ablaRuntimeHostOutOfMemoryLocked()
     }
     ablaRuntimeStoreI64(regionAddress, __ablaRuntimeHostRegionLoad())
     ablaRuntimeStoreI64(regionAddress + 8, 0)
@@ -5781,6 +5790,39 @@ var __ablaRuntimeHostOutOfMemorySeen: int = 0
 // Share this failed-allocation path between the allocator's checks.
 @noinline
 trusted fun __ablaRuntimeHostOutOfMemory(): void {
+    __ablaRuntimeHostOutOfMemoryReport()
+    __ablaRuntimePlatformPanic(
+        __ablaRuntimeStringData("out of memory: the system refused an allocation; raise the process's limit (ulimit -v, or ABLA_MAX_MEMORY_MB for ablac)"),
+        119
+    )
+    return
+}
+
+// The same refusal found under the heap lock (an allocation, a region, a checkpoint): the lock is let go first, as the
+// memory limit's panic lets it go, because a checked export recovers from this panic and the next allocation would wait
+// for the lock for ever. What the failed request left is as it was before it: each site refuses before it changes anything.
+@noinline
+trusted fun __ablaRuntimeHostOutOfMemoryLocked(): void {
+    __ablaRuntimeHostHeapUnlock(__ablaRuntimeHostHeapMutex)
+    __ablaRuntimeHostOutOfMemory()
+    return
+}
+
+// The same refusal found while a collection runs (the world stopped, the heap lock held, the marks half made): that state
+// is not given back, so a checked export does not recover from it either; the program ends with the message, status 101.
+@noinline
+trusted fun __ablaRuntimeHostOutOfMemoryFatal(): void {
+    __ablaRuntimeHostOutOfMemoryReport()
+    __ablaRuntimeHostWrite(2, __ablaRuntimeWord0("panic: "), 7)
+    __ablaRuntimeHostWrite(2, __ablaRuntimeStringData("out of memory: the system refused an allocation; raise the process's limit (ulimit -v, or ABLA_MAX_MEMORY_MB for ablac)"), 119)
+    __ablaRuntimeHostWrite(2, __ablaRuntimeWord0("\n"), 1)
+    __ablaRuntimeHostExit(101)
+    return
+}
+
+// What the refusal prints before its panic (the macOS lines), and the guard that ends a refusal found while reporting one.
+@noinline
+trusted fun __ablaRuntimeHostOutOfMemoryReport(): void {
     if (__ablaRuntimeHostOutOfMemorySeen != 0) __ablaRuntimeHostExit(101)
     __ablaRuntimeHostOutOfMemorySeen = 1
     // On macOS the refusal says what the system answered (no allocation: the strings are static).
@@ -5806,10 +5848,6 @@ trusted fun __ablaRuntimeHostOutOfMemory(): void {
             __ablaRuntimeHostWrite(2, __ablaRuntimeWord0("\n"), 1)
         }
     }
-    __ablaRuntimePlatformPanic(
-        __ablaRuntimeStringData("out of memory: the system refused an allocation; raise the process's limit (ulimit -v, or ABLA_MAX_MEMORY_MB for ablac)"),
-        119
-    )
     return
 }
 
