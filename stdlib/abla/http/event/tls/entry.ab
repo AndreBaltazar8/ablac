@@ -78,11 +78,14 @@ class HttpsEventServerOptions(
 // is to do next (all of it optional): answer (`respond`), write response bytes (`write`), end the response (`finish`, with `trailers`), pause or resume the request body (`pause`), abort the
 // exchange. A step can also be given from outside the callbacks, by id: `server.streamStep(exchange.id, step)` (a server-sent-events producer, a handler that waits for something else).
 //
-// Backpressure: the body of a request is passed on as it comes and its receive window is credited as each piece is dealt with; a handler that answers `pause` holds the credit back until a step
-// with `resume`, and the client stalls after one stream window (HTTP/2) or when the socket fills (HTTP/1.1). Response bytes are accepted up to `exchange.room`; what a handler writes past it is kept by the
-// server and sent first, and `onWritable` is called once it is all out. The server holds no more than a window of request body and 256 KiB of response per exchange. A handler that keeps what it is
+// Backpressure: the body of a request is passed on as it comes and its receive window is credited as each piece is dealt with; in a pause, which a
+// handler's answer `pause` starts (HTTP_STREAM_PAUSE says when one ends), the stream credit of the pieces handled in it is held back. The client can stall when its stream credit is used
+// up (HTTP/2; credit from before can still let more arrive) or when the socket is full (HTTP/1.1; without TLS, a queue can take some more first). Response bytes are accepted up to `exchange.room`; what a handler writes past it is kept by the
+// server and sent first, and `onWritable` is called once it is all out. The server aims to hold no more than a window of request body and 256 KiB of response per exchange. What a read
+// brings that is not used yet, and what a handler writes past its room, come on top of that. So does, over HTTP/1 (1.1 and 1.0) without TLS, the queue: up to 1 MiB of a connection's
+// bytes, which can include framing and a later request (see "reading during a pause"). A handler that keeps what it is
 // given (the body in memory, an unbounded queue of response) is its own memory bound: `maximumStreamBodyBytes` of the route bounds the body, 0 (the default) does not.
-// No gzip is applied to a streamed response. HTTP/2 and HTTP/1.1 behave the same.
+// No gzip is applied to a streamed response.
 
 /** What the server tells a streaming handler about its exchange. `room` is how many response bytes can be written now, `requestBytes` how much of the request body has arrived. */
 class HttpStreamExchange(
@@ -100,9 +103,11 @@ class HttpStreamExchange(
 
 /// Leaves the current request-body flow control unchanged.
 val HTTP_STREAM_NO_CHANGE = 0
-/// Pauses request-body credit until the handler resumes it.
+/// Pauses the request body until it is resumed. After a pause for room that has not ended by itself, the pause can also end when what the handler wrote is out. HTTP/2 holds back the
+/// stream credit of the body pieces handled in the pause; credit from before, also credit that was held back until then, can still let more arrive. HTTP/1 reads no more of the body
+/// (without TLS, except into a queue, see "reading during a pause").
 val HTTP_STREAM_PAUSE = 1
-/// Resumes request-body credit after a pause.
+/// Resumes the request body after a pause.
 val HTTP_STREAM_RESUME = 2
 // Pause the request body only if what this step wrote did not fit in the response (the server kept the rest): it is resumed by itself once that is all out. The pattern of an echo or a proxy;
 // deciding from `exchange.room` instead races with the room that opens while the step is applied.
@@ -118,7 +123,7 @@ class HttpStreamStep(
     val write: string = "",
     val finish: bool = false,
     val trailers: array<HttpHeader> = [],
-    // HTTP_STREAM_PAUSE: no more credit for the request body until HTTP_STREAM_RESUME.
+    // HTTP_STREAM_PAUSE: pauses the request body; how it ends is described there.
     val pause: int = 0,
     val abort: bool = false,
     // true: call onWritable once the response has room again (a producer that writes as the client takes it).
@@ -172,7 +177,10 @@ class HttpsExchange(
     var discarding: bool = false,
     var abortHeard: bool = false,
     var requestTrailers: array<HttpHeader> = [],
-    var trailers: array<HttpHeader> = []
+    var trailers: array<HttpHeader> = [],
+    // h1TopUp: when some bytes of the connection may next be read during a pause (-1: not again, a try ended with a status other than 0), and how long after a try the next one waits.
+    var topUpNext: int = 0,
+    var topUpWait: int = 250
 )
 
 // Connection states.
@@ -222,7 +230,16 @@ resource class HttpsEventServer(
     // The server-wide budget of buffered request bytes, HTTP/1 and HTTP/2 together (see HttpEventServerOptions.maximumBufferedRequestBytes).
     val budget: HttpEventBudget = httpEventBudget(),
     // Whether the connection has had a response refused (httpResponseFieldsError) and logged: one line per connection.
-    val refusalLogged: array<bool> = []
+    val refusalLogged: array<bool> = [],
+    // Bytes that h1TopUp read during a pause, per connection: more of the socket's receive queue. readSlot takes them before it reads the socket. `topUpHeld` is how many there are in all.
+    val topUps: array<string> = [],
+    var topUpHeld: int = 0,
+    // Whether the last request the poller accepted for the connection was to say when it can be read (true for a new connection; h1Pause asks for false). `step` makes a call of readSlot for queued bytes alone only where that is so.
+    val readWatching: array<bool> = [],
+    // The pass, and the last pass in which readSlot took queued bytes of each connection: `step` makes its extra call for queued bytes at most once per connection in a pass, and only where none were
+    // taken in it before.
+    var passCount: int = 0,
+    val topUpPass: array<int> = []
 ) {
     /// Closes the active sockets, poller and listener when the server is dropped. No handler hears of it: open exchanges get no onAbort (forceStop() or drain() first gives them one).
     fun drop(): void {
@@ -632,7 +649,7 @@ private fun HttpsEventServer.streamEvent(slot: int, event: H2ServerEvent): void 
 }
 
 // ---- streaming routes over HTTP/1.1 ----
-// The request head is read as it arrives and the route's handler hears of it; the body is passed on as it is framed (Content-Length, or chunked) and reading stops while the handler is paused; the response
+// The request head is read as it arrives and the route's handler hears of it; the body is passed on as it is framed (Content-Length, or chunked) and reading stops while the handler is paused (except for h1TopUp's queue, without TLS); the response
 // goes out as the handler writes it (Content-Length when it says how long, else chunked). The next request of the connection waits until both bodies are done. `Expect: 100-continue` is answered at once.
 
 private fun HttpsEventServer.h1Paused(slot: int): bool {
@@ -641,7 +658,7 @@ private fun HttpsEventServer.h1Paused(slot: int): bool {
 }
 
 private fun HttpsEventServer.setRead(slot: int, read: bool): void {
-    if (this.descriptors[slot] >= 0) this.poller.modifyDescriptor(this.descriptors[slot], read, this.writeWatching[slot])
+    if (this.descriptors[slot] >= 0 && this.poller.modifyDescriptor(this.descriptors[slot], read, this.writeWatching[slot])) this.readWatching[slot] = read
     return
 }
 
@@ -659,7 +676,7 @@ private fun HttpsEventServer.h1Resume(slot: int): void {
 private fun HttpsEventServer.h1Ready(slot: int): bool {
     val index = this.exchangeAt(slot, 0)
     if (index < 0 || !this.exchanges[index].h1 || this.states[slot] != httpsHttp1) return false
-    // A pause for room ends once what the handler wrote is out: flushExchange (h1Round) sends the rest as the output drains and lifts it. Nothing else wakes a paused connection (its reading is off).
+    // A pause for room ends once what the handler wrote is out: flushExchange (h1Round) sends the rest as the output drains and lifts it. A step with HTTP_STREAM_RESUME lifts it too. Until then its read interest is off.
     if (this.exchanges[index].paused) return this.exchanges[index].resumeOnDrain && this.exchanges[index].pending.size > 0 && this.xRoom(index) > 0
     if (!this.exchanges[index].reqEnded && this.exchanges[index].exchange.responded && this.exchanges[index].resumeOnDrain && this.exchanges[index].pending.size == 0) return true
     if (!this.exchanges[index].reqEnded && (this.inputs[slot].size > 0 || (this.tls != null && this.sessions[slot].hasPending()))) return this.outputs[slot].size == 0 || this.exchanges[index].exchange.responded
@@ -971,7 +988,12 @@ private trusted fun HttpsEventServer.allocate(descriptor: int): int {
         this.deadlines.deadlineGrow()
         this.budget.paused.append(false)
         this.refusalLogged.append(false)
+        this.topUps.append("")
+        this.readWatching.append(true)
+        this.topUpPass.append(0)
     } else {
+        this.readWatching[slot] = true
+        this.topUpPass[slot] = 0
         this.descriptors[slot] = descriptor
         this.peers[slot] = peer
         this.inputs[slot] = ""
@@ -1039,6 +1061,8 @@ fun HttpsEventServer.closeSlot(slot: int): void {
         this.lastActivity[slot] = 0
         this.needs[slot] = 0
         this.budget.paused[slot] = false
+        this.topUpHeld = this.topUpHeld - this.topUps[slot].size
+        this.topUps[slot] = ""
         this.abortExchanges(slot, "the connection closed")
         if (wasHttp2) {
             this.h2[slot] = h2ServerNew()
@@ -1047,12 +1071,12 @@ fun HttpsEventServer.closeSlot(slot: int): void {
     return
 }
 
-// The request bytes a connection holds that no handler has taken yet: HTTP/1 input waiting to be framed, reads held back and the chunked body assembled so far, or, for HTTP/2, the
-// decoded header bytes of its open streams and the body bytes buffered for them. A closed slot holds none.
+// The request bytes that count for a connection: HTTP/1 input that is not used yet, reads held back, the chunked body assembled so far and bytes read during a pause, or, for HTTP/2,
+// the decoded header bytes of its streams (until a stream is removed, also after its handler has run) and the body bytes buffered for them. A closed slot holds none.
 fun HttpsEventServer.slotHeldBytes(slot: int): int {
     if (slot < 0 || slot >= this.descriptors.size || this.descriptors[slot] < 0) return 0
     if (this.states[slot] == httpsHttp2) return this.h2[slot].heldBytes()
-    this.inputs[slot].size + this.tails[slot].size() + this.chunkStates[slot].body.size()
+    this.inputs[slot].size + this.tails[slot].size() + this.chunkStates[slot].body.size() + this.topUps[slot].size
 }
 
 // The request bytes held by all open connections, counted afresh: what `maximumBufferedRequestBytes` limits. Zero when nothing is buffered, whatever came and went.
@@ -1063,7 +1087,7 @@ fun HttpsEventServer.heldRequestBytes(): int {
 }
 
 // Counts the held bytes afresh, tells the HTTP/2 connections whether the budget is used up, lets the HTTP/1 connections that waited for room read again, and closes the connection
-// idle longest among those holding request bytes when the budget has stayed used up for a whole idle timeout (one per timeout). Called at the end of every pass.
+// idle longest among those holding request bytes other than queued ones when the budget has stayed used up for a whole idle timeout (one per timeout). Called at the end of every pass.
 private fun HttpsEventServer.budgetEnforce(): void {
     val limit = this.options.base.maximumBufferedRequestBytes
     if (limit <= 0) return
@@ -1078,7 +1102,8 @@ private fun HttpsEventServer.budgetEnforce(): void {
         else if (now - this.budget.overSince >= timeout) {
             var victim = -1
             for (slot in 0 until this.descriptors.size) {
-                if (this.slotHeldBytes(slot) > 0 && (victim < 0 || this.lastActivity[slot] < this.lastActivity[victim])) victim = slot
+                // (bytes read during a pause don't make a connection the one to close while they are queued: all of them together are at most an eighth of the limit)
+                if (this.slotHeldBytes(slot) > this.topUps[slot].size && (victim < 0 || this.lastActivity[slot] < this.lastActivity[victim])) victim = slot
             }
             if (victim >= 0) this.closeSlot(victim)
             this.budget.overSince = now
@@ -1103,7 +1128,11 @@ private fun HttpsEventServer.budgetEnforce(): void {
 
 private fun HttpsEventServer.watchWrite(slot: int, want: bool): void {
     if (this.writeWatching[slot] != want && this.descriptors[slot] >= 0) {
-        if (this.poller.modifyDescriptor(this.descriptors[slot], !this.h1Paused(slot), want)) this.writeWatching[slot] = want
+        val read = !this.h1Paused(slot)
+        if (this.poller.modifyDescriptor(this.descriptors[slot], read, want)) {
+            this.writeWatching[slot] = want
+            this.readWatching[slot] = read
+        }
     }
     return
 }
@@ -1392,16 +1421,18 @@ fun HttpsEventServer.readSlot(slot: int): void {
         }
         // The server-wide budget of request bytes (see HttpEventServerOptions.maximumBufferedRequestBytes): an HTTP/1 connection that finds no room is not read (the kernel and the TLS
         // session keep what the peer sent) until budgetEnforce finds room; an HTTP/2 connection is held back by refusing streams and by withheld receive credit instead.
+        // Queued bytes (h1TopUp) come before what the socket has, wherever this loop would read it, so the order stays. They are in the budget already, so taking some needs no room.
+        val queued = this.topUps[slot].size > 0
         val limit = this.options.base.maximumBufferedRequestBytes
         var room = 2147483647
-        if (limit > 0 && this.states[slot] != httpsHttp2) room = this.budget.room(limit, this.slotHeldBytes(slot))
+        if (limit > 0 && !queued && this.states[slot] != httpsHttp2) room = this.budget.room(limit, this.slotHeldBytes(slot))
         if (room <= 0) {
             this.budget.paused[slot] = true
             reading = false
             continue
         }
         val heldBefore = if (this.states[slot] == httpsHttp2) 0 else this.slotHeldBytes(slot)
-        this.receive(slot, result, room)
+        if (queued) this.takeTopUp(slot, result) else this.receive(slot, result, room)
         if (result.status != 0) {
             this.closeSlot(slot)
             reading = false
@@ -1459,14 +1490,14 @@ trusted fun HttpsEventServer.acceptReady(): void {
     return
 }
 
-/** One pass of the loop: waits up to `timeoutMilliseconds` for socket events, serves them, then applies the timeouts. Returns the number of events handled. */
 /** Whether the slot's TLS session holds decrypted bytes nobody has taken and the slot can take them (nothing of its own waits to be written). The socket has nothing to
  *  say about them: readSlot reads at most 64 times per event, and what the session had already read from the socket stays in it. */
 private fun HttpsEventServer.buffered(slot: int): bool =
     this.tls != null && this.descriptors[slot] >= 0 && this.outputs[slot].size == 0 && !this.h1Paused(slot) && !this.budget.paused[slot] &&
     (this.states[slot] == httpsHttp1 || this.states[slot] == httpsHttp2) && this.sessions[slot].hasPending()
 
-/// Polls once for up to the supplied timeout and returns the number of readiness events handled.
+/// Polls once for up to the supplied timeout, or less when there is something to do sooner, and returns the number of readiness events handled, of calls made for bytes that a TLS
+/// session holds, of extra calls made for queued bytes, and of connections served for ready exchanges. A connection can be counted more than once.
 fun HttpsEventServer.step(timeoutMilliseconds: int = 1000): int {
     var handled = 0
     var maximumEvents = this.options.base.maximumConnections + 1
@@ -1484,9 +1515,25 @@ fun HttpsEventServer.step(timeoutMilliseconds: int = 1000): int {
             if (this.descriptors[slot] >= 0 && this.states[slot] == httpsHttp2 && this.producerReady(slot)) waiting = 0
             else if (this.descriptors[slot] >= 0 && this.states[slot] == httpsHttp1 && this.h1Ready(slot)) waiting = 0
         }
+        // (only a wait that the poller takes is made shorter: with any other timeout it returns at once, see waitCompact)
+        if (waiting > 0 && waiting <= 600000) {
+            val due = this.topUpNextDue()
+            if (due >= 0) {
+                val left = due - linuxMonotonicMilliseconds()
+                if (left <= 0) waiting = 0
+                else if (left < waiting) waiting = left
+            }
+        }
+    }
+    // Queued bytes are served without waiting for the socket, which may have nothing to say about them.
+    if (this.topUpHeld > 0 && waiting > 0 && waiting <= 600000) {
+        for (slot in 0 until this.descriptors.size) {
+            if (this.topUpReady(slot)) waiting = 0
+        }
     }
     val events = this.poller.waitCompact(maximumEvents, waiting)
     this.pass = linuxMonotonicMilliseconds()
+    this.passCount = this.passCount + 1
     var index = 0
     while (index + 12 <= events.size) {
         val flags = textReadU32LittleEndian(events, index)
@@ -1522,6 +1569,14 @@ fun HttpsEventServer.step(timeoutMilliseconds: int = 1000): int {
             }
         }
     }
+    if (this.topUpHeld > 0) {
+        for (slot in 0 until this.descriptors.size) {
+            if (this.topUpReady(slot) && this.topUpPass[slot] != this.passCount) {
+                this.readSlot(slot)
+                handled = handled + 1
+            }
+        }
+    }
     if (this.exchanges.size > 0) {
         for (slot in 0 until this.descriptors.size) {
             if (this.descriptors[slot] >= 0 && this.states[slot] == httpsHttp2 && this.producerReady(slot)) {
@@ -1533,10 +1588,137 @@ fun HttpsEventServer.step(timeoutMilliseconds: int = 1000): int {
                 handled = handled + 1
             }
         }
+        this.h1TopUp()
     }
     this.timers()
     this.budgetEnforce()
     handled
+}
+
+// ---- reading during a pause (HTTP/1, so 1.1 and 1.0, without TLS) ----
+// While its connection stays open, the socket of a paused exchange is not read otherwise. In our tests, output stopped while a paused exchange's output waited; what makes it stop is not known. So when a pass begins
+// at least httpsTopUpAfter ms after the last activity of a paused exchange whose request body is still open and not thrown away, and whose output waits (activity has the time at which the latest pass began when it was recorded), the server can read some of the connection's next bytes
+// (they can include framing and a later request) into a queue of its own (`topUps[slot]`). These bytes are not input yet: they start no request clock, and reading them is not activity. So the idle timeout, where it is set, ends an
+// exchange with no other activity; taking bytes from the queue after the pause is activity. readSlot takes them in the order they came and before what the socket has, in pieces no larger than a read of the socket. It treats each piece as
+// such a read: it is activity, and it goes to onBytes.
+
+// How long there must have been no activity, and the least time between two tries of an exchange, both by the times at which passes begin. The time that goes by can be less: a pass can
+// take long, and activity between two passes has the time at which the earlier one began.
+// A try that finds nothing doubles the wait for the next, up to httpsTopUpLongest.
+private val httpsTopUpAfter = 250
+private val httpsTopUpLongest = 4000
+// The most one read of the socket takes (see `receive`), which is also the most that readSlot takes from a queue at a time.
+private val httpsTopUpPiece = 65536
+// The most one try reads, in as many reads as that takes; the most a connection's queue may hold, besides its input; and the most that all the queues may hold (with a request budget, at
+// most an eighth of it, rounded down). Queued bytes come on top of the input of a connection, which these don't limit.
+private val httpsTopUpRead = 131072
+private val httpsTopUpSlot = 1048576
+private val httpsTopUpTotal = 16777216
+// The most tries in a pass, in the order of `exchanges`. The exchanges left over that still qualify, with room left, are due still, so the next pass, if its timeout is valid, does not
+// wait. Those tried are not due again for httpsTopUpAfter ms,
+// but when passes take longer than that they can be tried again before the ones left over.
+private val httpsTopUpTries = 4
+
+// Whether the slot has queued bytes and `step` may read it without an event: reading is watched (`readWatching`) and the exchange isn't paused.
+private fun HttpsEventServer.topUpReady(slot: int): bool =
+    this.topUps[slot].size > 0 && this.descriptors[slot] >= 0 && this.readWatching[slot] && !this.h1Paused(slot)
+
+// Takes the next piece of the slot's queue, as `receive` takes one from the socket.
+private fun HttpsEventServer.takeTopUp(slot: int, var into: HttpsRead): void {
+    val all = this.topUps[slot]
+    val take = if (all.size < httpsTopUpPiece) all.size else httpsTopUpPiece
+    into.bytes = if (take == all.size) all else all.slice(0, take)
+    into.status = 0
+    this.topUps[slot] = if (take == all.size) "" else all.slice(take, all.size)
+    this.topUpHeld = this.topUpHeld - take
+    this.topUpPass[slot] = this.passCount
+    return
+}
+
+// How many bytes a try may read for the slot now (0 or less: none). A try leaves an eighth of the request budget, rounded down, for other bytes, going by `budget.held` (h1TopUp counts
+// it afresh before the first try of a pass). There is no head allowance here: that is
+// for a connection that holds nothing and waits to send a request. A count that is too high can put a try off, at most until all held bytes are counted again (with a request budget, at
+// the end of each pass).
+private fun HttpsEventServer.topUpRoom(slot: int): int {
+    val limit = this.options.base.maximumBufferedRequestBytes
+    var room = httpsTopUpTotal
+    if (limit > 0 && limit / 8 < room) room = limit / 8
+    room = room - this.topUpHeld
+    if (limit > 0 && limit - limit / 8 - this.budget.held < room) room = limit - limit / 8 - this.budget.held
+    val own = httpsTopUpSlot - this.topUps[slot].size
+    if (own < room) room = own
+    if (room > httpsTopUpRead) httpsTopUpRead else room
+}
+
+// When some bytes of the connection of exchange `index` may be read: it is paused with its body still open, its output waits, and the server asks when it can write. -1: never as things are, or there is no room.
+private fun HttpsEventServer.topUpDue(index: int): int {
+    if (this.tls != null || this.draining || !this.exchanges[index].h1 || !this.exchanges[index].paused || this.exchanges[index].reqEnded || this.exchanges[index].discarding ||
+        this.exchanges[index].topUpNext < 0) return -1
+    val slot = this.exchanges[index].slot
+    if (this.descriptors[slot] < 0 || this.closing[slot] || this.states[slot] != httpsHttp1 || !this.writeWatching[slot] || this.outputs[slot].size <= this.outputOffsets[slot] ||
+        this.topUpRoom(slot) <= 0) return -1
+    val due = this.lastActivity[slot] + httpsTopUpAfter
+    if (this.exchanges[index].topUpNext > due) this.exchanges[index].topUpNext else due
+}
+
+// The earliest topUpDue of all exchanges, -1 when there is none: a pass waits no longer than that.
+private fun HttpsEventServer.topUpNextDue(): int {
+    var next = -1
+    for (index in 0 until this.exchanges.size) {
+        val due = this.topUpDue(index)
+        if (due >= 0 && (next < 0 || due < next)) next = due
+    }
+    next
+}
+
+// Tries to read some bytes of the connections of at most httpsTopUpTries exchanges that are due (see above) into their queues; the bytes can include framing and a later request. Runs
+// no handler, so the list of exchanges stays as it is.
+private fun HttpsEventServer.h1TopUp(): void {
+    if (this.tls != null) return
+    var result = HttpsRead("", 0)
+    var tries = 0
+    var counted = this.options.base.maximumBufferedRequestBytes <= 0
+    var index = 0
+    while (index < this.exchanges.size && tries < httpsTopUpTries) {
+        var due = this.topUpDue(index)
+        if (due >= 0 && due <= this.pass && !counted) {
+            // With a request budget, what is held is counted afresh before the first try of a pass: `budget.held` can be out of date. Where that leaves no room, none is due.
+            this.budget.held = this.heldRequestBytes()
+            counted = true
+            due = this.topUpDue(index)
+        }
+        if (due >= 0 && due <= this.pass) {
+            tries = tries + 1
+            val slot = this.exchanges[index].slot
+            val room = this.topUpRoom(slot)
+            val pieces = byteBuffer()
+            pieces.appendChunk(this.topUps[slot])
+            var count = 0
+            var reading = true
+            while (reading && count < room) {
+                this.receive(slot, result, room - count)
+                if (result.status != 0 || result.bytes.size == 0) reading = false
+                else {
+                    pieces.appendChunk(result.bytes)
+                    count = count + result.bytes.size
+                }
+            }
+            // Joined once, when the try is over, with what came before a status other than 0.
+            if (count > 0) {
+                this.topUps[slot] = pieces.toText()
+                this.topUpHeld = this.topUpHeld + count
+                this.budget.held = this.budget.held + count
+            }
+            if (result.status != 0) this.exchanges[index].topUpNext = -1
+            else {
+                if (count > 0) this.exchanges[index].topUpWait = httpsTopUpAfter
+                else if (this.exchanges[index].topUpWait < httpsTopUpLongest) this.exchanges[index].topUpWait = this.exchanges[index].topUpWait * 2
+                this.exchanges[index].topUpNext = this.pass + this.exchanges[index].topUpWait
+            }
+        }
+        index = index + 1
+    }
+    return
 }
 
 private fun HttpsEventServer.timers(): void {

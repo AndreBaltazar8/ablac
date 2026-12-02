@@ -22,7 +22,8 @@ private trusted fun httpEventCloseDescriptor(descriptor: int): bool = linuxTcpCl
 private trusted fun httpEventTcpConnectionView(descriptor: int): TcpConnection = TcpConnection(descriptor)
 
 // Sets maximum connections, input header and body bytes, pending output bytes, requests per connection, idle timeout, minimum size for gzip, and shutdown drain timeout.
-// The idle timeout restarts on every byte received or written, so it does not end a peer that trickles bytes. The three deadlines after it do:
+// The idle timeout restarts on every byte received or written, so it does not end a peer that trickles bytes. (HttpsEventServer can queue bytes of a connection in a pause, also some
+// of a later request: they restart it, and can start a deadline, only when they are taken from the queue.) The three deadlines after it do:
 // `requestHeadTimeoutMilliseconds` closes a connection whose request head is not complete that long after its first byte (default 30 s: a head is a few
 // hundred bytes), `requestTimeoutMilliseconds` one whose whole request (head and body) is not complete that long after its first byte, and
 // `responseTimeoutMilliseconds` one that has not taken a queued response that long after it was queued; the last two are 0 (off) by default, since a large upload or
@@ -39,12 +40,16 @@ class HttpEventServerOptions(
     val requestHeadTimeoutMilliseconds: int = 30000,
     val requestTimeoutMilliseconds: int = 0,
     val responseTimeoutMilliseconds: int = 0,
-    // The request bytes the whole server may hold for requests whose handler has not run yet (their heads and buffered bodies, over all connections, plain, HTTPS and
-    // HTTP/2): default 256 MiB, 0 = no limit. The per-connection limits above bound one connection, and a server takes `maximumConnections` of them. At the limit a new HTTP/2 stream
+    // The request bytes the whole server may hold: those of requests whose handler has not run yet (their heads and buffered bodies, over all connections, plain, HTTPS and
+    // HTTP/2), and what connections hold unused otherwise, such as bytes that HttpsEventServer queued in a pause, also after a handler has started. Default 256 MiB, 0 = no limit. The per-connection limits above bound one connection, and a server takes `maximumConnections` of them. At the limit a new HTTP/2 stream
     // is refused (REFUSED_STREAM, a client retries), an HTTP/1 connection holding request bytes is not read until room opens (the request waits; nothing fails), and a connection holding
     // none can still send a request head (up to 16 KiB over the limit each, so a small request is answered while the budget is full of waiting bodies). A server still at the limit after
-    // `idleTimeoutMilliseconds` (30 s when that is 0) closes the connection that has been idle longest among those holding request bytes, one per timeout. A request's bytes are released
-    // when its handler starts, and when its connection or stream ends for any reason.
+    // `idleTimeoutMilliseconds` (30 s when that is 0) closes the connection that has been idle longest among those holding request bytes, one per timeout (bytes that
+    // HttpsEventServer queued in a pause count towards the limit but not for this choice, and can be taken from the queue while the limit is reached). A buffered
+    // HTTP/1 request is released before its handler runs, but a no-escape handler of HttpEventServer can run while its request still counts. A streaming one's head is released before its handler starts, and the rest as it is used. The buffered body of an HTTP/2
+    // request is released when it is complete, when the request is answered before that, or when its stream or connection ends; the request's header bytes count until its stream is
+    // removed. Queued bytes leave the queue when they are taken; what is not used of them then is input, which counts until it is used.
+    // The end of a connection or stream releases what it holds.
     val maximumBufferedRequestBytes: int = 268435456
 )
 
@@ -110,7 +115,7 @@ fun HttpEventDeadlines.deadlineHeadSeen(slot: int, requestsServed: int): void {
     return
 }
 
-// Whether the connection of `slot` has used the time `options` give a request it is `receiving` (any byte of one is held) or a response it is
+// Whether the connection of `slot` has used the time `options` give a request it is `receiving` (any byte of one is held, other than bytes that HttpsEventServer queued in a pause) or a response it is
 // `sending` (queued output). `headKnown` says that the head of the request is complete by other means (a chunked request being assembled). The clocks
 // start on the first call that finds the request or the response, so how finely they measure is how often this is called.
 // Inlined: a pass of a server with few connections calls it for each slot, and once it had a second caller (slotDeadlineCheck) it was

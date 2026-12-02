@@ -1,0 +1,1248 @@
+// A paused HTTP/1.1 streaming exchange whose output waits (abla/http/event/tls, here without TLS): when a pass begins long enough after the last activity, the server
+// reads some bytes of the connection into a queue of its own (HttpsEventServer.h1TopUp), which readSlot takes from as if it were the socket, before the socket. The program sets the
+// server's own fields: clocks (lastActivity, topUpNext), counts (budget.held, topUpHeld), the time since which the budget is full (budget.overSince), a queue and readWatching. It checks the rules of that reading, not why output
+// stops.
+//   - limits: nothing is read into the queue in passes that begin soon after the activity that the test sets, less than 250 ms after it, or before the next try's time; a try takes at most 131072
+//     bytes of more that wait; a queue holds at most 1048576 bytes, here with no input; the bytes don't change the input or start the request clock, and reading them is not activity;
+//     the idle timeout ends the exchange;
+//   - budget: with a request budget a queue holds at most an eighth of it, also when a try needs more than one read to reach it; where seven eighths are held otherwise, nothing is
+//     read into the queue, though the count the server kept is too low;
+//   - total: a try reads no more than all queues together may still hold (the test sets their total so that this is one byte);
+//   - order: every byte of a 100 MB echo comes back in its place, though some of it was queued, and then the answer to the request sent behind it;
+//   - turns: of six exchanges a pass tries at most four, in their order, and each gets its turn;
+//   - resume: queued bytes are not input in the pause. After it, a pass takes one piece of at most 65536 of them (output waits, so one read of the socket would be all too): with an
+//     empty socket, where `step` makes the call and returns at least 1 (other work that it counts isn't ruled out), and before newer bytes in the socket. Taking one is activity. `step` makes no such call while `readWatching` is false;
+//   - refill: a queue that is partly taken when the exchange pauses again still counts towards the eighth; closing the connection empties it;
+//   - victim: with the budget used up for long, the connection with bytes only in its queue isn't closed, though it is idle longest, and one that holds only other bytes is.
+// What a run needs. Where a case finds that it doesn't have one of these, it fails with "not checked":
+//   - a listener and connections over loopback, with sockets that take the buffer sizes set here, small and large, and output that waits with them;
+//   - bytes that arrive in the time given, and tries that read enough of them in that time;
+//   - in limits and budget, sockets that can hold more than 131072 and more than 100000 unread bytes;
+//   - in order, an echo that stops at least three times before all of the 100 MB is sent, each time with a try that reads something; in turns, a pass with five exchanges due;
+//   - passes in which output waits and doesn't move, because a pass in which it moves makes no try due. Checks that nothing is read need five of these, of at most 1000, with bytes that wait. (For
+//     the passes soon after the activity, the activity must not change; output can still move in the same millisecond.) Most other checks need one, for example for the first try and the
+//     idle timeout; total needs one for each of its 300 bytes, and fills and turns can need several. In victim it must be the pass that is checked. In resume, the pass with the socket empty, and one of the two after it, must not change the waiting output, and the other can only change it if it still takes exactly one piece of 65536 bytes. Output that moved
+//     before such a pass can change it too. In the pass that resume makes with `readWatching` false, the server must not turn it on again, as it does where all output is sent;
+//   - a machine that isn't very slow: there are limits of 2 to 90 seconds, or of some number of passes. A pass that takes very long can also let the idle timeout (30 s) end an exchange
+//     that is being checked, or in budget the other connection. A case can also stop at what is missing then. A broken rule can also cause a failure that says "not checked",
+//     whatever else it names: it says only that something isn't proved. It never says that no rule is broken, and is never a pass. (Some broken rules are reported first, not all.)
+// Not checked here:
+//   - when a try is due: HTTP/1.0 requests; that there is none for an exchange that isn't paused, has no output waiting or no write interest, or whose request has ended or is thrown away;
+//     the exact 250 ms; that activity and the times of tries use the time at which passes begin, also for activity between passes; that a try also waits while the count the server
+//     kept, when it is too high, leaves no room; waits after tries that find nothing, tries after a status other than 0, and long passes;
+//   - room: several queues that share the eighth or the 16 MiB; a try cut short by the last eighth; that where a new count leaves no room, no try is made that reads nothing, the next
+//     try's time stays, and valid waits don't repeat the count; budgets that are small, don't divide by eight, or have an eighth of more than 16 MiB (where 16 MiB is the limit); how `budget.held` changes on the way, apart from the new count before
+//     tries; a full queue of 1 MiB on top of input; when request bytes are released: a buffered HTTP/1 request before its handler, the head of a streaming one before onRequest, and the
+//     rest as it is used; that a no-escape handler of HttpEventServer can run while its request still counts;
+//   - taking bytes: the order of bytes from several reads of one try, or from several tries, for certain; more than one ready queue in a pass, each with at most one extra call; a read that goes on to more pieces, or to the socket, where no output waits; that bytes are
+//     taken while the budget is used up, by direct calls of readSlot, or where reading was turned off; that a direct call of readSlot in a pause takes none, and that pieces from the queue count
+//     towards the 64 rounds of a call; that `readWatching` is what the poller was told (resume changes only the former);
+//     queues that outlive their exchange, or that hold the end of a body and the next request for certain; slots that are used again;
+//   - `step`: that it makes no extra call for a paused queue (readSlot would take nothing, but `step` could count the call), and doesn't return at once for a paused or unwatched one;
+//     that it doesn't wait while a queue is ready, or longer than until a try is due; waits below 0 or above 600000 ms, whose result of the poll doesn't change though the pass can still make tries
+//     and take queued bytes; its other valid waits; the exact number that it returns;
+//   - that a connection with both queued and other bytes can be closed for a full budget; input size limits, deadlines and the work of a pass with queued bytes; draining, closing
+//     connections, buffered requests (but for the one behind the echo in order), TLS and HTTP/2; what the queue changes for other connections and requests or for how a close looks to a client; memory, also that of joined bytes.
+//   - calls of handlers: that each exchange gets one of onRequest, and at most one of onAbort where there are several exchanges (only all calls together are compared); calls of onEnd, but
+//     for how often it was called at the end of resume, and whether all of the body was there then; the order and the time of these calls; that a buffered request, also the one in order,
+//     gets no call of onRequest or onAbort.
+// One program, the server and the client in one thread over loopback. No client ends its sending before it closes. Prints "http-event stuck-output ok".
+import "abla/io"
+import "abla/net"
+import "abla/http"
+import "abla/http/event"
+import "abla/http/event/tls"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+val READ = 131072
+val HELD = 1048576
+val ALL = 16777216
+val FAR = 1000000000
+
+var begun = 0
+var aborted = 0
+var failures = 0
+var taken: array<string> = []
+var ended = 0
+var lastId = 0
+// No less than the queues can hold together at any point of the case, for sound. newServer sets it, and then most cases do.
+var atMost = 0
+
+// What a case expects of the first exchange now, for kept. `takes` is how many pieces its handler has (-1: any, if together they are the start of `mayTake`). With an exact number,
+// `holds` is its input.
+var takes = 0
+var holds = ""
+var mayTake = ""
+
+fun expect(count: int, input: string, bytes: string): void {
+    takes = count
+    holds = input
+    mayTake = bytes
+    return
+}
+
+fun fail(what: string): void {
+    failures = failures + 1
+    println("FAIL $what")
+    return
+}
+
+class Echo : HttpStreamHandler {
+    fun onRequest(exchange: HttpStreamExchange): HttpStreamStep {
+        begun = begun + 1
+        HttpStreamStep(respond = true, status = 200, headers = [])
+    }
+    fun onData(exchange: HttpStreamExchange, chunk: string): HttpStreamStep = HttpStreamStep(write = chunk, pause = HTTP_STREAM_PAUSE_FOR_ROOM)
+    fun onEnd(exchange: HttpStreamExchange, trailers: array<HttpHeader>): HttpStreamStep = HttpStreamStep(finish = true)
+    fun onWritable(exchange: HttpStreamExchange): HttpStreamStep = HttpStreamStep()
+    fun onAbort(exchange: HttpStreamExchange, reason: string): void {
+        aborted = aborted + 1
+        return
+    }
+}
+
+// Answers at once with a lot of output, and pauses until it is told otherwise.
+class Hold : HttpStreamHandler {
+    fun onRequest(exchange: HttpStreamExchange): HttpStreamStep {
+        begun = begun + 1
+        lastId = exchange.id
+        HttpStreamStep(respond = true, status = 200, headers = [], write = "z".repeat(30000000), pause = HTTP_STREAM_PAUSE)
+    }
+    fun onData(exchange: HttpStreamExchange, chunk: string): HttpStreamStep {
+        taken.append(chunk)
+        HttpStreamStep()
+    }
+    fun onEnd(exchange: HttpStreamExchange, trailers: array<HttpHeader>): HttpStreamStep {
+        ended = ended + 1
+        HttpStreamStep(finish = true)
+    }
+    fun onWritable(exchange: HttpStreamExchange): HttpStreamStep = HttpStreamStep()
+    fun onAbort(exchange: HttpStreamExchange, reason: string): void {
+        aborted = aborted + 1
+        return
+    }
+}
+
+// setsockopt(descriptor, SOL_SOCKET, option, size): SO_SNDBUF is 7 and SO_RCVBUF is 8 (connections a listener accepts take them). The kernel may give less than a large size.
+trusted fun setBuffer(descriptor: int, option: int, size: int): int {
+    val value = nativeByteBuffer(8)
+    value.store(0, size % 256)
+    value.store(1, size / 256 % 256)
+    value.store(2, size / 65536 % 256)
+    value.store(3, 0)
+    val result = linuxSyscall5(54, descriptor, 1, option, nativePointerAddress(value.address), 4)
+    value.close()
+    result
+}
+
+// ioctl(descriptor, FIONREAD): how many bytes wait to be read from the socket (-1: not known).
+trusted fun waiting(descriptor: int): int {
+    val value = nativeByteBuffer(8)
+    for (i in 0 until 8) value.store(i, 0)
+    val status = linuxSyscall3(16, descriptor, 21531, nativePointerAddress(value.address))
+    val count = value.load(0) + value.load(1) * 256 + value.load(2) * 65536
+    value.close()
+    if (status == 0) count else -1
+}
+
+// As Hold, and it pauses again after each chunk of the body.
+class Steps : HttpStreamHandler {
+    fun onRequest(exchange: HttpStreamExchange): HttpStreamStep {
+        begun = begun + 1
+        lastId = exchange.id
+        HttpStreamStep(respond = true, status = 200, headers = [], write = "z".repeat(30000000), pause = HTTP_STREAM_PAUSE)
+    }
+    fun onData(exchange: HttpStreamExchange, chunk: string): HttpStreamStep {
+        taken.append(chunk)
+        HttpStreamStep(pause = HTTP_STREAM_PAUSE)
+    }
+    fun onEnd(exchange: HttpStreamExchange, trailers: array<HttpHeader>): HttpStreamStep = HttpStreamStep(finish = true)
+    fun onWritable(exchange: HttpStreamExchange): HttpStreamStep = HttpStreamStep()
+    fun onAbort(exchange: HttpStreamExchange, reason: string): void {
+        aborted = aborted + 1
+        return
+    }
+}
+
+fun smallBuffer(descriptor: int, option: int): int = setBuffer(descriptor, option, 4096)
+
+fun answer(request: HttpRequest): HttpResponse = httpText("plain")
+
+// No request deadlines.
+fun newServer(budget: int): HttpsEventServer {
+    begun = 0
+    aborted = 0
+    atMost = HELD
+    taken = []
+    ended = 0
+    val options = HttpEventServerOptions(16, 16384, 1048576, 2097152, 1000, 30000, 256, 1000, 0, 0, 0, budget)
+    var server = httpsEventServerHandler(answer, ipv4Loopback(0), null, HttpsEventServerOptions(base = options))
+    server.streamRoute("POST", "/echo", Echo())
+    server.streamRoute("POST", "/hold", Hold())
+    server.streamRoute("POST", "/steps", Steps())
+    server
+}
+
+// 1000 bytes: 125 numbers of 8 digits that go on from chunk to chunk, so each of these numbers, at its place, is in the first 100 MB only once.
+fun chunkData(i: int): string {
+    val text: array<string> = []
+    for (k in 0 until 125) {
+        val digits = "${i * 125 + k}"
+        text.append("0".repeat(8 - digits.size) + digits)
+    }
+    textJoin(text)
+}
+
+// The client's side of an echo: what is being sent and where in it, how many chunks have been made, and what goes after the last one.
+class Sender(var rest: string, var offset: int, var made: int, val total: int, val after: string)
+
+fun push(client: TcpConnection, var sender: Sender): bool {
+    var took = false
+    while (true) {
+        if (sender.offset >= sender.rest.size) {
+            if (sender.made > sender.total) return took
+            sender.rest = if (sender.made == sender.total) "0\r\n\r\n${sender.after}" else "3e8\r\n${chunkData(sender.made)}\r\n"
+            sender.offset = 0
+            sender.made = sender.made + 1
+        }
+        val sent = client.writeCompact(sender.rest, sender.offset)
+        if (sent.written <= 0) return took
+        sender.offset = sender.offset + sent.written
+        took = true
+    }
+    took
+}
+
+// Sets every exchange's time to `ago` ms before the last pass, so by this clock it has had no activity for that long.
+fun waited(var server: HttpsEventServer, ago: int): void {
+    for (i in 0 until server.exchanges.size) server.lastActivity[server.exchanges[i].slot] = server.pass - ago
+    return
+}
+
+// A pass in which no try can be due, and one in which the wait of every exchange is over.
+fun passEarly(var server: HttpsEventServer): void {
+    for (slot in 0 until server.lastActivity.size) server.lastActivity[slot] = server.pass + FAR
+    for (i in 0 until server.exchanges.size) server.exchanges[i].topUpNext = 0
+    server.step(0)
+    return
+}
+
+fun passDue(var server: HttpsEventServer): void {
+    waited(server, 1000)
+    for (i in 0 until server.exchanges.size) server.exchanges[i].topUpNext = 0
+    server.step(0)
+    return
+}
+
+// Makes passes in which the wait of the exchange is over, and lets the client send what it can, while there is exactly one exchange, the total of the queues is below `target` and
+// 20 seconds are not over. Whether the total is `target` then.
+fun fill(var server: HttpsEventServer, client: TcpConnection, var sender: Sender, target: int): bool {
+    val deadline = linuxMonotonicMilliseconds() + 20000
+    while (server.topUpHeld < target && server.exchanges.size == 1 && linuxMonotonicMilliseconds() < deadline) {
+        push(client, sender)
+        passDue(server)
+    }
+    server.topUpHeld == target
+}
+
+// Checks what must hold whatever else happened. Reports only the first check that fails.
+fun sound(server: HttpsEventServer, name: string): bool {
+    var queued = 0
+    for (queue in server.topUps) queued = queued + queue.size
+    if (queued != server.topUpHeld) {
+        fail("$name: the queues hold $queued bytes, but ${server.topUpHeld} by the total")
+        return false
+    }
+    if (queued > atMost) {
+        fail("$name: the queues hold $queued bytes, more than $atMost, the limit for this case")
+        return false
+    }
+    if (server.exchanges.size > begun) {
+        fail("$name: there are ${server.exchanges.size} exchanges, but onRequest was called only $begun times")
+        return false
+    }
+    if (aborted > begun) {
+        fail("$name: onAbort was called $aborted times, but onRequest only $begun times")
+        return false
+    }
+    for (slot in 0 until server.topUps.size) if (server.descriptors[slot] < 0 && server.topUps[slot].size != 0) {
+        fail("$name: the queue of slot $slot, which has no connection, holds ${server.topUps[slot].size} bytes, not 0")
+        return false
+    }
+    for (piece in taken) if (piece.size > 65536) {
+        fail("$name: the handler got a piece of ${piece.size} bytes, more than 65536")
+        return false
+    }
+    true
+}
+
+// As sound, and then checks the exchanges on each slot (in the cases that use this, an exchange can only end with its connection or with an empty queue) and what the case expects
+// of the handler, the input and, where it expects no piece, the request clock. Reports only the first check that fails.
+fun kept(server: HttpsEventServer, name: string): bool {
+    if (!sound(server, name)) return false
+    for (index in 0 until server.topUps.size) {
+        var owners = 0
+        for (exchange in server.exchanges) if (exchange.slot == index) owners = owners + 1
+        if (owners > 1 || (owners == 0 && server.topUps[index].size != 0)) {
+            fail("$name: the queue of slot $index holds ${server.topUps[index].size} bytes, and $owners exchanges are on that slot, not one (or none, where it holds no bytes)")
+            return false
+        }
+    }
+    if (takes >= 0 && taken.size != takes) {
+        fail("$name: the handler got ${taken.size} pieces, not $takes")
+        return false
+    }
+    if (takes < 0) {
+        val got = textJoin(taken)
+        if (got.size > mayTake.size || got != mayTake.slice(0, got.size)) {
+            fail("$name: the ${got.size} bytes that the handler got are not the start of the ${mayTake.size} that were to be sent")
+            return false
+        }
+    }
+    if (takes < 0 || server.exchanges.size == 0) return true
+    val slot = server.exchanges[0].slot
+    val same = server.inputs[slot] == holds
+    if (!same || takes == 0 && server.deadlines.requestStarted[slot] != 0) {
+        fail("$name: the input holds ${server.inputs[slot].size} bytes, not the ${holds.size} expected (the same $same), or no piece was taken ($takes) and the request clock is ${server.deadlines.requestStarted[slot]}, not 0")
+        return false
+    }
+    true
+}
+
+// As fill, but then also calls gone, and reports a failure unless the total is `target`. False when a failure is reported.
+fun filled(var server: HttpsEventServer, client: TcpConnection, var sender: Sender, target: int, name: string): bool {
+    val before = server.topUpHeld
+    val done = fill(server, client, sender, target)
+    if (gone(server, name)) return false
+    if (done) return true
+    if (server.topUpHeld < before) {
+        fail("$name: the total of the queues went from $before to ${server.topUpHeld} bytes while passes were made")
+        return false
+    }
+    if (server.topUpHeld < target) fail("$name: not checked: the total of the queues is ${server.topUpHeld} bytes, not $target: the time for it was over, or there are ${server.exchanges.size} exchanges, not 1")
+    else fail("$name: the total of the queues is ${server.topUpHeld} bytes, more than $target (the exchange's queue holds ${server.topUps[server.exchanges[0].slot].size})")
+    false
+}
+
+// Makes passes in which the wait of exchange 0 is over, at most 1000, while there is exactly one exchange, the total of the queues is 0 and `due` is false. `due` is how the test tells
+// that a pass had a due try. Then calls gone and, if that reports nothing, reports "not checked" when the total is still 0 and `due` is false. False when a failure is reported.
+fun tried(var server: HttpsEventServer, name: string): bool {
+    val slot = if (server.exchanges.size > 0) server.exchanges[0].slot else 0
+    var due = false
+    var passes = 0
+    while (server.topUpHeld == 0 && !due && server.exchanges.size == 1 && passes < 1000) {
+        waited(server, 1000)
+        server.exchanges[0].topUpNext = 0
+        val idle = server.lastActivity[slot]
+        val there = waiting(server.descriptors[slot])
+        server.step(0)
+        if (server.exchanges.size == 1 && there > 0 && server.lastActivity[slot] == idle && server.exchanges[0].paused && server.writeWatching[slot] && server.outputs[slot].size > server.outputOffsets[slot]) due = true
+        passes = passes + 1
+    }
+    if (gone(server, name)) return false
+    if (server.topUpHeld == 0 && !due) {
+        fail("$name: not checked: there are ${server.exchanges.size} exchanges, not 1, or none of $passes passes for the first try had bytes reported as waiting in the socket before them, and the exchange paused with output waiting, write interest and the same recorded activity after them")
+        return false
+    }
+    true
+}
+
+// Whether the case can't go on: first what kept reports, then whether exchange 0 is gone, which is reported as "not checked": a pass that took very long can let the idle timeout end it. (A rule that fails can end it too: the message says what the
+// case can't check then.)
+fun gone(server: HttpsEventServer, name: string): bool {
+    if (!kept(server, name)) return true
+    if (server.exchanges.size > 0) return false
+    fail("$name: not checked: the exchange is gone (onAbort was called $aborted times), so what follows can't be checked")
+    true
+}
+
+// Makes passes (in which no other connection is idle for long) in which the wait of exchange 0 is over (its next try's time too, unless `later`), until bytes are read, or until five in which a try would be due but for the rule that
+// is checked: bytes wait in its socket before the pass, and after it it is paused with output waiting, write interest and the same recorded activity. With `low`, the server's count of what is held is set to 0 before each pass. False when 1000 passes have
+// fewer than five of these, bytes are read or the exchange is gone.
+fun untried(var server: HttpsEventServer, client: TcpConnection, var sender: Sender, later: bool, low: bool): bool {
+    val held = server.topUpHeld
+    var still = 0
+    var passes = 0
+    while (still < 5 && passes < 1000 && server.exchanges.size > 0 && server.topUpHeld == held) {
+        push(client, sender)
+        waited(server, 1000)
+        server.exchanges[0].topUpNext = if (later) server.pass + FAR else 0
+        if (low) server.budget.held = 0
+        val slot = server.exchanges[0].slot
+        for (other in 0 until server.lastActivity.size) if (other != slot) server.lastActivity[other] = server.pass
+        val idle = server.lastActivity[slot]
+        val there = waiting(server.descriptors[slot])
+        server.step(0)
+        if (server.exchanges.size > 0 && there > 0 && server.lastActivity[slot] == idle && server.exchanges[0].paused && server.writeWatching[slot] && server.outputs[slot].size > server.outputOffsets[slot]) still = still + 1
+        passes = passes + 1
+    }
+    still == 5 && server.topUpHeld == held
+}
+
+// Starts an echo and goes on until 200 passes in a row in which the client sent nothing, the bytes held didn't change, and the exchange was paused with write interest. No try is made. False when it doesn't get there.
+fun stuck(var server: HttpsEventServer, client: TcpConnection, var sender: Sender): bool {
+    var quiet = 0
+    var passes = 0
+    while (quiet < 200 && passes < 200000) {
+        val before = server.heldRequestBytes()
+        val moved = push(client, sender)
+        passEarly(server)
+        val still = !moved && server.heldRequestBytes() == before && server.exchanges.size == 1 && server.exchanges[0].paused && server.writeWatching[0]
+        quiet = if (still) quiet + 1 else 0
+        passes = passes + 1
+    }
+    quiet == 200 && sender.made < sender.total
+}
+
+fun echoSender(total: int, after: string): Sender = Sender("POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", 0, 0, total, after)
+
+fun connect(server: HttpsEventServer): TcpConnection {
+    val client = tcpConnectIpv4("127.0.0.1", server.listener.localPort(), 2000)
+    client.setNonblocking()
+    client
+}
+
+// A connection that has sent `head` after a small client receive buffer was asked for (the cases ask for a small server send buffer before it), and whose exchange, the only one, is paused with its output waiting. Nothing of the body is sent. The server
+// first queues up to about 256 KiB of output. The case needs some of it to wait, and checks only that some does, not why.
+fun paused(var server: HttpsEventServer, client: TcpConnection, head: string): bool {
+    if (smallBuffer(client.descriptor, 8) != 0) return false
+    client.write(head)
+    var passes = 0
+    while (server.exchanges.size == 0 && passes < 10000) {
+        server.step(5)
+        passes = passes + 1
+    }
+    server.exchanges.size == 1 && server.exchanges[0].paused && server.writeWatching[0] && server.outputs[0].size > server.outputOffsets[0] && server.inputs[0].size == 0
+}
+
+// Until `count` bytes wait in the socket of the slot; makes no pass. False after 10 seconds.
+fun arrive(server: HttpsEventServer, slot: int, count: int): bool {
+    val deadline = linuxMonotonicMilliseconds() + 10000
+    var there = 0
+    while (there != count && linuxMonotonicMilliseconds() < deadline) there = waiting(server.descriptors[slot])
+    there == count
+}
+
+// What one queue may hold, when it may grow, and what that leaves alone. The handler keeps the exchange paused, so output that moves doesn't resume it.
+fun limits(): void {
+    val total = 4000000
+    var server = newServer(0)
+    if (smallBuffer(server.listener.descriptor, 7) != 0 || setBuffer(server.listener.descriptor, 8, 4194304) != 0) fail("limits: not checked: the buffer sizes could not both be set")
+    val client = connect(server)
+    if (!paused(server, client, "POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: $total\r\n\r\n")) {
+        if (sound(server, "limits")) fail("limits: not checked: the client's receive buffer could not be set, there is not one exchange, or it is not paused with output waiting, write interest and no input")
+        return
+    }
+    expect(0, "", "")
+    var sender = Sender("b".repeat(total), 0, 1, 0, "")
+    val deadline = linuxMonotonicMilliseconds() + 10000
+    var there = waiting(server.descriptors[0])
+    while (there <= READ && linuxMonotonicMilliseconds() < deadline) {
+        push(client, sender)
+        passEarly(server)
+        there = waiting(server.descriptors[0])
+    }
+    if (gone(server, "limits")) return
+    if (server.topUpHeld != 0) {
+        fail("limits: the total of the queues is ${server.topUpHeld} bytes before the passes for the 250 ms, not 0 (slot 0's queue holds ${server.topUps[0].size})")
+        return
+    }
+    if (there <= READ || server.exchanges.size != 1 || !server.exchanges[0].paused) {
+        fail("limits: not checked: $there bytes (-1: not known) wait in the socket, not more than $READ, there are ${server.exchanges.size} exchanges, not 1, or the exchange is not paused")
+        return
+    }
+    // Less than 250 ms after the last activity there is no try, where only that can be the reason: bytes wait in the socket, the exchange is paused with output waiting and write interest, and the activity is still the one set here. (A pass that comes later
+    // than that is not counted.)
+    var early = 0
+    var rounds = 0
+    while (early < 5 && rounds < 1000 && server.exchanges.size == 1) {
+        push(client, sender)
+        val activity = linuxMonotonicMilliseconds()
+        server.lastActivity[0] = activity
+        server.exchanges[0].topUpNext = 0
+        val held = server.topUpHeld
+        val before = waiting(server.descriptors[0])
+        server.step(0)
+        if (gone(server, "limits")) return
+        if (server.exchanges.size == 1 && server.pass - activity < 250) {
+            if (before > 0 && server.exchanges[0].paused && server.writeWatching[0] && server.lastActivity[0] == activity && server.outputs[0].size > server.outputOffsets[0]) early = early + 1
+            if (server.topUpHeld != held) {
+                fail("limits: the total of the queues changed from $held to ${server.topUpHeld} bytes in a pass that began ${server.pass - activity} ms after the activity that was set (slot 0's queue holds ${server.topUps[0].size})")
+                return
+            }
+        } else if (server.exchanges.size == 1) {
+            // (taken back: the checks below start with an empty queue)
+            server.topUpHeld = server.topUpHeld - server.topUps[0].size
+            server.topUps[0] = ""
+        }
+        rounds = rounds + 1
+    }
+    if (early < 5 || server.exchanges.size != 1) {
+        fail("limits: not checked: $early of $rounds passes, not 5, began less than 250 ms after the activity that was set, with bytes reported as waiting in the socket before them, and the exchange paused with output waiting, write interest and the activity unchanged after them; or there are ${server.exchanges.size} exchanges, not 1")
+        return
+    }
+    var arrived = waiting(server.descriptors[0])
+    while (arrived <= READ && linuxMonotonicMilliseconds() < deadline) {
+        push(client, sender)
+        arrived = waiting(server.descriptors[0])
+    }
+    if (arrived <= READ) {
+        fail("limits: not checked: $arrived bytes (-1: not known) wait in the socket before the first try, not more than $READ")
+        return
+    }
+    if (!tried(server, "limits")) return
+    val first = server.topUpHeld
+    if (first != READ) {
+        fail("limits: after the passes for the first try, the total of the queues is $first bytes, not $READ ($arrived waited before) (slot 0's queue holds ${server.topUps[0].size})")
+        return
+    }
+    if (server.lastActivity[0] >= server.pass - 900) fail("limits: the recorded activity is ${server.pass - server.lastActivity[0]} ms before the pass, not more than 900")
+    if (server.exchanges[0].topUpNext != server.pass + 250) fail("limits: the next try is at ${server.exchanges[0].topUpNext - server.pass} ms after the pass began, not 250")
+    val quiet = untried(server, client, sender, true, false)
+    if (gone(server, "limits")) return
+    if (server.topUpHeld != first) {
+        fail("limits: before the next try's time, the total of the queues is ${server.topUpHeld} bytes, not $first (slot 0's queue holds ${server.topUps[0].size})")
+        return
+    }
+    if (!quiet) {
+        fail("limits: not checked: for the next try's time, fewer than 5 of at most 1000 passes had bytes reported as waiting in the socket before them, and the exchange paused with output waiting, write interest and the same recorded activity after them")
+        return
+    }
+    if (!filled(server, client, sender, HELD, "limits")) return
+    val full = untried(server, client, sender, false, false)
+    if (gone(server, "limits")) return
+    if (!full && server.topUpHeld == HELD) {
+        fail("limits: not checked: for the full queue, fewer than 5 of at most 1000 passes had bytes reported as waiting in the socket before them, and the exchange paused with output waiting, write interest and the same recorded activity after them")
+        return
+    }
+    if (server.topUpHeld != HELD) {
+        fail("limits: where the queue was to be full, it holds ${server.topUps[0].size} bytes (${server.topUpHeld} by the total), not $HELD")
+        return
+    }
+    // With the last activity older than the idle timeout, the connection closes and holds nothing. Where the recorded activity changes, the pass is made again.
+    var passes = 0
+    var over = false
+    while (server.activeConnections() != 0 && !over && passes < 1000) {
+        waited(server, 30001)
+        val idle = server.lastActivity[0]
+        server.step(0)
+        if (server.activeConnections() != 0 && server.lastActivity[0] == idle) over = true
+        passes = passes + 1
+    }
+    if (!kept(server, "limits")) return
+    if (server.activeConnections() != 0 && server.topUpHeld != HELD) {
+        fail("limits: after the passes for the idle timeout the connection is open and the total of the queues is ${server.topUpHeld} bytes, not $HELD")
+        return
+    }
+    if (server.activeConnections() != 0 && !over) {
+        fail("limits: not checked: the recorded activity changed in each of $passes passes for the idle timeout")
+        return
+    }
+    if (aborted != 1 || server.activeConnections() != 0) {
+        fail("limits: after the passes for the idle timeout there are ${server.activeConnections()} connections, not 0, or onAbort was called $aborted times, not once")
+        return
+    }
+    if (server.topUpHeld != 0 || server.topUps[0].size != 0 || server.heldRequestBytes() != 0) fail("limits: after the close the queue holds ${server.topUps[0].size} bytes, the total of the queues is ${server.topUpHeld}, and ${server.heldRequestBytes()} bytes are held in all, not 0")
+    client.close()
+    return
+}
+
+// With a request budget: at most an eighth of it, and nothing from its last eighth. The eighth, 100000 bytes, is more than one read takes and less than two, and more than that waits
+// before the first try, so a try that asks for more than it has left in a later read can go over it. Another connection holds seven eighths first.
+fun budget(): void {
+    val limit = 800000
+    val most = limit / 8
+    val total = 4000000
+    var server = newServer(limit)
+    atMost = most
+    if (smallBuffer(server.listener.descriptor, 7) != 0 || setBuffer(server.listener.descriptor, 8, 4194304) != 0) fail("budget: not checked: the buffer sizes could not both be set")
+    val client = connect(server)
+    if (!paused(server, client, "POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: $total\r\n\r\n")) {
+        if (sound(server, "budget")) fail("budget: not checked: the client's receive buffer could not be set, there is not one exchange, or it is not paused with output waiting, write interest and no input")
+        return
+    }
+    var sender = Sender("b".repeat(total), 0, 1, 0, "")
+    expect(0, "", "")
+    // An unfinished buffered request holds at least seven eighths, and less than the limit.
+    val other = connect(server)
+    var request = Sender("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n" + "d".repeat(limit - most), 0, 1, 0, "")
+    val deadline = linuxMonotonicMilliseconds() + 20000
+    while (server.heldRequestBytes() < limit - most && linuxMonotonicMilliseconds() < deadline) {
+        push(other, request)
+        passEarly(server)
+    }
+    if (gone(server, "budget")) return
+    val held = server.heldRequestBytes()
+    if (server.topUpHeld != 0) {
+        fail("budget: before the first try, the total of the queues is ${server.topUpHeld} bytes, not 0 (slot 0's queue holds ${server.topUps[0].size})")
+        return
+    }
+    if (server.activeConnections() != 2 || server.exchanges.size != 1 || held < limit - most || held >= limit) {
+        fail("budget: not checked: ${server.activeConnections()} connections with ${server.exchanges.size} exchanges hold $held bytes; not 2 with 1, and at least ${limit - most} and less than $limit")
+        return
+    }
+    val quiet = untried(server, client, sender, false, true)
+    if (gone(server, "budget")) return
+    val others = server.heldRequestBytes() - server.topUps[server.exchanges[0].slot].size
+    if (server.activeConnections() != 2 || others < limit - most) {
+        fail("budget: not checked: ${server.activeConnections()} connections, which hold $others bytes besides what the queue holds, not 2 and ${limit - most} or more, so the last eighth can't be checked")
+        return
+    }
+    if (server.topUpHeld != 0) {
+        fail("budget: where only the last eighth of the budget was left, the total of the queues is ${server.topUpHeld} bytes, not 0 (slot 0's queue holds ${server.topUps[0].size})")
+        return
+    }
+    if (!quiet) {
+        fail("budget: not checked: for the last eighth, fewer than 5 of at most 1000 passes had bytes reported as waiting in the socket before them, and the exchange paused with output waiting, write interest and the same recorded activity after them")
+        return
+    }
+    val slot = server.exchanges[0].slot
+    server.closeSlot(1 - slot)
+    // (The server counts the held bytes again at the end of this pass. With the old count, it could put the first try off.)
+    passEarly(server)
+    var there = waiting(server.descriptors[slot])
+    while (there <= most && server.exchanges.size == 1 && linuxMonotonicMilliseconds() < deadline) {
+        push(client, sender)
+        passEarly(server)
+        there = waiting(server.descriptors[slot])
+    }
+    if (gone(server, "budget")) return
+    if (server.topUpHeld != 0) {
+        fail("budget: after the other connection's close, the total of the queues is ${server.topUpHeld} bytes before the first try, not 0 (the exchange's queue holds ${server.topUps[slot].size})")
+        return
+    }
+    if (there <= most || server.exchanges.size != 1 || server.heldRequestBytes() != 0) {
+        fail("budget: not checked: $there bytes (-1: not known) wait in the socket before the first try, not more than $most, there are ${server.exchanges.size} exchanges, not 1, or ${server.heldRequestBytes()} bytes are held, not 0")
+        return
+    }
+    if (!tried(server, "budget")) return
+    if (server.topUpHeld != most) {
+        fail("budget: after the passes for the first try, the total of the queues is ${server.topUpHeld} bytes, not $most ($there waited before; the exchange's queue holds ${server.topUps[slot].size})")
+        return
+    }
+    val full = untried(server, client, sender, false, false)
+    if (gone(server, "budget")) return
+    if (server.topUpHeld != most) fail("budget: where the queue was to be full, the total of the queues is ${server.topUpHeld} bytes, not $most (the exchange's queue holds ${server.topUps[slot].size})")
+    else if (!full) fail("budget: not checked: for the full queue, fewer than 5 of at most 1000 passes had bytes reported as waiting in the socket before them, and the exchange paused with output waiting, write interest and the same recorded activity after them")
+    client.close()
+    other.close()
+    return
+}
+
+// Tries of a byte each until 300 bytes are queued. There is no request budget; the test sets the total of the queues to one byte less than it may be, so there is room for one.
+fun queueTotal(): void {
+    var server = newServer(0)
+    atMost = 300
+    if (smallBuffer(server.listener.descriptor, 7) != 0) fail("total: not checked: the send buffer could not be set")
+    val client = connect(server)
+    if (!paused(server, client, "POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: 100000\r\n\r\n")) {
+        if (sound(server, "total")) fail("total: not checked: the client's receive buffer could not be set, there is not one exchange, or it is not paused with output waiting, write interest and no input")
+        return
+    }
+    expect(0, "", "")
+    var sender = Sender("b".repeat(100000), 0, 1, 0, "")
+    push(client, sender)
+    // More than one byte must wait, or a try that takes all there is would read one too.
+    val deadline = linuxMonotonicMilliseconds() + 10000
+    var passes = 0
+    while (server.exchanges.size == 1 && server.topUps[0].size < 300 && passes < 30000 && linuxMonotonicMilliseconds() < deadline) {
+        val size = server.topUps[0].size
+        if (waiting(server.descriptors[0]) > 1) {
+            server.topUpHeld = ALL - 1
+            passDue(server)
+            if (server.topUps[0].size > size + 1) {
+                fail("total: the queue grew by ${server.topUps[0].size - size} bytes in a pass, not by at most the one there was room for")
+                return
+            }
+        }
+        passes = passes + 1
+    }
+    // (the real total again, for kept)
+    server.topUpHeld = server.topUps[0].size
+    if (gone(server, "total")) return
+    if (server.topUps[0].size != 300) {
+        fail("total: not checked: ${server.topUps[0].size} bytes are queued after $passes rounds, not 300: there are ${server.exchanges.size} exchanges, not 1, the 30000 rounds or the 10 seconds were over, or rounds had fewer than 2 bytes reported as waiting in the socket, no output waiting or a recorded activity that changed")
+        return
+    }
+    client.close()
+    return
+}
+
+// What the client has read and check has not accepted, and where in the answer it is.
+class Body(var rest: string, var head: bool, var left: int, var position: int, var done: bool, var wrong: bool, var badHead: bool, var badFrame: bool)
+
+// Whether what `rest` has from `at` on is the start of `want`, or all of it.
+fun fits(rest: string, at: int, want: string): bool {
+    for (i in 0 until want.size) if (at + i < rest.size && rest[at + i] != want[i]) return false
+    true
+}
+
+// The value of a lower case hexadecimal digit, or -1.
+fun hexDigit(c: int): int = if (c >= 48 && c <= 57) c - 48 else if (c >= 97 && c <= 102) c - 87 else -1
+
+// Takes the chunked answer out of `body.rest` and checks that its bytes are the chunks sent, in their places. The start of the head, the chunks' size lines (only in the form that the
+// server writes: lower case digits, no 0 in front and no extension; for no more bytes than are left of the echo's `total`, and 0 only, and always, after them) and the line ends after chunks and at the end are checked as far as they have come. The rest of the head isn't.
+fun check(var body: Body, total: int): void {
+    if (!body.head) {
+        if (!fits(body.rest, 0, "HTTP/1.1 200")) {
+            body.badHead = true
+            body.wrong = true
+            return
+        }
+        val end = body.rest.indexOf("\r\n\r\n")
+        if (end < 0) return
+        body.rest = body.rest.slice(end + 4, body.rest.size)
+        body.head = true
+    }
+    while (!body.done && !body.wrong) {
+        if (body.left <= 0) {
+            // A chunk's size line (after the line end of the one before it).
+            val start = if (body.left == 0) 2 else 0
+            val ending = body.position == total
+            val zero = body.rest.size > start && body.rest[start] == 48
+            val digits = if (ending) 1 else 8
+            var at = start
+            var size = 0
+            while (at < body.rest.size && at < start + digits && hexDigit(body.rest[at]) >= 0) {
+                size = size * 16 + hexDigit(body.rest[at])
+                at = at + 1
+            }
+            val more = at >= body.rest.size
+            val ends = if (!more && at > start && size == 0) "\r\n\r\n" else "\r\n"
+            val early = body.rest.size > start && zero != ending
+            if ((start == 2 && !fits(body.rest, 0, "\r\n")) || early || size > total - body.position || (!more && (at == start || !fits(body.rest, at, ends)))) {
+                body.badFrame = true
+                body.wrong = true
+                return
+            }
+            if (more || body.rest.size < at + ends.size) return
+            if (size == 0) {
+                body.rest = body.rest.slice(at + 4, body.rest.size)
+                body.done = true
+                return
+            }
+            body.rest = body.rest.slice(at + 2, body.rest.size)
+            body.left = size
+        } else {
+            if (body.rest.size == 0) return
+            // At most to the end of the chunk that was sent, whose bytes are made again.
+            val inside = body.position % 1000
+            var take = if (body.rest.size < body.left) body.rest.size else body.left
+            if (take > 1000 - inside) take = 1000 - inside
+            if (body.rest.slice(0, take) != chunkData(body.position / 1000).slice(inside, inside + take)) {
+                body.wrong = true
+                return
+            }
+            body.position = body.position + take
+            body.left = body.left - take
+            body.rest = body.rest.slice(take, body.rest.size)
+        }
+    }
+    return
+}
+
+// Makes one read of at most 65536 bytes for the client; true at the end of the connection.
+fun readMore(client: TcpConnection, var body: Body): bool {
+    val more = client.readResult(65536)
+    if (more.hasData()) body.rest = body.rest + more.bytes
+    more.reachedEof()
+}
+
+// Whether what has come after the echo can be the start of the next answer, or all of it.
+fun nextFits(rest: string): bool {
+    val first = "HTTP/1.1 200"
+    val known = if (rest.size < first.size) rest.size else first.size
+    if (rest.slice(0, known) != first.slice(0, known)) return false
+    val end = rest.indexOf("\r\n\r\n")
+    if (end < 0) return true
+    val text = "plain"
+    val left = rest.slice(end + 4, rest.size)
+    left.size <= text.size && left == text.slice(0, left.size)
+}
+
+// For order: whether what the client has read is wrong, whatever comes later or ended. That is reported.
+fun wrongAnswer(body: Body, size: int): bool {
+    if (body.wrong) {
+        fail("order: the answer is wrong after ${body.position} right bytes of the echo: the start of its head ${body.badHead}, its chunks (their framing, a form that this test does not read, a last chunk before all $size bytes, a chunk for more than are left, or another one after them) ${body.badFrame}, or else a byte of the echo; what the check has not accepted starts: ${body.rest.slice(0, if (body.rest.size < 24) body.rest.size else 24)}")
+        return true
+    }
+    if (!body.done) return false
+    if (body.position != size) {
+        fail("order: the echo ended after ${body.position} right bytes, not $size")
+        return true
+    }
+    if (nextFits(body.rest)) return false
+    val start = body.rest.slice(0, if (body.rest.size < 60) body.rest.size else 60)
+    val head = body.rest.indexOf("\r\n\r\n")
+    val left = if (head < 0) "" else body.rest.slice(head + 4, if (body.rest.size < head + 64) body.rest.size else head + 64)
+    fail("order: after the echo came ${body.rest.size} bytes that are not the start of the next answer, or not only that answer (its head ends at $head, -1: not there); their start: $start; after the head: $left")
+    true
+}
+
+// For order: whether its time is over, or the exchange or the connection ended before its end. That is reported as "not checked": a pass that took very long can let the idle timeout end
+// them. (A rule that fails can end them too: the message says that the rest can't be checked.)
+fun endedEarly(server: HttpsEventServer, deadline: int): bool {
+    val late = linuxMonotonicMilliseconds() >= deadline
+    if (!late && aborted == 0 && server.activeConnections() == 1) return false
+    fail("order: not checked: its time is over ($late), onAbort was called ($aborted times), or there is not one connection (${server.activeConnections()}), so the rest can't be checked")
+    true
+}
+
+// An echo that stops with a try in the stop, at least three times, and then goes on to its end, with a complete request behind it in the same stream of bytes.
+fun order(): void {
+    var server = newServer(0)
+    val client = connect(server)
+    val total = 100000
+    var sender = echoSender(total, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    var body = Body("", false, -1, 0, false, false, false, false)
+    var atEnd = false
+    var stops = 0
+    val deadline = linuxMonotonicMilliseconds() + 90000
+    while (stops < 20 && linuxMonotonicMilliseconds() < deadline && stuck(server, client, sender)) {
+        if (server.topUpHeld != 0) {
+            fail("order: after $stops stops that had queued bytes, the total of the queues is ${server.topUpHeld} bytes before the pass with a try, not 0 (slot 0's queue holds ${server.topUps[0].size})")
+            return
+        }
+        passDue(server)
+        if (server.topUpHeld > 0) stops = stops + 1
+        // The client only reads now, with no try, until the server has taken what that try read.
+        while (server.topUpHeld > 0 && !atEnd && !body.wrong && linuxMonotonicMilliseconds() < deadline) {
+            passEarly(server)
+            atEnd = readMore(client, body)
+            check(body, total * 1000)
+        }
+        if (wrongAnswer(body, total * 1000) || !sound(server, "order") || endedEarly(server, deadline)) return
+        if (server.topUpHeld != 0 || atEnd) {
+            fail("order: after stop $stops the total of the queues is ${server.topUpHeld} bytes, not 0 (slot 0's queue holds ${server.topUps[0].size}), or the client got the end of the connection ($atEnd), after ${body.position} right bytes of the echo")
+            return
+        }
+    }
+    if (!sound(server, "order")) return
+    if (server.topUpHeld != 0) {
+        fail("order: after the stops, the total of the queues is ${server.topUpHeld} bytes, which they hold, not 0")
+        return
+    }
+    if (stops < 3) {
+        fail("order: not checked: $stops stops had queued bytes after their pass with a try, not at least 3 (${sender.made} chunks made)")
+        return
+    }
+    while (!atEnd && !body.wrong && !(body.done && body.rest.endsWith("\r\n\r\nplain")) && linuxMonotonicMilliseconds() < deadline) {
+        push(client, sender)
+        if (server.exchanges.size == 1 && server.exchanges[0].paused) passDue(server) else server.step(0)
+        atEnd = readMore(client, body)
+        check(body, total * 1000)
+    }
+    if (wrongAnswer(body, total * 1000) || !sound(server, "order") || endedEarly(server, deadline)) return
+    if (!body.done || !body.rest.endsWith("\r\n\r\nplain")) {
+        fail("order: the client got the end of the connection ($atEnd) after ${body.position} right bytes of the echo (its end ${body.done}) and ${body.rest.size} bytes that the check has not accepted, before the end of the next answer")
+        return
+    }
+    if (server.topUpHeld != 0 || server.topUps[0].size != 0) fail("order: ${server.topUps[0].size} bytes are still queued, ${server.topUpHeld} by the total")
+    client.close()
+    return
+}
+
+// Six exchanges whose output waits, each with 5000 bytes of its body in its socket. Before each pass the test makes the ones not tried before old enough to be due (one whose
+// output moves in the pass isn't) and puts off the others, so how long a pass
+// takes doesn't decide which are due. (A very long one can let the idle timeout end an exchange.) A pass counts an exchange as due when it had no queued bytes before the pass, its recorded activity is from before the
+// pass, and after it the exchange is paused with output waiting and write interest. Without one of the last three, which nothing after the tries changes, the result is "not checked", unless a rule failure is reported first.
+fun turns(): void {
+    val many = 6
+    val most = 4
+    var server = newServer(0)
+    atMost = many * 5000
+    if (smallBuffer(server.listener.descriptor, 7) != 0) fail("turns: not checked: the send buffer could not be set")
+    val clients: array<TcpConnection> = []
+    for (i in 0 until many) {
+        val client = connect(server)
+        if (smallBuffer(client.descriptor, 8) != 0) fail("turns: not checked: the receive buffer could not be set")
+        client.write("POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: 5000\r\n\r\n")
+        clients.append(move(client))
+        var passes = 0
+        while (server.exchanges.size <= i && passes < 10000) {
+            passEarly(server)
+            passes = passes + 1
+        }
+    }
+    var ready = server.exchanges.size == many
+    for (i in 0 until server.exchanges.size) {
+        val slot = server.exchanges[i].slot
+        if (!server.exchanges[i].paused || !server.writeWatching[slot] || server.outputs[slot].size <= server.outputOffsets[slot]) ready = false
+    }
+    for (i in 0 until many) clients[i].write("b".repeat(5000))
+    if (ready) {
+        for (i in 0 until many) if (!arrive(server, server.exchanges[i].slot, 5000)) ready = false
+    }
+    expect(0, "", "")
+    if (!kept(server, "turns")) return
+    if (server.topUpHeld != 0) {
+        fail("turns: the total of the queues is ${server.topUpHeld} bytes before the first pass with a try, not 0")
+        return
+    }
+    if (!ready) {
+        fail("turns: not checked: there are ${server.exchanges.size} exchanges, not $many, one is not paused with output waiting and write interest, or the socket of one did not report exactly 5000 bytes in the time for it (-1, not known, counts as that too)")
+        return
+    }
+    var passes = 0
+    var crowded = 0
+    while (server.topUpHeld < many * 5000 && passes < 1000) {
+        val had: array<int> = []
+        for (i in 0 until many) {
+            val slot = server.exchanges[i].slot
+            val holds = server.topUps[slot].size > 0
+            if (holds) had.append(slot)
+            if (holds && server.topUps[slot].size != 5000) {
+                fail("turns: before pass $passes the queue of exchange $i holds ${server.topUps[slot].size} bytes, not 5000")
+                return
+            }
+            server.lastActivity[slot] = server.pass - 1000
+            server.exchanges[i].topUpNext = if (holds) server.pass + FAR else 0
+        }
+        server.step(0)
+        if (!kept(server, "turns")) return
+        // Where there are fewer exchanges, the others are checked first. The check for a due one without bytes counts each missing one as a try in this pass.
+        val whole = server.exchanges.size == many
+        val missing = if (server.exchanges.size < many) many - server.exchanges.size else 0
+        var skipped = -1
+        var tried = 0
+        var dueInAll = 0
+        var lost = -1
+        for (i in 0 until server.exchanges.size) {
+            val slot = server.exchanges[i].slot
+            var before = false
+            for (other in had) if (other == slot) before = true
+            val size = server.topUps[slot].size
+            val waits = server.exchanges[i].paused && server.writeWatching[slot] && server.outputs[slot].size > server.outputOffsets[slot]
+            if (!waits) lost = i
+            if (size != 5000 && (before || size != 0)) {
+                fail("turns: after pass $passes the queue of exchange $i holds $size bytes, not 5000 (or 0, if it held none before the pass; it held 5000: $before)")
+                return
+            }
+            if (!before && !waits && size != 0) {
+                fail("turns: pass $passes left $size bytes queued for exchange $i, not 0, which is not paused with output waiting and write interest")
+                return
+            }
+            if (!before && waits) {
+                val due = server.lastActivity[slot] < server.pass
+                if (due) dueInAll = dueInAll + 1
+                if ((!due || tried >= most) && size != 0) {
+                    fail("turns: pass $passes left $size bytes queued for exchange $i, not 0 (activity from before the pass $due); of the exchanges now there ($missing fewer than at the start), $tried before it got queued bytes in this pass")
+                    return
+                }
+                val wrong = if (size == 0) tried + missing < most else server.exchanges[i].topUpNext != server.pass + 250
+                if (due && wrong) {
+                    fail("turns: pass $passes left $size bytes queued for exchange $i, which is due: 0, though the $missing fewer exchanges than at the start and the $tried before it that got bytes in this pass are fewer than $most together, or 5000 with its next try ${server.exchanges[i].topUpNext - server.pass} ms after the pass began, not 250")
+                    return
+                }
+                if (size != 0 && skipped >= 0) {
+                    fail("turns: pass $passes left 5000 bytes queued for exchange $i, but none for exchange $skipped before it, which is due")
+                    return
+                }
+                if (due && size == 0) skipped = i
+            }
+            if (!before && size > 0) tried = tried + 1
+        }
+        if (!whole) {
+            fail("turns: not checked: there are ${server.exchanges.size} exchanges after pass $passes, not $many, so the rest can't be checked")
+            return
+        }
+        if (lost >= 0) {
+            fail("turns: not checked: after pass $passes exchange $lost is not paused with output waiting and write interest, so the rest can't be checked")
+            return
+        }
+        if (dueInAll > most) crowded = crowded + 1
+        passes = passes + 1
+    }
+    // Each pass has checked every exchange that it counted as due.
+    if (server.topUpHeld < many * 5000) {
+        fail("turns: not checked: ${server.topUpHeld} bytes are queued after $passes passes, not ${many * 5000}: in each pass, each of the rest had recorded activity that was not from before the pass, or came after $most others that got queued bytes in it")
+        return
+    }
+    if (crowded == 0) {
+        fail("turns: not checked: no pass had more than $most exchanges that count as due")
+        return
+    }
+    if (server.topUpHeld != many * 5000 || aborted != 0) fail("turns: the total of the queues is ${server.topUpHeld} bytes after $passes passes, not ${many * 5000}, or onAbort was called $aborted times, not 0")
+    for (i in 0 until many) clients[i].close()
+    return
+}
+
+// For resume: whether the bytes that the handler has, the input and the queue (after the resume, no try is made) are (while its exchange is there) less than the
+// `most` queued in the pause, or not exactly that while bytes are queued, or (always), with the `unread` ones in the socket (-1: not known), more than the `sent` ones of the body. That is reported.
+fun wrongSum(server: HttpsEventServer, most: int, sent: int, unread: int, place: string): bool {
+    val there = server.exchanges.size > 0
+    val got = textJoin(taken).size
+    val sum = got + server.inputs[0].size + server.topUpHeld
+    val known = if (unread > 0) unread else 0
+    if ((!there || (sum >= most && (server.topUpHeld == 0 || sum == most))) && sum + known <= sent) return false
+    fail("resume: $place, the handler has $got bytes, the input ${server.inputs[0].size} and the total of the queues is ${server.topUpHeld}: $sum in all, and $unread (-1: not known) wait in the socket. While the exchange is there ($there), those in all must not be less than $most, or not exactly that with bytes queued. They must never be more than the $sent of the body that can have been sent, with those in the socket")
+    true
+}
+
+// 200000 bytes are queued in the pause. After the first piece, 1000 more are sent, so the socket can be read too. The output still waits, so a pass takes one piece, from the queue.
+fun resume(): void {
+    val most = 200000
+    var server = newServer(0)
+    atMost = most
+    if (smallBuffer(server.listener.descriptor, 7) != 0) fail("resume: not checked: the send buffer could not be set")
+    val client = connect(server)
+    if (!paused(server, client, "POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: ${most + 1000}\r\n\r\n")) {
+        if (sound(server, "resume")) fail("resume: not checked: the client's receive buffer could not be set, there is not one exchange, or it is not paused with output waiting, write interest and no input")
+        return
+    }
+    expect(0, "", "")
+    var sender = Sender("b".repeat(most), 0, 1, 0, "")
+    if (!filled(server, client, sender, most, "resume")) return
+    // Resumed, with reading watched. Then only `readWatching` is set to false, and nothing is taken while it stays false. (Where all output is sent, the server turns it on again.)
+    server.streamStep(lastId, HttpStreamStep(pause = HTTP_STREAM_RESUME))
+    // (the resume itself takes nothing)
+    if (gone(server, "resume")) return
+    if (server.topUpHeld != most) {
+        fail("resume: after the resume, before a pass, the total of the queues is ${server.topUpHeld} bytes, not $most")
+        return
+    }
+    if (!server.readWatching[0]) {
+        fail("resume: not checked: `readWatching` is false after the resume")
+        return
+    }
+    server.readWatching[0] = false
+    passEarly(server)
+    val all = "b".repeat(most) + "c".repeat(1000)
+    if (server.readWatching[0]) expect(-1, "", all)
+    if (!kept(server, "resume") || wrongSum(server, most, most, waiting(server.descriptors[0]), "after the pass that began with `readWatching` false") || gone(server, "resume")) return
+    if (server.readWatching[0]) {
+        fail("resume: not checked: after a pass that began with `readWatching` false, it is true, so the pass can't be checked")
+        return
+    }
+    if (server.topUpHeld != most || taken.size != 0) {
+        fail("resume: after a pass with `readWatching` false, the total of the queues is ${server.topUpHeld} bytes, not $most (slot 0's queue holds ${server.topUps[0].size}), or the handler got ${taken.size} pieces, not 0")
+        return
+    }
+    server.readWatching[0] = true
+    expect(-1, "", all)
+    // Three passes with a whole piece each: the first with the socket empty, the others with newer bytes in it. Output that moves is activity too, and can be an event. Also
+    // after output moved in an earlier pass, the exchange can give the server more of it in this one. What a pass shows about activity and the number that step returns counts only
+    // where the waiting output is the same before and after it: how much the connection has queued and sent, and what the exchange has not given it yet.
+    var still = 0
+    for (round in 1 until 4) {
+        if (gone(server, "resume")) return
+        val unread = if (round == 1) waiting(server.descriptors[0]) else 0
+        if (round == 1 && wrongSum(server, most, most, unread, "before pass 1")) return
+        if (unread < 0) {
+            fail("resume: not checked: before pass 1 it is not known how many bytes wait in the socket")
+            return
+        }
+        if (round == 2) {
+            client.write("c".repeat(1000))
+            val arrived = arrive(server, 0, 1000)
+            if (wrongSum(server, most, most + 1000, waiting(server.descriptors[0]), "before pass 2")) return
+            if (!arrived) {
+                fail("resume: not checked: the socket did not report exactly 1000 bytes in the time for it, or it is not known how many")
+                return
+            }
+        }
+        waited(server, 20000)
+        val offset = server.outputOffsets[0]
+        val output = server.outputs[0].size
+        val more = server.exchanges[0].pending.size
+        val handled = server.step(0)
+        val sent = if (round == 1) most else most + 1000
+        if (!kept(server, "resume") || wrongSum(server, most, sent, waiting(server.descriptors[0]), "after pass $round") || gone(server, "resume")) return
+        val quiet = server.outputOffsets[0] == offset && server.outputs[0].size == output && server.exchanges[0].pending.size == more &&
+            server.outputs[0].size > server.outputOffsets[0]
+        val right = taken.size == round && taken[round - 1].size == 65536 && server.topUpHeld == most - round * 65536
+        // (where output changed, another piece can be right too: a pass goes on reading when no output waits)
+        // Too few pieces can't come from it: the queue isn't empty, reading is watched and the exchange isn't paused.
+        if (!quiet && taken.size >= round && (round == 1 || !right)) {
+            fail("resume: not checked: the output and what the exchange has not given the server are not the same before and after pass $round, or no output waits, so its pieces can't be checked")
+            return
+        }
+        if (!right) {
+            val last = if (taken.size > 0) taken[taken.size - 1].size else 0
+            fail("resume: after pass $round the handler has ${taken.size} pieces in all, the last of $last bytes, and the total of the queues is ${server.topUpHeld} bytes; not $round, 65536 and ${most - round * 65536} (slot 0's queue holds ${server.topUps[0].size})")
+            return
+        }
+        if (round == 1 && handled < 1) fail("resume: step returned $handled for the pass with the socket empty, not at least 1")
+        if (quiet) {
+            if (round > 1) still = still + 1
+            if (server.lastActivity[0] < server.pass) fail("resume: after pass $round, which took a piece, the recorded activity is ${server.pass - server.lastActivity[0]} ms before it")
+        }
+        if (server.inputs[0].size != 0) {
+            fail("resume: ${server.inputs[0].size} bytes are left in the input after pass $round, not 0")
+            return
+        }
+    }
+    if (still == 0) fail("resume: not checked: in both passes with newer bytes in the socket, the output and what the exchange has not given the server are not the same before and after, or no output waits")
+    var passes = 0
+    while (ended == 0 && aborted == 0 && passes < 10000) {
+        server.step(1)
+        passes = passes + 1
+    }
+    if (!kept(server, "resume")) return
+    if (wrongSum(server, most, most + 1000, waiting(server.descriptors[0]), "after $passes more passes")) return
+    val got = textJoin(taken)
+    val same = got == all
+    if (ended > 1 || (ended > 0) != same) {
+        fail("resume: onEnd was called $ended times, not at most once, or before all of the body, or not called although all of it is there: ${got.size} bytes of ${most + 1000} (all there $same)")
+        return
+    }
+    if (aborted != 0) {
+        fail("resume: not checked: onAbort was called $aborted times (and onEnd $ended times), so the rest can't be checked")
+        return
+    }
+    if (ended != 1) {
+        fail("resume: after $passes passes the handler has only the first ${got.size} of ${most + 1000} bytes, and onEnd and onAbort were not called")
+        return
+    }
+    if (server.topUpHeld != 0 || server.topUps[0].size != 0) fail("resume: ${server.topUps[0].size} bytes are still queued, ${server.topUpHeld} by the total")
+    client.close()
+    return
+}
+
+// The handler takes one chunk and pauses again: the rest of the first piece is input, the rest of the queue stays queued and counts. Tries then bring the queue to the eighth again.
+fun refill(): void {
+    val limit = 800000
+    val most = limit / 8
+    var server = newServer(limit)
+    atMost = most
+    if (smallBuffer(server.listener.descriptor, 7) != 0) fail("refill: not checked: the send buffer could not be set")
+    val client = connect(server)
+    if (!paused(server, client, "POST /steps HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")) {
+        if (sound(server, "refill")) fail("refill: not checked: the client's receive buffer could not be set, there is not one exchange, or it is not paused with output waiting, write interest and no input")
+        return
+    }
+    expect(0, "", "")
+    var sender = Sender("", 0, 0, 2000, "")
+    if (!filled(server, client, sender, most, "refill")) return
+    waited(server, 1000)
+    server.exchanges[0].topUpNext = server.pass + FAR
+    server.streamStep(lastId, HttpStreamStep(pause = HTTP_STREAM_RESUME))
+    if (gone(server, "refill")) return
+    if (server.topUpHeld != most) {
+        fail("refill: after the resume, before a pass, the total of the queues is ${server.topUpHeld} bytes, not $most")
+        return
+    }
+    if (!server.readWatching[0]) {
+        fail("refill: not checked: `readWatching` is false after the resume")
+        return
+    }
+    server.step(0)
+    if (!sound(server, "refill")) return
+    if (server.exchanges.size == 0) {
+        fail("refill: not checked: the exchange is gone (onAbort was called $aborted times) after the pass that follows the resume")
+        return
+    }
+    val again = server.exchanges.size == 1 && server.exchanges[0].paused
+    if (!again || taken.size != 1 || server.inputs[0].size == 0 || server.topUpHeld != most - 65536) {
+        fail("refill: one of these is wrong: one exchange that is paused again $again, not true, ${server.exchanges.size} exchanges, not 1, ${taken.size} chunks taken, not 1, ${server.inputs[0].size} bytes of input, not more than 0, or the total of the queues is ${server.topUpHeld} bytes, not ${most - 65536} (slot 0's queue holds ${server.topUps[0].size})")
+        return
+    }
+    val input = server.inputs[0]
+    expect(1, input, "")
+    if (!filled(server, client, sender, most, "refill")) return
+    val full = untried(server, client, sender, false, false)
+    if (gone(server, "refill")) return
+    if (!full && server.topUpHeld == most) {
+        fail("refill: not checked: for the full queue, fewer than 5 of at most 1000 passes had bytes reported as waiting in the socket before them, and the exchange paused with output waiting, write interest and the same recorded activity after them")
+        return
+    }
+    if (server.topUpHeld != most) {
+        fail("refill: where the queue was to be full, the total of the queues is ${server.topUpHeld} bytes, not $most")
+        return
+    }
+    if (server.heldRequestBytes() != most + input.size) {
+        fail("refill: ${server.heldRequestBytes()} bytes are held, not ${most + input.size} (slot 0's queue holds ${server.topUps[0].size})")
+        return
+    }
+    server.closeSlot(0)
+    if (server.topUpHeld != 0 || server.topUps[0].size != 0 || server.heldRequestBytes() != 0) fail("refill: after the close ${server.topUps[0].size} bytes are queued, ${server.topUpHeld} by the total, and ${server.heldRequestBytes()} held in all, not 0")
+    client.close()
+    return
+}
+
+// One connection has an eighth of the budget in its queue and nothing else. Another sends a buffered request until the budget is used up. When that has lasted for a whole idle timeout,
+// the second one is closed, though the first is idle longer.
+fun victim(): void {
+    val limit = 800000
+    val most = limit / 8
+    var server = newServer(limit)
+    atMost = most
+    if (smallBuffer(server.listener.descriptor, 7) != 0) fail("victim: not checked: the send buffer could not be set")
+    val client = connect(server)
+    if (!paused(server, client, "POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: 300000\r\n\r\n")) {
+        if (sound(server, "victim")) fail("victim: not checked: the client's receive buffer could not be set, there is not one exchange, or it is not paused with output waiting, write interest and no input")
+        return
+    }
+    expect(0, "", "")
+    var sender = Sender("b".repeat(200000), 0, 1, 0, "")
+    if (!filled(server, client, sender, most, "victim")) return
+    val other = connect(server)
+    var request = Sender("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n" + "d".repeat(1000000), 0, 1, 0, "")
+    val deadline = linuxMonotonicMilliseconds() + 20000
+    while (server.heldRequestBytes() < limit && server.activeConnections() <= 2 && linuxMonotonicMilliseconds() < deadline) {
+        push(other, request)
+        passEarly(server)
+    }
+    if (gone(server, "victim")) return
+    if (server.topUpHeld != most || server.slotHeldBytes(0) != most) {
+        fail("victim: before the pass that is checked, the total of the queues is ${server.topUpHeld} bytes, or the first connection holds ${server.slotHeldBytes(0)}, not $most")
+        return
+    }
+    if (server.activeConnections() != 2 || server.heldRequestBytes() < limit) {
+        fail("victim: not checked: ${server.activeConnections()} connections, not 2, or ${server.heldRequestBytes()} bytes held, not $limit or more")
+        return
+    }
+    val idle = server.pass - 20000
+    server.lastActivity[0] = idle
+    server.lastActivity[1] = server.pass
+    server.exchanges[0].topUpNext = server.pass + FAR
+    server.budget.overSince = server.pass - 30000
+    server.step(0)
+    if (!kept(server, "victim")) return
+    val first = server.descriptors[0] >= 0
+    val second = server.descriptors[1] >= 0
+    val late = server.pass - idle >= 30000
+    val changed = first && server.lastActivity[0] != idle
+    // With the first one open, the budget is still used up, and only the second one can be closed for it, also where the pass is late or output moved.
+    if (first && second) {
+        fail("victim: both connections are open after the pass (late $late, the first one's recorded activity changed $changed)")
+        return
+    }
+    if (first && (server.exchanges.size != 1 || server.topUpHeld != most)) {
+        fail("victim: the first connection is open with ${server.exchanges.size} exchanges, not 1, or the total of the queues is ${server.topUpHeld} bytes, not $most")
+        return
+    }
+    if (first && late && !changed) {
+        fail("victim: the first connection is open in a pass that began ${server.pass - idle} ms after its recorded activity, which did not change; the idle timeout is 30000 ms")
+        return
+    }
+    if (late || changed) {
+        fail("victim: not checked: the pass began ${server.pass - idle} ms after the first connection's activity, not less than 30000, or that activity changed while it is open ($changed)")
+        return
+    }
+    if (!first) {
+        fail("victim: the connection with only queued bytes is closed (the other one is open $second)")
+        return
+    }
+    client.close()
+    other.close()
+    return
+}
+
+fun main: int {
+    limits()
+    budget()
+    queueTotal()
+    order()
+    turns()
+    resume()
+    refill()
+    victim()
+    if (failures > 0) return 1
+    println("http-event stuck-output ok")
+    0
+}
