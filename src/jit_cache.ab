@@ -19,6 +19,7 @@ import "toolchain.ab"
 import "ct_tier.ab"
 import "ct_native.ab"
 import "ct_lift.ab"
+import "abla/sys/linux"
 import "abla/sys/linux/fs"
 import "abla/sys/linux/process"
 import "abla/sys/linux/io"
@@ -80,6 +81,24 @@ fun jitFileLine(path: string): string {
     "${path.size}\n$path$key\n"
 }
 
+// What one file's status says, for a hit that need not read it: its size, inode and status-change time, or "" when that
+// can't stand for its contents (as bootstrapPackageTreeFingerprint): on Windows, where the runtime's change time is the
+// last write time a program can set; for no regular file; and for a change under two seconds old (a write in the same
+// tick could keep it). On Linux no program can set the change time back, so a file with the same inode, size and change
+// time has the contents it had.
+fun jitFileStatus(info: FileInfo): string {
+    if (linuxHostIsWindows() || !info.isFile() || info.inode == 0 || info.changed == 0 ||
+        info.changed > linuxRealtimeNanoseconds() - 2000000000) return ""
+    "${info.size} ${info.inode} ${info.changed}"
+}
+
+// A record's lines for one file: jitFileLine's, then its status (jitFileStatus, taken before the contents are read, so
+// a write after it changes the status a hit compares).
+fun jitRecordFileLines(path: string): string {
+    val status = jitFileStatus(Path(path).info())
+    "${jitFileLine(path)}$status\n"
+}
+
 // The object a valid record names, or "" (no record, a changed file or input, or
 // a record this version does not read).
 fun jitRunCachedObject(key: JitRunKey): string {
@@ -101,7 +120,12 @@ fun jitRunCachedObject(key: JitRunKey): string {
                 val path = record.slice(lines.at, lines.at + size)
                 lines.at = lines.at + size
                 val expected = lines.line()
-                lines.ok = jitFileLine(path) == "${path.size}\n$path$expected\n"
+                val status = lines.line()
+                // A file whose status is the recorded one is not read again (jitFileStatus); any other is, and its
+                // content key decides.
+                if (lines.ok && (status == "" || jitFileStatus(Path(path).info()) != status)) {
+                    lines.ok = jitFileLine(path) == "${path.size}\n$path$expected\n"
+                }
                 paths.append(path)
             }
             index = index + 1
@@ -135,6 +159,7 @@ fun jitRunRecordedPaths(key: JitRunKey): array<string> {
         if (lines.ok) {
             paths.append(record.slice(lines.at, lines.at + size))
             lines.at = lines.at + size
+            lines.line()
             lines.line()
         }
         index = index + 1
@@ -173,7 +198,7 @@ fun jitRunRecord(
     inputContents: array<string>
 ): string {
     var files = ""
-    for (path in paths) files = "$files${jitFileLine(path)}"
+    for (path in paths) files = "$files${jitRecordFileLines(path)}"
     "$JIT_RUN_RECORD_HEADER\n$objectPath\n${jitRunPlanLine(key, paths)}\n${paths.size}\n$files${bootstrapSerializeCompileInputs(inputPaths, inputContents)}"
 }
 

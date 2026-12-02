@@ -2010,9 +2010,20 @@ fun bootstrapPackagePlanInputPaths(entry: string, modulePaths: array<string>): a
     val rawStandardLibrary = "${bootstrapStandardLibraryRoot()}/"
     val standardLibrary = "${bootstrapNormalizeModulePath(bootstrapStandardLibraryRoot())}/"
     val base = currentDirectory().text
-    val manifest = bootstrapCompileManifestFor(if (Path(entry).isAbsolute()) entry else
-        bootstrapNormalizeModulePath("$base/$entry"))
-    if (manifest != "") bootstrapPackagePlanNote(paths, seen, if (Path(manifest).isAbsolute()) manifest else bootstrapNormalizeModulePath("$base/$manifest"))
+    // The manifest nearest the entry (bootstrapCompileManifestFor's), found by the same walk as text.
+    if (!entry.startsWith("<")) {
+        val entryAbsolute = if (Path(entry).isAbsolute()) entry else bootstrapNormalizeModulePath("$base/$entry")
+        var text = entryAbsolute.slice(0, entryAbsolute.lastIndexOf("/"))
+        var depth = 0
+        while (depth < 128) {
+            if (Path("$text/abla.toml").exists()) {
+                bootstrapPackagePlanNote(paths, seen, "$text/abla.toml")
+                depth = 128
+            } else if (text == "") depth = 128
+            else text = text.slice(0, text.lastIndexOf("/"))
+            depth = depth + 1
+        }
+    }
     val directories: Map<string, bool> = Map()
     val moduleDirectories: Map<string, bool> = Map()
     for (modulePath in modulePaths) {
@@ -2032,14 +2043,17 @@ fun bootstrapPackagePlanInputPaths(entry: string, modulePaths: array<string>): a
             val next = rest.indexOf("/vendor/")
             vendor = if (next < 0) -1 else vendor + 8 + next
         }
-        var directory = Path(absolute).parent()
+        // Walked as text (the path is absolute and normalized: each parent is the text before its last slash, the root
+        // ""): a Path's child and parent normalize their text each time, which was most of a hit's cost here.
+        var text = absolute.slice(0, absolute.lastIndexOf("/"))
         var depth = 0
-        while (depth < 128 && directories.get(directory.text) == null) {
-            directories.set(directory.text, true)
-            val lockPath = directory.child("abla.lock")
-            if (lockPath.exists()) {
-                bootstrapPackagePlanNote(paths, seen, lockPath.text)
-                val lock = bootstrapPackageReadLock(lockPath.text)
+        while (depth < 128 && directories.get(text) == null) {
+            directories.set(text, true)
+            val lockText = "$text/abla.lock"
+            if (Path(lockText).exists()) {
+                val directory = Path(if (text == "") "/" else text)
+                bootstrapPackagePlanNote(paths, seen, lockText)
+                val lock = bootstrapPackageReadLock(lockText)
                 for (package in lock.packages) {
                     val copy = directory.child(".abla").child("packages").child(package.name)
                     bootstrapPackagePlanNote(paths, seen, copy.child("entry.ab").text)
@@ -2053,9 +2067,8 @@ fun bootstrapPackagePlanInputPaths(entry: string, modulePaths: array<string>): a
                     bootstrapPackagePlanNote(paths, seen, vendored.child("abla.toml").text)
                 }
             }
-            val parent = directory.parent()
-            if (parent.text == directory.text) depth = 128
-            directory = parent
+            if (text == "") depth = 128
+            else text = text.slice(0, text.lastIndexOf("/"))
             depth = depth + 1
         }
     }

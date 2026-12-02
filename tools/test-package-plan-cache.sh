@@ -9,7 +9,9 @@
 #     at compile time;
 #   - a lock that appears nearer a module (one naming no package) makes the run a miss: an absent lock is not listed, so
 #     one that appears changes the list;
-#   - the lock row removed: the cached run is refused as a fresh one is (the copy is not the package).
+#   - the lock row removed: the cached run is refused as a fresh one is (the copy is not the package);
+#   - a hit takes an unchanged module by its status (size, inode, change time) without reading it, and a module rewritten
+#     in place with the same size and its modification time put back is read again: a miss, and the new text runs.
 set -euo pipefail
 compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
@@ -99,4 +101,22 @@ mv "$app/abla.lock" "$out/abla.lock.saved"
 run run3-nolock "$out/run-cache"
 [[ $status != 0 ]] || fail 'a run with the lock removed was taken from the cache' "$out/run3-nolock.log"
 ! grep -q '^\[jit-cache\] hit ' "$out/run3-nolock.log" || fail 'a run with the lock removed hit the cache' "$out/run3-nolock.log"
+mv "$out/abla.lock.saved" "$app/abla.lock"
+
+# A hit takes a module whose size, inode and change time are the recorded ones without reading it (records made two
+# seconds after its last change, so the change time stands for its contents); one rewritten in place with the same size
+# and its modification time put back has a new change time, so it is read again, and the run is a miss.
+sleep 3
+run run4 "$out/run-cache-status"
+[[ $status == 0 ]] && grep -qx "$value" "$out/run4.log" || fail 'the run at v3 does not give the value again' "$out/run4.log"
+run run4-again "$out/run-cache-status"
+grep -q '^\[jit-cache\] hit ' "$out/run4-again.log" || fail 'an unchanged module is not a hit' "$out/run4-again.log"
+touch -r "$app/src/main.ab" "$out/main.time"
+sed -i 's/dependency value/dependency VALUE/' "$app/src/main.ab"
+touch -r "$out/main.time" "$app/src/main.ab"
+# (Past the two seconds, so a status that matches would be trusted: only the change time tells the rewrite apart.)
+sleep 3
+run run4-rewritten "$out/run-cache-status"
+! grep -q '^\[jit-cache\] hit ' "$out/run4-rewritten.log" || fail 'a module rewritten with its size and time kept was taken from the cache' "$out/run4-rewritten.log"
+grep -qx "dependency VALUE: '$ABLA_GRANT_PROBE'" "$out/run4-rewritten.log" || fail 'the rewritten module did not run' "$out/run4-rewritten.log"
 echo "package plan cache: a cached build or run is reused only under the same locks and dependency manifests"
