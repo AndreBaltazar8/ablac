@@ -1982,6 +1982,92 @@ fun bootstrapCompilePackageDirectory(rootDirectory: string, name: string): strin
     "$rootDirectory/.abla/packages/$name/source"
 }
 
+/** Adds `path`, relative to the working directory (bootstrapRelativeToWorkingDirectory), to `paths` once. */
+fun bootstrapPackagePlanNote(var paths: array<string>, var seen: Map<string, bool>, path: string): void {
+    val shown = bootstrapRelativeToWorkingDirectory(path)
+    if (seen.get(shown) == null) {
+        seen.set(shown, true)
+        paths.append(shown)
+    }
+    return
+}
+
+/**
+ * The files besides a module graph's own that decide which package each module is and what it is granted (OWNER-CACHE),
+ * spelled relative to the working directory (`../abla.lock` above it), so a copy of a project checks the files around
+ * itself. Every abla.lock that exists at or above a module outside the standard library (where `package/<name>` imports
+ * are looked up), and for each package such a lock names, the prepared copy's markers and entry and the copy's and the
+ * vendored tree's manifest and markers, present or not; for a module under a `vendor/<name>/` directory, that tree's
+ * revision marker; and the manifest nearest the entry, whose capabilities the root's code has. A lock that is absent is
+ * not listed, so copies of a project at different depths list the same files; one that appears is listed, which changes
+ * the list (bootstrapPackagePlanIdentity), so it is a miss as a changed one is.
+ */
+fun bootstrapPackagePlanInputPaths(entry: string, modulePaths: array<string>): array<string> {
+    var paths: array<string> = []
+    var seen: Map<string, bool> = Map()
+    val standardLibrary = bootstrapNormalizeModulePath(bootstrapStandardLibraryRoot())
+    val base = currentDirectory().text
+    val manifest = bootstrapCompileManifestFor(if (Path(entry).isAbsolute()) entry else
+        bootstrapNormalizeModulePath("$base/$entry"))
+    if (manifest != "") bootstrapPackagePlanNote(paths, seen, if (Path(manifest).isAbsolute()) manifest else bootstrapNormalizeModulePath("$base/$manifest"))
+    val directories: Map<string, bool> = Map()
+    for (modulePath in modulePaths) {
+        if (modulePath.startsWith("<")) continue
+        val absolute = if (Path(modulePath).isAbsolute()) modulePath else bootstrapNormalizeModulePath("$base/$modulePath")
+        if (absolute.startsWith("$standardLibrary/")) continue
+        var vendor = absolute.indexOf("/vendor/")
+        while (vendor >= 0) {
+            val rest = absolute.slice(vendor + 8, absolute.size)
+            val slash = rest.indexOf("/")
+            if (slash > 0) bootstrapPackagePlanNote(paths, seen, "${absolute.slice(0, vendor)}/vendor/${rest.slice(0, slash)}/.abla-revision")
+            val next = rest.indexOf("/vendor/")
+            vendor = if (next < 0) -1 else vendor + 8 + next
+        }
+        var directory = Path(absolute).parent()
+        var depth = 0
+        while (depth < 128 && directories.get(directory.text) == null) {
+            directories.set(directory.text, true)
+            val lockPath = directory.child("abla.lock")
+            if (lockPath.exists()) {
+                bootstrapPackagePlanNote(paths, seen, lockPath.text)
+                val lock = bootstrapPackageReadLock(lockPath.text)
+                for (package in lock.packages) {
+                    val copy = directory.child(".abla").child("packages").child(package.name)
+                    bootstrapPackagePlanNote(paths, seen, copy.child("entry.ab").text)
+                    bootstrapPackagePlanNote(paths, seen, copy.child("revision").text)
+                    bootstrapPackagePlanNote(paths, seen, copy.child("digest").text)
+                    bootstrapPackagePlanNote(paths, seen, copy.child("source-url").text)
+                    bootstrapPackagePlanNote(paths, seen, copy.child("source").child("abla.toml").text)
+                    val vendored = directory.child("vendor").child(package.name)
+                    bootstrapPackagePlanNote(paths, seen, vendored.child(".abla-revision").text)
+                    bootstrapPackagePlanNote(paths, seen, vendored.child(".abla-digest").text)
+                    bootstrapPackagePlanNote(paths, seen, vendored.child("abla.toml").text)
+                }
+            }
+            val parent = directory.parent()
+            if (parent.text == directory.text) depth = 128
+            directory = parent
+            depth = depth + 1
+        }
+    }
+    paths
+}
+
+/** bootstrapPackagePlanInputPaths as a cache identity's text: each path, then "-" when it is no file, else its size
+ *  and contents (locks, manifests and markers are small). Computed again for a hit from the same module paths: an entry
+ *  whose text differs is a miss. */
+fun bootstrapPackagePlanIdentity(entry: string, modulePaths: array<string>): string {
+    var text = "abla-package-plan-v1\n"
+    for (path in bootstrapPackagePlanInputPaths(entry, modulePaths)) {
+        text = "$text${path.size}\n$path\n"
+        if (Path(path).info().isFile()) {
+            val contents = Path(path).readText()
+            text = "$text${contents.size}\n$contents\n"
+        } else text = "$text-\n"
+    }
+    text
+}
+
 /**
  * The root manifest's [dependencyCompileCapabilities] lines, as "name\tcapability,capability" (one per line of the
  * table, a single-line array of quoted names), or "\t<line>" for a line that isn't one.

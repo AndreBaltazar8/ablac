@@ -5,9 +5,12 @@
 // features, the standard library's root), the IR pipeline and the entry (its path
 // and the working directory). A
 // key's record lists every source file the program's module graph read, with its
-// size and two hashes, the compile-time inputs it journaled (revalidated as a
-// build's are) and the object generated from them. A hit needs every file and
-// input unchanged: then the import graph, which those files determine, is too.
+// size and two hashes, the hash of the package plan's files (the locks, package
+// manifests and copy markers that decide each module's package and grants:
+// bootstrapPackagePlanIdentity, made again from the listed files for a hit), the
+// compile-time inputs it journaled (revalidated as a build's are) and the object
+// generated from them. A hit needs every file, the plan's files and every input
+// unchanged: then the import graph and the package plan, which they determine, are too.
 // The record is written only for a program whose compilation is cacheable as a
 // build's is (no executable top-level compile action, no grant other than
 // `filesystem.read` / `environment`) and staged no compile outputs.
@@ -24,7 +27,7 @@ import "module_paths.ab"
 import "module.ab"
 import "sema.ab"
 
-val JIT_RUN_RECORD_HEADER = "abla-run-object-v5"
+val JIT_RUN_RECORD_HEADER = "abla-run-object-v6"
 
 var jitCompilerIdentity: string = ""
 
@@ -42,7 +45,7 @@ trusted fun jitCacheCompilerIdentity(): string {
     jitCompilerIdentity
 }
 
-class JitRunKey(val valid: bool, val stem: string)
+class JitRunKey(val valid: bool, val stem: string, val entry: string)
 
 // ABLA_JIT_CACHE_TRACE=1 reports each run's cache decision on standard error.
 fun jitCacheTrace(message: string): void {
@@ -67,7 +70,7 @@ fun jitRunKey(sourcePath: string, passes: string): JitRunKey {
     // The import mode: a program that builds flat may not build strict, so a strict run never takes a flat one's object.
     val identity =
         "$compilerIdentity\nstdlib:${bootstrapStandardLibraryRoot()}\npasses:$passes\nentry:$sourcePath\ncompile-eval:${bootstrapCtCacheIdentity()}\nimports:${if (bootstrapStrictImportsRequested) "strict" else "flat"}"
-    JitRunKey(valid, "${bootstrapCacheDirectory()}/run-${ctContentHash(identity)}")
+    JitRunKey(valid, "${bootstrapCacheDirectory()}/run-${ctContentHash(identity)}", sourcePath)
 }
 
 // What a record lists for one file: path, then its content key ("-" when absent).
@@ -86,8 +89,10 @@ fun jitRunCachedObject(key: JitRunKey): string {
         val lines = JitRecordReader(record, 0, true)
         lines.ok = lines.line() == JIT_RUN_RECORD_HEADER
         val candidate = lines.line()
+        val plan = lines.line()
         val count = bootstrapDecimalIndex(lines.line())
         if (count < 0) lines.ok = false
+        val paths: array<string> = []
         var index = 0
         while (lines.ok && index < count) {
             val size = bootstrapDecimalIndex(lines.line())
@@ -97,9 +102,12 @@ fun jitRunCachedObject(key: JitRunKey): string {
                 lines.at = lines.at + size
                 val expected = lines.line()
                 lines.ok = jitFileLine(path) == "${path.size}\n$path$expected\n"
+                paths.append(path)
             }
             index = index + 1
         }
+        // The package plan's files as they are now, from the same module files (OWNER-CACHE).
+        if (lines.ok) lines.ok = plan == jitRunPlanLine(key, paths)
         if (lines.ok) {
             lines.ok = bootstrapValidateCompileInputs(record.slice(lines.at, record.size))
         }
@@ -117,6 +125,7 @@ fun jitRunRecordedPaths(key: JitRunKey): array<string> {
     val record = Path("${key.stem}.record").readText()
     val lines = JitRecordReader(record, 0, true)
     lines.ok = lines.line() == JIT_RUN_RECORD_HEADER
+    lines.line()
     lines.line()
     val count = bootstrapDecimalIndex(lines.line())
     var index = 0
@@ -149,9 +158,15 @@ class JitRecordReader(val text: string, var at: int, var ok: bool) {
     }
 }
 
-// The record of a run whose module graph read `paths` and whose compile-time code
+// The record's plan line for a run of `key`'s entry whose module graph read `paths`: the hash of its package plan's files
+// (bootstrapPackagePlanIdentity), made when the record is written and again for a hit.
+fun jitRunPlanLine(key: JitRunKey, paths: array<string>): string =
+    "plan:${ctContentHash(bootstrapPackagePlanIdentity(key.entry, paths))}"
+
+// The record of a run of `key`'s entry whose module graph read `paths` and whose compile-time code
 // read `inputPaths`/`inputContents`, for its object `objectPath`.
 fun jitRunRecord(
+    key: JitRunKey,
     objectPath: string,
     paths: array<string>,
     inputPaths: array<string>,
@@ -159,7 +174,7 @@ fun jitRunRecord(
 ): string {
     var files = ""
     for (path in paths) files = "$files${jitFileLine(path)}"
-    "$JIT_RUN_RECORD_HEADER\n$objectPath\n${paths.size}\n$files${bootstrapSerializeCompileInputs(inputPaths, inputContents)}"
+    "$JIT_RUN_RECORD_HEADER\n$objectPath\n${jitRunPlanLine(key, paths)}\n${paths.size}\n$files${bootstrapSerializeCompileInputs(inputPaths, inputContents)}"
 }
 
 // The object path a new record will name: the key's stem and the record's own
