@@ -204,6 +204,7 @@ test-serial: ablac
 	tools/test-analysis-check.sh $(COMPILER)
 	tools/test-deep-logical.sh $(COMPILER)
 	tools/test-compile-effect-path.sh $(COMPILER)
+	tools/test-compile-effect-binding.sh $(COMPILER)
 	tools/test-compile-path-symlinks.sh $(COMPILER)
 	tools/test-compile-path-race.sh $(COMPILER)
 	tools/test-transform-grants.sh $(COMPILER)
