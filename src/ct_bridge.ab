@@ -3,6 +3,7 @@ import "eval.ab"
 import "parser.ab"
 import "sema.ab"
 import "abla/unsafe/memory/raw"
+import "abla/unsafe/native"
 import "ct_native_effects.ab"
 import "abla/sys/linux/process"
 import "abla/text"
@@ -41,13 +42,10 @@ class CtBridgeFrame(
     // The box of each syntax handle already boxed (-1: none), so walking a
     // tree does not grow the box table per visit.
     val syntaxBoxes: array<int>,
-    // Arguments being staged: element 0 holds the call's arguments, each
-    // later element the elements of an array argument still open. Native
-    // code in a frame is suspended while a call is dispatched (code the
-    // compiler runs meanwhile gets a frame of its own), so one list suffices.
-    val staging: array<array<BootstrapEvalValue>>,
-    // The last result (at most one element), held until the next invocation.
-    val results: array<BootstrapEvalValue>,
+    // The thread that entered it (ctBridgeThreadId): its calls are the frame's own; a thread that did not enter any frame is bound to
+    // the innermost one when it first asks (ctBridgeTopIndex). What a call stages and returns is kept per frame and thread
+    // (CtBridgeCall).
+    val owner: int,
     // A native entry's arguments and its returned value (at most one).
     val entryArguments: array<BootstrapEvalValue>,
     val entryResults: array<BootstrapEvalValue>,
@@ -58,8 +56,21 @@ class CtBridgeFrame(
 val CT_BRIDGE_BOX_BITS = 24
 val CT_BRIDGE_BOX_LIMIT = 16777216
 
+// What one thread has staged for a call into the compiler in one frame, and the last result it was given (at most one element, held until
+// its next invocation). Native code in a frame is suspended while a call is dispatched (code the compiler runs meanwhile gets a frame of
+// its own), so one list of arguments per thread and frame suffices. Element 0 of `staging` holds the call's arguments, each later
+// element the elements of an array argument still open.
+class CtBridgeCall(
+    val serial: int,
+    val owner: int,
+    val staging: array<array<BootstrapEvalValue>>,
+    val results: array<BootstrapEvalValue>
+)
+
 // Bridge frames, innermost last.
 var ctBridgeFrames: array<CtBridgeFrame> = []
+// The calls of the frames now entered, one per frame and thread, made when a thread first stages in a frame and dropped with it.
+var ctBridgeCalls: array<CtBridgeCall> = []
 var ctBridgeFrameSerial: int = 0
 var ctBridgeInvocationCount: int = 0
 // Native code addresses of compile-time functions, for function arguments.
@@ -67,13 +78,57 @@ var ctBridgeInvocationCount: int = 0
 var ctBridgeFunctionAddresses: array<int> = []
 var ctBridgeFunctionNames: array<string> = []
 
+// The bridge's own cells, in writable static storage so that every thread (those of a site's slice too, which the compiler's runtime does not know
+// and whose transactions and collections it does not see) reaches the same ones: +0 the lock word (u32, 0 free), +8 the thread that holds
+// it, +16 how many times it holds it, +24 the last thread number given.
+trusted fun ctBridgeCells(): int = nativeStaticAllocate(32)
+
+// The calling thread's number: 1 for the first thread that asked, kept in a cell of the thread's own (0 until it asks).
+trusted fun ctBridgeThreadId(): int {
+    val cell = nativePointerFromAddress(nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00"))
+    var id = ablaUnsafeLoadI64(cell)
+    if (id == 0) {
+        id = ablaUnsafeAtomicFetchAddI64(nativePointerFromAddress(ctBridgeCells() + 24), 1) + 1
+        ablaUnsafeStoreI64(cell, id)
+    }
+    id
+}
+
+// Every entry point of the bridge runs under one lock: native code of a site may start threads, each of which calls into the compiler,
+// whose evaluator, frames and tables are not made for two callers at once. It is reentrant, since a call can run native code that
+// calls the bridge again on the same thread; the holder and the count are written only by the thread that holds it. A plain spin: the
+// holder's work is short, and a transaction (`retry`) or a collection would not see the slice's threads at all.
+trusted fun ctBridgeLock(): int {
+    val me = ctBridgeThreadId()
+    val cells = ctBridgeCells()
+    if (ablaUnsafeLoadI64(nativePointerFromAddress(cells + 8)) == me) {
+        ablaUnsafeStoreI64(nativePointerFromAddress(cells + 16), ablaUnsafeLoadI64(nativePointerFromAddress(cells + 16)) + 1)
+        return 0
+    }
+    while (ablaUnsafeAtomicCompareExchangeU32(cells, 0, 1) != 0) {}
+    ablaUnsafeStoreI64(nativePointerFromAddress(cells + 8), me)
+    ablaUnsafeStoreI64(nativePointerFromAddress(cells + 16), 1)
+    0
+}
+
+// Lets the lock go (one level) and gives back `value`, so that `ctBridgeUnlock(ctBridgeLock(), call)` runs `call` under it.
+trusted fun ctBridgeUnlock(held: int, value: i64): i64 {
+    val cells = ctBridgeCells()
+    val depth = ablaUnsafeLoadI64(nativePointerFromAddress(cells + 16)) - 1
+    ablaUnsafeStoreI64(nativePointerFromAddress(cells + 16), depth)
+    if (depth == 0) {
+        ablaUnsafeStoreI64(nativePointerFromAddress(cells + 8), 0)
+        ablaUnsafeAtomicCompareExchangeU32(cells, 1, 0)
+    }
+    value
+}
+
 // Makes `evaluator` the target of bridge calls until the matching leave.
 // Frames nest: native code may re-enter the compiler, which may run more
 // native code. `begin`/`end` locate the evaluated expression for diagnostics.
 fun ctBridgeEnter(evaluator: BootstrapEvaluator, begin: int, end: int): int {
+    val held = ctBridgeLock()
     ctBridgeFrameSerial = ctBridgeFrameSerial + 1
-    val call: array<BootstrapEvalValue> = []
-    val staging: array<array<BootstrapEvalValue>> = [call]
     ctBridgeFrames.append(CtBridgeFrame(
         evaluator,
         ctBridgeFrameSerial,
@@ -81,22 +136,103 @@ fun ctBridgeEnter(evaluator: BootstrapEvaluator, begin: int, end: int): int {
         end,
         [],
         [],
-        staging,
-        [],
+        ctBridgeThreadId(),
         [],
         []
     ))
-    ctBridgeFrameSerial
+    val serial = ctBridgeFrameSerial
+    ctBridgeUnlock(held, 0)
+    serial
 }
 
 fun ctBridgeLeave(serial: int): bool {
+    val held = ctBridgeLock()
     val valid = ctBridgeFrames.size > 0 &&
         ctBridgeFrames[ctBridgeFrames.size - 1].serial == serial
-    if (valid) ctBridgeFrames.truncate(ctBridgeFrames.size - 1)
+    if (valid) {
+        ctBridgeFrames.truncate(ctBridgeFrames.size - 1)
+        // The frame's calls go with it.
+        val kept: array<CtBridgeCall> = []
+        for (call in ctBridgeCalls) {
+            if (call.serial != serial) kept.append(call)
+        }
+        ctBridgeCalls = kept
+        ctBridgeBoundWithout(serial)
+    }
+    ctBridgeUnlock(held, 0)
     valid
 }
 
-fun ctBridgeTopIndex(): int = ctBridgeFrames.size - 1
+// The frame a thread that entered none is bound to, by thread number: the serial of the innermost frame when it first asked.
+var ctBridgeBoundThreads: array<int> = []
+var ctBridgeBoundSerials: array<int> = []
+
+fun ctBridgeBoundWithout(serial: int): int {
+    val threads: array<int> = []
+    val serials: array<int> = []
+    var index = 0
+    while (index < ctBridgeBoundThreads.size) {
+        if (ctBridgeBoundSerials[index] != serial) {
+            threads.append(ctBridgeBoundThreads[index])
+            serials.append(ctBridgeBoundSerials[index])
+        }
+        index = index + 1
+    }
+    ctBridgeBoundThreads = threads
+    ctBridgeBoundSerials = serials
+    0
+}
+
+// The frame the calling thread's calls belong to: the innermost one it entered; failing that, the one it is bound to, which is
+// the innermost one when it first called (the site that started it, as far as the bridge can tell); -1 with no frame.
+fun ctBridgeTopIndex(): int {
+    val held = ctBridgeLock()
+    val found = ctBridgeTopIndexHeld()
+    ctBridgeUnlock(held, 0)
+    found
+}
+
+fun ctBridgeTopIndexHeld(): int {
+    if (ctBridgeFrames.size == 0) return -1
+    val me = ctBridgeThreadId()
+    var index = ctBridgeFrames.size - 1
+    while (index >= 0) {
+        if (ctBridgeFrames[index].owner == me) return index
+        index = index - 1
+    }
+    var bound = 0
+    var position = 0
+    while (position < ctBridgeBoundThreads.size) {
+        if (ctBridgeBoundThreads[position] == me) bound = ctBridgeBoundSerials[position]
+        position = position + 1
+    }
+    if (bound != 0) {
+        index = ctBridgeFrames.size - 1
+        while (index >= 0) {
+            if (ctBridgeFrames[index].serial == bound) return index
+            index = index - 1
+        }
+    }
+    val innermost = ctBridgeFrames.size - 1
+    ctBridgeBoundThreads.append(me)
+    ctBridgeBoundSerials.append(ctBridgeFrames[innermost].serial)
+    innermost
+}
+
+// The position in ctBridgeCalls of the calling thread's call in frame `top`, made if it has none.
+fun ctBridgeCallSlot(top: int): int {
+    val me = ctBridgeThreadId()
+    val serial = ctBridgeFrames[top].serial
+    var index = 0
+    while (index < ctBridgeCalls.size) {
+        if (ctBridgeCalls[index].serial == serial && ctBridgeCalls[index].owner == me) return index
+        index = index + 1
+    }
+    val first: array<BootstrapEvalValue> = []
+    val staging: array<array<BootstrapEvalValue>> = [first]
+    ctBridgeCalls.append(CtBridgeCall(serial, me, staging, []))
+    ctBridgeCalls.size - 1
+}
 
 // Boxes a compiler-owned value in the active frame. Entry trampolines use it
 // to pass a cursor or syntax handle into native code.
@@ -163,9 +299,10 @@ fun ctBridgeStage(value: BootstrapEvalValue): int {
     val top = ctBridgeTopIndex()
     var count = -1
     if (top >= 0) {
-        val level = ctBridgeFrames[top].staging.size - 1
-        ctBridgeFrames[top].staging[level].append(value)
-        count = ctBridgeFrames[top].staging[level].size
+        val slot = ctBridgeCallSlot(top)
+        val level = ctBridgeCalls[slot].staging.size - 1
+        ctBridgeCalls[slot].staging[level].append(value)
+        count = ctBridgeCalls[slot].staging[level].size
     }
     count
 }
@@ -174,21 +311,26 @@ fun ctBridgeStage(value: BootstrapEvalValue): int {
 fun ctBridgeClearStaging(): void {
     val top = ctBridgeTopIndex()
     if (top >= 0) {
-        ctBridgeFrames[top].staging.truncate(1)
-        ctBridgeFrames[top].staging[0].truncate(0)
+        val slot = ctBridgeCallSlot(top)
+        ctBridgeCalls[slot].staging.truncate(1)
+        ctBridgeCalls[slot].staging[0].truncate(0)
     }
     return
 }
 
 fun ctBridgeArgumentCount(): int {
     val top = ctBridgeTopIndex()
-    if (top >= 0) ctBridgeFrames[top].staging[0].size else 0
+    if (top >= 0) {
+        val slot = ctBridgeCallSlot(top)
+        ctBridgeCalls[slot].staging[0].size
+    } else 0
 }
 
-fun ctBridgeArgumentAt(index: int): BootstrapEvalValue =
-    if (index >= 0 && index < ctBridgeArgumentCount()) {
-    ctBridgeFrames[ctBridgeTopIndex()].staging[0][index]
-} else bootstrapEvalInvalid()
+fun ctBridgeArgumentAt(index: int): BootstrapEvalValue {
+    if (index < 0 || index >= ctBridgeArgumentCount()) return bootstrapEvalInvalid()
+    val slot = ctBridgeCallSlot(ctBridgeTopIndex())
+    ctBridgeCalls[slot].staging[0][index]
+}
 
 // Reads one argument of the synthetic call being dispatched (the
 // `bridge.value` case of the evaluator).
@@ -197,9 +339,9 @@ fun ctBridgeArgument(expression: BootstrapExpression): BootstrapEvalValue =
 
 fun ctBridgeResult(): BootstrapEvalValue {
     val top = ctBridgeTopIndex()
-    if (top >= 0 && ctBridgeFrames[top].results.size > 0) {
-        ctBridgeFrames[top].results[0]
-    } else bootstrapEvalInvalid()
+    if (top < 0) return bootstrapEvalInvalid()
+    val slot = ctBridgeCallSlot(top)
+    if (ctBridgeCalls[slot].results.size > 0) ctBridgeCalls[slot].results[0] else bootstrapEvalInvalid()
 }
 
 // Native callers can stage an invalid handle/function without first running
@@ -229,14 +371,16 @@ fun ctBridgeDispatch(name: string): int {
     var status = 2
     if (top >= 0) {
         if (name == CT_BRIDGE_EXPLICIT_PANIC) {
-            if (ctBridgeArgumentCount() != 1 || ctBridgeFrames[top].staging.size != 1) return 1
+            val slot = ctBridgeCallSlot(top)
+            if (ctBridgeArgumentCount() != 1 || ctBridgeCalls[slot].staging.size != 1) return 1
             val message = ctBridgeArgumentAt(0)
             if (message.kind != "string") return 1
             ctBridgeFrames[top].explicitPanic = message.text
             ctBridgeClearStaging()
             return 0
         }
-        ctBridgeFrames[top].results.truncate(0)
+        val callSlot = ctBridgeCallSlot(top)
+        ctBridgeCalls[callSlot].results.truncate(0)
         val begin = ctBridgeFrames[top].begin
         val end = ctBridgeFrames[top].end
         var evaluator = ctBridgeFrames[top].evaluator
@@ -244,7 +388,7 @@ fun ctBridgeDispatch(name: string): int {
         val diagnosticsBefore = evaluator.diagnostics.size
         val children: array<BootstrapExpression> = []
         val count = ctBridgeArgumentCount()
-        var valid = name != "" && ctBridgeFrames[top].staging.size == 1
+        var valid = name != "" && ctBridgeCalls[ctBridgeCallSlot(top)].staging.size == 1
         var index = 0
         while (index < count) {
             if (ctBridgeUnreportedInvalid(ctBridgeArgumentAt(index), evaluator.errors)) {
@@ -261,16 +405,16 @@ fun ctBridgeDispatch(name: string): int {
             ctBridgeDeclarationBlock(evaluator, begin, end)
         } else {
             // The slice does not say which declaration made the call: with network granted, the scopes' own effects
-            // pass (bootstrapCompileBridgeScope; the static analysis has denied everything else).
-            val previousScope = bootstrapCompileBridgeScope
-            bootstrapCompileBridgeScope = bootstrapCompileEffectHas(evaluator.allowedCompileEffects, 64)
+            // pass (the evaluator's bridgeScope; the static analysis has denied everything else).
+            val previousScope = evaluator.bridgeScope
+            evaluator.bridgeScope = bootstrapCompileEffectHas(evaluator.allowedCompileEffects, 64)
             // A private or aliased extern has a canonical module name in the
             // slice. Dispatch by its declared builtin name, as evaluateCall does.
             val performed = bootstrapEvaluateIntrinsicCall(
                 evaluator, call, bootstrapEvalExternBuiltinName(evaluator, name),
                 bootstrapEvalInvalid()
             )
-            bootstrapCompileBridgeScope = previousScope
+            evaluator.bridgeScope = previousScope
             performed
         }
         // As the interpreter's call site: an invalid result is a failure,
@@ -283,7 +427,8 @@ fun ctBridgeDispatch(name: string): int {
         status = if (evaluator.errors > errorsBefore) 1 else 0
         ctBridgeFrames[top].evaluator = evaluator
         ctBridgeClearStaging()
-        ctBridgeFrames[top].results.append(bootstrapEvalUnwrapBorrow(result))
+        val resultSlot = ctBridgeCallSlot(top)
+        ctBridgeCalls[resultSlot].results.append(bootstrapEvalUnwrapBorrow(result))
     }
     ctBridgeInvocationCount = ctBridgeInvocationCount + 1
     status
@@ -365,94 +510,105 @@ trusted fun ctBridgeOwnedText(value: string): string {
 // without an active frame).
 
 @export("abla_ct_bridge_arg_integer")
-fun ctBridgeArgInteger(value: i64): i64 = ctBridgeStage(bootstrapEvalInteger(value))
+fun ctBridgeArgInteger(value: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeStage(bootstrapEvalInteger(value)))
 
 @export("abla_ct_bridge_arg_boolean")
-fun ctBridgeArgBoolean(value: i64): i64 =
-    ctBridgeStage(bootstrapEvalBoolean(value != 0))
+fun ctBridgeArgBoolean(value: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeStage(bootstrapEvalBoolean(value != 0)))
 
 @export("abla_ct_bridge_arg_string")
-fun ctBridgeArgString(value: string): i64 =
-    ctBridgeStage(bootstrapEvalString(ctBridgeOwnedText(value)))
+fun ctBridgeArgString(value: string): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeStage(bootstrapEvalString(ctBridgeOwnedText(value))))
 
 @export("abla_ct_bridge_arg_path")
-fun ctBridgeArgPath(value: string): i64 = ctBridgeStage(bootstrapEvalObject(
+fun ctBridgeArgPath(value: string): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeStage(bootstrapEvalObject(
     "Path", ["text"], [bootstrapEvalString(ctBridgeOwnedText(value))]
-))
+)))
 
 @export("abla_ct_bridge_arg_handle")
-fun ctBridgeArgHandle(handle: i64): i64 = ctBridgeStage(ctBridgeUnbox(handle))
+fun ctBridgeArgHandle(handle: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeStage(ctBridgeUnbox(handle)))
 
 // A function value by its native code address (see ctBridgeRegisterFunction).
 @export("abla_ct_bridge_arg_function")
 fun ctBridgeArgFunction(address: i64): i64 {
+    val held = ctBridgeLock()
     val name = ctBridgeFunctionName(address)
-    ctBridgeStage(
+    ctBridgeUnlock(held, ctBridgeStage(
         if (name != "") bootstrapEvalFunction(name) else bootstrapEvalInvalid()
-    )
+    ))
 }
 
 // A function value by its declaration name, for generated trampolines that
 // know it statically.
 @export("abla_ct_bridge_arg_function_name")
-fun ctBridgeArgFunctionName(name: string): i64 =
-    ctBridgeStage(bootstrapEvalFunction(ctBridgeOwnedText(name)))
+fun ctBridgeArgFunctionName(name: string): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeStage(bootstrapEvalFunction(ctBridgeOwnedText(name))))
 
 // Opens an array argument: later arguments are its elements until the end.
 @export("abla_ct_bridge_arg_array_begin")
 fun ctBridgeArgArrayBegin(): i64 {
+    val held = ctBridgeLock()
     val top = ctBridgeTopIndex()
     var depth = -1
     if (top >= 0) {
         val elements: array<BootstrapEvalValue> = []
         ctBridgeStage(bootstrapEvalArray(elements))
-        ctBridgeFrames[top].staging.append(elements)
-        depth = ctBridgeFrames[top].staging.size
+        val slot = ctBridgeCallSlot(top)
+        ctBridgeCalls[slot].staging.append(elements)
+        depth = ctBridgeCalls[slot].staging.size
     }
-    depth
+    ctBridgeUnlock(held, depth)
 }
 
 @export("abla_ct_bridge_arg_array_end")
 fun ctBridgeArgArrayEnd(): i64 {
+    val held = ctBridgeLock()
     val top = ctBridgeTopIndex()
     var count = -1
-    if (top >= 0 && ctBridgeFrames[top].staging.size > 1) {
-        val level = ctBridgeFrames[top].staging.size - 1
-        count = ctBridgeFrames[top].staging[level].size
-        ctBridgeFrames[top].staging.truncate(level)
+    val slot = if (top >= 0) ctBridgeCallSlot(top) else -1
+    if (top >= 0 && ctBridgeCalls[slot].staging.size > 1) {
+        val level = ctBridgeCalls[slot].staging.size - 1
+        count = ctBridgeCalls[slot].staging[level].size
+        ctBridgeCalls[slot].staging.truncate(level)
     }
-    count
+    ctBridgeUnlock(held, count)
 }
 
 // Performs the intrinsic named `name` (the extern's declared name) on the
 // staged arguments.
 @export("abla_ct_bridge_invoke")
-fun ctBridgeInvoke(name: string): i64 =
-    ctBridgeDispatch(ctBridgeOwnedText(name))
+fun ctBridgeInvoke(name: string): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeDispatch(ctBridgeOwnedText(name)))
 
 // The result: an integer, a boolean (0/1) or a box handle by kind.
 @export("abla_ct_bridge_result_scalar")
-fun ctBridgeResultScalar(): i64 = ctBridgeScalar(ctBridgeResult())
+fun ctBridgeResultScalar(): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeScalar(ctBridgeResult()))
 
 // A string's byte count or an array's element count.
 @export("abla_ct_bridge_result_size")
-fun ctBridgeResultSize(): i64 = ctBridgeSize(ctBridgeResult())
+fun ctBridgeResultSize(): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeSize(ctBridgeResult()))
 
 // A string result's bytes, valid until the next invocation.
 @export("abla_ct_bridge_result_address")
-fun ctBridgeResultAddress(): i64 = ctBridgeTextAddress(ctBridgeResult())
+fun ctBridgeResultAddress(): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeTextAddress(ctBridgeResult()))
 
 @export("abla_ct_bridge_result_element_scalar")
-fun ctBridgeResultElementScalar(index: i64): i64 =
-    ctBridgeScalar(ctBridgeResultElement(index))
+fun ctBridgeResultElementScalar(index: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeScalar(ctBridgeResultElement(index)))
 
 @export("abla_ct_bridge_result_element_size")
-fun ctBridgeResultElementSize(index: i64): i64 =
-    ctBridgeSize(ctBridgeResultElement(index))
+fun ctBridgeResultElementSize(index: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeSize(ctBridgeResultElement(index)))
 
 @export("abla_ct_bridge_result_element_address")
-fun ctBridgeResultElementAddress(index: i64): i64 =
-    ctBridgeTextAddress(ctBridgeResultElement(index))
+fun ctBridgeResultElementAddress(index: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeTextAddress(ctBridgeResultElement(index)))
 
 // Native entries (subparser handlers, extension finalizers, transforms) are
 // zero-argument functions the compiler calls inside a frame that holds their
@@ -478,33 +634,36 @@ fun ctBridgeReturn(value: BootstrapEvalValue): int {
 }
 
 @export("abla_ct_bridge_entry_scalar")
-fun ctBridgeEntryScalar(index: i64): i64 =
-    ctBridgeScalar(ctBridgeEntryArgument(index))
+fun ctBridgeEntryScalar(index: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeScalar(ctBridgeEntryArgument(index)))
 
 @export("abla_ct_bridge_entry_size")
-fun ctBridgeEntrySize(index: i64): i64 = ctBridgeSize(ctBridgeEntryArgument(index))
+fun ctBridgeEntrySize(index: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeSize(ctBridgeEntryArgument(index)))
 
 @export("abla_ct_bridge_entry_address")
-fun ctBridgeEntryAddress(index: i64): i64 =
-    ctBridgeTextAddress(ctBridgeEntryArgument(index))
+fun ctBridgeEntryAddress(index: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeTextAddress(ctBridgeEntryArgument(index)))
 
 @export("abla_ct_bridge_return_void")
-fun ctBridgeReturnVoid(): i64 = ctBridgeReturn(bootstrapEvalVoid())
+fun ctBridgeReturnVoid(): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeReturn(bootstrapEvalVoid()))
 
 @export("abla_ct_bridge_return_integer")
-fun ctBridgeReturnInteger(value: i64): i64 =
-    ctBridgeReturn(bootstrapEvalInteger(value))
+fun ctBridgeReturnInteger(value: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeReturn(bootstrapEvalInteger(value)))
 
 @export("abla_ct_bridge_return_boolean")
-fun ctBridgeReturnBoolean(value: i64): i64 =
-    ctBridgeReturn(bootstrapEvalBoolean(value != 0))
+fun ctBridgeReturnBoolean(value: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeReturn(bootstrapEvalBoolean(value != 0)))
 
 @export("abla_ct_bridge_return_string")
-fun ctBridgeReturnString(value: string): i64 =
-    ctBridgeReturn(bootstrapEvalString(ctBridgeOwnedText(value)))
+fun ctBridgeReturnString(value: string): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeReturn(bootstrapEvalString(ctBridgeOwnedText(value))))
 
 @export("abla_ct_bridge_return_handle")
-fun ctBridgeReturnHandle(handle: i64): i64 = ctBridgeReturn(ctBridgeUnbox(handle))
+fun ctBridgeReturnHandle(handle: i64): i64 = ctBridgeUnlock(ctBridgeLock(),
+    ctBridgeReturn(ctBridgeUnbox(handle)))
 
 // Stub generation: the native replacements of compiler API declarations.
 
