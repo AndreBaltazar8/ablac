@@ -11,8 +11,9 @@
 # vendored package and a checkout linked in get none, nor does any module after a front end that stopped at an error.
 # The tests expect: in a strict or strict-warning module, the tested imports of a module whose own names carry an alias
 # prefix keep their place when used only for a bare name it passes on through unaliased `export import`s, or for a
-# template's `$name`. Not tested: the limit to strict and strict-warning modules, the flat `--visibility-report` rule, and
-# following the other modules after skipping the importing file.
+# template's `$name`; in a flat module checked only for `--visibility-report` they don't (it counts the imported module's own
+# names as words), and when a loop passes the importing file back the search skips that file and goes on to the modules
+# after it (scope/ and follow/).
 # `ablac fix-imports --prune` removes the warned imports, leaves the entry's, keeps the abla/compiler import a
 # #compilerGrant uses, refuses a build that fails before every use is known, reaches the project's other directories
 # from a test file's root, and the pruned programs still build.
@@ -374,6 +375,24 @@ printed without program 'retarget result 7'
 exits loopback program 42 --warn-unused-imports
 [[ $(grep '^warning\[W_UNUSED_IMPORT\]' "$work/loopback-program.log") == 'warning[W_UNUSED_IMPORT]: a.ab: nothing `import "./b.ab"` declares is used here' ]] ||
     fail "loopback: not the one warning for a.ab's unused import" "$work/loopback-program.log"
+# The same loop, but b.ab also passes c.ab on, and a.ab's only use of its import of b.ab is a name c.ab declares: the search
+# skips a.ab itself and goes on to c.ab, so the import is used and the test expects no warning.
+exits follow program 42 --warn-unused-imports
+! grep -q W_UNUSED_IMPORT "$work/follow-program.log" || fail "follow: a warning for an import used through the module a loop passes on" "$work/follow-program.log"
+# Which modules count the names an import passes on and a template's `$name`: the strict ones, and `--strict-imports=warn`'s.
+# scope/'s files each use `limit`: viapass.ab only through facade.ab's `export import`, viatext.ab only as "$limit", viaown.ab
+# as a bare word of the module it imports; prefixes.ab's alias of facade.ab gives their names a prefix. Strict, and built flat
+# with warnings, the test expects no warning. A flat module checked only because of `--visibility-report` counts the imported
+# module's own names as words: the test expects viaown.ab to keep its import and viapass.ab and viatext.ab to be warned.
+# (Their programs all exit 42.)
+exits scope program 42 --warn-unused-imports
+! grep -q W_UNUSED_IMPORT "$work/scope-program.log" || fail "scope: a warning in a strict module" "$work/scope-program.log"
+exits scope warned 42 --warn-unused-imports --strict-imports=warn
+! grep -q W_UNUSED_IMPORT "$work/scope-warned.log" || fail "scope: a warning in a strict-warning module" "$work/scope-warned.log"
+exits scope flat 42 --warn-unused-imports --flat-imports --visibility-report "$work/scope-report.tsv"
+[[ $(grep '^warning\[W_UNUSED_IMPORT\]' "$work/scope-flat.log") == 'warning[W_UNUSED_IMPORT]: viapass.ab: nothing `import "./facade.ab"` declares is used here
+warning[W_UNUSED_IMPORT]: viatext.ab: nothing `import "./inner.ab"` declares is used here' ]] ||
+    fail "scope: a flat module's warnings aren't viapass.ab's and viatext.ab's alone" "$work/scope-flat.log"
 
 # The prune.
 (cd "$work" && "$compiler" fix-imports main.ab --prune) > "$work/prune.log" 2>&1 || fail "prune failed" "$work/prune.log"
