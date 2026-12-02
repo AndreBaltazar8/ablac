@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# A file with thousands of parse errors is answered in seconds. The parser searched everything it had reported so far for the nesting
+# error at each new error, so the time grew with the square of the errors: 8000 lines of `val = 1` took 11 s, a 40 KB mutant of a test
+# file a minute (tools/source-fuzz). The compiler is given 20 s for 16000 such lines (about 4 s now; about 45 s before).
+set -euo pipefail
+
+compiler=${1:-build/ablac.bin}
+project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+output_directory="$project_root/build/parse-error-flood"
+mkdir -p "$output_directory"
+source_file="$output_directory/flood.ab"
+{ for ((i = 0; i < 16000; i++)); do echo 'val = 1'; done; echo 'fun main: int = 0'; } > "$source_file"
+set +e
+timeout -k 5 20 "$compiler" build "$source_file" -o "$output_directory/flood" > "$output_directory/out.txt" 2>&1
+status=$?
+set -e
+[[ $status -ne 124 && $status -ne 137 ]] || { echo "parse error flood: no answer in 20 s"; exit 1; }
+[[ $status -eq 1 ]] || { echo "parse error flood: exit $status, expected 1"; tail -3 "$output_directory/out.txt"; exit 1; }
+errors=$(grep -c '^error\[E_PARSE_' "$output_directory/out.txt" || true)
+((errors >= 16000)) || { echo "parse error flood: $errors parse errors reported, expected at least 16000"; exit 1; }
+echo "parse error flood: $errors parse errors in time"
