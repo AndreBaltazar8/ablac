@@ -28,4 +28,20 @@ for tier in interp jit; do
         fail "the program's subparser handler ran after the graph was refused ($tier)"
     fi
 done
-echo "staged after refusal: a refused graph runs no handler of the program's own; the control's handler runs"
+# A `#compiler.transform` is the program's own compile-time code too: transform-control.ab (no bad import) runs it, and it fails; transform.ab
+# (the same, with the bad import) reports only the import.
+status=0
+"$compiler" --emit-llvm tests/cases/staged-refusal/transform-control.ab > "$out/transform-control.ll" 2> "$out/transform-control.err" || status=$?
+(( status != 0 )) || fail "the transform control built"
+grep -q 'error\[E_COMPILER_TRANSFORM_ANNOTATION\]' "$out/transform-control.err" || { cat "$out/transform-control.err" >&2; fail "the control's transform did not run and fail"; }
+for tier in interp jit; do
+    status=0
+    ABLA_COMPILE_EVAL=$tier "$compiler" --emit-llvm tests/cases/staged-refusal/transform.ab > "$out/transform-$tier.ll" 2> "$out/transform-$tier.err" || status=$?
+    (( status != 0 )) || fail "the refused transform build ($tier) built"
+    grep -q 'error\[E_IMPORT_NOT_FOUND\]' "$out/transform-$tier.err" || { cat "$out/transform-$tier.err" >&2; fail "the import error is missing ($tier)"; }
+    if grep -q 'E_COMPILER_TRANSFORM_ANNOTATION' "$out/transform-$tier.err"; then
+        cat "$out/transform-$tier.err" >&2
+        fail "the program's transform ran after the graph was refused ($tier)"
+    fi
+done
+echo "staged after refusal: a refused graph runs no handler or transform of the program's own; the controls' run"

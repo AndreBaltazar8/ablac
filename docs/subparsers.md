@@ -550,6 +550,19 @@ fingerprints and revalidates journaled files before reuse. The native object
 cache stores bounded dual content identities and treats malformed or changed
 records as misses.
 
+## A build the module graph has refused
+
+When the module graph already carries an error (an import that does not resolve, an alias, a strict-import or a package-plan error), the
+build runs none of the program's own compile-time code: its subparsers stay unexpanded (as in the editor, which never runs them), no
+`#compiler.transform` runs and no module is generated. Only the standard library's subparsers, which are part of the compiler's trusted
+base, are expanded, and what is reported is what was found without running code. The parses of such a build are neither reused nor
+kept, so a later build of the same modules, with the import fixed, expands them. Two limits:
+
+- A raw-boundary handler (a subparser declared with a raw boundary) runs while the imports are collected, before the graph's errors are
+  known; a refused build has already run it.
+- A strict-import finding that is settled only after a module is parsed does not stop that module's own compile-time code, because the
+  build is not yet refused when the module is parsed.
+
 ## Bootstrap API direction
 
 The public `abla/compiler/parser` module exposes `ParserCursor` and
