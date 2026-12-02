@@ -404,6 +404,8 @@ test-serial: ablac
 	tools/test-formatter.sh $(COMPILER)
 	tools/test-generic-close.sh $(COMPILER)
 	tools/test-lowered-names.sh $(COMPILER)
+	tools/test-written-full-names.sh $(COMPILER)
+	tools/test-generated-full-names.sh $(COMPILER)
 	tools/test-trusted-warning-position.sh $(COMPILER)
 	tools/test-compile-time-diagnostics.sh $(COMPILER)
 	PARITY_SET=probes PARITY_MODES="interp auto" PARITY_OUTPUT=$(BUILD_DIR)/compile-time-parity-probes tools/test-compile-time-parity.sh $(COMPILER)
