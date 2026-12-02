@@ -22,8 +22,13 @@ responses=$(
     } | "$compiler" analyze --stdio
 )
 
-printf '%s\n' "$responses" | node -e '
-const lines = require("node:fs").readFileSync(0, "utf8").trim().split("\n").map(JSON.parse);
+# The replies go to a file, not to a pipe: node aborted now and then (*** buffer overflow detected ***, exit 134) reading them from a pipe
+# while the suite ran its tests side by side.
+replies=$(mktemp)
+trap 'rm -f "$replies"' EXIT
+printf '%s\n' "$responses" > "$replies"
+node -e '
+const lines = require("node:fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse);
 if (lines.length !== 5) throw new Error(`expected 5 responses, got ${lines.length}`);
 if (lines[1].error) throw new Error(`a document of 2 MB was refused: ${lines[1].error.message}`);
 const document = lines[2].result.documents.find((d) => d.uri === "file:///tmp/abla-analysis-large.ab");
@@ -32,5 +37,5 @@ const bad = lines[3].error;
 if (bad?.code !== "parse_error" || !/^invalid JSON request: ./.test(bad.message)) {
   throw new Error(`a request that does not parse is not answered with its reason: ${JSON.stringify(lines[3])}`);
 }
-'
+' "$replies"
 echo "analysis large request: ok"

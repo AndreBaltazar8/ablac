@@ -22,8 +22,13 @@ responses=$(
         "$compiler" analyze --stdio
 )
 
-printf '%s\n' "$responses" | node -e '
-const lines = require("node:fs").readFileSync(0, "utf8").trim().split("\n").map(JSON.parse);
+# The replies go to a file, not to a pipe: node aborted now and then (*** buffer overflow detected ***, exit 134) reading them from a pipe
+# while the suite ran its tests side by side.
+replies=$(mktemp)
+trap 'rm -f "$replies"' EXIT
+printf '%s\n' "$responses" > "$replies"
+node -e '
+const lines = require("node:fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse);
 if (lines.length !== 7) throw new Error(`expected 7 responses, got ${lines.length}`);
 if (lines[2].error?.code !== "stale_document") throw new Error("an older version of an open document was accepted");
 if (lines[4].error) throw new Error(`a closed document opened again was refused: ${lines[4].error.code}`);
@@ -31,5 +36,5 @@ const document = lines[5].result.documents.find((d) => d.uri === "file:///tmp/ab
 if (document?.version !== 1 || document.text !== "fun main: int = 2\n") {
   throw new Error("the document opened again is not the analysed one");
 }
-'
+' "$replies"
 echo "analysis reopen: ok"
