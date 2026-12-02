@@ -41,6 +41,8 @@ check invalid-discarded-lambda 6 "E_PARSE_DISCARDED_LAMBDA" 'help: to run the st
 check invalid-cast-type 1 "E_PARSE_CAST_TYPE"
 check invalid-loop-label 1 "E_PARSE_LOOP_LABEL"
 check invalid-private-target 1 "E_PARSE_PRIVATE_TARGET"
+# A global val or var with no value is one parse error each; it was three errors of the back end with no position.
+check invalid-global-without-value 3 "E_PARSE_MISSING_INITIALIZER" "write \`val first = value\`"
 
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
