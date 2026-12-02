@@ -1,0 +1,99 @@
+// When the compiler runs under an address-space limit (ulimit -v; the launcher sets one from ABLA_MAX_MEMORY_MB) and LLVM, in
+// C++, cannot get memory, operator new throws std::bad_alloc: nothing catches it, so the process ends with "terminate called after
+// throwing an instance of 'std::bad_alloc'" and an abort. A new-handler (std::set_new_handler) runs first: it says what ran out
+// and which settings change it, and ends the process with status 1. LLVM's own allocations (llvm::safe_malloc) report through
+// llvm::install_bad_alloc_error_handler instead ("LLVM ERROR: out of memory", then an abort): the same text goes to it.
+import "ct_native.ab"
+import "abla/unsafe/memory"
+import "abla/unsafe/native"
+import "abla/unsafe/native/function-address"
+import "abla/unsafe/memory/raw"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/platform/host"
+import "abla/bits"
+
+// The text the handler writes, made when it is installed (the handler allocates nothing: memory is what failed).
+var bootstrapAddressSpaceMessage: string = ""
+
+/** The new-handler. */
+trusted fun bootstrapAddressSpaceExhausted(): void {
+    linuxSyscall3(1, 2, ablaUnsafeStringAddress(bootstrapAddressSpaceMessage), bootstrapAddressSpaceMessage.size)
+    linuxSyscall1(231, 1)
+    return
+}
+
+/** LLVM's own handler for an allocation it cannot make (llvm::install_bad_alloc_error_handler: (user data, reason, crash diagnostics)). */
+trusted fun bootstrapLlvmAllocationFailed(userData: int, reason: int, diagnostics: int): void {
+    bootstrapAddressSpaceExhausted()
+    return
+}
+
+/** The soft address-space limit (RLIMIT_AS) in bytes, -1 for none or when it cannot be read. */
+trusted fun bootstrapAddressSpaceLimit(): int {
+    val limits = nativeByteBuffer(16)
+    limits.storeI64(0, -1)
+    limits.storeI64(8, -1)
+    val status = linuxSyscall2(97, 9, nativePointerAddress(limits.address))
+    var soft = -1
+    if (status == 0) soft = limits.loadI64(0)
+    limits.close()
+    soft
+}
+
+/** The CPUs this process may run on (sched_getaffinity), at least 1. */
+trusted fun bootstrapAddressSpaceCpus(): int {
+    val mask = nativeByteBuffer(128)
+    var index = 0
+    while (index < 128) {
+        mask.store(index, 0)
+        index = index + 1
+    }
+    val written = linuxSyscall3(204, 0, 128, nativePointerAddress(mask.address))
+    var cpus = 0
+    if (written > 0) {
+        index = 0
+        while (index < written && index < 128) {
+            var bits = mask.load(index)
+            while (bits != 0) {
+                cpus = cpus + bitAnd(bits, 1)
+                bits = bitShiftRightUnsigned(bits, 1)
+            }
+            index = index + 1
+        }
+    }
+    mask.close()
+    if (cpus < 1) 1 else cpus
+}
+
+/** The decimal value of the environment variable `name`, else `fallback`. */
+fun bootstrapAddressSpaceCount(name: string, fallback: int): int {
+    val configured = linuxEnvironment(name)
+    if (!configured.found || configured.value == "" || configured.value.size > 9) return fallback
+    var value = 0
+    for (byte in configured.value) {
+        if (byte < 48 || byte > 57) return fallback
+        value = value * 10 + byte - 48
+    }
+    if (value < 1) fallback else value
+}
+
+/** Installs the handler on a Linux host whose address space is limited and whose C++ runtime is in the process (the statically
+ *  linked compiler has none: its own stubs end the process). */
+trusted fun bootstrapInstallAddressSpaceHandler(): void {
+    if (ablaHostIsMacOS() || linuxHostIsWindows()) return
+    val limit = bootstrapAddressSpaceLimit()
+    if (limit <= 0) return
+    val setter = ctNativeProcessSymbol("_ZSt15set_new_handlerPFvvE")
+    val llvmSetter = ctNativeProcessSymbol("_ZN4llvm31install_bad_alloc_error_handlerEPFvPvPKcbES0_")
+    if (setter == 0 && llvmSetter == 0) return
+    val cpus = bootstrapAddressSpaceCpus()
+    val nativeJobs = bootstrapAddressSpaceCount("ABLA_NATIVE_JOBS", if (cpus > 32) 32 else cpus)
+    val codegenJobs = bootstrapAddressSpaceCount("ABLA_CODEGEN_JOBS", cpus)
+    bootstrapAddressSpaceMessage = "error: the compiler ran out of address space: a C++ allocation (LLVM) failed under the process limit " +
+        "of ${limit / 1048576} MiB (ulimit -v; ABLA_MAX_MEMORY_MB for ablac). It runs ${nativeJobs} native jobs (ABLA_NATIVE_JOBS) and " +
+        "${codegenJobs} code generation jobs (ABLA_CODEGEN_JOBS) on ${cpus} CPUs: raise ABLA_MAX_MEMORY_MB or lower the job counts.\n"
+    if (setter != 0) ablaUnsafeCallVoidI64(setter, nativeFunctionAddress(bootstrapAddressSpaceExhausted))
+    if (llvmSetter != 0) ablaUnsafeCallVoidI64(llvmSetter, nativeFunctionAddress(bootstrapLlvmAllocationFailed))
+    return
+}
