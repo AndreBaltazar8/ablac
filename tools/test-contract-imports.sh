@@ -216,3 +216,24 @@ for name in contract-only full-first contract-first api-full-elsewhere api-full-
     [[ $status -eq 42 ]] || { echo "contract transitive $name: $status != 42"; exit 1; }
 done
 printf '%s\n' 'contract transitive: class reached through another module passed'
+
+# A module imported for its contract by one module and in full by another has its own imports checked the same in either order
+# (duplicate alias, duplicate target, alias against a declaration, unqualified ambiguity): the build is refused, and the import errors
+# are the same ones, each once, whichever module the program imports first (tests/cases/import-edge-upgrade: server.ab is the module).
+upgrade="$project_root/tests/cases/import-edge-upgrade"
+import_errors() { grep -o 'error\[E_IMPORT_[A-Z_]*\]' "$1" | sort | uniq -c | sed 's/^ *//'; }
+for name in dup-alias dup-target collision ambiguous ambiguous-later; do
+    for order in contract-first full-first; do
+        if "$compiler" build "$upgrade/$name/$order.ab" -o "$output/upgrade-$name-$order" --fast --no-cache \
+            > "$output/upgrade-$name-$order.err" 2>&1; then
+            echo "import edge upgrade: $name/$order unexpectedly compiled"; exit 1
+        fi
+    done
+    [[ -n $(import_errors "$output/upgrade-$name-full-first.err") ]] || { echo "import edge upgrade: $name reports no import error"; exit 1; }
+    [[ $(import_errors "$output/upgrade-$name-contract-first.err") == "$(import_errors "$output/upgrade-$name-full-first.err")" ]] || {
+        echo "import edge upgrade: $name differs by order:"
+        diff <(import_errors "$output/upgrade-$name-contract-first.err") <(import_errors "$output/upgrade-$name-full-first.err") || true
+        exit 1
+    }
+done
+printf '%s\n' 'import edge upgrade: the same import errors in either order'

@@ -5420,13 +5420,17 @@ class BootstrapModuleGraphIndex(
     // The modules loaded with their implementations (the rest, only their
     // contract), and those of them loaded for their contract first.
     val fullModules: Map<string, int>,
-    val upgradedModules: Map<string, int>,
     // Explicit contract imports retain every root signature, in either order.
     val contractRoots: Map<string, int>,
     // The contract edges a contract module got to a class its direct imports only
     // reach through other modules ("importer\ntarget"), which its own full load
     // makes redundant.
     val transitiveEdges: Map<string, int>,
+    // What recording a contract module's edges reported (the diagnostics, and how many errors), by that module ("owner"), so that
+    // loading it in full can take them back: its edges are all recorded again then, and checked again.
+    val contractErrorOwners: array<string>,
+    val contractErrorTexts: array<string>,
+    val contractErrorCounts: array<int>,
     var entryPath: string = "",
     // Whose compile-time authority this graph carries: the entry module that owns it, or "-" for a graph that has none (a runtime-only graph); "" until
     // it is recorded, once, before any module loads (setCompileAuthority).
@@ -5441,7 +5445,7 @@ class BootstrapModuleGraphIndex(
 fun bootstrapModuleGraphIndex(): BootstrapModuleGraphIndex {
     bootstrapEvalNewGraph()
     return BootstrapModuleGraphIndex(Map(), [], [], [], Map(), Map(), 0, "", [], Map(), Map(), Map(),
-        Map(), Map(), Map())
+        Map(), Map(), [], [], [])
 }
 
 fun bootstrapMayUseRawProvider(source: string): bool {
@@ -5696,16 +5700,6 @@ class BootstrapModuleGraph(
         var ownEdge = this.index.firstAlias[slot]
         while (ownEdge >= 0) {
             val found = this.aliases[ownEdge]
-            // A module loaded for its contract before its implementations
-            // recorded this edge then: the edge now is the implementation's.
-            if (found.target == target && found.contractOnly &&
-                this.index.upgradedModules.has(importer.path)) {
-                this.aliases[ownEdge] = BootstrapModuleAlias(
-                    importer.path, target, edge.alias, edge.contractOnly,
-                    edge.begin, edge.end, edge.exported, edge.source
-                )
-                return
-            }
             if (edge.alias != "" && found.alias == edge.alias) duplicateAlias = true
             if (found.target == target) duplicateTarget = true
             ownEdge = this.index.aliasNext[ownEdge]
@@ -5890,6 +5884,14 @@ class BootstrapModuleGraph(
         found
     }
 
+    /** Notes what recording a contract edge of `owner` reported since `errorsBefore` and `diagnosticsBefore`, to take it back if the module loads in full. */
+    fun noteContractEdgeErrors(owner: string, errorsBefore: int, diagnosticsBefore: int): void {
+        if (this.errors == errorsBefore) return
+        this.index.contractErrorOwners.append(owner)
+        this.index.contractErrorTexts.append(this.diagnostics.slice(diagnosticsBefore, this.diagnostics.size))
+        this.index.contractErrorCounts.append(this.errors - errorsBefore)
+    }
+
     fun loadContract(modulePath: string, typesOnly: bool = false): string {
         if (this.state.syntaxOnly && bootstrapAnalysisBudgetExpired()) return ""
         val identity = bootstrapNormalizeModulePath(modulePath)
@@ -5925,7 +5927,10 @@ class BootstrapModuleGraph(
                             edge.begin,
                             edge.end
                         )
+                        val errorsBefore = this.errors
+                        val diagnosticsBefore = this.diagnostics.size
                         this.recordImportEdge(snapshot, contractEdge, exposed)
+                        this.noteContractEdgeErrors(identity, errorsBefore, diagnosticsBefore)
                         this.loadContract(imported, !edge.contractOnly)
                     } else if (edge.alias == "") {
                         // The shape mentions a class the direct import only reaches
@@ -5938,9 +5943,12 @@ class BootstrapModuleGraph(
                                 this.importsDirectly(snapshot, declarer)) continue
                             recordedDeclarers.add(declarer)
                             this.index.transitiveEdges.set("${snapshot.path}\n$declarer", 1)
+                            val errorsBefore = this.errors
+                            val diagnosticsBefore = this.diagnostics.size
                             this.recordImportEdge(snapshot, BootstrapImportEdge(
                                 declarer, false, "", true, edge.begin, edge.end
                             ), declarer)
+                            this.noteContractEdgeErrors(identity, errorsBefore, diagnosticsBefore)
                             this.loadContract(declarer, !edge.contractOnly)
                         }
                     }
@@ -6107,22 +6115,34 @@ class BootstrapModuleGraph(
 
     /** A module loaded for its contract now loads in full, at its new place. */
     fun dropContractLoad(identity: string): void {
-        this.index.upgradedModules.set(identity, 1)
-        // The contract edges it got to classes behind other modules are redundant
-        // now: its own imports load those in full. Each becomes an unreachable
-        // placeholder (a contract edge that stayed would make a second, contract
-        // copy of a module the program also loads in full).
+        // Every edge it got for its contract goes: its full load records all of its edges again, in order, and
+        // checks each (duplicate alias, duplicate target, declaration collision, ambiguity), as if it had been loaded in full first. The
+        // ones it got to classes behind other modules were redundant anyway: its own imports load those in full. Each becomes an
+        // unreachable placeholder (a contract edge that stayed would make a second, contract copy of a module the program also loads
+        // in full), and what recording it reported is taken back (the full load reports it again, where it still applies).
         val slot = this.index.importers.get(identity)
         var edge = if (slot != null) this.index.firstAlias[slot] else -1
         while (edge >= 0) {
             val found = this.aliases[edge]
-            if (found.contractOnly &&
-                this.index.transitiveEdges.get("$identity\n${found.target}") != null) {
+            if (found.contractOnly && found.target != "") {
                 this.aliases[edge] = BootstrapModuleAlias(
                     "", "", "<dropped>", true, found.begin, found.end
                 )
             }
             edge = this.index.aliasNext[edge]
+        }
+        var reported = 0
+        while (reported < this.index.contractErrorOwners.size) {
+            if (this.index.contractErrorOwners[reported] == identity && this.index.contractErrorCounts[reported] > 0) {
+                val text = this.index.contractErrorTexts[reported]
+                val at = this.diagnostics.indexOf(text)
+                if (at >= 0) {
+                    this.diagnostics = this.diagnostics.slice(0, at) + this.diagnostics.slice(at + text.size, this.diagnostics.size)
+                    this.errors = this.errors - this.index.contractErrorCounts[reported]
+                }
+                this.index.contractErrorCounts[reported] = 0
+            }
+            reported = reported + 1
         }
         var index = 0
         while (index < this.orderedSnapshots.size) {
