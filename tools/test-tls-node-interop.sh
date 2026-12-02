@@ -56,6 +56,28 @@ listening() {
         sleep 0.1
     done
 }
+# connectable PORT: succeeds once a connection to [::1]:PORT is accepted (a probe that is closed at once; node counts it as no handshake), tries for 10 s.
+connectable() {
+    local wait_for
+    for ((wait_for = 0; wait_for < 100; wait_for++)); do
+        if (exec 3<> "/dev/tcp/::1/$1") 2> /dev/null; then
+            # node logs the closed probe as one "alert" line; wait for it, so that the alerts counted for the case start after it
+            for ((wait_for = 0; wait_for < 20; wait_for++)); do
+                (( $(grep -c '^alert ' "$out/server.log" || true) >= 1 )) && break
+                sleep 0.1
+            done
+            probe_alerts=$(grep -c '^alert ' "$out/server.log" || true)
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+# keep_logs NAME: the server's log of the case that failed, kept next to the rest in $out.
+keep_logs() {
+    cp "$out/server.log" "$out/failed-$1.log" 2> /dev/null || true
+    echo "tls-node interop: server log of the failed case: $out/failed-$1.log" >&2
+}
 stop_server() {
     kill "$server_pid" 2> /dev/null || true
     wait "$server_pid" 2> /dev/null || true
@@ -74,6 +96,7 @@ start_serve() {   # MODE CERT KEY [more]
     [[ -n $port ]] || { echo "tls-node interop: our server did not start: $(head -3 "$out/serve.log")" >&2; exit 1; }
 }
 runs=0
+probe_alerts=0
 # Part 1: our client against a node server.
 for kind in ed25519 p256 p384 rsa; do
     for suite in TLS_AES_128_GCM_SHA256:4865 TLS_AES_256_GCM_SHA384:4866 TLS_CHACHA20_POLY1305_SHA256:4867; do
@@ -81,12 +104,21 @@ for kind in ed25519 p256 p384 rsa; do
         [[ $kind == ed25519 ]] && groups="$groups secp384r1 X25519MLKEM768"
         for group in $groups; do
             start_node_server "$out/$kind.pem" "$out/$kind.key" "${suite%:*}" "$group"
-            result=$("$root/tools/run-limited.sh" "$out/interop" "$port" "$out/$kind.pem" "${suite#*:}" "$out/$([[ $kind == p256 ]] && echo rsa || echo p256).pem") || {
-                echo "tls-node interop ($kind ${suite%:*} $group): $result" >&2; head -5 "$out/server.log" >&2; exit 1; }
-            [[ $result == 'tls-pure interop ok'* ]] || { echo "tls-node interop ($kind ${suite%:*} $group): $result" >&2; exit 1; }
+            case_name="$kind-${suite%:*}-$group"
+            # The server said it is listening; make sure the port takes connections before the client starts, and give a client that still could not connect
+            # (nothing was sent: no handshake began, node saw nothing) two more tries, noted in $out/retries.log.
+            connectable "$port" || { echo "tls-node interop ($case_name): port $port does not accept connections: $(head -3 "$out/server.log")" >&2; keep_logs "$case_name"; exit 1; }
+            for attempt in 1 2 3; do
+                result=$("$root/tools/run-limited.sh" "$out/interop" "$port" "$out/$kind.pem" "${suite#*:}" "$out/$([[ $kind == p256 ]] && echo rsa || echo p256).pem") && status=0 || status=$?
+                [[ $result == *'tcp_connect'* ]] || break
+                echo "$case_name: attempt $attempt: $result" >> "$out/retries.log"
+                sleep 0.5
+            done
+            ((status == 0)) || { echo "tls-node interop ($case_name): $result" >&2; head -5 "$out/server.log" >&2; keep_logs "$case_name"; exit 1; }
+            [[ $result == 'tls-pure interop ok'* ]] || { echo "tls-node interop ($case_name): $result" >&2; keep_logs "$case_name"; exit 1; }
             # node sees an alert for each refusal: the wrong host name, the unrelated trust anchor and the expired certificate
-            for _ in $(seq 600); do (( $(grep -c '^alert ' "$out/server.log" || true) >= 3 )) && break; sleep 0.1; done
-            (( $(grep -c '^alert ' "$out/server.log" || true) >= 3 )) || { echo "tls-node interop ($kind ${suite%:*} $group): node saw fewer than 3 alerts:" >&2; cat "$out/server.log" >&2; exit 1; }
+            for _ in $(seq 600); do (( $(grep -c '^alert ' "$out/server.log" || true) >= probe_alerts + 3 )) && break; sleep 0.1; done
+            (( $(grep -c '^alert ' "$out/server.log" || true) >= probe_alerts + 3 )) || { echo "tls-node interop ($case_name): node saw fewer than 3 alerts:" >&2; cat "$out/server.log" >&2; keep_logs "$case_name"; exit 1; }
             stop_server
             runs=$((runs + 1))
         done
@@ -135,4 +167,5 @@ for kind in p256 rsa; do
     done
     stop_server
 done
+[[ ! -s $out/retries.log ]] || { echo "tls-node interop: connects that needed a retry:" >&2; cat "$out/retries.log" >&2; }
 echo "tls-node interop ok ($runs handshakes)"
