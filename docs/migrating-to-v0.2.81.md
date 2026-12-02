@@ -25,7 +25,9 @@ v0.2.80 was never published. If you are coming from v0.2.79, you need
 | A truncated DNS reply is asked again over TCP; the async resolver fails it | a lookup over TCP, or `dns answer truncated` from `DnsAsyncResolver` | [12](#12-a-truncated-dns-reply) |
 | Compile-time authority comes from the entry's nearest `abla.toml`, also for a relative entry outside the working directory, and an invalid manifest stops the build | `compile.effect-denied:` where a grant was taken from another manifest, or `E_PACKAGE_MANIFEST` | [13](#13-compile-time-authority-from-the-entrys-manifest) |
 | `package update` refuses a dependency whose modules import outside it, as the build already did | `E_PACKAGE_IMPORT_OUTSIDE` from `package update` | [14](#14-package-update-refuses-imports-out-of-a-dependency) |
-
+| A prepared package copy is used only when the lock has its row and the copy's markers are the row's; `serve` and `--emit-llvm` install the locked packages first | a build that used a copy with no lock row stops at the import; an edited copy is installed again | [15](#15-a-prepared-package-copy-is-read-only-as-the-lock-describes-it) |
+| A build whose imports are already refused runs none of the program's own compile-time code | only the import errors, without what a subparser handler or `#compiler.transform` reported after them | [16](#16-a-refused-build-runs-none-of-the-programs-compile-time-code) |
+| Regions find more calls that keep a value made in the region | `region.call-retention:`, `region.receiver-retention:` or `region.parameter-retention:` for code that built before | [17](#17-regions-find-more-calls-that-keep-a-value) |
 ## Descriptor numbers need trusted code
 
 From v0.2.81, 56 standard-library classes and functions that wrap or take an
@@ -259,6 +261,14 @@ could also take the working directory's manifest. Such a build is now
 A manifest that does not follow the grammar used to read as one with no list.
 It now stops the build with `E_PACKAGE_MANIFEST`.
 
+Each module graph keeps its own grants: a graph built later in the same
+process (live reload, `serve`, a nested build) no longer carries what an
+earlier one recorded, such as `time.unlimited`. A file of the project's
+tree that only code belonging to no package imports (an unlocked copy, a
+file outside the tree) belongs to no package either, and its compile-time
+code runs without the project's grants
+([compile-time.md](compile-time.md#capabilities-files-environment-processes-network)).
+
 ## 14. `package update` refuses imports out of a dependency
 
 From v0.2.80 a build refuses a dependency whose modules import a file outside
@@ -267,3 +277,86 @@ it too, with the same `E_PACKAGE_IMPORT_OUTSIDE` naming the import, before it
 writes a lock. It reads the dependency's modules exactly as the build does: an
 absolute path is normalized before it is judged, and a link is judged by where
 it really leads.
+
+## 15. A prepared package copy is read only as the lock describes it
+
+A build used the prepared copy under `.abla/packages/<package>` when the
+`abla.lock` beside it had no row for the package, and otherwise compared
+only the copy's revision with the lock. It now uses a copy only when the lock
+has the package's row and the copy's revision, digest and source are the
+row's ([packages.md](packages.md)). A copy with no lock row is not the
+package: the build stops at its import. Run `ablac package update --project .`
+to lock the package, or remove the stale copy.
+
+`serve` and `--emit-llvm` now install the locked packages first, with the
+same hash check that `build`, `run` and `test` already ran, so a copy whose
+files were edited after it was prepared is prepared again from the lock.
+Change a dependency in its own repository and lock the new revision,
+not in its prepared copy.
+
+A cached build is used as it was built. After a lock row is removed, a
+program built before can still run from the cache; `ablac run` with an empty
+`--cache-dir` builds it again under the new rules.
+
+## 16. A refused build runs none of the program's compile-time code
+
+When the module graph already has an error (an import that does not resolve,
+an alias, a strict-import or a package-plan error), the build no longer
+expands the program's own subparsers, runs its `#compiler.transform`
+handlers or generates modules: only the standard library's subparsers are
+expanded. Such a build now reports only what was found without running
+code, where a handler's or a transform's own error came after the import
+error before ([subparsers.md](subparsers.md#a-build-the-module-graph-has-refused)).
+
+Fix the import error first; the handler's errors, if any, come in the next
+build. A handler declared with a raw boundary still runs while the imports
+are collected, before the graph's errors are known.
+
+## 17. Regions find more calls that keep a value
+
+A call inside a `region { }` that keeps a value the region made, past the
+region's end, is refused, because the value is freed when the region ends
+([regions.md](regions.md)). The check now sees calls that keep a value
+through:
+
+- a module value (`val g = Keeper(...)`, also without its type), a field,
+  array or map element of one at any depth, a local made from one, and a loop
+  over a global array;
+- a parameter of an interface or function type: every method of that name
+  that keeps its argument counts;
+- a function value held in a module value, a global array, a field of a
+  global object, or an element of a parameter that holds functions;
+- a standard-library extension that keeps its argument, such as
+  `ByteBuffer.appendText` on a field, a global or a parameter, and the JSON
+  encoders' `add` and `put`, called directly or from a method or function of
+  the program's own.
+
+```abla error
+interface Sink { fun push(w: string): void }
+
+class Store(var items: string) : Sink {
+    fun push(w: string): void {
+        this.items = this.items + w
+        return
+    }
+}
+
+fun viaSink(s: Sink, w: string): void {
+    s.push(w)
+    return
+}
+
+fun main {
+    val s = Store("")
+    val n = region {
+        viaSink(s, "a" + "b")
+        0
+    }
+}
+// error: region.parameter-retention:viaSink#0
+```
+
+**Fix:** make the call outside the region, pass a value made outside it, or
+return the region's result and store it after the region. A call of a
+function value held in a global that is given no value of the region's (no
+argument, or only numbers and booleans) is still allowed.
