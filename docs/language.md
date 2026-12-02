@@ -3745,7 +3745,9 @@ A kernel, and every function it calls, may use:
   elements is outside the buffer, or whose stride is below 8 (a negative one
   too), loads as zeros and stores nothing, and in a kernel a literal stride
   below 8 is refused when the program is built (`kernel.tile-stride:stride`),
-  for the CPU backend too. A tile is opaque: only the loads, the fills and the
+  for the CPU backend too. A negated literal counts as the int it gives:
+  `-0xfffffffffffffffc` is 4 and `-9223372036854775808` the minimum int, both
+  refused. A tile is opaque: only the loads, the fills and the
   products make one, and only the products and `storeTile` read its elements.
   Its `storage` field is the CPU backend's, whose elements no code can read
   (`name.private`), and no code makes a tile from an array
@@ -3781,7 +3783,7 @@ what and where:
 | `kernel.signature:<detail>` | a kernel that returns a value, or that the program does not lower |
 | `kernel.launch-bounds:<name>` | an `@launchBounds` on a function that is not a `@kernel`, or with an argument that is not a literal in range |
 | `kernel.name:<name>` | a `@kernel` entry whose name starts with `abla_` |
-| `kernel.tile-stride:stride` | a tile load or store whose stride is a literal below 8, or a negated literal: its rows would overlap |
+| `kernel.tile-stride:stride` | a tile load or store whose stride is a literal, or a negated one, below 8 as an int: its rows would overlap |
 | `kernel.toolchain:cuda` | `opt` or `llc` failed to build the PTX |
 
 A kernel's name is its PTX symbol, and names starting with `abla_` are the compiler's own (its helpers' symbols are

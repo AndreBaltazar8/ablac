@@ -111,15 +111,21 @@ for backend in cpu ptx msl; do
     done
 done
 # A tile's rows are at least 8 elements apart: each of the four tile accesses with a literal stride below 8, a negative
-# one too, is kernel.tile-stride for the CPU backend, CUDA and Metal (tileEdges checks that a computed one loads zeros
-# and stores nothing).
+# one too, and the negated literals -9223372036854775808 (the minimum int, which negates to itself) and
+# -0xfffffffffffffffc (4) are kernel.tile-stride for the CPU backend, CUDA and Metal, and a stride of 8 is not
+# (tileEdges checks that a computed one loads zeros and stores nothing).
 for backend in cpu ptx msl; do
     name=refused-tile-stride-$backend
     status=0
     "$compiler" build "$cases/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
     [[ $status != 0 ]] || fail "$name built"
-    [[ $(grep -c "error\[E_SEMANTIC\]: kernel\.tile-stride:stride:" "$out/$name.log") == 4 ]] ||
-        fail "$name: not four kernel.tile-stride refusals: $(head -3 "$out/$name.log")"
+    [[ $(grep -c "error\[E_SEMANTIC\]: kernel\.tile-stride:stride:" "$out/$name.log") == 6 ]] ||
+        fail "$name: not six kernel.tile-stride refusals: $(grep error "$out/$name.log" | head -8)"
+    for kernel in narrowMinimum narrowWrapped; do
+        grep -q "error\[E_SEMANTIC\]: kernel\.tile-stride:stride:.*$kernel" "$out/$name.log" ||
+            fail "$name: $kernel's stride is not refused: $(grep error "$out/$name.log" | head -8)"
+    done
+    ! grep -q "wideEnough" "$out/$name.log" || fail "$name: a stride of 8 is refused: $(grep wideEnough "$out/$name.log")"
 done
 
 # Decimal f64 literals keep their value in the PTX (literal-ptx.ab), on any host: the lowering once read every one as 0.
@@ -402,4 +408,4 @@ elif command -v clang++ > /dev/null 2>&1; then
     msl="$msl and the CPU-thread runner agrees (its barrier needs every thread): $(grep -E '^msl-run( \(GPU\))?: ' "$out/msl-run.out" | tr '\n' ' ')"
     [[ -n $gpu ]] || msl="$msl(the subgroup kernels skipped: no GPU results)"
 fi
-echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; the tile GEMMs match an FP64 product on the CPU, a tile's elements are opaque and a literal tile stride below 8 is refused; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; MSL on Linux: $msl; CUDA: $cuda"
+echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; the tile GEMMs match an FP64 product on the CPU, a tile's elements are opaque and a literal tile stride below 8 (as the int it is) is refused; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; MSL on Linux: $msl; CUDA: $cuda"

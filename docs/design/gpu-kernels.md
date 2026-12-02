@@ -290,8 +290,9 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    rows 8 to 15 of A are zero) or for f32 with eight shuffle pairs and fused
    multiply-adds. Loads come from device or shared memory, row-major with a
    stride or transposed, each checked as a whole tile (outside, or rows less
-   than 8 elements apart: zeros, a store does nothing; a literal stride below 8
-   is refused, `kernel.tile-stride`). On the CPU the one-thread subgroup holds
+   than 8 elements apart: zeros, a store does nothing; a literal stride below 8,
+   a negated literal taken as the int it wraps to, is refused,
+   `kernel.tile-stride`). On the CPU the one-thread subgroup holds
    each whole tile in an `array<f32>` and computes it in f64, so the CPU path
    is implemented, not refused. The array is a private field of a private
    storage class, so a tile stays opaque on the CPU as on the GPUs: no code
