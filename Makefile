@@ -573,6 +573,7 @@ test-serial: ablac
 	tools/test-module-incremental-state.sh $(COMPILER)
 	tools/test-package-owners-unowned.sh $(COMPILER)
 	tools/test-grants-graph-state.sh $(COMPILER)
+	tools/test-import-preview-contents.sh $(COMPILER)
 	tools/test-native-symbol-graph.sh $(COMPILER)
 	tools/test-for-range.sh $(COMPILER)
 	tools/test-for-constant-array.sh $(COMPILER)

@@ -1,0 +1,55 @@
+import "../../../src/module.ab"
+import "abla/sys/linux/fs"
+import "abla/text"
+
+// The raw import preview and the module graph read one version of each imported file (IMPORT-PASS-CHANGE). The preview that finds
+// which subparsers a file's imports register used to read the imported files itself, so a file changed between the preview and the
+// graph's own read of it gave a program whose raw sites came from one version and whose provider was the other. Here the provider
+// registers `pick`, the user's `$pick { }` site is previewed (rawSnapshot), the provider is rewritten to register another name, and
+// the provider is acquired: the snapshot must be the version the preview used.
+fun registers(name: string): string =
+    "import \"abla/compiler/parser\"\n" +
+    "compile fun pickParse(cursor: ParserCursor): SyntaxExpression {\n" +
+    "    parserRawExpect(cursor, \"{\")\n" +
+    "    val word = parserRawTakeUntil(cursor, \"}\")\n" +
+    "    parserRawExpect(cursor, \"}\")\n" +
+    "    syntaxString(word)\n" +
+    "}\n" +
+    "compile fun pickBoundary(cursor: ParserCursor): SyntaxExpression {\n" +
+    "    parserRawExpect(cursor, \"{\")\n" +
+    "    parserRawTakeUntil(cursor, \"}\")\n" +
+    "    parserRawExpect(cursor, \"}\")\n" +
+    "    syntaxNull()\n" +
+    "}\n" +
+    "#compilerRegisterSubparser(\"$name\", pickParse, pickBoundary)\n"
+
+fun main: int {
+    val directory = Path("build/import-preview-contents")
+    val provider = directory.child("provider.ab")
+    val user = directory.child("user.ab")
+    directory.createDirectories()
+    provider.writeTextAtomic(registers("pick"))
+    user.writeTextAtomic("import \"provider.ab\"\nval picked = \$pick { alpha }\nfun main: int = 0\n")
+
+    val state = bootstrapModuleState()
+    state.beginBuild()
+    val modules: array<BootstrapModule> = []
+    val order: array<BootstrapModuleSnapshot> = []
+    val graph = BootstrapModuleGraph(modules, 0, state, order, [], "", [], bootstrapModuleGraphIndex())
+    val userPath = bootstrapUnusedImportAbsolute(user.text)
+    val providerPath = bootstrapUnusedImportAbsolute(provider.text)
+    val acquired = state.acquire(userPath)
+    val previewed = graph.rawSnapshot(acquired)
+    val sawRegistration = previewed.rawSites.size > 0
+
+    // The provider changes after the preview, before the graph reads it.
+    provider.writeTextAtomic(registers("pickTwo"))
+    val snapshot = state.acquire(providerPath)
+    val providerHasPick = snapshot.source.contains("\"pick\"")
+
+    user.remove()
+    provider.remove()
+    directory.remove()
+    // The preview found the site through a registration, so the provider the graph has must be the one that registers it.
+    if (!sawRegistration) 3 else if (!providerHasPick) 2 else 42
+}
