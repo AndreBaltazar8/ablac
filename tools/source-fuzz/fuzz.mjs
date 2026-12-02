@@ -4,7 +4,7 @@
 // error line, or an error line with no source position. Usage:
 //   node tools/source-fuzz/fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS] [GIGABYTES]
 // Each finding's source is kept in OUTDIR/<kind>-<n>.ab with the seed and the mutation in OUTDIR/findings.txt; `node ... COMPILER SEED 1 OUTDIR`
-// repeats one run: mutant N of seed S is made from the stream of S and N alone.
+// repeats one run: mutant N of seed S is made from the stream of S and N alone (FUZZ_FIRST=N, COUNT 1).
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -21,6 +21,8 @@ function stream(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Ma
 const sources = [];
 (function walk(dir) { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith(".ab")) { const s = fs.statSync(p).size; if (s > 0 && s < 20000) sources.push(p); } } })(path.join(root, "tests/cases"));
 sources.sort();
+// (A file added to tests/cases moves every later pick of the same seed: FUZZ_SKIP=<regex> leaves files out to repeat an older run.)
+if (process.env.FUZZ_SKIP) { const skip = new RegExp(process.env.FUZZ_SKIP); for (let i = sources.length - 1; i >= 0; i--) if (skip.test(sources[i])) sources.splice(i, 1); }
 
 const tokenRe = /[A-Za-z_][A-Za-z0-9_]*|[0-9][0-9_.xXa-fA-F]*|"(?:[^"\\\n]|\\.)*"|\s+|[^\sA-Za-z0-9_"]/g;
 const pool = ["(", ")", "[", "]", "{", "}", "<", ">", ",", ".", ":", ";", "=", "==", "=>", "->", "?", "!", "&&", "||", "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "\"", "'", "`", "$", "${", "@", "#", "fun", "val", "var", "class", "if", "else", "while", "for", "in", "return", "import", "private", "trusted", "by", "lazy", "atomic", "match", "when", "null", "true", "false", "this", "is", "as", "\\", "\n", "/*", "*/", "//", "0", "-1", "9223372036854775807", "9223372036854775808", "1e999", "0x", "\"\"\"", "ä", "\u0000"];
@@ -59,11 +61,12 @@ const limit = (command, args) => ["prlimit", [`--as=${gigabytes * 1073741824}`, 
 const findings = []; const seen = new Set(); const tally = { runs: 0, ok: 0, refused: 0 };
 const noteFinding = (kind, key, detail, file, source, labels, index) => {
   tally[kind] = (tally[kind] ?? 0) + 1; if (seen.has(kind + ":" + key)) return; seen.add(kind + ":" + key);
-  const n = findings.length; const out = path.join(outDir, `${kind}-${n}.ab`); fs.writeFileSync(out, source, "latin1");
+  const n = findings.length; const out = path.join(outDir, `${kind}-${n}.ab`); fs.writeFileSync(out, source);
   const line = `${kind} seed ${seed} index ${index} file ${path.relative(root, file)} mutations ${labels.join(",")} size ${source.length}: ${detail}\n  kept ${out}`;
   findings.push(line); fs.appendFileSync(path.join(outDir, "findings.txt"), line + "\n");
 };
-for (let index = 0; index < count; index++) {
+const first = Number(process.env.FUZZ_FIRST ?? 0);
+for (let index = first; index < first + count; index++) {
   const rand = stream((seed * 1000003 + index) | 0);
   const file = sources[Math.floor(rand() * sources.length)];
   const labels = []; const source = mutate(rand, fs.readFileSync(file, "utf8"), labels);
