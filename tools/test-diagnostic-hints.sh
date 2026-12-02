@@ -43,6 +43,8 @@ check invalid-loop-label 1 "E_PARSE_LOOP_LABEL"
 check invalid-private-target 1 "E_PARSE_PRIVATE_TARGET"
 # A global val or var with no value is one parse error each; it was three errors of the back end with no position.
 check invalid-global-without-value 3 "E_PARSE_MISSING_INITIALIZER" "write \`val first = value\`"
+# An import with a mistake in it is an import provider expression that does not parse: the error names the import (it had no place).
+check invalid-import-provider 1 "E_IMPORT_PROVIDER_PARSE" "source[import]:"
 
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
