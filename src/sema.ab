@@ -7161,17 +7161,49 @@ fun bootstrapRegionClearAliases(): void {
     return
 }
 
-/** A block's child `declared` (a local) holds what `this` leads to: from here to the end of the block it is a place of `this`. */
-fun bootstrapRegionNoteLocal(declared: BootstrapExpression, owner: string, summary: BootstrapRegionCallSummary): void {
+/** Appends to `out` each value `expression` assigns to the local `name` (`name = value`), however deep. */
+fun bootstrapRegionAssignedValues(expression: BootstrapExpression, name: string, var out: array<BootstrapExpression>): void {
+    if (expression.kind == "assign" && expression.children.size == 1 && expression.text == name) out.append(expression.children[0])
+    for (child in expression.children) bootstrapRegionAssignedValues(child, name, out)
+    return
+}
+
+/** Whether a variable declared as `declared` may be reassigned: a `var` whose first value is not a plain number, text or boolean. */
+fun bootstrapRegionMayBeRebound(declared: BootstrapExpression): bool =
+    declared.kind == "local.var" && declared.children.size > 0 && !bootstrapRegionScalarLiteral(declared.children[0]) &&
+        declared.children[0].kind != "string"
+
+/** A block's child `block.children[at]` (a local) holds what `this` leads to: from here to the end of the block it is a place of
+ *  `this`. A `var` that is assigned a place of `this` anywhere after counts as one from its declaration: a loop runs the use that
+ *  comes before the assignment again after it. */
+fun bootstrapRegionNoteLocal(block: BootstrapExpression, at: int, owner: string, summary: BootstrapRegionCallSummary): void {
+    val declared = block.children[at]
     if (declared.children.size == 0 || bootstrapRegionRootIsThis(declared.text)) return
     val init = declared.children[0]
+    var held = "-"
     if (bootstrapRegionRootIsThis(bootstrapPlaceRootName(init))) {
-        bootstrapRegionAliasNames.append(declared.text)
-        bootstrapRegionAliasTypes.append(bootstrapRegionThisPlaceType(init, owner, summary))
+        held = bootstrapRegionThisPlaceType(init, owner, summary)
     } else if (bootstrapRegionIsChoice(init) && bootstrapRegionMentionsThis(init)) {
         // picked from places of `this` by a condition: one of them, whichever
+        held = ""
+    }
+    if (bootstrapRegionMayBeRebound(declared)) {
+        val assigned: array<BootstrapExpression> = []
+        var later = at + 1
+        while (later < block.children.size) {
+            bootstrapRegionAssignedValues(block.children[later], declared.text, assigned)
+            later = later + 1
+        }
+        for (value in assigned) {
+            var type = "-"
+            if (bootstrapRegionRootIsThis(bootstrapPlaceRootName(value))) type = bootstrapRegionThisPlaceType(value, owner, summary)
+            else if (bootstrapRegionIsChoice(value) && bootstrapRegionMentionsThis(value)) type = ""
+            if (type != "-") held = if (held == "-" || held == type) type else ""
+        }
+    }
+    if (held != "-") {
         bootstrapRegionAliasNames.append(declared.text)
-        bootstrapRegionAliasTypes.append("")
+        bootstrapRegionAliasTypes.append(held)
     }
     return
 }
@@ -7245,7 +7277,7 @@ fun bootstrapRegionCallsFunctionFieldWalk(
         val loopVariable = isFor && child == 1 && bootstrapRegionNoteLoopVariable(expression, owner, summary)
         found = bootstrapRegionCallsFunctionFieldWalk(declared, owner, summary)
         if (loopVariable) bootstrapRegionEndAliases(aliasMark)
-        if (isBlock && (declared.kind == "local.val" || declared.kind == "local.var")) bootstrapRegionNoteLocal(declared, owner, summary)
+        if (isBlock && (declared.kind == "local.val" || declared.kind == "local.var")) bootstrapRegionNoteLocal(expression, child, owner, summary)
         child = child + 1
     }
     if (isBlock) bootstrapRegionEndAliases(aliasMark)
@@ -7344,7 +7376,7 @@ fun bootstrapRegionExpressionRetainsReceiverWalk(
         val loopVariable = isFor && child == 1 && bootstrapRegionNoteLoopVariable(expression, owner, summary)
         retaining = bootstrapRegionExpressionRetainsReceiverWalk(declared, owner, declarations, summary)
         if (loopVariable) bootstrapRegionEndAliases(aliasMark)
-        if (isBlock && (declared.kind == "local.val" || declared.kind == "local.var")) bootstrapRegionNoteLocal(declared, owner, summary)
+        if (isBlock && (declared.kind == "local.val" || declared.kind == "local.var")) bootstrapRegionNoteLocal(expression, child, owner, summary)
         child = child + 1
     }
     if (isBlock) bootstrapRegionEndAliases(aliasMark)
@@ -7421,7 +7453,7 @@ fun bootstrapRegionExtensionRetainsReceiverWalk(
         val loopVariable = isFor && child == 1 && bootstrapRegionNoteLoopVariable(expression, owner, summary)
         retaining = bootstrapRegionExtensionRetainsReceiverWalk(declared, owner, declarations, summary)
         if (loopVariable) bootstrapRegionEndAliases(aliasMark)
-        if (isBlock && (declared.kind == "local.val" || declared.kind == "local.var")) bootstrapRegionNoteLocal(declared, owner, summary)
+        if (isBlock && (declared.kind == "local.val" || declared.kind == "local.var")) bootstrapRegionNoteLocal(expression, child, owner, summary)
         child = child + 1
     }
     if (isBlock) bootstrapRegionEndAliases(aliasMark)
@@ -8148,7 +8180,21 @@ fun bootstrapRegionExpressionStoresModuleValue(
             }
         }
         if (isBlock && (found.kind == "local.val" || found.kind == "local.var")) {
-            val held = if (found.children.size > 0) bootstrapRegionModuleAliasOf(found.children[0], values, shadowed, summary) else ""
+            var held = if (found.children.size > 0) bootstrapRegionModuleAliasOf(found.children[0], values, shadowed, summary) else ""
+            // A `var` that is assigned a module value anywhere after counts as that module value from its declaration (a loop runs the
+            // use that comes before the assignment again after it).
+            if (!bootstrapRegionBodyIsLibrary && bootstrapRegionMayBeRebound(found)) {
+                val assigned: array<BootstrapExpression> = []
+                var later = child + 1
+                while (later < expression.children.size) {
+                    bootstrapRegionAssignedValues(expression.children[later], found.text, assigned)
+                    later = later + 1
+                }
+                for (value in assigned) {
+                    val type = bootstrapRegionModuleAliasOf(value, values, shadowed, summary)
+                    if (type != "") held = if (held == "" || held == type) type else "unknown"
+                }
+            }
             if (held != "") {
                 bootstrapRegionModuleAliasNames.append(found.text)
                 bootstrapRegionModuleAliasTypes.append(held)
