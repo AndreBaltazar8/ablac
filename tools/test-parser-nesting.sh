@@ -20,32 +20,45 @@ parens() { printf 'fun g: int = '; rep '(' "$1"; printf 1; rep ')' "$1"; echo; }
 blocks() { printf 'fun h: int {\n'; rep 'if (true) {\n' "$1"; printf '1\n'; rep '}\n' "$1"; printf '0\n}\n'; }
 # The shape of tools/test-nested-block-types.sh: each block a local and an `if` whose branch is the next block, `else aN` after it.
 nested() { printf 'fun %s(x: int): int {\n' "$1"; local l; for ((l = 0; l < $2; l++)); do printf 'val a%s = x + %s\nif (a%s > %s) {\n' "$l" "$l" "$l" "$l"; done; printf 'x\n'; for ((l = $2 - 1; l >= 0; l--)); do printf '} else a%s\n' "$l"; done; printf '}\n'; }
+# A chain of N calls on one value, and a string interpolation nested N deep (each level once made the lexer scan the rest of the source again).
+calls() { printf 'class C() { fun a(): C = this }\nfun k: int {\n    val c = C()\n    c'; rep '.a()' "$1"; printf '\n    return 0\n}\n'; }
+interpolations() { printf 'fun s: int {\n    val v = '; rep '"${' "$1"; printf 1; rep '}"' "$1"; printf '\n    return v.size\n}\n'; }
 service() { # service NAME: initialize, analyze, shutdown; the replies are in service.json
     printf '%s\n%s\n%s\n' "{\"schema\":1,\"id\":1,\"method\":\"initialize\",\"params\":{\"workspaceRoots\":[\"$t/$1\"],\"clientName\":\"t\",\"clientVersion\":\"1\",\"analysisMode\":\"graph-v2\"}}" '{"schema":1,"id":2,"method":"analyze","params":{}}' '{"schema":1,"id":3,"method":"shutdown","params":{}}' |
         (cd "$t/$1" && timeout 120 "$compiler" analyze --stdio > service.json 2> service.err) || true
     [ "$(wc -l < "$t/$1/service.json")" = 3 ]
 }
 refused() { # refused NAME: the build says E_PARSE_NESTING, without crashing
-    if (cd "$t/$1" && "$compiler" build --project . -o out --fast --no-cache > build.log 2>&1); then fail "$1: built"; return; fi
+    local status=0; (cd "$t/$1" && timeout -k 5 120 "$compiler" build --project . -o out --fast --no-cache > build.log 2>&1) || status=$?
+    [[ $status != 124 && $status != 137 ]] || { fail "$1: no answer in 120 s"; return; }
+    [[ $status != 0 ]] || { fail "$1: built"; return; }
     grep 'E_PARSE_NESTING' "$t/$1/build.log" > /dev/null || fail "$1: no E_PARSE_NESTING: $(head -c 150 "$t/$1/build.log" | tr '\n' ' ')"
     # The only error: the parser ends the file, and the blocks it was inside do not each report that they did not end.
     errors=$(grep -c '^error\[' "$t/$1/build.log" || true)
     [[ $errors == 1 ]] || fail "$1: $errors errors reported, not the one E_PARSE_NESTING"
 }
 
-# What real code nests, all in one file: 900 parentheses, 800 nested blocks of the shape test-nested-block-types builds and a 2000-link else-if chain, analyzed with no nesting error in one session.
-{ parens 900; nested under 800; chain 2000; echo 'fun main: int = 0'; } | project under
+# What real code nests, all in one file: 900 parentheses, 800 nested blocks of the shape test-nested-block-types builds, a 2000-link else-if chain, a chain of 1000 calls and 300 nested interpolations, analyzed with no nesting error in one session.
+{ parens 900; nested under 800; chain 2000; calls 1000; interpolations 300; echo 'fun main: int = 0'; } | project under
 service under || fail "under: the analysis service did not answer"
 if grep 'E_PARSE_NESTING\|NESTING' "$t/under/service.json" > /dev/null; then fail "under: depths below the limits were refused"; fi
 # Just over each limit (2400 levels, each expression and each block one; 2500 links), one file per construct, and the extreme that used to overflow the stack.
 { parens 2600; echo 'fun main: int = 0'; } | project over-parens
 { nested over 1300; echo 'fun main: int = 0'; } | project over-blocks
 { chain 2600; echo 'fun main: int = 0'; } | project over-chain
+{ calls 2600; echo 'fun main: int = 0'; } | project over-calls
+{ interpolations 1300; echo 'fun main: int = 0'; } | project over-interpolations
+{ interpolations 60000; echo 'fun main: int = 0'; } | project extreme-interpolations
+{ calls 60000; echo 'fun main: int = 0'; } | project extreme-calls
 { parens 100000; echo 'fun main: int = 0'; } | project extreme
 refused over-parens
 refused over-blocks
 refused over-chain
 refused extreme
+refused over-calls
+refused over-interpolations
+refused extreme-interpolations
+refused extreme-calls
 service extreme || fail "extreme: the analysis service did not answer"
 
 [ "$failures" = 0 ] || { printf 'parser nesting: %d failure(s)\n' "$failures" >&2; exit 1; }

@@ -97,6 +97,16 @@ val BOOTSTRAP_TOKEN_AS = 87
 val BOOTSTRAP_TOKEN_AND_AND_EQUAL = 88
 val BOOTSTRAP_TOKEN_OR_OR_EQUAL = 89
 
+// Where the lexer gave up on a string interpolation nested too deeply (BOOTSTRAP_LEX_INTERPOLATION_LIMIT): the parser reports
+// E_PARSE_NESTING at it.
+val BOOTSTRAP_TOKEN_NESTING = 90
+
+// How deep `"${ "${ ... }" }"` is lexed: each level lexes a slice of the source again and finds its end by scanning, so the work grew with
+// the square of the depth (16000 levels, a 48 KB file, took 20 s; 32000 more than a minute). The parser refuses 2400 levels of expressions, and
+// an interpolation is two of them.
+val BOOTSTRAP_LEX_INTERPOLATION_LIMIT = 1200
+var bootstrapLexInterpolationDepth: int = 0
+
 val BOOTSTRAP_TOKEN_NAMES: array<string> = [
     "invalid",
     "end",
@@ -187,7 +197,8 @@ val BOOTSTRAP_TOKEN_NAMES: array<string> = [
     "%=",
     "as",
     "&&=",
-    "||="
+    "||=",
+    "nesting"
 ]
 
 @inline
@@ -771,10 +782,15 @@ fun <Mode> bootstrapLexScan(
                         expressionEnd = bootstrapLexScan<Mode>(
                             source, expressionBegin, tokens, discarded, resumeProvider, true, null
                         )
+                    } else if (bootstrapLexInterpolationDepth >= BOOTSTRAP_LEX_INTERPOLATION_LIMIT) {
+                        if (tokens != null) tokens.append(bootstrapToken(BOOTSTRAP_TOKEN_NESTING, interpolation, expressionBegin))
+                        expressionEnd = source.size
                     } else {
                         expressionEnd = bootstrapFindInterpolationEnd(source, expressionBegin)
                         if (tokens != null) {
+                            bootstrapLexInterpolationDepth = bootstrapLexInterpolationDepth + 1
                             val nested = bootstrapLex(source.slice(expressionBegin, expressionEnd))
+                            bootstrapLexInterpolationDepth = bootstrapLexInterpolationDepth - 1
                             var nestedIndex = 0
                             while (nestedIndex + 1 < nested.size) {
                                 tokens.append(bootstrapToken(
