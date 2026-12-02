@@ -2552,7 +2552,8 @@ fun bootstrapCopyRegionCallSummary(
         bootstrapStringSetCopy(source.declaredMembers),
         source.fieldTypes,
         source.declarations,
-        source.topLevelNames
+        source.topLevelNames,
+        bootstrapStringSetCopy(source.retainingCallees)
     )
 }
 
@@ -6164,7 +6165,10 @@ class BootstrapRegionCallSummary(
     val declaredMembers: BootstrapStringSet,
     val fieldTypes: Map<string, string>,
     val declarations: array<BootstrapDeclaration>,
-    val topLevelNames: BootstrapTopLevelNameIndex
+    val topLevelNames: BootstrapTopLevelNameIndex,
+    // The names (of functions and methods) with a retaining parameter, so that a call is asked about its parameters only when it
+    // has one.
+    val retainingCallees: BootstrapStringSet
 )
 
 // A top-level body's name in the summary: an extension function's is
@@ -6241,7 +6245,7 @@ fun bootstrapRegionParameterIsRetaining(
     summary: BootstrapRegionCallSummary,
     name: string,
     parameter: int
-): bool = summary.retainingParameters.contains(
+): bool = summary.retainingCallees.contains(name) && summary.retainingParameters.contains(
     bootstrapRegionParameterKey(name, parameter)
 )
 
@@ -6255,6 +6259,7 @@ fun bootstrapRegionMarkRetainingParameter(
     if (changed) {
         summary.retainingParameterKeys.append(key)
         summary.retainingParameters.add(key)
+        summary.retainingCallees.add(name)
     }
     changed
 }
@@ -6275,6 +6280,7 @@ fun bootstrapRegionMarkSource(var summary: BootstrapRegionCallSummary, name: str
     if (summary.retainingParameters.contains(key)) return false
     summary.retainingParameterKeys.append(key)
     summary.retainingParameters.add(key)
+    summary.retainingCallees.add(name)
     true
 }
 
@@ -7647,14 +7653,19 @@ fun bootstrapRegionExpressionCallsFunctionParameterIn(
 // The module values (`var`/`val` declarations) by name, with their normalized
 // types: "unknown" for one whose type is left to inference and whose
 // initializer is not a scalar literal.
+/** Whether any module value of the program is a delegated one (`by lazy`): only then is a read of a name looked up for a delegate. */
+var bootstrapRegionAnyDelegate: bool = false
+
 fun bootstrapRegionModuleValues(
     declarations: array<BootstrapDeclaration>
 ): Map<string, string> {
     val values: Map<string, string> = Map()
+    bootstrapRegionAnyDelegate = false
     for (declaration in declarations) {
         // A delegated global (`val names by lazy { … }`): "delegate:<class>", the class whose getValue a read runs.
         if ((declaration.kind == "var" || declaration.kind == "val") &&
             declaration.expression.kind == "delegate.initializer" && declaration.expression.children.size > 0) {
+            bootstrapRegionAnyDelegate = true
             values.set(declaration.name,
                 "delegate:${bootstrapRegionDelegateClass(declarations, declaration.expression.children[0])}")
             continue
@@ -8095,7 +8106,7 @@ fun bootstrapRegionExpressionStoresModuleValue(
     var stores = false
     // A read of a delegated global runs its delegate's getValue on the global delegate: one that keeps something in it (a
     // cache filled on the first read) keeps region memory in it when the read happens in a region (#1139).
-    if (expression.kind == "identifier") {
+    if (bootstrapRegionAnyDelegate && expression.kind == "identifier") {
         val type = bootstrapRegionModuleValueType(expression.text, values, shadowed)
         if (type.startsWith("delegate:")) {
             val owner = type.slice(9, type.size)
@@ -8281,7 +8292,8 @@ fun bootstrapBuildRegionCallSummary(
         bootstrapRegionDeclaredMembers(declarations),
         bootstrapRegionFieldTypes(declarations),
         declarations,
-        topLevelNames
+        topLevelNames,
+        bootstrapStringSet()
     )
     // Whether any class holds a function in a field: only then is a call through one of them looked for.
     bootstrapRegionFieldContexts = Map()
