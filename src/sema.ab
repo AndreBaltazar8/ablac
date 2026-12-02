@@ -6185,11 +6185,9 @@ fun bootstrapRegionAddRetainingReceiver(var summary: BootstrapRegionCallSummary,
     summary.retainingReceivers.add(name)
     // "*.name": some class has a retaining method `name` (or the program has an extension of that name), for a receiver whose
     // class is not known (bootstrapRegionPlaceCallRetains). The library's own extensions promote what they store.
-    if (!name.startsWith("ext:")) {
-        var dot = name.size - 1
-        while (dot > 0 && name[dot] != 46) dot = dot - 1
-        if (dot > 0) summary.retainingReceivers.add("*." + name.slice(dot + 1, name.size))
-    }
+    var dot = name.size - 1
+    while (dot > 0 && name[dot] != 46) dot = dot - 1
+    if (dot > 0) summary.retainingReceivers.add((if (name.startsWith("ext:")) "*e." else "*.") + name.slice(dot + 1, name.size))
     return
 }
 
@@ -6910,7 +6908,8 @@ fun bootstrapRegionExpressionRetainsParameters(
                 summary,
                 receiverType,
                 expression.text
-            ) || (bootstrapRegionTypeIsOpaque(receiverType, summary) &&
+            ) || (!bootstrapRegionBodyIsLibrary && summary.retainingReceivers.contains("ext:$receiverType.${expression.text}")) ||
+                (bootstrapRegionTypeIsOpaque(receiverType, summary) &&
                 bootstrapRegionAnyReceiverRetains(summary, expression.text))) {
                 changed = bootstrapRegionMarkRetainingParameter(
                     summary,
@@ -7027,9 +7026,14 @@ fun bootstrapRegionRootIsThis(name: string): bool {
     false
 }
 
-/** Whether a method `name` of any class retains its receiver (the receiver's class is not known). */
+// Whether the body being looked at is the standard library's (set around the walks of its body): what it stores is promoted, and
+// the function values its runtime holds in globals are its own hooks, so a call of one is no call of an unknown function.
+var bootstrapRegionBodyIsLibrary: bool = false
+
+/** Whether a method `name` of any class retains its receiver (the receiver's class is not known); for a body of the program's own,
+ *  an extension function of the library's counts too (the library's own bodies promote what they store). */
 fun bootstrapRegionAnyReceiverRetains(summary: BootstrapRegionCallSummary, name: string): bool =
-    summary.retainingReceivers.contains("*.$name")
+    summary.retainingReceivers.contains("*.$name") || (!bootstrapRegionBodyIsLibrary && summary.retainingReceivers.contains("*e.$name"))
 
 /** Whether a place of `type` may be an object of any of several classes, or of one this summary cannot see into: its class is
  *  not known, it is an interface (any class that conforms may be there), a function type, or a type with no one declaration
@@ -7054,6 +7058,8 @@ fun bootstrapRegionPlaceCallRetains(
 ): bool {
     val type = bootstrapRegionThisPlaceType(place, owner, summary)
     if (type != "" && bootstrapRegionReceiverCallIsRetaining(summary, type, name)) return true
+    // An extension function of the library's, called from a body of the program's own, keeps what it is given in the place.
+    if (type != "" && !bootstrapRegionBodyIsLibrary && summary.retainingReceivers.contains("ext:$type.$name")) return true
     // (The receiver's own class, the common case, is no unknown.)
     if (type == owner || !bootstrapRegionTypeIsOpaque(type, summary)) return false
     bootstrapRegionAnyReceiverRetains(summary, name)
@@ -7931,9 +7937,6 @@ fun bootstrapRegionModuleValueKeepsElements(type: string): bool {
 // The locals of the body being summarized that hold what a module value leads to (`val a = g`, `for (s in sks)`, a local picked
 // from module values by a condition), with the class of each ("unknown" when not known): a call through one is a call through
 // the module value.
-// Whether the body being looked at is the standard library's (set around the module-store walk): what it stores is promoted, and
-// the function values its runtime holds in globals are its own hooks, so a call of one is no call of an unknown function.
-var bootstrapRegionBodyIsLibrary: bool = false
 /** Notes whether the body of `declaration` is the standard library's (bootstrapRegionBodyIsLibrary); true. */
 fun bootstrapRegionSetLibraryBody(declaration: BootstrapDeclaration): bool {
     bootstrapRegionBodyIsLibrary = bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))
@@ -8086,7 +8089,7 @@ fun bootstrapRegionExpressionStoresModuleValue(
                 // (A place of an interface, function or unknown type may be an object of any class that conforms.)
                 if (bootstrapRegionReceiverCallIsRetaining(
                     summary, type, expression.text
-                ) ||
+                ) || (!bootstrapRegionBodyIsLibrary && summary.retainingReceivers.contains("ext:$type.${expression.text}")) ||
                     (!bootstrapRegionBodyIsLibrary && bootstrapRegionTypeIsOpaque(type, summary) &&
                         bootstrapRegionAnyReceiverRetains(summary, expression.text))) stores = true
             }
@@ -8279,6 +8282,8 @@ fun bootstrapBuildRegionCallSummary(
     val callers = bodies.callers
     val bindings = BootstrapRegionBindings([], [])
     var schedule = bootstrapBodySchedule(declarationOf.size)
+    // Whether each declaration is the library's: 0 not yet asked, 1 yes, 2 no.
+    val libraryOf: array<int> = filledArray(declarations.size, 0)
     var round = true
     while (round) {
         var body = schedule.take()
@@ -8287,6 +8292,11 @@ fun bootstrapBuildRegionCallSummary(
             val bodyName = bootstrapRegionBodyName(declaration)
             val methodIndex = methodOf[body]
             var changed = false
+            if (libraryOf[declarationOf[body]] == 0) {
+                libraryOf[declarationOf[body]] =
+                    if (bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))) 1 else 2
+            }
+            bootstrapRegionBodyIsLibrary = libraryOf[declarationOf[body]] == 1
             if (methodIndex < 0) {
                 // abla/lazy's extensions of its delegates (AblaLazyField.begin, finish) keep nothing of a region's: begin leaves
                 // it before the body runs.
