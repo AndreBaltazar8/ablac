@@ -294,9 +294,11 @@ files were edited after it was prepared is prepared again from the lock.
 Change a dependency in its own repository and lock the new revision,
 not in its prepared copy.
 
-A cached build is used as it was built. After a lock row is removed, a
-program built before can still run from the cache; `ablac run` with an empty
-`--cache-dir` builds it again under the new rules.
+A cached build or run is reused only while the locks at and above the
+program's modules, and each locked package's markers and manifest, are as
+they were when it was built ([packages.md](packages.md)): after a lock row is
+removed, or a dependency's manifest declares other capabilities, the program
+is built again and checked under these rules.
 
 ## 16. A refused build runs none of the program's compile-time code
 
