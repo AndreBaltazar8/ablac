@@ -32,7 +32,7 @@ git -C "$dep" add -A && git -C "$dep" -c user.name=t -c user.email=t@example.inv
 printf 'name = "app"\nversion = "0.1.0"\nentry = "main.ab"\n' > "$app/abla.toml"
 printf 'import "abla/io"\nimport github("owner/dep")\nfun main { println("dep=${depValue()}") }\n' > "$app/main.ab"
 timeout 60 "$compiler" package update --project "$app" > "$test_root/update.log" 2>&1 || fail 'package update failed' "$test_root/update.log"
-(cd "$app" && timeout 120 "$compiler" run main.ab > "$test_root/run.log" 2>&1) || fail 'the app does not run' "$test_root/run.log"
+(cd "$app" && timeout 120 "$compiler" run --cache-dir "$test_root/cache-run" main.ab > "$test_root/run.log" 2>&1) || fail 'the app does not run' "$test_root/run.log"
 grep -q '^dep=7$' "$test_root/run.log" || fail 'the app does not print dep=7' "$test_root/run.log"
 copy=$app/.abla/packages/dep/source/dep.ab
 [[ -f $copy ]] || fail "no prepared copy at $copy"
@@ -62,13 +62,15 @@ kill -TERM -- "-$server" 2>/dev/null || true
 wait "$server" 2>/dev/null || true
 server=""
 
-# No lock row: the prepared copy alone is not the package (the loader looked the name up and took the copy).
+# No lock row: the prepared copy alone is not the package (the loader looked the name up and took the copy). Each `run` has a cache
+# directory of its own: this one would otherwise start the program the first `run` cached, which is the locked package as built then
+# (docs/packages.md), without loading it again.
 mv "$app/abla.lock" "$test_root/abla.lock.saved"
 status=0
-(cd "$app" && timeout 120 "$compiler" run main.ab > "$test_root/nolock.log" 2>&1) || status=$?
+(cd "$app" && timeout 120 "$compiler" run --cache-dir "$test_root/cache-nolock" main.ab > "$test_root/nolock.log" 2>&1) || status=$?
 ! grep -q '^dep=' "$test_root/nolock.log" || fail 'a prepared copy with no lock row was run as the package' "$test_root/nolock.log"
 [[ $status != 0 ]] || fail 'a build with a prepared copy and no lock row succeeded' "$test_root/nolock.log"
 mv "$test_root/abla.lock.saved" "$app/abla.lock"
-(cd "$app" && timeout 120 "$compiler" run main.ab > "$test_root/again.log" 2>&1) || fail 'the app does not run again with its lock' "$test_root/again.log"
+(cd "$app" && timeout 120 "$compiler" run --cache-dir "$test_root/cache-again" main.ab > "$test_root/again.log" 2>&1) || fail 'the app does not run again with its lock' "$test_root/again.log"
 grep -q '^dep=7$' "$test_root/again.log" || fail 'the app does not print dep=7 again' "$test_root/again.log"
 echo "package provider lock: --emit-llvm and serve install the locked packages first, and a prepared copy with no lock row is not read"

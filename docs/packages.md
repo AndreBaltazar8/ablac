@@ -378,7 +378,10 @@ digest and source markers are the lock's (a copy with no lock row, or a stale on
 left behind after the lock moved, is not the package), and otherwise, where `abla.lock`
 locks the package, the checked-in `vendor/<package>` whose revision and digest
 markers match the lock. The first directory whose lock names the package ends
-the search. So a repository that commits `abla.toml`, `abla.lock`, and
+the search. These checks run when a program is built: a cached build of it is
+used as it is, so after a lock row is removed, a program built earlier with that
+row can still run from the cache. Its code is the locked package's, as built
+then; `--no-cache` (for `ablac run`, an empty `--cache-dir`) builds it again and applies the checks. So a repository that commits `abla.toml`, `abla.lock`, and
 `vendor/` builds every program under it offline, with no cache and no prepare
 step, for example from a source archive in a container image:
 
