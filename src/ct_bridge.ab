@@ -83,7 +83,9 @@ var ctBridgeFunctionNames: array<string> = []
 // it, +16 how many times it holds it, +24 the last thread number given.
 trusted fun ctBridgeCells(): int = nativeStaticAllocate(32)
 
-// The calling thread's number: 1 for the first thread that asked, kept in a cell of the thread's own (0 until it asks).
+// The calling thread's number: 1 for the first thread that asked, kept in a cell of the thread's own (0 until it asks). Not the system's thread
+// id: that is given again to a thread that starts after another ended, and a number that stands for a thread for good is what the binding
+// of a thread to a frame (ctBridgeTopIndexFor) needs.
 trusted fun ctBridgeThreadId(): int {
     val cell = nativePointerFromAddress(nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00"))
     var id = ablaUnsafeLoadI64(cell)
@@ -98,6 +100,8 @@ trusted fun ctBridgeThreadId(): int {
 // whose evaluator, frames and tables are not made for two callers at once. It is reentrant, since a call can run native code that
 // calls the bridge again on the same thread; the holder and the count are written only by the thread that holds it. A plain spin: the
 // holder's work is short, and a transaction (`retry`) or a collection would not see the slice's threads at all.
+// A callback that runs under a call must not wait for threads that call the compiler: they would wait for the lock the callback's own
+// call holds, and neither could go on.
 trusted fun ctBridgeLock(): int {
     val me = ctBridgeThreadId()
     val cells = ctBridgeCells()
@@ -105,7 +109,12 @@ trusted fun ctBridgeLock(): int {
         ablaUnsafeStoreI64(nativePointerFromAddress(cells + 16), ablaUnsafeLoadI64(nativePointerFromAddress(cells + 16)) + 1)
         return 0
     }
-    while (ablaUnsafeAtomicCompareExchangeU32(cells, 0, 1) != 0) {}
+    var spins = 0
+    while (ablaUnsafeAtomicCompareExchangeU32(cells, 0, 1) != 0) {
+        // A short wait now and then, so that a holder that needs the CPU gets it.
+        spins = spins + 1
+        if (spins > 64) linuxSleepNanoseconds(20000)
+    }
     ablaUnsafeStoreI64(nativePointerFromAddress(cells + 8), me)
     ablaUnsafeStoreI64(nativePointerFromAddress(cells + 16), 1)
     0
@@ -157,44 +166,30 @@ fun ctBridgeLeave(serial: int): bool {
             if (call.serial != serial) kept.append(call)
         }
         ctBridgeCalls = kept
-        ctBridgeBoundWithout(serial)
     }
     ctBridgeUnlock(held, 0)
     valid
 }
 
-// The frame a thread that entered none is bound to, by thread number: the serial of the innermost frame when it first asked.
+// The frame a thread that entered none is bound to, by thread number: the serial of the innermost frame when it first asked. A binding is
+// kept when its frame leaves (a tombstone: the thread's later calls find no frame, -1, and fail as calls with no active frame), so a thread
+// that outlives its site is never taken for another site's, whose grants may differ. The one case the bridge cannot tell is a thread whose
+// first call comes after its site ended: it binds to whatever frame is innermost then. Two ints a thread stay for the life of the process.
 var ctBridgeBoundThreads: array<int> = []
 var ctBridgeBoundSerials: array<int> = []
-
-fun ctBridgeBoundWithout(serial: int): int {
-    val threads: array<int> = []
-    val serials: array<int> = []
-    var index = 0
-    while (index < ctBridgeBoundThreads.size) {
-        if (ctBridgeBoundSerials[index] != serial) {
-            threads.append(ctBridgeBoundThreads[index])
-            serials.append(ctBridgeBoundSerials[index])
-        }
-        index = index + 1
-    }
-    ctBridgeBoundThreads = threads
-    ctBridgeBoundSerials = serials
-    0
-}
 
 // The frame the calling thread's calls belong to: the innermost one it entered; failing that, the one it is bound to, which is
 // the innermost one when it first called (the site that started it, as far as the bridge can tell); -1 with no frame.
 fun ctBridgeTopIndex(): int {
     val held = ctBridgeLock()
-    val found = ctBridgeTopIndexHeld()
+    val found = ctBridgeTopIndexFor(ctBridgeThreadId())
     ctBridgeUnlock(held, 0)
     found
 }
 
-fun ctBridgeTopIndexHeld(): int {
+// The same for thread number `me`, with the lock held.
+fun ctBridgeTopIndexFor(me: int): int {
     if (ctBridgeFrames.size == 0) return -1
-    val me = ctBridgeThreadId()
     var index = ctBridgeFrames.size - 1
     while (index >= 0) {
         if (ctBridgeFrames[index].owner == me) return index
@@ -212,6 +207,7 @@ fun ctBridgeTopIndexHeld(): int {
             if (ctBridgeFrames[index].serial == bound) return index
             index = index - 1
         }
+        return -1
     }
     val innermost = ctBridgeFrames.size - 1
     ctBridgeBoundThreads.append(me)
@@ -237,6 +233,13 @@ fun ctBridgeCallSlot(top: int): int {
 // Boxes a compiler-owned value in the active frame. Entry trampolines use it
 // to pass a cursor or syntax handle into native code.
 fun ctBridgeBox(value: BootstrapEvalValue): int {
+    val held = ctBridgeLock()
+    val handle = ctBridgeBoxHeld(value)
+    ctBridgeUnlock(held, 0)
+    handle
+}
+
+fun ctBridgeBoxHeld(value: BootstrapEvalValue): int {
     val top = ctBridgeTopIndex()
     var handle = -1
     if (top >= 0) {
@@ -309,12 +312,14 @@ fun ctBridgeStage(value: BootstrapEvalValue): int {
 
 // Drops whatever is staged, closing any open array argument.
 fun ctBridgeClearStaging(): void {
+    val held = ctBridgeLock()
     val top = ctBridgeTopIndex()
     if (top >= 0) {
         val slot = ctBridgeCallSlot(top)
         ctBridgeCalls[slot].staging.truncate(1)
         ctBridgeCalls[slot].staging[0].truncate(0)
     }
+    ctBridgeUnlock(held, 0)
     return
 }
 
@@ -1099,4 +1104,34 @@ fun ctBridgeLoopbackCall(
     } else ctBridgeClearStaging()
     ctBridgeLeave(serial)
     result
+}
+
+// A native call stopped (a time limit, a fault, a trap) and the guard jumped back past the bridge's own code: the lock the call held is
+// let go, whatever its depth, if this thread holds it, and the frames above `serial` (those native code entered below it) go with their
+// calls. The frame `serial` itself is left for ctBridgeLeave. Called by whoever entered the frame, when its call came back stopped.
+trusted fun ctBridgeAbandon(serial: int): int {
+    val me = ctBridgeThreadId()
+    val cells = ctBridgeCells()
+    if (ablaUnsafeLoadI64(nativePointerFromAddress(cells + 8)) == me) {
+        ablaUnsafeStoreI64(nativePointerFromAddress(cells + 16), 0)
+        ablaUnsafeStoreI64(nativePointerFromAddress(cells + 8), 0)
+        ablaUnsafeAtomicCompareExchangeU32(cells, 1, 0)
+    }
+    val held = ctBridgeLock()
+    var index = ctBridgeFrames.size - 1
+    while (index >= 0 && ctBridgeFrames[index].serial != serial) index = index - 1
+    if (index >= 0 && index < ctBridgeFrames.size - 1) {
+        ctBridgeFrames.truncate(index + 1)
+        val kept: array<CtBridgeCall> = []
+        for (call in ctBridgeCalls) {
+            var live = false
+            for (frame in ctBridgeFrames) {
+                if (frame.serial == call.serial) live = true
+            }
+            if (live) kept.append(call)
+        }
+        ctBridgeCalls = kept
+    }
+    ctBridgeUnlock(held, 0)
+    0
 }

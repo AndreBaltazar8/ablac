@@ -1,0 +1,48 @@
+import "../../../src/ct_bridge.ab"
+import "../../../src/ct_bridge_driver.ab"
+import "../../../src/eval.ab"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native"
+
+// The bridge's lock and frames when a native call is stopped, and a thread that outlives its site (CT-THREADS).
+//   - stop: a call that held the lock (two levels, as a call inside a call does) and entered a frame of its own is jumped out of by the
+//     guard (a time limit, a fault, a trap); ctBridgeAbandon lets the lock go and drops the frame above the site's, so the next
+//     call, of this thread or another, is not left waiting for a lock nobody holds;
+//   - tombstone: a thread bound to a frame by its first call is not bound to another when that frame leaves: its later calls find
+//     none (-1), where they used to take the innermost frame, maybe another site's, whose grants differ. The thread is a number here
+//     (ctBridgeTopIndexFor), the way the bridge sees one.
+trusted fun lockFree(): bool {
+    val cells = ctBridgeCells()
+    ablaUnsafeLoadI64(nativePointerFromAddress(cells + 8)) == 0 &&
+        ablaUnsafeAtomicCompareExchangeU32(cells, 0, 0) == 0
+}
+
+fun indexFor(who: int): int {
+    val held = ctBridgeLock()
+    val found = ctBridgeTopIndexFor(who)
+    ctBridgeUnlock(held, 0)
+    found
+}
+
+trusted fun main: int {
+    var passed = true
+    // stop
+    val outer = ctBridgeEnter(ctBridgeRunEvaluator([], 0), 0, 0)
+    ctBridgeLock()
+    ctBridgeLock()
+    val inner = ctBridgeEnter(ctBridgeRunEvaluator([], 0), 1, 1)
+    passed = passed && ctBridgeFrames.size == 2 && !lockFree()
+    ctBridgeAbandon(outer)
+    passed = passed && ctBridgeFrames.size == 1 && ctBridgeFrames[0].serial == outer && lockFree()
+    passed = passed && ctBridgeTopIndex() == 0 && lockFree()
+    // tombstone: thread 900 is another thread that entered no frame; its first call binds it to the innermost frame, and it stays there
+    passed = passed && indexFor(900) == 0
+    ctBridgeLeave(outer)
+    val second = ctBridgeEnter(ctBridgeRunEvaluator([], 0), 2, 2)
+    passed = passed && indexFor(900) == -1
+    // another thread's first call, now, binds to the frame that is innermost
+    passed = passed && indexFor(901) == 0
+    ctBridgeLeave(second)
+    passed = passed && ctBridgeFrames.size == 0 && lockFree()
+    if (passed) 42 else 1
+}
