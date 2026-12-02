@@ -22,6 +22,16 @@ everything else.
 | `x86_64-windows` is the hosted Windows target | runtime-name build errors for a freestanding Windows program | [11](#11-x86_64-windows-is-the-hosted-windows-target) |
 | `abla/llvm/orc` and `abla/llvm/aot` are trusted-only | `native.trust:` build error | [12](#12-ablallvmorc-and-ablallvmaot-are-trusted-only) |
 | A descriptor number is no longer a connection | a `native.trust:` warning now, an error from v0.2.81 | [13](#13-a-descriptor-number-is-no-longer-a-connection) |
+| A standard-library file that isn't a module's entry can't be imported by its path or through a remap | `E_IMPORT_INTERNAL` or `E_IMPORT_REMAP_INVALID` | [14](#14-the-standard-librarys-own-files-are-not-imported-by-path) |
+| `main` with parameters is refused | `main.parameters` build error, where the program crashed at start | [15](#15-main-takes-no-parameters) |
+| Two declarations the built program would name alike are refused, and so is a kernel named `abla_…` | `symbol.lowered:` or `kernel.name:` build error | [16](#16-declarations-the-built-program-would-name-alike) |
+| abla/kernel/cuda device memory is a launch-only view; addresses and argument lists are trusted-only | type errors or `native.trust:` build errors in CUDA host code | [17](#17-cuda-device-memory-is-a-launch-only-view) |
+| `ByteBuffer.stageReserve` and the byte-lane address functions are trusted-only | `native.trust:` build error | [18](#18-bytebufferstagereserve-and-the-byte-lane-addresses-are-trusted-only) |
+| The compile-time bridge needs `trusted.native`; compile-time sockets and TLS sessions are per-site handles | `compile.effect-denied:trusted.native`, or EBADF for a socket another site opened | [19](#19-compile-time-code-the-bridge-sockets-and-tls) |
+| The toolchain's prebuilt objects come only from a trusted toolchain root | slower first builds of a raw compiler with no ABLA_SYSROOT | [20](#20-prebuilt-objects-come-from-the-toolchain-root) |
+| `aesExpand` takes only AES key sizes; RSA-OAEP checks its hash size | a panic or a refusal for sizes that used to go through | [21](#21-aes-key-sizes-and-oaep-hash-sizes-are-checked) |
+| A second free, or a free inside a block, stops the program | the program stops (SIGILL) where it went on | [22](#22-a-second-free-stops-the-program) |
+| `ablac run` returns a program's exit status 2 as it is | no usage text after a program that exits 2 | [23](#23-ablac-run-and-exit-status-2) |
 
 ## 1. Raw-memory classes are made by their factories
 
@@ -585,3 +595,119 @@ To hand the descriptor to code that really needs the number, such as a
 C library, call `release()`, which returns it and leaves the connection
 empty, so dropping it no longer closes the descriptor. Adopting a number
 back into a connection stays trusted-only.
+
+## 14. The standard library's own files are not imported by path
+
+A file of the standard library that isn't a module's entry (the files a
+module splits its work into) could be imported by its path, absolute or
+relative, or through an `[imports]` remap, and its declarations were then
+the program's to call. Such an import is now `E_IMPORT_INTERNAL`
+(`E_IMPORT_REMAP_INVALID` for a remap).
+
+**Fix:** import the module by name (`import "abla/crypto/bignum"`), and use
+what its entry exports. The library's own tests build with
+`--stdlib-internals`, which is not meant for programs.
+
+## 15. `main` takes no parameters
+
+`fun main(args: array<string>)` built, but the platform calls `main` with
+no arguments, so the program crashed before its first line. It is now
+refused with `main.parameters`, and the editor offers the fix.
+
+**Fix:** read the arguments with `processArgument(index)` (index 0 is the
+first argument) and `processArgumentCount()` from abla/process/arguments.
+
+## 16. Declarations the built program would name alike
+
+The built program names an extension `fun T.n` as `extension_T_n` and a
+class's method `C.m` as `C_m`. A function spelled like one of those, or two
+names that split differently around `_` (`Pair_box.size` and
+`Pair.box_size`), became one function, and every call silently went to one
+of them. Each later such declaration is now refused with `symbol.lowered:`
+and both names; so is a function shaped like a lambda's built name
+(`lambda_<n>_<n>_<n>`). A `@kernel` entry whose name starts with `abla_`
+is refused with `kernel.name:`, since those names are the compiler's.
+
+**Fix:** rename one of the two declarations.
+
+## 17. CUDA device memory is a launch-only view
+
+`CudaKernelMemory.floats()`, `words()`, `halves()` and `raw()` gave a
+`KernelF32Buffer` (and the like) holding a device address. Host code and
+`kernelRunCpu` could then use it as host memory. They now give
+`CudaKernelF32View`, `CudaKernelU32View`, `CudaKernelU16View` and
+`CudaKernelU8View`, which are launch arguments only:
+`CudaKernelArguments.buffer` and `.buffers` take them, and
+`at(offset, count)` gives a checked part of one. A buffer's or view's
+`address` is for trusted code, and so is building a `CudaKernelArguments`
+or appending to its words by hand.
+
+**Fix:** pass the view to the launch, and build arguments with
+`cudaKernelArguments()` and its `buffer`, `buffers`, `integer` and `float`
+builders. Launch call sites that already did so are unchanged. Copy
+results back to the host with `device.download(memory, data)`, not
+through a buffer.
+
+## 18. `ByteBuffer.stageReserve` and the byte-lane addresses are trusted-only
+
+`ByteBuffer.stageReserve` (it returns the stage's address),
+`u8x16LoadAddress` and `u8x16.storeAddress` are now trusted-only
+(`native.trust:`). `ablaSimd_get_<T>` and `ablaSimd_with_<T>` are private
+to abla/simd.
+
+**Fix:** use `ByteBuffer`'s checked appends, and `fromBytes`, `.get` and
+`.with` for lanes.
+
+## 19. Compile-time code: the bridge, sockets and TLS
+
+- A program's `#` code that calls the compiler bridge
+  (`ablaCtBridgeInvoke`, abla/compiler/bridge) directly now needs
+  `trusted.native`, and a network scope never grants it:
+  `compile.effect-denied:trusted.native`. Use the documented compile-time
+  APIs instead.
+- abla/platform/host's network functions take and return a `HostSocket`
+  instead of a descriptor number. Its constructor is trusted-only, in the
+  same warn phase as section 13. At compile time a handle from another site,
+  or one already closed, fails like a bad descriptor (EBADF), and a site's
+  sockets are closed when it ends.
+- A `#` site reaches only the TLS connections and listeners it opened
+  itself: keep a session inside the site that uses it.
+
+## 20. Prebuilt objects come from the toolchain root
+
+When `ABLA_SYSROOT` was not set, a compiler used to read the prebuilt
+objects the toolchain ships (the `--fast` runtime, the release collector
+and the stdlib discovery records) from the working directory. Now they
+come only from `ABLA_SYSROOT` (an explicit `.` included), the toolchain
+beside the compiler, or the directory of a configured `ABLA_STDLIB`.
+Without any of these, the build makes those objects itself (a slower first
+build). The `ablac` launcher and installs are unchanged.
+
+## 21. AES key sizes and OAEP hash sizes are checked
+
+- `aesExpand` panics for a key that is not 16, 24 or 32 bytes (other sizes
+  gave a schedule of no AES size, or divided by zero), and uses hardware
+  rounds only where the CPU has them.
+- `AesGcmState`'s constructor is trusted-only, and a dropped state is
+  wiped and freed.
+- `cryptoAllocate` panics on a negative size.
+- `rsaEncryptOaep` and `rsaDecryptOaep` refuse a hash size that is not
+  the hash's own output size.
+
+**Fix:** pass the real key and hash sizes.
+
+## 22. A second free stops the program
+
+The runtime's heap (on Linux and macOS, and the static C library's `free`)
+and the tracked allocations (`ablaUnsafeFree`) now stop the program
+(SIGILL) on a second free of a block or a free of an address inside one.
+Before, such a free went on and corrupted later allocations. Only trusted
+code can free by hand. A program that stops here has a bug to fix in that
+code.
+
+## 23. `ablac run` and exit status 2
+
+`ablac run` and `run --built` printed the usage after a program that exited
+with status 2, as if `ablac` had refused its command line. They now return
+the program's status as it is. A script that looked for the usage text to
+spot a status 2 should read the exit status.
