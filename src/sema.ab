@@ -7174,6 +7174,13 @@ fun bootstrapRegionAssignedValues(expression: BootstrapExpression, name: string,
     return
 }
 
+/** Appends to `out` the places that a `for` loop named `name` (its variable) goes over, anywhere in `expression`. */
+fun bootstrapRegionLoopSources(expression: BootstrapExpression, name: string, var out: array<BootstrapExpression>): void {
+    if (expression.kind == "for" && expression.children.size > 1 && bootstrapForName(expression) == name) out.append(expression.children[0])
+    for (child in expression.children) bootstrapRegionLoopSources(child, name, out)
+    return
+}
+
 /** Whether a variable declared as `declared` may be reassigned: a `var` whose first value is not a plain number, text or boolean. */
 fun bootstrapRegionMayBeRebound(declared: BootstrapExpression): bool =
     declared.kind == "local.var" && declared.children.size > 0 && !bootstrapRegionScalarLiteral(declared.children[0]) &&
@@ -7204,6 +7211,18 @@ fun bootstrapRegionNoteLocal(block: BootstrapExpression, at: int, owner: string,
             var type = "-"
             if (bootstrapRegionRootIsThis(bootstrapPlaceRootName(value))) type = bootstrapRegionThisPlaceType(value, owner, summary)
             else if (bootstrapRegionIsChoice(value) && bootstrapRegionMentionsThis(value)) type = ""
+            else if (value.kind == "identifier") {
+                // a loop variable over a place of `this`, assigned to the variable: an element of it
+                val sources: array<BootstrapExpression> = []
+                var after = at + 1
+                while (after < block.children.size) {
+                    bootstrapRegionLoopSources(block.children[after], value.text, sources)
+                    after = after + 1
+                }
+                for (source in sources) {
+                    if (bootstrapRegionRootIsThis(bootstrapPlaceRootName(source))) type = ""
+                }
+            }
             if (type != "-") held = if (held == "-" || held == type) type else ""
         }
     }
@@ -8197,7 +8216,20 @@ fun bootstrapRegionExpressionStoresModuleValue(
                     later = later + 1
                 }
                 for (value in assigned) {
-                    val type = bootstrapRegionModuleAliasOf(value, values, shadowed, summary)
+                    var type = bootstrapRegionModuleAliasOf(value, values, shadowed, summary)
+                    if (type == "" && value.kind == "identifier") {
+                        // a loop variable over a module place, assigned to the variable: an element of it
+                        val sources: array<BootstrapExpression> = []
+                        later = child + 1
+                        while (later < expression.children.size) {
+                            bootstrapRegionLoopSources(expression.children[later], value.text, sources)
+                            later = later + 1
+                        }
+                        for (source in sources) {
+                            val base = bootstrapRegionModuleAliasOf(source, values, shadowed, summary)
+                            if (base != "") type = if (bootstrapIsArrayType(base)) bootstrapRegionPlainType(bootstrapArrayElementType(base)) else "unknown"
+                        }
+                    }
                     if (type != "") held = if (held == "" || held == type) type else "unknown"
                 }
             }
