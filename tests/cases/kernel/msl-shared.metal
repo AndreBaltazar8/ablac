@@ -185,7 +185,7 @@ kernel void sumGroups(constant sumGroups_args& args [[buffer(0)]], uint abla_lti
     l4 = ((long)abla_tgid);
     const long v10 = (7L * l4);
     const long v12 = (v10 + 1L);
-    if (((unsigned long)(l4) < args.partial_count)) args.partial[l4] = ((uint)(v12));
+    const long v13 = (((unsigned long)(l4) < args.partial_count) ? (long)atomic_fetch_add_explicit((device atomic_uint*)&(args.partial)[l4], ((uint)(v12)), memory_order_relaxed) : 0L);
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     const long v18 = (((unsigned long)(0) < args.counter_count) ? (long)atomic_fetch_add_explicit((device atomic_uint*)&(args.counter)[0], ((uint)(1)), memory_order_relaxed) : 0L);
     l5 = v18;
@@ -201,11 +201,12 @@ kernel void sumGroups(constant sumGroups_args& args [[buffer(0)]], uint abla_lti
             if (!(v32)) {
                 break;
             }
-            const long v36 = (((unsigned long)(l8) < args.partial_count) ? (long)(args.partial[l8]) : 0L);
-            const long v37 = ((long)((unsigned long)(l7) + (unsigned long)(v36)));
-            l7 = v37;
-            const long v41 = ((long)((unsigned long)(l8) + 1UL));
-            l8 = v41;
+            const long v37 = (((unsigned long)(l8) < args.partial_count) ? (long)atomic_fetch_add_explicit((device atomic_uint*)&(args.partial)[l8], ((uint)(0)), memory_order_relaxed) : 0L);
+            const long v38 = ((long)((unsigned long)(l7) + (unsigned long)(v37)));
+            l7 = v38;
+            if (((unsigned long)(l8) < args.partial_count)) args.partial[l8] = ((uint)(0));
+            const long v46 = ((long)((unsigned long)(l8) + 1UL));
+            l8 = v46;
         }
         if (((unsigned long)(0) < args.total_count)) args.total[0] = ((uint)(l7));
         if (((unsigned long)(0) < args.counter_count)) args.counter[0] = ((uint)(0));

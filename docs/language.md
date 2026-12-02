@@ -3701,7 +3701,9 @@ A kernel, and every function it calls, may use:
   `__shfl_xor_sync`), `kernelSubgroupShuffle`, `kernelSubgroupShuffleUp` and
   `kernelSubgroupShuffleDown`, each with an `Int` form such as
   `kernelSubgroupShuffleXorInt` (`__shfl_sync`, `__shfl_up_sync`,
-  `__shfl_down_sync`; `kernelSubgroupShuffle(v, 0)` broadcasts lane 0's); the
+  `__shfl_down_sync`; `kernelSubgroupShuffle(v, 0)` broadcasts lane 0's; on a
+  GPU every distance and lane, literal or not, negative too, is taken modulo
+  32, its low five bits, as `shfl.sync` takes it: 32 is 0, 40 is 8, -1 is 31); the
   votes `kernelSubgroupBallot` (a mask from 0 to 2^32 - 1), `kernelSubgroupAny`
   and `kernelSubgroupAll`; and `kernelSubgroupBarrier()` (`__syncwarp`);
 - `kernelFma`, `kernelSqrt`, `kernelRsqrt`, `kernelExp`, `kernelTanh`, `kernelSigmoid`, `kernelF16ToF32`,
@@ -3746,7 +3748,12 @@ A kernel, and every function it calls, may use:
   cannot be tiles (`kernel.type`);
 - `KernelU32Buffer.atomicAdd` and `KernelF32Buffer.atomicAdd` (one indivisible
   add, giving the old value) and `kernelFence()` (CUDA's `__threadfence`), with
-  which the last group to finish can combine every group's results.
+  which the last group to finish can combine every group's results: each group
+  adds its result to a zeroed element, fences and adds one to a counter, and
+  the group whose add sees the number of groups minus one fences and reads the
+  results back with `atomicAdd(index, 0)`. Both sides use the atomic add, as
+  Metal keeps plain device memory coherent only within a threadgroup
+  (`sumGroups` in `tests/cases/kernel/msl-shared.ab`).
 
 Anything else (a string, an array, a class value, a closure, an
 allocation, I/O, a native call) is refused when the program is built, naming
@@ -3797,9 +3804,10 @@ later). The ids arrive as Metal's
 text ends with the same `// abla-kernel` and `// abla-kernel-bounds` manifest
 lines as the PTX. The subgroup operations are Metal's own `simd_sum`,
 `simd_max`, `simd_shuffle`/`simd_shuffle_xor`/`simd_shuffle_up`/
-`simd_shuffle_down` (a distance that is not a literal picks the lane at run
-time, modulo 32 as CUDA's `shfl.sync` takes it, keeping a lane's own value
-where CUDA's would), `simd_ballot`,
+`simd_shuffle_down` (a literal distance modulo 32; a negative or non-literal
+one picks the lane at run time from its low five bits, keeping a lane's own
+value where CUDA's would: the lanes of CUDA's `shfl.sync` in every case),
+`simd_ballot`,
 `simd_any`, `simd_all` and `simdgroup_barrier`, an `Int` shuffle moving its
 two 32-bit halves separately. `kernelSharedF32`/`kernelSharedU32` are
 `threadgroup` arrays at the top of the kernel (declared in each kernel that
@@ -3810,7 +3818,15 @@ threadgroup variables only in a kernel's own scope); the dynamic block is a
 `setThreadgroupMemoryLength` and the 4-byte count with `setBytes`).
 `kernelBarrier()` is
 `threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)`,
-`kernelFence()` a device-scope fence; the atomic adds are
+`kernelFence()` the device-scope fence
+`atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device)`,
+which Metal has only from language version 3.2 (macOS 15 or later), so a host
+compiles the library at 3.2 when any kernel uses `kernelFence()` (bf16 tiles
+need 3.1, macOS 14; the rest 3.0, the floor). The fence orders a thread's
+accesses but makes no plain device load or store coherent between
+threadgroups (Metal's are coherent only within one), so words handed between
+groups go through the atomic adds, which are device-coherent, on both sides.
+The atomic adds are
 `atomic_fetch_add_explicit(..., memory_order_relaxed)` on `device` or
 `threadgroup` `atomic_uint` and on `device atomic_float` (a threadgroup
 float add is a compare-and-swap loop, Metal adding floats atomically in
@@ -3837,7 +3853,10 @@ runs, and a local is read where the program reads it (copied when a write in
 the same expression could follow). A `KernelArray` is a `thread` array
 and `@unroll` a `#pragma unroll`. A helper called with both device and
 threadgroup memory is emitted once per address-space combination of its
-buffer parameters (Metal pointers carry their address space). Control flow
+buffer parameters (Metal pointers carry their address space), each with a
+symbol of its own: `abla_k_<name>`, a `__tg<k>` for each parameter k in
+threadgroup memory, and `_1`, `_2`, ... after it where that is another
+function's helper. Control flow
 is structured (Metal has no `goto`): loops are `while (true)`
 with `break` and `continue`, and a labelled `break@` or `continue@` across
 loop levels sets a flag the loops it leaves test as they end. What the Metal

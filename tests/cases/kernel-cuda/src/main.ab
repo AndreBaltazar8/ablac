@@ -311,11 +311,13 @@ trusted fun main: int {
     var countRight = counterCpu.load(0) == n
     counterCpu.store(0, 0)
     val sumGroupsCount = 391
+    for (g in 0 until sumGroupsCount) partialCpu.store(g, 0)
     var expected = 0
     for (g in 0 until sumGroupsCount) expected = expected + 7 * g + 1
     for (round in 0 until 2) {
         kernelRunCpu(sumGroupsCount, 1) { sumGroups(partialCpu, counterCpu, totalCpu, sumGroupsCount) }
         if (totalCpu.load(0) != expected || counterCpu.load(0) != 0) countRight = false
+        for (g in 0 until sumGroupsCount) if (partialCpu.load(g) != 0) countRight = false
     }
     val dcounter = device.allocate(4)
     val dpartial = device.allocate(4 * sumGroupsCount)
@@ -330,7 +332,13 @@ trusted fun main: int {
         return 1
     }
     if (KernelU32Buffer(nativePointerAddress(readBack.address), 1).load(0) != n) countRight = false
-    if (!device.upload(dcounter, zero)) { println("kernel-cuda: ${device.error}"); return 1 }
+    val zeros = nativeByteBuffer(4 * sumGroupsCount)
+    val zeroWords = KernelU32Buffer(nativePointerAddress(zeros.address), sumGroupsCount)
+    for (g in 0 until sumGroupsCount) zeroWords.store(g, 0)
+    if (!device.upload(dcounter, zero) || !device.upload(dpartial, zeros)) {
+        println("kernel-cuda: ${device.error}")
+        return 1
+    }
     for (round in 0 until 2) {
         if (!device.launch("sumGroups", sumGroupsCount, 64, cudaKernelArguments().buffer(dpartial.words()).buffer(dcounter.words())
             .buffer(dtotal.words()).integer(sumGroupsCount)) || !device.download(dtotal, readBack)) {

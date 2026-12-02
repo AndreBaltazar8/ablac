@@ -1,7 +1,8 @@
 // kernelMsl(): the subgroup ids and operations (Metal slice 1, #1233): lane and size, sum and max, the four shuffles of
 // an f32 and of an int (its two 32-bit halves) at literal distances (Metal's own simd_shuffle_xor/up/down) and at a
-// parameter's (a lane picked per thread, keeping its own value where CUDA's would), votes, a ballot's lowest lane and the
-// subgroup barrier.
+// parameter's (a lane picked per thread, keeping its own value where CUDA's would), each distance taken modulo 32 as
+// shfl.sync takes it (literal ones past the subgroup, negative ones and a parameter's in distances), votes, a ballot's
+// lowest lane and the subgroup barrier.
 import "abla/kernel"
 import "abla/io"
 
@@ -33,6 +34,37 @@ fun shuffles(x: KernelF32Buffer, words: KernelU32Buffer, out: KernelF32Buffer,
         1) ^ kernelSubgroupShuffleUpInt(w, d) ^
         kernelSubgroupShuffleDownInt(w, 4)
     wide.store(i, mixed >> 40)
+}
+
+/** Each shuffle at literal distances of 32 and 40, at a negative one and at `d`, into slots of their own: every one
+ *  takes its distance modulo 32, as the GPU's shfl.sync does. An int moves all 64 bits. */
+@kernel
+fun distances(x: KernelF32Buffer, words: KernelU32Buffer, out: KernelF32Buffer,
+    wide: KernelU32Buffer, d: int) {
+    val i = kernelGlobalId()
+    val v = x.load(i)
+    val w = words.load(i) | (i << 40)
+    val at = 16 * i
+    out.store(at, kernelSubgroupShuffle(v, 32))
+    out.store(at + 1, kernelSubgroupShuffle(v, 40))
+    out.store(at + 2, kernelSubgroupShuffle(v, -1))
+    out.store(at + 3, kernelSubgroupShuffle(v, d))
+    out.store(at + 4, kernelSubgroupShuffleXor(v, 32))
+    out.store(at + 5, kernelSubgroupShuffleXor(v, 40))
+    out.store(at + 6, kernelSubgroupShuffleXor(v, -3))
+    out.store(at + 7, kernelSubgroupShuffleXor(v, d))
+    out.store(at + 8, kernelSubgroupShuffleUp(v, 32))
+    out.store(at + 9, kernelSubgroupShuffleUp(v, 40))
+    out.store(at + 10, kernelSubgroupShuffleUp(v, -31))
+    out.store(at + 11, kernelSubgroupShuffleUp(v, d))
+    out.store(at + 12, kernelSubgroupShuffleDown(v, 32))
+    out.store(at + 13, kernelSubgroupShuffleDown(v, 40))
+    out.store(at + 14, kernelSubgroupShuffleDown(v, -30))
+    out.store(at + 15, kernelSubgroupShuffleDown(v, d))
+    wide.store(4 * i, kernelSubgroupShuffleInt(w, 40) >> 40)
+    wide.store(4 * i + 1, kernelSubgroupShuffleXorInt(w, -1) >> 40)
+    wide.store(4 * i + 2, kernelSubgroupShuffleUpInt(w, 33) >> 40)
+    wide.store(4 * i + 3, kernelSubgroupShuffleDownInt(w, d) >> 40)
 }
 
 @kernel

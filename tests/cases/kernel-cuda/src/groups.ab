@@ -7,14 +7,17 @@ fun countThreads(counter: KernelU32Buffer, n: int) {
     if (i < n) counter.atomicAdd(0, 1)
 }
 
-/** Each group's first thread writes 7 * group + 1 to partial[group], fences, and adds one to counter[0]; the group whose
- *  add saw groups - 1 arrived last, so every partial is written: it fences, adds them all into total[0] and resets the
- *  counter, so the next launch starts from 0 (the pattern that hands one kernel's per-group results to a last step). */
+/** Each group's first thread adds 7 * group + 1 to its zeroed partial[group], fences, and adds one to counter[0]; the
+ *  group whose add saw groups - 1 arrived last, so every partial is added: it fences, reads them all back with atomic
+ *  adds of 0 into total[0] and zeroes them and the counter, so the next launch starts from 0 (the pattern that hands
+ *  one kernel's per-group results to a last step; the words go through atomics on both sides, as Metal needs: its plain
+ *  device memory is coherent only within a threadgroup). The same kernel as msl-shared.ab's, whose MSL the CPU-thread
+ *  runner runs. */
 @kernel
 fun sumGroups(partial: KernelU32Buffer, counter: KernelU32Buffer, total: KernelU32Buffer, groups: int) {
     if (kernelLocalId() != 0) return
     val group = kernelGroupId()
-    partial.store(group, 7 * group + 1)
+    partial.atomicAdd(group, 7 * group + 1)
     kernelFence()
     val arrived = counter.atomicAdd(0, 1)
     if (arrived == groups - 1) {
@@ -22,7 +25,8 @@ fun sumGroups(partial: KernelU32Buffer, counter: KernelU32Buffer, total: KernelU
         var sum = 0
         var g = 0
         while (g < groups) {
-            sum = sum + partial.load(g)
+            sum = sum + partial.atomicAdd(g, 0)
+            partial.store(g, 0)
             g = g + 1
         }
         total.store(0, sum)

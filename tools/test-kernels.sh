@@ -13,13 +13,13 @@
 #   - kernelMsl() (the Metal emitter): golden .metal outputs (the argument struct's layout, scalar semantics,
 #     structured control flow, bounds-checked buffers, ids and SIMD-group operations, threadgroup memory, atomics,
 #     vector and narrow accesses, half precision, dp4a and byte permutes, KernelArray and @unroll, const parameters,
-#     math, wrapping arithmetic, SIMD-group tiles), kernel.metal-unsupported:<feature> refusals, and a host run of the
-#     emitted wrapping hash;
+#     math, wrapping arithmetic, SIMD-group tiles), kernel.metal-unsupported:<feature> refusals (an f64 parameter of a
+#     kernel entry among them, at its source line), and a host run of the emitted wrapping hash;
 #   - the Linux MSL helpers (tools/msl, where there is a clang++): the stub metal_stdlib type-checks the MSL of every MSL
 #     program and rejects seeded bad MSL (an address-space mismatch, a double), and the CPU-thread runner runs msl-run.ab's
 #     MSL (each mapping group's kernels, every structurizer case, SIMD-group operations after divergence and in
-#     data-dependent loops, the tile GEMMs) against kernelRunCpu, models, an FP64 product and, for 32-lane SIMD groups,
-#     the GPU's results;
+#     data-dependent loops, shuffles at literal, negative and run-time distances of 32 and past, the tile GEMMs) against
+#     kernelRunCpu, models, an FP64 product and, for 32-lane SIMD groups, the GPU's results;
 #   - on CUDA (tests/cases/kernel-cuda, the compiler's PTX through abla/kernel/cuda): vadd equals the CPU's result and the
 #     NVFP4 matvec agrees with it and the tile GEMMs match an FP64 product, where the machine has the CUDA driver
 #     (libcuda) and a GPU; skipped with a message otherwise. The GPU run takes abla-grad's GPU lock (/tmp/abla-grad-gpu.lock), which its model runs share.
@@ -149,7 +149,7 @@ grep '^// abla-kernel' "$out/msl-abi.ptx" > "$out/msl-abi.ptx.lines"
 grep '^// abla-kernel' "$out/msl-abi.metal" > "$out/msl-abi.metal.lines"
 diff "$out/msl-abi.ptx.lines" "$out/msl-abi.metal.lines" > /dev/null ||
     fail "msl-abi: kernelMsl()'s manifest lines differ from kernelPtx()'s"
-for refused in f64:f64 name:name mma:mma-sync bf16fma:bf16x2-fma; do
+for refused in f64:f64 f64arg:f64 name:name mma:mma-sync bf16fma:bf16x2-fma; do
     IFS=: read -r name feature <<< "$refused"
     status=0
     "$compiler" build "$cases/refused-msl-$name.ab" -o "$out/refused-msl-$name" --fast --no-cache \

@@ -1,6 +1,14 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifdef ABLA_MSL_CHECK
+#define ABLA_THREADGROUP static threadgroup
+#define ABLA_TG0
+#else
+#define ABLA_THREADGROUP threadgroup
+#define ABLA_TG0 [[threadgroup(0)]]
+#endif
+
 struct selectInLoop_args {
     device uint* xs_0;
     unsigned long xs_0_count;
@@ -57,9 +65,28 @@ struct exitFlags_args {
     long n;
 };
 
+struct spaces_args {
+    device uint* x;
+    unsigned long x_count;
+    device uint* out;
+    unsigned long out_count;
+};
+
 static inline void abla_k_storeCount(device uint* a_out, unsigned long a_out_count, long a_out_count_1) {
     if (((unsigned long)(2) < a_out_count)) a_out[2] = ((uint)(a_out_count_1));
     return;
+}
+
+static inline long abla_k_pick__tg0_1(threadgroup uint* a_x, unsigned long a_x_count, long a_i) {
+    const long v2 = (((unsigned long)(a_i) < a_x_count) ? (long)(a_x[a_i]) : 0L);
+    const long v4 = (v2 + 1000L);
+    return v4;
+}
+
+static inline long abla_k_pick__tg0(device uint* a_x, unsigned long a_x_count, long a_i) {
+    const long v2 = (((unsigned long)(a_i) < a_x_count) ? (long)(a_x[a_i]) : 0L);
+    const long v4 = (v2 + 2000L);
+    return v4;
 }
 
 kernel void selectInLoop(constant selectInLoop_args& args [[buffer(0)]]) {
@@ -248,6 +275,20 @@ kernel void exitFlags(constant exitFlags_args& args [[buffer(0)]]) {
     return;
 }
 
+kernel void spaces(constant spaces_args& args [[buffer(0)]], uint abla_ltid [[thread_position_in_threadgroup]]) {
+    ABLA_THREADGROUP uint abla_tg0[2];
+    const bool v5 = (((long)abla_ltid) == 0);
+    if (v5) {
+        if (((unsigned long)(0) < 2UL)) abla_tg0[0] = ((uint)(5));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    const long v15 = abla_k_pick__tg0_1(abla_tg0, 2UL, 0);
+    if (((unsigned long)(0) < args.out_count)) args.out[0] = ((uint)(v15));
+    const long v21 = abla_k_pick__tg0(args.x, args.x_count, 1);
+    if (((unsigned long)(1) < args.out_count)) args.out[1] = ((uint)(v21));
+    return;
+}
+
 // abla-kernel selectInLoop wwwi
 // abla-kernel selectSnapshot wwi
 // abla-kernel orderOfLoads wii
@@ -255,3 +296,4 @@ kernel void exitFlags(constant exitFlags_args& args [[buffer(0)]]) {
 // abla-kernel wideLiterals wi
 // abla-kernel rangeEdges w??
 // abla-kernel exitFlags wii
+// abla-kernel spaces ww

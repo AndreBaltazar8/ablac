@@ -71,6 +71,26 @@ trusted fun mslGpuShuffles(var device: CudaKernelDevice, key: string, d: int): b
     mslDownload(device, dout, 4, 64, "$key.out") && mslDownload(device, dwide, 4, 64, "$key.wide")
 }
 
+/** msl-subgroup's distances on 2 subgroups at distance `d`, as `key`. */
+trusted fun mslGpuDistances(var device: CudaKernelDevice, key: string, d: int): bool {
+    val x = mslInput("$key.x", mslGpuFloats(55, 64, 64, f32(0.0)))
+    val words = mslInput("$key.words", mslMemory(4, 64) { i -> mslNoise(56, i, 1 << 32) })
+    val out = mslInput("$key.out", mslZeroWords(1024))
+    val wide = mslInput("$key.wide", mslZeroWords(256))
+    mslPrintInt("$key.d", d)
+    val dx = mslUpload(device, x)
+    val dwords = mslUpload(device, words)
+    val dout = mslUpload(device, out)
+    val dwide = mslUpload(device, wide)
+    if (dx == null || dwords == null || dout == null || dwide == null) return false
+    if (!device.launch("distances", 2, 32,
+        cudaKernelArguments().buffer(dx.floats()).buffer(dwords.words())
+        .buffer(dout.floats()).buffer(dwide.words()).integer(d))) return false
+    mslLaunch(key, 2, 1, 32, 0, 32)
+    mslDownload(device, dout, 4, 1024, "$key.out") &&
+        mslDownload(device, dwide, 4, 256, "$key.wide")
+}
+
 /** msl-subgroup's votes on 2 subgroups, the second all above 0. */
 trusted fun mslGpuVotes(var device: CudaKernelDevice): bool {
     val x = mslInput("votes.x", mslGpuFloats(54, 64, 32, f32(10.0)))
@@ -104,11 +124,14 @@ trusted fun mslGpuDiverge(var device: CudaKernelDevice, key: string, k: int): bo
         mslDownload(device, dwords, 4, 256, "$key.words")
 }
 
-/** msl-subgroup's reduce, shuffles (at three distances, one past the subgroup) and votes, diverge at two lane limits
- *  and msl-hazards' orderOfLoads with and without its write, on the GPU: whether every run worked. */
+/** msl-subgroup's reduce, shuffles (at three distances, one past the subgroup), distances (at the subgroup's size, past
+ *  it and negative), votes, diverge at two lane limits and msl-hazards' orderOfLoads with and without its write, on the
+ *  GPU: whether every run worked. */
 trusted fun mslGpuReferences(var device: CudaKernelDevice): bool =
     mslGpuReduce(device) && mslGpuShuffles(device, "shuffles.0", 7) &&
         mslGpuShuffles(device, "shuffles.1", 19) && mslGpuShuffles(device, "shuffles.2", 40) &&
+        mslGpuDistances(device, "distances.0", 32) && mslGpuDistances(device, "distances.1", 40) &&
+        mslGpuDistances(device, "distances.2", -1) && mslGpuDistances(device, "distances.3", -33) &&
         mslGpuVotes(device) && mslGpuDiverge(device, "diverge.0", 13) &&
         mslGpuDiverge(device, "diverge.1", 32) && mslGpuOrder(device, "orderOfLoads.0", 1, 1) &&
         mslGpuOrder(device, "orderOfLoads.1", 1, 0)

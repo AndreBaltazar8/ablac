@@ -68,9 +68,10 @@ class BootstrapKernelMslShared(
     val sets: array<array<int>>
 )
 
-/** The module being built: helpers, kernels, the library helpers they use, diagnostics, the helpers lowered (by name
- *  and address spaces) or being lowered, the builtin ids each function needs (own use plus transitive calls), the
- *  threadgroup arrays, and the source position of the instruction being lowered with those of the calls reaching it. */
+/** The module being built: helpers, kernels, the library helpers they use, diagnostics, the helpers lowered or being
+ *  lowered (by function index and address spaces, with their symbols), the functions being lowered, the builtin ids
+ *  each function needs (own use plus transitive calls), the threadgroup arrays, and the source position of the
+ *  instruction being lowered with those of the calls reaching it. */
 class BootstrapKernelMslEmitter(
     val program: BootstrapIrProgram,
     val front: BootstrapKernelFront,
@@ -81,6 +82,7 @@ class BootstrapKernelMslEmitter(
     var diagnostics: string,
     var errors: int,
     val done: array<string>,
+    val doneSymbols: array<string>,
     val active: array<string>,
     val idSets: array<array<bool>>,
     val shared: BootstrapKernelMslShared,
@@ -1141,8 +1143,10 @@ fun bootstrapKernelMslMemoryAndMath(var emitter: BootstrapKernelMslEmitter,
     }
     if (name == "kernelFence") {
         // CUDA's __threadfence: this thread's earlier device writes are seen by every group before its later ones. A
-        // threadgroup_barrier orders memory only within the group (and needs the group's every thread), so this is
-        // Metal 3.2's device-scope fence.
+        // threadgroup_barrier orders memory only within the group (and needs the group's every thread), so this is the
+        // device-scope fence, which Metal has from MSL 3.2 (macOS 15): a library using it is compiled at 3.2. It orders
+        // accesses but makes no plain one coherent across groups (Metal's device memory is coherent only within a
+        // threadgroup), so words handed between groups are device atomics on both sides, which are device-coherent.
         bootstrapKernelMslStatement(state, indent, instruction,
             "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);")
         return true
@@ -1491,6 +1495,40 @@ fun bootstrapKernelMslSuffix(spaces: array<string>): string {
     suffix
 }
 
+/** Whether `symbol` is abla_k_<name> for a function of `program`, the symbol its device-memory helper takes. */
+fun bootstrapKernelMslPlainSymbol(program: BootstrapIrProgram, symbol: string): bool {
+    if (!symbol.startsWith("abla_k_")) return false
+    val name = symbol.slice(7, symbol.size)
+    for (function in program.functions) {
+        if (bootstrapKernelSymbol(function.name) == name) return true
+    }
+    false
+}
+
+/** The symbol of the helper lowering function `index` for the address spaces `spaces`, given once per function and
+ *  address spaces: abla_k_<name> and the spaces' suffix, with _1, _2, ... after it where that is another helper's
+ *  symbol, or for threadgroup memory where it is a function's own (a pick lowered for threadgroup memory beside a
+ *  function named pick__tg0). */
+fun bootstrapKernelMslHelperSymbol(var emitter: BootstrapKernelMslEmitter, index: int,
+    spaces: array<string>): string {
+    val suffix = bootstrapKernelMslSuffix(spaces)
+    val key = "$index$suffix"
+    for (position in 0 until emitter.done.size) {
+        if (emitter.done[position] == key) return emitter.doneSymbols[position]
+    }
+    val base = "abla_k_${bootstrapKernelSymbol(emitter.program.functions[index].name)}$suffix"
+    var symbol = base
+    var count = 0
+    while (bootstrapKernelHas(emitter.doneSymbols, symbol) || (suffix != "" &&
+        bootstrapKernelMslPlainSymbol(emitter.program, symbol))) {
+        count = count + 1
+        symbol = "${base}_$count"
+    }
+    emitter.done.append(key)
+    emitter.doneSymbols.append(symbol)
+    symbol
+}
+
 /** A call from a kernel: a builtin id, a buffer's size, load or store, a KernelBuffers get, abla/float's f32FromInt
  *  (exact on Metal, see abla_f32_from_i64), abla/kernel's other builtins, or a call to another function, lowered once
  *  for each address-space combination of its buffers (Metal pointers carry theirs); anything else is refused. */
@@ -1620,9 +1658,9 @@ fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
         spaces.append(space)
         position = position + 1
     }
-    val suffix = bootstrapKernelMslSuffix(spaces)
-    if (!bootstrapKernelHas(emitter.done, "$name$suffix")) {
-        emitter.done.append("$name$suffix")
+    val lowered = emitter.done.size
+    val symbol = bootstrapKernelMslHelperSymbol(emitter, index, spaces)
+    if (emitter.done.size > lowered) {
         val site = emitter.position
         emitter.sites.append(site)
         bootstrapKernelMslEmit(emitter, index, false, spaces)
@@ -1636,7 +1674,6 @@ fun bootstrapKernelMslCall(var emitter: BootstrapKernelMslEmitter,
         arguments = if (arguments ==
             "") emitter.shared.names[array] else "$arguments, ${emitter.shared.names[array]}"
     }
-    val symbol = "abla_k_${bootstrapKernelSymbol(name)}$suffix"
     val resultMsl = bootstrapKernelMslType(callee.resultType)
     if (resultMsl == "") {
         bootstrapKernelMslStatement(state, indent, instruction, "$symbol($arguments);")
@@ -2152,7 +2189,7 @@ fun bootstrapKernelMslEmit(var emitter: BootstrapKernelMslEmitter, functionIndex
             return
         }
         head = "static inline ${if (resultMsl == "") "void" else resultMsl} " +
-            "abla_k_$symbol${bootstrapKernelMslSuffix(spaces)}("
+            "${bootstrapKernelMslHelperSymbol(emitter, functionIndex, spaces)}("
     }
     if (entry && ids[7]) bootstrapKernelMslNeed(emitter, "abla_threadgroup")
     val idParameters = bootstrapKernelMslIdParameters(ids, entry)
@@ -2209,6 +2246,8 @@ fun bootstrapKernelMslStruct(var emitter: BootstrapKernelMslEmitter, name: strin
     val function = emitter.program.functions[index]
     val symbol = bootstrapKernelSymbol(name)
     val bases = bootstrapKernelMslParameterBases(function, true)
+    // Checked before any of the kernel's code is lowered: a refusal here names the kernel's declaration.
+    if (function.position >= 0) emitter.position = function.position
     var text = "struct ${symbol}_args {\n"
     var position = 0
     while (position < function.parameters.size) {
@@ -2243,7 +2282,7 @@ fun bootstrapKernelMslStruct(var emitter: BootstrapKernelMslEmitter, name: strin
  *  and one `kernel void` per kernel; or diagnostics when a kernel leaves the Metal lowering's subset. */
 fun bootstrapKernelMslModule(program: BootstrapIrProgram, names: array<string>,
     front: BootstrapKernelFront): BootstrapKernelMslModule {
-    val emitter = BootstrapKernelMslEmitter(program, front, "", "", "", [], "", 0, [], [],
+    val emitter = BootstrapKernelMslEmitter(program, front, "", "", "", [], "", 0, [], [], [],
         bootstrapKernelMslIdsOf(program), bootstrapKernelMslSharedOf(program), -1, [])
     var structs = ""
     for (name in names) structs = "$structs${bootstrapKernelMslStruct(emitter, name)}"
@@ -2255,7 +2294,6 @@ fun bootstrapKernelMslModule(program: BootstrapIrProgram, names: array<string>,
                     "a @kernel function is a top-level function the program lowers")
                 continue
             }
-            emitter.done.append(name)
             bootstrapKernelMslEmit(emitter, index, true, [])
         }
     }

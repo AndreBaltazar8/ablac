@@ -1,7 +1,9 @@
 // kernelMsl(): threadgroup memory and barriers (Metal slice 1, #1233): kernelSharedF32/U32 arrays (ABLA_THREADGROUP at
 // the top of the kernel, one per call; a helper's own array is declared in each kernel that reaches it and passed down),
 // the dynamic block at [[threadgroup(0)]] with its byte count at [[buffer(1)]], a helper called with threadgroup memory
-// and with device memory (one specialisation per address space), kernelBarrier and kernelFence.
+// and with device memory (one specialisation per address space), kernelBarrier, and kernelFence ordering a handoff
+// between groups whose words go through device atomics on both sides (Metal keeps plain device memory coherent only
+// within a threadgroup).
 import "abla/kernel"
 import "abla/io"
 import "abla/float"
@@ -56,13 +58,14 @@ fun dynamic(x: KernelF32Buffer, out: KernelU32Buffer) {
     out.store(kernelGlobalId(), words.load(i) + floats.size())
 }
 
-/** Each group's first thread writes its partial, fences and counts itself in; the last to arrive sums them all. */
+/** Each group's first thread adds its partial to its zeroed word, fences and counts itself in; the last to arrive reads
+ *  them all back with atomic adds of 0, sums them and zeroes them and the counter for the next launch. */
 @kernel
 fun sumGroups(partial: KernelU32Buffer, counter: KernelU32Buffer, total: KernelU32Buffer,
     groups: int) {
     if (kernelLocalId() != 0) return
     val group = kernelGroupId()
-    partial.store(group, 7 * group + 1)
+    partial.atomicAdd(group, 7 * group + 1)
     kernelFence()
     val arrived = counter.atomicAdd(0, 1)
     if (arrived == groups - 1) {
@@ -70,7 +73,8 @@ fun sumGroups(partial: KernelU32Buffer, counter: KernelU32Buffer, total: KernelU
         var sum = 0
         var g = 0
         while (g < groups) {
-            sum = sum + partial.load(g)
+            sum = sum + partial.atomicAdd(g, 0)
+            partial.store(g, 0)
             g = g + 1
         }
         total.store(0, sum)

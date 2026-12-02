@@ -252,7 +252,11 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    lane), static `threadgroup` arrays (declared in each kernel that reaches
    them and passed down, Metal keeping threadgroup variables in a kernel's
    own scope) and the `[[threadgroup(0)]]` dynamic block,
-   `threadgroup_barrier` and a device-scope `atomic_thread_fence`, relaxed
+   `threadgroup_barrier` and a device-scope `atomic_thread_fence` (MSL 3.2,
+   macOS 15: a host compiles a library using `kernelFence()` at 3.2, one with
+   bf16 tiles at 3.1 or later, else at 3.0; plain device memory being
+   coherent only within a threadgroup, a handoff between groups uses device
+   atomics on both sides), relaxed
    atomics (a threadgroup float add as a compare-and-swap loop), the vector
    and narrow buffer accesses, half/bf16 and FP8 on packed bits (integer
    helpers giving the CPU's bits; no MSL `bfloat`), `dp4a` and byte permutes,
@@ -300,5 +304,7 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    mapping group, the threadgroup helper, float `%` as `fmod`), the tile GEMMs
    with an FP64 product, and the 32-lane SIMD-group kernels (also after
    divergent branches and in data-dependent loops) with the 4090's results,
-   where the CPU's one-lane subgroup has nothing to compare. A non-literal
-   shuffle distance is taken modulo 32, as `shfl.sync` takes it.
+   where the CPU's one-lane subgroup has nothing to compare. Every shuffle
+   distance, literal or not and negative too, is taken modulo 32, as
+   `shfl.sync` takes its low five bits (msl-subgroup's `distances` against the
+   4090).

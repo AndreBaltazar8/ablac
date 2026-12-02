@@ -206,6 +206,7 @@ void hazards(Reference &r) {
         Case(r, "hazards", key).buffer("out").u32("p").u32("w").KERNEL(rangeEdges);
     for (const char *key : {"exitFlags.0", "exitFlags.1", "exitFlags.2", "exitFlags.3", "exitFlags.4"})
         Case(r, "hazards", key).buffer("out").i64("start").i64("n").KERNEL(exitFlags);
+    Case(r, "hazards", "spaces").buffer("x").buffer("out").KERNEL(spaces, id.ltid);
 }
 
 void diverging(Reference &r, const char *group) {
@@ -217,6 +218,8 @@ void subgroup(Reference &gpu) {
     Case(gpu, "subgroup", "reduce").buffer("x").buffer("out").buffer("lanes").KERNEL(reduce, id.gtid, id.lane, id.simdsz);
     for (const char *key : {"shuffles.0", "shuffles.1", "shuffles.2"})
         Case(gpu, "subgroup", key).buffer("x").buffer("words").buffer("out").buffer("wide").i64("d").KERNEL(shuffles, id.gtid, id.lane);
+    for (const char *key : {"distances.0", "distances.1", "distances.2", "distances.3"})
+        Case(gpu, "subgroup", key).buffer("x").buffer("words").buffer("out").buffer("wide").i64("d").KERNEL(distances, id.gtid, id.lane);
     Case(gpu, "subgroup", "votes").buffer("x").buffer("out").KERNEL(votes, id.gtid);
     diverging(gpu, "diverge");
     for (const char *key : {"orderOfLoads.0", "orderOfLoads.1"})
