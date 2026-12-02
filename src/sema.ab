@@ -7109,6 +7109,23 @@ fun bootstrapRegionIsChoice(expression: BootstrapExpression): bool =
     expression.kind == "if" || expression.kind == "when" || expression.kind == "block" || expression.kind == "elvis" ||
         expression.kind == "conditional"
 
+/** Whether `place` is rooted at `this` (or at a local made from what it leads to), or is the result of a call that may return what
+ *  `this` leads to: a method called on such a place (`this.hub.sink()`), or a function given one that does not return only objects
+ *  it makes. The class of such a place is not known. */
+fun bootstrapRegionPlaceRootsAtThis(place: BootstrapExpression, owner: string, summary: BootstrapRegionCallSummary): bool {
+    if (bootstrapRegionRootIsThis(bootstrapPlaceRootName(place))) return true
+    if (place.kind == "member.call" && place.children.size > 0) {
+        return bootstrapRegionPlaceRootsAtThis(place.children[0], owner, summary)
+    }
+    if (place.kind == "call" && place.children.size > 0 && place.text != "move" && !bootstrapRegionFunctionResultIsFresh(place.text, summary)) {
+        for (argument in place.children) {
+            if (bootstrapRegionPlaceRootsAtThis(bootstrapRegionArgumentValue(argument), owner, summary)) return true
+        }
+        return false
+    }
+    bootstrapRegionIsChoice(place) && bootstrapRegionMentionsThis(place)
+}
+
 /** Whether a place rooted at `this` (or a local made from one) is named anywhere in `expression`. */
 fun bootstrapRegionMentionsThis(expression: BootstrapExpression): bool {
     if (expression.kind == "identifier" && bootstrapRegionRootIsThis(expression.text)) return true
@@ -7204,6 +7221,9 @@ fun bootstrapRegionNoteLocal(block: BootstrapExpression, at: int, owner: string,
         held = bootstrapRegionThisPlaceType(init, owner, summary)
     } else if (bootstrapRegionIsChoice(init) && bootstrapRegionMentionsThis(init)) {
         // picked from places of `this` by a condition: one of them, whichever
+        held = ""
+    } else if ((init.kind == "call" || init.kind == "member.call") && bootstrapRegionPlaceRootsAtThis(init, owner, summary)) {
+        // the result of a call on what `this` leads to: something it holds, of a class not known
         held = ""
     }
     if (bootstrapRegionMayBeRebound(declared)) {
@@ -7353,7 +7373,7 @@ fun bootstrapRegionExpressionRetainsReceiverWalk(
         retaining = true
     }
     if (expression.kind == "member.call" &&
-        bootstrapRegionRootIsThis(bootstrapPlaceRootName(expression.children[0]))) {
+        bootstrapRegionPlaceRootsAtThis(expression.children[0], owner, summary)) {
         // A map field's set keeps its value too (a method named set is
         // treated the same way: conservative).
         if (expression.text == "append" || expression.text == "set") {
@@ -7468,7 +7488,7 @@ fun bootstrapRegionExtensionRetainsReceiverWalk(
         bootstrapRegionRootIsThis(bootstrapPlaceRootName(expression.children[0])) &&
         bootstrapRegionReceiverPlaceHoldsHeap(expression.children[0], owner, summary)) retaining = true
     if (expression.kind == "member.call" &&
-        bootstrapRegionRootIsThis(bootstrapPlaceRootName(expression.children[0]))) {
+        bootstrapRegionPlaceRootsAtThis(expression.children[0], owner, summary)) {
         if ((expression.text == "append" || expression.text == "set") &&
             bootstrapRegionReceiverPlaceHoldsHeap(expression.children[0], owner, summary)) retaining = true
         if (bootstrapRegionReceiverCallIsRetaining(summary, owner, expression.text) ||
@@ -8060,7 +8080,178 @@ fun bootstrapRegionModuleAliasOf(
         return bootstrapRegionModulePlaceType(init, values, shadowed, summary)
     }
     if (bootstrapRegionIsChoice(init) && bootstrapRegionMentionsModuleValue(init, values, shadowed)) return "unknown"
+    if (init.kind == "call" || init.kind == "member.call") return bootstrapRegionModuleResultOf(init, values, shadowed, summary)
     ""
+}
+
+/** Functions whose results are made in the call (bootstrapRegionFunctionResultIsFresh): 1 yes, 2 no. Reset with each summary. */
+var bootstrapRegionFreshResults: Map<string, int> = Map()
+
+/** Appends to `out` the values the body `expression` may end with: its last expression (through blocks and `if` branches) and
+ *  each `return`'s value (outside lambdas). */
+fun bootstrapRegionCollectResults(expression: BootstrapExpression, last: bool, var out: array<BootstrapExpression>): void {
+    if (expression.kind == "lambda" || expression.kind == "lambda.move") return
+    if (expression.kind == "return") {
+        if (expression.children.size > 0 && expression.children[0].kind != "missing") {
+            bootstrapRegionCollectResults(expression.children[0], true, out)
+        }
+        return
+    }
+    if (last && expression.kind == "block" && expression.children.size > 0) {
+        var index = 0
+        while (index < expression.children.size) {
+            bootstrapRegionCollectResults(expression.children[index], index == expression.children.size - 1, out)
+            index = index + 1
+        }
+        return
+    }
+    if (last && expression.kind == "if" && expression.children.size >= 3) {
+        bootstrapRegionCollectResults(expression.children[0], false, out)
+        bootstrapRegionCollectResults(expression.children[1], true, out)
+        bootstrapRegionCollectResults(expression.children[2], true, out)
+        return
+    }
+    if (last && expression.kind != "local.val" && expression.kind != "local.var" && expression.kind != "while" && expression.kind != "for" &&
+        expression.kind != "assign" && expression.kind != "member.assign" && expression.kind != "index.assign" && expression.kind != "missing") {
+        out.append(expression)
+        // (A statement's own returns are found in its children.)
+    }
+    if (!(last && (expression.kind == "block" || expression.kind == "if"))) {
+        for (child in expression.children) bootstrapRegionCollectResults(child, false, out)
+    }
+    return
+}
+
+/** Whether `value` is an object made where it is written: a literal, an array literal, a constructor call (of a class or `Map`). */
+fun bootstrapRegionMadeShape(value: BootstrapExpression, summary: BootstrapRegionCallSummary): bool {
+    val kind = value.kind
+    if (kind == "string" || kind == "string.template" || kind == "integer" || kind == "float" || kind == "true" ||
+        kind == "false" || kind == "null" || kind == "array" || kind == "lambda" || kind == "lambda.move") return true
+    if (kind != "call") return false
+    val angle = value.text.indexOf("<")
+    val name = if (angle > 0) value.text.slice(0, angle) else value.text
+    if (name == "Map" || name == "Shared" || name == "Mutex" || name == "Cell") return true
+    val entry = summary.topLevelNames.find(name)
+    entry >= 0 && summary.topLevelNames.counts[entry] == 1 && summary.declarations[summary.topLevelNames.firsts[entry]].kind == "class"
+}
+
+/** Whether the function `name` returns only objects it makes: each result is a literal or constructor call, or a local
+ *  declared (once, never assigned) from one. A function whose result may be anyone's (a global, a parameter, a call's result) is
+ *  not. */
+fun bootstrapRegionFunctionResultIsFresh(name: string, summary: BootstrapRegionCallSummary): bool {
+    val known = bootstrapRegionFreshResults.get(name)
+    if (known != null) return known == 1
+    var fresh = false
+    val entry = summary.topLevelNames.find(name)
+    if (entry >= 0 && summary.topLevelNames.counts[entry] == 1) {
+        val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
+        if (declaration.kind == "fun" || declaration.kind == "compile.fun") {
+            val results: array<BootstrapExpression> = []
+            bootstrapRegionCollectResults(declaration.expression, true, results)
+            fresh = true
+            for (result in results) {
+                if (bootstrapRegionMadeShape(result, summary)) continue
+                var made = false
+                if (result.kind == "identifier") {
+                    val locals: array<BootstrapExpression> = []
+                    bootstrapRegionDeclaredLocals(declaration.expression, result.text, locals)
+                    val assigned: array<BootstrapExpression> = []
+                    bootstrapRegionAssignedValues(declaration.expression, result.text, assigned)
+                    made = locals.size == 1 && locals[0].children.size > 0 && assigned.size == 0 &&
+                        bootstrapRegionMadeShape(locals[0].children[0], summary) &&
+                        bootstrapRegionParameterIndex(declaration.parameters, result.text) < 0
+                }
+                if (!made) { fresh = false; break }
+            }
+        }
+    }
+    bootstrapRegionFreshResults.set(name, if (fresh) 1 else 2)
+    fresh
+}
+
+/** Appends to `out` the declarations of the local `name` in `expression`. */
+fun bootstrapRegionDeclaredLocals(expression: BootstrapExpression, name: string, var out: array<BootstrapExpression>): void {
+    if ((expression.kind == "local.val" || expression.kind == "local.var") && expression.text == name) out.append(expression)
+    for (child in expression.children) bootstrapRegionDeclaredLocals(child, name, out)
+    return
+}
+
+/** "unknown" when the call `call` (a call or a member call) may return something outer: a method of a module value or of what
+ *  one leads to, or a function that does not return only objects it makes. A result that is a scalar or a string is no object to
+ *  keep anything in. "" when it is not. */
+fun bootstrapRegionModuleResultOf(
+    call: BootstrapExpression,
+    values: Map<string, string>,
+    shadowed: array<string>,
+    summary: BootstrapRegionCallSummary
+): string {
+    if (bootstrapRegionBodyIsLibrary) return ""
+    if (call.kind == "member.call" && call.children.size > 0) {
+        val receiver = call.children[0]
+        var base = bootstrapRegionModulePlaceType(receiver, values, shadowed, summary)
+        if (base == "") base = bootstrapRegionModuleAliasOf(receiver, values, shadowed, summary)
+        if (base == "" || bootstrapRegionResultIsIndependent(base)) return ""
+        return "unknown"
+    }
+    if (call.kind != "call" || bootstrapAffineNamesContain(shadowed, call.text) || values.get(call.text) != null) return ""
+    if (call.text == "move" && call.children.size == 1) return bootstrapRegionModuleAliasOf(call.children[0], values, shadowed, summary)
+    val entry = summary.topLevelNames.find(call.text)
+    if (entry < 0 || summary.topLevelNames.counts[entry] != 1) return ""
+    val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
+    if (declaration.kind != "fun" && declaration.kind != "compile.fun") return ""
+    if (declaration.resultType != "" && declaration.resultType != "inferred" &&
+        bootstrapRegionTypeIsValue(declaration.resultType)) return ""
+    if (bootstrapRegionFunctionResultIsFresh(call.text, summary)) return ""
+    "unknown"
+}
+
+/** Whether the call `call` of a function passes it an argument that is, or comes from, a module value, in a position where the
+ *  function keeps something in its parameter's object (`addS(gstrs, w)`, `feed(ghub.sink(), w)`), of an argument that may be
+ *  region memory: the function stores that argument into the module value. */
+fun bootstrapRegionCallStoresIntoModuleArgument(
+    call: BootstrapExpression,
+    values: Map<string, string>,
+    shadowed: array<string>,
+    summary: BootstrapRegionCallSummary,
+    var methodCalls: array<int>
+): bool {
+    if (bootstrapRegionBodyIsLibrary) return false
+    var stores = false
+    var checked = false
+    var index = 0
+    while (!stores && index < call.children.size) {
+        val argument = bootstrapRegionArgumentValue(call.children[index])
+        var type = bootstrapRegionModuleAliasOf(argument, values, shadowed, summary)
+        if (type != "" && !bootstrapRegionResultIsIndependent(type)) {
+            // (A call of a function value, or of a name that is no one function, is judged elsewhere.)
+            if (!checked) {
+                checked = true
+                val entry = summary.topLevelNames.find(call.text)
+                if (entry < 0 || summary.topLevelNames.counts[entry] != 1 || bootstrapAffineNamesContain(shadowed, call.text) ||
+                    values.get(call.text) != null) return false
+            }
+            // (The callee's summary may grow: this body is walked again then.)
+            methodCalls[0] = methodCalls[0] + 1
+            if (bootstrapRegionParameterIsRetaining(summary, call.text, index)) {
+                if (bootstrapRegionParameterTakes(summary, call.text, index, "*")) stores = true
+                var found = false
+                var other = 0
+                while (!stores && other < call.children.size) {
+                    if (other != index && bootstrapRegionParameterTakes(summary, call.text, index, "$other")) {
+                        found = true
+                        val source = bootstrapRegionArgumentValue(call.children[other])
+                        // A literal, or a module value, is no region memory.
+                        if (!bootstrapRegionMadeOfLiterals(source, summary.declarations) &&
+                            bootstrapRegionModuleAliasOf(source, values, shadowed, summary) == "") stores = true
+                    }
+                    other = other + 1
+                }
+                if (!found) stores = true
+            }
+        }
+        index = index + 1
+    }
+    stores
 }
 
 /** The class of a place rooted at a module value (`gs[0]`, `h.t`, `sk`): "" when its root is no module value, "unknown" when the
@@ -8125,6 +8316,8 @@ fun bootstrapRegionExpressionStoresModuleValue(
         val held = bootstrapRegionModulePlaceType(expression.children[0], values, shadowed, summary)
         if (held == "unknown" || bootstrapIsFunctionType(held)) stores = true
     }
+    if (!stores && expression.kind == "call" && expression.children.size > 0 &&
+        bootstrapRegionCallStoresIntoModuleArgument(expression, values, shadowed, summary, methodCalls)) stores = true
     if (expression.kind == "assign") {
         val type = bootstrapRegionModuleValueType(
             expression.text, values, shadowed
@@ -8138,8 +8331,16 @@ fun bootstrapRegionExpressionStoresModuleValue(
          expression.kind == "member.call") &&
         expression.children.size > 0) {
         // (The standard library's own bodies are judged by the root's type alone: what they store is promoted.)
-        val type = if (bootstrapRegionBodyIsLibrary) bootstrapRegionModuleValueType(bootstrapPlaceRootName(expression.children[0]), values, shadowed)
+        var type = if (bootstrapRegionBodyIsLibrary) bootstrapRegionModuleValueType(bootstrapPlaceRootName(expression.children[0]), values, shadowed)
             else bootstrapRegionModulePlaceType(expression.children[0], values, shadowed, summary)
+        // A receiver that is the result of a call, or picked from module values, may be an object they lead to.
+        // (A plain place was judged above.)
+        if (type == "" && !bootstrapRegionBodyIsLibrary) {
+            val receiver = expression.children[0]
+            if (receiver.kind != "identifier" && receiver.kind != "member" && receiver.kind != "index") {
+                type = bootstrapRegionModuleAliasOf(receiver, values, shadowed, summary)
+            }
+        }
         if (type != "") {
             if (expression.kind == "member.assign" &&
                 (type == "unknown" ||
@@ -8297,6 +8498,7 @@ fun bootstrapBuildRegionCallSummary(
     )
     // Whether any class holds a function in a field: only then is a call through one of them looked for.
     bootstrapRegionFieldContexts = Map()
+    bootstrapRegionFreshResults = Map()
     var functionFields = false
     for (declaration in declarations) {
         if (declaration.kind != "class") continue
