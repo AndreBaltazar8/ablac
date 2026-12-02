@@ -844,7 +844,11 @@ borrowed `string`, or direct non-escaping `(i64) -> i64` callback parameters
 and a `void`, supported scalar, or owned `string` result. Runtime globals are
 initialized exactly once before the first exported call and retain their state
 between calls. Direct exports add no locking; a foreign caller that invokes
-state-mutating exports concurrently must provide synchronization. A foreign
+state-mutating exports concurrently must provide synchronization, except that
+`atomic` blocks, `retry` and `orElse` work between host threads as between
+threads of the library's own: from the first export call on, transactions are
+logged and isolated, and a `retry` waits for what another thread changes
+(`tests/cases/stm/host-threads`). A foreign
 string lowers to `(pointer, u64)`;
 the adapter validates it and copies its exact bytes into tracked Abla-owned
 storage before invoking user code. Empty input permits a null pointer. A

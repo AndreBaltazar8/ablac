@@ -1,0 +1,50 @@
+import "abla/build"
+
+// Transactions entered from threads the library did not start (a host's workers calling the exports at the same time):
+// each is isolated from the others, a panic contained by a checked export rolls its transaction back, and a retry waits
+// for what another host thread changes. x + y stays 1000, y is the number of committed moves, and z holds one note each.
+var x: int by TVar(1000)
+var y: int by TVar(0)
+var z: string by TVar("")
+
+fun boom(n: int): int = 100 / (n - n)
+
+// mode 0 commits; 1 panics after its writes; 2 panics after a nested transaction wrote too; 3 panics inside an orElse
+// alternative after writing.
+fun shift(mode: int): int = atomic {
+    x = x - 1
+    y = y + 1
+    z = z + "a-note-of-sixty-four-characters-so-that-the-string-is-long-....."
+    if (mode == 1) boom(mode)
+    if (mode == 2) {
+        atomic {
+            x = x - 1
+            y = y + 1
+        }
+        boom(mode)
+    }
+    if (mode == 3) {
+        atomic { retry } orElse {
+            x = x - 1
+            y = y + 1
+            boom(mode)
+        }
+    }
+    x
+}
+
+fun total(unused: int): int = atomic { x + y }
+fun made(unused: int): int = atomic { y }
+fun noteBytes(unused: int): int = atomic { z.size }
+
+// Waits (retry) until y reaches n, then returns y.
+fun waitFor(n: int): int = atomic {
+    if (y < n) retry
+    y
+}
+
+val exportedShift = #exportCheckedFunction("shift", "stm_shift")
+val exportedTotal = #exportCheckedFunction("total", "stm_total")
+val exportedMade = #exportCheckedFunction("made", "stm_made")
+val exportedNoteBytes = #exportCheckedFunction("noteBytes", "stm_note_bytes")
+val exportedWait = #exportCheckedFunction("waitFor", "stm_wait")

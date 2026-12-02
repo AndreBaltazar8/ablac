@@ -80,6 +80,20 @@ clang "$cases/rollback/caller.c" -L"$output_directory" -lstmrollback \
 output=$(run "$output_directory/rollback")
 [[ $output == 'status 42' ]] || { echo "stm, rollback: $output" >&2; exit 1; }
 
+# Eight threads the library did not start call its exports at once (panicking in their transactions, with waiters that retry):
+# transactions are isolated, the totals exact, and a retry wakes (tests/cases/stm/host-threads).
+library=$output_directory/libstmhost.so
+if [[ $(uname -s) == Darwin ]]; then library=$output_directory/libstmhost.dylib; fi
+"$compiler" build "$cases/host-threads/library.ab" --emit shared-library -o "$library" \
+    --no-cache > "$output_directory/host-threads.log" 2>&1 ||
+    { cat "$output_directory/host-threads.log" >&2; exit 1; }
+clang "$cases/host-threads/caller.c" -L"$output_directory" -lstmhost \
+    -Wl,-rpath,"$output_directory" -lpthread -o "$output_directory/host-threads"
+for stress in 0 1; do
+    output=$(run "$output_directory/host-threads" ABLA_GC_STRESS=$stress)
+    [[ $output == 'status 42' ]] || { echo "stm, host threads (ABLA_GC_STRESS=$stress): $output" >&2; exit 1; }
+done
+
 if command -v node >/dev/null 2>&1; then wasm_runner=node; else wasm_runner=bun; fi
 (cd "$project_root" && "$compiler" build tests/cases/stm/build.ab \
     -o "$output_directory/wasm-driver" --no-cache > "$output_directory/wasm-driver.log" 2>&1) ||
@@ -88,4 +102,4 @@ if command -v node >/dev/null 2>&1; then wasm_runner=node; else wasm_runner=bun;
 wasm_output=$("$wasm_runner" "$cases/run.mjs" "$output_directory/stm.wasm")
 [[ $wasm_output == 0 ]] || { echo "stm (WebAssembly): $wasm_output failed" >&2; exit 1; }
 
-echo "stm: transactions direct and logged keep what they wrote through collections (native, stressed, WebAssembly); eight threads keep a total under conflicts; retry wakes on a change and panics when nothing could change; a contained panic rolls a transaction back"
+echo "stm: transactions direct and logged keep what they wrote through collections (native, stressed, WebAssembly); eight threads keep a total under conflicts; retry wakes on a change and panics when nothing could change; a contained panic rolls a transaction back; transactions entered from host threads are isolated and wake a retry"

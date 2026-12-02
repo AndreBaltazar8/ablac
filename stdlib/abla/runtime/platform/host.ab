@@ -1342,6 +1342,9 @@ trusted fun __ablaRuntimePlatformThreadSignalStackLeave(stack: int): void {
 var __ablaRuntimeHostHeapMutex: int = 0
 /// Counts started threads that still need to be joined.
 var __ablaRuntimeHostActiveThreads: int = 0
+/// 1 once a shared library's export has been entered: its callers are threads the library did not start, which can overlap
+/// whatever the runtime counts (so no transaction runs as the only thread's, and a `retry` can wait for them).
+var __ablaRuntimeHostExportsEntered: int = 0
 
 /// Enables runtime synchronization for multithreaded execution.
 trusted fun __ablaRuntimePlatformThreadsEnable(): void {
@@ -1385,7 +1388,11 @@ trusted fun __ablaRuntimeHostExportInside(): int =
     ablaRuntimeAtomicLoadI64(__ablaRuntimeHostExportInsideAddress())
 
 /// Enters a runtime call from outside and returns zero.
-trusted fun __ablaRuntimeExportEnter(): int = __ablaRuntimeHostEnterFromOutside()
+trusted fun __ablaRuntimeExportEnter(): int {
+    // Before the body runs: from the first call on, other host threads may be inside at the same time.
+    if (__ablaRuntimeHostExportsEntered == 0) __ablaRuntimeHostExportsEntered = 1
+    __ablaRuntimeHostEnterFromOutside()
+}
 
 /// Leaves a runtime call made from outside and returns zero.
 trusted fun __ablaRuntimeExportLeave(): int = __ablaRuntimeHostLeaveToOutside()
@@ -2107,6 +2114,12 @@ trusted fun __ablaRuntimePlatformRawFree(address: int): void {
 @inline
 trusted fun __ablaRuntimePlatformOnlyThread(): bool =
     __ablaRuntimeHostActiveThreads == 0
+
+// No other thread runs, and no other can enter: a transaction runs directly only then. A shared library's exports are entered
+// by threads the library did not start, which the thread count does not hold, so from the first entry on transactions are logged.
+@inline
+trusted fun __ablaRuntimePlatformOnlyTransactor(): bool =
+    __ablaRuntimeHostActiveThreads == 0 && __ablaRuntimeHostExportsEntered == 0
 
 // The calling thread's transaction descriptor (0 before its first transaction).
 @inline
