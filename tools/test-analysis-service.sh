@@ -32,8 +32,13 @@ responses=$(
         "$compiler" analyze --stdio
 )
 
+# node reads the replies from a file, not a pipe: it aborted now and then (*** buffer overflow detected ***, exit 134) reading them from one while the suite
+# ran its tests side by side.
+replies=$(mktemp)
+trap 'rm -f "$replies"' EXIT
+printf '%s\n' "$responses" > "$replies"
 node -e '
-const lines = require("node:fs").readFileSync(0, "utf8").trim().split("\n").map(JSON.parse);
+const lines = require("node:fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse);
 if (lines.length !== 18) throw new Error(`expected 18 responses, got ${lines.length}`);
 const initialized = lines[0].result;
 if (initialized.protocolVersion !== 1 || !initialized.capabilities.includes("declarations")) {
@@ -104,7 +109,7 @@ if (lines[14].result?.valid !== true || created?.symbols[0]?.name !== "created")
 if (lines[15].result?.valid !== false) {
   throw new Error("a diagnostic-introducing created document was accepted");
 }
-' <<<"$responses"
+' "$replies"
 
 # The analysis sees the code the build compiles: receiver members called by
 # plain name, literals typed from their declaration and lambdas typed from the
@@ -117,8 +122,9 @@ rewrites=$(
         '{"schema":1,"id":4,"method":"shutdown","params":{}}' |
         "$compiler" analyze --stdio
 )
+printf '%s\n' "$rewrites" > "$replies"
 node -e '
-const lines = require("node:fs").readFileSync(0, "utf8").trim().split("\n").map(JSON.parse);
+const lines = require("node:fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse);
 const document = lines[2].result.documents[0];
 if (document.diagnostics.length !== 0) {
   throw new Error("analysis differs from the build: " + JSON.stringify(document.diagnostics));
@@ -126,7 +132,7 @@ if (document.diagnostics.length !== 0) {
 if (!document.symbols.some((symbol) => symbol.name === "Shape")) {
   throw new Error("the rewritten document lost its symbols");
 }
-' <<<"$rewrites"
+' "$replies"
 
 
 # A long session, as abla-lsp's compiler integration test drives it (tests/cases/analysis-service/refactor-session, recorded from that test's own
