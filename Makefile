@@ -799,6 +799,7 @@ test-serial: ablac
 	tools/test-package-vendor-strict.sh $(COMPILER)
 	tools/test-package-symlink.sh $(COMPILER)
 	tools/test-package-update-containment.sh $(COMPILER)
+	tools/test-package-provider-lock.sh $(COMPILER)
 	tools/test-package-dependency-data.sh $(COMPILER)
 	tools/test-package-install.sh $(COMPILER)
 	tools/test-package-prepared-integrity.sh $(COMPILER)

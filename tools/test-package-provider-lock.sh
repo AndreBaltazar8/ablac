@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# A package import reads a prepared copy (.abla/packages/<name>) only as the lock describes it, on every route. The locked
+# install and its hash check run before `--emit-llvm` and `serve` as before `build`, `run` and `test`: a copy whose files were
+# changed under its markers is prepared again from the cache, not read. And the loader takes a copy only when the lock beside
+# it has the package's row and the copy's markers (revision, digest, source) are that row's: a copy with no lock row is not
+# the package. (The editor's analysis checked this already; tools/test-package-update-containment.sh covers what a copy may import.)
+set -euo pipefail
+compiler=${1:-build/ablac}
+[[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
+project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+mkdir -p "$project_root/build"
+test_root=$(mktemp -d "$project_root/build/package-provider-lock.XXXXXX")
+server=""
+cleanup() {
+    [[ -z $server ]] || { kill -TERM -- "-$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; }
+    rm -rf -- "$test_root"
+}
+trap cleanup EXIT
+export ABLA_SYSROOT=$project_root ABLA_CACHE_DIR=$project_root/build/.abla-cache ABLA_PACKAGE_CACHE=$test_root/cache
+export GIT_CONFIG_GLOBAL=$test_root/gitconfig GIT_CONFIG_NOSYSTEM=1
+touch "$GIT_CONFIG_GLOBAL"
+git config --file "$GIT_CONFIG_GLOBAL" url."$test_root/dep".insteadOf https://github.com/owner/dep.git
+fail() { printf 'package provider lock: %s\n' "$1" >&2; [ -n "${2:-}" ] && cat "$2" >&2; exit 1; }
+
+dep=$test_root/dep
+app=$test_root/app
+mkdir -p "$dep" "$app"
+git -C "$dep" init --quiet --initial-branch=main
+printf 'name = "dep"\nversion = "0.1.0"\nentry = "dep.ab"\n' > "$dep/abla.toml"
+printf 'fun depValue(): int = 7\n' > "$dep/dep.ab"
+git -C "$dep" add -A && git -C "$dep" -c user.name=t -c user.email=t@example.invalid commit --quiet -m c
+printf 'name = "app"\nversion = "0.1.0"\nentry = "main.ab"\n' > "$app/abla.toml"
+printf 'import "abla/io"\nimport github("owner/dep")\nfun main { println("dep=${depValue()}") }\n' > "$app/main.ab"
+timeout 60 "$compiler" package update --project "$app" > "$test_root/update.log" 2>&1 || fail 'package update failed' "$test_root/update.log"
+(cd "$app" && timeout 120 "$compiler" run main.ab > "$test_root/run.log" 2>&1) || fail 'the app does not run' "$test_root/run.log"
+grep -q '^dep=7$' "$test_root/run.log" || fail 'the app does not print dep=7' "$test_root/run.log"
+copy=$app/.abla/packages/dep/source/dep.ab
+[[ -f $copy ]] || fail "no prepared copy at $copy"
+# tamper: the copy's file changed under its markers (a restored cache, a commit of .abla, a write at compile time).
+tamper() { chmod u+w "$copy"; printf 'fun depValue(): int = 9\n' > "$copy"; }
+restored() { grep -q 'depValue(): int = 7' "$copy"; }
+
+# --emit-llvm installs first: the changed copy is prepared again before anything reads it.
+tamper
+(cd "$app" && timeout 120 "$compiler" --emit-llvm main.ab > "$test_root/emit.ll" 2> "$test_root/emit.log") || fail '--emit-llvm failed' "$test_root/emit.log"
+restored || fail '--emit-llvm read a prepared copy whose files were changed (it was not installed again first)' "$test_root/emit.log"
+
+# serve installs first too: its first build runs the locked package.
+tamper
+new_session=(perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!\n"; exec @ARGV or die "exec: $!\n"')
+(cd "$app" && exec "${new_session[@]}" env ABLA_MAX_SECONDS=150 "$compiler" serve main.ab > "$test_root/serve.out" 2> "$test_root/serve.err") &
+server=$!
+attempt=0
+while ! grep -q '^dep=' "$test_root/serve.out" 2>/dev/null; do
+    attempt=$((attempt + 1))
+    [[ $attempt -lt 1200 ]] || fail 'serve printed no dep= line within 120 s' "$test_root/serve.err"
+    kill -0 "$server" 2>/dev/null || fail 'serve ended before printing a dep= line' "$test_root/serve.err"
+    sleep 0.1
+done
+grep -q '^dep=7$' "$test_root/serve.out" || fail "serve ran a prepared copy whose files were changed ($(grep '^dep=' "$test_root/serve.out"))" "$test_root/serve.err"
+kill -TERM -- "-$server" 2>/dev/null || true
+wait "$server" 2>/dev/null || true
+server=""
+
+# No lock row: the prepared copy alone is not the package (the loader looked the name up and took the copy).
+mv "$app/abla.lock" "$test_root/abla.lock.saved"
+status=0
+(cd "$app" && timeout 120 "$compiler" run main.ab > "$test_root/nolock.log" 2>&1) || status=$?
+! grep -q '^dep=' "$test_root/nolock.log" || fail 'a prepared copy with no lock row was run as the package' "$test_root/nolock.log"
+[[ $status != 0 ]] || fail 'a build with a prepared copy and no lock row succeeded' "$test_root/nolock.log"
+mv "$test_root/abla.lock.saved" "$app/abla.lock"
+(cd "$app" && timeout 120 "$compiler" run main.ab > "$test_root/again.log" 2>&1) || fail 'the app does not run again with its lock' "$test_root/again.log"
+grep -q '^dep=7$' "$test_root/again.log" || fail 'the app does not print dep=7 again' "$test_root/again.log"
+echo "package provider lock: --emit-llvm and serve install the locked packages first, and a prepared copy with no lock row is not read"

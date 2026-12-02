@@ -317,7 +317,7 @@ immutable revision, content-tree digest, and package entry. Git records also
 include their URL and selector kind. Builds never update the lock. Changing a
 branch, remote HEAD, generator, or registry response has no effect until the
 next explicit update. Commit `abla.lock`: a build installs what it locks.
-`build`, `run` and `test`, for a project or a single file under one, put each
+`build`, `run`, `test`, `serve` and `--emit-llvm`, for a project or a single file under one, put each
 locked package under `.abla/packages/<package>` at its locked revision when it
 isn't there (fetched into the cache if needed, never re-resolved), so a fresh
 checkout builds what its lock says. `ablac package install [--project .]
@@ -372,9 +372,10 @@ A single-file build (`ablac build path/to/program.ab`, no `--project`) installs
 the locked packages of the project it is under (the nearest `abla.toml` with an
 `abla.lock` beside it), except one vendored at its locked revision; then it
 resolves each provider import from the importer's directory upward.
-At each directory it uses the prepared copy under `.abla/packages/<package>`,
-unless that directory's `abla.lock` locks the package at another revision (a
-stale copy left behind after the lock moved), and otherwise, where `abla.lock`
+At each directory it uses the prepared copy under `.abla/packages/<package>`
+only when that directory's `abla.lock` locks the package and the copy's revision,
+digest and source markers are the lock's (a copy with no lock row, or a stale one
+left behind after the lock moved, is not the package), and otherwise, where `abla.lock`
 locks the package, the checked-in `vendor/<package>` whose revision and digest
 markers match the lock. The first directory whose lock names the package ends
 the search. So a repository that commits `abla.toml`, `abla.lock`, and
