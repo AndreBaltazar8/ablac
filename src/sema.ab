@@ -6646,6 +6646,9 @@ fun bootstrapRegionMethodSetsOnlyOwnFields(
  *  parameters as passed (bootstrapRegionStoresOnlyParameters): given arguments that are not region memory, such a call
  *  stores no region memory into its receiver, whatever the receiver holds (`rack.take(outer)` appends `outer` to
  *  `rack.rows`), X8. False when there is none, or `owner` is no class. */
+// How many methods deep bootstrapRegionStoresOnlyParameters is looking into the calls of a body (a cycle of calls ends at the limit).
+var bootstrapRegionStoresDepth: int = 0
+
 fun bootstrapRegionMethodStoresOnlyParameters(
     declarations: array<BootstrapDeclaration>,
     summary: BootstrapRegionCallSummary,
@@ -6719,6 +6722,27 @@ fun bootstrapRegionStoresOnlyParameters(
     if (kind == "member.call" && expression.text == "append" && expression.children.size == 2 &&
         bootstrapRegionReceiverPlace(expression.children[0], owner, summary, parameters)) {
         return bootstrapRegionIsParameterName(expression.children[1], parameters)
+    }
+    // Any other call on a place of the receiver (`this.items.appendText(text)`, `this.inner.take(row)`) given only parameters and
+    // numbers or booleans hands them to what the receiver leads to, as an append does, when what it calls stores only what it is
+    // given: a method of a class that does (looked into, a few levels deep), or an extension of the library's that keeps its arguments
+    // (it makes its storage where its receiver lives). A callee that builds something from them (`this.items = this.items + w`) does not.
+    if (kind == "member.call" && expression.children.size >= 2 &&
+        bootstrapRegionReceiverPlace(expression.children[0], owner, summary, parameters)) {
+        var argument = 1
+        while (argument < expression.children.size) {
+            if (!bootstrapRegionIsParameterName(expression.children[argument], parameters) &&
+                !bootstrapRegionScalarLiteral(expression.children[argument])) return false
+            argument = argument + 1
+        }
+        val type = bootstrapRegionThisPlaceType(expression.children[0], owner, summary)
+        if (type == "") return false
+        if (summary.retainingReceivers.contains("lext:$type.${expression.text}")) return true
+        if (bootstrapRegionStoresDepth >= 6) return false
+        bootstrapRegionStoresDepth = bootstrapRegionStoresDepth + 1
+        val inner = bootstrapRegionMethodStoresOnlyParameters(summary.declarations, summary, type, expression.text)
+        bootstrapRegionStoresDepth = bootstrapRegionStoresDepth - 1
+        return inner
     }
     for (child in expression.children) {
         if (!bootstrapRegionStoresOnlyParameters(child, owner, summary, parameters)) return false
@@ -6908,7 +6932,7 @@ fun bootstrapRegionExpressionRetainsParameters(
                 summary,
                 receiverType,
                 expression.text
-            ) || (!bootstrapRegionBodyIsLibrary && summary.retainingReceivers.contains("ext:$receiverType.${expression.text}")) ||
+            ) || summary.retainingReceivers.contains("ext:$receiverType.${expression.text}") ||
                 (bootstrapRegionTypeIsOpaque(receiverType, summary) &&
                 bootstrapRegionAnyReceiverRetains(summary, expression.text))) {
                 changed = bootstrapRegionMarkRetainingParameter(
@@ -7030,10 +7054,10 @@ fun bootstrapRegionRootIsThis(name: string): bool {
 // the function values its runtime holds in globals are its own hooks, so a call of one is no call of an unknown function.
 var bootstrapRegionBodyIsLibrary: bool = false
 
-/** Whether a method `name` of any class retains its receiver (the receiver's class is not known); for a body of the program's own,
- *  an extension function of the library's counts too (the library's own bodies promote what they store). */
+/** Whether a method `name` of any class retains its receiver (the receiver's class is not known), or an extension function of that name does;
+ *  the library's as well (its summary is a method's). */
 fun bootstrapRegionAnyReceiverRetains(summary: BootstrapRegionCallSummary, name: string): bool =
-    summary.retainingReceivers.contains("*.$name") || (!bootstrapRegionBodyIsLibrary && summary.retainingReceivers.contains("*e.$name"))
+    summary.retainingReceivers.contains("*.$name") || summary.retainingReceivers.contains("*e.$name")
 
 /** Whether a place of `type` may be an object of any of several classes, or of one this summary cannot see into: its class is
  *  not known, it is an interface (any class that conforms may be there), a function type, or a type with no one declaration
@@ -7058,8 +7082,8 @@ fun bootstrapRegionPlaceCallRetains(
 ): bool {
     val type = bootstrapRegionThisPlaceType(place, owner, summary)
     if (type != "" && bootstrapRegionReceiverCallIsRetaining(summary, type, name)) return true
-    // An extension function of the library's, called from a body of the program's own, keeps what it is given in the place.
-    if (type != "" && !bootstrapRegionBodyIsLibrary && summary.retainingReceivers.contains("ext:$type.$name")) return true
+    // An extension function (the library's too: its summary is as a method's) that keeps what it is given keeps it in the place.
+    if (type != "" && summary.retainingReceivers.contains("ext:$type.$name")) return true
     // (The receiver's own class, the common case, is no unknown.)
     if (type == owner || !bootstrapRegionTypeIsOpaque(type, summary)) return false
     bootstrapRegionAnyReceiverRetains(summary, name)
@@ -8089,7 +8113,7 @@ fun bootstrapRegionExpressionStoresModuleValue(
                 // (A place of an interface, function or unknown type may be an object of any class that conforms.)
                 if (bootstrapRegionReceiverCallIsRetaining(
                     summary, type, expression.text
-                ) || (!bootstrapRegionBodyIsLibrary && summary.retainingReceivers.contains("ext:$type.${expression.text}")) ||
+                ) || summary.retainingReceivers.contains("ext:$type.${expression.text}") ||
                     (!bootstrapRegionBodyIsLibrary && bootstrapRegionTypeIsOpaque(type, summary) &&
                         bootstrapRegionAnyReceiverRetains(summary, expression.text))) stores = true
             }
@@ -8341,6 +8365,11 @@ fun bootstrapBuildRegionCallSummary(
                     // Keyed apart from a method's ("Owner.name"): the standard library's own extensions keep outer state inside regions
                     // by promoting what they store (memoryPromoteString), so only code outside the library is held to it.
                     bootstrapRegionAddRetainingReceiver(summary, "ext:" + bodyName)
+                    // A library extension that keeps what it is given makes its storage where its receiver lives: calling one with
+                    // an outer argument stores nothing of a region (bootstrapRegionStoresOnlyParameters).
+                    if (bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))) {
+                        summary.retainingReceivers.add("lext:" + bodyName)
+                    }
                     // A call of one from a method of the program's own (not the library's) keeps it there too: it counts as a
                     // method of the class it extends.
                     if (!bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))) {
