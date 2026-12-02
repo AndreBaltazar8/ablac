@@ -5,6 +5,10 @@ a program does, each with code that hits it and the fix. The
 [release notes](https://github.com/AndreBaltazar8/ablac/releases) list
 everything else.
 
+v0.2.80 was not released, so v0.2.81 is the next release after v0.2.79. Coming
+from v0.2.79, read [migrating to v0.2.80](migrating-to-v0.2.80.md) first: its
+changes are in v0.2.81 too.
+
 | Change | What you may see | Section |
 |---|---|---|
 | `by lazy` values, and class bodies may now declare lazy vals | nothing breaks | [1](#1-by-lazy-and-class-bodies-may-now-declare-lazy-vals) |
@@ -13,6 +17,14 @@ everything else.
 | An IPv4 address with a leading zero in an octet is refused; an IPv6 address may end in dotted IPv4 | an invalid address for text such as `192.168.001.001` | [4](#4-ipv4-octets-with-a-leading-zero-are-refused) |
 | `Path.fileLock` does not lock through a link and creates a new lock file as mode 600 | a lock on a link path now fails, and other users can no longer open a new lock file | [5](#5-pathfilelock-does-not-follow-a-link-and-creates-mode-600) |
 | A command with an environment name that is empty or holds `=` refuses to start | `run()` gives -22 where it ran with another variable set | [6](#6-an-environment-name-that-is-empty-or-holds--is-refused) |
+| A command with a NUL byte anywhere refuses to start; a relative redirect path is read in the command's directory; the PATH search passes over directories | `run()` gives -22, or a redirect opens another file | [7](#7-process-commands-nul-bytes-redirects-and-path) |
+| `Path.copyTreeTo` copies a link as a link and keeps file modes, and refuses overlapping or unsafe copies | links in the copy where files were, or -1 | [8](#8-pathcopytreeto-copies-links-as-links) |
+| `Path.removeTree` stays on the path's filesystem and refuses `/`, `.`, `..` and systems without directory-relative calls | `false`, with a mount point inside left in place | [9](#9-pathremovetree-stays-on-its-filesystem) |
+| Certificates, private keys and PKCS#12 files are read strictly; `anyExtendedKeyUsage` alone is not TLS server or client use | a TLS handshake or a key load that used to succeed fails | [10](#10-certificates-and-keys-are-read-strictly) |
+| HTTP/2 servers and clients refuse what RFC 9113 and RFC 9110 forbid | a stream error, or a response the client refuses | [11](#11-http2-stricter-framing) |
+| A truncated DNS reply is asked again over TCP; the async resolver fails it | a lookup over TCP, or `dns answer truncated` from `DnsAsyncResolver` | [12](#12-a-truncated-dns-reply) |
+| Compile-time authority comes from the entry's nearest `abla.toml`, also for a relative entry outside the working directory, and an invalid manifest stops the build | `compile.effect-denied:` where a grant was taken from another manifest, or `E_PACKAGE_MANIFEST` | [13](#13-compile-time-authority-from-the-entrys-manifest) |
+| `package update` refuses a dependency whose modules import outside it, as the build already did | `E_PACKAGE_IMPORT_OUTSIDE` from `package update` | [14](#14-package-update-refuses-imports-out-of-a-dependency) |
 
 ## 1. `by lazy`, and class bodies may now declare lazy vals
 
@@ -107,3 +119,110 @@ file, or create it before the first `fileLock`): an existing file keeps its mode
 set nothing that was meant. The call now sets nothing and the command refuses to start:
 `run()` and `start()` give -22, as they do for a NUL byte in an argument. A value that holds
 `=` is still set as given (`environment("A", "x=y")`). Pass the name without the `=`.
+
+## 7. Process commands: NUL bytes, redirects and PATH
+
+A NUL byte in an argument, an environment name or value, a removed name, the
+working directory or a redirect path used to cut that string short when the
+command started, so the command ran with only what came before it. Such a
+command now refuses to start: `run()`, `execute()` and `capture()` give -22,
+`start()` a negative process id, and a pipeline a launch error. Pass each
+string without NUL bytes.
+
+A command with a working directory (`.directory(...)`) now opens its redirects
+(`input`, `output`, `errors`) after changing to that directory, so a relative
+redirect path names a file there. Give an absolute path to keep naming a file
+of the parent's directory.
+
+A command found through `PATH` must be a regular file: a directory of the same
+name in an earlier `PATH` entry is passed over, as `execvp` does, where the
+start failed with 127 before.
+
+## 8. `Path.copyTreeTo` copies links as links
+
+`copyTreeTo` followed every symbolic link in the source and gave new files the
+umask's modes. It now copies a link as a link holding the same target (as
+`cp -a` does), and each file with its mode. Pass `followLinks = true` to copy
+what a link names instead:
+
+```abla fragment
+val copied = path("site").copyTreeTo(path("out"), followLinks = true)
+```
+
+The copy now fails (-1) where it used to go on: a destination that is the
+source, lies inside it or holds it; a file copied onto itself or a hard link
+to it; a pipe, device or socket; a tree more than 256 directories deep; a link
+in the destination where a file or directory goes; and any open, read or write
+that fails (a failed read counted as an empty file before).
+
+## 9. `Path.removeTree` stays on its filesystem
+
+`removeTree` no longer enters a directory on another mount than the path's (a
+mount point inside the tree, a bind mount included). It leaves that directory
+and returns `false`. It also refuses, removing nothing, `/`, a path whose last
+part is `.` or `..`, a directory whose mount it cannot tell on Linux, and
+systems without the directory-relative calls (WASI). `true` now means the
+path is gone. Unmount what is inside the tree first, or remove each mount's
+part on its own.
+
+## 10. Certificates and keys are read strictly
+
+abla/crypto/x509, abla/crypto/rsa, abla/crypto/pbe and abla/tls/pure now read
+certificates, private keys and PKCS#12 files as their formats say, as OpenSSL
+does. These are refused where they used to load:
+
+- a certificate with a malformed name, algorithm parameters, time or
+  GeneralName;
+- a private key whose PKCS#1, PKCS#8 or SEC1 structure is malformed;
+- a PKCS#12 file whose key bag, bag attributes or any certificate is
+  malformed (the whole file is refused).
+
+A certificate whose extended key usage lists only `anyExtendedKeyUsage` no
+longer counts as a TLS server's (or client's) certificate, as a leaf or as an
+intermediate: browsers and OpenSSL refuse it too. A certificate with no
+extended key usage is still valid for every purpose. Reissue such a
+certificate with `serverAuth` (or `clientAuth`) in its extended key usage.
+
+A TLS 1.2 client also refuses a ServerHello with a non-empty `status_request`
+extension (RFC 6066 8).
+
+## 11. HTTP/2: stricter framing
+
+The HTTP/2 server (abla/http/h2) refuses, with a stream `PROTOCOL_ERROR`, a
+request whose `content-length` is not digits only (`+0`, `-0`) or appears
+twice, even with the same value, and an `:authority` with userinfo. This is
+the same rule HTTP/1.1 follows (section 2).
+
+The HTTP/2 client refuses what RFC 9113 forbids a server to send, as Node's
+client does. Examples: a `SETTINGS_ENABLE_PUSH` other than 0, and a `:status`
+outside 100 to 599. Such a response is now an error.
+
+## 12. A truncated DNS reply
+
+A UDP reply with the TC (truncated) bit set used to be read as a whole answer.
+`dnsResolveType` now asks the same server again over TCP, within the time
+left. `DnsAsyncResolver` has no TCP: it fails such a query with
+`dns answer truncated` instead of returning the partial answer.
+
+## 13. Compile-time authority from the entry's manifest
+
+The capabilities a program's compile-time code may use (`compileCapabilities`,
+[compile-time.md](compile-time.md#capabilities-files-environment-processes-network))
+now always come from the `abla.toml` nearest the **entry**. Before, a build
+that loads the runtime first (`run`, `--emit-llvm`, the JIT, live reload)
+could take the list from another manifest when the entry's list was empty or
+missing. A relative entry outside the working directory (`../other/main.ab`)
+could also take the working directory's manifest. Such a build is now
+`compile.effect-denied:`: list the capability in the entry's own manifest.
+
+A manifest that does not follow the grammar used to read as one with no list.
+It now stops the build with `E_PACKAGE_MANIFEST`.
+
+## 14. `package update` refuses imports out of a dependency
+
+From v0.2.80 a build refuses a dependency whose modules import a file outside
+its own copy (migrating to v0.2.80, section 5). `package update` now refuses
+it too, with the same `E_PACKAGE_IMPORT_OUTSIDE` naming the import, before it
+writes a lock. It reads the dependency's modules exactly as the build does: an
+absolute path is normalized before it is judged, and a link is judged by where
+it really leads.
