@@ -32,3 +32,13 @@ clang "$project_root/tests/cases/program-build/export-caller.c" \
     -o "$output_directory/foreign-caller"
 "$output_directory/foreign-caller"
 echo "foreign export: owned bytes survive GC, concatenation, callbacks, and checked results"
+
+# A `by lazy` body that panics while the reader's region is left, contained by a checked export.
+lazy_library=$output_directory/liblazychecked.so
+if [[ $(uname -s) == Darwin ]]; then lazy_library=$output_directory/liblazychecked.dylib; fi
+"$compiler" build "$cases/lazy-library.ab" --emit shared-library -o "$lazy_library"
+clang "$cases/lazy-caller.c" -L"$output_directory" -llazychecked \
+    -Wl,-rpath,"$output_directory" -lpthread -o "$output_directory/lazy-caller"
+ABLA_MAX_MEMORY_MB=256 ABLA_MAX_SECONDS=30 \
+    "$project_root/tools/run-limited.sh" "$output_directory/lazy-caller"
+echo "lazy checked export: a contained panic in a body run with the region left"
