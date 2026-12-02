@@ -50,6 +50,13 @@ lock_by_hand() { # NAME WHAT DIAGNOSTIC
         fail "update refused without naming the import ($2)" "$test_root/$1.log"
     sed -e "s/^revision = .*/revision = \"$(git -C "$dep" rev-parse HEAD)\"/" \
         -e "s/^digest = .*/digest = \"$(git -C "$dep" rev-parse 'HEAD^{tree}')\"/" "$test_root/template.lock" > "$app/abla.lock"
+    # A project build checks the lock against the prepared copy's providers before any module is loaded: that check refuses it
+    # too, naming the import (a single-file run, below, is refused by the module loader).
+    local status=0
+    (cd "$app" && ABLA_PACKAGE_CACHE=$test_root/cache-$1 "$compiler" build --project . -o "$test_root/project-$1" > "$test_root/project-$1.log" 2>&1) || status=$?
+    [ "$status" != 0 ] || fail "a project build of the lock written by hand built ($2)" "$test_root/project-$1.log"
+    grep -q "E_PACKAGE_IMPORT_OUTSIDE" "$test_root/project-$1.log" && grep -qF "$3" "$test_root/project-$1.log" ||
+        fail "the project build's lock check did not refuse it naming the import ($2)" "$test_root/project-$1.log"
 }
 # The cache holds a checkout five levels below the test root, so these relative targets reach `outside.ab` there.
 for case in "absolute|$test_root/outside.ab|alias.ab" "up|../../../../../outside.ab|alias.ab" "dot|sub/../../../../../../outside.ab|alias.ab"; do

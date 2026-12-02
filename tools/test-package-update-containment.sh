@@ -91,4 +91,42 @@ status=0
 (cd "$app" && ABLA_PACKAGE_CACHE=$test_root/cache-inside "$compiler" run main.ab > "$test_root/run-inside.log" 2>&1) || status=$?
 [ "$status" = 7 ] || fail "the inside package does not build and run 7 (got $status)" "$test_root/run-inside.log"
 
-echo "package update containment: a dependency's import out of its package (absolute, ../, a link, its entry, a FIFO) is refused by package update, naming it; paths inside still work"
+# A package update refuses can still meet a project build through a lock written by hand (here from the inside case's lock,
+# with the commit's revision and tree): the build's own check of the lock reads the prepared copy's modules the same way.
+cp "$app/abla.lock" "$test_root/template.lock"
+hand_lock() {
+    sed -e "s/^revision = .*/revision = \"$(git -C "$dep" rev-parse HEAD)\"/" \
+        -e "s/^digest = .*/digest = \"$(git -C "$dep" rev-parse 'HEAD^{tree}')\"/" "$test_root/template.lock" > "$app/abla.lock"
+}
+project() { # NAME: exit status of a project build, its output in project-NAME.log
+    local status=0
+    (cd "$app" && ABLA_PACKAGE_CACHE=$test_root/cache-$1 timeout 60 "$compiler" build --project . -o "$test_root/project-$1" > "$test_root/project-$1.log" 2>&1) || status=$?
+    echo "$status"
+}
+
+# A subpath (github("owner/dep/sub"), sub.ab beside the entry) whose module imports a file outside: refused by update, and by a
+# project build's check of a lock written by hand.
+new_dep ''
+printf 'import "%s"\nfun subValue(): int = 3\n' "$test_root/outside.ab" > "$dep/sub.ab"
+commit_in "$dep"
+printf 'import github("owner/dep/sub")\nfun main: int = subValue()\n' > "$app/main.ab"
+refused subpath "a subpath module's import out of the package"
+hand_lock
+[ "$(project subpath)" != 0 ] || fail 'a project build of a subpath that imports out of its package built' "$test_root/project-subpath.log"
+grep -q "E_PACKAGE_IMPORT_OUTSIDE" "$test_root/project-subpath.log" || fail "the project build's lock check did not refuse the subpath's import" "$test_root/project-subpath.log"
+printf 'import github("owner/dep")\nfun main: int = depValue()\n' > "$app/main.ab"
+
+# An absolute path into the prepared copy through a link and back out (`<copy>/sub2/../outside.ab`, sub2 -> a directory outside):
+# judged as written it is `<copy>/outside.ab`, inside, while the file system follows sub2 and reads the test root's outside.ab. The
+# path read must be the path judged: the file outside (which imports owner/planted) is never read.
+mkdir -p "$test_root/outdir"
+new_dep "import \"$app/.abla/packages/dep/source/sub2/../outside.ab\""
+ln -s "$test_root/outdir" "$dep/sub2"
+commit_in "$dep"
+refused normalized "an absolute import through a link and back out"
+hand_lock
+[ "$(project normalized)" != 0 ] || fail 'a project build of an import through a link and back out built' "$test_root/project-normalized.log"
+! grep -q planted "$test_root/project-normalized.log" ||
+    fail "the project build read the file outside through sub2/.. (its provider owner/planted was seen)" "$test_root/project-normalized.log"
+
+echo "package update containment: a dependency's import out of its package (absolute, ../, a link, its entry, a FIFO, a subpath's module) is refused by package update and a project build's lock check, naming it; a path is read as it is judged; paths inside still work"
