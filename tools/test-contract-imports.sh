@@ -172,6 +172,24 @@ for name in contract-first ordinary-first; do
 done
 printf '%s\n' 'contract projection: strict surface, dependency types and root signatures passed'
 
+# A contract edge sees the same names whether its target is also loaded in full or only projected (CONTRACT-REAL-DECLARATION:
+# it can't differ). A module imported as a contract keeps only signatures, so what it names in a default or a method body is
+# not resolved either way; and a private function is refused by name through a contract import, as through a plain one.
+real="$project_root/tests/cases/contract-real"
+for name in full projected; do
+    "$compiler" build "$real/$name.ab" -o "$output/real-$name" --fast --no-cache --strict-imports
+    status=0
+    "$output/real-$name" || status=$?
+    [[ $status -eq 42 ]] || { echo "contract real $name: $status != 42"; exit 1; }
+done
+if "$compiler" build "$real/private-call.ab" -o "$output/real-private-call" \
+    --fast --no-cache --strict-imports > "$output/real-private-call.err" 2>&1; then
+    echo "contract real: a private function was callable through a contract import"; exit 1
+fi
+grep -qF 'error[E_NAME_PRIVATE]: `hidden`' "$output/real-private-call.err" || \
+    { cat "$output/real-private-call.err"; exit 1; }
+printf '%s\n' 'contract real declaration: same names with the target full or projected, private refused passed'
+
 # A contract carries a class its module reaches only through another module's
 # import: the declaring module is loaded for the contract, the module between is
 # not, and a module the program also imports in full stays whole in either order (flat: the class is reached
