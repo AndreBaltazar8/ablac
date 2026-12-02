@@ -564,9 +564,22 @@ owns. From v0.2.81, these need trusted code:
   from a number, at run time or in `#` code. Use the one that
   `ablaHostNetConnect`, `ablaHostNetListen`, `ablaHostNetAccept`,
   `ablaHostNetUdpBind` or `ablaHostNetPollerCreate` returns;
-- 17 standard-library functions that take a bare descriptor number,
+- building `TlsSession` or `TlsServerSession` (get them from
+  `tlsSessionClient` and `tlsServerSession`) or `LinuxRunningPipeline` (from
+  `linuxPipelineStart`) from a number;
+- 33 standard-library functions and methods that take a bare descriptor number,
   including `tlsSessionClient`, `tlsServerSession`, `httpAsyncPlainRead`,
-  `linuxReadSize` and `linuxFileSync`.
+  `linuxReadSize`, `linuxFileSync`, `linuxTcpAcceptDescriptor`,
+  `socketPeerAddress`, `linuxSocketAddress`, the `linuxSocketTimeout`
+  functions, `webSocketServerReceive` and the servers' `allocateSlot`. The
+  full list is tools/descriptor-trusted-only.tsv in the source tree; the
+  poller functions (`watchDescriptor`, `modifyDescriptor`,
+  `unwatchDescriptor`, `linuxPollSocket`) stay open, since they only change
+  or ask what the caller's own poller watches.
+
+`LinuxCommand.capture` takes only a timeout now. To end a capture early on a
+signal, pass the `SignalWatch` you own to `captureInterruptible(timeout, watch)`
+(abla/process/signal) instead of its descriptor.
 
 Writing **any** field of one of these classes, not only `descriptor`, also
 needs trusted code. The error names the class and the field, such as
@@ -583,11 +596,12 @@ the same way: they take and return a `HostSocket`, so passing a plain
 number is a type error, and a check for a failed open changes from
 `< 0` to `.ok()`.
 
-This covers 37 classes and functions. From v0.2.81 each use of one outside
-trusted code is an error. 35 of them exist in v0.2.79, which accepts them
+This covers 56 classes and functions. From v0.2.81 each use of one outside
+trusted code is an error. 53 of them exist in v0.2.79, which accepts them
 without a warning, so code coming from v0.2.79 meets the error the first
-time it is built. The other two, `HostSocket` and
-`WebSocketServerTlsSocket`, are new and have the rule from the start:
+time it is built. The other three, `HostSocket`,
+`WebSocketServerTlsSocket` and `LinuxCommand.captureWithInterrupt`, are new
+and have the rule from the start:
 
 ```abla fragment
 // errors from v0.2.81, accepted by v0.2.79 without a warning

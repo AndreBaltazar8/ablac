@@ -46,6 +46,8 @@ private trusted fun webSocketServerReceiveDescriptor(descriptor: int, capacity: 
 // before it drops so the owner keeps the descriptor, or the new owner of one another value gave up with release().
 // Only trusted code wraps a descriptor number (#1310).
 private trusted fun webSocketServerTcpConnectionView(descriptor: int): TcpConnection = TcpConnection(descriptor)
+// The peer of a connection this server accepted (only trusted code passes a descriptor number on, #1310).
+private trusted fun webSocketServerWithPeer(request: HttpRequest, descriptor: int): HttpRequest = httpRequestWithPeer(request, descriptor)
 
 // Event kinds.
 private val webSocketServerRequestEvent = 1
@@ -350,7 +352,8 @@ private trusted fun webSocketServerSetNoDelay(descriptor: int): bool {
 
 // Reads once from a descriptor into the reusable result (linuxTcpReceiveDescriptor): `status` holds the byte count,
 // zero at EOF or a negative errno (-11 when the socket would block).
-fun webSocketServerReceive(
+@__abla_trusted_only("error: a descriptor number is a capability: WebSocketServer reads its own connections; to read another socket, use a small trusted wrapper that owns it")
+trusted fun webSocketServerReceive(
     descriptor: int,
     capacity: int,
     var result: SocketReceiveResult
@@ -503,7 +506,8 @@ fun WebSocketServer.slotOf(id: int): int {
 }
 
 // Initializes and returns a slot for the accepted descriptor, or -1 if the server cannot admit it.
-fun WebSocketServer.allocateSlot(descriptor: int, now: int): int {
+@__abla_trusted_only("error: a descriptor number is a capability: WebSocketServer takes its connections from its own listener; to hand it one from elsewhere, use a small trusted wrapper that owns it")
+trusted fun WebSocketServer.allocateSlot(descriptor: int, now: int): int {
     var slot = -1
     if (this.freeCount > 0) {
         this.freeCount = this.freeCount - 1
@@ -915,7 +919,7 @@ fun WebSocketServer.processRequest(slot: int, data: string): int {
         this.finishWithResponse(slot, httpText("bad request", 400).render())
         return data.size
     }
-    val request = httpRequestOriginForm(httpRequestWithPeer(parsed, this.descriptors[slot]))
+    val request = httpRequestOriginForm(webSocketServerWithPeer(parsed, this.descriptors[slot]))
     if (webSocketHeaderContainsToken(request.header("Upgrade"), "websocket")) {
         if (!webSocketIsUpgradeRequest(request)) {
             this.finishWithResponse(
@@ -1006,7 +1010,7 @@ fun WebSocketServer.readSlot(slot: int): void {
     while (reading && this.states[slot] != 0) {
         val tlsSession = this.tlsSessions[slot]
         if (tlsSession != 0) this.tlsReceive(slot, tlsSession)
-        else webSocketServerReceive(
+        else webSocketServerReceiveDescriptor(
             this.descriptors[slot], this.readCapacity, this.reader
         )
         val measured = this.reader.status
@@ -1244,7 +1248,8 @@ fun WebSocketServer.tlsReady(slot: int, readable: bool, writable: bool): void {
 // Event loop
 
 // Accepts ready client descriptors until the listener drains or no more are available.
-fun WebSocketServer.acceptReady(): void {
+// Trusted: it hands allocateSlot the descriptors its own listener accepted (#1310).
+trusted fun WebSocketServer.acceptReady(): void {
     var accepting = !this.draining
     while (accepting) {
         val descriptor = webSocketServerAcceptDescriptor(

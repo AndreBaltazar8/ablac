@@ -632,6 +632,7 @@ val TLS_IO_FAILED = -1
 class TlsIo(val bytes: string, val written: int, val status: int)
 
 // TLS client protocol state for a caller-driven nonblocking socket. Use tlsSessionClient to create it and the handshake operations to advance it.
+@__abla_trusted_only("error: a descriptor number is a capability: get a TlsSession from tlsSessionClient, inside a small trusted wrapper that owns the connection for the whole session")
 class TlsSession(var client: TlsClient, var descriptor: int, var pending: string, var inflight: int, var received: string,
     var failure: string, var finished: bool)
 
@@ -670,7 +671,7 @@ private fun pureTlsSessionVerifier(mode: int, caPath: string): (array<string>, s
  *  system bundle, or what SSL_CERT_FILE and its friends name). A session that could not start is failed (`ok()` is false,
  *  `detail()` says why). */
 @__abla_trusted_only("error: a descriptor number is a capability: for a TLS client session that you poll yourself, use a small trusted wrapper that owns the connection for the whole session")
-fun tlsSessionClient(descriptor: int, host: string, mode: int, caPath: string = "", sessions: TlsSessionCache? = null, alpn: array<string> = []): TlsSession {
+trusted fun tlsSessionClient(descriptor: int, host: string, mode: int, caPath: string = "", sessions: TlsSessionCache? = null, alpn: array<string> = []): TlsSession {
     // Only a session that verifies the host checks staples (a chain-only or no-verify session has no host to judge them for).
     var base = tlsClientConfig(host, pureTlsSessionVerifier(mode, caPath), tlsPureRandom)
     if (mode == TLS_VERIFY_HOST) base = pureTlsWithRevocation(base, { pureTlsSessionStore(caPath) })
@@ -699,7 +700,7 @@ fun TlsSession.channelBinding(kind: string): string = this.client.channelBinding
 /** The reason of the last failure ("" if none). */
 fun TlsSession.detail(): string = this.failure
 
-private fun TlsSession.fail(reason: string): void {
+private trusted fun TlsSession.fail(reason: string): void {
     if (this.failure == "") this.failure = reason
     this.finished = true
     return
@@ -728,7 +729,7 @@ private trusted fun pureTlsSessionRecv(descriptor: int, maximum: int): PureTlsSe
 
 /** Moves what the machine queued to the pending output and sends what the socket takes: 1 all sent, 3 the socket is full,
  *  -1 failed. */
-private fun TlsSession.flush(): int {
+private trusted fun TlsSession.flush(): int {
     this.pending = this.pending + this.client.takeOutput()
     while (this.pending.size > 0) {
         val sent = pureTlsSessionSend(this.descriptor, this.pending)
@@ -787,7 +788,7 @@ fun TlsSession.handshake(): int {
 
 /** Up to `maximum` bytes of application data: status 1 with the bytes, 2 or 3 when the socket must become readable
  *  or writable first, 0 when the peer closed the stream cleanly, -1 failed. */
-fun TlsSession.readReady(maximum: int): TlsIo {
+trusted fun TlsSession.readReady(maximum: int): TlsIo {
     if (this.finished) return TlsIo("", 0, -1)
     if (maximum <= 0) {
         this.fail("TLS read of no bytes")
@@ -826,7 +827,7 @@ fun TlsSession.readReady(maximum: int): TlsIo {
 /** Writes from `bytes` at `offset`: status 1 with `written` bytes that are through to the socket (0 only when
  *  `offset` is at the end), 3 when the socket must become writable first (a partial send is kept: call again with the
  *  same arguments), -1 failed. */
-fun TlsSession.writeReady(bytes: string, offset: int): TlsIo {
+trusted fun TlsSession.writeReady(bytes: string, offset: int): TlsIo {
     if (this.finished || offset < 0) return TlsIo("", 0, -1)
     if (offset >= bytes.size && this.inflight == 0) return TlsIo("", 0, 1)
     if (this.inflight == 0) {
@@ -909,13 +910,14 @@ fun tlsServerConfigWipe(config: TlsServerConfig): void {
 }
 
 // Tracks a server TLS handshake and pending encrypted and plaintext bytes on a nonblocking socket.
+@__abla_trusted_only("error: a descriptor number is a capability: get a TlsServerSession from tlsServerSession, inside a small trusted wrapper that owns the connection for the whole session")
 class TlsServerSession(var server: TlsServer, var descriptor: int, var pending: string, var inflight: int, var received: string,
     var failure: string, var finished: bool, var allowTruncation: bool)
 
 /** Starts a TLS server on `descriptor` (accepted and non-blocking): `handshake` reads the ClientHello. With
  *  `allowTruncation` a peer that ends the TCP stream without close_notify reads as a clean end (status 0) instead of a failure. */
 @__abla_trusted_only("error: a descriptor number is a capability: for a TLS server session that you poll yourself, use a small trusted wrapper that owns the connection for the whole session")
-fun tlsServerSession(config: TlsServerConfig, descriptor: int, allowTruncation: bool = false): TlsServerSession {
+trusted fun tlsServerSession(config: TlsServerConfig, descriptor: int, allowTruncation: bool = false): TlsServerSession {
     val session = TlsServerSession(tlsServerNew(config), descriptor, "", 0, "", "", false, allowTruncation)
     if (descriptor < 0) {
         session.failure = "TLS failed at configuration"
@@ -942,13 +944,13 @@ fun TlsServerSession.detail(): string = this.failure
 /** Whether decrypted application data is waiting: a read now returns it though the socket has nothing to read. */
 fun TlsServerSession.hasPending(): bool = this.received.size > 0
 
-private fun TlsServerSession.fail(reason: string): void {
+private trusted fun TlsServerSession.fail(reason: string): void {
     if (this.failure == "") this.failure = reason
     this.finished = true
     return
 }
 
-private fun TlsServerSession.flush(): int {
+private trusted fun TlsServerSession.flush(): int {
     this.pending = this.pending + this.server.takeOutput()
     while (this.pending.size > 0) {
         val sent = pureTlsSessionSend(this.descriptor, this.pending)
@@ -1003,7 +1005,7 @@ fun TlsServerSession.handshake(): int {
 }
 
 /** As TlsSession.readReady. */
-fun TlsServerSession.readReady(maximum: int): TlsIo {
+trusted fun TlsServerSession.readReady(maximum: int): TlsIo {
     if (maximum <= 0 || this.finished) return TlsIo("", 0, -1)
     while (true) {
         if (this.received.size == 0) this.received = this.server.takeApplicationData()
@@ -1036,7 +1038,7 @@ fun TlsServerSession.readReady(maximum: int): TlsIo {
 }
 
 /** As TlsSession.writeReady: at most 16 KiB of `bytes` from `offset` per call, a partial send kept for the next call. */
-fun TlsServerSession.writeReady(bytes: string, offset: int): TlsIo {
+trusted fun TlsServerSession.writeReady(bytes: string, offset: int): TlsIo {
     if (this.finished || offset < 0) return TlsIo("", 0, -1)
     if (offset >= bytes.size && this.inflight == 0) return TlsIo("", 0, 1)
     if (this.inflight == 0) {
@@ -1069,7 +1071,7 @@ trusted fun TlsServerSession.close(): void {
 }
 
 /** Drops the session without a word to the peer: the keys are wiped, nothing is sent, the socket is left as it is. */
-fun TlsServerSession.discard(): void {
+trusted fun TlsServerSession.discard(): void {
     this.server.close()
     this.server.takeOutput()
     this.pending = ""

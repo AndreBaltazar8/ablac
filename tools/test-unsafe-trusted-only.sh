@@ -16,7 +16,7 @@
 #     `native.trust:<class>.<field>` (decision #161 A; a warning in the warn phase), and the same write in a trusted function and a
 #     read of the field from ordinary code are accepted, except a read of a field the class lists in `@__abla_trusted_fields` (ByteBuffer's
 #     stage, which its appends change in place: #1309, decision #193 A), which is `native.trust:<class>.<field>` outside trusted code;
-#   - the 37 descriptor declarations listed in tools/descriptor-trusted-only.tsv (#1310) are all at
+#   - the descriptor declarations listed in tools/descriptor-trusted-only.tsv (#1310) are all at
 #     "error" and refused, some also in the other ways descriptor-routes.ab reaches them, while trusted code, the opening functions and release() are accepted;
 #   - the marker on a program's own declaration is annotation.reserved;
 #   - abla/memory's raw memoryCheckpoint and memoryReset are refused outside trusted code, with the region { } help.
@@ -65,7 +65,7 @@ grep -q 'from 0.2.73' "$out/plain-call.log" || fail 'plain-call: the warning doe
 build "$out/warn-stdlib" field-write
 [[ $status == 0 ]] && grep -q 'warning\[E_SEMANTIC\]: native.trust:NativeByteBuffer.closed' "$out/field-write.log" ||
     fail "field-write: the warn phase did not build with a warning: $(head -4 "$out/field-write.log")"
-# Descriptors are capabilities (#1310): the 37 declarations of tools/descriptor-trusted-only.tsv (classes that wrap
+# Descriptors are capabilities (#1310): the declarations of tools/descriptor-trusted-only.tsv (classes that wrap
 # a descriptor number, functions that take one) are refused outside trusted code. Their marks are checked against the list, and each
 # one put back to a warning is caught. A refused program reports exactly the errors expected, writes no file and is never run.
 tools/check-descriptor-marks.sh > "$out/descriptor-marks.log" || fail "the descriptor marks do not match their list"
@@ -73,7 +73,8 @@ tools/check-descriptor-marks.sh > "$out/descriptor-marks.log" || fail "the descr
 # failure, such as a missing tool or file, does not count.)
 mkdir -p "$out/marks-stdlib"
 cp -R stdlib/. "$out/marks-stdlib/"
-marks_pass() { [[ $(tools/check-descriptor-marks.sh "$out/marks-stdlib" 2>&1) == "descriptor marks: 37 declarations are trusted-only, as errors" ]]; }
+listed=$(($(wc -l < tools/descriptor-trusted-only.tsv) - 1))
+marks_pass() { [[ $(tools/check-descriptor-marks.sh "$out/marks-stdlib" 2>&1) == "descriptor marks: $listed declarations are trusted-only, as errors" ]]; }
 marks_pass || fail "the marks check does not pass on an unchanged copy of the standard library"
 changed=0
 while IFS=$'\t' read -r file _ name _; do
@@ -87,8 +88,31 @@ while IFS=$'\t' read -r file _ name _; do
     cp "stdlib/$file" "$out/marks-stdlib/$file"
     changed=$((changed + 1))
 done < <(tail -n +2 tools/descriptor-trusted-only.tsv)
-[[ $changed == 37 ]] || fail "$changed marks were put back to a warning, not 37"
+[[ $changed == "$listed" ]] || fail "$changed marks were put back to a warning, not $listed"
 marks_pass || fail "the marks check does not pass once every mark is restored"
+# The check also finds a declaration that is in no list: a public function, a method whose header runs over lines and a class field
+# that take or hold a descriptor number, planted unmarked in a copy, are each refused by name; private ones are not looked at.
+planted=abla/sys/linux/net/entry.ab
+for plant in 'fun plantedRead(descriptor: int): int = 0|plantedRead' \
+    $'fun TcpConnection.plantedSend(\n    text: string,\n    targetDescriptor: int\n): int = 0|TcpConnection.plantedSend' \
+    $'class PlantedHolder(\n    val label: string,\n    var fd: int\n)|PlantedHolder'; do
+    { cat "stdlib/$planted"; printf '\n%s\n' "${plant%|*}"; } > "$out/marks-stdlib/$planted"
+    status=0
+    message=$(tools/check-descriptor-marks.sh "$out/marks-stdlib" 2>&1 > /dev/null) || status=$?
+    [[ $status == 1 && $message == "descriptor marks: takes or holds a descriptor number, with no mark and no exemption: $planted:${plant##*|} " ]] ||
+        fail "the unmarked ${plant##*|} was not found: status $status, $message"
+done
+{ cat "stdlib/$planted"; printf '\nprivate fun plantedPrivate(descriptor: int): int = 0\n'; } > "$out/marks-stdlib/$planted"
+marks_pass || fail "the marks check looked at a private function"
+cp "stdlib/$planted" "$out/marks-stdlib/$planted"
+# An exemption whose declaration is gone is refused too (the list cannot keep a stale reason).
+sed '/^fun DnsAsyncResolver.receive(/s/(descriptor: int)/(socket: string)/' stdlib/abla/dns/async/entry.ab > "$out/marks-stdlib/abla/dns/async/entry.ab"
+status=0
+message=$(tools/check-descriptor-marks.sh "$out/marks-stdlib" 2>&1 > /dev/null) || status=$?
+[[ $status == 1 && $message == "descriptor marks: an exemption that no declaration matches: abla/dns/async/entry.ab:DnsAsyncResolver.receive " ]] ||
+    fail "a stale exemption was not found: status $status, $message"
+cp stdlib/abla/dns/async/entry.ab "$out/marks-stdlib/abla/dns/async/entry.ab"
+marks_pass || fail "the marks check does not pass once the plants are gone"
 
 # refused <name> <expected errors, one per line, sorted>: the program's errors are exactly these.
 refused() {
@@ -116,24 +140,29 @@ refused descriptor-call "$(trust "${functions[@]}")"
 # module and compile-time code.
 refused descriptor-routes "$(trust linuxWrite TcpConnection linuxFileSync linuxFileSync linuxSocketPendingError \
     linuxTcpCloseDescriptor HostedTcpConnection.descriptor SocketPoller linuxReadSize HostSocket)"
-# Each of the 37 errors gives its own listed help (the first help line after it, before the next error), and a field write gives its own.
+# Each of the listed errors gives its own listed help (the first help line after it, before the next error), and a field write gives its own.
 helps() { awk '/^error\[/ { name = $0; sub(/^error\[[A-Z_]+\]: native\.trust:/, "", name); sub(/@[0-9]+$/, "", name); next }
     /^help: / && name != "" { sub(/^help: /, ""); print name "\t" $0; name = "" }' "$@"; }
 [[ $(helps "$out/descriptor-forge.log" "$out/descriptor-call.log" | grep -vE $'^[A-Za-z]+\\.descriptor\t' | sort) == \
     "$(awk -F'\t' 'NR > 1 { print $3 "\t" $4 }' tools/descriptor-trusted-only.tsv | sort)" ]] ||
-    fail "the 37 errors do not give the listed help: $(diff <(helps "$out/descriptor-forge.log" "$out/descriptor-call.log" | sort) \
+    fail "the errors do not give the listed help: $(diff <(helps "$out/descriptor-forge.log" "$out/descriptor-call.log" | sort) \
         <(awk -F'\t' 'NR > 1 { print $3 "\t" $4 }' tools/descriptor-trusted-only.tsv | sort) | head -6)"
 grep -F '`TcpConnection`'"'"'s own functions change its fields' "$out/descriptor-forge.log" > /dev/null ||
     fail "descriptor-forge: no help for a field write"
 # The same uses in trusted functions are accepted (descriptor-release, below: the opening functions, release() and a placeholder).
-# The case uses each of the 37, outside comments, and commenting out any one of them is caught.
-unused() { # <source>: the listed names it doesn't use, one per line
+# The case uses each of the listed ones, outside comments, and commenting out any one of them is caught.
+unused() { # <source>: the listed names it doesn't use, one per line. A method `Owner.name` is used as `owner.name(`, on a receiver named
+    # after its type (descriptor-trusted.ab's `members`).
     comm -23 <(tail -n +2 tools/descriptor-trusted-only.tsv | cut -f3 | sort) \
-        <(sed 's|//.*||' "$1" | grep -oE '[A-Za-z_][A-Za-z0-9_]*\(' | tr -d '(' | sort -u)
+        <(sed 's|//.*||' "$1" | grep -oE '([A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*\(' | tr -d '(' |
+            awk '{ print; if (index($0, ".") > 0) { print toupper(substr($0, 1, 1)) substr($0, 2); sub(/^.*\./, ""); print } }' | sort -u)
 }
 [[ -z $(unused "$cases/descriptor-trusted.ab") ]] || fail "descriptor-trusted.ab doesn't use: $(unused "$cases/descriptor-trusted.ab" | tr '\n' ' ')"
 while IFS=$'\t' read -r _ _ name _; do
-    sed -E "/(^|[^A-Za-z0-9_])$name\(/s|^|//|" "$cases/descriptor-trusted.ab" > "$out/descriptor-unused.ab"
+    # (`Owner.name` is commented out where `owner.name(` is called: the receiver is named after the type, in lower camel case.)
+    use=$name
+    case $name in *.*) use="$(printf '%s' "${name%%${name#?}}" | tr 'A-Z' 'a-z')${name#?}" ;; esac
+    sed -E "/(^|[^A-Za-z0-9_])${use//./\\.}\(/s|^|//|" "$cases/descriptor-trusted.ab" > "$out/descriptor-unused.ab"
     [[ $(unused "$out/descriptor-unused.ab") == "$name" ]] || fail "$name: its missing use in descriptor-trusted.ab is not caught"
 done < <(tail -n +2 tools/descriptor-trusted-only.tsv)
 build "$root/stdlib" descriptor-trusted
@@ -277,4 +306,4 @@ build "$out/probe-stdlib" trusted-member
 build "$root/stdlib" reserved
 [[ $status != 0 ]] && grep -q 'annotation.reserved:__abla_trusted_only' "$out/reserved.log" ||
     fail "reserved: status $status: $(head -3 "$out/reserved.log")"
-echo "unsafe trusted-only: $count marks agree with the lists; warn phase warns and builds, the standard library does not warn; the 37 descriptor declarations are refused and accepted in trusted code; at error a call, a constructor, a reference, a raw system call and a member call or operator reaching a marked extension are refused, trusted code, factories, checked methods and abla/sys's wrappers are not; the marker is the standard library's"
+echo "unsafe trusted-only: $count marks agree with the lists; warn phase warns and builds, the standard library does not warn; the $listed descriptor declarations are refused and accepted in trusted code; at error a call, a constructor, a reference, a raw system call and a member call or operator reaching a marked extension are refused, trusted code, factories, checked methods and abla/sys's wrappers are not; the marker is the standard library's"

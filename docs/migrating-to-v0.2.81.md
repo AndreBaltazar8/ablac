@@ -28,7 +28,7 @@ v0.2.80 was never published. If you are coming from v0.2.79, you need
 
 ## Descriptor numbers need trusted code
 
-From v0.2.81, 37 standard-library classes and functions that wrap or take an
+From v0.2.81, 56 standard-library classes and functions that wrap or take an
 operating-system descriptor number can be used only from trusted code. Any
 other use is an error:
 
@@ -54,8 +54,11 @@ fun main {
 }
 ```
 
-35 of the 37 are in v0.2.79, which accepts these uses without a warning. The
-other two, `HostSocket` and `WebSocketServerTlsSocket`, are new.
+53 of the 56 are in v0.2.79, which accepts these uses without a warning. The
+other three, `HostSocket`, `WebSocketServerTlsSocket` and
+`LinuxCommand.captureWithInterrupt`, are new. `LinuxCommand.capture` takes only
+a timeout now: pass a `SignalWatch` to `captureInterruptible` to end a capture
+on a signal.
 
 **Fix:** keep the connection, file or other value that the opening function
 returns, or put the use in a small trusted wrapper. A package that defines its
