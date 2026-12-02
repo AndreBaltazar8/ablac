@@ -22,6 +22,23 @@ class LinuxInput(
 // Returns a buffered line reader for descriptor zero.
 trusted fun linuxStandardInput(): LinuxInput = LinuxInput(0, "", false)
 
+// The chunks as one string, joined in pairs, level by level: each byte is copied about log2(chunks) times, where appending each
+// chunk to all the ones before it copied the first ones once per chunk.
+private fun linuxJoinChunks(chunks: array<string>): string {
+    var level: array<string> = []
+    for (chunk in chunks) level.append(chunk)
+    while (level.size > 1) {
+        val next: array<string> = []
+        var index = 0
+        while (index < level.size) {
+            if (index + 1 < level.size) next.append("${level[index]}${level[index + 1]}") else next.append(level[index])
+            index = index + 2
+        }
+        level = next
+    }
+    if (level.size == 0) "" else level[0]
+}
+
 private fun linuxFindLineBreak(text: string): int {
     var result = -1
     var index = 0
@@ -69,11 +86,24 @@ trusted fun LinuxInput.ready(timeoutMilliseconds: int = 0): bool {
 // The returned availability flag distinguishes EOF from an empty input line.
 trusted fun LinuxInput.readLine(): LinuxInputLine {
     var lineBreak = linuxFindLineBreak(this.pending)
-    while (lineBreak < 0 && !this.ended) {
-        val chunk = LinuxFileDescriptor(this.descriptor).read(4096)
-        if (chunk.size == 0) this.ended = true
-        if (chunk.size > 0) this.pending = "${this.pending}$chunk"
-        lineBreak = linuxFindLineBreak(this.pending)
+    if (lineBreak < 0 && !this.ended) {
+        // Each chunk is searched once and the chunks are joined once: appending each one to the pending text and searching all
+        // of it again cost the square of the line's length (a 16 MiB line, as one request of the analysis service, took 77 s).
+        // A plain array, not abla/bytes: this module is in every program, and a ByteBuffer brings in what a program that never
+        // freezes leaves out (tools/test-frozen.sh).
+        val chunks: array<string> = [this.pending]
+        var gathered = this.pending.size
+        while (lineBreak < 0 && !this.ended) {
+            val chunk = LinuxFileDescriptor(this.descriptor).read(65536)
+            if (chunk.size == 0) this.ended = true
+            else {
+                val at = linuxFindLineBreak(chunk)
+                if (at >= 0) lineBreak = gathered + at
+                chunks.append(chunk)
+                gathered = gathered + chunk.size
+            }
+        }
+        this.pending = linuxJoinChunks(chunks)
     }
 
     var text = ""

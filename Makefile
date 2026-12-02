@@ -587,6 +587,7 @@ test-serial: ablac
 	tools/test-jwt-keys.sh $(COMPILER)
 	tools/test-tar-entry-count.sh $(COMPILER)
 	tools/test-tar-case-fold.sh $(COMPILER)
+	tools/test-input-long-line.sh $(COMPILER)
 	tools/test-http-differential.sh $(COMPILER)
 	tools/test-http-host.sh $(COMPILER)
 	tools/test-http-native-scan.sh $(COMPILER)
