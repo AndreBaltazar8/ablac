@@ -3735,12 +3735,25 @@ A kernel, and every function it calls, may use:
   `kernelSharedU16(count)`), `KernelF32Buffer.storeTile(index, stride, tile)`,
   `kernelTileFillF32(value)`, `kernelTileFillF16` and `kernelTileFillBf16`,
   and the products `kernelTileMmaF16(a, b, c)`, `kernelTileMmaBf16` (exact
-  products, f32 sums) and `kernelTileMmaF32`, each `c + a b`. Every lane of
-  the subgroup calls them together with the same arguments, as the subgroup
-  operations above. A load or store is checked as a whole: a tile any of whose
-  64 elements is outside the buffer, or a negative stride, loads as zeros and
-  stores nothing. On CUDA a lane holds two elements, the f16 and bf16 products
-  are `mma.sync` m16n8k8 and the f32 product moves its operands with shuffles;
+  products, f32 sums) and `kernelTileMmaF32`, each `c + a b`. The tile
+  functions are convergent: the whole subgroup must reach every tile call,
+  each of its lanes calling it together with the same arguments, never under
+  a branch or in a loop iteration that only some lanes take (on CUDA such a
+  call is undefined, as for the subgroup operations above, and Metal does
+  not reconverge the lanes for it). A tile's rows are at least 8 elements
+  apart. A load or store is checked as a whole: a tile any of whose 64
+  elements is outside the buffer, or whose stride is below 8 (a negative one
+  too), loads as zeros and stores nothing, and in a kernel a literal stride
+  below 8 is refused when the program is built (`kernel.tile-stride:stride`),
+  for the CPU backend too. A tile is opaque: only the loads, the fills and the
+  products make one, and only the products and `storeTile` read its elements.
+  Its `storage` field is the CPU backend's, whose elements no code can read
+  (`name.private`), and no code makes a tile from an array
+  (`constructor.argument`); host code on the CPU backend can only make a tile
+  again from another tile's storage (`KernelTileF32(t.storage)` or
+  `t.copy()`, the same tile), which a `@kernel` cannot (`kernel.operation`).
+  On CUDA a lane holds two elements, the f16 and bf16 products are
+  `mma.sync` m16n8k8 and the f32 product moves its operands with shuffles;
   on Metal they are `simdgroup_matrix` values; on the CPU, where a subgroup is
   one thread, that thread holds each whole tile and sums every element's
   products in f64, rounding once. The sums are within f32 rounding of the exact
@@ -3768,6 +3781,7 @@ what and where:
 | `kernel.signature:<detail>` | a kernel that returns a value, or that the program does not lower |
 | `kernel.launch-bounds:<name>` | an `@launchBounds` on a function that is not a `@kernel`, or with an argument that is not a literal in range |
 | `kernel.name:<name>` | a `@kernel` entry whose name starts with `abla_` |
+| `kernel.tile-stride:stride` | a tile load or store whose stride is a literal below 8, or a negated literal: its rows would overlap |
 | `kernel.toolchain:cuda` | `opt` or `llc` failed to build the PTX |
 
 A kernel's name is its PTX symbol, and names starting with `abla_` are the compiler's own (its helpers' symbols are

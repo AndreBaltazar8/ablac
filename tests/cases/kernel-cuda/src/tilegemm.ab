@@ -84,17 +84,21 @@ fun tileGemmF32(a: KernelF32Buffer, b: KernelF32Buffer, c: KernelF32Buffer, mode
     c.storeTile(row * 64 + column, 64, sums)
 }
 
-/** `x` has 100 elements and `out` 160 (all -1): a tile ending one past x loads as zeros, so out's first tile is 0 * 1 + 2;
- *  the second is x's last 64 elements transposed; a tile reaching past out, and one with a negative stride, store
- *  nothing. */
+/** `x` has 100 elements and `out` 160 (all -1): a tile ending one past x, and one whose rows are 4 apart, load as
+ *  zeros, so out's first tile is 0 * 1 + 0 * 1 + 2; the second is x's last 64 elements transposed; a tile reaching past
+ *  out, one with a negative stride and one whose rows are 4 apart (36 elements from 124, inside out) store nothing.
+ *  The strides below 8 are computed, as a literal one is refused when the program is built. */
 @kernel
 fun tileEdges(x: KernelF32Buffer, out: KernelF32Buffer) {
     val past = x.loadTile(x.size() - 63, 8, false)
+    val narrow = x.loadTile(0, x.size() / 25, true)
     val ones = kernelTileFillF32(f32(1.0))
-    out.storeTile(0, 8, kernelTileMmaF32(past, ones, kernelTileFillF32(f32(2.0))))
+    val first = kernelTileMmaF32(past, ones, kernelTileFillF32(f32(2.0)))
+    out.storeTile(0, 8, kernelTileMmaF32(narrow, ones, first))
     out.storeTile(64, 8, x.loadTile(x.size() - 64, 8, true))
     out.storeTile(out.size() - 63, 8, kernelTileFillF32(f32(5.0)))
-    out.storeTile(128, -8, kernelTileFillF32(f32(6.0)))
+    out.storeTile(128, 8 - x.size() / 6, kernelTileFillF32(f32(6.0)))
+    out.storeTile(124, out.size() / 40, kernelTileFillF32(f32(7.0)))
 }
 
 /** The bits of input `i` of matrix `seed` (1 for A, 2 for B) for tileGemm of `kind` (0 f16, 1 bf16, 2 f32): a value

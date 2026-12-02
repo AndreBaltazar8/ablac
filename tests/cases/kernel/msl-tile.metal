@@ -11,7 +11,7 @@ using namespace metal;
 
 static inline bool abla_tile_inside(long index, long stride, unsigned long count) {
     const long n = (long)count;
-    return stride >= 0L && stride <= n / 7L && index >= 0L && index <= n - 8L - 7L * stride;
+    return stride >= 8L && stride <= n / 7L && index >= 0L && index <= n - 8L - 7L * stride;
 }
 
 struct tileGemmF16_args {
@@ -336,25 +336,39 @@ kernel void tileGemmF32(constant tileGemmF32_args& args [[buffer(0)]], uint abla
 kernel void tileEdges(constant tileEdges_args& args [[buffer(0)]]) {
     simdgroup_float8x8 l2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 l3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 l4 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 l5 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     const long v4 = (((long)(args.x_count)) - 63L);
     simdgroup_float8x8 v7 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     if (abla_tile_inside(v4, 8, args.x_count)) simdgroup_load(v7, args.x + (v4), (ulong)(8), ulong2(0), false);
     l2 = v7;
-    const simdgroup_float8x8 v11 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.0000000000000p+0f);
-    l3 = v11;
-    const simdgroup_float8x8 v20 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.0000000000000p+1f);
-    simdgroup_float8x8 v21;
-    simdgroup_multiply_accumulate(v21, l2, l3, v20);
-    if (abla_tile_inside(0, 8, args.out_count)) simdgroup_store(v21, args.out + (0), (ulong)(8));
-    const long v30 = (((long)(args.x_count)) - 64L);
-    simdgroup_float8x8 v33 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    if (abla_tile_inside(v30, 8, args.x_count)) simdgroup_load(v33, args.x + (v30), (ulong)(8), ulong2(0), true);
-    if (abla_tile_inside(64, 8, args.out_count)) simdgroup_store(v33, args.out + (64), (ulong)(8));
-    const long v39 = (((long)(args.out_count)) - 63L);
-    const simdgroup_float8x8 v43 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.4000000000000p+2f);
-    if (abla_tile_inside(v39, 8, args.out_count)) simdgroup_store(v43, args.out + (v39), (ulong)(8));
-    const simdgroup_float8x8 v50 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.8000000000000p+2f);
-    if (abla_tile_inside(128, -8, args.out_count)) simdgroup_store(v50, args.out + (128), (ulong)(-8));
+    const long v14 = ((25) == 0 ? 0 : ((25) == -1 ? ((long)(0UL - (unsigned long)(((long)(args.x_count))))) : (((long)(args.x_count))) / (25)));
+    simdgroup_float8x8 v16 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    if (abla_tile_inside(0, v14, args.x_count)) simdgroup_load(v16, args.x + (0), (ulong)(v14), ulong2(0), true);
+    l3 = v16;
+    const simdgroup_float8x8 v20 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.0000000000000p+0f);
+    l4 = v20;
+    const simdgroup_float8x8 v26 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.0000000000000p+1f);
+    simdgroup_float8x8 v27;
+    simdgroup_multiply_accumulate(v27, l2, l4, v26);
+    l5 = v27;
+    simdgroup_float8x8 v35;
+    simdgroup_multiply_accumulate(v35, l3, l4, l5);
+    if (abla_tile_inside(0, 8, args.out_count)) simdgroup_store(v35, args.out + (0), (ulong)(8));
+    const long v44 = (((long)(args.x_count)) - 64L);
+    simdgroup_float8x8 v47 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    if (abla_tile_inside(v44, 8, args.x_count)) simdgroup_load(v47, args.x + (v44), (ulong)(8), ulong2(0), true);
+    if (abla_tile_inside(64, 8, args.out_count)) simdgroup_store(v47, args.out + (64), (ulong)(8));
+    const long v53 = (((long)(args.out_count)) - 63L);
+    const simdgroup_float8x8 v57 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.4000000000000p+2f);
+    if (abla_tile_inside(v53, 8, args.out_count)) simdgroup_store(v57, args.out + (v53), (ulong)(8));
+    const long v65 = ((6) == 0 ? 0 : ((6) == -1 ? ((long)(0UL - (unsigned long)(((long)(args.x_count))))) : (((long)(args.x_count))) / (6)));
+    const long v66 = (8L - v65);
+    const simdgroup_float8x8 v69 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.8000000000000p+2f);
+    if (abla_tile_inside(128, v66, args.out_count)) simdgroup_store(v69, args.out + (128), (ulong)(v66));
+    const long v76 = ((40) == 0 ? 0 : ((40) == -1 ? ((long)(0UL - (unsigned long)(((long)(args.out_count))))) : (((long)(args.out_count))) / (40)));
+    const simdgroup_float8x8 v79 = make_filled_simdgroup_matrix<float, 8, 8>(0x1.c000000000000p+2f);
+    if (abla_tile_inside(124, v76, args.out_count)) simdgroup_store(v79, args.out + (124), (ulong)(v76));
     return;
 }
 

@@ -3,7 +3,9 @@
 #   - abla-grad's NVFP4 matvec as a kernel on the CPU backend agrees with an independent f64 reference (nvfp4-cpu.ab);
 #   - the half-precision conversions (bf16, f16, FP8 E4M3, f16x2 and bf16x2 fma, rounded ints) give CUDA C's bits on the CPU
 #     (half-cpu.ab), and the two fmas are the GPU's fma.rn.f16x2 and fma.rn.bf16x2 in the PTX (half-fma-ptx.ab);
-#   - SIMD-group tiles on the CPU: f16, bf16 and f32 64 x 64 x 64 GEMMs match an FP64 product (tile-cpu.ab);
+#   - SIMD-group tiles on the CPU: f16, bf16 and f32 64 x 64 x 64 GEMMs match an FP64 product (tile-cpu.ab); a tile's
+#     elements and storage are opaque on every backend (refused-tile-forge-*.ab), and a literal tile stride below 8 is
+#     refused (refused-tile-stride-*.ab);
 #   - decimal f64 literals in a kernel keep their f64 bits in the PTX, on any host (literal-ptx.ab);
 #   - `f64(n)`, `int(x)` and the other number conversions in a kernel are the PTX's cvt, saturating for a float to an integer (convert-ptx.ab);
 #   - an extension method and a free function spelled alike (int.twice, int_twice) keep their own bodies in one kernel
@@ -82,11 +84,36 @@ if grep -E 'st(\.global)?\.(f32|b32)' "$out/store4-aligned.ptx" > /dev/null; the
 fi
 
 # SIMD-group tiles (#1233) on the CPU backend, a subgroup of one thread holding each whole tile: tilegemm.ab's GEMMs
-# match an FP64 product, and tiles partly outside a buffer load zeros and store nothing.
+# match an FP64 product, and tiles partly outside a buffer, or with rows less than 8 elements apart, load zeros and store
+# nothing.
 "$compiler" build "$cases/tile-cpu.ab" -o "$out/tile-cpu" --fast --no-cache > "$out/tile-cpu.log" 2>&1 ||
     fail "tile-cpu did not build: $(head -4 "$out/tile-cpu.log")"
 "$out/tile-cpu" > "$out/tile-cpu.out" 2>&1 && grep -q "^tile-cpu: .*: true$" "$out/tile-cpu.out" ||
     fail "tile-cpu: $(cat "$out/tile-cpu.out")"
+# A tile is opaque: reading its elements, or making one from an array or from CPU storage of one's own, is refused by the
+# tiles' own types when the program is built, in host code on the CPU backend and in a @kernel for CUDA and for Metal.
+for backend in cpu ptx msl; do
+    name=refused-tile-forge-$backend
+    status=0
+    "$compiler" build "$cases/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
+    [[ $status != 0 ]] || fail "$name built"
+    for expected in 'member:KernelTileF32\.values' 'constructor\.argument:KernelTileF16' \
+        'name\.private:[^ ]*KernelCpuTileF32\.values' 'name\.private:KernelCpuTileBf16'; do
+        grep -q "error\[E_SEMANTIC\]: $expected" "$out/$name.log" ||
+            fail "$name: no $expected error: $(head -3 "$out/$name.log")"
+    done
+done
+# A tile's rows are at least 8 elements apart: each of the four tile accesses with a literal stride below 8, a negative
+# one too, is kernel.tile-stride for the CPU backend, CUDA and Metal (tileEdges checks that a computed one loads zeros
+# and stores nothing).
+for backend in cpu ptx msl; do
+    name=refused-tile-stride-$backend
+    status=0
+    "$compiler" build "$cases/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
+    [[ $status != 0 ]] || fail "$name built"
+    [[ $(grep -c "error\[E_SEMANTIC\]: kernel\.tile-stride:stride:" "$out/$name.log") == 4 ]] ||
+        fail "$name: not four kernel.tile-stride refusals: $(head -3 "$out/$name.log")"
+done
 
 # Decimal f64 literals keep their value in the PTX (literal-ptx.ab), on any host: the lowering once read every one as 0.
 "$compiler" build "$cases/literal-ptx.ab" -o "$out/literal-ptx" --fast --no-cache > "$out/literal-ptx.log" 2>&1 ||
@@ -350,4 +377,4 @@ if command -v clang++ > /dev/null 2>&1; then
     msl="the stub check holds and the CPU-thread runner agrees: $(grep -E '^msl-run( \(GPU\))?: ' "$out/msl-run.out" | tr '\n' ' ')"
     [[ -n $gpu ]] || msl="$msl(the subgroup kernels skipped: no GPU results)"
 fi
-echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; the tile GEMMs match an FP64 product on the CPU; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; MSL on Linux: $msl; CUDA: $cuda"
+echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; the tile GEMMs match an FP64 product on the CPU, a tile's elements are opaque and a literal tile stride below 8 is refused; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; MSL on Linux: $msl; CUDA: $cuda"

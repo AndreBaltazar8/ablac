@@ -562,22 +562,67 @@ fun kernelMmaS8(a: u32x4, b: u32x2, c: u32x4): u32x4 {
 // Every lane of the subgroup calls each tile function together, with the same arguments, outside any branch that splits
 // the subgroup. On the CPU, where a subgroup is one thread, that thread holds the whole tile and computes it alone.
 
+// A tile's elements are opaque: only the tile functions below make a tile (a load, a fill or a product) or read its
+// elements (a product or a store). On the CPU backend a tile's `storage` holds them in a private field of a private
+// class, so no other code can read them or make storage of its own. What is left is making a tile again from another
+// tile's storage (KernelTileF32(t.storage), or t.copy(), is t): host code may, a @kernel may not (kernel.operation).
+
+/** The CPU backend's storage of a KernelTileF32. */
+private class KernelCpuTileF32
+
+/** The CPU backend's storage of a KernelTileF16. */
+private class KernelCpuTileF16
+
+/** The CPU backend's storage of a KernelTileBf16. */
+private class KernelCpuTileBf16
+
+/** The tile's 64 elements row by row. */
+private val KernelCpuTileF32.values: array<f32> = []
+
+/** The tile's 64 binary16 elements as f32 row by row. */
+private val KernelCpuTileF16.values: array<f32> = []
+
+/** The tile's 64 bfloat16 elements as f32 row by row. */
+private val KernelCpuTileBf16.values: array<f32> = []
+
 /** An 8 x 8 matrix of f32 values held by a subgroup together: an operand of kernelTileMmaF32, and the accumulator of
- *  every tile product. (`values`, its 64 elements row by row, is the CPU backend's storage: leave it out.) */
-class KernelTileF32(val values: array<f32>)
+ *  every tile product. Made by KernelF32Buffer.loadTile, kernelTileFillF32 and the products, its elements stored by
+ *  KernelF32Buffer.storeTile; `storage` is the CPU backend's, opaque. */
+class KernelTileF32(val storage: KernelCpuTileF32)
 
-/** An 8 x 8 matrix of IEEE binary16 values held by a subgroup together, an operand of kernelTileMmaF16. (`values`, its
- *  elements as f32 row by row, is the CPU backend's storage: leave it out.) */
-class KernelTileF16(val values: array<f32>)
+/** An 8 x 8 matrix of IEEE binary16 values held by a subgroup together, an operand of kernelTileMmaF16. Made by
+ *  KernelU16Buffer.loadTileF16 and kernelTileFillF16; `storage` is the CPU backend's, opaque. */
+class KernelTileF16(val storage: KernelCpuTileF16)
 
-/** An 8 x 8 matrix of bfloat16 values held by a subgroup together, an operand of kernelTileMmaBf16. (`values`, its
- *  elements as f32 row by row, is the CPU backend's storage: leave it out.) */
-class KernelTileBf16(val values: array<f32>)
+/** An 8 x 8 matrix of bfloat16 values held by a subgroup together, an operand of kernelTileMmaBf16. Made by
+ *  KernelU16Buffer.loadTileBf16 and kernelTileFillBf16; `storage` is the CPU backend's, opaque. */
+class KernelTileBf16(val storage: KernelCpuTileBf16)
 
-/** Whether every element of the 8 x 8 tile at element `index`, rows `stride` apart, is inside `count` elements: a
- *  stride from 0 to count / 7 keeps 7 * stride from overflowing. */
+/** The f32 tile of `values` (64 elements row by row) on the CPU backend. */
+private fun kernelCpuTileF32(values: array<f32>): KernelTileF32 {
+    val storage = KernelCpuTileF32()
+    storage.values = values
+    KernelTileF32(storage)
+}
+
+/** The binary16 tile of `values` (64 binary16 values as f32, row by row) on the CPU backend. */
+private fun kernelCpuTileF16(values: array<f32>): KernelTileF16 {
+    val storage = KernelCpuTileF16()
+    storage.values = values
+    KernelTileF16(storage)
+}
+
+/** The bfloat16 tile of `values` (64 bfloat16 values as f32, row by row) on the CPU backend. */
+private fun kernelCpuTileBf16(values: array<f32>): KernelTileBf16 {
+    val storage = KernelCpuTileBf16()
+    storage.values = values
+    KernelTileBf16(storage)
+}
+
+/** Whether every element of the 8 x 8 tile at element `index`, rows `stride` apart, is inside `count` elements, and
+ *  the rows (8 elements each) do not overlap: a stride from 8 to count / 7 keeps 7 * stride from overflowing. */
 private fun kernelTileInside(index: int, stride: int, count: int): bool =
-    stride >= 0 && stride <= count / 7 && index >= 0 && index <= count - 8 - 7 * stride
+    stride >= 8 && stride <= count / 7 && index >= 0 && index <= count - 8 - 7 * stride
 
 /** The buffer element of tile element (`row`, `column`): row-major at `index` with rows `stride` apart, or
  *  column-major (the transpose) when `transposed`. */
@@ -608,13 +653,14 @@ private fun kernelCpuTileMma(a: array<f32>, b: array<f32>, c: array<f32>): Kerne
             values.append(ablaConvertF64ToF32(sum))
         }
     }
-    KernelTileF32(values)
+    kernelCpuTileF32(values)
 }
 
 /** The tile whose element (r, c) is element `index + r * stride + c` of the buffer (`index + c * stride + r` when
  *  `transposed`): row-major memory with rows `stride` elements apart, in device or shared memory (Metal's
- *  simdgroup_load). Checked as a whole: a tile any of whose 64 elements is outside the buffer, or a negative stride, loads
- *  as all zeros, on every backend. */
+ *  simdgroup_load). Checked as a whole: a tile any of whose 64 elements is outside the buffer, or whose rows are less
+ *  than 8 elements apart (a negative stride too), loads as all zeros, on every backend; in a @kernel a literal stride
+ *  below 8 is refused when the program is built (kernel.tile-stride). */
 fun KernelF32Buffer.loadTile(index: int, stride: int, transposed: bool): KernelTileF32 {
     if (!kernelTileInside(index, stride, this.count)) return kernelTileFillF32(f32(0.0))
     val values: array<f32> = []
@@ -624,7 +670,7 @@ fun KernelF32Buffer.loadTile(index: int, stride: int, transposed: bool): KernelT
             values.append(this.load(at))
         }
     }
-    KernelTileF32(values)
+    kernelCpuTileF32(values)
 }
 
 /** The tile of binary16 halves (the buffer's elements as f16 bits) at `index`, rows `stride` apart, transposed or
@@ -638,7 +684,7 @@ fun KernelU16Buffer.loadTileF16(index: int, stride: int, transposed: bool): Kern
             values.append(kernelF16ToF32(this.load(at)))
         }
     }
-    KernelTileF16(values)
+    kernelCpuTileF16(values)
 }
 
 /** The tile of bfloat16 halves (the buffer's elements as bf16 bits) at `index`, rows `stride` apart, transposed or
@@ -652,16 +698,17 @@ fun KernelU16Buffer.loadTileBf16(index: int, stride: int, transposed: bool): Ker
             values.append(kernelBf16ToF32(this.load(at)))
         }
     }
-    KernelTileBf16(values)
+    kernelCpuTileBf16(values)
 }
 
 /** Stores `tile` element (r, c) as element `index + r * stride + c` of the buffer (Metal's simdgroup_store), rows at
- *  least 8 apart. Checked as a whole: a tile any of whose elements would be outside the buffer stores nothing. */
+ *  least 8 apart. Checked as a whole: a tile any of whose elements would be outside the buffer, or whose rows are less
+ *  than 8 elements apart, stores nothing (see KernelF32Buffer.loadTile). */
 fun KernelF32Buffer.storeTile(index: int, stride: int, tile: KernelTileF32): void {
     if (!kernelTileInside(index, stride, this.count)) return
     for (row in 0 until 8) {
         for (column in 0 until 8) {
-            val value = kernelCpuTileAt(tile.values, row * 8 + column)
+            val value = kernelCpuTileAt(tile.storage.values, row * 8 + column)
             this.store(index + row * stride + column, value)
         }
     }
@@ -671,37 +718,37 @@ fun KernelF32Buffer.storeTile(index: int, stride: int, tile: KernelTileF32): voi
 fun kernelTileFillF32(value: f32): KernelTileF32 {
     val values: array<f32> = []
     for (k in 0 until 64) values.append(value)
-    KernelTileF32(values)
+    kernelCpuTileF32(values)
 }
 
 /** The tile with every element `value` rounded to binary16 (as kernelF32ToF16 rounds it). */
 fun kernelTileFillF16(value: f32): KernelTileF16 {
     val values: array<f32> = []
     for (k in 0 until 64) values.append(kernelF16ToF32(kernelF32ToF16(value)))
-    KernelTileF16(values)
+    kernelCpuTileF16(values)
 }
 
 /** The tile with every element `value` rounded to bfloat16 (as kernelF32ToBf16 rounds it). */
 fun kernelTileFillBf16(value: f32): KernelTileBf16 {
     val values: array<f32> = []
     for (k in 0 until 64) values.append(kernelBf16ToF32(kernelF32ToBf16(value)))
-    KernelTileBf16(values)
+    kernelCpuTileBf16(values)
 }
 
 /** c + a b, the subgroup's 8 x 8 x 8 matrix product of binary16 tiles added to the f32 tile `c` (Metal's
  *  simdgroup_multiply_accumulate, CUDA's mma.sync m16n8k8 with f32 sums). Every product is exact; the sums are rounded
  *  to f32 (in an order each GPU picks: within f32 rounding of the exact sum, not the same bits on every backend). */
 fun kernelTileMmaF16(a: KernelTileF16, b: KernelTileF16, c: KernelTileF32): KernelTileF32 =
-    kernelCpuTileMma(a.values, b.values, c.values)
+    kernelCpuTileMma(a.storage.values, b.storage.values, c.storage.values)
 
 /** c + a b of bfloat16 tiles with f32 sums, as kernelTileMmaF16 (on Metal a bfloat simdgroup matrix, Metal 3.1). */
 fun kernelTileMmaBf16(a: KernelTileBf16, b: KernelTileBf16, c: KernelTileF32): KernelTileF32 =
-    kernelCpuTileMma(a.values, b.values, c.values)
+    kernelCpuTileMma(a.storage.values, b.storage.values, c.storage.values)
 
 /** c + a b of f32 tiles, each element's eight products and c summed in f32 (on CUDA fused multiply-adds in order of k,
  *  the operands moved between lanes by shuffles; on the CPU one f64 sum rounded once). */
 fun kernelTileMmaF32(a: KernelTileF32, b: KernelTileF32, c: KernelTileF32): KernelTileF32 =
-    kernelCpuTileMma(a.values, b.values, c.values)
+    kernelCpuTileMma(a.storage.values, b.storage.values, c.storage.values)
 
 /** `value` from the lane whose index is this lane's xor `distance` (CUDA's __shfl_xor_sync over the whole subgroup), or this
  *  lane's own `value` when that lane is outside the subgroup; every lane must call it together. A butterfly of these

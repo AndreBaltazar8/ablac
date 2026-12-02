@@ -706,16 +706,16 @@ fun bootstrapKernelTileOffset(
     offset
 }
 
-/** Whether all 64 elements of the tile at `index`, rows `stride` apart, are inside `count` elements (an i1): abla/kernel's
- *  kernelTileInside, the same test on every lane, so the subgroup branches together. */
+/** Whether all 64 elements of the tile at `index`, rows `stride` apart (at least 8), are inside `count` elements (an
+ *  i1): abla/kernel's kernelTileInside, the same test on every lane, so the subgroup branches together. */
 fun bootstrapKernelTileInside(
     var state: BootstrapKernelFunctionState,
     index: string,
     stride: string,
     count: string
 ): string {
-    val nonNegative = bootstrapKernelFresh(state)
-    bootstrapKernelLine(state, "$nonNegative = icmp sge i64 $stride, 0")
+    val spaced = bootstrapKernelFresh(state)
+    bootstrapKernelLine(state, "$spaced = icmp sge i64 $stride, 8")
     val limit = bootstrapKernelFresh(state)
     bootstrapKernelLine(state, "$limit = sdiv i64 $count, 7")
     val small = bootstrapKernelFresh(state)
@@ -731,7 +731,7 @@ fun bootstrapKernelTileInside(
     val high = bootstrapKernelFresh(state)
     bootstrapKernelLine(state, "$high = icmp sle i64 $index, $last")
     val strideFits = bootstrapKernelFresh(state)
-    bootstrapKernelLine(state, "$strideFits = and i1 $nonNegative, $small")
+    bootstrapKernelLine(state, "$strideFits = and i1 $spaced, $small")
     val indexFits = bootstrapKernelFresh(state)
     bootstrapKernelLine(state, "$indexFits = and i1 $low, $high")
     val inside = bootstrapKernelFresh(state)
@@ -880,6 +880,25 @@ fun bootstrapKernelTileMmaHalf(
     [low, high]
 }
 
+/** Whether the value `id` of the function `state` lowers is a literal below 8, or a negated literal: a tile stride whose
+ *  rows would overlap, refused when the program is built (kernel.tile-stride) rather than left to the run-time check. */
+fun bootstrapKernelTileNarrow(
+    var emitter: BootstrapKernelEmitter,
+    var state: BootstrapKernelFunctionState,
+    id: int
+): bool {
+    val functionIndex = bootstrapKernelFunctionIndex(emitter.program, state.name)
+    if (functionIndex < 0) return false
+    val instructions = emitter.program.functions[functionIndex].instructions
+    val definition = bootstrapKernelDefinition(instructions, id) ?? return false
+    if (definition.opcode == "neg") {
+        return bootstrapKernelIsDigits(bootstrapKernelLiteral(instructions, definition.left))
+    }
+    val literal = bootstrapKernelLiteral(instructions, id)
+    if (literal.startsWith("-")) return bootstrapKernelIsDigits(literal.slice(1, literal.size))
+    bootstrapKernelIsDigits(literal) && literal.size == 1 && bootstrapKernelDigitsValue(literal) < 8
+}
+
 /** A tile load or store (abla/kernel's KernelF32Buffer.loadTile/storeTile, KernelU16Buffer.loadTileF16/loadTileBf16)
  *  of a `tile`: one whole-tile test, the same on every lane, then this lane's elements read or written. */
 fun bootstrapKernelTileAccess(
@@ -895,6 +914,11 @@ fun bootstrapKernelTileAccess(
     val wanted = if (tile == "KernelTileF32") "buffer.f32" else "buffer.u16"
     if (buffer.type != wanted) {
         bootstrapKernelFail(emitter, state.name, "type", buffer.type, "$name takes a $wanted")
+        return true
+    }
+    if (bootstrapKernelTileNarrow(emitter, state, instruction.operands[2])) {
+        val help = "$name: a tile's rows, 8 elements each, are at least 8 elements apart"
+        bootstrapKernelFail(emitter, state.name, "tile-stride", "stride", help)
         return true
     }
     val index = bootstrapKernelTileOperand(emitter, state, instruction, 1, "i64")

@@ -286,10 +286,14 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    is one register), multiplied with `mma.sync.aligned.m16n8k8` (f16, bf16;
    rows 8 to 15 of A are zero) or for f32 with eight shuffle pairs and fused
    multiply-adds. Loads come from device or shared memory, row-major with a
-   stride or transposed, each checked as a whole tile (outside: zeros, a store
-   does nothing). On the CPU the one-thread subgroup holds each whole tile in
-   an `array<f32>` and computes it in f64, so the CPU path is implemented, not
-   refused.
+   stride or transposed, each checked as a whole tile (outside, or rows less
+   than 8 elements apart: zeros, a store does nothing; a literal stride below 8
+   is refused, `kernel.tile-stride`). On the CPU the one-thread subgroup holds
+   each whole tile in an `array<f32>` and computes it in f64, so the CPU path
+   is implemented, not refused. The array is a private field of a private
+   storage class, so a tile stays opaque on the CPU as on the GPUs: no code
+   reads its elements or makes one from an array. The tile functions are
+   convergent: the whole subgroup reaches each call.
 6. Linux MSL test helpers (slice 3, C++20, test-only): `tools/msl/metal_stdlib`
    is a stub Metal header for `clang++ -fsyntax-only -nostdinc++
    -DABLA_MSL_CHECK` (the address spaces as clang's 1, 2 and 3, so a device
