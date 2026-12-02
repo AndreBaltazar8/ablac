@@ -22,4 +22,16 @@ for mode in interp jit; do
     [[ $status == 42 && $output == "25 25 10 16" ]] ||
         { echo "builtin-names: main ($mode) exited with $status, printed:"; echo "$output"; exit 1; }
 done
-echo "builtin-names: a program's Cell/Shared/Mutex/Map/filledArray/move win where seen, # (both tiers), built-ins elsewhere"
+
+# A function named like a built-in can be exported by its source name (it was dropped as unreachable, and the build failed
+# with E_IR_EMISSION and no message).
+library="$output_directory/libnames.so"
+if [[ $(uname -s) == Darwin ]]; then library="$output_directory/libnames.dylib"; fi
+"$compiler" build "$cases/export.ab" --emit shared-library -o "$library" --no-cache
+clang "$cases/export-caller.c" -L"$output_directory" -lnames -Wl,-rpath,"$output_directory" -o "$output_directory/export-caller"
+set +e
+"$output_directory/export-caller"
+status=$?
+set -e
+[[ $status == 42 ]] || { echo "builtin-names: the exports of functions named move and filledArray exited with $status"; exit 1; }
+echo "builtin-names: a program's Cell/Shared/Mutex/Map/filledArray/move win where seen, # (both tiers), built-ins elsewhere, and a function named like one is exported by its name"
