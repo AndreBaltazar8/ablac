@@ -2526,9 +2526,12 @@ async function unchangedInputs() {
     assert.notEqual(c.revision, b.revision);
     assert.equal(text(c, '/dep.ab'), 'fun answer: int = 43\n');
     assert.equal(held(), 1);
-    // A prepared copy appears: `package/pkg` now resolves to it, not to vendor/.
+    // A prepared copy appears: `package/pkg` now resolves to it, not to vendor/. Its markers are the lock row's (revision, digest and
+    // source): a copy the lock does not describe is not the package (docs/packages.md).
     fs.mkdirSync(path.join(p, '.abla/packages/pkg/source'), { recursive: true });
     fs.writeFileSync(path.join(p, '.abla/packages/pkg/revision'), rev);
+    fs.writeFileSync(path.join(p, '.abla/packages/pkg/digest'), digest);
+    fs.writeFileSync(path.join(p, '.abla/packages/pkg/source-url'), '/nowhere');
     fs.writeFileSync(path.join(p, '.abla/packages/pkg/entry.ab'), 'import "source/pkg.ab"\n');
     fs.writeFileSync(path.join(p, '.abla/packages/pkg/source/pkg.ab'), 'fun pkgValue: int = 2\n');
     const d = await s.analyze();
