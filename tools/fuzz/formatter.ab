@@ -42,12 +42,23 @@ fun fuzzFmtWalk(path: Path, var into: array<string>): void {
     return
 }
 
-/** The .ab files of stdlib/ and tests/cases/ under `root`, sorted (the same list on every run of a tree). */
+/** The files the campaign draws from: those tools/fuzz/formatter-corpus.txt lists (tools/fuzz/formatter-corpus.sh writes it), so a new
+ *  test file does not change which file a seed picks; a file the list names that is gone is left out. Without the list: the .ab
+ *  files of stdlib/ and tests/cases/ under `root`, sorted. */
 fun fuzzFmtFiles(root: string): array<string> {
     if (fuzzFmtCorpus.size == 0) {
         val found: array<string> = []
-        fuzzFmtWalk(Path("$root/stdlib"), found)
-        fuzzFmtWalk(Path("$root/tests/cases"), found)
+        val list = Path("$root/tools/fuzz/formatter-corpus.txt")
+        if (list.exists()) {
+            for (line in list.readText().split("\n")) {
+                if (line == "" || line.startsWith("#")) continue
+                val path = Path("$root/$line")
+                if (!path.isSymbolicLink() && path.exists() && path.info().isFile()) found.append(path.text)
+            }
+        } else {
+            fuzzFmtWalk(Path("$root/stdlib"), found)
+            fuzzFmtWalk(Path("$root/tests/cases"), found)
+        }
         fuzzFmtCorpus = sortedStrings(found)
     }
     fuzzFmtCorpus
@@ -135,25 +146,38 @@ fun fuzzFmtStripped(text: string): string {
     out.toText()
 }
 
-/** The comments of `text` as the check compares them: each line's tail from its first `//`, and each `/* */` text with
- *  the indentation of its continuation lines taken out (blanks at line ends too). */
+/** The comments of `text` as the check compares them: each `//` comment from its start to the end of its line, and each `/* */`
+ *  text with the indentation of its continuation lines taken out (blanks at line ends too). A comment opener inside a string or a
+ *  character literal is no comment ("//8=" is base64 text, and formatting may end a line after it). */
 fun fuzzFmtComments(text: string): string {
-    val out = byteBuffer()
-    for (line in text.split("\n")) {
-        val at = line.indexOf("//")
-        if (at >= 0) out.appendText(line.slice(at, line.size).trimEnd() + "\n")
+    val lines = byteBuffer()
+    val blocks = byteBuffer()
+    var at = 0
+    while (at < text.size) {
+        val byte = text[at]
+        if (byte == 34) {
+            at = at + 1
+            while (at < text.size && text[at] != 34 && text[at] != 10) at = at + (if (text[at] == 92) 2 else 1)
+            at = at + 1
+        } else if (byte == 39) {
+            // 'x' or '\x': a character literal; any other quote is not one
+            if (at + 3 < text.size && text[at + 1] != 92 && text[at + 2] == 39) at = at + 3
+            else if (at + 4 < text.size && text[at + 1] == 92 && text[at + 3] == 39) at = at + 4
+            else at = at + 1
+        } else if (byte == 47 && at + 1 < text.size && text[at + 1] == 47) {
+            var end = text.indexOf("\n", at)
+            if (end < 0) end = text.size
+            lines.appendText(text.slice(at, end).trimEnd() + "\n")
+            at = end
+        } else if (byte == 47 && at + 1 < text.size && text[at + 1] == 42) {
+            val close = text.indexOf("*/", at + 2)
+            if (close < 0) break
+            for (piece in text.slice(at, close + 2).split("\n")) blocks.appendText(piece.trim() + "|")
+            blocks.appendText("\n")
+            at = close + 2
+        } else at = at + 1
     }
-    var from = 0
-    while (true) {
-        val open = text.indexOf("/*", from)
-        if (open < 0) break
-        val close = text.indexOf("*/", open + 2)
-        if (close < 0) break
-        for (piece in text.slice(open, close + 2).split("\n")) out.appendText(piece.trim() + "|")
-        out.appendText("\n")
-        from = close + 2
-    }
-    out.toText()
+    lines.toText() + blocks.toText()
 }
 
 /** A build's errors as they compare across formatting: the `error[...]` lines, offsets (`@123`) taken out, the two
