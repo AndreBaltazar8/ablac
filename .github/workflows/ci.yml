@@ -241,6 +241,7 @@ jobs:
           nix-shell shell.nix --run 'build/ablac build tests/cases/windows/crash/crash.ab --target x86_64-windows --backtrace -o build/windows-programs/crash-backtrace.exe'
           nix-shell shell.nix --run 'build/ablac build tests/cases/windows/self.ab --target x86_64-windows -o build/windows-programs/self.exe'
           nix-shell shell.nix --run 'build/ablac build tests/cases/package-fingerprint/main.ab --target x86_64-windows -o build/windows-programs/package-fingerprint.exe'
+          nix-shell shell.nix --run 'build/ablac build tests/cases/file-identity/main.ab --target x86_64-windows -o build/windows-programs/file-identity.exe'
           for program in fault-guard watchdog preempt scrub-near-limit; do
             nix-shell shell.nix --run "build/ablac build tests/cases/windows/$program.ab --target x86_64-windows -o build/windows-programs/$program.exe"
           done
@@ -266,6 +267,7 @@ jobs:
             build/windows-programs/preempt.exe
             build/windows-programs/scrub-near-limit.exe
             build/windows-programs/package-fingerprint.exe
+            build/windows-programs/file-identity.exe
           retention-days: 3
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -369,6 +371,28 @@ jobs:
           "after: $after"
           $global:LASTEXITCODE = 0
           if ($before -ne '<none>' -or $after -ne '<none>') { 'the copy was fingerprinted on Windows'; exit 1 }
+          exit 0
+      # A cached build is keyed by the identity of each external tool it ran (src/file_identity.ab; tools/test-file-identity.sh
+      # checks Linux). The runtime's status-change time on Windows is the last write time, which a program can set back, so there the
+      # identity hashes the contents too: a tool replaced with the same size and its last write time set back gets a new identity.
+      - name: file-identity.exe tells a tool replaced with the same size and time
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tool = Join-Path $PWD 'identity-tool'
+          $old = Get-Date '2020-01-02T03:04:05'
+          Set-Content -NoNewline -Path $tool -Value "tool version 1`n"
+          (Get-Item $tool).LastWriteTime = $old
+          $exe = Join-Path $PWD 'file-identity.exe'
+          $argument = $tool -replace '\\', '/'
+          $before = (& $exe $argument | Out-String).Trim()
+          Set-Content -NoNewline -Path $tool -Value "tool version 2`n"
+          (Get-Item $tool).LastWriteTime = $old
+          $after = (& $exe $argument | Out-String).Trim()
+          "before: $before"
+          "after: $after"
+          $global:LASTEXITCODE = 0
+          if ($before -eq '' -or $before -eq $after) { 'a tool replaced with the same size and time kept its identity'; exit 1 }
           exit 0
       - name: exit7.exe exits with status 7
         shell: pwsh

@@ -158,6 +158,7 @@ test-serial: ablac
 	tools/test-process-start-configured.sh $(COMPILER)
 	tools/test-package-fingerprint.sh $(COMPILER)
 	tools/test-eval-shared-context.sh $(COMPILER)
+	tools/test-file-identity.sh $(COMPILER)
 	tools/test-process-refusals.sh $(COMPILER)
 	tools/test-gc-stress-io.sh $(COMPILER)
 	tools/test-bootstrap-cases.sh $(COMPILER)
