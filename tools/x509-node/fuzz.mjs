@@ -136,7 +136,11 @@ for (let i = 0; i < cases.length; i++) {
   if (view.serial !== undefined && view.serial !== "?" && normalize(f.serial) !== view.serial && !/^[89a-f]/.test(f.serial)) diffs.push(`serial ours ${f.serial} node ${view.serial}`);
   if (view.notBefore !== undefined && Number(f.notBefore) !== view.notBefore) diffs.push(`notBefore ours ${f.notBefore} node ${view.notBefore}`);
   if (view.notAfter !== undefined && Number(f.notAfter) !== view.notAfter) diffs.push(`notAfter ours ${f.notAfter} node ${view.notAfter}`);
-  if (view.ca !== undefined && (f.ca === "true") !== view.ca) diffs.push(`ca ours ${f.ca} node ${view.ca}`);
+  // OpenSSL's `ca` (X509_check_ca) is false for a certificate whose Key Usage lacks keyCertSign, whatever its Basic Constraints say;
+  // ours reports Basic Constraints alone (isCa) and refuses such a certificate as an issuer at chain building (keyUsage check), so the
+  // two are compared only where Key Usage is absent or has keyCertSign (bit 32 in ours).
+  const kuSigns = f.ku === undefined || Number(f.ku) === -1 || (Number(f.ku) & 32) !== 0;
+  if (kuSigns && view.ca !== undefined && (f.ca === "true") !== view.ca) diffs.push(`ca ours ${f.ca} node ${view.ca}`);
   if (view.dns !== undefined && hexText(f.dns) !== view.dns) diffs.push(`dns ours ${hexText(f.dns)} node ${view.dns}`);
   if (view.cn !== undefined && Buffer.from(f.cn, "hex").toString("utf8") !== view.cn && !/[\u0080-￿\\]/.test(view.cn)) diffs.push(`cn ours ${hexText(f.cn)} node ${view.cn}`);
   if (diffs.length) { tally.fieldDiffs++; findings.push(`FINDING [field] ${c.kind}: ${diffs.join("; ")} (${c.der.toString("hex")})`); }
