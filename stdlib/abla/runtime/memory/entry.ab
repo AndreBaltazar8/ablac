@@ -135,6 +135,7 @@ trusted fun __ablaRuntimeOnceSharedCreate(): int {
         __ablaRuntimePlatformConditionInitialize(shared + mutexBytes)
         ablaRuntimeFenceRelease()
         __ablaRuntimeOnceShared = shared
+        __ablaRuntimePlatformOnceSharedSet(shared)
     }
     __ablaRuntimePlatformGlobalUnlock(lock)
     shared
@@ -163,7 +164,7 @@ trusted fun __ablaRuntimeOnceClaim(state: any): int {
     }
     val shared = if (__ablaRuntimeOnceShared != 0) __ablaRuntimeOnceShared else __ablaRuntimeOnceSharedCreate()
     val condition = shared + __ablaRuntimePlatformMutexBytes()
-    // The claim's record (what a contained panic of the body finds, __ablaRuntimeOnceAbandon), made before the lock is taken:
+    // The claim's record (what a contained panic of the body finds, __ablaRuntimeHostOnceAbandon), made before the lock is taken:
     // an allocation made while holding it could be refused and leave it held.
     val record = __ablaRuntimePlatformRawAllocate(24)
     // Against __ablaRuntimeOncePublish: either it sees the block (and wakes this thread) or this load sees its 2.
@@ -175,10 +176,7 @@ trusted fun __ablaRuntimeOnceClaim(state: any): int {
         if (seen == 2) outcome = 2
         else if (seen == 0) {
             ablaRuntimeAtomicStoreI64(word, mine)
-            ablaRuntimeStoreI64(record, word)
-            ablaRuntimeStoreI64(record + 8, mine)
-            ablaRuntimeStoreI64(record + 16, __ablaRuntimeOnceClaims)
-            __ablaRuntimeOnceClaims = record
+            __ablaRuntimePlatformOnceRecordAdd(record, word, mine)
             outcome = 0
         } else if (seen == mine || seen == 4) outcome = 1
         else __ablaRuntimePlatformConditionWait(condition, shared)
@@ -186,55 +184,6 @@ trusted fun __ablaRuntimeOnceClaim(state: any): int {
     __ablaRuntimePlatformMutexUnlock(shared)
     if (outcome != 0) __ablaRuntimePlatformRawFree(record)
     outcome
-}
-
-// The claims of `by lazy` first computations that threads are running (the threaded path of the claim): a record of three
-// words (the state word, the claimer's token + 1, the next record), linked from here and changed only under the shared lock.
-var __ablaRuntimeOnceClaims: int = 0
-
-// Takes the record of the claim of `word` off the list (under the shared lock) and returns it, or 0.
-trusted fun __ablaRuntimeOnceTakeRecord(word: int, owner: int): int {
-    var previous = 0
-    var record = __ablaRuntimeOnceClaims
-    while (record != 0) {
-        val next = ablaRuntimeLoadI64(record + 16)
-        if ((word == -1 || ablaRuntimeLoadI64(record) == word) && (owner == 0 || ablaRuntimeLoadI64(record + 8) == owner)) {
-            if (previous == 0) __ablaRuntimeOnceClaims = next else ablaRuntimeStoreI64(previous + 16, next)
-            return record
-        }
-        previous = record
-        record = next
-    }
-    0
-}
-
-/// A panic of a body that a checked export contained (__ablaRuntimeRecoveryRestore): the values this thread was computing are
-/// marked failed (4: an even number, which no token + 1 is), so a later first reader gets the panic of a value read while it computes instead of waiting for a
-/// publish that will not come, and the readers already waiting are woken to see it.
-@noinline
-trusted fun __ablaRuntimeOnceAbandon(): void {
-    val shared = __ablaRuntimeOnceShared
-    // (The list holds this thread's claims only if it has made one: a head that is 0 for this thread has none.)
-    if (shared == 0 || __ablaRuntimeOnceClaims == 0) return
-    val mine = __ablaRuntimePlatformThreadToken() + 1
-    var changed = false
-    __ablaRuntimePlatformMutexLockBlocking(shared)
-    var record = __ablaRuntimeOnceTakeRecord(-1, mine)
-    while (record != 0) {
-        val word = ablaRuntimeLoadI64(record)
-        // The record holds the state word's address, not a reference the collector traces: the write is safe because the
-        // restore runs right after the panic, with no collection in between, and the claimer's frames, which the panic abandoned
-        // with the stack, were the last to keep the state alive until now; nothing has freed it.
-        if (ablaRuntimeAtomicLoadI64(word) == mine) {
-            ablaRuntimeAtomicStoreI64(word, 4)
-            changed = true
-        }
-        __ablaRuntimePlatformRawFree(record)
-        record = __ablaRuntimeOnceTakeRecord(-1, mine)
-    }
-    if (changed) __ablaRuntimePlatformConditionBroadcast(shared + __ablaRuntimePlatformMutexBytes())
-    __ablaRuntimePlatformMutexUnlock(shared)
-    return
 }
 
 /// Publishes a claimed `by lazy` value (release: the kept value first) and wakes the first readers waiting for it.
@@ -249,7 +198,7 @@ trusted fun __ablaRuntimeOncePublish(state: any): void {
         __ablaRuntimePlatformMutexLockBlocking(shared)
         // The claim's record goes (a claim made on the single-thread path has none; one a contained panic marked failed
         // has been taken already).
-        val record = __ablaRuntimeOnceTakeRecord(word, 0)
+        val record = __ablaRuntimePlatformOnceRecordTake(word)
         __ablaRuntimePlatformConditionBroadcast(shared + __ablaRuntimePlatformMutexBytes())
         __ablaRuntimePlatformMutexUnlock(shared)
         if (record != 0) __ablaRuntimePlatformRawFree(record)
