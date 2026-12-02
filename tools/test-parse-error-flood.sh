@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A file with thousands of parse errors is answered in seconds. The parser searched everything it had reported so far for the nesting
+# A file with thousands of errors is answered in seconds. The parser searched everything it had reported so far for the nesting
 # error at each new error, so the time grew with the square of the errors: 8000 lines of `val = 1` took 11 s, a 40 KB mutant of a test
 # file a minute (tools/source-fuzz). The compiler is given 20 s for 16000 such lines (about 4 s now; about 45 s before).
 set -euo pipefail
@@ -19,3 +19,17 @@ set -e
 errors=$(grep -c '^error\[E_PARSE_' "$output_directory/out.txt" || true)
 ((errors >= 16000)) || { echo "parse error flood: $errors parse errors reported, expected at least 16000"; exit 1; }
 echo "parse error flood: $errors parse errors in time"
+
+# The same for errors of the analysis: each one was placed by a scan of the file from its start (a line and column), so 8000 type errors
+# took 2.8 s and 32000 more than 25 s. 30000 of them get 20 s (1.7 s now).
+type_file="$output_directory/type-flood.ab"
+{ echo 'fun main: int {'; for ((i = 0; i < 30000; i++)); do echo '    val x: int = "s"'; done; echo '    return 0'; echo '}'; } > "$type_file"
+set +e
+timeout -k 5 20 "$compiler" build "$type_file" -o "$output_directory/type-flood" > "$output_directory/type-out.txt" 2>&1
+status=$?
+set -e
+[[ $status -ne 124 && $status -ne 137 ]] || { echo "type error flood: no answer in 20 s"; exit 1; }
+[[ $status -eq 1 ]] || { echo "type error flood: exit $status, expected 1"; tail -3 "$output_directory/type-out.txt"; exit 1; }
+errors=$(grep -c '^error\[E_SEMANTIC' "$output_directory/type-out.txt" || true)
+((errors >= 30000)) || { echo "type error flood: $errors errors reported, expected at least 30000"; exit 1; }
+echo "type error flood: $errors errors in time"

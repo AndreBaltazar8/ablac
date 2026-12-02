@@ -76,13 +76,51 @@ fun bootstrapDiagnosticLineColumn(
     "$path:$line:$column"
 }
 
+// The offsets at which a line of `contents` begins (the first is 0): a place is found by a search in it, where scanning the file from its start for each
+// diagnostic made a file of thousands of errors (a hostile one: 24000 lines of `val = 1`, 6000 type errors) take the square of its size.
+fun bootstrapDiagnosticLineStarts(contents: string): array<int> {
+    val starts: array<int> = [0]
+    var index = 0
+    while (index < contents.size) {
+        if (contents[index] == 10) starts.append(index + 1)
+        index = index + 1
+    }
+    starts
+}
+
+// `bootstrapDiagnosticLineColumn` with the line table of `contents` (bootstrapDiagnosticLineStarts) at hand.
+fun bootstrapDiagnosticLineColumnIn(
+    path: string,
+    contents: string,
+    offset: int,
+    starts: array<int>
+): string {
+    // The last line that begins at or before `offset` (a newline before it, at an index below it, begins the next).
+    var low = 0
+    var high = starts.size - 1
+    while (low < high) {
+        val middle = (low + high + 1) / 2
+        if (starts[middle] <= offset) low = middle else high = middle - 1
+    }
+    val line = low + 1
+    val lineBegin = starts[low]
+    var column = 1
+    var index = lineBegin
+    while (index < offset) {
+        // Continuation bytes (10xxxxxx) belong to the character before.
+        if ((contents[index] & 192) != 128) column = column + 1
+        index = index + 1
+    }
+    "$path:$line:$column"
+}
+
 /** Diagnostics as the command line prints them: with positions, and a `help:` line that an earlier error of the same
  *  output already printed left out (twenty `println` calls without abla/io are twenty errors and one help line). The
  *  editor's analysis keeps every help line: it shows one error at a time. */
 fun bootstrapCommandLineDiagnostics(raw: string): string {
     val positioned = bootstrapDiagnosticPositions(raw)
     val seen: Map<string, bool> = Map()
-    var output = ""
+    val pieces: array<string> = []
     var start = 0
     while (start < positioned.size) {
         var end = start
@@ -90,10 +128,13 @@ fun bootstrapCommandLineDiagnostics(raw: string): string {
         val line = positioned.slice(start, end)
         val repeated = line.startsWith("help: ") && seen.has(line)
         if (line.startsWith("help: ")) seen.set(line, true)
-        if (!repeated) output = if (end < positioned.size) "$output$line\n" else "$output$line"
+        if (!repeated) {
+            pieces.append(line)
+            if (end < positioned.size) pieces.append("\n")
+        }
         start = end + 1
     }
-    output
+    pieces.join("")
 }
 
 // A REPL entry (live_repl.ab): the session's source file, which the user never wrote, and the bytes the entry being
@@ -165,7 +206,10 @@ fun bootstrapDiagnosticPositions(raw: string): string {
     val diagnostics = bootstrapGenericDiagnostics(raw)
     bootstrapDiagnosticEntryFromEnvironment()
     var sources = BootstrapDiagnosticSources([], [], [])
-    var output = ""
+    // The text is collected in pieces and joined once: appending each line to one string copied it every time.
+    val pieces: array<string> = []
+    // The line table of each source, made at its first place (parallel to sources).
+    val tables: array<array<int>> = []
     var lineBegin = 0
     while (lineBegin < diagnostics.size) {
         var lineEnd = lineBegin
@@ -173,9 +217,9 @@ fun bootstrapDiagnosticPositions(raw: string): string {
             lineEnd = lineEnd + 1
         }
         val line = bootstrapDiagnosticEntryMessage(diagnostics.slice(lineBegin, lineEnd))
-        val before = output
-        output = "$output$line"
-        if (lineEnd < diagnostics.size) output = "$output\n"
+        val before = pieces.size
+        pieces.append(line)
+        if (lineEnd < diagnostics.size) pieces.append("\n")
         if (line.size > 7 && line.slice(0, 7) == "source[") {
             // The path runs from after `]:` to the second colon from the end.
             var close = 7
@@ -191,35 +235,38 @@ fun bootstrapDiagnosticPositions(raw: string): string {
                 val source = bootstrapDiagnosticSource(sources, path)
                 if (path == bootstrapDiagnosticEntryPath && sources.readable[source] &&
                     begin <= sources.contents[source].size) {
-                    output = "$before${bootstrapDiagnosticEntryPlace(sources.contents[source], begin)}"
+                    pieces.truncate(before)
+                    pieces.append(bootstrapDiagnosticEntryPlace(sources.contents[source], begin))
                 } else if (sources.readable[source] &&
                     begin <= sources.contents[source].size) {
-                    if (lineEnd >= diagnostics.size) output = "$output\n"
-                    val place = bootstrapDiagnosticLineColumn(path, sources.contents[source], begin)
+                    if (lineEnd >= diagnostics.size) pieces.append("\n")
+                    while (tables.size < sources.paths.size) tables.append([])
+                    if (tables[source].size == 0) tables[source] = bootstrapDiagnosticLineStarts(sources.contents[source])
+                    val place = bootstrapDiagnosticLineColumnIn(path, sources.contents[source], begin, tables[source])
                     // A compile-time failure's `#` site (ir.ab), and the place of one native code stopped in, which
                     // has no line table, so it is the site's (ct_eval.ab, bootstrapCtReportStop).
                     if (kind == "site") {
                         val text = bootstrapDiagnosticSiteText(sources.contents[source], begin,
                             bootstrapDiagnosticDecimal(line, last + 1, line.size))
-                        output = "$output  = note: in `$text` at $place\n"
+                        pieces.append("  = note: in `$text` at $place\n")
                     } else if (kind.startsWith("frame:")) {
                         // A function the failure was in, innermost first (eval.ab, bootstrapEvalNoteFrame).
-                        output = "$output  = note: in `${kind.slice(6, kind.size)}`, declared at $place\n"
+                        pieces.append("  = note: in `${kind.slice(6, kind.size)}`, declared at $place\n")
                     } else if (kind.startsWith("also-exported:")) {
                         // The first definer of an export name that a second declaration repeats (eval.ab, E_EXPORT_ANNOTATION).
-                        output = "$output  = note: `${kind.slice(14, kind.size)}` is declared at $place\n"
+                        pieces.append("  = note: `${kind.slice(14, kind.size)}` is declared at $place\n")
                     } else if (kind == "eval-rerun") {
                         // A native failure placed by running its site again in the evaluator (ct_eval.ab).
-                        output = "$output  --> $place (found by rerunning the site in the evaluator)\n"
+                        pieces.append("  --> $place (found by rerunning the site in the evaluator)\n")
                     } else if (kind == "eval-site") {
-                        output = "$output  --> $place (its `#` site: the native tier's code has no line table)\n"
-                    } else output = "$output  --> $place\n"
+                        pieces.append("  --> $place (its `#` site: the native tier's code has no line table)\n")
+                    } else pieces.append("  --> $place\n")
                 }
             }
         }
         lineBegin = lineEnd + 1
     }
-    output
+    pieces.join("")
 }
 
 // A program's entry file that isn't there is the diagnosis (not a program with
