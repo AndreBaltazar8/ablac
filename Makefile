@@ -637,6 +637,7 @@ test-serial: ablac
 	tools/test-http2-response-timeout.sh $(COMPILER)
 	tools/test-http2-h2o.sh $(COMPILER)
 	tools/test-http2-fuzz.sh $(COMPILER)
+	PARSE_FUZZ_SEEDS=30 PARSE_FUZZ_GC=3 tools/test-parse-fuzz.sh $(COMPILER)
 	tools/test-http2-stream.sh $(COMPILER)
 	tools/test-http2-stream-server.sh $(COMPILER)
 	tools/test-crypto-pure.sh $(COMPILER)
