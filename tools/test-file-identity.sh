@@ -25,4 +25,13 @@ touch -d '2020-01-02 03:04:05' "$out/tool"
 after=$("$out/identity" "$out/tool")
 [[ $before == "$out/tool:"* ]] || fail "the identity does not name the file: $before"
 [[ $before != "$after" ]] || fail "a tool replaced with the same size and modification time kept its identity: $before"
-echo "file identity: a tool replaced with the same size and modification time gets a new identity"
+# A file that can't be read (here a missing one, read twice) has no contents to key by: each read gets its own key, so two such
+# tools never share one (on Windows, where the contents are hashed in). A readable file gets the same key each time.
+missing=$("$out/identity" --contents "$out/missing-tool")
+first=$(sed -n 1p <<< "$missing")
+second=$(sed -n 2p <<< "$missing")
+[[ $first == unreadable:2:* ]] || fail "a missing file's contents key does not say why it was not read: $first"
+[[ $first != "$second" ]] || fail "a file that can't be read got the same contents key twice: $first"
+readable=$("$out/identity" --contents "$out/tool")
+[[ -n $readable && $(sed -n 1p <<< "$readable") == "$(sed -n 2p <<< "$readable")" ]] || fail "a readable file got two contents keys: $readable"
+echo "file identity: a tool replaced with the same size and modification time gets a new identity, and one that can't be read never shares a key"
