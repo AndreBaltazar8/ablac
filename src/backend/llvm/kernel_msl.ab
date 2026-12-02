@@ -31,8 +31,8 @@ class BootstrapKernelMslLocals(val types: array<string>, val aliases: array<stri
 /** One function being emitted: its text so far and the declarations it needs at its top, its values by IR result, its
  *  locals (which are declared), the locals aliasing a buffer or group and what they hold, its parameters (with their
  *  names in the struct or parameter list), result and the builtin ids it needs, its index in the program, its integer
- *  values' ranges, the address space of each buffer expression not in device memory, and the local loads (by IR
- *  result) copied where they run. */
+ *  values' ranges, the address space of each buffer expression not in device memory, the values (by IR result) copied
+ *  where they are defined (bootstrapKernelMslSnapshots) and those declared at its top (bootstrapKernelMslEscapes). */
 class BootstrapKernelMslFunction(
     val name: string,
     val entry: bool,
@@ -53,7 +53,8 @@ class BootstrapKernelMslFunction(
     val ranges: BootstrapKernelMslRanges,
     val spaceTexts: array<string>,
     val spaceNames: array<string>,
-    val snapshots: array<bool>
+    val snapshots: array<bool>,
+    val escapes: array<bool>
 )
 
 /** The program's static threadgroup arrays (kernelSharedF32/U32 calls): each one's name, element type, count, owning
@@ -882,7 +883,7 @@ fun bootstrapKernelMslBinary(var emitter: BootstrapKernelMslEmitter,
         return
     }
     bootstrapKernelMslLine(state, indent,
-        "const ${bootstrapKernelMslType(resultType)} v${instruction.result} = $expression;")
+        "${bootstrapKernelMslDefine(state, instruction.result, resultType, true)} = $expression;")
     bootstrapKernelMslSet(state, instruction.result,
         BootstrapKernelMslValue("v${instruction.result}", resultType, ""))
 }
@@ -918,12 +919,12 @@ fun bootstrapKernelMslBufferAccess(var emitter: BootstrapKernelMslEmitter,
     }
     if (buffer.type == "buffer.f32") {
         bootstrapKernelMslLine(state, indent,
-            "const float v${instruction.result} = ($check ? ${buffer.text}[$index] : 0.0f);")
+            "${bootstrapKernelMslDefine(state, instruction.result, "f32", true)} = ($check ? ${buffer.text}[$index] : 0.0f);")
         bootstrapKernelMslSet(state, instruction.result,
             BootstrapKernelMslValue("v${instruction.result}", "f32", ""))
     } else {
         bootstrapKernelMslLine(state, indent,
-            "const long v${instruction.result} = ($check ? (long)(${buffer.text}[$index]) : 0L);")
+            "${bootstrapKernelMslDefine(state, instruction.result, "i64", true)} = ($check ? (long)(${buffer.text}[$index]) : 0L);")
         bootstrapKernelMslSet(state, instruction.result,
             BootstrapKernelMslValue("v${instruction.result}", "i64", ""))
     }
@@ -1008,11 +1009,25 @@ fun bootstrapKernelMslBufferOperand(var emitter: BootstrapKernelMslEmitter,
     buffer
 }
 
+/** What defines the temporary v<id> of the Abla `type` where its value is made: `const T v<id>` (`T v<id>` unless
+ *  `constant`), or `v<id>` declared at the function's top when the structure uses it outside the braces it is made in
+ *  (state.escapes). */
+fun bootstrapKernelMslDefine(var state: BootstrapKernelMslFunction, id: int, type: string,
+    constant: bool): string {
+    val msl = bootstrapKernelMslType(type)
+    if (id >= 0 && id < state.escapes.size && state.escapes[id]) {
+        state.declarations =
+            "${state.declarations}    $msl v$id = ${bootstrapKernelMslZero(type)};\n"
+        return "v$id"
+    }
+    if (constant) "const $msl v$id" else "$msl v$id"
+}
+
 /** `expression` of the Abla `type` as the `const` temporary of `instruction`'s result. */
 fun bootstrapKernelMslTemporary(var state: BootstrapKernelMslFunction, indent: int,
     instruction: BootstrapInstruction, type: string, expression: string): void {
     bootstrapKernelMslLine(state, indent,
-        "const ${bootstrapKernelMslType(type)} v${instruction.result} = $expression;")
+        "${bootstrapKernelMslDefine(state, instruction.result, type, true)} = $expression;")
     bootstrapKernelMslSet(state, instruction.result,
         BootstrapKernelMslValue("v${instruction.result}", type, ""))
 }
@@ -1418,7 +1433,9 @@ fun bootstrapKernelMslTile(var emitter: BootstrapKernelMslEmitter,
                 "${a.type}, ${b.type}, ${c.type} for $name")
             return true
         }
-        bootstrapKernelMslLine(state, indent, "simdgroup_float8x8 v${instruction.result};")
+        val declared = bootstrapKernelMslDefine(state, instruction.result, "KernelTileF32", false)
+        if (declared != "v${instruction.result}") bootstrapKernelMslLine(state, indent,
+            "$declared;")
         bootstrapKernelMslStatement(state, indent, instruction,
             "simdgroup_multiply_accumulate(v${instruction.result}, ${a.text}, ${b.text}, ${c.text});")
         bootstrapKernelMslSet(state, instruction.result,
@@ -1454,7 +1471,7 @@ fun bootstrapKernelMslTile(var emitter: BootstrapKernelMslEmitter,
     if (transposed == "") return true
     val result = "v${instruction.result}"
     bootstrapKernelMslLine(state, indent,
-        "${bootstrapKernelMslType(tile)} $result = ${bootstrapKernelMslTileFill(tile, "0.0f")};")
+        "${bootstrapKernelMslDefine(state, instruction.result, tile, false)} = ${bootstrapKernelMslTileFill(tile, "0.0f")};")
     bootstrapKernelMslLine(state, indent,
         "if ($inside) simdgroup_load($result, $pointer + ($index), (ulong)($stride), ulong2(0), $transposed);")
     bootstrapKernelMslSet(state, instruction.result, BootstrapKernelMslValue(result, tile, ""))
@@ -1885,7 +1902,8 @@ fun bootstrapKernelMslInstruction(var emitter: BootstrapKernelMslEmitter,
         if (operand == "") return
         val expression = if (op == "bit.not" && type != "bool") "(~($operand))" else if (op ==
             "neg") bootstrapKernelMslNegate(type, operand) else "(!($operand))"
-        bootstrapKernelMslLine(state, indent, "const $msl v${instruction.result} = $expression;")
+        bootstrapKernelMslLine(state, indent,
+            "${bootstrapKernelMslDefine(state, instruction.result, type, true)} = $expression;")
         bootstrapKernelMslSet(state, instruction.result,
             BootstrapKernelMslValue("v${instruction.result}", type, ""))
     } else if (op == "borrow.mutate") {
@@ -1953,6 +1971,7 @@ fun bootstrapKernelMslSteps(var emitter: BootstrapKernelMslEmitter,
                     instructions[position].position
                 bootstrapKernelMslInstruction(emitter, state, instructions[position], indent)
                 if (emitter.errors > 0) return
+                bootstrapKernelMslMaterialize(state, instructions[position], indent)
             }
         } else if (kind == "loop") {
             for (label in shape.blocks[step.block].labels) {
@@ -2031,10 +2050,35 @@ fun bootstrapKernelMslSettled(instructions: array<BootstrapInstruction>,
     true
 }
 
-/** The local loads of `instructions` (by IR result) a write to their local could reach before a use: one used in
- *  another block of `shape` (after the arm of an `if` that may write it, say) unless every write to it is settled
- *  before the load, or after a write in its own. The Metal lowering copies these where they run, as the CPU and the
- *  PTX read them; another is read as the local where it is used, which then is the same value. */
+/** The locals the value `id` reads where it is used, as the Metal lowering may write it there: a local load's own, and
+ *  those read by the operands of a cast or a call (which may stay an expression, a conversion say) it is. */
+fun bootstrapKernelMslReads(instructions: array<BootstrapInstruction>,
+    shape: BootstrapKernelShape, id: int): array<string> {
+    val names: array<string> = []
+    val seen: array<int> = []
+    val pending: array<int> = [id]
+    while (pending.size > 0) {
+        val value = pending.removeLast()
+        if (value < 0 || value >= shape.definitions.size || shape.definitions[value] < 0 ||
+            bootstrapKernelMslHasInt(seen, value)) continue
+        seen.append(value)
+        val instruction = instructions[shape.definitions[value]]
+        val op = instruction.opcode
+        if (op == "local.load") {
+            if (!bootstrapKernelHas(names, instruction.text)) names.append(instruction.text)
+        } else if (op == "scalar.cast" || op == "call" || op == "extern.intrinsic") {
+            pending.append(instruction.left)
+            pending.append(instruction.right)
+            for (operand in instruction.operands) pending.append(operand)
+        }
+    }
+    names
+}
+
+/** The values of `instructions` (by IR result) a write to a local they read (bootstrapKernelMslReads) could reach
+ *  before a use: one used in another block of `shape` (after the arm of an `if` that may write it, say) unless every
+ *  write to it is settled before the value is made, or after a write in its own. The Metal lowering copies these where
+ *  they are made, as the CPU and the PTX read them; another is read where it is used, which then is the same value. */
 fun bootstrapKernelMslSnapshots(instructions: array<BootstrapInstruction>,
     shape: BootstrapKernelShape): array<bool> {
     val snapshots: array<bool> = []
@@ -2061,21 +2105,122 @@ fun bootstrapKernelMslSnapshots(instructions: array<BootstrapInstruction>,
             for (id in used) {
                 if (id < 0 || id >= shape.definitions.size) continue
                 val definition = shape.definitions[id]
-                if (definition < 0 || instructions[definition].opcode != "local.load") continue
-                if (blockOf[definition] != block) {
-                    if (!bootstrapKernelMslSettled(instructions, shape, blockOf,
-                        instructions[definition].text, definition)) snapshots[id] = true
-                    continue
-                }
-                for (between in definition + 1 until use) {
-                    if (bootstrapKernelMslWrites(instructions[between],
-                        instructions[definition].text)) snapshots[id] = true
+                if (definition < 0) continue
+                for (name in bootstrapKernelMslReads(instructions, shape, id)) {
+                    if (blockOf[definition] != block) {
+                        if (!bootstrapKernelMslSettled(instructions, shape, blockOf, name,
+                            definition)) snapshots[id] = true
+                        continue
+                    }
+                    for (between in definition + 1 until use) {
+                        if (bootstrapKernelMslWrites(instructions[between], name)) snapshots[id] =
+                            true
+                    }
                 }
             }
             use = use + 1
         }
     }
     snapshots
+}
+
+/** Whether the value `id`, defined in the brace scope `blockScopes` gives its block, is out of scope in `scope`
+ *  (`parents` giving each scope's enclosing one). */
+fun bootstrapKernelMslOutOfScope(shape: BootstrapKernelShape, blockScopes: array<int>,
+    parents: array<int>, id: int, scope: int): bool {
+    if (id < 0 || id >= shape.definitions.size || shape.definitions[id] < 0 || scope < 0) {
+        return false
+    }
+    val block = shape.blockOf[shape.definitions[id]]
+    if (block < 0 || blockScopes[block] < 0) return false
+    var inner = scope
+    while (inner >= 0) {
+        if (inner == blockScopes[block]) return false
+        inner = parents[inner]
+    }
+    true
+}
+
+/** The values of `instructions` (by IR result) used outside the braces of the code making them: the structure places a
+ *  loop's exits after the loop, where code can use a value the loop's last iteration made. The Metal lowering declares
+ *  these at the function's top and assigns them where they are made. */
+fun bootstrapKernelMslEscapes(instructions: array<BootstrapInstruction>,
+    shape: BootstrapKernelShape): array<bool> {
+    val escapes: array<bool> = []
+    while (escapes.size < shape.definitions.size) escapes.append(false)
+    // The brace scopes of the steps (0 the function's body), each one's enclosing scope, the scope of each block's code,
+    // and the scopes where an `if` or a `return` uses a value.
+    val parents: array<int> = [-1]
+    val open: array<int> = [0]
+    val blockScopes: array<int> = []
+    while (blockScopes.size < shape.blocks.size) blockScopes.append(-1)
+    val stepValues: array<int> = []
+    val stepScopes: array<int> = []
+    for (step in shape.steps) {
+        val kind = step.kind
+        if (kind == "code") {
+            if (blockScopes[step.block] < 0) blockScopes[step.block] = open[open.size - 1]
+        } else if (kind == "if" || kind == "return") {
+            stepValues.append(shape.blocks[step.block].value)
+            stepScopes.append(open[open.size - 1])
+        }
+        if ((kind == "else" || kind == "else-when" || kind == "end") && open.size > 1) {
+            val _closed = open.removeLast()
+        }
+        if (kind == "loop" || kind == "if" || kind == "when" || kind == "else" || kind ==
+            "else-when") {
+            parents.append(open[open.size - 1])
+            open.append(parents.size - 1)
+        }
+    }
+    for (block in 0 until shape.blocks.size) {
+        val scope = blockScopes[block]
+        if (scope < 0) continue
+        for (index in shape.blocks[block].begin until shape.blocks[block].end) {
+            val instruction = instructions[index]
+            val used: array<int> = [instruction.left, instruction.right]
+            for (operand in instruction.operands) used.append(operand)
+            for (id in used) {
+                if (bootstrapKernelMslOutOfScope(shape, blockScopes, parents, id, scope)) {
+                    escapes[id] = true
+                }
+            }
+        }
+    }
+    for (position in 0 until stepValues.size) {
+        val id = stepValues[position]
+        if (bootstrapKernelMslOutOfScope(shape, blockScopes, parents, id, stepScopes[position])) {
+            escapes[id] = true
+        }
+    }
+    // A conversion kept as its operand (i64 to f64, used only by the f64 to f32 one) passes the operand on.
+    var index = instructions.size - 1
+    while (index >= 0) {
+        val instruction = instructions[index]
+        if (instruction.opcode == "extern.intrinsic" && instruction.result >= 0 &&
+            instruction.result < escapes.size && escapes[instruction.result]) {
+            val used: array<int> = [instruction.left, instruction.right]
+            for (operand in instruction.operands) used.append(operand)
+            for (id in used) if (id >= 0 && id < escapes.size) escapes[id] = true
+        }
+        index = index - 1
+    }
+    escapes
+}
+
+/** Makes the value of `instruction` a temporary where it is made when it is still an expression (a cast, a conversion,
+ *  a local's name) and either a write to a local it reads could come before a use (state.snapshots) or the structure
+ *  uses it outside the braces it is made in (state.escapes). */
+fun bootstrapKernelMslMaterialize(var state: BootstrapKernelMslFunction,
+    instruction: BootstrapInstruction, indent: int): void {
+    val id = instruction.result
+    if (id < 0 || id >= state.values.size) return
+    val snapshot = id < state.snapshots.size && state.snapshots[id]
+    val escape = id < state.escapes.size && state.escapes[id]
+    if (!snapshot && !escape) return
+    val value = state.values[id]
+    if (value.text == "" || value.text == "v$id" || bootstrapKernelMslType(value.type) == "") return
+    bootstrapKernelMslTemporary(state, indent, instruction, value.type, value.text)
 }
 
 /** Emits the program's function `functionIndex`: a kernel entry (its parameters in its `<name>_args` struct, the
@@ -2129,7 +2274,8 @@ fun bootstrapKernelMslEmit(var emitter: BootstrapKernelMslEmitter, functionIndex
         locals.types, declared, [], [],
         function.parameters, parameterTypes, bases, function.resultType, ids, functionIndex,
         bootstrapKernelMslRangesOf(emitter.program, functionIndex, locals.values), [], [],
-        bootstrapKernelMslSnapshots(function.instructions, shape))
+        bootstrapKernelMslSnapshots(function.instructions, shape),
+        bootstrapKernelMslEscapes(function.instructions, shape))
     val symbol = bootstrapKernelSymbol(function.name)
     var head = ""
     val parameters: array<string> = []

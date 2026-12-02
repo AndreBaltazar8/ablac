@@ -206,6 +206,14 @@ void more(Reference &r) {
     Case(r, "wrap", "hashes").buffer("out").i64("n").i64("seed").KERNEL(hashes, id.gtid, id.ltid, id.lane);
 }
 
+// liveOutSum and liveOutLoad, each leaving its loop through a store whose index the loop made.
+void live_out(Reference &r, const char *group) {
+    for (const std::string key : {"liveOut.0", "liveOut.1"}) {
+        Case(r, group, key + ".sum").buffer("out").i64("n").i64("stop").KERNEL(liveOutSum);
+        Case(r, group, key + ".load").buffer("out").i64("n").i64("stop").KERNEL(liveOutLoad);
+    }
+}
+
 void hazards(Reference &r) {
     for (const char *key : {"selectInLoop.0", "selectInLoop.1"})
         Case(r, "hazards", key).buffer("xs0").buffer("xs1").buffer("out").i64("n").KERNEL(selectInLoop);
@@ -213,6 +221,9 @@ void hazards(Reference &r) {
         Case(r, "hazards", key).buffer("bufs0").buffer("bufs1").i64("k0").KERNEL(selectSnapshot);
     for (const char *key : {"orderOfLoads.0", "orderOfLoads.1"})
         Case(r, "hazards", key).buffer("out").i64("initial").i64("change").KERNEL(orderOfLoads);
+    for (const char *key : {"orderOfCasts.0", "orderOfCasts.1"})
+        Case(r, "hazards", key).buffer("out").i64("initial").i64("change").KERNEL(orderOfCasts);
+    live_out(r, "hazards");
     // The scalar out_count and xs_1_count take the names after the fields of out's and xs's counts.
     Case(r, "hazards", "namedFields")
         .buffer("out").i64("out_count").buffer("xs0").buffer("xs1").u32("xs_1_count")
@@ -244,6 +255,9 @@ void subgroup(Reference &gpu) {
     diverging(gpu, "diverge");
     for (const char *key : {"orderOfLoads.0", "orderOfLoads.1"})
         Case(gpu, "hazards", key).buffer("out").i64("initial").i64("change").KERNEL(orderOfLoads);
+    for (const char *key : {"orderOfCasts.0", "orderOfCasts.1"})
+        Case(gpu, "hazards", key).buffer("out").i64("initial").i64("change").KERNEL(orderOfCasts);
+    live_out(gpu, "hazards");
 }
 
 // An input element of tilegemm.ab's kind (0 f16, 1 bf16, 2 f32).

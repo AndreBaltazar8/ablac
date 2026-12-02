@@ -267,8 +267,11 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    the pre-pass keeps a negation in its type's range and gives a constant
    shift of at least the width 0). A `KernelBuffers` selection is a pointer
    and count set where `get` runs and declared at the function's top (in
-   scope after the loop that chose it), a local load a write could follow
-   before its use is copied where it runs, and fields and helper parameters
+   scope after the loop that chose it), as is any other value the structure
+   uses outside the braces it is made in (a loop's exit code placed after the
+   loop), a local load a write could follow before its use is copied where it
+   runs (a conversion of it too, which would otherwise read the local where it
+   is used), and fields and helper parameters
    whose expanded names clash take `_1`, `_2`, ... suffixes.
    Helpers called with both device and threadgroup memory are specialised per
    address-space combination. Only what Metal has no place for is refused,

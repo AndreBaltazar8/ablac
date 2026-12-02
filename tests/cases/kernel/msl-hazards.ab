@@ -1,13 +1,14 @@
 // kernelMsl(): what the emitted MSL could get wrong where Metal's scopes, C++'s evaluation and its types differ from the
 // lowered IR (#1233). A KernelBuffers selection is a pair of named locals set where get runs: the buffer stays the one
-// chosen then, and it is in scope after the loop it was chosen in. A mutable local is copied where it is loaded when a
-// write could reach it before the use. Fields and helper parameters stay apart when one's expanded name is another's
-// own. An i64 operation on two literals is done in long, a negation keeps its type's range (the minimum negates to
-// itself, an unsigned value to another unsigned one), and a constant shift at least the width gives 0. A jump out of a
-// loop past the code after it runs none of that code. A helper lowered for threadgroup memory and another function
+// chosen then, and it is in scope after the loop it was chosen in, as is any other value used past the braces it is
+// made in. A mutable local is copied where it is loaded when a write could reach it before the use, through a
+// conversion too. Fields and helper parameters stay apart when one's expanded name is another's own. An i64 operation
+// on two literals is done in long, a negation keeps its type's range (the minimum negates to itself, an unsigned value
+// to another unsigned one), and a constant shift at least the width gives 0. A jump out of a loop past the code after
+// it runs none of that code. A helper lowered for threadgroup memory and another function
 // whose name is spelled like that lowering's keep a helper each. tools/test-kernels.sh keeps the golden .metal, and
-// msl-run.ab runs each kernel on the CPU-thread runner against the CPU backend's results (orderOfLoads against the
-// GPU's too).
+// msl-run.ab runs each kernel on the CPU-thread runner against the CPU backend's results (orderOfLoads, orderOfCasts
+// and the liveOut kernels against the GPU's too).
 import "abla/kernel"
 import "abla/io"
 
@@ -44,6 +45,35 @@ fun orderOfLoads(out: KernelU32Buffer, initial: int, change: int) {
     val y = x + (if (change > 0) { x = 9; x } else x)
     out.store(0, y)
     out.store(1, x)
+}
+
+/** orderOfLoads through conversions: u32(x) reads x where it is loaded, before the arm changes it. */
+@kernel
+fun orderOfCasts(out: KernelU32Buffer, initial: int, change: int) {
+    var x = initial
+    val y = u32(x) + (if (change > 0) { x = 9; u32(x) } else u32(x))
+    out.store(0, int(y))
+    out.store(1, x)
+}
+
+/** i + 1, computed in the loop, is the index of a store the loop leaves through. */
+@kernel
+fun liveOutSum(out: KernelU32Buffer, n: int, stop: int) {
+    var i = 0
+    while (i < n) {
+        out.store(i + 1, if (i == stop) 7 else { i = i + 1; continue })
+        break
+    }
+}
+
+/** i, loaded in the loop before either arm changes it, is the index of a store the loop leaves through. */
+@kernel
+fun liveOutLoad(out: KernelU32Buffer, n: int, stop: int) {
+    var i = 0
+    while (i < n) {
+        out.store(i, if (i == stop) { i = i + 1; 7 } else { i = i + 1; continue })
+        break
+    }
 }
 
 fun storeCount(out: KernelU32Buffer, out_count: int) {

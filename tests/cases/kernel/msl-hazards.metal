@@ -34,6 +34,27 @@ struct orderOfLoads_args {
     long change;
 };
 
+struct orderOfCasts_args {
+    device uint* out;
+    unsigned long out_count;
+    long initial;
+    long change;
+};
+
+struct liveOutSum_args {
+    device uint* out;
+    unsigned long out_count;
+    long n;
+    long stop;
+};
+
+struct liveOutLoad_args {
+    device uint* out;
+    unsigned long out_count;
+    long n;
+    long stop;
+};
+
 struct namedFields_args {
     device uint* out;
     unsigned long out_count;
@@ -156,6 +177,89 @@ kernel void orderOfLoads(constant orderOfLoads_args& args [[buffer(0)]]) {
     l5 = v11;
     if (((unsigned long)(0) < args.out_count)) args.out[0] = ((uint)(l5));
     if (((unsigned long)(1) < args.out_count)) args.out[1] = ((uint)(l3));
+    return;
+}
+
+kernel void orderOfCasts(constant orderOfCasts_args& args [[buffer(0)]]) {
+    long l3 = 0;
+    uint l4 = 0;
+    uint l5 = 0;
+    l3 = args.initial;
+    const uint v4 = ((uint)(l3));
+    l4 = 0;
+    const bool v7 = (args.change > 0);
+    if (v7) {
+        l3 = 9;
+        l4 = ((uint)(l3));
+    } else {
+        l4 = ((uint)(l3));
+    }
+    const uint v15 = (v4 + l4);
+    l5 = v15;
+    if (((unsigned long)(0) < args.out_count)) args.out[0] = ((uint)(((long)(l5))));
+    if (((unsigned long)(1) < args.out_count)) args.out[1] = ((uint)(l3));
+    return;
+}
+
+kernel void liveOutSum(constant liveOutSum_args& args [[buffer(0)]]) {
+    long v8 = 0;
+    long l3 = 0;
+    long l4 = 0;
+    int abla_exit = 0;
+    l3 = 0;
+    while (true) {
+        const bool v4 = (l3 < args.n);
+        if (!(v4)) {
+            abla_exit = 1;
+            break;
+        }
+        v8 = ((long)((unsigned long)(l3) + 1UL));
+        l4 = 0;
+        const bool v11 = (l3 == args.stop);
+        if (v11) {
+            break;
+        }
+        const long v15 = ((long)((unsigned long)(l3) + 1UL));
+        l3 = v15;
+    }
+    if (abla_exit == 1) {
+        abla_exit = 0;
+    } else {
+        l4 = 7;
+        if (((unsigned long)(v8) < args.out_count)) args.out[v8] = ((uint)(l4));
+    }
+    return;
+}
+
+kernel void liveOutLoad(constant liveOutLoad_args& args [[buffer(0)]]) {
+    long v6 = 0;
+    long l3 = 0;
+    long l4 = 0;
+    int abla_exit = 0;
+    l3 = 0;
+    while (true) {
+        const bool v4 = (l3 < args.n);
+        if (!(v4)) {
+            abla_exit = 1;
+            break;
+        }
+        v6 = l3;
+        l4 = 0;
+        const bool v9 = (l3 == args.stop);
+        if (v9) {
+            break;
+        }
+        const long v17 = ((long)((unsigned long)(l3) + 1UL));
+        l3 = v17;
+    }
+    if (abla_exit == 1) {
+        abla_exit = 0;
+    } else {
+        const long v12 = ((long)((unsigned long)(l3) + 1UL));
+        l3 = v12;
+        l4 = 7;
+        if (((unsigned long)(v6) < args.out_count)) args.out[v6] = ((uint)(l4));
+    }
     return;
 }
 
@@ -292,6 +396,9 @@ kernel void spaces(constant spaces_args& args [[buffer(0)]], uint abla_ltid [[th
 // abla-kernel selectInLoop wwwi
 // abla-kernel selectSnapshot wwi
 // abla-kernel orderOfLoads wii
+// abla-kernel orderOfCasts wii
+// abla-kernel liveOutSum wii
+// abla-kernel liveOutLoad wii
 // abla-kernel namedFields wiww?
 // abla-kernel wideLiterals wi
 // abla-kernel rangeEdges w??

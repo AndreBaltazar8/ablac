@@ -1,20 +1,38 @@
-// msl-hazards' orderOfLoads on CUDA, the GPU's side of its MSL differential (#1233): the PTX reads a local where the IR
-// loads it, as the MSL must. A module of its own, as msl-hazards and msl-subgroup both declare `main`.
+// msl-hazards' orderOfLoads, orderOfCasts and liveOut kernels on CUDA, the GPU's side of their MSL differential
+// (#1233): the PTX reads a local where the IR loads it, as the MSL must, and keeps a value made in a loop for the code
+// after it. A module of its own, as msl-hazards and msl-subgroup both declare `main`.
 import "../../kernel/msl-hazards.ab"
 import "mslgpu.ab"
 import "mslrun.ab"
 import "abla/kernel/cuda"
 
-/** msl-hazards' orderOfLoads on one thread, as `key`. */
-trusted fun mslGpuOrder(var device: CudaKernelDevice, key: string, initial: int,
+/** msl-hazards' orderOfLoads, or orderOfCasts (`casts`), on one thread, as `key`. */
+trusted fun mslGpuOrder(var device: CudaKernelDevice, key: string, casts: bool, initial: int,
     change: int): bool {
     val out = mslInput("$key.out", mslZeroWords(2))
     mslPrintInt("$key.initial", initial)
     mslPrintInt("$key.change", change)
     val dout = mslUpload(device, out)
     if (dout == null) return false
-    if (!device.launch("orderOfLoads", 1, 1,
+    if (!device.launch(if (casts) "orderOfCasts" else "orderOfLoads", 1, 1,
         cudaKernelArguments().buffer(dout.words()).integer(initial).integer(change))) return false
     mslLaunch(key, 1, 1, 1, 0, 1)
     mslDownload(device, dout, 4, 2, "$key.out")
+}
+
+/** msl-hazards' liveOutSum and liveOutLoad on one thread, as `key` with ".sum" and ".load". */
+trusted fun mslGpuLiveOut(var device: CudaKernelDevice, key: string, n: int, stop: int): bool {
+    for (kind in ["sum", "load"]) {
+        val out = mslInput("$key.$kind.out", mslMemory(4, 12) { i -> 99 })
+        mslPrintInt("$key.$kind.n", n)
+        mslPrintInt("$key.$kind.stop", stop)
+        val dout = mslUpload(device, out)
+        if (dout == null) return false
+        val name = if (kind == "sum") "liveOutSum" else "liveOutLoad"
+        if (!device.launch(name, 1, 1,
+            cudaKernelArguments().buffer(dout.words()).integer(n).integer(stop))) return false
+        mslLaunch("$key.$kind", 1, 1, 1, 0, 1)
+        if (!mslDownload(device, dout, 4, 12, "$key.$kind.out")) return false
+    }
+    true
 }
