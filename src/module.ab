@@ -2190,7 +2190,9 @@ fun bootstrapPlanCompilePackageGrants(
     entry: string
 ): BootstrapCompilePackagePlan {
     if (entry == "") {
-        ctNativeGraph.active = false
+        // A graph with no entry (the runtime alone, a lone parse) has its own state, inactive: it does not unmake the one a graph
+        // before it recorded, which is kept as it was and which this graph's `time.unlimited` requests are not added to.
+        ctNativeGraph = CtNativeGraphState()
         return BootstrapCompilePackagePlan(0, "", 0)
     }
     val entryAbsolute = bootstrapUnusedImportAbsolute(entry)
@@ -5608,8 +5610,16 @@ class BootstrapModuleGraph(
     val authorizedCompileCapabilities: array<string>,
     var diagnostics: string,
     val aliases: array<BootstrapModuleAlias>,
-    val index: BootstrapModuleGraphIndex
+    val index: BootstrapModuleGraphIndex,
+    // The compile-time grant state this graph recorded when it was parsed (ct_native.ab, CtNativeGraphState); `resume` makes it
+    // the current one again after another graph began.
+    var grants: CtNativeGraphState = CtNativeGraphState()
 ) {
+    fun resume(): void {
+        ctNativeGraph = this.grants
+        return
+    }
+
     fun rawSnapshot(snapshot: BootstrapModuleSnapshot): BootstrapModuleSnapshot {
         if (!snapshot.mayUseRawProvider) return snapshot
         val known = this.state.rawDiscoveredIn.get(snapshot.path)
@@ -6498,6 +6508,7 @@ class BootstrapModuleGraph(
         }
         val packageGrants = bootstrapPlanCompilePackageGrants(preparedSnapshots, importTargets, authorizedEffects,
             this.index.entryPath)
+        this.grants = ctNativeGraph
         parseErrors = parseErrors + packageGrants.errors
         parseDiagnostics = "$parseDiagnostics${packageGrants.diagnostics}"
         dependencyFingerprint = dependencyFingerprint + allowedCompileEffects +

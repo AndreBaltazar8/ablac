@@ -1,11 +1,13 @@
 import "../../../src/module.ab"
 import "../../../src/ct_native.ab"
 import "../../../src/sema.ab"
+import "../../../src/module_paths.ab"
 import "abla/sys/linux/fs"
 
 // Each module graph has its own compile-time grant state (GRANTS-NESTED): a graph that starts makes its own, so what an earlier
 // graph recorded (the modules that request `time.unlimited`, the grants and packages of its modules) neither carries into the
-// next graph nor is changed by it (three modules in the first graph: entry, slow and abla/compiler; two in the second).
+// next graph nor is changed by it (three modules in the first graph: entry, slow and abla/compiler; two in the second), and a graph
+// that began and finished after it, one with no entry included, leaves its record as it was: `resume` makes it the current one again.
 fun graphOf(var state: BootstrapModuleState, entry: Path): BootstrapModuleGraph {
     state.beginBuild()
     val modules: array<BootstrapModule> = []
@@ -16,12 +18,26 @@ fun graphOf(var state: BootstrapModuleState, entry: Path): BootstrapModuleGraph 
     graph
 }
 
+// A graph with no entry: the standard library alone (no module outside it names one), with the compile authority "-", as the graph of
+// the runtime alone has it, loaded and parsed.
+fun lonePart(var state: BootstrapModuleState): BootstrapModuleGraph {
+    state.beginBuild()
+    val modules: array<BootstrapModule> = []
+    val order: array<BootstrapModuleSnapshot> = []
+    val graph = BootstrapModuleGraph(modules, 0, state, order, [], "", [], bootstrapModuleGraphIndex())
+    graph.setCompileAuthority("-")
+    graph.load(Path(bootstrapStandardLibraryRoot()).child("abla/bytes/entry.ab").text)
+    graph.parse()
+    graph
+}
+
 fun main: int {
     val directory = Path("build/grants-graph-state")
     val entry = directory.child("entry.ab")
     val requesting = directory.child("slow.ab")
+    val request = "import \"abla/compiler\"\n#compilerGrant(\"time.unlimited\")\nfun slowValue: int = 1\n"
     directory.createDirectories()
-    requesting.writeTextAtomic("import \"abla/compiler\"\n#compilerGrant(\"time.unlimited\")\nfun slowValue: int = 1\n")
+    requesting.writeTextAtomic(request)
     entry.writeTextAtomic("import \"slow.ab\"\nfun main: int = slowValue()\n")
 
     var state = bootstrapModuleState()
@@ -38,6 +54,21 @@ fun main: int {
         !bootstrapAffineNamesContain(secondState.unlimitedModules, requesting.text) &&
         bootstrapAffineNamesContain(firstState.unlimitedModules, requesting.text) &&
         firstState.moduleGrants.size == 3 && secondState.moduleGrants.size == 2
+
+    // A third graph requests it again, and a graph with no entry begins and finishes after it: the third's state is still
+    // active and still has the request, the lone graph's is inactive and has none, and `resume` makes the third current.
+    requesting.writeTextAtomic(request)
+    val third = graphOf(state, entry)
+    val thirdState = ctNativeGraph
+    val lone = lonePart(state)
+    val loneState = ctNativeGraph
+    passed = passed && third.errors == 0 && lone.errors == 0 &&
+        bootstrapAffineNamesContain(thirdState.unlimitedModules, requesting.text) &&
+        thirdState.active && !loneState.active && loneState.unlimitedModules.size == 0 &&
+        bootstrapAffineNamesContain(third.grants.unlimitedModules, requesting.text) && third.grants.active
+    third.resume()
+    passed = passed && ctNativeGraph.active &&
+        bootstrapAffineNamesContain(ctNativeGraph.unlimitedModules, requesting.text)
 
     entry.remove()
     requesting.remove()
