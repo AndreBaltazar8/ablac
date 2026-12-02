@@ -39,6 +39,11 @@ if [[ -e $marker || -L $marker ]]; then
     }
     rm -- "$marker"
 fi
+# Only regular files are assets: a symbolic link would be left out of SHA256SUMS and still be uploaded as whatever it points at,
+# and a directory, FIFO or device is no asset either. Refused, whatever the tool that made DIR did with links ("$dir/" so a
+# DIR that is itself a link is looked into).
+odd=$(find "$dir/" -mindepth 1 ! -type f -print -quit)
+[[ -z $odd ]] || { echo "sign-release: ${odd#"$dir/"} in $dir is not a regular file (a link, directory or other); only regular files are assets" >&2; exit 2; }
 rm -f "$dir/SHA256SUMS" "$dir/SHA256SUMS.sig"
 # Scratch files live outside DIR: inside it the list of DIR's files would list the scratch file itself (the empty
 # SHA256SUMS.tmp of v0.2.73's list, the .sbom.tmp of its SBOM).

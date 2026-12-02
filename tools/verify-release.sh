@@ -53,6 +53,8 @@ else
 fi
 [[ -f $dir/SHA256SUMS ]] || fail "no SHA256SUMS in $dir (download it and SHA256SUMS.sig with the assets; a draft has neither until its sign job signs it, and releases before $(cat "$here/first-signed-release" 2>/dev/null || echo the first signed one) are not signed)"
 [[ -f $dir/SHA256SUMS.sig ]] || fail "no SHA256SUMS.sig in $dir"
+# Only regular files: a symbolic link is read as whatever it points at, so the file that verifies is not the one in DIR.
+for sums in SHA256SUMS SHA256SUMS.sig; do [[ ! -L $dir/$sums ]] || fail "$sums in $dir is a symbolic link, not a regular file"; done
 command -v ssh-keygen >/dev/null 2>&1 || fail "ssh-keygen is needed to verify the signature"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/verify-release.XXXXXX") || exit 1
@@ -81,6 +83,7 @@ check() {
     local name=$1 want have
     want=$(awk -v n="$name" '$2 == n { print $1; exit }' "$listed")
     [[ -n $want ]] || fail "$name is not listed in the signed SHA256SUMS"
+    [[ ! -L $dir/$name ]] || fail "$name in $dir is a symbolic link, not a regular file"
     [[ -f $dir/$name ]] || fail "$name is listed but missing from $dir"
     have=$(sha256 "$dir/$name")
     [[ $have == "$want" ]] || fail "$name does not match the signed checksum (got $have, signed $want)"
@@ -90,6 +93,9 @@ count=0
 if (($#)); then
     for name in "$@"; do check "$name"; count=$((count + 1)); done
 else
+    # The whole directory: every entry a regular file (a link, directory, FIFO or device is no asset, whatever made DIR).
+    odd=$(find "$dir/" -mindepth 1 ! -type f -print -quit)
+    [[ -z $odd ]] || fail "${odd#"$dir/"} in $dir is not a regular file (a link, directory or other); only regular files are assets"
     while IFS= read -r path; do
         name=${path#"$dir"/}
         case $name in SHA256SUMS | SHA256SUMS.sig) continue ;; esac

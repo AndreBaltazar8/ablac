@@ -56,6 +56,25 @@ refuses 'a name that is not listed' "$work/rel" extra-asset
 fresh; rm "$work/rel/abla-toolchain-x86_64-linux.tar.gz"
 refuses 'a listed asset that is missing (by name)' "$work/rel" abla-toolchain-x86_64-linux.tar.gz
 echo 'extra and missing assets refused'
+# Only regular files: a listed asset that is a symbolic link to a file with the signed bytes (read through the link, it would
+# match), a link that the list does not name (find -type f passed it by), a directory, and links in place of the sums.
+fresh; cp "$work/rel/ablac-x86_64-linux" "$work/outside"; rm "$work/rel/ablac-x86_64-linux"; ln -s "$work/outside" "$work/rel/ablac-x86_64-linux"
+refuses 'a listed asset that is a symbolic link' "$work/rel"
+refuses 'a listed asset that is a symbolic link, by name' "$work/rel" ablac-x86_64-linux
+grep -q 'symbolic link' "$work/out" || { cat "$work/out" >&2; fail 'a linked asset is not refused as a link'; }
+fresh; ln -s "$work/outside" "$work/rel/linked-extra"
+refuses 'a symbolic link the list does not name' "$work/rel"
+grep -q 'not a regular file' "$work/out" || { cat "$work/out" >&2; fail 'an unlisted link is not refused as one'; }
+fresh; mkdir "$work/rel/subdirectory"
+refuses 'a directory in the release' "$work/rel"
+fresh; mv "$work/rel/SHA256SUMS.sig" "$work/sig"; ln -s "$work/sig" "$work/rel/SHA256SUMS.sig"
+refuses 'a signature that is a symbolic link' "$work/rel" ablac-x86_64-linux
+# sign-release.sh refuses the same before it signs anything (the check comes before the key is used).
+fresh; rm -f "$work/rel/SHA256SUMS" "$work/rel/SHA256SUMS.sig"; ln -s "$work/outside" "$work/rel/linked-extra"
+if "$root/tools/sign-release.sh" "$work/rel" "$work/good" > "$work/out" 2>&1; then fail 'sign-release.sh signed a directory with a symbolic link'; fi
+grep -q 'linked-extra in .* is not a regular file' "$work/out" || { cat "$work/out" >&2; fail 'sign-release.sh: no refusal naming the link'; }
+[[ ! -e $work/rel/SHA256SUMS.sig ]] || fail 'sign-release.sh wrote a signature for a directory with a link'
+echo 'symbolic links, directories and linked sums refused by verify-release.sh and sign-release.sh'
 # The whole directory is checked too: a listed file that is missing is a refusal (v0.2.73 listed its own empty temporary
 # list; exactly that line is tolerated, nothing else).
 fresh; rm "$work/rel/abla-toolchain-x86_64-linux.tar.gz"
