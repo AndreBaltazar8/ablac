@@ -81,6 +81,20 @@ grep -q 'error\[E_CONTRACT_CALL_NOT_CONSUMED\]:' \
 grep -q 'remoteIncrement' "$output/unconsumed.err"
 grep -q '0 IR' "$output/unconsumed.err"
 
+# A contract call left in a program with a `#` site: the site's typed requests allow contract calls, and lowering used to drop the
+# program without a word (the JIT tier then crashed in LLVM). Each tier says so, before any site runs.
+for tier in interp jit auto; do
+    set +e
+    ABLA_COMPILE_EVAL=$tier "$compiler" build \
+        "$project_root/tests/cases/modules/invalid-contract-call-unconsumed-compile.ab" \
+        -o "$output/unconsumed-compile-$tier" --no-cache > "$output/unconsumed-compile-$tier.err" 2>&1
+    invalid_status=$?
+    set -e
+    [[ $invalid_status -eq 1 ]] || { cat "$output/unconsumed-compile-$tier.err" >&2; echo "unconsumed contract call with a compile-time site ($tier): status $invalid_status" >&2; exit 1; }
+    grep -q 'error\[E_CONTRACT_CALL_NOT_CONSUMED\]:' "$output/unconsumed-compile-$tier.err"
+    grep -q 'remoteIncrement' "$output/unconsumed-compile-$tier.err"
+done
+
 temporary=$(mktemp -d "$output/cache-identity.XXXXXX")
 trap 'rm -rf -- "$temporary"' EXIT
 cp "$project_root/tests/cases/modules/contract-import.ab" "$temporary/root.ab"
