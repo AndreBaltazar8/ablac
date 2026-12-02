@@ -19,6 +19,7 @@ import { makeCases, groupInLoop } from "./gen.mjs";
 const bytes = (s, i) => Buffer.byteLength(s.slice(0, i));
 function js(pattern) { let umode = null, plain = null; try { umode = new RegExp(pattern, "u"); } catch (e) {} try { plain = new RegExp(pattern); } catch (e) {} return { umode, plain }; }
 function spansOf(m, t) { if (!m) return "none"; return m.indices.map((p) => (p ? `${bytes(t, p[0])},${bytes(t, p[1])}` : "-1,-1")).join(";"); }
+// (`?` and `{0,1}` count: JavaScript refuses the empty round there too, `(?:|a)?` over "a" is "a" in JavaScript and empty here (a loop stops at an empty round, docs/stdlib/regex.md); only a count of exactly one is left in.)
 // A group (or any bracketed part) under a repetition whose body can match the empty string: JavaScript refuses an empty round after the minimum, RE2-style engines stop the loop at it, so the
 // whole-match spans of such patterns can differ (the documentation names it for the groups; the spans differ too in JavaScript); the patterns with one are left out of the match comparison.
 function nullableLoop(p) {
@@ -31,7 +32,7 @@ function nullableLoop(p) {
     if (c === "(") stack.push(i);
     else if (c === ")" && stack.length) {
       const open = stack.pop(); const rest = p.slice(i + 1);
-      if (/^(?:[*+]|\{\d*,?\d*\})/.test(rest) && !/^\{(?:1|0,1|,1)\}/.test(rest)) {
+      if (/^(?:[*+?]|\{\d*,?\d*\})/.test(rest) && !/^\{(?:1|1,1)\}/.test(rest)) {
         const body = p.slice(open + 1, i).replace(/^\?(?::|<[A-Za-z_][A-Za-z0-9_]*>)/, "");
         try { if (new RegExp(`(?:${body})`, "u").exec("") !== null || /\\[bB]|\^|\$/.test(body)) return true; } catch (e) { return true; }
       }
