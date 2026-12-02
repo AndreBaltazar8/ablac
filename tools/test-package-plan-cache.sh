@@ -7,6 +7,8 @@
 #     site requests: a fresh build refuses it (E_COMPILE_CAPABILITY_UNDECLARED), and so do the cached build and run (the
 #     record names the old lock and manifest), where the previous compiler reused the object and printed the value read
 #     at compile time;
+#   - a lock that appears nearer a module (one naming no package) makes the run a miss: an absent lock is not listed, so
+#     one that appears changes the list;
 #   - the lock row removed: the cached run is refused as a fresh one is (the copy is not the package).
 set -euo pipefail
 compiler=${1:-build/ablac}
@@ -85,6 +87,14 @@ commit v3
 step update3 "$compiler" package update --project "$app"
 run run3 "$out/run-cache"
 [[ $status == 0 ]] && grep -qx "$value" "$out/run3.log" || fail 'the run at v3 does not give the value' "$out/run3.log"
+# A lock that appears nearer a module (src/, naming no package: the lookup goes on past it) changes what the plan reads:
+# the run is planned again, not taken from the cache, and gives the same value.
+run run3-again "$out/run-cache"
+grep -q '^\[jit-cache\] hit ' "$out/run3-again.log" || fail 'the run at v3 does not hit its own record' "$out/run3-again.log"
+printf 'version = 1\n' > "$app/src/abla.lock"
+run run3-nearer "$out/run-cache"
+! grep -q '^\[jit-cache\] hit ' "$out/run3-nearer.log" || fail 'a run with a new lock nearer its module hit the cache' "$out/run3-nearer.log"
+rm -- "$app/src/abla.lock"
 mv "$app/abla.lock" "$out/abla.lock.saved"
 run run3-nolock "$out/run-cache"
 [[ $status != 0 ]] || fail 'a run with the lock removed was taken from the cache' "$out/run3-nolock.log"
