@@ -562,7 +562,8 @@ The package a module belongs to is decided by where the module is, never by a ma
   modules of the root, wherever that import is. A file of the tree that only a dependency imports (by its
   absolute path) belongs to the first dependency whose code reaches it, as a file outside the tree does: a
   dependency can't make the root's code run by importing a file the root doesn't. A file of the tree that
-  nothing imports (the entry aside) stays the root's.
+  nothing imports (the entry aside) stays the root's. One that only a module nobody owns imports (an unlocked
+  package copy, a file out of the tree nobody reached) gets nothing too: code of no one's doesn't lend the root's grants.
 
 Grants are per site. A dependency's `#` site that calls a function of a module the root owns is judged
 by the dependency's grants, because the effects the function reaches are counted at the site.

@@ -1,0 +1,85 @@
+import "../../../src/module.ab"
+import "abla/sys/linux/fs"
+
+// bootstrapCompilePackageOwners: a file of the root's tree that only code of no one's reaches is no one's (PACKAGE-OWNER-GRAPH).
+// The graph is three real files, `entry.ab` of the root importing `tools/config.ab` of its tree and `../outside/stranger.ab`
+// outside it, which imports the tree file; the import edges the walk is given are chosen here, as a route the walk doesn't
+// follow (an import as a contract) leaves them.
+fun ownerOf(snapshots: array<BootstrapModuleSnapshot>, owners: array<string>, path: string): string {
+    var found = "missing"
+    var index = 0
+    while (index < snapshots.size) {
+        if (bootstrapUnusedImportAbsolute(snapshots[index].path) == path) found = owners[index]
+        index = index + 1
+    }
+    found
+}
+
+// Each module's targets, by its position in `order`, as the paths the walk looks up.
+fun targets(order: array<BootstrapModuleSnapshot>, entryAbsolute: string, strangerPath: string, entryTargets: array<string>,
+    strangerTargets: array<string>): array<array<string>> {
+    val result: array<array<string>> = []
+    for (snapshot in order) {
+        val absolute = bootstrapUnusedImportAbsolute(snapshot.path)
+        result.append(if (absolute == entryAbsolute) entryTargets
+            else if (absolute == strangerPath) strangerTargets else [])
+    }
+    result
+}
+
+fun main: int {
+    val directory = Path("build/package-owners-unowned")
+    val root = directory.child("root")
+    val entry = root.child("entry.ab")
+    val config = root.child("tools").child("config.ab")
+    val stranger = directory.child("outside").child("stranger.ab")
+    root.child("tools").createDirectories()
+    directory.child("outside").createDirectories()
+    config.writeTextAtomic("fun configText: string = \"configured\"\n")
+    stranger.writeTextAtomic("import \"../root/tools/config.ab\"\nfun strangerText: string = configText()\n")
+    entry.writeTextAtomic("import \"tools/config.ab\"\nimport \"../outside/stranger.ab\"\nfun main: int = 0\n")
+
+    val state = bootstrapModuleState()
+    state.beginBuild()
+    val modules: array<BootstrapModule> = []
+    val order: array<BootstrapModuleSnapshot> = []
+    val graph = BootstrapModuleGraph(modules, 0, state, order, [], "", [], bootstrapModuleGraphIndex())
+    graph.load(entry.text)
+    graph.parse()
+    var passed = graph.errors == 0 && order.size == 3
+
+    val rootDirectory = bootstrapUnusedImportAbsolute(root.text)
+    val entryAbsolute = bootstrapUnusedImportAbsolute(entry.text)
+    val configPath = bootstrapUnusedImportAbsolute(config.text)
+    val strangerPath = bootstrapUnusedImportAbsolute(stranger.text)
+    // The walk looks targets up by the path a snapshot has, as the graph loaded it.
+    val configTarget = config.text
+    val strangerTarget = stranger.text
+
+    // The root's code reaches both: the outside file is the root's, and so is the tree file.
+    var owners = bootstrapCompilePackageOwners(order, targets(order, entryAbsolute, strangerPath, [configTarget, strangerTarget], [configTarget]), rootDirectory,
+        entryAbsolute, [])
+    passed = passed && ownerOf(order, owners, strangerPath) == "" && ownerOf(order, owners, configPath) == ""
+
+    // Nothing reaches the outside file (the root's import of it is the kind the walk doesn't follow): it is no one's, and
+    // the tree file only it imports is no one's too, where it was the root's.
+    owners = bootstrapCompilePackageOwners(order, targets(order, entryAbsolute, strangerPath, [], [configTarget]), rootDirectory, entryAbsolute, [])
+    passed = passed && ownerOf(order, owners, strangerPath) == "?" && ownerOf(order, owners, configPath) == "?"
+
+    // The root's code imports the tree file as well: the root's reach is walked first, so it stays the root's.
+    owners = bootstrapCompilePackageOwners(order, targets(order, entryAbsolute, strangerPath, [configTarget], [configTarget]), rootDirectory, entryAbsolute, [])
+    passed = passed && ownerOf(order, owners, strangerPath) == "?" && ownerOf(order, owners, configPath) == ""
+
+    // A tree file nothing imports stays the root's.
+    owners = bootstrapCompilePackageOwners(order, targets(order, entryAbsolute, strangerPath, [], []), rootDirectory, entryAbsolute, [])
+    passed = passed && ownerOf(order, owners, strangerPath) == "?" && ownerOf(order, owners, configPath) == ""
+
+    entry.remove()
+    config.remove()
+    stranger.remove()
+    root.child("tools").remove()
+    root.remove()
+    directory.child("outside").remove()
+    directory.remove()
+    if (passed) 42 else 1
+}
