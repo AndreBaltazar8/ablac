@@ -7022,6 +7022,9 @@ fun bootstrapRegionThisPlaceType(
             if (bootstrapRegionAliasNames[at] == place.text) return bootstrapRegionAliasTypes[at]
             at = at + 1
         }
+        if (bootstrapRegionFieldOwner != "" && bootstrapRegionHeapFieldSet.contains(place.text)) {
+            return bootstrapRegionPlainType(summary.fieldTypes.get("$bootstrapRegionFieldOwner.${place.text}") ?? "")
+        }
         return ""
     }
     if (place.kind == "member" && place.children.size == 1) {
@@ -7047,7 +7050,7 @@ fun bootstrapRegionPlainType(type: string): string {
 fun bootstrapRegionRootIsThis(name: string): bool {
     if (name == "this") return true
     for (alias in bootstrapRegionAliasNames) if (alias == name) return true
-    false
+    bootstrapRegionFieldOwner != "" && bootstrapRegionHeapFieldSet.contains(name)
 }
 
 // Whether the body being looked at is the standard library's (set around the walks of its body): what it stores is promoted, and
@@ -7101,130 +7104,94 @@ fun bootstrapRegionMentionsThis(expression: BootstrapExpression): bool {
     false
 }
 
-/** Notes `place` as an alias when it names a heap field of the class without `this` (`inner.grow(w)`). */
-fun bootstrapRegionNoteFieldRoot(place: BootstrapExpression, owner: string, summary: BootstrapRegionCallSummary): void {
-    if (bootstrapRegionFieldOwner == "") return
-    val root = bootstrapPlaceRootName(place)
-    if (root == "" || !bootstrapRegionHeapFieldSet.contains(root) || bootstrapRegionRootIsThis(root)) return
-    bootstrapRegionAliasNames.append(root)
-    bootstrapRegionAliasTypes.append(bootstrapRegionPlainType(summary.fieldTypes.get("$owner.$root") ?? ""))
-    return
-}
+/** What the walks of a class's bodies need of the class: its heap fields named without `this` (`inner.grow(w)`; none for a class of the
+ *  standard library, whose stores are promoted), and whether it holds a function in a field. Kept per class. */
+class BootstrapRegionFieldContext(val owner: string, val fields: BootstrapStringSet, val holdsFunctions: bool)
+var bootstrapRegionFieldContexts: Map<string, BootstrapRegionFieldContext> = Map()
 
-/** Collects into the alias lists the locals of `expression` that hold what `this` leads to. */
-fun bootstrapRegionCollectThisAliases(
-    expression: BootstrapExpression,
-    owner: string,
-    summary: BootstrapRegionCallSummary
-): void {
-    val kind = expression.kind
-    if (kind == "member.call" || kind == "member.assign" || kind == "index.assign" || kind == "call") {
-        var each = if (kind == "call") 0 else 1
-        if (each == 1 && expression.children.size > 0) bootstrapRegionNoteFieldRoot(expression.children[0], owner, summary)
-        if (kind != "member.assign" && kind != "index.assign") {
-            while (each < expression.children.size) {
-                bootstrapRegionNoteFieldRoot(expression.children[each], owner, summary)
-                each = each + 1
+/** Makes and keeps the field context of class `owner`. */
+fun bootstrapRegionMakeFieldContext(owner: string, summary: BootstrapRegionCallSummary): void {
+    val fields = bootstrapStringSet()
+    var active = ""
+    var holdsFunctions = false
+    val entry = if (owner == "") -1 else summary.topLevelNames.find(owner)
+    if (entry >= 0 && summary.topLevelNames.counts[entry] == 1) {
+        val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
+        for (type in declaration.parameterTypes) {
+            if (bootstrapIsFunctionType(bootstrapNormalizeType(type))) holdsFunctions = true
+        }
+        if (declaration.kind == "class" &&
+            !bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))) {
+            active = owner
+            for (field in declaration.parameters) {
+                if (bootstrapRegionFieldIsHeap(summary, owner, field)) fields.add(field)
             }
         }
-    } else if (kind == "local.val" || kind == "local.var" || kind == "for") {
-        if (expression.children.size > 0) bootstrapRegionNoteFieldRoot(expression.children[0], owner, summary)
-        if ((kind == "local.val" || kind == "local.var") && expression.children.size > 0 &&
-            !bootstrapRegionRootIsThis(expression.text) &&
-            bootstrapRegionRootIsThis(bootstrapPlaceRootName(expression.children[0]))) {
-            bootstrapRegionAliasNames.append(expression.text)
-            bootstrapRegionAliasTypes.append(bootstrapRegionThisPlaceType(expression.children[0], owner, summary))
-        }
-        // A local chosen from places of `this` by a condition (`if`, `when`, `?:`, a block) holds one of them, whichever.
-        if ((kind == "local.val" || kind == "local.var") && expression.children.size > 0 &&
-            !bootstrapRegionRootIsThis(expression.text) && bootstrapRegionIsChoice(expression.children[0]) &&
-            bootstrapRegionMentionsThis(expression.children[0])) {
-            bootstrapRegionAliasNames.append(expression.text)
-            bootstrapRegionAliasTypes.append("")
-        }
-        if (kind == "for" && expression.children.size > 1 && !bootstrapRegionRootIsThis(bootstrapForName(expression)) &&
-            bootstrapRegionRootIsThis(bootstrapPlaceRootName(expression.children[0]))) {
-            bootstrapRegionAliasNames.append(bootstrapForName(expression))
-            val base = bootstrapRegionThisPlaceType(expression.children[0], owner, summary)
-            bootstrapRegionAliasTypes.append(if (bootstrapIsArrayType(base)) bootstrapNormalizeType(bootstrapArrayElementType(base)) else "")
-        }
     }
-    var child = 0
-    while (child < expression.children.size) {
-        bootstrapRegionCollectThisAliases(expression.children[child], owner, summary)
-        child = child + 1
+    bootstrapRegionFieldContexts.set(owner, BootstrapRegionFieldContext(active, fields, holdsFunctions))
+    return
+}
+
+fun bootstrapRegionApplyFieldContext(context: BootstrapRegionFieldContext): void {
+    bootstrapRegionFieldOwner = context.owner
+    bootstrapRegionHeapFieldSet = context.fields
+    bootstrapRegionOwnerHoldsFunctions = context.holdsFunctions
+    return
+}
+
+/** Starts a walk of a body of class `owner`: no aliases yet, and the class's field context. */
+fun bootstrapRegionLoadFieldContext(owner: string, summary: BootstrapRegionCallSummary): void {
+    bootstrapRegionClearAliases()
+    val kept = bootstrapRegionFieldContexts.get(owner)
+    if (kept != null) {
+        bootstrapRegionApplyFieldContext(kept)
+    } else {
+        bootstrapRegionMakeFieldContext(owner, summary)
+        val made = bootstrapRegionFieldContexts.get(owner)
+        if (made != null) bootstrapRegionApplyFieldContext(made)
     }
     return
 }
 
-// The aliases of each body ("Owner.method", or an extension's "Owner.name"), found once when the summary is built; a body with
-// none has no entry. Bodies of one name share an entry.
-class BootstrapRegionAliases(val names: array<string>, val types: array<string>)
-var bootstrapRegionAliasCache: Map<string, BootstrapRegionAliases> = Map()
-
-/** Finds the aliases of the body `expression` of class `owner` and keeps them under `key`. */
-fun bootstrapRegionCacheAliases(key: string, expression: BootstrapExpression, owner: string,
-    summary: BootstrapRegionCallSummary): void {
-    bootstrapRegionStartAliases(owner, summary)
-    var before = -1
-    while (before != bootstrapRegionAliasNames.size) {
-        before = bootstrapRegionAliasNames.size
-        bootstrapRegionCollectThisAliases(expression, owner, summary)
-    }
+fun bootstrapRegionClearAliases(): void {
     if (bootstrapRegionAliasNames.size > 0) {
-        val kept = bootstrapRegionAliasCache.get(key)
-        if (kept == null) {
-            bootstrapRegionAliasCache.set(key, BootstrapRegionAliases(bootstrapRegionAliasNames, bootstrapRegionAliasTypes))
-        } else {
-            var at = 0
-            while (at < bootstrapRegionAliasNames.size) {
-                kept.names.append(bootstrapRegionAliasNames[at])
-                kept.types.append(bootstrapRegionAliasTypes[at])
-                at = at + 1
-            }
-        }
-    }
-    bootstrapRegionAliasNames = []
-    bootstrapRegionAliasTypes = []
-    return
-}
-
-/** Makes the alias lists those kept under `key`. */
-fun bootstrapRegionLoadAliases(key: string): void {
-    bootstrapRegionAliasNames = []
-    bootstrapRegionAliasTypes = []
-    val kept = bootstrapRegionAliasCache.get(key)
-    if (kept == null) return
-    var at = 0
-    while (at < kept.names.size) {
-        bootstrapRegionAliasNames.append(kept.names[at])
-        bootstrapRegionAliasTypes.append(kept.types[at])
-        at = at + 1
+        bootstrapRegionAliasNames.truncate(0)
+        bootstrapRegionAliasTypes.truncate(0)
     }
     return
 }
 
-/** Starts the alias lists for a body of class `owner`: its heap fields named without `this` (`inner.grow(w)`), except for a
- *  class of the standard library (whose stores are promoted). */
-fun bootstrapRegionStartAliases(owner: string, summary: BootstrapRegionCallSummary): void {
-    bootstrapRegionAliasNames = []
-    bootstrapRegionAliasTypes = []
+/** A block's child `declared` (a local) holds what `this` leads to: from here to the end of the block it is a place of `this`. */
+fun bootstrapRegionNoteLocal(declared: BootstrapExpression, owner: string, summary: BootstrapRegionCallSummary): void {
+    if (declared.children.size == 0 || bootstrapRegionRootIsThis(declared.text)) return
+    val init = declared.children[0]
+    if (bootstrapRegionRootIsThis(bootstrapPlaceRootName(init))) {
+        bootstrapRegionAliasNames.append(declared.text)
+        bootstrapRegionAliasTypes.append(bootstrapRegionThisPlaceType(init, owner, summary))
+    } else if (bootstrapRegionIsChoice(init) && bootstrapRegionMentionsThis(init)) {
+        // picked from places of `this` by a condition: one of them, whichever
+        bootstrapRegionAliasNames.append(declared.text)
+        bootstrapRegionAliasTypes.append("")
+    }
     return
 }
 
-/** Sets the class whose bodies are about to be summarized (once for all of its bodies): whether its heap fields named without
- *  `this` count as places of `this`, and which they are. "" outside a class and for one of the standard library. */
-fun bootstrapRegionSetFieldContext(owner: string, summary: BootstrapRegionCallSummary): void {
-    bootstrapRegionFieldOwner = ""
-    bootstrapRegionHeapFieldSet = bootstrapStringSet()
-    if (owner == "") return
-    val entry = summary.topLevelNames.find(owner)
-    if (entry < 0 || summary.topLevelNames.counts[entry] != 1) return
-    val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
-    if (declaration.kind != "class" || bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))) return
-    bootstrapRegionFieldOwner = owner
-    for (field in declaration.parameters) {
-        if (bootstrapRegionFieldIsHeap(summary, owner, field)) bootstrapRegionHeapFieldSet.add(field)
+/** The loop `loop` over a place of `this`: its variable is an element of it for the body. Whether it was noted. */
+fun bootstrapRegionNoteLoopVariable(loop: BootstrapExpression, owner: string, summary: BootstrapRegionCallSummary): bool {
+    if (loop.children.size < 2 || !bootstrapRegionRootIsThis(bootstrapPlaceRootName(loop.children[0]))) return false
+    val name = bootstrapForName(loop)
+    if (bootstrapRegionRootIsThis(name)) return false
+    bootstrapRegionAliasNames.append(name)
+    val base = bootstrapRegionThisPlaceType(loop.children[0], owner, summary)
+    bootstrapRegionAliasTypes.append(if (bootstrapIsArrayType(base)) bootstrapNormalizeType(bootstrapArrayElementType(base)) else "")
+    true
+}
+
+/** Ends the aliases of a scope: back to `mark` of them. */
+fun bootstrapRegionEndAliases(mark: int): void {
+    if (bootstrapRegionAliasNames.size > mark) {
+        bootstrapRegionAliasNames.truncate(mark)
+        bootstrapRegionAliasTypes.truncate(mark)
     }
     return
 }
@@ -7238,17 +7205,9 @@ fun bootstrapRegionCallsFunctionField(
     key: string
 ): bool {
     if (owner == "") return false
-    bootstrapRegionLoadAliases(key)
-    bootstrapRegionOwnerHoldsFunctions = false
-    val entry = summary.topLevelNames.find(owner)
-    if (entry >= 0 && summary.topLevelNames.counts[entry] == 1) {
-        for (type in summary.declarations[summary.topLevelNames.firsts[entry]].parameterTypes) {
-            if (bootstrapIsFunctionType(bootstrapNormalizeType(type))) bootstrapRegionOwnerHoldsFunctions = true
-        }
-    }
+    bootstrapRegionLoadFieldContext(owner, summary)
     val calls = bootstrapRegionCallsFunctionFieldWalk(expression, owner, summary)
-    bootstrapRegionAliasNames = []
-    bootstrapRegionAliasTypes = []
+    bootstrapRegionClearAliases()
     calls
 }
 
@@ -7276,8 +7235,21 @@ fun bootstrapRegionCallsFunctionFieldWalk(
             at = at + 1
         }
     }
-    for (child in expression.children) if (bootstrapRegionCallsFunctionFieldWalk(child, owner, summary)) return true
-    false
+    val isBlock = expression.kind == "block"
+    val isFor = expression.kind == "for"
+    val aliasMark = bootstrapRegionAliasNames.size
+    var found = false
+    var child = 0
+    while (!found && child < expression.children.size) {
+        val declared = expression.children[child]
+        val loopVariable = isFor && child == 1 && bootstrapRegionNoteLoopVariable(expression, owner, summary)
+        found = bootstrapRegionCallsFunctionFieldWalk(declared, owner, summary)
+        if (loopVariable) bootstrapRegionEndAliases(aliasMark)
+        if (isBlock && (declared.kind == "local.val" || declared.kind == "local.var")) bootstrapRegionNoteLocal(declared, owner, summary)
+        child = child + 1
+    }
+    if (isBlock) bootstrapRegionEndAliases(aliasMark)
+    found
 }
 
 fun bootstrapRegionExpressionRetainsReceiver(
@@ -7287,10 +7259,9 @@ fun bootstrapRegionExpressionRetainsReceiver(
     summary: BootstrapRegionCallSummary,
     key: string
 ): bool {
-    bootstrapRegionLoadAliases(key)
+    bootstrapRegionLoadFieldContext(owner, summary)
     val retaining = bootstrapRegionExpressionRetainsReceiverWalk(expression, owner, declarations, summary)
-    bootstrapRegionAliasNames = []
-    bootstrapRegionAliasTypes = []
+    bootstrapRegionClearAliases()
     retaining
 }
 
@@ -7364,16 +7335,19 @@ fun bootstrapRegionExpressionRetainsReceiverWalk(
             argument = argument + 1
         }
     }
+    val isBlock = expression.kind == "block"
+    val isFor = expression.kind == "for"
+    val aliasMark = bootstrapRegionAliasNames.size
     var child = 0
     while (!retaining && child < expression.children.size) {
-        retaining = bootstrapRegionExpressionRetainsReceiverWalk(
-            expression.children[child],
-            owner,
-            declarations,
-            summary
-        )
+        val declared = expression.children[child]
+        val loopVariable = isFor && child == 1 && bootstrapRegionNoteLoopVariable(expression, owner, summary)
+        retaining = bootstrapRegionExpressionRetainsReceiverWalk(declared, owner, declarations, summary)
+        if (loopVariable) bootstrapRegionEndAliases(aliasMark)
+        if (isBlock && (declared.kind == "local.val" || declared.kind == "local.var")) bootstrapRegionNoteLocal(declared, owner, summary)
         child = child + 1
     }
+    if (isBlock) bootstrapRegionEndAliases(aliasMark)
     retaining
 }
 
@@ -7410,10 +7384,9 @@ fun bootstrapRegionExtensionRetainsReceiver(
     summary: BootstrapRegionCallSummary,
     key: string
 ): bool {
-    bootstrapRegionLoadAliases(key)
+    bootstrapRegionLoadFieldContext(owner, summary)
     val retaining = bootstrapRegionExtensionRetainsReceiverWalk(expression, owner, declarations, summary)
-    bootstrapRegionAliasNames = []
-    bootstrapRegionAliasTypes = []
+    bootstrapRegionClearAliases()
     retaining
 }
 
@@ -7439,11 +7412,19 @@ fun bootstrapRegionExtensionRetainsReceiverWalk(
             summary.retainingReceivers.contains("ext:$owner.${expression.text}") ||
             bootstrapRegionPlaceCallRetains(expression.children[0], expression.text, owner, summary)) retaining = true
     }
+    val isBlock = expression.kind == "block"
+    val isFor = expression.kind == "for"
+    val aliasMark = bootstrapRegionAliasNames.size
     var child = 0
     while (!retaining && child < expression.children.size) {
-        retaining = bootstrapRegionExtensionRetainsReceiverWalk(expression.children[child], owner, declarations, summary)
+        val declared = expression.children[child]
+        val loopVariable = isFor && child == 1 && bootstrapRegionNoteLoopVariable(expression, owner, summary)
+        retaining = bootstrapRegionExtensionRetainsReceiverWalk(declared, owner, declarations, summary)
+        if (loopVariable) bootstrapRegionEndAliases(aliasMark)
+        if (isBlock && (declared.kind == "local.val" || declared.kind == "local.var")) bootstrapRegionNoteLocal(declared, owner, summary)
         child = child + 1
     }
+    if (isBlock) bootstrapRegionEndAliases(aliasMark)
     retaining
 }
 
@@ -8219,7 +8200,7 @@ fun bootstrapBuildRegionCallSummary(
         topLevelNames
     )
     // Whether any class holds a function in a field: only then is a call through one of them looked for.
-    bootstrapRegionAliasCache = Map()
+    bootstrapRegionFieldContexts = Map()
     var functionFields = false
     for (declaration in declarations) {
         if (declaration.kind != "class") continue
@@ -8237,17 +8218,9 @@ fun bootstrapBuildRegionCallSummary(
             declaration.parameters,
             declaration.parameterTypes
         )) bootstrapRegionAddUnsafe(summary, bodyName)
-        bootstrapRegionFieldOwner = ""
-        if (declaration.extensionOwner != "") {
-            bootstrapRegionSetFieldContext(bootstrapRegionExtensionOwner(declaration), summary)
-            bootstrapRegionCacheAliases(bodyName, declaration.expression, bootstrapRegionExtensionOwner(declaration), summary)
-        } else if (declaration.kind == "class") bootstrapRegionSetFieldContext(declaration.name, summary)
         var methodIndex = 0
         while (methodIndex < declaration.methods.size) {
             val method = declaration.methods[methodIndex]
-            if (declaration.kind == "class") {
-                bootstrapRegionCacheAliases("${declaration.name}.${method.name}", method.expression, declaration.name, summary)
-            }
             if (method.kind == "extern" && !method.isNoEscape) {
                 bootstrapRegionAddUnsafe(
                     summary, "${declaration.name}.${method.name}"
@@ -8264,7 +8237,6 @@ fun bootstrapBuildRegionCallSummary(
             )
             methodIndex = methodIndex + 1
         }
-        bootstrapRegionFieldOwner = ""
         declarationIndex = declarationIndex + 1
     }
     // Each body is walked for module-value stores once; one that calls a
