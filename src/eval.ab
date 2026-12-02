@@ -2900,7 +2900,10 @@ class BootstrapEvalContext(
     // that no value declaration has (bootstrapEvalGlobalCallable; most calls are of functions, and each one
     // walked every declaration of its name to find none). Kept only where bootstrapEvalMemoAllowed says.
     val scalarUnderlying: Map<string, string> = Map(),
-    val valueless: Map<string, bool> = Map()
+    val valueless: Map<string, bool> = Map(),
+    // The declarations array it was built for and the graph then being built (bootstrapEvalContextIsFor).
+    val declarations: array<BootstrapDeclaration> = [],
+    val graph: int = -1
 )
 
 // A context's name memos are written only for a real declaration list (not bootstrapEvalNoContext, which is
@@ -2929,7 +2932,9 @@ fun bootstrapEvalContext(
         bootstrapBuildAffineTypeNames(declarations),
         bootstrapDeclarationNameIndex(declarations),
         configured.found && configured.value == "1",
-        bootstrapEvalStepLimit()
+        bootstrapEvalStepLimit(),
+        declarations = declarations,
+        graph = bootstrapEvalGraphSerial
     )
 }
 
@@ -2943,34 +2948,43 @@ fun bootstrapEvalNoContext(): BootstrapEvalContext =
     BootstrapEvalContext(-1, [], BootstrapDeclarationNameIndex([], [], [], [], [], []), false,
         BOOTSTRAP_EVAL_STEP_LIMIT)
 
-/** `context` while it was built for `declarations`' size, else a new one. */
+// Which module graph is being built: each new graph (bootstrapModuleGraphIndex) takes the next number, and a context built
+// under another one is never reused, even for the same declarations array, since a graph may refill an array it got from
+// an earlier one.
+var bootstrapEvalGraphSerial: int = 0
+
+fun bootstrapEvalNewGraph(): void {
+    bootstrapEvalGraphSerial = bootstrapEvalGraphSerial + 1
+}
+
+/** Whether `context` was built for exactly this declarations array (the same object, at the same size) in the current graph:
+ *  two lists of one size whose first and last declarations agree can still differ in between, and a context indexes them all. */
+fun bootstrapEvalContextIsFor(context: BootstrapEvalContext, declarations: array<BootstrapDeclaration>): bool =
+    context.size == declarations.size && context.declarations == declarations && context.graph == bootstrapEvalGraphSerial
+
+/** `context` while it was built for exactly `declarations` (bootstrapEvalContextIsFor), else a new one. */
 fun bootstrapEvalContextFor(
     context: BootstrapEvalContext,
     declarations: array<BootstrapDeclaration>
 ): BootstrapEvalContext =
-    if (context.size == declarations.size) context
+    if (bootstrapEvalContextIsFor(context, declarations)) context
     else bootstrapEvalContext(declarations)
 
 // The context successive evaluations over one declaration list share
 // (bootstrapEvaluateWithEffects: every compile expression a lowering meets, say):
 // building one indexes every declaration, about a million instructions in a program
-// that imports the standard library, so it is built once per list (the same count
-// and the same first and last declaration) instead of once per expression. Inside a
-// `region` (the REPL compiles each line in one) nothing is kept: the region frees
-// what it allocated, and a global must never point there.
+// that imports the standard library, so it is built once per list (the same array, at
+// the same size, in the same graph: bootstrapEvalContextIsFor) instead of once per
+// expression. Inside a `region` (the REPL compiles each line in one) nothing is kept:
+// the region frees what it allocated, and a global must never point there.
 var bootstrapSharedEvalContext: BootstrapEvalContext = bootstrapEvalNoContext()
-var bootstrapSharedEvalKey: string = ""
 
 fun bootstrapSharedEvalContextFor(
     declarations: array<BootstrapDeclaration>
 ): BootstrapEvalContext {
     if (bootstrapCtRegionActive()) return bootstrapEvalContext(declarations)
-    val last = declarations.size - 1
-    val key = if (last < 0) "0" else
-        "${declarations.size}:${declarations[0].name}:${declarations[0].begin}:${declarations[last].name}:${declarations[last].begin}"
-    if (key != bootstrapSharedEvalKey || bootstrapSharedEvalContext.size != declarations.size) {
+    if (!bootstrapEvalContextIsFor(bootstrapSharedEvalContext, declarations)) {
         bootstrapSharedEvalContext = bootstrapEvalContext(declarations)
-        bootstrapSharedEvalKey = key
     }
     bootstrapSharedEvalContext
 }
