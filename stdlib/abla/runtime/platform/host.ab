@@ -2083,7 +2083,14 @@ trusted fun __ablaRuntimePlatformConditionBroadcast(condition: int): void {
 // Zeroed memory the collector neither tracks nor frees.
 trusted fun __ablaRuntimePlatformRawAllocate(size: int): int {
     val address = ablaRuntimePointerAddress(__ablaRuntimeHostCalloc(1, size))
-    if (address == 0) __ablaRuntimeHostOutOfMemory()
+    if (address == 0) {
+        // Asked for under the global lock (the shared blocks of `by lazy` and transactions): that thread lets it go first.
+        if (__ablaRuntimeHostGlobalHolder != 0 && __ablaRuntimeHostGlobalHolder == __ablaRuntimeHostStmCell()) {
+            __ablaRuntimeHostGlobalHolder = 0
+            __ablaRuntimeHostOutOfMemoryLocked()
+        }
+        __ablaRuntimeHostOutOfMemory()
+    }
     // Charged whatever the pacing: reading __ablaRuntimeHostCollectionGrowth here (set by a
     // startup call) would give every export that allocates raw memory the lazy initialization
     // guard (tools/test-ct.sh's hardware CTR fixture), and a calloc dwarfs one atomic add.
@@ -2116,14 +2123,24 @@ trusted fun __ablaRuntimePlatformStmSetDescriptor(descriptor: int): void {
     ablaRuntimeStoreI64(__ablaRuntimeHostStmCell(), descriptor)
 }
 
-// A lock over rare runtime-wide changes (the heap's own; held without allocating).
+// The thread that holds the global lock (its transaction-descriptor slot, the token a `by lazy` claim uses), or 0: a
+// refused RawAllocate made under the lock lets it go before it panics, and only the holder may.
+var __ablaRuntimeHostGlobalHolder: int = 0
+
+// A lock over rare runtime-wide changes (the heap's own; held without allocating tracked memory).
 @inline
-trusted fun __ablaRuntimePlatformGlobalLock(): int = __ablaRuntimeHostHeapLock()
+trusted fun __ablaRuntimePlatformGlobalLock(): int {
+    val lock = __ablaRuntimeHostHeapLock()
+    if (lock != 0) __ablaRuntimeHostGlobalHolder = __ablaRuntimeHostStmCell()
+    lock
+}
 
 /// Releases the runtime heap mutex represented by the token.
 @inline
-trusted fun __ablaRuntimePlatformGlobalUnlock(lock: int): void =
+trusted fun __ablaRuntimePlatformGlobalUnlock(lock: int): void {
+    if (lock != 0) __ablaRuntimeHostGlobalHolder = 0
     __ablaRuntimeHostHeapUnlock(lock)
+}
 
 // A root frame's array holds 8-byte value addresses; this points a pushed frame at
 // another array and count.
@@ -2484,9 +2501,7 @@ trusted fun __ablaRuntimeHostWriteHeader(payload: int, size: int, layout: int, s
 
 /// Registers a tracked payload with its native block format.
 trusted fun __ablaRuntimeHostRegister(payload: int, size: int, layout: int, width: int): void {
-    if (__ablaRuntimeHostRegistrySlots == __ablaRuntimeHostRegistryCapacity) {
-        __ablaRuntimeHostRegistryGrow()
-    }
+    // The registry has room: TrackedAllocate made it before it took the block (a refused growth leaves nothing taken).
     val flags = (((32 - width) >> 2) |
         (if (size > __ablaRuntimeHostCollectionSmallBytes - 32) 1 else 0))
     __ablaRuntimeHostWriteHeader(payload, size, layout, __ablaRuntimeHostRegistrySlots, flags)
@@ -2761,6 +2776,8 @@ trusted fun __ablaRuntimeHostTrackedAllocate(size: int, layout: int): int {
         width = __ablaRuntimeHostSmallClassHeaderWidth
         if (width == 0) width = __ablaRuntimeHostConfigureSmallClassHeaderWidth()
     }
+    // Room in the registry first: a refused growth (a recovered panic) must not leave a block taken and not registered.
+    if (__ablaRuntimeHostRegistrySlots == __ablaRuntimeHostRegistryCapacity) __ablaRuntimeHostRegistryGrow()
     val payload = __ablaRuntimeHostBlockAllocate(size, width) + width
     __ablaRuntimeHostRegister(payload, size, layout, width)
     if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindAllocated(payload, size)
