@@ -382,17 +382,20 @@ elif command -v clang++ > /dev/null 2>&1; then
     runner=(clang++ -std=c++20 -O1 -DABLA_MSL_CHECK -Wno-unknown-attributes -Wno-unused-command-line-argument
         -I "$root/tools/msl/cpu")
     # A threadgroup barrier needs every thread of the group: msl-barrier.cpp's hand-written kernels finish when all reach
-    # it, and fail the run when a thread returns before the others reach it or while they wait in it.
+    # it, and fail the run when a thread returns before the others reach it or while they wait in it. The kernels make
+    # each order by waiting on the group's own counts, so each run gives its own diagnostic; a few runs each.
     "${runner[@]}" "$cases/msl-barrier.cpp" -o "$out/msl-barrier" -pthread -static-libstdc++ > "$out/msl-barrier.log" 2>&1 ||
         fail "msl-barrier: the runner's barrier test did not build: $(grep -A2 error "$out/msl-barrier.log" | head -12)"
     timeout 60 "$out/msl-barrier" complete > "$out/msl-barrier-complete.out" 2>&1 &&
         grep -q ": true$" "$out/msl-barrier-complete.out" || fail "msl-barrier complete: $(cat "$out/msl-barrier-complete.out")"
-    for early in "early-first:after thread 0 returned from the kernel" "early-last:thread 0 returned from the kernel while"; do
-        IFS=: read -r name expected <<< "$early"
-        status=0
-        timeout 60 "$out/msl-barrier" "$name" > "$out/msl-barrier-$name.out" 2>&1 || status=$?
-        [[ $status == 3 ]] && grep -q "$expected" "$out/msl-barrier-$name.out" ||
-            fail "msl-barrier $name: the runner did not fail a barrier a returned thread never reaches (exit $status): $(cat "$out/msl-barrier-$name.out")"
+    for run in 1 2 3 4 5; do
+        for early in "early-first:after thread 0 returned from the kernel" "early-last:thread 0 returned from the kernel while"; do
+            IFS=: read -r name expected <<< "$early"
+            status=0
+            timeout 60 "$out/msl-barrier" "$name" > "$out/msl-barrier-$name.out" 2>&1 || status=$?
+            [[ $status == 3 ]] && grep -q "$expected" "$out/msl-barrier-$name.out" ||
+                fail "msl-barrier $name (run $run): the runner did not fail a barrier a returned thread never reaches with its diagnostic (exit $status): $(cat "$out/msl-barrier-$name.out")"
+        done
     done
     # A kernel of an aliased import has its module's prefix in its name: the driver calls it by its short one.
     sed -n 's/^kernel void \(__abla_module_[0-9a-f]*__\)\([A-Za-z0-9_]*\)(.*/#define \2 \1\2\n#define \2_args \1\2_args/p' \
