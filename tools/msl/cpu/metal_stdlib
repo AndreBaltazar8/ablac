@@ -1,5 +1,6 @@
-// Runs emitted Metal (MSL) kernels on CPU threads, for differential tests on Linux, where there is no Metal: in place of
-// Metal's <metal_stdlib> (-I tools/msl/cpu), the emitted source compiles as C++20 with -DABLA_MSL_CHECK, and a test's
+// Runs emitted Metal (MSL) kernels on CPU threads, for differential tests on Linux, where there is no Metal (this is not
+// Metal either: the MSL is compiled as Metal only by Metal, newLibraryWithSource on a Mac): in place of Metal's
+// <metal_stdlib> (-I tools/msl/cpu), the emitted source compiles as C++20 with -DABLA_MSL_CHECK, and a test's
 // driver packs each kernel's <name>_args struct as the host does (Args), launches it (dispatch) and compares its buffers
 // with the lines a test program printed (Reference). Link with -pthread (-static-libstdc++ where these headers are newer
 // than the host's libstdc++).
@@ -10,8 +11,10 @@
 // lane (a store by the lowest one). Every such collective operation checks that the threads taking part reach the same
 // operation (the same kind, at the same source line, as the same count of earlier ones): Metal gives no reconvergence
 // guarantee, so a lane that skips an operation or meets it in another iteration fails the run instead of mixing values.
-// A thread that has returned from the kernel no longer takes part; a run with no progress for 20 seconds (a barrier some
-// thread never reaches) fails too.
+// A lane that has returned from the kernel no longer takes part in its SIMD group's operations, but threadgroup_barrier
+// needs every thread of the group: one reached after a thread of the group returned, or a thread returning while others
+// wait in one, fails the run (a group whose threads all return with no barrier pending is complete). A run with no
+// progress for 20 seconds (a barrier some thread never reaches) fails too.
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -59,14 +62,16 @@ struct Site {
 };
 
 // Threads meeting in phases (a threadgroup, or the lanes of a SIMD group): a phase ends when every member that has not
-// returned from the kernel has arrived, and all of one phase must be at the same operation.
+// returned from the kernel has arrived, and all of one phase must be at the same operation. With `whole` (a
+// threadgroup's barriers) no member may have returned while a phase is open or before one starts.
 class Rendezvous {
 public:
-    void reset(unsigned count, const char *kind_, unsigned index_) {
+    void reset(unsigned count, const char *kind_, unsigned index_, bool whole_) {
         std::lock_guard<std::mutex> guard(lock);
         members = count;
         kind = kind_;
         index = index_;
+        whole = whole_;
         left = arrived = 0;
         mask = 0;
     }
@@ -81,6 +86,10 @@ public:
             fail("%s %u: thread %u reaches %s at line %u as its operation %lu, while thread %u waits in %s at line %u as "
                  "its operation %lu: the threads of a collective operation must reach it together",
                 kind, index, member, site.what, site.line, operation, first_member, first.what, first.line, first_operation);
+        }
+        if (whole && left > 0) {
+            fail("%s %u: thread %u reaches %s at line %u after thread %u returned from the kernel: every thread of a "
+                 "threadgroup must reach it", kind, index, member, site.what, site.line, first_left);
         }
         ++arrived;
         if (member < 64) mask |= uint64_t(1) << member;
@@ -97,10 +106,14 @@ public:
         }
         return ended;
     }
-    // The member returned from the kernel: the phases go on without it.
-    void leave() {
+    // The member returned from the kernel: the phases go on without it, unless `whole`.
+    void leave(unsigned member) {
         std::lock_guard<std::mutex> guard(lock);
-        ++left;
+        if (whole && arrived > 0) {
+            fail("%s %u: thread %u returned from the kernel while thread %u waits in %s at line %u: every thread of a "
+                 "threadgroup must reach it", kind, index, member, first_member, first.what, first.line);
+        }
+        if (left++ == 0) first_left = member;
         if (arrived > 0 && arrived == members - left) complete();
     }
 
@@ -115,7 +128,8 @@ private:
     std::mutex lock;
     std::condition_variable cv;
     const char *kind = "";
-    unsigned index = 0, members = 0, left = 0, arrived = 0;
+    unsigned index = 0, members = 0, left = 0, arrived = 0, first_left = 0;
+    bool whole = false;
     unsigned long phase = 0;
     uint64_t mask = 0, ended = 0;
     Site first{"", 0};
@@ -430,9 +444,9 @@ inline void dispatch(const Launch &launch, const std::function<void(const Ids &)
     std::vector<uint64_t> dynamic(launch.dynamic_bytes / 8 + 8);
     metal::uchar *dyn = reinterpret_cast<metal::uchar *>(dynamic.data());
     auto start = [&](unsigned index) {
-        group.meet.reset(size, "threadgroup", index);
+        group.meet.reset(size, "threadgroup", index, true);
         for (unsigned s = 0; s < simds; s++)
-            group.simds[s]->meet.reset(std::min(width, size - width * s), "SIMD group", index * simds + s);
+            group.simds[s]->meet.reset(std::min(width, size - width * s), "SIMD group", index * simds + s, false);
         // Metal's threadgroup memory starts undefined.
         std::memset(dyn, 0xa5, launch.dynamic_bytes);
     };
@@ -451,8 +465,8 @@ inline void dispatch(const Launch &launch, const std::function<void(const Ids &)
                 Ids ids{x * size + local, local, x, size, local % width, width, metal::uint3{x, y, 0}, dyn, launch.dynamic_bytes};
                 lane.simd_operations = lane.group_operations = 0;
                 body(ids);
-                lane.simd->meet.leave();
-                group.meet.leave();
+                lane.simd->meet.leave(lane.lane);
+                group.meet.leave(local);
                 end.arrive_and_wait();
             }
             lane_now = nullptr;

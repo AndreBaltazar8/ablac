@@ -301,11 +301,15 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    `tools/msl/cpu/metal_stdlib` runs emitted MSL on CPU threads: one
    `std::thread` per lane, a `std::barrier` per threadgroup, the `simd_*`
    operations as an exchange among each 32 lanes, and the tile operations
-   computed directly. `tools/test-kernels.sh` stub-checks every MSL program
-   it builds and two seeded bad ones, and `tests/cases/kernel/msl-run.ab`
-   with its driver `msl-run.cpp` compares the runner with `kernelRunCpu` (the
-   argument struct packed at the host's offsets, every structurizer case, each
-   mapping group, the threadgroup helper, float `%` as `fmod`), the tile GEMMs
+   computed directly; a threadgroup barrier that a returned thread never
+   reaches fails the run. Neither header is Metal: on a Mac, Metal's
+   `newLibraryWithSource` is the only real compilation of the text.
+   `tools/test-kernels.sh` stub-checks every MSL program it builds and two
+   seeded bad ones, and `tests/cases/kernel/msl-run.ab` with its driver
+   `msl-run.cpp` compares the runner with `kernelRunCpu` (the argument struct
+   packed at the host's offsets, u64 and i32 scalars among them, every
+   structurizer case, each mapping group with one writer per output element,
+   the threadgroup helper, float `%` as `fmod`), the tile GEMMs
    with an FP64 product, and the 32-lane SIMD-group kernels (also after
    divergent branches and in data-dependent loops) with the 4090's results,
    where the CPU's one-lane subgroup has nothing to compare. Every shuffle

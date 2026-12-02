@@ -3893,8 +3893,17 @@ address spaces, the Metal types and builtins, the SIMD-group matrices, and no
 `double`): `clang++ -std=c++20 -fsyntax-only -x c++ -nostdinc++
 -DABLA_MSL_CHECK -I tools/msl kernels.metal` type-checks a program's
 `kernelMsl()` text. `tools/msl/cpu/metal_stdlib` runs that text on the CPU,
-one thread per lane, a barrier per threadgroup and 32-lane SIMD groups (its
-use is in `tests/cases/kernel/msl-run.cpp`; link with `-pthread`).
+one thread per lane, a barrier per threadgroup that every thread of the group
+must reach (a thread returning before it fails the run) and 32-lane SIMD
+groups (its use is in `tests/cases/kernel/msl-run.cpp`; link with
+`-pthread`, Linux only). Neither is Metal: the stub declares Metal's names
+for clang's C++ and the runner runs the text as C++ on CPU threads, so
+neither checks a language version, Metal's own rules or its memory
+coherence. The text is compiled as Metal only by Metal itself, with
+`newLibraryWithSource:options:` on a Mac. `tools/test-kernels.sh` fails when
+a `tools/msl` header is missing (they are part of the checkout), skips both
+checks only where there is no `clang++`, and the runner on a host other
+than Linux.
 
 A `@kernel` entry may declare `@launchBounds(threads)` or
 `@launchBounds(threads, minGroups)` (CUDA's `__launch_bounds__`): the most

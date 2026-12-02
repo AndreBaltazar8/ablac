@@ -53,6 +53,8 @@ struct quads_args {
     unsigned long src_count;
     device uint* dst;
     unsigned long dst_count;
+    device uint* dst2;
+    unsigned long dst2_count;
     device float* out;
     unsigned long out_count;
     long n;
@@ -87,62 +89,62 @@ static inline float4 abla_k_quadScaled(float4 a_a, float a_scale) {
 }
 
 kernel void quads(constant quads_args& args [[buffer(0)]], uint abla_gtid [[thread_position_in_grid]]) {
-    long l6 = 0;
     long l7 = 0;
-    float4 l8 = float4(0);
-    uint4 l9 = uint4(0);
-    uint2 l10 = uint2(0);
-    l6 = ((long)abla_gtid);
-    l7 = 0;
-    const bool v4 = (l6 < args.n);
+    long l8 = 0;
+    float4 l9 = float4(0);
+    uint4 l10 = uint4(0);
+    uint2 l11 = uint2(0);
+    l7 = ((long)abla_gtid);
+    l8 = 0;
+    const bool v4 = (l7 < args.n);
     if (v4) {
         const float4 v13 = float4(0x0p+0f, 0x0p+0f, 0x0p+0f, 0x0p+0f);
-        l8 = v13;
-        const long v18 = (l6 * 4L);
+        l9 = v13;
+        const long v18 = (l7 * 4L);
         const long v20 = (v18 + 1L);
         const bool v22 = ((((unsigned long)(args.x + v20)) & ((unsigned long)(16) - 1UL)) == 0UL);
         if (v22) {
-            const long v26 = (l6 * 4L);
+            const long v26 = (l7 * 4L);
             const long v28 = (v26 + 1L);
             const float4 v29 = abla_load4_f32_device(args.x, args.x_count, v28);
-            l8 = v29;
+            l9 = v29;
         } else {
-            const long v34 = (l6 * 4L);
+            const long v34 = (l7 * 4L);
             const float4 v35 = abla_load4_f32_device(args.x, args.x_count, v34);
             const float4 v38 = abla_k_quadScaled(v35, 0x1.0000000000000p-1f);
-            l8 = v38;
+            l9 = v38;
         }
-        const long v43 = (l6 * 4L);
+        const long v43 = (l7 * 4L);
         const long v45 = ((long)((unsigned long)(v43) + (unsigned long)(args.k)));
         const uint4 v46 = abla_load4_u32_device(args.src, args.src_count, v45);
-        l9 = v46;
-        const long v51 = (l6 * 2L);
+        l10 = v46;
+        const long v51 = (l7 * 2L);
         const long v53 = (v51 + 1L);
         const uint2 v54 = abla_load2_u32_device(args.src, args.src_count, v53);
-        l10 = v54;
-        const long v59 = (l6 * 4L);
-        const uint v62 = l9.w;
-        const uint v65 = l9.z;
-        const uint v68 = l10.y;
-        const uint v71 = l10[(int)((args.k) & 1L)];
+        l11 = v54;
+        const long v59 = (l7 * 4L);
+        const uint v62 = l10.w;
+        const uint v65 = l10.z;
+        const uint v68 = l11.y;
+        const uint v71 = l11[(int)((args.k) & 1L)];
         const uint4 v72 = uint4(v62, v65, v68, v71);
         abla_store4_u32_device(args.dst, args.dst_count, v59, v72);
-        const long v77 = (l6 * 2L);
+        const long v77 = (l7 * 2L);
         const long v79 = (v77 + 1L);
-        const uint v82 = l9.x;
-        const uint v85 = l10.x;
+        const uint v82 = l10.x;
+        const uint v85 = l11.x;
         const uint2 v86 = uint2(v82, v85);
-        abla_store2_u32_device(args.dst, args.dst_count, v79, v86);
-        const float v92 = l8.x;
-        const float v96 = l8.y;
+        abla_store2_u32_device(args.dst2, args.dst2_count, v79, v86);
+        const float v92 = l9.x;
+        const float v96 = l9.y;
         const float v97 = (v92 + v96);
-        const float v101 = l8.z;
+        const float v101 = l9.z;
         const float v102 = (v97 + v101);
-        const float v106 = l8[(int)((args.k) & 3L)];
+        const float v106 = l9[(int)((args.k) & 3L)];
         const float v107 = (v102 + v106);
-        if (((unsigned long)(l6) < args.out_count)) args.out[l6] = v107;
+        if (((unsigned long)(l7) < args.out_count)) args.out[l7] = v107;
     } else {
-        l7 = 0;
+        l8 = 0;
     }
     return;
 }
@@ -236,5 +238,5 @@ kernel void quadsAligned(constant quadsAligned_args& args [[buffer(0)]], uint ab
     return;
 }
 
-// abla-kernel quads fwwfii
+// abla-kernel quads fwwwfii
 // abla-kernel quadsAligned fwrwfi

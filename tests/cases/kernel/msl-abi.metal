@@ -47,6 +47,15 @@ struct plane_args {
     unsigned long out_count;
 };
 
+struct widths_args {
+    device uint* out;
+    unsigned long out_count;
+    uint k;
+    unsigned long wide;
+    int small;
+    uint last;
+};
+
 kernel void saxpy(constant saxpy_args& args [[buffer(0)]], uint abla_gtid [[thread_position_in_grid]]) {
     long l4 = 0;
     long l5 = 0;
@@ -104,7 +113,65 @@ kernel void pick(constant pick_args& args [[buffer(0)]], uint abla_gtid [[thread
 kernel void plane(constant plane_args& args [[buffer(0)]], uint3 abla_tgid [[threadgroup_position_in_grid]]) {
     long l1 = 0;
     l1 = ((long)abla_tgid.y);
-    if (((unsigned long)(l1) < args.out_count)) args.out[l1] = abla_f32_from_i64(l1);
+    const long v5 = (2L * l1);
+    const long v7 = (v5 + ((long)abla_tgid.x));
+    if (((unsigned long)(v7) < args.out_count)) args.out[v7] = abla_f32_from_i64(l1);
+    return;
+}
+
+kernel void widths(constant widths_args& args [[buffer(0)]], uint abla_gtid [[thread_position_in_grid]]) {
+    long l5 = 0;
+    unsigned long l6 = 0;
+    long l7 = 0;
+    long l8 = 0;
+    l5 = ((long)abla_gtid);
+    const unsigned long v6 = (args.wide + ((unsigned long)(l5)));
+    l6 = v6;
+    const long v11 = (8L * l5);
+    const unsigned long v15 = (((((unsigned long)(32))) >= 64) ? 0 : (l6) >> (((unsigned long)(32))));
+    if (((unsigned long)(v11) < args.out_count)) args.out[v11] = ((uint)(((long)(v15))));
+    const long v21 = (8L * l5);
+    const long v23 = (v21 + 1L);
+    const unsigned long v28 = (l6 & ((unsigned long)(4294967295)));
+    if (((unsigned long)(v23) < args.out_count)) args.out[v23] = ((uint)(((long)(v28))));
+    const long v34 = (8L * l5);
+    const long v36 = (v34 + 2L);
+    const unsigned long v40 = (((((unsigned long)(63))) >= 64) ? 0 : (l6) >> (((unsigned long)(63))));
+    if (((unsigned long)(v36) < args.out_count)) args.out[v36] = ((uint)(((long)(v40))));
+    const long v46 = (8L * l5);
+    const long v48 = (v46 + 3L);
+    const unsigned long v53 = ((((unsigned long)(1000000007))) == 0 ? 0 : (l6) / (((unsigned long)(1000000007))));
+    if (((unsigned long)(v48) < args.out_count)) args.out[v48] = ((uint)(((long)(v53))));
+    const long v59 = (8L * l5);
+    const long v61 = (v59 + 4L);
+    l7 = 0;
+    const long v65 = (l5 + 1L);
+    const bool v69 = (l6 > ((unsigned long)(v65)));
+    if (v69) {
+        l7 = 1;
+    } else {
+        l7 = 0;
+    }
+    if (((unsigned long)(v61) < args.out_count)) args.out[v61] = ((uint)(l7));
+    const long v77 = (8L * l5);
+    const long v79 = (v77 + 5L);
+    const int v84 = (((((int)(3))) < 0 || (((int)(3))) >= 32) ? 0 : (args.small) >> (((int)(3))));
+    if (((unsigned long)(v79) < args.out_count)) args.out[v79] = ((uint)(((long)(v84))));
+    const long v90 = (8L * l5);
+    const long v92 = (v90 + 6L);
+    l8 = 0;
+    const bool v96 = (args.small < ((int)(0)));
+    if (v96) {
+        l8 = ((long)(args.last));
+    } else {
+        l8 = 0;
+    }
+    if (((unsigned long)(v92) < args.out_count)) args.out[v92] = ((uint)(l8));
+    const long v105 = (8L * l5);
+    const long v107 = (v105 + 7L);
+    const long v111 = ((long)((unsigned long)(((long)(args.small))) * (unsigned long)(l5)));
+    const long v114 = ((long)((unsigned long)(v111) + (unsigned long)(((long)(args.k)))));
+    if (((unsigned long)(v107) < args.out_count)) args.out[v107] = ((uint)(v114));
     return;
 }
 
@@ -113,4 +180,5 @@ kernel void plane(constant plane_args& args [[buffer(0)]], uint3 abla_tgid [[thr
 // abla-kernel pairs hrw
 // abla-kernel pick fffi
 // abla-kernel plane f
+// abla-kernel widths w?i??
 // abla-kernel-bounds pick 256

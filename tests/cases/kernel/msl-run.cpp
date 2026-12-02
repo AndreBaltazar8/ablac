@@ -36,6 +36,14 @@ public:
         args.u32(reference.u32(key + "." + name));
         return *this;
     }
+    Case &u64(const std::string &name) {
+        args.u64((unsigned long)reference.i64(key + "." + name));
+        return *this;
+    }
+    Case &i32(const std::string &name) {
+        args.i32(int(reference.u32(key + "." + name)));
+        return *this;
+    }
     Case &f32(const std::string &name) {
         args.f32(reference.f32(key + "." + name));
         return *this;
@@ -109,6 +117,18 @@ void abi(Reference &r) {
             sizeof(pick_args))
         .KERNEL(pick, id.gtid);
     Case(r, "abi", "plane").buffer("out").KERNEL(plane, id.tgid3);
+    Case(r, "abi", "widths")
+        .buffer("out").u32("k").u64("wide").i32("small").u32("last")
+        .layout({offsetof(widths_args, out), offsetof(widths_args, out_count), offsetof(widths_args, k),
+                    offsetof(widths_args, wide), offsetof(widths_args, small), offsetof(widths_args, last)},
+            sizeof(widths_args))
+        .KERNEL(widths, id.gtid);
+    // The host's offsets above are computed: these are the documented ones, and the fields' C++ types.
+    r.note(offsetof(widths_args, k) == 16 && offsetof(widths_args, wide) == 24 && offsetof(widths_args, small) == 32 &&
+            offsetof(widths_args, last) == 36 && sizeof(widths_args) == 40 &&
+            std::is_same_v<decltype(widths_args::k), metal::uint> && std::is_same_v<decltype(widths_args::wide), unsigned long> &&
+            std::is_same_v<decltype(widths_args::small), int> && std::is_same_v<decltype(widths_args::last), metal::uint>,
+        "abi widths: uint k at 16, unsigned long wide at 24, int small at 32, uint last at 36, 40 bytes");
 }
 
 void scalar(Reference &r) {
@@ -167,7 +187,7 @@ void more(Reference &r) {
         .buffer("values").buffer("x").buffer("bins").buffer("sums").i64("n")
         .KERNEL(histogram, id.gtid, id.ltid);
     for (const char *key : {"quads.0", "quads.1"})
-        Case(r, "vector", key).buffer("x").buffer("src").buffer("dst").buffer("out").i64("n").i64("k").KERNEL(quads, id.gtid);
+        Case(r, "vector", key).buffer("x").buffer("src").buffer("dst").buffer("dst2").buffer("out").i64("n").i64("k").KERNEL(quads, id.gtid);
     Case(r, "vector", "quadsAligned")
         .buffer("x").buffer("src").buffer("bytes").buffer("dst").buffer("out").i64("n")
         .KERNEL(quadsAligned, id.gtid);

@@ -165,8 +165,12 @@ kernel void shuffles(constant shuffles_args& args [[buffer(0)]], uint abla_gtid 
     const long v72 = abla_join64(simd_shuffle_down((uint)(l7), 4), simd_shuffle_down((uint)((unsigned long)(l7) >> 32), 4));
     const long v73 = (v69 ^ v72);
     l10 = v73;
-    const long v79 = (((40) < 0 || (40) >= 64) ? 0 : (l10) >> (40));
-    if (((unsigned long)(l5) < args.wide_count)) args.wide[l5] = ((uint)(v79));
+    const long v78 = (2L * l5);
+    if (((unsigned long)(v78) < args.wide_count)) args.wide[v78] = ((uint)(l10));
+    const long v84 = (2L * l5);
+    const long v86 = (v84 + 1L);
+    const long v89 = (((40) < 0 || (40) >= 64) ? 0 : (l10) >> (40));
+    if (((unsigned long)(v86) < args.wide_count)) args.wide[v86] = ((uint)(v89));
     return;
 }
 

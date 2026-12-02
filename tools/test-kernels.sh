@@ -17,11 +17,14 @@
 #     vector and narrow accesses, half precision, dp4a and byte permutes, KernelArray and @unroll, const parameters,
 #     math, wrapping arithmetic, SIMD-group tiles), kernel.metal-unsupported:<feature> refusals (an f64 parameter of a
 #     kernel entry among them, at its source line), and a host run of the emitted wrapping hash;
-#   - the Linux MSL helpers (tools/msl, where there is a clang++): the stub metal_stdlib type-checks the MSL of every MSL
+#   - the Linux MSL helpers (tools/msl, part of the checkout: missing headers fail the run; the checks are skipped
+#     without a clang++, the runner on a host other than Linux): the stub metal_stdlib type-checks the MSL of every MSL
 #     program and rejects seeded bad MSL (an address-space mismatch, a double), and the CPU-thread runner runs msl-run.ab's
 #     MSL (each mapping group's kernels, every structurizer case, SIMD-group operations after divergence and in
 #     data-dependent loops, shuffles at literal, negative and run-time distances of 32 and past, the tile GEMMs) against
-#     kernelRunCpu, models, an FP64 product and, for 32-lane SIMD groups, the GPU's results;
+#     kernelRunCpu, models, an FP64 product and, for 32-lane SIMD groups, the GPU's results, and fails a threadgroup
+#     barrier that a returned thread never reaches. Neither is Metal: the MSL is compiled for real only by Metal's
+#     newLibraryWithSource on a Mac;
 #   - on CUDA (tests/cases/kernel-cuda, the compiler's PTX through abla/kernel/cuda): vadd equals the CPU's result and the
 #     NVFP4 matvec agrees with it and the tile GEMMs match an FP64 product, where the machine has the CUDA driver
 #     (libcuda) and a GPU; skipped with a message otherwise. The GPU run takes abla-grad's GPU lock (/tmp/abla-grad-gpu.lock), which its model runs share.
@@ -35,6 +38,10 @@ rm -rf "$out"
 mkdir -p "$out"
 fail() { echo "kernels: $1" >&2; exit 1; }
 cases=tests/cases/kernel
+# The Linux MSL helpers are committed with the MSL tests: a missing header is a broken checkout, never a reason to skip.
+for header in tools/msl/metal_stdlib tools/msl/metal_vectors.h tools/msl/cpu/metal_stdlib; do
+    [[ -f $header ]] || fail "$header is missing: the checkout is incomplete (tools/msl is part of it)"
+done
 
 "$compiler" build "$cases/nvfp4-cpu.ab" -o "$out/nvfp4-cpu" --fast --no-cache > "$out/nvfp4-cpu.log" 2>&1 ||
     fail "nvfp4-cpu did not build: $(head -4 "$out/nvfp4-cpu.log")"
@@ -221,6 +228,7 @@ if command -v clang++ > /dev/null 2>&1; then
             fail "msl-bad-$name: no error naming $expected: $(grep error "$out/msl-bad-$name.log" | head -3)"
     done
     echo "kernels: the stub metal_stdlib type-checks the MSL of $checked programs and rejects 2 seeded bad ones (an address-space mismatch, a double)"
+    msl="the stub check holds ($checked programs)"
 fi
 
 for refused in string:operation:string recursion:recursion:depth result:signature native:call:ablaLinuxSyscall launch-target:launch-bounds:helper launch-range:launch-bounds:wide array-index:array-index:index array-size:array-size:count buffers-index:buffers-index:2 name:name:abla_k_answer; do
@@ -360,13 +368,30 @@ fi
 
 # The CPU-thread runner (tools/msl/cpu/metal_stdlib): msl-run's MSL as C++ on one thread per lane, its driver
 # (msl-run.cpp) packing each <name>_args struct as the host does and comparing every buffer with msl-run's expected
-# results, and msl-subgroup's kernels and diverge with the GPU's (kernel-cuda's "// msl" lines) where it ran.
-if command -v clang++ > /dev/null 2>&1; then
+# results, and msl-subgroup's kernels and diverge with the GPU's (kernel-cuda's "// msl" lines) where it ran. Its build
+# (a static libstdc++, -pthread) and GNU timeout are Linux's: elsewhere it is skipped.
+if command -v clang++ > /dev/null 2>&1 && [[ $(uname -s) != Linux ]]; then
+    msl="$msl; the CPU-thread runner skipped (it runs on Linux only, not on $(uname -s))"
+elif command -v clang++ > /dev/null 2>&1; then
+    runner=(clang++ -std=c++20 -O1 -DABLA_MSL_CHECK -Wno-unknown-attributes -Wno-unused-command-line-argument
+        -I "$root/tools/msl/cpu")
+    # A threadgroup barrier needs every thread of the group: msl-barrier.cpp's hand-written kernels finish when all reach
+    # it, and fail the run when a thread returns before the others reach it or while they wait in it.
+    "${runner[@]}" "$cases/msl-barrier.cpp" -o "$out/msl-barrier" -pthread -static-libstdc++ > "$out/msl-barrier.log" 2>&1 ||
+        fail "msl-barrier: the runner's barrier test did not build: $(grep -A2 error "$out/msl-barrier.log" | head -12)"
+    timeout 60 "$out/msl-barrier" complete > "$out/msl-barrier-complete.out" 2>&1 &&
+        grep -q ": true$" "$out/msl-barrier-complete.out" || fail "msl-barrier complete: $(cat "$out/msl-barrier-complete.out")"
+    for early in "early-first:after thread 0 returned from the kernel" "early-last:thread 0 returned from the kernel while"; do
+        IFS=: read -r name expected <<< "$early"
+        status=0
+        timeout 60 "$out/msl-barrier" "$name" > "$out/msl-barrier-$name.out" 2>&1 || status=$?
+        [[ $status == 3 ]] && grep -q "$expected" "$out/msl-barrier-$name.out" ||
+            fail "msl-barrier $name: the runner did not fail a barrier a returned thread never reaches (exit $status): $(cat "$out/msl-barrier-$name.out")"
+    done
     # A kernel of an aliased import has its module's prefix in its name: the driver calls it by its short one.
     sed -n 's/^kernel void \(__abla_module_[0-9a-f]*__\)\([A-Za-z0-9_]*\)(.*/#define \2 \1\2\n#define \2_args \1\2_args/p' \
         "$out/msl-run.metal" > "$out/msl-run-names.h"
-    clang++ -std=c++20 -O1 -DABLA_MSL_CHECK -Wno-unknown-attributes -Wno-unused-command-line-argument -I "$root/tools/msl/cpu" \
-        -I "$out" "$cases/msl-run.cpp" -o "$out/msl-run-cpu" -pthread -static-libstdc++ > "$out/msl-run-cpu.log" 2>&1 ||
+    "${runner[@]}" -I "$out" "$cases/msl-run.cpp" -o "$out/msl-run-cpu" -pthread -static-libstdc++ > "$out/msl-run-cpu.log" 2>&1 ||
         fail "msl-run: the runner did not build: $(grep -A2 error "$out/msl-run-cpu.log" | head -12)"
     gpu=""
     [[ -f $out/kernel-cuda.out ]] && grep -q "^msl references: .* true$" "$out/kernel-cuda.out" && gpu=$out/kernel-cuda.out
@@ -374,7 +399,7 @@ if command -v clang++ > /dev/null 2>&1; then
     timeout 300 "$out/msl-run-cpu" "$out/msl-run.metal" ${gpu:+"$gpu"} > "$out/msl-run.out" 2>&1 || status=$?
     [[ $status == 0 ]] || fail "msl-run exited $status: $(grep -v ': agree' "$out/msl-run.out" | head -20)"
     sed 's/^/kernels: /' "$out/msl-run.out"
-    msl="the stub check holds and the CPU-thread runner agrees: $(grep -E '^msl-run( \(GPU\))?: ' "$out/msl-run.out" | tr '\n' ' ')"
+    msl="$msl and the CPU-thread runner agrees (its barrier needs every thread): $(grep -E '^msl-run( \(GPU\))?: ' "$out/msl-run.out" | tr '\n' ' ')"
     [[ -n $gpu ]] || msl="$msl(the subgroup kernels skipped: no GPU results)"
 fi
 echo "kernels: the NVFP4 matvec kernel matches its reference on the CPU; the half-precision conversions give CUDA C's bits on the CPU; the tile GEMMs match an FP64 product on the CPU, a tile's elements are opaque and a literal tile stride below 8 is refused; a string, recursion, a result, native code and an untrusted unchecked load are refused; the CPU backend stops an unchecked load past the end and keeps dynamic shared memory alive past its launch; Metal: kernelMsl()'s goldens hold, its manifest lines match kernelPtx()'s, its refusals name their feature and source line and the emitted wrapping hash matches the CPU's; MSL on Linux: $msl; CUDA: $cuda"
