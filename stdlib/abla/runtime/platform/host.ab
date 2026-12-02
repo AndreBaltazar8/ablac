@@ -5,7 +5,6 @@ import "abla/unsafe/memory/raw"
 import "abla/unsafe/native/function-address"
 import "./host_os.ab"
 import "../self/stm.ab"
-import "../memory/entry.ab"
 import "./frozen.ab"
 
 /// Returns a native allocation or null on failure.
@@ -2432,12 +2431,79 @@ trusted fun __ablaRuntimeRecoveryLeave(frame: int): int {
     0
 }
 
+// The claims of `by lazy` first computations that threads are running (the threaded path of the once-claim,
+// abla/runtime/memory): a record of three raw words (the state word's address, the claimer's token + 1, the next record),
+// linked from here and changed only under the shared lock the claims use (its address is kept here too).
+var __ablaRuntimeHostOnceShared: int = 0
+var __ablaRuntimeHostOnceClaims: int = 0
+
+/// Keeps the address of the lock block `by lazy` first reads share (made at the first that needs it).
+trusted fun __ablaRuntimePlatformOnceSharedSet(shared: int): void {
+    __ablaRuntimeHostOnceShared = shared
+}
+
+/// Links the record of a claim (under the shared lock).
+trusted fun __ablaRuntimePlatformOnceRecordAdd(record: int, word: int, owner: int): void {
+    ablaRuntimeStoreI64(record, word)
+    ablaRuntimeStoreI64(record + 8, owner)
+    ablaRuntimeStoreI64(record + 16, __ablaRuntimeHostOnceClaims)
+    __ablaRuntimeHostOnceClaims = record
+}
+
+/// Takes the record of the claim of `word` off the list (under the shared lock) and returns it, or 0.
+trusted fun __ablaRuntimePlatformOnceRecordTake(word: int): int = __ablaRuntimeHostOnceTakeRecord(word, 0)
+
+// The first record of `word` (-1: any) of `owner` (0: any) taken off the list, or 0.
+private trusted fun __ablaRuntimeHostOnceTakeRecord(word: int, owner: int): int {
+    var previous = 0
+    var record = __ablaRuntimeHostOnceClaims
+    while (record != 0) {
+        val next = ablaRuntimeLoadI64(record + 16)
+        if ((word == -1 || ablaRuntimeLoadI64(record) == word) && (owner == 0 || ablaRuntimeLoadI64(record + 8) == owner)) {
+            if (previous == 0) __ablaRuntimeHostOnceClaims = next else ablaRuntimeStoreI64(previous + 16, next)
+            return record
+        }
+        previous = record
+        record = next
+    }
+    0
+}
+
+/// A panic of a body that a checked export contained (__ablaRuntimeRecoveryRestore): the values this thread was computing are
+/// marked failed (4: an even number, which no token + 1 is), so a later first reader gets the panic of a value read while it
+/// computes instead of waiting for a publish that will not come, and the readers already waiting are woken to see it.
+@noinline
+trusted fun __ablaRuntimeHostOnceAbandon(): void {
+    val shared = __ablaRuntimeHostOnceShared
+    // (The list holds this thread's claims only if it has made one: a head that is 0 for this thread has none.)
+    if (shared == 0 || __ablaRuntimeHostOnceClaims == 0) return
+    val mine = __ablaRuntimePlatformThreadToken() + 1
+    var changed = false
+    __ablaRuntimePlatformMutexLockBlocking(shared)
+    var record = __ablaRuntimeHostOnceTakeRecord(-1, mine)
+    while (record != 0) {
+        val word = ablaRuntimeLoadI64(record)
+        // The record holds the state word's address, not a reference the collector traces: the write is safe because the
+        // restore runs right after the panic, with no collection in between, and the claimer's frames, which the panic abandoned
+        // with the stack, were the last to keep the state alive until now; nothing has freed it.
+        if (ablaRuntimeAtomicLoadI64(word) == mine) {
+            ablaRuntimeAtomicStoreI64(word, 4)
+            changed = true
+        }
+        __ablaRuntimePlatformRawFree(record)
+        record = __ablaRuntimeHostOnceTakeRecord(-1, mine)
+    }
+    if (changed) __ablaRuntimePlatformConditionBroadcast(shared + __ablaRuntimePlatformMutexBytes())
+    __ablaRuntimePlatformMutexUnlock(shared)
+    return
+}
+
 // The call panicked: the root frames and the region it entered are abandoned
 // with its stack (their memory is not reclaimed), so the thread's state is the
 // frame's again, and a transaction it was in is rolled back.
 trusted fun __ablaRuntimeRecoveryRestore(frame: int): int {
     __ablaRuntimeStmRecover()
-    __ablaRuntimeOnceAbandon()
+    __ablaRuntimeHostOnceAbandon()
     // A refusal of memory that was recovered is over: the next one reports and panics again (it ended the program).
     __ablaRuntimeHostOutOfMemorySeen = 0
     __ablaRuntimeHostRootFrameStore(ablaRuntimeLoadI64(frame + 8))
