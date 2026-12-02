@@ -1106,16 +1106,21 @@ fun ctBridgeLoopbackCall(
     result
 }
 
-// A native call stopped (a time limit, a fault, a trap) and the guard jumped back past the bridge's own code: the lock the call held is
-// let go, whatever its depth, if this thread holds it, and the frames above `serial` (those native code entered below it) go with their
+// A native call stopped (a time limit, a fault, a trap) and the guard jumped back past the bridge's own code: the lock goes back to the
+// depth this thread held it at when the call began (`depthBefore`, ctBridgeHeldDepth: 0 frees it), if this thread holds it, and the frames above `serial` (those native code entered below it) go with their
 // calls. The frame `serial` itself is left for ctBridgeLeave. Called by whoever entered the frame, when its call came back stopped.
-trusted fun ctBridgeAbandon(serial: int): int {
+trusted fun ctBridgeAbandon(serial: int, depthBefore: int): int {
     val me = ctBridgeThreadId()
     val cells = ctBridgeCells()
     if (ablaUnsafeLoadI64(nativePointerFromAddress(cells + 8)) == me) {
-        ablaUnsafeStoreI64(nativePointerFromAddress(cells + 16), 0)
-        ablaUnsafeStoreI64(nativePointerFromAddress(cells + 8), 0)
-        ablaUnsafeAtomicCompareExchangeU32(cells, 1, 0)
+        if (depthBefore > 0) {
+            // A site that runs inside a bridge call of another (the lock held `depthBefore` deep when it began) leaves it as held then.
+            ablaUnsafeStoreI64(nativePointerFromAddress(cells + 16), depthBefore)
+        } else {
+            ablaUnsafeStoreI64(nativePointerFromAddress(cells + 16), 0)
+            ablaUnsafeStoreI64(nativePointerFromAddress(cells + 8), 0)
+            ablaUnsafeAtomicCompareExchangeU32(cells, 1, 0)
+        }
     }
     val held = ctBridgeLock()
     var index = ctBridgeFrames.size - 1
@@ -1134,4 +1139,13 @@ trusted fun ctBridgeAbandon(serial: int): int {
     }
     ctBridgeUnlock(held, 0)
     0
+}
+
+// How many levels this thread holds the bridge's lock at now (0: it does not hold it): taken before a native call that may be stopped,
+// for ctBridgeAbandon, since a site can run inside a bridge call of another one.
+trusted fun ctBridgeHeldDepth(): int {
+    val cells = ctBridgeCells()
+    if (ablaUnsafeLoadI64(nativePointerFromAddress(cells + 8)) == ctBridgeThreadId())
+        ablaUnsafeLoadI64(nativePointerFromAddress(cells + 16))
+    else 0
 }
