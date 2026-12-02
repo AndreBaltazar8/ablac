@@ -154,17 +154,29 @@ var ctNativeLoweringGrants: int = 0
 // without declaring it read the environment whenever the root granted that to its own code. The module graph fills
 // this map, keyed by module path; a module it doesn't name gets nothing. Without a graph (a lone parse), the
 // program's grants apply.
-var ctNativeModuleGrants: Map<string, int> = Map()
-var ctNativeModuleGrantsActive: bool = false
-// The root package's grants: a site with no source (made by the compiler) runs with these.
-var ctNativeRootGrants: int = 0
+// The state of one module graph: nothing of it is shared with another graph, and a graph that starts makes its own (ctNativeBeginModuleGrants),
+// so a later or nested graph never changes what an earlier one is judged by (GRANTS-NESTED).
+class CtNativeGraphState(
+    // The grants of each module, by path (a module identity).
+    var moduleGrants: Map<string, int> = Map(),
+    // Whether each module may read an absolute path (#112 A): the root's yes, a dependency's only with filesystem.read by name.
+    var absoluteReads: Map<string, bool> = Map(),
+    // The package each module belongs to ("" the root, a locked name; "?" none).
+    var packages: Map<string, string> = Map(),
+    var active: bool = false,
+    // The root package's grants: a site with no source (made by the compiler) runs with these.
+    var rootGrants: int = 0,
+    // The root project's directory and manifest (#1175, compilerReadDependencyFile).
+    var dependencyRoot: string = "",
+    var dependencyManifest: string = "",
+    // The modules that request `time.unlimited`, by path (module.ab fills it as it loads the graph).
+    var unlimitedModules: array<string> = []
+)
+var ctNativeGraph: CtNativeGraphState = CtNativeGraphState()
 
 // The package each module belongs to ("" the root, a locked name; "?" none), the root project's directory and
 // manifest, and the module of the `#` site being evaluated (#1175, compilerReadDependencyFile): the site's own package
 // decides which manifest's dependencies it may read, wherever the code it calls lives.
-var ctNativeModulePackages: Map<string, string> = Map()
-var ctNativeDependencyRoot: string = ""
-var ctNativeDependencyManifest: string = ""
 var ctNativeSiteFile: string = ""
 
 // The number of the `#` site being evaluated (abla/compiler/site's compileSiteNumber): each site the lowering runs gets
@@ -177,54 +189,48 @@ var bootstrapCtSiteCount: int = 0
 val BOOTSTRAP_DEPENDENCY_FILE_INPUT: string = "abla-input:dependency-file:"
 
 fun ctNativeSetModulePackage(path: string, package: string): void {
-    ctNativeModulePackages.set(path, package)
+    ctNativeGraph.packages.set(path, package)
     return
 }
 
 fun ctNativeSetDependencyRoot(root: string, manifest: string): void {
-    ctNativeDependencyRoot = root
-    ctNativeDependencyManifest = manifest
+    ctNativeGraph.dependencyRoot = root
+    ctNativeGraph.dependencyManifest = manifest
     return
 }
 
 /** The package of the `#` site being evaluated; "?" when it has none (no graph, a site made by the compiler). */
 fun ctNativeSitePackage(): string {
-    if (!ctNativeModuleGrantsActive || ctNativeSiteFile == "") return "?"
-    val known = ctNativeModulePackages.get(bootstrapGenericSourceFile(ctNativeSiteFile))
+    if (!ctNativeGraph.active || ctNativeSiteFile == "") return "?"
+    val known = ctNativeGraph.packages.get(bootstrapGenericSourceFile(ctNativeSiteFile))
     if (known != null) known else "?"
 }
 
 /** The package of the module `source` (a module identity): "" for the root's own and the standard library, a locked package's name, "?" for none or a
  *  module the graph did not name (a generated one is the caller's concern). "" without a graph. */
 fun ctNativePackageAt(source: string): string {
-    if (!ctNativeModuleGrantsActive || source == "") return ""
-    val known = ctNativeModulePackages.get(bootstrapGenericSourceFile(source))
+    if (!ctNativeGraph.active || source == "") return ""
+    val known = ctNativeGraph.packages.get(bootstrapGenericSourceFile(source))
     if (known != null) known else "?"
 }
 
 /** Starts a module graph's per-package grants: `root` for the root package's modules; the others are added by path. */
 fun ctNativeBeginModuleGrants(root: int): void {
-    ctNativeModuleGrants = Map()
-    ctNativeModuleAbsoluteReads = Map()
-    ctNativeModulePackages = Map()
-    ctNativeModuleGrantsActive = true
-    ctNativeRootGrants = root
+    ctNativeGraph = CtNativeGraphState()
+    ctNativeGraph.active = true
+    ctNativeGraph.rootGrants = root
     return
 }
 
 /** Records the grants of the module at `path` (a module identity). */
 fun ctNativeSetModuleGrants(path: string, grants: int): void {
-    ctNativeModuleGrants.set(path, grants)
+    ctNativeGraph.moduleGrants.set(path, grants)
     return
 }
 
-// Whether each module's code may read an absolute path (#112 A): the root's yes, a dependency's only with
-// filesystem.read by name. Keyed as ctNativeModuleGrants.
-var ctNativeModuleAbsoluteReads: Map<string, bool> = Map()
-
 /** Records whether the module at `path` (a module identity) may read an absolute path. */
 fun ctNativeSetModuleAbsoluteRead(path: string, allowed: bool): void {
-    ctNativeModuleAbsoluteReads.set(path, allowed)
+    ctNativeGraph.absoluteReads.set(path, allowed)
     return
 }
 
@@ -232,8 +238,8 @@ fun ctNativeSetModuleAbsoluteRead(path: string, allowed: bool): void {
  *  file with no source (the compiler's own); else what the graph recorded, and no for a file it didn't name (fail
  *  closed, as its grants are none). */
 fun ctNativeAbsoluteReadAllowed(file: string): bool {
-    if (!ctNativeModuleGrantsActive || file == "") return true
-    val known = ctNativeModuleAbsoluteReads.get(bootstrapGenericSourceFile(file))
+    if (!ctNativeGraph.active || file == "") return true
+    val known = ctNativeGraph.absoluteReads.get(bootstrapGenericSourceFile(file))
     if (known != null) known else false
 }
 
@@ -243,10 +249,10 @@ fun ctNativeAbsoluteReadAllowed(file: string): bool {
  * name (fail closed), the root's for a site with no source; `program` when no graph set any.
  */
 fun ctNativeGrantsAt(source: string, program: int): int {
-    if (!ctNativeModuleGrantsActive) return program
-    if (source == "") return ctNativeRootGrants
+    if (!ctNativeGraph.active) return program
+    if (source == "") return ctNativeGraph.rootGrants
     val path = bootstrapGenericSourceFile(source)
-    val known = ctNativeModuleGrants.get(path)
+    val known = ctNativeGraph.moduleGrants.get(path)
     if (known != null) known else 0
 }
 
@@ -267,7 +273,7 @@ fun ctNativeSiteTags(expression: BootstrapExpression): array<string> {
  *  site gives it the dependency's grants, never the grants of the file that uses its syntax). `site` is the compile node. */
 fun ctNativeSiteGrants(file: string, site: BootstrapExpression, program: int): int {
     var grants = ctNativeGrantsAt(file, program)
-    if (!ctNativeModuleGrantsActive) return grants
+    if (!ctNativeGraph.active) return grants
     for (tag in ctNativeSiteTags(site)) grants = grants & ctNativeGrantsAt(tag, program)
     grants
 }

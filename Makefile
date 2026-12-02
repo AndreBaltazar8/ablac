@@ -568,6 +568,7 @@ test-serial: ablac
 	tools/test-compiler-service-slices.sh $(COMPILER)
 	tools/test-module-incremental-state.sh $(COMPILER)
 	tools/test-package-owners-unowned.sh $(COMPILER)
+	tools/test-grants-graph-state.sh $(COMPILER)
 	tools/test-for-range.sh $(COMPILER)
 	tools/test-for-constant-array.sh $(COMPILER)
 	tools/test-generated-virtual-module.sh $(COMPILER)
