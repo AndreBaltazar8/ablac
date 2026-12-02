@@ -3,6 +3,7 @@ import "manifest_grammar.ab"
 import "abla/sys/linux/process"
 import "eval.ab"
 import "module_paths.ab"
+import "package_fingerprint.ab"
 import "module.ab"
 import "parser.ab"
 import "abla/sys/linux"
@@ -11,7 +12,6 @@ import "abla/process/signal"
 import "sema.ab"
 import "abla/text"
 import "ct_tier.ab"
-import "abla/array"
 
 // Import providers are evaluated above the module parser. Ordinary builds use
 // only stable source identity plus abla.lock; `package update` alone invokes a
@@ -1171,7 +1171,6 @@ fun bootstrapPackageRunLimitedGit(command: LinuxCommand): LinuxProcessResult =
 
 class BootstrapPackageTreeVerdict(val code: string, val reason: string)
 
-val BOOTSTRAP_PACKAGE_TREE_MAX_FILES = 50000
 val BOOTSTRAP_PACKAGE_TREE_MAX_PATH = 1024
 val BOOTSTRAP_PACKAGE_TREE_MAX_DEPTH = 64
 val BOOTSTRAP_PACKAGE_TREE_LISTING_KIB = 65536
@@ -1596,38 +1595,6 @@ fun bootstrapPackagePreparedValid(packageRoot: string, package: BootstrapLockedP
     if (bootstrapPackageDirectoryDigest(source, fromVendor) != package.digest) return false
     if (fingerprint != "" && record.parent().createDirectories()) record.writeTextAtomic(fingerprint)
     true
-}
-
-// What a prepared copy's files are on this file system: each entry below `source` but the top .git (which the digest leaves out),
-// as its path, kind, size, inode and modification and status-change times. Any write, chmod, rename or replacement of an entry
-// moves its status-change time, which no ordinary user can set back (a modification time can be, with touch -d), and a new inode
-// comes with a new file. "" when the copy cannot be fingerprinted: a time or inode is unavailable (Windows), there are more than
-// 50,000 entries, or an entry changed in the last two seconds (a file system's coarse clock could give a second change in the same
-// tick the same time).
-fun bootstrapPackageTreeFingerprint(source: string): string {
-    val lines: array<string> = []
-    val pending: array<string> = [""]
-    val recent = linuxRealtimeNanoseconds() - 2000000000
-    var valid = true
-    while (valid && pending.size > 0) {
-        val relative = pending[pending.size - 1]
-        pending.removeLast()
-        val directory = if (relative == "") Path(source) else Path(source).child(relative)
-        for (entry in directory.entries()) {
-            val name = entry.name()
-            val path = if (relative == "") name else "$relative/$name"
-            if (path == ".git") continue
-            val info = entry.linkInfo()
-            if (!info.exists() || info.inode == 0 || info.changed == 0 || info.changed > recent || lines.size >= BOOTSTRAP_PACKAGE_TREE_MAX_FILES) {
-                valid = false
-                break
-            }
-            lines.append("${info.kind} ${info.size} ${info.inode} ${info.revision} ${info.changed} $path")
-            if (info.isDirectory()) pending.append(path)
-        }
-    }
-    if (!valid) return ""
-    "abla-prepared-fingerprint-v1\n${lines.join("\n")}\n"
 }
 
 fun bootstrapPackageValidateCapabilityPolicy(

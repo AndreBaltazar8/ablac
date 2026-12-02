@@ -1,0 +1,45 @@
+// The fingerprint that lets a build skip hashing a prepared package copy it already hashed (src/package.ab,
+// bootstrapPackagePreparedValid). Its own file so tools/test-package-fingerprint.sh can build it into a small program for each host.
+
+import "abla/array"
+import "abla/sys/linux"
+import "abla/sys/linux/fs"
+import "abla/sys/linux/process"
+import "abla/text"
+
+// The most files a package tree may hold.
+val BOOTSTRAP_PACKAGE_TREE_MAX_FILES = 50000
+
+// What a prepared copy's files are on this file system: each entry below `source` but the top .git (which the digest leaves out),
+// as its path, kind, size, inode and modification and status-change times. Any write, chmod, rename or replacement of an entry
+// moves its status-change time, which no ordinary user can set back (a modification time can be, with touch -d), and a new inode
+// comes with a new file. "" when the copy cannot be fingerprinted: on Windows (the runtime's status-change time there is the last
+// write time, which a program can set back, so nothing would show an edit), when a time or inode is unavailable, when there are
+// more than 50,000 entries, or when an entry changed in the last two seconds (a file system's coarse clock could give a second change
+// in the same tick the same time).
+fun bootstrapPackageTreeFingerprint(source: string): string {
+    if (linuxHostIsWindows()) return ""
+    val lines: array<string> = []
+    val pending: array<string> = [""]
+    val recent = linuxRealtimeNanoseconds() - 2000000000
+    var valid = true
+    while (valid && pending.size > 0) {
+        val relative = pending[pending.size - 1]
+        pending.removeLast()
+        val directory = if (relative == "") Path(source) else Path(source).child(relative)
+        for (entry in directory.entries()) {
+            val name = entry.name()
+            val path = if (relative == "") name else "$relative/$name"
+            if (path == ".git") continue
+            val info = entry.linkInfo()
+            if (!info.exists() || info.inode == 0 || info.changed == 0 || info.changed > recent || lines.size >= BOOTSTRAP_PACKAGE_TREE_MAX_FILES) {
+                valid = false
+                break
+            }
+            lines.append("${info.kind} ${info.size} ${info.inode} ${info.revision} ${info.changed} $path")
+            if (info.isDirectory()) pending.append(path)
+        }
+    }
+    if (!valid) return ""
+    "abla-prepared-fingerprint-v1\n${lines.join("\n")}\n"
+}

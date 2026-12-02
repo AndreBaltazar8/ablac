@@ -240,6 +240,7 @@ jobs:
           nix-shell shell.nix --run 'build/ablac build tests/cases/windows/crash/crash.ab --target x86_64-windows -o build/windows-programs/crash.exe'
           nix-shell shell.nix --run 'build/ablac build tests/cases/windows/crash/crash.ab --target x86_64-windows --backtrace -o build/windows-programs/crash-backtrace.exe'
           nix-shell shell.nix --run 'build/ablac build tests/cases/windows/self.ab --target x86_64-windows -o build/windows-programs/self.exe'
+          nix-shell shell.nix --run 'build/ablac build tests/cases/package-fingerprint/main.ab --target x86_64-windows -o build/windows-programs/package-fingerprint.exe'
           for program in fault-guard watchdog preempt scrub-near-limit; do
             nix-shell shell.nix --run "build/ablac build tests/cases/windows/$program.ab --target x86_64-windows -o build/windows-programs/$program.exe"
           done
@@ -264,6 +265,7 @@ jobs:
             build/windows-programs/watchdog.exe
             build/windows-programs/preempt.exe
             build/windows-programs/scrub-near-limit.exe
+            build/windows-programs/package-fingerprint.exe
           retention-days: 3
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -342,6 +344,32 @@ jobs:
             build/windows-stdlib-logs/
           retention-days: 3
           if-no-files-found: ignore
+      # A prepared package copy is never fingerprinted on Windows (src/package_fingerprint.ab; tools/test-package-fingerprint.sh checks
+      # Linux): the runtime's status-change time there is the last write time, which a program can set back, so a build must hash the
+      # copy every time. Edited in place with its size kept and its last write time set back, the copy prints <none> before and after.
+      - name: package-fingerprint.exe never fingerprints a copy on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $copy = Join-Path $PWD 'fingerprint-copy'
+          New-Item -ItemType Directory -Force -Path (Join-Path $copy 'sub') | Out-Null
+          Set-Content -NoNewline -Path (Join-Path $copy 'dep.ab') -Value "fun depValue(): int = 7`n"
+          Set-Content -NoNewline -Path (Join-Path $copy 'sub/other.ab') -Value "fun other(): int = 1`n"
+          $old = Get-Date '2020-01-02T03:04:05'
+          Get-ChildItem -Recurse $copy | ForEach-Object { $_.LastWriteTime = $old }
+          (Get-Item $copy).LastWriteTime = $old
+          $exe = Join-Path $PWD 'package-fingerprint.exe'
+          $argument = $copy -replace '\\', '/'
+          $before = (& $exe $argument | Out-String).Trim()
+          Set-Content -NoNewline -Path (Join-Path $copy 'dep.ab') -Value "fun depValue(): int = 9`n"
+          (Get-Item (Join-Path $copy 'dep.ab')).LastWriteTime = $old
+          (Get-Item $copy).LastWriteTime = $old
+          $after = (& $exe $argument | Out-String).Trim()
+          "before: $before"
+          "after: $after"
+          $global:LASTEXITCODE = 0
+          if ($before -ne '<none>' -or $after -ne '<none>') { 'the copy was fingerprinted on Windows'; exit 1 }
+          exit 0
       - name: exit7.exe exits with status 7
         shell: pwsh
         run: |
