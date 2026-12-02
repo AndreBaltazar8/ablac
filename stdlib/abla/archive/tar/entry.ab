@@ -147,6 +147,43 @@ fun tarRead(input: string, limits: TarLimits): TarReadResult {
     }
 }
 
+/// The first two entries a file system that folds letter case (macOS's and Windows's by default) reads as one name, as
+/// "<earlier> and <later>", or "" when there are none: the same path in another case (the later file would replace the
+/// earlier one), or a file whose path, folded, is a parent of another entry's. Directories that differ only in case are one
+/// directory there and do not collide. tarRead and the stream reader refuse only exact duplicates, which a case-sensitive file
+/// system holds apart, and archives made there have such names (Linux's own headers do); a caller that extracts onto a disk
+/// checks the entries with this first. Letters are folded as ASCII: names that differ in the case of a non-ASCII letter, or in
+/// Unicode normalization, are not found.
+fun tarCaseFoldCollision(entries: array<TarEntry>): string {
+    // folded path -> its entry's path and kind (1 a file, 2 a directory); folded proper prefix -> the path of the first entry under it
+    val seenPath: Map<string, string> = Map()
+    val seenKind: Map<string, int> = Map()
+    val parents: Map<string, string> = Map()
+    for (entry in entries) {
+        val folded = entry.path.lowercase()
+        val kind = if (entry.kind == "directory") 2 else 1
+        if (seenPath.has(folded) && (seenKind.get(folded) == 1 || kind == 1)) return "${seenPath.get(folded) ?? ""} and ${entry.path}"
+        // An earlier file is, folded, a parent of this entry.
+        var i = 0
+        while (i < folded.size) {
+            if (folded[i] == 47 && seenKind.get(folded.slice(0, i)) == 1) return "${seenPath.get(folded.slice(0, i)) ?? ""} and ${entry.path}"
+            i += 1
+        }
+        // This file is, folded, a parent of an earlier entry.
+        if (kind == 1 && parents.has(folded)) return "${parents.get(folded) ?? ""} and ${entry.path}"
+        if (!seenPath.has(folded)) {
+            seenPath.set(folded, entry.path)
+            seenKind.set(folded, kind)
+        }
+        i = 0
+        while (i < folded.size) {
+            if (folded[i] == 47 && !parents.has(folded.slice(0, i))) parents.set(folded.slice(0, i), entry.path)
+            i += 1
+        }
+    }
+    ""
+}
+
 // The caller owns the source and passes the same source to every operation.
 // A source must return no more than maxBytes, and either data, EOF or an error.
 class TarInputChunk(val data: string, val eof: bool, val error: string = "")

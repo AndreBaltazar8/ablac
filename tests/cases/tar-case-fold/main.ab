@@ -1,0 +1,94 @@
+// tarCaseFoldCollision: the entries a file system that folds letter case reads as one name, found from either reader's entries; the
+// readers themselves still take names that differ only in case (a case-sensitive file system holds them apart). Exits 42.
+import "abla/io"
+import "abla/text"
+import "abla/bytes"
+import "abla/archive/tar"
+
+
+fun octal(value: int, width: int): string {
+    var digits = ""
+    var v = value
+    if (v == 0) digits = "0"
+    while (v > 0) {
+        digits = byteString(48 + v % 8) + digits
+        v = v / 8
+    }
+    "0".repeat(width - 1 - digits.size) + digits + "\x00"
+}
+
+fun byteString(c: int): string {
+    val buffer = byteBuffer()
+    buffer.appendByteValue(c)
+    buffer.toText()
+}
+
+/** One header block of a ustar member of size 0: a regular file, or a directory when `directory`. */
+fun header(name: string, directory: bool): string {
+    var block = name + "\x00".repeat(100 - name.size)
+    block = block + octal(420, 8) + octal(0, 8) + octal(0, 8) + octal(0, 12) + octal(0, 12)
+    block = block + "        " + (if (directory) "5" else "0") + "\x00".repeat(100) + "ustar\x00" + "00" + "\x00".repeat(512 - 265)
+    var sum = 0
+    for (i in 0 until 512) sum = sum + block[i]
+    block.slice(0, 148) + octal(sum, 7) + " " + block.slice(156, 512)
+}
+
+
+resource class TarCaseSource(val data: string, var pos: int = 0): TarSource {
+    fun readChunk(maxBytes: int): TarInputChunk {
+        val available = this.data.size - this.pos
+        val size = if (available < maxBytes) available else maxBytes
+        val text = this.data.slice(this.pos, this.pos + size)
+        this.pos += size
+        TarInputChunk(text, this.pos == this.data.size)
+    }
+}
+
+/** What each reader makes of `archive`: "error:<code>", or the collision tarCaseFoldCollision finds in its entries ("none" for ""). */
+fun verdicts(archive: string): array<string> {
+    val read = tarRead(archive, TarLimits(archive.size, 1000, 1000000, 1000000))
+    val first = if (read.error != "") "error:${read.error}" else tarCaseFoldCollision(read.entries)
+    var source = TarCaseSource(archive)
+    val stream = tarStream(TarLimits(archive.size, 1000, 1000000, 1000000))
+    var error = ""
+    var done = false
+    while (!done && error == "") {
+        val next = stream.next(source)
+        if (next.error != "") error = next.error
+        else if (next.done) done = true
+    }
+    val second = if (error != "") "error:$error" else tarCaseFoldCollision(stream.entries)
+    [if (first == "") "none" else first, if (second == "") "none" else second]
+}
+
+fun main: int {
+    var bad = 0
+    val end = "\x00".repeat(1024)
+    val cases: array<string> = [
+        header("README", false) + header("readme", false) + end,
+        header("Dir/x", false) + header("dir/x", false) + end,
+        header("A", false) + header("a/b", false) + end,
+        header("a/b", false) + header("A", false) + end,
+        header("lib/Make", false) + header("LIB/MAKE/x", false) + end,
+        header("Dir", true) + header("dir", true) + header("Dir/x", false) + header("dir/y", false) + end,
+        header("Dir", true) + header("dir", false) + end,
+        header("a", false) + header("b", false) + header("c/a", false) + end,
+        header("xt_MARK.h", false) + header("xt_mark.h", false) + header("xt_DSCP.h", false) + end,
+        header("É", false) + header("é", false) + end]
+    val expected: array<string> = [
+        "README and readme", "Dir/x and dir/x", "A and a/b", "a/b and A", "lib/Make and LIB/MAKE/x",
+        "none", "Dir and dir", "none", "xt_MARK.h and xt_mark.h",
+        // Not ASCII: not folded (documented).
+        "none"]
+    for (i in 0 until cases.size) {
+        val got = verdicts(cases[i])
+        if (got[0] != expected[i] || got[1] != expected[i]) {
+            println("case $i: tarRead '${got[0]}', stream '${got[1]}', expected '${expected[i]}'")
+            bad = bad + 1
+        }
+    }
+    if (bad == 0) {
+        println("tar case fold: collisions found from both readers' entries, directories merged, other names apart")
+        42
+    } else 1
+}

@@ -586,6 +586,7 @@ test-serial: ablac
 	tools/test-tls-resume-review.sh $(COMPILER)
 	tools/test-jwt-keys.sh $(COMPILER)
 	tools/test-tar-entry-count.sh $(COMPILER)
+	tools/test-tar-case-fold.sh $(COMPILER)
 	tools/test-http-differential.sh $(COMPILER)
 	tools/test-http-host.sh $(COMPILER)
 	tools/test-http-native-scan.sh $(COMPILER)
