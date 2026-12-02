@@ -125,10 +125,14 @@ asset, including the bill of materials) and `SHA256SUMS.sig`, an `ssh-keygen -Y 
 `abla-release`) by the project key whose public half is `release-signing.pub` at the repository root. The private key
 is the secret `ABLA_RELEASE_SIGNING_KEY` of the GitHub environment `release-signing` (master-only, André reviews each run; its backup is git-crypt encrypted in `secrets/`). The `sign` job of
 `.github/workflows/release.yml`, the only job that names that environment, first checks that the run is master's own
-`release.yml` (`github.workflow_ref`), then signs with `tools/sign-release.sh`, which verifies the result against the
-committed public key. The `publish` job, in the environment `release` (André approves the publication; it holds no
-secret), verifies the signed files again (`tools/verify-release.sh --version`) before it publishes them. Older copies of
-the workflow name `release`, so re-running an old run cannot reach the key. The release also ships `ablac-<version>.spdx.json`, an SPDX 2.3 bill of
+`release.yml` (`github.workflow_ref`) and that the tag's commit is in the history of the master commit it runs from.
+It runs no script of the tag's tree: the `prepare` job, which holds nothing, checks the build and makes the bill of
+materials, and the `sign` job signs with master's `tools/sign-release.sh` (a checkout of `github.sha`), which verifies
+the result against the committed public key; only that step is given the key. The `publish` job, in the environment
+`release` (André approves the publication; it holds no secret), verifies the signed files again with master's
+`tools/verify-release.sh --version` and key list before it publishes them. Older copies of the workflow name `release`,
+so re-running an old run cannot reach the key only once the key is deleted from `release`: adding it to
+`release-signing` is not enough. The release also ships `ablac-<version>.spdx.json`, an SPDX 2.3 bill of
 materials (`tools/release-sbom.sh`: the assets with their sha256, the LLVM fork commit and patch, the prebuilt LLVM
 archives, the Xtensa companion, the nixpkgs commit and the bootstrap seed; its `created` time is the release commit's), and a GitHub build-provenance attestation
 for every asset (`gh attestation verify <asset> --repo AndreBaltazar8/ablac`).
@@ -148,7 +152,7 @@ verifying the releases it signed and nothing later; the open range's key is `rel
 fail closed for a signed release: `setup-abla` (the toolchain archive), `tools/bootstrap-compiler.sh` (the seed, besides
 its pinned sha256), `tools/release-pin.sh` (the release it pins) and `tools/release-check.sh` (the `signature` check, and
 the `sbom` check that the bill of materials lists exactly the assets with their sha256; both are SKIP before publish,
-since the sign job makes and signs them). Releases before the first signed one have only the checksum files; the
+since the prepare and sign jobs make and sign them). Releases before the first signed one have only the checksum files; the
 bootstrap seed's pinned sha256 in the repository covers them. `tools/test-release-signing.sh` runs the accept and
 refuse cases with throwaway keys.
 

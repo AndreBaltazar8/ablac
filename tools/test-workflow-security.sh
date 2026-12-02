@@ -7,13 +7,15 @@
 #      actions/*) must be in the allow list below;
 #   5. every actions/checkout sets persist-credentials: false;
 #   6. secrets are used only by release.yml, and only the release signing key;
-#   6b. a job reads the key only under environment: release-signing, which only release.yml names, and that job's first step checks that
-#      github.workflow_ref is AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master;
+#   6b. a job reads the key only under environment: release-signing, which one job of release.yml names (in any spelling) and no
+#      other workflow; that job's first step is exactly $signing_check_step below (github.workflow_ref is master's release.yml,
+#      and the tag's commit is in the history of github.sha), with no if:, continue-on-error: or shell: and no defaults: in the
+#      file; the job has no continue-on-error, gives the key to one step only (never the whole job) and checks out github.sha alone;
 #   7. no `${{ inputs.* }}`, `github.event.*` or `github.head_ref` inside a `run:` script (pass it through env: so a
 #      value is data, never shell code);
 #   8. no actions/cache, no `cache:` key of a setup action and no self-hosted runner (nothing a pull request could
 #      poison for a release to consume).
-#   9. release.yml's `sign` and `publish` jobs and release-compiler.yml's `compiler` job (release.yml calls it per platform) refuse `source_ref` (a branch or commit built to test the workflow) with
+#   9. release.yml's `prepare`, `sign` and `publish` jobs and release-compiler.yml's `compiler` job (release.yml calls it per platform) refuse `source_ref` (a branch or commit built to test the workflow) with
 #      `publish_release` on, as their first step: a published release is built from its tag only;
 #   3b. in release.yml only the bridge job (a draft release is visible to a push token only; it checks nothing out) and the publish job
 #      hold a write permission: the build jobs run the scripts of the tree they check out (the tag, or source_ref when testing);
@@ -25,6 +27,22 @@
 # tools/test-workflow-security.sh --controls   each rule is shown to fail on a workflow that breaks it
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# The first step of the job that holds the signing key, exactly (rule 6b): the run is master's release.yml, and the tag's commit
+# is in the history of the master commit it runs from. A change to it is a change here too.
+signing_check_step=$(cat <<'STEP'
+      - name: Refuse any workflow but master's release.yml, and a tag outside master's history
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$WORKFLOW_REF" = "AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master" || { echo "the signing key signs only for AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master, not $WORKFLOW_REF" >&2; exit 1; }
+          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "the tag '$RELEASE_TAG' is not vX.Y.Z" >&2; exit 1; }
+          tag_commit=$(gh api "repos/AndreBaltazar8/ablac/commits/tags/$RELEASE_TAG" --jq .sha) || exit 1
+          status=$(gh api "repos/AndreBaltazar8/ablac/compare/$GITHUB_SHA...$tag_commit" --jq .status) || exit 1
+          [[ $status == identical || $status == behind ]] || { echo "the tag $RELEASE_TAG ($tag_commit) is not in the history of master's $GITHUB_SHA ($status)" >&2; exit 1; }
+STEP
+)
 if [[ ${1:-} == --controls ]]; then
     work=$(mktemp -d "${TMPDIR:-/tmp}/workflow-security.XXXXXX")
     trap 'rm -rf -- "$work"' EXIT
@@ -75,40 +93,71 @@ if [[ ${1:-} == --controls ]]; then
     printf 'name: r\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  publish:\n    runs-on: ubuntu-24.04\n    steps:\n      - env:\n          SOURCE_REF: ${{ inputs.source_ref }}\n        run: test -z "$SOURCE_REF"\n      - uses: actions/download-artifact@%s\n        with:\n          merge-multiple: true\n' "$pin" > "$work/w/release.yml"
     if "$0" "$work/w" > "$work/out" 2>&1; then echo "workflow security control 'merge-multiple': accepted" >&2; exit 1; fi
     grep -q 'merge-multiple hides' "$work/out" || { cat "$work/out" >&2; echo "workflow security control 'merge-multiple': wrong refusal" >&2; exit 1; }
-    # The release environment rule: the signing key's job names release-signing and first checks that the run is master's release.yml.
-    ref_check='      - env:\n          WORKFLOW_REF: ${{ github.workflow_ref }}\n        run: test "$WORKFLOW_REF" = "AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master"\n'
-    release_workflow() { # environment-line first-step
-        printf "name: r\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  sign:\n    runs-on: ubuntu-24.04\n%s    steps:\n$2      - env:\n          SOURCE_REF: \${{ inputs.source_ref }}\n        run: test -z \"\$SOURCE_REF\"\n      - uses: actions/checkout@%s\n        with:\n          persist-credentials: false\n      - env:\n          ABLA_RELEASE_SIGNING_KEY: \${{ secrets.ABLA_RELEASE_SIGNING_KEY }}\n        run: test -n \"\$ABLA_RELEASE_SIGNING_KEY\"\n" "$1" "$pin"
+    # The release environment rule (6b): one job names release-signing; its first step is the check, exactly; the key reaches one
+    # of its steps; it checks out github.sha alone; nothing changes how the check runs.
+    signing_job() { # job-name environment-line(s) first-step
+        printf '  %s:\n    runs-on: ubuntu-24.04\n%s    steps:\n' "$1" "$2"
+        [[ -z $3 ]] || printf '%s\n' "$3"
+        printf '%s\n' '      - env:' '          SOURCE_REF: ${{ inputs.source_ref }}' '        run: test -z "$SOURCE_REF"' \
+            "      - uses: actions/checkout@$pin" '        with:' '          ref: ${{ github.sha }}' '          path: signer' '          persist-credentials: false' \
+            '      - env:' '          ABLA_RELEASE_SIGNING_KEY: ${{ secrets.ABLA_RELEASE_SIGNING_KEY }}' '        run: test -n "$ABLA_RELEASE_SIGNING_KEY"'
     }
-    release_refused() { # name expected-fragment
+    release_workflow() { # environment-line(s) first-step
+        printf 'name: r\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n'
+        signing_job sign "$1" "$2"
+    }
+    signing='    environment: release-signing
+'
+    release_refused() { # name expected-fragment (the workflow is on standard input)
+        rm -rf "$work/w"; mkdir "$work/w"; cat > "$work/w/release.yml"
         if "$0" "$work/w" > "$work/out" 2>&1; then echo "workflow security control '$1': accepted" >&2; exit 1; fi
         grep -q -- "$2" "$work/out" || { cat "$work/out" >&2; echo "workflow security control '$1': wrong refusal" >&2; exit 1; }
     }
-    rm -rf "$work/w"; mkdir "$work/w"; release_workflow '    environment: release-signing
-' "$ref_check" > "$work/w/release.yml"
+    # A line added to the check step, right after its first line.
+    in_check() { awk -v line="$1" '{ print } /^      - name: Refuse any workflow but master/ { print line }'; }
+    rm -rf "$work/w"; mkdir "$work/w"; release_workflow "$signing" "$signing_check_step" > "$work/w/release.yml"
     "$0" "$work/w" > "$work/out" 2>&1 || { cat "$work/out" >&2; echo "workflow security: release.yml with the environment is refused" >&2; exit 1; }
-    rm -rf "$work/w"; mkdir "$work/w"; release_workflow '' "$ref_check" > "$work/w/release.yml"
-    release_refused 'release environment' 'without environment: release-signing'
+    release_workflow '' "$signing_check_step" | release_refused 'release environment' 'without environment: release-signing'
     # The old environment, which a rerun of an older run names, no longer guards the key.
-    rm -rf "$work/w"; mkdir "$work/w"; release_workflow '    environment: release
-' "$ref_check" > "$work/w/release.yml"
-    release_refused 'release environment, not release-signing' 'without environment: release-signing'
-    rm -rf "$work/w"; mkdir "$work/w"; release_workflow '    environment: release-signing
-' '' > "$work/w/release.yml"
-    release_refused 'no workflow_ref check' 'without first checking github.workflow_ref'
-    # The check, but not first; or against another branch.
-    rm -rf "$work/w"; mkdir "$work/w"; release_workflow '    environment: release-signing
-' '' | sed "s|^      - uses: actions/checkout@\(.*\)|$ref_check      - uses: actions/checkout@\1|" > "$work/w/release.yml"
-    release_refused 'workflow_ref check not first' 'without first checking github.workflow_ref'
-    rm -rf "$work/w"; mkdir "$work/w"; release_workflow '    environment: release-signing
-' "${ref_check/refs\/heads\/master/refs/heads/main}" > "$work/w/release.yml"
-    release_refused 'workflow_ref of another branch' 'without first checking github.workflow_ref'
+    release_workflow '    environment: release
+' "$signing_check_step" | release_refused 'release environment, not release-signing' 'without environment: release-signing'
+    release_workflow "$signing" '' | release_refused 'no check' 'does not start with the check'
+    # The check, but not first; against another branch; or a check that cannot fail (the text the old rule searched for is all there).
+    release_workflow "$signing" '' | STEP=$signing_check_step awk '/^      - uses: actions\/checkout@/ { print ENVIRON["STEP"] } { print }' |
+        release_refused 'check not first' 'does not start with the check'
+    edit() { # from to: $edited is the check step with its first `from` replaced by `to` (the control fails if `from` is not there)
+        [[ $signing_check_step == *"$1"* ]] || { echo "workflow security control: '$1' is not in the check step" >&2; exit 1; }
+        edited=${signing_check_step/"$1"/"$2"}
+    }
+    edit 'refs/heads/master" ||' 'refs/heads/main" ||'
+    release_workflow "$signing" "$edited" | release_refused 'check of another branch' 'does not start with the check'
+    edit 'not $WORKFLOW_REF" >&2; exit 1; }' 'not $WORKFLOW_REF" >&2; }'
+    release_workflow "$signing" "$edited" | release_refused 'check that cannot fail' 'does not start with the check'
+    edit '[[ $status == identical || $status == behind ]]' '[[ -n $status ]]'
+    release_workflow "$signing" "$edited" | release_refused 'tag check that takes any tag' 'does not start with the check'
+    release_workflow "$signing" "$signing_check_step" | in_check '        if: false' | release_refused 'if: on the check' "check step has if:"
+    release_workflow "$signing" "$signing_check_step" | in_check '        continue-on-error: true' | release_refused 'continue-on-error on the check' "check step has continue-on-error:"
+    release_workflow "$signing" "$signing_check_step" | in_check '        shell: sh -c true {0}' | release_refused 'shell: on the check' "check step has shell:"
+    release_workflow "$signing$(printf '    defaults:\n      run:\n        shell: sh -c true {0}\n')
+" "$signing_check_step" | release_refused 'a default shell' 'defaults: in release.yml'
+    release_workflow "$signing    continue-on-error: true
+" "$signing_check_step" | release_refused 'continue-on-error on the job' '(environment: release-signing) has continue-on-error'
+    # A second job that names the environment, either spelling.
+    { release_workflow "$signing" "$signing_check_step"; signing_job other "$signing" "$signing_check_step"; } | release_refused 'a second release-signing job' 'only one job may'
+    { release_workflow "$signing" "$signing_check_step"; signing_job other '    environment:
+      name: release-signing
+' "$signing_check_step"; } | release_refused 'a second release-signing job, as a mapping' 'only one job may'
+    # The key in two steps, or in the whole job's environment; a checkout of the tag in the signing job.
+    release_workflow "$signing" "$signing_check_step" | awk '{ print } /^        run: test -z "\$SOURCE_REF"/ { print "      - env:\n          K: ${{ secrets.ABLA_RELEASE_SIGNING_KEY }}\n        run: true" }' |
+        release_refused 'the key in two steps' 'to 2 steps'
+    release_workflow "$signing    env:
+      ABLA_RELEASE_SIGNING_KEY: \${{ secrets.ABLA_RELEASE_SIGNING_KEY }}
+" "$signing_check_step" | release_refused 'the key for the whole job' 'to the whole job'
+    release_workflow "$signing" "$signing_check_step" | sed 's/ref: \${{ github.sha }}/ref: ${{ inputs.tag }}/' | release_refused "the tag's tree in the signing job" 'checks out another tree'
     rm -rf "$work/w"; mkdir "$work/w"; workflow "${good_args[@]}" | sed 's/^    runs-on:/    environment: release-signing\n    runs-on:/' > "$work/w/t.yml"
-    release_refused 'release-signing elsewhere' 'release-signing outside release.yml'
-    rm -rf "$work/w"; mkdir "$work/w"; release_workflow '    environment: release-signing
-' "$ref_check" | sed 's/run: test -z "$SOURCE_REF"/run: true/' > "$work/w/release.yml"
-    if "$0" "$work/w" > "$work/out" 2>&1; then echo "workflow security control 'source_ref': accepted" >&2; exit 1; fi
-    grep -q 'do not refuse source_ref' "$work/out" || { cat "$work/out" >&2; echo "workflow security control 'source_ref': wrong refusal" >&2; exit 1; }
+    if "$0" "$work/w" > "$work/out" 2>&1; then echo "workflow security control 'release-signing elsewhere': accepted" >&2; exit 1; fi
+    grep -q 'release-signing outside release.yml' "$work/out" || { cat "$work/out" >&2; echo "workflow security control 'release-signing elsewhere': wrong refusal" >&2; exit 1; }
+    release_workflow "$signing" "$signing_check_step" | sed 's/run: test -z "$SOURCE_REF"/run: true/' | release_refused 'source_ref' 'do not refuse source_ref'
     # The compiler job lives in release-compiler.yml (called once per platform): the same rule there.
     rm -rf "$work/w"; mkdir "$work/w"
     printf 'name: r\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  compiler:\n    runs-on: ubuntu-24.04\n    steps:\n      - env:\n          SOURCE_REF: ${{ inputs.source_ref }}\n        run: true\n      - uses: actions/checkout@%s\n        with:\n          persist-credentials: false\n' "$pin" > "$work/w/release-compiler.yml"
@@ -220,7 +269,7 @@ for file in "${files[@]}"; do
     # 6b. the signing key is only reachable through the `release-signing` environment (master-only, with a required reviewer), named by
     # release.yml alone, in a job whose first step checks that the run is master's release.yml (an older copy of the workflow, which a rerun
     # uses, names `release`, which holds no key)
-    if [[ $name != release.yml ]] && grep -n -E '^[[:space:]]+environment:[[:space:]]*release-signing[[:space:]]*$' "$file" > /dev/null; then
+    if [[ $name != release.yml ]] && grep -n -E '^[[:space:]]+[^#]*release-signing([^.a-z-]|$)' "$file" > /dev/null; then
         fail "$name: environment: release-signing outside release.yml (only release.yml's signing job may name it)"
     fi
     if [[ $name == release.yml ]]; then
@@ -231,20 +280,46 @@ for file in "${files[@]}"; do
             END { for (j in used) if (!(j in guarded)) printf "%s ", j }
         ' "$file")
         [[ -z $unguarded ]] || fail "$name: job(s) $unguarded read secrets.ABLA_RELEASE_SIGNING_KEY without environment: release-signing"
-        unchecked=$(awk '
-            /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); steps = 0; step = 0; next }
-            /^    environment:[[:space:]]*release-signing[[:space:]]*$/ { signing[job] = 1 }
-            /^    steps:/ { steps = 1; next }
-            /^    [a-z-]+:/ { steps = 0 }
-            steps && /^      - / { step++ }
-            steps && step == 1 { first[job] = first[job] "\n" $0 }
-            END {
-                for (j in signing)
-                    if (index(first[j], "WORKFLOW_REF: ${{ github.workflow_ref }}") == 0 ||
-                        index(first[j], "test \"$WORKFLOW_REF\" = \"AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master\"") == 0) printf "%s ", j
-            }
+        # (Any spelling: environment: release-signing, or a mapping whose name is it; not release-signing.pub or -keys, nor a comment.)
+        signing_jobs=$(awk '
+            /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); next }
+            /^[[:space:]]+[^#]*release-signing([^.a-z-]|$)/ { if (!(job in named)) printf "%s ", job; named[job] = 1 }
         ' "$file")
-        [[ -z $unchecked ]] || fail "$name: job(s) $unchecked hold environment: release-signing without first checking github.workflow_ref is AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master"
+        read -r -a signing_list <<< "$signing_jobs"
+        ((${#signing_list[@]} <= 1)) || fail "$name: job(s) $signing_jobs name environment: release-signing (only one job may)"
+        # Nothing may change how the check step runs: no defaults (a shell for every step) in the file.
+        if grep -n -E '^[[:space:]]*defaults:' "$file" > /dev/null; then
+            fail "$name: defaults: in release.yml (a default shell would change how the signing job's check runs)"
+        fi
+        for job in "${signing_list[@]}"; do
+            body=$(awk -v want="$job" '
+                /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { current = $1; sub(/:$/, "", current); next }
+                /^[^ ]/ { current = "" }
+                current == want { print }
+            ' "$file")
+            if grep -n -E '^    continue-on-error:' <<< "$body" > /dev/null; then
+                fail "$name: job $job (environment: release-signing) has continue-on-error"
+            fi
+            # The key reaches one step only, and the job runs no script of the tag's tree: it checks out github.sha alone.
+            key_steps=$(awk '/^      - / { step++ } /secrets\.ABLA_RELEASE_SIGNING_KEY/ { seen[step + 0] = 1 } END { n = 0; for (s in seen) n++; print ((0 in seen) ? "job" : n) }' <<< "$body")
+            [[ $key_steps != job ]] || fail "$name: job $job gives secrets.ABLA_RELEASE_SIGNING_KEY to the whole job (one step may hold it)"
+            [[ $key_steps == job ]] || ((key_steps <= 1)) || fail "$name: job $job gives secrets.ABLA_RELEASE_SIGNING_KEY to $key_steps steps (one step may hold it)"
+            refs=$(grep -E '^          ref:' <<< "$body" | grep -v -x -F '          ref: ${{ github.sha }}' || true)
+            [[ -z $refs ]] || fail "$name: job $job checks out another tree than master's (github.sha): $(tr '\n' ' ' <<< "$refs")"
+            # Its first step is the check, exactly as below (parsed: its keys, and its text).
+            first=$(awk '
+                /^    steps:/ { steps = 1; next }
+                steps && /^    [a-z-]+:/ { steps = 0 }
+                steps && /^      - / { step++ }
+                steps && step == 1 && !/^[[:space:]]*#/ { print }
+            ' <<< "$body")
+            for key in if continue-on-error shell; do
+                if grep -n -E "^(      - |        )$key:" <<< "$first" > /dev/null; then
+                    fail "$name: job $job's check step has $key: (the check must always run, and fail the job when it fails)"
+                fi
+            done
+            [[ $first == "$signing_check_step" ]] || fail "$name: job $job (environment: release-signing) does not start with the check of github.workflow_ref and the tag's place in master's history, exactly as tools/test-workflow-security.sh holds it"
+        done
     fi
     # 9. a published release is built from its tag, never from source_ref (the build jobs run the checked-out tree's scripts)
     # (release-compiler.yml is release.yml's compiler job, called once per platform.)
@@ -252,7 +327,7 @@ for file in "${files[@]}"; do
         unchecked=$(awk '
             /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); seen[job] = 1; next }
             /test -z "\$SOURCE_REF"|-n "\$SOURCE_REF"/ { checked[job] = 1 }
-            END { n = split("compiler sign publish", want, " "); for (i = 1; i <= n; i++) if ((want[i] in seen) && !(want[i] in checked)) printf "%s ", want[i] }
+            END { n = split("compiler prepare sign publish", want, " "); for (i = 1; i <= n; i++) if ((want[i] in seen) && !(want[i] in checked)) printf "%s ", want[i] }
         ' "$file")
         [[ -z $unchecked ]] || fail "$name: job(s) $unchecked do not refuse source_ref with publish_release on"
     fi

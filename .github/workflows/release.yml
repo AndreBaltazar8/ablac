@@ -185,22 +185,15 @@ jobs:
       source_ref: ${{ inputs.source_ref || inputs.tag }}
       fixpoint_tier: ${{ inputs.windows_arm64 == 'with' && 'native' || inputs.windows_arm64 == 'fixpoint' && inputs.windows_fixpoint_tier || '' }}
 
-  sign:
+  prepare:
     # A Windows-only mode or a failed or cancelled dependency blocks publication.
     if: ${{ !cancelled() && !failure() && inputs.publish_release && inputs.windows != 'only' && inputs.windows != 'fixpoint' && inputs.windows_arm64 != 'only' && inputs.windows_arm64 != 'fixpoint' && needs.compiler-linux.result == 'success' && needs.compiler-macos.result == 'success' && needs.static-suite.result == 'success' && (inputs.windows != 'with' || needs.windows-fixpoint.result == 'success') && (inputs.windows_arm64 != 'with' || needs.windows-arm64.result == 'success') }}
     needs: [compiler-linux, compiler-macos, static-suite, windows-toolchain, windows-fixpoint, windows-arm64]
     runs-on: ubuntu-24.04
-    # The only job that holds the signing key, and it holds nothing else (contents: read, no token that writes). The key lives
-    # in the environment `release-signing` (master-only, André as the required reviewer); no other job and no older copy of this
-    # workflow names it (they name `release`), so re-running an old run cannot reach the key.
-    environment: release-signing
+    # Checks the build and makes the bill of materials with the scripts of the tag's tree, holding nothing (contents: read, no
+    # environment, no key), and passes the files on as the unsigned-release artifact. The tag's scripts run only here: in the
+    # sign job, a step could otherwise reach the key's step (through $GITHUB_ENV, or by rewriting the files it runs).
     steps:
-      # First: this run is master's own release.yml (a rerun of an older run, or this file from another branch, stops here).
-      - name: Refuse any workflow but master's release.yml
-        env:
-          WORKFLOW_REF: ${{ github.workflow_ref }}
-        run: |
-          test "$WORKFLOW_REF" = "AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master" || { echo "the signing key signs only for AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master, not $WORKFLOW_REF" >&2; exit 1; }
       - name: Refuse source_ref
         env:
           SOURCE_REF: ${{ inputs.source_ref }}
@@ -216,12 +209,11 @@ jobs:
         with:
           pattern: ablac-*
           path: release-parts
-      - name: Check the build, make the bill of materials and sign the release
+      - name: Check the build and make the bill of materials
         env:
           RELEASE_TAG: ${{ inputs.tag }}
           RELEASE_WINDOWS: ${{ inputs.windows }}
           RELEASE_WINDOWS_ARM64: ${{ inputs.windows_arm64 }}
-          ABLA_RELEASE_SIGNING_KEY: ${{ secrets.ABLA_RELEASE_SIGNING_KEY }}
         run: |
           tools/release-flatten-artifacts.sh release-parts release
           test "$(git describe --tags --exact-match)" = "$RELEASE_TAG"
@@ -236,21 +228,67 @@ jobs:
             (cd release && sha256sum -c ablac-windows-arm64.zip.sha256)
           fi
           rm release/static-suite-source.sha
-          # The bill of materials, then the signature (decision #110): SHA256SUMS lists every asset, the SBOM
-          # included, and ssh-keygen -Y sign (namespace abla-release) signs it with the project key from the
-          # Actions secret. sign-release.sh verifies the result against release-signing.pub, so a wrong secret
-          # fails here and nothing is published. setup-abla, tools/bootstrap-compiler.sh and tools/release-pin.sh
-          # verify the same way (tools/verify-release.sh). The key file is written 0600 and removed.
-          # The key signs only a run dispatched from master (the tag it releases is checked out above), as the job's first step
-          # and the environment release-signing (master-only, docs/ci-security.md) also require.
-          test "$GITHUB_REF" = refs/heads/master
-          test -n "$ABLA_RELEASE_SIGNING_KEY"
+          # The bill of materials (decision #110), which SHA256SUMS lists with every other asset.
           tools/release-sbom.sh "$RELEASE_TAG" release "$RUNNER_TEMP/ablac-${RELEASE_TAG#v}.spdx.json"
           mv "$RUNNER_TEMP/ablac-${RELEASE_TAG#v}.spdx.json" release/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-release
+          path: release/
+          if-no-files-found: error
+
+  sign:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    # The only job that holds the signing key, and it holds nothing else (contents: read, no token that writes). The key lives
+    # in the environment `release-signing` (master-only, André as the required reviewer); no other job and no older copy of this
+    # workflow names it (they name `release`, which holds no key), so re-running an old run cannot reach the key. No script of
+    # the tag's tree runs here: the job checks out master's copy (github.sha, the commit this run's release.yml is from) and
+    # signs with its tools/sign-release.sh, and only that step is given the key.
+    environment: release-signing
+    steps:
+      # First, before anything else runs: this run is master's own release.yml (a rerun of an older run, or this file from
+      # another branch, stops here), and the tag's commit is in the history of the master commit it runs from (a tag on a
+      # commit outside master would have the build jobs run its edited tools/). tools/test-workflow-security.sh holds this
+      # step's exact text.
+      - name: Refuse any workflow but master's release.yml, and a tag outside master's history
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$WORKFLOW_REF" = "AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master" || { echo "the signing key signs only for AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master, not $WORKFLOW_REF" >&2; exit 1; }
+          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "the tag '$RELEASE_TAG' is not vX.Y.Z" >&2; exit 1; }
+          tag_commit=$(gh api "repos/AndreBaltazar8/ablac/commits/tags/$RELEASE_TAG" --jq .sha) || exit 1
+          status=$(gh api "repos/AndreBaltazar8/ablac/compare/$GITHUB_SHA...$tag_commit" --jq .status) || exit 1
+          [[ $status == identical || $status == behind ]] || { echo "the tag $RELEASE_TAG ($tag_commit) is not in the history of master's $GITHUB_SHA ($status)" >&2; exit 1; }
+      - name: Refuse source_ref
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          test -z "$SOURCE_REF" || { echo "a published release is built from its tag, not from source_ref" >&2; exit 1; }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          path: signer
+          persist-credentials: false
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4
+        with:
+          name: unsigned-release
+          path: release
+      # The signature (decision #110): SHA256SUMS lists every asset, the SBOM included, and ssh-keygen -Y sign (namespace
+      # abla-release) signs it with the project key. sign-release.sh verifies the result against release-signing.pub, so a wrong
+      # secret fails here and nothing is published; setup-abla, tools/bootstrap-compiler.sh and tools/release-pin.sh verify the
+      # same way (tools/verify-release.sh). The key file is written 0600 and removed. The only step given the key.
+      - name: Sign the release with master's sign-release.sh
+        env:
+          ABLA_RELEASE_SIGNING_KEY: ${{ secrets.ABLA_RELEASE_SIGNING_KEY }}
+        run: |
+          test -n "$ABLA_RELEASE_SIGNING_KEY"
           signing_key=$(mktemp)
           trap 'rm -f "$signing_key"' EXIT
           (umask 077; printf '%s\n' "$ABLA_RELEASE_SIGNING_KEY" > "$signing_key")
-          tools/sign-release.sh release "$signing_key"
+          signer/tools/sign-release.sh release "$signing_key"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: signed-release
@@ -277,17 +315,23 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          path: signer
+          persist-credentials: false
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4
         with:
           name: signed-release
           path: release
-      # What is published is what the sign job signed: the signature against the release's key, and every file against SHA256SUMS.
+      # What is published is what the sign job signed: the signature against the release's key, and every file against SHA256SUMS,
+      # by master's verify-release.sh and key list (the tag's tree could carry others).
       - name: Verify the signed release
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           test "$(git describe --tags --exact-match)" = "$RELEASE_TAG"
-          tools/verify-release.sh --version "${RELEASE_TAG#v}" release
+          signer/tools/verify-release.sh --version "${RELEASE_TAG#v}" release
       # Build provenance (SLSA) for every asset including SHA256SUMS and its signature, from this workflow run:
       # `gh attestation verify <asset> --repo AndreBaltazar8/ablac` checks it.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

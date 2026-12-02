@@ -28,7 +28,7 @@ done
 [[ -n $dir && -n $key ]] || usage
 [[ -d $dir ]] || { echo "sign-release: $dir is not a directory" >&2; exit 2; }
 [[ -f $key ]] || { echo "sign-release: no key file $key" >&2; exit 2; }
-# The sign job removes this marker of the static suite before signing; a local directory must not keep it either
+# The prepare job removes this marker of the static suite before signing; a local directory must not keep it either
 # (it would be signed and uploaded as an asset).
 [[ ! -e $dir/static-suite-source.sha ]] || { echo "sign-release: remove $dir/static-suite-source.sha first (it is not an asset)" >&2; exit 2; }
 marker=$dir/.release-check

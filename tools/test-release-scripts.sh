@@ -613,7 +613,7 @@ printf 'native `v9.9.8` artifact\n' >"$signed_root/docs/bootstrap.md"
 ssh-keygen -q -t ed25519 -N '' -C test -f "$work/sign-key" >/dev/null
 cp "$work/sign-key.pub" "$signed_root/release-signing.pub"
 printf '9.9.9 - %s\n' "$(cat "$work/sign-key.pub")" >"$signed_root/tools/release-signing-keys"
-# The bill of materials of DIR as the sign job makes it (tools/release-sbom.sh), put into DIR.
+# The bill of materials of DIR as the prepare job makes it (tools/release-sbom.sh), put into DIR.
 sbom_into() {
     rm -f "$1/.release-check"
     "$project_root/tools/release-sbom.sh" v9.9.9 "$1" "$work/sbom.json" >/dev/null && mv "$work/sbom.json" "$1/ablac-9.9.9.spdx.json"
