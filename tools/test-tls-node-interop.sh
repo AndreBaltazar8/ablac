@@ -84,13 +84,17 @@ stop_server() {
     server_pid=
 }
 start_node_server() {   # CERT KEY SUITE GROUP [VERSION]
-    node tools/tls-diff/node-interop.mjs server "$@" > "$out/server.log" 2>&1 &
+    # The log is emptied here, not by the redirection of the background command (which happens in its own process, later): else the previous server's
+    # "listening" line could still be in it when its port is read.
+    : > "$out/server.log"
+    node tools/tls-diff/node-interop.mjs server "$@" >> "$out/server.log" 2>&1 &
     server_pid=$!
     port=$(listening "$out/server.log")
     [[ -n $port ]] || { echo "tls-node interop: the node server did not start: $(head -3 "$out/server.log")" >&2; exit 1; }
 }
 start_serve() {   # MODE CERT KEY [more]
-    "$out/serve" "$@" > "$out/serve.log" 2>&1 &
+    : > "$out/serve.log"
+    "$out/serve" "$@" >> "$out/serve.log" 2>&1 &
     server_pid=$!
     port=$(listening "$out/serve.log")
     [[ -n $port ]] || { echo "tls-node interop: our server did not start: $(head -3 "$out/serve.log")" >&2; exit 1; }
