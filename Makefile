@@ -850,6 +850,7 @@ test-serial: ablac
 	tools/test-subparser-site-key.sh $(COMPILER)
 	tools/test-subparser-named-arguments.sh $(COMPILER)
 	tools/test-subparser-raw-isolation.sh $(COMPILER)
+	tools/test-staged-after-refusal.sh $(COMPILER)
 	tools/test-stable-names.sh $(COMPILER)
 	tools/test-lambda-ordinal.sh $(COMPILER)
 	tools/test-lazy-root-frames.sh $(COMPILER)
