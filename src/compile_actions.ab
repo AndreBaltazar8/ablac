@@ -5,6 +5,10 @@
 // is global.
 
 import "eval.ab"
+import "ct_native.ab"
+import "lexer.ab"
+import "generic_types.ab"
+import "sema.ab"
 import "abla/sys/linux/fs"
 
 var bootstrapGeneratedModuleRequestCount: int = 0
@@ -20,11 +24,55 @@ fun bootstrapGeneratedModuleRequestRoot(): string =
 // What one generated module may hold. Large enough for a whole program's generated calls, which grow with its routes and its path.
 val BOOTSTRAP_GENERATED_MODULE_LIMIT = 1048576
 
+/** The refusal ("" when none) of a request whose source holds trusted or extern code (a `trusted` or `extern` token: judged by tokens, so
+ *  more than a definition is caught, never less) when any code that asked for it belongs to a dependency the root didn't name for
+ *  trusted.native: the file of the call, the file of the function being run (a root's transform may call a dependency's compile function),
+ *  the transform's own file and the files of the `#` site. The root's code and the standard library may generate it. The same error as for a
+ *  dependency's own files (module.ab, bootstrapPlanCompilePackageGrants), where the parse judges what a module's compile-time code generated. */
+fun bootstrapGeneratedSourceTrustedRefusal(
+    evaluator: BootstrapEvaluator,
+    request: BootstrapGeneratedModuleRequest
+): string {
+    if (!ctNativeGraph.active) return ""
+    var holds = false
+    for (token in bootstrapLexShared(request.source)) {
+        if (token.kind() == BOOTSTRAP_TOKEN_TRUSTED || token.kind() == BOOTSTRAP_TOKEN_EXTERN) holds = true
+    }
+    if (!holds) return ""
+    val actors: array<string> = [bootstrapBuildCallFile(evaluator), bootstrapGenericSourceFile(evaluator.sourceIdentity)]
+    if (bootstrapCompilerTransformActive) actors.append(bootstrapCompilerTransformActionFile)
+    for (tag in ctNativeSiteTagList) actors.append(tag)
+    for (actor in actors) {
+        if (actor == "" || bootstrapStandardLibraryModuleSource(actor)) continue
+        val package = ctNativePackageAt(actor)
+        if (package == "") continue
+        var named = false
+        for (each in ctNativeGraph.trustedPackages) if (each == package) named = true
+        if (named) continue
+        val manifest = ctNativeGraph.dependencyManifest
+        return if (package == "?")
+            "error[E_PACKAGE_TRUSTED_DENIED]: compile-time code of $actor asks for a generated module '${request.namespace}' with trusted or extern code, in a package copy the project at '${ctNativeGraph.dependencyRoot}' doesn't lock; lock the package, then name it in the root manifest\n"
+        else
+            "error[E_PACKAGE_TRUSTED_DENIED]: dependency '$package' generates trusted or extern code (module '${request.namespace}', asked for by $actor) without a grant; to allow it, add to the root manifest '$manifest' under [dependencyCompileCapabilities]: $package = [\"trusted.native\"]\n"
+    }
+    ""
+}
+
 // Stages one generated module. Only a compiler.transform handler runs before
 // the program is analyzed, so only there can a new module still join it.
 fun bootstrapStageGeneratedModule(
+    var evaluator: BootstrapEvaluator,
     request: BootstrapGeneratedModuleRequest
 ): bool {
+    // Trusted or extern code is generated only by code whose package may define it (TRUSTED-FINAL-CHECK): judged here, where the code
+    // that asked is known (the file of the call, the function being run, the transform's file, the `#` site's files), as the parse
+    // judges what a module's own compile-time code generated.
+    val refused = bootstrapGeneratedSourceTrustedRefusal(evaluator, request)
+    if (refused != "") {
+        evaluator.diagnostics = "${evaluator.diagnostics}$refused"
+        evaluator.errors = evaluator.errors + 1
+        return false
+    }
     var valid = bootstrapCompilerTransformActive &&
         request.namespace.size > 0 && request.namespace.size <= 256 &&
         request.source.size <= BOOTSTRAP_GENERATED_MODULE_LIMIT &&
