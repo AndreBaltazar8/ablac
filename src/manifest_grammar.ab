@@ -284,6 +284,8 @@ private fun manifestGrammarCheck(text: string, lock: bool, lossy: string): strin
     var recordKeys = ","
     var inRecord = false
     var names = ","
+    var tables = ","
+    var lockNames = ""
     var number = 0
     var begin = 0
     while (begin < text.size) {
@@ -319,8 +321,17 @@ private fun manifestGrammarCheck(text: string, lock: bool, lossy: string): strin
             var good = true
             for (b in name) if (!(manifestBareChar(b) || b == 46)) good = false
             if (!good) return "line $number: a table header must be a bare [name]"
-            if (names.contains(",$name,")) return "line $number: the table [$name] a second time"
-            names = "$names$name,"
+            // [dependencies.x] or [exports.x] adds to a table the readers read, as TOML reads it; the readers look only at the table's own header.
+            val dot = name.indexOf(".")
+            if (dot >= 0) {
+                val head = name.slice(0, dot)
+                if (head == "project" || head == "package" || head == "dependencies" || head == "exports" || head == "imports" || head == "dependencyCompileCapabilities") {
+                    return "line $number: the table [$name] is part of [$head], which is read from its own header only"
+                }
+            }
+            // (A set of its own: in `names` a header after a pair's entry would lose its leading comma, and a quoted key may hold one.)
+            if (tables.contains(",$name,")) return "line $number: the table [$name] a second time"
+            tables = "$tables$name,"
             table = name
             kind = if (name == "project" || name == "package") "identity" else if (name == "dependencies") "dependencies" else if (name == "exports") "exports" else if (name == "imports") "imports" else if (name == "dependencyCompileCapabilities") "grants" else "other"
             continue
@@ -378,6 +389,12 @@ private fun manifestGrammarCheck(text: string, lock: bool, lossy: string): strin
             if (value.kind != MANIFEST_VALUE_STRING) return "line $number: '$key' is a string"
             if (recordKeys.contains(",$key,")) return "line $number: '$key' a second time in the record"
             recordKeys = "$recordKeys$key,"
+            // One record per package: the readers take a name's first record, and installing goes through them all into one copy.
+            if (key == "name") {
+                val packageName = trimmed.slice(after + 1, value.end - 1)
+                if (lockNames.contains("\x01$packageName\x01")) return "line $number: the package '$packageName' a second time"
+                lockNames = "$lockNames\x01$packageName\x01"
+            }
             continue
         }
         if (!quotedKey && manifestKnownKey(key) && kind != "root" && kind != "identity") return "line $number: '$key' is a key the readers look for at the top of the file, [project] or [package]; it is not read from [$table]"

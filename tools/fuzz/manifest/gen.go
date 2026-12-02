@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 )
 
@@ -230,7 +231,7 @@ func (g *gen) rootItems() []string {
 }
 
 func (g *gen) decoyTable() string {
-	name := g.pick([]string{"package", "metadata", "decoy", "extra", "tool.abla", "x"})
+	name := g.pick([]string{"package", "metadata", "decoy", "extra", "tool.abla", "x", "dependencies.alpha", "exports.x", "project.meta", "dependencyCompileCapabilities.beta"})
 	g.tag("key-in-other-table")
 	var lines []string
 	lines = append(lines, "["+name+"]")
@@ -366,6 +367,20 @@ func (g *gen) manifest() string {
 	for n := g.r.Intn(3); n > 0; n-- {
 		tables = append(tables, g.decoyTable())
 	}
+	if g.chance(10) {
+		// One of the tables the readers read a second time, with other entries (TOML refuses the file).
+		g.tag("repeated-table")
+		switch g.r.Intn(4) {
+		case 0:
+			tables = append(tables, g.dependenciesTable(), g.dependenciesTable())
+		case 1:
+			tables = append(tables, g.pairTable("exports", true), g.pairTable("exports", true))
+		case 2:
+			tables = append(tables, g.pairTable("imports", true), g.grantsTable(), g.grantsTable())
+		default:
+			tables = append(tables, "[project]"+g.nl+g.assign("name", g.str(g.pick(values))), "[project]"+g.nl+g.assign("entry", g.str(g.pick(values))))
+		}
+	}
 	g.r.Shuffle(len(tables), func(i, j int) { tables[i], tables[j] = tables[j], tables[i] })
 	if g.chance(8) && len(tables) > 0 {
 		g.tag("root-key-after-table")
@@ -412,7 +427,29 @@ func (g *gen) lock() string {
 		g.tag("lock-crlf")
 	}
 	fields := []string{"name", "provider", "identity", "source", "selector-kind", "selector", "revision", "digest", "entry"}
-	pick := func(f string) string { return g.pick(lockPools[f]) }
+	// Each record names another package, but now and then one a record before it named (the grammar refuses that lock).
+	var used []string
+	pick := func(f string) string {
+		if f != "name" {
+			return g.pick(lockPools[f])
+		}
+		if len(used) > 0 && g.chance(10) {
+			g.tag("lock-duplicate-name")
+			return g.pick(used)
+		}
+		var fresh []string
+		for _, name := range lockPools[f] {
+			if !slices.Contains(used, name) {
+				fresh = append(fresh, name)
+			}
+		}
+		if len(fresh) == 0 {
+			return g.pick(lockPools[f])
+		}
+		name := g.pick(fresh)
+		used = append(used, name)
+		return name
+	}
 	var parts []string
 	parts = append(parts, "# lock")
 	for n := 1 + g.r.Intn(3); n > 0; n-- {
@@ -548,10 +585,18 @@ func (g *gen) plainLock() string {
 	g.nl = "\n"
 	fields := []string{"name", "provider", "identity", "source", "selector-kind", "selector", "revision", "digest", "entry"}
 	lines := []string{"version = 2"}
-	for n := 1 + g.r.Intn(3); n > 0; n-- {
+	// A plain lock names each package once, as `package update` writes it.
+	names := slices.Clone(lockPools["name"])
+	g.r.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] })
+	count := 1 + g.r.Intn(3)
+	for n := 0; n < count; n++ {
 		lines = append(lines, "", "[[package]]"+g.cmt())
 		for _, f := range fields {
-			lines = append(lines, f+" = "+g.enc(g.pick(lockPools[f]))+g.cmt())
+			value := g.pick(lockPools[f])
+			if f == "name" {
+				value = names[n]
+			}
+			lines = append(lines, f+" = "+g.enc(value)+g.cmt())
 		}
 	}
 	return strings.Join(lines, g.nl) + g.nl
