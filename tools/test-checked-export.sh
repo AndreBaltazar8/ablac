@@ -42,3 +42,21 @@ clang "$cases/lazy-caller.c" -L"$output_directory" -llazychecked \
 ABLA_MAX_MEMORY_MB=256 ABLA_MAX_SECONDS=30 \
     "$project_root/tools/run-limited.sh" "$output_directory/lazy-caller"
 echo "lazy checked export: a contained panic in a body run with the region left"
+
+# `by lazy` values read first by threads the library did not start: a body runs once between them, and a body whose panic was
+# contained leaves its value failed for the readers that waited for it and for those after them (tests/cases/lazy/host-threads).
+host_cases=$project_root/tests/cases/lazy/host-threads
+host_library=$output_directory/liblazyhost.so
+if [[ $(uname -s) == Darwin ]]; then host_library=$output_directory/liblazyhost.dylib; fi
+"$compiler" build "$host_cases/library.ab" --emit shared-library -o "$host_library"
+clang "$host_cases/caller.c" -L"$output_directory" -llazyhost \
+    -Wl,-rpath,"$output_directory" -lpthread -o "$output_directory/lazy-host"
+for stress in 0 1; do
+    set +e
+    ABLA_GC_STRESS=$stress ABLA_MAX_MEMORY_MB=1024 ABLA_MAX_SECONDS=90 \
+        "$project_root/tools/run-limited.sh" "$output_directory/lazy-host"
+    status=$?
+    set -e
+    [[ $status -eq 42 ]] || { echo "lazy host threads (ABLA_GC_STRESS=$stress): exited with $status" >&2; exit 1; }
+done
+echo "lazy host threads: a body runs once between first readers on host threads, and a contained panic leaves the value failed"
