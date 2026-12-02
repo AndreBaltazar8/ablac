@@ -23,7 +23,7 @@
 //     the passes soon after the activity, the activity must not change; output can still move in the same millisecond.) Most other checks need one, for example for the first try and the
 //     idle timeout; total needs one for each of its 300 bytes, and fills and turns can need several. In victim it must be the pass that is checked. In resume, the pass with the socket empty, and one of the two after it, must not change the waiting output, and the other can only change it if it still takes exactly one piece of 65536 bytes. Output that moved
 //     before such a pass can change it too. In the pass that resume makes with `readWatching` false, the server must not turn it on again, as it does where all output is sent;
-//   - a machine that isn't very slow: there are limits of 2 to 90 seconds, or of some number of passes. A pass that takes very long can also let the idle timeout (30 s) end an exchange
+//   - a machine that isn't very slow: there are limits of 2 to 240 seconds, or of some number of passes. A pass that takes very long can also let the idle timeout (30 s) end an exchange
 //     that is being checked, or in budget the other connection. A case can also stop at what is missing then. A broken rule can also cause a failure that says "not checked",
 //     whatever else it names: it says only that something isn't proved. It never says that no rule is broken, and is never a pass. (Some broken rules are reported first, not all.)
 // Not checked here:
@@ -383,17 +383,17 @@ fun untried(var server: HttpsEventServer, client: TcpConnection, var sender: Sen
     still == 5 && server.topUpHeld == held
 }
 
-// Starts an echo and goes on until 200 passes in a row in which the client sent nothing, the bytes held didn't change, and the exchange was paused with write interest. No try is made. False when it doesn't get there.
+// Starts an echo and goes on until 200 passes in a row in which the client sent nothing, the bytes held didn't change, and the exchange was paused with write interest. No try is made. False when it doesn't get there in 10 seconds
+// (a count of passes would end sooner on a loaded machine, whose kernel delivers bytes late, and the passes are fast).
 fun stuck(var server: HttpsEventServer, client: TcpConnection, var sender: Sender): bool {
     var quiet = 0
-    var passes = 0
-    while (quiet < 200 && passes < 200000) {
+    val limit = linuxMonotonicMilliseconds() + 10000
+    while (quiet < 200 && linuxMonotonicMilliseconds() < limit) {
         val before = server.heldRequestBytes()
         val moved = push(client, sender)
         passEarly(server)
         val still = !moved && server.heldRequestBytes() == before && server.exchanges.size == 1 && server.exchanges[0].paused && server.writeWatching[0]
         quiet = if (still) quiet + 1 else 0
-        passes = passes + 1
     }
     quiet == 200 && sender.made < sender.total
 }
@@ -801,8 +801,13 @@ fun order(): void {
     var body = Body("", false, -1, 0, false, false, false, false)
     var atEnd = false
     var stops = 0
-    val deadline = linuxMonotonicMilliseconds() + 90000
-    while (stops < 20 && linuxMonotonicMilliseconds() < deadline && stuck(server, client, sender)) {
+    val deadline = linuxMonotonicMilliseconds() + 240000
+    while (stops < 20 && linuxMonotonicMilliseconds() < deadline) {
+        if (!stuck(server, client, sender)) {
+            // Not quiet in time, or all of the echo is sent: with the echo not all sent, go on until the time of the case is over (on a loaded machine the stops come later).
+            if (sender.made >= sender.total) break
+            continue
+        }
         if (server.topUpHeld != 0) {
             fail("order: after $stops stops that had queued bytes, the total of the queues is ${server.topUpHeld} bytes before the pass with a try, not 0 (slot 0's queue holds ${server.topUps[0].size})")
             return
