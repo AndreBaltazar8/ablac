@@ -7502,6 +7502,25 @@ fun bootstrapRegionBodyCallsUnsafe(
 
 // A body with no escaping function-valued parameter cannot call one. Check
 // its signature once rather than walking every expression to discover that.
+/** Whether a parameter of `type` is, or is an array or map of, a function that may keep what it is given (not noescape). */
+fun bootstrapRegionHoldsFunctions(type: string): bool {
+    var held = type
+    if (bootstrapIsArrayType(type)) held = bootstrapNormalizeType(bootstrapArrayElementType(type))
+    else if (bootstrapIsMapType(type)) held = bootstrapNormalizeType(bootstrapMapValueType(type))
+    bootstrapIsFunctionType(held) && !bootstrapIsNoEscapeFunctionType(held)
+}
+
+/** Whether every argument of the call `expression` (from the `first` child on) is a number or boolean literal: nothing a region made
+ *  can reach a function through them. */
+fun bootstrapRegionArgumentsAreLiterals(expression: BootstrapExpression, first: int): bool {
+    var each = first
+    while (each < expression.children.size) {
+        if (!bootstrapRegionScalarLiteral(expression.children[each])) return false
+        each = each + 1
+    }
+    true
+}
+
 fun bootstrapRegionExpressionCallsFunctionParameter(
     expression: BootstrapExpression,
     parameters: array<string>,
@@ -7510,7 +7529,7 @@ fun bootstrapRegionExpressionCallsFunctionParameter(
     var parameter = 0
     while (parameter < parameters.size && parameter < parameterTypes.size) {
         val type = bootstrapNormalizeType(parameterTypes[parameter])
-        if (bootstrapIsFunctionType(type) && !bootstrapIsNoEscapeFunctionType(type)) {
+        if (bootstrapRegionHoldsFunctions(type)) {
             return bootstrapRegionExpressionCallsFunctionParameterIn(
                 expression, parameters, parameterTypes
             )
@@ -7537,6 +7556,13 @@ fun bootstrapRegionExpressionCallsFunctionParameterIn(
             ) && !bootstrapIsNoEscapeFunctionType(
                 bootstrapNormalizeType(parameterTypes[parameter])
             )) unsafe = true
+    }
+    // A function taken from an element of a parameter that holds functions (`fs[0](w)`) is called as a function parameter is.
+    if (expression.kind == "call.value" && expression.children.size > 0 &&
+        (expression.children[0].kind == "index" || expression.children[0].kind == "identifier")) {
+        val parameter = bootstrapRegionParameterIndex(parameters, bootstrapPlaceRootName(expression.children[0]))
+        if (parameter >= 0 && parameter < parameterTypes.size &&
+            bootstrapRegionHoldsFunctions(bootstrapNormalizeType(parameterTypes[parameter]))) unsafe = true
     }
     var child = 0
     while (!unsafe && child < expression.children.size) {
@@ -7905,6 +7931,14 @@ fun bootstrapRegionModuleValueKeepsElements(type: string): bool {
 // The locals of the body being summarized that hold what a module value leads to (`val a = g`, `for (s in sks)`, a local picked
 // from module values by a condition), with the class of each ("unknown" when not known): a call through one is a call through
 // the module value.
+// Whether the body being looked at is the standard library's (set around the module-store walk): what it stores is promoted, and
+// the function values its runtime holds in globals are its own hooks, so a call of one is no call of an unknown function.
+var bootstrapRegionBodyIsLibrary: bool = false
+/** Notes whether the body of `declaration` is the standard library's (bootstrapRegionBodyIsLibrary); true. */
+fun bootstrapRegionSetLibraryBody(declaration: BootstrapDeclaration): bool {
+    bootstrapRegionBodyIsLibrary = bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))
+    true
+}
 var bootstrapRegionModuleAliasNames: array<string> = []
 var bootstrapRegionModuleAliasTypes: array<string> = []
 
@@ -7945,6 +7979,7 @@ fun bootstrapRegionModuleAliasOf(
     shadowed: array<string>,
     summary: BootstrapRegionCallSummary
 ): string {
+    if (bootstrapRegionBodyIsLibrary) return ""
     if (init.kind == "identifier" || init.kind == "member" || init.kind == "index") {
         return bootstrapRegionModulePlaceType(init, values, shadowed, summary)
     }
@@ -8004,11 +8039,13 @@ fun bootstrapRegionExpressionStoresModuleValue(
         }
     }
     // A function value held in a module value may be any function: calling it may keep anything.
-    if (expression.kind == "call") {
+    // (Called with no argument, or numbers and booleans, it is given nothing a region made.)
+    if (expression.kind == "call" && !bootstrapRegionBodyIsLibrary && !bootstrapRegionArgumentsAreLiterals(expression, 0)) {
         val held = bootstrapRegionModuleValueType(expression.text, values, shadowed)
         if (held == "unknown" || bootstrapIsFunctionType(held)) stores = true
     }
-    if (expression.kind == "call.value" && expression.children.size > 0) {
+    if (expression.kind == "call.value" && expression.children.size > 0 && !bootstrapRegionBodyIsLibrary &&
+        !bootstrapRegionArgumentsAreLiterals(expression, 1)) {
         val held = bootstrapRegionModulePlaceType(expression.children[0], values, shadowed, summary)
         if (held == "unknown" || bootstrapIsFunctionType(held)) stores = true
     }
@@ -8024,7 +8061,9 @@ fun bootstrapRegionExpressionStoresModuleValue(
          expression.kind == "index.assign" ||
          expression.kind == "member.call") &&
         expression.children.size > 0) {
-        val type = bootstrapRegionModulePlaceType(expression.children[0], values, shadowed, summary)
+        // (The standard library's own bodies are judged by the root's type alone: what they store is promoted.)
+        val type = if (bootstrapRegionBodyIsLibrary) bootstrapRegionModuleValueType(bootstrapPlaceRootName(expression.children[0]), values, shadowed)
+            else bootstrapRegionModulePlaceType(expression.children[0], values, shadowed, summary)
         if (type != "") {
             if (expression.kind == "member.assign" &&
                 (type == "unknown" ||
@@ -8040,14 +8079,16 @@ fun bootstrapRegionExpressionStoresModuleValue(
                     bootstrapRegionModuleValueKeepsElements(type)) stores = true
                 methodCalls[0] = methodCalls[0] + 1
                 // A function a field of the place holds may be any function.
-                if (bootstrapIsFunctionType(bootstrapNormalizeType(summary.fieldTypes.get("$type.${expression.text}") ?? ""))) stores = true
+                if (!bootstrapRegionBodyIsLibrary &&
+                    bootstrapIsFunctionType(bootstrapNormalizeType(summary.fieldTypes.get("$type.${expression.text}") ?? ""))) stores = true
                 // A module value declared without its type (`val g = Keeper(..)`) is of a class not known here: any method of
                 // that name that retains its receiver counts.
                 // (A place of an interface, function or unknown type may be an object of any class that conforms.)
                 if (bootstrapRegionReceiverCallIsRetaining(
                     summary, type, expression.text
                 ) ||
-                    (bootstrapRegionTypeIsOpaque(type, summary) && bootstrapRegionAnyReceiverRetains(summary, expression.text))) stores = true
+                    (!bootstrapRegionBodyIsLibrary && bootstrapRegionTypeIsOpaque(type, summary) &&
+                        bootstrapRegionAnyReceiverRetains(summary, expression.text))) stores = true
             }
         }
     }
@@ -8079,7 +8120,7 @@ fun bootstrapRegionExpressionStoresModuleValue(
             bodyAliasMark = bootstrapRegionModuleAliasNames.size
             var element = ""
             val source = expression.children[0]
-            if (source.kind == "identifier" || source.kind == "member" || source.kind == "index") {
+            if (!bootstrapRegionBodyIsLibrary && (source.kind == "identifier" || source.kind == "member" || source.kind == "index")) {
                 val base = bootstrapRegionModulePlaceType(source, values, shadowed, summary)
                 if (base != "") element = if (bootstrapIsArrayType(base)) bootstrapRegionPlainType(bootstrapArrayElementType(base)) else "unknown"
             }
@@ -8212,12 +8253,14 @@ fun bootstrapBuildRegionCallSummary(
         val declaration = declarations[declarationIndex]
         val bodyName = bootstrapRegionBodyName(declaration)
         if (declaration.kind == "fun" || declaration.kind == "compile.fun") {
+            bootstrapRegionSetLibraryBody(declaration)
             bootstrapRegionCheckModuleStores(
                 bodyName, declaration.expression, moduleValues,
                 bootstrapNamesWith(declaration.parameters, []),
                 summary, moduleRecheck
             )
         }
+        bootstrapRegionSetLibraryBody(declaration)
         for (method in declaration.methods) {
             bootstrapRegionCheckModuleStores(
                 "${declaration.name}.${method.name}", method.expression,
@@ -8254,7 +8297,7 @@ fun bootstrapBuildRegionCallSummary(
                 if ((declaration.kind == "fun" ||
                      declaration.kind == "compile.fun") &&
                     !bootstrapRegionCallIsUnsafe(summary, bodyName) &&
-                    moduleRecheck.contains(bodyName) &&
+                    moduleRecheck.contains(bodyName) && bootstrapRegionSetLibraryBody(declaration) &&
                     bootstrapRegionExpressionStoresModuleValue(
                         declaration.expression,
                         moduleValues,
@@ -8343,7 +8386,7 @@ fun bootstrapBuildRegionCallSummary(
                         declaration.name,
                         summary,
                         bindings
-                    ) || (moduleRecheck.contains(name) &&
+                    ) || (moduleRecheck.contains(name) && bootstrapRegionSetLibraryBody(declaration) &&
                         bootstrapRegionExpressionStoresModuleValue(
                             method.expression,
                             moduleValues,
