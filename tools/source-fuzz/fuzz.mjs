@@ -1,0 +1,90 @@
+// Hostile source for the compiler (the playground compiles whatever people type): repository .ab files, mutated (token swaps,
+// deletions, truncation, deep nesting, huge literals, long identifiers, bad bytes), fed to `--emit-llvm` under a time and address-space
+// limit. A finding is a crash (a signal), a hang (the time limit), a memory refusal that is not a diagnostic, a failed compile with no
+// error line, or an error line with no source position. Usage:
+//   node tools/source-fuzz/fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS] [GIGABYTES]
+// Each finding's source is kept in OUTDIR/<kind>-<n>.ab with the seed and the mutation in OUTDIR/findings.txt; `node ... COMPILER SEED 1 OUTDIR`
+// repeats one run: mutant N of seed S is made from the stream of S and N alone.
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+const [compiler, seedText, countText, outDir, secondsText = "30", gigabytesText = "8"] = process.argv.slice(2);
+if (!compiler || !seedText || !countText || !outDir) { console.error("usage: fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS] [GIGABYTES]"); process.exit(2); }
+const seed = Number(seedText), count = Number(countText), seconds = Number(secondsText), gigabytes = Number(gigabytesText);
+fs.mkdirSync(outDir, { recursive: true });
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+
+// mulberry32: the whole stream is a function of (seed, index).
+function stream(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+const sources = [];
+(function walk(dir) { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith(".ab")) { const s = fs.statSync(p).size; if (s > 0 && s < 20000) sources.push(p); } } })(path.join(root, "tests/cases"));
+sources.sort();
+
+const tokenRe = /[A-Za-z_][A-Za-z0-9_]*|[0-9][0-9_.xXa-fA-F]*|"(?:[^"\\\n]|\\.)*"|\s+|[^\sA-Za-z0-9_"]/g;
+const pool = ["(", ")", "[", "]", "{", "}", "<", ">", ",", ".", ":", ";", "=", "==", "=>", "->", "?", "!", "&&", "||", "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "\"", "'", "`", "$", "${", "@", "#", "fun", "val", "var", "class", "if", "else", "while", "for", "in", "return", "import", "private", "trusted", "by", "lazy", "atomic", "match", "when", "null", "true", "false", "this", "is", "as", "\\", "\n", "/*", "*/", "//", "0", "-1", "9223372036854775807", "9223372036854775808", "1e999", "0x", "\"\"\"", "ä", "\u0000"];
+const mutate = (rand, text, label) => {
+  const pick = (n) => Math.floor(rand() * n);
+  const tokens = text.match(tokenRe) ?? [text];
+  const n = Math.max(1, 1 + pick(3));
+  let t = tokens.slice();
+  for (let k = 0; k < n; k++) {
+    const kind = pick(18); const at = pick(Math.max(1, t.length));
+    switch (kind) {
+      case 0: t.splice(at, 1 + pick(3)); label.push("delete-token"); break;
+      case 1: { const j = pick(t.length); [t[at], t[j]] = [t[j], t[at]]; label.push("swap-tokens"); break; }
+      case 2: t.splice(at, 0, t[pick(t.length)] ?? ""); label.push("duplicate-token"); break;
+      case 3: t[at] = pool[pick(pool.length)]; label.push("replace-with-pool"); break;
+      case 4: t.splice(at, 0, pool[pick(pool.length)]); label.push("insert-pool"); break;
+      case 5: { const o = ["(", "[", "{", "<", "-", "!", "if (1) ", "{ "][pick(8)]; t.splice(at, 0, o.repeat(100 + pick(30000))); label.push("deep-open"); break; }
+      case 6: { const depth = 100 + pick(5000); t.splice(at, 0, "a + (".repeat(depth) + "1" + ")".repeat(depth)); label.push("deep-expression"); break; }
+      case 7: t.splice(at, 0, "9".repeat(10 + pick(200000))); label.push("huge-number"); break;
+      case 8: t.splice(at, 0, "\"" + "x".repeat(pick(2000000)) + "\""); label.push("huge-string"); break;
+      case 9: t.splice(at, 0, "[" + "1, ".repeat(pick(200000)) + "1]"); label.push("huge-array"); break;
+      case 10: t.splice(at, 0, "q".repeat(1 + pick(300000))); label.push("long-identifier"); break;
+      case 11: t.splice(at, 0, ["\u0000", "�", "é", "😀", "\r\n", " ", "﻿", "\x7f", "\x1b"][pick(9)]); label.push("odd-char"); break;
+      case 12: t = t.slice(0, at); label.push("truncate"); break;
+      case 13: t.splice(at, 0, "\"${".repeat(1 + pick(2000))); label.push("string-interpolation-nest"); break;
+      case 14: t.splice(at, 0, "fun f(x: int): int = ".repeat(1 + pick(3000))); label.push("repeat-declaration"); break;
+      case 15: t.splice(at, 0, "{ x -> ".repeat(100 + pick(5000))); label.push("lambda-nest"); break;
+      case 16: t.splice(at, 0, "<".repeat(50 + pick(5000))); label.push("generic-open"); break;
+      case 17: { const i = pick(t.length), j = Math.min(t.length, i + 1 + pick(200)); t.splice(at, 0, ...t.slice(i, j)); label.push("duplicate-range"); break; }
+    }
+  }
+  return t.join("");
+};
+
+const limit = (command, args) => ["prlimit", [`--as=${gigabytes * 1073741824}`, "--", command, ...args]];
+const findings = []; const seen = new Set(); const tally = { runs: 0, ok: 0, refused: 0 };
+const noteFinding = (kind, key, detail, file, source, labels, index) => {
+  tally[kind] = (tally[kind] ?? 0) + 1; if (seen.has(kind + ":" + key)) return; seen.add(kind + ":" + key);
+  const n = findings.length; const out = path.join(outDir, `${kind}-${n}.ab`); fs.writeFileSync(out, source, "latin1");
+  const line = `${kind} seed ${seed} index ${index} file ${path.relative(root, file)} mutations ${labels.join(",")} size ${source.length}: ${detail}\n  kept ${out}`;
+  findings.push(line); fs.appendFileSync(path.join(outDir, "findings.txt"), line + "\n");
+};
+for (let index = 0; index < count; index++) {
+  const rand = stream((seed * 1000003 + index) | 0);
+  const file = sources[Math.floor(rand() * sources.length)];
+  const labels = []; const source = mutate(rand, fs.readFileSync(file, "utf8"), labels);
+  const work = path.join(outDir, "work.ab"); fs.writeFileSync(work, source);
+  const [cmd, args] = limit(compiler, ["--emit-llvm", work]);
+  const r = spawnSync(cmd, args, { timeout: seconds * 1000, killSignal: "SIGKILL", stdio: ["ignore", "ignore", "pipe"], maxBuffer: 1 << 28, env: { ...process.env, ABLA_DEBUG: "0" } });
+  tally.runs++;
+  const stderr = (r.stderr ?? Buffer.alloc(0)).toString("latin1");
+  if (r.error && r.error.code === "ETIMEDOUT") { noteFinding("hang", labels.join(","), `no answer in ${seconds} s`, file, source, labels, index); continue; }
+  if (r.signal) { noteFinding("crash", `${r.signal}:${labels.join(",")}`, `signal ${r.signal}; ${stderr.split("\n").slice(-3).join(" | ").slice(0, 200)}`, file, source, labels, index); continue; }
+  if (r.status === 0) { tally.ok++; continue; }
+  tally.refused++;
+  const lines = stderr.split("\n"); const errors = []; for (let i = 0; i < lines.length; i++) if (/^error\[/.test(lines[i])) errors.push(i);
+  if (errors.length === 0) { noteFinding("silent", `${r.status}`, `exit ${r.status} with no error line: ${lines.filter(Boolean).slice(0, 2).join(" | ").slice(0, 200)}`, file, source, labels, index); continue; }
+  for (const i of errors) {
+    const near = lines.slice(i + 1, i + 4).join("\n");
+    if (!/^\s*--> |^source\[/m.test(near)) { const code = /^error\[(\w+)\]/.exec(lines[i])[1]; noteFinding("nopos", code, `${lines[i].slice(0, 160)}`, file, source, labels, index); }
+  }
+  // An error of the back end for source the front end accepted, or the runtime giving up: the front end should have said it, with a position.
+  const inner = /internal compiler|stack overflow|Segmentation|out of memory|unreachable|error\[(E_IR_[A-Z_]*|E_LLVM_[A-Z_]*)\]/i.exec(stderr);
+  if (inner) noteFinding("internal", inner[0].slice(0, 60), stderr.split("\n").filter((l) => /^error\[(E_IR_|E_LLVM_)|internal compiler|stack overflow|out of memory|unreachable/i.test(l)).slice(0, 2).join(" | ").slice(0, 220), file, source, labels, index);
+}
+console.log(JSON.stringify(tally)); for (const f of findings) console.log(f);
+process.exit(findings.length ? 1 : 0);
