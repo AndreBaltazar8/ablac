@@ -848,7 +848,8 @@ state-mutating exports concurrently must provide synchronization, except that
 `atomic` blocks, `retry` and `orElse` work between host threads as between
 threads of the library's own: from the first export call on, transactions are
 logged and isolated, and a `retry` waits for what another thread changes
-(`tests/cases/stm/host-threads`). A foreign
+(`tests/cases/stm/host-threads`); a `retry` that no thread can wake therefore waits
+for ever instead of panicking, so a host with one thread that calls such an export hangs. A foreign
 string lowers to `(pointer, u64)`;
 the adapter validates it and copies its exact bytes into tracked Abla-owned
 storage before invoking user code. Empty input permits a null pointer. A
