@@ -20,6 +20,8 @@ parens() { printf 'fun g: int = '; rep '(' "$1"; printf 1; rep ')' "$1"; echo; }
 blocks() { printf 'fun h: int {\n'; rep 'if (true) {\n' "$1"; printf '1\n'; rep '}\n' "$1"; printf '0\n}\n'; }
 # The shape of tools/test-nested-block-types.sh: each block a local and an `if` whose branch is the next block, `else aN` after it.
 nested() { printf 'fun %s(x: int): int {\n' "$1"; local l; for ((l = 0; l < $2; l++)); do printf 'val a%s = x + %s\nif (a%s > %s) {\n' "$l" "$l" "$l" "$l"; done; printf 'x\n'; for ((l = $2 - 1; l >= 0; l--)); do printf '} else a%s\n' "$l"; done; printf '}\n'; }
+# A chain of N prefix operators (`- - - 1`; it once took over a minute at 17000, each one a level of the lowering).
+prefixes() { printf 'fun p: int = '; rep ' -' "$1"; echo ' 1'; }
 # A chain of N calls on one value, and a string interpolation nested N deep (each level once made the lexer scan the rest of the source again).
 calls() { printf 'class C() { fun a(): C = this }\nfun k: int {\n    val c = C()\n    c'; rep '.a()' "$1"; printf '\n    return 0\n}\n'; }
 interpolations() { printf 'fun s: int {\n    val v = '; rep '"${' "$1"; printf 1; rep '}"' "$1"; printf '\n    return v.size\n}\n'; }
@@ -39,7 +41,7 @@ refused() { # refused NAME: the build says E_PARSE_NESTING, without crashing
 }
 
 # What real code nests, all in one file: 900 parentheses, 800 nested blocks of the shape test-nested-block-types builds, a 2000-link else-if chain, a chain of 1000 calls and 300 nested interpolations, analyzed with no nesting error in one session.
-{ parens 900; nested under 800; chain 2000; calls 1000; interpolations 300; echo 'fun main: int = 0'; } | project under
+{ parens 900; nested under 800; chain 2000; calls 1000; interpolations 300; prefixes 900; echo 'fun main: int = 0'; } | project under
 service under || fail "under: the analysis service did not answer"
 if grep 'E_PARSE_NESTING\|NESTING' "$t/under/service.json" > /dev/null; then fail "under: depths below the limits were refused"; fi
 # Just over each limit (2400 levels, each expression and each block one; 2500 links), one file per construct, and the extreme that used to overflow the stack.
@@ -50,6 +52,8 @@ if grep 'E_PARSE_NESTING\|NESTING' "$t/under/service.json" > /dev/null; then fai
 { interpolations 1300; echo 'fun main: int = 0'; } | project over-interpolations
 { interpolations 60000; echo 'fun main: int = 0'; } | project extreme-interpolations
 { calls 60000; echo 'fun main: int = 0'; } | project extreme-calls
+{ prefixes 2600; echo 'fun main: int = 0'; } | project over-prefixes
+{ prefixes 60000; echo 'fun main: int = 0'; } | project extreme-prefixes
 { parens 100000; echo 'fun main: int = 0'; } | project extreme
 refused over-parens
 refused over-blocks
@@ -59,6 +63,8 @@ refused over-calls
 refused over-interpolations
 refused extreme-interpolations
 refused extreme-calls
+refused over-prefixes
+refused extreme-prefixes
 service extreme || fail "extreme: the analysis service did not answer"
 
 [ "$failures" = 0 ] || { printf 'parser nesting: %d failure(s)\n' "$failures" >&2; exit 1; }
