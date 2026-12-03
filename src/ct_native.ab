@@ -855,12 +855,19 @@ trusted fun ctNativeEvaluateIntrinsic(
     } else if (name == "ablaHostValueArgumentsIndirect") {
         result = bootstrapEvalBoolean(ablaHostValueArgumentsIndirect())
     } else if (name == "nativeStaticAllocate") {
-        // A program's zeroed static storage; under `#` it lasts for the
-        // compilation (an evaluation that runs again gets storage of its own).
-        val capacity = ctNativeArgument(evaluator, expression, 0)
-        val rounded = (if (capacity > 0) capacity else 1) + 7
-        val storage = __ablaRuntimeAllocateLayout(rounded / 8 * 8, 10)
-        ablaUnsafeSetMemory(nativePointerFromAddress(storage), 0, rounded / 8 * 8)
+        // A program's zeroed static storage: one per call site (a constant size, as the language says), made at the site's first
+        // evaluation and lasting for the compilation. A function that returns one (`fun cells(): int = nativeStaticAllocate(32)`)
+        // gives its callers the same storage each time; a new one for every evaluation gave a lock taken through it back as free.
+        val site = "$name:${evaluator.sourceIdentity}:${expression.begin}"
+        val known = ctNativeThreadLocals.get(site)
+        var storage = if (known != null) known else 0
+        if (storage == 0) {
+            val capacity = ctNativeArgument(evaluator, expression, 0)
+            val rounded = (if (capacity > 0) capacity else 1) + 7
+            storage = __ablaRuntimeAllocateLayout(rounded / 8 * 8, 10)
+            ablaUnsafeSetMemory(nativePointerFromAddress(storage), 0, rounded / 8 * 8)
+            ctNativeThreadLocals.set(site, storage)
+        }
         result = bootstrapEvalInteger(storage)
     } else if (name == "nativeThreadLocalBytes" || name == "nativeStaticBytes" ||
                name == "nativeStaticMutableBytes") {
