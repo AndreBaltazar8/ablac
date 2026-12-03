@@ -321,7 +321,8 @@ next explicit update. Commit `abla.lock`: a build installs what it locks.
 locked package under `.abla/packages/<package>` at its locked revision when it
 isn't there (fetched into the cache if needed, never re-resolved), so a fresh
 checkout builds what its lock says. `ablac package install [--project .]
-[--offline]` does the same on its own, for CI.
+[--offline]` does the same on its own, for CI; `build`, `run` and `--emit-llvm` take
+`--offline` as well, and then never fetch: a locked package missing from the cache is `E_PACKAGE_OFFLINE_MISS`.
 
 Resolved content uses `$ABLA_PACKAGE_CACHE` when set, then
 `$XDG_CACHE_HOME/abla`, then `$HOME/.cache/abla`. Git fetches are shallow and

@@ -63,4 +63,22 @@ if ABLA_PACKAGE_CACHE=$test_root/cache-3 "$compiler" package install --project "
     fail 'an offline install with an empty cache succeeded' "$test_root/offline.log"
 fi
 grep -q 'E_PACKAGE_OFFLINE_MISS' "$test_root/offline.log" || fail 'the offline refusal is not E_PACKAGE_OFFLINE_MISS' "$test_root/offline.log"
-echo "package install: a single-file build and package install take the locked revision with the head moved on, leave abla.lock alone, and offline refuses an empty cache"
+
+# `--emit-llvm --offline` too: an empty cache is refused by name, with nothing fetched into it; the cache the build
+# filled installs the locked revision, offline, in either order of the flag and the file.
+rm -rf "$app/.abla"
+if (cd "$app" && ABLA_PACKAGE_CACHE=$test_root/cache-4 "$compiler" --emit-llvm main.ab --offline) > /dev/null 2> "$test_root/emit-offline.log"; then
+    fail '--emit-llvm --offline with an empty cache succeeded' "$test_root/emit-offline.log"
+fi
+grep -q 'E_PACKAGE_OFFLINE_MISS' "$test_root/emit-offline.log" ||
+    fail 'the --emit-llvm --offline refusal is not E_PACKAGE_OFFLINE_MISS' "$test_root/emit-offline.log"
+[ -z "$(ls -A "$test_root/cache-4" 2>/dev/null)" ] || fail '--emit-llvm --offline filled the cache'
+for order in 'main.ab --offline' '--offline main.ab'; do
+    rm -rf "$app/.abla"
+    # shellcheck disable=SC2086
+    (cd "$app" && ABLA_PACKAGE_CACHE=$test_root/cache-1 "$compiler" --emit-llvm $order) > "$test_root/emit.ll" 2> "$test_root/emit.log" ||
+        fail "--emit-llvm $order with the cache filled failed" "$test_root/emit.log"
+    grep -q 'define' "$test_root/emit.ll" || fail "--emit-llvm $order printed no IR" "$test_root/emit.log"
+    [ "$(cat "$app/.abla/packages/dep/revision")" = "$locked" ] || fail "--emit-llvm $order installed another revision"
+done
+echo "package install: a single-file build and package install take the locked revision with the head moved on, leave abla.lock alone, and offline (install and --emit-llvm) refuses an empty cache"
