@@ -253,6 +253,7 @@ test-serial: ablac
 	tools/test-wasm-imports.sh $(COMPILER)
 	tools/test-wasm-float-remainder.sh $(COMPILER)
 	tools/test-path-under.sh $(COMPILER)
+	tools/test-interpolation-unclosed.sh $(COMPILER)
 	tools/test-wasm-host.sh $(COMPILER)
 	tools/test-wasm-random.sh $(COMPILER)
 	tools/test-wasm-wasi.sh $(COMPILER)
