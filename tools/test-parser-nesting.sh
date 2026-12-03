@@ -87,6 +87,14 @@ service extreme || fail "extreme: the analysis service did not answer"
 { nulls 1000; echo 'fun main: int = nd(1)'; } | project null-chain
 status=0; (cd "$t/null-chain" && timeout -k 5 60 "$compiler" build --project . -o out --fast --no-cache > build.log 2>&1) || status=$?
 [[ $status == 0 ]] || fail "null-chain: a chain of 1000 ?? did not build in 60 s (status $status): $(head -c 150 "$t/null-chain/build.log")"
+# Its lowering still grows with the square of the chain, as an else-if chain's does, and takes the same limit: 2500 links build in 60 s,
+# 2501 are one E_PARSE_NESTING (nulls N writes N links and a last `?? 0`).
+{ nulls 2499; echo 'fun main: int = nd(1)'; } | project longest-null-chain
+status=0; (cd "$t/longest-null-chain" && timeout -k 5 60 "$compiler" build --project . -o out --fast --no-cache > build.log 2>&1) || status=$?
+[[ $status == 0 ]] || fail "longest-null-chain: a chain of 2500 ?? did not build in 60 s (status $status): $(head -c 150 "$t/longest-null-chain/build.log")"
+{ nulls 2500; echo 'fun main: int = 0'; } | project over-null-chain
+refused over-null-chain
+grep 'a `??` chain of more than 2500 links' "$t/over-null-chain/build.log" > /dev/null || fail "over-null-chain: not refused as a chain of more than 2500"
 
 [ "$failures" = 0 ] || { printf 'parser nesting: %d failure(s)\n' "$failures" >&2; exit 1; }
-echo "parser nesting: deep nesting and long else-if chains are one E_PARSE_NESTING error, not a stack overflow; the service answers; a chain of 1000 ?? builds"
+echo "parser nesting: deep nesting and long else-if chains are one E_PARSE_NESTING error, not a stack overflow; the service answers; a chain of 1000 or 2500 ?? builds, and 2501 are refused"
