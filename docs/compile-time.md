@@ -929,7 +929,14 @@ or 5,000 nested calls of a small function. A plain 8 MB stack allows about
 compiler:
 
 ```text
-error[E_EVAL_STACK_DEPTH]: compile-time evaluation used up the compiler's stack (unbounded recursion, or recursion deeper than the compiler's stack allows)
+error[E_EVAL_STACK_DEPTH]: compile-time evaluation used up the compiler's stack (recursion deeper than the compiler's stack allows)
+```
+
+With a bound in levels, the browser compiler's 800 or `ABLA_EVAL_DEPTH_LIMIT`, the error names it: a finite recursion past it stops
+as an endless one does (a call takes a few levels, so about 300 calls of a plain recursion pass 800):
+
+```text
+error[E_EVAL_STACK_DEPTH]: compile-time evaluation used up the compiler's stack (recursion deeper than 800 levels of evaluation, a few for each call)
 ```
 
 `ABLA_EVAL_DEPTH_LIMIT=<n>` lowers the limit (it never raises it), and
