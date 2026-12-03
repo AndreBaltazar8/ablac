@@ -28,6 +28,7 @@ v0.2.80 was never published. If you are coming from v0.2.79, you need
 | A prepared package copy is used only when the lock has its row and the copy's markers are the row's; `serve` and `--emit-llvm` install the locked packages first | a build that used a copy with no lock row stops at the import; an edited copy is installed again | [15](#15-a-prepared-package-copy-is-read-only-as-the-lock-describes-it) |
 | A build whose imports are already refused runs none of the program's own compile-time code | only the import errors, without what a subparser handler or `#compiler.transform` reported after them | [16](#16-a-refused-build-runs-none-of-the-programs-compile-time-code) |
 | Regions find more calls that keep a value made in the region | `region.call-retention:`, `region.receiver-retention:` or `region.parameter-retention:` for code that built before | [17](#17-regions-find-more-calls-that-keep-a-value) |
+| A streaming route's handler hears `onAbort` at most once, and not for an abort it asked for itself; `streamStep` is false after `onAbort` | cleanup that ran in `onAbort` after the handler's own `abort` step no longer runs, and a `streamStep` for an aborted exchange returns false | [18](#18-onabort-at-most-once-and-not-for-the-handlers-own-abort) |
 ## Descriptor numbers need trusted code
 
 From v0.2.81, 56 standard-library classes and functions that wrap or take an
@@ -362,3 +363,15 @@ fun main {
 return the region's result and store it after the region. A call of a
 function value held in a global that is given no value of the region's (no
 argument, or only numbers and booleans) is still allowed.
+
+## 18. `onAbort` at most once, and not for the handler's own abort
+
+A handler of a streaming route on the HTTPS event server (`HttpsEventServer`, which also serves plain connections) now hears `onAbort` at most once for an
+exchange. Over HTTP/1.1 it used to hear `onAbort` ("the connection closed") when its own step was `abort` and the server closed the
+connection for it; over HTTP/2 it heard nothing. HTTP/1.1 now matches HTTP/2: **a handler does not hear `onAbort` for an abort it asked for itself.**
+After an exchange has heard `onAbort`, `server.streamStep(id, step)` for it returns false (it used to act). `forceStop()` and `drain()` give every
+open exchange its `onAbort`; dropping the server closes its connections without calling any handler
+([networking.md](networking.md)).
+
+**Fix:** a handler that freed a resource in `onAbort` must also free it where it returns the `abort` step, and a producer that gives steps
+by id must treat a false result as "the exchange is over".
