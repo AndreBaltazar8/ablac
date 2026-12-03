@@ -2978,16 +2978,20 @@ fun bootstrapDefaultsReach(declarations: array<BootstrapDeclaration>, declaratio
 }
 
 fun bootstrapExpressionReaches(declarations: array<BootstrapDeclaration>, expression: BootstrapExpression, target: string, var seen: array<string>): bool {
-    if (expression.kind == "call" && expression.children.size == 0) {
+    if (expression.kind == "call") {
         val name = bootstrapDefaultCycleBase(expression.text)
-        if (name == target) return true
         var known = false
         for (done in seen) if (done == name) known = true
-        if (!known) {
-            seen.append(name)
-            for (candidate in declarations) {
-                if (candidate.kind == "class" && bootstrapDefaultCycleBase(candidate.name) == name &&
-                    bootstrapDefaultsReach(declarations, candidate, target, seen)) return true
+        for (candidate in declarations) {
+            // A call that leaves a parameter out takes its default (`P(1)` for `class P(val k: int, val y: P = P(1))`).
+            if (candidate.kind == "class" && bootstrapDefaultCycleBase(candidate.name) == name &&
+                expression.children.size < candidate.parameters.size) {
+                if (name == target) return true
+                if (!known) {
+                    known = true
+                    seen.append(name)
+                    if (bootstrapDefaultsReach(declarations, candidate, target, seen)) return true
+                }
             }
         }
     }
@@ -2995,6 +2999,35 @@ fun bootstrapExpressionReaches(declarations: array<BootstrapDeclaration>, expres
         if (bootstrapExpressionReaches(declarations, child, target, seen)) return true
     }
     return false
+}
+
+// Where each `#compilerGrant` of a module graph is: its begin and end in the file it is in (the graph's assembly notes them; the analysis that
+// follows no longer has each action's file).
+var bootstrapGrantPlaceBegins: array<int> = []
+var bootstrapGrantPlaceEnds: array<int> = []
+var bootstrapGrantPlaceSources: array<string> = []
+
+fun bootstrapNoteGrantPlace(action: BootstrapExpression, source: string): void {
+    if (action.kind != "compile" || action.children.size != 1) return
+    val request = action.children[0]
+    if (request.kind != "call" || request.text != "compilerGrant") return
+    bootstrapGrantPlaceBegins.append(request.begin)
+    bootstrapGrantPlaceEnds.append(request.end)
+    bootstrapGrantPlaceSources.append(source)
+}
+
+/** The file of the grant at `begin`..`end`: "" when no file or more than one has a grant there (a wrong file is worse than none). */
+fun bootstrapGrantPlaceSource(begin: int, end: int): string {
+    var found = ""
+    var index = 0
+    while (index < bootstrapGrantPlaceBegins.size) {
+        if (bootstrapGrantPlaceBegins[index] == begin && bootstrapGrantPlaceEnds[index] == end) {
+            if (found != "" && found != bootstrapGrantPlaceSources[index]) return ""
+            found = bootstrapGrantPlaceSources[index]
+        }
+        index = index + 1
+    }
+    return found
 }
 
 fun bootstrapSemanticHelp(code: string): string {
@@ -16754,9 +16787,19 @@ class BootstrapAnalyzer(
                     val grantSource = this.currentSourceIdentity
                     if (capabilityAction < parsed.actionSources.size) this.currentSourceIdentity = parsed.actionSources[capabilityAction]
                     else {
-                        var owner = parsed.declarations.size
-                        while (owner > 0 && !bootstrapEvalUserSource(parsed.declarations[owner - 1].sourceIdentity)) owner = owner - 1
-                        if (owner > 0) this.currentSourceIdentity = parsed.declarations[owner - 1].sourceIdentity
+                        this.currentSourceIdentity = bootstrapGrantPlaceSource(request.begin, request.end)
+                        if (this.currentSourceIdentity == "") {
+                            // A build of one file: the program's only source.
+                            var only = ""
+                            var many = false
+                            for (declaration in parsed.declarations) {
+                                if (bootstrapEvalUserSource(declaration.sourceIdentity)) {
+                                    if (only != "" && only != declaration.sourceIdentity) many = true
+                                    only = declaration.sourceIdentity
+                                }
+                            }
+                            if (!many) this.currentSourceIdentity = only
+                        }
                     }
                     if (effect == 0) {
                         // A misspelled capability: the one close known name, else the list.
@@ -18891,7 +18934,8 @@ fun bootstrapInferCall(
         // (A class whose default builds it again has been reported by the named-argument pass, E_NAMED_ARGUMENT_DEFAULT_CYCLE: the call left
         // unexpanded inside its default would add an arity error at the same place.)
         if (declaration.parameters.size != expression.children.size &&
-            !bootstrapClassDefaultsCycle(analyzer.declarations, declaration)) {
+            !(expression.children.size < declaration.parameters.size &&
+              bootstrapClassDefaultsCycle(analyzer.declarations, declaration))) {
             analyzer.fail("constructor.arity:${expression.text}")
         }
         var parameter = 0

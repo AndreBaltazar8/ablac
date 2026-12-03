@@ -48,7 +48,7 @@ check invalid-global-without-name 3 "E_PARSE_EXPECTED_TOKEN"
 [[ $diagnostics != *E_PARSE_MISSING_INITIALIZER* ]] || { echo "invalid-global-without-name: a hint about a value for a declaration with no name"; echo "$diagnostics"; exit 1; }
 # A class named where a value goes was accepted and failed in the typed IR with no place (E_IR_FUNCTION_VERIFICATION, E_IR_EMISSION).
 check invalid-class-as-value 5 "class.as-value:A" "a class is not a value"
-check invalid-class-default-cycle 35 "E_NAMED_ARGUMENT_DEFAULT_CYCLE" "inside an \`if\` or \`when\` branch too" 'builds a `P` again'
+check invalid-class-default-cycle 38 "constructor.arity:P" "E_NAMED_ARGUMENT_DEFAULT_CYCLE" "inside an \`if\` or \`when\` branch too" 'builds a `P` again'
 # An import with a mistake in it is an import provider expression that does not parse: the error names the import (it had no place).
 check invalid-import-provider 1 "E_IMPORT_PROVIDER_PARSE" "source[import]:"
 # A subparser that fails is counted once, as what it reported: 60 `<` in a $jsonw literal were 17 errors, one with a text and 16 padding lines.
@@ -66,6 +66,11 @@ check invalid-native-denied 1 "E_COMPILE_NATIVE_DENIED" "needs the \`transform.l
 check invalid-grant-positions 2 "compile.capability-not-authorized:trusted.native" "compile.capability-unknown:no.such.capability"
 [[ $(grep -A1 "^error\\[E_SEMANTIC\\]: compile.capability-" <<<"$diagnostics" | grep -c "^source\\[semantic\\]:") -eq 2 ]] ||
     { echo "invalid-grant-positions: an error without a place"; echo "$diagnostics"; exit 1; }
+
+# A grant in an imported file names that file (it named the entry file and an offset of the other).
+grant_output=$("$compiler" build "$cases/../grant-positions/main.ab" -o "$output_directory/grant-positions" 2>&1) && { echo "grant-positions: built"; exit 1; }
+[[ $grant_output == *"source[semantic]:"*"grant-positions/lib.ab:"* && $grant_output == *"--> "*"grant-positions/lib.ab:"* && $grant_output != *"grant-positions/main.ab:"*"compile.capability"* ]] ||
+    { echo "grant-positions: wrong place"; echo "$grant_output"; exit 1; }
 
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
