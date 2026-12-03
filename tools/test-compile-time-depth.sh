@@ -28,5 +28,10 @@ reject() { # file [env…]
 }
 
 reject compile-time-recursion-deep
+[[ $diagnostics == *"used up the compiler's stack (recursion deeper than the compiler's stack allows)"* ]] ||
+    { echo "compile-time-recursion-deep: not the stack's message"; echo "$diagnostics"; exit 1; }
+# With a bound in levels (the browser compiler's, or this variable), a finite recursion past it is named as that: not "unbounded".
 reject compile-time-recursion ABLA_EVAL_DEPTH_LIMIT=300
-echo "compile-time depth: deep recursion is a diagnostic, not a crash"
+[[ $diagnostics == *"(recursion deeper than 300 levels of evaluation, a few for each call)"* && $diagnostics != *unbounded* ]] ||
+    { echo "compile-time-recursion: the bound of 300 levels not named"; echo "$diagnostics"; exit 1; }
+echo "compile-time depth: deep recursion is a diagnostic, not a crash, and a bound in levels is named"
