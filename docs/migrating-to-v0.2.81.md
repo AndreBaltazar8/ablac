@@ -30,6 +30,7 @@ v0.2.80 was never published. If you are coming from v0.2.79, you need
 | Regions find more calls that keep a value made in the region | `region.call-retention:`, `region.receiver-retention:` or `region.parameter-retention:` for code that built before | [17](#17-regions-find-more-calls-that-keep-a-value) |
 | A streaming route's handler hears `onAbort` at most once, and not for an abort it asked for itself; `streamStep` is false after `onAbort` | cleanup that ran in `onAbort` after the handler's own `abort` step no longer runs, and a `streamStep` for an aborted exchange returns false | [18](#18-onabort-at-most-once-and-not-for-the-handlers-own-abort) |
 | A field read on a resource that is a temporary of an `if`, `when`, block, `??` or function value, and `.size` of a temporary array or map of resources, drop it at the end of the statement | a `drop` with an effect runs once for each such temporary, where it did not run | [19](#19-a-resource-read-through-a-temporary-is-dropped) |
+| A `$regex` pattern over 16384 bytes, and an expression of more than 10000 binary operators (450 in the browser compiler), are refused; a chain of prefix operators counts against the nesting limit | `E_SUBPARSER_FAILURE` or `E_PARSE_NESTING` for code that built before, which no code written by hand comes near | [20](#20-new-limits-a-regex-pattern-an-expressions-operators-and-a-chain-of-prefix-operators) |
 ## Descriptor numbers need trusted code
 
 From v0.2.81, 56 standard-library classes and functions that wrap or take an
@@ -402,3 +403,13 @@ resource field out of such a temporary is still refused (`ownership.place-move-r
 
 **Fix:** none is needed unless a program counted on the resource staying alive, or on its `drop` never running for these reads. Keep the
 resource in a local (`val r = if (c) make(1) else make(2)`, then `r.id`) to control where it is dropped.
+
+## 20. New limits: a `$regex` pattern, an expression's operators and a chain of prefix operators
+
+Three inputs that no hand-written code comes near are refused now, where they took minutes to build or ended the compiler with a stack overflow and no message.
+
+- **A `$regex` pattern of more than 16384 bytes** is `E_SUBPARSER_FAILURE` at the literal: `a $regex pattern is at most 16384 bytes; this one is N (compile a longer one at run time with regexCompile)`. The compile-time evaluator compiles a pattern at about 0.18 ms a byte, so 16 KiB takes about 3 s. A longer pattern is still compiled at run time by `regexCompile`.
+- **An expression of more than 10000 binary operators** is one `E_PARSE_NESTING`: `an expression of more than N operators in a row`, and the rest of the file is not read, as for the nesting limits. `as?` and `??` count as operators, and each expression counts on its own (what is in parentheses, an argument or a block is another expression). The browser compiler (the playground) takes 450. The longest expression in the compiler's own sources and the standard library has about 230.
+- **A chain of prefix operators** (`- - - ... 1`; `-`, `+`, `!`, `~`, `await`, `yield` and `#` are prefix operators) counts against the nesting limit (2400 levels), as nested expressions do: 900 are read, 2600 are one `E_PARSE_NESTING`.
+
+**Fix:** none is needed for code written by hand. A long generated expression can be split across statements or `val`s; a long pattern can be a `regexCompile` call at run time.
