@@ -5695,6 +5695,11 @@ class BootstrapLowerer(
     val typeQueryRefinements: array<int> = [],
     val typeQueryResults: array<string> = [],
     val typeQueryStack: array<int> = [],
+    // refinementNames' entries by name, first appended first, for the first refinementsIndexed of them (lowerRefinedType
+    // catches up with the ones appended since): a lookup scanned every refinement, and a chain of `??` adds two at each
+    // link and looks names up at each, so 4000 links took 42 s.
+    var refinementsByName: Map<string, array<int>> = Map(),
+    var refinementsIndexed: int = 0,
     // The cache's index, so a query finds its entry without scanning the others: a table
     // of the latest entry (plus one) per slot of the expression's span, each entry
     // linking to the previous one of its slot.
@@ -6371,16 +6376,26 @@ class BootstrapLowerer(
     // storage, or a parameter's name. A local shadowing a refined name in a
     // nested block is not narrowed with it.
     fun lowerRefinedType(binding: string): string {
+        // (The list only grows here; when it is shorter than what is indexed, the index is made again.)
+        if (this.refinementsIndexed > this.refinementNames.size) {
+            this.refinementsByName = Map()
+            this.refinementsIndexed = 0
+        }
+        while (this.refinementsIndexed < this.refinementNames.size) {
+            val name = this.refinementNames[this.refinementsIndexed]
+            val entries = this.refinementsByName.get(name) ?? []
+            entries.append(this.refinementsIndexed)
+            this.refinementsByName.set(name, entries)
+            this.refinementsIndexed = this.refinementsIndexed + 1
+        }
+        // The last of the binding's refinements that is visible here.
         var result = "unknown"
-        var index = 0
-        while (index < this.refinementNames.size) {
-            if (this.refinementNames[index] == binding &&
-                index < this.refinementTypes.size &&
+        for (index in this.refinementsByName.get(binding) ?? []) {
+            if (index < this.refinementTypes.size &&
                 index < this.refinementScopes.size &&
                 this.localScopeVisible(this.refinementScopes[index])) {
                 result = this.refinementTypes[index]
             }
-            index = index + 1
         }
         result
     }
@@ -7193,6 +7208,25 @@ class BootstrapLowerer(
         if (expression.kind == "block" && expression.children.size > 0) {
             val tail = expression.children[expression.children.size - 1]
             if (expression.children.size == 1) return this.lowerExpressionType(tail)
+            // `subject ?? absent` (parser.ab, nullGuard): its local holds the subject, which the `if` hands on where it
+            // isn't null; `absent` may leave instead (return, break, continue, a call that never returns), so the
+            // subject's type alone can be the result's. That join is the block's type. Neither side reads the local
+            // (its name is the parser's), so nothing is bound and the `if` is not typed: it typed `absent` once more, in
+            // another scope, and the selection walked the whole tail, so a chain of `??` (each the next one's `absent`)
+            // doubled at each link (14 took over 30 s) and then grew with the square of its length.
+            if (expression.text == "??" && expression.children.size == 2 &&
+                bootstrapStatementDeclaresLocal(expression.children[0]) &&
+                tail.kind == "if" && tail.children.size > 2) {
+                val subject = bootstrapBorrowElementType(
+                    this.lowerExpressionType(expression.children[0].children[0])
+                )
+                return bootstrapJoinTypesWith(
+                    if (bootstrapIsNullableType(subject))
+                        bootstrapNullableElementType(subject) else subject,
+                    this.lowerExpressionType(tail.children[2]),
+                    this.declarations, this.typeDeclarations
+                )
+            }
             val previousScope = this.currentScope
             val previousLocals = this.locals.size
             val previousTypes = this.localTypes.size
@@ -7240,24 +7274,6 @@ class BootstrapLowerer(
                 statementIndex = statementIndex + 1
             }
             result = this.lowerExpressionType(tail)
-            // `subject ?? absent` (parser.ab, nullGuard): its local, out of
-            // scope here, holds the subject, which the `if` hands on where it
-            // isn't null; `absent` may leave instead (return, break, continue,
-            // a call that never returns), so the subject's type alone can be
-            // the result's.
-            if (expression.text == "??" && expression.children.size == 2 &&
-                bootstrapStatementDeclaresLocal(expression.children[0]) &&
-                tail.kind == "if" && tail.children.size > 2) {
-                val subject = bootstrapBorrowElementType(
-                    this.lowerExpressionType(expression.children[0].children[0])
-                )
-                result = bootstrapJoinTypesWith(
-                    if (bootstrapIsNullableType(subject))
-                        bootstrapNullableElementType(subject) else subject,
-                    this.lowerExpressionType(tail.children[2]),
-                    this.declarations, this.typeDeclarations
-                )
-            }
             this.leaveLocalScope(previousScope)
             this.localNames.rewind(this.locals, previousLocals)
             this.locals.truncate(previousLocals)

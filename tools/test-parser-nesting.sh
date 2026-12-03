@@ -82,6 +82,11 @@ refused extreme-calls
 refused over-prefixes
 refused extreme-prefixes
 service extreme || fail "extreme: the analysis service did not answer"
+# A chain of 1000 `??` builds: lowering typed each link's `absent` (the rest of the chain) twice, and scanned every refinement for each
+# name, so 14 links took over 30 s and 1000 never ended. About 2 s now; 60 s here.
+{ nulls 1000; echo 'fun main: int = nd(1)'; } | project null-chain
+status=0; (cd "$t/null-chain" && timeout -k 5 60 "$compiler" build --project . -o out --fast --no-cache > build.log 2>&1) || status=$?
+[[ $status == 0 ]] || fail "null-chain: a chain of 1000 ?? did not build in 60 s (status $status): $(head -c 150 "$t/null-chain/build.log")"
 
 [ "$failures" = 0 ] || { printf 'parser nesting: %d failure(s)\n' "$failures" >&2; exit 1; }
-echo "parser nesting: deep nesting and long else-if chains are one E_PARSE_NESTING error, not a stack overflow; the service answers"
+echo "parser nesting: deep nesting and long else-if chains are one E_PARSE_NESTING error, not a stack overflow; the service answers; a chain of 1000 ?? builds"
