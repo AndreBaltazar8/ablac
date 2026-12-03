@@ -3069,6 +3069,8 @@ fun bootstrapDiagnosticCodeOffset(code: string): int {
     return -1
 }
 
+val BOOTSTRAP_SUGGESTION_SEARCHES = 300
+
 /** A semantic code as the report shows it: one that names a long text (a type that is a whole piece of source, an identifier of 300000 letters) is
  *  cut to its first 300 bytes and keeps its `@offset`, which the report's place is read from. */
 fun bootstrapShortDiagnosticCode(code: string): string {
@@ -10517,6 +10519,8 @@ class BootstrapAnalyzer(
     // being analyzed: a lambda sets loopDepth to 0, hiding its caller's.
     val loopLabels: array<string> = [],
     var namedProbe: BootstrapNamedProbe? = null,
+    // The did-you-mean searches made so far (a search reads every name code here can reach: the first few hundred are the ones read).
+    var suggestionSearches: int = 0,
     var stackDepthStoppedSources: array<BootstrapStackDepthStop> = [],
     var methodTargets: BootstrapResolvedMethodTargets = bootstrapResolvedMethodTargets(),
     // The built-in member each member call of the current analysis names (`builtin:array.append`), by the call's place (`begin:end`):
@@ -11848,15 +11852,28 @@ class BootstrapAnalyzer(
     }
 
     /** The one name close to `name` that code here can reach (visibleNameCandidates), or "". */
-    fun suggestVisibleName(name: string, calls: bool): string = bootstrapSuggestName(name, this.visibleNameCandidates(calls))
+    fun suggestVisibleName(name: string, calls: bool): string {
+        if (!this.suggestionAllowed()) return ""
+        return bootstrapSuggestName(name, this.visibleNameCandidates(calls))
+    }
+
+    /** A did-you-mean search is a pass over every name that can be reached: the first BOOTSTRAP_SUGGESTION_SEARCHES of an analysis are made, and
+     *  a program with 25000 unknown names does not make 25000 passes over its 25000 locals (18 s, quadratic). */
+    fun suggestionAllowed(): bool {
+        this.suggestionSearches = this.suggestionSearches + 1
+        return this.suggestionSearches <= BOOTSTRAP_SUGGESTION_SEARCHES
+    }
 
     /** Like suggestVisibleName, but a tie gives each of the nearest names (at most three) instead of none. */
-    fun suggestVisibleNames(name: string, calls: bool): array<string> =
-        bootstrapSuggestNames(name, this.visibleNameCandidates(calls))
+    fun suggestVisibleNames(name: string, calls: bool): array<string> {
+        if (!this.suggestionAllowed()) return []
+        return bootstrapSuggestNames(name, this.visibleNameCandidates(calls))
+    }
 
     /** The one member of `owner` close to `name` that code here can reach, or "": its methods, extension functions
      *  this module sees, and (`fields`) its fields and constructor properties. */
     fun suggestMember(owner: string, name: string, fields: bool): string {
+        if (!this.suggestionAllowed()) return ""
         val candidates: array<string> = []
         val found = this.typeDeclarations.find(owner)
         if (found >= 0 && found < this.declarations.size) {

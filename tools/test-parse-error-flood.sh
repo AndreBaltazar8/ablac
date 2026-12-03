@@ -48,3 +48,17 @@ set -e
 errors=$(grep -c '^error\[E_SEMANTIC' "$output_directory/long-out.txt" || true)
 ((errors >= 100000)) || { echo "long line of errors: $errors errors reported, expected at least 100000"; exit 1; }
 echo "long line of errors: $errors errors in time"
+
+# And the same unknown name in 60000 separate statements: each error searched every name code could reach for one to suggest (did you mean ...), the
+# locals among them, so 25000 of them took 17 s and 100000 more than 150 s. The first few hundred searches are made now; 60000 are about 6 s.
+many_file="$output_directory/many-names.ab"
+{ echo 'fun main: int {'; for ((i = 0; i < 60000; i++)); do echo "    val v$i = u"; done; echo '    return 0'; echo '}'; } > "$many_file"
+set +e
+timeout -k 5 60 "$compiler" build "$many_file" -o "$output_directory/many-names" > "$output_directory/many-out.txt" 2>&1
+status=$?
+set -e
+[[ $status -ne 124 && $status -ne 137 ]] || { echo "unknown names, one per statement: no answer in 60 s"; exit 1; }
+[[ $status -eq 1 ]] || { echo "unknown names, one per statement: exit $status, expected 1"; tail -3 "$output_directory/many-out.txt"; exit 1; }
+errors=$(grep -c '^error\[E_SEMANTIC' "$output_directory/many-out.txt" || true)
+((errors >= 60000)) || { echo "unknown names, one per statement: $errors errors reported, expected at least 60000"; exit 1; }
+echo "unknown names, one per statement: $errors errors in time"
