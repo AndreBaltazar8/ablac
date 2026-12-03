@@ -68,4 +68,27 @@ in_time many-literals "$out/many/main.ab"
     printf ' ready")\n    if (r.find("item") == null) 0 else 1\n}\n'
 } > "$out/long-regex.ab"
 in_time long-regex "$out/long-regex.ab"
-echo "compile-time long data: 160000 literals of a subparser and a \$regex of a 40000-byte pattern in time"
+
+# A `$jsons` object of 12000 keys, and one of a key repeated 3000 times: the subparser looked for each key in a list of the ones before
+# it, so 15000 keys ran past the evaluation's step limit, and reported a key repeated n times about n²/2 times (5000 repeats: 9 GB, no
+# answer in a minute). The first is emitted in 20 s; the second is refused in 20 s with one error for each repeat.
+{
+    printf 'import "abla/json"\n\nfun main: int {\n    val v = $jsons {'
+    for ((i = 0; i < 12000; i++)); do printf '"k%d": %d, ' "$i" "$i"; done
+    printf '"end": 1}\n    if (v.size > 0) 0 else 1\n}\n'
+} > "$out/many-keys.ab"
+in_time many-keys "$out/many-keys.ab"
+{
+    printf 'import "abla/json"\n\nfun main: int {\n    val v = $jsons {'
+    for ((i = 0; i < 3000; i++)); do printf '"status": 200, '; done
+    printf '"end": 1}\n    if (v.size > 0) 0 else 1\n}\n'
+} > "$out/repeated-key.ab"
+set +e
+timeout -k 5 20 "$compiler" --emit-llvm "$out/repeated-key.ab" > /dev/null 2> "$out/repeated-key.txt"
+status=$?
+set -e
+[[ $status -ne 124 && $status -ne 137 ]] || fail "repeated-key: no answer in 20 s"
+[[ $status -eq 1 ]] || fail "repeated-key: exit $status, expected 1"
+repeats=$(grep -c '^error\[E_SUBPARSER_FAILURE\]: duplicate key "status"' "$out/repeated-key.txt" || true)
+[[ $repeats -eq 2999 ]] || fail "repeated-key: $repeats duplicate-key errors, expected 2999 (one for each repeat)"
+echo "compile-time long data: 160000 literals of a subparser, a \$regex of a 40000-byte pattern and \$jsons objects of 12000 keys and of 3000 repeats in time"
