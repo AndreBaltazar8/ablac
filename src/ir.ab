@@ -13025,16 +13025,38 @@ fun bootstrapLowerAsCast(
         types.append(bootstrapNormalizeType(operand.text))
         operand = operand.children[0]
     }
+    var input = bootstrapBorrowElementType(lowerer.lowerExpressionType(operand))
+    var present = !bootstrapIsNullableType(input)
+    if (!present) input = bootstrapNullableElementType(input)
     val value = lowerer.lowerExpression(operand)
-    val yesLabel = lowerer.allocateLabel()
     val noLabel = lowerer.allocateLabel()
     val mergeLabel = lowerer.allocateLabel()
     var test = types.size - 1
     while (test >= 0) {
-        val matches = lowerer.emit("object.is", value, -1, types[test])
-        val next = if (test == 0) yesLabel else lowerer.allocateLabel()
-        lowerer.emitControl("branch", matches, next, noLabel, "")
-        lowerer.emitControl("label", -1, next, -1, "")
+        val target = types[test]
+        if (target == input) {
+            // A cast to the type the value has: it fails only for a null (and not at all once an earlier link has passed).
+            if (!present) {
+                val has = lowerer.emit("value.is.not.null", value, -1, "")
+                val next = lowerer.allocateLabel()
+                lowerer.emitControl("branch", has, next, noLabel, "")
+                lowerer.emitControl("label", -1, next, -1, "")
+            }
+        } else if (bootstrapInterfaceIndexIn(lowerer.declarations, target) >= 0) {
+            // An interface: any class conforming to it.
+            val matched = lowerer.allocateLabel()
+            val missed = lowerer.lowerIsTest(value, target, matched)
+            lowerer.emitControl("label", -1, missed, -1, "")
+            lowerer.emitControl("jump", -1, noLabel, -1, "")
+            lowerer.emitControl("label", -1, matched, -1, "")
+        } else {
+            val matches = lowerer.emit("object.is", value, -1, target)
+            val next = lowerer.allocateLabel()
+            lowerer.emitControl("branch", matches, next, noLabel, "")
+            lowerer.emitControl("label", -1, next, -1, "")
+        }
+        present = true
+        input = target
         test = test - 1
     }
     lowerer.emitControl("local.set", value, -1, -1, temporary)
