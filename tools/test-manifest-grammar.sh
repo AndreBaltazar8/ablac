@@ -30,6 +30,8 @@ if "$compiler" build --project "$project" -o "$out/bad" --fast --no-cache > "$ou
     exit 1
 fi
 grep -q 'error\[E_PACKAGE_MANIFEST\].*line 5' "$out/bad.log" || { echo "manifest grammar: the refusal does not name E_PACKAGE_MANIFEST and the line:" >&2; cat "$out/bad.log" >&2; exit 1; }
+# ... and gives the line as a place an editor reads, as a source error does.
+grep -q '^  --> .*abla\.toml:5:1$' "$out/bad.log" || { echo "manifest grammar: the refusal has no '  --> abla.toml:5:1' place:" >&2; cat "$out/bad.log" >&2; exit 1; }
 # A dependency that hides in a string is not added; the manifest is refused instead.
 printf 'name = "grammar-project"\nentry = "src/main.ab"\n\n[dependencies]\nnote = %s\nevil = { git = "https://example.test/e.git", rev = "0123456789abcdef0123456789abcdef01234567" }\n%s\n' "'''" "'''" > "$project/abla.toml"
 if "$compiler" package update --project "$project" > "$out/hidden.log" 2>&1; then
@@ -37,4 +39,4 @@ if "$compiler" package update --project "$project" > "$out/hidden.log" 2>&1; the
     exit 1
 fi
 grep -q 'error\[E_PACKAGE_MANIFEST\]' "$out/hidden.log" || { echo "manifest grammar: a dependency in a string was not refused as E_PACKAGE_MANIFEST:" >&2; cat "$out/hidden.log" >&2; exit 1; }
-echo "ok   the compiler refuses a manifest outside the grammar, naming the line"
+echo "ok   the compiler refuses a manifest outside the grammar, naming the line as a place"
