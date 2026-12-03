@@ -3848,7 +3848,10 @@ The atomic adds are
 float add is a compare-and-swap loop, Metal adding floats atomically in
 threadgroup memory only from Metal 4.1). The vector, narrow and aligned
 loads and stores are packed `float4`/`uint4`/`uint2` accesses or byte-by-byte
-little-endian reads, bounds-checked as the scalar loads are. The
+little-endian reads, bounds-checked as the scalar loads are; `store4` is one
+16-byte `float4` store when its four elements are inside and 16-byte aligned,
+else the elements inside one by one as on the CPU and in PTX, and
+`store4Aligned` a plain `float4` store. The
 half-precision and FP8 conversions, `kernelDp4a` and `kernelBytePerm` are
 small integer helpers giving the CPU backend's bits (bf16 by shifts; no MSL
 `bfloat`); `kernelF16x2Fma` is Metal's own `fma` on `half2`. The tiles are

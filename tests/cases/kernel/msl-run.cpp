@@ -2,7 +2,8 @@
 // CPU-thread runner (tools/msl/cpu/metal_stdlib), each kernel launched on the inputs msl-run.ab printed, its <name>_args
 // struct packed as the host packs it, and its buffers compared with the results printed there. msl-run-names.h, which
 // tools/test-kernels.sh makes from the MSL, gives each kernel of an aliased import its short name. With a second
-// argument, kernel-cuda's output, msl-subgroup's kernels and diverge are compared with the GPU's results too.
+// argument, kernel-cuda's output, msl-subgroup's kernels, diverge and msl-store4's stores are compared with the GPU's
+// results too.
 //
 //     msl-run <msl-run's output> [<kernel-cuda's output>]
 #include <metal_stdlib>
@@ -206,6 +207,16 @@ void more(Reference &r) {
     Case(r, "wrap", "hashes").buffer("out").i64("n").i64("seed").KERNEL(hashes, id.gtid, id.ltid, id.lane);
 }
 
+// msl-store4's kernels: store4 at offsets that take its 16-byte store and that miss it, its last stores partly past the
+// end, in device and threadgroup memory, and store4Aligned.
+void stores(Reference &r, const char *group) {
+    for (const char *key : {"stores4.0", "stores4.1", "stores4.2"})
+        Case(r, group, key).buffer("x").buffer("out").i64("n").i64("offset").KERNEL(stores4, id.gtid);
+    Case(r, group, "stores4Aligned").buffer("x").buffer("out").i64("n").KERNEL(stores4Aligned, id.gtid);
+    for (const char *key : {"stores4Shared.0", "stores4Shared.1", "stores4Shared.2"})
+        Case(r, group, key).buffer("x").buffer("out").i64("offset").KERNEL(stores4Shared, id.gtid, id.ltid);
+}
+
 // liveOutSum and liveOutLoad, each leaving its loop through a store whose index the loop made.
 void live_out(Reference &r, const char *group) {
     for (const std::string key : {"liveOut.0", "liveOut.1"}) {
@@ -335,6 +346,7 @@ int main(int argc, char **argv) {
     buffers(cpu);
     shared(cpu);
     more(cpu);
+    stores(cpu, "store4");
     hazards(cpu);
     diverging(cpu, "diverge (model)");
     tiles(cpu);
@@ -342,6 +354,7 @@ int main(int argc, char **argv) {
     if (argc == 3) {
         Reference gpu(argv[2], "msl-run (GPU)");
         subgroup(gpu);
+        stores(gpu, "store4");
         status |= gpu.finish();
     } else {
         std::printf("msl-run subgroup: skipped (no GPU results)\n");

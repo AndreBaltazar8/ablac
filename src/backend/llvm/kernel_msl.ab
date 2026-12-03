@@ -597,7 +597,9 @@ fun bootstrapKernelMslCallType(program: BootstrapIrProgram,
     if (name == "extension_KernelF32Buffer_store" || name == "extension_KernelU32Buffer_store" ||
         name == "extension_KernelU16Buffer_store" || name == "extension_KernelU8Buffer_store" ||
         name == "extension_KernelU32Buffer_storeU32x2" || name ==
-        "extension_KernelU32Buffer_storeU32x4") return "void"
+        "extension_KernelU32Buffer_storeU32x4" ||
+        name == "extension_KernelF32Buffer_store4" || name ==
+        "extension_KernelF32Buffer_store4Aligned") return "void"
     if (name == "extension_KernelF32Buffer_load4" || name ==
         "extension_KernelF32Buffer_load4Aligned") return "f32x4"
     if (name == "extension_KernelU32Buffer_loadU32x4" || name ==
@@ -1284,7 +1286,8 @@ fun bootstrapKernelMslMemoryAndMath(var emitter: BootstrapKernelMslEmitter,
 
 /** The vector, narrow, unchecked and alignment forms of the kernel buffers' accesses, and a vector's lane; false for any
  *  other call. A bounds-checked vector or narrow access is a library helper of the buffer's address space; an
- *  Aligned or Unchecked one, which trusted code has shown inside and aligned, one plain access. */
+ *  Aligned or Unchecked one, which trusted code has shown inside and aligned, one plain access (store4Aligned one
+ *  16-byte float4 store). */
 fun bootstrapKernelMslWideAccess(var emitter: BootstrapKernelMslEmitter,
     var state: BootstrapKernelMslFunction,
     instruction: BootstrapInstruction, indent: int): bool {
@@ -1312,7 +1315,8 @@ fun bootstrapKernelMslWideAccess(var emitter: BootstrapKernelMslEmitter,
     val vectorLoad = name == "extension_KernelF32Buffer_load4" || name ==
         "extension_KernelU32Buffer_loadU32x4" || name == "extension_KernelU32Buffer_loadU32x2"
     val vectorStore = name == "extension_KernelU32Buffer_storeU32x4" || name ==
-        "extension_KernelU32Buffer_storeU32x2"
+        "extension_KernelU32Buffer_storeU32x2" || name == "extension_KernelF32Buffer_store4"
+    val alignedStore = name == "extension_KernelF32Buffer_store4Aligned"
     val aligned = name == "extension_KernelF32Buffer_load4Aligned" || name ==
         "extension_KernelU32Buffer_loadU32x4Aligned" ||
         name == "extension_KernelU32Buffer_loadU32x2Aligned" || name ==
@@ -1324,21 +1328,33 @@ fun bootstrapKernelMslWideAccess(var emitter: BootstrapKernelMslEmitter,
         "extension_KernelU8Buffer_loadU32"
     val unchecked = name.startsWith("extension_Kernel") && name.endsWith("Buffer_loadUnchecked")
     val alignment = name.startsWith("extension_Kernel") && name.endsWith("Buffer_isAligned")
-    if (!vectorLoad && !vectorStore && !aligned && !narrow && !unchecked && !alignment) return false
+    if (!vectorLoad && !vectorStore && !alignedStore && !aligned && !narrow && !unchecked &&
+        !alignment) return false
     val buffer = bootstrapKernelMslBufferOperand(emitter, state, instruction, "") ?? return true
     val index = bootstrapKernelMslOperand(emitter, state, instruction, 1, "i64")
     if (index == "") return true
     val space = bootstrapKernelMslSpace(state, buffer)
     val pointer = buffer.text
+    if (vectorStore || alignedStore) {
+        if (instruction.operands.size < 3) { bootstrapKernelMslFail(emitter, state.name,
+            "operation", name); return true }
+        val float = name.startsWith("extension_KernelF32Buffer_")
+        val value = bootstrapKernelMslGet(state, instruction.operands[2])
+        val wanted = if (float) "f32x4" else if (name.endsWith("x2")) "u32x2" else "u32x4"
+        if (value.type != wanted) { bootstrapKernelMslFail(emitter, state.name, "type",
+            "${value.type} for $name"); return true }
+        if (alignedStore) {
+            bootstrapKernelMslStatement(state, indent, instruction,
+                "*($space float4*)($pointer + $index) = ${value.text};")
+            return true
+        }
+    }
     if (vectorLoad || vectorStore) {
         val lanes = if (name.endsWith("x2")) 2 else 4
         if (vectorStore) {
-            if (instruction.operands.size < 3) { bootstrapKernelMslFail(emitter, state.name,
-                "operation", name); return true }
             val value = bootstrapKernelMslGet(state, instruction.operands[2])
-            if (value.type != "u32x$lanes") { bootstrapKernelMslFail(emitter, state.name, "type",
-                "${value.type} for $name"); return true }
-            val helper = "abla_store${lanes}_u32_$space"
+            val helper = if (name.endsWith("store4")) "abla_store4_f32_$space"
+                else "abla_store${lanes}_u32_$space"
             bootstrapKernelMslNeed(emitter, helper)
             bootstrapKernelMslStatement(state, indent, instruction,
                 "$helper($pointer, ${buffer.count}, $index, ${value.text});")

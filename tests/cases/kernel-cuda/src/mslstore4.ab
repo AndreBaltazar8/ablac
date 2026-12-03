@@ -1,0 +1,50 @@
+// msl-store4's kernels on CUDA, the GPU's side of their MSL differential (#201 A, #1233): the PTX's store4 (one 16-byte
+// store when inside and aligned, else one checked store a lane) and store4Aligned give the floats the MSL gives on the
+// CPU-thread runner. A module of its own, as msl-store4 declares `main`.
+import "../../kernel/msl-store4.ab"
+import "mslgpu.ab"
+import "mslrun.ab"
+import "abla/kernel/cuda"
+
+/** msl-store4's stores4 at element offset `offset`, or stores4Aligned (`aligned`), on 2 groups of 32 threads, as `key`. */
+trusted fun mslGpuStores4(var device: CudaKernelDevice, key: string, aligned: bool,
+    offset: int): bool {
+    val x = mslInput("$key.x", mslGpuFloats(57, 160, 160, f32(0.0)))
+    val out = mslInput("$key.out", mslMemory(4, 158) { i -> 0x55555555 })
+    mslPrintInt("$key.n", 40)
+    if (!aligned) mslPrintInt("$key.offset", offset)
+    val dx = mslUpload(device, x)
+    val dout = mslUpload(device, out)
+    if (dx == null || dout == null) return false
+    val arguments = cudaKernelArguments().buffer(dx.floats()).buffer(dout.floats()).integer(40)
+    val launched = if (aligned) device.launch("stores4Aligned", 2, 32, arguments) else
+        device.launch("stores4", 2, 32, arguments.integer(offset))
+    if (!launched) return false
+    mslLaunch(key, 2, 1, 32, 0, 32)
+    mslDownload(device, dout, 4, 158, "$key.out")
+}
+
+/** msl-store4's stores4Shared at element offset `offset` on 2 groups of 32 threads, as `key`. */
+trusted fun mslGpuStores4Shared(var device: CudaKernelDevice, key: string, offset: int): bool {
+    val x = mslInput("$key.x", mslGpuFloats(58, 256, 256, f32(0.0)))
+    val out = mslInput("$key.out", mslZeroWords(64))
+    mslPrintInt("$key.offset", offset)
+    val dx = mslUpload(device, x)
+    val dout = mslUpload(device, out)
+    if (dx == null || dout == null) return false
+    if (!device.launch("stores4Shared", 2, 32,
+        cudaKernelArguments().buffer(dx.floats()).buffer(dout.floats())
+        .integer(offset))) return false
+    mslLaunch(key, 2, 1, 32, 0, 32)
+    mslDownload(device, dout, 4, 64, "$key.out")
+}
+
+/** msl-store4's kernels at offsets 0 (store4's 16-byte store), 1 and 3 (one store a lane), the last threads' stores
+ *  partly past the end, and store4Aligned: whether every run worked. */
+trusted fun mslGpuStores(var device: CudaKernelDevice): bool =
+    mslGpuStores4(device, "stores4.0", false, 0) && mslGpuStores4(device, "stores4.1", false, 1) &&
+        mslGpuStores4(device, "stores4.2", false, 3) &&
+        mslGpuStores4(device, "stores4Aligned", true, 0) &&
+        mslGpuStores4Shared(device, "stores4Shared.0", 0) &&
+        mslGpuStores4Shared(device, "stores4Shared.1", 1) &&
+        mslGpuStores4Shared(device, "stores4Shared.2", 3)

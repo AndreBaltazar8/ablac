@@ -21,6 +21,7 @@ import "msl-const.ab" as constCase
 import "msl-math.ab" as mathCase
 import "msl-wrap.ab" as wrapCase
 import "msl-hazards.ab" as hazardsCase
+import "msl-store4.ab" as store4Case
 import "../kernel-cuda/src/tilegemm.ab"
 import "../kernel-cuda/src/msldiverge.ab"
 import "../kernel-cuda/src/mslrun.ab"
@@ -421,6 +422,39 @@ fun runVector(): void {
     mslResult("quadsAligned.out", out)
 }
 
+/** msl-store4's kernels: store4 at offsets 0 (its 16-byte store), 1 and 3 (one store a lane), the last threads' stores
+ *  partly past out's end, in device and threadgroup memory, and store4Aligned, whose last thread stores nothing. */
+fun runStore4(): void {
+    for (run in 0 until 4) {
+        val aligned = run == 3
+        val key = if (aligned) "stores4Aligned" else "stores4.$run"
+        val offset = if (run == 2) 3 else if (aligned) 0 else run
+        val x = mslInput("$key.x", mslQuarters(46, 160, 40))
+        val out = mslInput("$key.out", mslMemory(4, 158) { i -> 0x55555555 })
+        mslPrintInt("$key.n", 40)
+        if (!aligned) mslPrintInt("$key.offset", offset)
+        val xView = x.f32s()
+        val outView = out.f32s()
+        kernelRunCpu(2, 32) {
+            if (aligned) store4Case.stores4Aligned(xView, outView, 40)
+            else store4Case.stores4(xView, outView, 40, offset)
+        }
+        mslLaunch(key, 2, 1, 32, 0, 1)
+        mslResult("$key.out", out)
+    }
+    for (run in 0 until 3) {
+        val key = "stores4Shared.$run"
+        val offset = if (run == 2) 3 else run
+        val x = mslInput("$key.x", mslQuarters(47, 256, 40))
+        val out = mslInput("$key.out", mslZeros(4, 64))
+        mslPrintInt("$key.offset", offset)
+        val xView = x.f32s()
+        val outView = out.f32s()
+        kernelRunCpu(2, 32) { store4Case.stores4Shared(xView, outView, offset) }
+        mslLaunch(key, 2, 1, 32, 0, 1)
+        mslResult("$key.out", out)
+    }
+}
 /** narrow reads halves[i + 1], which thread i + 1 writes: one thread per group keeps the CPU backend's order. */
 fun runNarrow(): void {
     val bytes = mslInput("narrow.bytes", mslMemory(1, 64) { i -> mslNoise(33, i, 256) })
@@ -750,6 +784,7 @@ trusted fun main {
     runShared()
     runAtomics()
     runVector()
+    runStore4()
     runNarrow()
     runHalf()
     runBits()

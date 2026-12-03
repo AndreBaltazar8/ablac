@@ -258,7 +258,8 @@ Scalar and subgroup kernels on Vulkan are unaffected.
    coherent only within a threadgroup, a handoff between groups uses device
    atomics on both sides), relaxed
    atomics (a threadgroup float add as a compare-and-swap loop), the vector
-   and narrow buffer accesses, half/bf16 and FP8 on packed bits (integer
+   and narrow buffer accesses (`store4` one 16-byte `float4` store when
+   inside and aligned, else per element; `store4Aligned` a plain one), half/bf16 and FP8 on packed bits (integer
    helpers giving the CPU's bits; no MSL `bfloat`), `dp4a` and byte permutes,
    `KernelArray` as a thread array, `@unroll` as `#pragma unroll`, const
    parameters, the `precise::` math, and integer arithmetic that wraps as on

@@ -155,11 +155,11 @@ done
 # layout, scalar semantics, structured control flow, bounds-checked buffers, ids and SIMD-group operations, threadgroup
 # memory and barriers, atomics, vector and narrow accesses, half precision on packed bits, dp4a and byte permutes,
 # KernelArray with @unroll, const parameters, the math builtins, wrapping arithmetic, SIMD-group tiles as simdgroup_matrix
-# loads, products and stores, and the hazards of Metal's scopes, C++'s evaluation and its types), its manifest lines match
-# kernelPtx()'s for the same program, and what the Metal lowering does not have is refused with
+# loads, products and stores, the hazards of Metal's scopes, C++'s evaluation and its types, and the f32x4 stores), its
+# manifest lines match kernelPtx()'s for the same program, and what the Metal lowering does not have is refused with
 # kernel.metal-unsupported:<feature> at its source line.
 for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-atomics msl-vector msl-narrow \
-    msl-half msl-bits msl-array msl-const msl-math msl-wrap msl-tile msl-hazards; do
+    msl-half msl-bits msl-array msl-const msl-math msl-wrap msl-tile msl-hazards msl-store4; do
     "$compiler" build "$cases/$case.ab" -o "$out/$case" --fast --no-cache > "$out/$case.log" 2>&1 ||
         fail "$case did not build: $(head -4 "$out/$case.log")"
     "$out/$case" > "$out/$case.metal" 2>&1 || fail "$case: $(cat "$out/$case.metal")"
@@ -167,6 +167,29 @@ for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-
         fail "$case: kernelMsl() differs from the golden .metal: $(head -20 "$out/$case.diff")"
     ! grep -q goto "$out/$case.metal" || fail "$case: the Metal lowering emitted a goto"
 done
+# The f32x4 stores are one 16-byte float4 store in the MSL too (msl-store4.ab), as in the PTX (store4-ptx.ab): store4's
+# helper has it, taken when the four elements are inside and the address is 16-byte aligned, beside its checked stores a
+# lane, for device and threadgroup memory; store4Aligned is that store alone. msl-run compares their values, which four
+# scalar stores also get right.
+store4=$out/msl-store4.metal
+for space in device threadgroup; do
+    awk "/^static inline void abla_store4_f32_$space\\(/{on=1} on{print} on && /^}\$/{on=0}" "$store4" > "$out/store4-msl-$space.metal"
+    grep -qF "*($space float4*)(p + u) = v;" "$out/store4-msl-$space.metal" &&
+        grep -qF "((unsigned long)(p + u) & 15UL) == 0UL" "$out/store4-msl-$space.metal" ||
+        fail "msl-store4: store4 in $space memory has no aligned 16-byte float4 store: $(head -6 "$out/store4-msl-$space.metal")"
+done
+for kernel in stores4:checked stores4Shared:shared stores4Aligned:aligned; do
+    IFS=: read -r name file <<< "$kernel"
+    awk "/^kernel void $name\\(/{on=1} on{print} on && /^}\$/{on=0}" "$store4" > "$out/store4-msl-$file.metal"
+done
+grep -qF "abla_store4_f32_device(args.out," "$out/store4-msl-checked.metal" &&
+    grep -qF "abla_store4_f32_threadgroup(" "$out/store4-msl-shared.metal" ||
+    fail "msl-store4: a store4 does not go through its address space's helper"
+grep -qF "*(device float4*)(args.out + " "$out/store4-msl-aligned.metal" ||
+    fail "msl-store4: store4Aligned has no 16-byte float4 store: $(grep -F args.out "$out/store4-msl-aligned.metal" | head -3)"
+if grep -qE 'args\.out\[|abla_store4_f32_' "$out/store4-msl-aligned.metal"; then
+    fail "msl-store4: store4Aligned stores lane by lane: $(grep -E 'args\.out\[|abla_store4_f32_' "$out/store4-msl-aligned.metal" | head -3)"
+fi
 # The emitted abla_k_hashOf wraps its i64 arithmetic as the CPU does: run it on the host (the emitted MSL is C++ with a
 # stub metal_stdlib; hashOf touches no Metal builtins) and compare with the program's own CPU result, printed first.
 if command -v clang++ > /dev/null 2>&1; then
@@ -224,7 +247,7 @@ if command -v clang++ > /dev/null 2>&1; then
             fail "$name: the stub metal_stdlib rejects the emitted MSL: $(grep -A2 error "$out/$name.stub.log" | head -12)"
         checked=$((checked + 1))
     done
-    [[ $checked -ge 18 ]] || fail "the stub check found $checked MSL programs, not the 17 goldens and msl-run"
+    [[ $checked -ge 19 ]] || fail "the stub check found $checked MSL programs, not the 18 goldens and msl-run"
     for bad in space:"pass pointer to address space .1. as a pointer to address space .3." double:MSL_HAS_NO_DOUBLE; do
         IFS=: read -r name expected <<< "$bad"
         status=0
