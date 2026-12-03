@@ -90,6 +90,11 @@ check invalid-long-name 1 "error[E_SEMANTIC]: identifier:qqq"
 [[ $(grep "^error\\[E_SEMANTIC\\]" <<<"$diagnostics" | awk '{ print length($0) }') -lt 400 && $diagnostics == *"--> "*"invalid-long-name.ab:2:"* ]] ||
     { echo "invalid-long-name: not cut or no place"; echo "$diagnostics" | cut -c1-300; exit 1; }
 
+# What an import provider's expression reports when it runs is at the import (its own offsets said `at 1:2` and no place).
+check invalid-import-provider-eval 4 "E_EVAL_EXPRESSION" "E_IMPORT_PROVIDER_RESULT"
+[[ $(grep -A1 "^error\\[" <<<"$diagnostics" | grep -c "^source\\[import\\]:") -eq 4 ]] ||
+    { echo "invalid-import-provider-eval: an error without a place"; echo "$diagnostics"; exit 1; }
+
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
 [[ $actual == "1 x 2 3" ]] || { echo "defer-assignment-tail: '$actual'"; exit 1; }
