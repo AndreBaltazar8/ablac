@@ -35,7 +35,7 @@ steady under load where requests per second are not):
   13,000 instructions per request.
 - plaintext went from 8,500 instructions per request (v0.2.46 to v0.2.53) to 10,900
   (master): the Host header check and the event deadlines (both v0.2.69, about +3% each)
-  are hardening, not bugs. v0.2.80 takes back part of it (seven changes, -1.5% to -4.3%
+  are hardening, not bugs. v0.2.81 takes back part of it (seven changes, -1.5% to -4.3%
   each, and the vDSO clock).
 - A rerun on master after those changes (2026-11-27, 21:12 UTC) gave plaintext 312,275,
   body-16k 177,933 and json-strings-4k 165,135 requests per second.

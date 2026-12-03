@@ -13,7 +13,7 @@ The compiler's built-in `--target` list is `x86_64-linux`, `aarch64-linux`,
 `aarch64-windows` (hosted programs: the runtime and standard library over
 `kernel32`; each is the target the Windows compiler selects for itself),
 `x86_64-windows-freestanding` (a freestanding program: its own entry, no
-runtime and no standard library), and `wasm32-wasi`. Before v0.2.80,
+runtime and no standard library), and `wasm32-wasi`. Before v0.2.81,
 `x86_64-windows` was the freestanding target and the hosted one was
 `x86_64-windows-hosted`, which `--target` still accepts as another name for
 `x86_64-windows` ([migrating to v0.2.80](migrating-to-v0.2.80.md#11-x86_64-windows-is-the-hosted-windows-target)).

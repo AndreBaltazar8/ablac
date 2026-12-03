@@ -1,6 +1,11 @@
 # Migrating to v0.2.80
 
-v0.2.80 closes several ways that ordinary code, request input or a
+v0.2.80 was never published: its changes ship in v0.2.81, and this page
+keeps its name so that links to it still work. If you are coming from v0.2.79,
+read this page and [the v0.2.81 page](migrating-to-v0.2.81.md). Where the
+page says "from v0.2.80", read v0.2.81.
+
+These changes close several ways that ordinary code, request input or a
 dependency could get past a safety boundary. Most programs build and run
 as before. This page lists every change that can stop a build or change
 what a program does, each with code that hits it and the fix. The
@@ -280,7 +285,7 @@ still import other packages by name and the standard library. Your own
 project's modules are not affected.
 
 ```abla fragment
-// Inside a dependency: refused from v0.2.80
+// Inside a dependency: refused from v0.2.81
 import "/home/me/shared/util.ab"
 import "../../other-package/src/util.ab"
 

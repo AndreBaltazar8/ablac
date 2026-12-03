@@ -21,7 +21,7 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | [json.md](json.md) | `abla/json`, `$json` and `$jsons` |
 | [networking.md](networking.md) | Sockets, HTTP, WebSocket, TLS and JWT |
 | [migrating-from-tls-hosted.md](migrating-from-tls-hosted.md) | Replace the removed hosted TLS and crypto APIs |
-| [migrating-to-v0.2.80.md](migrating-to-v0.2.80.md) | Changes in v0.2.80 that can stop a build or change behaviour, each with the fix |
+| [migrating-to-v0.2.80.md](migrating-to-v0.2.80.md) | Changes prepared as v0.2.80, which was never published and ships in v0.2.81: what can stop a build or change behaviour, each with the fix |
 | [migrating-to-v0.2.81.md](migrating-to-v0.2.81.md) | Changes in v0.2.81 that can stop a build or change behaviour; more are added as they land |
 | [diagnostics.md](diagnostics.md) | How to read compiler errors, and what each code means |
 | [debugging.md](debugging.md) | Debug builds, stack traces, panics |

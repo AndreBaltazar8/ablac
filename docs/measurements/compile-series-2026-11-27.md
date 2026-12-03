@@ -31,7 +31,7 @@ What the series shows:
   machine's load, not the compiler.
 - A cold `--fast` build doubled at v0.2.67, when the `--fast` runtime became a prebuilt
   object that a new cache compiles once (later `--fast` builds in that cache are cheaper
-  than before). From v0.2.80 the Linux toolchain ships that object: in a fresh cache,
+  than before). From v0.2.81 the Linux toolchain ships that object: in a fresh cache,
   `--fast` hello went from 5.59 G to 1.80 G instructions and the JSON program from 9.39 G
   to 5.48 G (default debug information, E-core, ed0b2dc19).
 - Release cold builds grew from v0.2.52 to v0.2.66 with the host runtime that every

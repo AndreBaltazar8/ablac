@@ -39,7 +39,7 @@ set -e
 grep 'help: .*--target x86_64-windows` for the runtime' "$directory/freestanding-io.err" > /dev/null ||
     { cat "$directory/freestanding-io.err" >&2; exit 1; }
 
-# The three x86-64 Windows spellings (v0.2.80, docs/migrating-to-v0.2.80.md): x86_64-windows is the hosted target, the same
+# The three x86-64 Windows spellings (v0.2.81, docs/migrating-to-v0.2.80.md: the page for what was prepared as v0.2.80): x86_64-windows is the hosted target, the same
 # object as its old name x86_64-windows-hosted (an alias), and x86_64-windows-freestanding (above) has no runtime.
 for spelling in x86_64-windows x86_64-windows-hosted; do
     mkdir -p "$directory/$spelling"

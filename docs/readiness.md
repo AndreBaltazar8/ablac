@@ -262,7 +262,7 @@ Evidence: `saved evidence/security.md`; SHA-256 `ebaa7bb32fbaab1683db9dbf1d03560
 
     Scope of this evidence: the source at tag v0.2.79 (ba5d6b7d5). What v0.2.79 fixed is in its
     release notes. Findings that affect v0.2.79 and are fixed after it are listed, with known-issue
-    lines for the affected releases, in the notes of the release that ships each fix (v0.2.80 is
+    lines for the affected releases, in the notes of the release that ships each fix (v0.2.81 is
     in preparation); their details are withheld here until then.
 
     Limitations: reviews read code and run reproductions on this machine (x86-64 Linux, with
@@ -289,8 +289,8 @@ These describe the revisions named, not necessarily the source revision of this 
    (-1%), body-16k 802183 (-17.4%). Causes found: body-16k a checked word-copy loop
    (fixed in v0.2.79, 0b5fcacc7), plaintext +3% each from the Host checks and event deadlines
    (hardening). Instruction counts per request (perf stat -e instructions:u, one
-   connection) are the method for later changes; per-change numbers are in the v0.2.80 notes.
-2. Final rerun on master after the v0.2.80 HTTP changes (ablac-d0, 2026-11-27 21:12 UTC,
+   connection) are the method for later changes; per-change numbers are in the v0.2.81 notes.
+2. Final rerun on master after the HTTP changes of v0.2.81 (ablac-d0, 2026-11-27 21:12 UTC,
    final/single-master-final.json; the JSON does not record the compiler revision): single
    worker, median of three 10 s runs: plaintext 312275 req/s, body-16k 177933, json-strings-4k
    165135.

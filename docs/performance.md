@@ -32,7 +32,7 @@ between runs.
 A `--fast` program links a prebuilt runtime object. Up to v0.2.79, the first
 `--fast` build in each new cache compiled it, which doubled that first build
 from v0.2.67 on (`--fast` hello 2.1 G instructions on v0.2.66, 4.7 G on v0.2.67).
-From v0.2.80 the Linux toolchain ships the object for its compiler, and a fresh
+From v0.2.81 the Linux toolchain ships the object for its compiler, and a fresh
 cache takes it: on 2026-11-27, `--fast` hello went from 5.59 G to 1.80 G
 instructions and the JSON program from 9.39 G to 5.48 G
 ([series](measurements/compile-series-2026-11-27.md)). An edited runtime, or
@@ -91,7 +91,7 @@ fun main {
   pieces. Since v0.2.79 a buffered body is read with one memory copy: in the
   2026-11-27 HTTP rerun, a 16 KiB body went from 70,000 to 13,000 instructions
   per request ([abla-compare](measurements/abla-compare-2026-11-27.md)).
-- **Clocks.** From v0.2.80, a clock read on x86-64 and AArch64 Linux goes
+- **Clocks.** From v0.2.81, a clock read on x86-64 and AArch64 Linux goes
   through the kernel's vDSO instead of a system call (about 12 ns against 96 ns,
   one read on an i9-13900K P-core), so timing each request costs little. It needs
   nothing from the program; where there is no vDSO the system call is used.
