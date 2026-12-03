@@ -7250,6 +7250,9 @@ fun bootstrapRegionNoteLocal(block: BootstrapExpression, at: int, owner: string,
         // the result of a call on what `this` leads to: something it holds, of a class not known
         held = ""
     }
+    if (held == "-" && bootstrapRegionThisOuter.size > 0) {
+        for (known in bootstrapRegionThisOuter) if (known == declared.text) held = ""
+    }
     if (bootstrapRegionMayBeRebound(declared)) {
         val assigned: array<BootstrapExpression> = []
         var later = at + 1
@@ -7364,11 +7367,27 @@ fun bootstrapRegionExpressionRetainsReceiver(
     owner: string,
     declarations: array<BootstrapDeclaration>,
     summary: BootstrapRegionCallSummary,
-    key: string
+    key: string,
+    parameters: array<string>
 ): bool {
     bootstrapRegionLoadFieldContext(owner, summary)
-    val retaining = bootstrapRegionExpressionRetainsReceiverWalk(expression, owner, declarations, summary)
+    bootstrapRegionThisOuter = []
+    bootstrapRegionThisSeen = false
+    var retaining = bootstrapRegionExpressionRetainsReceiverWalk(expression, owner, declarations, summary)
     bootstrapRegionClearAliases()
+    // A local or parameter that a place of `this` flows into (a store into a made object, a helper's or a lambda's argument) holds what
+    // `this` leads to, wherever it is used: the names of the body are joined (bootstrapRegionFlowOuter) and the walk is made again.
+    if (!retaining && bootstrapRegionThisSeen && !bootstrapRegionBodyIsLibrary && bootstrapRegionFlowOuter(expression, parameters, Map(), summary, true, owner)) {
+        for (name in bootstrapRegionThisOuter) {
+            if (bootstrapAffineNamesContain(parameters, name)) {
+                bootstrapRegionAliasNames.append(name)
+                bootstrapRegionAliasTypes.append("")
+            }
+        }
+        retaining = bootstrapRegionExpressionRetainsReceiverWalk(expression, owner, declarations, summary)
+        bootstrapRegionClearAliases()
+    }
+    bootstrapRegionThisOuter = []
     retaining
 }
 
@@ -7379,6 +7398,7 @@ fun bootstrapRegionExpressionRetainsReceiverWalk(
     summary: BootstrapRegionCallSummary
 ): bool {
     var retaining = false
+    bootstrapRegionNoteThisFlow(expression, summary)
     if (expression.kind == "assign" &&
         bootstrapRegionFieldIsHeap(
             summary,
@@ -7490,11 +7510,25 @@ fun bootstrapRegionExtensionRetainsReceiver(
     owner: string,
     declarations: array<BootstrapDeclaration>,
     summary: BootstrapRegionCallSummary,
-    key: string
+    key: string,
+    parameters: array<string>
 ): bool {
     bootstrapRegionLoadFieldContext(owner, summary)
-    val retaining = bootstrapRegionExtensionRetainsReceiverWalk(expression, owner, declarations, summary)
+    bootstrapRegionThisOuter = []
+    bootstrapRegionThisSeen = false
+    var retaining = bootstrapRegionExtensionRetainsReceiverWalk(expression, owner, declarations, summary)
     bootstrapRegionClearAliases()
+    if (!retaining && bootstrapRegionThisSeen && !bootstrapRegionBodyIsLibrary && bootstrapRegionFlowOuter(expression, parameters, Map(), summary, true, owner)) {
+        for (name in bootstrapRegionThisOuter) {
+            if (bootstrapAffineNamesContain(parameters, name)) {
+                bootstrapRegionAliasNames.append(name)
+                bootstrapRegionAliasTypes.append("")
+            }
+        }
+        retaining = bootstrapRegionExtensionRetainsReceiverWalk(expression, owner, declarations, summary)
+        bootstrapRegionClearAliases()
+    }
+    bootstrapRegionThisOuter = []
     retaining
 }
 
@@ -7505,6 +7539,7 @@ fun bootstrapRegionExtensionRetainsReceiverWalk(
     summary: BootstrapRegionCallSummary
 ): bool {
     var retaining = false
+    bootstrapRegionNoteThisFlow(expression, summary)
     if (expression.kind == "member.assign" && bootstrapRegionRootIsThis(bootstrapPlaceRootName(expression.children[0]))) {
         val target = bootstrapRegionThisPlaceType(expression.children[0], owner, summary)
         if (target == "" || bootstrapRegionFieldIsHeap(summary, target, expression.text)) retaining = true
@@ -7767,7 +7802,7 @@ fun bootstrapRegionMarkRetainingDelegates(declarations: array<BootstrapDeclarati
         if (!delegated) continue
         for (method in declaration.methods) {
             if (method.name == "getValue" &&
-                bootstrapRegionExpressionRetainsReceiver(method.expression, declaration.name, declarations, summary, key)) {
+                bootstrapRegionExpressionRetainsReceiver(method.expression, declaration.name, declarations, summary, key, method.parameters)) {
                 bootstrapRegionAddRetainingReceiver(summary, key)
             }
         }
@@ -8363,14 +8398,25 @@ fun bootstrapRegionCallStoresIntoModuleArgument(
     var index = 0
     while (!stores && index < call.children.size) {
         val argument = bootstrapRegionArgumentValue(call.children[index])
-        var type = bootstrapRegionModuleAliasOf(argument, values, shadowed, summary)
-        if (type != "" && !bootstrapRegionResultIsIndependent(type)) {
+        val type = bootstrapRegionModuleAliasOf(argument, values, shadowed, summary)
+        if (bootstrapRegionOuterType(type)) {
             // (A call of a function value, or of a name that is no one function, is judged elsewhere.)
             if (!checked) {
                 checked = true
+                // (A lambda held in a local, called with an outer argument: what it stores is found by joining the names.)
+                if (bootstrapAffineNamesContain(shadowed, call.text)) {
+                    bootstrapRegionOuterSeen = true
+                    return false
+                }
                 val entry = summary.topLevelNames.find(call.text)
-                if (entry < 0 || summary.topLevelNames.counts[entry] != 1 || bootstrapAffineNamesContain(shadowed, call.text) ||
-                    values.get(call.text) != null) return false
+                if (entry < 0 || summary.topLevelNames.counts[entry] != 1 || values.get(call.text) != null) return false
+                if (summary.retainingCallees.contains(call.text)) bootstrapRegionOuterSeen = true
+            }
+            // (A parameter of a number, text or truth value keeps nothing: it is no destination.)
+            val declaration = summary.declarations[summary.topLevelNames.firsts[summary.topLevelNames.find(call.text)]]
+            if (index < declaration.parameterTypes.size && bootstrapRegionTypeIsValue(declaration.parameterTypes[index])) {
+                index = index + 1
+                continue
             }
             // (The callee's summary may grow: this body is walked again then.)
             methodCalls[0] = methodCalls[0] + 1
@@ -8434,6 +8480,298 @@ fun bootstrapRegionModulePlaceType(
  *  walk is repeated while a new one is found (bootstrapRegionBodyStoresModuleValue). */
 var bootstrapRegionOuterLocals: array<string> = []
 var bootstrapRegionOuterChanged: bool = false
+// Whether the walk met something an outer value may flow through into a local (an alias made, an outer value stored into a local, an
+// outer argument given a function that stores or a lambda): only then are the names of the body joined (bootstrapRegionFlowOuter).
+var bootstrapRegionOuterSeen: bool = false
+
+/** The locals and parameters of the method or extension being walked that a place of `this` flows into (bootstrapRegionFlowOuter in
+ *  `thisMode`): each holds what `this` leads to from its declaration. */
+var bootstrapRegionThisOuter: array<string> = []
+// Whether the walk of a method met a place of `this` handed to a local or a lambda (a store into one, a call, an argument).
+var bootstrapRegionThisSeen: bool = false
+
+/** Notes in bootstrapRegionThisSeen that `expression` hands a place of `this` to something that is no place of `this`. */
+fun bootstrapRegionNoteThisFlow(expression: BootstrapExpression, summary: BootstrapRegionCallSummary): void {
+    if (bootstrapRegionThisSeen) return
+    val kind = expression.kind
+    if ((kind == "member.assign" || kind == "index.assign") && expression.children.size > 1) {
+        if (!bootstrapRegionRootIsThis(bootstrapPlaceRootName(expression.children[0])) &&
+            bootstrapRegionRootIsThis(bootstrapPlaceRootName(bootstrapRegionArgumentValue(expression.children[expression.children.size - 1])))) bootstrapRegionThisSeen = true
+    } else if ((kind == "member.call" && expression.children.size > 1) || (kind == "call" && expression.children.size > 0)) {
+        // (A place named as `this` or a local made from one: the plain names of the class's fields are left to the walk's own rules.)
+        var argument = if (kind == "call") 0 else 1
+        while (argument < expression.children.size) {
+            val root = bootstrapPlaceRootName(bootstrapRegionArgumentValue(expression.children[argument]))
+            if (root == "this" || (bootstrapRegionAliasNames.size > 0 && bootstrapRegionRootIsThis(root))) {
+                if (kind == "call" || !bootstrapRegionRootIsThis(bootstrapPlaceRootName(expression.children[0]))) bootstrapRegionThisSeen = true
+            }
+            argument = argument + 1
+        }
+    }
+    return
+}
+
+/** The names of one body and what can flow between them (bootstrapRegionFlow...): a union-find over its locals and parameters, with id 0 for
+ *  "outer" (a module value, an unknown call's result). Two names are joined when a value of one may be held by the other: an assignment, a
+ *  local made from a value, a field, element or map store, an append, the elements of a literal, the arguments of a method called on it,
+ *  the arguments a function stores into one another, a lambda's parameters and what its calls are given. A name joined to outer is outer. */
+class BootstrapRegionFlow(
+    val ids: Map<string, int>,
+    val parent: array<int>,
+    // The locals and parameters of the body, which shadow module values anywhere in it.
+    val local: array<string>,
+    // The parameters of the lambdas held by a local.
+    val lambdas: Map<string, array<string>>,
+    // In a method or extension (`thisMode`, the class `owner`): what is outer is what `this` leads to, not a module value.
+    val thisMode: bool = false,
+    val owner: string = ""
+)
+
+fun bootstrapRegionFlowId(var flow: BootstrapRegionFlow, name: string): int {
+    val known = flow.ids.get(name)
+    if (known != null) return known
+    val id = flow.parent.size
+    flow.parent.append(id)
+    flow.ids.set(name, id)
+    id
+}
+
+fun bootstrapRegionFlowFind(var flow: BootstrapRegionFlow, start: int): int {
+    var id = start
+    while (flow.parent[id] != id) {
+        flow.parent[id] = flow.parent[flow.parent[id]]
+        id = flow.parent[id]
+    }
+    id
+}
+
+fun bootstrapRegionFlowUnion(var flow: BootstrapRegionFlow, a: int, b: int): void {
+    val left = bootstrapRegionFlowFind(flow, a)
+    val right = bootstrapRegionFlowFind(flow, b)
+    // (Outer, id 0, stays the root of its component.)
+    if (left < right) flow.parent[right] = left else if (right < left) flow.parent[left] = right
+    return
+}
+
+/** Appends to `out` the ids of the names a value of `value` may be made of or lead to: 0 for outer. */
+fun bootstrapRegionFlowRoots(
+    value: BootstrapExpression, var flow: BootstrapRegionFlow, values: Map<string, string>,
+    summary: BootstrapRegionCallSummary, var out: array<int>
+): void {
+    val kind = value.kind
+    if (kind == "identifier" || kind == "member" || kind == "index") {
+        val root = bootstrapPlaceRootName(value)
+        if (root == "") {
+            // A field or element of a call's result.
+            var base = value
+            while ((base.kind == "member" || base.kind == "index") && base.children.size > 0) base = base.children[0]
+            if (base.kind == "call" || base.kind == "member.call") bootstrapRegionFlowRoots(base, flow, values, summary, out)
+            return
+        }
+        if (bootstrapAffineNamesContain(flow.local, root)) {
+            out.append(bootstrapRegionFlowId(flow, root))
+            return
+        }
+        if (flow.thisMode) {
+            if (bootstrapRegionRootIsThis(root) && !bootstrapRegionTypeIsValue(bootstrapRegionThisPlaceType(value, flow.owner, summary))) out.append(0)
+        } else if (root != "this" && bootstrapRegionOuterType(bootstrapRegionModulePlaceType(value, values, flow.local, summary))) out.append(0)
+        return
+    }
+    if (kind == "array") {
+        for (element in value.children) bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(element), flow, values, summary, out)
+        return
+    }
+    if (kind == "named.argument" || kind == "named.borrow") {
+        bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(value), flow, values, summary, out)
+        return
+    }
+    if (kind == "block" && value.children.size > 0) {
+        bootstrapRegionFlowRoots(value.children[value.children.size - 1], flow, values, summary, out)
+        return
+    }
+    if (bootstrapRegionIsChoice(value) || kind == "if") {
+        for (child in value.children) bootstrapRegionFlowRoots(child, flow, values, summary, out)
+        return
+    }
+    if (kind == "member.call" && value.children.size > 0) {
+        // A method's result is part of its receiver (a module value's: outer); what it is given may be what it returns.
+        bootstrapRegionFlowRoots(value.children[0], flow, values, summary, out)
+        var argument = 1
+        while (argument < value.children.size) {
+            bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(value.children[argument]), flow, values, summary, out)
+            argument = argument + 1
+        }
+        return
+    }
+    if (kind == "call") {
+        if (value.text == "move" && value.children.size == 1) {
+            bootstrapRegionFlowRoots(value.children[0], flow, values, summary, out)
+            return
+        }
+        if (bootstrapRegionIsConstructor(value.text, summary)) {
+            for (argument in value.children) bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(argument), flow, values, summary, out)
+            return
+        }
+        val entry = summary.topLevelNames.find(value.text)
+        if (entry >= 0 && summary.topLevelNames.counts[entry] == 1 && !bootstrapAffineNamesContain(flow.local, value.text)) {
+            val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
+            if ((declaration.kind == "fun" || declaration.kind == "compile.fun") &&
+                !(declaration.resultType != "" && declaration.resultType != "inferred" && bootstrapRegionTypeIsValue(declaration.resultType)) &&
+                !bootstrapRegionFunctionResultIsFresh(value.text, summary)) {
+                // (Outer in a module walk; in a method, what it is given may be what it returns.)
+                if (flow.thisMode) {
+                    for (argument in value.children) bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(argument), flow, values, summary, out)
+                } else out.append(0)
+            }
+        }
+    }
+    return
+}
+
+/** Joins the names of `expression` that one holds of another (see BootstrapRegionFlow), and what its calls give the parameters of a
+ *  function that stores them. */
+fun bootstrapRegionFlowWalk(
+    expression: BootstrapExpression, var flow: BootstrapRegionFlow, values: Map<string, string>, summary: BootstrapRegionCallSummary
+): void {
+    val kind = expression.kind
+    if ((kind == "local.val" || kind == "local.var") && expression.children.size > 0) {
+        val held: array<int> = []
+        bootstrapRegionFlowRoots(expression.children[0], flow, values, summary, held)
+        val id = bootstrapRegionFlowId(flow, expression.text)
+        for (other in held) bootstrapRegionFlowUnion(flow, id, other)
+        if (expression.children[0].kind == "lambda" || expression.children[0].kind == "lambda.move") {
+            val names: array<string> = []
+            var parameter = 0
+            while (parameter + 1 < expression.children[0].children.size) {
+                names.append(expression.children[0].children[parameter].text)
+                parameter = parameter + 1
+            }
+            flow.lambdas.set(expression.text, names)
+        }
+    } else if (kind == "assign" && expression.children.size > 0) {
+        val held: array<int> = []
+        bootstrapRegionFlowRoots(expression.children[0], flow, values, summary, held)
+        val id = bootstrapRegionFlowId(flow, expression.text)
+        for (other in held) bootstrapRegionFlowUnion(flow, id, other)
+    } else if ((kind == "member.assign" || kind == "index.assign") && expression.children.size > 1) {
+        val root = bootstrapPlaceRootName(expression.children[0])
+        if (root != "" && bootstrapAffineNamesContain(flow.local, root)) {
+            val held: array<int> = []
+            bootstrapRegionFlowRoots(expression.children[expression.children.size - 1], flow, values, summary, held)
+            val id = bootstrapRegionFlowId(flow, root)
+            for (other in held) bootstrapRegionFlowUnion(flow, id, other)
+        }
+    } else if (kind == "member.call" && expression.children.size > 1) {
+        // What a method is given may be kept in its receiver.
+        val root = bootstrapPlaceRootName(expression.children[0])
+        val held: array<int> = []
+        var argument = 1
+        while (argument < expression.children.size) {
+            bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(expression.children[argument]), flow, values, summary, held)
+            argument = argument + 1
+        }
+        if (held.size > 0) {
+            // (A receiver that is no local of the body, a made object or a call's result, takes them to the arguments' own names.)
+            val target = if (root != "" && bootstrapAffineNamesContain(flow.local, root)) bootstrapRegionFlowId(flow, root) else held[0]
+            for (other in held) bootstrapRegionFlowUnion(flow, target, other)
+        }
+    } else if (kind == "call" && expression.children.size > 0) {
+        val lambda = flow.lambdas.get(expression.text)
+        if (lambda != null) {
+            var index = 0
+            while (index < expression.children.size && index < lambda.size) {
+                val held: array<int> = []
+                bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(expression.children[index]), flow, values, summary, held)
+                val id = bootstrapRegionFlowId(flow, lambda[index])
+                for (other in held) bootstrapRegionFlowUnion(flow, id, other)
+                index = index + 1
+            }
+        } else if (!bootstrapAffineNamesContain(flow.local, expression.text) && summary.retainingCallees.contains(expression.text)) {
+            // A function that stores one argument into another (`put(h, s)` for `h.inner = s`), or something outer into one.
+            var parameter = 0
+            while (parameter < expression.children.size) {
+                if (bootstrapRegionParameterIsRetaining(summary, expression.text, parameter)) {
+                    val target: array<int> = []
+                    bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(expression.children[parameter]), flow, values, summary, target)
+                    if (bootstrapRegionParameterTakes(summary, expression.text, parameter, "*")) target.append(0)
+                    var other = 0
+                    var any = false
+                    while (other < expression.children.size) {
+                        if (other != parameter && bootstrapRegionParameterTakes(summary, expression.text, parameter, "$other")) {
+                            any = true
+                            bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(expression.children[other]), flow, values, summary, target)
+                        }
+                        other = other + 1
+                    }
+                    if (!any) {
+                        // (No source is known: any other argument may be what it stores.)
+                        other = 0
+                        while (other < expression.children.size) {
+                            if (other != parameter) bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(expression.children[other]), flow, values, summary, target)
+                            other = other + 1
+                        }
+                    }
+                    for (id in target) for (second in target) bootstrapRegionFlowUnion(flow, id, second)
+                }
+                parameter = parameter + 1
+            }
+        }
+    } else if (kind == "for" && expression.children.size > 0) {
+        val held: array<int> = []
+        bootstrapRegionFlowRoots(expression.children[0], flow, values, summary, held)
+        val id = bootstrapRegionFlowId(flow, bootstrapForName(expression))
+        for (other in held) bootstrapRegionFlowUnion(flow, id, other)
+    }
+    for (child in expression.children) bootstrapRegionFlowWalk(child, flow, values, summary)
+    return
+}
+
+/** Appends to `out` the names of the locals declared in `expression` (and its lambdas' parameters). */
+fun bootstrapRegionFlowLocals(expression: BootstrapExpression, var out: array<string>): void {
+    if ((expression.kind == "local.val" || expression.kind == "local.var") && expression.text != "") out.append(expression.text)
+    if (expression.kind == "for") out.append(bootstrapForName(expression))
+    if (expression.kind == "lambda" || expression.kind == "lambda.move") {
+        var parameter = 0
+        while (parameter + 1 < expression.children.size) {
+            out.append(expression.children[parameter].text)
+            parameter = parameter + 1
+        }
+    }
+    for (child in expression.children) bootstrapRegionFlowLocals(child, out)
+    return
+}
+
+/** The names of the body `expression` (its `parameters` too) that something outer may be held by: the component of outer. Appended to
+ *  bootstrapRegionOuterLocals; whether any was new. */
+fun bootstrapRegionFlowOuter(
+    expression: BootstrapExpression, parameters: array<string>, values: Map<string, string>, summary: BootstrapRegionCallSummary,
+    thisMode: bool = false, owner: string = ""
+): bool {
+    val local: array<string> = []
+    for (name in parameters) local.append(name)
+    bootstrapRegionFlowLocals(expression, local)
+    val flow = BootstrapRegionFlow(Map(), [0], local, Map(), thisMode, owner)
+    bootstrapRegionFlowWalk(expression, flow, values, summary)
+    var added = false
+    val outer = bootstrapRegionFlowFind(flow, 0)
+    for (name in local) {
+        val id = flow.ids.get(name)
+        if (id == null || name == "this") continue
+        if (bootstrapRegionFlowFind(flow, id) != outer) continue
+        var known = false
+        for (other in bootstrapRegionOuterLocals) if (other == name) known = true
+        if (!known) {
+            bootstrapRegionOuterLocals.append(name)
+            added = true
+        }
+    }
+    if (thisMode) {
+        // (Kept apart: a method's walk has its own aliases of `this`.)
+        for (name in bootstrapRegionOuterLocals) bootstrapRegionThisOuter.append(name)
+        bootstrapRegionOuterLocals = []
+    }
+    added
+}
 
 /** Whether a value of the module-alias class `type` is an object that may be outer: not a number, text or truth value. */
 fun bootstrapRegionOuterType(type: string): bool = type != "" && !bootstrapRegionTypeIsValue(type)
@@ -8451,16 +8789,31 @@ fun bootstrapRegionBodyStoresModuleValue(
     bootstrapRegionOuterLocals = []
     var stores = false
     var round = 0
+    var joined = false
     val aliasMark = bootstrapRegionModuleAliasNames.size
-    while (round < 3) {
+    while (round < 4) {
         bootstrapRegionOuterChanged = false
+        bootstrapRegionOuterSeen = false
+        // A parameter that something outer was found to flow into holds what the module value leads to.
+        for (name in bootstrapRegionOuterLocals) {
+            if (bootstrapAffineNamesContain(shadowed, name)) {
+                bootstrapRegionModuleAliasNames.append(name)
+                bootstrapRegionModuleAliasTypes.append("unknown")
+            }
+        }
         stores = bootstrapRegionExpressionStoresModuleValue(expression, values, shadowed, summary, methodCalls)
         // (An alias noted outside any block is dropped with the walk.)
         if (bootstrapRegionModuleAliasNames.size > aliasMark) {
             bootstrapRegionModuleAliasNames.truncate(aliasMark)
             bootstrapRegionModuleAliasTypes.truncate(aliasMark)
         }
-        if (stores || !bootstrapRegionOuterChanged) break
+        if (stores) break
+        var again = bootstrapRegionOuterChanged
+        if (bootstrapRegionOuterSeen && !joined) {
+            joined = true
+            if (bootstrapRegionFlowOuter(expression, shadowed, values, summary)) again = true
+        }
+        if (!again) break
         round = round + 1
     }
     stores
@@ -8470,6 +8823,7 @@ fun bootstrapRegionBodyStoresModuleValue(
  *  and from its declaration it holds what the module value leads to. */
 fun bootstrapRegionNoteOuterStore(root: string, values: Map<string, string>, shadowed: array<string>): void {
     if (root == "" || root == "this" || bootstrapRegionModuleValueType(root, values, shadowed) != "") return
+    bootstrapRegionOuterSeen = true
     for (known in bootstrapRegionOuterLocals) if (known == root) return
     bootstrapRegionOuterLocals.append(root)
     bootstrapRegionOuterChanged = true
@@ -8509,19 +8863,21 @@ fun bootstrapRegionExpressionStoresModuleValue(
     }
     if (!stores && expression.kind == "call" && expression.children.size > 0 &&
         bootstrapRegionCallStoresIntoModuleArgument(expression, values, shadowed, summary, methodCalls)) stores = true
+    // A variable given a value that may be outer (`h = h2`): what the names of the body hold of one another is joined.
+    if (expression.kind == "assign" && expression.children.size > 0 && !bootstrapRegionBodyIsLibrary &&
+        bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(expression.children[0], values, shadowed, summary))) bootstrapRegionOuterSeen = true
     // A value that may be outer stored into a local object (`a.inner = st`, `a.append(st)`, `a.set(st)`) makes the local outer.
     if (!bootstrapRegionBodyIsLibrary && expression.children.size > 1 &&
         (expression.kind == "member.assign" || expression.kind == "index.assign" || expression.kind == "member.call")) {
         val root = bootstrapPlaceRootName(expression.children[0])
-        if (root != "") {
-            var argument = if (expression.kind == "member.call") 1 else expression.children.size - 1
-            while (argument < expression.children.size) {
-                if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) {
-                    bootstrapRegionNoteOuterStore(root, values, shadowed)
-                    break
-                }
-                argument = argument + 1
+        var argument = if (expression.kind == "member.call") 1 else expression.children.size - 1
+        while (argument < expression.children.size) {
+            if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) {
+                // (A receiver that is no name, a made object or a call's result: what it takes is joined with its arguments' names.)
+                if (root != "") bootstrapRegionNoteOuterStore(root, values, shadowed) else bootstrapRegionOuterSeen = true
+                break
             }
+            argument = argument + 1
         }
     }
     if (expression.kind == "assign") {
@@ -8840,7 +9196,8 @@ fun bootstrapBuildRegionCallSummary(
                         bootstrapRegionExtensionOwner(declaration),
                         declarations,
                         summary,
-                        bodyName
+                        bodyName,
+                        declaration.parameters
                     )) {
                     // Keyed apart from a method's ("Owner.name"): the standard library's own extensions keep outer state inside regions
                     // by promoting what they store (memoryPromoteString), so only code outside the library is held to it.
@@ -8894,7 +9251,8 @@ fun bootstrapBuildRegionCallSummary(
                         declaration.name,
                         declarations,
                         summary,
-                        name
+                        name,
+                        method.parameters
                     )) {
                     bootstrapRegionAddRetainingReceiver(summary, name)
                     changed = true
