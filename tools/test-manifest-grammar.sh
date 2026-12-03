@@ -32,6 +32,18 @@ fi
 grep -q 'error\[E_PACKAGE_MANIFEST\].*line 5' "$out/bad.log" || { echo "manifest grammar: the refusal does not name E_PACKAGE_MANIFEST and the line:" >&2; cat "$out/bad.log" >&2; exit 1; }
 # ... and gives the line as a place an editor reads, as a source error does.
 grep -q '^  --> .*abla\.toml:5:1$' "$out/bad.log" || { echo "manifest grammar: the refusal has no '  --> abla.toml:5:1' place:" >&2; cat "$out/bad.log" >&2; exit 1; }
+# A lock within the grammar whose record is not valid (here no digest) is refused at the record's line, naming the key.
+lockProject=$out/lock-project
+mkdir -p "$lockProject"
+printf 'name = "lock-project"\nentry = "main.ab"\n' > "$lockProject/abla.toml"
+printf 'import "package/alpha"\n\nfun main: int = 0\n' > "$lockProject/main.ab"
+printf 'version = 2\n\n[[package]]\nname = "alpha"\nprovider = "git"\nidentity = "git:https://127.0.0.1:9/alpha.git"\nsource = "https://127.0.0.1:9/alpha.git"\nselector-kind = "tag"\nselector = "v1"\nrevision = "%s"\nentry = "src/alpha.ab"\n' "$(printf 'a%.0s' {1..40})" > "$lockProject/abla.lock"
+if (cd "$lockProject" && ABLA_PACKAGE_CACHE=$PWD/.package-cache "$compiler" build main.ab --offline -o out --fast --no-cache) > "$out/lock.log" 2>&1; then
+    echo "manifest grammar: a lock record with no digest built" >&2
+    exit 1
+fi
+grep -q 'error\[E_PACKAGE_LOCK_INVALID\].*the record at line 3 has no valid `digest`' "$out/lock.log" && grep -q '^  --> .*abla\.lock:3:1$' "$out/lock.log" ||
+    { echo "manifest grammar: the invalid lock record is not refused at abla.lock:3:1 naming digest:" >&2; cat "$out/lock.log" >&2; exit 1; }
 # A dependency that hides in a string is not added; the manifest is refused instead.
 printf 'name = "grammar-project"\nentry = "src/main.ab"\n\n[dependencies]\nnote = %s\nevil = { git = "https://example.test/e.git", rev = "0123456789abcdef0123456789abcdef01234567" }\n%s\n' "'''" "'''" > "$project/abla.toml"
 if "$compiler" package update --project "$project" > "$out/hidden.log" 2>&1; then
@@ -39,4 +51,4 @@ if "$compiler" package update --project "$project" > "$out/hidden.log" 2>&1; the
     exit 1
 fi
 grep -q 'error\[E_PACKAGE_MANIFEST\]' "$out/hidden.log" || { echo "manifest grammar: a dependency in a string was not refused as E_PACKAGE_MANIFEST:" >&2; cat "$out/hidden.log" >&2; exit 1; }
-echo "ok   the compiler refuses a manifest outside the grammar, naming the line as a place"
+echo "ok   the compiler refuses a manifest outside the grammar, and a lock record that is not valid, naming the line as a place"

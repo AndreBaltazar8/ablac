@@ -664,6 +664,32 @@ fun bootstrapPackageTomlField(line: string, key: string): string {
     result
 }
 
+// The first key of a lock record that is missing or not valid ("provider", "revision" ...), or "" when the record is valid.
+fun bootstrapPackageLockRecordProblem(
+    name: string,
+    provider: string,
+    identity: string,
+    source: string,
+    selectorKind: string,
+    selector: string,
+    revision: string,
+    digest: string,
+    entry: string
+): string {
+    if (!bootstrapPackageNameValid(name)) return "name"
+    if (provider != "git" && provider != "content") return "provider"
+    if (!bootstrapPackageStringSafe(identity)) return "identity"
+    if (provider == "git" && !bootstrapPackageSourceValid(source)) return "source"
+    if (provider == "git" && selectorKind != "rev" && selectorKind != "tag" && selectorKind != "branch" &&
+        selectorKind != "head") return "selector-kind"
+    if (!bootstrapPackageSelectorValid(selector)) return "selector"
+    if (!bootstrapPackageStringSafe(revision) || provider == "git" && !bootstrapPackageHexRevision(revision)) return "revision"
+    if (!bootstrapPackageHexRevision(digest)) return "digest"
+    if (!bootstrapPackageRelativePathValid(entry)) return "entry"
+    ""
+}
+
+// Appends the record when it is valid and returns ""; else appends nothing and returns its first bad key (bootstrapPackageLockRecordProblem).
 fun bootstrapPackageAppendLockRecord(
     var packages: array<BootstrapLockedPackage>,
     name: string,
@@ -675,24 +701,13 @@ fun bootstrapPackageAppendLockRecord(
     revision: string,
     digest: string,
     entry: string
-): bool {
-    val valid = bootstrapPackageNameValid(name) &&
-        (provider == "git" || provider == "content") &&
-        bootstrapPackageStringSafe(identity) &&
-        (provider != "git" || bootstrapPackageSourceValid(source)) &&
-        (provider != "git" || selectorKind == "rev" ||
-         selectorKind == "tag" || selectorKind == "branch" ||
-         selectorKind == "head") &&
-        bootstrapPackageSelectorValid(selector) &&
-        bootstrapPackageStringSafe(revision) &&
-        (provider != "git" || bootstrapPackageHexRevision(revision)) &&
-        bootstrapPackageHexRevision(digest) &&
-        bootstrapPackageRelativePathValid(entry)
-    if (valid) packages.append(BootstrapLockedPackage(
+): string {
+    val problem = bootstrapPackageLockRecordProblem(name, provider, identity, source, selectorKind, selector, revision, digest, entry)
+    if (problem == "") packages.append(BootstrapLockedPackage(
         name, provider, identity, source, selectorKind, selector,
         revision, digest, entry
     ))
-    valid
+    problem
 }
 
 fun bootstrapPackageReadLock(lockPath: string): BootstrapPackageLock {
@@ -711,18 +726,29 @@ fun bootstrapPackageReadLock(lockPath: string): BootstrapPackageLock {
     var digest = ""
     var entry = ""
     var active = false
+    // The line of the record being read, and of the first record that is not valid with its first bad key.
+    var lineNumber = 0
+    var recordLine = 0
+    var badLine = 0
+    var badKey = ""
     var lineBegin = 0
     while (valid && lineBegin < text.size) {
+        lineNumber = lineNumber + 1
         var lineEnd = lineBegin
         while (lineEnd < text.size && text[lineEnd] != 10 &&
                text[lineEnd] != 13) lineEnd = lineEnd + 1
         val line = bootstrapPackageTrim(text.slice(lineBegin, lineEnd))
         if (line == "[[package]]") {
-            if (active) valid = bootstrapPackageAppendLockRecord(
-                packages, name, provider, identity, source,
-                selectorKind, selector,
-                revision, digest, entry
-            )
+            if (active) {
+                badKey = bootstrapPackageAppendLockRecord(
+                    packages, name, provider, identity, source,
+                    selectorKind, selector,
+                    revision, digest, entry
+                )
+                valid = badKey == ""
+                if (!valid) badLine = recordLine
+            }
+            recordLine = lineNumber
             active = true
             name = ""
             provider = ""
@@ -757,17 +783,24 @@ fun bootstrapPackageReadLock(lockPath: string): BootstrapPackageLock {
         if (lineBegin < text.size && text[lineBegin - 1] == 13 &&
             text[lineBegin] == 10) lineBegin = lineBegin + 1
     }
-    if (valid && active) valid = bootstrapPackageAppendLockRecord(
-        packages, name, provider, identity, source, selectorKind, selector,
-        revision, digest, entry
-    )
+    if (valid && active) {
+        badKey = bootstrapPackageAppendLockRecord(
+            packages, name, provider, identity, source, selectorKind, selector,
+            revision, digest, entry
+        )
+        valid = badKey == ""
+        if (!valid) badLine = recordLine
+    }
     if (!Path(lockPath).exists()) {
         diagnostic =
             "error[E_PACKAGE_LOCK_MISSING]: dependencies require checked-in lockfile $lockPath; run 'ablac package update --project ${Path(lockPath).parent().text}'\n"
     } else if (grammar != "") {
         diagnostic = grammar
     } else if (!valid) {
-        diagnostic = "error[E_PACKAGE_LOCK_INVALID]: invalid package lockfile $lockPath\n"
+        // The record's `[[package]]` line is the place; the key is the first one missing or not valid.
+        diagnostic = if (badLine > 0)
+            "error[E_PACKAGE_LOCK_INVALID]: invalid package lockfile $lockPath: the record at line $badLine has no valid `$badKey`\n  --> $lockPath:$badLine:1\n"
+            else "error[E_PACKAGE_LOCK_INVALID]: invalid package lockfile $lockPath\n"
     }
     BootstrapPackageLock(packages, valid, diagnostic)
 }
