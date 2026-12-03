@@ -131,6 +131,14 @@ try {
         fail(`a deep recursion did not stop at the depth bound in main.ab: ${JSON.stringify(deep.locations)}\n${deep.diagnostics.slice(0, 600)}`);
     }
     if (streamed.join("") !== "started\n" || deep.stdout !== "started\n") fail(`the output did not stream: ${JSON.stringify(streamed)}`);
+    // The guest compile names no depth bound, and the module takes the playground's own when none is named (src/browser_main.ab): a `#`
+    // recursion of 100000 calls is E_EVAL_STACK_DEPTH placed in main.ab, not the engine's stack overflow (which left "No playground Wasm
+    // module was produced." and no place).
+    const compileTime = await host.compileGuest(boundedModule, base, new Map([["main.ab",
+        "compile fun down(n: int): int = if (n == 0) 0 else down(n - 1) + 1\n\nfun main: int = if (#down(100000) > 0) 0 else 1\n"]]));
+    if (compileTime.ok || !/error\[E_EVAL_STACK_DEPTH\]/.test(compileTime.stderr) || !/main\.ab/.test(compileTime.stderr)) {
+        fail(`a deep # recursion did not stop at the depth bound in main.ab:\n${compileTime.stderr.slice(0, 600)}`);
+    }
     const brotli = await compressedSize;
     console.log(`playground package ${manifest.version}: module ${(wasm.length / 1048576).toFixed(2)} MB (${(brotli / 1048576).toFixed(2)} MB brotli), stdlib bundle ${(manifest.stdlib.bytes / 1048576).toFixed(2)} MB; hashes match, the bundle loads over HTTP, a program runs`);
 } finally {
