@@ -94,6 +94,9 @@ for refused in string:operation:string recursion:recursion:depth result:signatur
         fail "refused-$name: no kernel.$rule: $(head -3 "$out/refused-$name.log")"
     [[ $rule == signature ]] || grep -q "kernel\.$rule:[^ ]*$detail" "$out/refused-$name.log" ||
         fail "refused-$name: kernel.$rule does not name $detail: $(head -3 "$out/refused-$name.log")"
+    # The refusal says where: the kernel's declaration (these had a name and no source line).
+    grep -q "^  --> .*refused-$name.ab:[0-9]*:[0-9]*$" "$out/refused-$name.log" ||
+        fail "refused-$name: no place: $(head -4 "$out/refused-$name.log")"
 done
 
 # The CUDA host types (#1139 area 13): a device and device memory made by hand are refused outside trusted code.

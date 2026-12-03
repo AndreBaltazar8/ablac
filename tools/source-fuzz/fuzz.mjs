@@ -92,8 +92,8 @@ for (let index = first; index < first + count; index++) {
     if (!/^\s*--> |^source\[/m.test(near)) { const code = /^error\[(\w+)\]/.exec(lines[i])[1]; noteFinding("nopos", code, `${lines[i].slice(0, 160)}`, file, source, labels, index); }
   }
   // An error of the back end for source the front end accepted, or the runtime giving up: the front end should have said it, with a position.
-  const inner = /internal compiler|stack overflow|Segmentation|out of memory|unreachable|error\[(E_IR_[A-Z_]*|E_LLVM_[A-Z_]*)\]/i.exec(stderr);
-  if (inner) noteFinding("internal", inner[0].slice(0, 60), stderr.split("\n").filter((l) => /^error\[(E_IR_|E_LLVM_)|internal compiler|stack overflow|out of memory|unreachable/i.test(l)).slice(0, 2).join(" | ").slice(0, 220), file, source, labels, index);
+  const inner = /internal compiler|stack overflow|Segmentation|out of memory|panic: [^\n]*unreachable|error\[(E_IR_[A-Z_]*|E_LLVM_[A-Z_]*)\]/i.exec(stderr);
+  if (inner) noteFinding("internal", inner[0].slice(0, 60), stderr.split("\n").filter((l) => /^error\[(E_IR_|E_LLVM_)|internal compiler|stack overflow|out of memory|panic: [^\n]*unreachable/i.test(l)).slice(0, 2).join(" | ").slice(0, 220), file, source, labels, index);
 }
 console.log(JSON.stringify(tally)); for (const f of findings) console.log(f);
 process.exit(findings.length ? 1 : 0);

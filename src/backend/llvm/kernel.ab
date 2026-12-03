@@ -259,11 +259,28 @@ fun bootstrapKernelSymbol(name: string): string {
     result
 }
 
+// The declarations of the program being built, for the place of a kernel's errors.
+var bootstrapKernelProgramDeclarations: array<BootstrapDeclaration> = []
+
+/** The source line of the function `name` ("" when there is none). */
+fun bootstrapKernelPlace(name: string): string {
+    for (declaration in bootstrapKernelProgramDeclarations) {
+        if (declaration.kind == "fun" && declaration.name == name) {
+            return "source[kernel]:${declaration.sourceIdentity}:${declaration.begin}:${declaration.end}\n"
+        }
+    }
+    return ""
+}
+
 /** Reports `rule` for `detail` in function `function` (a kernel or something one calls). */
 fun bootstrapKernelFail(var emitter: BootstrapKernelEmitter, function: string, rule: string, detail: string, help: string = ""): void {
     emitter.diagnostics = "${emitter.diagnostics}error[E_SEMANTIC]: kernel.$rule:$detail: `$function` is part of a @kernel " +
         "function, which runs on a GPU: only scalars, abla/kernel's buffers and ids, arithmetic, branches, loops and calls " +
         "to such functions\n"
+    // (At the kernel that was being emitted, the first of the functions it reaches.)
+    var place = if (emitter.active.size > 0) bootstrapKernelPlace(emitter.active[0]) else ""
+    if (place == "") place = bootstrapKernelPlace(function)
+    emitter.diagnostics = "${emitter.diagnostics}$place"
     if (help != "") emitter.diagnostics = "${emitter.diagnostics}help: $help\n"
     emitter.errors = emitter.errors + 1
 }
@@ -2034,6 +2051,7 @@ fun bootstrapKernelCompilePtx(module: string, var failure: array<string>): strin
 /** Checks and builds the program's kernels and replaces each kernelPtx() call with the PTX (or "" when there are none). */
 trusted fun bootstrapKernelBuild(parsed: BootstrapParseResult, var program: BootstrapIrProgram): BootstrapKernelResult {
     val names = bootstrapKernelNames(parsed)
+    bootstrapKernelProgramDeclarations = parsed.declarations
     if (processEnvironmentOr("ABLA_KERNEL_DUMP_IR", "") != "") {
         for (function in program.functions) linuxWriteStandardError(bootstrapKernelFunctionText(function))
     }
@@ -2049,7 +2067,7 @@ trusted fun bootstrapKernelBuild(parsed: BootstrapParseResult, var program: Boot
         val problem = if (!bootstrapDeclarationHasAnnotation(declaration, "kernel")) "@launchBounds goes on a @kernel function"
             else bounds.error
         if (problem != "") {
-            boundsErrors = "${boundsErrors}error[E_SEMANTIC]: kernel.launch-bounds:${declaration.name}: $problem\n"
+            boundsErrors = "${boundsErrors}error[E_SEMANTIC]: kernel.launch-bounds:${declaration.name}: $problem\n${bootstrapKernelPlace(declaration.name)}"
             boundsCount = boundsCount + 1
         } else {
             boundNames.append(declaration.name)
@@ -2062,7 +2080,7 @@ trusted fun bootstrapKernelBuild(parsed: BootstrapParseResult, var program: Boot
     for (name in names) {
         if (!name.startsWith("abla_")) continue
         boundsErrors = "${boundsErrors}error[E_SEMANTIC]: kernel.name:$name: a @kernel function's name is its PTX " +
-            "symbol, and names starting with abla_ are the compiler's own (its helpers' symbols)\n"
+            "symbol, and names starting with abla_ are the compiler's own (its helpers' symbols)\n${bootstrapKernelPlace(name)}"
         boundsCount = boundsCount + 1
     }
     if (boundsCount > 0) return BootstrapKernelResult(boundsErrors, boundsCount)
