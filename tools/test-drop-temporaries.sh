@@ -4,7 +4,8 @@
 # short-circuit operand or arm it was made in, newest first. Each case adds every drop's id to a string it prints.
 # - positions: every place a temporary can be, and the ones that were always dropped (a discarded result, an `own`
 #   parameter, a `?.` chain);
-# - member-read: a field read on an if, when, block, ?? or function value result drops it like a method call does;
+# - member-read: a field read on an if, when, block, ?? or function value result drops it like a method call does (also with a
+#   resource field, two in a statement, in a loop with continue and break, and the size of an array or map of resources);
 # - branches: an operand or an arm that is not evaluated drops nothing; a loop condition and body drop on each pass;
 # - exits: a `return`, `break` or `continue` in the middle of a statement drops the temporaries made so far;
 # - owned: what something takes (a constructor argument, an `own` parameter, a `move`, an array element, a bound
@@ -53,7 +54,7 @@ runs() { # $1 = case, $2 = the line it must print (exit 42)
 }
 
 runs positions ' |receiver 1 body |borrowed argument 2 |discarded result 3 |if condition 4 then |while condition 5 5 5 |when subject 6 six |loop body 7 7 |field of a temporary 8 |early return 30 31 |two arguments 11 10 |receiver and argument 13 12 |own parameter 14 |moved into a val owner-made |interpolation v=16 16 |returned by a call 17 |safe call 18 |array literal |nested 121 21 |end'
-runs member-read ' |if field 1 |if method 3 |else field 6 |when field 7 |block field 9 |default field 12 |function value field 13 |nested if field 14 |argument 17 |end'
+runs member-read ' |if field 1 |if method 3 |else field 6 |when field 7 |block field 9 |default field 12 |function value field 13 |nested if field 14 |argument 17 |affine field in if H 20 |affine field in call H 22 |affine method H 23 |array element control |local field control |two temporaries 28 26 |loop 30 body0 31 32 |break in the statement 50 |array size 70 71 |map size 72 |if array size 73 74 |end'
 runs branches ' |and skipped |or skipped |and taken 3 |or taken 4 |left operand 6 5 |if arms 7 |if arm expression 9 |else arm 12 |condition each pass 20 21 22 23 |body each pass 30 in 31 in 32 in |do while 41 42 |end'
 runs exits ' |return 1 |no return 1 |break and continue 10 11 12 13 |end'
 runs owned ' |constructor held |holder temporary 2 |own 3 |array |move 5 |bound |end'
