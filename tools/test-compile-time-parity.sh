@@ -208,7 +208,8 @@ build_and_run() { # dir tag entry mode
 by_design='module/proc-self-exe	*	host-dependent	reads its own executable (/proc/self/exe): under `#` that is the compiler
 module/unsafe-boundary	*	host-dependent	calls its own @export functions through dlsym: they exist only in the running program, not in the compiler
 module/websocket-server-protocol	interp	interp-timing	forks clients with 100 ms ping / 3 s idle deadlines the interpreter cannot meet (passes under jit)
-module/http-async	interp	interp-timing	the interpreted child builds the 200 KB /big body byte by byte and misses the client timeout (passes under jit)'
+module/http-async	interp	interp-timing	the interpreted child builds the 200 KB /big body byte by byte and misses the client timeout (passes under jit)
+module/bootstrap-subparser-handler	interp	interp-memory	interprets the compiler'"'"'s evaluator, whose name lookups read raw memory since 82e192868 (the region slot in bootstrapCtRegionActive, name hashing in bootstrapHashNameBytes): the interpreter has no raw memory (passes under jit and auto)'
 
 by_design_status() { # name mode
     awk -F'\t' -v n="$1" -v m="$2" '$1 == n && ($2 == "*" || $2 == m) { print $3 }' <<<"$by_design"
