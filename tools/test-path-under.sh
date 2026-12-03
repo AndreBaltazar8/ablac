@@ -10,4 +10,4 @@ rm -rf "$out"
 mkdir -p "$out"
 (cd "$root" && "$compiler" build tests/cases/path-under/main.ab -o "$out/path-under" --no-cache)
 [[ $("$out/path-under") == "path under: ok" ]] || { "$out/path-under" >&2 || true; echo "path under: failed" >&2; exit 1; }
-echo "path under: the file system root, directories, Windows drive and share roots, and near misses"
+echo "path under: the file system root, directories, Windows drive and share roots, near misses, and the walk up to each root"

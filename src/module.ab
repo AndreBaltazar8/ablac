@@ -2012,15 +2012,16 @@ fun bootstrapPackagePlanInputPaths(entry: string, modulePaths: array<string>): a
     val base = currentDirectory().text
     // The manifest nearest the entry (bootstrapCompileManifestFor's), found by the same walk as text.
     if (!entry.startsWith("<")) {
-        val entryAbsolute = if (Path(entry).isAbsolute()) entry else bootstrapNormalizeModulePath("$base/$entry")
-        var text = entryAbsolute.slice(0, entryAbsolute.lastIndexOf("/"))
+        var text = bootstrapPathTextParent(bootstrapPackagePlanAbsolute(entry, base)) ?? ""
         var depth = 0
         while (depth < 128) {
             if (Path("$text/abla.toml").exists()) {
                 bootstrapPackagePlanNote(paths, seen, "$text/abla.toml")
                 depth = 128
-            } else if (text == "") depth = 128
-            else text = text.slice(0, text.lastIndexOf("/"))
+            } else {
+                val parent = bootstrapPathTextParent(text)
+                if (parent == null) depth = 128 else text = parent
+            }
             depth = depth + 1
         }
     }
@@ -2033,7 +2034,7 @@ fun bootstrapPackagePlanInputPaths(entry: string, modulePaths: array<string>): a
         val spelledDirectory = if (slash < 0) "." else modulePath.slice(0, slash)
         if (moduleDirectories.get(spelledDirectory) != null) continue
         moduleDirectories.set(spelledDirectory, true)
-        val absolute = if (Path(modulePath).isAbsolute()) modulePath else bootstrapNormalizeModulePath("$base/$modulePath")
+        val absolute = bootstrapPackagePlanAbsolute(modulePath, base)
         if (absolute.startsWith(standardLibrary)) continue
         var vendor = absolute.indexOf("/vendor/")
         while (vendor >= 0) {
@@ -2043,15 +2044,17 @@ fun bootstrapPackagePlanInputPaths(entry: string, modulePaths: array<string>): a
             val next = rest.indexOf("/vendor/")
             vendor = if (next < 0) -1 else vendor + 8 + next
         }
-        // Walked as text (the path is absolute and normalized: each parent is the text before its last slash, the root
-        // ""): a Path's child and parent normalize their text each time, which was most of a hit's cost here.
-        var text = absolute.slice(0, absolute.lastIndexOf("/"))
+        // Walked as text (the path is absolute and normalized: each parent is the text before its last slash, up to the
+        // root, "" or a Windows drive or share, bootstrapPathTextParent): a Path's child and parent normalize their text
+        // each time, which was most of a hit's cost here.
+        var text = bootstrapPathTextParent(absolute) ?? ""
         var depth = 0
         while (depth < 128 && directories.get(text) == null) {
             directories.set(text, true)
             val lockText = "$text/abla.lock"
             if (Path(lockText).exists()) {
-                val directory = Path(if (text == "") "/" else text)
+                // (With its separator: a bare drive `C:` joined to a name is the drive-relative `C:name`.)
+                val directory = Path("$text/")
                 bootstrapPackagePlanNote(paths, seen, lockText)
                 val lock = bootstrapPackageReadLock(lockText)
                 for (package in lock.packages) {
@@ -2067,8 +2070,8 @@ fun bootstrapPackagePlanInputPaths(entry: string, modulePaths: array<string>): a
                     bootstrapPackagePlanNote(paths, seen, vendored.child("abla.toml").text)
                 }
             }
-            if (text == "") depth = 128
-            else text = text.slice(0, text.lastIndexOf("/"))
+            val parent = bootstrapPathTextParent(text)
+            if (parent == null) depth = 128 else text = parent
             depth = depth + 1
         }
     }
