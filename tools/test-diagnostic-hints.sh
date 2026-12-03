@@ -45,6 +45,8 @@ check invalid-private-target 1 "E_PARSE_PRIVATE_TARGET"
 check invalid-global-without-value 3 "E_PARSE_MISSING_INITIALIZER" "write \`val first = value\`"
 # An import with a mistake in it is an import provider expression that does not parse: the error names the import (it had no place).
 check invalid-import-provider 1 "E_IMPORT_PROVIDER_PARSE" "source[import]:"
+# A subparser that fails is counted once, as what it reported: 60 `<` in a $jsonw literal were 17 errors, one with a text and 16 padding lines.
+check invalid-jsonw-long-key 1 "E_SUBPARSER_FAILURE" "expected \`:\` after a \$json object key"
 
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
