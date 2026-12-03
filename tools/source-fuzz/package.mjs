@@ -53,6 +53,9 @@ const mutate = (rand, text, label) => {
   const pick = (n) => Math.floor(rand() * n);
   let s = text;
   const lines = () => s.split("\n");
+  // A file grows to at most 16 MiB per mutation (several repeats of a long line outgrew a JavaScript string; seed 9214).
+  const most = 16 << 20;
+  const times = (unit, count) => Math.max(1, Math.min(count, Math.floor(most / Math.max(1, unit.length + 1))));
   const n = 1 + pick(3);
   for (let k = 0; k < n; k++) {
     const at = pick(s.length + 1);
@@ -66,12 +69,13 @@ const mutate = (rand, text, label) => {
       case 6: { const o = nests[pick(nests.length)]; s = s.slice(0, at) + o.repeat(50 + pick(20000)) + s.slice(at); label.push("deep-open"); break; }
       case 7: s = s.slice(0, at) + "x".repeat(1 + pick(2000000)) + s.slice(at); label.push("long-run"); break;
       case 8: s = s.slice(0, at) + "9".repeat(10 + pick(100000)) + s.slice(at); label.push("long-number"); break;
-      case 9: { const l = lines(); const i = pick(l.length); const copies = Array(100 + pick(20000)).fill(l[i]); l.splice(i, 0, ...copies); s = l.join("\n"); label.push("repeat-line"); break; }
-      case 10: { const block = s.slice(pick(s.length), s.length).slice(0, 1 + pick(400)); s = s + ("\n" + block).repeat(10 + pick(3000)); label.push("repeat-block"); break; }
+      case 9: { const l = lines(); const i = pick(l.length); const copies = Array(times(l[i], 100 + pick(20000))).fill(l[i]); l.splice(i, 0, ...copies); s = l.join("\n"); label.push("repeat-line"); break; }
+      case 10: { const block = s.slice(pick(s.length), s.length).slice(0, 1 + pick(400)); s = s + ("\n" + block).repeat(times(block, 10 + pick(3000))); label.push("repeat-block"); break; }
       case 11: s = s.slice(0, at); label.push("truncate"); break;
       case 12: { const i = pick(s.length), j = pick(s.length); if (i < s.length && j < s.length) { const a = s.split(""); [a[i], a[j]] = [a[j], a[i]]; s = a.join(""); } label.push("swap-chars"); break; }
       case 13: s = s.slice(0, at) + "\"" + "y".repeat(1 + pick(100000)) + s.slice(at); label.push("open-string"); break;
     }
+    if (s.length > most) s = s.slice(0, most);
   }
   return s;
 };
@@ -148,6 +152,8 @@ for (let index = first; index < first + count; index++) {
   if (errors.length === 0) { noteFinding("silent", `${file}:${r.status}`, `exit ${r.status} with no error line: ${lines.filter(Boolean).slice(0, 2).join(" | ").slice(0, 200)}`, where, file, source, labels, index); continue; }
   for (const i of errors) {
     const near = lines.slice(i + 1, i + 4).join("\n");
+    // A locked package missing from the cache (offline) is about the cache, not a line of a file: no place is right.
+    if (/^error\[E_PACKAGE_OFFLINE_MISS\]/.test(lines[i])) continue;
     if (!/^\s*--> |^source\[/m.test(near)) { const code = /^error\[(\w+)\]/.exec(lines[i])[1]; noteFinding("nopos", `${file}:${code}`, `${lines[i].slice(0, 160)}`, where, file, source, labels, index); }
   }
   const inner = /internal compiler|stack overflow|Segmentation|out of memory|unreachable|error\[(E_IR_[A-Z_]*|E_LLVM_[A-Z_]*)\]/i.exec(stderr);
