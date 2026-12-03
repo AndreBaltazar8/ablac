@@ -46,6 +46,9 @@ if "$compiler" build --project \
 fi
 rg -q 'error\[E_NATIVE_LIBRARY_MANIFEST\]' \
     "$output_directory/invalid.log"
+# At the manifest's nativeLibraries line (4), as a place an editor reads.
+rg -q '^  --> .*native-library-invalid/abla\.toml:4:1$' "$output_directory/invalid.log" ||
+    { printf '%s\n' 'E_NATIVE_LIBRARY_MANIFEST has no place at abla.toml:4:1' >&2; cat "$output_directory/invalid.log" >&2; exit 1; }
 
 for invalid_project in native-library-malformed native-library-duplicate; do
     if "$compiler" build --project \
