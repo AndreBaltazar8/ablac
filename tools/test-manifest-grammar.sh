@@ -44,6 +44,17 @@ if (cd "$lockProject" && ABLA_PACKAGE_CACHE=$PWD/.package-cache "$compiler" buil
 fi
 grep -q 'error\[E_PACKAGE_LOCK_INVALID\].*the record at line 3 has no valid `digest`' "$out/lock.log" && grep -q '^  --> .*abla\.lock:3:1$' "$out/lock.log" ||
     { echo "manifest grammar: the invalid lock record is not refused at abla.lock:3:1 naming digest:" >&2; cat "$out/lock.log" >&2; exit 1; }
+# The same with CR LF line ends, a comment and a blank line first, and the bad record the second one: each CR LF is one
+# line, so its `[[package]]` is line 15.
+a40=$(printf 'a%.0s' {1..40}); b40=$(printf 'b%.0s' {1..40})
+record() { printf '[[package]]\r\nname = "%s"\r\nprovider = "git"\r\nidentity = "git:https://127.0.0.1:9/%s.git"\r\nsource = "https://127.0.0.1:9/%s.git"\r\nselector-kind = "tag"\r\nselector = "v1"\r\nrevision = "%s"\r\n%sentry = "src/%s.ab"\r\n' "$1" "$1" "$1" "$a40" "$2" "$1"; }
+{ printf '# a lock\r\nversion = 2\r\n\r\n'; record alpha "digest = \"$b40\""$'\r\n'; printf '\r\n'; record beta ''; } > "$lockProject/abla.lock"
+if (cd "$lockProject" && ABLA_PACKAGE_CACHE=$PWD/.package-cache "$compiler" build main.ab --offline -o out --fast --no-cache) > "$out/lock-crlf.log" 2>&1; then
+    echo "manifest grammar: a CR LF lock whose second record has no digest built" >&2
+    exit 1
+fi
+grep -q 'the record at line 15 has no valid `digest`' "$out/lock-crlf.log" && grep -q '^  --> .*abla\.lock:15:1$' "$out/lock-crlf.log" ||
+    { echo "manifest grammar: the CR LF lock's second record is not refused at abla.lock:15:1:" >&2; cat "$out/lock-crlf.log" >&2; exit 1; }
 # A dependency that hides in a string is not added; the manifest is refused instead.
 printf 'name = "grammar-project"\nentry = "src/main.ab"\n\n[dependencies]\nnote = %s\nevil = { git = "https://example.test/e.git", rev = "0123456789abcdef0123456789abcdef01234567" }\n%s\n' "'''" "'''" > "$project/abla.toml"
 if "$compiler" package update --project "$project" > "$out/hidden.log" 2>&1; then
