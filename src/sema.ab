@@ -8537,8 +8537,15 @@ fun bootstrapRegionModuleAliasOf(
     ""
 }
 
-/** Functions whose results are made in the call (bootstrapRegionFunctionResultIsFresh): 1 yes, 2 no. Reset with each summary. */
-var bootstrapRegionFreshResults: Map<string, int> = Map()
+/** For each function, the parameters its results may be made from (bootstrapRegionFunctionResultMask): a bit per parameter, -1
+ *  when a result is not made in the call whatever the arguments are. Reset with each summary. */
+var bootstrapRegionResultMasks: Map<string, int> = Map()
+
+/** While a function's results are looked at (bootstrapRegionFunctionResultMask): its name, and the parameters that results are
+ *  taken from so far. A parameter of an object type that a result is, or is made of, is then a made value as far as the call's
+ *  argument for it is (bootstrapRegionCallResultIsMade, at each call). */
+var bootstrapRegionMaskName: string = ""
+var bootstrapRegionMaskBits: int = 0
 
 /** Appends to `out` the values the body `expression` may end with: its last expression (through blocks and `if` branches) and
  *  each `return`'s value (outside lambdas). */
@@ -8596,7 +8603,15 @@ fun bootstrapRegionMadeValue(value: BootstrapExpression, declaration: BootstrapD
     }
     if (kind == "identifier") {
         val parameter = bootstrapRegionParameterIndex(declaration.parameters, value.text)
-        if (parameter >= 0) return parameter < declaration.parameterTypes.size && bootstrapRegionTypeIsValue(declaration.parameterTypes[parameter])
+        if (parameter >= 0) {
+            if (parameter < declaration.parameterTypes.size && bootstrapRegionTypeIsValue(declaration.parameterTypes[parameter])) return true
+            // (A result that is a parameter, or made of one, is made if the argument is: the call site asks.)
+            if (bootstrapRegionMaskName != "" && declaration.name == bootstrapRegionMaskName && parameter < 30) {
+                bootstrapRegionMaskBits = bootstrapRegionMaskBits | (1 << parameter)
+                return true
+            }
+            return false
+        }
         val locals: array<BootstrapExpression> = []
         bootstrapRegionDeclaredLocals(declaration.expression, value.text, locals)
         val assigned: array<BootstrapExpression> = []
@@ -8624,7 +8639,7 @@ fun bootstrapRegionMadeValue(value: BootstrapExpression, declaration: BootstrapD
         } else if (called.kind == "fun" || called.kind == "compile.fun") {
             // (A function whose result is a number, text or truth value, or an object it made.)
             if (called.resultType != "" && called.resultType != "inferred" && bootstrapRegionTypeIsValue(called.resultType)) return true
-            return bootstrapRegionFunctionResultIsFresh(name, summary)
+            return bootstrapRegionCallResultIsMade(value, name, declaration, summary, depth)
         }
     }
     if (!constructor) return false
@@ -8695,29 +8710,92 @@ fun bootstrapRegionLocalHoldsValues(body: BootstrapExpression, name: string): bo
     false
 }
 
-/** Whether the function `name` returns only objects it makes, of nothing outer: each result is a value that
- *  bootstrapRegionMadeValue accepts. A function whose result may be anyone's (a global, a parameter, a call's result, an object
- *  with one of these in it) is not. */
-fun bootstrapRegionFunctionResultIsFresh(name: string, summary: BootstrapRegionCallSummary): bool {
-    val known = bootstrapRegionFreshResults.get(name)
-    if (known != null) return known == 1
-    var fresh = false
+/** Whether the function `name` returns only objects it makes, of nothing outer, whatever it is given: each result is a value that
+ *  bootstrapRegionMadeValue accepts and none is made of a parameter. A function whose result may be anyone's (a global, a
+ *  parameter, a call's result, an object with one of these in it) is not. */
+fun bootstrapRegionFunctionResultIsFresh(name: string, summary: BootstrapRegionCallSummary): bool =
+    bootstrapRegionFunctionResultMask(name, summary) == 0
+
+/** The parameters the results of the function `name` are made from, as a bit for each: -1 when a result is not made in the call
+ *  whatever the arguments are (a global, a field, an unknown call's result, an object holding one), 0 when none is made of a
+ *  parameter. A parameter the function stores something outer into (`name#i<-*`) is no source, and one it stores another parameter
+ *  into (`name#i<-j`) makes that one a source too. `pass(x) = x` and `box(x) = Box(x)` are fresh when their argument is. */
+fun bootstrapRegionFunctionResultMask(name: string, summary: BootstrapRegionCallSummary): int {
+    var bits = bootstrapRegionFunctionResultBits(name, summary)
+    if (bits <= 0) return bits
+    val entry = summary.topLevelNames.find(name)
+    val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
+    // (Not cached: the keys of what a function stores into its parameters are found while the summary is built.)
+    var again = true
+    while (again && bits >= 0) {
+        again = false
+        var parameter = 0
+        while (parameter < 30 && parameter < declaration.parameters.size) {
+            if ((bits & (1 << parameter)) != 0) {
+                if (bootstrapRegionParameterTakes(summary, name, parameter, "*")) return -1
+                var other = 0
+                while (other < 30 && other < declaration.parameters.size) {
+                    if ((bits & (1 << other)) == 0 && bootstrapRegionParameterTakes(summary, name, parameter, "$other")) {
+                        bits = bits | (1 << other)
+                        again = true
+                    }
+                    other = other + 1
+                }
+            }
+            parameter = parameter + 1
+        }
+    }
+    bits
+}
+
+/** The parameters (a bit each) the results of the function `name` are made from, -1 when one is not made in the call. */
+fun bootstrapRegionFunctionResultBits(name: string, summary: BootstrapRegionCallSummary): int {
+    val known = bootstrapRegionResultMasks.get(name)
+    if (known != null) return known
+    var bits = -1
     val entry = summary.topLevelNames.find(name)
     if (entry >= 0 && summary.topLevelNames.counts[entry] == 1) {
         val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
         if (declaration.kind == "fun" || declaration.kind == "compile.fun") {
             // (Not fresh while it is looked at: a recursive call is no made object.)
-            bootstrapRegionFreshResults.set(name, 2)
+            bootstrapRegionResultMasks.set(name, -1)
+            val savedName = bootstrapRegionMaskName
+            val savedBits = bootstrapRegionMaskBits
+            bootstrapRegionMaskName = name
+            bootstrapRegionMaskBits = 0
             val results: array<BootstrapExpression> = []
             bootstrapRegionCollectResults(declaration.expression, true, results)
-            fresh = true
+            var fresh = true
             for (result in results) {
                 if (!bootstrapRegionMadeValue(result, declaration, summary, 0)) { fresh = false; break }
             }
+            if (fresh) bits = bootstrapRegionMaskBits
+            bootstrapRegionMaskName = savedName
+            bootstrapRegionMaskBits = savedBits
         }
     }
-    bootstrapRegionFreshResults.set(name, if (fresh) 1 else 2)
-    fresh
+    bootstrapRegionResultMasks.set(name, bits)
+    bits
+}
+
+/** Whether the result of `call` (of the function `name`, in the body of `declaration`) is made in the call: the function's
+ *  results are made of nothing outer, or of the arguments they are made of (`pass(Wrap(Store("f")))`) and each of those is a made
+ *  value there. */
+fun bootstrapRegionCallResultIsMade(call: BootstrapExpression, name: string, declaration: BootstrapDeclaration,
+    summary: BootstrapRegionCallSummary, depth: int): bool {
+    val mask = bootstrapRegionFunctionResultMask(name, summary)
+    if (mask <= 0) return mask == 0
+    var parameter = 0
+    while (parameter < 30) {
+        if ((mask & (1 << parameter)) != 0) {
+            // (An argument given by name is not looked for by its position.)
+            if (parameter >= call.children.size || call.children[parameter].kind == "named.argument" ||
+                call.children[parameter].kind == "named.borrow") return false
+            if (!bootstrapRegionMadeValue(call.children[parameter], declaration, summary, depth + 1)) return false
+        }
+        parameter = parameter + 1
+    }
+    true
 }
 
 /** Appends to `out` the declarations of the local `name` in `expression`. */
@@ -8774,7 +8852,22 @@ fun bootstrapRegionModuleResultOf(
     if (declaration.kind != "fun" && declaration.kind != "compile.fun") return ""
     if (declaration.resultType != "" && declaration.resultType != "inferred" &&
         bootstrapRegionTypeIsValue(declaration.resultType)) return ""
-    if (bootstrapRegionFunctionResultIsFresh(call.text, summary)) return ""
+    val mask = bootstrapRegionFunctionResultMask(call.text, summary)
+    if (mask == 0) return ""
+    if (mask > 0) {
+        // Made of its arguments (`pass(Wrap(Store("f")))`): outer only when one of those leads to a module value.
+        var outer = false
+        var parameter = 0
+        while (parameter < 30 && !outer) {
+            if ((mask & (1 << parameter)) != 0) {
+                if (parameter >= call.children.size || call.children[parameter].kind == "named.argument" ||
+                    call.children[parameter].kind == "named.borrow" ||
+                    bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(call.children[parameter], values, shadowed, summary))) outer = true
+            }
+            parameter = parameter + 1
+        }
+        if (!outer) return ""
+    }
     "unknown"
 }
 
@@ -9016,10 +9109,22 @@ fun bootstrapRegionFlowRoots(
             val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
             if ((declaration.kind == "fun" || declaration.kind == "compile.fun") &&
                 !(declaration.resultType != "" && declaration.resultType != "inferred" && bootstrapRegionTypeIsValue(declaration.resultType)) &&
-                !bootstrapRegionFunctionResultIsFresh(value.text, summary)) {
+                bootstrapRegionFunctionResultMask(value.text, summary) != 0) {
                 // (Outer in a module walk; in a method, what it is given may be what it returns.)
+                val mask = bootstrapRegionFunctionResultMask(value.text, summary)
                 if (flow.thisMode) {
                     for (argument in value.children) bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(argument), flow, values, summary, out)
+                } else if (mask > 0) {
+                    // Made of the arguments it is made of: it flows from those.
+                    var parameter = 0
+                    while (parameter < 30) {
+                        if ((mask & (1 << parameter)) != 0) {
+                            if (parameter >= value.children.size || value.children[parameter].kind == "named.argument" ||
+                                value.children[parameter].kind == "named.borrow") out.append(0)
+                            else bootstrapRegionFlowRoots(value.children[parameter], flow, values, summary, out)
+                        }
+                        parameter = parameter + 1
+                    }
                 } else out.append(0)
             }
         }
@@ -9532,7 +9637,7 @@ fun bootstrapBuildRegionCallSummary(
     )
     // Whether any class holds a function in a field: only then is a call through one of them looked for.
     bootstrapRegionFieldContexts = Map()
-    bootstrapRegionFreshResults = Map()
+    bootstrapRegionResultMasks = Map()
     bootstrapRegionUnknownRetains = Map()
     bootstrapRegionLocalsCache = Map()
     bootstrapRegionMethodOuter = Map()
