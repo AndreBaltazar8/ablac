@@ -141,7 +141,9 @@ class BootstrapNamedArgumentNormalizer(
     val copyTypes: array<string> = [],
     // The class defaults being expanded, to stop a class whose default builds itself (`class P(val y: P = P())`).
     val expandingDefaults: array<string> = [],
-    var expandingCount: int = 0
+    var expandingCount: int = 0,
+    // The places a default cycle was reported at (one error for each: a call is normalized more than once).
+    val reportedCycles: array<string> = []
 ) {
     fun fail(code: string, message: string, expression: BootstrapExpression) {
         this.errors = this.errors + 1
@@ -268,43 +270,6 @@ class BootstrapNamedArgumentNormalizer(
             if (!inferred) return false
         }
         true
-    }
-
-    // Whether a class's defaults build, with no argument, a class that builds it again (`class GC<T>(val g: GC<T>? = GC<T>())`): a wrapper for its
-    // defaults would ask for another wrapper for ever, so the defaults are expanded in place, where the stack guard in normalize reports it.
-    fun classDefaultsCycle(declaration: BootstrapDeclaration): bool {
-        var seen: array<string> = [declaration.name]
-        return this.defaultsReach(declaration, declaration.name, seen)
-    }
-
-    // (`seen` holds every class already searched, so the search ends however long the cycle.)
-    fun defaultsReach(declaration: BootstrapDeclaration, target: string, var seen: array<string>): bool {
-        for (value in declaration.parameterDefaults) {
-            if (this.expressionReaches(value, target, seen)) return true
-        }
-        return false
-    }
-
-    fun expressionReaches(expression: BootstrapExpression, target: string, var seen: array<string>): bool {
-        if (expression.kind == "call" && expression.children.size == 0) {
-            var end = 0
-            while (end < expression.text.size && expression.text[end] != 60) end = end + 1
-            val name = expression.text.slice(0, end)
-            if (name == target) return true
-            var known = false
-            for (done in seen) if (done == name) known = true
-            if (!known) {
-                seen.append(name)
-                for (candidate in this.declarations) {
-                    if (candidate.kind == "class" && candidate.name == name &&
-                        this.defaultsReach(candidate, target, seen)) return true
-                }
-            }
-        }
-        for (child in expression.children) {
-            if (this.expressionReaches(child, target, seen)) return true
-        }
-        return false
     }
 
     // Keep generic defaults in the declaration's scope until the wrapper is
@@ -1252,7 +1217,7 @@ class BootstrapNamedArgumentNormalizer(
                     parameter = parameter + 1
                 }
                 wrapGenericDefaults = wrapGenericDefaults && canWrap
-                if (wrapGenericDefaults && declaration.kind == "class" && this.classDefaultsCycle(declaration)) wrapGenericDefaults = false
+                if (wrapGenericDefaults && declaration.kind == "class" && bootstrapClassDefaultsCycle(this.declarations, declaration)) wrapGenericDefaults = false
                 val wrapper = if (wrapGenericDefaults) this.genericDefaultWrapper(declaration,
                     supplied, result, method, wrapperOwner) else ""
                 if (wrapGenericDefaults && method) {
@@ -1383,13 +1348,19 @@ class BootstrapNamedArgumentNormalizer(
                                 }
                             }
                             var calleeDefault = substituted
+                            val cyclePlace = "${this.sourceIdentity}:${result.begin}:${result.end}:${declaration.name}"
+                            var cycleKnown = false
+                            if (cyclic) for (place in this.reportedCycles) if (place == cyclePlace) cycleKnown = true
                             if (cyclic) {
-                                this.fail(
-                                    "DEFAULT_CYCLE",
-                                    "the default of `${declaration.parameters[parameter]}` of `${declaration.name}` builds a `${declaration.name}` again, which needs that default: pass a value or break the cycle",
-                                    result
-                                )
-                                this.diagnostics = "${this.diagnostics}help: a default that builds the class again counts wherever it is written, inside an `if` or `when` branch too: it is expanded for every call that leaves the parameter out\n"
+                                if (!cycleKnown) {
+                                    this.reportedCycles.append(cyclePlace)
+                                    this.fail(
+                                        "DEFAULT_CYCLE",
+                                        "the default of `${declaration.parameters[parameter]}` of `${declaration.name}` builds a `${declaration.name}` again, which needs that default: pass a value or break the cycle",
+                                        result
+                                    )
+                                    this.diagnostics = "${this.diagnostics}help: a default that builds the class again counts wherever it is written, inside an `if` or `when` branch too: it is expanded for every call that leaves the parameter out\n"
+                                }
                             } else {
                                 if (this.expandingDefaults.size > this.expandingCount) this.expandingDefaults[this.expandingCount] = defaultKey
                                 else this.expandingDefaults.append(defaultKey)

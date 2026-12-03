@@ -2955,24 +2955,46 @@ fun bootstrapPlaceRoot(expression: BootstrapExpression): BootstrapExpression {
 
 // What an ownership diagnostic means and the usual fix, as a `help:` line
 // after it ("" for a code without one).
-/** Whether every parameter of `declaration` from `supplied` on has a default and one of them builds a class with no argument (the defaults of a class that builds itself). */
-fun bootstrapOmittedDefaultsBuildClasses(declaration: BootstrapDeclaration, supplied: int): bool {
-    if (supplied >= declaration.parameters.size) return false
-    var builds = false
-    var index = supplied
-    while (index < declaration.parameters.size) {
-        if (index >= declaration.parameterDefaults.size || declaration.parameterDefaults[index].kind == "missing") return false
-        if (bootstrapBuildsClassWithoutArguments(declaration.parameterDefaults[index])) builds = true
-        index = index + 1
-    }
-    builds
+/** Whether a class's defaults build, with no argument, a class that builds it again (`class GC<T>(val g: GC<T>? = GC<T>())`): the named-argument
+ *  pass reports it (E_NAMED_ARGUMENT_DEFAULT_CYCLE) and a wrapper for the defaults would ask for another wrapper for ever. */
+fun bootstrapClassDefaultsCycle(declarations: array<BootstrapDeclaration>, declaration: BootstrapDeclaration): bool {
+    var seen: array<string> = [bootstrapDefaultCycleBase(declaration.name)]
+    return bootstrapDefaultsReach(declarations, declaration, bootstrapDefaultCycleBase(declaration.name), seen)
 }
 
-/** Whether `expression` is, or holds (the default of a class after named arguments rewrote it), a call with no argument. */
-fun bootstrapBuildsClassWithoutArguments(expression: BootstrapExpression): bool {
-    if (expression.kind == "call" && expression.children.size == 0) return true
-    for (child in expression.children) if (bootstrapBuildsClassWithoutArguments(child)) return true
-    false
+// (An instance of a generic class is named `GC<i64>`, its template `GC<T>` or `GC`: the class is the name before the `<`.)
+fun bootstrapDefaultCycleBase(name: string): string {
+    var end = 0
+    while (end < name.size && name[end] != 60) end = end + 1
+    return name.slice(0, end)
+}
+
+// (`seen` holds every class already searched, so the search ends however long the cycle.)
+fun bootstrapDefaultsReach(declarations: array<BootstrapDeclaration>, declaration: BootstrapDeclaration, target: string, var seen: array<string>): bool {
+    for (value in declaration.parameterDefaults) {
+        if (bootstrapExpressionReaches(declarations, value, target, seen)) return true
+    }
+    return false
+}
+
+fun bootstrapExpressionReaches(declarations: array<BootstrapDeclaration>, expression: BootstrapExpression, target: string, var seen: array<string>): bool {
+    if (expression.kind == "call" && expression.children.size == 0) {
+        val name = bootstrapDefaultCycleBase(expression.text)
+        if (name == target) return true
+        var known = false
+        for (done in seen) if (done == name) known = true
+        if (!known) {
+            seen.append(name)
+            for (candidate in declarations) {
+                if (candidate.kind == "class" && bootstrapDefaultCycleBase(candidate.name) == name &&
+                    bootstrapDefaultsReach(declarations, candidate, target, seen)) return true
+            }
+        }
+    }
+    for (child in expression.children) {
+        if (bootstrapExpressionReaches(declarations, child, target, seen)) return true
+    }
+    return false
 }
 
 fun bootstrapSemanticHelp(code: string): string {
@@ -18866,10 +18888,10 @@ fun bootstrapInferCall(
     }
     if (symbolKind == "class" && classDeclarationIndex >= 0) {
         val declaration = analyzer.declarations[classDeclarationIndex]
-        // (A constructor call whose omitted defaults are constructor calls themselves, left unexpanded: the named-argument error of a class
-        // whose default builds it again, E_NAMED_ARGUMENT_DEFAULT_CYCLE, has said so at this place.)
+        // (A class whose default builds it again has been reported by the named-argument pass, E_NAMED_ARGUMENT_DEFAULT_CYCLE: the call left
+        // unexpanded inside its default would add an arity error at the same place.)
         if (declaration.parameters.size != expression.children.size &&
-            !bootstrapOmittedDefaultsBuildClasses(declaration, expression.children.size)) {
+            !bootstrapClassDefaultsCycle(analyzer.declarations, declaration)) {
             analyzer.fail("constructor.arity:${expression.text}")
         }
         var parameter = 0
