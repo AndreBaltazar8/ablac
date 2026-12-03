@@ -94,6 +94,20 @@ EOF
 printf 'import "provider.ab"\n\nfun main: int {\n    val total = $fieldsum;\n    if (total == 179994) 0 else 1\n}\n' > "$out/fieldsum/main.ab"
 in_time field-reads "$out/fieldsum/main.ab" 20
 
+# A `$regex` pattern is at most 16384 bytes (the evaluator compiles it at about 0.18 ms a byte): one of 16384 is compiled in time (4 s now on
+# a loaded runner; 20 s here), and one of 16385 is refused with that, at its place.
+regex() { printf 'import "abla/regex"\n\nfun main: int {\n    val r = $regex("'; head -c "$1" /dev/zero | tr '\0' 9; printf '")\n    if (r.find("9") == null) 1 else 0\n}\n'; }
+regex 16384 > "$out/longest-regex.ab"
+in_time longest-regex "$out/longest-regex.ab" 20
+regex 16385 > "$out/too-long-regex.ab"
+set +e
+timeout -k 5 20 "$compiler" --emit-llvm "$out/too-long-regex.ab" > /dev/null 2> "$out/too-long-regex.txt"
+status=$?
+set -e
+[[ $status -eq 1 ]] || fail "too-long-regex: exit $status, expected 1"
+grep -A2 'a \$regex pattern is at most 16384 bytes; this one is 16385' "$out/too-long-regex.txt" | grep -q -- '--> .*too-long-regex.ab:4:' ||
+    fail "too-long-regex: no refusal of the pattern's length at its place: $(head -c 200 "$out/too-long-regex.txt")"
+
 # A `$jsons` object of 12000 keys, and one of a key repeated 3000 times: the subparser looked for each key in a list of the ones before
 # it, so 15000 keys ran past the evaluation's step limit, and reported a key repeated n times about n²/2 times (5000 repeats: 9 GB, no
 # answer in a minute). The first is emitted in 30 s (6 s now on a loaded runner); the second is refused in 20 s (2 s now) with one error for
@@ -120,4 +134,4 @@ set -e
 repeats=$(grep -c '^error\[E_SUBPARSER_FAILURE\]: duplicate key "status"' "$out/repeated-key.txt" || true)
 [[ $repeats -eq 2999 ]] || fail "repeated-key: $repeats duplicate-key errors, expected 2999 (one for each repeat)"
 echo "compile-time long data: repeated-key in $((SECONDS - begin)) s (limit $limit s)"
-echo "compile-time long data: 160000 literals of a subparser, 60000 field reads in a subparser and \$jsons objects of 12000 keys and of 3000 repeats in time"
+echo "compile-time long data: 160000 literals of a subparser, 60000 field reads in a subparser, a \$regex of 16384 bytes and \$jsons objects of 12000 keys and of 3000 repeats in time; a \$regex of 16385 bytes refused at its place"
