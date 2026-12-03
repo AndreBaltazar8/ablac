@@ -4,6 +4,10 @@
 // non-zero exit before the script ended), a hang (the time limit), a resident size past the limit, a reply line that is not a JSON object
 // of the protocol (`schema`, a numeric `id`, a `result` or an `error` with a `code`), more replies than request lines, and, for a script of
 // only well-formed requests, a reply count other than the protocol's (one for each line, none for `cancel`, none after `shutdown`).
+// The scripted sessions never send `since` (a reply then carries the text of every open document, which is the protocol). FUZZ_SINCE_EVERY=n makes
+// every n-th session an interactive one that does: it reads each reply before it sends the next, takes the revision from the last analyze, sends
+// `since` and `fields`, edits one small document or none, and checks that the reply stays small for the documents that did not change (the
+// 1 MB document is not in it) and that `unchanged`, `removed` and `full` are what the edit says.
 // Usage: node tools/analysis-fuzz/fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS] [GIGABYTES]
 // Offline by construction: the service is started in a private workspace with a private HOME and cache, and the environment carries no
 // network or package settings. Each finding keeps its script in OUTDIR/<kind>-<n>.jsonl (the bytes the service read) and a line in findings.txt;
@@ -168,7 +172,87 @@ function session(index) {
   });
 }
 
+// An interactive session: one request, its reply, the next.
+function sinceSession(index) {
+  const rand = stream((seed * 1000003 + index) | 0);
+  const pick = (n) => Math.floor(rand() * n), one = (a) => a[pick(a.length)];
+  const ws = path.join(outDir, `ws-${index % 4}`); prepareWorkspace(ws);
+  const mainUri = `file://${ws}/main.ab`, libUri = `file://${ws}/lib.ab`, deepUri = `file://${ws}/sub/deep.ab`;
+  const bigLines = []; const bigCount = 20000 + pick(20000); for (let i = 0; i < bigCount; i++) bigLines.push(`fun filler${i}(): int = ${i}`);
+  const big = "fun answer(): int = 42\n" + bigLines.join("\n") + "\n";
+  const home = path.join(outDir, "home"); fs.mkdirSync(home, { recursive: true });
+  const env = { PATH: process.env.PATH, HOME: home, TMPDIR: home, ABLA_DEBUG: "0", ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? root, ABLA_ANALYSIS_BUDGET_MS: "20000", ABLA_CACHE_DIR: path.join(home, "cache") };
+  return new Promise((resolve) => {
+    const child = spawn("prlimit", [`--as=${gigabytes * 1073741824}`, "--", compiler, "analyze", "--stdio"], { cwd: ws, env, stdio: ["pipe", "pipe", "pipe"] });
+    let buffer = ""; const waiting = []; let peak = 0; let stderr = ""; let ended = false; const sent = [];
+    child.stdout.on("data", (d) => { buffer += d.toString("utf8"); let at; while ((at = buffer.indexOf("\n")) >= 0) { const line = buffer.slice(0, at); buffer = buffer.slice(at + 1); const w = waiting.shift(); if (w) w(line); } });
+    child.stderr.on("data", (d) => { if (stderr.length < 4000) stderr += d.toString("latin1"); });
+    child.stdin.on("error", () => {});
+    const poll = setInterval(() => { try { const m = /VmHWM:\s+(\d+)/.exec(fs.readFileSync(`/proc/${child.pid}/status`, "latin1")); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 200);
+    let idCounter = 1;
+    const exchange = (method, params) => new Promise((ok, no) => {
+      const line = JSON.stringify({ schema: 1, id: idCounter++, method, params }); sent.push(line);
+      const timer = setTimeout(() => no(new Error(`no reply to ${method} in ${seconds} s`)), seconds * 1000);
+      waiting.push((reply) => { clearTimeout(timer); ok(reply); }); child.stdin.write(line + "\n");
+    });
+    const problems = [];
+    const check = (condition, text) => { if (!condition) problems.push(text); };
+    (async () => {
+      try {
+        const parsed = (r) => { try { return JSON.parse(r); } catch { problems.push(`not JSON: ${r.slice(0, 80)}`); return {}; } };
+        parsed(await exchange("initialize", { workspaceRoots: [ws], analysisMode: "graph-v2", entryPoints: [path.join(ws, "main.ab")] }));
+        let mainText = "import \"./lib.ab\"\n\nfun main: int = answer()\n";
+        await exchange("document/open", { uri: mainUri, version: 1, text: mainText });
+        await exchange("document/open", { uri: libUri, version: 1, text: big });
+        let version = 1;
+        let reply = parsed(await exchange("analyze", {}));
+        let revision = reply.result?.revision;
+        check(typeof revision === "string", "the first analyze has no revision");
+        const rounds = 8 + pick(20);
+        for (let round = 0; round < rounds && problems.length === 0; round++) {
+          const action = pick(7);
+          let changedSmall = false;
+          if (action === 1 || action === 2) { version++; mainText = mainText + `fun extra${round}(): int = ${round}\n`; await exchange("document/change", { uri: mainUri, version, text: mainText }); changedSmall = true; }
+          if (action === 3) { await exchange("document/open", { uri: deepUri, version: 1 + round, text: "fun deep(): int = 1\n" }); changedSmall = true; }
+          if (action === 4) { await exchange("document/close", { uri: deepUri }); changedSmall = true; }
+          const fields = one([undefined, ["diagnostics"], ["symbols"], ["occurrences"], ["diagnostics", "symbols"], ["diagnostics", "symbols", "occurrences"]]);
+          const since = action === 5 ? one(["", "nonsense", "0", "999999", "r1", revision + "x"]) : revision;
+          const params = { since }; if (fields) params.fields = fields;
+          const text = await exchange("analyze", params); const r = parsed(text);
+          if (r.error) { check(action === 5 || typeof r.error.code === "string", "an error without a code"); continue; }
+          const res = r.result ?? {};
+          if (process.env.FUZZ_VERBOSE) console.error(`round ${round} action ${action} since ${JSON.stringify(since)} reply ${text.length} bytes full=${res.full} documents=${res.documents?.length} unchanged=${res.unchanged?.length}`);
+          if (action !== 5) {
+            const bigIn = text.includes("filler19999") || text.includes("filler100") || text.length > 600000;
+            // The 1 MB document did not change: its text is not in the reply (a changed small document is).
+            if (res.full !== true) check(!(Array.isArray(res.documents) && res.documents.some((d) => d.uri === libUri && typeof d.text === "string" && d.text.length > 100000)), `the unchanged document is in the reply (round ${round}, ${text.length} bytes)`);
+            if (res.full !== true) check(text.length < 400000, `a reply for a small change is ${text.length} bytes (round ${round}, action ${action}, ${bigIn})`);
+            if (action === 0 || action === 6) check(res.full === true || (Array.isArray(res.unchanged) && res.unchanged.includes(libUri)), `nothing changed but lib is not unchanged (round ${round})`);
+          }
+          if (typeof res.revision === "string") revision = res.revision;
+          if (action === 6) { const q = parsed(await exchange("query/hover", { uri: mainUri, offset: pick(60), revision })); check(!q.error || typeof q.error.code === "string", "query error without code"); }
+          void changedSmall;
+        }
+        await exchange("shutdown", {});
+      } catch (e) { problems.push(String(e.message ?? e)); }
+      ended = true; clearInterval(poll); child.stdin.end(); setTimeout(() => child.kill("SIGKILL"), 2000);
+    })();
+    child.on("close", (code, signal) => {
+      clearInterval(poll); tally.sessions++;
+      const bytes = Buffer.from(sent.join("\n") + "\n");
+      const detail = `since session, ${sent.length} requests (peak ${peak} KB)`;
+      if (signal && !ended) note("crash", `since:${signal}`, `signal ${signal}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)} (${detail})`, index, bytes);
+      else if (code !== 0 && !ended) note("exit", `since:${code}`, `exit ${code} (${detail})`, index, bytes);
+      else if (problems.length) note("since", problems[0].slice(0, 60), `${problems[0]} (${detail})`, index, bytes);
+      else if (peak > residentLimitKb) note("memory", "since-rss", `resident ${peak} KB (${detail})`, index, bytes);
+      else tally.ok++;
+      resolve();
+    });
+  });
+}
+
 const first = Number(process.env.FUZZ_FIRST ?? 0);
-for (let index = first; index < first + count; index++) await session(index);
+const sinceEvery = Number(process.env.FUZZ_SINCE_EVERY ?? 0);
+for (let index = first; index < first + count; index++) await (sinceEvery > 0 && index % sinceEvery === sinceEvery - 1 ? sinceSession(index) : session(index));
 console.log(JSON.stringify(tally)); for (const f of findings) console.log(f);
 process.exit(findings.length ? 1 : 0);
