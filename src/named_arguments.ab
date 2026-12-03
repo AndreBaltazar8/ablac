@@ -138,7 +138,10 @@ class BootstrapNamedArgumentNormalizer(
     val actionSources: array<string> = [],
     var copyWorld: BootstrapExpectedWorld? = null,
     var trackCopyTypes: bool = false,
-    val copyTypes: array<string> = []
+    val copyTypes: array<string> = [],
+    // The class defaults being expanded, to stop a class whose default builds itself (`class P(val y: P = P())`).
+    val expandingDefaults: array<string> = [],
+    var expandingCount: int = 0
 ) {
     fun fail(code: string, message: string, expression: BootstrapExpression) {
         this.errors = this.errors + 1
@@ -1332,7 +1335,29 @@ class BootstrapNamedArgumentNormalizer(
                             for (name in this.visibleLocals) callerVisible.append(name)
                             this.visibleLocals = []
                             this.trackCopyTypes = false
-                            val calleeDefault = this.normalize(substituted)
+                            val defaultKey = "${declaration.name}#$parameter@${defaultValue.begin}"
+                            var cyclic = false
+                            if (declaration.kind == "class") {
+                                var open = 0
+                                while (open < this.expandingCount) {
+                                    if (this.expandingDefaults[open] == defaultKey) cyclic = true
+                                    open = open + 1
+                                }
+                            }
+                            var calleeDefault = substituted
+                            if (cyclic) {
+                                this.fail(
+                                    "DEFAULT_CYCLE",
+                                    "the default of `${declaration.parameters[parameter]}` of `${declaration.name}` builds a `${declaration.name}` again, which needs that default: pass a value or break the cycle",
+                                    result
+                                )
+                            } else {
+                                if (this.expandingDefaults.size > this.expandingCount) this.expandingDefaults[this.expandingCount] = defaultKey
+                                else this.expandingDefaults.append(defaultKey)
+                                this.expandingCount = this.expandingCount + 1
+                                calleeDefault = this.normalize(substituted)
+                                this.expandingCount = this.expandingCount - 1
+                            }
                             this.trackCopyTypes = trackCopyTypes
                             this.visibleLocals = callerVisible
                             var normalizedDefault = bootstrapNamedTypedLiteral(
