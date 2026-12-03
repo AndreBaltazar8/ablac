@@ -89,11 +89,15 @@ fun bootstrapDiagnosticLineStarts(contents: string): array<int> {
 }
 
 // `bootstrapDiagnosticLineColumn` with the line table of `contents` (bootstrapDiagnosticLineStarts) at hand.
+// `cursor` is the last place found in this source (its line's start, its offset, its column, as a 3-element array that starts as -1, 0, 1): a place
+// later on the same line goes on from there, where counting the columns from the line's start for each of the errors on one very long line
+// (100000 of them in a 400 KB array literal) was the square of its length.
 fun bootstrapDiagnosticLineColumnIn(
     path: string,
     contents: string,
     offset: int,
-    starts: array<int>
+    starts: array<int>,
+    var cursor: array<int>
 ): string {
     // The last line that begins at or before `offset` (a newline before it, at an index below it, begins the next).
     var low = 0
@@ -106,11 +110,18 @@ fun bootstrapDiagnosticLineColumnIn(
     val lineBegin = starts[low]
     var column = 1
     var index = lineBegin
+    if (cursor[0] == lineBegin && cursor[1] <= offset) {
+        index = cursor[1]
+        column = cursor[2]
+    }
     while (index < offset) {
         // Continuation bytes (10xxxxxx) belong to the character before.
         if ((contents[index] & 192) != 128) column = column + 1
         index = index + 1
     }
+    cursor[0] = lineBegin
+    cursor[1] = offset
+    cursor[2] = column
     "$path:$line:$column"
 }
 
@@ -210,6 +221,7 @@ fun bootstrapDiagnosticPositions(raw: string): string {
     val pieces: array<string> = []
     // The line table of each source, made at its first place (parallel to sources).
     val tables: array<array<int>> = []
+    val cursors: array<array<int>> = []
     var lineBegin = 0
     while (lineBegin < diagnostics.size) {
         var lineEnd = lineBegin
@@ -240,9 +252,12 @@ fun bootstrapDiagnosticPositions(raw: string): string {
                 } else if (sources.readable[source] &&
                     begin <= sources.contents[source].size) {
                     if (lineEnd >= diagnostics.size) pieces.append("\n")
-                    while (tables.size < sources.paths.size) tables.append([])
+                    while (tables.size < sources.paths.size) {
+                        tables.append([])
+                        cursors.append([-1, 0, 1])
+                    }
                     if (tables[source].size == 0) tables[source] = bootstrapDiagnosticLineStarts(sources.contents[source])
-                    val place = bootstrapDiagnosticLineColumnIn(path, sources.contents[source], begin, tables[source])
+                    val place = bootstrapDiagnosticLineColumnIn(path, sources.contents[source], begin, tables[source], cursors[source])
                     // A compile-time failure's `#` site (ir.ab), and the place of one native code stopped in, which
                     // has no line table, so it is the site's (ct_eval.ab, bootstrapCtReportStop).
                     if (kind == "site") {

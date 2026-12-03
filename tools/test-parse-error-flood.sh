@@ -33,3 +33,17 @@ set -e
 errors=$(grep -c '^error\[E_SEMANTIC' "$output_directory/type-out.txt" || true)
 ((errors >= 30000)) || { echo "type error flood: $errors errors reported, expected at least 30000"; exit 1; }
 echo "type error flood: $errors errors in time"
+
+# And errors on one very long line: the column of each was counted from the start of its line, so the 100000 unknown names of one array
+# literal (a 300 KB line) took the square of its length (over a minute); 20 s now is about 2 s.
+long_file="$output_directory/long-line.ab"
+{ echo 'fun main: int {'; printf '    val a = [u'; for ((i = 0; i < 100000; i++)); do printf ', u'; done; echo ']'; echo '    return 0'; echo '}'; } > "$long_file"
+set +e
+timeout -k 5 20 "$compiler" build "$long_file" -o "$output_directory/long-line" > "$output_directory/long-out.txt" 2>&1
+status=$?
+set -e
+[[ $status -ne 124 && $status -ne 137 ]] || { echo "long line of errors: no answer in 20 s"; exit 1; }
+[[ $status -eq 1 ]] || { echo "long line of errors: exit $status, expected 1"; tail -3 "$output_directory/long-out.txt"; exit 1; }
+errors=$(grep -c '^error\[E_SEMANTIC' "$output_directory/long-out.txt" || true)
+((errors >= 100000)) || { echo "long line of errors: $errors errors reported, expected at least 100000"; exit 1; }
+echo "long line of errors: $errors errors in time"
