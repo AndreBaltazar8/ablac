@@ -62,6 +62,11 @@ check invalid-native-denied 1 "E_COMPILE_NATIVE_DENIED" "needs the \`transform.l
 [[ $(grep -A1 "^error\\[E_COMPILE_NATIVE_DENIED" <<<"$diagnostics" | grep -c "^source\\[eval\\]:") -eq 1 ]] ||
     { echo "invalid-native-denied: an error without a place"; echo "$diagnostics"; exit 1; }
 
+# A #compilerGrant the build did not authorize, and one that names no capability, say where they are.
+check invalid-grant-positions 2 "compile.capability-not-authorized:trusted.native" "compile.capability-unknown:no.such.capability"
+[[ $(grep -A1 "^error\\[E_SEMANTIC\\]: compile.capability-" <<<"$diagnostics" | grep -c "^source\\[semantic\\]:") -eq 2 ]] ||
+    { echo "invalid-grant-positions: an error without a place"; echo "$diagnostics"; exit 1; }
+
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
 [[ $actual == "1 x 2 3" ]] || { echo "defer-assignment-tail: '$actual'"; exit 1; }
