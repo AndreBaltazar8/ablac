@@ -4,7 +4,9 @@
 // error line, or an error line with no source position. Usage:
 //   node tools/source-fuzz/fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS] [GIGABYTES]
 // Each finding's source is kept in OUTDIR/<kind>-<n>.ab with the seed and the mutation in OUTDIR/findings.txt; `node ... COMPILER SEED 1 OUTDIR`
-// repeats one run: mutant N of seed S is made from the stream of S and N alone (FUZZ_FIRST=N, COUNT 1).
+// repeats one run: mutant N of seed S is made from the stream of S and N alone (FUZZ_FIRST=N, COUNT 1). FUZZ_CORPUS=stdlib (with
+// FUZZ_MAX_SIZE, and FUZZ_ADD_MAIN=1 for a `fun main`) mutates the standard library's files instead; tools/source-fuzz/subparser.mjs
+// mutates the text of $json, $regex, ... uses.
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -18,8 +20,10 @@ const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../.
 // mulberry32: the whole stream is a function of (seed, index).
 function stream(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 
+// The files mutated: tests/cases under 20000 bytes, or FUZZ_CORPUS (a directory of the repository, such as stdlib) under FUZZ_MAX_SIZE.
+const corpus = process.env.FUZZ_CORPUS ?? "tests/cases", maxSize = Number(process.env.FUZZ_MAX_SIZE ?? 20000);
 const sources = [];
-(function walk(dir) { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith(".ab")) { const s = fs.statSync(p).size; if (s > 0 && s < 20000) sources.push(p); } } })(path.join(root, "tests/cases"));
+(function walk(dir) { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith(".ab")) { const s = fs.statSync(p).size; if (s > 0 && s < maxSize) sources.push(p); } } })(path.join(root, corpus));
 sources.sort();
 // (A file added to tests/cases moves every later pick of the same seed: FUZZ_SKIP=<regex> leaves files out to repeat an older run.)
 if (process.env.FUZZ_SKIP) { const skip = new RegExp(process.env.FUZZ_SKIP); for (let i = sources.length - 1; i >= 0; i--) if (skip.test(sources[i])) sources.splice(i, 1); }
@@ -69,7 +73,9 @@ const first = Number(process.env.FUZZ_FIRST ?? 0);
 for (let index = first; index < first + count; index++) {
   const rand = stream((seed * 1000003 + index) | 0);
   const file = sources[Math.floor(rand() * sources.length)];
-  const labels = []; const source = mutate(rand, fs.readFileSync(file, "utf8"), labels);
+  const labels = []; let source = mutate(rand, fs.readFileSync(file, "utf8"), labels);
+  // FUZZ_ADD_MAIN=1: a module with no `fun main` (the standard library's) gets one, so it is checked whole and not refused for E_NO_MAIN.
+  if (process.env.FUZZ_ADD_MAIN === "1" && !/\bfun main\b/.test(source)) source += "\nfun main: int = 0\n";
   const work = path.join(outDir, "work.ab"); fs.writeFileSync(work, source);
   const [cmd, args] = limit(compiler, ["--emit-llvm", work]);
   const r = spawnSync(cmd, args, { timeout: seconds * 1000, killSignal: "SIGKILL", stdio: ["ignore", "ignore", "pipe"], maxBuffer: 1 << 28, env: { ...process.env, ABLA_DEBUG: "0" } });
