@@ -56,7 +56,7 @@ only its parse errors.
 | `E_PARSE_EXPRESSION` | expected an expression, found `X` |
 | `E_PARSE_STATEMENT_SEPARATOR` | expected a newline, `;`, or `}` after statement |
 | `E_PARSE_TOP_LEVEL_DECLARATION` | expected a top-level declaration or compile expression: statements must be inside a function |
-| `E_PARSE_NESTING` | expressions and blocks are nested more than 2400 levels (each expression and each block counts one: about 1200 nested blocks), or an `else if` chain has more than 2500 links; the only error reported for the file (not a stack overflow) |
+| `E_PARSE_NESTING` | expressions and blocks are nested more than 2400 levels (each expression and each block counts one: about 1200 nested blocks), or an `else if` chain has more than 2500 links, or a chain of calls has more than 2500 (a `.a()` counts as two), or string interpolations are nested more than 1200 levels; the only error reported for the file (not a stack overflow) |
 | `E_PARSE_PARAMETER_SEPARATOR`, `E_PARSE_ARGUMENT_SEPARATOR`, `E_PARSE_ARRAY_SEPARATOR` | a missing `,` |
 | `E_PARSE_UNCLOSED_DELIMITER` | an unclosed `(`, `[` or `{` |
 | `E_PARSE_UNTERMINATED_COMMENT` | a block comment reaches the end of the file with no matching `*/` |
@@ -81,7 +81,8 @@ only its parse errors.
 | `E_PARSE_CAST_TYPE` | `as?` isn't followed by a class name |
 | `E_PARSE_LOOP_LABEL` | `break@` or `continue@` isn't followed immediately by a label |
 | `E_PARSE_PRIVATE_TARGET` | `private` modifies a declaration. It can't modify an import, compile-time action or `extend` block. |
-| `E_PARSE_CLASS_MEMBER` | a class body contains something other than a method |
+| `E_PARSE_CLASS_MEMBER` | a class body contains something other than a method or a `val name: T by lazy { ... }` ([lazy values](language.md#lazy-values-by-lazy)) |
+| `E_PARSE_MISSING_INITIALIZER` | a top-level `val` or `var` with no value: write `val name = value`, or `val name by lazy { value }` |
 | `E_PARSE_DELEGATED_PARAMETER` | `by` on a function's parameter, or on a constructor parameter that isn't `val`/`var`: only a class property is delegated ([delegated properties](language.md#delegated-class-properties)) |
 | `E_PARSE_RESOURCE_DECLARATION` | `resource` before something other than `class` |
 | `E_PARSE_ANNOTATION`, `E_PARSE_ANNOTATED_DECLARATION` | a duplicate annotation, or one not followed by a declaration |
@@ -239,6 +240,9 @@ fun main {}
 | `global.initialization-cycle:<a>-><b>->...<a>` | top-level initializers that depend on each other, directly or through functions ([language.md](language.md#values-and-variables)) |
 | `local.duplicate`, `local.shadows-parameter`, `local.uninitialized-type`, `local.uninitialized-val` | see [values and variables](language.md#values-and-variables) |
 | `symbol.duplicate:<name>@<offset>:<files>` | two declarations with the same name and parameter types. When they are in two modules, a `note:` per module names the import that brings it in (once per pair of modules), and `help:` says how to keep them apart: alias one import, or [remap](packages.md#import-remaps) one module to the other |
+| `class.as-value:<name>@<offset>` | a class named where a value goes (`val x = A`, `take(A)`): write the constructor call `A(...)` |
+| `main.parameters` | `main` takes parameters: the platform calls it with none. Read the arguments with `processArgumentCount()` and `processArgument(i)`; the editor offers the fix ([language.md](language.md)) |
+| `kernel.name:<name>` | a `@kernel` entry whose name starts with `abla_`, a prefix of the compiler's own symbols |
 | `symbol.lowered:<name>:<other>:<built name>@<offset>` | two declarations the built program would name alike: an extension `fun T.n` is the function `extension_T_n` there and a class's method `C.m` is `C_m`, so a function spelled like one (or two such names split differently around `_`) would be the same function; so would a function shaped like a lambda's name, `lambda_<begin>_<end>_<n>` (alone, after a `_`, or before `__`). Rename one |
 | `call.overload-ambiguous`, `call.overload-no-match` | see [overloads](language.md#overloads-and-operator-functions) |
 | `arithmetic.type@<offset>:<left>:<right>`, `bitwise.type`, `comparison.type`, `logical.type`, `unary.boolean` | operand types that don't fit the operator ([integers](language.md#integers)); `<`, `<=`, `>`, `>=` take numbers and strings only |
@@ -258,6 +262,7 @@ fun main {}
 | `E_PACKAGE_SUBPATH_MISSING` | no module at that subpath of the package; it says where it looked |
 | `E_PACKAGE_SUBPATH_PRIVATE` | the package has `[exports]`, and that subpath isn't in it |
 | `E_NAMED_ARGUMENT_HIDDEN` | a default left out of a named call calls a constructor or foreign function that a local or function-typed field in the caller hides, and its type has a type parameter no earlier parameter gives: pass the argument |
+| `E_NAMED_ARGUMENT_DEFAULT_CYCLE` | a class's default builds the class again (`class P(val y: P = P())`, also through other classes and when generic): every call that leaves the parameter out would expand the default for ever. Pass a value or break the cycle; a default counts wherever it is written, also in an `if` or `when` branch |
 | `E_NAMED_ARGUMENT_DELEGATED` | a constructor argument names a delegated property, whose delegate comes from its `by` ([delegated properties](language.md#delegated-class-properties)) |
 | `field.extension-owner:<T>` | an extension field on a type with no object to hold it: a scalar, string, array, nominal type or interface ([extension fields](language.md#extension-fields)) |
 | `field.extension-shadows:<T>.<f>` | an extension field named like a field or method of its class |
@@ -464,6 +469,10 @@ listed in [concurrency.md](concurrency.md#diagnostics).
 | `E_IMPORT_REMAP_MISMATCH` | the target doesn't declare everything the source declares publicly with the same signatures; a `note:` per declaration missing or different |
 | `E_IMPORT_REMAP_NOT_ROOT` | a dependency's `abla.toml` (not the root's) has an `[imports]` table |
 | `E_IMPORT_PROVIDER_*` | a source provider expression or its result is invalid ([packages.md](packages.md)) |
+| `E_PACKAGE_MANIFEST` | an `abla.toml` or `abla.lock` outside the grammar the compiler reads (one-line values, no multi-line strings, a table or package once, the known keys at the top, UTF-8 only, no integer with a leading zero) |
+| `E_PACKAGE_IMPORT_OUTSIDE` | a dependency's module imports a file outside its own copy; it may import its own files, other packages by name and the standard library. Reported by a build and by `package update` |
+| `E_PACKAGE_TRUSTED_DENIED` | a dependency's compile-time code generates a module or function with trusted or extern code without a grant; the help gives the `[dependencyCompileCapabilities]` line to add to the root manifest |
+| `E_COMPILE_AUTHORITY` | a module graph's compile-time authority belongs to one entry and another asked for it |
 | `E_PACKAGE_*` | lockfile, fetch, cache, digest, cycle and capability errors of dependencies ([packages.md](packages.md)) |
 | `E_NATIVE_LIBRARY_MANIFEST` | invalid `nativeLibraries` in `abla.toml` |
 
