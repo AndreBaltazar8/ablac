@@ -94,7 +94,13 @@ status=0; (cd "$t/longest-null-chain" && timeout -k 5 60 "$compiler" build --pro
 [[ $status == 0 ]] || fail "longest-null-chain: a chain of 2500 ?? did not build in 60 s (status $status): $(head -c 150 "$t/longest-null-chain/build.log")"
 { nulls 2500; echo 'fun main: int = 0'; } | project over-null-chain
 refused over-null-chain
-grep 'a `??` chain of more than 2500 links' "$t/over-null-chain/build.log" > /dev/null || fail "over-null-chain: not refused as a chain of more than 2500"
+grep 'an else-if or `??` chain of more than 2500 links' "$t/over-null-chain/build.log" > /dev/null || fail "over-null-chain: not refused as a chain of more than 2500"
+# The links of the right side count through parentheses too: 2501 `??`, every tenth opening one more level of parentheses (250, under
+# the nesting limit), are refused as a chain, not built.
+{ printf 'fun nd(n: int?): int {\n    return n'; for ((i = 1; i <= 2500; i++)); do if ((i % 10 == 0)); then printf ' ?? (n'; else printf ' ?? n'; fi; done; printf ' ?? 0'; rep ')' 250; printf '\n}\nfun main: int = 0\n'; } | project over-null-chain-parenthesized
+refused over-null-chain-parenthesized
+grep 'an else-if or `??` chain of more than 2500 links' "$t/over-null-chain-parenthesized/build.log" > /dev/null ||
+    fail "over-null-chain-parenthesized: not refused as a chain of more than 2500"
 
 [ "$failures" = 0 ] || { printf 'parser nesting: %d failure(s)\n' "$failures" >&2; exit 1; }
 echo "parser nesting: deep nesting and long else-if chains are one E_PARSE_NESTING error, not a stack overflow; the service answers; a chain of 1000 or 2500 ?? builds, and 2501 are refused"
