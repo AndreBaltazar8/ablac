@@ -20,6 +20,16 @@ if [[ $status -ne 42 ]]; then
     exit 1
 fi
 
+# The type of a `??` chain and what each scope narrows (null-default-types.ab): its output, line by line.
+"$compiler" build "$cases/null-default-types.ab" -o "$output_directory/types"
+expected=$'2 4 3\nc end a\n4 -1 3\n2 30 37\n16 9 106 6\n3 7 -1 34 504\n16 -2 1 9 6\n2 3 -5\n4 5 1 3 0'
+actual=$("$project_root/tools/run-limited.sh" "$output_directory/types")
+if [[ $actual != "$expected" ]]; then
+    echo "null operators: null-default-types printed" >&2
+    echo "$actual" >&2
+    exit 1
+fi
+
 check() { # file count expected… (count = number of `error[` lines)
     local file=$1 count=$2 status errors diagnostics; shift 2
     set +e
