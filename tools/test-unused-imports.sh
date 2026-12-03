@@ -215,6 +215,13 @@ grep -qxF 'warning[W_UNUSED_IMPORT]: main.ab: nothing `import "./kit.ab"` declar
 # An import line that calls a provider (`import providedSource()`) uses the module declaring it: ./source.ab gets no
 # warning though no other line names it, in main.ab or idle.ab. idle.ab uses nothing the provided package declares: its
 # one warning names the import as written, unquoted.
+# Before the update nothing locks the provided package: each module's import is E_PACKAGE_IMPORT at its import line
+# (main.ab line 3), in a build as in the analysis.
+if (cd "$work/provider" && ABLA_PACKAGE_CACHE="$work/provider/cache" "$compiler" build main.ab -o program --fast --offline) \
+    > "$work/provider-unlocked.log" 2>&1; then fail "provider: built with nothing locked" "$work/provider-unlocked.log"; fi
+grep -q 'E_PACKAGE_IMPORT\]: locked package `provided`' "$work/provider-unlocked.log" && grep -q '^ *--> .*main\.ab:3:' "$work/provider-unlocked.log" ||
+    fail "provider: the unlocked import is not E_PACKAGE_IMPORT at main.ab:3" "$work/provider-unlocked.log"
+rm -rf "$work/provider/.abla" "$work/provider/program"
 (cd "$work/provider" && ABLA_PACKAGE_CACHE="$work/provider/cache" "$compiler" package update --project .) \
     > "$work/provider.log" 2>&1 || fail "provider: package update failed" "$work/provider.log"
 (cd "$work/provider" && ABLA_PACKAGE_CACHE="$work/provider/cache" "$compiler" build main.ab -o program --fast) \
