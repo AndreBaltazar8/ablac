@@ -9,7 +9,7 @@ import "./prng.ab"
 import "./gen.ab"
 
 /** The ids made so far in a check, and the statements its expressions need before them (lambdas). */
-class FuzzTmp(val counter: array<int>, val setup: array<string>, val index: int)
+class FuzzTmp(val counter: array<int>, val setup: array<string>, val defs: array<string>, val index: int)
 
 fun tmpFresh(var state: FuzzTmp): int {
     state.counter[0] = state.counter[0] + 1
@@ -100,7 +100,8 @@ fun FuzzGen.tmpInt(var state: FuzzTmp, depth: int): string {
         return "(when ($subject > ${this.r.range(0, 40)}) { true -> $a else -> $b })"
     }
     if (form == "interpolate") return "\"\${${this.tmpInt(state, inner)}}\".size"
-    // A lambda made before the statement and called in it.
+    // A lambda made before the statement and called in it (not inside a generator function, which cannot see it).
+    if (state.counter[1] == 1) return "${this.tmpResource(state, inner)}.id"
     val body = this.tmpInt(state, inner)
     val name = "tmpLambda${state.index}x${tmpFresh(state)}"
     state.setup.append("    val $name = { -> $body }")
@@ -111,7 +112,7 @@ fun FuzzGen.tmpInt(var state: FuzzTmp, depth: int): string {
 fun FuzzGen.tmpStatement(var state: FuzzTmp, var lines: array<string>): void {
     val n = "${state.index}"
     val depth = this.r.range(1, 3)
-    val form = this.r.pick(["add", "val", "for", "forBefore", "while", "if", "return", "add", "val", "forAfter"])
+    val form = this.r.pick(["add", "val", "for", "forBefore", "while", "if", "return", "add", "val", "forAfter", "forEach", "forEach", "defer", "generator"])
     if (form == "add") {
         lines.append("    total += ${this.tmpInt(state, depth)}")
     } else if (form == "val") {
@@ -136,6 +137,29 @@ fun FuzzGen.tmpStatement(var state: FuzzTmp, var lines: array<string>): void {
         }
         lines.append("        total += z")
         lines.append("    }")
+    } else if (form == "forEach") {
+        // A loop over an array of resources made for it: each is dropped as the loop leaves it or ends.
+        val stop = this.r.range(0, 2)
+        lines.append("    for (r in tmpArr$n(${this.tmpResource(state, 1)}, ${this.tmpResource(state, 1)})) {")
+        lines.append("        if (r.id < 0) continue")
+        lines.append("        total += ${this.tmpInt(state, 1)} + r.id")
+        lines.append("        if (total % 3 == $stop) break")
+        lines.append("    }")
+    } else if (form == "defer") {
+        lines.append("    defer { tmpSide$n.append(${this.tmpInt(state, depth)}) }")
+        lines.append("    total += ${this.tmpInt(state, 1)}")
+    } else if (form == "generator") {
+        val name = "tmpGen${state.index}x${tmpFresh(state)}"
+        state.counter[1] = 1
+        val first = this.tmpInt(state, 1)
+        val second = this.tmpInt(state, 1)
+        state.counter[1] = 0
+        state.defs.append("fun $name(): Generator<int> = generator { yield $first; yield $second }")
+        val stop = this.r.range(0, 1)
+        lines.append("    for (v in $name()) {")
+        lines.append("        total += v")
+        lines.append("        if (v < 0 || total % 2 == $stop) break")
+        lines.append("    }")
     } else if (form == "while") {
         val name = "w${tmpFresh(state)}"
         lines.append("    var $name = 0")
@@ -150,7 +174,7 @@ fun FuzzGen.tmpStatement(var state: FuzzTmp, var lines: array<string>): void {
 /** Random nestings of the forms around resource temporaries, with an exactly-once drop oracle. */
 fun FuzzGen.temporaryDropCheck(index: int): FuzzCheck {
     val n = "$index"
-    val state = FuzzTmp([100], [], index)
+    val state = FuzzTmp([100, 0], [], [], index)
     val body: array<string> = []
     var statements = this.r.range(1, 3)
     while (statements > 0) {
@@ -158,6 +182,7 @@ fun FuzzGen.temporaryDropCheck(index: int): FuzzCheck {
         statements = statements - 1
     }
     val lines: array<string> = ["val tmpMade$n: array<int> = []",
+        "val tmpSide$n: array<int> = []",
         "resource class TmpRes$n(val id: int, val items: array<int>) {",
         "    fun drop(): void { dropLog.append(this.id); return }",
         "    fun look(): int = this.id",
@@ -199,5 +224,6 @@ fun FuzzGen.temporaryDropCheck(index: int): FuzzCheck {
         "    val total = tmpBody$n()", "    var out = \"\${total}:\"",
         "    for (event in dropLog) out = out + \"\${event},\"",
         "    if (!tmpBalanced$n()) return \"FUZZ_ORACLE_FAILURE:\" + out", "    out", "}"]) lines.append(line)
+    for (line in state.defs) lines.append(line)
     FuzzCheck(lines, "c$n()", "str", index)
 }
