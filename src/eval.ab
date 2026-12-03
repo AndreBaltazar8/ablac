@@ -80,7 +80,9 @@ class BootstrapFunctionBodyReplacement(
 
 class BootstrapFunctionAnnotationAddition(
     val handle: int,
-    val annotation: string
+    val annotation: string,
+    // The transform action that asked for it (bootstrapCompilerTransformOrigin).
+    val origin: string = ""
 )
 
 class BootstrapIndependentModuleState(
@@ -852,10 +854,14 @@ fun bootstrapStageFunctionAnnotationAddition(
     if (valid) valid = Path("$root/$request.annotation").writeText(
         addition.annotation
     )
+    if (valid) valid = Path("$root/$request.origin").writeText(
+        bootstrapCompilerTransformOrigin
+    )
     if (valid) bootstrapFunctionAnnotationAdditionCount = request + 1
     if (!valid) {
         Path("$root/$request.handle").remove()
         Path("$root/$request.annotation").remove()
+        Path("$root/$request.origin").remove()
     }
     valid
 }
@@ -868,10 +874,12 @@ fun bootstrapTakeFunctionAnnotationAdditions(
     while (index < bootstrapFunctionAnnotationAdditionCount) {
         additions.append(BootstrapFunctionAnnotationAddition(
             bootstrapDecimalIndex(Path("$root/$index.handle").readText()),
-            Path("$root/$index.annotation").readText()
+            Path("$root/$index.annotation").readText(),
+            Path("$root/$index.origin").readText()
         ))
         Path("$root/$index.handle").remove()
         Path("$root/$index.annotation").remove()
+        Path("$root/$index.origin").remove()
         index = index + 1
     }
     bootstrapFunctionAnnotationAdditionCount = 0
@@ -7566,6 +7574,37 @@ fun bootstrapEvalRuntimePanic(
     bootstrapEvalInvalid()
 }
 
+/** The place of a transform action (the lines a diagnostic reports its position from): the module whose actions run, and the begin and end the
+ *  request's origin ends with ("<handler module>:<begin>:<end>"). "" when it is not known. */
+fun bootstrapTransformActionPlace(origin: string): string {
+    val file = bootstrapCompilerTransformActionFile
+    if (file == "") return ""
+    var last = origin.size - 1
+    while (last >= 0 && origin[last] != 58) last = last - 1
+    if (last <= 0) return ""
+    var before = last - 1
+    while (before >= 0 && origin[before] != 58) before = before - 1
+    if (before < 0) return ""
+    "source[eval]:$file:${origin.slice(before + 1, origin.size)}\n"
+}
+
+// The place of the compile-time call that failed (the refusals of compiler.transform and its operations had none): the source of the code
+// being evaluated and the call, the line a diagnostic reports its position from.
+@noinline
+fun bootstrapEvalAtExpression(
+    var evaluator: BootstrapEvaluator,
+    expression: BootstrapExpression
+): void {
+    val source = evaluator.sourceIdentity
+    // A call inside the standard library's wrapper (compiler.addExtensionField...) is no place for the program's author: the transform that asked is.
+    if (bootstrapCompilerTransformActive && !bootstrapEvalUserSource(source)) {
+        evaluator.diagnostics = "${evaluator.diagnostics}${bootstrapTransformActionPlace(bootstrapCompilerTransformOrigin)}"
+        return
+    }
+    if (source == "") return
+    evaluator.diagnostics = "${evaluator.diagnostics}source[eval]:$source:${expression.begin}:${expression.end}\n"
+}
+
 // One failure's frames, one per level it passes through, up to a limit: a failure in
 // recursive compile-time code would otherwise print its whole depth, again and again.
 val BOOTSTRAP_EVAL_FAILED_FRAMES = 32
@@ -12216,12 +12255,14 @@ fun bootstrapEvaluateCallCompiler(
             ))
         if (programRefused != "") {
             evaluator.diagnostics = "${evaluator.diagnostics}$programRefused"
+            bootstrapEvalAtExpression(evaluator, expression)
             evaluator.errors = evaluator.errors + 1
         } else if (!valid) {
             evaluator.recordEvaluatorDiagnostic(
                 "E_COMPILER_TRANSFORM_EXTENSION_FIELD",
                 "compiler.addExtensionField requires a class handle, a field name, a type and a default's source, inside compiler.transform"
             )
+            bootstrapEvalAtExpression(evaluator, expression)
             evaluator.errors = evaluator.errors + 1
         }
         result = bootstrapEvalBoolean(valid)
@@ -12337,6 +12378,7 @@ fun bootstrapEvaluateCallCompiler(
                 "E_COMPILER_TRANSFORM_INTERFACE",
                 "compiler.declareInterface requires a name and the members' sources, inside compiler.transform"
             )
+            bootstrapEvalAtExpression(evaluator, expression)
             evaluator.errors = evaluator.errors + 1
         }
         result = bootstrapEvalBoolean(valid)
@@ -12382,12 +12424,14 @@ fun bootstrapEvaluateCallCompiler(
         }
         if (refused != "") {
             evaluator.diagnostics = "${evaluator.diagnostics}$refused"
+            bootstrapEvalAtExpression(evaluator, expression)
             evaluator.errors = evaluator.errors + 1
         } else if (!valid) {
             evaluator.recordEvaluatorDiagnostic(
                 "E_COMPILER_TRANSFORM_INTERFACE",
                 "compiler.addConformance requires a class handle, an interface name and the members' sources (each starting `fun`), inside compiler.transform"
             )
+            bootstrapEvalAtExpression(evaluator, expression)
             evaluator.errors = evaluator.errors + 1
         }
         result = bootstrapEvalBoolean(valid)
@@ -12435,6 +12479,7 @@ fun bootstrapEvaluateCallCompiler(
             ))
         } else if (refused != "") {
             evaluator.diagnostics = "${evaluator.diagnostics}$refused"
+            bootstrapEvalAtExpression(evaluator, expression)
             evaluator.errors = evaluator.errors + 1
         } else if (!library) {
             bootstrapSemanticUnit()
@@ -12443,6 +12488,7 @@ fun bootstrapEvaluateCallCompiler(
                 "E_COMPILER_TRANSFORM_EXTENSION_FIELD",
                 "compiler.removeExtensionField requires a class handle and the name of one of its extension fields, inside compiler.transform"
             )
+            bootstrapEvalAtExpression(evaluator, expression)
             evaluator.errors = evaluator.errors + 1
         }
         result = bootstrapEvalBoolean(valid)
@@ -12512,6 +12558,7 @@ fun bootstrapEvaluateCallCompiler(
         if (refused != "") {
             valid = false
             evaluator.diagnostics = "${evaluator.diagnostics}$refused"
+            bootstrapEvalAtExpression(evaluator, expression)
         }
         val origin = if (bootstrapCompilerTransformActive) bootstrapCompilerTransformOrigin
             else bootstrapCompileEditOrigin(evaluator, expression)
@@ -12528,6 +12575,7 @@ fun bootstrapEvaluateCallCompiler(
             if (grantsRefused != "") {
                 valid = false
                 evaluator.diagnostics = "${evaluator.diagnostics}$grantsRefused"
+                bootstrapEvalAtExpression(evaluator, expression)
             }
         }
         // From a `#` site while the program is lowered: an edit the next round
@@ -12556,6 +12604,7 @@ fun bootstrapEvaluateCallCompiler(
                 "E_COMPILER_TRANSFORM_REQUEST",
                 "compiler.replaceFunctionBody requires one unique top-level runtime function handle and a bounded body inside compiler.transform"
             )
+            bootstrapEvalAtExpression(evaluator, expression)
             evaluator.errors = evaluator.errors + 1
             result = bootstrapEvalBoolean(false)
         }
@@ -12576,6 +12625,7 @@ fun bootstrapEvaluateCallCompiler(
         if (refused != "") {
             valid = false
             evaluator.diagnostics = "${evaluator.diagnostics}$refused"
+            bootstrapEvalAtExpression(evaluator, expression)
         }
         if (valid && !bootstrapCompilerTransformActive && bootstrapCompileEditRound >= 0) {
             valid = bootstrapTargetTokenValid(annotation.text) &&
@@ -12599,6 +12649,7 @@ fun bootstrapEvaluateCallCompiler(
                 "E_COMPILER_TRANSFORM_ANNOTATION",
                 "compiler.addFunctionAnnotation requires a unique top-level runtime function, a valid annotation name, and compiler.transform context"
             )
+            bootstrapEvalAtExpression(evaluator, expression)
             evaluator.errors = evaluator.errors + 1
             result = bootstrapEvalBoolean(false)
         }
@@ -12610,6 +12661,7 @@ fun bootstrapEvaluateCallCompiler(
             "E_COMPILER_TRANSFORM_PHASE",
             "compiler.transform is only valid as a top-level compile action"
         )
+        bootstrapEvalAtExpression(evaluator, expression)
         evaluator.errors = evaluator.errors + 1
         result = bootstrapEvalBoolean(false)
     }

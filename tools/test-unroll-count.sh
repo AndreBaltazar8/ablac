@@ -528,12 +528,12 @@ carries carries-comment-multi-line '    @unroll(6173 /*
     */)' 6173
 
 # Compile-time code that supplies a loop's text, by the routes the docs name with an example. A replaced body that does
-# not parse is the transform's own error, which names no source line; a generated module's error is at its offset in the
+# not parse is the transform's own error, at the `#compiler.transform` that asked; a generated module's error is at its offset in the
 # module's text; a `declare` block's is at its place in this file. Not covered: modules built by a subparser finalizer
 # or GeneratedModuleBuilder, members given to addConformance, and subparser output.
 for_extra='@unroll(4 §total += 100)'
 generated replaced-body-valid replaced-body '@unroll(4)' 'exit 7'
-generated replaced-body-extra replaced-body '@unroll(4 total += 100)' 'E_COMPILER_TRANSFORM_BODY@none'
+generated replaced-body-extra replaced-body '@unroll(4 total += 100)' 'E_COMPILER_TRANSFORM_BODY@257'
 generated module-from-transform-valid module-from-transform '@unroll(4)' 'exit 7'
 generated module-from-transform-extra module-from-transform '@unroll(4 total += 100)' 'E_PARSE_UNROLL_COUNT@61'
 generated module-action-valid module-action '@unroll(4)' 'exit 7'
