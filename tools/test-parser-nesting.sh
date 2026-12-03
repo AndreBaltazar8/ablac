@@ -25,6 +25,11 @@ prefixes() { printf 'fun p: int = '; rep ' -' "$1"; echo ' 1'; }
 # A chain of N calls on one value, and a string interpolation nested N deep (each level once made the lexer scan the rest of the source again).
 calls() { printf 'class C() { fun a(): C = this }\nfun k: int {\n    val c = C()\n    c'; rep '.a()' "$1"; printf '\n    return 0\n}\n'; }
 interpolations() { printf 'fun s: int {\n    val v = '; rep '"${' "$1"; printf 1; rep '}"' "$1"; printf '\n    return v.size\n}\n'; }
+# One expression of N binary operators (OPERATOR then the operand, as `+ 1`), and of N `??`: a loop for the parser (`??` a recursion), but a tree as
+# deep as the chain for the passes after it (200000 `+` overflowed the stack; 50000 `<<` took 31 s). In a `#` function too.
+operators() { printf 'fun %s: int {\n    val y = 1' "$1"; rep "$2" "$3"; printf '\n    return if (y > 0) 0 else 1\n}\n'; }
+nulls() { printf 'fun nd(n: int?): int {\n    return n'; rep ' ?? n' "$1"; printf ' ?? 0\n}\n'; }
+compileOperators() { printf 'compile fun ct(): int = 1'; rep ' + 1' "$1"; printf '\nval ctValue = #ct()\n'; }
 service() { # service NAME: initialize, analyze, shutdown; the replies are in service.json
     printf '%s\n%s\n%s\n' "{\"schema\":1,\"id\":1,\"method\":\"initialize\",\"params\":{\"workspaceRoots\":[\"$t/$1\"],\"clientName\":\"t\",\"clientVersion\":\"1\",\"analysisMode\":\"graph-v2\"}}" '{"schema":1,"id":2,"method":"analyze","params":{}}' '{"schema":1,"id":3,"method":"shutdown","params":{}}' |
         (cd "$t/$1" && timeout 120 "$compiler" analyze --stdio > service.json 2> service.err) || true
@@ -40,8 +45,8 @@ refused() { # refused NAME: the build says E_PARSE_NESTING, without crashing
     [[ $errors == 1 ]] || fail "$1: $errors errors reported, not the one E_PARSE_NESTING"
 }
 
-# What real code nests, all in one file: 900 parentheses, 800 nested blocks of the shape test-nested-block-types builds, a 2000-link else-if chain, a chain of 1000 calls and 300 nested interpolations, analyzed with no nesting error in one session.
-{ parens 900; nested under 800; chain 2000; calls 1000; interpolations 300; prefixes 900; echo 'fun main: int = 0'; } | project under
+# What real code nests, all in one file: 900 parentheses, 800 nested blocks of the shape test-nested-block-types builds, a 2000-link else-if chain, a chain of 1000 calls, 300 nested interpolations, 900 prefix operators, 9000 `+` and 2000 `??` in one expression, analyzed with no nesting error in one session.
+{ parens 900; nested under 800; chain 2000; calls 1000; interpolations 300; prefixes 900; operators sums ' + 1' 9000; nulls 2000; echo 'fun main: int = 0'; } | project under
 service under || fail "under: the analysis service did not answer"
 if grep 'E_PARSE_NESTING\|NESTING' "$t/under/service.json" > /dev/null; then fail "under: depths below the limits were refused"; fi
 # Just over each limit (2400 levels, each expression and each block one; 2500 links), one file per construct, and the extreme that used to overflow the stack.
@@ -55,6 +60,17 @@ if grep 'E_PARSE_NESTING\|NESTING' "$t/under/service.json" > /dev/null; then fai
 { prefixes 2600; echo 'fun main: int = 0'; } | project over-prefixes
 { prefixes 60000; echo 'fun main: int = 0'; } | project extreme-prefixes
 { parens 100000; echo 'fun main: int = 0'; } | project extreme
+# 10000 operators in one expression (outside its parentheses, arguments and blocks) are the most; one more is refused.
+{ operators sums ' + 1' 10001; echo 'fun main: int = 0'; } | project over-operators
+{ operators shifts ' << 0' 10001; echo 'fun main: int = 0'; } | project over-shifts
+{ nulls 10001; echo 'fun main: int = 0'; } | project over-nulls
+{ operators sums ' + 1' 200000; echo 'fun main: int = 0'; } | project extreme-operators
+{ compileOperators 100000; echo 'fun main: int = 0'; } | project extreme-compile-operators
+refused over-operators
+refused over-shifts
+refused over-nulls
+refused extreme-operators
+refused extreme-compile-operators
 refused over-parens
 refused over-blocks
 refused over-chain

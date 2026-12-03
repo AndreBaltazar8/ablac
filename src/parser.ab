@@ -850,6 +850,13 @@ var bootstrapParserNesting = 0
 var bootstrapParserNestingLimit = 2400
 var bootstrapParserChain = 0
 val BOOTSTRAP_PARSER_CHAIN_LIMIT = 2500
+// How many binary operators (and `as?` and `??`) one expression may have, outside the parentheses, arguments and blocks in it (each of
+// which is an expression of its own): the parser reads a chain of them in a loop, but its tree is as deep as the chain is long, and the
+// passes after the parser walk it recursively. The compiler overflows its stack at 50000 to 100000 (`+` in a `#` function; 200000 `+`
+// elsewhere), and `<<` and `&&` chains were quadratic to lower (25000 `<<` took 6 s, 50000 31 s): 10000 is under all of them, with
+// 10000 `<<` 1.2 s. The browser compiler (src/browser_main.ab) traps at 700 to 800 and sets 450.
+var bootstrapParserOperatorChainLimit = 10000
+var bootstrapParserOperators = 0
 
 class BootstrapParser(
     val sourceIdentity: string,
@@ -2670,6 +2677,7 @@ class BootstrapParser(
                 right.end,
                 [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
             more = this.at(BOOTSTRAP_TOKEN_STAR) || this.at(BOOTSTRAP_TOKEN_SLASH) ||
                 this.at(BOOTSTRAP_TOKEN_PERCENT)
         }
@@ -2690,6 +2698,7 @@ class BootstrapParser(
                 this.tokens[this.position - 1].end(),
                 [expression]
             )
+            if (this.operatorChainTooLong()) return expression
         }
         expression
     }
@@ -2821,6 +2830,7 @@ class BootstrapParser(
                 right.end,
                 [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
             more = this.continueAdditiveExpression()
         }
         expression
@@ -2842,6 +2852,7 @@ class BootstrapParser(
                 right.end,
                 [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
             more = this.at(BOOTSTRAP_TOKEN_SHIFT_LEFT) || this.at(BOOTSTRAP_TOKEN_SHIFT_RIGHT) ||
                 this.at(BOOTSTRAP_TOKEN_SHIFT_UNSIGNED)
         }
@@ -2885,6 +2896,8 @@ class BootstrapParser(
         )
         this.position = this.position + 2
         this.skipSeparators()
+        // (`a ?? b ?? c` recurses here for each `??`: it counts as an operator of the expression, so the recursion is bounded too.)
+        if (this.operatorChainTooLong()) return left
         val right =
             if (this.at(BOOTSTRAP_TOKEN_RETURN)) this.parseReturn()
             else if (this.at(BOOTSTRAP_TOKEN_BREAK) ||
@@ -2981,6 +2994,7 @@ class BootstrapParser(
                 right.end,
                 [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
             more =
                 this.at(BOOTSTRAP_TOKEN_LESS) || this.at(BOOTSTRAP_TOKEN_LESS_EQUAL) ||
                 this.at(BOOTSTRAP_TOKEN_GREATER) || this.at(BOOTSTRAP_TOKEN_GREATER_EQUAL)
@@ -3003,6 +3017,7 @@ class BootstrapParser(
                 right.end,
                 [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
             more = this.at(BOOTSTRAP_TOKEN_EQUAL_EQUAL) || this.at(BOOTSTRAP_TOKEN_NOT_EQUAL)
         }
         expression
@@ -3020,6 +3035,7 @@ class BootstrapParser(
                 right.end,
                 [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
         }
         expression
     }
@@ -3032,6 +3048,7 @@ class BootstrapParser(
             expression = BootstrapExpression(
                 "&", "&", expression.begin, right.end, [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
         }
         expression
     }
@@ -3044,6 +3061,7 @@ class BootstrapParser(
             expression = BootstrapExpression(
                 "^", "^", expression.begin, right.end, [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
         }
         expression
     }
@@ -3056,6 +3074,7 @@ class BootstrapParser(
             expression = BootstrapExpression(
                 "|", "|", expression.begin, right.end, [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
         }
         expression
     }
@@ -3072,6 +3091,7 @@ class BootstrapParser(
                 right.end,
                 [expression, right]
             )
+            if (this.operatorChainTooLong()) return expression
         }
         expression
     }
@@ -3079,9 +3099,23 @@ class BootstrapParser(
     fun parseExpression(): BootstrapExpression {
         if (bootstrapParserNesting >= bootstrapParserNestingLimit) return this.nestingTooDeep()
         bootstrapParserNesting = bootstrapParserNesting + 1
+        val outerOperators = bootstrapParserOperators
+        bootstrapParserOperators = 0
         val result = this.parseExpressionBody()
+        bootstrapParserOperators = outerOperators
         bootstrapParserNesting = bootstrapParserNesting - 1
         result
+    }
+
+    /** Counts one more operator of the current expression (bootstrapParserOperatorChainLimit): past the limit it reports
+     *  E_PARSE_NESTING once and ends the file, and the caller returns what it has. */
+    fun operatorChainTooLong(): bool {
+        bootstrapParserOperators = bootstrapParserOperators + 1
+        if (bootstrapParserOperators <= bootstrapParserOperatorChainLimit) return false
+        this.fail("NESTING", "an expression of more than $bootstrapParserOperatorChainLimit operators in a row",
+            "split it into named values")
+        this.position = this.tokens.size - 1
+        true
     }
 
     fun nestingTooDeep(): BootstrapExpression {

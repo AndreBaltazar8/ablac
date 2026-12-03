@@ -43,7 +43,12 @@ check("a wrong return type is an error", wrong.status === 1 && /E_SEMANTIC|error
 const nestedBlocks = (n) => { let s = "fun nested(x: int): int {\n"; for (let l = 0; l < n; l++) s += `val a${l} = x + ${l}\nif (a${l} > ${l}) {\n`; s += "x\n"; for (let l = n - 1; l >= 0; l--) s += `} else a${l}\n`; return s + "}\nfun main: int = nested(1)\n"; };
 const shallow = await compile(module, base, new Map([["main.ab", nestedBlocks(50)]]));
 check("50 nested blocks compile", shallow.status === 0, shallow.stderr.slice(0, 150));
-for (const [name, source] of [["100 nested blocks", nestedBlocks(100)], ["300 nested parentheses", `fun main: int = ${"(".repeat(300)}1${")".repeat(300)}\n`]]) {
+// A chain of binary operators is a tree as deep as the chain (src/parser.ab): the development build trapped at 800 `+` (700 in a `#`
+// function), and src/browser_main.ab allows 450 in one expression. 450 compile; 451 and 2000 are one E_PARSE_NESTING error.
+const concatenation = (n) => `fun main: int {\n    val y = "a"${' + "b"'.repeat(n)}\n    return if (y.size > 0) 0 else 1\n}\n`;
+const longest = await compile(module, base, new Map([["main.ab", concatenation(450)]]));
+check("450 operators in one expression compile", longest.status === 0, longest.stderr.slice(0, 150));
+for (const [name, source] of [["100 nested blocks", nestedBlocks(100)], ["300 nested parentheses", `fun main: int = ${"(".repeat(300)}1${")".repeat(300)}\n`], ["451 operators in one expression", concatenation(451)], ["2000 operators in one expression", concatenation(2000)]]) {
     let outcome;
     try {
         const deep = await compile(module, base, new Map([["main.ab", source]]));
