@@ -29,6 +29,7 @@ v0.2.80 was never published. If you are coming from v0.2.79, you need
 | A build whose imports are already refused runs none of the program's own compile-time code | only the import errors, without what a subparser handler or `#compiler.transform` reported after them | [16](#16-a-refused-build-runs-none-of-the-programs-compile-time-code) |
 | Regions find more calls that keep a value made in the region | `region.call-retention:`, `region.receiver-retention:` or `region.parameter-retention:` for code that built before | [17](#17-regions-find-more-calls-that-keep-a-value) |
 | A streaming route's handler hears `onAbort` at most once, and not for an abort it asked for itself; `streamStep` is false after `onAbort` | cleanup that ran in `onAbort` after the handler's own `abort` step no longer runs, and a `streamStep` for an aborted exchange returns false | [18](#18-onabort-at-most-once-and-not-for-the-handlers-own-abort) |
+| A field read on a resource that is a temporary of an `if`, `when`, block, `??` or function value, and `.size` of a temporary array or map of resources, drop it at the end of the statement | a `drop` with an effect runs once for each such temporary, where it did not run | [19](#19-a-resource-read-through-a-temporary-is-dropped) |
 ## Descriptor numbers need trusted code
 
 From v0.2.81, 56 standard-library classes and functions that wrap or take an
@@ -375,3 +376,29 @@ open exchange its `onAbort`; dropping the server closes its connections without 
 
 **Fix:** a handler that freed a resource in `onAbort` must also free it where it returns the `abort` step, and a producer that gives steps
 by id must treat a false result as "the exchange is over".
+
+## 19. A resource read through a temporary is dropped
+
+A resource that is only a temporary of its statement is dropped when the statement ends: the receiver of a method call, a borrowed argument, and
+the receiver of a field read when it is made by a call ([temporary lifetimes](ownership.md#temporary-lifetimes-and-loop-sources)). A field read on one made by an `if`, a `when`, a block, a
+`??` or a function value, and `.size` of a temporary array or map of resources, were missing from that rule: nothing dropped the resource, so its
+`drop` did not run. They now follow it, in compiled code and under `#`. **A `drop` with an effect** (closing a handle, writing a record, counting)
+now runs once for each such temporary, at the end of the statement, newest first when a statement holds two.
+
+```abla fragment
+resource class Res(val id: int) {
+    fun drop(): void { println("drop ${id}") }
+}
+
+fun make(id: int): Res = Res(id)
+fun pair(id: int): array<Res> = [Res(id), Res(id + 1)]
+
+val id = (if (c) make(1) else make(2)).id   // drops Res(1) here; it did not run before
+val n = pair(70).size                       // drops Res(70) and Res(71) here
+```
+
+Reading a field of a local, an array element or `this` drops nothing, as before: the owner is dropped where its scope ends. Moving a
+resource field out of such a temporary is still refused (`ownership.place-move-required`).
+
+**Fix:** none is needed unless a program counted on the resource staying alive, or on its `drop` never running for these reads. Keep the
+resource in a local (`val r = if (c) make(1) else make(2)`, then `r.id`) to control where it is dropped.
