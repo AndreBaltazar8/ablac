@@ -71,6 +71,10 @@ check invalid-grant-positions 2 "compile.capability-not-authorized:trusted.nativ
 grant_output=$("$compiler" build "$cases/../grant-positions/main.ab" -o "$output_directory/grant-positions" 2>&1) && { echo "grant-positions: built"; exit 1; }
 [[ $grant_output == *"source[semantic]:"*"grant-positions/lib.ab:"* && $grant_output == *"--> "*"grant-positions/lib.ab:"* && $grant_output != *"grant-positions/main.ab:"*"compile.capability"* ]] ||
     { echo "grant-positions: wrong place"; echo "$grant_output"; exit 1; }
+# Two files with a grant at the same offset: each error names its own file.
+same_output=$("$compiler" build "$cases/../grant-positions-same/main.ab" -o "$output_directory/grant-positions-same" 2>&1) && { echo "grant-positions-same: built"; exit 1; }
+[[ $same_output == *"--> "*"grant-positions-same/lib.ab:3:2"* && $same_output == *"--> "*"grant-positions-same/main.ab:3:2"* ]] ||
+    { echo "grant-positions-same: wrong place"; echo "$same_output"; exit 1; }
 
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
