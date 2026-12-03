@@ -94,6 +94,15 @@ check invalid-long-name 1 "error[E_SEMANTIC]: identifier:qqq"
 check invalid-import-provider-eval 4 "E_EVAL_EXPRESSION" "E_IMPORT_PROVIDER_RESULT"
 [[ $(grep -A1 "^error\\[" <<<"$diagnostics" | grep -c "^source\\[import\\]:") -eq 4 ]] ||
     { echo "invalid-import-provider-eval: an error without a place"; echo "$diagnostics"; exit 1; }
+# The same through a project (build --project goes through the import discovery) and with the import in a second module: each error is at b.ab.
+project_output=$(cd "$cases/../import-provider-project" && "$compiler" build --project . -o "$output_directory/import-provider-project" 2>&1) && { echo "import-provider-project: built"; exit 1; }
+[[ $(grep -A1 "^error\\[" <<<"$project_output" | grep -c "^source\\[import\\]:.*src/b.ab:") -ge 4 && $(grep -c "^  --> .*src/b.ab:3:1$" <<<"$project_output") -ge 4 &&
+    $project_output != *"source[import]:"*"src/main.ab"* ]] ||
+    { echo "import-provider-project: wrong place"; echo "$project_output"; exit 1; }
+# package update goes through the same discovery, and stops at the provider before it fetches anything.
+update_output=$(cd "$cases/../import-provider-project" && "$compiler" package update --project . 2>&1) && { echo "import-provider-project: update succeeded"; exit 1; }
+[[ $(grep -c "^  --> .*src/b.ab:3:1$" <<<"$update_output") -ge 1 ]] ||
+    { echo "import-provider-project: update has no place"; echo "$update_output"; exit 1; }
 
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")

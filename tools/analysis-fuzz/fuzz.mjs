@@ -1,0 +1,174 @@
+// Hostile requests for `ablac analyze --stdio` (the editor's analysis service): malformed and oversized JSON, wrong field types, huge or
+// negative versions and offsets, floods, interleaved open/change/close on many URIs, unicode edge cases in URIs and text. One session is one
+// service process fed a whole script on standard input; the script is a function of (seed, index) alone. A finding is a crash (a signal or a
+// non-zero exit before the script ended), a hang (the time limit), a resident size past the limit, a reply line that is not a JSON object
+// of the protocol (`schema`, a numeric `id`, a `result` or an `error` with a `code`), more replies than request lines, and, for a script of
+// only well-formed requests, a reply count other than the protocol's (one for each line, none for `cancel`, none after `shutdown`).
+// Usage: node tools/analysis-fuzz/fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS] [GIGABYTES]
+// Offline by construction: the service is started in a private workspace with a private HOME and cache, and the environment carries no
+// network or package settings. Each finding keeps its script in OUTDIR/<kind>-<n>.jsonl (the bytes the service read) and a line in findings.txt;
+// `FUZZ_FIRST=N` with COUNT 1 repeats session N of the seed.
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+const [compiler, seedText, countText, outDirArg, secondsText = "60", gigabytesText = "8"] = process.argv.slice(2);
+if (!compiler || !seedText || !countText || !outDirArg) { console.error("usage: fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS] [GIGABYTES]"); process.exit(2); }
+const seed = Number(seedText), count = Number(countText), seconds = Number(secondsText), gigabytes = Number(gigabytesText);
+const outDir = path.resolve(outDirArg);
+fs.mkdirSync(outDir, { recursive: true });
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+const residentLimitKb = Number(process.env.FUZZ_RSS_KB ?? 6 * 1024 * 1024);
+
+function stream(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+// Texts for documents: the repository's own sources, a few of them, cut and spliced.
+const sources = [];
+(function walk(dir, depth) { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, e.name); if (e.isDirectory()) { if (depth < 3) walk(p, depth + 1); } else if (e.name.endsWith(".ab") && fs.statSync(p).size < 60000) sources.push(p); } })(path.join(root, "tests/cases/modules"), 0);
+sources.sort();
+
+const BIG = 2 ** 53, HUGE = ["1e999", "-1e999", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "18446744073709551616", "0.5", "-0", "1e2"];
+const UNICODE = ["\u0000", "\u0001", "\u007f", "\u0080", "é", "́", "​", "‮", " ", " ", "﻿", "￾", "￿", "😀", "\ud800", "\udc00", "\ud83d", "ä", "\u{10ffff}", "\u{1f1e9}\u{1f1ea}", "İ", "ǅ", "ß", "\t\r\n"];
+const URIS = (ws) => [`file://${ws}/main.ab`, `file://${ws}/lib.ab`, `file://${ws}/sub/deep.ab`, `file://${ws}/main.ab/../lib.ab`, `file://${ws}/./main.ab`, `file://${ws}//main.ab`, `file://localhost${ws}/main.ab`, `file://${ws}/ma%69n.ab`, `file://${ws}/%00.ab`, `file://${ws}/%ff.ab`, `file://${ws}/é.ab`, `file://${ws}/\u{1f600}.ab`, `file://${ws}/a b.ab`, `file://${ws}/${"d/".repeat(300)}x.ab`, `file://${ws}/${"n".repeat(5000)}.ab`, `file:///`, `file://`, "file:", "http://example.com/x.ab", "https://example.com/x.ab", "untitled:Untitled-1", "", "/main.ab", "main.ab", `FILE://${ws}/main.ab`, `file://${ws}/main.ab#frag`, `file://${ws}/main.ab?q=1`, `file://${ws}/.ab`, `file://${ws}/..`, `file://[::1]${ws}/main.ab`, "file:///etc/passwd", "file:///proc/self/environ", `file://${ws}/main.ab\u0000`];
+
+function build(index) {
+  const rand = stream((seed * 1000003 + index) | 0);
+  const pick = (n) => Math.floor(rand() * n), one = (a) => a[pick(a.length)];
+  const ws = path.join(outDir, `ws-${index % 4}`);
+  const uris = URIS(ws);
+  const text = () => {
+    let t = fs.readFileSync(one(sources), "utf8");
+    const cuts = pick(4);
+    for (let i = 0; i < cuts; i++) { const a = pick(t.length + 1); const b = Math.min(t.length, a + pick(400)); t = rand() < 0.5 ? t.slice(0, a) + t.slice(b) : t.slice(0, a) + one(UNICODE) + t.slice(a); }
+    if (rand() < 0.04) t = t.repeat(1 + pick(40));
+    if (rand() < 0.03) t = "x".repeat(1 + pick(3000000));
+    if (rand() < 0.03) t = "(".repeat(1 + pick(100000)) + t;
+    return t;
+  };
+  const weird = () => { // a value of the wrong kind
+    switch (pick(16)) {
+      case 0: return null; case 1: return true; case 2: return false; case 3: return -1 - pick(1000); case 4: return BIG * (1 + pick(1000));
+      case 5: return { __raw: one(HUGE) }; case 6: return ""; case 7: return "x".repeat(1 + pick(200000)); case 8: return []; case 9: return {};
+      case 10: return [1, "a", null, [[]], {}]; case 11: return one(UNICODE); case 12: return 0.5 + pick(10); case 13: return pick(2) ? 2147483648 + pick(10) : -2147483649;
+      case 14: return Array.from({ length: pick(2000) }, () => one(uris)); default: return one(uris);
+    }
+  };
+  const field = (good) => (rand() < 0.12 ? weird() : good());
+  const version = () => (rand() < 0.3 ? weird() : pick(6) - 1 + (rand() < 0.1 ? BIG : 0));
+  const offset = () => (rand() < 0.3 ? weird() : rand() < 0.5 ? pick(200) : pick(5000000) - 10);
+  const lines = []; let exact = true; let id = 1;
+  const stringify = (v) => JSON.stringify(v, (k, x) => (x && typeof x === "object" && "__raw" in x ? `__RAW__${x.__raw}__` : x)).replace(/"__RAW__([^"]*)__"/g, "$1");
+  const send = (method, params, extra = {}) => { const req = { schema: 1, id: id++, method, params, ...extra }; lines.push({ text: stringify(req), method, exact: true }); };
+  const raw = (text) => { exact = false; lines.push({ text, method: null, exact: false }); };
+  // A script: initialize (usually good), then a mix.
+  const mode = rand() < 0.8 ? "graph-v2" : rand() < 0.5 ? "graph-v1" : field(() => "graph-v2");
+  const initial = { workspaceRoots: field(() => [ws]), analysisMode: mode, clientName: field(() => "fuzz"), clientVersion: field(() => "1"), unusedImports: field(() => true), unusedLocals: field(() => true), unusedParameters: field(() => rand() < 0.5), unusedDeclarations: field(() => true), jsonConstruction: field(() => true), regexConstruction: field(() => true), entryPoints: field(() => [path.join(ws, "main.ab")]) };
+  if (rand() < 0.9) send("initialize", initial); else if (rand() < 0.5) raw("{\"schema\":1,\"id\":1,\"method\":\"initialize\"}");
+  const total = 5 + pick(rand() < 0.1 ? 3000 : 120);
+  const methods = ["document/open", "document/change", "document/close", "analyze", "analyze", "query/definition", "query/hover", "query/references", "query/resolve", "query/supertypes", "query/subtypes", "query/implementations", "query/missingImports", "refactor/validate", "format", "cancel", "initialize", "debug/heap", "nonsense", "shutdown"];
+  for (let i = 0; i < total; i++) {
+    const r = rand();
+    if (r < 0.08) { // raw garbage
+      switch (pick(14)) {
+        case 0: raw(""); break; case 1: raw("   "); break; case 2: raw("{"); break; case 3: raw("[1,2,3]"); break; case 4: raw("null"); break; case 5: raw("\"string\""); break;
+        case 6: raw("{\"schema\":1,\"id\":" + i + ",\"method\":"); break; case 7: raw("{\"schema\":1,\"id\":1,\"method\":\"analyze\",\"params\":{}}x"); break;
+        case 8: raw("[".repeat(1 + pick(5000))); break; case 9: raw("{\"a\":".repeat(1 + pick(3000)) + "1" + "}".repeat(pick(3000))); break;
+        case 10: raw(JSON.stringify({ schema: 1, id: 7, method: "document/open", params: { uri: one(uris), version: 1, text: "x".repeat(pick(20000000)) } })); break;
+        case 11: raw("\u0000\u0001￾\ud800"); break; case 12: raw("{\"schema\":1,\"id\":1e999,\"method\":\"analyze\"}"); break;
+        default: raw("{\"schema\":1,\"id\":3,\"method\":\"analyze\",\"params\":{\"since\":" + "\"" + "r".repeat(pick(100000)) + "\"}}"); break;
+      }
+      continue;
+    }
+    const method = one(methods);
+    const uri = () => field(() => one(uris.slice(0, 5)));
+    switch (method) {
+      case "document/open": case "document/change": send(method, { uri: uri(), version: version(), text: field(text) }); break;
+      case "document/close": send(method, { uri: uri() }); break;
+      case "analyze": send(method, rand() < 0.5 ? {} : { roots: field(() => [path.join(ws, "main.ab")]), since: field(() => `r${pick(5)}`), fields: field(() => one([["diagnostics"], ["symbols"], ["occurrences"], ["diagnostics", "symbols", "occurrences"], ["diagnostics", "diagnostics"], ["nonsense"]])) }); break;
+      case "query/definition": case "query/hover": case "query/references": case "query/supertypes": case "query/subtypes": case "query/implementations":
+        send(method, { uri: uri(), offset: offset(), revision: field(() => `${pick(8)}`) }); break;
+      case "query/resolve": send(method, { id: field(() => `s${pick(9)}`), revision: field(() => `${pick(8)}`) }); break;
+      case "query/missingImports": send(method, { uri: uri(), revision: field(() => `${pick(8)}`) }); break;
+      case "refactor/validate": send(method, { baseRevision: field(() => `${pick(8)}`), edits: field(() => Array.from({ length: pick(5) }, () => ({ uri: uri(), begin: offset(), end: offset(), text: field(() => one(UNICODE) + "x") }))), createdDocuments: field(() => Array.from({ length: pick(3) }, () => ({ uri: uri(), text: field(text) }))) }); break;
+      case "format": send(method, rand() < 0.5 ? { text: field(text), width: field(() => 20 + pick(200)) } : { uri: uri() }); break;
+      case "initialize": send(method, initial); break;
+      case "shutdown": if (rand() < 0.3) send(method, {}); break;
+      default: send(method, field(() => ({}))); break;
+    }
+    if (rand() < 0.02) { // wrong schema or id kinds
+      const last = lines[lines.length - 1]; if (last.exact) { last.text = last.text.replace("\"schema\":1", one(["\"schema\":2", "\"schema\":\"1\"", "\"schema\":null", "\"schema\":-1"])); last.exact = false; exact = false; }
+    }
+    if (rand() < 0.02) { const last = lines[lines.length - 1]; if (last.exact) { last.text = last.text.replace(/"id":\d+/, one(["\"id\":-5", "\"id\":9007199254740993", "\"id\":\"x\"", "\"id\":null", "\"id\":1.5", "\"id\":[]"])); last.exact = false; exact = false; } }
+  }
+  if (rand() < 0.7) lines.push({ text: JSON.stringify({ schema: 1, id: id++, method: "shutdown", params: {} }), method: "shutdown", exact: true });
+  return { lines, exact, ws };
+}
+
+function prepareWorkspace(ws) {
+  fs.mkdirSync(path.join(ws, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "abla.toml"), "name = \"fuzz\"\nentry = \"main.ab\"\n");
+  fs.writeFileSync(path.join(ws, "main.ab"), "import \"./lib.ab\"\n\nfun main: int = answer()\n");
+  fs.writeFileSync(path.join(ws, "lib.ab"), "fun answer(): int = 42\n");
+  fs.writeFileSync(path.join(ws, "sub/deep.ab"), "fun deep(): int = 1\n");
+}
+
+const findings = []; const seen = new Set(); const tally = { sessions: 0, ok: 0 };
+const note = (kind, key, detail, index, bytes) => {
+  tally[kind] = (tally[kind] ?? 0) + 1; if (seen.has(kind + ":" + key)) return; seen.add(kind + ":" + key);
+  const n = findings.length; const out = path.join(outDir, `${kind}-${n}.jsonl`); fs.writeFileSync(out, bytes);
+  const line = `${kind} seed ${seed} index ${index}: ${detail}\n  kept ${out}`;
+  findings.push(line); fs.appendFileSync(path.join(outDir, "findings.txt"), line + "\n");
+};
+
+function session(index) {
+  const { lines, exact, ws } = build(index);
+  prepareWorkspace(ws);
+  const bytes = Buffer.from(lines.map((l) => l.text).join("\n") + "\n", "utf8");
+  return new Promise((resolve) => {
+    const home = path.join(outDir, "home"); fs.mkdirSync(home, { recursive: true });
+    const env = { PATH: process.env.PATH, HOME: home, TMPDIR: home, ABLA_DEBUG: "0", ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? root, ABLA_ANALYSIS_BUDGET_MS: process.env.ABLA_ANALYSIS_BUDGET_MS ?? "8000", ABLA_CACHE_DIR: path.join(home, "cache") };
+    const started = Date.now();
+    const child = spawn("prlimit", [`--as=${gigabytes * 1073741824}`, "--", compiler, "analyze", "--stdio"], { cwd: ws, env, stdio: ["pipe", "pipe", "pipe"] });
+    const out = []; let stderr = ""; let peak = 0; let timedOut = false; let done = false;
+    child.stdout.on("data", (d) => out.push(d)); child.stderr.on("data", (d) => { if (stderr.length < 4000) stderr += d.toString("latin1"); });
+    child.stdin.on("error", () => {}); child.stdin.end(bytes);
+    const poll = setInterval(() => { try { const s = fs.readFileSync(`/proc/${child.pid}/status`, "latin1"); const m = /VmHWM:\s+(\d+)/.exec(s); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 200);
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, seconds * 1000);
+    child.on("close", (code, signal) => {
+      if (done) return; done = true; clearInterval(poll); clearTimeout(timer); tally.sessions++;
+      const outputBytes = out.reduce((n, b) => n + b.length, 0);
+      if (outputBytes > 300 * 1048576) { note("output", "huge", `${outputBytes} bytes of replies, peak ${peak} KB, ${Math.round((Date.now() - started) / 1000)} s (${lines.length} request lines, ${Buffer.byteLength(lines.map((l) => l.text).join("\n"))} bytes in)`, index, bytes); tally.sessions++; resolve(); return; }
+      const replies = Buffer.concat(out).toString("utf8").split("\n"); if (replies[replies.length - 1] === "") replies.pop();
+      const label = `${lines.length} lines, ${bytes.length} bytes, ${exact ? "well-formed" : "mixed"}`;
+      let bad = false;
+      const fail = (kind, key, detail) => { bad = true; note(kind, key, `${detail} (${label}; peak ${peak} KB)`, index, bytes); };
+      if (timedOut) fail("hang", "timeout", `no end in ${seconds} s`);
+      else if (signal) fail("crash", signal, `signal ${signal}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)}`);
+      else if (code !== 0) fail("exit", `${code}`, `exit ${code}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)}`);
+      if (peak > residentLimitKb) fail("memory", "rss", `resident ${peak} KB`);
+      if (!timedOut) {
+        let index2 = 0;
+        for (const r of replies) {
+          index2++;
+          let v; try { v = JSON.parse(r); } catch { fail("protocol", "not-json", `reply ${index2} is not JSON: ${r.slice(0, 80)}`); break; }
+          const okShape = v && typeof v === "object" && !Array.isArray(v) && v.schema === 1 && Number.isFinite(v.id) && (("error" in v && v.error && typeof v.error.code === "string" && typeof v.error.message === "string") || "result" in v);
+          if (!okShape) { fail("protocol", "shape", `reply ${index2} is not a protocol reply: ${r.slice(0, 100)}`); break; }
+        }
+        const nonEmpty = lines.filter((l) => l.text !== "").length;
+        if (replies.length > nonEmpty) fail("protocol", "too-many", `${replies.length} replies for ${nonEmpty} request lines`);
+        if (exact && !signal && code === 0) {
+          let expected = 0; let initialized = false; let stopped = false;
+          for (const l of lines) { if (stopped) break; if (l.method === "initialize" && !initialized) { initialized = true; expected++; continue; } if (l.method === "cancel" && initialized) continue; expected++; if (l.method === "shutdown" && initialized) stopped = true; }
+          if (replies.length !== expected) fail("protocol", "count", `${replies.length} replies, the protocol gives ${expected}`);
+        }
+      }
+      if (!bad) tally.ok++;
+      resolve();
+    });
+  });
+}
+
+const first = Number(process.env.FUZZ_FIRST ?? 0);
+for (let index = first; index < first + count; index++) await session(index);
+console.log(JSON.stringify(tally)); for (const f of findings) console.log(f);
+process.exit(findings.length ? 1 : 0);
