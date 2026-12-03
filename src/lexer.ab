@@ -784,27 +784,25 @@ fun <Mode> bootstrapLexScan(
                         )
                     } else if (bootstrapLexInterpolationDepth >= BOOTSTRAP_LEX_INTERPOLATION_LIMIT) {
                         if (tokens != null) tokens.append(bootstrapToken(BOOTSTRAP_TOKEN_NESTING, interpolation, expressionBegin))
-                        expressionEnd = source.size
-                    } else {
+                        // Passed over to its `}` by one scan, not lexed: the levels around it are closed, and keep this token
+                        // (an end at the end of the source would make each of them an unclosed interpolation, dropped).
                         expressionEnd = bootstrapFindInterpolationEnd(source, expressionBegin)
-                        // An interpolation that no `}` closes runs to the end of the source and is one invalid token, its
-                        // text not lexed as an expression: each `${` nested in it found the end again and lexed the rest
-                        // of the source again, and left one more invalid token to the end, so 1800 nested `"${` before
-                        // 400 KB took 16 s and a token text of 400 KB for each level (tools/test-interpolation-unclosed.sh).
-                        if (tokens != null && expressionEnd < source.size) {
-                            bootstrapLexInterpolationDepth = bootstrapLexInterpolationDepth + 1
-                            val nested = bootstrapLex(source.slice(expressionBegin, expressionEnd))
-                            bootstrapLexInterpolationDepth = bootstrapLexInterpolationDepth - 1
-                            var nestedIndex = 0
-                            while (nestedIndex + 1 < nested.size) {
-                                tokens.append(bootstrapToken(
-                                    nested[nestedIndex].kind(),
-                                    expressionBegin + nested[nestedIndex].begin(),
-                                    expressionBegin + nested[nestedIndex].end()
-                                ))
-                                nestedIndex = nestedIndex + 1
-                            }
-                        }
+                    } else {
+                        // The expression is lexed in place, up to the `}` that closes it: the scan's interpolation mode
+                        // counts the braces of tokens, not those in strings and comments. Each level found its end by a
+                        // scan of its own and lexed a slice of the source again, so a closed nest was O(depth × size):
+                        // 1199 levels around 8 MB took 22 s (tools/test-interpolation-unclosed.sh).
+                        val mark = if (tokens != null) tokens.size else 0
+                        val discarded: array<BootstrapTrivia>? = null
+                        bootstrapLexInterpolationDepth = bootstrapLexInterpolationDepth + 1
+                        expressionEnd = bootstrapLexScan<Mode>(
+                            source, expressionBegin, tokens, discarded, null, true, null
+                        )
+                        bootstrapLexInterpolationDepth = bootstrapLexInterpolationDepth - 1
+                        // An interpolation that no `}` closes runs to the end of the source and is one invalid token, what
+                        // the scan lexed of it dropped: each `${` nested in it left one more invalid token to the end, so
+                        // 1800 nested `"${` before 400 KB made a token text of 400 KB for each level and took 16 s.
+                        if (tokens != null && expressionEnd >= source.size) tokens.truncate(mark)
                     }
                     if (bootstrapAt(source, expressionEnd, 125)) {
                         if (tokens != null) tokens.append(bootstrapToken(BOOTSTRAP_TOKEN_INTERPOLATION_END,

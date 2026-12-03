@@ -3,7 +3,8 @@
 # the end again, lexed the rest of the source again and left one more invalid token to the end, and a parameter list keeps each such
 # token's text as a parameter's name: 1800 nested `"${` before 400 KB in a parameter list took 16 s and hashed 1800 copies of the 400 KB
 # into the module's interface (a source-fuzz mutant). 2000 of them get 20 s here (under a second now; about 40 s before) and must give a
-# few errors, not four for each level. Nested interpolations that are closed still build and print their text.
+# few errors, not four for each level. Nested interpolations that are closed still build and print their text, and 1199 levels of them
+# around 8 MB are lexed in time.
 set -euo pipefail
 
 compiler=${1:-build/ablac}
@@ -41,4 +42,21 @@ closed=$out/closed.ab
 } > "$closed"
 "$compiler" build "$closed" -o "$out/closed" > "$out/closed.txt" 2>&1 || { tail -5 "$out/closed.txt" >&2; fail "closed nested interpolations did not build"; }
 [[ $("$out/closed") == inner ]] || fail "closed nested interpolations printed '$("$out/closed")', not 'inner'"
-echo "interpolation unclosed: 2000 unclosed nested interpolations give $errors errors in time; 40 closed ones build and print their text"
+
+# Closed ones 1199 deep (under the lexer's limit of 1200) around 8 MB: each level found its end by a scan of its own and lexed a slice of
+# the source again, so this took 22 s. 20 s here (about 1 s now).
+deep=$out/deep.ab
+{
+    printf 'import "abla/io"\n\nfun main: int {\n    val s = "'
+    for ((i = 0; i < 1199; i++)); do printf '${"'; done
+    head -c 8000000 /dev/zero | tr '\0' x
+    for ((i = 0; i < 1199; i++)); do printf '"}'; done
+    printf '"\n    println(s)\n    0\n}\n'
+} > "$deep"
+set +e
+timeout -k 5 20 "$compiler" --emit-llvm "$deep" > "$out/deep.ll" 2> "$out/deep.txt"
+status=$?
+set -e
+[[ $status -ne 124 && $status -ne 137 ]] || fail "no answer in 20 s for 1199 closed nested interpolations around 8 MB"
+[[ $status -eq 0 ]] || { tail -3 "$out/deep.txt" >&2; fail "exit $status for 1199 closed nested interpolations, expected 0"; }
+echo "interpolation unclosed: 2000 unclosed nested interpolations give $errors errors in time; 40 closed ones build and print their text; 1199 closed ones around 8 MB in time"
