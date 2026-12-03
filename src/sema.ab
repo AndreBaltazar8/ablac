@@ -6432,6 +6432,8 @@ fun bootstrapRegionMarkSource(var summary: BootstrapRegionCallSummary, name: str
     summary.retainingParameters.add(key)
     summary.retainingCallees.add(name)
     bootstrapRegionAddBareName(summary, name)
+    // (What a function's results are made of depends on what functions store into their parameters: asked again.)
+    bootstrapRegionResultMasks = Map()
     true
 }
 
@@ -8725,7 +8727,8 @@ fun bootstrapRegionFunctionResultMask(name: string, summary: BootstrapRegionCall
     if (bits <= 0) return bits
     val entry = summary.topLevelNames.find(name)
     val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
-    // (Not cached: the keys of what a function stores into its parameters are found while the summary is built.)
+    // (Not cached: this closure follows the keys of what functions store into their parameters, which are found while the summary is built;
+    // the cached bits are dropped each time one is added, bootstrapRegionMarkSource.)
     var again = true
     while (again && bits >= 0) {
         again = false
@@ -8776,6 +8779,32 @@ fun bootstrapRegionFunctionResultBits(name: string, summary: BootstrapRegionCall
     }
     bootstrapRegionResultMasks.set(name, bits)
     bits
+}
+
+/** Whether the arguments of `call` at the parameters of `mask` (bootstrapRegionFunctionResultMask) are made where they are written,
+ *  of literals and constructors and calls whose results are such: a parameter or a local of the body is not (`go(s)` calling
+ *  `pass(s)` hands on the caller's own object), and nor is an argument given by name. */
+fun bootstrapRegionArgumentsMadeHere(call: BootstrapExpression, mask: int, summary: BootstrapRegionCallSummary, depth: int): bool {
+    var parameter = 0
+    while (parameter < 30) {
+        if ((mask & (1 << parameter)) != 0) {
+            if (parameter >= call.children.size || !bootstrapRegionMadeHere(call.children[parameter], summary, depth + 1)) return false
+        }
+        parameter = parameter + 1
+    }
+    true
+}
+
+/** Whether `value` is made where it is written: a literal, a constructor of such values, or a call of a function whose results are
+ *  made in the call, given such arguments where it uses them. */
+fun bootstrapRegionMadeHere(value: BootstrapExpression, summary: BootstrapRegionCallSummary, depth: int): bool {
+    if (bootstrapRegionMadeOfLiteralsIn(value, summary)) return true
+    if (depth > 4 || value.kind != "call") return false
+    val angle = value.text.indexOf("<")
+    val name = if (angle > 0) value.text.slice(0, angle) else value.text
+    val mask = bootstrapRegionFunctionResultMask(name, summary)
+    if (mask < 0) return false
+    mask == 0 || bootstrapRegionArgumentsMadeHere(value, mask, summary, depth)
 }
 
 /** Whether the result of `call` (of the function `name`, in the body of `declaration`) is made in the call: the function's
@@ -8854,20 +8883,7 @@ fun bootstrapRegionModuleResultOf(
         bootstrapRegionTypeIsValue(declaration.resultType)) return ""
     val mask = bootstrapRegionFunctionResultMask(call.text, summary)
     if (mask == 0) return ""
-    if (mask > 0) {
-        // Made of its arguments (`pass(Wrap(Store("f")))`): outer only when one of those leads to a module value.
-        var outer = false
-        var parameter = 0
-        while (parameter < 30 && !outer) {
-            if ((mask & (1 << parameter)) != 0) {
-                if (parameter >= call.children.size || call.children[parameter].kind == "named.argument" ||
-                    call.children[parameter].kind == "named.borrow" ||
-                    bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(call.children[parameter], values, shadowed, summary))) outer = true
-            }
-            parameter = parameter + 1
-        }
-        if (!outer) return ""
-    }
+    if (mask > 0 && bootstrapRegionArgumentsMadeHere(call, mask, summary, 0)) return ""
     "unknown"
 }
 
@@ -9114,18 +9130,7 @@ fun bootstrapRegionFlowRoots(
                 val mask = bootstrapRegionFunctionResultMask(value.text, summary)
                 if (flow.thisMode) {
                     for (argument in value.children) bootstrapRegionFlowRoots(bootstrapRegionArgumentValue(argument), flow, values, summary, out)
-                } else if (mask > 0) {
-                    // Made of the arguments it is made of: it flows from those.
-                    var parameter = 0
-                    while (parameter < 30) {
-                        if ((mask & (1 << parameter)) != 0) {
-                            if (parameter >= value.children.size || value.children[parameter].kind == "named.argument" ||
-                                value.children[parameter].kind == "named.borrow") out.append(0)
-                            else bootstrapRegionFlowRoots(value.children[parameter], flow, values, summary, out)
-                        }
-                        parameter = parameter + 1
-                    }
-                } else out.append(0)
+                } else if (mask <= 0 || !bootstrapRegionArgumentsMadeHere(value, mask, summary, 0)) out.append(0)
             }
         }
     }
