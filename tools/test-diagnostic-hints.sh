@@ -57,6 +57,10 @@ check invalid-jsonw-long-key 1 "E_SUBPARSER_FAILURE" "expected \`:\` after a \$j
 check invalid-transform-positions 3 "E_COMPILER_TRANSFORM_EXTENSION_FIELD" "E_COMPILER_TRANSFORM_HANDLER"
 [[ $(grep -A1 "^error\\[E_COMPILER_TRANSFORM_" <<<"$diagnostics" | grep -c "^source\\[eval\\]:") -eq 2 ]] ||
     { echo "invalid-transform-positions: an error without a place"; echo "$diagnostics"; exit 1; }
+# A compile-time operation the build did not authorize names the call that asked.
+check invalid-native-denied 1 "E_COMPILE_NATIVE_DENIED" "needs the \`transform.library\` compile capability"
+[[ $(grep -A1 "^error\\[E_COMPILE_NATIVE_DENIED" <<<"$diagnostics" | grep -c "^source\\[eval\\]:") -eq 1 ]] ||
+    { echo "invalid-native-denied: an error without a place"; echo "$diagnostics"; exit 1; }
 
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
