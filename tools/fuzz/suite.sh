@@ -30,6 +30,7 @@ step subparser-refusals -
 step runtime-seals-keep 100000
 step runtime-seals 100000
 step formatter 100000
+step drop-differential 100000
 step region-poison 100000
 step region-output -
 step regex 100000-100001

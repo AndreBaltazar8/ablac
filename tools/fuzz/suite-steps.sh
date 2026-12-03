@@ -120,6 +120,10 @@ case $step in
     formatter)
         fuzz --formatter --seeds 100000
         ;;
+    drop-differential)
+        # #838: random nestings of forms around resource temporaries, each resource dropped exactly once, the log the same in all modes.
+        fuzz --focus temporary_drop_check --seeds 100000 --checks 3
+        ;;
     region-poison)
         # Region programs that build print what their region-free reference prints, plainly and with
         # ABLA_MEMORY_RESET_POISON=1 (which covers memoryReset). Without --baseline, refusals are only counted.

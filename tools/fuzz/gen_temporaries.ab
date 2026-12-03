@@ -1,0 +1,203 @@
+// A resource that is only a temporary (decision #51) is dropped at the end of its statement, newest first, whatever the
+// expression around it: a method or field read, an index, `?.`, `??`, an `if`, `when` or block, a function value, a
+// lambda, a loop's condition or body with `continue` and `break`. This family nests those forms at random around
+// resource temporaries (#838). Each made resource logs its id when made (`tmpMade`) and when dropped (`dropLog`); the
+// check fails when an id was not dropped exactly as often as it was made, or something unmade was dropped, and its
+// result carries the whole drop log, so the modes (native --fast and release, `#` as interpreter and as native code)
+// must agree on the order too. tools/fuzz/drop-differential runs it.
+import "./prng.ab"
+import "./gen.ab"
+
+/** The ids made so far in a check, and the statements its expressions need before them (lambdas). */
+class FuzzTmp(val counter: array<int>, val setup: array<string>, val index: int)
+
+fun tmpFresh(var state: FuzzTmp): int {
+    state.counter[0] = state.counter[0] + 1
+    state.counter[0]
+}
+
+/** A flag the compiler cannot fold: `tmpFlag(true)` is true at run time. */
+fun FuzzGen.tmpFlag(var state: FuzzTmp): string = "tmpFlag${state.index}(${if (this.r.chance(0.5)) "true" else "false"})"
+
+/** An expression of the resource type, one made for the read. */
+fun FuzzGen.tmpResource(var state: FuzzTmp, depth: int): string {
+    val n = "${state.index}"
+    if (depth <= 0) return "tmpMk$n(${tmpFresh(state)})"
+    val form = this.r.pick(["mk", "mk", "if", "when", "block", "elvis", "fnvalue", "call"])
+    if (form == "mk") return "tmpMk$n(${tmpFresh(state)})"
+    if (form == "if") {
+        val a = this.tmpResource(state, depth - 1)
+        val b = this.tmpResource(state, depth - 1)
+        return "(if (${this.tmpFlag(state)}) $a else $b)"
+    }
+    if (form == "when") {
+        val a = this.tmpResource(state, depth - 1)
+        val b = this.tmpResource(state, depth - 1)
+        return "(when (tmpK$n(${this.r.below(2)})) { 1 -> $a else -> $b })"
+    }
+    if (form == "block") {
+        val a = this.tmpResource(state, depth - 1)
+        val b = this.tmpResource(state, depth - 1)
+        return "(if (${this.tmpFlag(state)}) { val held = $a; held } else $b)"
+    }
+    if (form == "elvis") {
+        val a = tmpFresh(state)
+        val b = this.tmpResource(state, depth - 1)
+        return "(tmpOpt$n($a, ${this.tmpFlag(state)}) ?? $b)"
+    }
+    if (form == "fnvalue") return "tmpFn$n(${tmpFresh(state)})"
+    "tmpPass$n(${this.tmpResource(state, depth - 1)})"
+}
+
+/** An expression of type int that reads from resource temporaries. */
+fun FuzzGen.tmpInt(var state: FuzzTmp, depth: int): string {
+    val n = "${state.index}"
+    val inner = if (depth > 0) depth - 1 else 0
+    val form = this.r.pick(["id", "look", "items", "item", "hold", "holdPeek", "array", "arraySize", "safe", "borrow",
+        "own", "sum", "negate", "if", "when", "interpolate", "lambda", "id", "look", "sum"])
+    if (depth <= 0 && (form == "sum" || form == "negate" || form == "if" || form == "when" || form == "lambda" ||
+        form == "interpolate")) return "${this.tmpResource(state, 1)}.id"
+    if (form == "id") return "${this.tmpResource(state, inner)}.id"
+    if (form == "look") return "${this.tmpResource(state, inner)}.look()"
+    if (form == "items") return "${this.tmpResource(state, inner)}.items.size"
+    if (form == "item") return "${this.tmpResource(state, inner)}.items[0]"
+    if (form == "hold") {
+        val owned = this.tmpResource(state, inner)
+        return "tmpHold$n($owned, ${tmpFresh(state)}).inner.id"
+    }
+    if (form == "holdPeek") {
+        val owned = this.tmpResource(state, inner)
+        return "tmpHold$n($owned, ${tmpFresh(state)}).peek()"
+    }
+    if (form == "array") {
+        val a = this.tmpResource(state, inner)
+        val b = this.tmpResource(state, inner)
+        return "tmpArr$n($a, $b)[tmpK$n(${this.r.below(2)})].id"
+    }
+    if (form == "arraySize") {
+        val a = this.tmpResource(state, inner)
+        val b = this.tmpResource(state, inner)
+        return "tmpArr$n($a, $b).size"
+    }
+    if (form == "safe") return "(tmpOpt$n(${tmpFresh(state)}, ${this.tmpFlag(state)})?.id ?? ${this.r.range(1, 9)})"
+    if (form == "borrow") return "tmpBorrow$n(${this.tmpResource(state, inner)})"
+    if (form == "own") return "tmpOwn$n(${this.tmpResource(state, inner)})"
+    if (form == "sum") {
+        val a = this.tmpInt(state, inner)
+        val b = this.tmpInt(state, inner)
+        return "($a + $b)"
+    }
+    if (form == "negate") return "(-${this.tmpInt(state, inner)})"
+    if (form == "if") {
+        val a = this.tmpInt(state, inner)
+        val b = this.tmpInt(state, inner)
+        return "(if (${this.tmpFlag(state)}) $a else $b)"
+    }
+    if (form == "when") {
+        val subject = this.tmpInt(state, inner)
+        val a = this.tmpInt(state, inner)
+        val b = this.tmpInt(state, inner)
+        return "(when ($subject > ${this.r.range(0, 40)}) { true -> $a else -> $b })"
+    }
+    if (form == "interpolate") return "\"\${${this.tmpInt(state, inner)}}\".size"
+    // A lambda made before the statement and called in it.
+    val body = this.tmpInt(state, inner)
+    val name = "tmpLambda${state.index}x${tmpFresh(state)}"
+    state.setup.append("    val $name = { -> $body }")
+    "$name()"
+}
+
+/** One statement of the body, adding to `total`. */
+fun FuzzGen.tmpStatement(var state: FuzzTmp, var lines: array<string>): void {
+    val n = "${state.index}"
+    val depth = this.r.range(1, 3)
+    val form = this.r.pick(["add", "val", "for", "forBefore", "while", "if", "return", "add", "val", "forAfter"])
+    if (form == "add") {
+        lines.append("    total += ${this.tmpInt(state, depth)}")
+    } else if (form == "val") {
+        val name = "value${tmpFresh(state)}"
+        lines.append("    val $name = ${this.tmpInt(state, depth)}")
+        lines.append("    total += $name")
+    } else if (form == "for" || form == "forBefore" || form == "forAfter") {
+        val skip = this.r.range(0, 2)
+        val stop = this.r.range(0, 3)
+        lines.append("    for (n in 0 until 3) {")
+        if (form == "forBefore") {
+            lines.append("        if (n == $skip) continue")
+            lines.append("        if (n == $stop) break")
+        }
+        lines.append("        val z = ${this.tmpInt(state, depth)}")
+        if (form == "forAfter") {
+            lines.append("        if (n == $skip && z > 0) continue")
+            lines.append("        if (n == $stop) break")
+        } else if (form == "for") {
+            lines.append("        if (${this.tmpInt(state, 1)} > 1000) continue")
+            lines.append("        if (n == $stop) break")
+        }
+        lines.append("        total += z")
+        lines.append("    }")
+    } else if (form == "while") {
+        val name = "w${tmpFresh(state)}"
+        lines.append("    var $name = 0")
+        lines.append("    while ($name < 2 && ${this.tmpInt(state, depth)} >= 0) { $name += 1 }")
+    } else if (form == "if") {
+        lines.append("    if (${this.tmpInt(state, depth)} > ${this.r.range(0, 40)}) { total += 1 } else { total += ${this.tmpInt(state, 1)} }")
+    } else {
+        lines.append("    if (${this.tmpFlag(state)}) return total + ${this.tmpInt(state, depth)}")
+    }
+}
+
+/** Random nestings of the forms around resource temporaries, with an exactly-once drop oracle. */
+fun FuzzGen.temporaryDropCheck(index: int): FuzzCheck {
+    val n = "$index"
+    val state = FuzzTmp([100], [], index)
+    val body: array<string> = []
+    var statements = this.r.range(1, 3)
+    while (statements > 0) {
+        this.tmpStatement(state, body)
+        statements = statements - 1
+    }
+    val lines: array<string> = ["val tmpMade$n: array<int> = []",
+        "resource class TmpRes$n(val id: int, val items: array<int>) {",
+        "    fun drop(): void { dropLog.append(this.id); return }",
+        "    fun look(): int = this.id",
+        "}",
+        "resource class TmpHold$n(val inner: TmpRes$n, val id: int) {",
+        "    fun drop(): void { dropLog.append(this.id); return }",
+        "    fun peek(): int = this.inner.id",
+        "}",
+        "fun tmpMk$n(id: int): TmpRes$n { tmpMade$n.append(id); TmpRes$n(id, [id]) }",
+        "fun tmpOpt$n(id: int, give: bool): TmpRes$n? = if (give) tmpMk$n(id) else null",
+        "fun tmpFn$n(id: int): TmpRes$n { val make = { made: int -> tmpMk$n(made) }; make(id) }",
+        "fun tmpPass$n(own r: TmpRes$n): TmpRes$n = r",
+        "fun tmpHold$n(own r: TmpRes$n, id: int): TmpHold$n { tmpMade$n.append(id); TmpHold$n(move(r), id) }",
+        "fun tmpArr$n(own a: TmpRes$n, own b: TmpRes$n): array<TmpRes$n> = [move(a), move(b)]",
+        "fun tmpBorrow$n(r: TmpRes$n): int = r.id",
+        "fun tmpOwn$n(own r: TmpRes$n): int = r.id",
+        "fun tmpFlag$n(flag: bool): bool = flag",
+        "fun tmpK$n(k: int): int = k",
+        "fun tmpBalanced$n(): bool {",
+        "    for (id in tmpMade$n) {",
+        "        var made = 0",
+        "        var dropped = 0",
+        "        for (x in tmpMade$n) { if (x == id) made += 1 }",
+        "        for (x in dropLog) { if (x == id) dropped += 1 }",
+        "        if (made != dropped) return false",
+        "    }",
+        "    for (x in dropLog) {",
+        "        var found = false",
+        "        for (id in tmpMade$n) { if (id == x) found = true }",
+        "        if (!found) return false",
+        "    }",
+        "    true",
+        "}",
+        "fun tmpBody$n(): int {",
+        "    var total = 0"]
+    for (line in state.setup) lines.append(line)
+    for (line in body) lines.append(line)
+    for (line in ["    total", "}", "fun c$n(): string {", "    dropLog.clear()", "    tmpMade$n.clear()",
+        "    val total = tmpBody$n()", "    var out = \"\${total}:\"",
+        "    for (event in dropLog) out = out + \"\${event},\"",
+        "    if (!tmpBalanced$n()) return \"FUZZ_ORACLE_FAILURE:\" + out", "    out", "}"]) lines.append(line)
+    FuzzCheck(lines, "c$n()", "str", index)
+}
