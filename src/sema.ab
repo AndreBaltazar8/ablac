@@ -7149,6 +7149,23 @@ fun bootstrapRegionExpressionRetainsParameters(
                 }
             }
         }
+        // A parameter given to a constructor whose object is the receiver (`Wrap(s).inner.push(v)`) is held by it: the call
+        // reaches the parameter's object as a call on a parameter of an unknown type does.
+        val held: array<int> = []
+        bootstrapRegionConstructedParameters(expression.children[0], parameters, summary, 0, held)
+        for (heldParameter in held) {
+            if (heldParameter < parameterTypes.size &&
+                (bootstrapRegionReceiverCallIsRetaining(summary, "unknown", expression.text) ||
+                 (bootstrapRegionTypeIsOpaque("unknown", summary) && bootstrapRegionAnyReceiverRetains(summary, expression.text)))) {
+                changed = bootstrapRegionMarkRetainingParameter(summary, declarationName, heldParameter) || changed
+                var kept = 1
+                while (kept < expression.children.size) {
+                    changed = bootstrapRegionMarkStoredValue(summary, declarationName, heldParameter,
+                        expression.children[kept], parameters, declarations) || changed
+                    kept = kept + 1
+                }
+            }
+        }
         // (Built only when some method of that name has a retaining parameter.)
         val methodName = if (summary.retainingCallees.contains(expression.text)) "$receiverType.${expression.text}" else ""
         var argument = 1
@@ -8113,6 +8130,25 @@ fun bootstrapRegionNamesBlockLocal(value: BootstrapExpression, block: BootstrapE
     bootstrapRegionLambdaNames(value, [], used)
     for (name in used) if (bootstrapRegionNameListHas(declared, name)) return true
     false
+}
+
+/** Appends to `out` the parameters (of `parameters`) the object that `place` is a field or element of holds: the place's base is a
+ *  constructor call (`Wrap(s)`, `Wrap(Wrap(s))`) whose arguments are, or are made of, those parameters. */
+fun bootstrapRegionConstructedParameters(place: BootstrapExpression, parameters: array<string>, summary: BootstrapRegionCallSummary,
+    depth: int, var out: array<int>): void {
+    if (depth > 4) return
+    var base = place
+    while ((base.kind == "member" || base.kind == "index") && base.children.size > 0) base = base.children[0]
+    if (base.kind != "call") return
+    val angle = base.text.indexOf("<")
+    val name = if (angle > 0) base.text.slice(0, angle) else base.text
+    if (!bootstrapRegionIsConstructor(name, summary)) return
+    for (argument in base.children) {
+        val value = bootstrapRegionArgumentValue(argument)
+        val parameter = bootstrapRegionParameterIndex(parameters, bootstrapPlaceRootName(value))
+        if (parameter >= 0) out.append(parameter)
+        else bootstrapRegionConstructedParameters(value, parameters, summary, depth + 1, out)
+    }
 }
 
 /** `expression`, or the call it is the lowered block of (a call with named arguments), with the temporaries' initializers in place. */
