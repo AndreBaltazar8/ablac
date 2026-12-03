@@ -48,7 +48,7 @@ check invalid-global-without-name 3 "E_PARSE_EXPECTED_TOKEN"
 [[ $diagnostics != *E_PARSE_MISSING_INITIALIZER* ]] || { echo "invalid-global-without-name: a hint about a value for a declaration with no name"; echo "$diagnostics"; exit 1; }
 # A class named where a value goes was accepted and failed in the typed IR with no place (E_IR_FUNCTION_VERIFICATION, E_IR_EMISSION).
 check invalid-class-as-value 5 "class.as-value:A" "a class is not a value"
-check invalid-class-default-cycle 10 "E_NAMED_ARGUMENT_DEFAULT_CYCLE" 'builds a `P` again'
+check invalid-class-default-cycle 40 "E_NAMED_ARGUMENT_DEFAULT_CYCLE" "inside an \`if\` or \`when\` branch too" 'builds a `P` again'
 # An import with a mistake in it is an import provider expression that does not parse: the error names the import (it had no place).
 check invalid-import-provider 1 "E_IMPORT_PROVIDER_PARSE" "source[import]:"
 # A subparser that fails is counted once, as what it reported: 60 `<` in a $jsonw literal were 17 errors, one with a text and 16 padding lines.
