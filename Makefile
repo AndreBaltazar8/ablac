@@ -398,6 +398,7 @@ test-serial: ablac
 	tools/test-return-type-diagnostic.sh $(COMPILER)
 	tools/test-diagnostic-hints.sh $(COMPILER)
 	tools/test-parse-error-flood.sh $(COMPILER)
+	tools/test-parser-eof.sh $(COMPILER)
 	tools/test-misdirected-diagnostics.sh $(COMPILER)
 	tools/test-defer-captures.sh $(COMPILER)
 	tools/test-diagnostic-noise.sh $(COMPILER)
