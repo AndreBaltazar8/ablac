@@ -222,7 +222,7 @@ fun main {}
 |---|---|
 | `identifier:<name>@<offset>` | no variable, parameter or declaration of that name is visible |
 | `call.target:<name>` | no function of that name |
-| `function.arity:<f>`, `method.arity:<T>.<m>`, `constructor.arity` | wrong number of arguments |
+| `function.arity:<f>`, `method.arity:<T>.<m>@<offset>`, `constructor.arity` | wrong number of arguments |
 | `method.unknown:<T>.<m>` | `T` has no method `m` (a help line names the standard module to import when one declares it, e.g. `abla/text` for `string.trim`) |
 | `function.argument:<f>@<offset>:<expected>:<actual>`, `method.argument`, `constructor.argument` | an argument of the wrong type; a help line says when the argument is a closure that changes its captures (`mut:function:...`: declare the parameter `var g: FnMut(...) -> T`) or consumes them (`own g: FnOnce(...) -> T`) |
 | `function.result:<f>:<declared>:<actual>`, `method.result` | the body's value doesn't match the declared result type ([language.md](language.md#void-and-never)) |

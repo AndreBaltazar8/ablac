@@ -80,6 +80,10 @@ same_output=$("$compiler" build "$cases/../grant-positions-same/main.ab" -o "$ou
 check invalid-typed-query-position 6 "E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" "E_EVAL_EXPRESSION"
 [[ $(grep -A1 "^error\\[E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" <<<"$diagnostics" | grep -c "^source\\[eval\\]:") -eq 1 ]] ||
     { echo "invalid-typed-query-position: an error without a place"; echo "$diagnostics"; exit 1; }
+# The errors of actions in a file that only has actions are in that file (they were put in the file that declares).
+action_output=$("$compiler" build "$cases/../action-positions/main.ab" -o "$output_directory/action-positions" 2>&1) && { echo "action-positions: built"; exit 1; }
+[[ $(grep -c "^  --> .*action-positions/helper.ab:[78]:" <<<"$action_output") -eq 4 && $action_output != *"--> "*"action-positions/main.ab"* ]] ||
+    { echo "action-positions: wrong place"; echo "$action_output"; exit 1; }
 
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")

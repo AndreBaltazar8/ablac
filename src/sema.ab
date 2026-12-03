@@ -3001,38 +3001,43 @@ fun bootstrapExpressionReaches(declarations: array<BootstrapDeclaration>, expres
     return false
 }
 
-// Where each `#compilerGrant` of a module graph is: its begin and end in the file it is in (the graph's assembly notes them; the analysis that
-// follows no longer has each action's file).
-var bootstrapGrantPlaceBegins: array<int> = []
-var bootstrapGrantPlaceEnds: array<int> = []
-var bootstrapGrantPlaceSources: array<string> = []
+// Where each action of a module graph is: its begin and end in the file it is in (the graph's assembly notes them in order; the analysis that
+// follows no longer has each action's file). The errors of an action (a #compilerGrant, #compiler.transform(a, b)) are put there.
+var bootstrapActionPlaceBegins: array<int> = []
+var bootstrapActionPlaceEnds: array<int> = []
+var bootstrapActionPlaceSources: array<string> = []
 
-fun bootstrapNoteGrantPlace(action: BootstrapExpression, source: string): void {
-    if (action.kind != "compile" || action.children.size != 1) return
-    val request = action.children[0]
-    if (request.kind != "call" || request.text != "compilerGrant") return
-    bootstrapGrantPlaceBegins.append(request.begin)
-    bootstrapGrantPlaceEnds.append(request.end)
-    bootstrapGrantPlaceSources.append(source)
+fun bootstrapNoteActionPlace(action: BootstrapExpression, source: string): void {
+    bootstrapActionPlaceBegins.append(action.begin)
+    bootstrapActionPlaceEnds.append(action.end)
+    bootstrapActionPlaceSources.append(source)
 }
 
-/** The file of the grant at `begin`..`end`, which is the `ordinal`-th the analysis meets (the graph noted them in the same order): the
- *  noted one when its place agrees, else the one file with a grant at that place, else "" (a wrong file is worse than none). */
-fun bootstrapGrantPlaceSource(ordinal: int, begin: int, end: int): string {
-    val at = ordinal - 1
-    if (at >= 0 && at < bootstrapGrantPlaceBegins.size && bootstrapGrantPlaceBegins[at] == begin && bootstrapGrantPlaceEnds[at] == end) {
-        return bootstrapGrantPlaceSources[at]
+/** The file of the `index`-th action, `action`: the noted one when its place agrees, else the one file with an action at that place, else (when the
+ *  graph noted none, a build of one file) the program's only source, else "": a wrong file is worse than none. */
+fun bootstrapActionPlaceSource(declarations: array<BootstrapDeclaration>, index: int, action: BootstrapExpression): string {
+    if (index >= 0 && index < bootstrapActionPlaceBegins.size && bootstrapActionPlaceBegins[index] == action.begin &&
+        bootstrapActionPlaceEnds[index] == action.end) {
+        return bootstrapActionPlaceSources[index]
     }
     var found = ""
-    var index = 0
-    while (index < bootstrapGrantPlaceBegins.size) {
-        if (bootstrapGrantPlaceBegins[index] == begin && bootstrapGrantPlaceEnds[index] == end) {
-            if (found != "" && found != bootstrapGrantPlaceSources[index]) return ""
-            found = bootstrapGrantPlaceSources[index]
+    var at = 0
+    while (at < bootstrapActionPlaceBegins.size) {
+        if (bootstrapActionPlaceBegins[at] == action.begin && bootstrapActionPlaceEnds[at] == action.end) {
+            if (found != "" && found != bootstrapActionPlaceSources[at]) return ""
+            found = bootstrapActionPlaceSources[at]
         }
-        index = index + 1
+        at = at + 1
     }
-    return found
+    if (found != "" || bootstrapActionPlaceBegins.size > 0) return found
+    var only = ""
+    for (declaration in declarations) {
+        if (bootstrapEvalUserSource(declaration.sourceIdentity)) {
+            if (only != "" && only != declaration.sourceIdentity) return ""
+            only = declaration.sourceIdentity
+        }
+    }
+    return only
 }
 
 fun bootstrapSemanticHelp(code: string): string {
@@ -16776,7 +16781,6 @@ class BootstrapAnalyzer(
         this.errors = this.errors + parsed.errors
         this.prepareSymbolIndex(parsed.declarations.size)
         var capabilityAction = 0
-        var grantOrdinal = 0
         while (capabilityAction < parsed.actions.size) {
             if ((capabilityAction & 63) == 0 && bootstrapAnalysisBudgetExpired()) return this.budgetStopped()
             val staged = parsed.actions[capabilityAction]
@@ -16788,26 +16792,10 @@ class BootstrapAnalyzer(
                     request.children[0].kind == "string") {
                     val name = request.children[0].text
                     val effect = bootstrapCompileEffectFromName(name)
-                    grantOrdinal = grantOrdinal + 1
                     // The grant's own file, for the place of what is said about it: a module graph names each action's; a build of one file has the
                     // program's own (not the standard library's) declarations'.
                     val grantSource = this.currentSourceIdentity
-                    if (capabilityAction < parsed.actionSources.size) this.currentSourceIdentity = parsed.actionSources[capabilityAction]
-                    else {
-                        this.currentSourceIdentity = bootstrapGrantPlaceSource(grantOrdinal, request.begin, request.end)
-                        if (this.currentSourceIdentity == "") {
-                            // A build of one file: the program's only source.
-                            var only = ""
-                            var many = false
-                            for (declaration in parsed.declarations) {
-                                if (bootstrapEvalUserSource(declaration.sourceIdentity)) {
-                                    if (only != "" && only != declaration.sourceIdentity) many = true
-                                    only = declaration.sourceIdentity
-                                }
-                            }
-                            if (!many) this.currentSourceIdentity = only
-                        }
-                    }
+                    this.currentSourceIdentity = bootstrapActionPlaceSource(parsed.declarations, capabilityAction, staged)
                     if (effect == 0) {
                         // A misspelled capability: the one close known name, else the list.
                         val near = bootstrapSuggestName(name, BOOTSTRAP_COMPILE_CAPABILITY_NAMES)
@@ -17218,23 +17206,14 @@ class BootstrapAnalyzer(
         this.compileDepth = 0
         // Every global is published: a result inferred from here on is final.
         this.inferredResults.settled = true
-        // A build of one file: the program's only source, which the errors of its compile-time actions are in (they had no place).
-        var onlyUserSource = ""
-        var severalUserSources = false
-        for (declaration in parsed.declarations) {
-            if (bootstrapEvalUserSource(declaration.sourceIdentity)) {
-                if (onlyUserSource != "" && onlyUserSource != declaration.sourceIdentity) severalUserSources = true
-                onlyUserSource = declaration.sourceIdentity
-            }
-        }
         var actionIndex = 0
         while (actionIndex < parsed.actions.size) {
             if ((actionIndex & 63) == 0 && bootstrapAnalysisBudgetExpired()) return this.budgetStopped()
             this.currentSourceIdentity = if (this.namedProbe != null &&
                 actionIndex < parsed.actionSources.size) parsed.actionSources[actionIndex] else ""
             bootstrapFloatDemandSource = this.currentSourceIdentity
-            if (this.currentSourceIdentity == "" && !severalUserSources && parsed.actions[actionIndex].kind == "compile") {
-                this.currentSourceIdentity = onlyUserSource
+            if (this.currentSourceIdentity == "" && parsed.actions[actionIndex].kind == "compile") {
+                this.currentSourceIdentity = bootstrapActionPlaceSource(parsed.declarations, actionIndex, parsed.actions[actionIndex])
             }
             this.currentGeneratedNamespace = ""
             this.overloadBodyBegin = -1
