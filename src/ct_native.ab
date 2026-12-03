@@ -173,7 +173,10 @@ class CtNativeGraphState(
     var unlimitedModules: array<string> = [],
     // The packages the root names for `trusted.native` (module.ab, bootstrapPlanCompilePackageGrants): the only dependencies that may define
     // trusted or extern code, in their own files or in what their compile-time code generates.
-    var trustedPackages: array<string> = []
+    var trustedPackages: array<string> = [],
+    // The static and thread-local storage compile-time code made, by call site (nativeStaticAllocate, nativeStaticBytes, nativeThreadLocalBytes): a
+    // compilation's storage is its own, so a later one (an editor's, a nested graph's) starts zeroed.
+    var staticStorage: Map<string, int> = Map()
 )
 var ctNativeGraph: CtNativeGraphState = CtNativeGraphState()
 
@@ -303,10 +306,6 @@ fun ctNativeSetEntry(path: string): void {
     ctNativeEntryPath = path
     return
 }
-
-// The thread-local objects compile-time code made, by call site
-// (nativeThreadLocalBytes).
-val ctNativeThreadLocals: Map<string, int> = Map()
 
 fun ctNativeIntrinsicPrefix(name: string): bool =
     name.startsWith("ablaUnsafe") || name.startsWith("ablaLinux") ||
@@ -858,15 +857,15 @@ trusted fun ctNativeEvaluateIntrinsic(
         // A program's zeroed static storage: one per call site (a constant size, as the language says), made at the site's first
         // evaluation and lasting for the compilation. A function that returns one (`fun cells(): int = nativeStaticAllocate(32)`)
         // gives its callers the same storage each time; a new one for every evaluation gave a lock taken through it back as free.
-        val site = "$name:${evaluator.sourceIdentity}:${expression.begin}"
-        val known = ctNativeThreadLocals.get(site)
+        val capacity = ctNativeArgument(evaluator, expression, 0)
+        val site = "$name:${evaluator.sourceIdentity}:${expression.begin}:$capacity"
+        val known = ctNativeGraph.staticStorage.get(site)
         var storage = if (known != null) known else 0
         if (storage == 0) {
-            val capacity = ctNativeArgument(evaluator, expression, 0)
             val rounded = (if (capacity > 0) capacity else 1) + 7
             storage = __ablaRuntimeAllocateLayout(rounded / 8 * 8, 10)
             ablaUnsafeSetMemory(nativePointerFromAddress(storage), 0, rounded / 8 * 8)
-            ctNativeThreadLocals.set(site, storage)
+            ctNativeGraph.staticStorage.set(site, storage)
         }
         result = bootstrapEvalInteger(storage)
     } else if (name == "nativeThreadLocalBytes" || name == "nativeStaticBytes" ||
@@ -876,7 +875,7 @@ trusted fun ctNativeEvaluateIntrinsic(
         // compilation, as a static object lasts for the program. (nativeStaticBytes was missing: ML-KEM's tables
         // failed under the interpreter.)
         val site = "$name:${evaluator.sourceIdentity}:${expression.begin}"
-        val known = ctNativeThreadLocals.get(site)
+        val known = ctNativeGraph.staticStorage.get(site)
         var storage = if (known != null) known else 0
         if (storage == 0) {
             val contents = if (expression.children.size > 0)
@@ -888,7 +887,7 @@ trusted fun ctNativeEvaluateIntrinsic(
                 ablaUnsafeStoreU8(nativePointerFromAddress(storage + index), contents[index])
                 index = index + 1
             }
-            ctNativeThreadLocals.set(site, storage)
+            ctNativeGraph.staticStorage.set(site, storage)
         }
         result = bootstrapEvalInteger(storage)
     } else if (name == "ablaUnsafeCallVoid0") {
