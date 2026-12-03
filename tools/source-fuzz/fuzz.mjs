@@ -33,7 +33,8 @@ const pool = ["(", ")", "[", "]", "{", "}", "<", ">", ",", ".", ":", ";", "=", "
 const mutate = (rand, text, label) => {
   const pick = (n) => Math.floor(rand() * n);
   const tokens = text.match(tokenRe) ?? [text];
-  const n = Math.max(1, 1 + pick(3));
+  const chain = Number(process.env.FUZZ_CHAIN ?? 0);
+  const n = Math.max(1, 1 + pick(3)) + (chain > 0 ? pick(chain + 1) : 0); // FUZZ_CHAIN=8: up to 8 more mutations on top (a seed without it repeats as before)
   let t = tokens.slice();
   for (let k = 0; k < n; k++) {
     const kind = pick(18); const at = pick(Math.max(1, t.length));

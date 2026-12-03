@@ -85,6 +85,11 @@ action_output=$("$compiler" build "$cases/../action-positions/main.ab" -o "$outp
 [[ $(grep -c "^  --> .*action-positions/helper.ab:[78]:" <<<"$action_output") -eq 4 && $action_output != *"--> "*"action-positions/main.ab"* ]] ||
     { echo "action-positions: wrong place"; echo "$action_output"; exit 1; }
 
+# A semantic error naming a very long text is cut, and keeps its place.
+check invalid-long-name 1 "error[E_SEMANTIC]: identifier:qqq"
+[[ $(grep "^error\\[E_SEMANTIC\\]" <<<"$diagnostics" | awk '{ print length($0) }') -lt 400 && $diagnostics == *"--> "*"invalid-long-name.ab:2:"* ]] ||
+    { echo "invalid-long-name: not cut or no place"; echo "$diagnostics" | cut -c1-300; exit 1; }
+
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
 [[ $actual == "1 x 2 3" ]] || { echo "defer-assignment-tail: '$actual'"; exit 1; }
