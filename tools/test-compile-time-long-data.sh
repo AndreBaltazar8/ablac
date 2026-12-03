@@ -58,4 +58,14 @@ fun main: int {
 }
 EOF
 in_time many-literals "$out/many/main.ab"
-echo "compile-time long data: 160000 literals of a subparser in time"
+
+# A `$regex` of a 40000-byte pattern: its compiler, run by the compile-time evaluator, reads `this.program` at each step, and the evaluator
+# asked whether each field read was affine, which looks at each element of an array (40000 bytes: no answer in 20 s; with the cache of
+# the case above, 20000 bytes took 31 s before either). 20 s here.
+{
+    printf 'import "abla/regex"\n\nfun main: int {\n    val r = $regex("item '
+    head -c 40000 /dev/zero | tr '\0' 9
+    printf ' ready")\n    if (r.find("item") == null) 0 else 1\n}\n'
+} > "$out/long-regex.ab"
+in_time long-regex "$out/long-regex.ab"
+echo "compile-time long data: 160000 literals of a subparser and a \$regex of a 40000-byte pattern in time"
