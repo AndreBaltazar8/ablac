@@ -54,8 +54,8 @@ check invalid-import-provider 1 "E_IMPORT_PROVIDER_PARSE" "source[import]:"
 # A subparser that fails is counted once, as what it reported: 60 `<` in a $jsonw literal were 17 errors, one with a text and 16 padding lines.
 check invalid-jsonw-long-key 1 "E_SUBPARSER_FAILURE" "expected \`:\` after a \$json object key"
 # A refused compiler API call and a bad compiler.transform handler name the transform that asked: they had no place.
-check invalid-transform-positions 3 "E_COMPILER_TRANSFORM_EXTENSION_FIELD" "E_COMPILER_TRANSFORM_HANDLER"
-[[ $(grep -A1 "^error\\[E_COMPILER_TRANSFORM_" <<<"$diagnostics" | grep -c "^source\\[eval\\]:") -eq 2 ]] ||
+check invalid-transform-positions 5 "E_COMPILER_TRANSFORM_EXTENSION_FIELD" "E_COMPILER_TRANSFORM_HANDLER"
+[[ $(grep -A1 "^error\\[E_COMPILER_TRANSFORM_" <<<"$diagnostics" | grep -c "^source\\[eval\\]:") -eq 3 && $(grep -A1 "^error\\[E_SEMANTIC\\]" <<<"$diagnostics" | grep -c "^source\\[semantic\\]:") -eq 2 ]] ||
     { echo "invalid-transform-positions: an error without a place"; echo "$diagnostics"; exit 1; }
 # A compile-time operation the build did not authorize names the call that asked.
 check invalid-native-denied 1 "E_COMPILE_NATIVE_DENIED" "needs the \`transform.library\` compile capability"
