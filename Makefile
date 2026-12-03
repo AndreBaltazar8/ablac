@@ -256,6 +256,7 @@ test-serial: ablac
 	tools/test-path-under.sh $(COMPILER)
 	tools/test-interpolation-unclosed.sh $(COMPILER)
 	tools/test-compile-time-long-data.sh $(COMPILER)
+	tools/test-cast-chain.sh $(COMPILER)
 	tools/test-wasm-host.sh $(COMPILER)
 	tools/test-wasm-random.sh $(COMPILER)
 	tools/test-wasm-wasi.sh $(COMPILER)

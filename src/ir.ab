@@ -13016,15 +13016,27 @@ fun bootstrapLowerAsCast(
         )),
         -1, -1, -1, temporary
     )
-    val value = lowerer.lowerExpression(expression.children[0])
+    // `x as? A as? B` is x when it is an instance of both, else null (a failed cast is null, an instance of nothing): one test of x per
+    // class, in order, each failing to the same null label, and one result. A cast of a cast lowered as its own branches and result made
+    // each link a diamond and a local of its own, which LLVM's optimizer took in quadratic time (4000 links, 25 s).
+    val types: array<string> = []
+    var operand = expression
+    while (operand.kind == "as?" && operand.children.size == 1) {
+        types.append(bootstrapNormalizeType(operand.text))
+        operand = operand.children[0]
+    }
+    val value = lowerer.lowerExpression(operand)
     val yesLabel = lowerer.allocateLabel()
     val noLabel = lowerer.allocateLabel()
     val mergeLabel = lowerer.allocateLabel()
-    val matches = lowerer.emit(
-        "object.is", value, -1, bootstrapNormalizeType(expression.text)
-    )
-    lowerer.emitControl("branch", matches, yesLabel, noLabel, "")
-    lowerer.emitControl("label", -1, yesLabel, -1, "")
+    var test = types.size - 1
+    while (test >= 0) {
+        val matches = lowerer.emit("object.is", value, -1, types[test])
+        val next = if (test == 0) yesLabel else lowerer.allocateLabel()
+        lowerer.emitControl("branch", matches, next, noLabel, "")
+        lowerer.emitControl("label", -1, next, -1, "")
+        test = test - 1
+    }
     lowerer.emitControl("local.set", value, -1, -1, temporary)
     lowerer.emitControl("jump", -1, mergeLabel, -1, "")
     lowerer.emitControl("label", -1, noLabel, -1, "")
