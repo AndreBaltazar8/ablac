@@ -76,6 +76,11 @@ same_output=$("$compiler" build "$cases/../grant-positions-same/main.ab" -o "$ou
 [[ $same_output == *"--> "*"grant-positions-same/lib.ab:3:2"* && $same_output == *"--> "*"grant-positions-same/main.ab:3:2"* ]] ||
     { echo "grant-positions-same: wrong place"; echo "$same_output"; exit 1; }
 
+# A typed query that fails before its expression resolved names the call.
+check invalid-typed-query-position 6 "E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" "E_EVAL_EXPRESSION"
+[[ $(grep -A1 "^error\\[E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" <<<"$diagnostics" | grep -c "^source\\[eval\\]:") -eq 1 ]] ||
+    { echo "invalid-typed-query-position: an error without a place"; echo "$diagnostics"; exit 1; }
+
 "$compiler" build "$cases/defer-assignment-tail.ab" -o "$output_directory/defer-assignment-tail" >/dev/null
 actual=$("$output_directory/defer-assignment-tail")
 [[ $actual == "1 x 2 3" ]] || { echo "defer-assignment-tail: '$actual'"; exit 1; }
