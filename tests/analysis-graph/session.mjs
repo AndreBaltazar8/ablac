@@ -2046,7 +2046,9 @@ async function outsideImportFix(mode) {
         // The reply to the last change alone, before any idle analyze.
         const reply = async () => { revision = (await s.analyze()).revision; };
         const ask = (file) => succeeded(s, 'query/missingImports', { uri: uri(path.join(p, file)), revision });
-        return { p, s, put, settle, reply, ask };
+        // A document closed is opened again by its next put (a change to a closed document is refused: document_closed).
+        const close = async (file) => { await succeeded(s, 'document/close', { uri: uri(path.join(p, file)) }); versions.delete(file); };
+        return { p, s, put, close, settle, reply, ask };
     };
     // One document broken at a time: a fix is offered only when it leaves the whole program complete. dep.ab misses two names of
     // the project's modules (one of them used twice) and one of the standard library; second.ab, two of the project's.
@@ -2083,7 +2085,7 @@ async function outsideImportFix(mode) {
         await w.settle();
         assert.ok(traced(w.s, SIDE_TYPED) > typedBefore, 'the changed outside document was typed');
         await check('after the outside document changed and was typed again');
-        await succeeded(w.s, 'document/close', { uri: uri(path.join(w.p, outside)) });
+        await w.close(outside);
         await w.settle();
         await check('closed');
         await w.put(outside, files[outside]);
