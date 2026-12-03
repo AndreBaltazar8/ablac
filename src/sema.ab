@@ -8112,6 +8112,12 @@ fun bootstrapRegionModuleAliasOf(
     }
     if (bootstrapRegionIsChoice(init) && bootstrapRegionMentionsModuleValue(init, values, shadowed)) return "unknown"
     if (init.kind == "call" || init.kind == "member.call") return bootstrapRegionModuleResultOf(init, values, shadowed, summary)
+    if (init.kind == "array") {
+        // An array of objects that lead to a module value leads to it.
+        for (element in init.children) {
+            if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(element), values, shadowed, summary))) return "unknown"
+        }
+    }
     ""
 }
 
@@ -8330,7 +8336,7 @@ fun bootstrapRegionModuleResultOf(
     if (declaration.kind == "class") {
         // A made object that holds a module value (`Svc(ghub)`) leads to it.
         for (argument in call.children) {
-            if (bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(argument), values, shadowed, summary) != "") return "unknown"
+            if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(argument), values, shadowed, summary))) return "unknown"
         }
         return ""
     }
@@ -8423,6 +8429,55 @@ fun bootstrapRegionModulePlaceType(
 // stack of the names bound around the expression (it comes back as it went
 // in); `methodCalls` counts the other method calls on module values, whose
 // answer can change as the summary learns which methods keep an argument.
+/** The locals (and parameters) of the body being walked that an outer value was stored into (`a.inner = st`, `a.append(st)`, `m.set("k", s)`, a
+ *  setter's argument), anywhere in it: from their declaration on each holds what the module value leads to, whatever it was made of. The
+ *  walk is repeated while a new one is found (bootstrapRegionBodyStoresModuleValue). */
+var bootstrapRegionOuterLocals: array<string> = []
+var bootstrapRegionOuterChanged: bool = false
+
+/** Whether a value of the module-alias class `type` is an object that may be outer: not a number, text or truth value. */
+fun bootstrapRegionOuterType(type: string): bool = type != "" && !bootstrapRegionTypeIsValue(type)
+
+/** Walks a body for stores into module values (bootstrapRegionExpressionStoresModuleValue), again while the walk finds a local that an
+ *  outer value is stored into: what it holds counts from its declaration, so a use before the store (in a loop) or an alias of it is
+ *  judged with it. */
+fun bootstrapRegionBodyStoresModuleValue(
+    expression: BootstrapExpression,
+    values: Map<string, string>,
+    var shadowed: array<string>,
+    summary: BootstrapRegionCallSummary,
+    var methodCalls: array<int>
+): bool {
+    bootstrapRegionOuterLocals = []
+    var stores = false
+    var round = 0
+    val aliasMark = bootstrapRegionModuleAliasNames.size
+    while (round < 3) {
+        bootstrapRegionOuterChanged = false
+        stores = bootstrapRegionExpressionStoresModuleValue(expression, values, shadowed, summary, methodCalls)
+        // (An alias noted outside any block is dropped with the walk.)
+        if (bootstrapRegionModuleAliasNames.size > aliasMark) {
+            bootstrapRegionModuleAliasNames.truncate(aliasMark)
+            bootstrapRegionModuleAliasTypes.truncate(aliasMark)
+        }
+        if (stores || !bootstrapRegionOuterChanged) break
+        round = round + 1
+    }
+    stores
+}
+
+/** Notes that an outer value is stored into the local or parameter `root` (not a module value, an alias of one, or `this`): from now on
+ *  and from its declaration it holds what the module value leads to. */
+fun bootstrapRegionNoteOuterStore(root: string, values: Map<string, string>, shadowed: array<string>): void {
+    if (root == "" || root == "this" || bootstrapRegionModuleValueType(root, values, shadowed) != "") return
+    for (known in bootstrapRegionOuterLocals) if (known == root) return
+    bootstrapRegionOuterLocals.append(root)
+    bootstrapRegionOuterChanged = true
+    bootstrapRegionModuleAliasNames.append(root)
+    bootstrapRegionModuleAliasTypes.append("unknown")
+    return
+}
+
 fun bootstrapRegionExpressionStoresModuleValue(
     expression: BootstrapExpression,
     values: Map<string, string>,
@@ -8454,6 +8509,21 @@ fun bootstrapRegionExpressionStoresModuleValue(
     }
     if (!stores && expression.kind == "call" && expression.children.size > 0 &&
         bootstrapRegionCallStoresIntoModuleArgument(expression, values, shadowed, summary, methodCalls)) stores = true
+    // A value that may be outer stored into a local object (`a.inner = st`, `a.append(st)`, `a.set(st)`) makes the local outer.
+    if (!bootstrapRegionBodyIsLibrary && expression.children.size > 1 &&
+        (expression.kind == "member.assign" || expression.kind == "index.assign" || expression.kind == "member.call")) {
+        val root = bootstrapPlaceRootName(expression.children[0])
+        if (root != "") {
+            var argument = if (expression.kind == "member.call") 1 else expression.children.size - 1
+            while (argument < expression.children.size) {
+                if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) {
+                    bootstrapRegionNoteOuterStore(root, values, shadowed)
+                    break
+                }
+                argument = argument + 1
+            }
+        }
+    }
     if (expression.kind == "assign") {
         val type = bootstrapRegionModuleValueType(
             expression.text, values, shadowed
@@ -8582,6 +8652,9 @@ fun bootstrapRegionExpressionStoresModuleValue(
                     if (type != "") held = if (held == "" || held == type) type else "unknown"
                 }
             }
+            if (held == "" && bootstrapRegionOuterLocals.size > 0) {
+                for (known in bootstrapRegionOuterLocals) if (known == found.text) held = "unknown"
+            }
             if (held != "") {
                 bootstrapRegionModuleAliasNames.append(found.text)
                 bootstrapRegionModuleAliasTypes.append(held)
@@ -8609,7 +8682,7 @@ fun bootstrapRegionCheckModuleStores(
 ): void {
     if (!bootstrapRegionCallIsUnsafe(summary, name)) {
         val methodCalls = [0]
-        if (bootstrapRegionExpressionStoresModuleValue(
+        if (bootstrapRegionBodyStoresModuleValue(
             expression, values, shadowed, summary, methodCalls
         )) {
             bootstrapRegionAddUnsafe(summary, name)
@@ -8739,7 +8812,7 @@ fun bootstrapBuildRegionCallSummary(
                      declaration.kind == "compile.fun") &&
                     !bootstrapRegionCallIsUnsafe(summary, bodyName) &&
                     moduleRecheck.contains(bodyName) && bootstrapRegionSetLibraryBody(declaration) &&
-                    bootstrapRegionExpressionStoresModuleValue(
+                    bootstrapRegionBodyStoresModuleValue(
                         declaration.expression,
                         moduleValues,
                         bootstrapNamesWith(declaration.parameters, []),
@@ -8833,7 +8906,7 @@ fun bootstrapBuildRegionCallSummary(
                         summary,
                         bindings
                     ) || (moduleRecheck.contains(name) && bootstrapRegionSetLibraryBody(declaration) &&
-                        bootstrapRegionExpressionStoresModuleValue(
+                        bootstrapRegionBodyStoresModuleValue(
                             method.expression,
                             moduleValues,
                             bootstrapNamesWith(
