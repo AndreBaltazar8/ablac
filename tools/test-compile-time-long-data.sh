@@ -105,7 +105,7 @@ timeout -k 5 20 "$compiler" --emit-llvm "$out/too-long-regex.ab" > /dev/null 2> 
 status=$?
 set -e
 [[ $status -eq 1 ]] || fail "too-long-regex: exit $status, expected 1"
-grep -A2 'a \$regex pattern is at most 16384 bytes; this one is 16385' "$out/too-long-regex.txt" | grep -q -- '--> .*too-long-regex.ab:4:' ||
+grep -A2 'a \$regex pattern is at most 16384 bytes; this one is 16385' "$out/too-long-regex.txt" | grep -- '--> .*too-long-regex.ab:4:' > /dev/null ||
     fail "too-long-regex: no refusal of the pattern's length at its place: $(head -c 200 "$out/too-long-regex.txt")"
 
 # A `$jsons` object of 12000 keys, and one of a key repeated 3000 times: the subparser looked for each key in a list of the ones before
