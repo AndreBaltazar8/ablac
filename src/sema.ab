@@ -6301,10 +6301,41 @@ fun bootstrapRegionMarkSource(var summary: BootstrapRegionCallSummary, name: str
 /** Where a value a function stores comes from, for bootstrapRegionMarkSource: "<j>" for (a place in) parameter j, "" for an
  *  object the store makes of literals (`[]`, `Keeper([])`, a string), "*" for anything else. */
 fun bootstrapRegionStoredSource(value: BootstrapExpression, parameters: array<string>,
-    declarations: array<BootstrapDeclaration>): string {
+    summary: BootstrapRegionCallSummary): string {
     val parameter = bootstrapRegionParameterIndex(parameters, bootstrapPlaceRootName(value))
     if (parameter >= 0) return "$parameter"
-    if (bootstrapRegionMadeOfLiterals(value, declarations)) "" else "*"
+    if (bootstrapRegionMadeOfLiteralsIn(value, summary)) "" else "*"
+}
+
+/** bootstrapRegionMadeOfLiterals with the class found by name in the summary's index (one declaration of the name), not by a scan of every
+ *  declaration for each value. */
+fun bootstrapRegionMadeOfLiteralsIn(value: BootstrapExpression, summary: BootstrapRegionCallSummary): bool {
+    val kind = value.kind
+    if (kind == "string" || kind == "string.template" || kind == "integer" || kind == "float" || kind == "true" ||
+        kind == "false" || kind == "null") return true
+    if (kind != "array" && kind != "call") return false
+    if (kind == "call") {
+        val angle = value.text.indexOf("<")
+        val name = if (angle > 0) value.text.slice(0, angle) else value.text
+        val entry = summary.topLevelNames.find(name)
+        if (entry >= 0 && summary.topLevelNames.counts[entry] != 1) return bootstrapRegionMadeOfLiterals(value, summary.declarations)
+        var constructor = name == "Map" && value.children.size == 0
+        if (entry >= 0) {
+            val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
+            if (declaration.kind == "class" && declaration.extensionOwner == "") {
+                constructor = true
+                var left = value.children.size
+                while (left < declaration.parameters.size) {
+                    if (left >= declaration.parameterDefaults.size ||
+                        !bootstrapRegionMadeOfLiteralsIn(declaration.parameterDefaults[left], summary)) return false
+                    left = left + 1
+                }
+            }
+        }
+        if (!constructor) return false
+    }
+    for (child in value.children) if (!bootstrapRegionMadeOfLiteralsIn(bootstrapRegionArgumentValue(child), summary)) return false
+    true
 }
 
 /** Whether `value` is a literal, or an array literal or a class's constructor call made only of such: its written
@@ -6341,7 +6372,7 @@ fun bootstrapRegionMadeOfLiterals(value: BootstrapExpression, declarations: arra
 /** Records, for a store of `value` into parameter `parameter` of `declarationName`, where the value comes from. */
 fun bootstrapRegionMarkStoredValue(var summary: BootstrapRegionCallSummary, declarationName: string, parameter: int,
     value: BootstrapExpression, parameters: array<string>, declarations: array<BootstrapDeclaration>): bool {
-    val source = bootstrapRegionStoredSource(value, parameters, declarations)
+    val source = bootstrapRegionStoredSource(value, parameters, summary)
     if (source == "$parameter") return false
     bootstrapRegionMarkSource(summary, declarationName, parameter, source)
 }
@@ -7790,14 +7821,16 @@ fun bootstrapRegionDelegateClass(declarations: array<BootstrapDeclaration>, dele
  *  the delegate (a cache filled on the first read), ahead of the summary's rounds. */
 fun bootstrapRegionMarkRetainingDelegates(declarations: array<BootstrapDeclaration>, values: Map<string, string>,
     var summary: BootstrapRegionCallSummary): void {
+    // (Nothing is delegated in a program with no delegated global.)
+    if (!bootstrapRegionAnyDelegate) return
     for (declaration in declarations) {
         if (declaration.kind != "class") continue
         val key = "${declaration.name}.getValue"
         if (summary.retainingReceivers.contains(key) || bootstrapDelegateRegionExempt(declaration.name, declarations)) continue
         var delegated = false
+        val target = "delegate:${declaration.name}"
         for (other in declarations) {
-            if ((other.kind == "val" || other.kind == "var") &&
-                values.get(other.name) == "delegate:${declaration.name}") delegated = true
+            if ((other.kind == "val" || other.kind == "var") && values.get(other.name) == target) delegated = true
         }
         if (!delegated) continue
         for (method in declaration.methods) {
@@ -8237,7 +8270,7 @@ fun bootstrapRegionMadeValue(value: BootstrapExpression, declaration: BootstrapD
             // Each parameter the call leaves to its default holds the default's value.
             var left = value.children.size
             while (left < called.parameters.size) {
-                if (left >= called.parameterDefaults.size || !bootstrapRegionMadeOfLiterals(called.parameterDefaults[left], summary.declarations)) return false
+                if (left >= called.parameterDefaults.size || !bootstrapRegionMadeOfLiteralsIn(called.parameterDefaults[left], summary)) return false
                 left = left + 1
             }
         } else if (called.kind == "fun" || called.kind == "compile.fun") {
@@ -8429,7 +8462,7 @@ fun bootstrapRegionCallStoresIntoModuleArgument(
                         found = true
                         val source = bootstrapRegionArgumentValue(call.children[other])
                         // A literal, or a module value, is no region memory.
-                        if (!bootstrapRegionMadeOfLiterals(source, summary.declarations) &&
+                        if (!bootstrapRegionMadeOfLiteralsIn(source, summary) &&
                             bootstrapRegionModuleAliasOf(source, values, shadowed, summary) == "") stores = true
                     }
                     other = other + 1
