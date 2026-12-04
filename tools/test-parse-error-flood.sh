@@ -62,3 +62,28 @@ set -e
 errors=$(grep -c '^error\[E_SEMANTIC' "$output_directory/many-out.txt" || true)
 ((errors >= 60000)) || { echo "unknown names, one per statement: $errors errors reported, expected at least 60000"; exit 1; }
 echo "unknown names, one per statement: $errors errors in time"
+
+# The did-you-mean searches are limited to the first 300 of each file, so the suggestions survive under the limit and stop at it: n distinct near misses (`wrod<hex>`
+# for `word<hex>`; the build prints one help line for each distinct suggestion) give n suggestions up to 300, and exactly 300 of 400. In a second module the
+# first file's count does not use up the second's.
+near_misses() { # near_misses COUNT: a function with COUNT names and COUNT near misses of them
+    local count=$1 i hex
+    echo 'fun main: int {'
+    for ((i = 0; i < count; i++)); do hex=$(printf '%08x' $(((i * 2654435761) & 4294967295))); echo "    val word$hex = $i"; done
+    for ((i = 0; i < count; i++)); do hex=$(printf '%08x' $(((i * 2654435761) & 4294967295))); echo "    val use$i = wrod$hex"; done
+    echo '    return 0'; echo '}'
+}
+suggestions() { # suggestions FILE EXPECTED
+    local file=$1 expected=$2 actual
+    "$compiler" build "$file" -o "$output_directory/near" > "$output_directory/near-out.txt" 2>&1 || true
+    actual=$(grep -c '^help: .*did you mean' "$output_directory/near-out.txt" || true)
+    [[ $actual == "$expected" ]] || { echo "did-you-mean: $actual suggestions in $file, expected $expected"; exit 1; }
+}
+near_misses 250 > "$output_directory/near-250.ab"; suggestions "$output_directory/near-250.ab" 250
+near_misses 400 > "$output_directory/near-400.ab"; suggestions "$output_directory/near-400.ab" 300
+# Two files of 200 near misses each (the entry file imports the other): 400 suggestions, the imported file's errors do not use up the entry file's.
+mkdir -p "$output_directory/near-modules"
+{ echo 'import "./b.ab"'; near_misses 200 | sed 's/return 0/return bFun()/'; } > "$output_directory/near-modules/main.ab"
+near_misses 200 | sed 's/^fun main: int {/fun bFun(): int {/; s/word/bord/; s/wrod/brod/; s/use\([0-9]*\) =/buse\1 =/' > "$output_directory/near-modules/b.ab"
+suggestions "$output_directory/near-modules/main.ab" 400
+echo "did-you-mean: 250 suggestions of 250 near misses, 300 of 400, 200 and 200 in two files"
