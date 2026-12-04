@@ -8469,11 +8469,21 @@ fun bootstrapRegionModuleAliasOf(
         var base = init
         while ((base.kind == "member" || base.kind == "index") && base.children.size > 0) base = base.children[0]
         base = bootstrapRegionNamedCallRead(base)
-        if (base.kind == "call" || base.kind == "member.call") return bootstrapRegionModuleResultOf(base, values, shadowed, summary)
+        if (base.kind == "call" || base.kind == "member.call" || base.kind == "call.value") return bootstrapRegionModuleResultOf(base, values, shadowed, summary)
         return ""
     }
-    if (bootstrapRegionIsChoice(init) && bootstrapRegionMentionsModuleValue(init, values, shadowed)) return "unknown"
-    if (init.kind == "call" || init.kind == "member.call") return bootstrapRegionModuleResultOf(init, values, shadowed, summary)
+    if (bootstrapRegionIsChoice(init)) {
+        if (bootstrapRegionMentionsModuleValue(init, values, shadowed)) return "unknown"
+        // (What an `if` or `when` picks may be the result of a call that is outer: `if (c) f(made) else other`.)
+        val results: array<BootstrapExpression> = []
+        bootstrapRegionCollectResults(init, true, results)
+        for (result in results) {
+            if (result.kind == "call" || result.kind == "member.call" || result.kind == "call.value") {
+                if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(result, values, shadowed, summary))) return "unknown"
+            }
+        }
+    }
+    if (init.kind == "call" || init.kind == "member.call" || init.kind == "call.value") return bootstrapRegionModuleResultOf(init, values, shadowed, summary)
     if (init.kind == "array") {
         // An array of objects that lead to a module value leads to it.
         for (element in init.children) {
@@ -9165,6 +9175,12 @@ fun bootstrapRegionMethodMayReturnOuter(name: string, values: Map<string, string
                     val results: array<BootstrapExpression> = []
                     bootstrapRegionCollectResults(method.expression, true, results)
                     for (result in results) if (bootstrapRegionMayReturnOuter(result, values, summary)) bootstrapRegionMethodOuter.set(method.name, 1)
+                }
+                // A field that holds a function (`FH(f).f(x)`): what it returns is anyone's.
+                var field = 0
+                while (field < declaration.parameters.size && field < declaration.parameterTypes.size) {
+                    if (bootstrapIsFunctionType(bootstrapNormalizeType(declaration.parameterTypes[field]))) bootstrapRegionMethodOuter.set(declaration.parameters[field], 1)
+                    field = field + 1
                 }
             } else if ((declaration.kind == "fun" || declaration.kind == "compile.fun") && declaration.extensionOwner != "") {
                 if (bootstrapRegionMethodOuter.get(declaration.name) != null) continue
