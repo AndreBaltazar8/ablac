@@ -13,6 +13,13 @@ project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 output_directory="$project_root/build/object-layout"
 mkdir -p "$output_directory"
 
+# One compile of tests/cases/object-layout/main.ab is nearly all of this test: 140 s with the libc-free static compiler on a free slot (one
+# job, as its own check builds), 85 s with all jobs. In the v0.2.81 release run, with the suite's jobs beyond the runner's CPUs, the same
+# test took 495 s for v0.2.79 and was ended at the launcher's 600 s wall limit for v0.2.81 (a build 5% slower on a free slot): give it the
+# room the other compiler-heavy tests have when the suite oversubscribes the runner.
+source "$project_root/tools/suite-wall-limit.sh"
+extend_suite_wall_limit "object layout" 1200 600
+
 run() { # program [environment...]
     local program=$1 status
     shift
