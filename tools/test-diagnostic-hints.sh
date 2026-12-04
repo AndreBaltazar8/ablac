@@ -7,6 +7,8 @@
 set -euo pipefail
 
 compiler=${1:-build/ablac.bin}
+# The project cases run from their own directory, so a relative compiler path is made absolute here.
+[[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output_directory="$project_root/build/diagnostic-hints"
 mkdir -p "$output_directory"
