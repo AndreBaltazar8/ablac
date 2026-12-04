@@ -209,6 +209,7 @@ by_design='module/proc-self-exe	*	host-dependent	reads its own executable (/proc
 module/unsafe-boundary	*	host-dependent	calls its own @export functions through dlsym: they exist only in the running program, not in the compiler
 module/websocket-server-protocol	interp	interp-timing	forks clients with 100 ms ping / 3 s idle deadlines the interpreter cannot meet (passes under jit)
 module/http-async	interp	interp-timing	the interpreted child builds the 200 KB /big body byte by byte and misses the client timeout (passes under jit)
+module/tls-live	interp	interp-timing	fetches https://example.com/ over the internet with a 15 s client timeout (httpsClient, 15000): the interpreted TLS handshake takes longer than that on a slow core, so the client gives up (exit 1) before the step limit; it needs the internet (passes under jit)
 module/bootstrap-subparser-handler	interp	interp-memory	interprets the compiler'"'"'s evaluator, whose name lookups read raw memory since 82e192868 (the region slot in bootstrapCtRegionActive, name hashing in bootstrapHashNameBytes): the interpreter has no raw memory (passes under jit and auto)'
 
 by_design_status() { # name mode
