@@ -7149,10 +7149,10 @@ fun bootstrapRegionExpressionRetainsParameters(
                 }
             }
         }
-        // A parameter given to a constructor whose object is the receiver (`Wrap(s).inner.push(v)`) is held by it: the call
-        // reaches the parameter's object as a call on a parameter of an unknown type does.
+        // A receiver that is no place of a parameter (`Wrap(s).inner`, `[s][0]`, `Pool(s).get()`, `Holder(s).inner?`): every parameter it
+        // names may be held by it, so the call reaches that parameter's object as a call on a parameter of an unknown type does.
         val held: array<int> = []
-        bootstrapRegionConstructedParameters(expression.children[0], parameters, summary, 0, held)
+        if (receiverParameter < 0) bootstrapRegionMentionedParameters(expression.children[0], parameters, parameterTypes, summary, 0, held)
         for (heldParameter in held) {
             if (heldParameter < parameterTypes.size &&
                 (bootstrapRegionReceiverCallIsRetaining(summary, "unknown", expression.text) ||
@@ -8132,23 +8132,29 @@ fun bootstrapRegionNamesBlockLocal(value: BootstrapExpression, block: BootstrapE
     false
 }
 
-/** Appends to `out` the parameters (of `parameters`) the object that `place` is a field or element of holds: the place's base is a
- *  constructor call (`Wrap(s)`, `Wrap(Wrap(s))`) whose arguments are, or are made of, those parameters. */
-fun bootstrapRegionConstructedParameters(place: BootstrapExpression, parameters: array<string>, summary: BootstrapRegionCallSummary,
-    depth: int, var out: array<int>): void {
-    if (depth > 4) return
-    var base = place
-    while ((base.kind == "member" || base.kind == "index") && base.children.size > 0) base = base.children[0]
-    if (base.kind != "call") return
-    val angle = base.text.indexOf("<")
-    val name = if (angle > 0) base.text.slice(0, angle) else base.text
-    if (!bootstrapRegionIsConstructor(name, summary)) return
-    for (argument in base.children) {
-        val value = bootstrapRegionArgumentValue(argument)
-        val parameter = bootstrapRegionParameterIndex(parameters, bootstrapPlaceRootName(value))
+/** Appends to `out` each parameter that `expression` names, except where only a number or text of one is read (`s.size`): the object
+ *  a receiver is, or is made of, may hold or be any of them (`Wrap(s)`, `[s][0]`, `Pool(s).get()`, `s?.next`, a lambda that captures one). */
+fun bootstrapRegionMentionedParameters(expression: BootstrapExpression, parameters: array<string>, parameterTypes: array<string>,
+    summary: BootstrapRegionCallSummary, depth: int, var out: array<int>): void {
+    if (depth > 12) return
+    val kind = expression.kind
+    if (kind == "identifier") {
+        val parameter = bootstrapRegionParameterIndex(parameters, expression.text)
         if (parameter >= 0) out.append(parameter)
-        else bootstrapRegionConstructedParameters(value, parameters, summary, depth + 1, out)
+        return
     }
+    if ((kind == "member" || kind == "index") && expression.children.size > 0) {
+        val parameter = bootstrapRegionParameterIndex(parameters, bootstrapPlaceRootName(expression))
+        if (parameter >= 0) {
+            if (parameter < parameterTypes.size) {
+                val type = bootstrapRegionParameterPlaceType(expression, bootstrapNormalizeType(parameterTypes[parameter]), summary)
+                if (type != "unknown" && bootstrapRegionTypeIsValue(type)) return
+            }
+            out.append(parameter)
+            return
+        }
+    }
+    for (child in expression.children) bootstrapRegionMentionedParameters(child, parameters, parameterTypes, summary, depth + 1, out)
 }
 
 /** `expression`, or the call it is the lowered block of (a call with named arguments), with the temporaries' initializers in place. */
@@ -8578,10 +8584,25 @@ fun bootstrapRegionModuleResultOf(
         val receiver = call.children[0]
         var base = bootstrapRegionModulePlaceType(receiver, values, shadowed, summary)
         if (base == "") base = bootstrapRegionModuleAliasOf(receiver, values, shadowed, summary)
-        if (base == "" || bootstrapRegionResultIsIndependent(base)) return ""
+        if (base == "" || bootstrapRegionResultIsIndependent(base)) {
+            // A method of a made object may hand back, or hold, an argument that leads to a module value.
+            var parameter = 1
+            while (parameter < call.children.size) {
+                if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(call.children[parameter]), values, shadowed, summary))) return "unknown"
+                parameter = parameter + 1
+            }
+            return ""
+        }
         return "unknown"
     }
-    if (call.kind != "call" || bootstrapAffineNamesContain(shadowed, call.text) || values.get(call.text) != null) return ""
+    if (call.kind == "call" && (bootstrapAffineNamesContain(shadowed, call.text) || values.get(call.text) != null)) {
+        // A function value held in a local: what it returns may be what it is given.
+        for (argument in call.children) {
+            if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(argument), values, shadowed, summary))) return "unknown"
+        }
+        return ""
+    }
+    if (call.kind != "call") return ""
     if (call.text == "move" && call.children.size == 1) return bootstrapRegionModuleAliasOf(call.children[0], values, shadowed, summary)
     val entry = summary.topLevelNames.find(call.text)
     if (entry < 0 || summary.topLevelNames.counts[entry] != 1) return ""
