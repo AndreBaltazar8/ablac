@@ -7013,6 +7013,83 @@ fun bootstrapRegionExpressionRetainsParameters(
     var summary: BootstrapRegionCallSummary
 ): bool {
     if (parameters.size == 0) return false
+    val saved = bootstrapRegionParameterLocals
+    bootstrapRegionParameterLocals = bootstrapRegionLocalParameters(expression, parameters, parameterTypes, summary)
+    val result = bootstrapRegionExpressionRetainsParametersWalk(expression, declarationName, parameters, parameterTypes, declarations, summary)
+    bootstrapRegionParameterLocals = saved
+    result
+}
+
+/** The parameters each local of the body being walked may hold (bootstrapRegionLocalParameters): a local, or a function value, that is
+ *  made of or assigned a value that names a parameter holds that parameter's object. */
+var bootstrapRegionParameterLocals: Map<string, array<int>> = Map()
+
+/** The locals of `body` (declared or assigned anywhere in it, a lambda's included) and the parameters each may hold: those its
+ *  initializer and assigned values mention (bootstrapRegionMentionedParameters), through other locals, flow-insensitively. */
+fun bootstrapRegionLocalParameters(body: BootstrapExpression, parameters: array<string>, parameterTypes: array<string>,
+    summary: BootstrapRegionCallSummary): Map<string, array<int>> {
+    val names: array<string> = []
+    val values: array<BootstrapExpression> = []
+    bootstrapRegionCollectLocalValues(body, parameters, names, values)
+    val held: Map<string, array<int>> = Map()
+    if (names.size == 0) return held
+    val saved = bootstrapRegionParameterLocals
+    var again = true
+    var round = 0
+    while (again && round < 6) {
+        again = false
+        round = round + 1
+        bootstrapRegionParameterLocals = held
+        var index = 0
+        while (index < names.size) {
+            val found: array<int> = []
+            bootstrapRegionMentionedParameters(values[index], parameters, parameterTypes, summary, 0, found)
+            val current = held.get(names[index]) ?? []
+            val updated: array<int> = []
+            for (parameter in current) updated.append(parameter)
+            for (parameter in found) {
+                var present = false
+                for (known in updated) if (known == parameter) present = true
+                if (!present) {
+                    updated.append(parameter)
+                    again = true
+                }
+            }
+            if (updated.size > current.size) held.set(names[index], updated)
+            index = index + 1
+        }
+    }
+    bootstrapRegionParameterLocals = saved
+    held
+}
+
+/** Appends to `names` and `values` each local declared (`val`, `var`, a loop's variable over a value) or assigned in `expression` that is
+ *  no parameter, with the value it is given. */
+fun bootstrapRegionCollectLocalValues(expression: BootstrapExpression, parameters: array<string>, var names: array<string>,
+    var values: array<BootstrapExpression>): void {
+    val kind = expression.kind
+    if ((kind == "local.val" || kind == "local.var" || kind == "assign") && expression.children.size > 0 && expression.text != "" &&
+        bootstrapRegionParameterIndex(parameters, expression.text) < 0) {
+        names.append(expression.text)
+        // (A declaration's value is its first child, its type the second; an assignment has only the value.)
+        values.append(if (kind == "assign") expression.children[expression.children.size - 1] else expression.children[0])
+    } else if (kind == "for" && expression.children.size > 1 && expression.text != "" &&
+        bootstrapRegionParameterIndex(parameters, expression.text) < 0) {
+        names.append(expression.text)
+        values.append(expression.children[0])
+    }
+    for (child in expression.children) bootstrapRegionCollectLocalValues(child, parameters, names, values)
+}
+
+fun bootstrapRegionExpressionRetainsParametersWalk(
+    expression: BootstrapExpression,
+    declarationName: string,
+    parameters: array<string>,
+    parameterTypes: array<string>,
+    declarations: array<BootstrapDeclaration>,
+    var summary: BootstrapRegionCallSummary
+): bool {
+    if (parameters.size == 0) return false
     var changed = false
     if (expression.kind == "member.assign") {
         val root = bootstrapPlaceRootName(expression.children[0])
@@ -7203,7 +7280,7 @@ fun bootstrapRegionExpressionRetainsParameters(
     }
     var child = 0
     while (child < expression.children.size) {
-        changed = bootstrapRegionExpressionRetainsParameters(
+        changed = bootstrapRegionExpressionRetainsParametersWalk(
             expression.children[child],
             declarationName,
             parameters,
@@ -8141,8 +8218,11 @@ fun bootstrapRegionMentionedParameters(expression: BootstrapExpression, paramete
     if (kind == "identifier") {
         val parameter = bootstrapRegionParameterIndex(parameters, expression.text)
         if (parameter >= 0) out.append(parameter)
+        else for (held in bootstrapRegionParameterLocals.get(expression.text) ?? []) out.append(held)
         return
     }
+    // (A call of a function value held in a local: what it was made of.)
+    if (kind == "call") for (held in bootstrapRegionParameterLocals.get(expression.text) ?? []) out.append(held)
     if ((kind == "member" || kind == "index") && expression.children.size > 0) {
         val parameter = bootstrapRegionParameterIndex(parameters, bootstrapPlaceRootName(expression))
         if (parameter >= 0) {
@@ -8596,7 +8676,8 @@ fun bootstrapRegionModuleResultOf(
         return "unknown"
     }
     if (call.kind == "call" && (bootstrapAffineNamesContain(shadowed, call.text) || values.get(call.text) != null)) {
-        // A function value held in a local: what it returns may be what it is given.
+        // A function value held in a local: what it returns may be what it is given, or what its body names.
+        if (bootstrapAffineNamesContain(bootstrapRegionOuterLambdas, call.text)) return "unknown"
         for (argument in call.children) {
             if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(argument), values, shadowed, summary))) return "unknown"
         }
@@ -9018,6 +9099,18 @@ fun bootstrapRegionOuterType(type: string): bool = type != "" && !bootstrapRegio
 /** Walks a body for stores into module values (bootstrapRegionExpressionStoresModuleValue), again while the walk finds a local that an
  *  outer value is stored into: what it holds counts from its declaration, so a use before the store (in a loop) or an alias of it is
  *  judged with it. */
+/** The locals of the body being walked that hold a function value whose body names a module value (`val f = { x -> back }`): a call of one
+ *  may return what that value leads to. */
+var bootstrapRegionOuterLambdas: array<string> = []
+
+fun bootstrapRegionCollectOuterLambdas(expression: BootstrapExpression, values: Map<string, string>, var out: array<string>): void {
+    if ((expression.kind == "local.val" || expression.kind == "local.var") && expression.text != "" && expression.children.size > 0) {
+        val value = expression.children[0]
+        if ((value.kind == "lambda" || value.kind == "lambda.move") && bootstrapRegionMentionsModuleValue(value, values, [])) out.append(expression.text)
+    }
+    for (child in expression.children) bootstrapRegionCollectOuterLambdas(child, values, out)
+}
+
 fun bootstrapRegionBodyStoresModuleValue(
     expression: BootstrapExpression,
     values: Map<string, string>,
@@ -9026,6 +9119,8 @@ fun bootstrapRegionBodyStoresModuleValue(
     var methodCalls: array<int>
 ): bool {
     bootstrapRegionOuterLocals = []
+    bootstrapRegionOuterLambdas = []
+    bootstrapRegionCollectOuterLambdas(expression, values, bootstrapRegionOuterLambdas)
     var stores = false
     var round = 0
     var joined = false
