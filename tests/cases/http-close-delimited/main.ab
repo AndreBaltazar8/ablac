@@ -1,6 +1,9 @@
 import "abla/http"
 import "abla/http/tls"
 import "abla/http/async"
+import "abla/io"
+import "abla/process/time"
+import "abla/text"
 
 fun awaitCompletion(var client: HttpAsyncClient, id: int): HttpAsyncCompletion {
     var result = HttpAsyncCompletion(id, 0, [], "", "no completion", 0)
@@ -14,58 +17,112 @@ fun awaitCompletion(var client: HttpAsyncClient, id: int): HttpAsyncCompletion {
 }
 
 fun main: int {
+    // How long each step took (printed when a check fails: a timing margin used up shows here).
+    val timeline: array<string> = []
+    var at = monotonicNanoseconds()
     val client = httpIpv4Client("localhost:39092", "127.0.0.1", 39092, 4096, 600)
+    at = lap(timeline, "client", at)
     val close = client.send(httpGet("/close"))
+    at = lap(timeline, "close", at)
     val head = client.send(httpRequest("HEAD", "/head"))
+    at = lap(timeline, "head", at)
     val empty = client.send(httpGet("/empty"))
+    at = lap(timeline, "empty", at)
     val notModified = client.send(httpGet("/not-modified"))
+    at = lap(timeline, "notModified", at)
     val info = client.send(httpGet("/info"))
+    at = lap(timeline, "info", at)
     val framed = client.send(httpGet("/framed"))
+    at = lap(timeline, "framed", at)
     val chunked = client.send(httpGet("/chunked"))
+    at = lap(timeline, "chunked", at)
     val stalled = client.send(httpGet("/stall"))
+    at = lap(timeline, "stalled", at)
     // A response with two Content-Lengths that differ ends the read at once (succeeded, not complete); a deadline of
     // 700 ms would have made it fail instead if the client waited for more.
     val deadlineClient = httpIpv4Client("localhost:39092", "127.0.0.1", 39092, 4096, 3000, 700)
+    at = lap(timeline, "deadlineClient", at)
     val differ = deadlineClient.send(httpGet("/differ"))
+    at = lap(timeline, "differ", at)
     val boundedClient = httpIpv4Client("localhost:39092", "127.0.0.1", 39092, 64, 600)
+    at = lap(timeline, "boundedClient", at)
     val atLimit = boundedClient.send(httpGet("/at-limit"))
+    at = lap(timeline, "atLimit", at)
     val oversized = boundedClient.send(httpGet("/over"))
+    at = lap(timeline, "oversized", at)
     val secure = httpsClient("127.0.0.1", 39093, 4096, 1000)
+    at = lap(timeline, "secure", at)
     val deadlineSecure = httpsClient("127.0.0.1", 39093, 4096, 1000, 2000)
+    at = lap(timeline, "deadlineSecure", at)
     val deadlineResponse = deadlineSecure.send(httpGet("/tls-next"))
+    at = lap(timeline, "deadlineResponse", at)
     val tls = secure.send(httpGet("/tls-close"))
+    at = lap(timeline, "tls", at)
     val tlsStall = secure.send(httpGet("/tls-stall"))
+    at = lap(timeline, "tlsStall", at)
     val tlsHead = secure.send(httpRequest("HEAD", "/tls-head"))
+    at = lap(timeline, "tlsHead", at)
     val tlsNext = secure.send(httpGet("/tls-next"))
+    at = lap(timeline, "tlsNext", at)
     val async = httpAsyncClient()
+    at = lap(timeline, "async", at)
     val asyncUrl = "http://127.0.0.1:39092"
     val asyncClose = awaitCompletion(async, async.get("$asyncUrl/async-close"))
+    at = lap(timeline, "asyncClose", at)
     val asyncHead = awaitCompletion(async, async.request("HEAD", "$asyncUrl/async-head", [], "", 600))
+    at = lap(timeline, "asyncHead", at)
     val asyncNext = awaitCompletion(async, async.get("$asyncUrl/async-next"))
+    at = lap(timeline, "asyncNext", at)
     val asyncDiffer = awaitCompletion(async, async.get("$asyncUrl/async-differ"))
+    at = lap(timeline, "asyncDiffer", at)
     val incomplete = httpParseResponseBounded("HTTP/1.0 200 OK\r\n\r\nx", 100, false, false)
     val complete = httpParseResponseBounded("HTTP/1.0 200 OK\r\n\r\nx", 100, false, true)
     val transfer = httpParseResponseBounded("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 1\r\n\r\nxyz", 100, false, false)
     val transferEof = httpParseResponseBounded("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 1\r\n\r\nxyz", 100, false, true)
-    if (close.succeeded && close.complete && close.response.status == 200 &&
-        close.response.body == "delayed body" &&
-        head.succeeded && head.complete && head.response.body == "" &&
-        empty.succeeded && empty.complete && empty.response.body == "" &&
-        notModified.succeeded && notModified.complete && notModified.response.body == "" &&
-        info.succeeded && info.complete && info.response.body == "" &&
-        framed.succeeded && framed.complete && framed.response.body == "ok" &&
-        chunked.succeeded && chunked.complete && chunked.response.body == "chunk" &&
-        (!stalled.succeeded || !stalled.complete) && atLimit.succeeded && atLimit.complete &&
-        atLimit.response.body.size == 45 && (!oversized.succeeded || !oversized.complete) &&
-        deadlineResponse.succeeded && deadlineResponse.complete &&
-        tls.succeeded && tls.complete && tls.response.body == "secure body" &&
-        (!tlsStall.succeeded || !tlsStall.complete) &&
-        tlsHead.succeeded && tlsHead.complete && tlsHead.response.body == "" &&
-        tlsNext.succeeded && tlsNext.complete &&
-        asyncClose.succeeded() && asyncClose.body == "async body" &&
-        asyncHead.succeeded() && asyncHead.body == "" && asyncNext.succeeded() &&
-        differ.succeeded && !differ.complete &&
-        !asyncDiffer.succeeded() && asyncDiffer.error == "conflicting Content-Length headers" &&
-        !incomplete.complete && complete.complete && !transfer.complete &&
-        transferEof.complete && transferEof.response.body == "xyz") 42 else 1
+    // Each check that fails is named on standard error with what came back, so a failure under load says which one
+    // (a nightly run once failed this test with no output at all).
+    val failures: array<string> = []
+    expect(failures, "close", close.succeeded && close.complete && close.response.status == 200 &&
+        close.response.body == "delayed body", sent(close))
+    expect(failures, "head", head.succeeded && head.complete && head.response.body == "", sent(head))
+    expect(failures, "empty", empty.succeeded && empty.complete && empty.response.body == "", sent(empty))
+    expect(failures, "not-modified", notModified.succeeded && notModified.complete && notModified.response.body == "", sent(notModified))
+    expect(failures, "info", info.succeeded && info.complete && info.response.body == "", sent(info))
+    expect(failures, "framed", framed.succeeded && framed.complete && framed.response.body == "ok", sent(framed))
+    expect(failures, "chunked", chunked.succeeded && chunked.complete && chunked.response.body == "chunk", sent(chunked))
+    expect(failures, "stall", !stalled.succeeded || !stalled.complete, sent(stalled))
+    expect(failures, "at-limit", atLimit.succeeded && atLimit.complete && atLimit.response.body.size == 45, sent(atLimit))
+    expect(failures, "over", !oversized.succeeded || !oversized.complete, sent(oversized))
+    expect(failures, "tls-deadline", deadlineResponse.succeeded && deadlineResponse.complete, sent(deadlineResponse))
+    expect(failures, "tls-close", tls.succeeded && tls.complete && tls.response.body == "secure body", sent(tls))
+    expect(failures, "tls-stall", !tlsStall.succeeded || !tlsStall.complete, sent(tlsStall))
+    expect(failures, "tls-head", tlsHead.succeeded && tlsHead.complete && tlsHead.response.body == "", sent(tlsHead))
+    expect(failures, "tls-next", tlsNext.succeeded && tlsNext.complete, sent(tlsNext))
+    expect(failures, "async-close", asyncClose.succeeded() && asyncClose.body == "async body", done(asyncClose))
+    expect(failures, "async-head", asyncHead.succeeded() && asyncHead.body == "", done(asyncHead))
+    expect(failures, "async-next", asyncNext.succeeded(), done(asyncNext))
+    expect(failures, "differ", differ.succeeded && !differ.complete, sent(differ))
+    expect(failures, "async-differ", !asyncDiffer.succeeded() && asyncDiffer.error == "conflicting Content-Length headers", done(asyncDiffer))
+    expect(failures, "parse", !incomplete.complete && complete.complete && !transfer.complete &&
+        transferEof.complete && transferEof.response.body == "xyz", "the bounded parser's completeness")
+    for (failure in failures) eprintln("HTTP close-delimited client: $failure")
+    if (failures.size > 0) eprintln("HTTP close-delimited client: milliseconds per step: ${timeline.join(", ")}")
+    if (failures.size == 0) 42 else 1
 }
+
+fun lap(var timeline: array<string>, name: string, start: int): int {
+    val now = monotonicNanoseconds()
+    timeline.append("$name ${(now - start) / 1000000}")
+    now
+}
+
+fun expect(var failures: array<string>, name: string, passed: bool, detail: string): void {
+    if (!passed) failures.append("$name failed: $detail")
+    return
+}
+
+fun sent(result: HttpClientResult): string =
+    "succeeded ${result.succeeded}, complete ${result.complete}, status ${result.response.status}, body `${result.response.body}`, error `${result.error}`"
+
+fun done(completion: HttpAsyncCompletion): string =
+    "succeeded ${completion.succeeded()}, status ${completion.status}, body `${completion.body}`, error `${completion.error}`, after ${completion.elapsedMilliseconds} ms"
