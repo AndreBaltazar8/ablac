@@ -424,6 +424,7 @@ test-serial: ablac
 	tools/test-eval-scopes-guard.sh
 	tools/test-scoped-region.sh $(COMPILER)
 	tools/test-region-stores.sh $(COMPILER)
+	tools/test-region-fuzz.sh $(COMPILER)
 	tools/test-memory-promote.sh $(COMPILER)
 	tools/test-rope-region.sh $(COMPILER)
 	tools/test-region-growth.sh $(COMPILER)

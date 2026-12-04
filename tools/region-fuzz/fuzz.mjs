@@ -1,0 +1,271 @@
+// A differential fuzzer for the region checker. A program makes values inside `region { }` and sends them through random routes (identity and generic
+// functions, constructors with positional and named arguments, array literals, locals, lambdas, methods of made and outer objects, interface values, helper
+// chains of 0 to 3 calls) to random sinks: module values that outlive the region (a string held by an outer object, an array, a map, a box, a callback
+// list) or objects that die with it. The compiler either refuses it (`region.*`) or builds it:
+//   - A program it builds is run twice with the region block and a plain block (`plain { }`, nothing freed) in its place, each with and without
+//     ABLA_GC_STRESS=1, after a churn that allocates over what the region freed; the outputs (the state of every module value) must be equal, and the
+//     program must not crash. A difference or a crash is a hole: the checker accepted something unsound.
+//   - A program it refuses is logged with what the generator knew about it: `leak` is true when a region-made value is stored in a module value (the
+//     checker is right to refuse it) and false when every sink is an object of the region itself (a refusal is then over-refusal).
+// FUZZ_KNOWN=file: lines of feature names (`sink:sink-array`) of holes already reported: a finding whose features include one is counted as `known`
+// and does not fail the run (tools/region-fuzz/known-holes.txt, which the suite uses). FUZZ_AVOID=feature leaves a route out of the generator (the
+// `sink:sink-array` route replaced by `sks.append`) so a run can look past a known hole.
+// Usage: node tools/region-fuzz/fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS]
+// Offline and seeded: program N of a seed is a function of (seed, N) alone (`FUZZ_FIRST=N`, COUNT 1 repeats it); it builds only local sources, with
+// a private HOME and package cache. Writes OUTDIR/summary.json, OUTDIR/refused.tsv (index, leak, error code, route features), and each hole as
+// OUTDIR/hole-<n>.ab with its seed and index in OUTDIR/findings.txt.
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+const [compiler, seedText, countText, outDirArg, secondsText = "60"] = process.argv.slice(2);
+if (!compiler || !seedText || !countText || !outDirArg) { console.error("usage: fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS]"); process.exit(2); }
+const seed = Number(seedText), count = Number(countText), seconds = Number(secondsText);
+const outDir = path.resolve(outDirArg);
+fs.mkdirSync(outDir, { recursive: true });
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+
+function stream(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+// The fixed part: types, module values and helpers, as in tests/cases/region-stores/ (a value 40 bytes long does not fit the inline string form).
+const PRELUDE = `import "abla/io"
+fun made(n: int): string = "m" + "\${n}" + "-padding-to-leave-any-inline-string-form"
+class GrowText(var items: string) {
+    fun grow(w: string): void {
+        this.items = this.items + w
+        return
+    }
+}
+class Box<T>(var v: T) {
+    fun set(x: T): void { this.v = x
+        return }
+}
+class Node(var next: Node?, var s: string) {
+    fun setS(x: string): void { this.s = this.s + x
+        return }
+}
+interface Sink {
+    fun push(w: string): void
+    fun get(): string
+}
+class Store(var items: string) : Sink {
+    fun push(w: string): void { this.items = this.items + w
+        return }
+    fun get(): string = this.items
+}
+interface Hub { fun sink(): Sink }
+class MyHub(val s: Sink) : Hub { fun sink(): Sink = this.s }
+class Wrap(val inner: Sink)
+class Pool(val s: Sink) { fun get(): Sink = this.s }
+class Holder(var inner: Sink?) { fun set(s: Sink): void { this.inner = s
+        return } }
+class Picker() {
+    fun pick(a: Sink, b: Sink): Sink = b
+    fun pickA(a: Sink, b: Sink): Sink = a
+    fun pickS(a: string, b: string): string = b
+}
+val st = Store(made(0))
+val sks: array<Sink> = [st]
+val gbox = Box<string>(made(0))
+val gbg = Box<GrowText>(GrowText(made(0)))
+val gn = Node(Node(null, made(0)), made(0))
+val gm: Map<string, Sink> = Map()
+val gstrs: array<string> = [made(0)]
+val gcbs: array<(string) -> void> = []
+val ghold = Holder(null)
+fun <T> add(var a: array<T>, x: T): void { a.append(x)
+    return }
+fun <T> store(var b: Box<T>, x: T): void { b.set(x)
+    return }
+fun <T> pass(x: T): T = x
+fun <T> box(x: T): Box<T> = Box<T>(x)
+fun <T> plain(f: () -> T): T = f()
+fun toSink(s: Sink): Sink = s
+fun ida(x: Sink): Sink = idb(x)
+fun idb(x: Sink): Sink = x
+fun each(xs: array<Sink>, f: (Sink) -> void): void { for (s in xs) f(s)
+    return }
+`;
+
+function build(index) {
+  const rand = stream((seed * 1000003 + index) | 0);
+  const pick = (n) => Math.floor(rand() * n), one = (a) => a[pick(a.length)];
+  const features = new Set();
+  let tmp = 0;
+  const stmts = [];
+  const helpers = [];
+  // A string made in the region (true) or a literal (false).
+  const str = (depth) => {
+    const base = rand() < 0.15 ? ["\"lit\"", false] : [one(["w", "made(7)", "(w + \"x\")", "(\"p\" + w)"]), true];
+    let [e, region] = base;
+    for (let i = 0; i < depth; i++) {
+      const r = pick(9);
+      if (r === 0) { e = `pass(${e})`; features.add("pass"); }
+      else if (r === 1) { e = `box(${e}).v`; features.add("box"); }
+      else if (r === 2) { e = `[${e}][0]`; features.add("array-literal"); }
+      else if (r === 3) { e = `Node(null, ${e}).s`; features.add("constructor"); }
+      else if (r === 4) { e = `Node(s = ${e}, next = null).s`; features.add("named-constructor"); }
+      else if (r === 5) { const t = `t${tmp++}`; stmts.push(`val ${t} = ${e}`); e = t; features.add("local"); }
+      else if (r === 6) { e = `(if (w.size > 0) ${e} else "z")`; features.add("if"); }
+      else if (r === 7) { e = `Picker().pickS("q", ${e})`; features.add("method-result"); }
+      else { const t = `f${tmp++}`; stmts.push(`val ${t} = { y: string -> y }`); e = `${t}(${e})`; features.add("lambda"); }
+    }
+    return [e, region];
+  };
+  // A Sink made in the region, or the outer `st`, sent through routes that keep which it is: returns [expression, is it the outer `st`].
+  const sink = (depth) => {
+    let e, outer;
+    if (pick(4) === 0) { e = "st"; outer = true; }
+    else { const [x] = str(pick(2)); e = `Store(${x})`; outer = false; }
+    for (let i = 0; i < depth; i++) {
+      const r = pick(10);
+      if (r === 0) { e = `pass(${e})`; features.add("pass"); }
+      else if (r === 1) { e = `Wrap(${e}).inner`; features.add("constructor"); }
+      else if (r === 2) { e = `Pool(${e}).get()`; features.add("method-result"); }
+      else if (r === 3) { e = `ida(${e})`; features.add("function"); }
+      else if (r === 4) { e = `[${e}][0]`; features.add("array-literal"); }
+      else if (r === 5) { e = `MyHub(${e}).sink()`; features.add("interface"); }
+      else if (r === 6) { const [x] = str(0); e = `Picker().pick(${pick(2) ? "st" : `Store(${x})`}, ${e})`; features.add("method-result"); }
+      else if (r === 7) { const other = pick(2) === 0; const [x] = str(0); e = `Picker().pickA(${e}, ${other ? "st" : `Store(${x})`})`; if (other === false) {} features.add("method-result-first"); }
+      else if (r === 8) { const t = `k${tmp++}`; stmts.push(`val ${t} = ${e}`); e = t; features.add("local"); }
+      else { const t = `g${tmp++}`; stmts.push(`val ${t} = { z: Sink -> z }`); e = `${t}(${e})`; features.add("lambda"); }
+    }
+    return [e, outer];
+  };
+  // A statement that stores a string: returns [source, leak].
+  const stringSink = (x, region) => {
+    const r = pick(14);
+    const leak = region;
+    switch (r) {
+      case 0: features.add("sink:method"); return [`st.push(${x})`, leak];
+      case 1: features.add("sink:generic-box"); return [`store(gbox, ${x})`, leak];
+      case 2: features.add("sink:array-append"); return [`gstrs.append(${x})`, leak];
+      case 3: features.add("sink:node-method"); return [`gn.setS(${x})`, leak];
+      case 4: features.add("sink:nested-method"); return [`gbg.v.grow(${x})`, leak];
+      case 5: features.add("sink:generic-array"); return [`add(gstrs, ${x})`, leak];
+      case 6: features.add("sink:map"); return [`gm.set("k${pick(3)}", toSink(Store(${x})))`, leak];
+      case 7: features.add("sink:sink-array"); return [process.env.FUZZ_AVOID === "sink:sink-array" ? `sks.append(toSink(Store(${x})))` : `add(sks, toSink(Store(${x})))`, leak];
+      case 8: features.add("sink:closure"); return [`gcbs.append({ y: string -> st.push(${x} + y) })`, leak];
+      case 9: features.add("local-sink"); return [`Store("loc").push(${x})`, false];
+      case 10: features.add("local-sink"); { const t = `l${tmp++}`; return [`val ${t} = Node(null, "x")\n    ${t}.setS(${x})`, false]; }
+      case 11: features.add("local-sink"); { const t = `a${tmp++}`; return [`val ${t}: array<string> = []\n    ${t}.append(${x})`, false]; }
+      case 12: features.add("sink:helper"); { const [call, hl] = helperChain(); helpers.push(...hl); return [`${call}(${x})`, leak]; }
+      default: features.add("sink:each"); return [`each(sks, { s: Sink -> s.push(${x}) })`, leak];
+    }
+  };
+  // A helper chain of 0 to 3 functions around a string sink: returns [name of the first, its definitions].
+  const helperChain = () => {
+    const depth = pick(4);
+    const defs = []; const names = [];
+    for (let i = 0; i <= depth; i++) names.push(`h${tmp++}`);
+    for (let i = 0; i <= depth; i++) {
+      const last = i === depth;
+      let body;
+      if (!last) {
+        const next = names[i + 1];
+        body = one([`${next}(x)`, `${next}(pass(x))`, `${next}(x = x)`, `val c = { y: string -> ${next}(y) }\n    c(x)`, `${next}(Node(null, x).s)`]);
+      } else {
+        body = one(["st.push(x)", "gstrs.append(x)", "store(gbox, x)", "gn.setS(x)", "add(gstrs, x)"]);
+      }
+      defs.push(`fun ${names[i]}(x: string): void {\n    ${body}\n    return\n}`);
+    }
+    features.add(`chain${depth}`);
+    return [names[0], defs];
+  };
+  let leak = false;
+  const count = 1 + pick(4);
+  for (let i = 0; i < count; i++) {
+    if (rand() < 0.35) { // a Sink value into a module value or an object that dies, or a push into it
+      const [e, outer] = sink(pick(4));
+      const r = pick(5);
+      if (r === 0) { features.add("sink:map-sink"); stmts.push(`gm.set("s${pick(3)}", toSink(${e}))`); if (!outer) leak = true; }
+      else if (r === 1) { features.add("sink:sink-array"); stmts.push(process.env.FUZZ_AVOID === "sink:sink-array" ? `sks.append(toSink(${e}))` : `add(sks, toSink(${e}))`); if (!outer) leak = true; }
+      else if (r === 2) { features.add("sink:holder"); stmts.push(`ghold.set(toSink(${e}))`); if (!outer) leak = true; }
+      else if (r === 3) { features.add("local-sink"); stmts.push(`val hh${tmp} = Holder(null)\n    hh${tmp++}.set(toSink(${e}))`); }
+      else { features.add("sink:push"); stmts.push(`${e}.push(w)`); if (outer) leak = true; }
+    } else {
+      const [x, region] = str(pick(4));
+      const [s, l] = stringSink(x, region);
+      stmts.push(s); if (l) leak = true;
+    }
+  }
+  const body = stmts.map((s) => "    " + s).join("\n");
+  const common = (blockOpen) => `${PRELUDE}${helpers.join("\n")}
+fun run(w: string): void {
+${body}
+    return
+}
+fun main {
+    gm.set("k", toSink(st))
+    val n = ${blockOpen} { run("a" + "b")
+        0 }
+    val churn = region {
+        val ct: array<string> = []
+        for (ci in 0 until 300) ct.append(made(ci + 1000))
+        ct.size
+    }
+    val extra: array<array<int>> = []
+    for (k in 0 until 200) extra.append([k, k + 1, k + 2, k + 3])
+    println("$n $churn \${extra.size} \${st.items} \${gbox.v} \${gbg.v.items} \${(gn.next ?? gn).s} \${gn.s} \${gstrs[gstrs.size - 1]} \${gstrs.size} \${gcbs.size} \${sks.size} \${gm.size}")
+    var line = ""
+    for (cb in gcbs) { cb("!")
+        line = line + "c" }
+    println(line)
+    for (s in sks) println(s.get())
+    for (key in ["k0", "k1", "k2", "s0", "s1", "s2"]) { val found = gm.get(key)
+        println(if (found == null) "-" else found.get()) }
+    val held = ghold.inner
+    println(if (held == null) "-" else held.get())
+}
+`;
+  return { region: common("region"), plain: common("plain"), leak, features: [...features].sort() };
+}
+
+const known = process.env.FUZZ_KNOWN ? fs.readFileSync(process.env.FUZZ_KNOWN, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")) : [];
+const tally = { programs: 0, built: 0, refused: 0, refusedSafe: 0, invalid: 0, holes: 0, knownHoles: 0, mismatches: 0 };
+const refusedLog = path.join(outDir, "refused.tsv");
+fs.writeFileSync(refusedLog, "index\tleak\tcode\tfeatures\n");
+const findings = [];
+const run = (cmd, args, env, extra = {}) => spawnSync(cmd, args, { timeout: seconds * 1000, killSignal: "SIGKILL", encoding: "latin1", maxBuffer: 1 << 26, env: { PATH: process.env.PATH, HOME: path.join(outDir, "home"), ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? root, ABLA_DEBUG: "0", ...env }, ...extra });
+fs.mkdirSync(path.join(outDir, "home"), { recursive: true });
+const first = Number(process.env.FUZZ_FIRST ?? 0);
+for (let index = first; index < first + count; index++) {
+  const { region, plain, leak, features } = build(index);
+  tally.programs++;
+  const sourceRegion = path.join(outDir, "prog-r.ab"), sourcePlain = path.join(outDir, "prog-p.ab");
+  fs.writeFileSync(sourceRegion, region); fs.writeFileSync(sourcePlain, plain);
+  // The front end alone decides: --emit-llvm is a fraction of a build.
+  const compiled = run(compiler, ["--emit-llvm", sourceRegion], {}, { stdio: ["ignore", "ignore", "pipe"] });
+  if (compiled.status !== 0) {
+    const text = (compiled.stderr ?? "") + (compiled.stdout ?? "");
+    const code = /^error\[[A-Z_]+\]: (region\.[a-z-]+)/m.exec(text);
+    if (code) { tally.refused++; if (!leak) tally.refusedSafe++; fs.appendFileSync(refusedLog, `${index}\t${leak}\t${code[1]}\t${features.join(",")}\n`); }
+    else { tally.invalid++; fs.appendFileSync(path.join(outDir, "invalid.txt"), `${index}: ${(/error\[[^\n]*/.exec(text) ?? ["(no error line)"])[0].slice(0, 200)}\n`); }
+    continue;
+  }
+  tally.built++;
+  const builtRegion = run(compiler, ["build", sourceRegion, "-o", path.join(outDir, "region.bin"), "--fast", "--no-cache"], {});
+  if (builtRegion.status !== 0) { tally.invalid++; fs.appendFileSync(path.join(outDir, "invalid.txt"), `${index}: accepted by the front end, the build failed: ${(/error\[[^\n]*/.exec(builtRegion.stderr ?? "") ?? ["?"])[0].slice(0, 160)}\n`); continue; }
+  const compiledPlain = run(compiler, ["build", sourcePlain, "-o", path.join(outDir, "plain.bin"), "--fast", "--no-cache"], {});
+  if (compiledPlain.status !== 0) { tally.invalid++; fs.appendFileSync(path.join(outDir, "invalid.txt"), `${index}: the plain variant did not build\n`); continue; }
+  const expected = run(path.join(outDir, "plain.bin"), [], {});
+  const note = (kind, detail) => {
+    if (known.some((k) => features.includes(k))) { tally.knownHoles++; return; }
+    tally.holes++; const n = findings.length; const out = path.join(outDir, `hole-${n}.ab`); fs.writeFileSync(out, region);
+    const line = `${kind} seed ${seed} index ${index} leak=${leak} features=${features.join(",")}: ${detail}\n  kept ${out}`;
+    findings.push(line); fs.appendFileSync(path.join(outDir, "findings.txt"), line + "\n");
+  };
+  for (const env of [{}, { ABLA_GC_STRESS: "1" }]) {
+    const label = env.ABLA_GC_STRESS ? "with ABLA_GC_STRESS" : "plain run";
+    const got = run(path.join(outDir, "region.bin"), [], env);
+    if (got.signal || got.error) { note("crash", `${label}: ${got.signal ?? got.error?.code}`); break; }
+    if (got.status !== expected.status || got.stdout !== expected.stdout) {
+      tally.mismatches++;
+      note("garbage", `${label}: exit ${got.status} vs ${expected.status}; output differs: ${JSON.stringify((got.stdout ?? "").slice(0, 160))} vs ${JSON.stringify((expected.stdout ?? "").slice(0, 160))}`);
+      break;
+    }
+  }
+}
+fs.writeFileSync(path.join(outDir, "summary.json"), JSON.stringify(tally) + "\n");
+console.log(JSON.stringify(tally)); for (const f of findings) console.log(f);
+process.exit(findings.length ? 1 : 0);
