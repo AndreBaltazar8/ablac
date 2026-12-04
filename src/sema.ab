@@ -6432,8 +6432,9 @@ fun bootstrapRegionMarkSource(var summary: BootstrapRegionCallSummary, name: str
     summary.retainingParameters.add(key)
     summary.retainingCallees.add(name)
     bootstrapRegionAddBareName(summary, name)
-    // (What a function's results are made of depends on what functions store into their parameters: asked again.)
-    bootstrapRegionResultMasks = Map()
+    // (What a function's results are made of may depend on what functions store into their parameters: asked again where it does.)
+    for (dependent in bootstrapRegionMaskDependent) bootstrapRegionResultMasks.set(dependent, -2)
+    bootstrapRegionMaskDependent = []
     true
 }
 
@@ -8548,6 +8549,10 @@ var bootstrapRegionResultMasks: Map<string, int> = Map()
  *  argument for it is (bootstrapRegionCallResultIsMade, at each call). */
 var bootstrapRegionMaskName: string = ""
 var bootstrapRegionMaskBits: int = 0
+/** How many times a mask followed the keys of what functions store into their parameters, and the functions whose cached bits were made
+ *  from such a mask: those are asked again when a key is added (bootstrapRegionMarkSource), the others do not depend on any. */
+var bootstrapRegionMaskKeyReads: int = 0
+var bootstrapRegionMaskDependent: array<string> = []
 
 /** Appends to `out` the values the body `expression` may end with: its last expression (through blocks and `if` branches) and
  *  each `return`'s value (outside lambdas). */
@@ -8728,7 +8733,8 @@ fun bootstrapRegionFunctionResultMask(name: string, summary: BootstrapRegionCall
     val entry = summary.topLevelNames.find(name)
     val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
     // (Not cached: this closure follows the keys of what functions store into their parameters, which are found while the summary is built;
-    // the cached bits are dropped each time one is added, bootstrapRegionMarkSource.)
+    // the cached bits that were made from one are dropped each time a key is added, bootstrapRegionMarkSource.)
+    bootstrapRegionMaskKeyReads = bootstrapRegionMaskKeyReads + 1
     var again = true
     while (again && bits >= 0) {
         again = false
@@ -8754,7 +8760,8 @@ fun bootstrapRegionFunctionResultMask(name: string, summary: BootstrapRegionCall
 /** The parameters (a bit each) the results of the function `name` are made from, -1 when one is not made in the call. */
 fun bootstrapRegionFunctionResultBits(name: string, summary: BootstrapRegionCallSummary): int {
     val known = bootstrapRegionResultMasks.get(name)
-    if (known != null) return known
+    if (known != null && known != -2) return known
+    val readsBefore = bootstrapRegionMaskKeyReads
     var bits = -1
     val entry = summary.topLevelNames.find(name)
     if (entry >= 0 && summary.topLevelNames.counts[entry] == 1) {
@@ -8778,6 +8785,7 @@ fun bootstrapRegionFunctionResultBits(name: string, summary: BootstrapRegionCall
         }
     }
     bootstrapRegionResultMasks.set(name, bits)
+    if (bootstrapRegionMaskKeyReads != readsBefore) bootstrapRegionMaskDependent.append(name)
     bits
 }
 
@@ -9643,6 +9651,7 @@ fun bootstrapBuildRegionCallSummary(
     // Whether any class holds a function in a field: only then is a call through one of them looked for.
     bootstrapRegionFieldContexts = Map()
     bootstrapRegionResultMasks = Map()
+    bootstrapRegionMaskDependent = []
     bootstrapRegionUnknownRetains = Map()
     bootstrapRegionLocalsCache = Map()
     bootstrapRegionMethodOuter = Map()
