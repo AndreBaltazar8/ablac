@@ -59,10 +59,11 @@ fun main {
 The refusal is by design an over-refusal for a function value that does
 return a fresh object: the checker cannot tell it from one that returns an
 outer object that `add` would write into. These still build, because nothing
-is kept by a method of the result: a function value whose result is read or is
-a number (`pick(Log("start")).text.size`), a lambda over numbers and strings,
-and a function value called with a made object whose result is not given to a
-method that keeps its argument.
+is kept by a method of the result: a function value whose result is given to a
+method that only reads (`pick(Log("start")).count()`, with `count(): int` in
+the interface), a lambda over numbers and strings, and a function value
+called with a made object whose result is not given to a method that keeps
+its argument.
 
 **Fix:** make the object where you use it (`val log = Log("start")` and
 `log.add(line)`), or call a named function. The result of a call of a named
