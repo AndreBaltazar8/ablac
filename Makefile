@@ -519,6 +519,7 @@ test-serial: ablac
 	tools/test-array-remove-last.sh $(COMPILER)
 	tools/test-collection-helpers.sh $(COMPILER)
 	tools/test-generic-pass.sh $(COMPILER)
+	tools/test-action-pipeline.sh $(COMPILER)
 	tools/test-path-syntax.sh $(COMPILER)
 	tools/test-windows-link.sh $(COMPILER)
 	tools/test-pe-info.sh $(COMPILER)
