@@ -7,7 +7,8 @@
 //     program must not crash. A difference or a crash is a hole: the checker accepted something unsound.
 //   - A program it refuses is logged with what the generator knew about it: `leak` is true when a region-made value is stored in a module value (the
 //     checker is right to refuse it) and false when every sink is an object of the region itself (a refusal is then over-refusal).
-// A shape statement (shape:holder-setter, shape:map, shape:lambda-param, shape:field-helper; via:param or via:inline) is added to about
+// A shape statement (shape:holder-setter, shape:map, shape:lambda-param, shape:field-helper, shape:generic-helper, shape:setter-helper,
+// shape:stored-lambda, shape:ext-setter; via:param or via:inline) is added to about
 // 60% of programs from a stream of its own; FUZZ_SHAPES=0 leaves it out, FUZZ_ONLY_SHAPES=1 makes each program that statement alone.
 // FUZZ_KNOWN=file: lines of feature names (`sink:sink-array`) of holes already reported: a finding whose features include one is counted as `known`
 // and does not fail the run (tools/region-fuzz/known-holes.txt, which the suite uses). FUZZ_AVOID=feature leaves a route out of the generator (the
@@ -91,6 +92,26 @@ fun pushInto(x: Wrap, w: string): void { x.inner.push(w)
     return }
 fun pushHeld(x: Holder, w: string): void { x.inner?.push(w)
     return }
+fun setInto(var h: Holder, x: Sink): void { h.inner = x
+    return }
+fun appendTo(var xs: array<Sink>, x: Sink): void { xs.append(x)
+    return }
+fun <T> setBox(var b: Box<T>, x: T): void { b.set(x)
+    return }
+fun Holder.put(x: Sink): void { this.inner = x
+    return }
+interface Setter {
+    fun put(x: Sink): void
+    fun fire(w: string): void
+}
+class HSet(var inner: Sink?) : Setter {
+    fun put(x: Sink): void { this.inner = x
+        return }
+    fun fire(w: string): void { this.inner?.push(w)
+        return }
+}
+class FH(val f: (Sink) -> void)
+fun mkPusher(w: string): (Sink) -> void = { x: Sink -> x.push(w) }
 `;
 
 function build(index) {
@@ -206,6 +227,23 @@ function build(index) {
         [`val f${n} = { x: Sink -> x.push(${W}) }`, `f${n}(${S})`],
         [`val f${n} = { x: Wrap -> x.inner.push(${W}) }`, `f${n}(Wrap(${S}))`],
         [`each([${S}], { x: Sink -> x.push(${W}) })`]]),
+      // (ff's second round, on shp-c0: a generic or a setter helper storing into a local holder or array, a lambda kept
+      // and called later, and the setter of an extension or an interface.)
+      "generic-helper": (S, W) => sone([
+        [`val b${n} = Box<Sink>(Store("b"))`, `store(b${n}, ${S})`, `b${n}.v.push(${W})`],
+        [`val b${n} = Box<Sink>(Store("b"))`, `setBox(b${n}, ${S})`, `b${n}.v.push(${W})`],
+        [`val xs${n}: array<Sink> = []`, `add(xs${n}, ${S})`, `xs${n}[0].push(${W})`]]),
+      "setter-helper": (S, W) => sone([
+        [`val h${n} = Holder(null)`, `setInto(h${n}, ${S})`, `h${n}.inner?.push(${W})`],
+        [`val xs${n}: array<Sink> = []`, `appendTo(xs${n}, ${S})`, `xs${n}[0].push(${W})`]]),
+      "stored-lambda": (S, W) => sone([
+        [`val f${n} = { x: Sink -> x.push(${W}) }`, `val g${n} = f${n}`, `g${n}(${S})`],
+        [`val fs${n} = [{ x: Sink -> x.push(${W}) }]`, `fs${n}[0](${S})`],
+        [`FH({ x: Sink -> x.push(${W}) }).f(${S})`],
+        [`mkPusher(${W})(${S})`]]),
+      "ext-setter": (S, W) => sone([
+        [`val h${n} = Holder(null)`, `h${n}.put(${S})`, `h${n}.inner?.push(${W})`],
+        [`val h${n}: Setter = HSet(null)`, `h${n}.put(${S})`, `h${n}.fire(${W})`]]),
       "field-helper": (S, W) => sone([
         [`pushInto(Wrap(${S}), ${W})`], [`pushHeld(Holder(${S}), ${W})`], [`pushInto(Wrap(pass(${S})), ${W})`]]),
     };
