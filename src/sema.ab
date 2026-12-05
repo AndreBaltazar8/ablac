@@ -6432,9 +6432,6 @@ fun bootstrapRegionMarkSource(var summary: BootstrapRegionCallSummary, name: str
     summary.retainingParameters.add(key)
     summary.retainingCallees.add(name)
     bootstrapRegionAddBareName(summary, name)
-    // (What the locals of a body hold depends on what functions store into their parameters, for the bodies that call such a function.)
-    for (dependent in bootstrapRegionLocalsDependent) bootstrapRegionLocalsCache.set(dependent, bootstrapRegionStaleLocals)
-    bootstrapRegionLocalsDependent = []
     // (What a function's results are made of may depend on what functions store into their parameters: asked again where it does.)
     for (dependent in bootstrapRegionMaskDependent) bootstrapRegionResultMasks.set(dependent, -2)
     bootstrapRegionMaskDependent = []
@@ -7055,17 +7052,7 @@ fun bootstrapRegionStaleMap(): Map<string, array<int>> {
 fun bootstrapRegionLocalsOfBody(parameters: array<string>, parameterTypes: array<string>, summary: BootstrapRegionCallSummary): void {
     if (!bootstrapRegionLocalsPending) return
     bootstrapRegionLocalsPending = false
-    val key = "${bootstrapRegionLocalsName}@${bootstrapRegionLocalsBody.begin}"
-    val cached = bootstrapRegionLocalsCache.get(key)
-    if (cached != null && cached.get("") == null) {
-        bootstrapRegionParameterLocals = cached
-        return
-    }
-    val readsBefore = bootstrapRegionLocalsKeyReads
-    val found = bootstrapRegionLocalParameters(bootstrapRegionLocalsBody, parameters, parameterTypes, summary)
-    bootstrapRegionLocalsCache.set(key, found)
-    if (bootstrapRegionLocalsKeyReads != readsBefore) bootstrapRegionLocalsDependent.append(key)
-    bootstrapRegionParameterLocals = found
+    bootstrapRegionParameterLocals = bootstrapRegionLocalParameters(bootstrapRegionLocalsBody, parameters, parameterTypes, summary)
 }
 
 /** The parameters each local of the body being walked may hold (bootstrapRegionLocalParameters): a local, or a function value, that is
@@ -7078,7 +7065,9 @@ fun bootstrapRegionLocalParameters(body: BootstrapExpression, parameters: array<
     summary: BootstrapRegionCallSummary): Map<string, array<int>> {
     val names: array<string> = []
     val values: array<BootstrapExpression> = []
+    bootstrapRegionCollectSawLambda = false
     bootstrapRegionCollectLocalValues(body, parameters, names, values, summary)
+    val sawLambda = bootstrapRegionCollectSawLambda
     val held: Map<string, array<int>> = Map()
     if (names.size == 0) return held
     // What a local function value is called with is what its parameters hold (`val f = { x -> x.push(w) }; f(s)`).
@@ -7092,7 +7081,8 @@ fun bootstrapRegionLocalParameters(body: BootstrapExpression, parameters: array<
     // A call of a function value that is held no way the walk follows (an element, a field, a call's result, an alias of an alias): its arguments
     // are what the parameters of the body's lambdas may hold.
     val unknown: array<BootstrapExpression> = []
-    bootstrapRegionCollectUnknownCalls(body, names, values, summary, unknown)
+    // (Only a body with a lambda has parameters for them to be given to.)
+    if (sawLambda) bootstrapRegionCollectUnknownCalls(body, names, values, summary, unknown)
     if (unknown.size > 0) {
         val lambdas: array<BootstrapExpression> = []
         bootstrapRegionCollectLambdas(body, lambdas)
@@ -7266,6 +7256,8 @@ fun bootstrapRegionCollectLambdaCalls(expression: BootstrapExpression, var names
 
 /** Appends to `names` and `values` each local declared (`val`, `var`, a loop's variable over a value) or assigned in `expression` that is
  *  no parameter, with the value it is given. */
+var bootstrapRegionCollectSawLambda: bool = false
+
 /** Notes that the answer for the body being looked at follows the keys of what functions store into their parameters (it calls a function of the program,
  *  which may be found to store into an argument later), and whether the function is known to now. */
 fun bootstrapRegionNoteKeyRead(summary: BootstrapRegionCallSummary, name: string): bool {
@@ -7276,6 +7268,7 @@ fun bootstrapRegionNoteKeyRead(summary: BootstrapRegionCallSummary, name: string
 fun bootstrapRegionCollectLocalValues(expression: BootstrapExpression, parameters: array<string>, var names: array<string>,
     var values: array<BootstrapExpression>, summary: BootstrapRegionCallSummary): void {
     val kind = expression.kind
+    if (kind == "lambda" || kind == "lambda.move") bootstrapRegionCollectSawLambda = true
     if ((kind == "local.val" || kind == "local.var" || kind == "assign") && expression.children.size > 0 && expression.text != "" &&
         bootstrapRegionParameterIndex(parameters, expression.text) < 0) {
         names.append(expression.text)
@@ -7285,7 +7278,7 @@ fun bootstrapRegionCollectLocalValues(expression: BootstrapExpression, parameter
         bootstrapRegionParameterIndex(parameters, expression.text) < 0) {
         names.append(expression.text)
         values.append(expression.children[0])
-    } else if (kind == "call" && expression.children.size > 1 && bootstrapRegionNoteKeyRead(summary, expression.text)) {
+    } else if (kind == "call" && expression.children.size > 1 && summary.retainingCallees.contains(expression.text)) {
         // A function that stores one of its arguments into another (`store(b, s)`, `setInto(h, s)`): the local given as the second holds the first.
         var target = 0
         while (target < expression.children.size) {
