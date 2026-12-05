@@ -26,6 +26,11 @@ fixtures=(
     invalid-when-else-order
     invalid-when-else-duplicate
     invalid-when-duplicate
+    invalid-when-duplicate-named
+    invalid-when-duplicate-literal-named
+    invalid-when-duplicate-expression
+    invalid-when-duplicate-negative
+    invalid-when-duplicate-string-named
     invalid-when-empty
     invalid-never-result
     invalid-never-breaking-loop
@@ -36,6 +41,11 @@ diagnostics=(
     'when.else-last'
     'when.else-duplicate'
     'when.duplicate:integer:1'
+    'when.duplicate:integer:7'
+    'when.duplicate:integer:7'
+    'when.duplicate:integer:4'
+    'when.duplicate:integer:-3'
+    'when.duplicate:string:abc'
     'when.empty'
     'function.result:returnsAfterAll'
     'function.result:canReturn'
@@ -62,4 +72,4 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
     index=$((index + 1))
 done
 
-echo 'exhaustive when/never: bool coverage + else rules + compile-time/LLVM + verified unreachable passed'
+echo 'exhaustive when/never: bool coverage + duplicate arms by constant value + else rules + compile-time/LLVM + verified unreachable passed'

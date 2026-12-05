@@ -12,6 +12,7 @@ the release. If you are coming from an older release than v0.2.81, read
 | A cast to a type the value already has succeeds | `x as? I` was `null` for an instance of a class that conforms to `I`; `interface.cast` errors for `Square? as? Square` and `Square as? Shape` are gone | [2](#2-a-cast-to-a-type-the-value-has-succeeds) |
 | A resource that an `if`, `when` or block gives to a borrowing parameter is dropped at the end of its statement | a `drop` that did not run now runs, once for each such temporary | [3](#3-a-resource-given-to-a-borrowing-parameter-by-a-branch-is-dropped) |
 | A chain of `??` and an else-if chain share one limit of 2500 links | `E_PARSE_NESTING` for code nobody writes by hand | [4](#4-the-limit-on-chains-of--and-else-if) |
+| Two `when` arms with one constant value are `when.duplicate`, also for named constants | `when.duplicate:integer:7` for a `when` whose second arm could never run | [5](#5-two-arms-of-a-when-with-one-constant-value) |
 
 ## 1. The result of a function value in a region
 
@@ -202,3 +203,29 @@ one `E_PARSE_NESTING`, "an else-if or `??` chain of more than 2500 links (the
 two count together)", and ends the file. The longest chain in the compiler's
 own sources has far fewer. **Fix:** split a longer chain into functions, or
 use a `when`.
+
+## 5. Two arms of a `when` with one constant value
+
+`when.duplicate` used to compare the text of literal arms, so `1` twice was
+refused but two named constants with one value were not: the second arm could
+never run. From v0.2.82 an arm that is a constant integer (a literal, a
+negated one, `ONE + 1`, a top-level `val` of such a value) is compared by its
+value, and an arm that is a top-level `val` of a string or boolean literal by
+that literal, so `A` and `B` after `val A = 7` and `val B = 7` are
+`when.duplicate:integer:7`, and so are `7` and `A`. A program that has such a
+`when` was reading the second arm as dead code. **Fix:** delete the arm that
+never ran, or correct the constant that was mistyped.
+
+```abla error
+// error: when.duplicate:integer:7
+val FIRST = 7
+val SECOND = 7
+
+fun classify(value: int): int = when (value) {
+    FIRST -> 1
+    SECOND -> 2
+    else -> 0
+}
+
+fun main: int = classify(7)
+```

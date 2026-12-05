@@ -3753,6 +3753,37 @@ fun bootstrapJoinTypes(left: string, right: string): string {
     result
 }
 
+// The key a `when` arm is compared by for `when.duplicate`: a literal by its text, and an integer constant (a named top-level
+// `val`, a negated literal, `1 + 2`) by its value, so `A` and `B` with one value, or `1` and `A`, are the same arm. A named string
+// or boolean `val` has its literal's key. "" for an arm that is no constant.
+fun bootstrapWhenArmKey(var analyzer: BootstrapAnalyzer, match: BootstrapExpression): string {
+    var key = bootstrapWhenLiteralKey(match)
+    if (key != "" || match.kind == "missing") return key
+    val number = bootstrapStaticInteger(analyzer, match, 0)
+    if (number.known) return "integer:${number.value}"
+    // A name whose value is a string or boolean literal, or another such name (`val B = A`).
+    var expression = match
+    var steps = 0
+    while (steps < 16 && expression.kind == "identifier" && !analyzer.localVisible(expression.text) &&
+        analyzer.findKind(expression.text) == "val") {
+        var found = false
+        var node = analyzer.declarationNames.first(expression.text)
+        while (node >= 0) {
+            val declaration = analyzer.declarations[analyzer.declarationNames.nodeDeclarations[node]]
+            if (declaration.kind == "val" && declaration.extensionOwner == "" && declaration.name == expression.text) {
+                expression = declaration.expression
+                found = true
+                node = -1
+            } else node = analyzer.declarationNames.nodeNexts[node]
+        }
+        if (!found) return ""
+        key = bootstrapWhenLiteralKey(expression)
+        if (key != "") return key
+        steps = steps + 1
+    }
+    ""
+}
+
 fun bootstrapWhenLiteralKey(expression: BootstrapExpression): string {
     var key = ""
     if (expression.kind == "integer" || expression.kind == "float" ||
@@ -22491,7 +22522,7 @@ fun bootstrapInferWhen(
             }
             if (match.kind == "true") hasTrue = true
             if (match.kind == "false") hasFalse = true
-            val key = bootstrapWhenLiteralKey(match)
+            val key = bootstrapWhenArmKey(analyzer, match)
             if (key != "") {
                 if (literalIndex != null) {
                     if (literalIndex.contains(key)) analyzer.fail("when.duplicate:$key")

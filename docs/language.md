@@ -2444,7 +2444,7 @@ fun main {
   each of its classes; any other subject needs a final `else`
   (`when.non-exhaustive`).
   `else` must be the last arm and appear once (`when.else-last`,
-  `when.else-duplicate`). A repeated literal is `when.duplicate`.
+  `when.else-duplicate`). A repeated arm is `when.duplicate`: a repeated literal, or a constant (a named top-level `val`, a negated literal, `1 + 2`) of a value an earlier arm has.
 - The subject is evaluated once. Arms may match integers, booleans, strings
   and `null`, and an interface subject `is A`: an instance of the class `A`,
   or of a class conforming to the interface `A`.
