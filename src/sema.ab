@@ -16533,6 +16533,13 @@ class BootstrapAnalyzer(
                 )
             }
         } else if (this.currentBorrowResultSource != "" &&
+                   actual != "never" && this.typeIsAffine(actual)) {
+            // An affine element of the source is lent: the caller gets a view and the source keeps the value. Nothing else
+            // affine (a local, a fresh value) can be a view.
+            if (!this.affineBorrowPlaceMatches(expression, this.currentBorrowResultSource)) this.fail(
+                "ownership.borrow-return-source:$context:${this.currentBorrowResultSource}"
+            )
+        } else if (this.currentBorrowResultSource != "" &&
                    actual != "never" && !this.typeIsAffine(actual)) {
             if (!this.managedReferenceMatchesContract(
                 expression,
@@ -16610,11 +16617,33 @@ class BootstrapAnalyzer(
 
     // A `borrow(source) T` result of an ordinary (non-affine) type returns the
     // T itself; validateBorrowReturn checks that it comes from the source.
-    fun borrowResultAccepts(declared: string, actual: string): bool =
+    fun borrowResultAccepts(declared: string, actual: string, expression: BootstrapExpression): bool =
         this.currentBorrowResultSource != "" &&
             bootstrapIsBorrowType(declared) && !bootstrapIsBorrowType(actual) &&
-            !this.typeIsAffine(actual) &&
+            (!this.typeIsAffine(actual) ||
+                this.affineBorrowPlaceMatches(expression, this.currentBorrowResultSource)) &&
             this.typesCompatible(bootstrapBorrowElementType(declared), actual)
+
+    /** Whether every value `expression` can give is `null` or a place under the `borrow(contract)` source itself (`this[i]`, a field of
+     *  the parameter, a branch of an `if` or `when` of these): the only way an affine value is a borrowed result. A local is not one. */
+    fun affineBorrowPlaceMatches(expression: BootstrapExpression, contract: string): bool {
+        if (expression.kind == "null") return true
+        if (expression.kind == "if") {
+            if (expression.children.size <= 2 || expression.children[2].kind == "missing") return false
+            val thenNever = this.ifThenNever(expression)
+            val elseNever = this.ifElseNever(expression)
+            return !(thenNever && elseNever) &&
+                (thenNever || this.affineBorrowPlaceMatches(expression.children[1], contract)) &&
+                (elseNever || this.affineBorrowPlaceMatches(expression.children[2], contract))
+        }
+        if (expression.kind == "identifier" || expression.kind == "member" || expression.kind == "index") {
+            val root = bootstrapPlaceRootName(expression)
+            if (root == "" || !this.hasVisibleLocal(root)) return false
+            val kind = this.visibleLocalKind(root)
+            return (kind == "parameter" || kind == "mutable.parameter") && root == contract
+        }
+        return false
+    }
 
     // Whether every value `expression` can produce is fresh or a place rooted
     // at `contract`: a parameter, or `this` (also through an implicit field).
@@ -16627,6 +16656,8 @@ class BootstrapAnalyzer(
                 expression, expression.children[expression.children.size - 1], contract
             )
         }
+        // `null` borrows from nothing: a `borrow(x) T?` result may be it.
+        if (expression.kind == "null") return true
         // A branch that ends in `panic(…)` gives no value.
         if (expression.kind == "if") {
             if (expression.children.size <= 2 ||
@@ -18404,7 +18435,8 @@ class BootstrapAnalyzer(
                         actual
                     ) && !this.borrowResultAccepts(
                         bootstrapNormalizeType(declaration.resultType),
-                        actual
+                        actual,
+                        declaration.expression
                     )) {
                     val defaultPrefix = bootstrapExtensionFieldDefaultName("")
                     // A body whose last statement gives no value (an `if` with no `else`, a loop) can reach its end
@@ -18622,7 +18654,8 @@ class BootstrapAnalyzer(
                         actual
                     ) && !this.borrowResultAccepts(
                         bootstrapNormalizeType(method.resultType),
-                        actual
+                        actual,
+                        method.expression
                     )) {
                     this.fail("method.result:${owner.name}.${method.name}")
                 }
@@ -21504,7 +21537,7 @@ fun bootstrapInferReturn(
     if (analyzer.currentResultType != "" &&
         analyzer.currentResultType != "inferred" &&
         !analyzer.typesCompatible(analyzer.currentResultType, returned) &&
-        !analyzer.borrowResultAccepts(analyzer.currentResultType, returned)) {
+        !analyzer.borrowResultAccepts(analyzer.currentResultType, returned, expression.children[0])) {
         analyzer.fail(
             "return.type@${expression.begin}:${analyzer.currentResultType}:$returned"
         )
@@ -22219,8 +22252,11 @@ fun bootstrapInferIf(
         analyzer.leaveScope(previousElseScope)
         elseNever = elseType == "never" &&
             bootstrapBranchEndsInCall(expression.children[2])
+        // A lent copyable value (a `borrow(x) T?` result with an integer or a class) joins with its default as the value itself.
+        val joinThen = if (expression.text == "??" && bootstrapIsBorrowType(thenType) && !bootstrapIsBorrowType(elseType) &&
+            !analyzer.typeIsAffine(bootstrapBorrowElementType(thenType))) bootstrapBorrowElementType(thenType) else thenType
         result = bootstrapJoinTypesWith(
-            thenType, elseType, analyzer.declarations, analyzer.typeDeclarations
+            joinThen, elseType, analyzer.declarations, analyzer.typeDeclarations
         )
         // `a ?? b` (parser.ab, nullGuard) whose sides have no common type.
         if (expression.text == "??" && result == "void" &&
