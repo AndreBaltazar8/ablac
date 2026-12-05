@@ -101,6 +101,9 @@ val BOOTSTRAP_TOKEN_OR_OR_EQUAL = 89
 // E_PARSE_NESTING at it.
 val BOOTSTRAP_TOKEN_NESTING = 90
 
+// A character literal `'a'`, `'\n'`: the token spans both quotes. The parser decodes it (bootstrapDecodeCharLiteral) into an integer.
+val BOOTSTRAP_TOKEN_CHARACTER = 91
+
 // How deep `"${ "${ ... }" }"` is lexed: each level lexes a slice of the source again and finds its end by scanning, so the work grew with
 // the square of the depth (16000 levels, a 48 KB file, took 20 s; 32000 more than a minute). The parser refuses 2400 levels of expressions, and
 // an interpolation is two of them.
@@ -198,7 +201,8 @@ val BOOTSTRAP_TOKEN_NAMES: array<string> = [
     "as",
     "&&=",
     "||=",
-    "nesting"
+    "nesting",
+    "character"
 ]
 
 @inline
@@ -435,6 +439,89 @@ fun bootstrapPunctuation(byte: int): int {
     kind
 }
 
+/** The offset just past the `'` that closes the character literal opening at `begin`, or -1 when none does on its line (a `\\` takes the byte after it). */
+fun bootstrapCharLiteralEnd(source: string, begin: int): int {
+    var offset = begin + 1
+    while (offset < source.size) {
+        val byte = source[offset]
+        if (byte == 10 || byte == 13) return -1
+        if (byte == 39) return offset + 1
+        if (byte == 92 && offset + 1 < source.size && source[offset + 1] != 10 && source[offset + 1] != 13) offset = offset + 2
+        else offset = offset + 1
+    }
+    -1
+}
+
+val BOOTSTRAP_CHAR_EMPTY = -1
+val BOOTSTRAP_CHAR_LENGTH = -2
+val BOOTSTRAP_CHAR_NON_ASCII = -3
+val BOOTSTRAP_CHAR_ESCAPE = -4
+val BOOTSTRAP_CHAR_WIDE_ESCAPE = -5
+
+fun bootstrapHexDigitValue(byte: int): int =
+    if (byte >= 48 && byte <= 57) byte - 48
+    else if (byte >= 97 && byte <= 102) byte - 87
+    else if (byte >= 65 && byte <= 70) byte - 55
+    else -1
+
+/**
+ * The value of the character literal whose text between the quotes is `raw`: one ASCII byte, an escape (`\n \r \t \b \0 \\ \' \"`), `\xHH` (any
+ * one byte) or `\u` below 0x80 (`\u0041`, `\u{41}`). A negative result is one of the BOOTSTRAP_CHAR_ errors.
+ */
+fun bootstrapDecodeCharLiteral(raw: string): int {
+    if (raw.size == 0) return BOOTSTRAP_CHAR_EMPTY
+    val first = raw[0]
+    if (first != 92) {
+        if (first >= 128) return BOOTSTRAP_CHAR_NON_ASCII
+        return if (raw.size == 1) first else BOOTSTRAP_CHAR_LENGTH
+    }
+    if (raw.size == 1) return BOOTSTRAP_CHAR_ESCAPE
+    val kind = raw[1]
+    if (raw.size == 2) {
+        if (kind == 110) return 10
+        if (kind == 114) return 13
+        if (kind == 116) return 9
+        if (kind == 98) return 8
+        if (kind == 48) return 0
+        if (kind == 92 || kind == 39 || kind == 34) return kind
+        return BOOTSTRAP_CHAR_ESCAPE
+    }
+    if (kind == 120) {
+        if (raw.size != 4) return if (raw.size > 4) BOOTSTRAP_CHAR_LENGTH else BOOTSTRAP_CHAR_ESCAPE
+        val high = bootstrapHexDigitValue(raw[2])
+        val low = bootstrapHexDigitValue(raw[3])
+        return if (high < 0 || low < 0) BOOTSTRAP_CHAR_ESCAPE else high * 16 + low
+    }
+    if (kind == 117) {
+        var value = 0
+        var digits = 0
+        var at = 2
+        var braced = false
+        if (raw.size > 2 && raw[2] == 123) {
+            braced = true
+            at = 3
+        }
+        var closed = !braced
+        while (at < raw.size) {
+            if (braced && raw[at] == 125) {
+                closed = true
+                at = at + 1
+                break
+            }
+            val digit = bootstrapHexDigitValue(raw[at])
+            if (digit < 0) return BOOTSTRAP_CHAR_ESCAPE
+            if (digits >= 8) return BOOTSTRAP_CHAR_WIDE_ESCAPE
+            value = value * 16 + digit
+            digits = digits + 1
+            at = at + 1
+        }
+        if (!closed || digits == 0 || (!braced && digits != 4)) return BOOTSTRAP_CHAR_ESCAPE
+        if (at != raw.size) return BOOTSTRAP_CHAR_LENGTH
+        return if (value < 128) value else BOOTSTRAP_CHAR_WIDE_ESCAPE
+    }
+    BOOTSTRAP_CHAR_ESCAPE
+}
+
 fun bootstrapFindInterpolationEnd(source: string, begin: int): int {
     var offset = begin
     var depth = 1
@@ -459,6 +546,14 @@ fun bootstrapFindInterpolationEnd(source: string, begin: int): int {
                         34))) offset = offset + 1
                 if (offset < source.size) offset = offset + 3
                 continue
+            }
+            // A character literal inside the interpolation (`'"'`, `'}'`) holds a quote or brace of its own.
+            if (byte == 39) {
+                val close = bootstrapCharLiteralEnd(source, offset)
+                if (close > 0) {
+                    offset = close
+                    continue
+                }
             }
             if (byte == 34) quoted = true
             else quoted = quoted
@@ -722,6 +817,20 @@ fun <Mode> bootstrapLexScan(
             if (trivia != null) trivia.append(BootstrapTrivia(begin, offset, false))
             // A comment still open at the end of the file: the parser reports it at its `/*`.
             else if (tokens != null && depth > 0) tokens.append(bootstrapToken(BOOTSTRAP_TOKEN_INVALID, begin, offset))
+            handled = true
+        }
+
+        if (!handled && byte == 39) {
+            val close = bootstrapCharLiteralEnd(source, offset)
+            if (close > 0) {
+                offset = close
+                if (tokens != null) tokens.append(bootstrapToken(BOOTSTRAP_TOKEN_CHARACTER, begin, offset))
+            } else {
+                // No closing quote on the line: one invalid token to its end, which the parser reports at the quote.
+                offset = offset + 1
+                while (offset < source.size && source[offset] != 10 && source[offset] != 13) offset = offset + 1
+                if (tokens != null) tokens.append(bootstrapToken(BOOTSTRAP_TOKEN_INVALID, begin, offset))
+            }
             handled = true
         }
 

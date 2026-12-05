@@ -940,6 +940,25 @@ class BootstrapParser(
         if (help != "") this.diagnostics = "${this.diagnostics}help: $help\n"
     }
 
+    /** Reports a character literal that bootstrapDecodeCharLiteral refused (`value` is its negative result, `inside` the text between the quotes). */
+    fun failCharLiteral(value: int, inside: string, begin: int, end: int) {
+        if (value == BOOTSTRAP_CHAR_EMPTY) {
+            this.failAt("CHAR_EMPTY", "a character literal needs one character between the quotes", begin, end,
+                "write the character, such as 'a'; an empty text is the string \"\"")
+        } else if (value == BOOTSTRAP_CHAR_NON_ASCII) {
+            this.failAt("CHAR_NON_ASCII", "a character literal is one ASCII byte, and this is not ASCII", begin, end,
+                "use a string for non-ASCII text: \"$inside\"")
+        } else if (value == BOOTSTRAP_CHAR_WIDE_ESCAPE) {
+            this.failAt("CHAR_NON_ASCII", "a character literal is one byte, and this escape is above 0x7f", begin, end,
+                "write one byte as '\\xHH', or use a string for a Unicode code point: \"$inside\"")
+        } else if (value == BOOTSTRAP_CHAR_LENGTH) {
+            this.failAt("CHAR_LENGTH", "a character literal holds exactly one character", begin, end,
+                "text of more than one character is a string in double quotes")
+        } else {
+            this.failAt("INVALID_ESCAPE", "this escape in a character literal is not one of \\n \\r \\t \\b \\0 \\\\ \\' \\\" \\xHH \\u0041 \\u{41}", begin, end)
+        }
+    }
+
     // A `{ ... }` where a statement goes is a lambda literal: nothing calls it, so its body never runs. Reported when
     // its value is dropped for certain: before another statement of its block, as the last statement of a loop's body,
     // of a `defer`, or of a function declared `: void`. (A lambda as the last expression of any other block is that
@@ -2267,6 +2286,24 @@ class BootstrapParser(
             this.parseSuspendingBlock()
         } else if (this.typedEmptyEnd() >= 0) {
             this.parseTypedEmpty()
+        } else if (this.at(BOOTSTRAP_TOKEN_CHARACTER)) {
+            // A character literal is an integer constant: the byte it names.
+            this.position = this.position + 1
+            val raw = bootstrapTokenText(this.source, token)
+            val inside = raw.slice(1, raw.size - 1)
+            val value = bootstrapDecodeCharLiteral(inside)
+            if (value < 0) this.failCharLiteral(value, inside, token.begin(), token.end())
+            BootstrapExpression("integer", if (value < 0) "0" else "$value", token.begin(), token.end(), [])
+        } else if (this.at(BOOTSTRAP_TOKEN_INVALID) && this.source[token.begin()] == 39) {
+            this.position = this.position + 1
+            this.failAt(
+                "CHAR_UNTERMINATED",
+                "a character literal has no closing `'` on its line",
+                token.begin(),
+                token.begin() + 1,
+                "write one character between quotes, such as 'a' or '\\n'; text longer than a character is a string in double quotes"
+            )
+            BootstrapExpression("integer", "0", token.begin(), token.end(), [])
         } else if (
             this.at(BOOTSTRAP_TOKEN_INTEGER) || this.at(BOOTSTRAP_TOKEN_FLOAT) ||
             this.at(BOOTSTRAP_TOKEN_IDENTIFIER) ||

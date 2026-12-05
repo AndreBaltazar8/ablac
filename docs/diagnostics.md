@@ -73,6 +73,7 @@ only its parse errors.
 | `E_PARSE_INTEGER_RANGE` | an integer literal larger than 18446744073709551615, the largest `u64` (up to that it keeps its bits; above 9223372036854775807 it is the `int` with those bits, which `u64(...)` reads as written) ([language.md](language.md#lexical-structure)) |
 | `E_PARSE_INVALID_HEX` | a hexadecimal literal with no digit (`0x`, `0x_`) |
 | `E_PARSE_INVALID_OCTAL` | an octal literal with an `8` or `9`, or with no digit (`0o`) |
+| `E_PARSE_CHAR_EMPTY`, `E_PARSE_CHAR_LENGTH`, `E_PARSE_CHAR_NON_ASCII`, `E_PARSE_CHAR_UNTERMINATED` | a character literal (`'a'`) that is empty (`''`), holds more than one character, is not one ASCII byte (`'é'`, `'\u{e9}'`: use a string), or has no closing `'` on its line ([language.md](language.md#lexical-structure)) |
 | `E_PARSE_ASSIGNMENT_TARGET` | the left side of `=` can't be assigned (a `?.` chain is not a place) |
 | `E_PARSE_COMPOUND_ASSIGNMENT_TARGET` | the left side of `+=` etc. contains a call ([language.md](language.md#expressions-and-operators)) |
 | `E_PARSE_LOGICAL_ASSIGNMENT_TARGET` | the left side of `&&=` or `\|\|=` is neither a name nor a field |

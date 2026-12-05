@@ -13,6 +13,7 @@ the release. If you are coming from an older release than v0.2.81, read
 | A resource that an `if`, `when` or block gives to a borrowing parameter is dropped at the end of its statement | a `drop` that did not run now runs, once for each such temporary | [3](#3-a-resource-given-to-a-borrowing-parameter-by-a-branch-is-dropped) |
 | A chain of `??` and an else-if chain share one limit of 2500 links | `E_PARSE_NESTING` for code nobody writes by hand | [4](#4-the-limit-on-chains-of--and-else-if) |
 | Two `when` arms with one constant value are `when.duplicate`, also for named constants | `when.duplicate:integer:7` for a `when` whose second arm could never run | [5](#5-two-arms-of-a-when-with-one-constant-value) |
+| A single quote starts a character literal (`'a'`) | a `'` outside a string or comment was an error before; now it begins a literal, with its own errors | [6](#6-character-literals) |
 
 ## 1. The result of a function value in a region
 
@@ -229,3 +230,18 @@ fun classify(value: int): int = when (value) {
 
 fun main: int = classify(7)
 ```
+
+## 6. Character literals
+
+`'a'` is the byte value of one ASCII character, an integer constant: `text[i] == 'a'` instead of `text[i] == 97`. Nothing that built
+before changes meaning, because a `'` outside a string, a raw string or a comment was a parse error (`'a'` gave "expected an
+expression"); quotes inside strings and comments are text as before. A literal that is not one ASCII byte is refused, with the string to
+write instead:
+
+```abla error
+// error: use a string for non-ASCII text: "é"
+fun main: int = if ("é".size == 2 && 'é' == 233) 1 else 0
+```
+
+Do not use character literals in code that a v0.2.81 compiler must build (a library that supports the older release): its lexer reads
+`'a'` as an error. The compiler's own sources and the standard library keep numbers until a release with literals is the seed.

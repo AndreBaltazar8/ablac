@@ -69,6 +69,16 @@ for (const [root, cwd] of [["/work", "/work"], ["/", "/"], ["/work", "/"]]) {
 const fib = 'import "abla/io"\n\nfun fib(n: int): int = if (n < 2) n else fib(n - 1) + fib(n - 2)\n\nfun main: int {\n    println("fib = ${fib(20)}")\n    3\n}\n';
 const ran = await run(module, base, new Map([["main.ab", fib]]));
 check("run: output and exit status", ran.ok && ran.stdout === "fib = 6765\n" && ran.status === 3, JSON.stringify({ status: ran.status, stdout: ran.stdout }));
+const characters = await run(module, base, new Map([["main.ab",
+    'import "abla/io"\n\nfun main: int {\n    val text = "a=\'\\"\'"\n    println("${text[0] == \'a\'} ${text[2] == \'\\\'\'} ${\'"\'} ${\'}\'}")\n    \'\\n\'\n}\n',
+]]));
+check("run: character literals are integer constants, also inside an interpolation",
+    characters.ok && characters.stdout === "true true 34 125\n" && characters.status === 10,
+    JSON.stringify({ status: characters.status, stdout: characters.stdout, diagnostics: characters.diagnostics }));
+const nonAscii = await compile(module, base, new Map([["main.ab", "fun main: int = if (3 == '\u00e9') 1 else 0\n"]]));
+check("a non-ASCII character literal is refused with the string to write",
+    nonAscii.status === 1 && /E_PARSE_CHAR_NON_ASCII/.test(nonAscii.stderr) && nonAscii.stderr.includes('use a string for non-ASCII text: "\u00e9"'),
+    nonAscii.stderr.split("\n")[0]);
 const logged = await run(module, base, new Map([["main.ab",
     'import "abla/io"\nfun main: int { eprintln("exit=12"); eprintln("errors=0 from application"); eprintln("lowered: application message"); eprint("tail"); 7 }\n',
 ]]));
