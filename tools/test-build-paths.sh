@@ -42,6 +42,17 @@ refused() { # $1 = build file, $2 = log
 }
 refused tests/cases/build-paths/sub/escape.ab "$out/escape.log"
 [[ ! -e $project_root/../build-paths-escape ]] || fail "the escaping output was written"
+# The refusal is placed at the path: the argument of the `#` site that spells it, also when the standard library's build call
+# (wasmBuildModule) is the one refused; it had no place. A refused path is not also an invalid request (E_BUILD_PROGRAM_REQUEST).
+placed() { # $1 = log, $2 = file:line:column of the path argument
+    local near
+    near=$(grep -A3 '^error\[E_BUILD_PATH_OUTSIDE\]' "$1" || true)
+    grep -q -- "--> .*$2\$" <<<"$near" || fail "E_BUILD_PATH_OUTSIDE is not placed at $2" "$1"
+    ! grep -q 'E_BUILD_PROGRAM_REQUEST' "$1" || fail "a refused path is also called an invalid request" "$1"
+}
+placed "$out/escape.log" "sub/escape.ab:7:5"
+refused tests/cases/build-paths/sub/escape-wasm.ab "$out/escape-wasm.log"
+placed "$out/escape-wasm.log" "sub/escape-wasm.ab:7:5"
 call() { # $1 = entry, $2 = output: a build file's text
     printf 'import "abla/compiler"\nval built = #compilerBuildProgram("build-paths-generated", "%s", "%s", "host", "executable", true, false)\nfun main: int = if (built) 0 else 1\n' "$1" "$2"
 }

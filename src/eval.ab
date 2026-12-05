@@ -171,6 +171,9 @@ var bootstrapCompileRoundEdits: array<BootstrapDeclarationEdit> = []
 // ("" between sites): the origin an edit names, wherever in the compiler API
 // the request is made.
 var bootstrapCompileRoundSite: string = ""
+// The `#` site's expression while it is evaluated (begin -1 between sites), in the file ctNativeSiteFile names: the place of an
+// error that compile-time code reaches through the standard library (a build call's path refused, E_BUILD_PATH_OUTSIDE).
+var bootstrapCompileSiteCall: BootstrapExpression = BootstrapExpression("missing", "", -1, -1, [])
 
 /** The file of the subparser use being expanded ("" outside one): the directory its handler's paths are read
  *  against (#95). */
@@ -343,13 +346,25 @@ fun bootstrapContainBuildCallPath(var evaluator: BootstrapEvaluator, directory: 
     val root = bootstrapBuildCallRealPath(bootstrapBuildCallRoot(directory))
     if (resolved != root && !bootstrapPathUnder(root, resolved)) {
         bootstrapStageDriverDiagnostic(
-            "error[E_BUILD_PATH_OUTSIDE]: $subject path \"$path\" is $resolved, outside its source file's project $root (compile-time code reads and writes only inside its own project)\n"
+            "error[E_BUILD_PATH_OUTSIDE]: $subject path \"$path\" is $resolved, outside its source file's project $root (compile-time code reads and writes only inside its own project)\n${bootstrapCompileSitePathPlace(path)}"
         )
         evaluator.errors = evaluator.errors + 1
         return ""
     }
     val working = bootstrapBuildCallAbsolute(".")
     if (bootstrapPathUnder(working, resolved)) bootstrapPathBelow(working, resolved) else resolved
+}
+
+/** Where a refused path is, as a `source[eval]` line: the argument of the `#` site being evaluated that spells it (the path of
+ *  `#wasmBuildModule("m", "../x.ab", ...)`, refused in the standard library's build call), else the site itself; "" outside a
+ *  site (the refusal had no place at all). */
+fun bootstrapCompileSitePathPlace(path: string): string {
+    val call = bootstrapCompileSiteCall
+    if (ctNativeSiteFile == "" || call.begin < 0) return ""
+    for (argument in call.children) {
+        if (argument.kind == "string" && argument.text == path) return "source[eval]:$ctNativeSiteFile:${argument.begin}:${argument.end}\n"
+    }
+    "source[eval]:$ctNativeSiteFile:${call.begin}:${call.end}\n"
 }
 
 /** The entry and output of a build call, resolved against the build file and contained: [entry, output], a refused
@@ -13215,9 +13230,12 @@ fun bootstrapEvaluateCallCompiler(
             target.text.size <= 128 && artifact.kind == "string" &&
             artifact.text.size > 0 && artifact.text.size <= 64 &&
             fast.kind == "boolean" && cache.kind == "boolean"
+        // A path refused here has its own error (E_BUILD_PATH_OUTSIDE); the request is not also called invalid.
+        var refused = false
         if (valid) {
             val paths = bootstrapResolveBuildCallPaths(evaluator, entry.text, output.text)
-            valid = paths[0] != "" && paths[1] != "" && bootstrapStageCompileProgramRequest(
+            refused = paths[0] == "" || paths[1] == ""
+            valid = !refused && bootstrapStageCompileProgramRequest(
                 BootstrapCompileProgramRequest(
                     name.text, paths[0], paths[1], target.text,
                     artifact.text, fast.boolean, cache.boolean
@@ -13227,10 +13245,12 @@ fun bootstrapEvaluateCallCompiler(
         if (valid) {
             result = bootstrapEvalBoolean(true)
         } else {
-            bootstrapStageDriverDiagnostic(
-                "error[E_BUILD_PROGRAM_REQUEST]: compilerBuildProgram received an invalid or duplicate program node\n"
-            )
-            evaluator.errors = evaluator.errors + 1
+            if (!refused) {
+                bootstrapStageDriverDiagnostic(
+                    "error[E_BUILD_PROGRAM_REQUEST]: compilerBuildProgram received an invalid or duplicate program node\n"
+                )
+                evaluator.errors = evaluator.errors + 1
+            }
             result = bootstrapEvalBoolean(false)
         }
     }
