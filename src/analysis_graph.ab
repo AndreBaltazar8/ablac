@@ -34,6 +34,13 @@ var bootstrapAnalysisGraphActiveEntry = ""
 var bootstrapAnalysisGraphModules: BootstrapModuleState = bootstrapModuleState()
 // The side entry's modules while the main entry's are in (graphSwapSide).
 var bootstrapAnalysisGraphSideModules: BootstrapModuleState? = null
+// The typed program of the analysis that is running, held here (not in a local of the analysis, which would keep it to the end) so
+// that it can be let go once it is converted (bootstrapAnalysisConvertTyped): about a seventh of the live heap on the compiler's own source.
+var bootstrapAnalysisTypedProgram: BootstrapFrontendAnalysis? = null
+// The converted semantic result and the occurrence index of the analysis that is running, held here for the same reason: the occurrence
+// sets of the documents read them, and bootstrapAnalysisReleaseConverted lets them go before the answer is built.
+var bootstrapAnalysisConvertedSemantic: BootstrapSemanticResult? = null
+var bootstrapAnalysisConvertedIndex: BootstrapAnalysisOccurrenceIndex? = null
 
 /** What the service keeps between analyses, per byte of the project's source (the module parses, symbols and snapshots: 541 MB for the
  *  compiler's own 6.8 MB, measured as the bytes a collection marks at the start of an edit). A collection marks all of it, so the
@@ -489,6 +496,55 @@ fun bootstrapAnalysisGraphRowId(id: string, builtins: Map<string, string>): stri
         val known = builtins.get(id.slice(8, id.size))
         if (known != null) known else ""
     } else id
+}
+
+/** What the analysis reads of its typed program besides the program itself: whether there is one, whether it was clean (no
+ *  errors), and its declarations. */
+class BootstrapAnalysisTyped(val present: bool, val clean: bool, val declarations: array<BootstrapDeclaration>)
+
+/** Types the project and holds the program in bootstrapAnalysisTypedProgram until bootstrapAnalysisConvertTyped. */
+fun bootstrapAnalysisTypeProject(written: BootstrapParseResult, begins: array<int>, ends: array<int>, kinds: array<string>,
+    sources: array<string>): BootstrapAnalysisTyped {
+    val analysis = bootstrapFrontendTypeProject(written, begins, ends, kinds, sources)
+    bootstrapAnalysisTypedProgram = analysis
+    if (analysis == null) return BootstrapAnalysisTyped(false, false, [])
+    BootstrapAnalysisTyped(true, analysis.semantic.errors == 0 && analysis.semantic.extensionErrors == 0 && analysis.semantic.diagnostics == "",
+        analysis.parsed.declarations)
+}
+
+/** The editor's semantic result of the held typed program, which is then let go: nothing but the analysis's declarations is read from it. */
+fun bootstrapAnalysisConvertTyped(documents: array<BootstrapAnalysisGraphDocument>, names: Map<string, string>,
+    var lookup: BootstrapAnalysisGraphLookup, aliases: Map<string, string>, builtins: Map<string, string>): string? {
+    val held = bootstrapAnalysisTypedProgram
+    if (held == null) return null
+    val converted = bootstrapAnalysisGraphSemantic(held.semantic, documents, names, lookup, aliases, builtins)
+    bootstrapAnalysisTypedProgram = null
+    bootstrapAnalysisConvertedSemantic = converted
+    converted.diagnostics
+}
+
+/** The occurrence index of the held converted result (which bootstrapAnalysisConvertTyped made), held for the occurrence sets. */
+fun bootstrapAnalysisIndexConverted(declarations: array<BootstrapDeclaration>, builtins: Map<string, string>): void {
+    val converted = bootstrapAnalysisConvertedSemantic
+    if (converted == null) return
+    bootstrapAnalysisConvertedIndex = bootstrapAnalysisOccurrenceIndex(declarations, converted, builtins)
+    return
+}
+
+/** One document's occurrence set from the held converted result and index (read here, so that no local of the analysis keeps them). */
+fun bootstrapAnalysisOccurrenceSetConverted(source: string, sourceIdentity: string, parsed: BootstrapParseResult,
+    declarations: array<BootstrapDeclaration>, aliases: Map<string, string>, hostSource: string): BootstrapAnalysisOccurrenceSet? {
+    val converted = bootstrapAnalysisConvertedSemantic
+    val index = bootstrapAnalysisConvertedIndex
+    if (converted == null || index == null) return null
+    bootstrapAnalysisOccurrenceSet(source, sourceIdentity, parsed, declarations, converted, aliases, true, index, hostSource)
+}
+
+/** Lets the converted result and its index go (before the answer is built, and on a way out of the analysis that skips that). */
+fun bootstrapAnalysisReleaseConverted(): void {
+    bootstrapAnalysisConvertedSemantic = null
+    bootstrapAnalysisConvertedIndex = null
+    return
 }
 
 fun bootstrapAnalysisGraphSemantic(
@@ -1982,11 +2038,11 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         bootstrapAnalysisCollectTypedRequests(action, entry, begins, ends, kinds, sources)
     }
     bootstrapAnalysisSampleMemory("documents parsed")
-    val analyzed = bootstrapFrontendTypeProject(project.written, begins, ends, kinds, sources)
+    val analyzed = bootstrapAnalysisTypeProject(project.written, begins, ends, kinds, sources)
+    val typedDeclarations = analyzed.declarations
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     if (replay) {
-        this.graphReplayInputs = if (replayInputs != null && analyzed != null && analyzed.semantic.errors == 0 &&
-            analyzed.semantic.extensionErrors == 0 && analyzed.semantic.diagnostics == "") {
+        this.graphReplayInputs = if (replayInputs != null && analyzed.clean) {
             BootstrapAnalysisReplayInputs(replayInputs.syntax.copy(), bootstrapModuleCopyStrings(replayInputs.metadata),
                 replayInputs.syntaxImportUses, if (this.graphUnusedImports) bootstrapImportUses.keys() else [])
         } else null
@@ -2004,8 +2060,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     var unusedImports = ""
     var hierarchy: BootstrapAnalysisGraphHierarchy? = null
     var importSource: BootstrapAnalysisImportSource? = null
-    if (analyzed != null) {
-        for (declaration in analyzed.parsed.declarations) {
+    if (analyzed.present) {
+        for (declaration in typedDeclarations) {
             bootstrapAnalysisGraphDeclarationAliases(declaration, documents, aliases, lookup)
             bootstrapAnalysisGraphGeneratedFields(declaration, documents, lookup, aliases, generatedFields)
         }
@@ -2013,8 +2069,9 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             bootstrapAnalysisGraphDeclarationAliases(declaration, documents, aliases, lookup)
         }
         val names = bootstrapAnalysisGraphNames(documents, nameDocuments)
-        val semantic = bootstrapAnalysisGraphSemantic(analyzed.semantic, documents, names, lookup, aliases, builtinIds)
-        semanticDiagnostics = semantic.diagnostics
+        // The typed program is let go here: only its declarations (typedDeclarations) and the converted result are read from now on.
+        val converted = bootstrapAnalysisConvertTyped(documents, names, lookup, aliases, builtinIds) ?? return this.graphBudgetIncomplete()
+        semanticDiagnostics = converted
         // Only after a front end without errors: one that stopped early never recorded every use (orc_main.ab does the same).
         // The editor's analysis never runs compile code, so a `$json` subparser is unknown to it (subparser.unknown): that
         // error doesn't stop the uses being recorded, and the warning pass knows which imports such a module's subparsers keep.
@@ -2045,17 +2102,23 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         val supertypesOf: Map<string, array<string>> = Map()
         val subtypesOf: Map<string, array<string>> = Map()
         val extensionsOf: Map<string, array<string>> = Map()
-        val occurrenceIndex = bootstrapAnalysisOccurrenceIndex(analyzed.parsed.declarations,
-            semantic, builtinIds)
+        bootstrapAnalysisIndexConverted(typedDeclarations, builtinIds)
         bootstrapAnalysisSampleMemory("occurrence index")
         val stdlib = bootstrapPathUnderPrefix(bootstrapStandardLibraryRoot())
         val mappedProvider = bootstrapAnalysisMappedProvider(project.written.declarations, "${stdlib}abla/array/entry.ab")
         for (document in documents) {
-            if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+            if (bootstrapAnalysisBudgetExpired()) {
+                bootstrapAnalysisReleaseConverted()
+                return this.graphBudgetIncomplete()
+            }
             // Kept compact for the queries, and in the answer as the text it encodes to: not a node per occurrence.
-            val set = bootstrapAnalysisOccurrenceSet(document.document.text, document.document.path,
-                document.parsed, analyzed.parsed.declarations, semantic, aliases, true,
-                occurrenceIndex, document.hostSource)
+            val built = bootstrapAnalysisOccurrenceSetConverted(document.document.text, document.document.path,
+                document.parsed, typedDeclarations, aliases, document.hostSource)
+            if (built == null) {
+                bootstrapAnalysisReleaseConverted()
+                return this.graphBudgetIncomplete()
+            }
+            val set = built
             sets.set(bootstrapAnalysisGraphPath(document.document.uri), set)
             if (document.hostSource == "") bootstrapAnalysisGraphHierarchyAdd(supertypesOf, subtypesOf, extensionsOf,
                 document.document.text, document.parsed, set)
@@ -2076,7 +2139,9 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
                 document.exported, jsonNull(), diagnostics, imports
             ))
         }
-        bootstrapAnalysisGraphExtends(analyzed.parsed.declarations, aliases, supertypesOf, subtypesOf)
+        // The converted result and its index are not read again: let them go before the answer is built.
+        bootstrapAnalysisReleaseConverted()
+        bootstrapAnalysisGraphExtends(typedDeclarations, aliases, supertypesOf, subtypesOf)
         hierarchy = BootstrapAnalysisGraphHierarchy(supertypesOf, subtypesOf, extensionsOf)
     } else {
         for (document in documents) {
@@ -2097,7 +2162,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         }
     }
     val result = bootstrapAnalysisGraphSnapshotJson(
-        this.revision, values, this.graphModeName(), analyzed != null && pending.size == 0, pending, entry
+        this.revision, values, this.graphModeName(), analyzed.present && pending.size == 0, pending, entry
     )
     bootstrapAnalysisSampleMemory("answer built")
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
