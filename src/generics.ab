@@ -1049,6 +1049,54 @@ fun bootstrapGenericMethodsAsExtensions(parsed: BootstrapParseResult): Bootstrap
     )
 }
 
+/** Whether the node `expression` or one below it names (a call, a member call, an identifier, a qualified name) one of `names`, or asks the
+ *  compiler API for an instance by name (`instantiate`, `instantiations`). */
+fun bootstrapGenericNamesAny(expression: BootstrapExpression, names: BootstrapStringSet): bool {
+    val text = expression.text
+    if (text.size > 0) {
+        if (text == "instantiate" || text == "instantiations") return true
+        // Only a call can instantiate one (a local or a field called `first` is a read, not a call).
+        if (expression.kind == "call" || expression.kind == "member.call") {
+            if (names.contains(text)) return true
+            // `alias.name`: a name qualified by an import alias.
+            var dot = text.size
+            while (dot > 0 && text[dot - 1] != 46) dot = dot - 1
+            if (dot > 0 && names.contains(text.slice(dot, text.size))) return true
+        }
+    }
+    for (child in expression.children) if (bootstrapGenericNamesAny(child, names)) return true
+    false
+}
+
+/** Whether every generic of the program is a function (or extension) of the standard library that no other declaration names, so that
+ *  nothing can instantiate one: the pass is then only the work of checking and dropping them, and a program without them is what it
+ *  returns (a program's own generics are always checked, used or not). The standard library's are tested as such. */
+fun bootstrapGenericsAllUnreachable(parsed: BootstrapParseResult): bool {
+    val names = bootstrapStringSet()
+    for (declaration in parsed.declarations) {
+        for (method in declaration.methods) if (bootstrapGenericIsTemplate(method)) return false
+        if (!bootstrapGenericIsTemplate(declaration)) continue
+        if (declaration.kind != "fun" || !bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))) return false
+        // An operator or a protocol method is called by syntax (`a + b`, `for (x in y)`, a drop), not by its name.
+        for (protocol in ["plus", "minus", "times", "div", "rem", "equals", "compareTo", "hashCode", "toString", "iterator", "hasNext", "next", "get",
+            "set", "invoke", "drop", "close", "contains", "unaryMinus", "not", "getValue", "setValue", "provideDelegate", "init", "copy"]) if (declaration.name == protocol) return false
+        names.add(declaration.name)
+    }
+    if (names.keys.size == 0) return false
+    // (The compile-time actions are expressions of no declaration.)
+    for (action in parsed.actions) if (bootstrapGenericNamesAny(action, names)) return false
+    for (declaration in parsed.declarations) {
+        if (bootstrapGenericIsTemplate(declaration)) continue
+        if (bootstrapGenericNamesAny(declaration.expression, names)) return false
+        for (fallback in declaration.parameterDefaults) if (bootstrapGenericNamesAny(fallback, names)) return false
+        for (method in declaration.methods) {
+            if (bootstrapGenericNamesAny(method.expression, names)) return false
+            for (fallback in method.parameterDefaults) if (bootstrapGenericNamesAny(fallback, names)) return false
+        }
+    }
+    true
+}
+
 fun bootstrapInstantiateGenericsIn(parsed: BootstrapParseResult): BootstrapParseResult {
     var generic = false
     for (declaration in parsed.declarations) {
@@ -1056,6 +1104,15 @@ fun bootstrapInstantiateGenericsIn(parsed: BootstrapParseResult): BootstrapParse
         for (method in declaration.methods) if (bootstrapGenericIsTemplate(method)) generic = true
     }
     if (!generic) return parsed
+    if (bootstrapGenericsAllUnreachable(parsed)) {
+        val kept: array<BootstrapDeclaration> = []
+        for (declaration in parsed.declarations) if (!bootstrapGenericIsTemplate(declaration)) kept.append(declaration)
+        return BootstrapParseResult(
+            kept, parsed.actions, parsed.errors, parsed.extensionErrors,
+            parsed.compileInputPaths, parsed.compileInputContents, parsed.diagnostics, [],
+            parsed.stackDepthStoppedSources
+        )
+    }
 
     // Calls of generics that share a span, told apart (bootstrapGenericMarkCopies).
     var free = bootstrapStringSet()
