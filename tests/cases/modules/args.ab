@@ -1,0 +1,50 @@
+// abla/args: flags, options with values, toggles, positionals and the errors of a command line that is wrong.
+import "abla/args"
+import "abla/text"
+
+fun words(text: string): array<string> = if (text == "") [] else text.split(" ")
+
+fun main: int {
+    var score = 0
+    val cli = Cli("tool", "Does a thing.")
+    val out = cli.text("-o,--out", "FILE", "where to write")
+    val tag = cli.text("--tag", "NAME", "a tag", "none")
+    val chunk = cli.number("--chunk", "N", "prefill chunk size", 512)
+    val ctx = cli.number("--ctx", "N", "context length")
+    val quiet = cli.flag("-q,--quiet", "say less")
+    val fuse = cli.toggle("--fuse", "fuse kernels")
+    val files = cli.positionals("<model> [ids]", 1, 2)
+
+    // defaults before parse
+    if (out.value == "" && tag.value == "none" && chunk.value == 512 && ctx.value == 0 && !quiet.value && !fuse.value && !fuse.given) score = score + 1
+    // options in every spelling
+    val first = cli.parse(words("-o a.out --chunk 64 --ctx=-1 -q --no-fuse model.gguf ids.txt"))
+    if (first.ok && !first.helpRequested && out.value == "a.out" && out.given && chunk.value == 64 && ctx.value == -1 && quiet.value &&
+        fuse.given && !fuse.value && files.values.size == 2 && files.values[0] == "model.gguf" && files.values[1] == "ids.txt") score = score + 2
+    val third = cli.parse(words("--out=b --tag=x=y --fuse -- -q"))
+    if (third.ok && out.value == "b" && tag.value == "x=y" && fuse.value && fuse.given && files.values.size == 1 && files.values[0] == "-q") score = score + 4
+    // help
+    if (cli.parse(words("--help")).helpRequested && cli.parse(words("a -h")).helpRequested) score = score + 8
+    // errors: one line, starting with the program's name
+    val unknown = cli.parse(words("--chnk 3 m"))
+    val missing = cli.parse(words("m --ctx"))
+    val badNumber = cli.parse(words("m --chunk x"))
+    val tooMany = cli.parse(words("a b c"))
+    val none = cli.parse(words(""))
+    val noValue = cli.parse(words("m --quiet=1"))
+    if (unknown.message == "tool: unknown option --chnk (did you mean --chunk?)" && missing.message == "tool: --ctx needs a value (N)" &&
+        badNumber.message == "tool: --chunk needs a number, got \"x\"") score = score + 16
+    if (tooMany.message == "tool: unexpected argument \"c\"" && none.message == "tool: expected at least 1 argument (<model> [ids]), got 0" &&
+        noValue.message == "tool: --quiet takes no value" && !unknown.ok && !unknown.helpRequested) score = score + 32
+    // an option far from every name is not guessed
+    if (cli.parse(words("--zzzzzz m")).message == "tool: unknown option --zzzzzz (see --help)") score = score + 64
+    // the usage line and the help table
+    if (cli.usage() == "usage: tool [options] <model> [ids]" && cli.help().startsWith("usage: tool [options] <model> [ids]\n\nDoes a thing.\n\noptions:\n") &&
+        cli.help().contains("--chunk N") && cli.help().contains("prefill chunk size (default 512)\n") &&
+        cli.help().contains("--fuse, --no-fuse  fuse kernels\n") && cli.help().endsWith("-h, --help         show this help\n")) score = score + 128
+    // a name without its dash is reported by parse
+    val broken = Cli("odd", "")
+    broken.flag("verbose", "x")
+    if (broken.parse(words("")).message == "odd: the option name \"verbose\" must start with - (as in -o or --out)") score = score + 256
+    return if (score == 511) 42 else score % 256
+}

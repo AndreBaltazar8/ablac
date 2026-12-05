@@ -55,6 +55,7 @@ adjacent comments, not `@param` tags in a function's comment.
 | [256-bit integers](stdlib/uint256.md) | `abla/uint256`, `abla/int256` ([int256](stdlib/int256.md)) |
 | [128-bit integers](stdlib/uint128.md) | `abla/uint128`, `abla/int128` ([int128](stdlib/int128.md)) |
 | [UUIDs](stdlib/uuid.md) | `abla/uuid` |
+| [Command lines: flags, options, positionals, help](stdlib/args.md) | `abla/args` |
 | [Regular expressions](stdlib/regex.md) | `abla/regex` |
 | [Hashing, encryption and encoding](stdlib/security-and-dates.md) | `abla/crypto` |
 | [Dates: calendar fields, ISO 8601 and HTTP dates, days between dates](stdlib/security-and-dates.md#dates-abladate) | `abla/date` |
@@ -103,6 +104,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/process/supervisor` | hosted child-process launch, isolated logs, polling, process-tree termination, monotonic timing, and processor discovery |
 | `abla/process/metrics` | the process's CPU time, resident/virtual memory, open descriptors and their limit, start time and tracked heap bytes |
 | `abla/random` | bounded cryptographic entropy (`getrandom`) |
+| `abla/args` | flags, options with values, toggles and positionals read from the arguments, with usage and help text made from them |
 | `abla/uuid` | random UUIDv4, time-ordered UUIDv7, bytes and strict text parsing |
 | `abla/regex` | linear-time regular expressions: find, findAll, replace, groups |
 | `abla/random/hosted` | the same function under its hosted name, `hostedSecureRandomBytes` |

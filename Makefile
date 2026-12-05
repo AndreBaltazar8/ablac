@@ -435,6 +435,7 @@ test-serial: ablac
 	tools/test-exhaustive-when.sh $(COMPILER)
 	tools/test-character-literals.sh $(COMPILER)
 	tools/test-enums.sh $(COMPILER)
+	tools/test-args.sh $(COMPILER)
 	tools/test-sealed-when.sh $(COMPILER)
 	tools/test-loop-control.sh $(COMPILER)
 	tools/test-labeled-loops.sh $(COMPILER)

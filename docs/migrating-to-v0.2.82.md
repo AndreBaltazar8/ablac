@@ -19,6 +19,7 @@ the release. If you are coming from an older release than v0.2.81, read
 | A function body that ends in a local has no value | `fun main { val y = 2 }` exited with 2, the local's value; it exits with 0 | [10](#10-a-body-that-ends-in-a-local-has-no-value) |
 | A top-level function with no body is an error at its declaration | `E_PARSE_MISSING_BODY` for `fun f(): int` and nothing after it; it failed in IR emission with no place, or was dropped unused | [11](#11-a-function-with-no-body) |
 | `enum` declares an enum at the start of a declaration | an identifier named `enum` still works; `enum Name { ... }` was a parse error before | [9](#9-enums) |
+| `abla/args` is a new module | nothing changes for a program that does not import it; a program's own `Cli`, `CliFlag`, ... only clash if it imports `abla/args` | [12](#12-ablaargs) |
 
 ## 1. The result of a function value in a region
 
@@ -337,3 +338,10 @@ fun trigger(): int
 
 fun main: int = 0
 ```
+
+## 12. abla/args
+
+`import "abla/args"` reads a tool's flags, options and positionals and makes its usage and help text ([stdlib/args.md](stdlib/args.md)). It is a new module: no
+program that builds today imports it, so nothing changes meaning. A tool that parses `processArgument(i)` by hand keeps working; the differences when it moves over
+are the ones the hand-written loops usually get wrong: a value that is not a number is an error (it was often the default), a missing value or an unknown option is an error
+(it was often a positional), and `--name=value` and `--help` are understood.

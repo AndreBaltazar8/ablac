@@ -1,0 +1,319 @@
+// abla/args: the command line of a tool as flags, options and positionals, with the usage and help text made from them.
+//
+//     import "abla/args"
+//
+//     val cli = Cli("tool", "What the tool does.")
+//     val out = cli.text("-o,--out", "FILE", "where to write")
+//     val chunk = cli.number("--chunk", "N", "prefill chunk size", 512)
+//     val verbose = cli.flag("-v,--verbose", "say more")
+//     val files = cli.positionals("<input>...", 1, 8)
+//     val parsed = cli.parse(args)
+//     if (parsed.helpRequested) { println(cli.help()); return 0 }
+//     if (!parsed.ok) { println(parsed.message); println(cli.usage()); return 2 }
+//     // out.value, chunk.value, verbose.value, files.values
+//
+// A name is written as it is typed on the command line, `-o` or `--out`; several, `-o,--out`. An option takes the next word or
+// `--name=value` (a value may start with `-`: `--ctx -1`); `--` ends the options, and a lone `-` is a positional. `-h` and `--help`
+// are the parser's (`helpRequested`) unless the program names them itself. Nothing here prints or exits: the program decides.
+// A handle holds its default until `parse`, then the value read. A name that does not start with `-` is reported by `parse`.
+import "abla/text"
+import "abla/integer"
+
+/** A switch with no value, `--verbose`: `value` is true when the command line named it. */
+class CliFlag(val names: array<string>, val help: string, var value: bool = false)
+
+/** A switch with a negated form, `--fuse` and `--no-fuse`: `given` says the command line named one of them, `value` which one (false until then). */
+class CliToggle(val names: array<string>, val help: string, var value: bool = false, var given: bool = false)
+
+/** An option with a text value, `-o FILE` or `--out=FILE`: `value` is `fallback` until the command line gives one, and `given` says it did. */
+class CliText(
+    val names: array<string>,
+    val valueName: string,
+    val help: string,
+    val fallback: string,
+    var value: string,
+    var given: bool = false
+)
+
+/** An option with a whole-number value, `--chunk 512` or `--chunk=512`: `value` is `fallback` until the command line gives one. A value that is no number is an error. */
+class CliNumber(
+    val names: array<string>,
+    val valueName: string,
+    val help: string,
+    val fallback: int,
+    var value: int,
+    var given: bool = false
+)
+
+/** The words that are no option: `usage` names them in the usage line, `min` and `max` bound how many there are, `values` holds them after `parse`. */
+class CliPositionals(val usage: string, val min: int, val max: int, var values: array<string> = [])
+
+/** What `parse` found: `ok` is false with `message` (one line, starting with the program's name) for a command line that is wrong; `helpRequested` is true for `-h` or `--help`. */
+class CliParsed(val ok: bool, val helpRequested: bool, val message: string)
+
+private fun argsNames(written: string): array<string> {
+    val names: array<string> = []
+    for (part in written.split(",")) {
+        var name = part
+        while (name.size > 0 && name[0] == 32) name = name.slice(1, name.size)
+        while (name.size > 0 && name[name.size - 1] == 32) name = name.slice(0, name.size - 1)
+        names.append(name)
+    }
+    return names
+}
+
+private fun argsHas(names: array<string>, name: string): bool {
+    for (candidate in names) {
+        if (candidate == name) return true
+    }
+    return false
+}
+
+// The negated spelling of a toggle's names: `--fuse` is also `--no-fuse`.
+private fun argsNegated(names: array<string>): array<string> {
+    val out: array<string> = []
+    for (name in names) {
+        if (name.startsWith("--")) out.append("--no-" + name.slice(2, name.size))
+    }
+    return out
+}
+
+private fun argsDistance(a: string, b: string): int {
+    var previous: array<int> = []
+    for (j in 0 until b.size + 1) previous.append(j)
+    for (i in 0 until a.size) {
+        val current: array<int> = [i + 1]
+        for (j in 0 until b.size) {
+            val cost = if (a[i] == b[j]) 0 else 1
+            var best = previous[j] + cost
+            if (previous[j + 1] + 1 < best) best = previous[j + 1] + 1
+            if (current[j] + 1 < best) best = current[j] + 1
+            current.append(best)
+        }
+        previous = current
+    }
+    return previous[b.size]
+}
+
+private fun argsPad(text: string, width: int): string {
+    var out = text
+    while (out.size < width) out = out + " "
+    return out
+}
+
+/** The command line of one tool: declare its flags, options and positionals, then `parse` the arguments (see the top of abla/args). */
+class Cli(
+    val program: string,
+    val summary: string,
+    val flags: array<CliFlag> = [],
+    val toggles: array<CliToggle> = [],
+    val texts: array<CliText> = [],
+    val numbers: array<CliNumber> = [],
+    var words: CliPositionals = CliPositionals("", 0, 0),
+    var problem: string = "",
+    // The rows of the help table, in the order the options were declared.
+    val lefts: array<string> = [],
+    val rights: array<string> = []
+) {
+    /** Records a problem for `parse` to report when a name does not start with `-`. */
+    fun check(names: array<string>): void {
+        for (name in names) {
+            if (name.size < 2 || name[0] != 45) this.problem = "the option name \"$name\" must start with - (as in -o or --out)"
+        }
+        return
+    }
+
+    /** A switch with no value. */
+    fun flag(names: string, help: string): CliFlag {
+        val list = argsNames(names)
+        this.check(list)
+        val handle = CliFlag(list, help)
+        this.lefts.append(list.join(", "))
+        this.rights.append(help)
+        this.flags.append(handle)
+        return handle
+    }
+
+    /** A switch that also has the negated form `--no-name` (for each `--name`). */
+    fun toggle(names: string, help: string): CliToggle {
+        val list = argsNames(names)
+        this.check(list)
+        val handle = CliToggle(list, help)
+        val negated = argsNegated(list)
+        this.lefts.append(if (negated.size > 0) list.join(", ") + ", " + negated.join(", ") else list.join(", "))
+        this.rights.append(help)
+        this.toggles.append(handle)
+        return handle
+    }
+
+    /** An option with a text value, named `valueName` in the help. */
+    fun text(names: string, valueName: string, help: string, fallback: string = ""): CliText {
+        val list = argsNames(names)
+        this.check(list)
+        val handle = CliText(list, valueName, help, fallback, fallback)
+        this.lefts.append(list.join(", ") + " " + valueName)
+        this.rights.append(if (fallback == "") help else "$help (default \"$fallback\")")
+        this.texts.append(handle)
+        return handle
+    }
+
+    /** An option with a whole-number value, named `valueName` in the help. */
+    fun number(names: string, valueName: string, help: string, fallback: int = 0): CliNumber {
+        val list = argsNames(names)
+        this.check(list)
+        val handle = CliNumber(list, valueName, help, fallback, fallback)
+        this.lefts.append(list.join(", ") + " " + valueName)
+        this.rights.append("$help (default $fallback)")
+        this.numbers.append(handle)
+        return handle
+    }
+
+    /** The arguments that are no option: between `min` and `max` of them, described by `usage` (`<model> <ids>`). */
+    fun positionals(usage: string, min: int, max: int): CliPositionals {
+        val handle = CliPositionals(usage, min, max)
+        this.words = handle
+        return handle
+    }
+
+    /** Every name the command line may use (the negated toggles and `-h`, `--help` too): what an unknown option is compared with. */
+    fun knownNames(): array<string> {
+        val out: array<string> = ["-h", "--help"]
+        for (flag in this.flags) for (name in flag.names) out.append(name)
+        for (toggle in this.toggles) {
+            for (name in toggle.names) out.append(name)
+            for (name in argsNegated(toggle.names)) out.append(name)
+        }
+        for (text in this.texts) for (name in text.names) out.append(name)
+        for (number in this.numbers) for (name in number.names) out.append(name)
+        return out
+    }
+
+    /** The failed result with `message`, starting with the program's name. */
+    fun failed(message: string): CliParsed = CliParsed(false, false, "${this.program}: $message")
+
+    /** The failed result for an option nobody declared, naming the closest declared one (within two edits) when there is one. */
+    fun unknown(name: string): CliParsed {
+        var best = ""
+        var bestDistance = 3
+        if (name.size > 3) {
+            for (candidate in this.knownNames()) {
+                val distance = argsDistance(name, candidate)
+                if (distance < bestDistance) {
+                    best = candidate
+                    bestDistance = distance
+                }
+            }
+        }
+        if (best == "") return this.failed("unknown option $name (see --help)")
+        return this.failed("unknown option $name (did you mean $best?)")
+    }
+
+    /** Read `args` (the command line without the program's name). Nothing is printed. */
+    fun parse(args: array<string>): CliParsed {
+        if (this.problem != "") return this.failed(this.problem)
+        val positional: array<string> = []
+        var onlyPositional = false
+        var index = 0
+        while (index < args.size) {
+            val arg = args[index]
+            index = index + 1
+            if (onlyPositional || !arg.startsWith("-") || arg == "-") {
+                positional.append(arg)
+            } else if (arg == "--") {
+                onlyPositional = true
+            } else {
+                var name = arg
+                var attached: string? = null
+                if (arg.startsWith("--")) {
+                    val equals = arg.indexOf("=")
+                    if (equals >= 0) {
+                        name = arg.slice(0, equals)
+                        attached = arg.slice(equals + 1, arg.size)
+                    }
+                }
+                var matched = false
+                for (flag in this.flags) {
+                    if (!matched && argsHas(flag.names, name)) {
+                        matched = true
+                        if (attached != null) return this.failed("$name takes no value")
+                        flag.value = true
+                    }
+                }
+                for (toggle in this.toggles) {
+                    if (!matched && (argsHas(toggle.names, name) || argsHas(argsNegated(toggle.names), name))) {
+                        matched = true
+                        if (attached != null) return this.failed("$name takes no value")
+                        toggle.value = argsHas(toggle.names, name)
+                        toggle.given = true
+                    }
+                }
+                for (text in this.texts) {
+                    if (!matched && argsHas(text.names, name)) {
+                        matched = true
+                        var raw = attached
+                        if (raw == null && index < args.size) {
+                            raw = args[index]
+                            index = index + 1
+                        }
+                        text.value = raw ?? return this.failed("$name needs a value (${text.valueName})")
+                        text.given = true
+                    }
+                }
+                for (number in this.numbers) {
+                    if (!matched && argsHas(number.names, name)) {
+                        matched = true
+                        var raw = attached
+                        if (raw == null && index < args.size) {
+                            raw = args[index]
+                            index = index + 1
+                        }
+                        val written = raw ?? return this.failed("$name needs a value (${number.valueName})")
+                        number.value = written.parseInt() ?? return this.failed("$name needs a number, got \"$written\"")
+                        number.given = true
+                    }
+                }
+                if (!matched && (name == "-h" || name == "--help")) return CliParsed(true, true, "")
+                if (!matched) return this.unknown(name)
+            }
+        }
+        val words = this.words
+        if (positional.size < words.min || positional.size > words.max) {
+            if (positional.size > words.max && words.max == 0) return this.failed("unexpected argument \"${positional[0]}\"")
+            if (positional.size > words.max) return this.failed("unexpected argument \"${positional[words.max]}\"")
+            val wanted = if (words.min == words.max) "${words.min}" else "at least ${words.min}"
+            val noun = if (words.min == 1) "argument" else "arguments"
+            return this.failed("expected $wanted $noun (${words.usage}), got ${positional.size}")
+        }
+        this.words.values = positional
+        return CliParsed(true, false, "")
+    }
+
+    /** The usage line: `usage: program [options] <positionals>`. */
+    fun usage(): string {
+        var line = "usage: ${this.program}"
+        if (this.flags.size + this.toggles.size + this.texts.size + this.numbers.size > 0) line = line + " [options]"
+        if (this.words.usage != "") line = line + " " + this.words.usage
+        return line
+    }
+
+    /** The usage line, the summary and a table of every option with its value name, help and default. */
+    fun help(): string {
+        val lefts: array<string> = []
+        val rights: array<string> = []
+        for (row in 0 until this.lefts.size) {
+            lefts.append(this.lefts[row])
+            rights.append(this.rights[row])
+        }
+        lefts.append("-h, --help")
+        rights.append("show this help")
+        var width = 0
+        for (left in lefts) {
+            if (left.size > width) width = left.size
+        }
+        var out = this.usage() + "\n"
+        if (this.summary != "") out = out + "\n" + this.summary + "\n"
+        out = out + "\noptions:\n"
+        for (row in 0 until lefts.size) out = out + "  " + argsPad(lefts[row], width) + "  " + rights[row] + "\n"
+        return out
+    }
+}
