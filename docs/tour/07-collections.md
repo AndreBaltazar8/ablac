@@ -10,7 +10,8 @@ returns `void`. Use `?? 0` when zero is the right fallback.
 The example uses integer values so iteration and map storage copy those values.
 Resources and borrowed views have additional ownership rules; do not assume
 that copying an integer and transferring a resource are the same operation.
-If an array can be empty, use the [checked first-element idiom](../stdlib/arrays.md#read-the-first-element-when-present).
+If an array can be empty, `first()` and `last()` give `null` instead of an element, and `isEmpty()` asks the question
+([reading the ends](../stdlib/arrays.md#read-the-ends-when-present)).
 
 Use `for (n in numbers)` to read the values directly. When you also need the
 position, iterate over `0 until numbers.size` and bind `numbers[i]` inside
