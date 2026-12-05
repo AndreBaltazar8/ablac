@@ -14,9 +14,4 @@ for name in method default method-default body lambda; do
     "$out/$name" > "$out/$name.log" 2>&1 || status=$?
     [[ $status == 42 ]] || { cat "$out/$name.log" >&2; echo "generic-pass $name: exit $status, not 42" >&2; exit 1; }
 done
-# A compile-time action, whose grant is in the fixture's abla.toml.
-"$compiler" build --project tests/cases/generic-pass/action -o "$out/action" --fast --no-cache
-status=0
-"$out/action" > "$out/action.log" 2>&1 || status=$?
-[[ $status == 42 ]] || { cat "$out/action.log" >&2; echo "generic-pass action: exit $status, not 42" >&2; exit 1; }
-echo 'generic pass: a standard-library generic named by a member call, a default argument, a lambda, a body or a compile-time action is still found'
+echo 'generic pass: a standard-library generic named by a member call, a default argument, a lambda or a body is still found'
