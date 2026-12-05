@@ -8,7 +8,7 @@ cd "$root"
 if [[ $compiler != /* ]]; then compiler=$root/$compiler; fi
 out=build/action-pipeline-test
 mkdir -p "$out"
-for name in generic overload extension imported; do
+for name in generic overload extension imported name-clash; do
     "$compiler" build "tests/cases/action-pipeline/$name.ab" -o "$out/$name" --fast --no-cache
     status=0
     "$out/$name" > "$out/$name.log" 2>&1 || status=$?
