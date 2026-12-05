@@ -64,6 +64,6 @@ set +e
 "$project_root/tools/run-limited.sh" "$output_directory/step-zero" > "$output_directory/step-zero.run" 2>&1
 status=$?
 set -e
-[[ $status -eq 101 ]] && grep -Fq 'division by zero' "$output_directory/step-zero.run" ||
+[[ $status -eq 101 ]] && grep -Fq 'panic: a step is a whole number of 1 or more, got 0' "$output_directory/step-zero.run" ||
     { echo "for index: a zero step exited $status and said:" >&2; cat "$output_directory/step-zero.run" >&2; exit 1; }
 echo "for index: ${#fixtures[@]} refused forms rejected"

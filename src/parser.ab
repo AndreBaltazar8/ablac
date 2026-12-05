@@ -280,10 +280,22 @@ fun bootstrapLoopLiteral(expression: BootstrapExpression): BootstrapLoopLiteral 
     BootstrapLoopLiteral(true, if (negative) 0 - value else value)
 }
 
-/** `for (x in 9 downTo 0 step 3) body`, `for (x in 0 until n step 2) body` (and with `i, x`) as plain code: the ends and the step are read
- *  once into locals, and the loop counts `k` over `0 until count`, the number of elements, with `val x = from ± k * step` first in the body
- *  (and `val i = k`). A step below 1 stops the program with a division by zero (a literal one is refused when parsed). With every number a literal the count is a
- *  literal too, so `@unroll` still sees a constant trip count. Like an indexed loop it is a block ("for.indexed") with the `for` last. */
+fun bootstrapLoopCall(name: string, argument: BootstrapExpression, at: int, atEnd: int): BootstrapExpression =
+    BootstrapExpression("call", name, at, atEnd, [argument])
+
+fun bootstrapLoopIf(test: BootstrapExpression, present: BootstrapExpression, absent: BootstrapExpression, at: int, atEnd: int): BootstrapExpression =
+    BootstrapExpression("if", "", at, atEnd, [test, present, absent])
+
+fun bootstrapLoopTyped(name: string, value: BootstrapExpression, type: string, at: int, atEnd: int): BootstrapExpression =
+    BootstrapExpression("local.val", name, at, atEnd, [value, BootstrapExpression("type", type, at, at, [])])
+
+/** `for (x in 9 downTo 0 step 3) body`, `for (x in 0 until n step 2) body` (and with `i, x`) as plain code. The ends and the step are read
+ *  once into `int` locals (a narrower integer widens; a step is stopped at below 1 by `__ablaRangeStep`). The number of elements is worked
+ *  out in `u64`, so no end or step makes it wrap: `(hi - lo) / step + 1` for `..` and `downTo`, `(hi - lo - 1) / step + 1` for `until`, 0 when
+ *  the range is empty. An ascending loop (and any loop with literal numbers, whose count is a literal, so `@unroll` has a constant trip
+ *  count) is the `for` over `0 until count` with `val x = from ± k * step` first in the body (and `val i = k`). A descending loop with
+ *  numbers that are not literals counts a `while (left > 0)` down instead, which the optimiser vectorises as it does a hand-written one.
+ *  Like an indexed loop it is a block ("for.indexed") with the loop last. */
 fun bootstrapSteppedLoop(
     start: BootstrapToken, depth: int, indexed: bool, indexToken: BootstrapToken, indexName: string, nameToken: BootstrapToken,
     elementName: string, source: BootstrapExpression, down: bool, downEnd: BootstrapExpression, stepped: BootstrapExpression,
@@ -299,51 +311,95 @@ fun bootstrapSteppedLoop(
     val toName = "abla to $depth"
     val stepName = "abla step $depth"
     val counter = "abla k $depth"
-    val statements: array<BootstrapExpression> = [
-        bootstrapLoopLocal(fromName, from, at, atEnd),
-        bootstrapLoopLocal(toName, to, at, atEnd)
-    ]
-    val distance = if (down) bootstrapLoopOperation("-", bootstrapLoopName(fromName, at, atEnd), bootstrapLoopName(toName, at, atEnd), at, atEnd)
-        else bootstrapLoopOperation("-", bootstrapLoopName(toName, at, atEnd), bootstrapLoopName(fromName, at, atEnd), at, atEnd)
-    var count = distance
+    val totalName = "abla total $depth"
+    val leftName = "abla left $depth"
     val width = bootstrapLoopLiteral(stepped)
-    if (hasStep) {
-        statements.append(bootstrapLoopLocal(stepName, stepped, at, atEnd))
-        // (A step below 1 is the divisor 0 below, which stops the program as any division by zero does: a call of `panic` would need the
-        // program to have imported it.)
-        val divisor = if (width.valid) bootstrapLoopName(stepName, at, atEnd) else BootstrapExpression("if", "", at, atEnd, [
-            bootstrapLoopOperation("<", bootstrapLoopName(stepName, at, atEnd), bootstrapLoopNumber("1", at, atEnd), at, atEnd),
-            bootstrapLoopNumber("0", at, atEnd),
-            bootstrapLoopName(stepName, at, atEnd)
-        ])
-        val bump = if (closed) bootstrapLoopName(stepName, at, atEnd)
-            else bootstrapLoopOperation("-", bootstrapLoopName(stepName, at, atEnd), bootstrapLoopNumber("1", at, atEnd), at, atEnd)
-        count = bootstrapLoopOperation("/", bootstrapLoopOperation("+", distance, bump, at, atEnd), divisor, at, atEnd)
-    } else if (closed) {
-        count = bootstrapLoopOperation("+", distance, bootstrapLoopNumber("1", at, atEnd), at, atEnd)
-    }
     val low = bootstrapLoopLiteral(from)
     val high = bootstrapLoopLiteral(to)
-    if (low.valid && high.valid && (!hasStep || width.valid)) {
+    val literal = low.valid && high.valid && (!hasStep || width.valid)
+    val statements: array<BootstrapExpression> = [
+        bootstrapLoopTyped(fromName, from, "int", at, atEnd),
+        bootstrapLoopTyped(toName, to, "int", at, atEnd)
+    ]
+    if (hasStep) {
+        // (A literal step of 1 or more was checked when parsed; any other is checked here, as the program runs.)
+        // (Read as an int first: the check is a member of int.)
+        val written = "abla written $depth"
+        if (width.valid) statements.append(bootstrapLoopTyped(stepName, stepped, "int", at, atEnd))
+        else {
+            statements.append(bootstrapLoopTyped(written, stepped, "int", at, atEnd))
+            statements.append(bootstrapLoopTyped(stepName, BootstrapExpression("member.call", "__ablaRangeStep", at, atEnd,
+                [bootstrapLoopName(written, at, atEnd)]), "int", at, atEnd))
+        }
+    }
+    val fromRead = bootstrapLoopName(fromName, at, atEnd)
+    val toRead = bootstrapLoopName(toName, at, atEnd)
+    val stepRead = bootstrapLoopName(stepName, at, atEnd)
+    // The number of elements.
+    var count = bootstrapLoopNumber("0", at, atEnd)
+    if (literal) {
         val span = if (down) low.value - high.value else high.value - low.value
         val by = if (hasStep) width.value else 1
         var elements = 0
         if (by >= 1) elements = if (closed) (if (span < 0) 0 else span / by + 1) else (if (span <= 0) 0 else (span + by - 1) / by)
         count = bootstrapLoopNumber("$elements", at, atEnd)
+    } else {
+        val lowEnd = if (down) toRead else fromRead
+        val highEnd = if (down) fromRead else toRead
+        val one = bootstrapLoopCall("u64", bootstrapLoopNumber("1", at, atEnd), at, atEnd)
+        val span = bootstrapLoopOperation("-", bootstrapLoopCall("u64", highEnd, at, atEnd), bootstrapLoopCall("u64", lowEnd, at, atEnd), at, atEnd)
+        val divisor = bootstrapLoopCall("u64", stepRead, at, atEnd)
+        var elements = bootstrapLoopOperation("+", span, one, at, atEnd)
+        if (hasStep && closed) elements = bootstrapLoopOperation("+", bootstrapLoopOperation("/", span, divisor, at, atEnd), one, at, atEnd)
+        if (hasStep && !closed) elements = bootstrapLoopOperation("+", bootstrapLoopOperation("/",
+            bootstrapLoopOperation("-", span, one, at, atEnd), divisor, at, atEnd), one, at, atEnd)
+        val empty = bootstrapLoopOperation(if (closed) "<" else "<=", highEnd, lowEnd, at, atEnd)
+        count = bootstrapLoopIf(empty, bootstrapLoopNumber("0", at, atEnd), bootstrapLoopCall("int", elements, at, atEnd), at, atEnd)
     }
+    val whileLoop = down && !literal
     val position = bootstrapLoopName(counter, at, atEnd)
-    val offset = if (hasStep) bootstrapLoopOperation("*", position, bootstrapLoopName(stepName, at, atEnd), at, atEnd) else position
-    val element = bootstrapLoopOperation(if (down) "-" else "+", bootstrapLoopName(fromName, at, atEnd), offset, at, atEnd)
-    val prefix: array<BootstrapExpression> = [bootstrapLoopLocal(elementName, element, nameToken.begin(), nameToken.end())]
+    val offset = if (hasStep) bootstrapLoopOperation("*", position, stepRead, at, atEnd) else position
+    val element = bootstrapLoopOperation(if (down) "-" else "+", fromRead, offset, at, atEnd)
+    val prefix: array<BootstrapExpression> = []
+    if (whileLoop) {
+        val total = bootstrapLoopName(totalName, at, atEnd)
+        val left = bootstrapLoopName(leftName, at, atEnd)
+        statements.append(bootstrapLoopTyped(totalName, count, "int", at, atEnd))
+        statements.append(BootstrapExpression("local.var", leftName, at, atEnd, [total, BootstrapExpression("type", "inferred", at, at, [])]))
+        prefix.append(BootstrapExpression("assign", leftName, at, atEnd, [
+            bootstrapLoopOperation("-", left, bootstrapLoopNumber("1", at, atEnd), at, atEnd)
+        ]))
+        prefix.append(bootstrapLoopLocal(counter, bootstrapLoopOperation("-", bootstrapLoopOperation("-", total, bootstrapLoopNumber("1", at, atEnd), at, atEnd),
+            left, at, atEnd), at, atEnd))
+    }
+    prefix.append(bootstrapLoopLocal(elementName, element, nameToken.begin(), nameToken.end()))
     if (indexed) prefix.append(bootstrapLoopLocal(indexName, bootstrapLoopName(counter, at, atEnd), indexToken.begin(), indexToken.end()))
     if (body.kind == "block") {
         for (statement in body.children) prefix.append(statement)
     } else prefix.append(body)
-    statements.append(BootstrapExpression("for", counter, at, body.end, [
-        BootstrapExpression("range.until", "until", at, atEnd, [bootstrapLoopNumber("0", at, atEnd), count]),
-        BootstrapExpression("block", if (body.kind == "block") body.text else "", body.begin, body.end, prefix)
-    ]))
+    val loopBody = BootstrapExpression("block", if (body.kind == "block") body.text else "", body.begin, body.end, prefix)
+    if (whileLoop) {
+        statements.append(BootstrapExpression("while", "", at, body.end, [
+            bootstrapLoopOperation(">", bootstrapLoopName(leftName, at, atEnd), bootstrapLoopNumber("0", at, atEnd), at, atEnd), loopBody
+        ]))
+    } else {
+        statements.append(BootstrapExpression("for", counter, at, body.end, [
+            BootstrapExpression("range.until", "until", at, atEnd, [bootstrapLoopNumber("0", at, atEnd), count]), loopBody
+        ]))
+    }
     BootstrapExpression("block", "for.indexed", at, body.end, statements)
+}
+
+/** A generated loop (a block "for.indexed") with its label: a `for` keeps "variable@label" in its text, a `while` the label alone. */
+fun bootstrapIndexedLoopLabeled(loop: BootstrapExpression, label: string, begin: int): BootstrapExpression {
+    val inner = loop.children[loop.children.size - 1]
+    bootstrapIndexedLoopText(loop, if (inner.kind == "for") "${inner.text}@$label" else label, begin)
+}
+
+/** A generated loop with an `@unroll` hint after its text. */
+fun bootstrapIndexedLoopHinted(loop: BootstrapExpression, hint: string, begin: int): BootstrapExpression {
+    val inner = loop.children[loop.children.size - 1]
+    bootstrapIndexedLoopText(loop, "${inner.text}$hint", begin)
 }
 
 /** An indexed loop (bootstrapIndexedLoop) with the text of its `for` replaced (a label or an `@unroll` hint), beginning at `begin`. */
@@ -1923,7 +1979,7 @@ class BootstrapParser(
             if (this.at(BOOTSTRAP_TOKEN_WHILE)) this.parseWhile()
             else if (this.at(BOOTSTRAP_TOKEN_DO)) this.parseDoWhile()
             else this.parseFor()
-        if (loop.kind == "block") return bootstrapIndexedLoopText(loop, "${loop.children[loop.children.size - 1].text}@$label", name.begin())
+        if (loop.kind == "block") return bootstrapIndexedLoopLabeled(loop, label, name.begin())
         val text = if (loop.kind == "for") "${loop.text}@$label" else label
         BootstrapExpression(loop.kind, text, name.begin(), loop.end, loop.children)
     }
@@ -1975,7 +2031,7 @@ class BootstrapParser(
                 this.fail("UNROLL_TARGET", "@unroll must precede a loop: `while`, `do … while` or `for`")
                 return this.parseExpression()
             }
-        if (loop.kind == "block") return bootstrapIndexedLoopText(loop, "${loop.children[loop.children.size - 1].text}$hint", start.begin())
+        if (loop.kind == "block") return bootstrapIndexedLoopHinted(loop, hint, start.begin())
         BootstrapExpression(loop.kind, "${loop.text}$hint", start.begin(), loop.end, loop.children)
     }
 
