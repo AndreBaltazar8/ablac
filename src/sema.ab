@@ -7066,6 +7066,14 @@ fun bootstrapRegionLocalParameters(body: BootstrapExpression, parameters: array<
     bootstrapRegionCollectLocalValues(body, parameters, names, values)
     val held: Map<string, array<int>> = Map()
     if (names.size == 0) return held
+    // What a local function value is called with is what its parameters hold (`val f = { x -> x.push(w) }; f(s)`).
+    var lambda = 0
+    var anyLambda = false
+    while (lambda < names.size) {
+        if (values[lambda].kind == "lambda" || values[lambda].kind == "lambda.move") anyLambda = true
+        lambda = lambda + 1
+    }
+    if (anyLambda) bootstrapRegionCollectLambdaCalls(body, names, values, parameters)
     val saved = bootstrapRegionParameterLocals
     var again = true
     var round = 0
@@ -7096,6 +7104,40 @@ fun bootstrapRegionLocalParameters(body: BootstrapExpression, parameters: array<
     held
 }
 
+/** For each call `f(a, b)` in `body` of a local `f` that holds a lambda, appends the lambda's parameter names and the arguments (the names are
+ *  then held what the arguments name). */
+fun bootstrapRegionCollectLambdaCalls(expression: BootstrapExpression, var names: array<string>, var values: array<BootstrapExpression>,
+    parameters: array<string>): void {
+    if (expression.kind == "call") {
+        var index = 0
+        var lambda = -1
+        while (index < names.size) {
+            if (names[index] == expression.text && (values[index].kind == "lambda" || values[index].kind == "lambda.move")) lambda = index
+            index = index + 1
+        }
+        if (lambda >= 0) {
+            val declared = values[lambda]
+            var parameter = 0
+            var argument = 0
+            while (parameter < declared.children.size && argument < expression.children.size) {
+                val node = declared.children[parameter]
+                if (node.kind == "lambda.parameter") {
+                    names.append(node.text)
+                    values.append(bootstrapRegionArgumentValue(expression.children[argument]))
+                    argument = argument + 1
+                }
+                parameter = parameter + 1
+            }
+        }
+    }
+    val count = expression.children.size
+    var child = 0
+    while (child < count) {
+        bootstrapRegionCollectLambdaCalls(expression.children[child], names, values, parameters)
+        child = child + 1
+    }
+}
+
 /** Appends to `names` and `values` each local declared (`val`, `var`, a loop's variable over a value) or assigned in `expression` that is
  *  no parameter, with the value it is given. */
 fun bootstrapRegionCollectLocalValues(expression: BootstrapExpression, parameters: array<string>, var names: array<string>,
@@ -7110,6 +7152,23 @@ fun bootstrapRegionCollectLocalValues(expression: BootstrapExpression, parameter
         bootstrapRegionParameterIndex(parameters, expression.text) < 0) {
         names.append(expression.text)
         values.append(expression.children[0])
+    } else if (kind == "member.call" && expression.children.size > 1) {
+        // A method called on a local given a value (`h.set(s)`, `m.set("k", s)`, `list.append(s)`) may keep it in that local.
+        val root = bootstrapPlaceRootName(expression.children[0])
+        if (root != "" && root != "this" && bootstrapRegionParameterIndex(parameters, root) < 0) {
+            var argument = 1
+            while (argument < expression.children.size) {
+                names.append(root)
+                values.append(bootstrapRegionArgumentValue(expression.children[argument]))
+                argument = argument + 1
+            }
+        }
+    } else if ((kind == "member.assign" || kind == "index.assign") && expression.children.size > 1) {
+        val root = bootstrapPlaceRootName(expression.children[0])
+        if (root != "" && root != "this" && bootstrapRegionParameterIndex(parameters, root) < 0) {
+            names.append(root)
+            values.append(expression.children[expression.children.size - 1])
+        }
     }
     for (child in expression.children) bootstrapRegionCollectLocalValues(child, parameters, names, values)
 }
@@ -7193,6 +7252,15 @@ fun bootstrapRegionExpressionRetainsParametersWalk(
                     ) || changed
                     changed = bootstrapRegionMarkCalledSources(summary, declarationName, parameter, expression.text,
                         argument, expression.children, parameters, declarations) || changed
+                } else if (root == "") {
+                    // An argument that is no place (`use(Wrap(s), w)`, `use([s], w)`) holds every parameter it names.
+                    val named: array<int> = []
+                    bootstrapRegionMentionedParameters(expression.children[argument], parameters, parameterTypes, summary, 0, named)
+                    for (held in named) {
+                        changed = bootstrapRegionMarkRetainingParameter(summary, declarationName, held) || changed
+                        changed = bootstrapRegionMarkCalledSources(summary, declarationName, held, expression.text,
+                            argument, expression.children, parameters, declarations) || changed
+                    }
                 }
             }
             argument = argument + 1
@@ -7292,20 +7360,28 @@ fun bootstrapRegionExpressionRetainsParametersWalk(
                     parameters,
                     root
                 )
+                val methodArguments: array<BootstrapExpression> = []
+                var position = 1
+                while (position < expression.children.size) {
+                    methodArguments.append(expression.children[position])
+                    position = position + 1
+                }
                 if (parameter >= 0) {
                     changed = bootstrapRegionMarkRetainingParameter(
                         summary,
                         declarationName,
                         parameter
                     ) || changed
-                    val methodArguments: array<BootstrapExpression> = []
-                    var position = 1
-                    while (position < expression.children.size) {
-                        methodArguments.append(expression.children[position])
-                        position = position + 1
-                    }
                     changed = bootstrapRegionMarkCalledSources(summary, declarationName, parameter, methodName,
                         argument - 1, methodArguments, parameters, declarations) || changed
+                } else if (root == "") {
+                    val named: array<int> = []
+                    bootstrapRegionMentionedParameters(expression.children[argument], parameters, parameterTypes, summary, 0, named)
+                    for (held in named) {
+                        changed = bootstrapRegionMarkRetainingParameter(summary, declarationName, held) || changed
+                        changed = bootstrapRegionMarkCalledSources(summary, declarationName, held, methodName,
+                            argument - 1, methodArguments, parameters, declarations) || changed
+                    }
                 }
             }
             argument = argument + 1
