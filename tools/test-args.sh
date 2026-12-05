@@ -29,6 +29,7 @@ check() { # expected-status expected-output args...
 
 check 0 "$(cat "$project_root/tests/cases/args/help.expected")" --help
 check 0 "$(cat "$project_root/tests/cases/args/help.expected")" m -h
+check 0 "$(cat "$project_root/tests/cases/args/help.expected")" --bogus --help
 check 0 'out= chunk=512 ctx=0 quiet=false fuse=false/false files=m' m
 check 0 'out=x chunk=8 ctx=-1 quiet=true fuse=true/true files=m,ids' -o x --chunk=8 --ctx -1 -q --fuse m ids
 check 0 'out=y chunk=512 ctx=0 quiet=false fuse=false/true files=m' --out=y --no-fuse m
@@ -39,7 +40,7 @@ check 2 "tool: --ctx needs a value (N)
 $usage" m --ctx
 check 2 "tool: --chunk needs a number, got \"x\"
 $usage" m --chunk x
-check 2 "tool: --chunk needs a number, got \"99999999999999999999\"
+check 2 "tool: --chunk: 99999999999999999999 does not fit a whole number
 $usage" m --chunk=99999999999999999999
 check 2 "tool: unexpected argument \"c\"
 $usage" a b c

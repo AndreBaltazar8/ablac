@@ -95,6 +95,17 @@ private fun argsDistance(a: string, b: string): int {
     return previous[b.size]
 }
 
+// Whether `text` is written as a whole number (digits, a sign allowed): when it is no number, it is too large.
+private fun argsLooksWhole(text: string): bool {
+    var start = 0
+    if (text.size > 0 && (text[0] == 45 || text[0] == 43)) start = 1
+    if (text.size <= start) return false
+    for (at in start until text.size) {
+        if (text[at] < 48 || text[at] > 57) return false
+    }
+    return true
+}
+
 private fun argsPad(text: string, width: int): string {
     var out = text
     while (out.size < width) out = out + " "
@@ -115,10 +126,21 @@ class Cli(
     val lefts: array<string> = [],
     val rights: array<string> = []
 ) {
-    /** Records a problem for `parse` to report when a name does not start with `-`. */
+    /** Records a problem for `parse` to report (the first one only): a name that does not start with `-`, is `--`, is `-h` or `--help` (the parser's own),
+     *  or is already declared. */
     fun check(names: array<string>): void {
+        if (this.problem != "") return
+        val known = this.knownNames()
+        var earlier: array<string> = []
         for (name in names) {
-            if (name.size < 2 || name[0] != 45) this.problem = "the option name \"$name\" must start with - (as in -o or --out)"
+            if (name.size < 2 || name[0] != 45 || name == "--") {
+                this.problem = "the option name \"$name\" must start with - (as in -o or --out)"
+            } else if (name == "-h" || name == "--help") {
+                this.problem = "the option name \"$name\" is the parser's own (it asks for help)"
+            } else if (argsHas(known, name) || argsHas(earlier, name)) {
+                this.problem = "the option name \"$name\" is declared twice"
+            }
+            earlier.append(name)
         }
         return
     }
@@ -138,6 +160,7 @@ class Cli(
     fun toggle(names: string, help: string): CliToggle {
         val list = argsNames(names)
         this.check(list)
+        this.check(argsNegated(list))
         val handle = CliToggle(list, help)
         val negated = argsNegated(list)
         this.lefts.append(if (negated.size > 0) list.join(", ") + ", " + negated.join(", ") else list.join(", "))
@@ -152,7 +175,7 @@ class Cli(
         this.check(list)
         val handle = CliText(list, valueName, help, fallback, fallback)
         this.lefts.append(list.join(", ") + " " + valueName)
-        this.rights.append(if (fallback == "") help else "$help (default \"$fallback\")")
+        this.rights.append(if (fallback == "" || help.contains("default")) help else "$help (default \"$fallback\")")
         this.texts.append(handle)
         return handle
     }
@@ -163,7 +186,7 @@ class Cli(
         this.check(list)
         val handle = CliNumber(list, valueName, help, fallback, fallback)
         this.lefts.append(list.join(", ") + " " + valueName)
-        this.rights.append("$help (default $fallback)")
+        this.rights.append(if (help.contains("default")) help else "$help (default $fallback)")
         this.numbers.append(handle)
         return handle
     }
@@ -193,6 +216,21 @@ class Cli(
 
     /** The failed result for an option nobody declared, naming the closest declared one (within two edits) when there is one. */
     fun unknown(name: string): CliParsed {
+        // `-ofile`, `-o=file`: a declared one-letter option with its value stuck on; `-qx`: combined switches.
+        if (name.size > 2 && name[1] != 45) {
+            val short = name.slice(0, 2)
+            var rest = name.slice(2, name.size)
+            if (rest.startsWith("=")) rest = rest.slice(1, rest.size)
+            for (text in this.texts) {
+                if (argsHas(text.names, short)) return this.failed("unknown option $name (did you mean $short $rest?)")
+            }
+            for (number in this.numbers) {
+                if (argsHas(number.names, short)) return this.failed("unknown option $name (did you mean $short $rest?)")
+            }
+            for (flag in this.flags) {
+                if (argsHas(flag.names, short)) return this.failed("unknown option $name (switches are not combined: write $short and the others apart)")
+            }
+        }
         var best = ""
         var bestDistance = 3
         if (name.size > 3) {
@@ -208,9 +246,42 @@ class Cli(
         return this.failed("unknown option $name (did you mean $best?)")
     }
 
-    /** Read `args` (the command line without the program's name). Nothing is printed. */
+    /** Every handle back at its default: what `parse` starts from, and returns to when the command line is wrong. */
+    fun reset(): void {
+        for (flag in this.flags) flag.value = false
+        for (toggle in this.toggles) {
+            toggle.value = false
+            toggle.given = false
+        }
+        for (text in this.texts) {
+            text.value = text.fallback
+            text.given = false
+        }
+        for (number in this.numbers) {
+            number.value = number.fallback
+            number.given = false
+        }
+        this.words.values = []
+        return
+    }
+
+    /** Read `args` (the command line without the program's name). Nothing is printed, and a command line that is wrong leaves every handle at its default. */
     fun parse(args: array<string>): CliParsed {
+        val result = this.read(args)
+        if (!result.ok || result.helpRequested) this.reset()
+        return result
+    }
+
+    /** What `parse` does, before it takes back a wrong command line's partial values: use `parse`. */
+    fun read(args: array<string>): CliParsed {
         if (this.problem != "") return this.failed(this.problem)
+        this.reset()
+        // Help is asked for wherever `-h` or `--help` is, before a `--`, whatever else is wrong with the line.
+        var scan = 0
+        while (scan < args.size && args[scan] != "--") {
+            if (args[scan] == "-h" || args[scan] == "--help") return CliParsed(true, true, "")
+            scan = scan + 1
+        }
         val positional: array<string> = []
         var onlyPositional = false
         var index = 0
@@ -268,11 +339,12 @@ class Cli(
                             index = index + 1
                         }
                         val written = raw ?? return this.failed("$name needs a value (${number.valueName})")
-                        number.value = written.parseInt() ?? return this.failed("$name needs a number, got \"$written\"")
+                        number.value = written.parseInt() ?? return this.failed(
+                            if (argsLooksWhole(written)) "$name: $written does not fit a whole number" else "$name needs a number, got \"$written\""
+                        )
                         number.given = true
                     }
                 }
-                if (!matched && (name == "-h" || name == "--help")) return CliParsed(true, true, "")
                 if (!matched) return this.unknown(name)
             }
         }
