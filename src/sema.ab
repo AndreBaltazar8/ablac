@@ -9447,6 +9447,28 @@ var bootstrapRegionOuterNoters: Map<string, int> = Map()
 /** For each local of the body: 1 when it is a `val` made where it is declared of literals only (`val h = Holder(null)`, an object of the region that
  *  holds nothing outer), -1 when it is any other local or declared more than once. Built again in each round of a walk. */
 var bootstrapRegionFreshVals: Map<string, int> = Map()
+/** The class a fresh local (bootstrapRegionFreshVals) was made of. */
+var bootstrapRegionFreshClasses: Map<string, string> = Map()
+
+/** Whether every method `name` of class `owner` only stores a parameter into one of its receiver's own fields (`this.f = p`) and returns: it makes
+ *  nothing of its arguments and does nothing with them but keep them there, so a call of it with an outer argument stores that argument in the
+ *  receiver and nothing else (`this.inner = s; s.push(w)` is not one: it writes into the argument). */
+fun bootstrapRegionMethodIsPlainSetter(summary: BootstrapRegionCallSummary, owner: string, name: string): bool {
+    if (!bootstrapRegionMethodStoresOnlyParameters(summary.declarations, summary, owner, name)) return false
+    for (body in bootstrapRegionMemberBodies(summary.declarations, owner, name)) {
+        val statements = if (body.expression.kind == "block") body.expression.children else [body.expression]
+        for (statement in statements) {
+            val kind = statement.kind
+            if (kind == "return") {
+                if (statement.children.size > 0 && statement.children[0].kind != "missing") return false
+            } else if (kind == "member.assign") {
+                // (`this.f = p` only: a store through a field the body set from a parameter (`this.items = a; this.items.append(x)`) writes into the argument.)
+                if (statement.children.size == 0 || statement.children[0].kind != "identifier" || statement.children[0].text != "this") return false
+            } else if (kind != "assign") return false
+        }
+    }
+    return true
+}
 // Whether the walk met something an outer value may flow through into a local (an alias made, an outer value stored into a local, an
 // outer argument given a function that stores or a lambda): only then are the names of the body joined (bootstrapRegionFlowOuter).
 var bootstrapRegionOuterSeen: bool = false
@@ -9842,6 +9864,7 @@ fun bootstrapRegionBodyStoresModuleValue(
         bootstrapRegionOuterChanged = false
         bootstrapRegionOuterSeen = false
         bootstrapRegionFreshVals = Map()
+        bootstrapRegionFreshClasses = Map()
         // A parameter that something outer was found to flow into holds what the module value leads to.
         for (name in bootstrapRegionOuterLocals) {
             if (bootstrapAffineNamesContain(shadowed, name)) {
@@ -9989,7 +10012,8 @@ fun bootstrapRegionExpressionStoresModuleValue(
         // an outer value into it too, or the names joined it with one.)
         if (type != "" && !bootstrapRegionBodyIsLibrary && expression.children[0].kind == "identifier" &&
             (bootstrapRegionFreshVals.get(expression.children[0].text) ?? 0) == 1 &&
-            (bootstrapRegionOuterNoters.get(expression.children[0].text) ?? -1) == expression.begin) type = ""
+            (bootstrapRegionOuterNoters.get(expression.children[0].text) ?? -1) == expression.begin &&
+            (expression.kind != "member.call" || bootstrapRegionMethodIsPlainSetter(summary, bootstrapRegionFreshClasses.get(expression.children[0].text) ?? "", expression.text))) type = ""
         if (type != "") {
             if (expression.kind == "member.assign" &&
                 (type == "unknown" ||
@@ -10109,6 +10133,10 @@ fun bootstrapRegionExpressionStoresModuleValue(
                 val fresh = found.kind == "local.val" && init.kind == "call" && (bootstrapRegionFreshVals.get(found.text) ?? 0) == 0 &&
                     bootstrapRegionMadeOfLiteralsIn(init, summary)
                 bootstrapRegionFreshVals.set(found.text, if (fresh) 1 else -1)
+                if (fresh) {
+                    val angle = init.text.indexOf("<")
+                    bootstrapRegionFreshClasses.set(found.text, if (angle > 0) init.text.slice(0, angle) else init.text)
+                }
             }
             if (held != "") {
                 bootstrapRegionModuleAliasNames.append(found.text)
