@@ -8468,6 +8468,14 @@ fun bootstrapRegionMentionsModuleValue(
     false
 }
 
+/** Whether a branch of an `if`, `when` or block is a call, or a choice of them, whose result leads to a module value. */
+fun bootstrapRegionBranchIsOuter(branch: BootstrapExpression, values: Map<string, string>, shadowed: array<string>,
+    summary: BootstrapRegionCallSummary): bool {
+    val kind = branch.kind
+    if (kind != "call" && kind != "member.call" && kind != "call.value" && kind != "if" && kind != "when" && kind != "block") return false
+    bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(branch, values, shadowed, summary))
+}
+
 /** The class a local made from `init` has as an alias of module values: that of the place it names, "unknown" when it is picked from
  *  module values by a condition, "" when it holds none. */
 fun bootstrapRegionModuleAliasOf(
@@ -8492,12 +8500,17 @@ fun bootstrapRegionModuleAliasOf(
     if (bootstrapRegionIsChoice(init)) {
         if (bootstrapRegionMentionsModuleValue(init, values, shadowed)) return "unknown"
         // (What an `if` or `when` picks may be the result of a call that is outer: `if (c) f(made) else other`.)
-        val results: array<BootstrapExpression> = []
-        bootstrapRegionCollectResults(init, true, results)
-        for (result in results) {
-            if (result.kind == "call" || result.kind == "member.call" || result.kind == "call.value") {
-                if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(result, values, shadowed, summary))) return "unknown"
+        if (init.kind == "if" && init.children.size >= 3) {
+            if (bootstrapRegionBranchIsOuter(init.children[1], values, shadowed, summary) ||
+                bootstrapRegionBranchIsOuter(init.children[2], values, shadowed, summary)) return "unknown"
+        } else if (init.kind == "when") {
+            var arm = 2
+            while (arm < init.children.size) {
+                if (bootstrapRegionBranchIsOuter(init.children[arm], values, shadowed, summary)) return "unknown"
+                arm = arm + 2
             }
+        } else if (init.kind == "block" && init.children.size > 0) {
+            if (bootstrapRegionBranchIsOuter(init.children[init.children.size - 1], values, shadowed, summary)) return "unknown"
         }
     }
     if (init.kind == "call" || init.kind == "member.call" || init.kind == "call.value") return bootstrapRegionModuleResultOf(init, values, shadowed, summary)
@@ -9179,19 +9192,20 @@ fun bootstrapRegionIsFunctionValueCall(name: string): bool =
  *  classes' own methods of that name stand for. */
 var bootstrapRegionMethodOuter: Map<string, int> = Map()
 var bootstrapRegionMethodOuterBuilt: bool = false
+/** The bodies of the methods and extension functions by name (those whose result is no number or text), found once for the summary; a name is judged
+ *  when it is asked (bootstrapRegionMethodMayReturnOuter), not all of them. */
+var bootstrapRegionMethodBodies: Map<string, array<BootstrapExpression>> = Map()
 
 fun bootstrapRegionMethodMayReturnOuter(name: string, values: Map<string, string>, summary: BootstrapRegionCallSummary): bool {
     if (!bootstrapRegionMethodOuterBuilt) {
-        // (Once for the summary: the methods and extension functions whose results may be outer, by name.)
         bootstrapRegionMethodOuterBuilt = true
         for (declaration in summary.declarations) {
             if (declaration.kind == "class") {
                 for (method in declaration.methods) {
                     if (method.resultType != "" && method.resultType != "inferred" && bootstrapRegionTypeIsValue(method.resultType)) continue
-                    if (bootstrapRegionMethodOuter.get(method.name) != null) continue
-                    val results: array<BootstrapExpression> = []
-                    bootstrapRegionCollectResults(method.expression, true, results)
-                    for (result in results) if (bootstrapRegionMayReturnOuter(result, values, summary)) bootstrapRegionMethodOuter.set(method.name, 1)
+                    val bodies = bootstrapRegionMethodBodies.get(method.name) ?? []
+                    bodies.append(method.expression)
+                    bootstrapRegionMethodBodies.set(method.name, bodies)
                 }
                 // A field that holds a function (`FH(f).f(x)`): what it returns is anyone's.
                 var field = 0
@@ -9200,14 +9214,23 @@ fun bootstrapRegionMethodMayReturnOuter(name: string, values: Map<string, string
                     field = field + 1
                 }
             } else if ((declaration.kind == "fun" || declaration.kind == "compile.fun") && declaration.extensionOwner != "") {
-                if (bootstrapRegionMethodOuter.get(declaration.name) != null) continue
-                val results: array<BootstrapExpression> = []
-                bootstrapRegionCollectResults(declaration.expression, true, results)
-                for (result in results) if (bootstrapRegionMayReturnOuter(result, values, summary)) bootstrapRegionMethodOuter.set(declaration.name, 1)
+                val bodies = bootstrapRegionMethodBodies.get(declaration.name) ?? []
+                bodies.append(declaration.expression)
+                bootstrapRegionMethodBodies.set(declaration.name, bodies)
             }
         }
     }
-    bootstrapRegionMethodOuter.get(name) != null
+    val known = bootstrapRegionMethodOuter.get(name)
+    if (known != null) return known == 1
+    var outer = false
+    for (body in bootstrapRegionMethodBodies.get(name) ?? []) {
+        if (outer) break
+        val results: array<BootstrapExpression> = []
+        bootstrapRegionCollectResults(body, true, results)
+        for (result in results) if (bootstrapRegionMayReturnOuter(result, values, summary)) outer = true
+    }
+    bootstrapRegionMethodOuter.set(name, if (outer) 1 else 2)
+    outer
 }
 
 fun bootstrapRegionBodyStoresModuleValue(
@@ -9498,6 +9521,7 @@ fun bootstrapBuildRegionCallSummary(
     bootstrapRegionFreshResults = Map()
     bootstrapRegionLocalsCache = Map()
     bootstrapRegionMethodOuter = Map()
+    bootstrapRegionMethodBodies = Map()
     bootstrapRegionMethodOuterBuilt = false
     var functionFields = false
     for (declaration in declarations) {
