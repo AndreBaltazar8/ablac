@@ -1,0 +1,203 @@
+# Migrating to v0.2.82
+
+This page is for changes in v0.2.82 that can stop a build or change what a
+program does. More are added as they land, so it isn't a complete list yet.
+The [release notes](https://github.com/AndreBaltazar8/ablac/releases) cover
+the release. If you are coming from an older release than v0.2.81, read
+[the v0.2.81 page](migrating-to-v0.2.81.md) too.
+
+| Change | What you may see | Section |
+|---|---|---|
+| A method that keeps its argument, called on the result of a function value inside a region, is refused; the result of a call of a named function that makes its object is accepted | `region.call-retention:` for code that built before; code that was refused now builds | [1](#1-the-result-of-a-function-value-in-a-region) |
+| A cast to a type the value already has succeeds | `x as? I` was `null` for an instance of a class that conforms to `I`; `interface.cast` errors for `Square? as? Square` and `Square as? Shape` are gone | [2](#2-a-cast-to-a-type-the-value-has-succeeds) |
+| A resource that an `if`, `when` or block gives to a borrowing parameter is dropped at the end of its statement | a `drop` that did not run now runs, once for each such temporary | [3](#3-a-resource-given-to-a-borrowing-parameter-by-a-branch-is-dropped) |
+| A chain of `??` and an else-if chain share one limit of 2500 links | `E_PARSE_NESTING` for code nobody writes by hand | [4](#4-the-limit-on-chains-of--and-else-if) |
+
+## 1. The result of a function value in a region
+
+A call inside a `region { }` that keeps a value the region made, past the
+region's end, is refused, because the value is freed when the region ends
+([regions.md](regions.md)). The checker reads the body of a named function it
+calls. It cannot read the body of a function value (a lambda, or any
+`(A) -> B` held in a local, an element, a field or a parameter), so what a
+function value returns may be an object from outside the region. From
+v0.2.82, a method that keeps its argument (it stores it in the receiver or in
+a module value), called on the result of a call of a function value, is
+`region.call-retention:` of the function that makes the call. The same holds
+for a result that is stored where it outlives the region. v0.2.81 built
+these, also when the function value was a fresh lambda that returns the
+object made beside it:
+
+```abla error
+// error: region.call-retention:record
+import "abla/io"
+
+interface Journal { fun add(line: string): void }
+
+class Log(var text: string) : Journal {
+    fun add(line: string): void {
+        this.text = this.text + line
+        return
+    }
+}
+
+fun record(line: string): void {
+    val pick = { journal: Journal -> journal }
+    pick(Log("start")).add(line)
+    return
+}
+
+fun main {
+    val n = region {
+        record("a" + "b")
+        0
+    }
+    println("$n")
+}
+```
+
+The refusal is by design an over-refusal for a function value that does
+return a fresh object: the checker cannot tell it from one that returns an
+outer object that `add` would write into. These still build, because nothing
+is kept by a method of the result: a function value whose result is read or is
+a number (`pick(Log("start")).text.size`), a lambda over numbers and strings,
+and a function value called with a made object whose result is not given to a
+method that keeps its argument.
+
+**Fix:** make the object where you use it (`val log = Log("start")` and
+`log.add(line)`), or call a named function. The result of a call of a named
+function is judged by the function's body, and when every result of it is an
+object made in the call, or one of its arguments that was made in the region,
+it is an object of the region. This was refused by v0.2.81 and builds now:
+
+```abla
+// output: 0
+import "abla/io"
+
+interface Journal { fun add(line: string): void }
+
+class Log(var text: string) : Journal {
+    fun add(line: string): void {
+        this.text = this.text + line
+        return
+    }
+}
+
+fun same(journal: Journal): Journal = journal
+
+fun record(line: string): void {
+    same(Log("start")).add(line)
+    return
+}
+
+fun main {
+    val n = region {
+        record("a" + "b")
+        0
+    }
+    println("$n")
+}
+```
+
+A function that takes a function value and calls it with an object made in
+the region is `region.call-retention:` of that function, as in v0.2.81.
+
+v0.2.82 also finds more calls that keep a value than v0.2.81 did: a call with
+named arguments is read as its call, also for a method; a parameter given to a
+constructor whose object is a call's receiver is reached by the call
+(`Wrap(s).inner.push(w)`); a generic function that stores into a module value
+(`fun <T> add(var a: array<T>, x: T)` with a global `array<Sink>`) keeps what
+it is given; and what an `if` or `when` picks is read branch by branch. The
+fix for these is the one in [section 17 of the v0.2.81
+page](migrating-to-v0.2.81.md#17-regions-find-more-calls-that-keep-a-value):
+make the call outside the region, pass a value made outside it, or return the
+region's result and store it after the region.
+
+## 2. A cast to a type the value has succeeds
+
+`x as? T` is `x` when it is an instance of `T`, and `null` when it is not.
+Before v0.2.82, a cast to the type the value already has did not follow that:
+an interface value cast to its own interface was `null` at run time, a
+nullable class cast to its class (`Square? as? Square`) and a class cast to an
+interface it conforms to (`Square as? Shape`) were refused with
+`interface.cast`, and a cast to an interface the value might have tested the
+interface's name against the class, which is never true. Now these casts
+cannot fail, so they are a null check at most, and a cast to an interface the
+value may have tests the classes that conform to it:
+
+```abla
+// output:
+// kept
+// kept
+// kept
+import "abla/io"
+
+interface Shape { fun area(): int }
+
+class Square(val side: int) : Shape {
+    fun area(): int = side * side
+}
+
+fun main {
+    val shape: Shape = Square(3)
+    val same = shape as? Shape
+    val maybe: Square? = Square(2)
+    val square = maybe as? Square
+    val asShape = Square(4) as? Shape
+    println(if (same == null) "null" else "kept")
+    println(if (square == null) "null" else "kept")
+    println(if (asShape == null) "null" else "kept")
+}
+```
+
+v0.2.81 stops this program with `interface.cast` for the second and third
+casts, and answers `null` for the first. A program that depended on the
+`null` changes: take the check out, or compare the value with `null` where
+you meant that. A resource class is still refused (`cast-resource`). A chain
+of `as?` (`x as? A as? B`) is `x` when it is an instance of both, and builds
+in time for thousands of links.
+
+## 3. A resource given to a borrowing parameter by a branch is dropped
+
+A resource that an `if`, a `when` or a block picks and gives to a borrowing
+parameter is dropped at the end of its statement (or of the condition it is
+in), as one made by a call is, in compiled code and under `#`. The branch
+that is not taken makes nothing. Before, nothing dropped it, so its `drop`
+did not run, and a program whose `drop` has an effect now sees it once for
+each such temporary:
+
+```abla
+// output:
+// closed 1
+// used 1
+import "abla/io"
+
+resource class Handle(val id: int) {
+    fun drop(): void { println("closed $id") }
+}
+
+fun make(id: int): Handle = Handle(id)
+fun idOf(handle: Handle): int = handle.id
+
+fun main {
+    val first = true
+    val id = idOf(if (first) make(1) else make(2))
+    println("used $id")
+}
+```
+
+v0.2.81 prints only `used 1`. A resource held in a local, an array element
+or `this` is unchanged. **Fix:** a program that relied on the resource staying
+open past its statement should keep it in a local (`val handle = if (first)
+make(1) else make(2)`), where it is dropped at the end of the block as before.
+
+## 4. The limit on chains of `??` and else-if
+
+A chain of `??` and an else-if chain are both lowered as an `if` in the
+`else` of the one before, and the cost of lowering grows with the square of
+the length, so the two share one limit: past 2500 links together (only the
+right side counts, through parentheses and arguments too) the parser reports
+one `E_PARSE_NESTING`, "an else-if or `??` chain of more than 2500 links (the
+two count together)", and ends the file. The longest chain in the compiler's
+own sources has far fewer. **Fix:** split a longer chain into functions, or
+use a `when`.
