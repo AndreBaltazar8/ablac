@@ -16,6 +16,7 @@ fixtures=(
     invalid-parenthesised
     invalid-index-after
     invalid-index-string
+    invalid-counter-name
 )
 diagnostics=(
     'E_PARSE_FOR_BINDINGS'
@@ -25,7 +26,8 @@ diagnostics=(
     'for.source'
     'E_PARSE_EXPECTED_TOKEN'
     'identifier:i'
-    'error[E_SEMANTIC]'
+    'local.initializer:s'
+    'identifier:__abla_index_0'
 )
 index=0
 while [[ $index -lt ${#fixtures[@]} ]]; do

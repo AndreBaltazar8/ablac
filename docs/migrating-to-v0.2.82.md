@@ -351,7 +351,6 @@ are the ones the hand-written loops usually get wrong: a value that is not a num
 ## 13. for (i, x in xs)
 
 `for (i, x in xs)` gives the loop the position of each element (see [language.md](language.md#control-flow)). It was a parse error, so no program
-that built changes meaning. The compiler makes a counter named `__abla_index_N` (N the nesting of indexed loops) beside the loop; a program that
-declares its own name starting `__abla_index_` inside such a loop would clash with it, and none does. Do not use it in code that a v0.2.81 or v0.2.82
+that built changes meaning. The compiler makes a counter beside the loop, named so that no program can write or reach it. Do not use it in code that a v0.2.81 or v0.2.82
 compiler must build (a library that supports the older release): its parser reads `for (i, x in xs)` as an error. The compiler's own sources and the
 standard library keep their counters until a release with it is the seed.

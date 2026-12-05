@@ -755,7 +755,7 @@ async function forIndex(mode) {
     const a = await s.analyze();
     noErrors(a);
     const d = doc(a, path.join(p, 'main.ab'));
-    assert.ok(!d.symbols.some((x) => x.name.startsWith('__abla')), 'the counter is not a symbol');
+    assert.ok(!d.symbols.some((x) => x.name.startsWith('abla ') || x.name.startsWith('__abla')), 'the counter is not a symbol');
     for (const name of ['i', 'x', 'j', 'y']) {
         const symbol = d.symbols.find((x) => x.name === name);
         assert.ok(symbol, `${name} is a symbol`);
