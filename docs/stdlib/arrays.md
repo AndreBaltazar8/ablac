@@ -1,8 +1,8 @@
 # Arrays
 
 The `array<T>` type, indexing, `append`, `truncate`, `clear` and `takeAt` are built into
-the language ([arrays](../language.md#arrays)). Import `abla/array` for
-`removeLast` and `removeAt`.
+the language ([arrays](../language.md#arrays)), as are `isEmpty()`, `isNotEmpty()`, `first()` and `last()`, which need no import.
+Import `abla/array` for `removeLast`, `removeAt`, `any`, `all` and `contains`.
 
 | Function | Result |
 |---|---|
@@ -29,25 +29,63 @@ val middle = values.takeAt(1) // 20; values now contains [10, 30]
 val last = values.removeLast() // 30; values now contains [10]
 ```
 
-## Read the first element when present
+## Read the ends when present
 
-Check `size` before indexing when an empty array is expected. For an array of
-non-nullable, copyable values, return null for the empty case and let each
-caller choose a fallback with `??`.
+`values.first()` and `values.last()` are the first and last element, or `null`
+when the array is empty, so each caller chooses a fallback with `??`.
+`isEmpty()` and `isNotEmpty()` say whether there is any element. None of them
+needs an import.
 
 ```abla
 import "abla/io"
 
-fun firstOrNull(values: array<string>): string? =
-    if (values.size == 0) null else values[0]
-
 fun main {
-    println(firstOrNull(["draft", "sent"]) ?? "none")
-    println(firstOrNull([]) ?? "none")
+    val drafts = ["draft", "sent"]
+    val none: array<string> = []
+    println(drafts.first() ?? "none")
+    println(none.first() ?? "none")
+    println("${drafts.isNotEmpty()} ${none.isEmpty()}")
 }
 // output:
 // draft
 // none
+// true true
+```
+
+The result lends the element, as `Map.get` lends a value: the array keeps it.
+For a resource that means it can't be moved out through the result (use
+`removeAt(0)` or `removeLast()`, which return it owned) and the array can't
+change while the result is used. For an object (a class) the result is read-only;
+change the element through its index. Strings, numbers and arrays are read as they are.
+
+## Looking for an element
+
+`values.any { value -> ... }` is `true` when the test is true of some element
+and `values.all { value -> ... }` when it is true of every one; each stops at
+the first element that decides, `any` of an empty array is `false` and `all` of
+one is `true`. They only look at the elements, so they work for resources (a
+typed parameter, `{ ticket: Ticket -> ticket.seat == 3 }`) and never move or drop one.
+
+`values.contains(x)` compares with `==`, so it exists for the element types whose
+`==` compares values: integers, floats, `bool` and `string`. On an object, an array
+or a map `==` is identity, so a `contains` would only find the same object; it is
+not defined for them, and the error says to write `values.any { value -> ... }`
+with the comparison you mean.
+
+```abla
+import "abla/array"
+import "abla/io"
+
+class Order(val id: int, val paid: bool)
+
+fun main {
+    val orders = [Order(1, true), Order(2, false)]
+    println("${orders.any { order -> !order.paid }} ${orders.all { order -> order.id > 0 }}")
+    println("${[3, 5, 8].contains(5)} ${["a", "b"].contains("c")}")
+}
+// output:
+// true true
+// true false
 ```
 
 ## Appending another array

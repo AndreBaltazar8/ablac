@@ -15,6 +15,7 @@ the release. If you are coming from an older release than v0.2.81, read
 | Two `when` arms with one constant value are `when.duplicate`, also for named constants | `when.duplicate:integer:7` for a `when` whose second arm could never run | [5](#5-two-arms-of-a-when-with-one-constant-value) |
 | A single quote starts a character literal (`'a'`) | a `'` outside a string or comment was an error before; now it begins a literal, with its own errors | [6](#6-character-literals) |
 | A function declared `: void` may end in a call whose value is dropped | nothing breaks; a trailing `return` is no longer needed there | [7](#7-a-void-function-may-end-in-a-call) |
+| `isEmpty`, `isNotEmpty`, `first` and `last` exist on arrays (`isEmpty` and `isNotEmpty` also on strings and maps), with no import | a program's own extension of that name on an array, a string or a map is `generic.overload:` or `symbol.duplicate:` | [8](#8-isempty-isnotempty-first-and-last-on-arrays-strings-and-maps) |
 
 ## 1. The result of a function value in a region
 
@@ -257,3 +258,35 @@ that built before changes: a `return` there is still valid, `: void` is still
 valid, and a function with no result type still takes the type of what it ends
 in. Nothing to do; a trailing `return` that only ended such a body can be
 deleted.
+
+## 8. `isEmpty`, `isNotEmpty`, `first` and `last` on arrays, strings and maps
+
+Every program has `isEmpty()` and `isNotEmpty()` on arrays, strings and maps (`size == 0` and `size > 0`) and `first()` and `last()` on arrays
+(the element, or `null` when there is none), with no import: they are declared in the runtime module that every program loads. Extension
+names are program-wide, so a program that wrote its own extension with one of these names now has two:
+
+```abla error
+// error: generic.overload:isEmpty
+import "abla/io"
+
+fun <T> array<T>.isEmpty(): bool = this.size == 0
+
+fun main {
+    println("${[1].isEmpty()}")
+}
+```
+
+A string's own `fun string.isEmpty()` is `symbol.duplicate:string.isEmpty`. **Fix:** delete yours; the built-in one answers the same
+question. A method of your own class named `isEmpty`, `first` or `last`, and a free function of that name, are not affected: they are looked
+up on their own receiver.
+
+`first()` and `last()` of an array lend the element, as `Map.get` does: for a resource it can't be moved out through the result and the
+array can't change while the result is used; for an object the result is read-only (change the element through its index).
+
+`import "abla/array"` also adds `any`, `all` and `contains`, and `import "abla/map"` `getOrDefault`. `contains` and `getOrDefault` exist for integers, floats,
+`bool` and `string` (where `==` compares values); a program that wrote its own `array<int>.contains` and imports `abla/array` has two. On other types they
+are `method.unknown:` or `map.member:` with a help line saying what to write (`xs.any { x -> ... }`, `m.get(key) ?? fallback`).
+
+Under `#`, the compile-time interpreter now treats the result of a function declared `borrow(x) T` or `borrow(x) T?` as a borrow, as the compiled
+program does: before, a resource such a function lent was dropped once with the local that held it and again with its owner when the function
+ended, so `#` printed a different drop log than the compiled program.

@@ -80,6 +80,8 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/integer` | exact integer intrinsics (`u32.countLeadingZeros()`) |
 | `abla/bits` | named functions for 64-bit bit operations |
 | `abla/bytes` | byte buffers, byte encoding, borrowed slices, stable hashing |
+| `abla/array` | `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays |
+| `abla/map` | `getOrDefault` on maps (`isEmpty`, `size`, `get`, `set` and the rest are built in) |
 | `abla/text` | string helpers (split, trim, replace, ...) and UTF-8 validation, code points and slicing |
 | `abla/simd` | fixed-width vectors; `targetHas`, `cpuHas`, AES rounds and carry-less multiply |
 | `abla/ct` | secret integers, masks and selects with no branch or index on the value |

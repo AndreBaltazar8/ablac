@@ -573,6 +573,28 @@ fun main {
 - Changing an array you received as a parameter needs a `var` parameter
   ([ownership.md](ownership.md#parameters-borrow-var-and-own)). An array of
   resources owns its elements.
+- `isEmpty()` and `isNotEmpty()` (on arrays, strings and maps: `size == 0` and `size > 0`) and `first()` and `last()` (the
+  element, or `null` when the array is empty) need no import. `first` and `last` lend the element, as `Map.get` lends a value:
+  a resource stays in the array (`removeAt(0)` and `removeLast()` move one out), and the array can't change while the element is
+  used. The element of an object is read-only through the result; change it through its index (`xs[xs.size - 1].count = 3`).
+  `import "abla/array"` adds `any` and `all` (a test, tried on each element until one decides: they look at resources without moving
+  them) and `contains`, which is written for integers, floats, `bool` and `string` only: `==` on an object is identity, so there is
+  no `contains` for them (`xs.any { x -> x.id == 3 }` says what is meant).
+
+```abla
+import "abla/array"
+import "abla/io"
+
+fun main {
+    val words = ["ada", "alan", "grace"]
+    val none: array<string> = []
+    println("${words.isEmpty()} ${none.isEmpty()} ${words.first() ?? "-"} ${words.last() ?? "-"} ${none.last() ?? "-"}")
+    println("${words.contains("alan")} ${words.any { w -> w.size > 4 }} ${words.all { w -> w.size > 4 }}")
+}
+// output:
+// false true ada grace -
+// true true false
+```
 
 ```abla
 import "abla/io"
@@ -633,7 +655,8 @@ fun main {
 // key ada
 ```
 
-`get` returns `V?`; `remove` returns whether the key was present; `keys()`
+`get` returns `V?`; `isEmpty()` and `isNotEmpty()` need no import; `import "abla/map"` adds
+`getOrDefault(key, fallback)` for values that are integers, floats, `bool` or `string` (`m.get(key) ?? fallback` for others); `remove` returns whether the key was present; `keys()`
 and `values()` return arrays in insertion order; `clear()` empties the map.
 A map without a declared type is `map.untyped`, other key types are
 `map.key-type`, and a constructor type that isn't `Map<K, V>` is `map.type`.

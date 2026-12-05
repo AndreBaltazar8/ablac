@@ -516,6 +516,7 @@ test-serial: ablac
 	tools/test-integer-narrowing.sh $(COMPILER)
 	tools/test-integer-narrowing-stores.sh $(COMPILER)
 	tools/test-array-remove-last.sh $(COMPILER)
+	tools/test-collection-helpers.sh $(COMPILER)
 	tools/test-path-syntax.sh $(COMPILER)
 	tools/test-windows-link.sh $(COMPILER)
 	tools/test-pe-info.sh $(COMPILER)

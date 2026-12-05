@@ -850,6 +850,10 @@ compiler treats every element as possibly moved until the array is replaced
 or the slot reassigned. Replacing an element (`tickets[1] = Ticket(9)`)
 drops the old one first.
 
+`first()` and `last()` of an array of resources are views in the same way: the result is the element, lent (moving it out is
+`ownership.borrow-move`, changing the array while it is used is `E_BORROW_CONFLICT`), and the array drops the element with the
+rest. `isEmpty()`, `isNotEmpty()`, `any` and `all` only look at the elements and drop nothing; `contains` is not defined for them.
+
 A `Map` whose values are resources follows the same rules: `get` and
 `values()` borrow (moving a `get` result out is `ownership.borrow-move`, an
 element of `values()` `move.local`), and a borrowed value can't be held
