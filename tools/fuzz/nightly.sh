@@ -44,7 +44,7 @@ broken=0
 seed=$first
 # The longest a batch is allowed (the per-program limit times the batch, roughly); a batch is started only when it fits.
 case $fuzzer in
-    region|region-shapes) batch_limit=900 ;;
+    region|region-shapes) batch_limit=1300 ;;
     drop) batch_limit=600 ;;
     source) batch_limit=600 ;;
     analysis) batch_limit=600 ;;
@@ -83,34 +83,48 @@ while :; do
             before=$(find "$drop_work" -maxdepth 1 -name 'min*' -type d | sort)
             (cd "$root" && timeout -k 10 "$limit" tools/fuzz/drop-differential --compiler "$compiler" --seeds "$seeds") > "$work/log.txt" 2>&1 || status=$?
             # The minimised programs this batch kept.
-            comm -13 <(printf '%s\n' "$before") <(find "$drop_work" -maxdepth 1 -name 'min*' -type d | sort) | while IFS= read -r kept; do
-                [[ -n $kept ]] || continue
-                mkdir -p "$work/minimised/$(basename "$kept")"
-                cp "$kept/program.ab" "$work/minimised/$(basename "$kept")/" 2>/dev/null || true
-            done
+            while IFS= read -r kept; do
+                if [[ -n $kept && -f $kept/program.ab ]]; then
+                    mkdir -p "$work/minimised/$(basename "$kept")"
+                    cp "$kept/program.ab" "$work/minimised/$(basename "$kept")/" || true
+                fi
+            done < <(comm -13 <(printf '%s\n' "$before") <(find "$drop_work" -maxdepth 1 -name 'min*' -type d | sort))
             ;;
     esac
-    if ((status == 124 || status == 137)); then
-        echo "$seed cut at the time limit" >> "$summary"
-    elif ((status == 0)); then
-        echo "$seed clean" >> "$summary"
-    elif ((status == 1)); then
+    # A finding is what the fuzzer wrote down, not its exit status alone: node exits 1 for an uncaught exception too. The region,
+    # source and analysis fuzzers write findings.txt; drop prints a `seed N: ...` report line that is not an agreement. A batch cut
+    # at the time limit keeps what it found before the cut.
+    finding=0
+    if [[ $fuzzer == drop ]]; then
+        if awk '/^seed [0-9]+: / && !/ checks agree in / { f = 1 } END { exit !f }' "$work/log.txt"; then finding=1; fi
+    elif [[ -s $work/findings.txt ]]; then
+        finding=1
+    fi
+    cut=0
+    ((status == 124 || status == 137)) && cut=1
+    if ((finding && (status == 1 || cut))); then
         found=1
         keep=$out/findings/$fuzzer-$seed
         mkdir -p "$keep"
         # What reproduces it: the fuzzer's findings and kept files, never its whole work folder (a program a batch only passed through is not kept).
         for file in "$work"/findings.txt "$work"/hole-*.ab "$work"/*.jsonl "$work"/log.txt; do
-            [[ -f $file ]] && cp "$file" "$keep/"
+            if [[ -f $file ]]; then cp "$file" "$keep/"; fi
         done
         if [[ -f $work/findings.txt ]]; then
-            grep -o 'kept [^ ]*' "$work/findings.txt" | sed 's/^kept //' | while IFS= read -r kept; do
-                [[ -f $kept && $kept == "$work"/* ]] && cp "$kept" "$keep/"
-            done
+            while IFS= read -r kept; do
+                if [[ -f $kept && $kept == "$work"/* ]]; then cp "$kept" "$keep/"; fi
+            done < <(grep -o 'kept [^ ]*' "$work/findings.txt" | sed 's/^kept //' || true)
         fi
-        [[ -d $work/minimised ]] && cp -r "$work/minimised" "$keep/"
+        if [[ -d $work/minimised ]]; then cp -r "$work/minimised" "$keep/"; fi
         printf 'From the repository root at the commit this run built, with COMPILER that build and OUT an empty folder:\n  %s\n' "$reproduce" > "$keep/REPRODUCE"
-        echo "$seed FOUND (findings/$fuzzer-$seed)" >> "$summary"
+        if ((cut)); then echo "$seed FOUND, then cut at the time limit (findings/$fuzzer-$seed)" >> "$summary"
+        else echo "$seed FOUND (findings/$fuzzer-$seed)" >> "$summary"; fi
+    elif ((cut)); then
+        echo "$seed cut at the time limit" >> "$summary"
+    elif ((status == 0)); then
+        echo "$seed clean" >> "$summary"
     else
+        # Any other status, or 1 with nothing written down (a crash of the fuzzer itself).
         broken=1
         echo "$seed did not run (status $status): $(tail -n 3 "$work/log.txt" | tr '\n' ' ' | cut -c1-300)" >> "$summary"
         # A fuzzer that cannot run does not mend on the next seed: stop rather than spend the budget on the same failure.
