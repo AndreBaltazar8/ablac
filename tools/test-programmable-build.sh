@@ -175,6 +175,12 @@ set +e
     2>"$output_directory/invalid-request.err"
 invalid_request_status=$?
 "$compiler" build \
+    "$project_root/tests/cases/program-build/duplicate-request.ab" \
+    -o "$output_directory/duplicate-request" --fast --no-cache \
+    >"$output_directory/duplicate-request.out" \
+    2>"$output_directory/duplicate-request.err"
+duplicate_request_status=$?
+"$compiler" build \
     "$project_root/tests/cases/program-build/unsupported-artifact.ab" \
     -o "$output_directory/unsupported-artifact" --fast --no-cache \
     >"$output_directory/unsupported-artifact.out" \
@@ -195,9 +201,16 @@ grep -qE "error\[E_SOURCE_NOT_FOUND\]: program 'ghost': no such file: ([^ ]*/)?t
     "$output_directory/missing-entry.err" || { cat "$output_directory/missing-entry.err" >&2; exit 1; }
 [[ ! -e $output_directory/ghost ]] || { echo "the missing entry still produced ghost" >&2; exit 1; }
 
+# An output that leaves the project is refused as that (E_BUILD_PATH_OUTSIDE), not also as an invalid request; a second program
+# node with the same name is an invalid or duplicate one (E_BUILD_PROGRAM_REQUEST).
 [[ $invalid_request_status -ne 0 ]] || exit 1
+grep -q 'error\[E_BUILD_PATH_OUTSIDE\]' \
+    "$output_directory/invalid-request.err" || { cat "$output_directory/invalid-request.err" >&2; exit 1; }
+! grep -q 'E_BUILD_PROGRAM_REQUEST' "$output_directory/invalid-request.err" ||
+    { cat "$output_directory/invalid-request.err" >&2; exit 1; }
+[[ $duplicate_request_status -ne 0 ]] || exit 1
 grep -q 'error\[E_BUILD_PROGRAM_REQUEST\]' \
-    "$output_directory/invalid-request.err"
+    "$output_directory/duplicate-request.err" || { cat "$output_directory/duplicate-request.err" >&2; exit 1; }
 [[ $unsupported_artifact_status -ne 0 ]] || exit 1
 grep -q 'error\[E_BUILD_ARTIFACT_UNSUPPORTED\]' \
     "$output_directory/unsupported-artifact.err"
