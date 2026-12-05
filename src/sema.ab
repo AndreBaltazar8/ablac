@@ -9442,6 +9442,11 @@ fun bootstrapRegionModulePlaceType(
  *  walk is repeated while a new one is found (bootstrapRegionBodyStoresModuleValue). */
 var bootstrapRegionOuterLocals: array<string> = []
 var bootstrapRegionOuterChanged: bool = false
+/** For each local of the body that an outer value was stored into: the statement (its begin) that stored it when it is the only one, else -1. */
+var bootstrapRegionOuterNoters: Map<string, int> = Map()
+/** For each local of the body: 1 when it is a `val` made where it is declared of literals only (`val h = Holder(null)`, an object of the region that
+ *  holds nothing outer), -1 when it is any other local or declared more than once. Built again in each round of a walk. */
+var bootstrapRegionFreshVals: Map<string, int> = Map()
 // Whether the walk met something an outer value may flow through into a local (an alias made, an outer value stored into a local, an
 // outer argument given a function that stores or a lambda): only then are the names of the body joined (bootstrapRegionFlowOuter).
 var bootstrapRegionOuterSeen: bool = false
@@ -9733,6 +9738,7 @@ fun bootstrapRegionFlowOuter(
         for (other in bootstrapRegionOuterLocals) if (other == name) known = true
         if (!known) {
             bootstrapRegionOuterLocals.append(name)
+            bootstrapRegionOuterNoters.set(name, -1)
             added = true
         }
     }
@@ -9827,6 +9833,7 @@ fun bootstrapRegionBodyStoresModuleValue(
     var methodCalls: array<int>
 ): bool {
     bootstrapRegionOuterLocals = []
+    bootstrapRegionOuterNoters = Map()
     var stores = false
     var round = 0
     var joined = false
@@ -9834,6 +9841,7 @@ fun bootstrapRegionBodyStoresModuleValue(
     while (round < 4) {
         bootstrapRegionOuterChanged = false
         bootstrapRegionOuterSeen = false
+        bootstrapRegionFreshVals = Map()
         // A parameter that something outer was found to flow into holds what the module value leads to.
         for (name in bootstrapRegionOuterLocals) {
             if (bootstrapAffineNamesContain(shadowed, name)) {
@@ -9861,10 +9869,21 @@ fun bootstrapRegionBodyStoresModuleValue(
 
 /** Notes that an outer value is stored into the local or parameter `root` (not a module value, an alias of one, or `this`): from now on
  *  and from its declaration it holds what the module value leads to. */
-fun bootstrapRegionNoteOuterStore(root: string, values: Map<string, string>, shadowed: array<string>): void {
-    if (root == "" || root == "this" || bootstrapRegionModuleValueType(root, values, shadowed) != "") return
+fun bootstrapRegionNoteOuterStore(root: string, values: Map<string, string>, shadowed: array<string>, at: int): void {
+    if (root == "" || root == "this") return
+    // (The statements that stored an outer value into it, as far as one: the first, or -1 for several or for the joined names.)
+    for (known in bootstrapRegionOuterLocals) if (known == root) {
+        val first = bootstrapRegionOuterNoters.get(root) ?? -1
+        if (first != at && first != -1) {
+            bootstrapRegionOuterNoters.set(root, -1)
+            bootstrapRegionOuterChanged = true
+        }
+        if (bootstrapRegionModuleValueType(root, values, shadowed) == "") bootstrapRegionOuterSeen = true
+        return
+    }
+    if (bootstrapRegionModuleValueType(root, values, shadowed) != "") return
     bootstrapRegionOuterSeen = true
-    for (known in bootstrapRegionOuterLocals) if (known == root) return
+    bootstrapRegionOuterNoters.set(root, at)
     bootstrapRegionOuterLocals.append(root)
     bootstrapRegionOuterChanged = true
     bootstrapRegionModuleAliasNames.append(root)
@@ -9925,7 +9944,7 @@ fun bootstrapRegionExpressionStoresModuleValue(
         while (argument < expression.children.size) {
             if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) {
                 // (A receiver that is no name, a made object or a call's result: what it takes is joined with its arguments' names.)
-                if (root != "" && bootstrapRegionIsNamedPlace(expression.children[0])) bootstrapRegionNoteOuterStore(root, values, shadowed) else {
+                if (root != "" && bootstrapRegionIsNamedPlace(expression.children[0])) bootstrapRegionNoteOuterStore(root, values, shadowed, expression.begin) else {
                     bootstrapRegionOuterSeen = true
                     // An element or a field of something written out (`[Hd(null)][0].adopt2(st, w)`) is no name to note: a method that keeps what it is
                     // given, called on it with an outer value, is judged as on an outer receiver.
@@ -9965,6 +9984,12 @@ fun bootstrapRegionExpressionStoresModuleValue(
                 type = bootstrapRegionModuleAliasOf(receiver, values, shadowed, summary)
             }
         }
+        // A store into an object this body made of literals (`val h = Holder(null); h.set(st)`) is not a store into an outer value because of its own
+        // outer argument: it makes the local hold it, and what later goes in through it is judged then. (Not when another statement stored
+        // an outer value into it too, or the names joined it with one.)
+        if (type != "" && !bootstrapRegionBodyIsLibrary && expression.children[0].kind == "identifier" &&
+            (bootstrapRegionFreshVals.get(expression.children[0].text) ?? 0) == 1 &&
+            (bootstrapRegionOuterNoters.get(expression.children[0].text) ?? -1) == expression.begin) type = ""
         if (type != "") {
             if (expression.kind == "member.assign" &&
                 (type == "unknown" ||
@@ -10004,6 +10029,7 @@ fun bootstrapRegionExpressionStoresModuleValue(
     if (lambda) {
         while (child + 1 < expression.children.size) {
             val parameterName = expression.children[child].text
+            bootstrapRegionFreshVals.set(parameterName, -1)
             // A parameter that something outer was found to flow into (the lambda is called with it) holds what the module value leads to.
             if (!bootstrapRegionBodyIsLibrary && bootstrapRegionOuterLocals.size > 0 && bootstrapAffineNamesContain(bootstrapRegionOuterLocals, parameterName)) {
                 bootstrapRegionModuleAliasNames.append(parameterName)
@@ -10077,6 +10103,12 @@ fun bootstrapRegionExpressionStoresModuleValue(
             }
             if (held == "" && bootstrapRegionOuterLocals.size > 0) {
                 for (known in bootstrapRegionOuterLocals) if (known == found.text) held = "unknown"
+            }
+            if (!bootstrapRegionBodyIsLibrary) {
+                val init = if (found.children.size > 0) found.children[0] else found
+                val fresh = found.kind == "local.val" && init.kind == "call" && (bootstrapRegionFreshVals.get(found.text) ?? 0) == 0 &&
+                    bootstrapRegionMadeOfLiteralsIn(init, summary)
+                bootstrapRegionFreshVals.set(found.text, if (fresh) 1 else -1)
             }
             if (held != "") {
                 bootstrapRegionModuleAliasNames.append(found.text)
