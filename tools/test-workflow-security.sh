@@ -42,7 +42,7 @@ signing_check_step=$(cat <<'STEP'
         run: |
           test "$WORKFLOW_REF" = "AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master" || { echo "the signing key signs only for AndreBaltazar8/ablac/.github/workflows/release.yml@refs/heads/master, not $WORKFLOW_REF" >&2; exit 1; }
           [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "the tag '$RELEASE_TAG' is not vX.Y.Z" >&2; exit 1; }
-          tag_commit=$(gh api "repos/AndreBaltazar8/ablac/commits/tags/$RELEASE_TAG" --jq .sha) || exit 1
+          tag_commit=$(gh api "repos/AndreBaltazar8/ablac/commits/refs/tags/$RELEASE_TAG" --jq .sha) || exit 1
           status=$(gh api "repos/AndreBaltazar8/ablac/compare/$GITHUB_SHA...$tag_commit" --jq .status) || exit 1
           [[ $status == identical || $status == behind ]] || { echo "the tag $RELEASE_TAG ($tag_commit) is not in the history of master's $GITHUB_SHA ($status)" >&2; exit 1; }
 STEP
