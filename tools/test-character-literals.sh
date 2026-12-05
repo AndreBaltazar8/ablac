@@ -18,6 +18,7 @@ fixtures=(
     invalid-hex-escape
     invalid-unterminated
     invalid-duplicate-arm
+    invalid-narrowing
 )
 diagnostics=(
     'E_PARSE_CHAR_EMPTY'
@@ -28,6 +29,7 @@ diagnostics=(
     'E_PARSE_INVALID_ESCAPE'
     'E_PARSE_CHAR_UNTERMINATED'
     'when.duplicate:integer:97'
+    'integer.narrowing'
 )
 index=0
 while [[ $index -lt ${#fixtures[@]} ]]; do
@@ -47,6 +49,15 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
     [[ ! -e $output ]] || exit 1
     index=$((index + 1))
 done
+
+# An apostrophe in a provider body is text, and a literal after the body on its line still is one (abla-site's 404 page).
+"$compiler" build "$project_root/tests/cases/chars/provider.ab" -o "$output_directory/provider" > "$output_directory/provider.out" 2>&1 ||
+    { echo "character literals: a provider body with apostrophes did not build" >&2; sed -n '1,20p' "$output_directory/provider.out" >&2; exit 1; }
+set +e
+"$project_root/tools/run-limited.sh" "$output_directory/provider" > "$output_directory/provider.run" 2>&1
+status=$?
+set -e
+[[ $status -eq 42 ]] || { echo "character literals: the provider program exited $status" >&2; cat "$output_directory/provider.run" >&2; exit 1; }
 
 # A non-ASCII refusal names the string to write instead.
 "$compiler" build "$project_root/tests/cases/chars/invalid-non-ascii.ab" -o "$output_directory/hint" > "$output_directory/hint.out" 2>&1 || true

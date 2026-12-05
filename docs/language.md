@@ -143,7 +143,7 @@ with optional `_` separators (`1_000_000`, `0xFF_FF`, `0o7_55`). Octal digits
 are `0` through `7`; `8`, `9`, and an empty `0o` or `0x` prefix are errors, and so is a literal larger than 18446744073709551615 (`E_PARSE_INTEGER_RANGE`; one above `9223372036854775807` is the `int` with those bits, which `u64(...)` reads as written). **Floating literals** need a fractional part or
 an exponent (`1.5`, `2e3`, `1.25e-2`) and have type `f64`. A **character literal**
 is one ASCII byte in single quotes (`'a'`, `'\n'`, `'\x41'`, `'\u{41}'`) and is an integer constant, the byte's value:
-`'a'` is `97`, so `"abc"[1] == 'b'`, and it fits any integer type that holds it (`val c: u8 = 'z'`). It is written like a
+`'a'` is `97`, so `"abc"[1] == 'b'`, and it fits any integer type that holds it (`val c: u8 = 'z'`; `'\xFF'` is `255`, so `val b: i8 = '\xFF'` is `integer.narrowing`). It is written like a
 string's escapes (`\n \r \t \b \0 \\ \' \"`, `\xHH` for any one byte, `\u` for a code point below 0x80); a `"` needs no escape in
 it, and a `'` does. `''`, a literal of more than one character, a non-ASCII character (`'é'`: write the string `"é"`) and a
 `\u` above 0x7f are errors (`E_PARSE_CHAR_EMPTY`, `E_PARSE_CHAR_LENGTH`, `E_PARSE_CHAR_NON_ASCII`), and so is one with no

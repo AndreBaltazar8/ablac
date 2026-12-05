@@ -439,8 +439,8 @@ fun bootstrapPunctuation(byte: int): int {
     kind
 }
 
-/** The offset just past the `'` that closes the character literal opening at `begin`, or -1 when none does on its line (a `\\` takes the byte after it). */
-fun bootstrapCharLiteralEnd(source: string, begin: int): int {
+/** The offset just past the `'` that closes the text opening at `begin` with a quote, or -1 when none does on its line (a `\\` takes the byte after it): the parser's way to say what is wrong with a quote that begins no literal. */
+fun bootstrapCharLiteralLooseEnd(source: string, begin: int): int {
     var offset = begin + 1
     while (offset < source.size) {
         val byte = source[offset]
@@ -450,6 +450,34 @@ fun bootstrapCharLiteralEnd(source: string, begin: int): int {
         else offset = offset + 1
     }
     -1
+}
+
+/**
+ * The offset just past the character literal that opens at `begin`, or -1 when what follows the quote has not the shape of one:
+ * one UTF-8 character, or a backslash escape of exactly its length (`\n`, `\xHH`, `\uXXXX`, `\u{H...}`), then the closing quote. Only that
+ * shape is a token, so an apostrophe in the text of a provider body or a comment-like word (`isn't`) is one invalid byte as it always was and
+ * never reaches past what it is part of.
+ */
+fun bootstrapCharLiteralEnd(source: string, begin: int): int {
+    val at = begin + 1
+    if (at >= source.size) return -1
+    val byte = source[at]
+    if (byte == 10 || byte == 13 || byte == 39) return -1
+    if (byte != 92) {
+        val width = if (byte >= 240) 4 else if (byte >= 224) 3 else if (byte >= 192) 2 else 1
+        return if (bootstrapAt(source, at + width, 39)) at + width + 1 else -1
+    }
+    if (at + 1 >= source.size) return -1
+    val escape = source[at + 1]
+    if (escape == 10 || escape == 13) return -1
+    if (escape == 117 && bootstrapAt(source, at + 2, 123)) {
+        var close = at + 3
+        while (close < source.size && close < at + 13 && source[close] != 125 && source[close] != 39 &&
+            source[close] != 10 && source[close] != 13) close = close + 1
+        return if (bootstrapAt(source, close, 125) && bootstrapAt(source, close + 1, 39)) close + 2 else -1
+    }
+    val width = if (escape == 120) 4 else if (escape == 117) 6 else 2
+    return if (bootstrapAt(source, at + width, 39)) at + width + 1 else -1
 }
 
 val BOOTSTRAP_CHAR_EMPTY = -1
@@ -826,9 +854,9 @@ fun <Mode> bootstrapLexScan(
                 offset = close
                 if (tokens != null) tokens.append(bootstrapToken(BOOTSTRAP_TOKEN_CHARACTER, begin, offset))
             } else {
-                // No closing quote on the line: one invalid token to its end, which the parser reports at the quote.
+                // A quote that begins no literal is one invalid byte: the parser says what is wrong with it (bootstrapCharLiteralLooseEnd),
+                // and the text after it is lexed as it always was.
                 offset = offset + 1
-                while (offset < source.size && source[offset] != 10 && source[offset] != 13) offset = offset + 1
                 if (tokens != null) tokens.append(bootstrapToken(BOOTSTRAP_TOKEN_INVALID, begin, offset))
             }
             handled = true
