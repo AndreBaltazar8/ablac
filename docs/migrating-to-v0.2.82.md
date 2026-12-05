@@ -21,6 +21,7 @@ the release. If you are coming from an older release than v0.2.81, read
 | `enum` declares an enum at the start of a declaration | an identifier named `enum` still works; `enum Name { ... }` was a parse error before | [9](#9-enums) |
 | `abla/args` is a new module | nothing changes for a program that does not import it; a program's own `Cli`, `CliFlag`, ... only clash if it imports `abla/args` | [12](#12-ablaargs) |
 | `for (i, x in xs)` binds the position as well | it was a parse error; nothing that built changes meaning | [13](#13-for-i-x-in-xs) |
+| `downTo` and `step` in the range of a `for` | they were parse errors; no identifier named `downTo` or `step` changes (they are words only after a `for` range) | [14](#14-downto-and-step) |
 
 ## 1. The result of a function value in a region
 
@@ -353,3 +354,10 @@ are the ones the hand-written loops usually get wrong: a value that is not a num
 that built changes meaning. The compiler makes a counter beside the loop, named so that no program can write or reach it. Do not use it in code that a v0.2.81 or v0.2.82
 compiler must build (a library that supports the older release): its parser reads `for (i, x in xs)` as an error. The compiler's own sources and the
 standard library keep their counters until a release with it is the seed.
+
+## 14. downTo and step
+
+`for (i in 9 downTo 0 step 3)` and `for (i in 0 until n step 2)` count down and in steps ([language.md](language.md#control-flow)). `downTo` and `step` are words only
+where a `for` range ends, so a variable or function of either name keeps working (`for (i in 0 until step)` reads the variable). They were parse errors after a range, so nothing that
+built changes meaning. Like the indexed `for`, do not use them in code that an older compiler must build, and the compiler's own sources and the standard library keep
+their counting loops until a release with them is the seed. The compiler makes locals named `__abla_from_N`, `__abla_to_N`, `__abla_step_N` and `__abla_k_N` around such a loop.

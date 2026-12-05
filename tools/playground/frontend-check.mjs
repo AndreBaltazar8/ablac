@@ -95,6 +95,12 @@ const indexedLoop = await run(module, base, new Map([["main.ab",
 check("run: for (i, x in xs) binds the position, which continue still counts",
     indexedLoop.ok && indexedLoop.stdout === "14\n" && indexedLoop.status === 14,
     JSON.stringify({ status: indexedLoop.status, stdout: indexedLoop.stdout, diagnostics: indexedLoop.diagnostics }));
+const countedLoops = await run(module, base, new Map([["main.ab",
+    'import "abla/io"\n\nfun main: int {\n    var t = ""\n    for (i in 3 downTo 1) t = t + "$i"\n    for (i, x in 0 until 9 step 4) t = t + " $i:$x"\n    println(t)\n    t.size\n}\n',
+]]));
+check("run: downTo and step count down and in steps, read once",
+    countedLoops.ok && countedLoops.stdout === "321 0:0 1:4 2:8\n" && countedLoops.status === 15,
+    JSON.stringify({ status: countedLoops.status, stdout: countedLoops.stdout, diagnostics: countedLoops.diagnostics }));
 const logged = await run(module, base, new Map([["main.ab",
     'import "abla/io"\nfun main: int { eprintln("exit=12"); eprintln("errors=0 from application"); eprintln("lowered: application message"); eprint("tail"); 7 }\n',
 ]]));

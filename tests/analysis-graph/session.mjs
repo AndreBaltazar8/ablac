@@ -746,6 +746,7 @@ async function forIndex(mode) {
         '        t += i * x',
         '    }',
         '    for (j, y in [1]) t += j + y',
+        '    for (k, z in 9 downTo 0 step 3) t += k + z',
         '    return t',
         '}',
         '',
@@ -756,7 +757,7 @@ async function forIndex(mode) {
     noErrors(a);
     const d = doc(a, path.join(p, 'main.ab'));
     assert.ok(!d.symbols.some((x) => x.name.startsWith('abla ') || x.name.startsWith('__abla')), 'the counter is not a symbol');
-    for (const name of ['i', 'x', 'j', 'y']) {
+    for (const name of ['i', 'x', 'j', 'y', 'k', 'z']) {
         const symbol = d.symbols.find((x) => x.name === name);
         assert.ok(symbol, `${name} is a symbol`);
         const uses = occurrence(d, name);

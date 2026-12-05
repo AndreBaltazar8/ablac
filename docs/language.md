@@ -2610,6 +2610,24 @@ fun main {
 // 0=104 1=105 
 ```
 
+A range counts down with `downTo` and in steps with `step`, in the header of a `for`: `9 downTo 0` is 9, 8, ... 0 (both ends included), `0 until 10 step 3`
+is 0, 3, 6, 9, `0..10 step 5` is 0, 5, 10, and `10 downTo 0 step 4` is 10, 6, 2. Both ends and the step are read once, before the loop. A step is a whole number of 1
+or more (a literal below 1 is a parse error, `E_PARSE_FOR_STEP`; another stops the program as a division by zero does), and a range with no element runs nothing. `i, x` count the elements
+(`for (i, x in 10 downTo 0 step 5)` is 0:10, 1:5, 2:0). They are loop forms, not arrays: `val r = 5 downTo 0` is an error (`0 until n` as a value is an `array<int>`).
+
+```abla
+import "abla/io"
+
+fun main {
+    for (i in 3 downTo 1) print("$i ")
+    for (i in 0 until 10 step 4) print("$i ")
+    for (i, x in 9 downTo 0 step 4) print("$i:$x ")
+    println("")
+}
+// output:
+// 3 2 1 0 4 8 0:9 1:5 2:1 
+```
+
 - `break` leaves the innermost loop; `continue` starts its next iteration.
   Outside a loop they are `break.outside-loop` and `continue.outside-loop`.
 - A loop may have a label: a name followed directly by `@` (no space), before
