@@ -2591,7 +2591,8 @@ fun main {
 `for (i, x in xs)` binds the position of each element as well: `i` is an `int` counting from 0, `x` the element, both `val`s. It works over
 every source a `for` takes (an array, the bytes of a string, a range, a generator). The position is the element's, so `continue` still counts
 it, and a lambda made in the body keeps the `i` of its own pass. Labels and `@unroll` go before the loop as always. (The compiler reads it as
-a counter beside the plain loop, `val i = counter` at the top of the body, so nothing else changes: `for ((i, x) in xs)` is not this form.)
+a counter beside the plain loop, `val i = counter` at the top of the body, so nothing else changes: `for ((i, x) in xs)` is not this form.
+A `val i` of your own in the body is a duplicate, as any second `val` of a name in a block; a `val x` shadows the element, as it does in a plain `for`.)
 
 ```abla
 import "abla/io"
