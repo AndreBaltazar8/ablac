@@ -89,6 +89,12 @@ const missingCase = await compile(module, base, new Map([["main.ab", "enum Butto
 check("a when that leaves out an enum case is refused and names it",
     missingCase.status === 1 && /when\.non-exhaustive:Button/.test(missingCase.stderr) && missingCase.stderr.includes("no arm for Md"),
     missingCase.stderr.split("\n")[0]);
+const indexedLoop = await run(module, base, new Map([["main.ab",
+    'import "abla/io"\n\nfun main: int {\n    var t = 0\n    for (i, x in [5, 6, 7]) {\n        if (i == 1) continue\n        t = t + i * x\n    }\n    println("$t")\n    t\n}\n',
+]]));
+check("run: for (i, x in xs) binds the position, which continue still counts",
+    indexedLoop.ok && indexedLoop.stdout === "14\n" && indexedLoop.status === 14,
+    JSON.stringify({ status: indexedLoop.status, stdout: indexedLoop.stdout, diagnostics: indexedLoop.diagnostics }));
 const logged = await run(module, base, new Map([["main.ab",
     'import "abla/io"\nfun main: int { eprintln("exit=12"); eprintln("errors=0 from application"); eprintln("lowered: application message"); eprint("tail"); 7 }\n',
 ]]));

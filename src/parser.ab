@@ -214,6 +214,52 @@ fun bootstrapLoopLabel(loop: BootstrapExpression): string {
     if (at < 0) "" else text.slice(at + 1, text.size)
 }
 
+/** How many indexed loops (`for (i, x in xs)`) the parser is inside of: their counters are named by it, not by where they are, so that
+ *  formatting a program (which moves everything) leaves its syntax tree as it was. */
+var bootstrapIndexedLoopDepth = 0
+
+/** `for (i, x in xs) body` as the plain code the later stages see: a block of a counter `var __abla_index_D = 0` and the loop
+ *  `for (x in xs)` whose body is `val i = __abla_index_D`, `__abla_index_D = __abla_index_D + 1` and then the statements of `body`
+ *  (the counter advances before the body, so a `continue` still counts the element, and each pass has an `i` of its own, which a
+ *  lambda made in the body keeps). The block's text, "for.indexed", tells a label or an `@unroll` that the loop is its second child. */
+fun bootstrapIndexedLoop(
+    start: BootstrapToken, depth: int, indexToken: BootstrapToken, indexName: string, elementName: string,
+    source: BootstrapExpression, body: BootstrapExpression
+): BootstrapExpression {
+    val counter = "__abla_index_$depth"
+    val at = start.begin()
+    val atEnd = start.end()
+    val statements: array<BootstrapExpression> = [
+        BootstrapExpression("local.val", indexName, indexToken.begin(), indexToken.end(), [
+            BootstrapExpression("identifier", counter, at, atEnd, []),
+            BootstrapExpression("type", "inferred", indexToken.begin(), indexToken.begin(), [])
+        ]),
+        BootstrapExpression("assign", counter, at, atEnd, [
+            BootstrapExpression("+", "+", at, atEnd, [BootstrapExpression("identifier", counter, at, atEnd, []), BootstrapExpression("integer", "1", at, atEnd, [])])
+        ])
+    ]
+    if (body.kind == "block") {
+        for (statement in body.children) statements.append(statement)
+    } else statements.append(body)
+    val loop = BootstrapExpression("for", elementName, start.begin(), body.end, [
+        source, BootstrapExpression("block", if (body.kind == "block") body.text else "", body.begin, body.end, statements)
+    ])
+    BootstrapExpression("block", "for.indexed", start.begin(), body.end, [
+        BootstrapExpression("local.var", counter, at, atEnd, [
+            BootstrapExpression("integer", "0", at, atEnd, []), BootstrapExpression("type", "inferred", at, at, [])
+        ]),
+        loop
+    ])
+}
+
+/** An indexed loop (bootstrapIndexedLoop) with the text of its `for` replaced (a label or an `@unroll` hint), beginning at `begin`. */
+fun bootstrapIndexedLoopText(loop: BootstrapExpression, text: string, begin: int): BootstrapExpression {
+    val inner = loop.children[1]
+    BootstrapExpression("block", loop.text, begin, loop.end, [
+        loop.children[0], BootstrapExpression(inner.kind, text, begin, inner.end, inner.children)
+    ])
+}
+
 /** The variable a `for` loop binds: its text without a label. */
 fun bootstrapForName(loop: BootstrapExpression): string {
     val text = bootstrapLoopBaseText(loop.text)
@@ -1780,6 +1826,7 @@ class BootstrapParser(
             if (this.at(BOOTSTRAP_TOKEN_WHILE)) this.parseWhile()
             else if (this.at(BOOTSTRAP_TOKEN_DO)) this.parseDoWhile()
             else this.parseFor()
+        if (loop.kind == "block") return bootstrapIndexedLoopText(loop, "${loop.children[1].text}@$label", name.begin())
         val text = if (loop.kind == "for") "${loop.text}@$label" else label
         BootstrapExpression(loop.kind, text, name.begin(), loop.end, loop.children)
     }
@@ -1831,6 +1878,7 @@ class BootstrapParser(
                 this.fail("UNROLL_TARGET", "@unroll must precede a loop: `while`, `do … while` or `for`")
                 return this.parseExpression()
             }
+        if (loop.kind == "block") return bootstrapIndexedLoopText(loop, "${loop.children[1].text}$hint", start.begin())
         BootstrapExpression(loop.kind, "${loop.text}$hint", start.begin(), loop.end, loop.children)
     }
 
@@ -1953,13 +2001,32 @@ class BootstrapParser(
         )
     }
 
+    /** `for (x in xs)`, or `for (i, x in xs)` with the position of each element too: the loop is then a block holding a counter
+     *  and the `for`, whose body begins `val i = counter` and `counter = counter + 1` (so `continue` still counts the element), and
+     *  every later stage sees plain code (bootstrapIndexedLoop). */
     fun parseFor(): BootstrapExpression {
         val start = this.tokens[this.position]
         this.expect(BOOTSTRAP_TOKEN_FOR)
         this.expect(BOOTSTRAP_TOKEN_LPAREN)
         this.skipSeparators()
-        val name = this.tokens[this.position]
+        var name = this.tokens[this.position]
         this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+        val indexToken = name
+        var indexed = false
+        if (this.at(BOOTSTRAP_TOKEN_COMMA)) {
+            indexed = true
+            this.position = this.position + 1
+            name = this.tokens[this.position]
+            this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+            if (this.at(BOOTSTRAP_TOKEN_COMMA)) {
+                this.fail("FOR_BINDINGS", "a `for` binds an index and an element: `for (i, x in xs)`")
+                while (!this.at(BOOTSTRAP_TOKEN_IN) && !this.at(BOOTSTRAP_TOKEN_RPAREN) && !this.at(BOOTSTRAP_TOKEN_END) &&
+                    !this.at(BOOTSTRAP_TOKEN_NEWLINE)) this.position = this.position + 1
+            } else if (bootstrapTokenText(this.source, indexToken) == bootstrapTokenText(this.source, name)) {
+                this.failAt("FOR_BINDINGS", "the index and the element of a `for` have one name, `${bootstrapTokenText(this.source, name)}`",
+                    name.begin(), name.end(), "give them two")
+            }
+        }
         this.expect(BOOTSTRAP_TOKEN_IN)
         this.skipSeparators()
         val source = this.parseExpression()
@@ -1968,9 +2035,15 @@ class BootstrapParser(
         this.skipSeparators()
         val bindings = this.bindingNames.size
         this.declareBinding(bootstrapTokenText(this.source, name), true)
+        if (indexed) this.declareBinding(bootstrapTokenText(this.source, indexToken), true)
+        val depth = bootstrapIndexedLoopDepth
+        if (indexed) bootstrapIndexedLoopDepth = depth + 1
         val body = this.parseControlBody()
+        bootstrapIndexedLoopDepth = depth
         this.checkDiscardedLast(body)
         this.leaveBindings(bindings)
+        if (indexed) return bootstrapIndexedLoop(start, depth, indexToken, bootstrapTokenText(this.source, indexToken),
+            bootstrapTokenText(this.source, name), source, body)
         BootstrapExpression(
             "for",
             bootstrapTokenText(this.source, name),

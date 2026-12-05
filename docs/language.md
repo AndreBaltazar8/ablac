@@ -2588,6 +2588,28 @@ fun main {
 // -2 -2
 ```
 
+`for (i, x in xs)` binds the position of each element as well: `i` is an `int` counting from 0, `x` the element, both `val`s. It works over
+every source a `for` takes (an array, the bytes of a string, a range, a generator). The position is the element's, so `continue` still counts
+it, and a lambda made in the body keeps the `i` of its own pass. Labels and `@unroll` go before the loop as always. (The compiler reads it as
+a counter beside the plain loop, `val i = counter` at the top of the body, so nothing else changes: `for ((i, x) in xs)` is not this form.)
+
+```abla
+import "abla/io"
+
+fun main {
+    for (i, name in ["a", "b", "c"]) {
+        if (i == 1) continue
+        print("$i:$name ")
+    }
+    println("")
+    for (i, b in "hi") print("$i=$b ")
+    println("")
+}
+// output:
+// 0:a 2:c 
+// 0=104 1=105 
+```
+
 - `break` leaves the innermost loop; `continue` starts its next iteration.
   Outside a loop they are `break.outside-loop` and `continue.outside-loop`.
 - A loop may have a label: a name followed directly by `@` (no space), before

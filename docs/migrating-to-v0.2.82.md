@@ -20,6 +20,8 @@ the release. If you are coming from an older release than v0.2.81, read
 | A top-level function with no body is an error at its declaration | `E_PARSE_MISSING_BODY` for `fun f(): int` and nothing after it; it failed in IR emission with no place, or was dropped unused | [11](#11-a-function-with-no-body) |
 | `enum` declares an enum at the start of a declaration | an identifier named `enum` still works; `enum Name { ... }` was a parse error before | [9](#9-enums) |
 | `abla/args` is a new module | nothing changes for a program that does not import it; a program's own `Cli`, `CliFlag`, ... only clash if it imports `abla/args` | [12](#12-ablaargs) |
+| `abla/args` is a new module | nothing changes for a program that does not import it; a program's own `Cli`, `CliFlag`, ... only clash if it imports `abla/args` | [8](#8-ablaargs) |
+| `for (i, x in xs)` binds the position as well | it was a parse error; nothing that built changes meaning | [13](#13-for-i-x-in-xs) |
 
 ## 1. The result of a function value in a region
 
@@ -345,3 +347,11 @@ fun main: int = 0
 program that builds today imports it, so nothing changes meaning. A tool that parses `processArgument(i)` by hand keeps working; the differences when it moves over
 are the ones the hand-written loops usually get wrong: a value that is not a number is an error (it was often the default), a missing value or an unknown option is an error
 (it was often a positional), and `--name=value` and `--help` are understood.
+
+## 13. for (i, x in xs)
+
+`for (i, x in xs)` gives the loop the position of each element (see [language.md](language.md#control-flow)). It was a parse error, so no program
+that built changes meaning. The compiler makes a counter named `__abla_index_N` (N the nesting of indexed loops) beside the loop; a program that
+declares its own name starting `__abla_index_` inside such a loop would clash with it, and none does. Do not use it in code that a v0.2.81 or v0.2.82
+compiler must build (a library that supports the older release): its parser reads `for (i, x in xs)` as an error. The compiler's own sources and the
+standard library keep their counters until a release with it is the seed.
