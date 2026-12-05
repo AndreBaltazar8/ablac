@@ -360,4 +360,4 @@ standard library keep their counters until a release with it is the seed.
 `for (i in 9 downTo 0 step 3)` and `for (i in 0 until n step 2)` count down and in steps ([language.md](language.md#control-flow)). `downTo` and `step` are words only
 where a `for` range ends, so a variable or function of either name keeps working (`for (i in 0 until step)` reads the variable). They were parse errors after a range, so nothing that
 built changes meaning. Like the indexed `for`, do not use them in code that an older compiler must build, and the compiler's own sources and the standard library keep
-their counting loops until a release with them is the seed. The compiler makes locals named `__abla_from_N`, `__abla_to_N`, `__abla_step_N` and `__abla_k_N` around such a loop.
+their counting loops until a release with them is the seed. The compiler makes locals around such a loop that no program can name.
