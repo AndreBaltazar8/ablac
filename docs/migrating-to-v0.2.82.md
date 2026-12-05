@@ -16,6 +16,8 @@ the release. If you are coming from an older release than v0.2.81, read
 | A single quote starts a character literal (`'a'`) | a `'` outside a string or comment was an error before; now it begins a literal, with its own errors | [6](#6-character-literals) |
 | A function declared `: void` may end in a call whose value is dropped | nothing breaks; a trailing `return` is no longer needed there | [7](#7-a-void-function-may-end-in-a-call) |
 | `isEmpty`, `isNotEmpty`, `first` and `last` exist on arrays (`isEmpty` and `isNotEmpty` also on strings and maps), with no import | a program's own extension of that name on an array, a string or a map is `generic.overload:` or `symbol.duplicate:` | [8](#8-isempty-isnotempty-first-and-last-on-arrays-strings-and-maps) |
+| A function body that ends in a local has no value | `fun main { val y = 2 }` exited with 2, the local's value; it exits with 0 | [10](#10-a-body-that-ends-in-a-local-has-no-value) |
+| A top-level function with no body is an error at its declaration | `E_PARSE_MISSING_BODY` for `fun f(): int` and nothing after it; it failed in IR emission with no place, or was dropped unused | [11](#11-a-function-with-no-body) |
 | `enum` declares an enum at the start of a declaration | an identifier named `enum` still works; `enum Name { ... }` was a parse error before | [9](#9-enums) |
 
 ## 1. The result of a function value in a region
@@ -118,6 +120,14 @@ fix for these is the one in [section 17 of the v0.2.81
 page](migrating-to-v0.2.81.md#17-regions-find-more-calls-that-keep-a-value):
 make the call outside the region, pass a value made outside it, or return the
 region's result and store it after the region.
+
+The rest of the way to the region fuzzer's clean runs (`tools/region-fuzz`, in `make test`) adds the same kind of refusal for the shapes it found:
+a function that stores into an argument, called with a module value, an alias of one or a call's result; a setter or a helper of a holder
+(generic or not) that pushes into its argument; a lambda's parameter that something outer flows into; a function value kept and called later;
+a local `Map` that holds a made object; an object or array made where it is written (a literal too) given to a function that stores it into a
+module value; and a text template that interpolates anything but text written out (`add(strings, "x${w}")`), which is built in the region, so the
+module array kept a text the region then freed. Each is `region.call-retention:`, `region.parameter-retention:` or `region.receiver-retention:`
+and has the same fixes.
 
 ## 2. A cast to a type the value has succeeds
 
@@ -301,3 +311,29 @@ parse error before; nothing that built before changes meaning.
 
 Do not use enums in code that a v0.2.81 compiler must build (a library that supports the older release): its parser does not read
 `enum`. The compiler's own sources and the standard library keep their constants until a release with enums is the seed.
+
+## 10. A body that ends in a local has no value
+
+A function or a `main` with no result type takes the type of what it ends in, and a block that ends in a `val` or `var` has no value. v0.2.81 typed
+such a body `void` and then returned the local's value anyway, so a program whose last statement declared a local exited with that local:
+
+```abla
+// exit: 0
+fun main { val y = 2 }
+```
+
+exited with 2 and now exits with 0. A `main` that means to return its last value ends in the expression (`y`), or says `: int`.
+
+## 11. A function with no body
+
+A top-level `fun` or `compile fun` written with no body (`@export("trigger") fun trigger(): int` and nothing after it) passed the front end and
+failed in IR emission with no place (`E_IR_EMISSION`, or `E_LLVM_INSTRUCTION_UNSUPPORTED` for a call of one), and an unused one was dropped without a
+word. It is `E_PARSE_MISSING_BODY` at its declaration. **Fix:** write the body; a foreign function is an `extern` declaration, and an interface's members and a
+class's methods may still have none where the language gives them theirs.
+
+```abla error
+// error: E_PARSE_MISSING_BODY
+fun trigger(): int
+
+fun main: int = 0
+```
