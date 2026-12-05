@@ -7,6 +7,8 @@
 //     program must not crash. A difference or a crash is a hole: the checker accepted something unsound.
 //   - A program it refuses is logged with what the generator knew about it: `leak` is true when a region-made value is stored in a module value (the
 //     checker is right to refuse it) and false when every sink is an object of the region itself (a refusal is then over-refusal).
+// A shape statement (shape:holder-setter, shape:map, shape:lambda-param, shape:field-helper; via:param or via:inline) is added to about
+// 60% of programs from a stream of its own; FUZZ_SHAPES=0 leaves it out, FUZZ_ONLY_SHAPES=1 makes each program that statement alone.
 // FUZZ_KNOWN=file: lines of feature names (`sink:sink-array`) of holes already reported: a finding whose features include one is counted as `known`
 // and does not fail the run (tools/region-fuzz/known-holes.txt, which the suite uses). FUZZ_AVOID=feature leaves a route out of the generator (the
 // `sink:sink-array` route replaced by `sks.append`) so a run can look past a known hole.
@@ -84,6 +86,10 @@ fun toSink(s: Sink): Sink = s
 fun ida(x: Sink): Sink = idb(x)
 fun idb(x: Sink): Sink = x
 fun each(xs: array<Sink>, f: (Sink) -> void): void { for (s in xs) f(s)
+    return }
+fun pushInto(x: Wrap, w: string): void { x.inner.push(w)
+    return }
+fun pushHeld(x: Holder, w: string): void { x.inner?.push(w)
     return }
 `;
 
@@ -172,8 +178,53 @@ function build(index) {
     features.add(`chain${depth}`);
     return [names[0], defs];
   };
+  // A shape statement (FUZZ_SHAPES=0 leaves it out), from a stream of its own so the statements above are those of the seed
+  // without it: a Sink, the outer `st` or one made in the region, reaches a push of the region's string through a holder's
+  // setter, a local Map, a lambda's parameter or a helper that pushes into a field of its argument, written in run or in a
+  // helper `go(s: Sink, w: string)` that run calls. leak: the Sink is `st` (the push stores a region string in it).
+  const shape = () => {
+    const srand = stream((seed * 1000033 + index * 7919 + 17) | 0);
+    const spick = (n) => Math.floor(srand() * n), sone = (a) => a[spick(a.length)];
+    const only = process.env.FUZZ_ONLY_SHAPES === "1";
+    if (process.env.FUZZ_SHAPES === "0" || (srand() < 0.4 && !only)) return null;
+    const outer = spick(2) === 0;
+    let e = outer ? "st" : sone(["Store(w)", "Store(made(3))", "Store(\"f\" + w)"]);
+    const route = spick(4);
+    if (route === 1) { e = `pass(${e})`; features.add("pass"); }
+    else if (route === 2) { e = `ida(${e})`; features.add("function"); }
+    else if (route === 3) { e = `Wrap(${e}).inner`; features.add("constructor"); }
+    const n = tmp++;
+    const kinds = {
+      "holder-setter": (S, W) => sone([
+        [`val h${n} = Holder(null)`, `h${n}.set(${S})`, `h${n}.inner?.push(${W})`],
+        [`val h${n} = Holder(null)`, `h${n}.inner = ${S}`, `h${n}.inner?.push(${W})`],
+        [`val b${n} = Box<Sink>(Store("b"))`, `b${n}.set(${S})`, `b${n}.v.push(${W})`]]),
+      "map": (S, W) => sone([
+        [`val m${n}: Map<string, Sink> = Map()`, `m${n}.set("k", ${S})`, `m${n}.get("k")?.push(${W})`],
+        [`val m${n}: Map<string, Sink> = Map()`, `m${n}.set("k", ${S})`, `val got${n} = m${n}.get("k")`, `if (got${n} != null) got${n}.push(${W})`]]),
+      "lambda-param": (S, W) => sone([
+        [`val f${n} = { x: Sink -> x.push(${W}) }`, `f${n}(${S})`],
+        [`val f${n} = { x: Wrap -> x.inner.push(${W}) }`, `f${n}(Wrap(${S}))`],
+        [`each([${S}], { x: Sink -> x.push(${W}) })`]]),
+      "field-helper": (S, W) => sone([
+        [`pushInto(Wrap(${S}), ${W})`], [`pushHeld(Holder(${S}), ${W})`], [`pushInto(Wrap(pass(${S})), ${W})`]]),
+    };
+    const kind = sone(Object.keys(kinds));
+    features.add(`shape:${kind}`);
+    if (spick(2) === 0) {
+      features.add("via:param");
+      const lines = kinds[kind]("s", "w");
+      helpers.push(`fun go${n}(s: Sink, w: string): void {\n    ${lines.join("\n    ")}\n    return\n}`);
+      return [`go${n}(${e}, w)`, outer];
+    }
+    features.add("via:inline");
+    return [kinds[kind](`toSink(${e})`, "w").join("\n    "), outer];
+  };
   let leak = false;
-  const count = 1 + pick(4);
+  const shaped = shape();
+  if (shaped) { stmts.push(shaped[0]); if (shaped[1]) leak = true; }
+  // (FUZZ_ONLY_SHAPES=1: the shape statement alone, so a refusal or a hole is the shape's.)
+  const count = process.env.FUZZ_ONLY_SHAPES === "1" ? 0 : 1 + pick(4);
   for (let i = 0; i < count; i++) {
     if (rand() < 0.35) { // a Sink value into a module value or an object that dies, or a push into it
       const [e, outer] = sink(pick(4));
