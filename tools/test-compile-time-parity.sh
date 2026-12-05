@@ -94,16 +94,6 @@ default_jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 [[ -z ${ABLA_SUITE_JOBS:-} ]] || default_jobs=2
 jobs=${PARITY_JOBS:-$default_jobs}
 seconds=${PARITY_SECONDS:-120}
-# When the suite runs more jobs than the runner has CPUs, every side gets twice its wall limit and the compiler calls beneath it
-# (tools/suite-wall-limit.sh) 1800 s: lowered-ir-cache's run-time build is 74 s on eight free CPUs with the static compiler (157 CPU seconds, one
-# codegen job), and in the v0.2.81 release run (static shard 3, run 47435258768) it was ended at its 600 s limit under the shard's load.
-source "$project_root/tools/suite-wall-limit.sh"
-if [[ -z ${PARITY_SECONDS:-} && ${ABLA_SUITE_JOBS:-0} =~ ^[1-9][0-9]*$ ]] &&
-    (( ABLA_SUITE_JOBS > $(suite_cpu_count "$ABLA_SUITE_JOBS") )); then
-    seconds=$((seconds * 2))
-    extend_suite_wall_limit "compile-time parity" 1800 600
-    echo "compile-time parity: $ABLA_SUITE_JOBS suite jobs on $(suite_cpu_count "$ABLA_SUITE_JOBS") CPUs, $seconds s a side"
-fi
 known_timeout_seconds=${PARITY_KNOWN_TIMEOUT_SECONDS:-20}
 known_step_limit=${PARITY_KNOWN_STEP_LIMIT:-5000000}
 expect=${PARITY_EXPECT:-$project_root/tests/cases/parity/expected-pass.txt}
