@@ -84,6 +84,7 @@ only its parse errors.
 | `E_PARSE_PRIVATE_TARGET` | `private` modifies a declaration. It can't modify an import, compile-time action or `extend` block. |
 | `E_PARSE_CLASS_MEMBER` | a class body contains something other than a method or a `val name: T by lazy { ... }` ([lazy values](language.md#lazy-values-by-lazy)) |
 | `E_PARSE_MISSING_INITIALIZER` | a top-level `val` or `var` with no value: write `val name = value`, or `val name by lazy { value }` |
+| `E_PARSE_MISSING_BODY` | a top-level function or `compile fun` with no body (`fun f(): int` and nothing after it): write `= value` or `{ ... }`, or declare a foreign function with `extern:"c"` |
 | `E_PARSE_DELEGATED_PARAMETER` | `by` on a function's parameter, or on a constructor parameter that isn't `val`/`var`: only a class property is delegated ([delegated properties](language.md#delegated-class-properties)) |
 | `E_PARSE_RESOURCE_DECLARATION` | `resource` before something other than `class` |
 | `E_PARSE_ANNOTATION`, `E_PARSE_ANNOTATED_DECLARATION` | a duplicate annotation, or one not followed by a declaration |

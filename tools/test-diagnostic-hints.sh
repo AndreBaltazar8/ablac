@@ -45,6 +45,12 @@ check invalid-loop-label 1 "E_PARSE_LOOP_LABEL"
 check invalid-private-target 1 "E_PARSE_PRIVATE_TARGET"
 # A global val or var with no value is one parse error each; it was three errors of the back end with no position.
 check invalid-global-without-value 3 "E_PARSE_MISSING_INITIALIZER" "write \`val first = value\`"
+# A top-level function or compile fun with no body is one parse error each, at its declaration (an exported one failed in IR
+# emission with no place); an interface's member, a method and an extern declaration are not reported.
+check invalid-function-without-body 3 "E_PARSE_MISSING_BODY" "the function \`trigger\` has no body" "the function \`unused\` has no body" \
+    "the function \`folded\` has no body" "help: write \`= value\` or \`{ ... }\`"
+[[ $(grep -A1 "^error\\[E_PARSE_MISSING_BODY\\]" <<<"$diagnostics" | grep -c "^source\\[parser\\]:") -eq 3 ]] ||
+    { echo "invalid-function-without-body: an error with no place"; echo "$diagnostics"; exit 1; }
 # A declaration with no name, or a name that is not one, has that error and no hint about its value (it echoed half a UTF-8 character).
 check invalid-global-without-name 3 "E_PARSE_EXPECTED_TOKEN"
 [[ $diagnostics != *E_PARSE_MISSING_INITIALIZER* ]] || { echo "invalid-global-without-name: a hint about a value for a declaration with no name"; echo "$diagnostics"; exit 1; }
