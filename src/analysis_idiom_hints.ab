@@ -298,6 +298,34 @@ private fun idiomIndexLoops(source: string, expression: BootstrapExpression, dec
     for (child in expression.children) idiomIndexLoops(source, child, declaration, occurrences, diagnostics, path)
 }
 
+// A function body that ends in a bare `return` the compiler does not need. In a function declared `: void`, a body may end in
+// a call or an assignment, a local, or a loop without it. One with no result type only after a loop: a call or an assignment there
+// gives the function the value's type, and a local is handed out at run time, so the `return` is what keeps it void.
+// Only the last statement of the body counts (an early `return` is left alone), and only a `return` on its own line.
+private fun idiomRedundantReturn(source: string, declaration: BootstrapDeclaration, path: string,
+    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    val body = declaration.expression
+    if (body.kind != "block" || body.children.size < 2) return
+    val inferred = declaration.resultType == "inferred"
+    if (!inferred && bootstrapNormalizeType(declaration.resultType) != "void") return
+    val last = body.children[body.children.size - 1]
+    val previous = body.children[body.children.size - 2]
+    if (last.kind != "return" || last.begin < 0 || last.end > source.size || last.end - last.begin != 6 ||
+        source.slice(last.begin, last.end) != "return" || previous.end < 0 || previous.end > last.begin) return
+    val loop = previous.kind == "for" || previous.kind == "while" || previous.kind == "do.while"
+    // A body with no result type that ends in a local hands the local out at run time (the `return` is what ends it with nothing).
+    val local = !inferred && (previous.kind == "local.val" || previous.kind == "local.var")
+    if (!loop && !local && (inferred || !bootstrapIsVoidBodyEnd(previous))) return
+    val between = source.slice(previous.end, last.begin)
+    if (between.trim() != "" || !between.contains("\n")) return
+    var after = last.end
+    while (after < source.size && (source[after] == 32 || source[after] == 9 || source[after] == 10 || source[after] == 13)) after = after + 1
+    if (after >= source.size || source[after] != 125) return
+    val title = "Remove the unneeded return"
+    diagnostics.append(BootstrapFrontendDiagnostic("W_REDUNDANT_RETURN", title, path, last.begin, last.end,
+        fixes = [BootstrapFrontendFix(title, "rewrite", previous.end, last.end, "")], severity = "warning"))
+}
+
 private fun idiomDeclaration(source: string, declaration: BootstrapDeclaration,
     occurrences: BootstrapAnalysisOccurrenceSet, nullable: bool, mapped: bool,
     var diagnostics: array<BootstrapFrontendDiagnostic>, path: string, updates: bool, var locals: Map<string, bool>): void {
@@ -306,6 +334,7 @@ private fun idiomDeclaration(source: string, declaration: BootstrapDeclaration,
     if (declaration.typeParameters.size != 0 || declaration.sourceIdentity != path) return
     idiomAppend(source, declaration.expression, occurrences, nullable, mapped, diagnostics, path, updates, locals)
     if (updates) idiomIndexLoops(source, declaration.expression, declaration, occurrences, diagnostics, path)
+    if (source.contains("return")) idiomRedundantReturn(source, declaration, path, diagnostics)
     for (method in declaration.methods) idiomDeclaration(source, method, occurrences, nullable, mapped, diagnostics, path, updates, locals)
 }
 

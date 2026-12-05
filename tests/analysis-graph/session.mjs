@@ -1626,7 +1626,6 @@ fun tick(var counter: array<int>): bool {
 }
 fun Switch.update(): void {
     this.enabled = this.enabled && true
-    return
 }
 fun main: int {
     val counter = [0]
@@ -1738,6 +1737,105 @@ fun main: int {
         const { diagnostics } = await applyHintFixes(session, project, entry, source, ['W_COMPOUND_ASSIGNMENT'], 'compound assignment');
         assert.deepEqual(diagnostics.map((d) => d.fixes[0].edits[0].newText),
             ['n +=', 'n -=', 'n *=', 'n += ', 'n /=', 'n %=', 's +=', 'm +=']);
+    } finally {
+        await session.close();
+    }
+}
+
+// A bare `return` that ends a body and changes nothing is removed: after a call, an assignment, a local or a loop in a `: void` function,
+// after a loop in one with no result type. An early `return`, one after a call, an assignment or a local in a function with no result type
+// (it keeps it void: a local there is handed out at run time), and one with a comment before it stay.
+async function redundantReturnFix(mode) {
+    const source = `import "abla/array"
+var total = 0
+fun five(): int = 5
+class Box(var count: int) {
+    fun bump(): void {
+        five()
+        return
+    }
+}
+fun Box.reset(): void {
+    this.count = 0
+    return
+}
+fun call(): void {
+    five()
+    return
+}
+fun assign(): void {
+    total = total + 1
+    return
+}
+fun declared(xs: array<int>): void {
+    for (x in xs) {
+        total += x
+    }
+    return
+}
+fun local(): void {
+    val x = five()
+    return
+}
+fun plain(xs: array<int>) {
+    for (x in xs) {
+        total += x
+    }
+    return
+}
+fun early(flag: bool): void {
+    if (flag) return
+    total += 1
+    return
+}
+fun kept() {
+    five()
+    return
+}
+fun keptLocal() {
+    val x = 1
+    val y = 2
+    return
+}
+fun assigned() {
+    total = 1
+    return
+}
+fun commented(): void {
+    five()
+    // done
+    return
+}
+fun same(): void {
+    five(); return
+}
+fun main: int {
+    val box = Box(1)
+    box.bump()
+    box.reset()
+    call()
+    assign()
+    declared([1, 2])
+    local()
+    plain([3])
+    early(true)
+    early(false)
+    kept()
+    keptLocal()
+    assigned()
+    commented()
+    same()
+    if (total == 1) 0 else 1
+}
+`;
+    const project = fixture(`redundant-return-${mode}`, { 'main.ab': source });
+    const entry = path.join(project, 'main.ab');
+    const session = await start(project, { mode });
+    try {
+        const { diagnostics, edited } = await applyHintFixes(session, project, entry, source, ['W_REDUNDANT_RETURN'], 'redundant return');
+        // bump, reset, call, assign, declared, local, plain, early: eight, each deleting its line.
+        assert.equal(diagnostics.length, 8, JSON.stringify(diagnostics));
+        assert.equal(source.split('\n').length - edited.split('\n').length, 8);
     } finally {
         await session.close();
     }
@@ -2552,7 +2650,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
+const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

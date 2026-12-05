@@ -14,6 +14,7 @@ the release. If you are coming from an older release than v0.2.81, read
 | A chain of `??` and an else-if chain share one limit of 2500 links | `E_PARSE_NESTING` for code nobody writes by hand | [4](#4-the-limit-on-chains-of--and-else-if) |
 | Two `when` arms with one constant value are `when.duplicate`, also for named constants | `when.duplicate:integer:7` for a `when` whose second arm could never run | [5](#5-two-arms-of-a-when-with-one-constant-value) |
 | A single quote starts a character literal (`'a'`) | a `'` outside a string or comment was an error before; now it begins a literal, with its own errors | [6](#6-character-literals) |
+| A function declared `: void` may end in a call whose value is dropped | nothing breaks; a trailing `return` is no longer needed there | [7](#7-a-void-function-may-end-in-a-call) |
 
 ## 1. The result of a function value in a region
 
@@ -245,3 +246,14 @@ fun main: int = if ("é".size == 2 && 'é' == 233) 1 else 0
 
 Do not use character literals in code that a v0.2.81 compiler must build (a library that supports the older release): its lexer reads
 `'a'` as an error. The compiler's own sources and the standard library keep numbers until a release with literals is the seed.
+
+## 7. A `void` function may end in a call
+
+A function, method, extension, `compile fun` or lambda whose result type is
+`void` may end in a call whose value is dropped. v0.2.81 refused
+`fun note(): void { log.add(1) }` when `add` returned a value
+(`function.result:note:void:i64`) and asked for a `return` after it. Nothing
+that built before changes: a `return` there is still valid, `: void` is still
+valid, and a function with no result type still takes the type of what it ends
+in. Nothing to do; a trailing `return` that only ended such a body can be
+deleted.

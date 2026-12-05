@@ -858,6 +858,11 @@ fun main {
 // 2
 ```
 
+A trailing call does the same: a `void` function (or method, extension, `compile fun`
+or lambda) may end in a call whose value is dropped, so `fun note(): void { log.append(1) }`
+and `fun run(): void { count() }` need no `return`, even when `count` returns an `int`. A body
+that has no result type is not affected: it still takes the type of what it ends in.
+
 Any other trailing expression with a value (`fun f(): void { 1 + 2 }`) is
 `function.result:f:void:i64`; end such a body with `return`.
 
