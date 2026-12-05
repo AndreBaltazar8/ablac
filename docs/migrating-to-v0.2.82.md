@@ -16,6 +16,7 @@ the release. If you are coming from an older release than v0.2.81, read
 | A single quote starts a character literal (`'a'`) | a `'` outside a string or comment was an error before; now it begins a literal, with its own errors | [6](#6-character-literals) |
 | A function declared `: void` may end in a call whose value is dropped | nothing breaks; a trailing `return` is no longer needed there | [7](#7-a-void-function-may-end-in-a-call) |
 | `isEmpty`, `isNotEmpty`, `first` and `last` exist on arrays (`isEmpty` and `isNotEmpty` also on strings and maps), with no import | a program's own extension of that name on an array, a string or a map is `generic.overload:` or `symbol.duplicate:` | [8](#8-isempty-isnotempty-first-and-last-on-arrays-strings-and-maps) |
+| `enum` declares an enum at the start of a declaration | an identifier named `enum` still works; `enum Name { ... }` was a parse error before | [9](#9-enums) |
 
 ## 1. The result of a function value in a region
 
@@ -290,3 +291,13 @@ are `method.unknown:` or `map.member:` with a help line saying what to write (`x
 Under `#`, the compile-time interpreter now treats the result of a function declared `borrow(x) T` or `borrow(x) T?` as a borrow, as the compiled
 program does: before, a resource such a function lent was dropped once with the local that held it and again with its owner when the function
 ended, so `#` printed a different drop log than the compiled program.
+
+## 9. Enums
+
+`enum Button { Sm, Md = 5, Ghost }` declares a nominal integer type with variants (`Button.Ghost`), a `when` over it that needs no `else`,
+`"$b"` printing the name, `b.value` and `Button.fromValue(n)` (see [language.md](language.md#enums)). `enum` is a keyword only where a
+declaration starts, so no identifier named `enum` changes (none exists in the repositories we build). `enum Name { ... }` was a
+parse error before; nothing that built before changes meaning.
+
+Do not use enums in code that a v0.2.81 compiler must build (a library that supports the older release): its parser does not read
+`enum`. The compiler's own sources and the standard library keep their constants until a release with enums is the seed.

@@ -11252,6 +11252,9 @@ class BootstrapAnalyzer(
     val delegatedFailedReplacements: array<BootstrapExpression> = [],
     // The `atomic` bodies being analyzed, innermost last (0: none). A lambda
     // inside one starts again from 0: it may run anywhere.
+    // Whether the program declares an enum (a `type` marked BOOTSTRAP_ENUM_ANNOTATION): the member, call, template, comparison
+    // and `when` checks that read one run only then.
+    var enumsPresent: bool = false,
     var atomicDepth: int = 0,
     // Transactions' checks (bootstrapCheckStm): whether the program has an
     // `atomic` or a TVar at all; the lambdas (other than transaction bodies)
@@ -11916,6 +11919,21 @@ class BootstrapAnalyzer(
             }
             local = local + 1
         }
+    }
+
+    /** The declaration index of enum type `name` (a nominal type the parser marked as an enum), or -1. */
+    fun enumTypeIndex(name: string): int {
+        if (!this.enumsPresent) return -1
+        val declaration = this.typeDeclarations.find(name)
+        if (declaration >= 0 && bootstrapDeclarationIsEnum(this.declarations[declaration])) declaration else -1
+    }
+
+    /** The decimal text of enum variant `variant`'s value in the enum declared at `enumIndex`, "" when it has no such variant. */
+    fun enumVariantValue(enumIndex: int, variant: string): string {
+        for (candidate in this.declarations[enumIndex].annotationArguments[0].children) {
+            if (candidate.text == variant) return candidate.children[0].text
+        }
+        ""
     }
 
     fun scalarTypeUnderlying(name: string): string {
@@ -17532,6 +17550,10 @@ class BootstrapAnalyzer(
             result = bootstrapInferIndexAssign(this, expression, result)
         }
         else if ((kindHead == 109 && kind == "member.call")) {
+            if (this.enumsPresent && expression.text == "fromValue") {
+                val enumRead = bootstrapInferEnumFromValue(this, expression)
+                if (enumRead != "") return enumRead
+            }
             if (this.namedProbe != null) {
                 val named = bootstrapInferNamedChoice(this, expression)
                 if (named != "") {
@@ -17698,6 +17720,7 @@ class BootstrapAnalyzer(
     fun analyze(parsed: BootstrapParseResult): BootstrapSemanticResult {
         this.stackDepthStoppedSources = parsed.stackDepthStoppedSources
         this.errors = this.errors + parsed.errors
+        this.enumsPresent = bootstrapProgramHasEnums(parsed.declarations)
         this.prepareSymbolIndex(parsed.declarations.size)
         var capabilityAction = 0
         while (capabilityAction < parsed.actions.size) {
@@ -18765,6 +18788,15 @@ fun bootstrapInferStringTemplate(
         val inferredPart = bootstrapBorrowElementType(
             analyzer.infer(expression.children[part])
         )
+        // An enum is written as its variant's name: the part becomes a call of the enum's name function (delegated_properties.ab).
+        if (analyzer.enumTypeIndex(inferredPart) >= 0) {
+            // (Keyed apart from the part's own rewrite: a variant written there is both.)
+            val written = expression.children[part]
+            analyzer.delegatedRewrites.append(BootstrapDelegatedRewrite(
+                analyzer.currentSourceIdentity, written.begin, written.end, "enum.part:${written.kind}", written.text,
+                "enum.name", inferredPart
+            ))
+        }
         // A nominal scalar is written as the value it wraps.
         val partUnderlying = analyzer.scalarTypeUnderlying(inferredPart)
         val partType = if (partUnderlying != "") partUnderlying else inferredPart
@@ -19906,6 +19938,27 @@ fun bootstrapInferCall(
         if (expression.children.size != 1) {
             analyzer.fail("type.constructor-arity:${expression.text}")
         }
+        // An enum value is made only by naming a variant, or from a number by fromValue: the conversion made of a variant
+        // (delegated_properties.ab) has its number where the call begins.
+        if (analyzer.enumTypeIndex(expression.text) >= 0 &&
+            !(expression.children.size == 1 && expression.children[0].begin == expression.begin)) {
+            analyzer.fail("enum.construct:${expression.text}")
+        }
+        // The variant a made conversion names (`Button.Ghost` written), for the editor: its name is the last bytes written.
+        if (bootstrapSemanticRecordNames && analyzer.enumTypeIndex(expression.text) >= 0 && expression.children.size == 1 &&
+            expression.children[0].begin == expression.begin) {
+            val number = expression.children[0]
+            val numberText = if (number.kind == "unary-" && number.children.size == 1) "-${number.children[0].text}" else number.text
+            for (variant in analyzer.declarations[analyzer.enumTypeIndex(expression.text)].annotationArguments[0].children) {
+                if (variant.children[0].text == numberText) {
+                    analyzer.resolvedNames.append(BootstrapResolvedName(
+                        analyzer.currentSourceIdentity, expression.end - variant.text.size, expression.end, variant.text,
+                        bootstrapInternIdentity(analyzer.fieldDeclarationIdentity(expression.text, variant.text)),
+                        bootstrapInternIdentity(expression.text), "field"
+                    ))
+                }
+            }
+        }
         // A nominal scalar converts as the value it wraps.
         if (expression.children.size == 1 &&
             !bootstrapScalarConversionCompatible(
@@ -19981,6 +20034,10 @@ fun bootstrapInferMember(
     initial: string
 ): string {
     var result = initial
+    if (analyzer.enumsPresent) {
+        val variant = bootstrapInferEnumVariant(analyzer, expression)
+        if (variant != "") return variant
+    }
     val rawReceiver = analyzer.infer(expression.children[0])
     val receiver = bootstrapBorrowElementType(rawReceiver)
     if (receiver == "opaque") return "opaque"
@@ -19999,6 +20056,11 @@ fun bootstrapInferMember(
                 analyzer.currentSourceIdentity, expression.end - expression.text.size, expression.end, expression.text,
                 "builtin:${bootstrapBuiltinMemberKey(receiver, "size")}", "i64", "builtin"))
         }
+    } else if (expression.text == "value" && analyzer.enumTypeIndex(receiver) >= 0) {
+        // An enum's number: the integer it is, written as its integer type (delegated_properties.ab).
+        val spelled = analyzer.declarations[analyzer.enumTypeIndex(receiver)].resultType
+        analyzer.recordDelegatedRewrite(expression, "enum.value", spelled)
+        result = bootstrapNormalizeType(spelled)
     } else {
         result = analyzer.fieldType(receiver, expression.text)
         if (result == "unknown" && !(receiver == "unknown" && analyzer.errors > 0)) {
@@ -20049,6 +20111,40 @@ fun bootstrapInferMember(
         )
     )
     result
+}
+
+/** `Button.Ghost`: the variant of an enum, of the enum's type; "" when `expression` names no enum. It becomes the
+ *  enum's conversion of the variant's number (delegated_properties.ab), the one place that makes an enum value. */
+fun bootstrapInferEnumVariant(var analyzer: BootstrapAnalyzer, expression: BootstrapExpression): string {
+    val owner = expression.children[0]
+    if (owner.kind != "identifier" || analyzer.localVisible(owner.text)) return ""
+    val enumIndex = analyzer.enumTypeIndex(owner.text)
+    if (enumIndex < 0) return ""
+    val value = analyzer.enumVariantValue(enumIndex, expression.text)
+    if (value == "") {
+        analyzer.fail("enum.variant:${owner.text}.${expression.text}")
+        return "unknown"
+    }
+    analyzer.recordDelegatedRewrite(expression, "enum.variant", value)
+    owner.text
+}
+
+/** `Button.fromValue(n)`: the variant numbered `n`, or null; "" when `expression` is no such call. */
+fun bootstrapInferEnumFromValue(var analyzer: BootstrapAnalyzer, expression: BootstrapExpression): string {
+    val owner = expression.children[0]
+    if (expression.text != "fromValue" || owner.kind != "identifier" || analyzer.localVisible(owner.text)) return ""
+    if (analyzer.enumTypeIndex(owner.text) < 0) return ""
+    var argument = 1
+    while (argument < expression.children.size) {
+        val type = analyzer.infer(expression.children[argument])
+        if (expression.children.size == 2 && !bootstrapIsIntegerScalarType(analyzer.scalarValueType(type))) {
+            analyzer.fail("enum.from-value-argument:${owner.text}:$type")
+        }
+        argument = argument + 1
+    }
+    if (expression.children.size != 2) analyzer.fail("enum.from-value-arity:${owner.text}")
+    analyzer.recordDelegatedRewrite(expression, "enum.fromValue", owner.text)
+    bootstrapNormalizeType("${owner.text}?")
 }
 
 @noinline
@@ -22625,8 +22721,24 @@ fun bootstrapInferWhen(
         (!bootstrapIsNullableType(bootstrapBorrowElementType(subject)) || hasNull) &&
         bootstrapWhenCoversSealed(analyzer.declarations, analyzer.declarationNames, subjectElement,
             isTargets)
-    if (!hasElse && !(subject == "bool" && hasTrue && hasFalse) && !sealedCovered) {
+    // An enum's variants are all known: an arm for each (and `null`, for a nullable subject) needs no `else`.
+    var enumCovered = false
+    val enumIndex = analyzer.enumTypeIndex(subjectElement)
+    val missingVariants: array<string> = []
+    if (enumIndex >= 0 && !hasElse && !sealedCovered) {
+        for (variant in analyzer.declarations[enumIndex].annotationArguments[0].children) {
+            val key = "integer:${variant.children[0].text}"
+            val present = if (literalIndex != null) literalIndex.contains(key)
+                else bootstrapAffineNamesContain(literalKeys, key)
+            if (!present) missingVariants.append(variant.text)
+        }
+        enumCovered = missingVariants.size == 0 &&
+            (!bootstrapIsNullableType(bootstrapBorrowElementType(subject)) || hasNull)
+    }
+    if (!hasElse && !(subject == "bool" && hasTrue && hasFalse) && !sealedCovered && !enumCovered) {
         analyzer.fail("when.non-exhaustive:$subject")
+        if (missingVariants.size > 0) analyzer.diagnostics =
+            "${analyzer.diagnostics}help: no arm for ${missingVariants.join(", ")}: add them, or an `else`\n"
     }
     result = branchType
     result
@@ -22732,6 +22844,21 @@ fun bootstrapStaticInteger(
                 else left.value * right.value
             )
         }
+    } else if (analyzer.enumsPresent && expression.kind == "call" && expression.children.size == 1 &&
+               analyzer.enumTypeIndex(expression.text) >= 0) {
+        // An enum's conversion of a variant's number (what `Button.Ghost` becomes).
+        result = bootstrapStaticInteger(analyzer, expression.children[0], depth + 1)
+    } else if (analyzer.enumsPresent && expression.kind == "member" && expression.children.size == 1 &&
+               expression.children[0].kind == "identifier" && !analyzer.localVisible(expression.children[0].text) &&
+               analyzer.enumTypeIndex(expression.children[0].text) >= 0) {
+        // A variant, before it is rewritten.
+        val text = analyzer.enumVariantValue(analyzer.enumTypeIndex(expression.children[0].text), expression.text)
+        if (text != "") {
+            val negative = text[0] == 45
+            var value = 0
+            for (digit in text) if (digit != 45) value = value * 10 + digit - 48
+            result = BootstrapStaticInteger(true, if (negative) 0 - value else value)
+        }
     } else if (expression.kind == "call" && expression.children.size == 1 &&
                bootstrapIsIntegerScalarType(expression.text)) {
         // Zero stays zero at every width.
@@ -22775,6 +22902,19 @@ fun bootstrapInferComparison(
     // A borrow compares as what it borrows (`borrowed != null`).
     var left = bootstrapBorrowElementType(analyzer.infer(expression.children[0]))
     var right = bootstrapBorrowElementType(analyzer.infer(expression.children[1]))
+    if (analyzer.enumsPresent && expression.kind != "==" && expression.kind != "!=" &&
+        (analyzer.enumTypeIndex(left) >= 0 || analyzer.enumTypeIndex(right) >= 0)) {
+        // The order of the variants is not their meaning: compare their `.value`s to order them.
+        analyzer.fail("enum.order:${expression.kind}")
+        return "bool"
+    }
+    if (analyzer.enumsPresent && (expression.kind == "==" || expression.kind == "!=") && left != right &&
+        ((analyzer.enumTypeIndex(left) >= 0 && right != "null" && !bootstrapIsNullableType(right)) ||
+         (analyzer.enumTypeIndex(right) >= 0 && left != "null" && !bootstrapIsNullableType(left)))) {
+        // An enum is equal only to the same enum: a number is not one (`.value` is the number).
+        analyzer.fail("enum.compare:$left:$right")
+        return "bool"
+    }
     if (bootstrapIsSecretType(left) || bootstrapIsSecretType(right)) {
         analyzer
             .fail("secret.compare:`${expression.kind}` would make a secret a bool: use ctEq or ctLt, which give a mask")

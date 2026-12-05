@@ -79,6 +79,16 @@ const nonAscii = await compile(module, base, new Map([["main.ab", "fun main: int
 check("a non-ASCII character literal is refused with the string to write",
     nonAscii.status === 1 && /E_PARSE_CHAR_NON_ASCII/.test(nonAscii.stderr) && nonAscii.stderr.includes('use a string for non-ASCII text: "\u00e9"'),
     nonAscii.stderr.split("\n")[0]);
+const enums = await run(module, base, new Map([["main.ab",
+    'import "abla/io"\n\nenum Button { Sm, Md = 5, Ghost }\n\nfun Button.label(): string = when (this) {\n    Button.Sm -> "small"\n    Button.Md -> "medium"\n    Button.Ghost -> "ghost"\n}\n\nfun main: int {\n    val b = Button.fromValue(6)\n    println("${Button.Md} ${Button.Md.value} ${Button.Ghost.label()} ${b == Button.Ghost}")\n    Button.Md.value\n}\n',
+]]));
+check("run: an enum prints its name, has a number, and a when over it needs no else",
+    enums.ok && enums.stdout === "Md 5 ghost true\n" && enums.status === 5,
+    JSON.stringify({ status: enums.status, stdout: enums.stdout, diagnostics: enums.diagnostics }));
+const missingCase = await compile(module, base, new Map([["main.ab", "enum Button { Sm, Md }\n\nfun main: int = when (Button.Sm) {\n    Button.Sm -> 1\n}\n"]]));
+check("a when that leaves out an enum case is refused and names it",
+    missingCase.status === 1 && /when\.non-exhaustive:Button/.test(missingCase.stderr) && missingCase.stderr.includes("no arm for Md"),
+    missingCase.stderr.split("\n")[0]);
 const logged = await run(module, base, new Map([["main.ab",
     'import "abla/io"\nfun main: int { eprintln("exit=12"); eprintln("errors=0 from application"); eprintln("lowered: application message"); eprint("tail"); 7 }\n',
 ]]));

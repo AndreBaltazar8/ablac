@@ -841,6 +841,66 @@ fun main {
 - Inside an extension of a nominal type, `this` is the underlying value.
 - `type` is a keyword only at the start of a declaration.
 
+### Enums
+
+`enum Name { A, B = 5, C }` declares a nominal integer type (see above) with its variants as constants. A variant has the number
+written after `=`, or the previous variant's plus one (the first is 0). `enum Wire: i32 { ... }` picks the integer type (`i8`, `u8`,
+`i16`, `u16`, `i32`, `u32`, `i64`, `u64`; `int` when none is written). Variants are separated by commas or new lines. Like `type`,
+`enum` is a keyword only at the start of a declaration.
+
+```abla
+import "abla/io"
+
+enum Button { Sm, Md = 5, Ghost, Danger }
+
+fun Button.label(): string = when (this) {
+    Button.Sm -> "small"
+    Button.Md -> "medium"
+    Button.Ghost, Button.Danger -> "other"
+}
+
+fun main {
+    val b = Button.Ghost
+    println("$b ${b.value} ${b.label()}")
+    val read = Button.fromValue(5)
+    if (read != null) println(read.label())
+    println(if (Button.fromValue(4) == null) "none" else "some")
+}
+// output:
+// Ghost 6 other
+// medium
+// none
+```
+
+- **No cost.** An enum value is its integer at run time, so it costs nothing, converts out as a nominal type does, and in an `extern`
+  or `@export` signature is its integer type. Extension functions work on it, and `this` is the enum.
+- **Variants.** `Button.Ghost` is the only way to write one. A number is not a `Button`: `Button(7)` is `enum.construct`, an `int` is
+  not accepted where a `Button` is wanted, and `button == 5` is `enum.compare`. `==` and `!=` compare two values of one enum; `<` and
+  the other orderings are `enum.order` (the order of the variants is not their meaning: compare `.value`s).
+- **Names and numbers.** `"$b"` is the variant's name, `b.value` its number (of the enum's integer type), and `Button.fromValue(n)` the
+  variant numbered `n`, or `null` (`n` is an integer of any width): a number from outside is checked where it arrives.
+- **`when`.** A `when` over an enum with an arm for every variant needs no `else`; leaving one out is `when.non-exhaustive`, which
+  names the missing variants. A subject that can be `null` also needs a `null` arm. A variant written twice is `when.duplicate`.
+- **Declaration checks.** Two variants with one number (`E_PARSE_ENUM_DUPLICATE_VALUE`, also when `= ` is left out and the previous
+  plus one repeats a number), two with one name (`E_PARSE_ENUM_DUPLICATE_NAME`), a number the type does not hold (`E_PARSE_ENUM_RANGE`), a
+  type that is no integer type (`E_PARSE_ENUM_UNDERLYING`), a number that is not an integer literal (`E_PARSE_ENUM_VALUE`), a variant
+  with data (`E_PARSE_ENUM_VARIANT_DATA`: a variant with data is a class implementing a `sealed interface`), no variants
+  (`E_PARSE_ENUM_EMPTY`) and a variant named `fromValue` (`E_PARSE_ENUM_VARIANT`) are errors.
+- **Limits.** A variant carries no data. An enum is not a `Map` key (no nominal type is yet). A value an `extern` function returns
+  that is no variant is not checked: read it with `fromValue`.
+
+```abla error
+// error: when.non-exhaustive:Button
+enum Button { Sm, Md, Ghost }
+
+fun label(b: Button): string = when (b) {
+    Button.Sm -> "small"
+    Button.Md -> "medium"
+}
+
+fun main: int = label(Button.Sm).size
+```
+
 ### Function types
 
 `(A, B) -> R` is a function taking `A` and `B` and returning `R`;

@@ -28,7 +28,7 @@ import "abla/text"
 fun bootstrapResolveDelegatedProperties(parsed: BootstrapParseResult): BootstrapParseResult {
     var active = false
     for (declaration in parsed.declarations) {
-        if (bootstrapHasDelegatedProperty(declaration)) active = true
+        if (bootstrapHasDelegatedProperty(declaration) || bootstrapDeclarationIsEnum(declaration)) active = true
     }
     if (!active) return parsed
 
@@ -58,6 +58,10 @@ fun bootstrapResolveDelegatedProperties(parsed: BootstrapParseResult): Bootstrap
         ))
     }
     val index = bootstrapOverloadIndex(resolutions)
+    bootstrapEnumPartRewrites = false
+    for (rewrite in probe.delegatedRewrites) {
+        if (rewrite.action == "enum.name") bootstrapEnumPartRewrites = true
+    }
     val failed = probe.delegatedFailedInitializers
     val stands = probe.delegatedFailedReplacements
     val declarations: array<BootstrapDeclaration> = []
@@ -197,8 +201,27 @@ fun bootstrapDelegatedNode(
     children: array<BootstrapExpression>
 ): BootstrapExpression = BootstrapExpression(kind, text, at.begin, at.end, children)
 
-/** `expression` with every recorded delegated property access in plain code. */
+/** Whether some template part is an enum (its name is written: sema.ab), so each node is asked for that too. */
+var bootstrapEnumPartRewrites = false
+
+/** `expression` with every recorded delegated property access in plain code, and a template part that is an enum named. */
 fun bootstrapDelegatedRewrite(
+    expression: BootstrapExpression,
+    source: string,
+    resolutions: array<BootstrapOverloadResolution>,
+    index: BootstrapOverloadIndex,
+    failed: array<BootstrapExpression>,
+    stands: array<BootstrapExpression>
+): BootstrapExpression {
+    val rewritten = bootstrapDelegatedRewriteNode(expression, source, resolutions, index, failed, stands)
+    if (!bootstrapEnumPartRewrites) return rewritten
+    val found = index.find(source, BootstrapExpression("enum.part:${expression.kind}", expression.text, expression.begin,
+        expression.end, []))
+    if (found < 0) return rewritten
+    bootstrapDelegatedNode("call", bootstrapEnumNameFunction(resolutions[found].name), expression, [rewritten])
+}
+
+fun bootstrapDelegatedRewriteNode(
     expression: BootstrapExpression,
     source: string,
     resolutions: array<BootstrapOverloadResolution>,
@@ -231,6 +254,18 @@ fun bootstrapDelegatedRewrite(
             expression.end, children)
     }
     val action = resolutions[found].kind
+    // An enum's variant, `.value`, name in a template, and `fromValue` (sema.ab bootstrapInferEnumVariant and the others).
+    if (action == "enum.variant" && children.size == 1) {
+        // The conversion of the variant's number, with the number where the call begins (sema.ab: enum.construct).
+        return BootstrapExpression("call", children[0].text, expression.begin, expression.end,
+            [bootstrapEnumNumberNode(resolutions[found].name, expression.begin, expression.end)])
+    }
+    if (action == "enum.value" && children.size == 1) {
+        return bootstrapDelegatedNode("call", resolutions[found].name, expression, [children[0]])
+    }
+    if (action == "enum.fromValue" && children.size == 2) {
+        return bootstrapDelegatedNode("call", bootstrapEnumFromFunction(resolutions[found].name), expression, [children[1]])
+    }
     val self = bootstrapDelegatedNode("identifier", "this", expression, [])
     // A class body's lazy property (parser.ab parseLazyMember): the read is a call of its reader.
     if ((action == "read" && children.size == 1) || action == "self.read") {

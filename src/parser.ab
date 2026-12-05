@@ -3690,6 +3690,123 @@ class BootstrapParser(
 
     /** `extend Square : Printable, Named`: interfaces for a class declared
      *  elsewhere, satisfied by its methods or by extension functions. */
+    /** `enum Button { Sm, Md = 5, Ghost }` or `enum Wire : i32 { A = 1, B }`: a name, an optional integer type
+     *  (`int` when none) and tag-only variants, each with an optional integer literal (the previous value plus one,
+     *  from 0). Read as kind "enum" (the names in `parameters`, the values' decimal text in `parameterTypes`, the
+     *  integer type in `resultType`); bootstrapAppendEnumDeclarations makes the nominal type and its two helpers of it. */
+    fun parseEnum(): BootstrapDeclaration {
+        val begin = this.tokens[this.position].begin()
+        this.position = this.position + 1
+        val nameToken = this.tokens[this.position]
+        this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+        val name = bootstrapTokenText(this.source, nameToken)
+        var underlying = "int"
+        if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
+            val typeBegin = this.tokens[this.position].begin()
+            underlying = this.parseType(false)
+            if (!bootstrapEnumBounds(underlying).valid) {
+                this.failAt("ENUM_UNDERLYING", "an enum's type is an integer type, not `$underlying`", typeBegin,
+                    this.tokens[this.position - 1].end(), "write `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64` or `int`")
+                underlying = "int"
+            }
+        }
+        val bounds = bootstrapEnumBounds(underlying)
+        this.expect(BOOTSTRAP_TOKEN_LBRACE)
+        val names: array<string> = []
+        val values: array<int> = []
+        var next = 0
+        this.skipSeparators()
+        while (!this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_END)) {
+            val variant = this.tokens[this.position]
+            val before = this.position
+            this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+            val variantName = bootstrapTokenText(this.source, variant)
+            if (this.at(BOOTSTRAP_TOKEN_LPAREN)) {
+                this.failAt("ENUM_VARIANT_DATA", "an enum variant carries no data yet: `$variantName(...)` is not supported",
+                    variant.begin(), this.tokens[this.position].end(),
+                    "a variant with data is a class implementing a `sealed interface`")
+                this.skipBalanced(BOOTSTRAP_TOKEN_LPAREN, BOOTSTRAP_TOKEN_RPAREN)
+            }
+            var value = next
+            if (this.consume(BOOTSTRAP_TOKEN_EQUAL)) {
+                val valueBegin = this.tokens[this.position].begin()
+                val written = this.parseExpression()
+                var literal = written
+                var negative = false
+                if (literal.kind == "unary-" && literal.children.size == 1) {
+                    negative = true
+                    literal = literal.children[0]
+                }
+                if (literal.kind == "integer" && literal.text.size <= 18) {
+                    value = 0
+                    for (digit in literal.text) value = value * 10 + digit - 48
+                    if (negative) value = 0 - value
+                } else if (literal.kind == "integer") {
+                    this.failAt("ENUM_RANGE", "the value of `$variantName` does not fit `$underlying`", valueBegin, written.end)
+                } else {
+                    this.failAt("ENUM_VALUE", "the value of `$variantName` is an integer literal", valueBegin, written.end,
+                        "write a number such as `= 7`, `= -1`, `= 0x20` or `= 'a'`")
+                }
+            }
+            if (!bootstrapEnumFits(bounds, value)) {
+                this.failAt("ENUM_RANGE", "the value $value of `$variantName` does not fit `$underlying`", variant.begin(),
+                    this.tokens[this.position - 1].end())
+            }
+            if (variantName == "fromValue") {
+                this.failAt("ENUM_VARIANT", "`fromValue` is the function that reads an `$name` from a number: name the variant otherwise",
+                    variant.begin(), variant.end())
+            }
+            for (earlier in 0 until names.size) {
+                if (names[earlier] == variantName) this.failAt("ENUM_DUPLICATE_NAME",
+                    "`$name` has two variants named `$variantName`", variant.begin(), variant.end())
+                if (values[earlier] == value) this.failAt("ENUM_DUPLICATE_VALUE",
+                    "`${names[earlier]}` and `$variantName` of `$name` are both $value", variant.begin(), variant.end(),
+                    "give one of them another value")
+            }
+            names.append(variantName)
+            values.append(value)
+            next = value + 1
+            val separated = this.consume(BOOTSTRAP_TOKEN_COMMA) || this.at(BOOTSTRAP_TOKEN_NEWLINE) ||
+                this.at(BOOTSTRAP_TOKEN_SEMICOLON)
+            this.skipSeparators()
+            if (!separated && !this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_END)) {
+                this.fail("ENUM_SEPARATOR", "expected `,` or a new line between the variants of an enum")
+            }
+            if (this.position == before) this.position = this.position + 1
+        }
+        if (names.size == 0) this.failAt("ENUM_EMPTY", "`$name` has no variants", begin, this.tokens[this.position].end())
+        val end = this.tokens[this.position]
+        this.expect(BOOTSTRAP_TOKEN_RBRACE)
+        val texts: array<string> = []
+        for (value in values) texts.append("$value")
+        BootstrapDeclaration(
+            "enum",
+            name,
+            begin,
+            end.end(),
+            BootstrapExpression("missing", "", begin, begin, []),
+            names,
+            texts,
+            underlying,
+            [],
+            [],
+            "",
+            [],
+            "",
+            false,
+            false,
+            false,
+            "",
+            begin,
+            end.end(),
+            [],
+            [],
+            [],
+            [],
+            this.sourceIdentity
+        )
+    }
+
     fun parseExtend(): BootstrapDeclaration {
         val begin = this.tokens[this.position].begin()
         this.position = this.position + 1
@@ -4214,6 +4331,8 @@ class BootstrapParser(
                 declarations.append(this.parseExternal())
             } else if (this.at(BOOTSTRAP_TOKEN_COMPILE)) {
                 declarations.append(this.parseCompileDeclaration())
+            } else if (this.atContextualKeyword("enum", BOOTSTRAP_TOKEN_IDENTIFIER)) {
+                declarations.append(this.parseEnum())
             } else if (this.atContextualKeyword("extend", BOOTSTRAP_TOKEN_IDENTIFIER)) {
                 declarations.append(this.parseExtend())
             } else if (this.atWord("sealed") &&
@@ -4264,6 +4383,7 @@ class BootstrapParser(
             }
             this.skipSeparators()
         }
+        bootstrapAppendEnumDeclarations(declarations)
         bootstrapAppendExtensionFieldDefaults(declarations)
         BootstrapParseResult(
             declarations,
@@ -4320,6 +4440,177 @@ fun bootstrapAppendExtensionFieldDefaults(var declarations: array<BootstrapDecla
                 [],
                 field.sourceIdentity,
                 field.typeParameters
+            ))
+        }
+        index = index + 1
+    }
+    return
+}
+
+class BootstrapEnumBounds(val valid: bool, val low: int, val high: int)
+
+/** The values an enum over integer type `type` can hold (`valid` false when `type` is no integer type). A `u64` enum stops
+ *  at the largest `i64`: its variants are literals the compiler reads as signed. */
+fun bootstrapEnumBounds(type: string): BootstrapEnumBounds {
+    val top = 9223372036854775807
+    if (type == "int" || type == "i64") return BootstrapEnumBounds(true, 0 - top - 1, top)
+    if (type == "u64") return BootstrapEnumBounds(true, 0, top)
+    if (type == "i8") return BootstrapEnumBounds(true, -128, 127)
+    if (type == "u8") return BootstrapEnumBounds(true, 0, 255)
+    if (type == "i16") return BootstrapEnumBounds(true, -32768, 32767)
+    if (type == "u16") return BootstrapEnumBounds(true, 0, 65535)
+    if (type == "i32") return BootstrapEnumBounds(true, -2147483648, 2147483647)
+    if (type == "u32") return BootstrapEnumBounds(true, 0, 4294967295)
+    BootstrapEnumBounds(false, 0, 0)
+}
+
+/** The node for the number `text` (decimal, maybe negative): a literal, under a unary minus when negative. */
+fun bootstrapEnumNumberNode(text: string, begin: int, end: int): BootstrapExpression =
+    if (text.size > 0 && text[0] == 45) BootstrapExpression("unary-", "", begin, end,
+        [BootstrapExpression("integer", text.slice(1, text.size), begin, end, [])])
+    else BootstrapExpression("integer", text, begin, end, [])
+
+fun bootstrapEnumFits(bounds: BootstrapEnumBounds, value: int): bool = value >= bounds.low && value <= bounds.high
+
+/** The function that names an enum's value (`"$b"` calls it), and the one that reads an enum from a number
+ *  (`Button.fromValue(n)`): generated with the enum, named so no program writes them. */
+fun bootstrapEnumNameFunction(enumName: string): string = "__abla_enum_name_$enumName"
+
+fun bootstrapEnumFromFunction(enumName: string): string = "__abla_enum_from_$enumName"
+
+/** The `annotations` entry that marks a `type` as an enum: its argument lists the variants (`enum.variant`, the name, with
+ *  its value as the one child), and its text is the integer type. */
+val BOOTSTRAP_ENUM_ANNOTATION = "enum"
+
+/** Whether `declaration` is an enum's nominal type (bootstrapAppendEnumDeclarations). */
+fun bootstrapDeclarationIsEnum(declaration: BootstrapDeclaration): bool =
+    declaration.kind == "type" && declaration.annotations.size > 0 &&
+        declaration.annotations[0] == BOOTSTRAP_ENUM_ANNOTATION
+
+fun bootstrapProgramHasEnums(declarations: array<BootstrapDeclaration>): bool {
+    for (declaration in declarations) {
+        if (bootstrapDeclarationIsEnum(declaration)) return true
+    }
+    false
+}
+
+fun bootstrapEnumHelper(
+    name: string,
+    parameter: string,
+    parameterType: string,
+    resultType: string,
+    body: BootstrapExpression,
+    origin: BootstrapDeclaration
+): BootstrapDeclaration = BootstrapDeclaration(
+    "fun",
+    name,
+    origin.begin,
+    origin.end,
+    body,
+    [parameter],
+    [parameterType],
+    resultType,
+    [],
+    [BootstrapExpression("missing", "", origin.begin, origin.begin, [])],
+    "",
+    ["parameter"],
+    "",
+    false,
+    false,
+    false,
+    "",
+    origin.begin,
+    origin.end,
+    [],
+    [],
+    [],
+    [],
+    origin.sourceIdentity,
+    [],
+    false,
+    origin.isPrivate,
+    []
+)
+
+/** Each declaration the parser read as an `enum` becomes the nominal type it is (`type Button = int`, marked with an
+ *  annotation that lists its variants), and the two functions that go with it are appended: the one `"$b"` calls
+ *  (a `when` over the variants with no `else`) and the one `Button.fromValue` calls (the variant of a number, or null). Their bodies
+ *  name the variants as `Button.Ghost`, as the program does: the analysis reads those like any. */
+fun bootstrapAppendEnumDeclarations(var declarations: array<BootstrapDeclaration>): void {
+    val count = declarations.size
+    var index = 0
+    while (index < count) {
+        val enumDeclaration = declarations[index]
+        if (enumDeclaration.kind == "enum") {
+            val begin = enumDeclaration.begin
+            val end = enumDeclaration.end
+            val name = enumDeclaration.name
+            val variants: array<BootstrapExpression> = []
+            val nameArms: array<BootstrapExpression> = [BootstrapExpression("identifier", "value", begin, begin, [])]
+            val fromArms: array<BootstrapExpression> = [BootstrapExpression("identifier", "raw", begin, begin, [])]
+            for (variant in 0 until enumDeclaration.parameters.size) {
+                val variantName = enumDeclaration.parameters[variant]
+                val valueText = enumDeclaration.parameterTypes[variant]
+                variants.append(BootstrapExpression("enum.variant", variantName, begin, begin,
+                    [BootstrapExpression("integer", valueText, begin, begin, [])]))
+                // (Each reference and arm body has a span of its own: the rewrite finds a node by where it is, and a `when` arm whose body
+                // has its neighbour's span shares it.)
+                val referenceEnd = begin + 1 + variant
+                val reference = BootstrapExpression("member", variantName, begin, referenceEnd,
+                    [BootstrapExpression("identifier", name, begin, referenceEnd, [])])
+                nameArms.append(reference)
+                nameArms.append(BootstrapExpression("string", variantName, begin, referenceEnd, []))
+                fromArms.append(bootstrapEnumNumberNode(valueText, begin, end))
+                fromArms.append(reference)
+            }
+            fromArms.append(BootstrapExpression("missing", "else", begin, begin, []))
+            fromArms.append(BootstrapExpression("null", "", begin, end, []))
+            // The variants are the type's `val` parameters, as a class's fields are: the editor lists, finds and renames them so.
+            val variantTypes: array<string> = []
+            val variantKinds: array<string> = []
+            val variantDefaults: array<BootstrapExpression> = []
+            for (variant in enumDeclaration.parameters) {
+                variantTypes.append(name)
+                variantKinds.append("val")
+                variantDefaults.append(BootstrapExpression("missing", "", begin, begin, []))
+            }
+            declarations[index] = BootstrapDeclaration(
+                "type",
+                name,
+                begin,
+                end,
+                enumDeclaration.expression,
+                enumDeclaration.parameters,
+                variantTypes,
+                enumDeclaration.resultType,
+                [],
+                variantDefaults,
+                "",
+                variantKinds,
+                "",
+                false,
+                false,
+                false,
+                "",
+                begin,
+                end,
+                [BOOTSTRAP_ENUM_ANNOTATION],
+                [BootstrapExpression("enum", enumDeclaration.resultType, begin, begin, variants)],
+                [begin],
+                [end],
+                enumDeclaration.sourceIdentity,
+                [],
+                false,
+                enumDeclaration.isPrivate,
+                []
+            )
+            declarations.append(bootstrapEnumHelper(
+                bootstrapEnumNameFunction(name), "value", name, "string",
+                BootstrapExpression("when", "", begin, end, nameArms), enumDeclaration
+            ))
+            declarations.append(bootstrapEnumHelper(
+                bootstrapEnumFromFunction(name), "raw", "int", "$name?",
+                BootstrapExpression("when", "", begin, end, fromArms), enumDeclaration
             ))
         }
         index = index + 1

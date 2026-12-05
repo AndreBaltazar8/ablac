@@ -74,6 +74,7 @@ only its parse errors.
 | `E_PARSE_INVALID_HEX` | a hexadecimal literal with no digit (`0x`, `0x_`) |
 | `E_PARSE_INVALID_OCTAL` | an octal literal with an `8` or `9`, or with no digit (`0o`) |
 | `E_PARSE_CHAR_EMPTY`, `E_PARSE_CHAR_LENGTH`, `E_PARSE_CHAR_NON_ASCII`, `E_PARSE_CHAR_UNTERMINATED` | a character literal (`'a'`) that is empty (`''`), holds more than one character, is not one ASCII byte (`'é'`, `'\u{e9}'`: use a string), or has no closing `'` on its line ([language.md](language.md#lexical-structure)) |
+| `E_PARSE_ENUM_EMPTY`, `E_PARSE_ENUM_DUPLICATE_NAME`, `E_PARSE_ENUM_DUPLICATE_VALUE`, `E_PARSE_ENUM_RANGE`, `E_PARSE_ENUM_UNDERLYING`, `E_PARSE_ENUM_VALUE`, `E_PARSE_ENUM_VARIANT`, `E_PARSE_ENUM_VARIANT_DATA`, `E_PARSE_ENUM_SEPARATOR` | an `enum` declaration with no variants, a repeated variant name or number, a number its integer type does not hold, a type that is not an integer type, a number that is not an integer literal, a variant named `fromValue`, a variant with data, or variants with no `,` or new line between them ([language.md](language.md#enums)) |
 | `E_PARSE_ASSIGNMENT_TARGET` | the left side of `=` can't be assigned (a `?.` chain is not a place) |
 | `E_PARSE_COMPOUND_ASSIGNMENT_TARGET` | the left side of `+=` etc. contains a call ([language.md](language.md#expressions-and-operators)) |
 | `E_PARSE_LOGICAL_ASSIGNMENT_TARGET` | the left side of `&&=` or `\|\|=` is neither a name nor a field |
