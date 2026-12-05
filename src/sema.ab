@@ -6432,8 +6432,9 @@ fun bootstrapRegionMarkSource(var summary: BootstrapRegionCallSummary, name: str
     summary.retainingParameters.add(key)
     summary.retainingCallees.add(name)
     bootstrapRegionAddBareName(summary, name)
-    // (What the locals of a body hold depends on what functions store into their parameters.)
-    bootstrapRegionLocalsCache = Map()
+    // (What the locals of a body hold depends on what functions store into their parameters, for the bodies that call such a function.)
+    for (dependent in bootstrapRegionLocalsDependent) bootstrapRegionLocalsCache.set(dependent, bootstrapRegionStaleLocals)
+    bootstrapRegionLocalsDependent = []
     // (What a function's results are made of may depend on what functions store into their parameters: asked again where it does.)
     for (dependent in bootstrapRegionMaskDependent) bootstrapRegionResultMasks.set(dependent, -2)
     bootstrapRegionMaskDependent = []
@@ -7039,6 +7040,16 @@ val bootstrapRegionNoLocals: Map<string, array<int>> = Map()
 /** The parameters the locals of a body hold, by the body (its name and where it begins): made once for the summary, not each round of its fixpoint. */
 var bootstrapRegionLocalsCache: Map<string, Map<string, array<int>>> = Map()
 var bootstrapRegionLocalsBody: BootstrapExpression = BootstrapExpression("missing", "", 0, 0, [])
+/** The cached bodies that called a function with a retaining parameter (their answer follows the keys), and a marker for one to be made again. */
+var bootstrapRegionLocalsDependent: array<string> = []
+var bootstrapRegionLocalsKeyReads: int = 0
+val bootstrapRegionStaleLocals: Map<string, array<int>> = bootstrapRegionStaleMap()
+
+fun bootstrapRegionStaleMap(): Map<string, array<int>> {
+    val marker: Map<string, array<int>> = Map()
+    marker.set("", [])
+    marker
+}
 
 /** Finds the parameters the locals of the body being walked hold, once, when a receiver first asks. */
 fun bootstrapRegionLocalsOfBody(parameters: array<string>, parameterTypes: array<string>, summary: BootstrapRegionCallSummary): void {
@@ -7046,12 +7057,14 @@ fun bootstrapRegionLocalsOfBody(parameters: array<string>, parameterTypes: array
     bootstrapRegionLocalsPending = false
     val key = "${bootstrapRegionLocalsName}@${bootstrapRegionLocalsBody.begin}"
     val cached = bootstrapRegionLocalsCache.get(key)
-    if (cached != null) {
+    if (cached != null && cached.get("") == null) {
         bootstrapRegionParameterLocals = cached
         return
     }
+    val readsBefore = bootstrapRegionLocalsKeyReads
     val found = bootstrapRegionLocalParameters(bootstrapRegionLocalsBody, parameters, parameterTypes, summary)
     bootstrapRegionLocalsCache.set(key, found)
+    if (bootstrapRegionLocalsKeyReads != readsBefore) bootstrapRegionLocalsDependent.append(key)
     bootstrapRegionParameterLocals = found
 }
 
@@ -7262,6 +7275,7 @@ fun bootstrapRegionCollectLocalValues(expression: BootstrapExpression, parameter
         names.append(expression.text)
         values.append(expression.children[0])
     } else if (kind == "call" && expression.children.size > 1 && summary.retainingCallees.contains(expression.text)) {
+        bootstrapRegionLocalsKeyReads = bootstrapRegionLocalsKeyReads + 1
         // A function that stores one of its arguments into another (`store(b, s)`, `setInto(h, s)`): the local given as the second holds the first.
         var target = 0
         while (target < expression.children.size) {
@@ -7393,6 +7407,17 @@ fun bootstrapRegionExpressionRetainsParametersWalk(
                     }
                 }
             }
+            argument = argument + 1
+        }
+    }
+    if ((expression.kind == "call.value" || (expression.kind == "member.call" && bootstrapRegionIsFunctionField(expression.text, summary))) &&
+        expression.children.size > 1) {
+        // A function value of which nothing is known keeps what it is called with: the parameters the arguments name are retained.
+        var argument = 1
+        while (argument < expression.children.size) {
+            val named: array<int> = []
+            bootstrapRegionMentionedParameters(expression.children[argument], parameters, parameterTypes, summary, 0, named)
+            for (held in named) changed = bootstrapRegionMarkRetainingParameter(summary, declarationName, held) || changed
             argument = argument + 1
         }
     }
@@ -9657,6 +9682,16 @@ fun bootstrapRegionExpressionStoresModuleValue(
         val held = bootstrapRegionModulePlaceType(expression.children[0], values, shadowed, summary)
         if (held == "unknown" || bootstrapIsFunctionType(held)) stores = true
     }
+    // A function value that is an element, a field or a call's result, or a field holding a function, called with something that leads to a module
+    // value (`FH({ x -> x.push(w) }).f(toSink(st))`, `fs[0](st)`): it is any function, and may keep it.
+    if (!stores && !bootstrapRegionBodyIsLibrary && expression.children.size > 1 &&
+        (expression.kind == "call.value" || (expression.kind == "member.call" && bootstrapRegionIsFunctionField(expression.text, summary)))) {
+        var argument = 1
+        while (argument < expression.children.size && !stores) {
+            if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) stores = true
+            argument = argument + 1
+        }
+    }
     if (!stores && expression.kind == "call" && expression.children.size > 0 &&
         bootstrapRegionCallStoresIntoModuleArgument(expression, values, shadowed, summary, methodCalls)) stores = true
     // A variable given a value that may be outer (`h = h2`): what the names of the body hold of one another is joined.
@@ -9874,6 +9909,7 @@ fun bootstrapBuildRegionCallSummary(
     bootstrapRegionMaskDependent = []
     bootstrapRegionUnknownRetains = Map()
     bootstrapRegionLocalsCache = Map()
+    bootstrapRegionLocalsDependent = []
     bootstrapRegionMethodOuter = Map()
     bootstrapRegionMethodBodies = Map()
     bootstrapRegionMethodOuterBuilt = false
