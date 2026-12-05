@@ -6353,7 +6353,49 @@ fun bootstrapRegionBodyName(declaration: BootstrapDeclaration): string =
     if (declaration.extensionOwner == "") declaration.name
     else "${bootstrapNormalizeType(declaration.extensionOwner)}.${declaration.name}"
 
+/** The methods of classes that an interface's default method `Interface.name` is, for a class that does not override it: `class Hd : Adopts` has
+ *  `Hd.adopt2` the summary never saw a body for. Whatever the summary learns of the default body it learns of those names too. */
+var bootstrapRegionDefaultMirrors: Map<string, array<string>> = Map()
+
+fun bootstrapRegionBuildDefaultMirrors(declarations: array<BootstrapDeclaration>): void {
+    bootstrapRegionDefaultMirrors = Map()
+    var any = false
+    for (candidate in declarations) {
+        if (candidate.kind == "interface") {
+            for (member in candidate.methods) if (member.expression.kind != "missing") any = true
+        }
+    }
+    if (!any) return
+    val names = bootstrapDeclarationNameIndex(declarations)
+    for (candidate in declarations) {
+        if (candidate.kind != "class") continue
+        for (interfaceName in bootstrapClassInterfacesOf(declarations, names, candidate.name)) {
+            for (member in bootstrapInterfaceAllMembers(declarations, interfaceName)) {
+                var defined = false
+                for (own in candidate.methods) if (own.name == member.name) defined = true
+                if (defined) continue
+                val provider = bootstrapDefaultInterface(declarations, candidate.name, member.name)
+                if (provider == "" || provider == "?") continue
+                val key = "${bootstrapNormalizeType(provider)}.${member.name}"
+                val mirror = "${candidate.name}.${member.name}"
+                val known = bootstrapRegionDefaultMirrors.get(key) ?? []
+                var present = false
+                for (name in known) if (name == mirror) present = true
+                if (!present) {
+                    known.append(mirror)
+                    bootstrapRegionDefaultMirrors.set(key, known)
+                }
+            }
+        }
+    }
+    return
+}
+
 fun bootstrapRegionAddUnsafe(var summary: BootstrapRegionCallSummary, name: string): void {
+    for (mirror in bootstrapRegionDefaultMirrors.get(name) ?? []) {
+        summary.unsafeNames.append(mirror)
+        summary.unsafe.add(mirror)
+    }
     summary.unsafeNames.append(name)
     summary.unsafe.add(name)
     var dot = 1
@@ -6366,6 +6408,11 @@ fun bootstrapRegionAddUnsafe(var summary: BootstrapRegionCallSummary, name: stri
 
 fun bootstrapRegionAddRetainingReceiver(var summary: BootstrapRegionCallSummary,
     name: string): void {
+    for (mirror in bootstrapRegionDefaultMirrors.get(name) ?? []) {
+        summary.retainingReceiverNames.append(mirror)
+        summary.retainingReceivers.add(mirror)
+        summary.retainingCallees.add(mirror.slice(mirror.indexOf(".") + 1, mirror.size))
+    }
     summary.retainingReceiverNames.append(name)
     summary.retainingReceivers.add(name)
     // "*.name": some class has a retaining method `name` (or the program has an extension of that name), for a receiver whose
@@ -6448,6 +6495,16 @@ fun bootstrapRegionMarkRetainingParameter(
         summary.retainingParameters.add(key)
         summary.retainingCallees.add(name)
         bootstrapRegionAddBareName(summary, name)
+        for (mirror in bootstrapRegionDefaultMirrors.get(name) ?? []) {
+            val mirrored = bootstrapRegionParameterKey(mirror, parameter)
+            summary.retainingParameterKeys.append(mirrored)
+            summary.retainingParameters.add(mirrored)
+            summary.retainingCallees.add(mirror)
+            bootstrapRegionAddBareName(summary, mirror)
+        }
+        // A method that stores into a parameter of its own may be called on any receiver that holds that argument: on one that is
+        // outer, what it stores there is kept (`s.push(w)` in `h.adopt(st, w)`).
+        if (name.indexOf(".") > 0 && !name.startsWith("ext:")) bootstrapRegionAddRetainingReceiver(summary, name)
     }
     changed
 }
@@ -6470,6 +6527,13 @@ fun bootstrapRegionMarkSource(var summary: BootstrapRegionCallSummary, name: str
     summary.retainingParameters.add(key)
     summary.retainingCallees.add(name)
     bootstrapRegionAddBareName(summary, name)
+    for (mirror in bootstrapRegionDefaultMirrors.get(name) ?? []) {
+        val mirrored = bootstrapRegionSourceKey(mirror, parameter, source)
+        summary.retainingParameterKeys.append(mirrored)
+        summary.retainingParameters.add(mirrored)
+        summary.retainingCallees.add(mirror)
+        bootstrapRegionAddBareName(summary, mirror)
+    }
     // (What a function's results are made of may depend on what functions store into their parameters: asked again where it does.)
     for (dependent in bootstrapRegionMaskDependent) bootstrapRegionResultMasks.set(dependent, -2)
     bootstrapRegionMaskDependent = []
@@ -8870,6 +8934,13 @@ fun bootstrapRegionModuleAliasOf(
         while ((base.kind == "member" || base.kind == "index") && base.children.size > 0) base = base.children[0]
         base = bootstrapRegionNamedCallRead(base)
         if (base.kind == "call" || base.kind == "member.call" || base.kind == "call.value") return bootstrapRegionModuleResultOf(base, values, shadowed, summary)
+        // An element of an array written out (`[MyHub(g0(st)).sink()][0]`) is what one of its elements leads to.
+        if (base.kind == "array") {
+            for (element in base.children) {
+                val held = bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(element), values, shadowed, summary)
+                if (held != "") return "unknown"
+            }
+        }
         return ""
     }
     if (bootstrapRegionIsChoice(init)) {
@@ -10049,6 +10120,7 @@ fun bootstrapBuildRegionCallSummary(
     bootstrapRegionMethodOuterBuilt = false
     bootstrapRegionFunctionFields = Map()
     bootstrapRegionFunctionFieldsBuilt = false
+    bootstrapRegionBuildDefaultMirrors(declarations)
     var functionFields = false
     for (declaration in declarations) {
         if (declaration.kind != "class") continue

@@ -111,6 +111,23 @@ class HSet(var inner: Sink?) : Setter {
         return }
 }
 class FH(val f: (Sink) -> void)
+// (A method that stores the argument and writes through it, written four ways: in the class, an interface's default, an overload of a
+// setter's name, an extension.)
+class Adopter(var inner: Sink?) { fun adopt(s: Sink, w: string): void { this.inner = s
+        s.push(w)
+        return } }
+interface Adopts { fun adopt2(s: Sink, w: string): void { s.push(w)
+        return } }
+class Hd(var inner: Sink?) : Adopts
+class Ov(var inner: Sink?) {
+    fun set(s: Sink): void { this.inner = s
+        return }
+    fun set(s: Sink, w: string): void { s.push(w)
+        return }
+}
+fun Holder.adopt3(s: Sink, w: string): void { this.inner = s
+    s.push(w)
+    return }
 fun mkPusher(w: string): (Sink) -> void = { x: Sink -> x.push(w) }
 `;
 
@@ -244,6 +261,11 @@ function build(index) {
       "ext-setter": (S, W) => sone([
         [`val h${n} = Holder(null)`, `h${n}.put(${S})`, `h${n}.inner?.push(${W})`],
         [`val h${n}: Setter = HSet(null)`, `h${n}.put(${S})`, `h${n}.fire(${W})`]]),
+      "adopt-method": (S, W) => sone([
+        [`val h${n} = Adopter(null)`, `h${n}.adopt(${S}, ${W})`],
+        [`val h${n} = Hd(null)`, `h${n}.adopt2(${S}, ${W})`],
+        [`val h${n} = Ov(null)`, `h${n}.set(${S}, ${W})`],
+        [`val h${n} = Holder(null)`, `h${n}.adopt3(${S}, ${W})`]]),
       "field-helper": (S, W) => sone([
         [`pushInto(Wrap(${S}), ${W})`], [`pushHeld(Holder(${S}), ${W})`], [`pushInto(Wrap(pass(${S})), ${W})`]]),
     };
