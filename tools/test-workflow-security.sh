@@ -24,7 +24,8 @@
 #      workflows that build release assets (release.yml, release-compiler.yml, static-suite.yml, windows-x64-toolchain.yml, windows-arm64-toolchain.yml),
 #      never by cachix/install-nix-action alone.
 #  12. every job of release.yml after prepare (that needs it, directly or through another job) has an if: with !cancelled(),
-#      !failure() and needs.<job>.result == 'success' for each job it needs (GitHub's implicit success() skips sign and publish
+#      !failure() and needs.<job>.result == 'success' for each job it needs, as whole terms joined by && (no ||), with needs: and if:
+#      each on one line (GitHub's implicit success() skips sign and publish
 #      when the optional bridge job up the chain is skipped).
 # tools/test-workflow-security.sh [workflow-directory]
 # tools/test-workflow-security.sh --controls   each rule is shown to fail on a workflow that breaks it
@@ -187,6 +188,15 @@ if [[ ${1:-} == --controls ]]; then
     after_prepare "    if: \${{ !cancelled() && !failure() }}" | release_refused "sign's if without prepare's result" "job sign comes after prepare and its if: lacks needs.prepare.result"
     after_prepare "$sign_if" "$(source_job publish '    needs: [sign]
 ' '')" | release_refused 'publish after sign without an if' "job publish comes after prepare and its if: lacks !cancelled() !failure() needs.sign.result"
+    # (3f's review) A block-list needs: (the job is still found after prepare, and refused for the form), an if: over several
+    # lines, and terms joined by || or hidden in a negated group, each with every required text present.
+    after_prepare "$sign_if" "$(source_job publish '    needs:
+      - sign
+' '')" | release_refused 'publish with a block-list needs and no if' "job publish comes after prepare and has a block-list needs:"
+    after_prepare "    if: >-
+      \${{ !cancelled() && !failure() && needs.prepare.result == 'success' }}" | release_refused "sign's if over several lines" "job sign comes after prepare and has an if: over several lines"
+    after_prepare "    if: \${{ !cancelled() && !failure() || needs.prepare.result == 'success' }}" | release_refused "sign's if with ||" "job sign comes after prepare and its if: has ||"
+    after_prepare "    if: \${{ !(!cancelled() && !failure() && needs.prepare.result == 'success') }}" | release_refused "sign's terms in a negated group" "job sign comes after prepare and its if: lacks !cancelled() needs.prepare.result"
     release_route() {
         local name=$1 windows=$2 arm64=$3 ancestor=$4 route syntax literal
         local operators='^[[:space:]()&|=!]+$'
@@ -359,18 +369,30 @@ for file in "${files[@]}"; do
     # the chain through the compilers, so sign and publish were skipped in every v0.2.81 run that prepared a release.
     if [[ $name == release.yml ]]; then
         job_lines=$(awk '
-            function flush() { if (job != "") print job "|" needs "|" cond }
+            # (A block-list needs: is read too, so the graph is right, and noted, as is an if: over several lines: the rule
+            # reads one-line forms only, so the jobs after prepare must use them.)
+            function flush() { if (job != "") print job "\037" needs "\037" cond "\037" form }
             /^jobs:/ { in_jobs = 1; next }
-            in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); job = $1; sub(/:$/, "", job); needs = ""; cond = ""; next }
-            in_jobs && job != "" && /^    needs:/ { v = $0; sub(/^    needs:[[:space:]]*/, "", v); gsub(/[][[:space:]]/, "", v); needs = v; next }
-            in_jobs && job != "" && /^    if:/ { v = $0; sub(/^    if:[[:space:]]*/, "", v); cond = v; next }
+            in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); job = $1; sub(/:$/, "", job); needs = ""; cond = ""; form = ""; block = 0; next }
+            in_jobs && job != "" && block && /^      - / { v = $0; sub(/^      - /, "", v); gsub(/[[:space:]]/, "", v); needs = needs (needs == "" ? "" : ",") v; next }
+            in_jobs && job != "" && /^    [^ ]/ { block = 0 }
+            in_jobs && job != "" && /^    needs:/ {
+                v = $0; sub(/^    needs:[[:space:]]*/, "", v); sub(/[[:space:]]*#.*$/, "", v)
+                if (v == "") { block = 1; form = form " a block-list needs:"; next }
+                gsub(/[][[:space:]]/, "", v); needs = v; next
+            }
+            in_jobs && job != "" && /^    if:/ {
+                v = $0; sub(/^    if:[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v)
+                if (v == "" || v ~ /^[|>]/) form = form " an if: over several lines"
+                cond = v; next
+            }
             /^[^ ]/ && in_jobs { flush(); job = ""; in_jobs = 0 }
             END { flush() }
         ' "$file")
-        declare -A job_needs=() job_if=()
-        while IFS='|' read -r job needs cond; do
+        declare -A job_needs=() job_if=() job_form=()
+        while IFS=$'\037' read -r job needs cond form; do
             [[ -n $job ]] || continue
-            job_needs[$job]=$needs; job_if[$job]=$cond
+            job_needs[$job]=$needs; job_if[$job]=$cond; job_form[$job]=$form
         done <<< "$job_lines"
         # The jobs after prepare: a fixpoint over `needs`.
         declare -A after=()
@@ -386,17 +408,34 @@ for file in "${files[@]}"; do
             done
         done
         for job in "${!after[@]}"; do
+            if [[ -n ${job_form[$job]} ]]; then
+                fail "$name: job $job comes after prepare and has${job_form[$job]} (write needs: and if: on one line each, so this rule reads them)"
+                continue
+            fi
+            # The if: is one ${{ }} of terms joined by && (a term is compared whole: `a || b` or `!(a && b)` is no term).
             cond=${job_if[$job]}
+            inner=
+            [[ $cond =~ ^\$\{\{[[:space:]]*(.*[^[:space:]])[[:space:]]*\}\}$ ]] && inner=${BASH_REMATCH[1]}
+            if [[ $inner == *'||'* ]]; then
+                fail "$name: job $job comes after prepare and its if: has || (only terms joined by && are read: $cond)"
+                continue
+            fi
+            declare -A terms=()
+            while IFS= read -r term; do
+                term=${term#"${term%%[![:space:]]*}"}; term=${term%"${term##*[![:space:]]}"}
+                [[ -z $term ]] || terms[$term]=1
+            done < <(printf '%s\n' "${inner//&&/$'\n'}")
             missing=
-            [[ $cond == *'!cancelled()'* ]] || missing+=' !cancelled()'
-            [[ $cond == *'!failure()'* ]] || missing+=' !failure()'
+            [[ -n ${terms['!cancelled()']:-} ]] || missing+=' !cancelled()'
+            [[ -n ${terms['!failure()']:-} ]] || missing+=' !failure()'
             IFS=',' read -r -a direct <<< "${job_needs[$job]}"
             for need in "${direct[@]}"; do
-                [[ $cond == *"needs.$need.result == 'success'"* ]] || missing+=" needs.$need.result == 'success'"
+                [[ -n ${terms["needs.$need.result == 'success'"]:-} ]] || missing+=" needs.$need.result == 'success'"
             done
+            unset terms
             [[ -z $missing ]] || fail "$name: job $job comes after prepare and its if: lacks$missing (without them GitHub's implicit success() skips it whenever an optional job up the chain, such as bridge, is skipped)"
         done
-        unset job_needs job_if after
+        unset job_needs job_if job_form after
     fi
     # 11. no merge-multiple in release.yml
     if [[ $name == release.yml || $name == release-compiler.yml ]] && grep -n -E '^[[:space:]]+merge-multiple:' "$file" > /dev/null; then
