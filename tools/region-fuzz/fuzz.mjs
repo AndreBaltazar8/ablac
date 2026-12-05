@@ -265,7 +265,8 @@ function build(index) {
         [`val h${n} = Adopter(null)`, `h${n}.adopt(${S}, ${W})`],
         [`val h${n} = Hd(null)`, `h${n}.adopt2(${S}, ${W})`],
         [`val h${n} = Ov(null)`, `h${n}.set(${S}, ${W})`],
-        [`val h${n} = Holder(null)`, `h${n}.adopt3(${S}, ${W})`]]),
+        [`val h${n} = Holder(null)`, `h${n}.adopt3(${S}, ${W})`],
+        [`[Hd(null)][0].adopt2(${S}, ${W})`], [`[Ov(null)][0].set(${S}, ${W})`]]),
       "field-helper": (S, W) => sone([
         [`pushInto(Wrap(${S}), ${W})`], [`pushHeld(Holder(${S}), ${W})`], [`pushInto(Wrap(pass(${S})), ${W})`]]),
     };

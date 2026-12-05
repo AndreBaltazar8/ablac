@@ -6559,6 +6559,13 @@ fun bootstrapRegionTemplateIsPlain(value: BootstrapExpression): bool {
     return true
 }
 
+/** Whether `place` is a name, or a field or an element of one (`h`, `h.inner`, `xs[0].f`): not of a call's result or something written out. */
+fun bootstrapRegionIsNamedPlace(place: BootstrapExpression): bool {
+    var base = place
+    while ((base.kind == "member" || base.kind == "index") && base.children.size > 0) base = base.children[0]
+    return base.kind == "identifier"
+}
+
 /** Whether `value` is a number, a text or a truth value (or null) written out: nothing a region allocated that something outside could keep. */
 fun bootstrapRegionIsScalarLiteral(value: BootstrapExpression): bool {
     val kind = value.kind
@@ -7633,6 +7640,14 @@ fun bootstrapRegionExpressionRetainsParametersWalk(
         // (Only a method some class keeps its receiver's arguments with is asked, and then which parameters the receiver names.)
         val retainsReceiver = receiverParameter < 0 && bootstrapRegionUnknownReceiverRetains(summary, expression.text)
         if (retainsReceiver) bootstrapRegionMentionedParameters(expression.children[0], parameters, parameterTypes, summary, 0, held)
+        // A receiver that is no name (an element of an array written out, `[Ov(null)][0].set(s, w)`) holds what the call is given.
+        if (retainsReceiver && !bootstrapRegionIsNamedPlace(expression.children[0])) {
+            var given = 1
+            while (given < expression.children.size) {
+                bootstrapRegionMentionedParameters(bootstrapRegionArgumentValue(expression.children[given]), parameters, parameterTypes, summary, 0, held)
+                given = given + 1
+            }
+        }
         for (heldParameter in held) {
             if (heldParameter < parameterTypes.size) {
                 changed = bootstrapRegionMarkRetainingParameter(summary, declarationName, heldParameter) || changed
@@ -9910,7 +9925,17 @@ fun bootstrapRegionExpressionStoresModuleValue(
         while (argument < expression.children.size) {
             if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) {
                 // (A receiver that is no name, a made object or a call's result: what it takes is joined with its arguments' names.)
-                if (root != "") bootstrapRegionNoteOuterStore(root, values, shadowed) else bootstrapRegionOuterSeen = true
+                if (root != "" && bootstrapRegionIsNamedPlace(expression.children[0])) bootstrapRegionNoteOuterStore(root, values, shadowed) else {
+                    bootstrapRegionOuterSeen = true
+                    // An element or a field of something written out (`[Hd(null)][0].adopt2(st, w)`) is no name to note: a method that keeps what it is
+                    // given, called on it with an outer value, is judged as on an outer receiver.
+                    val receiver = expression.children[0]
+                    if (expression.kind == "member.call" && (receiver.kind == "index" || receiver.kind == "member")) {
+                        // (The answer changes as the summary learns which methods keep an argument: this body is walked again then.)
+                        methodCalls[0] = methodCalls[0] + 1
+                        if (bootstrapRegionAnyReceiverRetains(summary, expression.text)) stores = true
+                    }
+                }
                 break
             }
             argument = argument + 1
