@@ -100,6 +100,60 @@ for file in "$release"/*; do
 done
 run_check "$nested" v9.9.9 "$stage2" >/dev/null || fail "release-check refused a nested layout"
 
+# --- release-check, the static-input check (7b): the Linux job's log is read through the API (`gh run view --job N --log` refuses while the run is in
+# progress), the job is found under both of its names ("compiler (ubuntu-..." and, from v0.2.81's workflow, "compiler-linux / compiler (ubuntu-..."), and the
+# hash is the line that ends in one (the step's own echo command carries the same words).
+if command -v jq > /dev/null; then
+    switched_dir=$work/switched
+    rm -rf "$switched_dir"
+    cp -r "$release" "$switched_dir"
+    cp "$stage2" "$switched_dir/ablac-dynamic-x86_64-linux"
+    (cd "$switched_dir" && sha256sum ablac-dynamic-x86_64-linux > ablac-dynamic-x86_64-linux.sha256 && ls) > "$work/names-switched.txt"
+    static_gh=$work/static-gh
+    mkdir -p "$static_gh"
+    cat > "$static_gh/gh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $1 == api ]]; then
+    [[ $2 =~ ^repos/AndreBaltazar8/ablac/actions/jobs/([0-9]+)/logs$ && ${3:-} == --allow-escape-sequences ]] || exit 2
+    cat "$STATIC_RESPONSE/job-${BASH_REMATCH[1]}"
+    exit 0
+fi
+[[ $1 == run && $2 == view && $3 == 1 && $4 == -R && $5 == AndreBaltazar8/ablac ]] || exit 2
+case $6 in
+    --json) [[ $7 == workflowName,jobs && $8 == --jq ]] && jq -r "$9" "$STATIC_RESPONSE/jobs.json" ;;
+    --job) echo "run 1 is still in progress; logs will be available when it is done" >&2; exit 1 ;;
+    *) exit 2 ;;
+esac
+SH
+    chmod +x "$static_gh/gh"
+    dynamic_hash=$(sha "$switched_dir/ablac-dynamic-x86_64-linux")
+    static_jobs() { # the Linux compiler job's name
+        printf '{"workflowName":"Release","jobs":[{"databaseId":5,"name":"windows-fixpoint"},{"databaseId":33,"name":"%s"}]}\n' "$1" > "$static_gh/jobs.json"
+    }
+    static_log() { # the hash the step logs (empty: no such line)
+        printf '\xef\xbb\xbf2026-01-01T00:00:00.0000000Z Current runner version: 2.0\r\n' > "$static_gh/job-33"
+        printf '2026-01-01T00:00:00.0000000Z \033[36;1mecho "static input compiler sha256: $(sha256sum build/release/ablac-x86_64-linux | cut -d" " -f1)"\033[0m\r\n' >> "$static_gh/job-33"
+        [[ -z $1 ]] || printf '2026-01-01T00:00:01.0000000Z static input compiler sha256: %s\r\n' "$1" >> "$static_gh/job-33"
+    }
+    static_input() { # prints the static-input line of release-check (the other checks of this fixture are not the point)
+        PATH="$static_gh:$PATH" STATIC_RESPONSE="$static_gh" ABLA_STATIC_LLVM_LIB=/nonexistent "$check" v9.9.9 1 "$stage2" --artifacts "$switched_dir" \
+            --assets-from "$work/names-switched.txt" --out "$work/out-$RANDOM" "${convergence_flags[@]}" 2>&1 | grep -E '^(PASS|FAIL|SKIP)  static-input' || true
+    }
+    for job_name in 'compiler-linux / compiler (ubuntu-24.04, ablac-x86_64-linux, x86_64, linux)' 'compiler (ubuntu-24.04, ablac-x86_64-linux, x86_64, linux)'; do
+        static_jobs "$job_name"
+        static_log "$dynamic_hash"
+        grep -q '^PASS  static-input' <<< "$(static_input)" || fail "static-input did not pass for the job '$job_name' with the published dynamic asset's hash"
+        static_log "$(hex64 0 d)"
+        grep -q '^FAIL  static-input' <<< "$(static_input)" || fail "static-input did not fail for another stage's hash (job '$job_name')"
+    done
+    static_jobs 'compiler-linux / compiler (ubuntu-24.04, ablac-x86_64-linux, x86_64, linux)'
+    static_log ''
+    grep -q '^SKIP  static-input.*logged no' <<< "$(static_input)" || fail 'static-input: a log with only the step command did not skip with the logged-no-line warning'
+    rm -f "$static_gh/job-33"
+    grep -q '^SKIP  static-input.*cannot read' <<< "$(static_input)" || fail 'static-input: an unreadable log did not skip'
+fi
+
 # --- release-check: each way it must refuse.
 mutated() { # name  -> a copy of the release in $work/m-<name>
     rm -rf "$work/m-$1"
@@ -131,6 +185,12 @@ if command -v llvm-mc >/dev/null && command -v lld-link >/dev/null &&
     cat > "$windows_gh/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+# A job log is read through the API, as for a run that is still in progress; the API answers with the log as the real one does (job_log in release-check.sh).
+if [[ $1 == api ]]; then
+    [[ $2 =~ ^repos/AndreBaltazar8/ablac/actions/jobs/([0-9]+)/logs$ && ${3:-} == --allow-escape-sequences ]] || exit 2
+    cat "$FIXPOINT_RESPONSE/job-${BASH_REMATCH[1]}"
+    exit 0
+fi
 [[ $1 == run && $3 == 1 && $4 == -R && $5 == AndreBaltazar8/ablac ]] || exit 2
 if [[ $2 == download ]]; then
     [[ $6 == --pattern && $7 == 'ablac-*' && $8 == -D ]] || exit 2
@@ -140,8 +200,12 @@ if [[ $2 == download ]]; then
 fi
 [[ $2 == view ]] || exit 2
 case $6 in
-    --json) [[ $7 == workflowName,jobs ]] && cat "$FIXPOINT_RESPONSE/jobs" ;;
-    --job) [[ $8 == --log ]] && cat "$FIXPOINT_RESPONSE/job-$7" ;;
+    --json)
+        [[ $7 == workflowName,jobs && $8 == --jq ]] || exit 2
+        # The windows query asks for a table, the static-input one for a job id: the real filter is applied to jobs.json.
+        if [[ $9 == *@tsv* ]]; then cat "$FIXPOINT_RESPONSE/jobs"; else jq -r "$9" "$FIXPOINT_RESPONSE/jobs.json"; fi ;;
+    # gh run view --job N --log refuses while the run is in progress (the release waits at publish for the checker).
+    --job) echo "run 1 is still in progress; logs will be available when it is done" >&2; exit 1 ;;
     *) exit 2 ;;
 esac
 SH
@@ -150,10 +214,12 @@ SH
         printf 'windows-fixpoint\tcompleted\t%s\t11\n' "$1"
         printf 'windows-arm64 / Compare two native ARM64 compiler self-builds\tcompleted\t%s\t22\n' "$2"
     }
-    fixture_fixpoint_log() { # zip, stage 2, stage 3, tier
-        printf 'job\tstep\t2026-01-01T00:00:00Z Windows fixed-point zip SHA-256: %s\r\n' "$(sha "$1")"
-        printf 'job\tstep\t2026-01-01T00:00:00Z ablac.exe stage2 %s, stage3 %s\r\n' "$2" "$3"
-        printf 'job\tstep\t2026-01-01T00:00:00Z Windows stage2 == stage3 (%s)\r\n' "$4"
+    fixture_fixpoint_log() { # zip, stage 2, stage 3, tier (the log as the API gives it: a byte-order mark, timestamps, carriage returns, colour escapes)
+        printf '\xef\xbb\xbf2026-01-01T00:00:00.0000000Z Current runner version: 2.0\r\n'
+        printf '2026-01-01T00:00:00.0000000Z \033[36;1mecho "Windows stage2 == stage3 (native)"\033[0m\r\n'
+        printf '2026-01-01T00:00:00.0000000Z Windows fixed-point zip SHA-256: %s\r\n' "$(sha "$1")"
+        printf '2026-01-01T00:00:00.0000000Z ablac.exe stage2 %s, stage3 %s\r\n' "$2" "$3"
+        printf '2026-01-01T00:00:00.0000000Z Windows stage2 == stage3 (%s)\r\n' "$4"
     }
     check_windows() {
         PATH="$windows_gh:$PATH" FIXPOINT_RESPONSE="$windows_gh" ABLA_PE_INFO="$work/pe-info" \
@@ -206,6 +272,13 @@ SH
     fixture_fixpoint_log "$directory/$asset" "$fixed_pe" "$fixed_pe" interp > "$windows_gh/job-11"
     expect_fail 'a green interpreter run for a release zip' check_windows
     grep -q '^FAIL  windows-fixpoint .*did not complete the native tier' "$work/out.txt"
+    # The native tier is printed with the C library the job ran with ("native, C library abla"); before, a bare "native". The interpreter's is still refused.
+    fixture_fixpoint_log "$directory/$asset" "$fixed_pe" "$fixed_pe" 'interp, C library abla' > "$windows_gh/job-11"
+    expect_fail 'a green interpreter run that names its C library' check_windows
+    grep -q '^FAIL  windows-fixpoint .*did not complete the native tier' "$work/out.txt"
+    fixture_fixpoint_log "$directory/$asset" "$fixed_pe" "$fixed_pe" 'native, C library abla' > "$windows_gh/job-11"
+    output=$(check_windows) || { echo "$output" >&2; fail 'release-check rejected "(native, C library abla)"'; }
+    grep -q "^PASS  windows-fixpoint .* $fixed_pe$" <<< "$output" || fail 'no PASS for the native tier with its C library'
     fixture_fixpoint_log "$directory/$arm_asset" "$fixed_pe" "$fixed_pe" native > "$windows_gh/job-11"
     expect_fail 'a fixed point for different zip bytes' check_windows
     grep -q '^FAIL  windows-fixpoint .*did not verify this Windows zip' "$work/out.txt"

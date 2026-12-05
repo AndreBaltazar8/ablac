@@ -156,6 +156,16 @@ count=$(find "$out" -type f ! -name .release-check | wc -l | tr -d ' ')
 
 results=()
 failed=0
+# A job's log as text: through the API (/actions/jobs/<id>/logs), which answers while the run is still in progress (`gh run view --job N --log`
+# refuses until the run is complete: the release waits at publish for the checker). The log has carriage returns, a byte-order mark and colour
+# escapes (`gh api` refuses it without --allow-escape-sequences); they are taken out, so a pattern sees plain lines of `<timestamp> <text>`.
+job_log() { # job id
+    local text
+    text=$(gh api "repos/$repo/actions/jobs/$1/logs" --allow-escape-sequences 2>/dev/null) || return 1
+    [[ -n $text ]] || return 1
+    sed -e $'s/\r//g' -e $'s/\x1b\[[0-9;]*[A-Za-z]//g' -e $'1s/^\xef\xbb\xbf//' <<< "$text"
+}
+
 report() { # PASS|FAIL|SKIP name detail (a SKIP says what this host could not judge and does not fail the check)
     results+=("$(printf '%-5s %-8s %s' "$1" "$2" "$3")")
     [[ $1 == PASS || $1 == SKIP ]] || failed=1
@@ -406,14 +416,15 @@ if ((switched)) && [[ -f $out/ablac-dynamic-x86_64-linux ]]; then
     static_input_log=
     if command -v gh > /dev/null 2>&1; then
         static_input_job=$(gh run view "$run_id" -R "$repo" --json workflowName,jobs --jq \
-            'select(.workflowName == "Release") | .jobs[] | select(.name | test("^compiler \\(ubuntu-[^,]*, ablac-x86_64-linux,")) | .databaseId' 2>/dev/null | awk 'NR == 1') || static_input_job=
-        [[ -z $static_input_job ]] || static_input_log=$(gh run view "$run_id" -R "$repo" --job "$static_input_job" --log 2>/dev/null) || static_input_log=
+            'select(.workflowName == "Release") | .jobs[] | select(.name | test("^(compiler-linux / )?compiler \\(ubuntu-[^,]*, ablac-x86_64-linux,")) | .databaseId' 2>/dev/null | awk 'NR == 1') || static_input_job=
+        [[ -z $static_input_job ]] || static_input_log=$(job_log "$static_input_job") || static_input_log=
     fi
     static_input_log=${static_input_log//$'\r'/}
     if [[ -z $static_input_log ]]; then
         report SKIP static-input "cannot read the Linux job log of run $run_id"
     else
-        logged=$(awk '/static input compiler sha256: / { print $NF; exit }' <<< "$static_input_log")
+        # (The line is also in the log as the step's own echo command, which does not end in a hash.)
+        logged=$(awk '/static input compiler sha256: / && $NF ~ /^[[:xdigit:]]+$/ && length($NF) == 64 { print $NF; exit }' <<< "$static_input_log")
         if [[ ! $logged =~ ^[[:xdigit:]]{64}$ ]]; then
             report SKIP static-input "WARNING: run $run_id logged no 'static input compiler sha256' line (a release from before the step printed it): the static asset's input is unchecked"
         elif [[ ${logged,,} == "$(sha256 "$out/ablac-dynamic-x86_64-linux")" ]]; then
@@ -520,7 +531,7 @@ check_windows_fixpoint() {
         report FAIL "$label" "run $run_id has no unique successful $job_name job"
         return
     fi
-    if ! log=$(gh run view "$run_id" -R "$repo" --job "${BASH_REMATCH[1]}" --log 2>/dev/null); then
+    if ! log=$(job_log "${BASH_REMATCH[1]}"); then
         report FAIL "$label" "cannot read $job_name logs for run $run_id"
         return
     fi
@@ -538,7 +549,8 @@ check_windows_fixpoint() {
         return
     fi
     local fixed_pe=${BASH_REMATCH[1],,}
-    if ! grep -qE ' Windows stage2 == stage3 \(native\)$' <<< "$log"; then
+    # The job prints the tier and the C library it ran with: "(native)" before, "(native, C library abla)" now; "(interp...)" is not the native tier.
+    if ! grep -qE ' Windows stage2 == stage3 \(native(, C library [^)]+)?\)$' <<< "$log"; then
         report FAIL "$label" "$job_name did not complete the native tier"
         return
     fi
