@@ -7017,9 +7017,10 @@ fun bootstrapRegionExpressionRetainsParameters(
     val saved = bootstrapRegionParameterLocals
     val savedPending = bootstrapRegionLocalsPending
     val savedBody = bootstrapRegionLocalsBody
-    bootstrapRegionParameterLocals = Map()
+    bootstrapRegionParameterLocals = bootstrapRegionNoLocals
     bootstrapRegionLocalsPending = true
     bootstrapRegionLocalsBody = expression
+    bootstrapRegionLocalsName = declarationName
     val result = bootstrapRegionExpressionRetainsParametersWalk(expression, declarationName, parameters, parameterTypes, declarations, summary)
     bootstrapRegionParameterLocals = saved
     bootstrapRegionLocalsPending = savedPending
@@ -7028,13 +7029,25 @@ fun bootstrapRegionExpressionRetainsParameters(
 }
 
 var bootstrapRegionLocalsPending: bool = false
+var bootstrapRegionLocalsName: string = ""
+val bootstrapRegionNoLocals: Map<string, array<int>> = Map()
+/** The parameters the locals of a body hold, by the body (its name and where it begins): made once for the summary, not each round of its fixpoint. */
+var bootstrapRegionLocalsCache: Map<string, Map<string, array<int>>> = Map()
 var bootstrapRegionLocalsBody: BootstrapExpression = BootstrapExpression("missing", "", 0, 0, [])
 
 /** Finds the parameters the locals of the body being walked hold, once, when a receiver first asks. */
 fun bootstrapRegionLocalsOfBody(parameters: array<string>, parameterTypes: array<string>, summary: BootstrapRegionCallSummary): void {
     if (!bootstrapRegionLocalsPending) return
     bootstrapRegionLocalsPending = false
-    bootstrapRegionParameterLocals = bootstrapRegionLocalParameters(bootstrapRegionLocalsBody, parameters, parameterTypes, summary)
+    val key = "${bootstrapRegionLocalsName}@${bootstrapRegionLocalsBody.begin}"
+    val cached = bootstrapRegionLocalsCache.get(key)
+    if (cached != null) {
+        bootstrapRegionParameterLocals = cached
+        return
+    }
+    val found = bootstrapRegionLocalParameters(bootstrapRegionLocalsBody, parameters, parameterTypes, summary)
+    bootstrapRegionLocalsCache.set(key, found)
+    bootstrapRegionParameterLocals = found
 }
 
 /** The parameters each local of the body being walked may hold (bootstrapRegionLocalParameters): a local, or a function value, that is
@@ -9149,7 +9162,7 @@ fun bootstrapRegionMayReturnOuter(expression: BootstrapExpression, values: Map<s
             val called = summary.declarations[summary.topLevelNames.firsts[entry]]
             if ((called.kind == "fun" || called.kind == "compile.fun") &&
                 !(called.resultType != "" && called.resultType != "inferred" && bootstrapRegionTypeIsValue(called.resultType)) &&
-                !bootstrapRegionFunctionResultIsFresh(expression.text, summary)) return true
+                bootstrapRegionFreshResults.get(expression.text) != 1) return true
         } else if (bootstrapRegionIsFunctionValueCall(expression.text)) return true
     }
     for (child in expression.children) if (bootstrapRegionMayReturnOuter(child, values, summary)) return true
@@ -9483,6 +9496,7 @@ fun bootstrapBuildRegionCallSummary(
     // Whether any class holds a function in a field: only then is a call through one of them looked for.
     bootstrapRegionFieldContexts = Map()
     bootstrapRegionFreshResults = Map()
+    bootstrapRegionLocalsCache = Map()
     bootstrapRegionMethodOuter = Map()
     bootstrapRegionMethodOuterBuilt = false
     var functionFields = false
