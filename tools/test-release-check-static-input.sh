@@ -18,16 +18,18 @@ printf 'toolchain' > artifacts/abla-toolchain-x86_64-linux.tar.gz
 for name in ablac-x86_64-linux ablac-dynamic-x86_64-linux abla-toolchain-x86_64-linux.tar.gz; do (cd artifacts && sha256sum "$name" > "$name.sha256"); done
 ls artifacts | sort | grep -v '\.sha256$' > expected || true
 dynamic_hash=$(sha256sum artifacts/ablac-dynamic-x86_64-linux | cut -d' ' -f1)
-# The fake gh: `run view RUN -R REPO --json ...` prints the job table; `run view RUN -R REPO --job ID --log` prints $FAKE_GH_LOG (or fails with FAKE_GH_FAIL).
+# The fake gh: `run view RUN -R REPO --json ...` prints the job id; the job log comes only through the API, `api repos/REPO/actions/jobs/ID/logs --allow-escape-sequences`, which prints $FAKE_GH_LOG
+# (or fails with FAKE_GH_FAIL). `run view --job ID --log` is refused, as it is while a run is in progress.
 cat > bin/gh <<'GH'
 #!/usr/bin/env bash
 for argument in "$@"; do
-    if [[ $argument == --log ]]; then
-        [[ -z ${FAKE_GH_FAIL:-} ]] || exit 1
-        cat "$FAKE_GH_LOG"
-        exit 0
-    fi
+    [[ $argument != --log ]] || exit 1
 done
+if [[ ${1:-} == api && ${2:-} == */logs && " $* " == *" --allow-escape-sequences "* ]]; then
+    [[ -z ${FAKE_GH_FAIL:-} ]] || exit 1
+    cat "$FAKE_GH_LOG"
+    exit 0
+fi
 echo 4242
 GH
 chmod +x bin/gh
