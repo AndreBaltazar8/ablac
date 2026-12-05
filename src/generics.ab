@@ -618,6 +618,11 @@ fun bootstrapGenericCopyOwned(declaration: BootstrapDeclaration,
 
 /** Makes every instance requested (and those its types and written calls
  *  name in turn). */
+/** Whether `name` is one of the members the standard library gives arrays, strings and maps (docs/migrating-to-v0.2.82.md, section 5). */
+fun bootstrapBuiltinMemberName(name: string): bool =
+    name == "isEmpty" || name == "isNotEmpty" || name == "first" || name == "last" || name == "any" || name == "all" ||
+    name == "contains" || name == "getOrDefault"
+
 fun bootstrapGenericMakeRequested(var state: BootstrapGenericState): void {
     var next = 0
     while (next < state.requests.size) {
@@ -1057,11 +1062,13 @@ fun bootstrapGenericNamesAny(expression: BootstrapExpression, names: BootstrapSt
         if (text == "instantiate" || text == "instantiations") return true
         // Only a call can instantiate one (a local or a field called `first` is a read, not a call).
         if (expression.kind == "call" || expression.kind == "member.call") {
-            if (names.contains(text)) return true
+            // (`last<int>` names `last`.)
+            val callee = bootstrapGenericCalleeName(text)
+            if (names.contains(callee)) return true
             // `alias.name`: a name qualified by an import alias.
-            var dot = text.size
-            while (dot > 0 && text[dot - 1] != 46) dot = dot - 1
-            if (dot > 0 && names.contains(text.slice(dot, text.size))) return true
+            var dot = callee.size
+            while (dot > 0 && callee[dot - 1] != 46) dot = dot - 1
+            if (dot > 0 && names.contains(callee.slice(dot, callee.size))) return true
         }
     }
     for (child in expression.children) if (bootstrapGenericNamesAny(child, names)) return true
@@ -1123,6 +1130,12 @@ fun bootstrapInstantiateGenericsIn(parsed: BootstrapParseResult): BootstrapParse
                 "") free.add(declaration.name)
             else extensions.add(declaration.name)
         }
+    }
+    bootstrapGenericConcreteExtensions = bootstrapStringSet()
+    for (declaration in parsed.declarations) {
+        if (declaration.extensionOwner != "" && !bootstrapGenericIsTemplate(declaration) &&
+            (declaration.kind == "fun" || declaration.kind == "compile.fun"))
+            bootstrapGenericConcreteExtensions.add("${bootstrapNormalizeType(declaration.extensionOwner)}.${declaration.name}")
     }
     var seen = bootstrapStringSet()
     val source: array<BootstrapDeclaration> = []
@@ -1247,6 +1260,8 @@ fun bootstrapInstantiateGenericsIn(parsed: BootstrapParseResult): BootstrapParse
                     bootstrapGenericError(state,
                         "generic.overload:${bootstrapSourceVisibleType(declaration.name)}",
                         declaration)
+                    if (bootstrapBuiltinMemberName(declaration.name)) state.diagnostics =
+                        "${state.diagnostics}help: `${declaration.name}` is a member every array, string or map has from v0.2.82 (isEmpty, isNotEmpty, first, last) or one of abla/array and abla/map (any, all, contains, getOrDefault): delete this extension, or rename it\n"
                 }
                 other = other + 1
             }

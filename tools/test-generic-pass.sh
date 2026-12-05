@@ -8,7 +8,7 @@ cd "$root"
 if [[ $compiler != /* ]]; then compiler=$root/$compiler; fi
 out=build/generic-pass-test
 mkdir -p "$out"
-for name in method default method-default body lambda; do
+for name in method default method-default body lambda explicit-type-arguments; do
     "$compiler" build "tests/cases/generic-pass/$name.ab" -o "$out/$name" --fast --no-cache
     status=0
     "$out/$name" > "$out/$name.log" 2>&1 || status=$?

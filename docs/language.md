@@ -575,7 +575,7 @@ fun main {
   resources owns its elements.
 - `isEmpty()` and `isNotEmpty()` (on arrays, strings and maps: `size == 0` and `size > 0`) and `first()` and `last()` (the
   element, or `null` when the array is empty) need no import. `first` and `last` lend the element, as `Map.get` lends a value:
-  a resource stays in the array (`removeAt(0)` and `removeLast()` move one out), and the array can't change while the element is
+  a resource stays in the array (`takeAt(0)` moves one out, and `removeLast()` of abla/array), and the array can't change while the element is
   used. The element of an object is read-only through the result; change it through its index (`xs[xs.size - 1].count = 3`).
   `import "abla/array"` adds `any` and `all` (a test, tried on each element until one decides: they look at resources without moving
   them) and `contains`, which is written for integers, floats, `bool` and `string` only: `==` on an object is identity, so there is

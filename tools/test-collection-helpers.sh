@@ -26,6 +26,14 @@ done
 grep -Fxq ' D1 D2 D10 D20 D30 D1 D2 D3' "$out/collection-helpers-fast.log" || { cat "$out/collection-helpers-fast.log" >&2; exit 1; }
 grep -Fxq ' D10 D20 D30 D40 D50 D60' "$out/borrow-result-in-callee-fast.log" || { cat "$out/borrow-result-in-callee-fast.log" >&2; exit 1; }
 
+# Programs that run to 42: members under `#` without a grant, and an extension written for one receiver type.
+for name in compile-time specific-extension; do
+    "$compiler" build "tests/cases/collection-helpers/$name.ab" -o "$out/$name" --fast --no-cache
+    status=0
+    "$out/$name" > "$out/$name.log" 2>&1 || status=$?
+    [[ $status == 42 ]] || { cat "$out/$name.log" >&2; echo "$name: exit $status, not 42" >&2; exit 1; }
+done
+
 # fixture|the error code each must give|a phrase its help must carry ("" for none)
 refused=(
     'contains-object|method.unknown:array:Point.contains|xs.any'

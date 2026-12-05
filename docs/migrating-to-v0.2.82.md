@@ -276,7 +276,7 @@ fun main {
 }
 ```
 
-A string's own `fun string.isEmpty()` is `symbol.duplicate:string.isEmpty`. **Fix:** delete yours; the built-in one answers the same
+The error says the name is a member every program has from v0.2.82. A string's own `fun string.isEmpty()` is `symbol.duplicate:string.isEmpty`. An extension written for exactly one receiver type (`fun array<int>.last()`) is not a duplicate: it is the more specific one, and a call on that type is its. **Fix:** delete yours; the built-in one answers the same
 question. A method of your own class named `isEmpty`, `first` or `last`, and a free function of that name, are not affected: they are looked
 up on their own receiver.
 

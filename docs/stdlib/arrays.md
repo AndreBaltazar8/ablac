@@ -54,7 +54,7 @@ fun main {
 
 The result lends the element, as `Map.get` lends a value: the array keeps it.
 For a resource that means it can't be moved out through the result (use
-`removeAt(0)` or `removeLast()`, which return it owned) and the array can't
+`takeAt(0)` or `removeLast()`, which return it owned) and the array can't
 change while the result is used. For an object (a class) the result is read-only;
 change the element through its index. Strings, numbers and arrays are read as they are.
 
