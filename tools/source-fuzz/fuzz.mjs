@@ -71,6 +71,9 @@ const noteFinding = (kind, key, detail, file, source, labels, index) => {
   findings.push(line); fs.appendFileSync(path.join(outDir, "findings.txt"), line + "\n");
 };
 const first = Number(process.env.FUZZ_FIRST ?? 0);
+// FUZZ_KNOWN_NOPOS=E_A,E_B: error codes that have no position by design (E_NO_MAIN after a mutation broke `fun main`, a build node that
+// --emit-llvm cannot run); their lines are not nopos findings. Empty by default.
+const knownNopos = new Set((process.env.FUZZ_KNOWN_NOPOS ?? "").split(",").filter(Boolean));
 for (let index = first; index < first + count; index++) {
   const rand = stream((seed * 1000003 + index) | 0);
   const file = sources[Math.floor(rand() * sources.length)];
@@ -90,7 +93,7 @@ for (let index = first; index < first + count; index++) {
   if (errors.length === 0) { noteFinding("silent", `${r.status}`, `exit ${r.status} with no error line: ${lines.filter(Boolean).slice(0, 2).join(" | ").slice(0, 200)}`, file, source, labels, index); continue; }
   for (const i of errors) {
     const near = lines.slice(i + 1, i + 4).join("\n");
-    if (!/^\s*--> |^source\[/m.test(near)) { const code = /^error\[(\w+)\]/.exec(lines[i])[1]; noteFinding("nopos", code, `${lines[i].slice(0, 160)}`, file, source, labels, index); }
+    if (!/^\s*--> |^source\[/m.test(near)) { const code = /^error\[(\w+)\]/.exec(lines[i])[1]; if (!knownNopos.has(code)) noteFinding("nopos", code, `${lines[i].slice(0, 160)}`, file, source, labels, index); }
   }
   // An error of the back end for source the front end accepted, or the runtime giving up: the front end should have said it, with a position.
   const inner = /internal compiler|stack overflow|Segmentation|out of memory|panic: [^\n]*unreachable|error\[(E_IR_[A-Z_]*|E_LLVM_[A-Z_]*)\]/i.exec(stderr);

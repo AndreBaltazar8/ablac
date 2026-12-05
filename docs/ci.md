@@ -62,6 +62,21 @@ These checks are not all exercised by an ordinary push. The separate
 is another manual check; its route convergence is not an independent compiler
 implementation or proof against a compromised shared seed.
 
+## Nightly fuzzing
+
+[fuzz-nightly.yml](../.github/workflows/fuzz-nightly.yml) builds master's stage 2
+compiler each night and runs five fuzzers on it for 45 minutes each, through
+`tools/fuzz/nightly.sh`: region-fuzz, region-fuzz with only the shape statements,
+drop-differential, source-fuzz and analysis-fuzz. The seeds start at the day's
+number times 1000, so each night is new and any night can be repeated (or set
+`first_seed` when dispatching by hand). A seed with a finding fails its job,
+and the job uploads `fuzz-nightly-<fuzzer>`: the fuzzer's findings, the program
+or session it kept (for drop, the minimised program), and `REPRODUCE`, the
+command that repeats it. A fuzzer that cannot run fails the job too. Region
+holes listed in `tools/region-fuzz/known-holes.txt`, and source-fuzz's errors
+that have no position by design (`E_NO_MAIN`, `E_BUILD_COMMAND_UNSUPPORTED`), are
+not findings.
+
 ## Tests outside the suite
 
 Every test script runs from the suite's recipe (`make test-serial`), a workflow,

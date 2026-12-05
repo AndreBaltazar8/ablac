@@ -1,0 +1,102 @@
+name: Nightly fuzz
+
+# Runs each fuzzer for a bounded time on master's compiler, on seeds that change every day (tools/fuzz/nightly.sh). A seed
+# with a finding fails its job, and that job uploads what reproduces it: the fuzzer's findings, the kept program and, for
+# drop, the minimised program, with the command that repeats it.
+
+on:
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+    inputs:
+      first_seed:
+        description: 'The first seed (a whole number); empty for the day number times 1000'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/master
+          persist-credentials: false
+      - uses: ./.github/actions/install-nix
+        with:
+          nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/6510408d147d8c5e6d76043e899e9251756f6a75.tar.gz
+      - name: The commit this run fuzzes
+        id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Build master's stage 2 compiler
+        run: |
+          mkdir -p build/nightly-fuzz-compiler
+          ulimit -S -s 8192
+          nix-shell shell.nix --run '
+            set -euo pipefail
+            make ablac
+            tools/build-self-hosted-release.sh build/ablac.bin build/nightly-fuzz-compiler/ablac src/orc_main.ab
+          '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-nightly-compiler
+          path: |
+            build/nightly-fuzz-compiler/ablac
+          if-no-files-found: error
+          retention-days: 2
+
+  fuzz:
+    needs: compiler
+    if: needs.compiler.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        fuzzer: [region, region-shapes, drop, source, analysis]
+    env:
+      FUZZER: ${{ matrix.fuzzer }}
+      FIRST_SEED: ${{ inputs.first_seed }}
+    steps:
+      # The commit the compiler was built from, even when master has moved since.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.compiler.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-nix
+        with:
+          nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/6510408d147d8c5e6d76043e899e9251756f6a75.tar.gz
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4
+        with:
+          name: fuzz-nightly-compiler
+          path: build/nightly-fuzz-compiler
+      - name: Fuzz for 45 minutes
+        run: |
+          chmod +x build/nightly-fuzz-compiler/ablac
+          [[ -z $FIRST_SEED || $FIRST_SEED =~ ^[0-9]+$ ]] || { echo "first_seed must be a whole number: $FIRST_SEED" >&2; exit 2; }
+          ulimit -S -s 8192
+          nix-shell shell.nix --run "tools/fuzz/nightly.sh \"\$FUZZER\" build/nightly-fuzz-compiler/ablac 2700 build/nightly-fuzz/\$FUZZER \$FIRST_SEED"
+      - name: Keep what reproduces a finding
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-nightly-${{ matrix.fuzzer }}
+          path: |
+            build/nightly-fuzz/${{ matrix.fuzzer }}/summary.txt
+            build/nightly-fuzz/${{ matrix.fuzzer }}/findings/
+          if-no-files-found: ignore
+          retention-days: 14
