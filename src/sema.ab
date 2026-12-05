@@ -7153,6 +7153,10 @@ fun bootstrapRegionCollectLambdas(expression: BootstrapExpression, var out: arra
     for (child in expression.children) bootstrapRegionCollectLambdas(child, out)
 }
 
+/** Whether `expression` is no place (an identifier, a member or an index): a call, a constructor, an array, a block. */
+fun bootstrapRegionIsNonPlace(expression: BootstrapExpression): bool =
+    expression.kind != "identifier" && expression.kind != "member" && expression.kind != "index"
+
 /** The names of the class fields that hold a function, by name, once for the summary. */
 var bootstrapRegionFunctionFields: Map<string, int> = Map()
 var bootstrapRegionFunctionFieldsBuilt: bool = false
@@ -7280,14 +7284,28 @@ fun bootstrapRegionCollectLocalValues(expression: BootstrapExpression, parameter
         var target = 0
         while (target < expression.children.size) {
             val root = bootstrapPlaceRootName(bootstrapRegionArgumentValue(expression.children[target]))
-            if (root != "" && root != "this" && bootstrapRegionParameterIndex(parameters, root) < 0) {
+            if (root != "" && root != "this" && bootstrapRegionParameterIndex(parameters, root) < 0 &&
+                bootstrapRegionParameterIsRetaining(summary, expression.text, target)) {
                 var source = 0
+                var known = false
                 while (source < expression.children.size) {
                     if (source != target && bootstrapRegionParameterTakes(summary, expression.text, target, "$source")) {
+                        known = true
                         names.append(root)
                         values.append(bootstrapRegionArgumentValue(expression.children[source]))
                     }
                     source = source + 1
+                }
+                // (No source is known, a generic function's: any other argument may be what it stores.)
+                if (!known) {
+                    source = 0
+                    while (source < expression.children.size) {
+                        if (source != target) {
+                            names.append(root)
+                            values.append(bootstrapRegionArgumentValue(expression.children[source]))
+                        }
+                        source = source + 1
+                    }
                 }
             }
             target = target + 1
@@ -7410,7 +7428,8 @@ fun bootstrapRegionExpressionRetainsParametersWalk(
             argument = argument + 1
         }
     }
-    if ((expression.kind == "call.value" || (expression.kind == "member.call" && bootstrapRegionIsFunctionField(expression.text, summary))) &&
+    if ((expression.kind == "call.value" || (expression.kind == "member.call" && expression.children.size > 1 &&
+        bootstrapRegionIsNonPlace(expression.children[0]) && bootstrapRegionIsFunctionField(expression.text, summary))) &&
         expression.children.size > 1) {
         // A function value of which nothing is known keeps what it is called with: the parameters the arguments name are retained.
         var argument = 1
@@ -9685,7 +9704,8 @@ fun bootstrapRegionExpressionStoresModuleValue(
     // A function value that is an element, a field or a call's result, or a field holding a function, called with something that leads to a module
     // value (`FH({ x -> x.push(w) }).f(toSink(st))`, `fs[0](st)`): it is any function, and may keep it.
     if (!stores && !bootstrapRegionBodyIsLibrary && expression.children.size > 1 &&
-        (expression.kind == "call.value" || (expression.kind == "member.call" && bootstrapRegionIsFunctionField(expression.text, summary)))) {
+        (expression.kind == "call.value" || (expression.kind == "member.call" && bootstrapRegionIsNonPlace(expression.children[0]) &&
+            bootstrapRegionIsFunctionField(expression.text, summary)))) {
         var argument = 1
         while (argument < expression.children.size && !stores) {
             if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) stores = true
