@@ -7097,40 +7097,38 @@ fun bootstrapRegionLocalParameters(body: BootstrapExpression, parameters: array<
         }
     }
     val saved = bootstrapRegionParameterLocals
-    var again = true
+    // What each value names is found once: the parameters, and the locals (whose own parameters are joined below, to a fixpoint).
+    val linked: array<int> = []
+    val linkedLocals: array<array<string>> = []
+    var index = 0
+    while (index < names.size) {
+        val direct: array<int> = []
+        val locals: array<string> = []
+        bootstrapRegionMentions(values[index], parameters, parameterTypes, summary, 0, direct, locals)
+        for (parameter in direct) bootstrapRegionHoldParameter(held, names[index], parameter)
+        if (locals.size > 0) {
+            linked.append(index)
+            linkedLocals.append(locals)
+        }
+        index = index + 1
+    }
+    var again = linked.size > 0
     var round = 0
-    val found: array<int> = []
     while (again && round < 6) {
         again = false
         round = round + 1
-        bootstrapRegionParameterLocals = held
-        var index = 0
-        while (index < names.size) {
-            found.clear()
-            bootstrapRegionMentionedParameters(values[index], parameters, parameterTypes, summary, 0, found)
-            if (found.size > 0) {
-                val current = held.get(names[index])
-                if (current == null) {
-                    val made: array<int> = []
-                    for (parameter in found) {
-                        var present = false
-                        for (known in made) if (known == parameter) present = true
-                        if (!present) made.append(parameter)
-                    }
-                    held.set(names[index], made)
-                    again = true
-                } else {
-                    for (parameter in found) {
-                        var present = false
-                        for (known in current) if (known == parameter) present = true
-                        if (!present) {
-                            current.append(parameter)
-                            again = true
-                        }
+        var entry = 0
+        while (entry < linked.size) {
+            val name = names[linked[entry]]
+            for (local in linkedLocals[entry]) {
+                val other = held.get(local)
+                if (other != null) {
+                    for (parameter in other) {
+                        if (bootstrapRegionHoldParameter(held, name, parameter)) again = true
                     }
                 }
             }
-            index = index + 1
+            entry = entry + 1
         }
     }
     bootstrapRegionParameterLocals = saved
@@ -8505,6 +8503,48 @@ fun bootstrapRegionNamesBlockLocal(value: BootstrapExpression, block: BootstrapE
     bootstrapRegionLambdaNames(value, [], used)
     for (name in used) if (bootstrapRegionNameListHas(declared, name)) return true
     false
+}
+
+/** Adds `parameter` to what the local `name` holds; whether it was not there. */
+fun bootstrapRegionHoldParameter(var held: Map<string, array<int>>, name: string, parameter: int): bool {
+    val current = held.get(name)
+    if (current == null) {
+        held.set(name, [parameter])
+        return true
+    }
+    for (known in current) if (known == parameter) return false
+    current.append(parameter)
+    true
+}
+
+/** bootstrapRegionMentionedParameters, with the locals it names (and the function values it calls) kept apart in `locals`, so that what they hold is
+ *  looked up where the fixpoint is. */
+fun bootstrapRegionMentions(expression: BootstrapExpression, parameters: array<string>, parameterTypes: array<string>,
+    summary: BootstrapRegionCallSummary, depth: int, var out: array<int>, var locals: array<string>): void {
+    if (depth > 12) return
+    val kind = expression.kind
+    if (kind == "identifier") {
+        if (expression.text == "this") return
+        val parameter = bootstrapRegionParameterIndex(parameters, expression.text)
+        if (parameter >= 0) {
+            if (parameter < parameterTypes.size && bootstrapRegionTypeIsValue(parameterTypes[parameter])) return
+            out.append(parameter)
+        } else locals.append(expression.text)
+        return
+    }
+    if (kind == "call" && bootstrapRegionIsFunctionValueCall(expression.text)) locals.append(expression.text)
+    if ((kind == "member" || kind == "index") && expression.children.size > 0) {
+        val parameter = bootstrapRegionParameterIndex(parameters, bootstrapPlaceRootName(expression))
+        if (parameter >= 0) {
+            if (parameter < parameterTypes.size) {
+                val type = bootstrapRegionParameterPlaceType(expression, bootstrapNormalizeType(parameterTypes[parameter]), summary)
+                if (type != "unknown" && bootstrapRegionTypeIsValue(type)) return
+            }
+            out.append(parameter)
+            return
+        }
+    }
+    for (child in expression.children) bootstrapRegionMentions(child, parameters, parameterTypes, summary, depth + 1, out, locals)
 }
 
 /** Appends to `out` each parameter that `expression` names, except where only a number or text of one is read (`s.size`): the object
