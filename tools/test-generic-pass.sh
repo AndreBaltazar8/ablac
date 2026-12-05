@@ -14,4 +14,9 @@ for name in method default method-default body lambda explicit-type-arguments; d
     "$out/$name" > "$out/$name.log" 2>&1 || status=$?
     [[ $status == 42 ]] || { cat "$out/$name.log" >&2; echo "generic-pass $name: exit $status, not 42" >&2; exit 1; }
 done
-echo 'generic pass: a standard-library generic named by a member call, a default argument, a lambda or a body is still found'
+# A bare compile-time action (a program of one file: no # of a declaration names it).
+"$compiler" build tests/cases/generic-pass/action/main.ab -o "$out/action" --fast --no-cache
+status=0
+"$out/action" > "$out/action.log" 2>&1 || status=$?
+[[ $status == 42 ]] || { cat "$out/action.log" >&2; echo "generic-pass action: exit $status, not 42" >&2; exit 1; }
+echo 'generic pass: a standard-library generic named by a member call, a default argument, a lambda, a body or a bare compile-time action is still found'
