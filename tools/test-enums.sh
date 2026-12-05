@@ -27,6 +27,10 @@ fixtures=(
     invalid-from-value-argument
     invalid-int-argument
     invalid-nullable-when
+    invalid-range-i64
+    invalid-range-u64
+    invalid-after-largest-i64
+    invalid-after-largest-u64
 )
 diagnostics=(
     'E_PARSE_ENUM_EMPTY'
@@ -45,9 +49,13 @@ diagnostics=(
     'enum.order:<'
     'enum.compare:Button:i64'
     'enum.variant:Button.Large'
-    'function.argument:__abla_enum_from_Button'
+    'type.constructor-argument:int'
     'EXPECT_SEMANTIC'
     'when.non-exhaustive'
+    'E_PARSE_ENUM_RANGE'
+    'the number -1 of `A` does not fit `u64`'
+    'follows the largest number of `i64`'
+    'follows the largest number of `u64`'
 )
 index=0
 while [[ $index -lt ${#fixtures[@]} ]]; do
@@ -68,6 +76,10 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
     [[ ! -e $output ]] || exit 1
     index=$((index + 1))
 done
+# A nullable subject is told it needs a null arm.
+"$compiler" build "$project_root/tests/cases/enums/invalid-nullable-when.ab" -o "$output_directory/nullhint" > "$output_directory/nullhint.out" 2>&1 || true
+grep -Fq 'can be null: add a `null` arm' "$output_directory/nullhint.out" ||
+    { echo "enums: the nullable refusal does not ask for a null arm" >&2; exit 1; }
 # A missing variant is named.
 "$compiler" build "$project_root/tests/cases/enums/invalid-non-exhaustive.ab" -o "$output_directory/hint" > "$output_directory/hint.out" 2>&1 || true
 grep -Fq 'no arm for Ghost, Danger' "$output_directory/hint.out" ||

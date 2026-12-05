@@ -3728,6 +3728,9 @@ class BootstrapParser(
                 this.skipBalanced(BOOTSTRAP_TOKEN_LPAREN, BOOTSTRAP_TOKEN_RPAREN)
             }
             var value = next
+            var fits = true
+            // (Without a number of its own, a variant takes the previous plus one: past the largest there is none.)
+            val followsLargest = names.size > 0 && !this.at(BOOTSTRAP_TOKEN_EQUAL) && bootstrapEnumIsLargest(underlying, values[values.size - 1])
             if (this.consume(BOOTSTRAP_TOKEN_EQUAL)) {
                 val valueBegin = this.tokens[this.position].begin()
                 val written = this.parseExpression()
@@ -3737,19 +3740,30 @@ class BootstrapParser(
                     negative = true
                     literal = literal.children[0]
                 }
-                if (literal.kind == "integer" && literal.text.size <= 18) {
-                    value = 0
-                    for (digit in literal.text) value = value * 10 + digit - 48
+                if (literal.kind == "integer") {
+                    // (A literal above the largest i64 has the text of the int whose bits it is, so with a `-` first: `18446744073709551615`
+                    // is `-1`, and the smallest i64, written `-9223372036854775808`, is a negated `-9223372036854775808`.)
+                    val wrapped = literal.text.size > 0 && literal.text[0] == 45
+                    var magnitude = 0
+                    for (digit in literal.text) if (digit != 45) magnitude = magnitude * 10 + digit - 48
+                    value = if (wrapped) 0 - magnitude else magnitude
+                    if (!bootstrapEnumLiteralFits(underlying, literal.text, negative)) {
+                        fits = false
+                        this.failAt("ENUM_RANGE", "the number ${if (negative) "-" else ""}${if (wrapped) "${u64(value)}" else literal.text} of `$variantName` does not fit `$underlying`",
+                            valueBegin, written.end)
+                    }
                     if (negative) value = 0 - value
-                } else if (literal.kind == "integer") {
-                    this.failAt("ENUM_RANGE", "the value of `$variantName` does not fit `$underlying`", valueBegin, written.end)
                 } else {
                     this.failAt("ENUM_VALUE", "the value of `$variantName` is an integer literal", valueBegin, written.end,
                         "write a number such as `= 7`, `= -1`, `= 0x20` or `= 'a'`")
                 }
             }
-            if (!bootstrapEnumFits(bounds, value)) {
-                this.failAt("ENUM_RANGE", "the value $value of `$variantName` does not fit `$underlying`", variant.begin(),
+            if (fits && followsLargest) {
+                fits = false
+                this.failAt("ENUM_RANGE", "`$variantName` follows the largest number of `$underlying`: write its number", variant.begin(),
+                    variant.end())
+            } else if (fits && !bootstrapEnumFits(bounds, value)) {
+                this.failAt("ENUM_RANGE", "the number $value of `$variantName` does not fit `$underlying`", variant.begin(),
                     this.tokens[this.position - 1].end())
             }
             if (variantName == "fromValue") {
@@ -3760,7 +3774,7 @@ class BootstrapParser(
                 if (names[earlier] == variantName) this.failAt("ENUM_DUPLICATE_NAME",
                     "`$name` has two variants named `$variantName`", variant.begin(), variant.end())
                 if (values[earlier] == value) this.failAt("ENUM_DUPLICATE_VALUE",
-                    "`${names[earlier]}` and `$variantName` of `$name` are both $value", variant.begin(), variant.end(),
+                    "`${names[earlier]}` and `$variantName` of `$name` are both ${bootstrapEnumText(underlying, value)}", variant.begin(), variant.end(),
                     "give one of them another value")
             }
             names.append(variantName)
@@ -4449,12 +4463,11 @@ fun bootstrapAppendExtensionFieldDefaults(var declarations: array<BootstrapDecla
 
 class BootstrapEnumBounds(val valid: bool, val low: int, val high: int)
 
-/** The values an enum over integer type `type` can hold (`valid` false when `type` is no integer type). A `u64` enum stops
- *  at the largest `i64`: its variants are literals the compiler reads as signed. */
+/** The values an enum over integer type `type` can hold (`valid` false when `type` is no integer type). */
 fun bootstrapEnumBounds(type: string): BootstrapEnumBounds {
     val top = 9223372036854775807
-    if (type == "int" || type == "i64") return BootstrapEnumBounds(true, 0 - top - 1, top)
-    if (type == "u64") return BootstrapEnumBounds(true, 0, top)
+    // (A 64-bit type is checked on the written number: bootstrapEnumLiteralFits.)
+    if (type == "int" || type == "i64" || type == "u64") return BootstrapEnumBounds(true, 0 - top - 1, top)
     if (type == "i8") return BootstrapEnumBounds(true, -128, 127)
     if (type == "u8") return BootstrapEnumBounds(true, 0, 255)
     if (type == "i16") return BootstrapEnumBounds(true, -32768, 32767)
@@ -4469,6 +4482,27 @@ fun bootstrapEnumNumberNode(text: string, begin: int, end: int): BootstrapExpres
     if (text.size > 0 && text[0] == 45) BootstrapExpression("unary-", "", begin, end,
         [BootstrapExpression("integer", text.slice(1, text.size), begin, end, [])])
     else BootstrapExpression("integer", text, begin, end, [])
+
+/** Whether the integer literal `text` (negated when `negative`) can be a number of integer type `type`: a 64-bit type is checked here
+ *  (a u64 is not negative, an i64 has the smallest i64 as its one literal above its largest), the narrower ones by their bounds
+ *  afterwards (bootstrapEnumFits). */
+fun bootstrapEnumLiteralFits(type: string, text: string, negative: bool): bool {
+    // A literal above the largest i64 has the text of the int whose bits it is (a `-` first): the largest u64 is `-1`.
+    val wrapped = text.size > 0 && text[0] == 45
+    if (type == "u64") return !negative
+    if (type == "int" || type == "i64") return if (wrapped) negative && text == "-9223372036854775808" else true
+    !wrapped && text.size <= 18
+}
+
+/** Whether `value` (kept as the int whose bits are the number) is the largest number of integer type `type`: one more is none. */
+fun bootstrapEnumIsLargest(type: string, value: int): bool {
+    if (type == "int" || type == "i64") return value == 9223372036854775807
+    if (type == "u64") return value == -1
+    bootstrapEnumBounds(type).high == value
+}
+
+/** `value` as the number it is of `type` (a u64 above the largest i64 is kept as its bits). */
+fun bootstrapEnumText(type: string, value: int): string = if (type == "u64") "${u64(value)}" else "$value"
 
 fun bootstrapEnumFits(bounds: BootstrapEnumBounds, value: int): bool = value >= bounds.low && value <= bounds.high
 

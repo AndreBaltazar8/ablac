@@ -878,14 +878,19 @@ fun main {
   not accepted where a `Button` is wanted, and `button == 5` is `enum.compare`. `==` and `!=` compare two values of one enum; `<` and
   the other orderings are `enum.order` (the order of the variants is not their meaning: compare `.value`s).
 - **Names and numbers.** `"$b"` is the variant's name, `b.value` its number (of the enum's integer type), and `Button.fromValue(n)` the
-  variant numbered `n`, or `null` (`n` is an integer of any width): a number from outside is checked where it arrives.
+  variant numbered `n`, or `null` (`n` is an integer of any width, read as an `int`: a `u64` above the largest `int` is read by its bits): a
+  number from outside is checked where it arrives. A `u64` enum holds numbers up to 18446744073709551615 and an `i64` one the whole
+  `i64` range.
 - **`when`.** A `when` over an enum with an arm for every variant needs no `else`; leaving one out is `when.non-exhaustive`, which
   names the missing variants. A subject that can be `null` also needs a `null` arm. A variant written twice is `when.duplicate`.
 - **Declaration checks.** Two variants with one number (`E_PARSE_ENUM_DUPLICATE_VALUE`, also when `= ` is left out and the previous
-  plus one repeats a number), two with one name (`E_PARSE_ENUM_DUPLICATE_NAME`), a number the type does not hold (`E_PARSE_ENUM_RANGE`), a
+  plus one repeats a number), two with one name (`E_PARSE_ENUM_DUPLICATE_NAME`), a number the type does not hold, or a variant with no number after the
+  largest one of its type (`E_PARSE_ENUM_RANGE`, which shows the number as written), a
   type that is no integer type (`E_PARSE_ENUM_UNDERLYING`), a number that is not an integer literal (`E_PARSE_ENUM_VALUE`), a variant
   with data (`E_PARSE_ENUM_VARIANT_DATA`: a variant with data is a class implementing a `sealed interface`), no variants
   (`E_PARSE_ENUM_EMPTY`) and a variant named `fromValue` (`E_PARSE_ENUM_VARIANT`) are errors.
+- **Arithmetic.** An enum is a nominal integer: `Button.Sm + 1` is the `int` 1, as for any nominal type, and a `Button` is accepted
+  where its integer type is wanted (`take(Button.Md)` for an `int` parameter). Use `fromValue` to go back.
 - **Limits.** A variant carries no data. An enum is not a `Map` key (no nominal type is yet). A value an `extern` function returns
   that is no variant is not checked: read it with `fromValue`.
 
