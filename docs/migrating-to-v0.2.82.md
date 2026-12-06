@@ -20,7 +20,6 @@ the release. If you are coming from an older release than v0.2.81, read
 | A top-level function with no body is an error at its declaration | `E_PARSE_MISSING_BODY` for `fun f(): int` and nothing after it; it failed in IR emission with no place, or was dropped unused | [11](#11-a-function-with-no-body) |
 | `enum` declares an enum at the start of a declaration | an identifier named `enum` still works; `enum Name { ... }` was a parse error before | [9](#9-enums) |
 | `abla/args` is a new module | nothing changes for a program that does not import it; a program's own `Cli`, `CliFlag`, ... only clash if it imports `abla/args` | [12](#12-ablaargs) |
-| `abla/args` is a new module | nothing changes for a program that does not import it; a program's own `Cli`, `CliFlag`, ... only clash if it imports `abla/args` | [8](#8-ablaargs) |
 | `for (i, x in xs)` binds the position as well | it was a parse error; nothing that built changes meaning | [13](#13-for-i-x-in-xs) |
 
 ## 1. The result of a function value in a region
