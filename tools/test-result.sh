@@ -40,3 +40,16 @@ if [[ $status -ne 101 ]] || ! grep -Fq 'panic: unwrap of an Err: disk.full: no s
     sed -n '1,10p' "$output.err" >&2
     exit 1
 fi
+
+output="$output_directory/unwrap-panic-detail"
+rm -f "$output"
+"$compiler" build "$project_root/tests/cases/result/unwrap-panic-detail.ab" -o "$output"
+set +e
+"$output" >"$output.out" 2>"$output.err"
+status=$?
+set -e
+if [[ $status -ne 101 ]] || ! grep -Fq 'panic: unwrap of an Err: port.range: a port is 1 to 65535: 70000' "$output.err"; then
+    echo "result: unwrap of an Err with a detail expected exit 101 with the detail named, got $status" >&2
+    sed -n '1,10p' "$output.err" >&2
+    exit 1
+fi

@@ -85,7 +85,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/array` | `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays |
 | `abla/map` | `getOrDefault` on maps (`isEmpty`, `size`, `get`, `set` and the rest are built in); `entries()`, the keys with their values as `array<MapEntry<K, V>>` (`key`, `value`) |
 | `abla/tuple` | `Pair<A, B>` (`first`, `second`) and `Triple<A, B, C>` (`first`, `second`, `third`): classes for two or three results, taken apart by `val (a, b) = pair` |
-| `abla/result` | `Result<T>` (`Ok<T>`, `Err<T>`), `Failure(code, message, detail)`, `valueOrNull`, `unwrap`, `orFail`, `fail`; `ResourceResult<T>` for a resource value ([results](stdlib/result.md)) |
+| `abla/result` | `Result<T>` (`Ok<T>`, `Err<T>`), `Failure(code, message, detail)`, `valueOrNull`, `unwrap`, `orFail`, `failed`; `ResourceResult<T>` for a resource value ([results](stdlib/result.md)) |
 | `abla/text` | string helpers (split, trim, replace, ...) and UTF-8 validation, code points and slicing |
 | `abla/simd` | fixed-width vectors; `targetHas`, `cpuHas`, AES rounds and carry-less multiply |
 | `abla/ct` | secret integers, masks and selects with no branch or index on the value |

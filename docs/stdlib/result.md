@@ -10,7 +10,7 @@ import "abla/result"
 fun parsePort(text: string): Result<int> {
     val number = text.parseInt().orFail("port.number", "a port is a number", text)
     when (number) {
-        is Ok<int> -> if (number.value >= 1 && number.value <= 65535) number else fail<int>("port.range", "a port is 1 to 65535", text)
+        is Ok<int> -> if (number.value >= 1 && number.value <= 65535) number else failed<int>("port.range", "a port is 1 to 65535", text)
         is Err<int> -> number
     }
 }
@@ -36,9 +36,9 @@ fun main {
 | `Ok<T>(value)` | the value |
 | `Err<T>(error)` | the failure; `T` is the type the call would have returned, so the pair is one `Result<T>` |
 | `Failure(code, message, detail = "")` | `code` is stable and meant for a program to branch on, `message` is for a person, `detail` is what the code can't say (the input). One class for the whole library, so a failure moves up through layers as it is |
-| `fail<T>(code, message, detail = "")` | `Err<T>(Failure(...))` |
+| `failed<T>(code, message, detail = "")` | `Err<T>(Failure(...))` |
 | `result.valueOrNull()` | the value, or `null`: the bridge to `T?` (`?? default`, `?? return`); the reason is dropped |
-| `result.unwrap()` | the value, or a `panic` naming the failure (`unwrap of an Err: disk.full: no space left`), for a caller that has shown it can't fail: a test, `main` |
+| `result.unwrap()` | the value, or a `panic` naming the failure (`unwrap of an Err: disk.full: no space left`, with `: detail` after the message when the `Failure` has a detail), for a caller that has shown it can't fail: a test, `main` |
 | `value.orFail(code, message, detail = "")` | the bridge from `T?`: `Ok` of the value, or `Err` when it is `null` |
 
 Which type says what: `T?` is *absent* (a lookup, `parseInt`: there is no reason to give), `Result<T>` is *failed, and here is why*, `panic` is a bug (an index, a division). A failure of the world must never be a panic.
@@ -82,7 +82,7 @@ A resource interface can't be `sealed`, so the `when` needs an `else` arm, and t
 
 ## Notes
 
-- **A `when` over a generic `Result` checks the classes the program makes.** `Err<int>` exists in a program only when something builds one (`fail<int>(...)`, an `Err<int>(...)`); a `when` that misses `Err<int>` in a program that never builds one is accepted, and refused as soon as one does.
+- **A `when` over a generic `Result` checks the classes the program makes.** `Err<int>` exists in a program only when something builds one (`failed<int>(...)`, an `Err<int>(...)`); a `when` that misses `Err<int>` in a program that never builds one is accepted, and refused as soon as one does.
 - **`Failure` is not generic.** A library's own error type is its own `sealed interface`; `Result` forces nothing on it.
 - **Existing APIs are not changed.** The classes with an `error: string` field and the `T?` results stay; new APIs may return `Result`.
 
