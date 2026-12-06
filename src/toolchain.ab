@@ -326,6 +326,30 @@ fun bootstrapLinkerProgram(command: LinuxCommand): string {
     else ""
 }
 
+/** The program the last tool run could not start because no such executable is on PATH ("" when none): what the toolchain error that follows names. */
+var bootstrapToolNotFound: string = ""
+
+/** Runs an external tool (`opt`, `llc`, a linker, ...): as `command.run()`, and remembers a program that was not found, so that a failed build can say which. */
+fun bootstrapRunTool(command: LinuxCommand): int {
+    bootstrapToolNotFound = ""
+    val status = command.run()
+    if (status == 127 && command.arguments.size > 0 && linuxExecutablePath(command.arguments[0]) == "") {
+        bootstrapToolNotFound = command.arguments[0]
+    }
+    status
+}
+
+/** The text after "native toolchain failed with status 127": which program was not found, where it was looked for, and what to do. */
+fun bootstrapToolNotFoundText(program: string): string {
+    val configured = linuxEnvironment("PATH")
+    val where = if (configured.found) "PATH is `${configured.value}`" else "PATH is not set, so /usr/local/bin:/usr/bin:/bin were searched"
+    val llvm = program == "opt" || program == "llc" || program == "ld.lld" || program == "wasm-ld" || program == "lld-link" ||
+        program.startsWith("llvm-")
+    val remedy = if (llvm) "run it inside `nix-shell` (which provides LLVM and lld), or install LLVM and lld and put `$program` on PATH"
+        else "run it inside `nix-shell`, or install `$program` and put it on PATH"
+    ": `$program` was not found ($where)\nhelp: this compiler runs `$program`; $remedy\n"
+}
+
 /** Runs a linker command (`ld.lld` or `wasm-ld`): in this process when the compiler carries lld, else as a process. */
 fun bootstrapRunLinker(command: LinuxCommand): int {
     val program = bootstrapLinkerProgram(command)
@@ -345,7 +369,7 @@ fun bootstrapRunLinker(command: LinuxCommand): int {
                     position = position + 1
                 }
                 if (command.errorPath != "") child.errors(command.errorPath)
-                return child.run()
+                return bootstrapRunTool(child)
             }
             var text = program
             var index = 1
@@ -357,7 +381,7 @@ fun bootstrapRunLinker(command: LinuxCommand): int {
             if (status >= 0) return status
         }
     }
-    command.run()
+    bootstrapRunTool(command)
 }
 
 /** The Windows executable of a freestanding program (the x86_64-windows-freestanding target): the program's object linked by lld-link with
@@ -450,7 +474,7 @@ fun bootstrapLinkWindowsExecutable(target: BootstrapTargetDescriptor, objectPath
 
 fun bootstrapRunHostLink(link: LinuxCommand, objectPath: string, outputPath: string): int {
     val configured = linuxEnvironment("ABLA_LINK_DIRECT")
-    if (configured.found && configured.value == "0") return link.run()
+    if (configured.found && configured.value == "0") return bootstrapRunTool(link)
     // The libc-free links need nothing from clang: their command is built here (ABLA_LINK_BUILTIN=0 asks clang as before). A link it fails goes the old way.
     val builtinConfigured = linuxEnvironment("ABLA_LINK_BUILTIN")
     if (!(builtinConfigured.found && builtinConfigured.value == "0")) {
@@ -487,7 +511,7 @@ fun bootstrapRunHostLink(link: LinuxCommand, objectPath: string, outputPath: str
         if (status == 0) return 0
         probe.remove()
     }
-    link.run()
+    bootstrapRunTool(link)
 }
 
 // The compiler runtime a libc-free x86-64 Linux link takes (#806): compiler-rt's builtins
@@ -901,7 +925,7 @@ fun bootstrapProbeHostLink(link: LinuxCommand, objectPath: string, outputPath: s
     val printed = "$outputPath.link-probe"
     probe.errors(printed)
     probe.output("/dev/null")
-    val status = probe.run()
+    val status = bootstrapRunTool(probe)
     val text = Path(printed).readText()
     Path(printed).remove()
     if (status != 0) return ""
@@ -1441,7 +1465,7 @@ fun bootstrapExternalEmitObject(
     optimize.argument(llvmPath)
     optimize.argument("-o")
     optimize.argument(optimizedPath)
-    var status = optimize.run()
+    var status = bootstrapRunTool(optimize)
     if (status == 0) {
         val emitObject = linuxCommand("llc")
         emitObject.argument("-filetype=obj")
@@ -1451,7 +1475,7 @@ fun bootstrapExternalEmitObject(
         emitObject.argument(optimizedPath)
         emitObject.argument("-o")
         emitObject.argument(objectPath)
-        status = emitObject.run()
+        status = bootstrapRunTool(emitObject)
     }
     status
 }
@@ -2340,7 +2364,7 @@ fun bootstrapExternalEmitObjectForTargetWithTools(
     optimize.argument(optimizationSource)
     optimize.argument("-o")
     optimize.argument(inputPath)
-    var status = if (prepared) optimize.run() else 1
+    var status = if (prepared) bootstrapRunTool(optimize) else 1
     // A cross --backtrace build (x86_64-windows, aarch64-linux): its table, in the optimized bitcode before llc.
     if (status == 0) status = bootstrapDefineBacktraceTableInBitcode(inputPath)
     if (status == 0 && inspectAssembly) {
@@ -2349,7 +2373,7 @@ fun bootstrapExternalEmitObjectForTargetWithTools(
         val inspect = bootstrapXtensaCommand(tools, "opt")
         inspect.argument("-S").argument("-passes=no-op-module").argument(inputPath)
         inspect.argument("-o").argument(checkedPath)
-        status = inspect.run()
+        status = bootstrapRunTool(inspect)
     }
     if (status == 0 && inspectAssembly) {
         val optimized = Path(checkedPath).readText()
@@ -2409,7 +2433,7 @@ fun bootstrapExternalEmitObjectForTargetWithTools(
         val assemblyPath = "$objectPath.xtensa.s"
         emitObject.argument(if (tools.root != "") assemblyPath
             else if (coffDirectory != "") coffName else objectPath)
-        status = emitObject.run()
+        status = bootstrapRunTool(emitObject)
         if (coffDirectory != "") {
             if (status == 0 && !Path("$coffDirectory/$coffName").moveTo(Path(objectPath))) status = 145
             Path("$coffDirectory/$coffName").remove()
@@ -2432,7 +2456,7 @@ fun bootstrapExternalEmitObjectForTargetWithTools(
                 assemble.argument("-filetype=obj")
                 if (tools.textLiterals) assemble.argument("-xtensa-text-section-literals")
                 assemble.argument(modulePath).argument("-o").argument(objectPath)
-                status = assemble.run()
+                status = bootstrapRunTool(assemble)
             }
             if (status !=
                 0) linuxPrintStandardError("error[E_XTENSA_ASSEMBLY]: private Xtensa assembly legalization or integrated assembly failed; no object is accepted\n")
@@ -2667,7 +2691,7 @@ fun bootstrapCopyNativeObject(source: string, destination: string): int {
     copy.argument("--")
     copy.argument(source)
     copy.argument(destination)
-    copy.run()
+    bootstrapRunTool(copy)
 }
 
 // Where a Darwin link finds OpenSSL: ABLA_MACOS_OPENSSL_LIB, else Homebrew's
@@ -3038,7 +3062,7 @@ fun bootstrapPreparePartitionLlvm(
     prepare.argument(llvmPath)
     prepare.argument("-o")
     prepare.argument(preparedPath)
-    prepare.run()
+    bootstrapRunTool(prepare)
 }
 
 // The text pruning below, on the held module: function uses lead either to
@@ -3250,7 +3274,7 @@ fun bootstrapPrepareSplitLlvm(llvmPath: string, preparedPath: string): int {
     prepare.argument(llvmPath)
     prepare.argument("-o")
     prepare.argument(preparedPath)
-    val status = prepare.run()
+    val status = bootstrapRunTool(prepare)
     // As with the custom O2 profile, an older LLVM may not recognize an option.
     if (status == 0) 0 else {
         val fallback = bootstrapLlvmToolCommand("opt")
@@ -3259,7 +3283,7 @@ fun bootstrapPrepareSplitLlvm(llvmPath: string, preparedPath: string): int {
         fallback.argument(llvmPath)
         fallback.argument("-o")
         fallback.argument(preparedPath)
-        fallback.run()
+        bootstrapRunTool(fallback)
     }
 }
 
@@ -3280,7 +3304,7 @@ fun bootstrapPrepareParallelLlvm(
     prepare.argument(llvmPath)
     prepare.argument("-o")
     prepare.argument(preparedPath)
-    prepare.run()
+    bootstrapRunTool(prepare)
 }
 
 // A hosted Linux executable's optimization, in one opt and one llc: the module already
@@ -3323,7 +3347,7 @@ fun bootstrapOptimizeWholeProgram(
     optimize.argument(llvmPath)
     optimize.argument("-o")
     optimize.argument(optimizedPath)
-    var status = optimize.run()
+    var status = bootstrapRunTool(optimize)
     if (status == 0) status = bootstrapEmitWholeProgramObject(optimizedPath, objectPath)
     status
 }
@@ -3336,7 +3360,7 @@ fun bootstrapEmitWholeProgramObject(optimizedPath: string, objectPath: string): 
         val inProcess = bootstrapInProcessEmitter(optimizedPath, objectPath, bootstrapLlvmToolsVerify())
         if (inProcess >= 0) return inProcess
     }
-    bootstrapWholeProgramObjectCommand(optimizedPath, objectPath).run()
+    bootstrapRunTool(bootstrapWholeProgramObjectCommand(optimizedPath, objectPath))
 }
 
 fun bootstrapWholeProgramObjectCommand(optimizedPath: string, objectPath: string): LinuxCommand {
@@ -3900,13 +3924,13 @@ fun bootstrapSplitBacktraceDebug(linkedPath: string, outputPath: string, windows
     keep.argument("--only-keep-debug")
     keep.argument(linkedPath)
     keep.argument(debugPath)
-    var status = keep.run()
+    var status = bootstrapRunTool(keep)
     if (status == 0) {
         val strip = linuxCommand(bootstrapHostLlvmTool("llvm-objcopy"))
         strip.argument(if (windows) "--strip-all" else "--strip-debug")
         strip.argument("--add-gnu-debuglink=$debugPath")
         strip.argument(linkedPath)
-        status = strip.run()
+        status = bootstrapRunTool(strip)
     }
     status
 }
@@ -3931,7 +3955,7 @@ fun bootstrapMacDebugBundle(linkedPath: string, outputPath: string, ltoObjectPat
     dsym.argument(linkedPath)
     dsym.argument("-o")
     dsym.argument(bundle)
-    var status = dsym.run()
+    var status = bootstrapRunTool(dsym)
     if (status == 0) {
         // dsymutil names the DWARF file after the image it read, here the link's scratch name.
         val dwarf = "$bundle/Contents/Resources/DWARF"
@@ -3945,20 +3969,20 @@ fun bootstrapMacDebugBundle(linkedPath: string, outputPath: string, ltoObjectPat
         val stripping = linuxCommand("strip")
         stripping.argument("-S")
         stripping.argument(linkedPath)
-        status = stripping.run()
+        status = bootstrapRunTool(stripping)
     }
     if (status == 0 && strip) {
         val verify = linuxCommand("codesign")
         verify.argument("--verify")
         verify.argument(linkedPath)
         verify.errors("$linkedPath.codesign")
-        if (verify.run() != 0) {
+        if (bootstrapRunTool(verify) != 0) {
             val sign = linuxCommand("codesign")
             sign.argument("--force")
             sign.argument("--sign")
             sign.argument("-")
             sign.argument(linkedPath)
-            status = sign.run()
+            status = bootstrapRunTool(sign)
         }
         Path("$linkedPath.codesign").remove()
     }
@@ -3986,7 +4010,7 @@ fun bootstrapEmitParallelObject(
         plan.argument("--aot-plan")
         plan.argument(preparedPath)
         plan.argument("$BOOTSTRAP_NATIVE_PARTS")
-        status = plan.run()
+        status = bootstrapRunTool(plan)
     }
     if (status == 0) status = bootstrapEmitReleaseParts(
         preparedPath, BOOTSTRAP_NATIVE_PARTS, outputPath, true
@@ -4118,7 +4142,7 @@ fun bootstrapExtractLlvmFunctions(
     extract.argument("-S")
     extract.argument("-o")
     extract.argument(outputPath)
-    extract.run()
+    bootstrapRunTool(extract)
 }
 
 // A module's text without the generated functions nothing reaches: `abla_fn_` functions that
@@ -6456,7 +6480,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             compileAdapter.argument(adapterSource)
             compileAdapter.argument("-o")
             compileAdapter.argument(hostPath)
-            status = compileAdapter.run()
+            status = bootstrapRunTool(compileAdapter)
             if (status == 0 && adapterCache != "" &&
                 Path(cacheDirectory).createDirectories()) {
                 bootstrapPublishCacheFile(hostPath, adapterCache)
@@ -6547,7 +6571,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         compileLtoProgram.argument(ltoPreparedPath)
         compileLtoProgram.argument("-o")
         compileLtoProgram.argument(ltoObjectPath)
-        status = compileLtoProgram.run()
+        status = bootstrapRunTool(compileLtoProgram)
         if (status == 0 && ltoCache != "" && Path(cacheDirectory).createDirectories()) {
             bootstrapPublishCacheFile(ltoObjectPath, ltoCache)
         }
@@ -6846,7 +6870,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             if (libcFree) link.errors(failures)
             else if (explainHosted) link.errors(hostedFailures)
             else if (explainCross) link.errors(crossFailures)
-            status = if (macTarget) link.run()
+            status = if (macTarget) bootstrapRunTool(link)
             else bootstrapRunHostLink(link, linkedObject, publishPath)
             if (explainCross) {
                 val reported = Path(crossFailures).readText()
@@ -6990,7 +7014,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         archive.argument(publishPath)
         archive.argument(objectPath)
         if (appleStatic) archive.argument(hostPath)
-        status = archive.run()
+        status = bootstrapRunTool(archive)
     }
     if (status == 0 && target.hosted && artifact == "shared-library") {
         val linkShared = bootstrapLinkCommand(if (macTarget) macClang else "clang")
@@ -7246,7 +7270,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         optimizeModule.argument(publishPath)
         optimizeModule.argument("-o")
         optimizeModule.argument(optimizedWasmPath)
-        status = optimizeModule.run()
+        status = bootstrapRunTool(optimizeModule)
         if (status == 0 && !Path(optimizedWasmPath).moveTo(
             Path(publishPath)
         )) {
@@ -7339,7 +7363,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     }
     if (status != 0 && failureKind == "") {
         linuxPrintStandardError(
-            "error[E_NATIVE_TOOLCHAIN]: native toolchain failed with status $status\n"
+            "error[E_NATIVE_TOOLCHAIN]: native toolchain failed with status $status${if (status == 127 && bootstrapToolNotFound != "") bootstrapToolNotFoundText(bootstrapToolNotFound) else "\n"}"
         )
     }
     if (fastRuntime.descriptor >= 0) linuxSyscall1(3, fastRuntime.descriptor)
@@ -7562,7 +7586,7 @@ fun bootstrapRun(sourcePath: string): int {
     if (status == 0) {
         val execute = linuxCommand("build/abla-orc-runner")
         execute.argument(prepared.llvmPath)
-        status = execute.run()
+        status = bootstrapRunTool(execute)
     }
     Path(prepared.llvmPath).remove()
     status

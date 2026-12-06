@@ -437,6 +437,7 @@ test-serial: ablac
 	tools/test-enums.sh $(COMPILER)
 	tools/test-args.sh $(COMPILER)
 	tools/test-for-index.sh $(COMPILER)
+	tools/test-missing-tool.sh $(COMPILER)
 	tools/test-destructuring.sh $(COMPILER)
 	tools/test-sealed-when.sh $(COMPILER)
 	tools/test-loop-control.sh $(COMPILER)

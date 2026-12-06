@@ -83,6 +83,9 @@ absent nullable 'string.interpolation'
 build nullable-print
 expect nullable-print 'error[E_SEMANTIC]: string.interpolation:nullable:i64'
 expect nullable-print 'help: `${...}` puts a value into text, and this one is `int?`, which can be null: give it a default, `${value ?? ...}`, or check it first'
+build arith-function
+expect arith-function 'help: `+` takes two numbers of one type, and these are `(int) -> int` and `int`'
+absent arith-function 'these are `function:'
 build shown-types
 expect shown-types 'help: `total` takes `array<int>` there, and this argument is `Map<string, int>`'
 expect shown-types 'help: `twice` takes `int` there, and this argument is `int?`'
