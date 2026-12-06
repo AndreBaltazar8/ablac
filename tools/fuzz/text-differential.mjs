@@ -88,6 +88,9 @@ const ops = {
     contains: () => { const s = text(10), n = needle(s); return [[S(s), S(n)], `${s.includes(n)}`]; },
     startsWith: () => { const s = text(8), n = below(2) ? s.slice(0, below(s.length + 1)) : needle(s); return [[S(s), S(n)], `${s.startsWith(n)}`]; },
     endsWith: () => { const s = text(8), n = below(2) ? s.slice(below(s.length + 1)) : needle(s); return [[S(s), S(n)], `${s.endsWith(n)}`]; },
+    // Runs of Abla's ASCII whitespace are one separator and no piece is empty: s.trim().split(/\s+/) without its [""] for a blank string, and with
+    // \s narrowed to the ASCII whitespace (JS's also takes 0xa0, which the whitespace look-alikes in the text must not be).
+    splitWhitespace: () => { const s = text(10); const parts = s.split(/[\t\n\v\f\r ]+/).filter((p) => p !== ""); return [[S(s)], [parts.length, ...parts.map(hex)].join(" ")]; },
     trim: () => { const s = text(8); return [[S(s)], hex(s.replace(lead, "").replace(tail, ""))]; },
     trimStart: () => { const s = text(8); return [[S(s)], hex(s.replace(lead, ""))]; },
     trimEnd: () => { const s = text(8); return [[S(s)], hex(s.replace(tail, ""))]; },

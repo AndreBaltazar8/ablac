@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# abla/text and abla/json against Node (tools/fuzz/text-differential.mjs): split, replace, indexOf (empty needles, `from` at
+# abla/text and abla/json against Node (tools/fuzz/text-differential.mjs): split, splitWhitespace, replace, indexOf (empty needles, `from` at
 # and past the ends), lastIndexOf, contains, startsWith, endsWith, trim (ASCII whitespace only), case mapping (ASCII only), join,
 # padStart, padEnd, repeat, percent encoding and decoding, UTF-8 validation, utf8Info, code point counts, positions, offsets and
 # slices across invalid sequences, utf8Encode and utf8DecodeAt, on random byte strings mixing ASCII, whitespace look-alikes,
