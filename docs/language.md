@@ -1530,7 +1530,11 @@ fun main {
   `interface.default-ambiguous`: the class then writes its own. An interface
   can't extend itself (`interface.inheritance-cycle`).
 - **Ownership.** A plain interface's values copy freely, so a resource class
-  can't conform to one (`interface.resource-into-plain`). A
+  can't conform to one (`interface.resource-into-plain`). Nor can a class
+  that holds a resource in a field, such as `Ok<Ticket>` of
+  `class Ok<T>(val value: T) : Result<T>` (`interface.affine-into-plain`):
+  behind the plain interface the resource would never be dropped, so declare
+  the class and the interface `resource`. A
   `resource interface` is the opposite: every class conforming to it is a
   resource class (`interface.plain-into-resource`), and its values are
   resources, with one owner, moved with `move(x)` and dropped through the

@@ -284,6 +284,7 @@ fun main {}
 | `interface.unknown:<C>:<name>`, `interface.duplicate:<C>:<I>` | a class's conformance list (or an `extend`) names something that isn't an interface, or an interface the class already conforms to |
 | `interface.extend-unknown:<name>` | `extend` names something that isn't a class |
 | `interface.resource-into-plain:<I>:<C>` | a resource class conforming to a plain interface, whose values copy freely |
+| `interface.affine-into-plain:<I>:<C>` | a class a resource field makes affine (a resource, an array or map of them, or another such class, also through a generic's type argument) conforming to a plain interface, behind which the resource would never be dropped |
 | `interface.cast:<from>:<to>` | `x as? C` where `C` doesn't conform to `x`'s interface, so the cast could never succeed |
 | `interface.inheritance-cycle:<I>` | an interface extending itself, directly or through its parents |
 | `interface.inheritance-resource:<I>:<parent>` | a resource interface extending a plain one, or a plain one a resource one |

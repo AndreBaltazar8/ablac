@@ -55,6 +55,7 @@ for mode in interp jit; do
     runs direct-default $'shape of 9 18 shape of 9 18\nsolid of 6 shape of 1 x\nshape of 4 48 q' "$mode" 0
     runs api $'shape of 4\npoint\nsquare 3\n Shape Labeled | Square Point | area:method describe:default | area:extension describe:extension | false' "$mode" 0
 done
+runs resource-generic $'got 3\nnegative\nint 7\ndrop 3'
 runs resource $'peek 3 file 3\nfinishing 80\nclose socket 80\nfinishing 3\nclose file 3\nsum 83\nkept 22\nmany 16\nclose file 7\nclose socket 9\nclose socket 22'
 rejected sealed-missing 'when.non-exhaustive:Shape'
 rejected open-is 'when.non-exhaustive:Shape'
@@ -68,6 +69,16 @@ rejected member-untyped 'interface.member-untyped:Closer.close' 'member-untyped.
 rejected unknown 'interface.unknown:Square:Point' 'interface.unknown:Square:Drawable'
 rejected duplicate 'interface.duplicate:Square:Shape'
 rejected resource-into-plain 'interface.resource-into-plain:Closer:Ticket'
+# A class a resource field makes affine: directly, through a generic's type
+# argument, and through an array or a map of resources.
+rejected affine-into-plain 'interface.affine-into-plain:Outcome:Kept' 'affine-into-plain.ab:9:1'
+rejected affine-into-plain-generic 'interface.affine-into-plain:Result<Ticket>:Ok<Ticket>'
+rejected affine-into-plain-array 'interface.affine-into-plain:Bag<Ticket>:Many<Ticket>'
+rejected affine-into-plain-map 'interface.affine-into-plain:Store:Desk'
+for name in affine-into-plain affine-into-plain-generic affine-into-plain-array affine-into-plain-map; do
+    [[ $(grep -c '^error\[' "$output_directory/$name.err") == 1 ]] ||
+        { echo "interfaces: $name reported more than one error"; cat "$output_directory/$name.err"; exit 1; }
+done
 rejected inheritance-cycle 'interface.inheritance-cycle:A' 'interface.inheritance-cycle:B'
 rejected inheritance-resource 'interface.inheritance-resource:Labeled:Handle'
 rejected member-conflict 'interface.member-conflict:Solid.area:Shape' 'member-conflict.ab:6:5'
