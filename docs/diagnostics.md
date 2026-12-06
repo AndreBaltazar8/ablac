@@ -234,6 +234,8 @@ fun main {}
 | `member:<Type>.<name>` | no such property or method; `member:nullable:...` means the receiver may be `null` |
 | `safe-call.non-null:<T>` | `?.` on a value that is never `null`: use `.` ([null-safe operators](language.md#null-safe-operators)) |
 | `null-default.non-null:<T>` | `??` after a value that is never `null`, so the default is never used |
+| `result.propagate-type:<T>` | `??` on a `Result` or `ResourceResult` `T`: `result ?? return` is only for a function whose result is a `Result<R>` ([results](stdlib/result.md#propagation-result--return)); for a default write `result.valueOrNull() ?? default` |
+| `result.propagate-subject:<T>` | a bare `x ?? return` in a function that returns a `Result<R>`, where `x` is no `Result` (a nullable, a `ResourceResult`): for a nullable write `x ?? return failed<R>(code, message)` |
 | `null-default.type:<T>:<U>` | `a ?? b` where `b`'s type isn't `a`'s non-null type `T` (an integer literal is an `int`: write `i32(0)`) |
 | `local.initializer:<name>` | an initializer doesn't match the declared type |
 | `integer.narrowing:<where>@<offset>:<expected>:<actual>` | an `int` where a narrower integer is stored or passed (an argument, a declared local's initializer, an assignment, an array element or a result) that is not a literal that fits: convert it, e.g. `u8(value)` |

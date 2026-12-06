@@ -86,22 +86,57 @@ A resource interface can't be `sealed`, so the `when` needs an `else` arm, and t
 - **`Failure` is not generic.** A library's own error type is its own `sealed interface`; `Result` forces nothing on it.
 - **Existing APIs are not changed.** The classes with an `error: string` field and the `T?` results stay; new APIs may return `Result`.
 
-## Propagation (planned, not built)
+## Propagation: `result ?? return`
 
-Every layer above rebuilds the `Err` by hand (`is Err<int> -> Err<string>(port.error)`). The planned shorter form, after this module has shipped and the seed knows it, is `??` with `return` on a `Result`, the sibling of `x ?? return` on a `T?`:
+A function that returns a `Result<R>` passes a failure up with `?? return`, the sibling of `x ?? return` on a `T?`:
 
+```abla
+import "abla/io"
+import "abla/integer"
+import "abla/result"
+
+fun parseNumber(text: string): Result<int> = text.parseInt().orFail("number.parse", "not a number", text)
+
+fun parsePort(text: string): Result<int> {
+    val number = parseNumber(text) ?? return      // Err: leave with the same Failure, as a Result<int>
+    if (number >= 1 && number <= 65535) Ok<int>(number) else failed<int>("port.range", "a port is 1 to 65535", text)
+}
+
+fun portLabel(text: string): Result<string> {
+    val port = parsePort(text) ?? return          // a different R: Err<string>, the Failure kept
+    Ok<string>("port ${port}")
+}
+
+fun main {
+    for (text in ["8080", "70000", "web"]) {
+        val label = portLabel(text)
+        when (label) {
+            is Ok<string> -> println(label.value)
+            is Err<string> -> println("${label.error.code}: ${label.error.detail}")
+        }
+    }
+}
+// output:
+// port 8080
+// port.range: 70000
+// number.parse: web
 ```
-val number = parseNumber(text) ?? return      // Err(e): return Err<R>(e) from a function returning Result<R>
-```
 
-It is a desugar in the parser like the one `??` already is (`{ val t = parseNumber(text); if (t != null) t else return }`): the subject is held in a local, and the `Err` arm returns `Err<R>(t.error)` where the function's result is `Result<R>`:
+On an `Ok` the expression is the value; on an `Err` the function returns `Err<R>(failure)` with `R` the payload of its own declared result type, and the `Failure` is the same object, so
+nothing is converted between layers. It is written as the parser writes it (the subject is held in a local first, so it is evaluated once):
 
 ```
 { val t = parseNumber(text)
-  when (t) {
-      is Ok<int> -> t.value
-      is Err<int> -> return Err<R>(t.error)
-  } }
+  if (t.__ablaResultFailed()) return Err<R>(t.__ablaResultFailure())
+  t.__ablaResultValue() }
 ```
 
-It would be legal only in a function whose result is a `Result<R>` (a new error, `result.propagate-type`), and only as a `val` initializer like `x ?? return`. `result ?? default` on a `Result` stays `result.valueOrNull() ?? default`: the operator would not mean two things. A new syntax needs a seed release before `src/` or the stdlib use it.
+The three helpers (`__ablaResultFailed`, `__ablaResultFailure`, `__ablaResultValue`) are the compiler's own, in `abla/result`; a program does not write them. Rules:
+
+- It is only legal in a function whose declared result is `Result<R>` (a block body or an `=` body). In any other function, in a lambda (a `return` there leaves the lambda) or with
+  a value of another type it is `result.propagate-type:<type>`.
+- `result ?? default` is not a default: a Result is never null, so it is `result.propagate-type` too. Take a default through the bridge: `result.valueOrNull() ?? default`. The
+  operator does not mean two things.
+- A `ResourceResult` is not propagated (`result.propagate-type:ResourceResult<T>`): its value is a resource, moved out of the arm of a `when`.
+- `x ?? return` on a nullable is unchanged in a function that returns `void`; in a function that returns a `Result<R>` a bare `x ?? return` takes a Result, so on a nullable it is `result.propagate-subject:<type>` (write `x ?? return failed<R>(code, message)`).
+- The compiler's own sources and the standard library do not use it before the next seed release.

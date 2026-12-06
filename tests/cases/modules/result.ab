@@ -75,6 +75,53 @@ fun early(number: int): int {
     }
 }
 
+// a program's own extensions of the names the old helpers had do not clash with the compiler's
+fun <T> Result<T>.isErr(): bool = false
+fun <T> Result<T>.failure(): Failure = Failure("mine", "mine")
+fun <T> Result<T>.okValue(): T = this.unwrap()
+
+// `result ?? return`: a failure leaves the function as a failure of its own type, the same Failure; a value is taken out.
+fun addPorts(first: string, second: string): Result<int> {
+    val a = parsePort(first) ?? return
+    val b = parsePort(second) ?? return
+    Ok<int>(a + b)
+}
+
+fun portName(text: string): Result<string> {
+    val port = parsePort(text) ?? return
+    Ok<string>("p${port}")
+}
+
+fun onePast(text: string): Result<int> = Ok<int>((parsePort(text) ?? return) + 1)
+
+// a `return` in a lambda leaves the lambda: the nullable `??` there is the null one
+fun lambdaStays(text: string): Result<int> {
+    var seen = 0
+    val note = { value: int? ->
+        val kept = value ?? return
+        seen += kept
+    }
+    note(null)
+    note(5)
+    val port = parsePort(text) ?? return
+    Ok<int>(port + seen)
+}
+
+fun <T> failureCode(result: Result<T>): string {
+    when (result) {
+        is Ok<T> -> "ok"
+        is Err<T> -> result.error.code
+    }
+}
+
+// a payload that is nullable: an Ok of null is the Ok it is, not a failure
+fun maybe(n: int): Result<int?> = if (n < 0) failed<int?>("neg", "negative") else if (n == 0) Ok<int?>(null) else Ok<int?>(n)
+
+fun viaMaybe(n: int): Result<string> {
+    val m = maybe(n) ?? return
+    Ok<string>(if (m == null) "none" else "v${m}")
+}
+
 fun main: int {
     var score = 0
     if (describe("8080") == "port 8080") score += 1
@@ -94,5 +141,18 @@ fun main: int {
     if (ignored(8) == 0 && released == 2) score += 1
     if (early(9) == 1 && released == 3) score += 1
     if (ignored(-1) == 0 && early(-4) == 2 && released == 3) score += 1
-    if (score == 13) 42 else score
+    // propagation
+    if (addPorts("80", "443").unwrap() == 523) score += 1
+    if (failureCode(addPorts("80", "web")) == "number.parse" && failureCode(addPorts("70000", "web")) == "port.range") score += 1
+    if (portName("22").unwrap() == "p22" && failureCode(portName("x")) == "number.parse") score += 1
+    val named = portName("70000")
+    when (named) {
+        is Ok<string> -> {}
+        is Err<string> -> if (named.error.code == "port.range" && named.error.detail == "70000") score += 1
+    }
+    if (onePast("8").unwrap() == 9 && failureCode(onePast("0")) == "port.range") score += 1
+    if (lambdaStays("10").unwrap() == 15 && failureCode(lambdaStays("web")) == "number.parse") score += 1
+    if (viaMaybe(0).unwrap() == "none" && viaMaybe(3).unwrap() == "v3" && failureCode(viaMaybe(-1)) == "neg") score += 1
+    if (!parsePort("80").isErr() && !parsePort("web").isErr() && parsePort("web").failure().code == "mine") score += 1
+    if (score == 21) 42 else score
 }

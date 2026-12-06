@@ -3207,6 +3207,10 @@ fun bootstrapSemanticHelp(code: string): string {
             "no imported module registers this `\$name` subparser: import the module that does (for example `import \"abla/json\"` for `\$json` and `\$jsons`)"
         "generator.yield-position" ->
             "a `yield` is a statement of the generator's body: of a block, a branch of a statement `if` or `when`, or a loop body; it has no value, so it cannot be part of an expression. Nor can it be inside a `region`: while the generator is suspended its consumer runs, and what the consumer allocates would land in the region and be freed with it"
+        "result.propagate-type" ->
+            "`result ?? return` hands a Result's failure to the caller, so it is written in a function whose own result is a `Result<R>` (and not for a `ResourceResult`: move the value out in the arm of a `when`); for a default, write `result.valueOrNull() ?? default`"
+        "result.propagate-subject" ->
+            "in a function that returns a `Result<R>`, a bare `x ?? return` takes a `Result` as `x` (its failure leaves the function); for a nullable `x` give the failure: `x ?? return failed<R>(code, message)`, and a `ResourceResult` is moved out in the arm of a `when`"
         "null-default.non-null" ->
             "the left side of `??` is never null, so the default is never used: drop the `?? ...`"
         "null-default.type" ->
@@ -21104,6 +21108,17 @@ fun bootstrapInferMemberCall(
         }
         if (parameterCount < 0 && receiver == "unknown" && analyzer.errors > 0) {
             // The receiver already failed (a class named as a value): no second error at the same place.
+        } else if (parameterCount < 0 && expression.text == "__ablaResultFailed" && expression.children[0].kind == "identifier" &&
+            bootstrapTextContains(expression.children[0].text, "__abla_null_default_")) {
+            // `x ?? return` in a function that returns a Result (parser.ab, bootstrapResultPropagation) on something that is no Result.
+            analyzer.fail("result.propagate-subject:$receiver")
+        } else if (parameterCount < 0 && (expression.text == "__ablaResultFailure" || expression.text == "__ablaResultValue") &&
+            expression.children[0].kind == "identifier" && bootstrapTextContains(expression.children[0].text, "__abla_null_default_") &&
+            analyzer.errors > 0) {
+            // The rest of that `?? return`: its test was refused as `result.propagate-subject`, which is the one error. (What a nullable
+            // subject would have given is its element, so what uses it is not refused for that.)
+            return if (expression.text == "__ablaResultValue" && bootstrapIsNullableType(receiver)) bootstrapNullableElementType(receiver)
+                else "unknown"
         } else if (parameterCount < 0) {
             analyzer.fail(
                 "method.unknown:${receiver}.${expression.text}@${expression.begin}"
@@ -22933,6 +22948,16 @@ fun bootstrapInferIf(
     // What the `if` is expected to be, each branch is (generics' inference).
     val expected = bootstrapGenericExpectedOf(analyzer, expression)
     val condition = analyzer.infer(expression.children[0])
+    // `result ?? return` on something that is no Result (parser.ab, resultPropagation), or a Result under `??` that is no propagation
+    // (bootstrapInferComparison), was refused at its test: that is the one error, not what its branches would add.
+    if (analyzer.errors > 0 && ((condition == "unknown" && expression.children[0].kind == "member.call" &&
+        expression.children[0].text == "__ablaResultFailed") ||
+        (expression.text == "??" && bootstrapResultRefusedAt == expression.children[0].begin))) {
+        // (What the expression would have been had it been written right: the Result's payload, so what uses it is not refused for that.)
+        val payload = if (bootstrapResultRefusedAt == expression.children[0].begin) bootstrapResultRefusedPayload else "unknown"
+        bootstrapResultRefusedAt = -1
+        return payload
+    }
     if (condition != "bool") analyzer.fail("if.condition")
     val previousThenScope = analyzer.enterScope()
     analyzer.addNullableRefinements(expression.children[0], true)
@@ -23542,6 +23567,16 @@ fun bootstrapOrderedComparisonType(type: string): bool =
     bootstrapIsNumericScalarType(type) || type == "string" ||
     type == "any" || type == "unknown"
 
+/** Where a `??` on a Result was refused (`result.propagate-type`), so the `if` the parser made of it is not typed again for its branches. */
+var bootstrapResultRefusedAt: int = -1
+var bootstrapResultRefusedPayload: string = "unknown"
+
+/** Whether `type` is an instance of `Result` or `ResourceResult` of abla/result (a generic's instance is named by the generic and its arguments). */
+fun bootstrapIsResultType(type: string): bool {
+    val generic = bootstrapGenericInstanceGeneric(type)
+    generic == "Result" || generic == "ResourceResult"
+}
+
 @noinline
 fun bootstrapInferComparison(
     var analyzer: BootstrapAnalyzer,
@@ -23592,7 +23627,15 @@ fun bootstrapInferComparison(
         if (left != "unknown" && left != "null" && !bootstrapIsNullableType(left)) {
             analyzer.inferBegin = expression.begin
             analyzer.inferSource = analyzer.currentSourceIdentity
-            analyzer.fail(
+            // A Result is never null: `result ?? return` hands its failure to the caller of a function that returns a Result (parser.ab,
+            // bootstrapResultPropagation); written anywhere else, or with a default, it has no meaning.
+            val resultType = bootstrapNormalizeType(left)
+            if (expression.text == "??" && bootstrapIsResultType(resultType)) {
+                analyzer.fail("result.propagate-type:$resultType")
+                bootstrapResultRefusedAt = expression.begin
+                val payloads = bootstrapGenericInstanceArguments(resultType)
+                bootstrapResultRefusedPayload = if (payloads.size > 0) payloads[0] else "unknown"
+            } else analyzer.fail(
                 "${if (expression.text == "??") "null-default" else "safe-call"}.non-null:${bootstrapNormalizeType(left)}"
             )
         }

@@ -1105,7 +1105,10 @@ class BootstrapParser(
     // their number (a 40 KB file of errors took a minute).
     var nestingFailed: bool = false,
     // How many destructurings were read: the name of each one's local (the position of the source would change when the formatter moves it).
-    var destructurings: int = 0
+    var destructurings: int = 0,
+    // The type a `Result<R>` function's body returns (`R`), "" in any other function, in a lambda and outside a function: `x ?? return` is a
+    // propagation of a Result's failure there (parseNullDefault).
+    var resultPayload: string = ""
 ) {
     fun declareBinding(name: string, stable: bool) {
         this.bindingNames.append(name)
@@ -1590,6 +1593,9 @@ class BootstrapParser(
             this.at(BOOTSTRAP_TOKEN_COMPILE)) {
             return this.parseDeclarationBlock(start)
         }
+        // (A `return` in a lambda leaves the lambda: the function around it is not the one a `?? return` leaves.)
+        val outerPayload = this.resultPayload
+        this.resultPayload = ""
         val children: array<BootstrapExpression> = []
         val parameterStart = this.position
         val parameters: array<BootstrapExpression> = []
@@ -1683,6 +1689,7 @@ class BootstrapParser(
         val end = this.tokens[this.position]
         this.expect(BOOTSTRAP_TOKEN_RBRACE)
         this.leaveBindings(bindings)
+        this.resultPayload = outerPayload
         children.append(BootstrapExpression(
             "block",
             "",
@@ -3380,6 +3387,10 @@ class BootstrapParser(
         // Always through a local: `present` hands its value on (a resource
         // is moved out of it, ir.ab bootstrapIsNullDefaultResult).
         val name = "__abla_null_default_${mark.begin()}"
+        // `result ?? return` in a function that returns a `Result<R>`: the subject's failure leaves the function (resultPropagation).
+        if (this.resultPayload != "" && right.kind == "return" && right.children.size == 1 && right.children[0].kind == "missing") {
+            return bootstrapResultPropagation(left, name, mark, right, this.resultPayload)
+        }
         this.nullGuard("??", left, name, mark, bootstrapNullSubjectUse(name, mark), right)
     }
 
@@ -3953,6 +3964,8 @@ class BootstrapParser(
             }
             this.declareBinding("this", true)
             for (parameter in parameters) this.declareBinding(parameter, true)
+            val outerPayload = this.resultPayload
+            this.resultPayload = bootstrapResultPayload(resultType)
             if (this.consume(BOOTSTRAP_TOKEN_EQUAL)) {
                 this.skipSeparators()
                 expression = this.parseExpression()
@@ -3962,6 +3975,7 @@ class BootstrapParser(
                 expression = this.parseBlock()
                 if (resultType == "void") this.checkDiscardedLast(expression)
             }
+            this.resultPayload = outerPayload
         } else if (kind == "class" || kind == "interface") {
             // `class Box<T>`, `interface Source<T>`: a generic class or interface.
             if (this.at(BOOTSTRAP_TOKEN_LESS)) typeParameters = this.parseTypeParameters()
@@ -5224,6 +5238,41 @@ fun bootstrapSourceVisibleType(type: string): string {
 }
 
 // The read of the subject `present` starts with (parser.ab, nullGuard).
+/** `R` of a function result type `Result<R>`, "" for any other type (`ResourceResult<R>` too: a resource is moved out of its arm, not propagated). */
+fun bootstrapResultPayload(resultType: string): string {
+    if (!resultType.startsWith("Result<") || !resultType.endsWith(">")) return ""
+    resultType.slice(7, resultType.size - 1)
+}
+
+/** `subject ?? return` where the function returns `Result<payload>`: the subject is held in a local, and a failure of it leaves the function as
+ *  a failure of `payload`, the same `Failure` (a5's propagation in docs/stdlib/result.md):
+ *
+ *      { val t = subject
+ *        if (t.__ablaResultFailed()) return Err<payload>(t.__ablaResultFailure())
+ *        t.__ablaResultValue() }
+ *
+ *  Not an `if` with the null test: a Result is never null (`null-default.non-null`), and its value is taken by the stdlib's own helpers. */
+fun bootstrapResultPropagation(subject: BootstrapExpression, name: string, mark: BootstrapToken, leave: BootstrapExpression,
+    payload: string): BootstrapExpression {
+    val at = mark.begin()
+    val held = BootstrapExpression("identifier", name, at, at + 1, [])
+    val failed = BootstrapExpression("member.call", "__ablaResultFailure", at, at + 1, [held])
+    val failure = BootstrapExpression("return", "", at, leave.end, [
+        BootstrapExpression("call", "Err<$payload>", at, leave.end, [failed])
+    ])
+    val test = BootstrapExpression("member.call", "__ablaResultFailed", at, at + 1, [held])
+    val local = BootstrapExpression("local.val", name, subject.begin, subject.end, [
+        subject,
+        BootstrapExpression("type", "inferred", subject.begin, subject.begin, [])
+    ])
+    BootstrapExpression("block", "?? return", subject.begin, leave.end, [
+        local,
+        // (Each statement begins where the subject does, as nullGuard's do: the formatter breaks a line at a statement's beginning, and the `??` is no place for one.)
+        BootstrapExpression("if", "", subject.begin, leave.end, [test, failure, BootstrapExpression("missing", "", leave.end, leave.end, [])]),
+        BootstrapExpression("member.call", "__ablaResultValue", subject.begin, leave.end, [held])
+    ])
+}
+
 fun bootstrapNullSubjectUse(name: string, mark: BootstrapToken): BootstrapExpression =
     BootstrapExpression("identifier", name, mark.begin() + 1, mark.begin() + 2, [])
 

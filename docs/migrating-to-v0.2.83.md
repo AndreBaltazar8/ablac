@@ -14,6 +14,7 @@ the release. If you are coming from an older release than v0.2.82, read
 | A type in a signature that nothing declares, in code nothing uses | `type.unknown:<name>` | [4](#4-a-type-nothing-declares) |
 | A `when` over a sealed generic interface that misses a class, also one nothing makes | `when.non-exhaustive:<interface>` | [5](#5-a-when-over-a-sealed-generic-interface-names-every-class) |
 | A closure that changes a captured array or map, given where a plain function type is taken | `function.argument:…` with help naming `FnMut` | [6](#6-a-closure-that-changes-a-captured-array-or-map) |
+| `result ?? return` in a function that returns a `Result<R>` hands the failure to the caller | nothing breaks: it was an error before (`null-default.non-null`); on a `Result` anywhere else it is now `result.propagate-type:<type>` | [7](#7-result--return) |
 
 ## 1. A class that holds a resource, and a plain interface
 
@@ -149,3 +150,9 @@ fun main: int {
 doesn't capture it. The standard library's helpers that call a function at once and don't keep it (`mapped`, `sortedBy`, `any`, `all`, `kernelRunCpu`,
 `kernelRunCpuGrid`, `kernelRunCpuShared`) take a `FnMut` now, so such a closure is passed to them as it was before. A `var` parameter of an `FnMut` type also takes
 a plain function that is not a place of its own (a function's name, a function parameter passed on, a field).
+
+## 7. result ?? return
+
+`abla/result` gains a way to pass a failure up: in a function whose declared result is `Result<R>`, `val x = call() ?? return` takes the value of a `Result<T>`, and on an `Err`
+returns `Err<R>` with the same `Failure` ([results](stdlib/result.md#propagation-result--return)). It was an error before (`null-default.non-null`), so no program changes meaning. The error for a
+`Result` that `??` can't be used on is now `result.propagate-type:<type>`; a default is written `result.valueOrNull() ?? default`.
