@@ -9,16 +9,20 @@ case "$compiler" in /*) ;; */*) compiler="$project_root/$compiler" ;; esac
 output_directory="$project_root/build/unknown-type"
 mkdir -p "$output_directory"
 
-fixtures=(field method-parameter method-result function-parameter function-result global interface-member one-error)
-for fixture in "${fixtures[@]}"; do
+# fixture:the name it is rejected by
+fixtures=(field:Nope method-parameter:Nope method-result:Nope function-parameter:Nope function-result:Nope global:Nope interface-member:Nope one-error:Nope
+    type-argument:Nope extension-receiver:Strng)
+for entry in "${fixtures[@]}"; do
+    fixture=${entry%%:*}
+    name=${entry#*:}
     output="$output_directory/$fixture"
     rm -f "$output"
     set +e
     "$compiler" build "$project_root/tests/cases/unknown-type/$fixture.ab" -o "$output" >"$output.out" 2>"$output.err"
     status=$?
     set -e
-    if [[ $status -ne 1 ]] || ! grep -Fq 'type.unknown:Nope' "$output.err"; then
-        echo "unknown type: $fixture was not rejected with type.unknown:Nope" >&2
+    if [[ $status -ne 1 ]] || ! grep -Fq "type.unknown:$name" "$output.err"; then
+        echo "unknown type: $fixture was not rejected with type.unknown:$name" >&2
         sed -n '1,30p' "$output.err" >&2
         exit 1
     fi
