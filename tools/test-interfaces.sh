@@ -90,6 +90,9 @@ done
 # A sealed generic interface: the classes that conform to it are the generic classes applied to the subject's type arguments, made or not.
 runs sealed-generic-ok "" interp 42
 rejected sealed-generic-missing 'when.non-exhaustive' 'no arm for `is Err<'
+rejected sealed-generic-is-subject 'when.is-type'
+[[ $(grep -c '^error\[' "$output_directory/sealed-generic-is-subject.err") == 1 ]] ||
+    { echo "interfaces: an is-arm of the subject's own type has more than one error"; cat "$output_directory/sealed-generic-is-subject.err"; exit 1; }
 rejected inheritance-cycle 'interface.inheritance-cycle:A' 'interface.inheritance-cycle:B'
 rejected inheritance-resource 'interface.inheritance-resource:Labeled:Handle'
 rejected member-conflict 'interface.member-conflict:Solid.area:Shape' 'member-conflict.ab:6:5'
