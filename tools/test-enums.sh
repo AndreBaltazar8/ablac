@@ -92,4 +92,13 @@ set +e
 status=$?
 set -e
 [[ $status -eq 42 ]] || { echo "enums: the native case exited $status" >&2; cat "$output_directory/native.run" >&2; exit 1; }
+# A run of one name is one error for each repeat, not one for each pair of variants.
+"$compiler" build "$project_root/tests/cases/enums/invalid-duplicate-run.ab" -o "$output_directory/run" > "$output_directory/run.out" 2>&1 || true
+repeats=$(grep -c "^error\[E_PARSE_ENUM_DUPLICATE_NAME\]" "$output_directory/run.out" || true)
+[[ $repeats -eq 4 ]] || { echo "enums: a run of five names gave $repeats duplicate errors, not 4" >&2; sed -n "1,20p" "$output_directory/run.out" >&2; exit 1; }
+# The refusal of a very long type names its start, not the whole text.
+printf "enum E : %0300d { A }\nfun main: int = 0\n" 0 | sed "s/: 0/: A0/" > "$output_directory/long-type.ab"
+"$compiler" build "$output_directory/long-type.ab" -o "$output_directory/long-type" > "$output_directory/long-type.out" 2>&1 || true
+longest=$(grep "^error\[E_PARSE_ENUM_UNDERLYING\]" "$output_directory/long-type.out" | awk "{ if (length(\$0) > m) m = length(\$0) } END { print m + 0 }")
+[[ $longest -gt 0 && $longest -lt 200 ]] || { echo "enums: the refusal of a long type is $longest characters" >&2; sed -n "1,6p" "$output_directory/long-type.out" >&2; exit 1; }
 echo "enums: ${#fixtures[@]} refused forms rejected"
