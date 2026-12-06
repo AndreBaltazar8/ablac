@@ -193,6 +193,7 @@ The context router has the same route methods (`addRoute(method, pattern, versio
 `router.dispatch(request, context)` runs one request, as in a test. `serveHttpContextOnce`, `serveHttpContextOnListener` and their
 `...With(..., options, context)` forms match the context-free ones. A top-level `val` also works for shared state, but there is one per
 process, and a test can't start from a fresh one. The event and HTTPS servers take context-free handlers only.
+`examples/todo-http-server.ab` is a small to-do list server built this way.
 
 ### Portable sockets: `abla/net/hosted`
 

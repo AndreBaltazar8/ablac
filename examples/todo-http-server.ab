@@ -1,0 +1,85 @@
+// A small to-do list server. Its list is a context the server owns and lends to one request at a time (httpContextRouter,
+// serveHttpContextOnListener): no global, and a test can start a server with a fresh list.
+//
+//   ablac run examples/todo-http-server.ab            serves on http://127.0.0.1:8080 (an argument picks another port; 0, any free one)
+//   curl -d 'buy milk' localhost:8080/todos           adds a to-do: 201 and its id
+//   curl localhost:8080/todos                         lists them, one per line: `1 [ ] buy milk`
+//   curl -X POST localhost:8080/todos/1/done          marks one done
+//   curl -X DELETE localhost:8080/todos/1             removes one
+//   curl localhost:8080/stats                         `open 0 done 0`
+import "abla/http"
+import "abla/integer"
+import "abla/io"
+import "abla/net"
+import "abla/process/arguments"
+import "abla/text"
+
+class Todo(val id: int, val text: string, var done: bool)
+
+// What the server keeps between requests.
+class TodoList(var nextId: int, val items: array<Todo>)
+
+// The position of the to-do the route's `:id` names, or -1.
+fun todoIndex(request: HttpRequest, list: TodoList): int {
+    val id = request.parameter("id").parseInt() ?? -1
+    var index = 0
+    while (index < list.items.size) {
+        if (list.items[index].id == id) return index
+        index = index + 1
+    }
+    -1
+}
+
+fun listTodos(request: HttpRequest, var list: TodoList): HttpResponse {
+    var text = ""
+    for (todo in list.items) text = text + "${todo.id} [${if (todo.done) "x" else " "}] ${todo.text}\n"
+    httpText(text)
+}
+
+fun addTodo(request: HttpRequest, var list: TodoList): HttpResponse {
+    val text = request.body.trim()
+    if (text.size == 0 || text.size > 200 || text.contains("\n")) return httpText("a to-do is one line of 1 to 200 bytes\n", 400)
+    val todo = Todo(list.nextId, text, false)
+    list.nextId += 1
+    list.items.append(todo)
+    httpText("${todo.id}\n", 201)
+}
+
+fun finishTodo(request: HttpRequest, var list: TodoList): HttpResponse {
+    val index = todoIndex(request, list)
+    if (index < 0) return httpText("no such to-do\n", 404)
+    list.items[index].done = true
+    httpText("done\n")
+}
+
+fun removeTodo(request: HttpRequest, var list: TodoList): HttpResponse {
+    val index = todoIndex(request, list)
+    if (index < 0) return httpText("no such to-do\n", 404)
+    list.items.takeAt(index)
+    httpText("removed\n")
+}
+
+fun stats(request: HttpRequest, var list: TodoList): HttpResponse {
+    var done = 0
+    for (todo in list.items) if (todo.done) done += 1
+    httpText("open ${list.items.size - done} done $done\n")
+}
+
+fun main: int {
+    val router = httpContextRouter<TodoList>()
+    router.get("/todos", listTodos)
+    router.post("/todos", addTodo)
+    router.post("/todos/:id/done", finishTodo)
+    router.delete("/todos/:id", removeTodo)
+    router.get("/stats", stats)
+
+    val port = if (processArgumentCount() > 0) processArgument(0).parseInt() ?? 8080 else 8080
+    val listener = tcpListenAddress(ipv4Loopback(port))
+    if (listener.descriptor < 0) {
+        println("cannot listen on port $port")
+        return 1
+    }
+    println("todo server on http://127.0.0.1:${listener.localPort()}")
+    var list = TodoList(1, [])
+    serveHttpContextOnListener(router, listener, list)
+}
