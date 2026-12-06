@@ -75,7 +75,13 @@ rejected affine-into-plain 'interface.affine-into-plain:Outcome:Kept' 'affine-in
 rejected affine-into-plain-generic 'interface.affine-into-plain:Result<Ticket>:Ok<Ticket>'
 rejected affine-into-plain-array 'interface.affine-into-plain:Bag<Ticket>:Many<Ticket>'
 rejected affine-into-plain-map 'interface.affine-into-plain:Store:Desk'
-for name in affine-into-plain affine-into-plain-generic affine-into-plain-array affine-into-plain-map; do
+# Through a class that holds one, a nullable field, and `extend`.
+rejected affine-into-plain-transitive 'interface.affine-into-plain:Named:Outer'
+rejected affine-into-plain-nullable 'interface.affine-into-plain:Named:Maybe'
+rejected affine-into-plain-extend 'interface.affine-into-plain:Named:Kept' \
+    'affine-into-plain-extend.ab:14:1'
+for name in affine-into-plain affine-into-plain-generic affine-into-plain-array affine-into-plain-map \
+    affine-into-plain-transitive affine-into-plain-nullable affine-into-plain-extend; do
     [[ $(grep -c '^error\[' "$output_directory/$name.err") == 1 ]] ||
         { echo "interfaces: $name reported more than one error"; cat "$output_directory/$name.err"; exit 1; }
 done
