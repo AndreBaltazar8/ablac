@@ -103,6 +103,16 @@ fun bootstrapFrontendHelpFix(line: string, begin: int, end: int, text: string, m
             message.slice(subjectAt + subjectMark.size, message.size), end, text)) fixes.append(fix)
         return fixes
     }
+    // "add: import \"./shapes/ids.ab\"" (a strict import of a file of the program, as this module would write it): the import line, where the file's imports go.
+    val relativeMark = "add: import \""
+    val relativeAt = line.indexOf(relativeMark)
+    if (relativeAt >= 0 && line.endsWith("\"")) {
+        val path = line.slice(relativeAt + relativeMark.size, line.size - 1)
+        if (path.startsWith("./") || path.startsWith("../")) {
+            for (fix in bootstrapFrontendImportFix(text, path)) fixes.append(fix)
+            return fixes
+        }
+    }
     val near = "; did you mean `"
     val at = line.indexOf(near)
     if (at >= 0 && line.endsWith("`?")) {
@@ -324,6 +334,8 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
     var helpTarget = -1
     // A `note:` line of that diagnostic, whose place is the record on the next line.
     var note = ""
+    // The `help:` lines an error prints before its location (E_NAME_NOT_IMPORTED does), which the diagnostic takes when its place is read.
+    var earlyHelp: array<string> = []
     while (lineBegin < diagnostics.size) {
         var lineEnd = lineBegin
         while (lineEnd < diagnostics.size &&
@@ -331,6 +343,7 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
         val line = diagnostics.slice(lineBegin, lineEnd)
         if ((line.size >= 6 && line.slice(0, 6) == "error[") || (line.size >= 8 && line.slice(0, 8) == "warning[")) {
             previousError = line
+            earlyHelp = []
         }
         if (previousError != "" && line.size > prefix.size &&
             line.slice(0, prefix.size) == prefix) {
@@ -416,12 +429,19 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
             ))
             previousError = ""
             helpTarget = values.size - 1
+            for (early in earlyHelp) {
+                values[helpTarget].help.append(early.slice(6, early.size))
+                for (fix in bootstrapFrontendHelpFix(early, values[helpTarget].begin, values[helpTarget].end, text)) values[helpTarget].fixes.append(fix)
+            }
+            earlyHelp = []
         } else if ((line.size >= 6 && line.slice(0, 6) == "error[") || (line.size >= 8 && line.slice(0, 8) == "warning[")) {
             helpTarget = -1
         } else if (helpTarget >= 0 && line.startsWith("note: ")) {
             note = line.slice(6, line.size)
             lineBegin = lineEnd + 1
             continue
+        } else if (helpTarget < 0 && previousError != "" && line.size > 6 && line.slice(0, 6) == "help: ") {
+            earlyHelp.append(line)
         } else if (helpTarget >= 0 && note != "" && line.startsWith("source[")) {
             val place = bootstrapFrontendRelatedPlace(note, line)
             if (place != null) values[helpTarget].related.append(place)
