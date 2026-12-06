@@ -3090,6 +3090,34 @@ fun bootstrapShortDiagnosticCode(code: string): string {
     return "$head...${code.slice(marker, end)}"
 }
 
+/** `code` as printed: each name of a hidden local the parser made (parser.ab) shown as what the program wrote. */
+fun bootstrapUserNamesInCode(code: string): string {
+    if (!bootstrapTextContains(code, "__abla_") && !bootstrapTextContains(code, "abla index ") &&
+        !bootstrapTextContains(code, "abla destructure ")) return code
+    val prefixes = ["__abla_null_default_", "__abla_safe_call_", "abla index ", "abla destructure "]
+    val shown = ["<value of ??>", "<receiver of ?.>", "<index of for>", "<destructured value>"]
+    var text = ""
+    var at = 0
+    while (at < code.size) {
+        var matched = -1
+        var which = 0
+        while (matched < 0 && which < prefixes.size) {
+            val prefix = prefixes[which]
+            if (at + prefix.size <= code.size && code.slice(at, at + prefix.size) == prefix) matched = which
+            which = which + 1
+        }
+        if (matched < 0) {
+            text = "$text${code.slice(at, at + 1)}"
+            at = at + 1
+        } else {
+            at = at + prefixes[matched].size
+            while (at < code.size && code[at] >= 48 && code[at] <= 57) at = at + 1
+            text = "$text${shown[matched]}"
+        }
+    }
+    text
+}
+
 fun bootstrapSemanticHelp(code: string): string {
     var colon = 0
     while (colon < code.size && code[colon] != 58) colon = colon + 1
@@ -12157,6 +12185,12 @@ class BootstrapAnalyzer(
                     this.inferBegin <= stop.end) return
             }
         }
+        // A hidden local the parser made (of `??`, `?.`, an indexed `for` or a destructuring) is unknown only when the
+        // expression it holds failed, and that error is already reported: none naming a name the program never wrote.
+        if (this.errors > 0 && code.startsWith("identifier:") && bootstrapUserNamesInCode(code) != code) {
+            bootstrapPendingTypedHelp = ""
+            return
+        }
         this.errors = this.errors + 1
         if (code.size >= 27 &&
             code.slice(0, 27) == "contract.call.not-consumed:") {
@@ -12201,11 +12235,11 @@ class BootstrapAnalyzer(
         } else if (this.currentGeneratedNamespace != "") {
             this.extensionErrors = this.extensionErrors + 1
             this.diagnostics =
-                "${this.diagnostics}error[E_EXT_GENERATED_SEMANTIC]: $code\n"
+                "${this.diagnostics}error[E_EXT_GENERATED_SEMANTIC]: ${bootstrapUserNamesInCode(code)}\n"
             this.diagnostics =
                 "${this.diagnostics}source[generated-origin]:${this.currentGeneratedNamespace}:${this.currentGeneratedOriginBegin}:${this.currentGeneratedOriginEnd}\n"
         } else this.diagnostics =
-            "${this.diagnostics}error[E_SEMANTIC]: ${bootstrapShortDiagnosticCode(code)}\n"
+            "${this.diagnostics}error[E_SEMANTIC]: ${bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(code))}\n"
         if (this.currentSourceIdentity != "") {
             var begin = if (this.inferSource == this.currentSourceIdentity) {
                 this.inferBegin
@@ -12238,10 +12272,11 @@ class BootstrapAnalyzer(
                 this.diagnostics = "${this.diagnostics}help: add: $line\n"
             }
         }
-        // The hidden local of `??` or `?.` (parser.ab, nullGuard).
-        if (bootstrapTextContains(code, "__abla_null_default_")) this.diagnostics =
+        // The hidden local of `??` or `?.` (parser.ab, nullGuard), when ownership refuses it.
+        val ownership = !code.startsWith("identifier:")
+        if (ownership && bootstrapTextContains(code, "__abla_null_default_")) this.diagnostics =
             "${this.diagnostics}help: `a ?? b` takes `a` to hand it on: a resource there must be given away, as `move(a) ?? b`\n"
-        if (bootstrapTextContains(code, "__abla_safe_call_")) this.diagnostics =
+        if (ownership && bootstrapTextContains(code, "__abla_safe_call_")) this.diagnostics =
             "${this.diagnostics}help: `a?.b` keeps `a` in a hidden `val` unless it is a parameter or a `val`, so a resource there would be moved into it: read it through a parameter or a `val`\n"
         bootstrapSemanticUnit()
     }
@@ -20324,6 +20359,15 @@ fun bootstrapInferEnumFromValue(var analyzer: BootstrapAnalyzer, expression: Boo
     bootstrapNormalizeType("${owner.text}?")
 }
 
+/** How a help line shows the receiver or key of `m[k]`: a name, a literal, or `fallback` for anything longer. */
+fun bootstrapIndexShown(expression: BootstrapExpression, fallback: string): string = when (expression.kind) {
+    "identifier", "integer" -> expression.text
+    "string" -> if (bootstrapTextContains(expression.text, "\"") || bootstrapTextContains(expression.text, "\\") ||
+        bootstrapTextContains(expression.text, "\$") || bootstrapTextContains(expression.text, "\n")) fallback
+        else "\"${expression.text}\""
+    else -> fallback
+}
+
 @noinline
 fun bootstrapInferIndex(
     var analyzer: BootstrapAnalyzer,
@@ -20335,7 +20379,17 @@ fun bootstrapInferIndex(
     val receiver = bootstrapBorrowElementType(rawReceiver)
     val index = analyzer.infer(expression.children[1])
     if (receiver == "opaque") return "opaque"
-    if (index != "i64" && analyzer.scalarTypeUnderlying(index) != "i64") {
+    // A map is read with `get`: one error that says so, not one for the key's type and one for the receiver.
+    if (bootstrapIsMapType(receiver)) {
+        val value = "${bootstrapShownCodeType(bootstrapMapValueType(receiver))}?"
+        bootstrapPendingTypedHelp =
+            "a Map isn't read with `[ ]`; use `${bootstrapIndexShown(expression.children[0], "map")}.get(${bootstrapIndexShown(expression.children[1], "key")})`, which gives `$value` (null when the key is missing)"
+        analyzer.fail("index.receiver:$receiver")
+        return "unknown"
+    }
+    if (index != "unknown" && index != "i64" && analyzer.scalarTypeUnderlying(index) != "i64") {
+        bootstrapPendingTypedHelp =
+            "an index is an `int`, and this one is `${bootstrapShownCodeType(index)}`${bootstrapConversionHint("i64", index)}"
         analyzer.fail("index.type")
     }
     if (receiver == "string") result = "i64"
@@ -22916,6 +22970,16 @@ fun bootstrapInferWhen(
         analyzer.fail("when.non-exhaustive:$subject")
         if (missingVariants.size > 0) analyzer.diagnostics =
             "${analyzer.diagnostics}help: no arm for ${missingVariants.join(", ")}: add them, or an `else`\n"
+        // A sealed interface's classes are all known too: name the ones no `is` arm covers.
+        val missingClasses = bootstrapWhenSealedMissing(analyzer.declarations, analyzer.declarationNames,
+            subjectElement, isTargets)
+        if (missingClasses.size > 0) analyzer.diagnostics =
+            "${analyzer.diagnostics}help: no arm for ${missingClasses.join(", ")}: add them, or an `else`\n"
+        else if (isTargets.size > 0 && !hasElse && !hasNull &&
+            bootstrapIsNullableType(bootstrapBorrowElementType(subject)) &&
+            bootstrapWhenCoversSealed(analyzer.declarations, analyzer.declarationNames, subjectElement, isTargets)) {
+            analyzer.diagnostics = "${analyzer.diagnostics}help: `${subjectElement}?` can be null: add a `null` arm, or an `else`\n"
+        }
         if (enumIndex >= 0 && !hasElse && !hasNull && bootstrapIsNullableType(bootstrapBorrowElementType(subject))) {
             analyzer.diagnostics = "${analyzer.diagnostics}help: `${subjectElement}?` can be null: add a `null` arm, or an `else`\n"
         }
@@ -22984,6 +23048,33 @@ fun bootstrapWhenCoversSealed(
         }
     }
     true
+}
+
+/** The classes conforming to sealed interface `subject` that none of `targets` covers, each as its `is` arm (`is Circle`);
+ *  none when `subject` isn't sealed. */
+fun bootstrapWhenSealedMissing(
+    declarations: array<BootstrapDeclaration>,
+    names: BootstrapDeclarationNameIndex,
+    subject: string,
+    targets: array<string>
+): array<string> {
+    val missing: array<string> = []
+    val found = bootstrapInterfaceIndexOf(declarations, names, subject)
+    if (found < 0 || !declarations[found].isSealed) return missing
+    for (candidate in declarations) {
+        if (candidate.kind == "class" &&
+            bootstrapTypeConformsVia(declarations, names, candidate.name, subject)) {
+            var covered = false
+            for (target in targets) {
+                if (target == candidate.name ||
+                    bootstrapTypeConformsVia(declarations, names, candidate.name, target)) {
+                    covered = true
+                }
+            }
+            if (!covered) missing.append("`is ${bootstrapShownType(candidate.name)}`")
+        }
+    }
+    missing
 }
 
 class BootstrapStaticInteger(val known: bool, val value: int)

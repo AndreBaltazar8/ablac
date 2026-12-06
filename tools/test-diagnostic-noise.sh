@@ -30,4 +30,18 @@ check() { # file count expected… (count = number of `error[` lines)
 check subparser-unknown 1 "subparser.unknown:nothing" "abla/json"
 check overload-ambiguous-single 1 "call.overload-ambiguous:pick"
 check named-argument-required 1 "E_NAMED_ARGUMENT_REQUIRED" "source[named-argument]:$project_root/tests/cases/modules/named-argument-required.ab:"
+# `m["a"]` on a Map is one error that names `get`; a fractional index one that names the conversion.
+check map-index-read 1 "index.receiver:map:string:i64" 'use `m.get("a")`, which gives `int?`'
+check index-float 1 "index.type" 'an index is an `int`, and this one is `f64`' 'f64ToInt(value)'
+# The hidden locals of `??` and `?.` are never named, nor their ownership help given.
+hidden() { # the last check's diagnostics name no generated local
+    local file=$1 name
+    for name in __abla_ 'abla index' 'abla destructure' 'hand it on' 'hidden `val`'; do
+        [[ $diagnostics != *"$name"* ]] || { echo "$file: names '$name'"; echo "$diagnostics"; exit 1; }
+    done
+}
+check null-default-unknown-call 1 "call.target:parseNumberMissing"
+hidden null-default-unknown-call
+check safe-call-unknown-receiver 1 "identifier:missingText"
+hidden safe-call-unknown-receiver
 echo "diagnostic noise: one error per mistake"

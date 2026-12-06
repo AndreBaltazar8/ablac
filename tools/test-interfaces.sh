@@ -57,7 +57,9 @@ for mode in interp jit; do
 done
 runs resource-generic $'got 3\nnegative\nint 7\ndrop 3'
 runs resource $'peek 3 file 3\nfinishing 80\nclose socket 80\nfinishing 3\nclose file 3\nsum 83\nkept 22\nmany 16\nclose file 7\nclose socket 9\nclose socket 22'
-rejected sealed-missing 'when.non-exhaustive:Shape'
+rejected sealed-missing 'when.non-exhaustive:Shape' 'help: no arm for `is Circle`: add them, or an `else`'
+rejected sealed-missing-null 'when.non-exhaustive:nullable:Shape' 'help: `Shape?` can be null: add a `null` arm, or an `else`'
+rejected sealed-missing-generic 'when.non-exhaustive:Result<i64>' 'help: no arm for `is Err<' '`, `is Pending<'
 rejected open-is 'when.non-exhaustive:Shape'
 rejected is-type 'when.is-type@' ':Shape:Label'
 rejected sealed-foreign/main 'interface.sealed-foreign:Shape:Circle'
