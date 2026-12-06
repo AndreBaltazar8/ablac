@@ -2272,6 +2272,35 @@ fun bootstrapEvalIntegerReceiverType(
     "i64"
 }
 
+/** The owner of the extension on a nullable type that `receiver` calls in `call`, else "": the one on the type its receiver is
+ *  written with (`word(0).kind()` with `word` giving a `string?`), else on the nullable form of the value's type (`receiverType`,
+ *  or the type the value names), else the first declared. */
+fun bootstrapEvalNullableReceiverType(
+    var evaluator: BootstrapEvaluator,
+    receiver: BootstrapEvalValue,
+    receiverType: string,
+    call: BootstrapExpression
+): string {
+    val name = call.text
+    val staticType = if (call.children.size > 0) bootstrapNormalizeType(evaluator.staticSyntaxType(call.children[0])) else ""
+    var first = ""
+    var fits = ""
+    for (declaration in evaluator.declarations) {
+        if (declaration.extensionOwner != "" && declaration.name == name &&
+            (declaration.kind == "fun" || declaration.kind == "compile.fun")) {
+            val owner = bootstrapNormalizeType(declaration.extensionOwner)
+            if (bootstrapIsNullableType(owner)) {
+                val element = bootstrapNullableElementType(owner)
+                if (owner == staticType) return owner
+                if (fits == "" && receiver.kind != "null" && element != "" &&
+                    (element == receiverType || element == receiver.text || element == receiver.owner)) fits = owner
+                if (first == "") first = owner
+            }
+        }
+    }
+    if (fits != "") fits else first
+}
+
 /** A value's type as far as the value says (an element's, a key's), else "". */
 fun bootstrapEvalElementType(value: BootstrapEvalValue): string = when (value.kind) {
     "string" -> "string"
@@ -5879,19 +5908,30 @@ class BootstrapEvaluator(
         interfaceExtension: string = ""
     ): BootstrapEvalValue {
         var result = bootstrapEvalInvalid()
+        // `null` calls only an extension on a nullable type (`fun <T> T?.orFail()`).
+        if (receiver.kind == "null" && interfaceExtension == "" && defaultOwner == "") {
+            val nullableOwner = bootstrapEvalNullableReceiverType(this, receiver, "", expression)
+            if (nullableOwner != "") return this.evaluateMethod(receiver, expression, "", nullableOwner)
+            this.errors = this.errors + 1
+            return result
+        }
+        val errorsBefore = this.errors
         val lookupOwner = if (defaultOwner != "") defaultOwner else receiver.owner
         var receiverType = if (interfaceExtension != "") interfaceExtension else receiver.owner
-        if (receiver.kind == "string") receiverType = "string"
-        if (bootstrapIsWideValueType(receiver.kind)) receiverType = receiver.kind
-        if (receiver.kind == "integer") {
-            receiverType = bootstrapEvalIntegerReceiverType(this, receiver, expression.text)
-        }
-        if (receiver.kind == "boolean") receiverType = "bool"
-        if (receiver.kind == "f64") receiverType = "f64"
-        if (receiver.kind == "f32") receiverType = "f32"
-        // An extension on `array<T>` or `Map<K, V>` (generics.ab makes them per type).
-        if ((receiver.kind == "array" || receiver.kind == "map") && receiverType == "") {
-            receiverType = bootstrapEvalContainerReceiverType(this, receiver, expression.text)
+        // (The owner an extension was found on, `nullable:i64` for `fun int?.f()`, is the receiver type as given.)
+        if (interfaceExtension == "") {
+            if (receiver.kind == "string") receiverType = "string"
+            if (bootstrapIsWideValueType(receiver.kind)) receiverType = receiver.kind
+            if (receiver.kind == "integer") {
+                receiverType = bootstrapEvalIntegerReceiverType(this, receiver, expression.text)
+            }
+            if (receiver.kind == "boolean") receiverType = "bool"
+            if (receiver.kind == "f64") receiverType = "f64"
+            if (receiver.kind == "f32") receiverType = "f32"
+            // An extension on `array<T>` or `Map<K, V>` (generics.ab makes them per type).
+            if ((receiver.kind == "array" || receiver.kind == "map") && receiverType == "") {
+                receiverType = bootstrapEvalContainerReceiverType(this, receiver, expression.text)
+            }
         }
         if (receiver.owner == "Compiler") {
             var target = ""
@@ -6245,6 +6285,12 @@ class BootstrapEvaluator(
                     }
                 }
             }
+        }
+        // An extension on the nullable type (`fun int?.f()`, `fun <T> T?.f()`), which a value or `null` calls (when nothing else
+        // answered: a method that ran and failed is not called again).
+        if (result.kind == "invalid" && this.errors == errorsBefore && defaultOwner == "" && !bootstrapIsNullableType(interfaceExtension)) {
+            val nullableOwner = bootstrapEvalNullableReceiverType(this, receiver, receiverType, expression)
+            if (nullableOwner != "") return this.evaluateMethod(receiver, expression, "", nullableOwner)
         }
         if (result.kind == "invalid") this.errors = this.errors + 1
         result
@@ -9728,7 +9774,9 @@ fun bootstrapEvaluateMemberCall(
                bootstrapIsWideValueType(receiver.kind) ||
                // An extension of `array<T>` or `Map<K, V>`.
                receiver.kind == "array" ||
-               receiver.kind == "map") {
+               receiver.kind == "map" ||
+               // An extension on a nullable type.
+               receiver.kind == "null") {
         // (Also a receiver whose call an interface's default body or extension function answers:
         // `make().describe()`, as lowering holds it.)
         if (rawReceiver.kind == "object" && bootstrapEvalMayBeTemporary(expression.children[0]) &&
