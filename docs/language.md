@@ -3235,6 +3235,38 @@ fun main: int = nextId()
 // error: add: import "./shapes/ids.ab"
 ```
 
+#### Methods of built-in types need no import
+
+The standard library's extension functions on built-in types (`string`, `array<T>`, `Map<K, V>`, the integer types) need no import: a call
+`"  x ".trim()` finds `trim` in `abla/text` without a line for it. There are 33 such names: `abla/text` has `trim`, `trimStart`, `trimEnd`, `startsWith`,
+`endsWith`, `contains`, `indexOf`, `lastIndexOf`, `split`, `splitWhitespace`, `join`, `replace`, `uppercase`, `lowercase`, `repeat`, `padStart`,
+`padEnd`, `sorted`, `isValidUtf8`, `codePointAt`, `codePointSlice` and `codePointCount`; `abla/array` has `mapped`, `appendAll`, `removeLast`,
+`removeAt`, `sortedBy`, `any`, `all`, `sorted` and `contains`; `abla/integer` has `parseInt` and `countLeadingZeros`; `abla/map` has `getOrDefault`
+and `entries`. The list is `src/prelude.ab`'s table, which `tools/test-prelude-index.sh` keeps equal to the library's modules. Nothing else
+of those modules is available without its import (`textJoin` still is `E_NAME_NOT_IMPORTED`, and so is `println`, which stays in `abla/io`).
+
+```abla
+import "abla/io"
+
+fun main {
+    val words = "  one two  three ".trim().splitWhitespace()
+    println("${words.size} ${words.join("-")} ${"42".parseInt() ?? 0}")
+}
+// output:
+// 3 one-two-three 42
+```
+
+- The module is loaded for a program that calls one of the names as a member (`.name(`, `.name {`) in any of its files, and for no other: a program
+  that calls none builds as before, at the same cost. A call is found by its text, before types are known, so `contains` and `sorted`, which two modules
+  declare for different receivers, load both, and a name in a string loads its module for nothing.
+- A name that a class or an extension function of your program (or of a module it imports) declares too, as `Path.entries()` of `abla/fs` is a
+  `entries`, is not searched for in the prelude, since the call may be that one's: the call is `method.unknown` with the import to add, as it was.
+- Your own declaration wins, without an error: an extension function you write for the same receiver and parameter types (`fun string.trim(): string`),
+  in any module of the program, takes the library's place, with or without `import "abla/text"`. One with other parameter types is an overload, and both
+  stay when the module is imported (a name you declare is not searched for in the prelude, below). A member of a class of yours with the name is unaffected.
+- An explicit `import "abla/text"` still works and still counts as a use. It is reported as unused (`W_UNUSED_IMPORT`) when nothing in the module
+  uses what it declares: the line was needed for the methods before, and is not now.
+
 #### An index for a directory
 
 A directory's modules can be fronted by one file that only `export import`s

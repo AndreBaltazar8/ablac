@@ -3,7 +3,7 @@
 # standard-library module declares it and the import to add (sema.ab, bootstrapStandardImportHelp): println, the first
 # error of most new programs, used to get only `call.target:println`. A name the standard library re-exports is shown
 # through the module that re-exports it (Path through abla/fs, which programs import, not abla/sys/linux/fs), and a
-# name nothing declares gets no help line.
+# name nothing declares gets no help line. (A method of a built-in type, `"x".repeat(3)`, needs no import: the extension prelude.)
 set -euo pipefail
 
 compiler=${1:-build/ablac}
@@ -24,11 +24,10 @@ expect 'help: `println` is declared in abla/io; add `import "abla/io"`'
 expect 'help: `jsonParse` is declared in abla/json; add `import "abla/json"`'
 expect 'help: `sha256` is declared in abla/crypto; add `import "abla/crypto"`'
 expect 'help: `Path` is declared in abla/fs; add `import "abla/fs"`'
-expect 'help: `repeat` is declared in abla/text; add `import "abla/text"`'
 if grep -q '`notDeclaredAnywhere`' "$log"; then
     echo "import-hints: a name nothing declares got a help line" >&2
     cat "$log" >&2
     exit 1
 fi
 grep -q 'call.target:notDeclaredAnywhere' "$log" || { echo "import-hints: the undeclared call was not reported" >&2; exit 1; }
-echo "import-hints: println, jsonParse, sha256, Path (through abla/fs) and string.repeat name their import; an undeclared name gets none"
+echo "import-hints: println, jsonParse, sha256 and Path (through abla/fs) name their import; an undeclared name gets none"

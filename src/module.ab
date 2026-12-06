@@ -18,6 +18,7 @@ import "discovery_cache.ab"
 import "lexer.ab"
 import "ct_native.ab"
 import "sema.ab"
+import "prelude.ab"
 import "simd_types.ab"
 import "subparser.ab"
 import "raw_provider.ab"
@@ -6683,6 +6684,69 @@ class BootstrapModuleGraph(
         return
     }
 
+    /** The modules that declare the standard library's extension functions on built-in types (src/prelude.ab), for a program whose code calls
+     *  one by name (`.trim(`) and does not load the module already. A program that calls none loads nothing. */
+    fun loadImplicitPrelude(): void {
+        val loaded = bootstrapPreludeLoaded(this.orderedSnapshots)
+        if (loaded.size == BOOTSTRAP_PRELUDE_MODULES.size) return
+        bootstrapPreludeStart()
+        val count = bootstrapPreludeNames.size
+        val wanted = filledArray(count, false)
+        var anyWanted = false
+        var row = 0
+        while (row < count) {
+            for (module in bootstrapPreludeModuleLists[row]) {
+                var present = false
+                for (other in loaded) if (other == module) present = true
+                if (!present) {
+                    wanted[row] = true
+                    anyWanted = true
+                }
+            }
+            row = row + 1
+        }
+        if (!anyWanted) return
+        // A name another library module of the program declares too is the call's own: not searched for, so not looked for.
+        row = 0
+        while (row < count) {
+            if (wanted[row] && bootstrapPreludeDeclaredElsewhere(row, this.orderedSnapshots)) wanted[row] = false
+            row = row + 1
+        }
+        val calls = filledArray(count, false)
+        val declares = filledArray(count, false)
+        for (snapshot in this.orderedSnapshots) {
+            if (bootstrapStandardLibraryModuleSource(snapshot.path)) continue
+            bootstrapPreludeScan(if (snapshot.hostSource == "") snapshot.source else snapshot.hostSource, wanted, calls, declares)
+        }
+        // A name that is called: a class of the program may declare a method of it, which the call may be.
+        row = 0
+        while (row < count) {
+            if (calls[row] && !declares[row]) {
+                for (snapshot in this.orderedSnapshots) {
+                    if (!declares[row] && !bootstrapStandardLibraryModuleSource(snapshot.path) &&
+                        bootstrapPreludeDeclaresMethod(if (snapshot.hostSource == "") snapshot.source else snapshot.hostSource, row)) declares[row] = true
+                }
+            }
+            row = row + 1
+        }
+        val modules: array<string> = []
+        row = 0
+        while (row < count) {
+            // (A name a class or an extension function of the program, or a library module it imports, declares too is the call's own: no module is searched for it.)
+            if (calls[row] && !declares[row]) {
+                for (module in bootstrapPreludeModuleLists[row]) {
+                    var known = false
+                    for (other in loaded) if (other == module) known = true
+                    for (other in modules) if (other == module) known = true
+                    if (!known) modules.append(module)
+                }
+            }
+            row = row + 1
+        }
+        for (module in modules) this.load(bootstrapPreludePath(module))
+        return
+    }
+
     /** abla/lazy, for a program whose code writes `by lazy` (which needs no import: decision #200), unless a module of
      *  it declares its own `lazy`: a program without one parses as it did before. */
     fun loadImplicitLazy(): void {
@@ -6734,6 +6798,7 @@ class BootstrapModuleGraph(
         }
         this.loadImplicitTransactions()
         this.loadImplicitLazy()
+        this.loadImplicitPrelude()
         bootstrapFrontendTraceMemory(
             "parse.begin:${this.orderedSnapshots.size}"
         )
@@ -6929,6 +6994,15 @@ class BootstrapModuleGraph(
         val refused = parseErrors > 0 && !this.state.syntaxOnly
         var moduleIndex = 0
         var currentDeclarationBegin = 0
+        // The extension functions of the program's own modules that bear a prelude function's name.
+        val ownPrelude: array<BootstrapDeclaration> = []
+        val preludeLoaded = bootstrapPreludeLoaded(this.orderedSnapshots).size > 0
+        for (each in this.orderedSnapshots) {
+            if (!preludeLoaded || bootstrapStandardLibraryModuleSource(each.path)) continue
+            for (declaration in each.discovery.declarations) {
+                if (declaration.extensionOwner != "" && bootstrapPreludeName(declaration.name)) ownPrelude.append(declaration)
+            }
+        }
         while (moduleIndex < preparedSnapshots.size) {
             if (this.state.syntaxOnly && bootstrapAnalysisBudgetExpired())
                 return BootstrapParseResult([], [], 1, 0, [], [], "")
@@ -7097,8 +7171,17 @@ class BootstrapModuleGraph(
                         parseDiagnostics = "$parseDiagnostics$generatedTrusted"
                     }
                 }
-                declarations.append(parsed.declarations[declarationIndex])
-                handlerDeclarations.append(parsed.declarations[declarationIndex])
+                // A program's own extension of a prelude function's name and receiver wins: the library's is left out (src/prelude.ab).
+                var shadowed = false
+                if (ownPrelude.size > 0 && bootstrapPreludeDeclarationRow(parsed.declarations[declarationIndex]) >= 0) {
+                    for (own in ownPrelude) {
+                        if (bootstrapPreludeShadows(own, parsed.declarations[declarationIndex])) shadowed = true
+                    }
+                }
+                if (!shadowed) {
+                    declarations.append(parsed.declarations[declarationIndex])
+                    handlerDeclarations.append(parsed.declarations[declarationIndex])
+                }
                 declarationIndex = declarationIndex + 1
             }
             // Later modules may inspect imported function bodies through typed
@@ -7273,3 +7356,4 @@ fun bootstrapFlatVisibleModules(module: int, snapshots: array<BootstrapModuleSna
     }
     visible
 }
+

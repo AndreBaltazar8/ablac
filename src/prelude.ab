@@ -1,0 +1,236 @@
+// The extension prelude: the standard library's extension functions on built-in types (`string.trim`, `array<T>.removeLast`,
+// `string.parseInt`, `Map<K, V>.entries`, ...) resolve without an import. A program that calls one has the module that declares
+// it loaded, as `by lazy` loads abla/lazy (loadImplicitLazy); a program that calls none loads nothing. A program's own extension of
+// the same name and receiver wins, silently (bootstrapPreludeShadows).
+//
+// The table below is the whole list, one row for each name: the modules that declare an extension of it on a built-in receiver.
+// tools/test-prelude-index.sh checks it against the standard library (`tools/prelude-index.sh` prints the table from the modules).
+
+import "abla/text"
+import "parser.ab"
+import "sema.ab"
+import "generic_types.ab"
+import "module.ab"
+import "module_paths.ab"
+import "abla/sys/linux/fs"
+
+/** The modules the table names. */
+val BOOTSTRAP_PRELUDE_MODULES = ["abla/text", "abla/array", "abla/integer", "abla/map"]
+/** The end of the path of each (`entry.ab`), in the same order. */
+val BOOTSTRAP_PRELUDE_SUFFIXES = ["/abla/text/entry.ab", "/abla/array/entry.ab", "/abla/integer/entry.ab", "/abla/map/entry.ab"]
+
+var bootstrapPreludePaths: array<string> = []
+
+/** The path of the prelude module `module`, as module identities spell it (made once). */
+fun bootstrapPreludePath(module: string): string {
+    if (bootstrapPreludePaths.size == 0) {
+        for (each in BOOTSTRAP_PRELUDE_MODULES) {
+            bootstrapPreludePaths.append(bootstrapNormalizeModulePath(Path(bootstrapStandardLibraryRoot()).child("$each/entry.ab").text))
+        }
+    }
+    var at = 0
+    while (BOOTSTRAP_PRELUDE_MODULES[at] != module) at = at + 1
+    bootstrapPreludePaths[at]
+}
+
+/** The prelude modules (as `abla/text`) among the modules of `snapshots`, by the end of each path: no path is made to ask (a program that calls none of the
+ *  names pays for nothing but this). */
+fun bootstrapPreludeLoaded(snapshots: array<BootstrapModuleSnapshot>): array<string> {
+    val loaded: array<string> = []
+    for (snapshot in snapshots) {
+        if (!snapshot.path.endsWith("/entry.ab")) continue
+        var which = 0
+        while (which < BOOTSTRAP_PRELUDE_SUFFIXES.size) {
+            if (snapshot.path.endsWith(BOOTSTRAP_PRELUDE_SUFFIXES[which])) {
+                val module = BOOTSTRAP_PRELUDE_MODULES[which]
+                var known = false
+                for (other in loaded) if (other == module) known = true
+                if (!known) loaded.append(module)
+            }
+            which = which + 1
+        }
+    }
+    loaded
+}
+
+/** The prelude's names and the modules that declare them: `name module[,module]`, sorted by name (the order
+ *  tools/prelude-index.sh prints). */
+fun bootstrapPreludeRows(): array<string> = [
+    "all abla/array",
+    "any abla/array",
+    "appendAll abla/array",
+    "codePointAt abla/text",
+    "codePointCount abla/text",
+    "codePointSlice abla/text",
+    "contains abla/array,abla/text",
+    "countLeadingZeros abla/integer",
+    "endsWith abla/text",
+    "entries abla/map",
+    "getOrDefault abla/map",
+    "indexOf abla/text",
+    "isValidUtf8 abla/text",
+    "join abla/text",
+    "lastIndexOf abla/text",
+    "lowercase abla/text",
+    "mapped abla/array",
+    "padEnd abla/text",
+    "padStart abla/text",
+    "parseInt abla/integer",
+    "removeAt abla/array",
+    "removeLast abla/array",
+    "repeat abla/text",
+    "replace abla/text",
+    "sorted abla/array,abla/text",
+    "sortedBy abla/array",
+    "split abla/text",
+    "splitWhitespace abla/text",
+    "startsWith abla/text",
+    "trim abla/text",
+    "trimEnd abla/text",
+    "trimStart abla/text",
+    "uppercase abla/text"
+]
+
+/** The prelude's names that a module of the standard library outside the table declares too (a class's method or an extension function of the same name), and
+ *  those modules: `name module[,module]`. A call of such a name may be that module's, so the prelude does not search for it where one of them is loaded.
+ *  tools/test-prelude-index.sh checks it against the library (`tools/prelude-index.sh --elsewhere`). */
+fun bootstrapPreludeElsewhereRows(): array<string> = [
+    "all abla/simd",
+    "any abla/simd",
+    "entries abla/sys/linux/fs",
+    "indexOf abla/http/h2,abla/http/h2/server",
+    "replace abla/regex,abla/sys/linux/fs,abla/yaml"
+]
+
+// What a scan needs, made at the first ask: the names, the words searched for (`.name`, `fun name`), the modules of each (`abla/array,abla/text`) and an index by name.
+var bootstrapPreludeReady: bool = false
+var bootstrapPreludeNames: array<string> = []
+var bootstrapPreludeModules: array<string> = []
+var bootstrapPreludeModuleLists: array<array<string>> = []
+var bootstrapPreludeNeedles: array<string> = []
+var bootstrapPreludeFunNeedles: array<string> = []
+var bootstrapPreludeIndex: Map<string, int> = Map()
+var bootstrapPreludeElsewhereSuffixes: array<array<string>> = []
+
+/** The row of `name` (as the table spells it), or null. */
+fun bootstrapPreludeIndexed(name: string): int? {
+    bootstrapPreludeStart()
+    if (bootstrapPreludeIndex.size == 0) {
+        var row = 0
+        while (row < bootstrapPreludeNames.size) {
+            bootstrapPreludeIndex.set(bootstrapPreludeNames[row], row)
+            row = row + 1
+        }
+    }
+    bootstrapPreludeIndex.get(name)
+}
+
+fun bootstrapPreludeStart(): void {
+    if (bootstrapPreludeReady) return
+    bootstrapPreludeReady = true
+    for (row in bootstrapPreludeRows()) {
+        val space = row.indexOf(" ")
+        val name = row.slice(0, space)
+        bootstrapPreludeNames.append(name)
+        bootstrapPreludeModules.append(row.slice(space + 1, row.size))
+        bootstrapPreludeModuleLists.append(bootstrapPreludeModules[bootstrapPreludeModules.size - 1].split(","))
+        bootstrapPreludeNeedles.append(".$name")
+        bootstrapPreludeFunNeedles.append("fun $name")
+    }
+    // For each name, the ends of the paths of the other modules that declare it (none for most).
+    for (name in bootstrapPreludeNames) bootstrapPreludeElsewhereSuffixes.append([])
+    for (line in bootstrapPreludeElsewhereRows()) {
+        val space = line.indexOf(" ")
+        var row = 0
+        while (bootstrapPreludeNames[row] != line.slice(0, space)) row = row + 1
+        for (module in line.slice(space + 1, line.size).split(",")) bootstrapPreludeElsewhereSuffixes[row].append("/$module/entry.ab")
+    }
+    return
+}
+
+/** Whether `byte` can be part of a name. */
+fun bootstrapPreludeWordByte(byte: int): bool =
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || byte == 95 || (byte >= 97 && byte <= 122)
+
+/** The member calls of a module of the program, for the rows `wanted` marks: `calls[row]` is set where `.name(`, `.name {` or `.name<` is written (past line comments, by
+ *  text, before types are known; a string may spell a call too, and the module is then loaded for nothing), and `declares[row]` where `.name(` is on a line with `fun`
+ *  (an extension function of the name). One search of the library's text search for each name wanted. */
+fun bootstrapPreludeScan(source: string, wanted: array<bool>, var calls: array<bool>, var declares: array<bool>): void {
+    val size = source.size
+    var row = 0
+    while (row < bootstrapPreludeNames.size) {
+        if (wanted[row] && !declares[row]) {
+            val needle = bootstrapPreludeNeedles[row]
+            var at = source.indexOf(needle)
+            while (at >= 0) {
+                val end = at + needle.size
+                if (end >= size || !bootstrapPreludeWordByte(source[end])) {
+                    var after = end
+                    while (after < size && (source[after] == 32 || source[after] == 9)) after = after + 1
+                    if (after < size && (source[after] == 40 || source[after] == 123 || source[after] == 60)) {
+                        var back = at
+                        var commented = false
+                        while (back > 0 && source[back - 1] != 10) {
+                            if (source[back - 1] == 47 && back >= 2 && source[back - 2] == 47) commented = true
+                            back = back - 1
+                        }
+                        if (!commented) {
+                            if (source.slice(back, at).contains("fun ")) declares[row] = true
+                            else calls[row] = true
+                        }
+                    }
+                }
+                at = source.indexOf(needle, end)
+            }
+        }
+        row = row + 1
+    }
+    return
+}
+
+/** Whether `source` declares a function of the name of row `row` (`fun name(` or `fun name<`, a class's method). Asked only for a name that is called. */
+fun bootstrapPreludeDeclaresMethod(source: string, row: int): bool {
+    val method = bootstrapPreludeFunNeedles[row]
+    var at = source.indexOf(method)
+    while (at >= 0) {
+        val end = at + method.size
+        if (end < source.size && (source[end] == 40 || source[end] == 60)) return true
+        at = source.indexOf(method, end)
+    }
+    false
+}
+
+/** Whether a module of the standard library outside the table, one of those that declare the name of row `row` too, is among `snapshots`. */
+fun bootstrapPreludeDeclaredElsewhere(row: int, snapshots: array<BootstrapModuleSnapshot>): bool {
+    val suffixes = bootstrapPreludeElsewhereSuffixes[row]
+    for (suffix in suffixes) {
+        for (snapshot in snapshots) if (snapshot.path.endsWith(suffix)) return true
+    }
+    false
+}
+
+/** Whether `name` is one of the prelude's. */
+fun bootstrapPreludeName(written: string): bool {
+    bootstrapPreludeIndexed(bootstrapStrictShownName(written)) != null
+}
+
+/** The prelude name of a declaration: the row of an extension function `declaration` of a standard-library prelude module on a
+ *  built-in receiver, or -1 for any other declaration. */
+fun bootstrapPreludeDeclarationRow(declaration: BootstrapDeclaration): int {
+    if (declaration.extensionOwner == "" || declaration.kind != "fun") return -1
+    bootstrapPreludeStart()
+    // (A generic function's instance is named `name__abla_generic_...`.)
+    val found = bootstrapPreludeIndexed(bootstrapStrictShownName(declaration.name))
+    if (found == null) return -1
+    val file = bootstrapGenericSourceFile(declaration.sourceIdentity)
+    for (module in bootstrapPreludeModuleLists[found]) {
+        if (file.endsWith("/$module/entry.ab")) return found
+    }
+    -1
+}
+
+/** Whether `own`, a declaration of a program's module, takes the place of `prelude` (a prelude extension function): the same receiver and
+ *  the same parameter types. An extension of another signature is an overload of it, and both stay. */
+fun bootstrapPreludeShadows(own: BootstrapDeclaration, prelude: BootstrapDeclaration): bool =
+    own.kind == "fun" && own.name == prelude.name && bootstrapNormalizeType(own.extensionOwner) == bootstrapNormalizeType(prelude.extensionOwner) &&
+        !bootstrapDeclarationsOverload(own, prelude)
