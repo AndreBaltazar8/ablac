@@ -447,6 +447,9 @@ fun main {
   expected function type names the result: `take({ x -> 0 })` against
   `(int) -> u32` is a `(int) -> u32`; a body that is an int value
   (`{ x -> x }`) is still a function of another type, refused.
+- An integer literal beside an integer narrower than `int` (or a `u64`) takes its type in `+ - * / % & | ^` and in an array literal: `b + 1` for a `u8` is a `u8`
+  and wraps at 8 bits like `b + b` (`250 + 10` is 4), `[b, 1]` is an `array<u8>`, and a `u64` is wanted by `take(5)` and `val x: u64 = 5`. It must fit, as an argument must
+  (`b + 300` is `integer.narrowing`); only a literal adopts a type, so `b + n` with an `int` variable `n` is still `arithmetic.type`: write `int(b) + n`.
 
 ### Floating point
 

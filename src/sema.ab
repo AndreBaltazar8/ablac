@@ -2413,7 +2413,7 @@ fun bootstrapTypesCompatible(expected: string, actual: string): bool {
     }
     if ((expected == "i8" || expected == "u8" || expected == "char" ||
          expected == "i16" || expected == "u16" ||
-         expected == "i32" || expected == "u32") && actual == "i64") {
+         expected == "i32" || expected == "u32" || expected == "u64") && actual == "i64") {
         compatible = true
     }
     if (bootstrapIsArrayType(expected) && bootstrapIsArrayType(actual)) {
@@ -2459,9 +2459,19 @@ fun bootstrapImplicitIntegerNarrowing(
         minimum = -2147483648
         maximum = 2147483647
     } else if (expected == "u32") maximum = 4294967295
+    else if (expected == "u64") maximum = 9223372036854775807
     else return false
     !bootstrapIntegerLiteralFits(argument, minimum, maximum)
 }
+
+/** An integer type whose operand takes an integer literal for its own type (`b + 1`, `[b, 1]`): narrower than `int`, or `u64`. */
+fun bootstrapIsLiteralAdoptingType(type: string): bool =
+    type == "i8" || type == "u8" || type == "i16" || type == "u16" || type == "i32" || type == "u32" || type == "u64"
+
+/** An integer literal, written plainly or negated (`1`, `-1`): what an operand takes the type of the other operand from. */
+fun bootstrapIsIntegerLiteralOperand(expression: BootstrapExpression): bool =
+    expression.kind == "integer" ||
+        (expression.kind == "unary-" && expression.children.size == 1 && expression.children[0].kind == "integer")
 
 /** An integer type narrower than int, which an int argument cannot reach without a conversion. */
 fun bootstrapIsNarrowIntegerType(type: string): bool =
@@ -2494,7 +2504,7 @@ fun bootstrapIntegerLiteralFits(
     val negative = literal.kind == "unary-" && literal.children.size == 1
     if (negative) literal = literal.children[0]
     if (literal.kind != "integer" || literal.text.size == 0 ||
-        literal.text[0] == 45 || literal.text.size > 10) return false
+        literal.text[0] == 45 || literal.text.size > 18) return false
     var value = 0
     for (byte in literal.text) value = value * 10 + byte - 48
     if (negative) value = 0 - value
@@ -17835,6 +17845,14 @@ class BootstrapAnalyzer(
                 rawLeft = this.inferF32Operand(leftExpression)
             }
         }
+        if (expression.kind == "+" || expression.kind == "-" || expression.kind == "*" || expression.kind == "/" ||
+            expression.kind == "%" || expression.kind == "&" || expression.kind == "|" || expression.kind == "^") {
+            if (this.integerLiteralOperand(rawLeft, rawRight, rightExpression)) {
+                rawRight = this.inferIntegerOperand(rightExpression, this.scalarValueType(bootstrapBorrowElementType(rawLeft)))
+            } else if (this.integerLiteralOperand(rawRight, rawLeft, leftExpression)) {
+                rawLeft = this.inferIntegerOperand(leftExpression, this.scalarValueType(bootstrapBorrowElementType(rawRight)))
+            }
+        }
         if (this.overloads.keys.size > 0) {
             val operated = this.inferOperatorCall(expression, [rawLeft, rawRight])
             if (operated != "") return operated
@@ -17916,6 +17934,27 @@ class BootstrapAnalyzer(
     fun f32LiteralOperand(other: string, type: string, literal: BootstrapExpression): bool =
         type == "f64" && this.scalarValueType(bootstrapBorrowElementType(other)) == "f32" &&
             bootstrapIsFloatLiteralExpression(literal)
+
+    /** Whether one operand is an integer of a width narrower than `int` (or a `u64`) and the other (`literal`, typed `type`) an integer
+     *  literal, which takes that type: `b + 1` for a `u8` is a `u8`, wrapping at its width. */
+    fun integerLiteralOperand(other: string, type: string, literal: BootstrapExpression): bool {
+        if (type != "i64" || !bootstrapIsIntegerLiteralOperand(literal)) return false
+        val scalar = this.scalarValueType(bootstrapBorrowElementType(other))
+        bootstrapIsLiteralAdoptingType(scalar)
+    }
+
+    /** `literal` as an integer of type `target` (it must fit: `integer.narrowing`, as for an argument), written in as such at lowering. */
+    fun inferIntegerOperand(literal: BootstrapExpression, target: string): string {
+        if (bootstrapImplicitIntegerNarrowing(target, "i64", literal)) {
+            this.inferBegin = literal.begin
+            this.inferSource = this.currentSourceIdentity
+            this.fail("integer.narrowing:operand@${literal.begin}:$target:i64")
+            return target
+        }
+        this.contextualLiterals.add(this.currentSourceIdentity, literal.begin, literal.end, target)
+        this.infer(literal)
+        target
+    }
 
     fun infer(expression: BootstrapExpression): string {
         val kind = expression.kind
@@ -19484,6 +19523,16 @@ fun bootstrapInferRegion(
     result
 }
 
+/** Whether the first `count` elements of the array literal `expression` all are integer literals. */
+fun bootstrapIntegerLiterals(expression: BootstrapExpression, count: int): bool {
+    var index = 0
+    while (index < count) {
+        if (!bootstrapIsIntegerLiteralOperand(expression.children[index])) return false
+        index = index + 1
+    }
+    count > 0
+}
+
 @noinline
 fun bootstrapInferArray(
     var analyzer: BootstrapAnalyzer,
@@ -19526,6 +19575,18 @@ fun bootstrapInferArray(
                 analyzer.fail("integer.narrowing:array@${expression.children[element].begin}:$elementType:$found")
             }
         } else if (elementType == "unknown") {
+            elementType = found
+        } else if (elementType != found && found == "i64" && bootstrapIsLiteralAdoptingType(elementType) &&
+            bootstrapIsIntegerLiteralOperand(expression.children[element])) {
+            // `[b, 1]` for a `u8` b: the literal is a `u8` (it must fit).
+            analyzer.inferIntegerOperand(expression.children[element], elementType)
+        } else if (elementType == "i64" && bootstrapIsLiteralAdoptingType(found) && bootstrapIntegerLiterals(expression, element)) {
+            // `[1, b]`: the literals before it are of its type.
+            var earlier = 0
+            while (earlier < element) {
+                analyzer.inferIntegerOperand(expression.children[earlier], found)
+                earlier = earlier + 1
+            }
             elementType = found
         } else if (elementType != found) {
             val joined = bootstrapJoinTypesWith(
