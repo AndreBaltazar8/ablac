@@ -505,7 +505,9 @@ build got worse, and refuses a build that stops in the front end.
 Unused locals, parameters and declarations are separate opt-in checks:
 `--warn-unused-locals` (`W_UNUSED_LOCAL`), `--warn-unused-parameters`
 (`W_UNUSED_PARAMETER`) and `--warn-unused-declarations`
-(`W_UNUSED_DECLARATION`). They bypass the build cache to inspect the current
+(`W_UNUSED_DECLARATION`); `--warn-redundant-conversions` (`W_REDUNDANT_CONVERSION`)
+names a conversion that does nothing (`int(x)` of an `int`, or the widening of a
+narrower integer to `int` where an `int` is taken as it is). They bypass the build cache to inspect the current
 front end. Names starting with `_` are intentionally unused. Declaration
 warnings also cover members and fields; they are not a general proof that all
 unreachable code has been found. Editor clients request these checks through

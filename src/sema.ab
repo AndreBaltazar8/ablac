@@ -12935,6 +12935,44 @@ class BootstrapAnalyzer(
         return
     }
 
+    /** Whether exactly one function is declared with `name` (no overload to choose by the argument's type). */
+    fun functionNamedOnce(name: string): bool {
+        var found = 0
+        for (declaration in this.declarations) {
+            if (declaration.name == name && declaration.extensionOwner == "" &&
+                (declaration.kind == "fun" || declaration.kind == "compile.fun")) found = found + 1
+        }
+        found == 1
+    }
+
+    /** W_REDUNDANT_CONVERSION: `conversion` is `T(x)` of an `x` of type `from`, a number: the same type converts nothing (a nominal type
+     *  and what it wraps are not the same: that one wraps). Its operand type is kept for the context that takes the value (noteWidened). */
+    fun noteConversion(conversion: BootstrapExpression, from: string): void {
+        if (!bootstrapRedundantConversionsRequested || this.currentGeneratedNamespace != "" || conversion.children.size != 1) return
+        val operand = bootstrapNormalizeType(from)
+        val target = bootstrapNormalizeType(conversion.text)
+        bootstrapConversionFrom.set("${this.currentSourceIdentity}:${conversion.begin}:${conversion.end}", operand)
+        if (operand == target && bootstrapIsNumericScalarType(target)) {
+            bootstrapRedundantConversionFound.append(BootstrapRedundantConversion(
+                this.currentSourceIdentity, conversion.begin, conversion.end,
+                "`${conversion.text}(...)` of ${bootstrapShownType(operand)} converts nothing: write the value"))
+        }
+        return
+    }
+
+    /** W_REDUNDANT_CONVERSION: `argument`, given where `expected` is the type of the place (an argument, an initializer), is `int(x)` of a
+     *  narrower integer `x`, which an `int` place takes without the conversion. */
+    fun noteWidened(argument: BootstrapExpression, expected: string): void {
+        if (!bootstrapRedundantConversionsRequested || this.currentGeneratedNamespace != "" || argument.kind != "call" ||
+            argument.children.size != 1 || bootstrapNormalizeType(expected) != "i64" || bootstrapNormalizeType(argument.text) != "i64") return
+        val from = bootstrapConversionFrom.get("${this.currentSourceIdentity}:${argument.begin}:${argument.end}")
+        if (from == null || from == "i64" || !bootstrapIsIntegerScalarType(from)) return
+        bootstrapRedundantConversionFound.append(BootstrapRedundantConversion(
+            this.currentSourceIdentity, argument.begin, argument.end,
+            "`${argument.text}(...)` widens ${bootstrapShownType(from)} to `int`, which this place takes as it is: write the value"))
+        return
+    }
+
     /** W_UNUSED_PARAMETER: parameter `index` of `declaration` (a method when `isMethod`), unless its name starts with `_`, the
      *  code is generated, or the signature is fixed from outside: `main`, an external or exported function, a method of a type that
      *  conforms to an interface (or is one) or is marked override. */
@@ -20465,6 +20503,11 @@ fun bootstrapInferCall(
                     "function.${expression.text}"
                 )
             }
+            // (An overloaded function takes the conversion to choose: `f(int(b))` is not `f(b)`; overload.ab names each of the set `f__<types>`.)
+            if (bootstrapRedundantConversionsRequested && !localCallable && analyzer.functionNamedOnce(expression.text) &&
+                !expression.text.contains("__")) {
+                analyzer.noteWidened(expression.children[argument], expected)
+            }
             argumentKinds.append(parameterKind)
             argumentTypes.append(expected)
             resolvedParameterKinds.append(parameterKind)
@@ -20503,6 +20546,7 @@ fun bootstrapInferCall(
             } else if (!analyzer.typesOrUpcast(expected, actual)) {
                 analyzer.fail("constructor.argument:${expression.text}")
             }
+            if (bootstrapRedundantConversionsRequested) analyzer.noteWidened(expression.children[parameter], expected)
             if (parameter < declaration.parameterKinds.size &&
                 (declaration.parameterKinds[parameter] == "val" ||
                  declaration.parameterKinds[parameter] == "var" ||
@@ -20556,6 +20600,9 @@ fun bootstrapInferCall(
                 underlying, analyzer.scalarValueType(resolvedArgumentTypes[0])
             )) {
             analyzer.fail("type.constructor-argument:${expression.text}")
+        }
+        if (bootstrapRedundantConversionsRequested && expression.children.size == 1) {
+            analyzer.noteConversion(expression, resolvedArgumentTypes[0])
         }
         result = if (primitiveType == "") expression.text
             else primitiveType
@@ -22575,7 +22622,7 @@ fun bootstrapInferLocal(
                 } else if (hasInitializer && bootstrapImplicitIntegerNarrowing(
                     type, analyzer.scalarValueType(initializerType), expression.children[0])) {
                     analyzer.fail("integer.narrowing:${expression.text}@${expression.children[0].begin}:$type:$initializerType")
-                }
+                } else if (hasInitializer && bootstrapRedundantConversionsRequested) analyzer.noteWidened(expression.children[0], type)
                 bootstrapSemanticUnit()
             }
             type = type

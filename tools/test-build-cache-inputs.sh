@@ -103,6 +103,17 @@ fun answer(ignored: int): int {
 }
 fun main: int = answer(0)
 ABLA
+cat > "$out/redundant.ab" <<'ABLA'
+fun main: int {
+    val n: u8 = 41
+    int(n) + 1
+}
+fun twice(x: int): int = x * 2
+fun other: int {
+    val b: u8 = 3
+    twice(int(b)) + int(twice(1))
+}
+ABLA
 cp tests/cases/regex-construction/main.ab "$out/regex-construction.ab"
 cp tests/cases/json-construction/main.ab "$out/json-construction.ab"
 
@@ -161,6 +172,8 @@ test_case() {
             after_flags+=(--warn-unused-declarations); diagnostic=W_UNUSED_DECLARATION ;;
         warning-json) input="$out/json-construction.ab"; after_flags+=(--warn-json-construction)
             diagnostic=W_JSON_CONSTRUCTION ;;
+        warning-redundant) input="$out/redundant.ab"; after_flags+=(--warn-redundant-conversions)
+            diagnostic=W_REDUNDANT_CONVERSION ;;
         warning-regex) input="$out/regex-construction.ab"; after_flags+=(--warn-regex-construction)
             diagnostic=W_REGEX_CONSTRUCTION ;;
         visibility) sidecar=.visibility.json; after_flags+=(--visibility-report "$output$sidecar") ;;
