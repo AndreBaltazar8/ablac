@@ -2661,6 +2661,18 @@ async function quickFixes() {
         (fixes) => fixes.find((f) => f.title === 'Read the arguments with processArgument'), 'main parameters');
     assert.match(main.fixed, /import "abla\/process\/arguments"/);
     assert.match(main.fixed, /fun main: int = if \(processArgumentCount\(\) > 0\) processArgument\(0\)\.size else 0/);
+    // A `when` without an arm for each variant or class: one fix adds them after the last, before its `}`, and the result builds.
+    const arms = await fixedBuilds('enum Button { Sm, Md = 5, Lg }\nfun size(b: Button): int = when (b) {\n    Button.Sm -> 1\n    Button.Md -> 2\n}\nfun main: int = size(Button.Sm)\n',
+        (fixes) => fixes.find((f) => f.title === 'Add the missing arms'), 'enum arms');
+    assert.match(arms.fixed, /    Button\.Lg -> panic\("not handled yet"\)\n\}/);
+    assert.match(arms.fixed, /import "abla\/process"/);
+    const sealed = await fixedBuilds('sealed interface Shape<T>\nclass Circle<T>(val r: T) : Shape<T>\nclass Square<T>(val s: T) : Shape<T>\nfun area(s: Shape<int>): int {\n    return when (s) {\n        is Circle<int> -> s.r\n    }\n}\nfun main: int {\n    val other = Square<int>(1)\n    return area(Circle<int>(2))\n}\n',
+        (fixes) => fixes.find((f) => f.title === 'Add the missing arms'), 'sealed arms');
+    assert.match(sealed.fixed, /        is Square<int> -> panic\("not handled yet"\)\n    \}/);
+    // A `when` of one line gets its arms on lines of their own.
+    const oneLine = await fixedBuilds('enum Button { Sm, Md }\nfun size(b: Button): int = when (b) { Button.Sm -> 1 }\nfun main: int = size(Button.Sm)\n',
+        (fixes) => fixes.find((f) => f.title === 'Add the missing arms'), 'one line');
+    assert.match(oneLine.fixed, /Button\.Md -> panic/);
     // A parameter used another way (iterated) gets no fix.
     const iterated = await analyze('fun main(args: array<string>): int {\n    var n = 0\n    for (a in args) n += a.size\n    n\n}\n');
     assert.ok(!iterated.diagnostics.some((d) => (d.fixes ?? []).some((f) => f.title === 'Read the arguments with processArgument')));

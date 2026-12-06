@@ -89,8 +89,20 @@ fun bootstrapFrontendFindName(text: string, name: string, from: int): int {
 }
 
 /** The fix one help line states: "did you mean `X`?" renames the diagnostic's name, "add `import \"M\"`" adds the import. */
-fun bootstrapFrontendHelpFix(line: string, begin: int, _end: int, text: string): array<BootstrapFrontendFix> {
+fun bootstrapFrontendHelpFix(line: string, begin: int, end: int, text: string, message: string = ""): array<BootstrapFrontendFix> {
     val fixes: array<BootstrapFrontendFix> = []
+    // "no arm for Lg, Sm: add them, or an `else`" (an enum's variants) and "no arm for `is Err<int>`: ..." (a sealed interface's classes) of a
+    // `when.non-exhaustive`: the arms are added after the last one, each ending in `panic` until the program says what to do.
+    val missingMark = "no arm for "
+    val missingEnd = ": add them, or an `else`"
+    val subjectMark = "when.non-exhaustive:"
+    val subjectAt = message.indexOf(subjectMark)
+    val helpBody = if (line.startsWith("help: ")) line.slice(6, line.size) else line
+    if (subjectAt >= 0 && helpBody.startsWith(missingMark) && helpBody.endsWith(missingEnd)) {
+        for (fix in bootstrapFrontendMissingArmsFix(helpBody.slice(missingMark.size, helpBody.size - missingEnd.size),
+            message.slice(subjectAt + subjectMark.size, message.size), end, text)) fixes.append(fix)
+        return fixes
+    }
     val near = "; did you mean `"
     val at = line.indexOf(near)
     if (at >= 0 && line.endsWith("`?")) {
@@ -145,6 +157,57 @@ fun bootstrapFrontendHelpFix(line: string, begin: int, _end: int, text: string):
         val module = line.slice(importAt + add.size, line.size - 2)
         for (fix in bootstrapFrontendImportFix(text, module)) fixes.append(fix)
     }
+    fixes
+}
+
+/** The arms a `when` lacks, written after its last arm (which ends at `lastEnd`) and before its `}`: `names` is the help line's list. */
+fun bootstrapFrontendMissingArmsFix(names: string, subject: string, lastEnd: int, text: string): array<BootstrapFrontendFix> {
+    val fixes: array<BootstrapFrontendFix> = []
+    // The error stands in the last arm: the first `}` there is nothing opened since closes the `when`.
+    var close = lastEnd
+    var depth = 0
+    while (close < text.size && !(text[close] == 125 && depth == 0)) {
+        val byte = text[close]
+        if (byte == 34) {
+            close = close + 1
+            while (close < text.size && text[close] != 34 && text[close] != 10) close = close + (if (text[close] == 92) 2 else 1)
+        } else if (byte == 47 && close + 1 < text.size && text[close + 1] == 47) {
+            while (close < text.size && text[close] != 10) close = close + 1
+            continue
+        } else if (byte == 123 || byte == 40 || byte == 91) depth = depth + 1
+        else if (byte == 125 || byte == 41 || byte == 93) depth = depth - 1
+        close = close + 1
+    }
+    if (close >= text.size || lastEnd <= 0) return fixes
+    val enumName = if (subject.endsWith("?")) subject.slice(0, subject.size - 1) else subject
+    var plain = true
+    for (index in 0 until enumName.size) {
+        val byte = int(enumName[index])
+        if (!bootstrapFrontendIdentifierByte(byte)) plain = false
+    }
+    val arms: array<string> = []
+    for (part in names.split(", ")) {
+        if (part.startsWith("`is ") && part.endsWith("`")) arms.append(part.slice(1, part.size - 1))
+        else if (plain && part != "" && part.indexOf("`") < 0 && part.indexOf(" ") < 0) arms.append("$enumName.$part")
+    }
+    if (arms.size == 0) return fixes
+    // The last arm's own indentation, for the new ones.
+    var lineBegin = lastEnd
+    while (lineBegin > 0 && text[lineBegin - 1] != 10) lineBegin = lineBegin - 1
+    var indentEnd = lineBegin
+    while (indentEnd < text.size && (text[indentEnd] == 32 || text[indentEnd] == 9)) indentEnd = indentEnd + 1
+    val indent = text.slice(lineBegin, indentEnd)
+    // The `}` alone on its line: the arms go on lines before it; else they start a line of their own.
+    var braceLine = close
+    while (braceLine > 0 && (text[braceLine - 1] == 32 || text[braceLine - 1] == 9)) braceLine = braceLine - 1
+    val alone = braceLine == 0 || text[braceLine - 1] == 10
+    var written = ""
+    for (arm in arms) written = "$written$indent$arm -> panic(\"not handled yet\")\n"
+    val at = if (alone) braceLine else close
+    val inserted = if (alone) written else "\n$written"
+    val fix = BootstrapFrontendFix("Add the missing arms", "replace", at, at, inserted)
+    for (extra in bootstrapFrontendImportFix(text, "abla/process")) fix.more.append(extra)
+    fixes.append(fix)
     fixes
 }
 
@@ -366,7 +429,7 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
             // The help lines after an error's location are its own (every occurrence keeps them: the editor shows one
             // error at a time; the command line prints a repeated one once).
             values[helpTarget].help.append(line.slice(6, line.size))
-            for (fix in bootstrapFrontendHelpFix(line, values[helpTarget].begin, values[helpTarget].end, text)) values[helpTarget].fixes.append(fix)
+            for (fix in bootstrapFrontendHelpFix(line, values[helpTarget].begin, values[helpTarget].end, text, values[helpTarget].message)) values[helpTarget].fixes.append(fix)
         }
         note = ""
         lineBegin = lineEnd + 1
