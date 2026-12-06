@@ -15,7 +15,7 @@ for doc in docs/tour/*.md; do
     : > "$blocks/index"
     awk -v out="$blocks" '
         !inside && /^```/ {
-            inside=1; info=substr($0,4); abla=(info ~ /^abla /); n++
+            inside=1; info=substr($0,4); abla=(info ~ /^abla / && info !~ /(^| )fragment( |$)/); n++
             if (abla) {
                 source=""; split(info, words, " ")
                 for (i in words) if (words[i] ~ /^source=/) source=substr(words[i],8)
