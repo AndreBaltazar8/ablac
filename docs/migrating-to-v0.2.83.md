@@ -104,3 +104,24 @@ class Session(val user: Usr)   // type.unknown:Usr
 
 **Fix:** write the name as declared, or import its module. Nothing changes for a program whose signatures name only types it declares or imports. The check
 does not read a `compile fun`'s types, a generic's template, or generated code.
+
+The check also names an unknown type argument of a known generic (`Box<Nope>`) and an unknown extension receiver (`fun Nope.size(): int`).
+
+## 5. A `when` over a sealed generic interface names every class
+
+A `when` over a `sealed interface` with a type parameter (`Result<T>` with `Ok<T>` and `Err<T>`) must have an arm for each class that conforms to it, applied
+to the subject's type arguments. It used to ask only for the classes the program happened to make, so `when (r) { is Ok<int> -> ... }` built as long
+as the program made no `Err<int>`, and became an error in an unrelated later edit that made one. It is `when.non-exhaustive` now, whether or not one is made,
+and the help names the missing arm (`no arm for `is Err<int>``):
+
+```
+sealed interface Result<T>
+class Ok<T>(val value: T): Result<T>
+class Err<T>(val message: string): Result<T>
+
+fun value(r: Result<int>): int = when (r) {
+    is Ok<int> -> r.value        // when.non-exhaustive: no arm for `is Err<int>`
+}
+```
+
+**Fix:** add the arm (`is Err<int> -> ...`) or an `else` arm. A program whose `when` over such an interface already named every class is unchanged.
