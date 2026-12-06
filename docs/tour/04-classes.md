@@ -42,7 +42,7 @@ an `is` arm for each class, and `null ->` for a nullable value, needs no
 `else`. In an arm with one `is`, the value has that class's type
 (`shape.side`). An arm can name several classes (`is Rectangle, is Dot`); there
 the value keeps the interface's type, not null, so the arm calls what `Shape`
-declares. Shared arms like this need a current source build. See
+declares. See
 [interfaces](../language.md#interfaces).
 
 [Runnable source](../../tests/cases/tour/04-sealed.ab):
@@ -79,6 +79,38 @@ fun main {
 // square of side 3
 // area 10
 // no shape
+```
+
+## Enums
+
+An `enum` names a fixed set of values. A `when` with an arm for every variant needs no
+`else`, as for a sealed interface; `"$size"` is the variant's name and `Size.fromValue(n)` the
+variant numbered `n` (counting from 0), or `null`. An enum carries no data: for variants
+with fields, use a sealed interface and a class for each. See
+[enums](../language.md#enums).
+
+[Runnable source](../../tests/cases/tour/04-enums.ab):
+
+```abla run source=../../tests/cases/tour/04-enums.ab
+import "abla/io"
+
+enum Size { Small, Medium, Large }
+
+fun Size.price(): int = when (this) {
+    Size.Small -> 2
+    Size.Medium -> 3
+    Size.Large -> 4
+}
+
+fun main {
+    val size = Size.Medium
+    println("$size costs ${size.price()}")
+    val read = Size.fromValue(2)
+    if (read != null) println("size 2 is $read")
+}
+// output:
+// Medium costs 3
+// size 2 is Large
 ```
 
 [Previous](03-functions.md) · [Tour](README.md) · [Next](05-ownership.md)

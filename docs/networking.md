@@ -157,6 +157,29 @@ fun main {
 | `serveHttp(router, port)`, `serveHttpOnce`, `serveHttpOnListener` (and `...With(..., options)`) | serve over TCP, one request per connection, serially, with deadlines (`HttpServeOptions`; persistent connections and many slow peers: `abla/http/event`) |
 | `httpIpv4Client(authority, address, port, maximumResponseBytes, timeoutMilliseconds, deadlineMilliseconds)`, `httpsClient(host, port, maximumResponseBytes, timeoutMilliseconds, deadlineMilliseconds)` (from `abla/http/tls`), `client.send(request)` | send requests. `timeoutMilliseconds` bounds each read and write. The optional `deadlineMilliseconds` bounds the whole exchange. |
 
+A handler is a plain `(HttpRequest) -> HttpResponse` function. A lambda that changes what it captures (appends to a captured
+array, bumps a counter) is a `FnMut` closure, and `router.get` refuses it (`method.argument`). Keep state that requests share in a
+top-level `val`, and let named handlers change what it holds:
+
+```abla build
+import "abla/http"
+
+class Counter(var hits: int)
+
+val counter = Counter(0)
+
+fun hit(request: HttpRequest): HttpResponse {
+    counter.hits += 1
+    httpText("hit ${counter.hits}")
+}
+
+fun main {
+    val router = httpRouter()
+    router.post("/hit", hit)
+    serveHttp(router, 8080)
+}
+```
+
 ### Portable sockets: `abla/net/hosted`
 
 `abla/net` speaks to the Linux kernel directly. `abla/net/hosted` offers the

@@ -14,9 +14,9 @@ If an array can be empty, `first()` and `last()` give `null` instead of an eleme
 ([reading the ends](../stdlib/arrays.md#read-the-ends-when-present)).
 
 Use `for (n in numbers)` to read the values directly. When you also need the
-position, iterate over `0 until numbers.size` and bind `numbers[i]` inside
-the loop. The range stops before `numbers.size`, so the last index is one less
-than the size.
+position, write `for (i, n in numbers)`: `i` counts from 0, so the last index is
+one less than the size. To read every entry of a map, `import "abla/map"` and
+write `for ((key, value) in counts.entries())`.
 
 See [arrays](../language.md#arrays), [maps](../language.md#maps), and
 [array operations](../stdlib/arrays.md).
@@ -35,10 +35,7 @@ fun main {
     counts.set("sum", sum)
     println("${numbers.size} items, sum ${counts.get("sum") ?? 0}")
     println("absent ${counts.get("absent") ?? -1}")
-    for (i in 0 until numbers.size) {
-        val n = numbers[i]
-        println("[$i] $n")
-    }
+    for (i, n in numbers) println("[$i] $n")
 }
 // output:
 // 3 items, sum 10

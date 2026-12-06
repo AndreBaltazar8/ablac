@@ -32,8 +32,27 @@ fun main {
 //   -h, --help      show this help
 ```
 
-In a program, pass the process arguments (`processArgumentCount()` and `processArgument(i)` of `abla/process/arguments`) as the array, and end with
-`if (parsed.helpRequested) { print(cli.help()); return 0 }` and `if (!parsed.ok) { println(parsed.message); println(cli.usage()); return 2 }`.
+In a program, pass the process arguments as the array. `processArgument(0)` is the first argument the user typed, not the program's
+own name (that is `processExecutable()`), so collect them from 0 (`abla/process/arguments`):
+
+```abla build
+import "abla/args"
+import "abla/io"
+import "abla/process/arguments"
+
+fun main: int {
+    val cli = Cli("count", "Counts the lines of a file.")
+    val quiet = cli.flag("-q,--quiet", "print only the number")
+    val files = cli.positionals("<file>", 1, 1)
+    val words: array<string> = []
+    for (i in 0 until processArgumentCount()) words.append(processArgument(i))
+    val parsed = cli.parse(words)
+    if (parsed.helpRequested) { print(cli.help()); return 0 }
+    if (!parsed.ok) { println(parsed.message); println(cli.usage()); return 2 }
+    println(if (quiet.value) files.values[0] else "counting ${files.values[0]}")
+    0
+}
+```
 
 ## Declaring
 
