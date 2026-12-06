@@ -19,6 +19,18 @@ if [[ $status -ne 42 ]]; then
     exit 1
 fi
 
+# A closure that changes a captured array or map is an FnMut: a `var` FnMut parameter takes it.
+"$compiler" build "$project_root/tests/cases/modules/closure-collection-mutation.ab" -o "$output_directory/collection-mutation"
+set +e
+"$project_root/tools/run-limited.sh" "$output_directory/collection-mutation" > "$output_directory/collection-mutation.out"
+status=$?
+set -e
+if [[ $status -ne 42 ]] || [[ $(cat "$output_directory/collection-mutation.out") != "1 2 0 2 5 0 3 3 3 0 4 5" ]]; then
+    echo "callable families: closure-collection-mutation expected 42 and its line, got $status" >&2
+    cat "$output_directory/collection-mutation.out" >&2
+    exit 1
+fi
+
 fixtures=(
     invalid-fnmut-parameter-mode
     invalid-fnonce-parameter-mode
@@ -29,6 +41,13 @@ diagnostics=(
     'ownership.fnonce-parameter-mode:invoke'
     'ownership.move-required:local.copied:callback'
 )
+# A closure that changes a captured array or map, directly, through a field, an element or `this`, is no plain function.
+for method in append take-at truncate clear map-set map-remove map-clear map-take index field generic-field this implicit-field; do
+    fixtures+=("invalid-closure-collection-$method")
+    diagnostics+=(':function:()->void:mut:function:()->void')
+done
+fixtures+=(invalid-closure-collection-stored)
+diagnostics+=('constructor.argument:Box')
 
 index=0
 while [[ $index -lt ${#fixtures[@]} ]]; do

@@ -158,7 +158,7 @@ fun main {
 | `httpIpv4Client(authority, address, port, maximumResponseBytes, timeoutMilliseconds, deadlineMilliseconds)`, `httpsClient(host, port, maximumResponseBytes, timeoutMilliseconds, deadlineMilliseconds)` (from `abla/http/tls`), `client.send(request)` | send requests. `timeoutMilliseconds` bounds each read and write. The optional `deadlineMilliseconds` bounds the whole exchange. |
 
 A handler is a plain `(HttpRequest) -> HttpResponse` function. A lambda that changes what it captures (appends to a captured
-array, bumps a counter) is a `FnMut` closure, and `router.get` refuses it (`method.argument`). Keep state that requests share in a
+array, sets a key of a captured map, bumps a counter) is a `FnMut` closure, and `router.get` refuses it (`method.argument`). Keep state that requests share in a
 top-level `val`, and let named handlers change what it holds:
 
 ```abla build

@@ -111,7 +111,9 @@ fun main {
 ## Transforming each element
 
 `values.mapped { value -> ... }` returns a fresh array. It calls the block once
-per element in input order, and an empty input produces an empty result. Both
+per element in input order, and an empty input produces an empty result. The
+block may change what it captures (append to an array, set a map key): `mapped`,
+`sortedBy`, `any` and `all` take an `FnMut` and don't keep it. Both
 element types must be copyable. Resource elements require a loop that transfers
 ownership explicitly.
 

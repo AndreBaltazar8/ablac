@@ -1121,7 +1121,7 @@ other way round. What a closure does with its captures decides its type:
 | Type | The closure | How to accept one |
 |---|---|---|
 | `Fn(A) -> R` or `(A) -> R` | only reads its captures | an ordinary parameter |
-| `FnMut(A) -> R` | changes a captured variable | a `var` parameter |
+| `FnMut(A) -> R` | changes a captured variable, or an object, array or map it captured | a `var` parameter |
 | `FnOnce(A) -> R` | consumes a captured resource (`move { ... }`) | an `own` parameter |
 | `FnNoEscape(A) -> R` | is guaranteed not to keep its arguments | an ordinary parameter; required for region-owned values |
 
@@ -1162,11 +1162,20 @@ fun main {
 - An `Fn` can be passed where an `FnMut` is expected, not the other way round
   (`ownership.fnmut-parameter-mode`, `ownership.fnonce-parameter-mode`). A
   closure that assigns a captured local or changes an object it captured
-  (a field, an element, a mutating method) is an `FnMut`, so passing it to
+  (a field, an element, a mutating method, or a built-in method that changes
+  a captured array or map: `append`, `takeAt`, `truncate`, `clear`;
+  `set`, `remove`, `clear`, `take`, directly or through a field or an
+  element) is an `FnMut`, so passing it to
   `g: () -> int` is `function.argument:...:mut:function:()->i64`: declare
   the parameter `var g: FnMut() -> int`. A plain function type promises a
   value that can be copied and called from anywhere, which a closure
-  changing its captures can't be.
+  changing its captures can't be. A `var` parameter of an `FnMut` type
+  also takes a plain function (a lambda that changes nothing, a function's
+  name, a function parameter passed on). The standard library's helpers
+  that call a function at once and don't keep it take an `FnMut`:
+  `mapped`, `sortedBy`, `any`, `all`, `kernelRunCpu`, `kernelRunCpuGrid`
+  and `kernelRunCpuShared`, so `xs.mapped { x -> seen.append(x); x * 2 }`
+  builds.
 - An ordinary `{ ... }` closure can't capture a resource
   (`ownership.capture-move-required`). `move { ... }` moves every affine
   variable it uses into the closure when the closure is created. Calling the

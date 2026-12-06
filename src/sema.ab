@@ -1852,6 +1852,14 @@ fun bootstrapRuntimeValueMethod(spec: string, method: string): string {
 fun bootstrapIsMapType(type: string): bool =
     type.size >= 4 && type.slice(0, 4) == "map:"
 
+/** Whether the built-in method `method` of an array or map of type `type` changes it (adds, removes or replaces an element). */
+fun bootstrapCollectionMethodMutates(type: string, method: string): bool {
+    val receiver = bootstrapNormalizeType(type)
+    if (bootstrapIsArrayType(receiver)) method == "append" || method == "takeAt" || method == "truncate" || method == "clear"
+    else if (bootstrapIsMapType(receiver)) method == "set" || method == "remove" || method == "clear" || method == "take"
+    else false
+}
+
 fun bootstrapMapKeyEnd(type: string): int {
     var index = 4
     while (index < type.size && type[index] != 58) index = index + 1
@@ -15811,6 +15819,14 @@ class BootstrapAnalyzer(
                 expected
             )) valid = true
         if (!this.typeIsBorrowTracked(expected)) valid = false
+        // A plain function changes nothing when it is called, so it is lent where an `FnMut` is expected (`xs.mapped(double)`,
+        // a function parameter passed on) without a place of its own to change.
+        if (!valid && bootstrapIsMutableFunctionType(expected) &&
+            (expression.kind == "identifier" || expression.kind == "member")) {
+            val actual = this.infer(expression)
+            if (bootstrapIsFunctionType(actual) && !bootstrapIsMutableFunctionType(actual) &&
+                !bootstrapIsOnceFunctionType(actual)) valid = true
+        }
         if (!valid) this.fail("ownership.mutable-borrow:$context")
     }
 
@@ -16552,6 +16568,12 @@ class BootstrapAnalyzer(
                         } else bootstrapBorrowElementType(this.findType(root)),
                     expression.text
                 )) mutates = true
+            // A built-in method that changes a captured array or map (`seen.append(x)`, `store.counts.set(k, n)`), as a field
+            // write does.
+            if (!mutates && root != "" && !this.captureNameIsBound(bound, root) &&
+                (this.hasVisibleLocal(root) || root == "this" ||
+                 (this.currentOwner != "" && this.fieldType(this.currentOwner, root) != "unknown")) &&
+                bootstrapCollectionMethodMutates(this.lambdaPlaceType(expression.children[0]), expression.text)) mutates = true
         }
         if (expression.kind == "block") {
             val scoped = bootstrapCopyBoundNames(bound)
@@ -16576,6 +16598,32 @@ class BootstrapAnalyzer(
             }
         }
         mutates
+    }
+
+    /** The type of a place a closure names (`seen`, `store.counts`, `rows[0]`, `this.items`) as far as declarations say,
+     *  else "unknown". */
+    fun lambdaPlaceType(place: BootstrapExpression): string {
+        if (place.kind == "identifier") {
+            if (place.text == "this") return this.currentOwner
+            // A field of the method's object named without `this`.
+            if (!this.hasVisibleLocal(place.text) && this.currentOwner != "") {
+                val field = this.fieldType(this.currentOwner, place.text)
+                if (field != "unknown") return bootstrapNormalizeType(field)
+            }
+            return bootstrapNormalizeType(bootstrapBorrowElementType(this.findType(place.text)))
+        }
+        if (place.children.size == 0) return "unknown"
+        val base = this.lambdaPlaceType(place.children[0])
+        if (place.kind == "member" && place.children.size == 1) {
+            // (A generic class's field is read from its declaration: `array<T>` is an array whatever `T` is.)
+            val angle = base.indexOf("<")
+            return bootstrapNormalizeType(this.fieldType(if (angle > 0) base.slice(0, angle) else base, place.text))
+        }
+        if (place.kind == "index") {
+            if (bootstrapIsArrayType(base)) return bootstrapArrayElementType(base)
+            if (bootstrapIsMapType(base)) return bootstrapMapValueType(base)
+        }
+        "unknown"
     }
 
     fun lambdaRequiresMutableCall(
