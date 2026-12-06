@@ -9,7 +9,7 @@ the release. If you are coming from an older release than v0.2.82, read
 | Change | What you may see | Section |
 |---|---|---|
 | A class that holds a resource, given as a plain interface | `interface.affine-into-plain:<interface>:<class>` | [1](#1-a-class-that-holds-a-resource-and-a-plain-interface) |
-| `val (a, b) = value` destructures a class; `abla/tuple` has `Pair` and `Triple`; `abla/map` has `MapEntry` and `Map.entries()` | nothing breaks for a program that does not use them; a program that imports `abla/map` and has its own `entries` extension on a `Map` may call the library's instead | [1](#2-destructuring-pair-triple-and-mapentry) |
+| `val (a, b) = value` destructures a class; `abla/tuple` has `Pair` and `Triple`; `abla/map` has `MapEntry` and `Map.entries()` | nothing breaks for a program that does not use them; a program that imports `abla/map` and has its own `entries` extension on a `Map` may call the library's instead | [2](#2-destructuring-pair-triple-and-mapentry) |
 | `request.parseJson()` without a JSON Content-Type | the error's `message` changed (its `code` did not) | [3](#3-the-message-of-unsupported_media_type) |
 
 ## 1. A class that holds a resource, and a plain interface
