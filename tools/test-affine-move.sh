@@ -143,7 +143,7 @@ for program in \
     fi
 done
 
-for program in managed-borrow-results inferred-borrow-results; do
+for program in managed-borrow-results inferred-borrow-results inferred-borrow-nominal; do
     "$compiler" build "$project_root/tests/cases/modules/$program.ab" \
         -o "$output_directory/$program"
     set +e
@@ -185,6 +185,7 @@ check_rejected invalid-use-after-move 'ownership.use-after-move:source:'
 check_rejected invalid-conditional-move \
     'ownership.use-after-conditional-move:source:'
 check_rejected invalid-double-move 'ownership.use-after-move:source:'
+check_rejected invalid-inferred-borrow-nominal 'ownership.borrow-escape:function.leak'
 for fixture in \
     invalid-managed-alias-active-mutation \
     invalid-stored-reference-active-mutation \

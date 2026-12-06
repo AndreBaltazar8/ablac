@@ -28,7 +28,9 @@ class BootstrapBorrowInference(
     // Each top-level function's (by name) and method's or extension's (by
     // `Owner.name`) contract source so far: "" for none.
     val contracts: Map<string, string>,
-    val declarations: array<BootstrapDeclaration>
+    val declarations: array<BootstrapDeclaration>,
+    // Each nominal type (`type Meters = int`, an enum) by name: its value is its underlying type.
+    val nominals: Map<string, int> = Map()
 )
 
 fun bootstrapBorrowContract(inference: BootstrapBorrowInference, key: string): string {
@@ -59,6 +61,12 @@ fun bootstrapBorrowClassDeclaration(
     if (index == null) null else inference.declarations[index]
 }
 
+/** The type nominal type `type` names (`int` for `type Meters = int` and for an enum), or "" when `type` is no nominal type. */
+fun bootstrapBorrowNominalUnderlying(inference: BootstrapBorrowInference, type: string): string {
+    val index = inference.nominals.get(type)
+    if (index == null) "" else bootstrapNormalizeType(inference.declarations[index].resultType)
+}
+
 // Whether ownership tracks references of `type` (sema's
 // typeNeedsManagedAliasTracking; a nullable result is unwrapped first).
 fun bootstrapBorrowTypeTracked(
@@ -68,6 +76,8 @@ fun bootstrapBorrowTypeTracked(
 ): bool {
     if (depth == 0 && bootstrapIsArrayType(type)) return true
     if (depth >= 32) return false
+    val nominal = bootstrapBorrowNominalUnderlying(inference, type)
+    if (nominal != "") return bootstrapBorrowTypeTracked(inference, nominal, depth + 1)
     val declaration = bootstrapBorrowClassDeclaration(inference, type)
     if (declaration == null) return false
     var field = 0
@@ -98,6 +108,10 @@ fun bootstrapBorrowTypeOrdinary(
             element == "string" ||
             bootstrapBorrowTypeOrdinary(inference, element, depth + 1)
     }
+    // A nominal type (an enum too) is what it names: a field of one is an `int` field.
+    val nominal = bootstrapBorrowNominalUnderlying(inference, type)
+    if (nominal != "") return bootstrapScalarTypeUnderlyingValid(nominal) || nominal == "string" ||
+        bootstrapBorrowTypeOrdinary(inference, nominal, depth + 1)
     val declaration = bootstrapBorrowClassDeclaration(inference, type)
     if (declaration == null || declaration.isResource) return false
     var field = 0
@@ -542,6 +556,7 @@ fun bootstrapInferBorrowContracts(parsed: BootstrapParseResult): BootstrapParseR
     while (index < parsed.declarations.size) {
         val declaration = parsed.declarations[index]
         if (declaration.kind == "class") inference.classes.set(declaration.name, index)
+        if (declaration.kind == "type") inference.nominals.set(declaration.name, index)
         if (declaration.kind == "val" || declaration.kind == "var") {
             inference.globals.set(declaration.name, index)
         }
