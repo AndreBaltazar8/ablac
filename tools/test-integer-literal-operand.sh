@@ -28,5 +28,6 @@ check_rejected() { # $1 = case, then the texts its diagnostics must contain
 check_rejected invalid-range 'integer.narrowing:operand@' ':u8:i64'
 check_rejected invalid-negative 'integer.narrowing:operand@' ':u8:i64'
 check_rejected invalid-variable 'arithmetic.type' ':u8:u16'
+check_rejected invalid-u64-range 'integer'
 check_rejected invalid-u64-variable 'integer.narrowing:take@' ':u64:i64'
 echo "integer-literal-operand: a literal takes its operand's type, natively and under #, as the independent computation says"
