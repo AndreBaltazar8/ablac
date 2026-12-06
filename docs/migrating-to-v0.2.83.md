@@ -8,9 +8,68 @@ the release. If you are coming from an older release than v0.2.82, read
 
 | Change | What you may see | Section |
 |---|---|---|
-| `val (a, b) = value` destructures a class; `abla/tuple` has `Pair` and `Triple`; `abla/map` has `MapEntry` and `Map.entries()` | nothing breaks for a program that does not use them; a program that imports `abla/map` and has its own `entries` extension on a `Map` may call the library's instead | [1](#1-destructuring-pair-triple-and-mapentry) |
+| A class that holds a resource, given as a plain interface | `interface.affine-into-plain:<interface>:<class>` | [1](#1-a-class-that-holds-a-resource-and-a-plain-interface) |
+| `val (a, b) = value` destructures a class; `abla/tuple` has `Pair` and `Triple`; `abla/map` has `MapEntry` and `Map.entries()` | nothing breaks for a program that does not use them; a program that imports `abla/map` and has its own `entries` extension on a `Map` may call the library's instead | [1](#2-destructuring-pair-triple-and-mapentry) |
 
-## 1. Destructuring, Pair, Triple and MapEntry
+## 1. A class that holds a resource, and a plain interface
+
+A class that holds a resource in a field (directly, through another such class, in an array or map of resources, in a nullable field, or through a generic's
+type argument, as `Ok<Ticket>` of `class Ok<T>(val value: T) : Result<T>`) is affine: it has one owner and its `drop` has to run. A plain interface's values copy
+freely, so behind one the resource was never dropped. v0.2.82 built that and leaked the resource without a word. It is now
+`interface.affine-into-plain:<interface>:<class>`, for a conformance written on the class and for one added with `extend`, as a resource class always was
+(`interface.resource-into-plain`).
+
+```abla error
+// error: interface.affine-into-plain:Named:Kept
+resource class Ticket(val number: int) {
+    fun drop(): void {}
+}
+
+interface Named {
+    fun name(): string
+}
+
+class Kept(val ticket: Ticket) : Named {
+    fun name(): string = "kept"
+}
+
+fun main: int = 0
+```
+
+**Fix:** declare the interface and the class `resource`. Every class that conforms to a resource interface is then a resource class, and its values are moved and
+dropped as one ([language.md](language.md#interfaces)).
+
+```abla
+import "abla/io"
+
+resource class Ticket(val number: int) {
+    fun drop(): void {
+        println("drop ${this.number}")
+    }
+}
+
+resource interface Named {
+    fun name(): string
+}
+
+resource class Kept(val ticket: Ticket) : Named {
+    fun name(): string = "kept"
+}
+
+fun main: int {
+    val k = Kept(Ticket(7))
+    println(k.name())
+    0
+}
+// output:
+// kept
+// drop 7
+```
+
+A program that has no such class is unchanged. The classes that hit it are the ones made with a resource that sit behind an interface the program wrote as a plain one
+(a `Result<T>` of `Ok<T>` and `Err<T>` used with a resource `T` is the usual case).
+
+## 2. Destructuring, Pair, Triple and MapEntry
 
 `val (a, b) = value` and `for ((a, b) in values)` read the fields of a class's primary constructor in order
 ([language.md](language.md#destructuring)). A `(` after `val` or `var` was a parse error before, so no existing program changes meaning.
