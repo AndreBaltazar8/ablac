@@ -8850,6 +8850,21 @@ fun bootstrapRegionValueParameters(declaration: BootstrapDeclaration): array<str
     names
 }
 
+/** The parameters of the body being walked that are numbers, text or truth values and are not declared again in it: such a name written as an
+ *  argument is no object that leads to a module value (bootstrapRegionMadeHere). Set before each walk of a body. */
+var bootstrapRegionValueNames: array<string> = []
+
+fun bootstrapRegionSetValueNames(declaration: BootstrapDeclaration): bool {
+    val names: array<string> = []
+    for (name in bootstrapRegionValueParameters(declaration)) {
+        val locals: array<BootstrapExpression> = []
+        bootstrapRegionDeclaredLocals(declaration.expression, name, locals)
+        if (locals.size == 0) names.append(name)
+    }
+    bootstrapRegionValueNames = names
+    true
+}
+
 /** Whether the defaults a constructor call `expression` leaves to its class (an omitted parameter, a field's initializer, a
  *  delegated property's `by`) are fresh or values too: `class Keeper(val log: array<string> = moduleLog)` makes
  *  `Keeper()` hold the module's array. Shared, Mutex, Cell and Map have none. */
@@ -9281,9 +9296,48 @@ fun bootstrapRegionArgumentsMadeHere(call: BootstrapExpression, mask: int, summa
  *  made in the call, given such arguments where it uses them. */
 fun bootstrapRegionMadeHere(value: BootstrapExpression, summary: BootstrapRegionCallSummary, depth: int): bool {
     if (bootstrapRegionMadeOfLiteralsIn(value, summary)) return true
-    if (depth > 4 || value.kind != "call") return false
+    if (depth > 12) return false
+    // A parameter that is a number, text or truth value.
+    if (value.kind == "identifier") return bootstrapAffineNamesContain(bootstrapRegionValueNames, value.text)
+    // An operator's result, or a text with parts, is made of values made here (`"f" + w`, `"${w}x"`): a number, a text or a truth value.
+    val kind = value.kind
+    if (value.children.size > 0 && (kind == "string.template" ||
+        (kind.size > 0 && (kind[0] < 97 || kind[0] > 122) && kind[0] != 46 && kind != "..." && kind != "missing"))) {
+        for (part in value.children) if (!bootstrapRegionMadeHere(bootstrapRegionArgumentValue(part), summary, depth + 1)) return false
+        return true
+    }
+    // A field of an object made here (`Wrap(Store(w)).inner`) is one of the values it was made of.
+    // (Only a field the constructor takes: another field may be set to anything by the class's own initializer.)
+    if (value.kind == "member" && value.children.size == 1 && value.children[0].kind == "call") {
+        val base = value.children[0]
+        val baseAngle = base.text.indexOf("<")
+        val baseName = if (baseAngle > 0) base.text.slice(0, baseAngle) else base.text
+        val baseEntry = summary.topLevelNames.find(baseName)
+        if (baseEntry < 0 || summary.topLevelNames.counts[baseEntry] != 1) return false
+        val owner = summary.declarations[summary.topLevelNames.firsts[baseEntry]]
+        return owner.kind == "class" && bootstrapRegionParameterIndex(owner.parameters, value.text) >= 0 &&
+            bootstrapRegionMadeHere(base, summary, depth + 1)
+    }
+    if (value.kind != "call") return false
     val angle = value.text.indexOf("<")
     val name = if (angle > 0) value.text.slice(0, angle) else value.text
+    // A class's constructor given values made here (`Store(w)`): the object is made in the call and holds nothing outer.
+    val entry = summary.topLevelNames.find(name)
+    if (entry >= 0 && summary.topLevelNames.counts[entry] == 1) {
+        val constructed = summary.declarations[summary.topLevelNames.firsts[entry]]
+        if (constructed.kind == "class" && constructed.extensionOwner == "") {
+            var left = value.children.size
+            while (left < constructed.parameters.size) {
+                if (left >= constructed.parameterDefaults.size || !bootstrapRegionMadeOfLiteralsIn(constructed.parameterDefaults[left], summary)) return false
+                left = left + 1
+            }
+            for (argument in value.children) {
+                if (argument.kind == "named.argument" || argument.kind == "named.borrow" ||
+                    !bootstrapRegionMadeHere(argument, summary, depth + 1)) return false
+            }
+            return true
+        }
+    }
     val mask = bootstrapRegionFunctionResultMask(name, summary)
     if (mask < 0) return false
     mask == 0 || bootstrapRegionArgumentsMadeHere(value, mask, summary, depth)
@@ -10288,6 +10342,7 @@ fun bootstrapBuildRegionCallSummary(
         val bodyName = bootstrapRegionBodyName(declaration)
         if (declaration.kind == "fun" || declaration.kind == "compile.fun") {
             bootstrapRegionSetLibraryBody(declaration)
+            bootstrapRegionSetValueNames(declaration)
             bootstrapRegionCheckModuleStores(
                 bodyName, declaration.expression, moduleValues,
                 bootstrapNamesWith(declaration.parameters, []),
@@ -10296,6 +10351,7 @@ fun bootstrapBuildRegionCallSummary(
         }
         bootstrapRegionSetLibraryBody(declaration)
         for (method in declaration.methods) {
+            bootstrapRegionSetValueNames(method)
             bootstrapRegionCheckModuleStores(
                 "${declaration.name}.${method.name}", method.expression,
                 moduleValues,
@@ -10338,7 +10394,7 @@ fun bootstrapBuildRegionCallSummary(
                 if ((declaration.kind == "fun" ||
                      declaration.kind == "compile.fun") &&
                     !bootstrapRegionCallIsUnsafe(summary, bodyName) &&
-                    moduleRecheck.contains(bodyName) && bootstrapRegionSetLibraryBody(declaration) &&
+                    moduleRecheck.contains(bodyName) && bootstrapRegionSetLibraryBody(declaration) && bootstrapRegionSetValueNames(declaration) &&
                     bootstrapRegionBodyStoresModuleValue(
                         declaration.expression,
                         moduleValues,
@@ -10434,7 +10490,7 @@ fun bootstrapBuildRegionCallSummary(
                         declaration.name,
                         summary,
                         bindings
-                    ) || (moduleRecheck.contains(name) && bootstrapRegionSetLibraryBody(declaration) &&
+                    ) || (moduleRecheck.contains(name) && bootstrapRegionSetLibraryBody(declaration) && bootstrapRegionSetValueNames(method) &&
                         bootstrapRegionBodyStoresModuleValue(
                             method.expression,
                             moduleValues,
