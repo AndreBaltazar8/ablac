@@ -12329,6 +12329,12 @@ class BootstrapAnalyzer(
         }
     }
 
+    /** noteRelated at the declaration of the class `owner`, when there is one. */
+    fun noteTypeRelated(owner: string, note: string): void {
+        val type = this.typeDeclarations.find(owner)
+        if (type >= 0) this.noteRelated(note, this.declarations[type].sourceIdentity, this.declarations[type].begin, -1)
+    }
+
     /** noteRelated at the declaration of function `name`, or of method `Owner.name`, when there is one. */
     fun noteFunctionRelated(name: string, note: string): void {
         val function = this.functionIndexOf(name)
@@ -12375,6 +12381,9 @@ class BootstrapAnalyzer(
         // An unknown operand follows an error already reported (an unknown
         // name or method): one mistake, one error.
         if ((left == "unknown" || right == "unknown") && this.errors > 0) return
+        if (code == "arithmetic.type" && expression.children.size == 2) {
+            bootstrapPendingTypedHelp = bootstrapArithmeticHelp(expression.kind, expression.children[0], expression.children[1], left, right)
+        }
         this.fail("$code@${expression.begin}:$left:$right")
         // `x & 1 == 0` parses as `x & (1 == 0)`: bitwise operators bind looser than
         // comparisons, as in C. Say so when an operand is a comparison.
@@ -17557,6 +17566,7 @@ class BootstrapAnalyzer(
         val shift = expression.kind == "<<" ||
             expression.kind == ">>" || expression.kind == ">>>"
         var result = "unknown"
+        var arithmeticRefused = false
         if (staticStringConcatenation) {
             result = "string"
         } else if (arithmetic) {
@@ -17567,6 +17577,8 @@ class BootstrapAnalyzer(
                 this.failScalarExpression(
                     "arithmetic.type", expression, left, right
                 )
+                // The mistake is reported once: what the operation would have made is `opaque`, which no later check reports again.
+                arithmeticRefused = true
             } else if ((expression.kind == "/" || expression.kind == "%") &&
                        bootstrapIsIntegerScalarType(left)) {
                 // A divisor that is always zero would always panic.
@@ -17575,7 +17587,7 @@ class BootstrapAnalyzer(
                     this.fail("division.zero@${rightExpression.begin}")
                 }
             }
-            result = left
+            result = if (arithmeticRefused) "opaque" else left
         } else {
             if (!bootstrapIsIntegerScalarType(left) ||
                 (!shift && left != right) ||
@@ -18680,6 +18692,8 @@ class BootstrapAnalyzer(
                     if (actual == "void") {
                         bootstrapPendingTypedHelp = bootstrapMissingReturnHelp(declaration.name,
                             bootstrapNormalizeType(declaration.resultType), declaration.expression)
+                    } else if (declaration.extensionOwner == "" || !declaration.name.startsWith(defaultPrefix)) {
+                        bootstrapPendingTypedHelp = bootstrapResultHelp(declaration.name, bootstrapNormalizeType(declaration.resultType), actual)
                     }
                     this.fail(
                         if (declaration.extensionOwner != "" &&
@@ -19042,7 +19056,7 @@ fun bootstrapInferStringTemplate(
         // method or name): one mistake, one error.
         if (!float && !integer && !wide && partType != "string" &&
             partType != "bool" && partType != "null" &&
-            partType != "any" &&
+            partType != "any" && partType != "opaque" &&
             !(partType == "unknown" && analyzer.errors > 0)) {
             analyzer.fail("string.interpolation:$partType")
         }
@@ -19692,6 +19706,7 @@ fun bootstrapInferCallValue(
         analyzer.contextualizeArrayLiteral(expression.children[argument], expected)
         val actual = analyzer.infer(expression.children[argument])
         if (!analyzer.typesOrUpcast(expected, actual)) {
+            bootstrapPendingTypedHelp = bootstrapArgumentHelp("value", expected, actual)
             analyzer
                 .fail("function.argument:value@${expression.children[argument].begin}:$expected:$actual")
             analyzer.explainClosureArgument("", "", argument - 1, expected, actual)
@@ -20043,6 +20058,7 @@ fun bootstrapInferCall(
                 analyzer.declarations
             ) &&
                 !analyzer.upcastsToInterface(expected, actual)) {
+                bootstrapPendingTypedHelp = bootstrapArgumentHelp(expression.text, expected, actual)
                 analyzer
                     .fail("function.argument:${expression.text}@${expression.children[argument].begin}:$expected:$actual")
                 analyzer.explainClosureArgument("", if (parameterCount < 0) "" else expression.text,
@@ -21066,7 +21082,9 @@ fun bootstrapInferMemberAssign(
         "field.${expression.text}"
     )
     if (!analyzer.fieldIsMutable(receiver, expression.text)) {
+        bootstrapPendingTypedHelp = "`${expression.text}` is a `val` field of `${bootstrapShownType(receiver)}`, set when the object is made; declare it `var ${expression.text}` in the class to assign it, or make a new `${bootstrapShownType(receiver)}`"
         analyzer.fail("member.immutable:${receiver}.${expression.text}")
+        analyzer.noteTypeRelated(receiver, "`${bootstrapShownType(receiver)}` is declared here")
     }
     analyzer.validateRegionStore(
         expression.children[0],
@@ -21608,11 +21626,47 @@ fun bootstrapSuggestNames(name: string, candidates: array<string>): array<string
     sorted
 }
 
-/** A type as the program writes it: `int` for i64, without module prefixes. */
+/** A type as the program writes it, from the checker's own spelling (`i64`, `nullable:i64`, `array:string`, `map:string:i64`): `int`, `int?`,
+ *  `array<string>`, `Map<string, int>`, without module prefixes. The one place the human text of an error gets its type names from. */
 fun bootstrapShownType(type: string): string {
     val shown = bootstrapSourceVisibleType(type)
-    if (shown == "i64") "int" else if (shown == "i64?") "int?" else shown
+    if (shown == "i64") return "int"
+    if (shown == "i64?") return "int?"
+    if (shown.startsWith("nullable:")) {
+        val inner = bootstrapShownCodeType(shown.slice(9, shown.size))
+        return if (inner.startsWith("(") || inner.startsWith("Fn")) "($inner)?" else "$inner?"
+    }
+    for (family in [["array:", "array"], ["shared:", "Shared"], ["weak:", "Weak"], ["mutex:", "Mutex"], ["cell:", "Cell"], ["generator:", "Generator"], ["task:", "Task"]]) {
+        if (shown.startsWith(family[0])) return "${family[1]}<${bootstrapShownCodeType(shown.slice(family[0].size, shown.size))}>"
+    }
+    if (bootstrapIsMapType(shown)) {
+        return "Map<${bootstrapShownCodeType(bootstrapMapKeyType(shown))}, ${bootstrapShownCodeType(bootstrapMapValueType(shown))}>"
+    }
+    bootstrapShownIntWords(bootstrapGenericVisible(shown))
 }
+
+/** `text` with each word `i64` written `int` (`Err<i64>` is `Err<int>`): the arguments of a generic class are in the checker's spelling too. A generic class's instance is a mangled name inside the checker (bootstrapGenericVisible spells it `Box<i64>`). */
+fun bootstrapShownIntWords(text: string): string {
+    if (!bootstrapTextContains(text, "i64")) return text
+    var output = ""
+    var cursor = 0
+    var at = 0
+    while (at + 3 <= text.size) {
+        var before = true
+        if (at > 0 && bootstrapIsIdentifierByte(int(text[at - 1]))) before = false
+        var after = true
+        if (at + 3 < text.size && bootstrapIsIdentifierByte(int(text[at + 3]))) after = false
+        if (before && after && text.slice(at, at + 3) == "i64") {
+            output = "$output${text.slice(cursor, at)}int"
+            cursor = at + 3
+            at = cursor
+        } else at = at + 1
+    }
+    "$output${text.slice(cursor, text.size)}"
+}
+
+fun bootstrapIsIdentifierByte(byte: int): bool =
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
 
 /** Where the type that starts at `start` in a diagnostic code ends: at the next `:` outside brackets, after any closure
  *  family (`mut:`, `once:`, `own:`) and a function type's `function:(…)->` with its result type. */
@@ -21727,6 +21781,43 @@ fun bootstrapMissingReturnHelp(name: string, declared: string, body: BootstrapEx
 fun bootstrapTypedMismatchHelp(name: string, declared: string, given: string, what: string): string =
     "`$name` is declared `${bootstrapShownType(declared)}`, and the $what is `${bootstrapShownType(given)}`${bootstrapConversionHint(declared, given)}"
 
+/** The help for assigning a name that isn't a `var`: what it is, and how to change it. */
+fun bootstrapImmutableLocalHelp(name: string, identity: string): string {
+    if (bootstrapTextContains(identity, ":parameter:")) {
+        return "`$name` is a parameter, and a parameter can't be assigned; copy it into a local that changes: `var ${name}Now = $name`"
+    }
+    if (bootstrapTextContains(identity, ":for:")) {
+        return "`$name` is the loop's variable, set by the loop for each element; to keep a value that changes, declare a `var` before the loop"
+    }
+    "`$name` is a `val`, which is set once; declare it `var $name` to be able to assign it"
+}
+
+/** The help for `left op right` that isn't a sum of numbers of one type: a value that may be null, text with a number, or two types. */
+fun bootstrapArithmeticHelp(op: string, leftOperand: BootstrapExpression, rightOperand: BootstrapExpression, left: string, right: string): string {
+    val leftNull = left.startsWith("nullable:")
+    val rightNull = right.startsWith("nullable:")
+    if (leftNull || rightNull) {
+        val side = if (leftNull) leftOperand else rightOperand
+        val type = bootstrapShownType(if (leftNull) left else right)
+        val name = if (side.kind == "identifier") side.text else "it"
+        val inner = type.slice(0, type.size - 1)
+        val fallback = if (inner == "string") "\"\"" else if (inner == "f64" || inner == "f32") "0.0" else "0"
+        return "${if (side.kind == "identifier") "`$name`" else "this operand"} is `$type`, which can be null, so `$op` can't use it yet: check `if ($name != null)` first, or give it a default: `($name ?? $fallback)`"
+    }
+    if (op == "+" && (left == "string" || right == "string")) {
+        return "`+` joins two strings; it doesn't turn a number into text: build the text with a template, `\"text\$value\"`"
+    }
+    "`$op` takes two numbers of one type, and these are `${bootstrapShownType(left)}` and `${bootstrapShownType(right)}`${bootstrapConversionHint(left, right)}"
+}
+
+/** "`f` takes `int` there, and this argument is `string`" with the usual conversion, from the two types the call site knows. */
+fun bootstrapArgumentHelp(name: string, expected: string, actual: string): string =
+    "`$name` takes `${bootstrapShownCodeType(expected)}` there, and this argument is `${bootstrapShownCodeType(actual)}`${bootstrapConversionHint(expected, actual)}"
+
+/** "`f` is declared to return `int`, and this value is `string`" with the usual conversion. */
+fun bootstrapResultHelp(name: string, declared: string, actual: string): string =
+    "`$name` is declared to return `${bootstrapShownCodeType(declared)}`, and this value is `${bootstrapShownCodeType(actual)}`${bootstrapConversionHint(declared, actual)}"
+
 /** The help line of an everyday type error, from its code alone, or "": a mismatched argument, result, assignment or
  *  initializer, a call with the wrong number of arguments, an array literal of mixed elements. */
 fun bootstrapEverydayHelp(code: string): string {
@@ -21760,6 +21851,10 @@ fun bootstrapEverydayHelp(code: string): string {
     }
     if (code.startsWith("local.initializer:")) return "the initializer's type isn't the declared type of `${code.slice(18, code.size)}`"
     if (code == "array.element-type") return "an array literal's elements all have the array's element type, and one of these doesn't"
+    if (code.startsWith("string.interpolation:nullable:")) {
+        val type = bootstrapShownType(code.slice(21, code.size))
+        return "`\${...}` puts a value into text, and this one is `$type`, which can be null: give it a default, `\${value ?? ...}`, or check it first"
+    }
     ""
 }
 
@@ -22260,7 +22355,12 @@ fun bootstrapInferAssign(
         )
     if (analyzer.hasVisibleLocal(expression.text) &&
         !analyzer.localIsMutable(expression.text)) {
+        val identity = analyzer.visibleLocalIdentity(expression.text)
+        bootstrapPendingTypedHelp = bootstrapImmutableLocalHelp(expression.text, identity)
         analyzer.fail("assignment.immutable:${expression.text}")
+        analyzer.noteLocalRelated(expression.text, if (bootstrapTextContains(identity, ":parameter:")) "`${expression.text}` is a parameter, declared here"
+            else if (bootstrapTextContains(identity, ":for:")) "`${expression.text}` is the loop's variable, declared here"
+            else "`${expression.text}` is declared here with `val`")
     }
     // A field of a trusted-only class written by its bare name (in a method, or an extension function of the class): as a member write.
     if (analyzer.trustedDepth == 0 && !analyzer.hasVisibleLocal(expression.text) && analyzer.currentOwner != "" &&

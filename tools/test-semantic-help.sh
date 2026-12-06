@@ -61,6 +61,35 @@ build hidden
 expect hidden 'help: no function or class named `helperTwp` is visible here; did you mean `helperTwo`?'
 absent hidden 'did you mean `helperOne`'
 
+# Messages that name the source's own types, and the way out: a `val` assigned again (a local, a parameter, a loop's variable, a field)
+# says what it is and points at its declaration; a value that may be null in a sum, once; text plus a number; a template of a nullable.
+build immutable
+expect immutable 'help: `count` is a `val`, which is set once; declare it `var count` to be able to assign it'
+expect immutable 'help: `step` is a parameter, and a parameter can'"'"'t be assigned; copy it into a local that changes: `var stepNow = step`'
+expect immutable 'help: `i` is the loop'"'"'s variable, set by the loop for each element; to keep a value that changes, declare a `var` before the loop'
+expect immutable 'help: `total` is a `val` field of `Counter`, set when the object is made; declare it `var total` in the class to assign it, or make a new `Counter`'
+expect immutable 'note: `count` is declared here with `val`'
+expect immutable 'note: `step` is a parameter, declared here'
+expect immutable 'note: `Counter` is declared here'
+for line in 'assignment.immutable:count' 'assignment.immutable:step' 'assignment.immutable:i' 'member.immutable:Counter.total'; do
+    grep -qxF "error[E_SEMANTIC]: $line" "$output_directory/immutable.log" || { echo "semantic-help: immutable: no error line \"$line\"" >&2; exit 1; }
+done
+build nullable
+[[ $(grep -c '^error\[' "$output_directory/nullable.log") -eq 2 ]] ||
+    { echo "semantic-help: nullable: not two errors (the sum with a nullable, and the text plus a number)" >&2; cat "$output_directory/nullable.log" >&2; exit 1; }
+expect nullable 'help: `width` is `int?`, which can be null, so `+` can'"'"'t use it yet: check `if (width != null)` first, or give it a default: `(width ?? 0)`'
+expect nullable 'help: `+` joins two strings; it doesn'"'"'t turn a number into text: build the text with a template, `"text$value"`'
+absent nullable 'string.interpolation'
+build nullable-print
+expect nullable-print 'error[E_SEMANTIC]: string.interpolation:nullable:i64'
+expect nullable-print 'help: `${...}` puts a value into text, and this one is `int?`, which can be null: give it a default, `${value ?? ...}`, or check it first'
+build shown-types
+expect shown-types 'help: `total` takes `array<int>` there, and this argument is `Map<string, int>`'
+expect shown-types 'help: `twice` takes `int` there, and this argument is `int?`'
+expect shown-types 'help: `twice` takes `int` there, and this argument is `Box<int>`'
+absent shown-types 'this argument is `nullable`'
+absent shown-types 'help: `total` takes `array:'
+
 # Five uses of println without abla/io: five errors, and on the command line one help line; an assignment of a string
 # to an int names both types (from the nodes: its code names only the target).
 build repeated
