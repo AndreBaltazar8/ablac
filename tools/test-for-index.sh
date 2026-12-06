@@ -67,4 +67,15 @@ status=$?
 set -e
 [[ $status -eq 101 ]] && grep -Fq 'panic: a step is a whole number of 1 or more, got 0' "$output_directory/step-zero.run" ||
     { echo "for index: a zero step exited $status and said:" >&2; cat "$output_directory/step-zero.run" >&2; exit 1; }
+# A range of 2^63 elements or more stops the program when the loop starts, instead of running none (a step of 1 as well as downTo).
+for fixture in range-too-long range-too-long-step; do
+    "$compiler" build "$project_root/tests/cases/for-index/$fixture.ab" -o "$output_directory/$fixture" > "$output_directory/$fixture.out" 2>&1 ||
+        { echo "for index: $fixture did not build" >&2; sed -n '1,20p' "$output_directory/$fixture.out" >&2; exit 1; }
+    set +e
+    "$project_root/tools/run-limited.sh" "$output_directory/$fixture" > "$output_directory/$fixture.run" 2>&1
+    status=$?
+    set -e
+    [[ $status -eq 101 ]] && grep -Fq "panic: a range of 9223372036854775808 or more elements can't be looped over" "$output_directory/$fixture.run" ||
+        { echo "for index: $fixture exited $status and said:" >&2; cat "$output_directory/$fixture.run" >&2; exit 1; }
+done
 echo "for index: ${#fixtures[@]} refused forms rejected"
