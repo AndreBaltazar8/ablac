@@ -221,7 +221,9 @@ resource class HttpEventServer(
     // The server-wide budget of buffered request bytes (see HttpEventServerOptions.maximumBufferedRequestBytes).
     val budget: HttpEventBudget = httpEventBudget(),
     // Whether the connection has had a response refused (httpResponseFieldsError) and logged: one line per connection.
-    val refusalLogged: array<bool> = []
+    val refusalLogged: array<bool> = [],
+    // The router and context of a server made by httpEventServerContext: it answers each request instead of `router`.
+    val contextDispatcher: HttpContextDispatcher? = null
 ) {
     // Closes the open client descriptors when the server is released.
     fun drop(): void {
@@ -297,6 +299,31 @@ fun httpEventServerHandler(
         httpRouter(), handler, httpEventUnusedHandler, true, false,
         move(listener), move(poller), options,
         [], [], [], [], [], [], [], [], [], false, 0, false, linuxMonotonicMilliseconds()
+    )
+}
+
+/// Creates an IPv4 event server whose handlers take a context it owns: `router` is a `httpContextRouter<C>()`, and the server keeps
+/// `context` (pass a fresh value) and lends it to one request at a time, so each handler sees what the previous ones changed. Sets its
+/// address, limits and optional port sharing from the remaining arguments. Check listenError before running.
+fun <C> httpEventServerContext(
+    router: HttpContextRouter<C>,
+    context: C,
+    address: Ipv4SocketAddress,
+    options: HttpEventServerOptions = httpEventServerOptions(),
+    reusePort: bool = false
+): HttpEventServer {
+    httpEventServerCollector()
+    val listener = tcpListenAddress(address, 1024, reusePort)
+    listener.setNonblocking()
+    val poller = socketPoller()
+    if (listener.descriptor >= 0 && poller.descriptor >= 0) {
+        poller.watchDescriptor(listener.descriptor)
+    }
+    HttpEventServer(
+        httpRouter(), httpEventUnusedHandler, httpEventUnusedHandler, false, false,
+        move(listener), move(poller), options,
+        [], [], [], [], [], [], [], [], [], false, 0, false, linuxMonotonicMilliseconds(),
+        [], [], [], [], httpEventDeadlines(), httpEventBudget(), [], httpContextDispatcher(router, context)
     )
 }
 
@@ -1053,7 +1080,8 @@ fun HttpEventServer.processSlot(slot: int): void {
             val parsed = if (availableRequest != null) availableRequest
                 else httpEventRequest(framed, this.options.maximumBodyBytes)
             val request = httpRequestWithAddress(parsed, this.peerAddresses[slot])
-            var response = this.router.dispatch(request)
+            val contextDispatcher = this.contextDispatcher
+            var response = if (contextDispatcher != null) contextDispatcher.dispatch(request) else this.router.dispatch(request)
             if (this.useHandler) {
                 val eventHandler = this.handler
                 response = eventHandler(request)

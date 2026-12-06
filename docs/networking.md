@@ -192,7 +192,13 @@ fun main {
 The context router has the same route methods (`addRoute(method, pattern, version, handler)` for a versioned route), and
 `router.dispatch(request, context)` runs one request, as in a test. `serveHttpContextOnce`, `serveHttpContextOnListener` and their
 `...With(..., options, context)` forms match the context-free ones. A top-level `val` also works for shared state, but there is one per
-process, and a test can't start from a fresh one. The event and HTTPS servers take context-free handlers only.
+process, and a test can't start from a fresh one.
+
+The event and HTTPS servers take the same router and handlers, and keep the context themselves:
+`httpEventServerContext(router, Counter(0, Map()), address).run()` and `httpsEventServerContext(router, Counter(0, Map()), address, tls)`
+(HTTP/1.1 and HTTP/2 requests share it) lend it to one request at a time on their one thread. Give them a fresh value: it belongs to the
+server from then on, and its handlers are the way to read or change it. `httpContextDispatcher(router, context)` is that pair on its own
+(`dispatch(request)`), for a server of your own. A no-escape (region) handler of the event server takes no context.
 `examples/todo-http-server.ab` is a small to-do list server built this way.
 
 ### Portable sockets: `abla/net/hosted`
@@ -512,7 +518,7 @@ with the pure-Abla X25519 and ECDSA; the first request of a connection is the ta
 ### HTTPS and HTTP/2 server
 
 `abla/http/event/tls` is the HTTPS counterpart of `HttpEventServer` (the plain HTTP/1.1 event server, which has no TLS): the same handler or router
-(`(HttpRequest) -> HttpResponse`), limits and responses, over TLS from `abla/tls/pure` (no OpenSSL), with HTTP/2 chosen by ALPN.
+(`(HttpRequest) -> HttpResponse`, or a context router with `httpsEventServerContext`), limits and responses, over TLS from `abla/tls/pure` (no OpenSSL), with HTTP/2 chosen by ALPN.
 
 When the certificate or key cannot be loaded, `httpsEventServerTls` returns
 `null`. Handle that before calling `httpsEventServer`, which serves plain TCP
@@ -777,8 +783,8 @@ a quiet conversation can make as long as it likes.
 `abla/http/event` is a single-threaded, bounded HTTP/1.1 connection manager. It
 supports keep-alive and pipelined requests, content-length and chunked request
 bodies, HEAD, gzip negotiation, partial writes, connection/request ceilings,
-and pending-output backpressure. It can dispatch either an `HttpRouter` or one
-framework callback. On SIGTERM or explicit stop it closes the listener first,
+and pending-output backpressure. It can dispatch an `HttpRouter`, a router whose handlers take a
+context the server keeps (`httpEventServerContext`, see [HTTP routing](#http-routing)), or one framework callback. On SIGTERM or explicit stop it closes the listener first,
 prevents keep-alive reuse, flushes queued responses up to a configured drain
 deadline, and force-closes stalled peers. The WebSocket event server performs
 the equivalent bounded close-frame drain.

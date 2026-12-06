@@ -239,7 +239,9 @@ resource class HttpsEventServer(
     // The pass, and the last pass in which readSlot took queued bytes of each connection: `step` makes its extra call for queued bytes at most once per connection in a pass, and only where none were
     // taken in it before.
     var passCount: int = 0,
-    val topUpPass: array<int> = []
+    val topUpPass: array<int> = [],
+    // The router and context of a server made by httpsEventServerContext: it answers each request instead of `handler`.
+    val contextDispatcher: HttpContextDispatcher? = null
 ) {
     /// Closes the active sockets, poller and listener when the server is dropped. No handler hears of it: open exchanges get no onAbort (forceStop() or drain() first gives them one).
     fun drop(): void {
@@ -303,6 +305,37 @@ fun httpsEventServerHandler(
     val poller = socketPoller()
     if (listener.descriptor >= 0 && poller.descriptor >= 0) poller.watchDescriptor(listener.descriptor)
     HttpsEventServer(handler, move(listener), move(poller), options, tls, [], [], [], [], [], [], [], [], [], [], [], [], [], [], false, false, 0, linuxMonotonicMilliseconds())
+}
+
+/// Creates an event server whose handlers take a context it owns, over HTTP/1.1 and HTTP/2 as `httpsEventServer`: `router` is a
+/// `httpContextRouter<C>()`, and the server keeps `context` (pass a fresh value) and lends it to one request at a time. Listener and
+/// poller errors are available through the returned server.
+fun <C> httpsEventServerContext(
+    router: HttpContextRouter<C>,
+    context: C,
+    address: Ipv4SocketAddress,
+    tls: TlsServerConfig? = null,
+    options: HttpsEventServerOptions = HttpsEventServerOptions(),
+    reusePort: bool = false
+): HttpsEventServer {
+    val listener = tcpListenAddress(address, 1024, reusePort)
+    listener.setNonblocking()
+    val poller = socketPoller()
+    if (listener.descriptor >= 0 && poller.descriptor >= 0) poller.watchDescriptor(listener.descriptor)
+    HttpsEventServer(httpsUnusedHandler, move(listener), move(poller), options, tls, [], [], [], [], [], [], [], [], [], [], [], [], [], [], false, false, 0,
+        linuxMonotonicMilliseconds(), [], [], 1, [], [], [], httpEventDeadlines(), httpEventBudget(), [], [], 0, [], 0, [],
+        httpContextDispatcher(router, context))
+}
+
+// The handler of a server whose context dispatcher answers instead.
+private fun httpsUnusedHandler(request: HttpRequest): HttpResponse = httpText("handler is unavailable", 500)
+
+// The response to `request`: from the context dispatcher when the server has one, otherwise from its handler.
+private fun HttpsEventServer.answer(request: HttpRequest): HttpResponse {
+    val contextDispatcher = this.contextDispatcher
+    if (contextDispatcher != null) return contextDispatcher.dispatch(request)
+    val eventHandler = this.handler
+    eventHandler(request)
 }
 
 // ---- streaming routes: the server side ----
@@ -1304,8 +1337,7 @@ private fun HttpsEventServer.serveHttp1(slot: int): void {
                 this.closeSlot(slot)
                 return
             }
-            val eventHandler = this.handler
-            val response = eventHandler(request)
+            val response = this.answer(request)
             this.requestCounts[slot] = this.requestCounts[slot] + 1
             val keepAlive = (if (frame.http10) httpHeaderTokenContains(request.header("Connection"), "keep-alive") && httpRequestKeepAlive(request) else httpRequestKeepAlive(request)) &&
                 !this.draining && this.requestCounts[slot] < base.maximumRequestsPerConnection
@@ -1332,8 +1364,7 @@ private fun HttpsEventServer.serveHttp2(slot: int, data: string): void {
     // The request bytes this connection holds now, so the other connections of the pass see the room (counted afresh at the end of the pass).
     this.budget.held = this.budget.held + this.h2[slot].heldBytes() - heldBefore
     for (r in this.h2[slot].takeRequests()) {
-        val eventHandler = this.handler
-        val response = eventHandler(r.request)
+        val response = this.answer(r.request)
         // A response the HTTP/1.1 server would send as an upgrade cannot exist here.
         if (response.status == 101 || response.status < 200 || response.status > 599) {
             this.h2[slot].respond(r.stream, 500, [HttpHeader("content-type", "text/plain")], "internal server error")

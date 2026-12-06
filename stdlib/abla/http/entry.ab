@@ -2073,6 +2073,29 @@ fun <C> HttpContextRouter<C>.dispatch(request: HttpRequest, var context: C): Htt
     }
 }
 
+/// A router and the context its handlers take, held together: what the event and HTTPS servers keep when they own the context
+/// (`httpEventServerContext`, `httpsEventServerContext`). `dispatch` lends the context to the handler of one request at a time.
+interface HttpContextDispatcher {
+    /// The response of the route `request` matches, its handler given the context, or 404 when no route matches.
+    fun dispatch(request: HttpRequest): HttpResponse
+}
+
+// The context sits alone in `held` and is taken out for the call, so it is a local the handler can borrow as `var`, then put back.
+private class HttpContextHeld<C>(val router: HttpContextRouter<C>, val held: array<C>) : HttpContextDispatcher {
+    fun dispatch(request: HttpRequest): HttpResponse {
+        // A handler never runs inside another one on these servers; were it to, the context would already be out.
+        if (this.held.size != 1) return httpText("the context is in use", 500)
+        var context = this.held.takeAt(0)
+        val response = this.router.dispatch(request, context)
+        this.held.append(context)
+        response
+    }
+}
+
+/// `router` and `context` held together, for a server that owns the context and lends it to one request at a time.
+fun <C> httpContextDispatcher(router: HttpContextRouter<C>, context: C): HttpContextDispatcher =
+    HttpContextHeld<C>(router, [context])
+
 /// Sets the deadlines and bounds of the blocking server (`serveHttp`, `serveHttpOnListener`, `serveHttpOnce`), which reads one connection at a time. In
 /// milliseconds, 0 turning a deadline off: `firstByteTimeoutMilliseconds` closes a connection that sends nothing that long after it was accepted (a browser's
 /// speculative connection, a probe, an attacker: while a connection waits the server serves no other), `requestHeadTimeoutMilliseconds` one whose request head is
