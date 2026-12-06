@@ -965,7 +965,11 @@ fun HttpEventServer.processNoEscapeInputInRegion(
     if (readyToWrite) {
         if (this.outputs[slot].size > this.options.maximumPendingBytes) {
             this.closeSlot(slot)
-        } else if (this.descriptors[slot] >= 0) this.writeReady(slot)
+        } else if (this.descriptors[slot] >= 0 && this.writeOutput(slot)) {
+            // The next request on the connection: the no-escape path, which is all processSlot would take here. Calling it
+            // directly keeps what the context servers' dispatch keeps out of this region's path.
+            this.processNoEscapeSlot(slot)
+        }
     }
     length
 }
@@ -991,7 +995,7 @@ fun HttpEventServer.processNoEscapeChunked(slot: int): void {
             this.outputOffsets[slot] = 0
             this.closing[slot] = true
             processing = false
-            this.writeReady(slot)
+            if (this.writeOutput(slot)) this.processNoEscapeSlot(slot)
         } else if (length == 0) processing = false
         else {
             val request = frame.request
@@ -1291,6 +1295,12 @@ fun HttpEventServer.readReady(slot: int): void {
 
 // Writes pending response bytes for a valid open slot and updates its progress or closes it on failure.
 fun HttpEventServer.writeReady(slot: int): void {
+    if (this.writeOutput(slot)) this.processSlot(slot)
+    return
+}
+
+// Writes what the slot holds. True when all of it is out and the connection stays open, so its next request can be read.
+fun HttpEventServer.writeOutput(slot: int): bool {
     if (slot >= 0 && this.descriptors[slot] >= 0 &&
         this.outputOffsets[slot] < this.outputs[slot].size) {
         val remaining = this.outputs[slot].slice(
@@ -1316,7 +1326,7 @@ fun HttpEventServer.writeReady(slot: int): void {
                     )
                     this.writeWatching[slot] = false
                 }
-                this.processSlot(slot)
+                return true
             }
         } else if (!this.writeWatching[slot]) {
             if (this.poller.modifyDescriptor(
@@ -1324,7 +1334,7 @@ fun HttpEventServer.writeReady(slot: int): void {
             )) this.writeWatching[slot] = true
         }
     }
-    return
+    false
 }
 
 // Polls for up to `timeoutMilliseconds`, handles ready connections, and expires idle ones. Returns the number of handled readiness events.
