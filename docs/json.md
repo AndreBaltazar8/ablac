@@ -795,7 +795,8 @@ fun main {
 
 `HttpRequest.parseJson` accepts `application/json` and media types whose subtype
 ends in `+json`; matching is ASCII case-insensitive and ignores parameters. A
-missing or unsupported Content-Type returns `unsupported_media_type` without
+missing or unsupported Content-Type returns `unsupported_media_type` (its message is
+"Content-Type must be application/json (or a media type ending in +json)") without
 parsing the body. `httpJsonLimits()` currently uses the standard conservative
 limits.
 
