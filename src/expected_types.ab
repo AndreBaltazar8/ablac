@@ -634,17 +634,14 @@ class BootstrapContextualLiterals(
     val sources: array<string>,
     val begins: array<int>,
     val ends: array<int>,
-    val types: array<string>
+    val types: array<string>,
+    // The types by place ("source:begin:end"), for the many integer operands a rewrite reads.
+    val byPlace: Map<string, string> = Map()
 ) {
     /** The type recorded for the literal at `source`:`begin`..`end`, or "". */
     fun find(source: string, begin: int, end: int): string {
-        var index = 0
-        while (index < this.begins.size) {
-            if (this.begins[index] == begin && this.ends[index] == end &&
-                this.sources[index] == source) return "${this.types[index]}"
-            index = index + 1
-        }
-        ""
+        val known = this.byPlace.get("$source:$begin:$end")
+        if (known == null) "" else known
     }
 
     fun add(source: string, begin: int, end: int, type: string): void {
@@ -653,6 +650,7 @@ class BootstrapContextualLiterals(
         this.begins.append(begin)
         this.ends.append(end)
         this.types.append(type)
+        this.byPlace.set("$source:$begin:$end", type)
         return
     }
 }
@@ -688,6 +686,19 @@ fun bootstrapContextualLiteralsIn(
         if (type != "" && bootstrapIsIntegerScalarType(type)) {
             return BootstrapExpression("call", type, expression.begin, expression.end,
                 [BootstrapExpression(expression.kind, text, expression.begin, expression.end, children)])
+        }
+    }
+    // An operand of an operator that analysis widened to `int` (`b + n`, bootstrapIsWidenedToInt): `int(b)`.
+    if (children.size == 2 && (expression.kind == "+" || expression.kind == "-" || expression.kind == "*" || expression.kind == "/" ||
+        expression.kind == "%" || expression.kind == "&" || expression.kind == "|" || expression.kind == "^")) {
+        var operand = 0
+        while (operand < 2) {
+            val written = expression.children[operand]
+            if (literals.find(source, written.begin, written.end) == "widen") {
+                children[operand] = BootstrapExpression("call", "int", written.begin, written.end, [children[operand]])
+                changed = true
+            }
+            operand = operand + 1
         }
     }
     if (!changed) return expression

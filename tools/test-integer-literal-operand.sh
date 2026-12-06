@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # An integer literal takes the type of the other operand of an arithmetic or bitwise operator (`b + 1` for a `u8` is a `u8`, wrapping at
 # its width), and a `u64` takes a literal that fits: run natively and under `#` they agree with an independent computation
-# (tests/cases/modules/integer-literal-operand.ab); a literal that does not fit, and a variable of another type, are still errors.
+# (tests/cases/modules/integer-literal-operand.ab); a literal that does not fit, and a variable of another narrow type, are still errors.
 set -euo pipefail
 
 compiler=${1:-build/ablac.bin}
@@ -27,6 +27,6 @@ check_rejected() { # $1 = case, then the texts its diagnostics must contain
 }
 check_rejected invalid-range 'integer.narrowing:operand@' ':u8:i64'
 check_rejected invalid-negative 'integer.narrowing:operand@' ':u8:i64'
-check_rejected invalid-variable 'arithmetic.type' ':u8:i64'
+check_rejected invalid-variable 'arithmetic.type' ':u8:u16'
 check_rejected invalid-u64-variable 'integer.narrowing:take@' ':u64:i64'
 echo "integer-literal-operand: a literal takes its operand's type, natively and under #, as the independent computation says"
