@@ -26,6 +26,21 @@ for name in dead stale; do
     place=$(grep -A1 "\`$name\` is never used" "$work/warn.log" | sed -n "s/^source\[local\]:main.ab:\([0-9]*\):.*/\1/p")
     [[ $(tail -c +$((place + 1)) "$work/main.ab" | head -c 3) == va? ]] || fail "$name points at offset $place" "$work/main.ab"
 done
+# A generic body is analysed once for each instantiation: one warning for each statement and parameter, by its place.
+cp "$project_root/tests/cases/unused-locals/generic.ab" "$work/"
+(cd "$work" && "$compiler" build generic.ab -o generic --fast --warn-unused-locals --warn-unused-parameters) > "$work/generic.log" 2>&1 || fail "generic.ab didn't build" "$work/generic.log"
+grep '^warning\[' "$work/generic.log" | sort > "$work/generic-warnings.txt" || true
+sort > "$work/generic-expected.txt" <<'TXT'
+warning[W_UNUSED_LOCAL]: generic.ab: `b` is never used
+warning[W_UNUSED_LOCAL]: generic.ab: `c` is never used
+warning[W_UNUSED_LOCAL]: generic.ab: `methodLocal` is never used
+warning[W_UNUSED_LOCAL]: generic.ab: `plainLocal` is never used
+warning[W_UNUSED_LOCAL]: generic.ab: `spareLocal` is never used
+warning[W_UNUSED_PARAMETER]: generic.ab: parameter `plainParameter` is never used
+warning[W_UNUSED_PARAMETER]: generic.ab: parameter `spareArgument` is never used
+warning[W_UNUSED_PARAMETER]: generic.ab: parameter `spareParameter` is never used
+TXT
+diff "$work/generic-expected.txt" "$work/generic-warnings.txt" > "$work/generic.diff" || fail "the generic warnings differ" "$work/generic.diff"
 (cd "$work" && "$compiler" build main.ab -o program --fast) > "$work/plain.log" 2>&1 || fail "plain build failed" "$work/plain.log"
 ! grep -q W_UNUSED_LOCAL "$work/plain.log" || fail "a warning without --warn-unused-locals" "$work/plain.log"
 
