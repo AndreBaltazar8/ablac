@@ -87,6 +87,9 @@ for name in affine-into-plain affine-into-plain-generic affine-into-plain-array 
     [[ $(grep -c '^error\[' "$output_directory/$name.err") == 1 ]] ||
         { echo "interfaces: $name reported more than one error"; cat "$output_directory/$name.err"; exit 1; }
 done
+# A sealed generic interface: the classes that conform to it are the generic classes applied to the subject's type arguments, made or not.
+runs sealed-generic-ok "" interp 42
+rejected sealed-generic-missing 'when.non-exhaustive' 'no arm for `is Err<'
 rejected inheritance-cycle 'interface.inheritance-cycle:A' 'interface.inheritance-cycle:B'
 rejected inheritance-resource 'interface.inheritance-resource:Labeled:Handle'
 rejected member-conflict 'interface.member-conflict:Solid.area:Shape' 'member-conflict.ab:6:5'
