@@ -179,22 +179,25 @@ function build(index) {
   // A statement that stores a string: returns [source, leak].
   const stringSink = (x, region) => {
     const r = pick(14);
+    // `leak` is whether region memory ends up in a module value. A method that builds text from what it holds and what it is given (`st.push`,
+    // `gn.setS`, `grow`), an object made here (`Store(x)`), a closure and `each`'s push keep region memory even when `x` is a literal;
+    // `store` and an array's `append` keep `x` itself, so they leak only when `x` is region text.
     const leak = region;
     switch (r) {
-      case 0: features.add("sink:method"); return [`st.push(${x})`, leak];
+      case 0: features.add("sink:method"); return [`st.push(${x})`, true];
       case 1: features.add("sink:generic-box"); return [`store(gbox, ${x})`, leak];
       case 2: features.add("sink:array-append"); return [`gstrs.append(${x})`, leak];
-      case 3: features.add("sink:node-method"); return [`gn.setS(${x})`, leak];
-      case 4: features.add("sink:nested-method"); return [`gbg.v.grow(${x})`, leak];
+      case 3: features.add("sink:node-method"); return [`gn.setS(${x})`, true];
+      case 4: features.add("sink:nested-method"); return [`gbg.v.grow(${x})`, true];
       case 5: features.add("sink:generic-array"); return [`add(gstrs, ${x})`, leak];
-      case 6: features.add("sink:map"); return [`gm.set("k${pick(3)}", toSink(Store(${x})))`, leak];
-      case 7: features.add("sink:sink-array"); return [process.env.FUZZ_AVOID === "sink:sink-array" ? `sks.append(toSink(Store(${x})))` : `add(sks, toSink(Store(${x})))`, leak];
-      case 8: features.add("sink:closure"); return [`gcbs.append({ y: string -> st.push(${x} + y) })`, leak];
+      case 6: features.add("sink:map"); return [`gm.set("k${pick(3)}", toSink(Store(${x})))`, true];
+      case 7: features.add("sink:sink-array"); return [process.env.FUZZ_AVOID === "sink:sink-array" ? `sks.append(toSink(Store(${x})))` : `add(sks, toSink(Store(${x})))`, true];
+      case 8: features.add("sink:closure"); return [`gcbs.append({ y: string -> st.push(${x} + y) })`, true];
       case 9: features.add("local-sink"); return [`Store("loc").push(${x})`, false];
       case 10: features.add("local-sink"); { const t = `l${tmp++}`; return [`val ${t} = Node(null, "x")\n    ${t}.setS(${x})`, false]; }
       case 11: features.add("local-sink"); { const t = `a${tmp++}`; return [`val ${t}: array<string> = []\n    ${t}.append(${x})`, false]; }
       case 12: features.add("sink:helper"); { const [call, hl] = helperChain(); helpers.push(...hl); return [`${call}(${x})`, leak]; }
-      default: features.add("sink:each"); return [`each(sks, { s: Sink -> s.push(${x}) })`, leak];
+      default: features.add("sink:each"); return [`each(sks, { s: Sink -> s.push(${x}) })`, true];
     }
   };
   // A helper chain of 0 to 3 functions around a string sink: returns [name of the first, its definitions].
