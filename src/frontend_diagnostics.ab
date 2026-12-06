@@ -48,6 +48,30 @@ class BootstrapFrontendDiagnostic(
     val related: array<BootstrapFrontendRelated> = []
 )
 
+/** Whether `text` is one primary expression, which stands anywhere an operand does: a name, a literal, or such followed by member
+ *  accesses, calls and indexes, with its own brackets balanced (`x`, `a.b`, `f(x)`, `xs[i]`, `12`). Anything with an operator or a space
+ *  at the top level is not. */
+fun bootstrapFrontendIsPrimary(text: string): bool {
+    var depth = 0
+    var index = 0
+    var quoted = false
+    while (index < text.size) {
+        val byte = text[index]
+        if (quoted) {
+            if (byte == 92) index = index + 1
+            else if (byte == 34) quoted = false
+        } else if (byte == 34) quoted = true
+        else if (byte == 40 || byte == 91) depth = depth + 1
+        else if (byte == 41 || byte == 93) {
+            depth = depth - 1
+            if (depth < 0) return false
+        } else if (depth == 0 && !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+            byte == 95 || byte == 46)) return false
+        index = index + 1
+    }
+    depth == 0 && !quoted && text.size > 0
+}
+
 /** Where a new import line goes: after the last top-level `import` line, else after the file's leading comment lines. */
 fun bootstrapFrontendImportInsertion(text: string): int {
     var lineBegin = 0
@@ -392,6 +416,21 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
                     removal.append(BootstrapFrontendFix("Remove unused import", "remove", from, to, ""))
                 } else {
                     removal.append(BootstrapFrontendFix("Remove unused import", "remove", begin, end, ""))
+                }
+            }
+            if (code == "W_REDUNDANT_CONVERSION") {
+                // `int(x)` is `x`: the call's name and parentheses go. An operand that is more than a name, a call or a literal keeps its
+                // own parentheses, so that the code around it reads it as it did.
+                // (A call's end can take the spaces before the operator that follows it.)
+                while (end > begin && end <= text.size && (text[end - 1] == 32 || text[end - 1] == 9)) end = end - 1
+                val call = if (begin >= 0 && end <= text.size && begin < end) text.slice(begin, end) else ""
+                val open = call.indexOf("(")
+                if (open > 0 && call[call.size - 1] == 41) {
+                    val inner = call.slice(open + 1, call.size - 1).trim()
+                    if (inner != "") {
+                        removal.append(BootstrapFrontendFix("Remove the conversion", "rewrite", begin, end,
+                            if (bootstrapFrontendIsPrimary(inner)) inner else "($inner)"))
+                    }
                 }
             }
             if (code == "W_UNUSED_LOCAL" || code == "W_UNUSED_PARAMETER") {
