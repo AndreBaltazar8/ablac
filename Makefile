@@ -771,6 +771,7 @@ test-serial: ablac
 	tools/test-orc-http.sh $(COMPILER)
 	tools/test-http-server.sh $(COMPILER)
 	tools/test-http-serve.sh $(COMPILER)
+	tools/test-http-context.sh $(COMPILER)
 	tools/test-websocket-serve.sh $(COMPILER)
 	tools/test-websocket-tls-client.sh $(COMPILER)
 	tools/test-graceful-reload.sh $(COMPILER)

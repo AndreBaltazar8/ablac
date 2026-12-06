@@ -1892,8 +1892,33 @@ fun HttpVersionedRouter.head(
     this.router.addRoute("HEAD", pattern, this.version, handler)
 }
 
+// The route `HttpRouter.dispatch` picks for a request: its index in `routes` (-1 when none matches) and its path match.
+private class HttpRouteSelection(val index: int, val match: HttpPathMatch)
+
+// `request` with the route parameters of `match`.
+private fun httpRequestRouted(request: HttpRequest, match: HttpPathMatch): HttpRequest = HttpRequest(
+    request.method,
+    request.path,
+    request.query,
+    request.headers,
+    request.body,
+    match.names,
+    match.values,
+    request.peerAddress
+)
+
 // Routes `request` by method, path, and requested version. HEAD can fall back to GET. Passes matched route parameters to the handler and returns its response, or status 404 without a match.
 fun HttpRouter.dispatch(request: HttpRequest): HttpResponse {
+    val selection = this.selectRoute(request)
+    if (selection.index < 0) httpText("not found", 404)
+    else {
+        val handler = this.routes[selection.index].handler
+        handler(httpRequestRouted(request, selection.match))
+    }
+}
+
+// The route `dispatch` runs for `request`: by method, path and requested version, HEAD falling back to GET.
+private fun HttpRouter.selectRoute(request: HttpRequest): HttpRouteSelection {
     val requestedVersion = request.header(this.versionHeader)
     val indexed = this.routes.size > 8 &&
         this.literalRouteBuckets.size == 64 &&
@@ -1969,22 +1994,83 @@ fun HttpRouter.dispatch(request: HttpRequest): HttpResponse {
                 parameterizedPosition < this.parameterizedRouteIndexes.size
         } else routePosition < this.routes.size
     }
-    var response = httpText("not found", 404)
-    if (selected >= 0) {
-        val routed = HttpRequest(
-            request.method,
-            request.path,
-            request.query,
-            request.headers,
-            request.body,
-            selectedMatch.names,
-            selectedMatch.values,
-            request.peerAddress
-        )
-        val handler = this.routes[selected].handler
-        response = handler(routed)
+    HttpRouteSelection(selected, selectedMatch)
+}
+
+/// A router whose handlers take, besides the request, a context value of type `C` that the server owns and lends to one request at a time:
+/// a handler is `fun hit(request: HttpRequest, var app: App): HttpResponse`, and may change `app`. State kept across requests (a count, a
+/// cache, sessions) lives in the context instead of a global, and each server (or test) has its own. Register routes through these methods,
+/// not on `router`, which matches the paths: its handlers are placeholders. Serve it with `serveHttpContext` and its siblings, or call
+/// `dispatch` with a context.
+class HttpContextRouter<C>(
+    val router: HttpRouter,
+    val handlers: array<(HttpRequest, var: C) -> HttpResponse>
+)
+
+/// An empty router whose handlers take a context of type `C`, reading the requested API version from `versionHeader`:
+/// `httpContextRouter<App>()`.
+fun <C> httpContextRouter(versionHeader: string = "Abla-Version"): HttpContextRouter<C> =
+    HttpContextRouter<C>(httpRouter(versionHeader), [])
+
+// The handler the inner router of an HttpContextRouter holds: its dispatch calls the context handler at the same index instead.
+private fun httpContextRouteSlot(request: HttpRequest): HttpResponse = httpText("not found", 404)
+
+/// Registers `handler` for `method`, path `pattern` and API `version` ("" for none), then returns the same router.
+fun <C> HttpContextRouter<C>.addRoute(
+    method: string,
+    pattern: string,
+    version: string,
+    handler: (HttpRequest, var: C) -> HttpResponse
+): HttpContextRouter<C> {
+    this.router.addRoute(method, pattern, version, httpContextRouteSlot)
+    this.handlers.append(handler)
+    this
+}
+
+/// Registers `handler` for an unversioned `method` and path `pattern`, then returns the same router.
+fun <C> HttpContextRouter<C>.route(
+    method: string,
+    pattern: string,
+    handler: (HttpRequest, var: C) -> HttpResponse
+): HttpContextRouter<C> = this.addRoute(method, pattern, "", handler)
+
+/// Registers a GET handler (which also answers HEAD) for path `pattern`.
+fun <C> HttpContextRouter<C>.get(pattern: string, handler: (HttpRequest, var: C) -> HttpResponse): HttpContextRouter<C> =
+    this.addRoute("GET", pattern, "", handler)
+
+/// Registers a POST handler for path `pattern`.
+fun <C> HttpContextRouter<C>.post(pattern: string, handler: (HttpRequest, var: C) -> HttpResponse): HttpContextRouter<C> =
+    this.addRoute("POST", pattern, "", handler)
+
+/// Registers a HEAD handler for path `pattern`.
+fun <C> HttpContextRouter<C>.head(pattern: string, handler: (HttpRequest, var: C) -> HttpResponse): HttpContextRouter<C> =
+    this.addRoute("HEAD", pattern, "", handler)
+
+/// Registers a PUT handler for path `pattern`.
+fun <C> HttpContextRouter<C>.put(pattern: string, handler: (HttpRequest, var: C) -> HttpResponse): HttpContextRouter<C> =
+    this.addRoute("PUT", pattern, "", handler)
+
+/// Registers a PATCH handler for path `pattern`.
+fun <C> HttpContextRouter<C>.patch(pattern: string, handler: (HttpRequest, var: C) -> HttpResponse): HttpContextRouter<C> =
+    this.addRoute("PATCH", pattern, "", handler)
+
+/// Registers a DELETE handler for path `pattern`.
+fun <C> HttpContextRouter<C>.delete(pattern: string, handler: (HttpRequest, var: C) -> HttpResponse): HttpContextRouter<C> =
+    this.addRoute("DELETE", pattern, "", handler)
+
+/// Registers an OPTIONS handler for path `pattern`.
+fun <C> HttpContextRouter<C>.options(pattern: string, handler: (HttpRequest, var: C) -> HttpResponse): HttpContextRouter<C> =
+    this.addRoute("OPTIONS", pattern, "", handler)
+
+/// Routes `request` as `HttpRouter.dispatch` does and lends `context` to the handler it picks; returns its response, or status 404
+/// without a match.
+fun <C> HttpContextRouter<C>.dispatch(request: HttpRequest, var context: C): HttpResponse {
+    val selection = this.router.selectRoute(request)
+    if (selection.index < 0 || selection.index >= this.handlers.size) httpText("not found", 404)
+    else {
+        val handler = this.handlers[selection.index]
+        handler(httpRequestRouted(request, selection.match), context)
     }
-    response
 }
 
 /// Sets the deadlines and bounds of the blocking server (`serveHttp`, `serveHttpOnListener`, `serveHttpOnce`), which reads one connection at a time. In
@@ -2154,7 +2240,25 @@ private fun httpServeConnection(router: HttpRouter, connection: TcpConnection, o
     val read = httpReadRequestWithin(connection, options)
     if (read.timedOut) return -1
     val request = httpRequestOriginForm(httpServeWithPeer(httpParseRequest(read.request), connection))
-    val response = router.dispatch(request)
+    httpServeAnswer(connection, request, router.dispatch(request), options)
+}
+
+// httpServeConnection for a router whose handlers take `context`.
+private fun <C> httpServeContextConnection(
+    router: HttpContextRouter<C>,
+    connection: TcpConnection,
+    options: HttpServeOptions,
+    var context: C
+): int {
+    val read = httpReadRequestWithin(connection, options)
+    if (read.timedOut) return -1
+    val request = httpRequestOriginForm(httpServeWithPeer(httpParseRequest(read.request), connection))
+    httpServeAnswer(connection, request, router.dispatch(request, context), options)
+}
+
+// Writes `response` to `request` on `connection` within the response deadline, and returns the bytes written (-1 when the write failed or
+// ran out of time).
+private fun httpServeAnswer(connection: TcpConnection, request: HttpRequest, response: HttpResponse, options: HttpServeOptions): int {
     // One connection, one response: a refused one is logged here, and render() sends httpResponseRefused() for it.
     val refusal = httpResponseError(response, request.method == "HEAD")
     if (refusal != "") httpResponseRefusalLog(refusal)
@@ -2203,6 +2307,48 @@ fun serveHttpOnListenerWith(router: HttpRouter, var listener: TcpListener, optio
 
 /// Serves requests from `listener` through `router` with the deadlines of `httpServeOptions()` until graceful shutdown. Sends only headers on HEAD requests, closes each client and the listener, and returns zero on graceful shutdown.
 fun serveHttpOnListener(router: HttpRouter, var listener: TcpListener): int = serveHttpOnListenerWith(router, listener, httpServeOptions())
+
+/// `serveHttpOnceWith` for a router whose handlers take a context: lends `context` to the handler of the one request.
+fun <C> serveHttpContextOnceWith(router: HttpContextRouter<C>, var listener: TcpListener, options: HttpServeOptions, var context: C): int {
+    val connection = listener.accept()
+    val written = httpServeContextConnection(router, connection, options, context)
+    connection.close()
+    written
+}
+
+/// `serveHttpOnce` for a router whose handlers take a context: lends `context` to the handler of the one request.
+fun <C> serveHttpContextOnce(router: HttpContextRouter<C>, var listener: TcpListener, var context: C): int =
+    serveHttpContextOnceWith(router, listener, httpServeOptions(), context)
+
+/// `serveHttpOnListenerWith` for a router whose handlers take a context: the caller owns `context`, and the server lends it to one request
+/// at a time (it serves one connection at a time), so each handler sees what the previous ones changed.
+fun <C> serveHttpContextOnListenerWith(router: HttpContextRouter<C>, var listener: TcpListener, options: HttpServeOptions, var context: C): int {
+    tcpEnableGracefulShutdown()
+    while (!tcpShutdownRequested()) {
+        val connection = listener.acceptUntilShutdown()
+        if (connection.descriptor >= 0) {
+            httpServeContextConnection(router, connection, options, context)
+            connection.close()
+        }
+    }
+    listener.close()
+    0
+}
+
+/// `serveHttpOnListener` for a router whose handlers take a context, lent to one request at a time.
+fun <C> serveHttpContextOnListener(router: HttpContextRouter<C>, var listener: TcpListener, var context: C): int =
+    serveHttpContextOnListenerWith(router, listener, httpServeOptions(), context)
+
+/// `serveHttpWith` for a router whose handlers take a context, lent to one request at a time.
+fun <C> serveHttpContextWith(router: HttpContextRouter<C>, port: int, options: HttpServeOptions, var context: C): int {
+    val listener = tcpListen(port)
+    serveHttpContextOnListenerWith(router, listener, options, context)
+}
+
+/// `serveHttp` for a router whose handlers take a context: `serveHttpContext(router, 8080, app)` serves until graceful shutdown, lending
+/// `app` to one request at a time.
+fun <C> serveHttpContext(router: HttpContextRouter<C>, port: int, var context: C): int =
+    serveHttpContextWith(router, port, httpServeOptions(), context)
 
 /** The request line must be `method SP target SP HTTP/1.x` and nothing else: returns 1 for HTTP/1.1, 0 for HTTP/1.0
  *  and -1 for anything else, which is refused (a line that is not a request is never routed). The target is an origin

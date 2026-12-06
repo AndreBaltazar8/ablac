@@ -154,31 +154,45 @@ fun main {
 | `httpGet(path)`, `httpPost(path, body)`, `httpRequest(method, path, body, headers)` | build a request |
 | `httpParseRequest(text)`, `httpParseResponse(text)`, `response.render()` | parse and render the wire format |
 | `httpResponseFieldsError(headers)` | why a response's headers cannot be sent as they are (`""` when they can): a name that is empty or not a token, or a value with CR, LF or NUL. Such a response would change on the wire (a `Location` or cookie value taken from the request could add headers or a second response), so `render()` and every server (`serveHttp`, the event and HTTPS servers, HTTP/2) send a plain `500` with none of its headers instead, and write one line to standard error per connection; HTTP/2 or chunked trailers that cannot be sent end the response early (a reset stream, a closed connection). Check a value taken from the request before putting it in a header |
-| `serveHttp(router, port)`, `serveHttpOnce`, `serveHttpOnListener` (and `...With(..., options)`) | serve over TCP, one request per connection, serially, with deadlines (`HttpServeOptions`; persistent connections and many slow peers: `abla/http/event`) |
+| `serveHttp(router, port)`, `serveHttpOnce`, `serveHttpOnListener` (and `...With(..., options)`); `serveHttpContext(router, port, context)` and its siblings for `httpContextRouter<C>()` | serve over TCP, one request per connection, serially, with deadlines (`HttpServeOptions`; persistent connections and many slow peers: `abla/http/event`) |
 | `httpIpv4Client(authority, address, port, maximumResponseBytes, timeoutMilliseconds, deadlineMilliseconds)`, `httpsClient(host, port, maximumResponseBytes, timeoutMilliseconds, deadlineMilliseconds)` (from `abla/http/tls`), `client.send(request)` | send requests. `timeoutMilliseconds` bounds each read and write. The optional `deadlineMilliseconds` bounds the whole exchange. |
 
 A handler is a plain `(HttpRequest) -> HttpResponse` function. A lambda that changes what it captures (appends to a captured
-array, sets a key of a captured map, bumps a counter) is a `FnMut` closure, and `router.get` refuses it (`method.argument`). Keep state that requests share in a
-top-level `val`, and let named handlers change what it holds:
+array, sets a key of a captured map, bumps a counter) is a `FnMut` closure, and `router.get` refuses it (`method.argument`). Keep
+state that requests share in a context instead: `httpContextRouter<C>()` is a router whose handlers also take a `var` context of type
+`C`, and `serveHttpContext(router, port, context)` owns the context and lends it to one request at a time (the server serves one
+connection at a time), so each handler sees what the previous ones changed. Each server, and each test, has its own context:
 
 ```abla build
 import "abla/http"
 
-class Counter(var hits: int)
+class Counter(var hits: int, val visits: Map<string, int>)
 
-val counter = Counter(0)
-
-fun hit(request: HttpRequest): HttpResponse {
+fun hit(request: HttpRequest, var counter: Counter): HttpResponse {
     counter.hits += 1
     httpText("hit ${counter.hits}")
 }
 
+fun visit(request: HttpRequest, var counter: Counter): HttpResponse {
+    val name = request.parameter("name")
+    val count = (counter.visits.get(name) ?? 0) + 1
+    counter.visits.set(name, count)
+    httpText("$name has visited $count times")
+}
+
 fun main {
-    val router = httpRouter()
+    val router = httpContextRouter<Counter>()
     router.post("/hit", hit)
-    serveHttp(router, 8080)
+    router.get("/visit/:name", visit)
+    var counter = Counter(0, Map())
+    serveHttpContext(router, 8080, counter)
 }
 ```
+
+The context router has the same route methods (`addRoute(method, pattern, version, handler)` for a versioned route), and
+`router.dispatch(request, context)` runs one request, as in a test. `serveHttpContextOnce`, `serveHttpContextOnListener` and their
+`...With(..., options, context)` forms match the context-free ones. A top-level `val` also works for shared state, but there is one per
+process, and a test can't start from a fresh one. The event and HTTPS servers take context-free handlers only.
 
 ### Portable sockets: `abla/net/hosted`
 

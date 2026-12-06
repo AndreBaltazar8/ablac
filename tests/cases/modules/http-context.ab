@@ -1,0 +1,66 @@
+// A router whose handlers take a context (HttpContextRouter): the caller owns the context and dispatch lends it to the handler, which
+// may change it, so state kept across requests needs no global. Route parameters, versions, HEAD falling back to GET and 404 work as
+// they do on HttpRouter, which is unchanged; two contexts served by one router stay apart.
+import "abla/http"
+import "abla/io"
+
+class App(var hits: int, val name: string, val seen: Map<string, int>, val log: array<string>)
+
+fun hit(request: HttpRequest, var app: App): HttpResponse {
+    app.hits += 1
+    httpText("${app.name} ${app.hits}")
+}
+
+fun visit(request: HttpRequest, var app: App): HttpResponse {
+    val user = request.parameter("user")
+    val count = (app.seen.get(user) ?? 0) + 1
+    app.seen.set(user, count)
+    httpText("$user $count")
+}
+
+fun record(request: HttpRequest, var app: App): HttpResponse {
+    app.log.append(request.body)
+    httpText("${app.log.size}", 201)
+}
+
+fun versionOne(request: HttpRequest, var app: App): HttpResponse = httpText("v1")
+fun versionTwo(request: HttpRequest, var app: App): HttpResponse = httpText("v2")
+
+fun plain(request: HttpRequest): HttpResponse = httpText("plain ${request.parameter("id")}")
+
+fun main: int {
+    val router = httpContextRouter<App>()
+    router.get("/hit", hit)
+    router.get("/users/:user", visit)
+    router.post("/log", record)
+    router.addRoute("GET", "/api", "2024-01-01", versionOne)
+    router.addRoute("GET", "/api", "2025-01-01", versionTwo)
+
+    var site = App(0, "site", Map(), [])
+    var other = App(0, "other", Map(), [])
+    val first = router.dispatch(httpGet("/hit"), site).body
+    val second = router.dispatch(httpGet("/hit"), site).body
+    val head = router.dispatch(httpRequest("HEAD", "/hit"), site).status
+    val elsewhere = router.dispatch(httpGet("/hit"), other).body
+    router.dispatch(httpGet("/users/ana"), site)
+    val ana = router.dispatch(httpGet("/users/ana"), site).body
+    val bo = router.dispatch(httpGet("/users/bo"), site).body
+    val posted = router.dispatch(httpPost("/log", "a"), site)
+    router.dispatch(httpPost("/log", "b"), site)
+    val missing = router.dispatch(httpGet("/none"), site).status
+    val wrongMethod = router.dispatch(httpPost("/hit", ""), site).status
+    val latest = router.dispatch(httpGet("/api"), site).body
+    val pinned = router.dispatch(httpGet("/api", [HttpHeader("Abla-Version", "2024-06-01")]), site).body
+
+    // The context-free router is unchanged.
+    val plainRouter = httpRouter()
+    plainRouter.get("/items/:id", plain)
+    val plainBody = plainRouter.dispatch(httpGet("/items/7")).body
+    val plainMissing = plainRouter.dispatch(httpGet("/items")).status
+
+    println("$first|$second|$head|$elsewhere|$ana|$bo|${posted.status} ${posted.body}|$missing|$wrongMethod|$latest|$pinned|$plainBody|$plainMissing")
+    println("${site.hits} ${other.hits} ${site.seen.size} ${site.log.size} ${site.log[1]}")
+    // site 1|site 2|200|other 1|ana 2|bo 1|201 1|404|404|v2|v1|plain 7|404
+    // 3 1 2 2 b
+    site.hits + other.hits + site.seen.size + site.log.size + 34
+}
