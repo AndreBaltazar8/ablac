@@ -125,3 +125,25 @@ fun value(r: Result<int>): int = when (r) {
 ```
 
 **Fix:** add the arm (`is Err<int> -> ...`) or an `else` arm. A program whose `when` over such an interface already named every class is unchanged.
+
+## 6. A closure that changes a captured array or map
+
+A closure that calls a built-in method that changes a captured array or map (`append`, `takeAt`, `truncate`, `clear`; `set`, `remove`, `clear`, `take`), directly,
+through a field or through an element, is a `FnMut`, as one that writes a captured field already was. A parameter, field or constructor argument of a plain
+function type (`() -> void`) does not take a `FnMut`, so a program that passed such a closure there no longer builds: the argument is refused as a function of
+another mode.
+
+```
+fun run(f: () -> void): void { f() }
+
+fun main: int {
+    val xs: array<int> = [1]
+    run({ -> xs.append(2) })     // refused: the closure is an FnMut, `f` is a plain function type
+    0
+}
+```
+
+**Fix:** take the function as a `var` parameter of a `FnMut` type (`fun run(var f: FnMut() -> void)`), or keep the changed array or map where the closure
+doesn't capture it. The standard library's helpers that call a function at once and don't keep it (`mapped`, `sortedBy`, `any`, `all`, `kernelRunCpu`,
+`kernelRunCpuGrid`, `kernelRunCpuShared`) take a `FnMut` now, so such a closure is passed to them as it was before. A `var` parameter of an `FnMut` type also takes
+a plain function that is not a place of its own (a function's name, a function parameter passed on, a field).
