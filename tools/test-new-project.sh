@@ -20,6 +20,9 @@ for project in hello-app hello-lib; do
 done
 grep -Fx 'entry = "src/main.ab"' hello-app/abla.toml
 grep -Fx 'entry = "src/lib.ab"' hello-lib/abla.toml
+# The library's entry is an index over its modules, and the library still builds and tests through it.
+grep -Fx 'export import "greeting.ab"' hello-lib/src/lib.ab
+grep -Fx 'fun greeting(): string = "Hello, Abla!"' hello-lib/src/greeting.ab
 grep -F 'AndreBaltazar8/setup-abla@v1' hello-lib/.github/workflows/ci.yml
 compiler_version=$("$compiler" --version)
 grep -Fx "          version: '${compiler_version#ablac }'" hello-lib/.github/workflows/ci.yml

@@ -3228,6 +3228,42 @@ fun main: int = nextId()
 // error: add: import "./shapes/ids.ab"
 ```
 
+#### An index for a directory
+
+A directory's modules can be fronted by one file that only `export import`s
+them, an *index*. A module that uses several of the directory's files imports
+the index, one line where it imported each file:
+
+```abla file=shapes/index.ab
+export import "geometry.ab"
+export import "ids.ab"
+```
+
+```abla
+import "abla/io"
+import "shapes/index.ab"
+
+fun main {
+    println("${area(Rect(2, 3))} ${nextId()}")   // geometry.ab's and ids.ab's, through the index
+}
+// output:
+// 6 1
+```
+
+- Name it `index.ab`, beside the files it fronts. A directory is not a module
+  path: `import "shapes"` brings in no declaration (an unused import), and
+  `import "shapes/index.ab"` is the index. (A library's entry file does the same for the whole library:
+  `ablac new name --lib` makes `src/lib.ab` an index over its modules.)
+- The index passes on only what the files declare without `private`; a file it
+  does not list stays out of reach (strict imports say `E_NAME_NOT_IMPORTED`).
+  Two files that declare one name make it `E_IMPORT_UNQUALIFIED_AMBIGUOUS` for
+  whoever imports the index, as if they had imported both.
+- A file of the directory imports its siblings directly, not through the index:
+  a file that imports the index it is part of makes a cycle of imports.
+- Importing the index loads every file it lists, used or not, as importing each
+  would; list what the directory's users need, and give a directory's rarely
+  used files an index of their own.
+
 - A module that isn't strict passes on everything it reaches, as today. A
   strict package may import a flat one and the other way round.
 - The standard library is a strict package. A module that fronts another

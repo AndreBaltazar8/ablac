@@ -46,7 +46,8 @@ ablac test tests/greeting.ab
 
 The app prints `Hello, Abla!`. The scaffold includes a manifest, an entry
 at `src/main.ab` and a greeting test. Use `ablac new hello-lib --lib` for
-a library skeleton. The [scaffold test](../../tools/test-new-project.sh)
+a library skeleton: its entry `src/lib.ab` is an [index](../language.md#an-index-for-a-directory)
+that passes on the library's modules. The [scaffold test](../../tools/test-new-project.sh)
 checks that both generated projects build, run and pass their tests.
 
 [Tour](README.md) · [Next: Hello, Abla](01-hello.md)

@@ -20,6 +20,19 @@ lockfile together. Run `ablac package outdated` to see newer tags for
 locked Git dependencies before deciding whether to update. These commands
 use Git and network access for ordinary GitHub repositories.
 
+When a directory grows, front it with an index: a file that only `export import`s
+the others, so a module imports one line for the directory.
+
+```abla fragment
+// render/index.ab
+export import "mesh.ab"
+export import "texture.ab"
+export import "camera.ab"
+
+// game.ab
+import "render/index.ab"
+```
+
 See [modules](../language.md#modules-and-imports) and [packages](../packages.md)
 for manifests, resolving the initial lock, vendoring and offline builds.
 
