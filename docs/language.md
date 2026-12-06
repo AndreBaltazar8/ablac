@@ -2614,7 +2614,7 @@ fun main {
 A range counts down with `downTo` and in steps with `step`, in the header of a `for`: `9 downTo 0` is 9, 8, ... 0 (both ends included), `0 until 10 step 3`
 is 0, 3, 6, 9, `0..10 step 5` is 0, 5, 10, and `10 downTo 0 step 4` is 10, 6, 2. Both ends and the step are read once, before the loop. A step is a whole number of 1
 or more (a literal below 1 is a parse error, `E_PARSE_FOR_STEP`; another stops the program: `panic: a step is a whole number of 1 or more, got 0`), and a range with no element runs nothing.
-The ends and the step are `int`s here (a narrower integer type widens, which a plain `0 until n` does not), and the number of elements is worked out so that no end or step wraps: `0 until 5 step 9223372036854775807` runs once, and `9223372036854775807 downTo -9223372036854775808 step 9223372036854775807` three times. A loop of 2^63 elements or more is not supported. `i, x` count the elements
+The ends and the step are `int`s here (a narrower integer type widens, which a plain `0 until n` does not), and the number of elements is worked out so that no end or step wraps: `0 until 5 step 9223372036854775807` runs once, and `9223372036854775807 downTo -9223372036854775808 step 9223372036854775807` three times. A loop of 2^63 elements or more is not supported (`9223372036854775807 downTo -9223372036854775808` has 2^64 and runs nothing). A full `@unroll` needs literal ends. `i, x` count the elements
 (`for (i, x in 10 downTo 0 step 5)` is 0:10, 1:5, 2:0). They are loop forms, not arrays: `val r = 5 downTo 0` is an error (`0 until n` as a value is an `array<int>`).
 
 ```abla
