@@ -343,6 +343,10 @@ fun bootstrapSteppedLoop(
         var elements = 0
         if (by >= 1) elements = if (closed) (if (span < 0) 0 else span / by + 1) else (if (span <= 0) 0 else (span + by - 1) / by)
         count = bootstrapLoopNumber("$elements", at, atEnd)
+    } else if (!hasStep) {
+        // `downTo` with no step: a count in plain ints (a distance of 2^63 or more is not supported), which the optimiser follows better.
+        count = bootstrapLoopIf(bootstrapLoopOperation("<", fromRead, toRead, at, atEnd), bootstrapLoopNumber("0", at, atEnd),
+            bootstrapLoopOperation("+", bootstrapLoopOperation("-", fromRead, toRead, at, atEnd), bootstrapLoopNumber("1", at, atEnd), at, atEnd), at, atEnd)
     } else {
         val lowEnd = if (down) toRead else fromRead
         val highEnd = if (down) fromRead else toRead
@@ -362,18 +366,27 @@ fun bootstrapSteppedLoop(
     val element = bootstrapLoopOperation(if (down) "-" else "+", fromRead, offset, at, atEnd)
     val prefix: array<BootstrapExpression> = []
     if (whileLoop) {
+        // One counter, `left`, counting down; the element is `to + left` (or `last + left * step`), the position `total - 1 - left`.
         val total = bootstrapLoopName(totalName, at, atEnd)
         val left = bootstrapLoopName(leftName, at, atEnd)
+        val lastName = "abla last $depth"
         statements.append(bootstrapLoopTyped(totalName, count, "int", at, atEnd))
+        if (hasStep) statements.append(bootstrapLoopTyped(lastName, bootstrapLoopOperation("-", fromRead, bootstrapLoopOperation("*",
+            bootstrapLoopOperation("-", total, bootstrapLoopNumber("1", at, atEnd), at, atEnd), stepRead, at, atEnd), at, atEnd), "int", at, atEnd))
         statements.append(BootstrapExpression("local.var", leftName, at, atEnd, [total, BootstrapExpression("type", "inferred", at, at, [])]))
         prefix.append(BootstrapExpression("assign", leftName, at, atEnd, [
             bootstrapLoopOperation("-", left, bootstrapLoopNumber("1", at, atEnd), at, atEnd)
         ]))
-        prefix.append(bootstrapLoopLocal(counter, bootstrapLoopOperation("-", bootstrapLoopOperation("-", total, bootstrapLoopNumber("1", at, atEnd), at, atEnd),
-            left, at, atEnd), at, atEnd))
+        val whileElement = if (hasStep) bootstrapLoopOperation("+", bootstrapLoopName(lastName, at, atEnd),
+            bootstrapLoopOperation("*", left, stepRead, at, atEnd), at, atEnd)
+            else bootstrapLoopOperation("+", toRead, left, at, atEnd)
+        prefix.append(bootstrapLoopLocal(elementName, whileElement, nameToken.begin(), nameToken.end()))
+        if (indexed) prefix.append(bootstrapLoopLocal(indexName, bootstrapLoopOperation("-", bootstrapLoopOperation("-", total,
+            bootstrapLoopNumber("1", at, atEnd), at, atEnd), left, at, atEnd), indexToken.begin(), indexToken.end()))
+    } else {
+        prefix.append(bootstrapLoopLocal(elementName, element, nameToken.begin(), nameToken.end()))
+        if (indexed) prefix.append(bootstrapLoopLocal(indexName, bootstrapLoopName(counter, at, atEnd), indexToken.begin(), indexToken.end()))
     }
-    prefix.append(bootstrapLoopLocal(elementName, element, nameToken.begin(), nameToken.end()))
-    if (indexed) prefix.append(bootstrapLoopLocal(indexName, bootstrapLoopName(counter, at, atEnd), indexToken.begin(), indexToken.end()))
     if (body.kind == "block") {
         for (statement in body.children) prefix.append(statement)
     } else prefix.append(body)
