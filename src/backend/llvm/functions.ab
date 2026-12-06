@@ -1469,6 +1469,34 @@ fun bootstrapLlvmCastNativeScalar(
     result
 }
 
+/** `value` of native scalar type `source` as the number `target` (analysis.ab: scalar.convert): an integer to a float is the nearest (ties to
+ *  even, the sign by the integer's), a float to an integer is truncated toward zero and saturates, NaN giving 0 (LLVM's `fptosi.sat` and
+ *  `fptoui.sat`, as ablaConvertF64ToI64 is), and f32 and f64 widen and round to each other. */
+fun bootstrapLlvmConvertNativeNumber(
+    backend: BootstrapLlvmBackend,
+    value: i64*,
+    source: string,
+    target: string
+): i64* {
+    val sourceFloat = source == "f32" || source == "f64"
+    val targetFloat = target == "f32" || target == "f64"
+    if (!sourceFloat && targetFloat) {
+        return if (bootstrapLlvmIsUnsignedNativeInteger(source)) LLVMBuildUIToFP(backend.builder, value, backend.type(target), "convert.unsigned.to.float")
+        else LLVMBuildSIToFP(backend.builder, value, backend.type(target), "convert.signed.to.float")
+    }
+    if (sourceFloat && targetFloat) {
+        return if (target == "f64") LLVMBuildFPExt(backend.builder, value, backend.type(target), "convert.float.extend")
+        else LLVMBuildFPTrunc(backend.builder, value, backend.type(target), "convert.float.truncate")
+    }
+    if (sourceFloat && bootstrapLlvmIsNativeInteger(target)) {
+        val unsigned = bootstrapLlvmIsUnsignedNativeInteger(target)
+        val name = "llvm.fpto${if (unsigned) "u" else "s"}i.sat.i${bootstrapLlvmScalarBitWidth(target)}.$source"
+        val intrinsic = bootstrapLlvmDeclare(backend, name, backend.type(target), [backend.type(source)], false, [false])
+        return bootstrapLlvmCall(backend, intrinsic, [value], "convert.float.to.integer", false, [false])
+    }
+    value
+}
+
 fun bootstrapLlvmBoxScalar(
     backend: BootstrapLlvmBackend,
     destination: i64*,
@@ -2209,6 +2237,15 @@ fun bootstrapLlvmEmitScalarOperation(
                 else bootstrapLlvmCastNativeScalar(
                     backend, operand, source, target, "scalar.cast"
                 )
+        }
+        if (instruction.opcode == "scalar.convert") {
+            val target = storage.valueTypes[instruction.result]
+            var source = ""
+            if (instruction.left >= 0 && instruction.left < storage.valueTypes.size) source = storage.valueTypes[instruction.left]
+            if (source != "") {
+                val operand = bootstrapLlvmScalarOperand(backend, storage, instruction.left, source)
+                if (!pointerIsNull(operand)) native = bootstrapLlvmConvertNativeNumber(backend, operand, source, target)
+            }
         }
         if (instruction.opcode == "+" || instruction.opcode == "-" ||
             instruction.opcode == "*" || instruction.opcode == "/" ||

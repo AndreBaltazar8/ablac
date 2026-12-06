@@ -4,6 +4,7 @@
 #   - the half-precision conversions (bf16, f16, FP8 E4M3, f16x2 and bf16x2 fma, rounded ints) give CUDA C's bits on the CPU
 #     (half-cpu.ab), and the two fmas are the GPU's fma.rn.f16x2 and fma.rn.bf16x2 in the PTX (half-fma-ptx.ab);
 #   - decimal f64 literals in a kernel keep their f64 bits in the PTX, on any host (literal-ptx.ab);
+#   - `f64(n)`, `int(x)` and the other number conversions in a kernel are the PTX's cvt, saturating for a float to an integer (convert-ptx.ab);
 #   - an extension method and a free function spelled alike (int.twice, int_twice) keep their own bodies in one kernel
 #     (same-spelled-helpers.ab);
 #   - a kernel outside the subset is refused when the program is built, naming the rule: a string (kernel.operation), a
@@ -75,6 +76,14 @@ fi
 "$out/literal-ptx" > "$out/literal.ptx" 2> "$out/literal-ptx.err" || fail "literal-ptx: $(cat "$out/literal-ptx.err")"
 grep -q 0d40A0000000000000 "$out/literal.ptx" && grep -q 0d3FB999999999999A "$out/literal.ptx" ||
     fail "literal-ptx: 2048.0 or 0.1 lost its value in the PTX: $(grep -E "0d[0-9A-F]{16}" "$out/literal.ptx" | head -3)"
+
+# Number conversions in a kernel (convert-ptx.ab), on any host: an integer to a float, a float to an integer (saturating, NaN 0) and f64 to f32.
+"$compiler" build "$cases/convert-ptx.ab" -o "$out/convert-ptx" --fast --no-cache > "$out/convert-ptx.log" 2>&1 ||
+    fail "convert-ptx did not build: $(head -4 "$out/convert-ptx.log")"
+"$out/convert-ptx" > "$out/convert.ptx" 2> "$out/convert-ptx.err" || fail "convert-ptx: $(cat "$out/convert-ptx.err")"
+for instruction in cvt.rn.f64.u64 cvt.rn.f32.f64 cvt.rn.f32.s64 cvt.rzi.s64.f32 setp.nan.f32; do
+    grep -q "$instruction" "$out/convert.ptx" || fail "convert-ptx: no $instruction in the PTX"
+done
 
 # Helpers spelled alike apart from . and _ stay apart (#1317): the CPU's values, and one entry in the PTX.
 "$compiler" build "$cases/same-spelled-helpers.ab" -o "$out/same-spelled-helpers" --fast --no-cache > "$out/same-spelled-helpers.log" 2>&1 ||

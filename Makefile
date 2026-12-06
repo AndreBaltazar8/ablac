@@ -559,6 +559,7 @@ test-serial: ablac
 	tools/test-export-duplicate.sh $(COMPILER)
 	tools/test-stdlib-internals.sh $(COMPILER)
 	tools/test-float-integer-saturation.sh $(COMPILER)
+	tools/test-numeric-conversion.sh $(COMPILER)
 	tools/test-named-method-arguments.sh $(COMPILER)
 	tools/test-auto-copy.sh $(COMPILER)
 	tools/test-named-overloads.sh $(COMPILER)

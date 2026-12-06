@@ -450,9 +450,13 @@ fun main {
 
 ### Floating point
 
-`f64` is the default. `abla/float` converts between integers and floats
-(`f64FromInt`, `f64ToInt`, `f32FromInt`, `f32ToInt`, `f64ToF32`, `f32ToF64`,
-...) and to and from bit patterns. `abla/math` has `sqrt`, `pow`, `sin`, `floor`, `mathPi` and the
+`f64` is the default. A number converts to another type of number by the type's name, as an integer does to
+another width: `f64(n)` and `f32(n)` for an integer or the other float (the nearest value, ties to even), and `int(x)`, `u8(x)`, `i32(x)` and
+the rest for a float. A float to an integer truncates toward zero and saturates at the integer type's ends, and NaN is 0, the same on every
+target and at compile time (`u8(300.0)` is 255, `int(-2.9)` is -2, `i32(1e30)` is 2147483647); an integer to an integer wraps (`u8(300)` is 44),
+and so does nothing else. Text, a `bool` or an array is no number to convert (`type.constructor-argument`). `abla/float` has the same
+conversions as functions (`f64FromInt`, `f64ToInt`, `f32FromInt`, `f32ToInt`, `f64ToF32`, `f32ToF64`, ...) and converts to and from bit
+patterns. `abla/math` has `sqrt`, `pow`, `sin`, `floor`, `mathPi` and the
 rest. `abla/float/text` prints shortest round-trip text and is needed to
 put a float in a template:
 

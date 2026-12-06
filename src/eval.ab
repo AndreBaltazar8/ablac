@@ -2237,35 +2237,84 @@ fun bootstrapEvalLendResult(
         evaluator.valueIsAffine(value)) bootstrapEvalBorrow(value)
     else value
 
-/** `T(x)` for a builtin integer type or a nominal scalar type T: `x` converted
- *  to T; invalid when `name` names neither. */
+/** `value`, a number, as the float `target` ("f32" or "f64"): an integer is the nearest float (ties to even; an unsigned 64-bit one past
+ *  2^63 is halved with its low bit kept, converted and doubled, as the compiled conversion rounds it once), an f32 and an f64 widen and
+ *  round to each other. Anything else is invalid. */
+fun bootstrapEvalToFloat(value: BootstrapEvalValue, target: string): BootstrapEvalValue {
+    if (value.kind == "integer") {
+        var number = value.integer
+        var doubled = false
+        if (value.owner == "u64" && number < 0) {
+            number = bitOr(bitShiftRightUnsigned(number, 1), bitAnd(number, 1))
+            doubled = true
+        }
+        if (target == "f64") {
+            val converted = ablaConvertI64ToF64(number)
+            return bootstrapEvalF64(if (doubled) converted * 2.0 else converted)
+        }
+        val converted = f32FromInt(number)
+        return bootstrapEvalF32(if (doubled) converted * 2.0 else converted)
+    }
+    if (value.kind == "f64") {
+        return if (target == "f64") value else bootstrapEvalF32(ablaConvertF64ToF32(bootstrapEvalAsF64(value)))
+    }
+    if (value.kind == "f32") {
+        return if (target == "f32") value else bootstrapEvalF64(ablaConvertF32ToF64(bootstrapEvalAsF32(value)))
+    }
+    bootstrapEvalInvalid()
+}
+
+/** The float `value` as an integer of `width` ("" for int): truncated toward zero, saturating at the type's ends, NaN 0, as the compiled
+ *  conversion is. */
+fun bootstrapEvalFromFloat(value: BootstrapEvalValue, width: string, nominal: string): BootstrapEvalValue {
+    val number = if (value.kind == "f32") ablaConvertF32ToF64(bootstrapEvalAsF32(value)) else bootstrapEvalAsF64(value)
+    if (width == "u64") {
+        val wrap = -9223372036854775807 - 1
+        val integer = if (number != number || number <= 0.0) 0
+            else if (number >= 18446744073709551616.0) -1
+            else if (number >= 9223372036854775808.0) ablaConvertF64ToI64(number - 9223372036854775808.0) + wrap
+            else ablaConvertF64ToI64(number)
+        return bootstrapEvalScalar(integer, width, nominal)
+    }
+    val bits = bootstrapEvalWidthBits(width)
+    val signed = bootstrapEvalWidthSigned(width)
+    val minimum = if (bits == 64) -9223372036854775807 - 1 else if (signed) 0 - (1 << (bits - 1)) else 0
+    val maximum = if (bits == 64) 9223372036854775807 else if (signed) (1 << (bits - 1)) - 1 else (1 << bits) - 1
+    bootstrapEvalScalar(bootstrapEvalSaturatingTruncate(number, minimum, maximum), width, nominal)
+}
+
+/** `T(x)` for a builtin number type or a nominal scalar type T: `x` converted to T; invalid when `name` names neither. */
 fun bootstrapEvalScalarConversion(
     var evaluator: BootstrapEvaluator,
     expression: BootstrapExpression,
     name: string
 ): BootstrapEvalValue {
     if (expression.children.size != 1) return bootstrapEvalInvalid()
-    // `f32(x)` and `f64(x)` take a value of their own type (analysis allows no
-    // other); a float literal there is an f32 inside `f32(...)`.
+    // `f32(x)` and `f64(x)`: an f32, an f64 or an integer as that float; a float literal there is an f32 inside `f32(...)`.
     val floatType = bootstrapNormalizeType(name)
     if (floatType == "f32" || floatType == "f64") {
         val argument = expression.children[0]
-        return evaluator.evaluate(
+        return bootstrapEvalToFloat(evaluator.evaluate(
             if (floatType == "f32" && bootstrapIsFloatLiteralExpression(argument))
                 bootstrapF32Literals(argument)
             else argument
-        )
+        ), floatType)
     }
     var width = bootstrapEvalIntegerWidth(bootstrapNormalizeType(name))
     var nominal = ""
     if (width == "-") {
         val underlying = bootstrapEvalScalarUnderlying(evaluator, name)
         if (underlying == "") return bootstrapEvalInvalid()
+        // A nominal float converts as the float it wraps.
+        if (underlying == "f32" || underlying == "f64") {
+            return bootstrapEvalToFloat(evaluator.evaluate(expression.children[0]), underlying)
+        }
         width = bootstrapEvalIntegerWidth(underlying)
         nominal = name
     }
     val value = evaluator.evaluate(expression.children[0])
-    // A nominal f64, f32 or bool keeps the representation it wraps.
+    if (width != "-" && (value.kind == "f64" || value.kind == "f32")) return bootstrapEvalFromFloat(value, width, nominal)
+    // A nominal bool keeps the representation it wraps.
     if (width == "-" || value.kind != "integer") value
     else bootstrapEvalScalar(value.integer, width, nominal)
 }

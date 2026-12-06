@@ -211,6 +211,8 @@ Pick `abla/math/v8` only to agree with JavaScript.
 
 ## `abla/float`
 
+`f64(n)`, `f32(n)`, `int(x)`, `u8(x)` and the other type names convert the same way, without an import ([language](../language.md#floating-point)); the functions below are the long forms and stay.
+
 | Function | Converts |
 |---|---|
 | `f64FromInt(n)`, `f64ToInt(x)` | `int` and `f64` (`f64ToInt` truncates toward zero, saturates out-of-range values to the `int` limits, and gives 0 for NaN) |
