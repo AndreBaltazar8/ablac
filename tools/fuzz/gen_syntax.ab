@@ -1,0 +1,232 @@
+// The syntax of v0.2.82 and v0.2.83, as checks of the differential fuzzer (#648): each is a function that prints what the language says about
+// one feature, in random shapes, and the six modes must print the same (a crash, a build that fails in one mode, a different value is a finding).
+//   char_literal_check   character literals (`'a'`, `'\n'`, `'\x41'`, `'\u{41}'`) as integers: sums, comparisons, a byte store, string indexes, `when` arms
+//   enum_check           `enum E: T { A, B = 5, C }` with explicit and implicit numbers: `value`, `fromValue`, a name in a template, `==`, an exhaustive `when`
+//   destructure_check    `val (a, _, c) = x`, `for ((a, b) in xs)`, `for (i, x in xs)`, `for (i, (a, b) in xs)` over a class of two to four fields
+//   counting_for_check   `downTo`, `until`, `..` and `step`, with and without an index, on empty, negative and descending ranges
+//   result_check         `Result<T>` (Ok, Err, failed, valueOrNull, unwrap) and a `when` over the sealed generic with an arm for each class or an `else`
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+
+/** A character literal and its value. */
+class FuzzChar(val text: string, val value: int)
+
+fun fuzzCharPool(): array<FuzzChar> = [
+    FuzzChar("'a'", 97), FuzzChar("'z'", 122), FuzzChar("'A'", 65), FuzzChar("'Z'", 90), FuzzChar("'0'", 48), FuzzChar("'9'", 57),
+    FuzzChar("' '", 32), FuzzChar("'\\n'", 10), FuzzChar("'\\t'", 9), FuzzChar("'\\r'", 13), FuzzChar("'\\\\'", 92), FuzzChar("'\\''", 39),
+    FuzzChar("'\"'", 34), FuzzChar("'\\x41'", 65), FuzzChar("'\\x7f'", 127), FuzzChar("'\\xFF'", 255), FuzzChar("'\\u{7a}'", 122),
+    FuzzChar("'\\u{41}'", 65), FuzzChar("'$'", 36), FuzzChar("'_'", 95)]
+
+fun FuzzGen.charLiteralCheck(index: int): FuzzCheck {
+    val pool = fuzzCharPool()
+    val lines: array<string> = ["fun c$index(): string {", "    var out = \"\""]
+    val word = this.r.pick(["abcxyz", "Hello, World", "a b\tc", "zzz09", "AZaz"])
+    lines.append("    val word = \"$word\"")
+    val count = this.r.range(3, 8)
+    for (n in 0 until count) {
+        val a = pool[this.r.below(pool.size)]
+        val b = pool[this.r.below(pool.size)]
+        val kind = this.r.below(8)
+        if (kind == 0) lines.append("    out = out + \"\${${a.text} + ${b.text}} \"")
+        else if (kind == 1) lines.append("    out = out + (if (${a.text} < ${b.text}) \"lt \" else \"ge \")")
+        else if (kind == 2) lines.append("    val u$n: u8 = ${a.text}\n    out = out + \"\${u$n + u8(1)} \"")
+        else if (kind == 3) lines.append("    out = out + \"\${word[${this.r.below(word.size)}] == ${a.text}} \"")
+        else if (kind == 4) lines.append("    val i$n: int = ${a.text}\n    out = out + \"\${i$n * 2 - ${b.text}} \"")
+        else if (kind == 5) {
+            // a `when` over an integer, with literal arms (a second arm only for a literal of another value, so no arm is written twice)
+            val arms = if (a.value == b.value) "        ${a.text} -> \"first \"" else "        ${a.text} -> \"first \"\n        ${b.text} -> \"second \""
+            lines.append("    val w$n: int = ${this.r.pick([a.text, b.text, "word[0]"])}\n    out = out + when (w$n) {\n$arms\n        else -> \"other \"\n    }")
+        } else if (kind == 6) lines.append("    val s$n: i32 = ${a.text}\n    out = out + \"\${s$n} \"")
+        else lines.append("    var bytes$n: array<u8> = [${a.text}, ${b.text}]\n    bytes$n[0] = ${b.text}\n    out = out + \"\${bytes$n[0] + bytes$n[1]} \"")
+    }
+    lines.append("    out")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
+
+fun FuzzGen.enumCheck(index: int): FuzzCheck {
+    val name = "FzEn$index"
+    val types = ["", "i32", "u8", "i64", "u16", "u32"]
+    val type = this.r.pick(types)
+    val limit = if (type == "u8") 200 else if (type == "u16") 60000 else 100000
+    val count = this.r.range(2, 6)
+    val used: array<int> = []
+    val variants: array<string> = []
+    val values: array<int> = []
+    var previous = -1
+    for (n in 0 until count) {
+        var number = previous + 1
+        var written = false
+        // an explicit number now and then (also out of order), never one already taken
+        if (n == 0 || this.r.chance(0.4)) {
+            number = this.r.range(if (type == "i32" || type == "i64" || type == "") 0 - 50 else 0, limit)
+            written = true
+        }
+        var tries = 0
+        while (arrayHas(used, number) && tries < 20) {
+            number = number + 1
+            written = true
+            tries = tries + 1
+        }
+        if (number > limit || arrayHas(used, number)) {
+            number = 0
+            while (arrayHas(used, number)) number = number + 1
+            written = true
+        }
+        used.append(number)
+        values.append(number)
+        previous = number
+        variants.append(if (written) "V$n = $number" else "V$n")
+    }
+    val header = if (type == "") "enum $name { ${textJoin(variants, ", ")} }" else "enum $name: $type { ${textJoin(variants, ", ")} }"
+    val lines: array<string> = [header, ""]
+    // an extension with an exhaustive `when` (no `else`)
+    lines.append("fun $name.label(): string = when (this) {")
+    for (n in 0 until count) lines.append("    $name.V$n -> \"v$n\"")
+    lines.append("}")
+    lines.append("")
+    lines.append("fun c$index(): string {")
+    lines.append("    var out = \"\"")
+    val all = ArrayBuilder()
+    for (n in 0 until count) all.add("$name.V$n")
+    lines.append("    val all = [${textJoin(all.items, ", ")}]")
+    lines.append("    for (e in all) out = out + \"\${e}=\${e.value}/\${e.label()} \"")
+    // fromValue over every number, the variants', the ones around them and beyond
+    val probes: array<int> = [-1, 0, 1, limit + 1]
+    for (value in values) {
+        probes.append(value)
+        probes.append(value + 1)
+    }
+    lines.append("    for (n in [${textJoin(intTexts(probes), ", ")}]) {")
+    lines.append("        val found = $name.fromValue(n)")
+    lines.append("        out = out + (if (found == null) \"-\" else found.label()) + \" \"")
+    lines.append("    }")
+    lines.append("    out = out + \"\${all[0] == $name.V${this.r.below(count)}} \${all[${count - 1}] != all[0]}\"")
+    lines.append("    out")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
+
+class ArrayBuilder(val items: array<string> = []) {
+    fun add(item: string): void {
+        this.items.append(item)
+    }
+}
+
+fun arrayHas(values: array<int>, value: int): bool {
+    for (candidate in values) if (candidate == value) return true
+    false
+}
+
+fun intTexts(values: array<int>): array<string> {
+    val out: array<string> = []
+    for (value in values) out.append(if (value < 0) "($value)" else "$value")
+    out
+}
+
+fun FuzzGen.destructureCheck(index: int): FuzzCheck {
+    val cls = "FzDs$index"
+    val fieldCount = this.r.range(2, 4)
+    val types: array<string> = []
+    for (n in 0 until fieldCount) types.append(this.r.pick(["int", "int", "string"]))
+    val params: array<string> = []
+    for (n in 0 until fieldCount) params.append("val f$n: ${types[n]}")
+    val lines: array<string> = ["class $cls(${textJoin(params, ", ")})", "", "fun c$index(): string {", "    var out = \"\""]
+    val itemCount = this.r.range(2, 4)
+    val items: array<string> = []
+    for (item in 0 until itemCount) {
+        val args: array<string> = []
+        for (n in 0 until fieldCount) args.append(if (types[n] == "int") "${this.r.range(-9, 99)}" else "\"${this.r.pick(["a", "bc", "", "x y", "z"])}\"")
+        items.append("$cls(${textJoin(args, ", ")})")
+    }
+    lines.append("    val items = [${textJoin(items, ", ")}]")
+    val statements = this.r.range(3, 7)
+    for (s in 0 until statements) {
+        // a pattern of as many names as the class has fields, some of them `_`; at least one name is read
+        val names: array<string> = []
+        val read: array<string> = []
+        for (n in 0 until fieldCount) {
+            if (this.r.chance(0.3)) names.append("_")
+            else {
+                names.append("p${s}_$n")
+                read.append("\${p${s}_$n}")
+            }
+        }
+        val pattern = "(${textJoin(names, ", ")})"
+        val shown = if (read.size == 0) "-" else textJoin(read, ",")
+        val kind = this.r.below(6)
+        if (kind == 0) lines.append("    val $pattern = items[${this.r.below(itemCount)}]\n    out = out + \"$shown;\"")
+        else if (kind == 1) lines.append("    var $pattern = items[${this.r.below(itemCount)}]\n    out = out + \"$shown;\"")
+        else if (kind == 2) lines.append("    for ($pattern in items) out = out + \"$shown;\"")
+        else if (kind == 3) lines.append("    for (i$s, x$s in items) out = out + \"\${i$s}:\${x$s.f0};\"")
+        else if (kind == 4) lines.append("    for (i$s, $pattern in items) out = out + \"\${i$s}:$shown;\"")
+        else lines.append("    val made$s = $cls(${textJoin(sameTypeArgs(types), ", ")})\n    val $pattern = made$s\n    out = out + \"$shown;\"")
+    }
+    lines.append("    out")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
+
+fun sameTypeArgs(types: array<string>): array<string> {
+    val out: array<string> = []
+    for (type in types) out.append(if (type == "int") "7" else "\"made\"")
+    out
+}
+
+fun FuzzGen.countingForCheck(index: int): FuzzCheck {
+    val lines: array<string> = ["fun c$index(): string {", "    var out = \"\""]
+    val loops = this.r.range(3, 7)
+    for (n in 0 until loops) {
+        val from = this.r.range(-6, 12)
+        val to = this.r.range(-6, 12)
+        val step = this.r.range(1, 5)
+        val kind = this.r.below(6)
+        val range = if (kind == 0) "$from downTo $to" else if (kind == 1) "$from downTo $to step $step" else if (kind == 2) "$from until $to step $step"
+            else if (kind == 3) "$from..$to step $step" else if (kind == 4) "$from until $to" else "$from..$to"
+        val indexed = this.r.chance(0.3)
+        if (indexed) lines.append("    for (i$n, k$n in $range) out = out + \"\${i$n}:\${k$n} \"")
+        else lines.append("    for (k$n in $range) out = out + \"\${k$n} \"")
+        lines.append("    out = out + \"| \"")
+    }
+    // the end and the step computed at run time
+    val a = this.r.range(-3, 9)
+    val b = this.r.range(-3, 9)
+    val s = this.r.range(1, 4)
+    lines.append("    val a = $a")
+    lines.append("    val b = $b")
+    lines.append("    val s = $s")
+    lines.append("    for (k in a downTo b step s) out = out + \"\${k} \"")
+    lines.append("    for (k in a until b step s) out = out + \"\${k} \"")
+    lines.append("    out")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
+
+fun FuzzGen.resultCheck(index: int): FuzzCheck {
+    val modulus = this.r.range(2, 5)
+    val factor = this.r.range(2, 9)
+    val lines: array<string> = []
+    lines.append("fun rz$index(n: int): Result<int> = if (n % $modulus == 0) failed<int>(\"code.$index\", \"bad \${n}\") else Ok<int>(n * $factor)")
+    lines.append("")
+    lines.append("fun sz$index(n: int): Result<string> = if (n % $modulus == 1) Err<string>(Failure(\"s.$index\", \"no\", \"\${n}\")) else Ok<string>(\"v\${n}\")")
+    lines.append("")
+    lines.append("fun c$index(): string {")
+    lines.append("    var out = \"\"")
+    val count = this.r.range(4, 9)
+    lines.append("    for (n in 0 until $count) {")
+    lines.append("        val r = rz$index(n)")
+    // each way of looking at it
+    val kind = this.r.below(4)
+    if (kind == 0) lines.append("        out = out + when (r) {\n            is Ok<int> -> \"ok\${r.value} \"\n            is Err<int> -> \"err\${r.error.code} \"\n        }")
+    else if (kind == 1) lines.append("        out = out + when (r) {\n            is Err<int> -> \"E\${r.error.message} \"\n            is Ok<int> -> \"O\${r.value} \"\n        }")
+    else if (kind == 2) lines.append("        out = out + when (r) {\n            is Ok<int> -> \"ok \"\n            else -> \"not \"\n        }")
+    else lines.append("        out = out + \"\${r.valueOrNull() ?? -1} \"")
+    lines.append("        val t = sz$index(n)")
+    lines.append("        out = out + when (t) {\n            is Ok<string> -> t.value + \" \"\n            is Err<string> -> \"[\${t.error.detail}] \"\n        }")
+    lines.append("        if (n % $modulus != 0) out = out + \"\${rz$index(n).unwrap() + 1} \"")
+    lines.append("    }")
+    lines.append("    out")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}

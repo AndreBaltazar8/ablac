@@ -6,7 +6,9 @@
 // Each finding's source is kept in OUTDIR/<kind>-<n>.ab with the seed and the mutation in OUTDIR/findings.txt; `node ... COMPILER SEED 1 OUTDIR`
 // repeats one run: mutant N of seed S is made from the stream of S and N alone (FUZZ_FIRST=N, COUNT 1). FUZZ_CORPUS=stdlib (with
 // FUZZ_MAX_SIZE, and FUZZ_ADD_MAIN=1 for a `fun main`) mutates the standard library's files instead; tools/source-fuzz/subparser.mjs
-// mutates the text of $json, $regex, ... uses.
+// mutates the text of $json, $regex, ... uses. FUZZ_CORPUS may name several directories, separated by commas; FUZZ_SYNTAX=1 adds the tokens of
+// the newer syntax (character literals, enums, destructuring, the indexed for, downTo and step, Result and `when` over a sealed generic) to the
+// pool the mutations draw from (a seed without it repeats as before); a name may also be one file.
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -22,14 +24,17 @@ function stream(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Ma
 
 // The files mutated: tests/cases under 20000 bytes, or FUZZ_CORPUS (a directory of the repository, such as stdlib) under FUZZ_MAX_SIZE.
 const corpus = process.env.FUZZ_CORPUS ?? "tests/cases", maxSize = Number(process.env.FUZZ_MAX_SIZE ?? 20000);
+const fileTally = (dir, found) => { if (dir.endsWith(".ab")) { found.push(dir); return; } for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, e.name); if (e.isDirectory()) fileTally(p, found); else if (e.name.endsWith(".ab")) { const s = fs.statSync(p).size; if (s > 0 && s < maxSize) found.push(p); } } };
 const sources = [];
-(function walk(dir) { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith(".ab")) { const s = fs.statSync(p).size; if (s > 0 && s < maxSize) sources.push(p); } } })(path.join(root, corpus));
+for (const part of corpus.split(",")) fileTally(path.join(root, part.trim()), sources);
 sources.sort();
 // (A file added to tests/cases moves every later pick of the same seed: FUZZ_SKIP=<regex> leaves files out to repeat an older run.)
 if (process.env.FUZZ_SKIP) { const skip = new RegExp(process.env.FUZZ_SKIP); for (let i = sources.length - 1; i >= 0; i--) if (skip.test(sources[i])) sources.splice(i, 1); }
 
 const tokenRe = /[A-Za-z_][A-Za-z0-9_]*|[0-9][0-9_.xXa-fA-F]*|"(?:[^"\\\n]|\\.)*"|\s+|[^\sA-Za-z0-9_"]/g;
 const pool = ["(", ")", "[", "]", "{", "}", "<", ">", ",", ".", ":", ";", "=", "==", "=>", "->", "?", "!", "&&", "||", "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "\"", "'", "`", "$", "${", "@", "#", "fun", "val", "var", "class", "if", "else", "while", "for", "in", "return", "import", "private", "trusted", "by", "lazy", "atomic", "match", "when", "null", "true", "false", "this", "is", "as", "\\", "\n", "/*", "*/", "//", "0", "-1", "9223372036854775807", "9223372036854775808", "1e999", "0x", "\"\"\"", "ä", "\u0000"];
+// The newer syntax, one token or short phrase each: what a mutation inserts or swaps in with FUZZ_SYNTAX=1.
+if (process.env.FUZZ_SYNTAX === "1") pool.push("enum", "downTo", "step", "until", "..", "'a'", "'\\n'", "'\\x41'", "'\\u{41}'", "''", "'ab'", "'\\'", "'", "val (a, b) = ", "var (_, b) = ", "for ((a, b) in ", "for (i, x in ", "for (i, (a, b) in ", "for (i in 9 downTo 0 step 3) ", "(a, (b, c))", "_", "Result<int>", "Ok<int>(", "Err<int>(", "failed<int>(", "is Ok<int> -> ", "is Err<int> -> ", "?? return", "sealed interface ", "enum E { A, B = 5, C }", "E.fromValue(", ".value", "const ", "@unroll ");
 const mutate = (rand, text, label) => {
   const pick = (n) => Math.floor(rand() * n);
   const tokens = text.match(tokenRe) ?? [text];

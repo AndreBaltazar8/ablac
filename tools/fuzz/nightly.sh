@@ -5,7 +5,9 @@
 #   region          tools/region-fuzz/fuzz.mjs, 20 programs a seed, with tools/region-fuzz/known-holes.txt
 #   region-shapes   the same with FUZZ_ONLY_SHAPES=1 (each program one shape statement)
 #   drop            tools/fuzz/drop-differential (resource drops, six modes; a disagreement is minimised to one check)
-#   source          tools/source-fuzz/fuzz.mjs (mutated repository sources), 40 mutants a seed
+#   source          tools/source-fuzz/fuzz.mjs (mutated repository sources), 40 mutants a seed; an odd seed mutates the tests of the newer
+#                   syntax (character literals, enums, destructuring, the indexed for, downTo and step, Result, sealed `when`) with the
+#                   tokens of that syntax added to the pool (FUZZ_SYNTAX=1), an even one the whole of tests/cases as before
 #   analysis        tools/analysis-fuzz/fuzz.mjs (hostile requests to `ablac analyze --stdio`), 10 sessions a seed
 # Seeds start at FIRST-SEED (default: the day's number times 1000, so each day's run is new and can be repeated) and go up
 # one a batch until SECONDS would be passed. Each batch works in OUTDIR/work. A finding (the fuzzer's exit status 1) copies
@@ -28,6 +30,8 @@ first=${5:-$(( $(date -u +%s) / 86400 * 1000 ))}
 # The drop fuzzer's own work folder (tools/fuzz/main.ab's FUZZ_WORK): its minimised programs are copied out of it, never uploaded from it.
 drop_work=$root/build/fuzz-abla
 known_nopos=E_NO_MAIN,E_BUILD_COMMAND_UNSUPPORTED
+# The tests of the newer syntax, for the source fuzzer's odd seeds: directories and single files of tests/cases.
+syntax_corpus=tests/cases/chars,tests/cases/enums,tests/cases/destructuring,tests/cases/for-index,tests/cases/result,tests/cases/sealed-when,tests/cases/modules/char-literals.ab,tests/cases/modules/enums.ab,tests/cases/modules/destructuring.ab,tests/cases/modules/for-index.ab,tests/cases/modules/for-index-unroll.ab,tests/cases/modules/for-range.ab,tests/cases/modules/for-range-extremes.ab,tests/cases/modules/for-range-forms.ab,tests/cases/modules/result.ab,tests/cases/formatter/characters.input.ab,tests/cases/formatter/destructuring.input.ab,tests/cases/formatter/enums.input.ab,tests/cases/formatter/for-index.input.ab
 case $fuzzer in
     region|region-shapes|drop|source|analysis) ;;
     *) echo "fuzz nightly: unknown fuzzer '$fuzzer' (region, region-shapes, drop, source, analysis)" >&2; exit 2 ;;
@@ -68,8 +72,10 @@ while :; do
         source)
             # FUZZ_ADD_MAIN: a mutant that lost its `fun main` gets one, so it is checked whole. FUZZ_KNOWN_NOPOS: E_NO_MAIN (a mutant that
             # broke `fun main` itself) and E_BUILD_COMMAND_UNSUPPORTED (a build node, which --emit-llvm does not run) have no position by design.
-            reproduce="FUZZ_ADD_MAIN=1 FUZZ_KNOWN_NOPOS=$known_nopos node tools/source-fuzz/fuzz.mjs COMPILER $seed 40 OUT 30 8"
-            (cd "$root" && FUZZ_ADD_MAIN=1 FUZZ_KNOWN_NOPOS=$known_nopos timeout -k 10 "$limit" node tools/source-fuzz/fuzz.mjs "$compiler" "$seed" 40 "$work" 30 8) > "$work/log.txt" 2>&1 || status=$?
+            corpus=tests/cases; syntax=0
+            if ((seed % 2 == 1)); then corpus=$syntax_corpus; syntax=1; fi
+            reproduce="FUZZ_ADD_MAIN=1 FUZZ_KNOWN_NOPOS=$known_nopos FUZZ_CORPUS=$corpus FUZZ_SYNTAX=$syntax node tools/source-fuzz/fuzz.mjs COMPILER $seed 40 OUT 30 8"
+            (cd "$root" && FUZZ_ADD_MAIN=1 FUZZ_KNOWN_NOPOS=$known_nopos FUZZ_CORPUS=$corpus FUZZ_SYNTAX=$syntax timeout -k 10 "$limit" node tools/source-fuzz/fuzz.mjs "$compiler" "$seed" 40 "$work" 30 8) > "$work/log.txt" 2>&1 || status=$?
             ;;
         analysis)
             reproduce="node tools/analysis-fuzz/fuzz.mjs COMPILER $seed 10 OUT 60 8"
