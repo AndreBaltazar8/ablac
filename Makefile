@@ -440,6 +440,7 @@ test-serial: ablac
 	tools/test-missing-tool.sh $(COMPILER)
 	tools/test-destructuring.sh $(COMPILER)
 	tools/test-sealed-when.sh $(COMPILER)
+	tools/test-result.sh $(COMPILER)
 	tools/test-loop-control.sh $(COMPILER)
 	tools/test-labeled-loops.sh $(COMPILER)
 	tools/test-nullable-refinement.sh $(COMPILER)

@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# abla/result: the cases tests/cases/modules/result.ab runs (a Result through three layers, the bridges, a resource payload; interp/jit/auto rows in
+# tests/cases/parity/expected-pass.txt); here a `when` that misses a class is refused, a plain Result refuses a resource payload, and `unwrap` of
+# an Err stops the program with the failure's code and message.
+set -euo pipefail
+compiler=${1:-build/ablac}
+project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+output_directory="$project_root/build/result"
+mkdir -p "$output_directory"
+
+check_rejected() {
+    local fixture=$1
+    local expected=$2
+    local output="$output_directory/$fixture"
+    rm -f "$output"
+    set +e
+    "$compiler" build "$project_root/tests/cases/result/$fixture.ab" -o "$output" >"$output.out" 2>"$output.err"
+    local status=$?
+    set -e
+    if [[ $status -ne 1 ]] || ! grep -Fq "$expected" "$output.err"; then
+        echo "result: $fixture was not rejected with $expected" >&2
+        sed -n '1,40p' "$output.err" >&2
+        exit 1
+    fi
+    [[ ! -e $output ]] || exit 1
+}
+
+check_rejected invalid-non-exhaustive 'when.non-exhaustive:Result<i64>'
+check_rejected invalid-resource-payload 'interface.affine-into-plain:Result<Ticket>:Ok<Ticket>'
+
+output="$output_directory/unwrap-panic"
+rm -f "$output"
+"$compiler" build "$project_root/tests/cases/result/unwrap-panic.ab" -o "$output"
+set +e
+"$output" >"$output.out" 2>"$output.err"
+status=$?
+set -e
+if [[ $status -ne 101 ]] || ! grep -Fq 'panic: unwrap of an Err: disk.full: no space left' "$output.err"; then
+    echo "result: unwrap of an Err expected exit 101 with the failure named, got $status" >&2
+    sed -n '1,10p' "$output.err" >&2
+    exit 1
+fi

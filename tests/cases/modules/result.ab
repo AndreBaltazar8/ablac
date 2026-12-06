@@ -1,0 +1,77 @@
+// abla/result: a Result through three layers, `when` over it, the bridges to and from `T?`, and the resource form.
+import "abla/result"
+import "abla/integer"
+
+var released = 0
+
+resource class Ticket(val number: int) {
+    fun drop(): void { released += 1 }
+}
+
+// Layer 1: a Result from a `T?`.
+fun parseNumber(text: string): Result<int> = text.parseInt().orFail("number.parse", "not a number",
+    text)
+
+// Layer 2: a failure passes up with the same Failure, a value is checked.
+fun parsePort(text: string): Result<int> {
+    val number = parseNumber(text)
+    when (number) {
+        is Ok<int> -> if (number.value >= 1 && number.value <=
+            65535) number else fail<int>("port.range", "a port is 1 to 65535", text)
+        is Err<int> -> Err<int>(number.error)
+    }
+}
+
+// Layer 3: a different T, the Failure kept.
+fun portLabel(text: string): Result<string> {
+    val port = parsePort(text)
+    when (port) {
+        is Ok<int> -> Ok<string>("port ${port.value}")
+        is Err<int> -> Err<string>(port.error)
+    }
+}
+
+fun describe(text: string): string {
+    val label = portLabel(text)
+    when (label) {
+        is Ok<string> -> label.value
+        is Err<string> -> "${label.error.code}:${label.error.detail}"
+    }
+}
+
+fun issue(number: int): ResourceResult<Ticket> {
+    if (number < 0) return ResourceErr<Ticket>(Failure("ticket.negative",
+        "no ticket for a negative number"))
+    ResourceOk<Ticket>(Ticket(number))
+}
+
+fun ticketNumber(number: int): int {
+    val result = issue(number)
+    when (result) {
+        is ResourceOk<Ticket> -> {
+            val ticket = move(result.value)
+            ticket.number
+        }
+        is ResourceErr<Ticket> -> -1
+        else -> -2
+    }
+}
+
+fun main: int {
+    var score = 0
+    if (describe("8080") == "port 8080") score += 1
+    if (describe("70000") == "port.range:70000") score += 1
+    if (describe("web") == "number.parse:web") score += 1
+    // the bridges
+    if (portLabel("22").valueOrNull() == "port 22") score += 1
+    if (portLabel("x").valueOrNull() == null) score += 1
+    val absent: int? = null
+    if (absent.orFail("a", "b").valueOrNull() == null) score += 1
+    if (parsePort("443").unwrap() == 443) score += 1
+    val failure = Failure("c", "m")
+    if (failure.detail == "") score += 1
+    // a resource payload: moved out of Ok and let go once, nothing to let go on Err
+    if (ticketNumber(5) == 5 && released == 1) score += 1
+    if (ticketNumber(-3) == -1 && released == 1) score += 1
+    if (score == 10) 42 else score
+}

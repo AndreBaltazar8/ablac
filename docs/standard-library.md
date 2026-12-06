@@ -55,6 +55,7 @@ adjacent comments, not `@param` tags in a function's comment.
 | [256-bit integers](stdlib/uint256.md) | `abla/uint256`, `abla/int256` ([int256](stdlib/int256.md)) |
 | [128-bit integers](stdlib/uint128.md) | `abla/uint128`, `abla/int128` ([int128](stdlib/int128.md)) |
 | [UUIDs](stdlib/uuid.md) | `abla/uuid` |
+| [Results: a value or why there is none](stdlib/result.md) | `abla/result` |
 | [Command lines: flags, options, positionals, help](stdlib/args.md) | `abla/args` |
 | [Regular expressions](stdlib/regex.md) | `abla/regex` |
 | [Hashing, encryption and encoding](stdlib/security-and-dates.md) | `abla/crypto` |
@@ -84,6 +85,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/array` | `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays |
 | `abla/map` | `getOrDefault` on maps (`isEmpty`, `size`, `get`, `set` and the rest are built in); `entries()`, the keys with their values as `array<MapEntry<K, V>>` (`key`, `value`) |
 | `abla/tuple` | `Pair<A, B>` (`first`, `second`) and `Triple<A, B, C>` (`first`, `second`, `third`): classes for two or three results, taken apart by `val (a, b) = pair` |
+| `abla/result` | `Result<T>` (`Ok<T>`, `Err<T>`), `Failure(code, message, detail)`, `valueOrNull`, `unwrap`, `orFail`, `fail`; `ResourceResult<T>` for a resource value ([results](stdlib/result.md)) |
 | `abla/text` | string helpers (split, trim, replace, ...) and UTF-8 validation, code points and slicing |
 | `abla/simd` | fixed-width vectors; `targetHas`, `cpuHas`, AES rounds and carry-less multiply |
 | `abla/ct` | secret integers, masks and selects with no branch or index on the value |

@@ -1,0 +1,56 @@
+// Results: a value or why there is none (docs/stdlib/result.md). A function whose input can be wrong says so in its type,
+//
+//   fun parsePort(text: string): Result<int> =
+//       text.parseInt().orFail("port.number", "a port is a number")
+//
+// and its caller sees both cases in a `when` the compiler checks, or takes the value out with `valueOrNull()` or `unwrap()`.
+// `T?` stays for "absent" (a lookup, `parseInt`) and `panic` for a bug; a failure of the world (a file, a socket, a body) is a `Result`.
+import "abla/process"
+
+/** Why a call failed: `code` is stable and meant for a program to branch on (`"port.number"`), `message` is for a person, `detail`
+ *  is what the code can't say (the text that did not parse). One class for the whole library, so an error passes through layers
+ *  with no conversion. */
+class Failure(val code: string, val message: string, val detail: string = "")
+
+/** The result of a call that can fail: `Ok` holds the value, `Err` the `Failure`. `when (result)` must name both
+ *  (`when.non-exhaustive` otherwise). A payload that is a `resource class` is refused (`interface.affine-into-plain`): see `ResourceResult`. */
+sealed interface Result<T>
+
+/** The value of a call that went well. */
+class Ok<T>(val value: T): Result<T>
+
+/** A call that failed. `T` is the type the call would have returned: it is only there for `when` to see the pair as one `Result<T>`. */
+class Err<T>(val error: Failure): Result<T>
+
+/** The value, or `null` when the call failed (the reason is dropped): the bridge to `T?`, for `?? default` and `?? return`. */
+fun <T> Result<T>.valueOrNull(): T? = when (this) {
+    is Ok<T> -> this.value
+    is Err<T> -> null
+}
+
+/** The value, or a stop of the program (`panic`) naming the failure: for a caller that has shown the call cannot fail (a test, `main`). */
+fun <T> Result<T>.unwrap(): T = when (this) {
+    is Ok<T> -> this.value
+    is Err<T> -> panic("unwrap of an Err: ${this.error.code}: ${this.error.message}")
+}
+
+/** `Ok` of the value, or `Err` with this code and message when it is `null`: the bridge from `T?` (`text.parseInt().orFail("n", "not a number")`). */
+fun <T> T?.orFail(code: string, message: string, detail: string = ""): Result<T> {
+    val value = this
+    if (value == null) Err<T>(Failure(code, message, detail)) else Ok<T>(value)
+}
+
+/** A failed `Result<T>` from a code and a message, for `return fail<int>("port.range", "...")` (the same as `Err<int>(Failure(...))`). */
+fun <T> fail(code: string, message: string, detail: string = ""): Result<T> = Err<T>(Failure(code,
+    message, detail))
+
+/** The result of a call that can fail and whose value is a `resource class`: a plain `Result` refuses one (`interface.affine-into-plain`),
+ *  because the value would be let go unreleased. A resource interface can't be `sealed`, so a `when` over it needs an `else` arm; move
+ *  the value out of `Ok` in its arm (`move(r.value)`), which makes the arm its owner. */
+resource interface ResourceResult<T>
+
+/** The resource of a call that went well. */
+resource class ResourceOk<T>(val value: T): ResourceResult<T>
+
+/** A call with a resource result that failed. */
+resource class ResourceErr<T>(val error: Failure): ResourceResult<T>
