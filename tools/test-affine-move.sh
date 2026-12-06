@@ -143,7 +143,7 @@ for program in \
     fi
 done
 
-for program in managed-borrow-results inferred-borrow-results inferred-borrow-nominal; do
+for program in managed-borrow-results inferred-borrow-results inferred-borrow-nominal null-default-plain-reference; do
     "$compiler" build "$project_root/tests/cases/modules/$program.ab" \
         -o "$output_directory/$program"
     set +e

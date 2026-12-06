@@ -962,6 +962,36 @@ instantiated with a nullable class), where a `null` path has no source. A
 result whose paths come from several sources keeps its declared type, and a
 written contract is always kept as written.
 
+`x ?? default` and `x ?? return` over a nullable view give a plain reference, not a view: `val v = first(items) ?? return` holds the element
+it took, as `val c = holder.counter` does. `items` may change afterwards and `v` is still read. A replaced element stays readable as the old one,
+a changed one (`items[0].stock += 1`) is seen through `v` (it is the same object), and the value may be appended to and stored back
+(`val list = map.get(key) ?? []`, `list.append(x)`, `map.set(key, list)`). Keep the nullable (`val view = first(items)`, then
+`if (view != null)`) to have a view whose source can't change while it is read.
+
+```abla
+import "abla/io"
+
+class Item(var stock: int)
+
+fun first(items: array<Item>): Item? {
+    for (item in items) if (item.stock > 0) return item
+    null
+}
+
+fun main {
+    var items = [Item(1)]
+    val plain = first(items) ?? return
+    items[0] = Item(2)           // the element is replaced: `plain` is the old one
+    println("${plain.stock} ${items[0].stock}")
+    val same = first(items) ?? return
+    items[0].stock += 10         // the same object: seen through `same`
+    println("${same.stock}")
+}
+// output:
+// 1 2
+// 12
+```
+
 A view of a global (`holder.get()` with `holder` a global) is as lasting as
 the global, so a local holding it is an ordinary reference, as
 `val c = holder.counter` is: it may be a `var`, and the global may change
