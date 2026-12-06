@@ -11,6 +11,7 @@ the release. If you are coming from an older release than v0.2.82, read
 | A class that holds a resource, given as a plain interface | `interface.affine-into-plain:<interface>:<class>` | [1](#1-a-class-that-holds-a-resource-and-a-plain-interface) |
 | `val (a, b) = value` destructures a class; `abla/tuple` has `Pair` and `Triple`; `abla/map` has `MapEntry` and `Map.entries()` | nothing breaks for a program that does not use them; a program that imports `abla/map` and has its own `entries` extension on a `Map` may call the library's instead | [2](#2-destructuring-pair-triple-and-mapentry) |
 | `request.parseJson()` without a JSON Content-Type | the error's `message` changed (its `code` did not) | [3](#3-the-message-of-unsupported_media_type) |
+| A type in a signature that nothing declares, in code nothing uses | `type.unknown:<name>` | [4](#4-a-type-nothing-declares) |
 
 ## 1. A class that holds a resource, and a plain interface
 
@@ -90,3 +91,16 @@ own declaration is the one its code names, also when it imports `abla/tuple` or 
 `HttpRequest.parseJson()` on a request with a missing or non-JSON Content-Type is refused as before, with the code `unsupported_media_type` and no parsing. Only the
 `message` of its `JsonError` changed, from "HTTP request Content-Type is not a JSON media type" to "Content-Type must be application/json (or a media type ending in
 +json)", so a response made from it says what to send. A client or test that compares the text, rather than the code, has to be changed; the code is the thing to match.
+
+## 4. A type nothing declares
+
+A type that a class field, a method or function parameter or result, a global or an interface member writes was checked only where a value met it, so a
+declaration nothing used could name a type that does not exist (a misspelled or never-imported class) and still build. It is now `type.unknown:<name>`
+at the declaration, once for the name however many places write it:
+
+```
+class Session(val user: Usr)   // type.unknown:Usr
+```
+
+**Fix:** write the name as declared, or import its module. Nothing changes for a program whose signatures name only types it declares or imports. The check
+does not read a `compile fun`'s types, a generic's template, or generated code.

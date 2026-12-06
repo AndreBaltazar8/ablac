@@ -458,6 +458,7 @@ test-serial: ablac
 	tools/test-ct-grant-help.sh $(COMPILER)
 	tools/test-unused-imports.sh $(COMPILER)
 	tools/test-unused-locals.sh $(COMPILER)
+	tools/test-unknown-types.sh $(COMPILER)
 	tools/test-unused-parameters.sh $(COMPILER)
 	tools/test-unused-declarations.sh $(COMPILER)
 	tools/test-json-construction.sh $(COMPILER)

@@ -2181,6 +2181,19 @@ fun bootstrapCouldNameScalarType(name: string): bool {
     true
 }
 
+fun bootstrapTypeWordByte(byte: int): bool =
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+
+/** The words of a type string that are not names: the constructors and the types the language itself has. */
+fun bootstrapTypeConstructorWord(word: string): bool =
+    word == "array" || word == "nullable" || word == "shared" || word == "weak" || word == "mutex" || word == "cell" ||
+    word == "generator" || word == "task" || word == "thread" || word == "borrow" || word == "once" || word == "mut" ||
+    word == "noescape" || word == "var" || word == "own" || word == "map" || word == "function" || word == "string" ||
+    word == "cstring" || word == "void" || word == "never" || word == "unknown" || word == "bool" || word == "any" ||
+    // (The spelled generics, inside a function type's parameters, where the stages before leave them as written.)
+    word == "Shared" || word == "Weak" || word == "Mutex" || word == "Cell" || word == "Map" || word == "Generator" || word == "Task" ||
+    word == "Thread"
+
 fun bootstrapScalarTypeUnderlyingValid(type: string): bool =
     type == "bool" || type == "char" ||
     type == "i8" || type == "u8" ||
@@ -3140,6 +3153,8 @@ fun bootstrapSemanticHelp(code: string): string {
             "the class's method of this name must take the interface member's parameter types and modes and return its result type"
         "interface.unknown" ->
             "a class conforms only to interfaces; this name isn't one"
+        "type.unknown" ->
+            "this isn't a class, interface or type the program declares or imports: write its name as declared, or import its module"
         "interface.resource-into-plain" ->
             "a plain interface's values copy freely, so a resource class can't conform to one"
         "interface.affine-into-plain" ->
@@ -12897,6 +12912,82 @@ class BootstrapAnalyzer(
 
     fun hasVisibleLocal(name: string): bool = this.visibleLocalIndex(name) >= 0
 
+    /** The first word of the type string `type` that names no type: not a class, interface or alias, not one of the language's own
+     *  (a scalar, `string`, the constructors `array`, `map`, `function`...), not a type parameter's stand-in. "" when each is known. */
+    fun firstUnknownTypeName(type: string): string {
+        var at = 0
+        while (at < type.size) {
+            if (!bootstrapTypeWordByte(type[at])) {
+                at = at + 1
+                continue
+            }
+            var end = at
+            while (end < type.size && bootstrapTypeWordByte(type[end])) end = end + 1
+            // (After `borrow@` is the name of what is lent, not a type.)
+            if (at == 0 || type[at - 1] != 64) {
+                val word = type.slice(at, end)
+                if (!this.typeWordIsKnown(word)) return word
+            }
+            at = end
+        }
+        ""
+    }
+
+    fun typeWordIsKnown(word: string): bool {
+        if (word.size == 0 || (word[0] >= 48 && word[0] <= 57)) return true
+        if (bootstrapScalarTypeUnderlyingValid(word) || bootstrapTypeConstructorWord(word) || bootstrapIsVectorType(word) ||
+            bootstrapIsSecretType(word)) return true
+        if (this.typeDeclarations.find(word) >= 0) return true
+        // (A scalar spelled as written, `int`, inside a function type the stages before left as written.)
+        if (bootstrapNormalizeType(word) != word) return true
+        // A generic's instance (its name spells the type arguments) or a type parameter's stand-in.
+        word.indexOf("__abla_generic_") >= 0 || word.indexOf("__abla_tparam_") >= 0
+    }
+
+    /** A type a declaration's signature writes that nothing declares is an error at the declaration, also when nothing uses it. One
+     *  error for each name. */
+    fun checkSignatureTypes(declarations: array<BootstrapDeclaration>): void {
+        var reported = bootstrapStringSet()
+        var seen = bootstrapStringSet()
+        var index = 0
+        while (index < declarations.size) {
+            val declaration = declarations[index]
+            index = index + 1
+            if (declaration.typeParameters.size > 0 || declaration.generatedNamespace != "") continue
+            this.currentSourceIdentity = declaration.sourceIdentity
+            this.checkDeclarationTypes(declaration, declaration, reported, seen)
+            for (method in declaration.methods) {
+                if (method.typeParameters.size == 0) this.checkDeclarationTypes(method, declaration, reported, seen)
+            }
+        }
+    }
+
+    fun checkDeclarationTypes(declaration: BootstrapDeclaration, owner: BootstrapDeclaration, var reported: BootstrapStringSet, var seen: BootstrapStringSet): void {
+        // (A `compile fun` takes and returns the compile-time interface's own classes `ImportSource`, `ResolvedImport`: the evaluator makes them.)
+        if (declaration.kind == "class" || declaration.kind == "interface" || declaration.kind == "fun" || declaration.kind == "extern") {
+            for (type in declaration.parameterTypes) this.checkTypeName(type, owner, reported, seen)
+        }
+        if (declaration.kind == "fun" || declaration.kind == "extern" || declaration.kind == "val" || declaration.kind == "var" ||
+            declaration.kind == "type") {
+            if (declaration.resultType != "inferred" && declaration.resultType != "") this.checkTypeName(declaration.resultType, owner, reported, seen)
+        }
+    }
+
+    fun checkTypeName(type: string, owner: BootstrapDeclaration, var reported: BootstrapStringSet, var seen: BootstrapStringSet): void {
+        if (type == "" || type == "inferred") return
+        // (A type string seen once is known or reported: most of a program's are `string`, `i64` and its own classes, written over and over.)
+        if (seen.contains(type)) return
+        seen.add(type)
+        val normalized = bootstrapNormalizeType(type)
+        // (A type the stages before left as written, as a function type's `(own: Shared<T>) -> int`, is spelled with spaces: not read here.)
+        if (normalized.indexOf(" ") >= 0) return
+        val word = this.firstUnknownTypeName(normalized)
+        if (word == "" || reported.contains(word)) return
+        reported.add(word)
+        val mark = word.indexOf("__abla_generic_")
+        this.failAtOffset("type.unknown:${if (mark > 0) word.slice(0, mark) else word}", owner.begin)
+    }
+
     /** The standard-library module (`abla/process/environment`) that declares the function or method `name` names
      *  (`processEnvironment`, `Path.readText`), or "" when the program does or nothing does. */
     fun standardModuleDeclaring(name: string): string {
@@ -18012,6 +18103,7 @@ class BootstrapAnalyzer(
         this.errors = this.errors + parsed.errors
         this.enumsPresent = bootstrapProgramHasEnums(parsed.declarations)
         this.prepareSymbolIndex(parsed.declarations.size)
+        this.checkSignatureTypes(parsed.declarations)
         var capabilityAction = 0
         while (capabilityAction < parsed.actions.size) {
             if ((capabilityAction & 63) == 0 && bootstrapAnalysisBudgetExpired()) return this.budgetStopped()
