@@ -699,6 +699,38 @@ async function fieldAssign(mode) {
     await s.close();
 }
 
+// A destructuring's names are locals (`val (low, high) = span()`, `for ((x, y) in spans)`): an editor hovers and finds each, and nothing is reported.
+async function destructuredNames(mode) {
+    const main = [
+        'import "abla/tuple"',
+        'class Span(val begin: int, val end: int)',
+        'fun span(): Pair<int, int> = Pair(1, 2)',
+        'fun main: int {',
+        '    val (low, high) = span()',
+        '    var total = 0',
+        '    for ((x, y) in [Span(1, 2)]) total += x + y',
+        '    return low + high + total',
+        '}',
+        '',
+    ].join('\n');
+    const p = fixture(`destructured-names-${mode}`, { 'main.ab': main });
+    const s = await start(p, { mode });
+    const a = await s.analyze();
+    noErrors(a);
+    const d = doc(a, path.join(p, 'main.ab'));
+    assert.deepEqual(d.diagnostics.filter((x) => x.severity === 'error'), []);
+    assert.deepEqual(d.symbols.filter((x) => x.name.startsWith('abla ')).map((x) => x.name), [], 'the parser\'s own locals are no symbols');
+    for (const name of ['low', 'high', 'x', 'y']) {
+        const symbol = d.symbols.find((x) => x.name === name && /local/.test(x.id));
+        assert.ok(symbol, `${name} is a local symbol`);
+        const uses = occurrence(d, name).filter((o) => o.declarationId === symbol.id);
+        assert.ok(uses.length >= 2, `${name} is declared and used`);
+        const hover = (await s.rpc('query/hover', { uri: d.uri, offset: uses[uses.length - 1].range.start })).result.value;
+        assert.equal(hover.symbol.name, name);
+    }
+    await s.close();
+}
+
 // An enum's cases are symbols of its type, as a class's fields are (an editor lists them for `Button.` and finds, hovers and renames
 // them): each use of `Button.Ghost` names its case, and `value`, `fromValue` and `"$b"` need no symbol of their own.
 async function enumCases(mode) {
@@ -2723,7 +2755,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
+const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), destructured_names: () => destructuredNames('graph-v1'), destructured_names_v2: () => destructuredNames('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

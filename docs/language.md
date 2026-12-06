@@ -1410,6 +1410,49 @@ affine values cannot be duplicated by this operation. A delegated field
 also needs an explicit copy method so that the class can define how its
 delegate is rebuilt.
 
+### Destructuring
+
+`val (a, b) = value` reads the fields of a class's primary constructor, in order, into names of the code's own. `var` makes the names
+mutable. A `_` takes a field and binds nothing. The value is evaluated once.
+
+```abla
+import "abla/io"
+import "abla/tuple"
+
+class Reply(val status: int, val body: string)
+
+fun reply(): Reply = Reply(201, "made")
+fun bounds(): Pair<int, int> = Pair(3, 9)
+
+fun main {
+    val (status, body) = reply()
+    val (low, high) = bounds()
+    val (_, text) = reply()
+    for ((first, second) in [Pair(1, 2), Pair(3, 4)]) println("$first $second")
+    println("$status $body ${high - low} $text")
+}
+// output:
+// 1 2
+// 3 4
+// 201 made 6 made
+```
+
+- **The names are the use site's own.** The class keeps its field names (`reply().status` still works); the pattern names the fields by place, so renaming
+  a field cannot break a destructuring and reordering the constructor's parameters changes what each name holds.
+- **A `for` takes a pattern too:** `for ((key, value) in map.entries())`: each element is destructured, and the names are the loop body's. With the
+  position of each element (`for (i, x in xs)`) the element may be a pattern: `for (i, (key, value) in map.entries())`; the index comes first.
+- **Which classes.** Any class (generic ones included: `Pair<int, string>`) whose primary constructor parameters are `val` or `var` fields. The pattern
+  names every field: a count that differs is `E_DESTRUCTURE` naming both counts. The properties of the class body (`by lazy`) are not constructor fields and
+  are not counted. The value's type must be known where the pattern is written; a value of a type parameter `T` is not a class there.
+- **Equality.** Nothing changes: `==` on an object is identity. A `Pair` is a class like any other.
+- **Not yet.** A class with a resource or borrowed field, and a class that is a resource itself, cannot be destructured (a destructuring would have to move the
+  fields out): `E_DESTRUCTURE`. A destructuring is not a lambda parameter (`{ (a, b) -> ... }`): destructure the parameter in the first line of the body.
+  `_` stays an ordinary name everywhere else.
+
+`abla/tuple` has `Pair<A, B>(first, second)` and `Triple<A, B, C>(first, second, third)`: classes to return two or three values from a function.
+`Map`'s `entries()` (`abla/map`) gives `array<MapEntry<K, V>>`: `MapEntry` has `key` and `value`, and `for ((key, value) in map.entries())` reads both
+without searching the map again for each key.
+
 ### Interfaces
 
 An interface names a set of methods. A class conforms to it, and its values

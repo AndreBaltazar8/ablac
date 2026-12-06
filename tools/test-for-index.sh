@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # `for (i, x in xs)`: the accepted forms run in tests/cases/modules/for-index.ab (interp/jit/auto rows in
-# tests/cases/parity/expected-pass.txt); here each refused form is rejected with its own error.
+# tests/cases/parity/expected-pass.txt); here each refused form is rejected with its own error (a parenthesised pair is a destructuring of the
+# element, which an int is not: tests/cases/modules/destructuring.ab has the accepted `for (i, (a, b) in xs)`).
 set -euo pipefail
 compiler=${1:-build/ablac}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -29,7 +30,7 @@ diagnostics=(
     'assignment.immutable'
     'assignment.immutable'
     'for.source'
-    'E_PARSE_EXPECTED_TOKEN'
+    'is not a class'
     'identifier:i'
     'local.initializer:s'
     'E_PARSE_FOR_STEP'

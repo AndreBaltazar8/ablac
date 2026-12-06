@@ -1096,7 +1096,9 @@ class BootstrapParser(
     var typeTokensOwned: bool = false,
     // The nesting error was reported (an error after it is not). A flag: searching the diagnostics for it at every error was quadratic in
     // their number (a 40 KB file of errors took a minute).
-    var nestingFailed: bool = false
+    var nestingFailed: bool = false,
+    // How many destructurings were read: the name of each one's local (the position of the source would change when the formatter moves it).
+    var destructurings: int = 0
 ) {
     fun declareBinding(name: string, stable: bool) {
         this.bindingNames.append(name)
@@ -1636,7 +1638,7 @@ class BootstrapParser(
         while (!this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_END)) {
             val before = this.position
             if (this.at(BOOTSTRAP_TOKEN_VAL) || this.at(BOOTSTRAP_TOKEN_VAR)) {
-                statements.append(this.parseLocal())
+                this.parseLocalInto(statements)
             } else if (this.at(BOOTSTRAP_TOKEN_WHILE)) {
                 statements.append(this.parseWhile())
             } else if (this.at(BOOTSTRAP_TOKEN_DO)) {
@@ -1755,6 +1757,93 @@ class BootstrapParser(
         )
     }
 
+    /** A `val` or `var` statement into `statements`: a name, or a destructuring `val (a, b) = value`. */
+    fun parseLocalInto(var statements: array<BootstrapExpression>) {
+        if (this.position + 1 < this.tokens.size && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_LPAREN)
+            this.parseDestructure(statements)
+        else statements.append(this.parseLocal())
+    }
+
+    /** After a pattern's error: past the `)` that closes it (a pattern of one more level too). */
+    fun skipPattern() {
+        var depth = 1
+        while (depth > 0 && !this.at(BOOTSTRAP_TOKEN_END) && !this.at(BOOTSTRAP_TOKEN_NEWLINE)) {
+            if (this.at(BOOTSTRAP_TOKEN_LPAREN)) depth = depth + 1
+            if (this.at(BOOTSTRAP_TOKEN_RPAREN)) depth = depth - 1
+            this.position = this.position + 1
+        }
+    }
+
+    /** The names of a destructuring pattern, `(a, b, _)`, from its `(`; the `)` ends it. */
+    fun parseDestructureNames(): array<BootstrapToken> {
+        val names: array<BootstrapToken> = []
+        this.expect(BOOTSTRAP_TOKEN_LPAREN)
+        this.skipSeparators()
+        var more = !this.at(BOOTSTRAP_TOKEN_RPAREN)
+        while (more && !this.at(BOOTSTRAP_TOKEN_END)) {
+            if (this.at(BOOTSTRAP_TOKEN_LPAREN)) {
+                this.fail("DESTRUCTURE_NESTED", "a destructuring names values, not another pattern",
+                    "take the inner value apart on its own line: `val (inner, rest) = value` and then `val (a, b) = inner`")
+                this.skipPattern()
+                return names
+            }
+            names.append(this.tokens[this.position])
+            this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+            if (this.at(BOOTSTRAP_TOKEN_COLON)) {
+                this.fail("DESTRUCTURE_TYPE", "a name of a destructuring has no type of its own: it has its field's",
+                    "write `val (a, b) = value`; to give a type, write `val a: T = value.field`")
+                this.skipPattern()
+                return names
+            }
+            this.skipSeparators()
+            more = this.consume(BOOTSTRAP_TOKEN_COMMA)
+            if (more) this.skipSeparators()
+        }
+        this.expect(BOOTSTRAP_TOKEN_RPAREN)
+        if (names.size < 2) this.fail("DESTRUCTURE_NAMES", "a destructuring names at least two values", "write `val (first, second) = value`")
+        names
+    }
+
+    /** What `val (a, b) = value` stands for after `value` has a local of its own: each name reads the field of the value's class at its
+     *  place in the primary constructor (`__abla_field_<place>_of_<count>`, named_arguments.ab gives it the field's name). `_` binds nothing. */
+    fun destructureLocals(
+        names: array<BootstrapToken>, temporary: string, localKind: string, var statements: array<BootstrapExpression>
+    ) {
+        for (place in 0 until names.size) {
+            val name = names[place]
+            val text = bootstrapTokenText(this.source, name)
+            if (text == "_") continue
+            val read = BootstrapExpression("member", "__abla_field_${place}_of_${names.size}", name.begin(), name.end(), [
+                // (Zero-width, at the pattern's first name: the one place all the reads of a pattern share.)
+                BootstrapExpression("identifier", temporary, names[0].begin(), names[0].begin(), [])
+            ])
+            statements.append(BootstrapExpression("local.$localKind", text, name.begin(), name.end(), [
+                read,
+                BootstrapExpression("type", "inferred", name.begin(), name.begin(), [])
+            ]))
+            this.declareBinding(text, localKind == "val")
+        }
+    }
+
+    fun parseDestructure(var statements: array<BootstrapExpression>) {
+        val start = this.tokens[this.position]
+        val localKind = bootstrapTokenKindName(start.kind())
+        this.position = this.position + 1
+        val names = this.parseDestructureNames()
+        var initializer = BootstrapExpression("missing", "", this.tokens[this.position].begin(), this.tokens[this.position].begin(), [])
+        if (this.consume(BOOTSTRAP_TOKEN_EQUAL)) {
+            this.skipSeparators()
+            initializer = this.parseExpression()
+        } else this.fail("DESTRUCTURE_VALUE", "a destructuring needs a value: `$localKind (a, b) = value`")
+        val temporary = "abla destructure ${this.destructurings}"
+        this.destructurings = this.destructurings + 1
+        statements.append(BootstrapExpression("local.val", temporary, start.begin(), initializer.end, [
+            initializer,
+            BootstrapExpression("type", "inferred", start.begin(), initializer.begin, [])
+        ]))
+        this.destructureLocals(names, temporary, localKind, statements)
+    }
+
     fun parseLocal(): BootstrapExpression {
         val start = this.tokens[this.position]
         val localKind = bootstrapTokenKindName(this.tokens[this.position].kind())
@@ -1835,7 +1924,7 @@ class BootstrapParser(
         while (!this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_END)) {
             val before = this.position
             if (this.at(BOOTSTRAP_TOKEN_VAL) || this.at(BOOTSTRAP_TOKEN_VAR)) {
-                statements.append(this.parseLocal())
+                this.parseLocalInto(statements)
             } else if (this.at(BOOTSTRAP_TOKEN_WHILE)) {
                 statements.append(this.parseWhile())
             } else if (this.at(BOOTSTRAP_TOKEN_DO)) {
@@ -2175,20 +2264,36 @@ class BootstrapParser(
         this.expect(BOOTSTRAP_TOKEN_FOR)
         this.expect(BOOTSTRAP_TOKEN_LPAREN)
         this.skipSeparators()
+        // `for (x in xs)`, `for ((a, b) in xs)` (the element taken apart), `for (i, x in xs)` and `for (i, (a, b) in xs)`.
         var name = this.tokens[this.position]
-        this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+        var pattern = false
+        var names: array<BootstrapToken> = []
+        if (this.at(BOOTSTRAP_TOKEN_LPAREN)) {
+            pattern = true
+            names = this.parseDestructureNames()
+        } else this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
         val indexToken = name
         var indexed = false
         if (this.at(BOOTSTRAP_TOKEN_COMMA)) {
             indexed = true
+            if (pattern) {
+                this.fail("FOR_BINDINGS", "the index of a `for` comes first and is one name: `for (i, (a, b) in xs)`")
+                pattern = false
+            }
             this.position = this.position + 1
-            name = this.tokens[this.position]
-            this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+            this.skipSeparators()
+            if (this.at(BOOTSTRAP_TOKEN_LPAREN)) {
+                pattern = true
+                names = this.parseDestructureNames()
+            } else {
+                name = this.tokens[this.position]
+                this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+            }
             if (this.at(BOOTSTRAP_TOKEN_COMMA)) {
                 this.fail("FOR_BINDINGS", "a `for` binds an index and an element: `for (i, x in xs)`")
                 while (!this.at(BOOTSTRAP_TOKEN_IN) && !this.at(BOOTSTRAP_TOKEN_RPAREN) && !this.at(BOOTSTRAP_TOKEN_END) &&
                     !this.at(BOOTSTRAP_TOKEN_NEWLINE)) this.position = this.position + 1
-            } else if (bootstrapTokenText(this.source, indexToken) == bootstrapTokenText(this.source, name)) {
+            } else if (!pattern && bootstrapTokenText(this.source, indexToken) == bootstrapTokenText(this.source, name)) {
                 this.failAt("FOR_BINDINGS", "the index and the element of a `for` have one name, `${bootstrapTokenText(this.source, name)}`",
                     name.begin(), name.end(), "give them two")
             }
@@ -2228,21 +2333,36 @@ class BootstrapParser(
         this.expect(BOOTSTRAP_TOKEN_RPAREN)
         this.skipSeparators()
         val bindings = this.bindingNames.size
-        this.declareBinding(bootstrapTokenText(this.source, name), true)
+        // The element of `for ((a, b) in values)`: the loop's own name holds it, and the body starts with the names read from it.
+        val loopName = if (pattern) "abla destructure ${this.destructurings}" else bootstrapTokenText(this.source, name)
+        if (pattern) this.destructurings = this.destructurings + 1
+        var reads: array<BootstrapExpression> = []
+        if (pattern) this.destructureLocals(names, loopName, "val", reads)
+        else this.declareBinding(loopName, true)
         if (indexed) this.declareBinding(bootstrapTokenText(this.source, indexToken), true)
         val depth = bootstrapIndexedLoopDepth
         if (indexed || counting) bootstrapIndexedLoopDepth = depth + 1
-        val body = this.parseControlBody()
+        var body = this.parseControlBody()
         bootstrapIndexedLoopDepth = depth
         this.checkDiscardedLast(body)
         this.leaveBindings(bindings)
-        if (counting && range) return bootstrapSteppedLoop(start, depth, indexed, indexToken, bootstrapTokenText(this.source, indexToken), name,
+        if (counting && range && pattern) {
+            // (The numbers of a range are ints, which have no fields to take apart; the loop that follows is only for the parse to go on.)
+            val first = if (names.size > 0) names[0] else name
+            this.failAt("FOR_RANGE", "the numbers of a `downTo` or `step` range are ints, which have no fields to take apart", first.begin(), first.end(),
+                "bind one name: `for (i in 9 downTo 0)`")
+        } else if (counting && range) return bootstrapSteppedLoop(start, depth, indexed, indexToken, bootstrapTokenText(this.source, indexToken), name,
             bootstrapTokenText(this.source, name), source, down, downEnd, stepped, body)
+        if (pattern) {
+            if (body.kind == "block") for (statement in body.children) reads.append(statement)
+            else reads.append(body)
+            body = BootstrapExpression("block", body.text, body.begin, body.end, reads)
+        }
         if (indexed) return bootstrapIndexedLoop(start, depth, indexToken, bootstrapTokenText(this.source, indexToken),
-            bootstrapTokenText(this.source, name), source, body)
+            loopName, source, body)
         BootstrapExpression(
             "for",
-            bootstrapTokenText(this.source, name),
+            loopName,
             start.begin(),
             body.end,
             [source, body]
@@ -3697,8 +3817,17 @@ class BootstrapParser(
         if (kind == "fun" && this.at(BOOTSTRAP_TOKEN_LESS)) typeParameters =
             this.parseTypeParameters()
         var nameToken = this.tokens[this.position]
-        this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
-        var declarationName = bootstrapTokenText(this.source, nameToken)
+        var scopeName = ""
+        if ((kind == "val" || kind == "var") && this.at(BOOTSTRAP_TOKEN_LPAREN)) {
+            // `val (a, b) = value` outside a body: one error, and the declaration goes on as a value of no name.
+            this.fail("DESTRUCTURE_SCOPE", "a destructuring is a statement of a body: a top-level `$kind` has one name",
+                "write `$kind pair = value` here and `$kind (a, b) = pair` inside the function that uses them")
+            this.position = this.position + 1
+            this.skipPattern()
+            nameToken = this.tokens[this.position - 1]
+            scopeName = "abla destructure"
+        } else this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+        var declarationName = if (scopeName != "") scopeName else bootstrapTokenText(this.source, nameToken)
         var extensionOwner = ""
         // `fun array<int>.total()`, `fun string?.orEmpty()`: the receiver is
         // any type, read up to the `.` before the method name.
@@ -4687,6 +4816,10 @@ fun bootstrapIsExtensionFieldKind(kind: string): bool =
  *  `Owner.__abla_default_<field>()`, whose body is the default expression (so
  *  it reads `this` and the receiver's fields as an extension function does). */
 fun bootstrapExtensionFieldDefaultName(field: string): string = "__abla_default_$field"
+
+/** The read a destructuring name stands for, before it has the field's name (parser.ab, parseDestructure). */
+fun bootstrapIsDestructureRead(expression: BootstrapExpression): bool =
+    expression.kind == "member" && expression.text.startsWith("__abla_field_")
 
 /** Appends each extension field's default function after the declarations. */
 fun bootstrapAppendExtensionFieldDefaults(var declarations: array<BootstrapDeclaration>): void {

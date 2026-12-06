@@ -711,8 +711,31 @@ class BootstrapNamedArgumentNormalizer(
         result
     }
 
+    /** A name of `val (a, b) = value` reads the field of the value's class the probe found at its place (the parser wrote
+     *  `__abla_field_<place>_of_<count>`): the read of that field, or the error saying why the pattern does not fit. */
+    fun destructureRead(written: BootstrapExpression, read: BootstrapExpression): BootstrapExpression {
+        if (this.typeProbe == null)
+            this.typeProbe = bootstrapBuildNamedProbe(this.declarations, this.actions, this.actionSources)
+        val probe = this.typeProbe
+        val choice = if (probe == null) null else probe.find(this.sourceIdentity, written)
+        if (choice != null && choice.copyUnavailable.startsWith("=")) {
+            return BootstrapExpression("member", choice.copyUnavailable.slice(1, choice.copyUnavailable.size),
+                read.begin, read.end, read.children)
+        }
+        // One error for the pattern (its reads share the place of its first name), not one for each name.
+        val pattern = "${this.sourceIdentity}@${read.children[0].begin}"
+        if (bootstrapDestructureQuiet) return read
+        for (seen in bootstrapDestructureReported) if (seen == pattern) return read
+        bootstrapDestructureReported.append(pattern)
+        this.errors = this.errors + 1
+        val reason = if (choice == null) "its type is not known here" else choice.copyUnavailable
+        this.diagnostics = "${this.diagnostics}error[E_DESTRUCTURE]: a value cannot be destructured: $reason\nsource[named-argument]:${this.sourceIdentity}:${read.begin}:${read.end}\nhelp: destructuring reads the fields of a class's primary constructor, in order: `val (a, b) = Pair(1, 2)`\n"
+        read
+    }
+
     fun requiresNormalization(expression: BootstrapExpression): bool {
         if (expression.kind == "member.call" && expression.text == "copy") return true
+        if (bootstrapIsDestructureRead(expression)) return true
         var required = false
         var child = 0
         while (!required && child < expression.children.size) {
@@ -971,6 +994,7 @@ class BootstrapNamedArgumentNormalizer(
             expression.end,
             normalizedChildren
         )
+        if (bootstrapIsDestructureRead(result)) return this.destructureRead(expression, result)
         if (result.kind == "member.call" && result.text == "copy") {
             if (trackCopyTypes && result.children.size == 1 &&
                 bootstrapWrittenCopyResult(this, this.writtenCopyType(expression.children[0])) != "")
@@ -1751,9 +1775,16 @@ fun bootstrapCommitEdits(
     ))
 }
 
+/** The destructuring patterns an error was reported for in this normalization (named_arguments.ab, destructureRead). */
+var bootstrapDestructureReported: array<string> = []
+var bootstrapDestructureQuiet = false
+
 fun bootstrapNormalizeNamedArguments(
     parsed: BootstrapParseResult
 ): BootstrapParseResult {
+    bootstrapDestructureReported = []
+    // A pattern the parser refused has its error already.
+    bootstrapDestructureQuiet = parsed.errors > 0
     var normalizer = BootstrapNamedArgumentNormalizer(
         parsed.declarations,
         bootstrapNamedTargetIndex(parsed.declarations),

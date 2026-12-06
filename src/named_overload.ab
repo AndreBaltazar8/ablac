@@ -38,6 +38,7 @@ fun bootstrapNamedHasArguments(expression: BootstrapExpression): bool {
 }
 fun bootstrapNamedProbeBody(expression: BootstrapExpression): bool {
     if (expression.kind == "member.call" && expression.text == "copy") return true
+    if (bootstrapIsDestructureRead(expression)) return true
     if ((expression.kind == "call" || expression.kind == "member.call") &&
         bootstrapNamedHasArguments(expression)) return true
     for (child in expression.children) if (bootstrapNamedProbeBody(child)) return true
@@ -350,4 +351,87 @@ fun bootstrapBuildNamedProbe(declarations: array<BootstrapDeclaration>,
         linuxPrintStandardError("named.probe:1 calls:${cache.choices.size}\n")
     }
     cache
+}
+
+fun bootstrapDestructureNumber(text: string): int {
+    var value = 0
+    for (at in 0 until text.size) value = value * 10 + (int(text[at]) - 48)
+    value
+}
+
+/** The type of a destructuring name's read (`__abla_field_<place>_of_<count>` of the value's local): the class of the value, its
+ *  constructor field at that place (the lazy properties of the body are not fields), recorded for named_arguments.ab to name. */
+fun bootstrapInferDestructureField(var analyzer: BootstrapAnalyzer, expression: BootstrapExpression): string {
+    val cache = analyzer.namedProbe
+    if (cache == null) return ""
+    val previous = cache.find(analyzer.currentSourceIdentity, expression)
+    if (previous != null) return previous.result
+    val receiver = bootstrapBorrowElementType(analyzer.infer(expression.children[0]))
+    val marker = expression.text.slice(13, expression.text.size)
+    val split = marker.indexOf("_of_")
+    val place = bootstrapDestructureNumber(marker.slice(0, split))
+    val count = bootstrapDestructureNumber(marker.slice(split + 4, marker.size))
+    var owner: BootstrapDeclaration? = null
+    val known = analyzer.typeDeclarations.find(receiver)
+    if (known >= 0 && analyzer.declarations[known].kind == "class") owner = analyzer.declarations[known]
+    if (owner == null) {
+        // A generic class named by a call's result has no instance yet: its template, by its name.
+        // An instance is named `Box__abla_generic_string_si64` (generics.ab); a type written out is `Box<string, int>`.
+        val mark = receiver.indexOf("__abla_generic_")
+        val angle = receiver.indexOf("<")
+        val head = bootstrapSourceVisibleType(if (mark > 0) receiver.slice(0, mark) else if (angle > 0) receiver.slice(0, angle) else receiver)
+        // The name an instance carries is its class's own (a module's private or same-named class has its module's prefix), so the
+        // class is the one that has exactly that name; the name as written is the way only when no name matches and one class has it.
+        val raw = if (mark > 0) receiver.slice(0, mark) else if (angle > 0) receiver.slice(0, angle) else receiver
+        for (candidate in analyzer.generics.declarations) {
+            if (owner == null && candidate.kind == "class" && candidate.extensionOwner == "" && candidate.name == raw) owner = candidate
+        }
+        if (owner == null) {
+            var written = 0
+            var only: BootstrapDeclaration? = null
+            for (candidate in analyzer.generics.declarations) {
+                if (candidate.kind == "class" && candidate.extensionOwner == "" && bootstrapSourceVisibleType(candidate.name) == head) {
+                    written = written + 1
+                    only = candidate
+                }
+            }
+            if (written == 1) owner = only
+        }
+    }
+    var unavailable = ""
+    var field = -1
+    val declaration = owner
+    if (declaration == null) {
+        unavailable = if (bootstrapNamedProbeUnknown(receiver)) "its type is not known here"
+            else if (receiver.startsWith("nullable:")) "it can be null: check it for null first (`if (value != null)`)"
+            else "`$receiver` is not a class"
+    } else {
+        var fields = 0
+        for (index in 0 until declaration.parameters.size) {
+            // A lazy property of the body is not a constructor field.
+            if (bootstrapIsLazyMemberProperty(declaration, index)) continue
+            if (fields == place) field = index
+            fields = fields + 1
+            if (bootstrapIsAnyDelegatedProperty(declaration, index))
+                unavailable = "the field `${declaration.parameters[index]}` is delegated"
+            else if (declaration.parameterKinds[index] != "val" && declaration.parameterKinds[index] != "var")
+                unavailable = "the constructor parameter `${declaration.parameters[index]}` is not a field"
+            else if (declaration.parameterKinds[index] == "own" || analyzer.typeIsAffine(declaration.parameterTypes[index]) ||
+                bootstrapIsBorrowType(declaration.parameterTypes[index]))
+                unavailable = "the field `${declaration.parameters[index]}` is a resource or a borrow (a resource cannot be destructured yet)"
+        }
+        if (unavailable == "" && analyzer.typeIsAffine(declaration.name)) unavailable = "`${declaration.name}` is a resource (a resource cannot be destructured yet)"
+        if (unavailable == "" && fields != count)
+            unavailable = "`${bootstrapSourceVisibleType(declaration.name)}` has $fields field${if (fields == 1) "" else "s"} and the pattern names $count"
+    }
+    if (declaration == null || unavailable != "" || field < 0) {
+        cache.choices.append(BootstrapNamedChoice(analyzer.currentSourceIdentity, expression.begin, expression.end,
+            expression.kind, expression.text, -1, -1, false, "unknown", false, if (unavailable == "") "it has no such field" else unavailable))
+        return "unknown"
+    }
+    // The field's name, after an `=`, is what named_arguments.ab writes for the read.
+    val type = analyzer.fieldType(receiver, declaration.parameters[field])
+    cache.choices.append(BootstrapNamedChoice(analyzer.currentSourceIdentity, expression.begin, expression.end,
+        expression.kind, expression.text, -1, -1, true, type, false, "=${declaration.parameters[field]}"))
+    type
 }
