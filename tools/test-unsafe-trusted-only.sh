@@ -44,6 +44,8 @@ for pair in unsafe-trusted-only.tsv:unsafe sys-trusted-only.tsv:sys; do
             print line
         } { previous = $0 }' $(find "stdlib/abla/$module" -name '*.ab') | sort)
     [[ -n $expected ]] || fail "no restricted declarations in tools/$list"
+    repeated=$(awk -F'\t' 'NR > 1 { print $3 }' "tools/$list" | sort | uniq -d)
+    [[ -z $repeated ]] || fail "tools/$list names a declaration twice: $(echo $repeated)"
     [[ $expected == "$marked" ]] || fail "the marks and tools/$list differ: $(diff <(echo "$expected") <(echo "$marked") | head -6)"
     count=$((count + $(wc -l <<< "$expected")))
 done
