@@ -1078,6 +1078,82 @@ val BOOTSTRAP_PARSER_CHAIN_MESSAGE = "an else-if or `??` chain of more than $BOO
 var bootstrapParserOperatorChainLimit = 10000
 var bootstrapParserOperators = 0
 
+/** Where a tag-form subparser invocation (`$xml <a><b/></a>`) written from `begin` (its `<`) ends, for the formatter: just after the tag that closes the first
+ *  element (`<x>` ... `</x>`, `<x/>`, over lines while one is open; a comment, `<![CDATA[...]]>` and `<?...?>` are text, as are a quoted attribute and a `{...}` hole),
+ *  else the end of its first line. */
+fun bootstrapSubparserTagEnd(source: string, begin: int): int {
+    val size = source.size
+    var first = begin
+    while (first < size && source[first] != 10) first = first + 1
+    var index = begin
+    var depth = 0
+    while (index < size) {
+        val byte = source[index]
+        if (byte == 10) {
+            if (depth <= 0) return index
+            index = index + 1
+        } else if (byte == 123) {
+            var braces = 1
+            index = index + 1
+            while (index < size && braces > 0) {
+                if (source[index] == 123) braces = braces + 1
+                if (source[index] == 125) braces = braces - 1
+                index = index + 1
+            }
+        } else if (byte == 60 && index + 1 < size) {
+            val next = source[index + 1]
+            if (next == 33 && source.slice(index, index + 4) == "<!--") {
+                val close = source.indexOf("-->", index + 4)
+                if (close < 0) return first
+                index = close + 3
+            } else if (next == 33 && source.slice(index, index + 9) == "<![CDATA[") {
+                val close = source.indexOf("]]>", index + 9)
+                if (close < 0) return first
+                index = close + 3
+            } else if (next == 63 || next == 33) {
+                val close = source.indexOf(">", index + 2)
+                if (close < 0) return first
+                index = close + 1
+            } else if (next == 47) {
+                depth = depth - 1
+                val close = source.indexOf(">", index + 2)
+                if (close < 0) return first
+                index = close + 1
+                if (depth <= 0) return index
+            } else if ((next >= 97 && next <= 122) || (next >= 65 && next <= 90) || next == 95 || next == 58 || next >= 128) {
+                depth = depth + 1
+                index = index + 1
+                var open = true
+                while (open && index < size) {
+                    val inside = source[index]
+                    if (inside == 34 || inside == 39) {
+                        val close = source.indexOf(source.slice(index, index + 1), index + 1)
+                        if (close < 0) return first
+                        index = close + 1
+                    } else if (inside == 123) {
+                        var braces = 1
+                        index = index + 1
+                        while (index < size && braces > 0) {
+                            if (source[index] == 123) braces = braces + 1
+                            if (source[index] == 125) braces = braces - 1
+                            index = index + 1
+                        }
+                    } else if (inside == 62) {
+                        if (source[index - 1] == 47) depth = depth - 1
+                        index = index + 1
+                        open = false
+                        if (depth <= 0) return index
+                    } else index = index + 1
+                }
+            } else index = index + 1
+        } else index = index + 1
+    }
+    if (depth <= 0) size else first
+}
+
+/** Set while the formatter parses (bootstrapFormat): a subparser invocation is then bounded for keeping it as it is, not for compiling it. */
+var bootstrapParserFormatterMode: bool = false
+
 class BootstrapParser(
     val sourceIdentity: string,
     val source: string,
@@ -1399,6 +1475,14 @@ class BootstrapParser(
             "UNCLOSED_DELIMITER",
             "expected closing delimiter `${bootstrapTokenKindName(close)}`"
         )
+    }
+
+    /** After the expression a declaration is written with (`fun f() = value`, `val x = value`): the rest of its line is another statement's, which needs a
+     *  newline or `;` before it. It was skipped without a word (`fun main(): int = 0 "open` built); it is the error of a statement that goes on, then skipped. */
+    fun endDeclarationExpression() {
+        if (!this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_NEWLINE) && !this.at(BOOTSTRAP_TOKEN_SEMICOLON) &&
+            !this.at(BOOTSTRAP_TOKEN_END) && this.errors == 0) this.failStatementSeparator()
+        this.skipToDeclarationEnd()
     }
 
     fun skipToDeclarationEnd() {
@@ -2553,6 +2637,16 @@ class BootstrapParser(
             this.position = this.position + 1
         }
         var finished = false
+        // The formatter's parse (bootstrapParserFormatterMode): an invocation written `$name <tag ...>text</tag>` runs to the end of its tags, past the `;`, `,`
+        // and `&` its text may hold (`&amp;`), and over lines while a tag is open: the formatter keeps the whole of it as it is. Compilation is unchanged.
+        if (bootstrapParserFormatterMode && this.at(BOOTSTRAP_TOKEN_LESS)) {
+            val stop = bootstrapSubparserTagEnd(this.source, this.tokens[this.position].begin())
+            while (!this.at(BOOTSTRAP_TOKEN_END) && this.tokens[this.position].begin() < stop) {
+                if (!this.at(BOOTSTRAP_TOKEN_NEWLINE)) end = this.tokens[this.position].end()
+                this.position = this.position + 1
+            }
+            finished = true
+        }
         while (!finished && !this.at(BOOTSTRAP_TOKEN_END)) {
             if (this.at(BOOTSTRAP_TOKEN_LPAREN) || this.at(BOOTSTRAP_TOKEN_LBRACKET) ||
                 this.at(BOOTSTRAP_TOKEN_LBRACE)) {
@@ -3995,7 +4089,7 @@ class BootstrapParser(
             if (this.consume(BOOTSTRAP_TOKEN_EQUAL)) {
                 this.skipSeparators()
                 expression = this.parseExpression()
-                this.skipToDeclarationEnd()
+                this.endDeclarationExpression()
             }
             else if (this.at(BOOTSTRAP_TOKEN_LBRACE)) {
                 expression = this.parseBlock()
@@ -4097,7 +4191,7 @@ class BootstrapParser(
                     "write `$kind $declarationName = value`, or `$kind $declarationName by lazy { value }`"
                 )
             }
-            this.skipToDeclarationEnd()
+            this.endDeclarationExpression()
         }
         this.leaveBindings(enclosingBindings)
         this.bindingFloor = enclosingFloor

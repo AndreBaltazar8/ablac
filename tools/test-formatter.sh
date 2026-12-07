@@ -53,6 +53,12 @@ for fixture in "$cases"/*.input.ab; do
     [[ ! -s "$out/check2" ]] || fail "$name: --check printed a diff after formatting"
     echo "formatter: ${name%.input.ab} golden, stdin, check, idempotence and mode passed"
 done
+# A tag-form subparser invocation whose text holds `;`, `,` and `&amp;` is kept as written (it was refused as a syntax error: the invocation
+# ended at the first `;`), also over lines while a tag is open.
+fmt 0 "$root/tests/cases/xml-literal/main.ab" "$out/xml-literal" -
+fmt 0 "$out/xml-literal" "$out/xml-literal-again" -
+same "$out/xml-literal-again" "$out/xml-literal" "xml-literal/main.ab: formatting is not idempotent"
+grep -qF '{message} &amp; &#xE9;</data>' "$out/xml-literal" || fail "xml-literal/main.ab: the invocation's text changed"
 
 # Formatting is a parser-only command, independent of an installed sysroot.
 printf 'fun main:int=0\n' > "$out/short.ab"

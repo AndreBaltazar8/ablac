@@ -75,7 +75,8 @@ syntax, and inline/dangling comments retain their token boundary. Their text
 is never wrapped or rewritten, including spaces inside block comments.
 
 Strings and interpolation bodies, raw text blocks, custom subparser invocations
-and declaration-block source payloads stay verbatim. Raw-string indentation is
+and declaration-block source payloads stay verbatim. An invocation written `$name <tag ...>text</tag>` is kept to the end of its tags (its text may hold `;`, `,` and `&amp;`, and span lines); one whose
+body its provider bounds by its own quoting (a `$sql {...}` or a raw block with backticks) cannot be bounded without running the provider, and the file is refused. Raw-string indentation is
 part of the literal and is preserved. The formatter neither loads imports nor
 executes compile-time code or subparser providers. If the preliminary parser
 cannot safely parse/bound a construct, the command refuses that input rather
