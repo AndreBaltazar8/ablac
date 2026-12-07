@@ -1628,7 +1628,19 @@ fun bootstrapGenericInferMemberCall(
     val actual = bootstrapBorrowElementType(receiver)
     // An extension written for exactly this receiver (`fun array<int>.last()`) is the more specific one: the call is its.
     if (bootstrapGenericConcreteExtensions.contains("${bootstrapNormalizeType(actual)}.$name")) return ""
-    val chosen = bootstrapGenericExtensionFor(analyzer.generics, name, actual)
+    var chosen = bootstrapGenericExtensionFor(analyzer.generics, name, actual)
+    // None for the class itself: one of an interface it implements (`Ok(1).isOk()` finds `fun <T> Result<T>.isOk()`), an extension
+    // written for that interface's instance before a generic one (the method index then finds it under the class).
+    var receiverType = actual
+    if (chosen < 0) {
+        for (implemented in bootstrapGenericClassInterfaces(analyzer, bootstrapNormalizeType(actual))) {
+            if (chosen < 0) {
+                if (bootstrapGenericConcreteExtensions.contains("$implemented.$name")) return ""
+                chosen = bootstrapGenericExtensionFor(analyzer.generics, name, implemented)
+                if (chosen >= 0) receiverType = implemented
+            }
+        }
+    }
     if (chosen < 0) return ""
     val module = analyzer.generics.declarations[chosen].sourceIdentity
     if (analyzer.generics.declarations[chosen].isPrivate &&
@@ -1637,13 +1649,43 @@ fun bootstrapGenericInferMemberCall(
             "name.private:$actual.$name:$module@${expression.begin}")
         return "unknown"
     }
-    val call = bootstrapGenericBind(analyzer, expression, chosen, actual, 1)
+    val call = bootstrapGenericBind(analyzer, expression, chosen, receiverType, 1)
     if (call.name == "") return "unknown"
     analyzer.genericResolutions.append(BootstrapOverloadResolution(
         analyzer.currentSourceIdentity, expression.begin, expression.end,
         expression.kind, expression.text, expression.kind, call.name
     ))
     bootstrapGenericResultType(analyzer, chosen, call)
+}
+
+/** The interfaces the class `actual` implements as written in its declaration, each named as its instances are: an instance of a
+ *  generic class with its type arguments put in (`Ok<i64>` gives `Result<i64>`), a class's own as it wrote them (`class Fine:
+ *  Result<int>`). A call on the class finds an interface's generic extension through them (bootstrapGenericInferMemberCall). */
+fun bootstrapGenericClassInterfaces(var analyzer: BootstrapAnalyzer, actual: string): array<string> {
+    val result: array<string> = []
+    val type = bootstrapGenericParse(actual)
+    var conformances: array<string> = []
+    var parameters: array<string> = []
+    val sources: array<string> = []
+    if (type.instance) {
+        val template = analyzer.generics.findFree(type.head)
+        if (template < 0 || analyzer.generics.declarations[template].kind != "class") return result
+        conformances = analyzer.generics.declarations[template].conformances
+        parameters = bootstrapGenericParameterNames(analyzer.generics.declarations[template])
+        if (parameters.size != type.arguments.size) return result
+        for (argument in type.arguments) sources.append(bootstrapGenericSourceType(argument))
+    } else {
+        val found = analyzer.typeDeclarations.find(actual)
+        if (found < 0 || analyzer.declarations[found].kind != "class" || analyzer.declarations[found].name != actual) return result
+        conformances = analyzer.declarations[found].conformances
+    }
+    val requests: array<string> = []
+    for (conformance in conformances) {
+        result.append(bootstrapNormalizeType(bootstrapGenericRewriteType(
+            bootstrapGenericSubstituteWords(conformance, parameters, sources), analyzer.generics, requests)))
+    }
+    for (request in requests) analyzer.genericRequests.append(request)
+    result
 }
 
 /** The generic extension `name` whose receiver type matches `actual`, else -1. */

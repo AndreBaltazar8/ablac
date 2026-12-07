@@ -1178,6 +1178,14 @@ fun main {
 // 25 true 6
 ```
 
+An extension of an interface is found on every class that implements it, as
+the interface's own members are: with `fun Shape.twice()`, `Square(2).twice()`
+calls it with the square, and `Ok(1).isOk()` finds abla/result's
+`fun <T> Result<T>.isOk()`. The more specific comes first: the class's own
+method or extension of the name, then a direct interface's before an inherited
+one's (`Solid: Shape`), and one written for an interface's instance
+(`fun Holds<int>.describe()`) before the generic one.
+
 ### Extension fields
 
 `var Type.name: T = default` adds a field to a class from outside it, as an
