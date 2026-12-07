@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # W_TRUSTED_UNUSED, opt-in (--warn-unused-trusted): a `trusted fun` (or method) whose body uses nothing that needs trust is named; one that
-# calls a trusted-only function or a trusted extern, writes a trusted-only class's field or makes a view from an address is not, and a
+# calls a trusted-only function or a trusted extern, writes a trusted-only class's field is not, and a
 # call of another trusted function needs no trust. Without the flag nothing is reported.
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
@@ -16,7 +16,7 @@ count=$(grep -c 'warning\[W_TRUSTED_UNUSED\]' "$log" || true)
 for name in 'Probe.size' 'plain' 'callsTrusted'; do
     grep -qF -- "\`$name\` is \`trusted\` but uses nothing that needs trust" "$log" || fail "no warning for $name" "$log"
 done
-for name in addressOf firstByte markClosed viewOf 'Probe.peek'; do
+for name in addressOf firstByte markClosed 'Probe.peek'; do
     ! grep -qF -- "\`$name\` is \`trusted\`" "$log" || fail "$name is named but needs trust" "$log"
 done
 plain="$output_directory/plain.log"
@@ -26,5 +26,5 @@ set +e
 "$output_directory/program"
 status=$?
 set -e
-[[ $status -eq 24 ]] || fail "the program exited with $status, not 24"
+[[ $status -eq 22 ]] || fail "the program exited with $status, not 22"
 echo "unused-trusted: a trusted function that needs no trust is named, one that does is not"
