@@ -55,6 +55,20 @@ if [[ $status -ne 42 || $actual != $'ok 5 send.negative (connect: host b) true f
     exit 1
 fi
 
+# A program's own extension on a Result instance is the more specific one (tests/cases/result/own-extension.ab).
+output="$output_directory/own-extension"
+rm -f "$output"
+"$compiler" build "$project_root/tests/cases/result/own-extension.ab" -o "$output"
+set +e
+actual=$("$project_root/tools/run-limited.sh" "$output")
+status=$?
+set -e
+if [[ $status -ne 42 || $actual != "true false true" ]]; then
+    echo "result: own-extension expected 42 and its line, got $status" >&2
+    echo "$actual" >&2
+    exit 1
+fi
+
 output="$output_directory/unwrap-panic"
 rm -f "$output"
 "$compiler" build "$project_root/tests/cases/result/unwrap-panic.ab" -o "$output"

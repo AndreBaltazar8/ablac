@@ -2239,8 +2239,12 @@ fun main {
 - **Invariant.** `Box<Square>` is not a `Box<Shape>`.
 - A generic whose instances make ever larger instances (`deep(Box(x))` in
   `deep`) is `generic.instantiation-depth:<f>`. A generic function may not
-  share its name with another function (`generic.overload:<f>`), and a
-  generic function is called, not passed as a value
+  share its name with another function (`generic.overload:<f>`). An extension
+  is different: beside a generic one (`fun <T> Box<T>.show()`), one written for
+  an instance (`fun Box<int>.show()`, `fun array<int>.last()`) is the more
+  specific, and a call on that instance is its; every other instance calls the
+  generic one (a program's own `fun Result<int>.isOk()` beside abla/result's, too).
+  A generic function is called, not passed as a value
   (`generic.reference:<f>`). `where` clauses and `const` type parameters are
   reserved syntax ([Bounds](#bounds) says what was decided).
 - **At compile time** generics behave as at run time: `#first([1, 2])`
