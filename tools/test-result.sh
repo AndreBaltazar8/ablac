@@ -49,7 +49,7 @@ set +e
 actual=$("$project_root/tools/run-limited.sh" "$output")
 status=$?
 set -e
-if [[ $status -ne 42 || $actual != $'ok 5 send.negative (connect: host b) true false false true true true true check.zero 8\nunit ok' ]]; then
+if [[ $status -ne 42 || $actual != $'ok 5 send.negative (connect: host b) true false false true true true true check.zero 8\nunit ok\n502 tls.verify host db1 0 true' ]]; then
     echo "result: result-unit expected 42 and its lines, got $status" >&2
     echo "$actual" >&2
     exit 1
@@ -78,6 +78,20 @@ status=$?
 set -e
 if [[ $status -ne 101 ]] || ! grep -Fq 'panic: unwrap of an Err: disk.full: no space left' "$output.err"; then
     echo "result: unwrap of an Err expected exit 101 with the failure named, got $status" >&2
+    sed -n '1,10p' "$output.err" >&2
+    exit 1
+fi
+
+# The cause chain: each failure under the first, at most 8 (tests/cases/result/unwrap-panic-chain.ab).
+output="$output_directory/unwrap-panic-chain"
+rm -f "$output"
+"$compiler" build "$project_root/tests/cases/result/unwrap-panic-chain.ab" -o "$output"
+set +e
+"$output" >"$output.out" 2>"$output.err"
+status=$?
+set -e
+if [[ $status -ne 101 ]] || ! grep -Fq 'panic: unwrap of an Err: level.9: failed at 9 (status 503); caused by level.8: failed at 8; caused by level.7: failed at 7; caused by level.6: failed at 6; caused by level.5: failed at 5; caused by level.4: failed at 4; caused by level.3: failed at 3; caused by level.2: failed at 2; caused by level.1: failed at 1; caused by ...' "$output.err"; then
+    echo "result: unwrap of an Err with causes expected exit 101 with the chain named, got $status" >&2
     sed -n '1,10p' "$output.err" >&2
     exit 1
 fi

@@ -8,9 +8,10 @@
 import "abla/process"
 
 /** Why a call failed: `code` is stable and meant for a program to branch on (`"port.number"`), `message` is for a person, `detail`
- *  is what the code can't say (the text that did not parse). One class for the whole library, so an error passes through layers
- *  with no conversion. */
-class Failure(val code: string, val message: string, val detail: string = "")
+ *  is what the code can't say (the text that did not parse), `status` a protocol's number for it (an HTTP status, an exit code; 0
+ *  for none), and `cause` the failure this one wraps, when a layer gives a failure of its own code for one from below (`remote.failed`
+ *  caused by `tls.verify`). One class for the whole library, so an error passes through layers with no conversion. */
+class Failure(val code: string, val message: string, val detail: string = "", val status: int = 0, val cause: Failure? = null)
 
 /** The result of a call that can fail: `Ok` holds the value, `Err` the `Failure`. `when (result)` must name both
  *  (`when.non-exhaustive` otherwise). A payload that is a `resource class` is refused (`interface.affine-into-plain`): see `ResourceResult`. */
@@ -46,7 +47,7 @@ fun <T> Result<T>.withDetail(text: string): Result<T> = when (this) {
     is Ok<T> -> this
     is Err<T> -> {
         val error = this.error
-        Err<T>(Failure(error.code, error.message, if (error.detail == "") text else "$text: ${error.detail}"))
+        Err<T>(Failure(error.code, error.message, if (error.detail == "") text else "$text: ${error.detail}", error.status, error.cause))
     }
 }
 
@@ -74,14 +75,34 @@ fun <T> Result<T>.__ablaResultValue(): T = when (this) {
     is Err<T> -> panic("value of an Err")
 }
 
-/** The value, or a stop of the program (`panic`) naming the failure (its code, message and, when it has one, detail): for a caller that has shown the call cannot fail (a test, `main`). */
+/** The value, or a stop of the program (`panic`) naming the failure (its code, message and, when it has them, detail and status,
+ *  then what caused it, up to 8 failures deep): for a caller that has shown the call cannot fail (a test, `main`). */
 fun <T> Result<T>.unwrap(): T = when (this) {
     is Ok<T> -> this.value
-    is Err<T> -> {
-        val error = this.error
-        if (error.detail == "") panic("unwrap of an Err: ${error.code}: ${error.message}")
-        else panic("unwrap of an Err: ${error.code}: ${error.message}: ${error.detail}")
+    is Err<T> -> panic("unwrap of an Err: ${resultFailureChain(this.error)}")
+}
+
+/** How unwrap names a failure: `code: message`, `: detail` and ` (status n)` when it has them, and `; caused by` each cause after
+ *  it, at most 8 (a longer chain ends in `; caused by ...`). */
+private fun resultFailureChain(failure: Failure): string {
+    var text = resultFailureText(failure)
+    var next = failure.cause
+    var depth = 0
+    while (depth < 8) {
+        val cause = next ?? return text
+        text = "$text; caused by ${resultFailureText(cause)}"
+        next = cause.cause
+        depth = depth + 1
     }
+    if (next != null) "$text; caused by ..." else text
+}
+
+/** One failure as unwrap names it: `code: message`, then `: detail` and ` (status n)` when it has them. */
+private fun resultFailureText(failure: Failure): string {
+    var text = "${failure.code}: ${failure.message}"
+    if (failure.detail != "") text = "$text: ${failure.detail}"
+    if (failure.status != 0) text = "$text (status ${failure.status})"
+    text
 }
 
 /** `Ok` of the value, or `Err` with this code and message when it is `null`: the bridge from `T?` (`text.parseInt().orFail("n", "not a number")`). */
@@ -90,9 +111,10 @@ fun <T> T?.orFail(code: string, message: string, detail: string = ""): Result<T>
     if (value == null) Err<T>(Failure(code, message, detail)) else Ok<T>(value)
 }
 
-/** A failed `Result<T>` from a code and a message, for `return failed<int>("port.range", "...")` (the same as `Err<int>(Failure(...))`). */
-fun <T> failed(code: string, message: string, detail: string = ""): Result<T> = Err<T>(Failure(code,
-    message, detail))
+/** A failed `Result<T>` from a code and a message, for `return failed<int>("port.range", "...")` (the same as `Err<int>(Failure(...))`),
+ *  and the Failure's detail, status and cause when it has them. */
+fun <T> failed(code: string, message: string, detail: string = "", status: int = 0, cause: Failure? = null): Result<T> =
+    Err<T>(Failure(code, message, detail, status, cause))
 
 /** A call with no value that went well: `Result<void>` is the result of a step that can fail but gives nothing back
  *  (`fun send(...): Result<void>`, ending in `ok()`), and its caller writes `send(...) ?? return`. */

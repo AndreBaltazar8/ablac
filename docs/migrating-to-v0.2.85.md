@@ -13,7 +13,7 @@ release than v0.2.82.
 | Something after the expression of a one-line `fun`, `val` or `var` declaration, on its line | `E_PARSE_STATEMENT_SEPARATOR` for text that was skipped without a word | [1](#1-text-after-the-expression-of-a-declaration) |
 | `f64(n)`, `f32(n)`, `int(x)`, `u8(x)` convert between integers and floats; an integer literal beside a narrower integer takes its type (`b + 1`); a narrower integer beside an `int` in arithmetic is an `int` (`b + n`) | nothing that compiled changes meaning; a call with an integer literal to overloads of `u64` and another integer width is now `call.overload-ambiguous` | [2](#2-number-conversions-integer-literals-and-widening) |
 | A call of one of 33 library extension functions on a built-in type (`trim`, `split`, `removeLast`, `parseInt`, ...) without the module's import | it builds now; your own extension of the same name and receiver wins silently where the import made it `symbol.duplicate`; `W_UNUSED_IMPORT` may now be reported for an `abla/text`, `abla/array`, `abla/integer` or `abla/map` import | [3](#3-library-extension-functions-on-built-in-types-need-no-import) |
-| `abla/result` gains `ok()`, `isOk()`, `isErr()`, `failureOrNull()` and `withDetail(text)` | your own generic `fun <T> Result<T>.isOk()` (or one of the others) is `generic.overload:isOk`; your own `fun ok()` and one written for an instance (`fun Result<int>.isOk()`) still win | [4](#4-ablaresult-ok-isok-iserr-failureornull-and-withdetail) |
+| `abla/result` gains `ok()`, `isOk()`, `isErr()`, `failureOrNull()` and `withDetail(text)`; `Failure` gains `status` and `cause` | your own generic `fun <T> Result<T>.isOk()` (or one of the others) is `generic.overload:isOk`; your own `fun ok()` and one written for an instance (`fun Result<int>.isOk()`) still win | [4](#4-ablaresult-ok-isok-iserr-failureornull-and-withdetail) |
 | An extension written for an instance of a generic class beside a generic one of the same name (`fun Box<int>.show()`, `fun <T> Box<T>.show()`) | **changes meaning:** a call on a `Box<int>` calls `Box<int>`'s, where it called the generic one | [5](#5-the-more-specific-extension-on-a-generic-classs-instance) |
 | An extension of an interface is found on a class that implements it (`Square(2).twice()` with `fun Shape.twice()`, `Ok(1).isOk()`) | it builds now, where it was `method.unknown`; nothing that built changes | [6](#6-an-interfaces-extension-on-its-classes) |
 | A lambda whose expected function type returns an interface returns it (`{ k -> Ok(k > 0) }` as a `(int) -> Result<bool>`); a `when` whose first arm is `null` is nullable | they build now, where they were `local.initializer`, `function.argument` or `function.result`; a wrong `return` in such a lambda is `return.type` | [7](#7-lambdas-returning-an-interface-and-a-when-whose-first-arm-is-null) |
@@ -88,6 +88,11 @@ A program that declared one of these names itself:
 - **One written for an instance** (`fun Result<int>.isOk()`) is the more specific one ([5](#5-the-more-specific-extension-on-a-generic-classs-instance)): it is called
   on a `Result<int>`, abla/result's on every other.
 - **A top-level `fun ok()`** of the program is the one a call names, as before.
+
+`Failure` gains two fields after `detail`, both with a default, so `Failure(code, message)` and `Failure(code, message, detail)` mean what they did:
+`status: int = 0`, a protocol's number for the failure (an HTTP status, an exit code), and `cause: Failure? = null`, the failure it wraps. `failed`
+takes them too, `withDetail` keeps them, and `unwrap`'s panic names them (`(status 502); caused by tls.verify: ...`, at most 8 causes). A
+program that matched `unwrap`'s panic text sees the same text for a failure with neither.
 
 **Fix:** delete your generic extension (abla/result's does the same), or give it another name.
 

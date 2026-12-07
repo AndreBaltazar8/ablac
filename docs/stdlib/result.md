@@ -35,15 +35,18 @@ fun main {
 | `Result<T>` | a `sealed interface`: `Ok<T>` or `Err<T>`. `when` must name both (`when.non-exhaustive` otherwise) |
 | `Ok<T>(value)` | the value |
 | `Err<T>(error)` | the failure; `T` is the type the call would have returned, so the pair is one `Result<T>` |
-| `Failure(code, message, detail = "")` | `code` is stable and meant for a program to branch on, `message` is for a person, `detail` is what the code can't say (the input). One class for the whole library, so a failure moves up through layers as it is |
-| `failed<T>(code, message, detail = "")` | `Err<T>(Failure(...))` |
+| `Failure(code, message, detail = "", status = 0, cause = null)` | `code` is stable and meant for a program to branch on, `message` is for a person, `detail` is what the code can't say (the input), `status` a protocol's number for it (an HTTP status, an exit code; 0 for none), `cause` the `Failure?` this one wraps when a layer gives a code of its own for a failure from below. One class for the whole library, so a failure moves up through layers as it is |
+| `failed<T>(code, message, detail = "", status = 0, cause = null)` | `Err<T>(Failure(...))` |
 | `ok()` | `Ok<void>`: a `Result<void>` that went well, for a step that can fail but gives nothing back ([below](#a-step-with-no-value-resultvoid)) |
 | `result.isOk()`, `result.isErr()` | whether the call went well, whether it failed |
 | `result.failureOrNull()` | the `Failure`, or `null` when the call went well (`step().failureOrNull()?.message`) |
-| `result.withDetail(text)` | the same result, an `Err`'s detail with `text` added before it (`"text: detail"`, or `text` alone when it had none): context a layer adds as the failure passes up |
+| `result.withDetail(text)` | the same result, an `Err`'s detail with `text` added before it (`"text: detail"`, or `text` alone when it had none), its code, message, status and cause kept: context a layer adds as the failure passes up |
 | `result.valueOrNull()` | the value, or `null`: the bridge to `T?` (`?? default`, `?? return`); the reason is dropped |
-| `result.unwrap()` | the value, or a `panic` naming the failure (`unwrap of an Err: disk.full: no space left`, with `: detail` after the message when the `Failure` has a detail), for a caller that has shown it can't fail: a test, `main` |
+| `result.unwrap()` | the value, or a `panic` naming the failure (`unwrap of an Err: disk.full: no space left`, with `: detail` after the message when the `Failure` has a detail, ` (status n)` when it has a status, and `; caused by ...` for each cause, at most 8), for a caller that has shown it can't fail: a test, `main` |
 | `value.orFail(code, message, detail = "")` | the bridge from `T?`: `Ok` of the value, or `Err` when it is `null` |
+
+> **A `Result<T?>`:** `valueOrNull()` is `null` both for an `Ok(null)` (a call that went well and gave no value) and for an `Err`. Ask `isOk()` (or
+> `when`) to tell them apart before you read the value.
 
 Which type says what: `T?` is *absent* (a lookup, `parseInt`: there is no reason to give), `Result<T>` is *failed, and here is why*, `panic` is a bug (an index, a division). A failure of the world must never be a panic.
 
