@@ -2102,26 +2102,17 @@ fun bootstrapKernelCompilePtx(module: string, var failure: array<string>): strin
     ptx
 }
 
-/** Checks and builds the program's kernels and replaces each kernelPtx() call with the PTX and each kernelMsl() call with
- *  the MSL (each "" when there are none), building only those the program calls. */
-trusted fun bootstrapKernelBuild(parsed: BootstrapParseResult, var program: BootstrapIrProgram): BootstrapKernelResult {
-    val result = bootstrapKernelBuildBody(parsed, program)
-    // (The program is the next build's to name again: a process that builds more than once keeps none.)
-    bootstrapKernelProgramDeclarations = []
-    return result
-}
-
-trusted fun bootstrapKernelBuildBody(parsed: BootstrapParseResult, var program: BootstrapIrProgram): BootstrapKernelResult {
+/** Checks the program's kernels and builds the PTX and the MSL the program calls for (each "" when there are none), or says what
+ *  is wrong; installed by bootstrapKernelBuildInstall, as bootstrapKernelBuildFor calls it. */
+trusted fun bootstrapKernelBuildBody(parsed: BootstrapParseResult, program: BootstrapIrProgram): BootstrapKernelBuilt {
     val names = bootstrapKernelNames(parsed)
-    bootstrapKernelProgramDeclarations = parsed.declarations
     if (processEnvironmentOr("ABLA_KERNEL_DUMP_IR", "") != "") {
         for (function in program.functions) linuxWriteStandardError(bootstrapKernelFunctionText(function))
     }
     val front = bootstrapKernelFrontOf(parsed, names)
-    if (front.errors > 0) return BootstrapKernelResult(front.diagnostics, front.errors)
+    if (front.errors > 0) return BootstrapKernelBuilt(front.diagnostics, front.errors, "", "")
     if (names.size == 0) {
-        bootstrapKernelReplace(program, "", "")
-        return BootstrapKernelResult("", 0)
+        return BootstrapKernelBuilt("", 0, "", "")
     }
 
 
@@ -2148,7 +2139,7 @@ trusted fun bootstrapKernelBuildBody(parsed: BootstrapParseResult, var program: 
         module = "$module!nvvm.annotations = !{$operands}\n$nodes"
     }
 
-    if (emitter.errors > 0) return BootstrapKernelResult(emitter.diagnostics, emitter.errors)
+    if (emitter.errors > 0) return BootstrapKernelBuilt(emitter.diagnostics, emitter.errors, "", "")
     if (processEnvironmentOr("ABLA_KERNEL_DUMP_LLVM", "") != "") linuxWriteStandardError(module)
     val calls = bootstrapKernelCallsOf(program)
     val manifest = bootstrapKernelManifest(program, names, front)
@@ -2157,8 +2148,8 @@ trusted fun bootstrapKernelBuildBody(parsed: BootstrapParseResult, var program: 
         val failure: array<string> = []
         ptx = bootstrapKernelCompilePtx(module, failure)
         if (failure.size > 0) {
-            return BootstrapKernelResult(
-                "error[E_SEMANTIC]: kernel.toolchain:cuda: the kernels' PTX could not be built: ${failure[0]}\n", 1
+            return BootstrapKernelBuilt(
+                "error[E_SEMANTIC]: kernel.toolchain:cuda: the kernels' PTX could not be built: ${failure[0]}\n", 1, "", ""
             )
         }
     }
@@ -2166,11 +2157,15 @@ trusted fun bootstrapKernelBuildBody(parsed: BootstrapParseResult, var program: 
     var msl = ""
     if (calls.msl) {
         val metal = bootstrapKernelMslHook(program, names, front)
-        if (metal.errors > 0) return BootstrapKernelResult(metal.diagnostics, metal.errors)
+        if (metal.errors > 0) return BootstrapKernelBuilt(metal.diagnostics, metal.errors, "", "")
         msl = "${metal.text}$manifest"
     }
-    bootstrapKernelReplace(program, ptx, msl)
-    BootstrapKernelResult("", 0)
+    BootstrapKernelBuilt("", 0, ptx, msl)
+}
+
+/** A compiler that builds kernels (every native one): bootstrapNativeInstall calls it. */
+fun bootstrapKernelBuildInstall(): void {
+    bootstrapKernelBuildHook = bootstrapKernelBuildBody
 }
 
 /** KernelU8Buffer.loadU16 / loadU32 (`width` 2 or 4 bytes): the little-endian value at byte `index`, at any alignment,

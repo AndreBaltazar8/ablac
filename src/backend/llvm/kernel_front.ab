@@ -129,6 +129,40 @@ fun bootstrapKernelFunctionIndex(program: BootstrapIrProgram, name: string): int
 /** What building the program's kernels found: diagnostics (error[...] lines) and how many errors. */
 class BootstrapKernelResult(val diagnostics: string, val errors: int)
 
+/** What a kernel build found: diagnostics (error[...] lines) and how many errors, else the PTX and the MSL the program calls for
+ *  ("" for one it does not call). */
+class BootstrapKernelBuilt(val diagnostics: string, val errors: int, val ptx: string, val msl: string)
+
+/** The kernel build of a compiler that has one (kernel.ab, installed by bootstrapKernelBuildInstall). A compiler without it, the
+ *  browser's, refuses each @kernel function once (a program with none, and kernelPtx() or kernelMsl() called, gets ""). */
+fun bootstrapKernelBuildUnavailable(parsed: BootstrapParseResult, program: BootstrapIrProgram): BootstrapKernelBuilt {
+    var diagnostics = ""
+    var errors = 0
+    for (name in bootstrapKernelNames(parsed)) {
+        diagnostics = "${diagnostics}error[E_SEMANTIC]: kernel.unavailable:$name: `$name` is a @kernel function, and kernels are " +
+            "built by ablac, not in the browser: build the program with ablac\n${bootstrapKernelPlace(name)}"
+        errors = errors + 1
+    }
+    BootstrapKernelBuilt(diagnostics, errors, "", "")
+}
+
+var bootstrapKernelBuildHook: (BootstrapParseResult, BootstrapIrProgram) -> BootstrapKernelBuilt = bootstrapKernelBuildUnavailable
+
+/** Checks and builds the program's kernels and replaces each kernelPtx() call with the PTX and each kernelMsl() call with
+ *  the MSL (each "" when there are none), building only those the program calls. The program's own declarations place the errors. */
+fun bootstrapKernelBuild(parsed: BootstrapParseResult, var program: BootstrapIrProgram): BootstrapKernelResult {
+    bootstrapKernelProgramDeclarations = parsed.declarations
+    // (The cheap checks, @launchBounds and the names, are made by every compiler.)
+    val front = bootstrapKernelFrontOf(parsed, bootstrapKernelNames(parsed))
+    val built = if (front.errors > 0) BootstrapKernelBuilt(front.diagnostics, front.errors, "", "")
+        else bootstrapKernelBuildHook(parsed, program)
+    // (The program is the next build's to name again: a process that builds more than once keeps none.)
+    bootstrapKernelProgramDeclarations = []
+    if (built.errors > 0) return BootstrapKernelResult(built.diagnostics, built.errors)
+    bootstrapKernelReplace(program, built.ptx, built.msl)
+    BootstrapKernelResult("", 0)
+}
+
 /** Replaces every call of abla/kernel's kernelPtx() in `program` with the constant `ptx`, and of kernelMsl() with `msl`. */
 fun bootstrapKernelReplace(var program: BootstrapIrProgram, ptx: string, msl: string): void {
     var top = 0
