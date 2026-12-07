@@ -681,7 +681,7 @@ Use the schema and message shapes in `tests/analysis-graph/session.mjs` and
 `tools/test-analysis-service.sh`, rather than sending Abla expressions on stdin.
 
 Graph clients can request `unusedImports`, `unusedLocals`, `unusedParameters`,
-`unusedDeclarations` and `redundantConversions` in initialize (the last gives each
+`unusedDeclarations`, `unusedTrusted` (`W_TRUSTED_UNUSED`) and `redundantConversions` in initialize (the last gives each
 `W_REDUNDANT_CONVERSION` a fix that removes the conversion). These editor settings are explicit
 client requests; the batch build's default unused-import warning does not
 make all editor warning categories implicit. The service does not evaluate

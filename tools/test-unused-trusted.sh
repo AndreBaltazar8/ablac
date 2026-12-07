@@ -27,4 +27,29 @@ set +e
 status=$?
 set -e
 [[ $status -eq 22 ]] || fail "the program exited with $status, not 22"
-echo "unused-trusted: a trusted function that needs no trust is named, one that does is not"
+# The editor's analysis (initialize `unusedTrusted`): the same three, as warnings, and none without the option.
+editor="$output_directory/editor"
+rm -rf "$editor.d"; mkdir -p "$editor.d"
+cp "$project_root/tests/cases/unused-trusted/main.ab" "$editor.d/main.ab"
+for on in true false; do
+    node -e '
+const fs = require("fs");
+const [dir, out, on] = process.argv.slice(1);
+const params = { workspaceRoots: [dir], clientName: "unused-trusted", clientVersion: "1", analysisMode: "graph-v2" };
+if (on === "true") params.unusedTrusted = true;
+const lines = [{ schema: 1, id: 1, method: "initialize", params },
+  { schema: 1, id: 2, method: "analyze", params: { roots: [dir + "/main.ab"] } },
+  { schema: 1, id: 3, method: "shutdown", params: {} }];
+fs.writeFileSync(out, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+' "$editor.d" "$editor-$on.jsonl" "$on"
+    "$compiler" analyze --stdio < "$editor-$on.jsonl" > "$editor-$on.out" 2> "$editor-$on.err" || fail "the editor service failed" "$editor-$on.err"
+done
+node -e '
+const fs = require("fs");
+const answers = fs.readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse);
+const document = answers.find((a) => a.id === 2).result.documents.find((d) => d.uri.endsWith("/main.ab"));
+const warned = document.diagnostics.filter((d) => d.code === "W_TRUSTED_UNUSED");
+if (warned.length !== 3 || warned.some((d) => d.severity !== "warning")) { console.error("editor: " + JSON.stringify(document.diagnostics)); process.exit(1); }
+' "$editor-true.out" || fail "the editor's unused-trusted warnings differ" "$editor-true.out"
+! grep -q '"W_TRUSTED_UNUSED"' "$editor-false.out" || fail "the editor warned without the option" "$editor-false.out"
+echo "unused-trusted: a trusted function that needs no trust is named (also in the editor's analysis, with unusedTrusted), one that does is not"
