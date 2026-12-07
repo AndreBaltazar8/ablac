@@ -12925,6 +12925,9 @@ class BootstrapAnalyzer(
                     // is not refused again (bootstrapInferIf forgets the name after it).
                     bootstrapRefusedCastNames.append(expression.children[0].children[0].text)
                 }
+            } else if (expression.children[0].kind == "as?") {
+                // Where `value is Type` does not hold (after `if (r is Err) return`), a value of a sealed interface with one other class is it.
+                this.addRemainingRefinement(expression.children[0].children[0], [bootstrapNormalizeType(expression.children[0].text)])
             }
             return
         }
@@ -12949,6 +12952,17 @@ class BootstrapAnalyzer(
                 this.refinementSites.add(bootstrapNullableRefinementSite(this.currentSourceIdentity, expression, conditionIsTrue))
             }
         }
+    }
+
+    /** Where a value of a sealed interface (a local or parameter that isn't `var`, not nullable) is none of `excluded`, and one class of the
+     *  interface is left: it has that class's type (`if (r is Err) return`, a `when` whose `is Err` arm returns, leave an `Ok`). */
+    fun addRemainingRefinement(expression: BootstrapExpression, excluded: array<string>): void {
+        if (expression.kind != "identifier" || !this.hasVisibleLocal(expression.text)) return
+        val type = bootstrapBorrowElementType(this.findType(expression.text))
+        if (bootstrapIsNullableType(type)) return
+        val remaining = bootstrapSealedRemaining(this.declarations, this.declarationNames, type, excluded)
+        if (remaining.size == 1) this.addTypeRefinement(expression, remaining[0])
+        return
     }
 
     /** In an `is` arm: the subject (a local or parameter that isn't `var`)
@@ -21920,6 +21934,28 @@ fun bootstrapInferMemberAssign(
     result
 }
 
+/** After a `when` statement whose `is` arms that leave (`is Err -> return …`) leave one class of its subject's sealed interface: the rest of
+ *  the block sees the subject as that class, as after `if (r is Err) return`. An arm that leaves and is no `is` (an `else`, a value) leaves
+ *  no one class. */
+fun bootstrapRefineAfterWhen(var analyzer: BootstrapAnalyzer, statement: BootstrapExpression): void {
+    if (statement.children.size < 3 || statement.children[0].kind != "identifier") return
+    val subject = analyzer.findType(statement.children[0].text)
+    val leaving: array<string> = []
+    var branch = 1
+    while (branch + 1 < statement.children.size) {
+        val match = statement.children[branch]
+        if (bootstrapStatementLeaves(statement.children[branch + 1])) {
+            if (match.kind != "is") return
+            var armType = bootstrapGenericBareCast(analyzer, match, subject)
+            if (armType == "") armType = match.text
+            leaving.append(bootstrapNormalizeType(armType))
+        }
+        branch = branch + 2
+    }
+    if (leaving.size > 0) analyzer.addRemainingRefinement(statement.children[0], leaving)
+    return
+}
+
 @noinline
 fun bootstrapInferBlock(
     var analyzer: BootstrapAnalyzer,
@@ -21947,6 +21983,8 @@ fun bootstrapInferBlock(
         if (after != "") analyzer.addNullableRefinements(
             inferred.children[0], after == "true"
         )
+        // After a `when` whose `is Err` arm returns, its subject is what the sealed interface has left.
+        if (inferred.kind == "when") bootstrapRefineAfterWhen(analyzer, inferred)
         statement = statement + 1
     }
     analyzer.leaveScope(previousScope)
@@ -24015,6 +24053,19 @@ fun bootstrapWhenSealedMissing(
     targets: array<string>
 ): array<string> {
     val missing: array<string> = []
+    for (name in bootstrapSealedRemaining(declarations, names, subject, targets)) missing.append("`is ${bootstrapShownType(name)}`")
+    missing
+}
+
+/** The classes of the sealed interface `subject` that are none of `targets` and conform to none of them, by name (an instance of a
+ *  generic one as its instance is named); none when `subject` is no sealed interface. */
+fun bootstrapSealedRemaining(
+    declarations: array<BootstrapDeclaration>,
+    names: BootstrapDeclarationNameIndex,
+    subject: string,
+    targets: array<string>
+): array<string> {
+    val missing: array<string> = []
     val found = bootstrapInterfaceIndexOf(declarations, names, subject)
     if (found < 0 || !declarations[found].isSealed) return missing
     val instances = bootstrapSealedImplementorInstances(subject)
@@ -24023,7 +24074,7 @@ fun bootstrapWhenSealedMissing(
         for (target in targets) {
             if (target == instance || bootstrapTypeConformsVia(declarations, names, instance, target)) covered = true
         }
-        if (!covered) missing.append("`is ${bootstrapShownType(instance)}`")
+        if (!covered) missing.append(instance)
     }
     for (candidate in declarations) {
         // (An instance already named above, made or not, is named once.)
@@ -24037,7 +24088,7 @@ fun bootstrapWhenSealedMissing(
                     covered = true
                 }
             }
-            if (!covered) missing.append("`is ${bootstrapShownType(candidate.name)}`")
+            if (!covered) missing.append(candidate.name)
         }
     }
     missing

@@ -39,6 +39,18 @@ check_rejected() {
         { echo "is expression: $fixture gave more than one error" >&2; cat "$output_directory/$fixture.err" >&2; exit 1; }
 }
 check_rejected invalid-not-a-subtype 'interface.cast@'
-check_rejected invalid-no-cast-after 'member:Shape.r'
+check_rejected invalid-no-cast-after 'member:Square.r'
 check_rejected invalid-bare-unrelated 'generic.cast-arguments:Box'
-echo "is expression: \`x is T\` tests the class and casts where it holds, bare \`is Ok\` takes the value's arguments; the wrong uses are refused"
+# After `if (r is Err) return` the one class left (tests/cases/modules/early-return-cast.ab; interp/jit/auto rows in expected-pass.txt); not
+# with two left, a nullable value or a `var`.
+"$compiler" build "$project_root/tests/cases/modules/early-return-cast.ab" -o "$output_directory/early-return-cast"
+set +e
+output=$("$output_directory/early-return-cast")
+status=$?
+set -e
+[[ $status -eq 42 && $output == $'ok: s\n3 in sum 5 -1 why.not - 40 -2 3 200' ]] ||
+    { echo "is expression: early-return-cast ($status): $output" >&2; exit 1; }
+check_rejected invalid-early-return-three 'member:Shape.r'
+check_rejected invalid-early-return-nullable 'member:nullable:Result<i64>.value'
+check_rejected invalid-early-return-var 'member:Result<i64>.value'
+echo "is expression: \`x is T\` tests the class and casts where it holds (and after an early return, the one class left), bare \`is Ok\` takes the value's arguments; the wrong uses are refused"

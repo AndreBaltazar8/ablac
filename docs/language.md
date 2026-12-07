@@ -1559,6 +1559,12 @@ fun main {
   `Ok<int>`, in an expression and in a `when` arm (`is Ok -> result.value`),
   also in a generic function (`generic.cast-arguments` when the value's type
   gives none).
+  Where the test does not hold (the `else`, and the rest of the block after
+  an `if` that leaves where it holds, `if (result is Err) return …`, or after
+  a `when` whose `is Err` arm leaves), a value of a sealed interface with one
+  class left is that class: `result.value` of the `Ok`, as a value is not null
+  after `if (x == null) return`. With two or more classes left, a nullable
+  value or a `var`, it keeps its type.
 - **Inheritance.** `interface Solid : Shape, Named { … }` extends other
   interfaces. A `Solid` stands wherever a `Shape` is expected, a class that
   conforms to `Solid` conforms to `Shape` too and answers its members, and a

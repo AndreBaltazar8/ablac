@@ -48,6 +48,9 @@ fun main {
 > **A `Result<T?>`:** `valueOrNull()` is `null` both for an `Ok(null)` (a call that went well and gave no value) and for an `Err`. Ask `isOk()` (or
 > `when`) to tell them apart before you read the value.
 
+After `if (result is Err) return …` (or a `when` whose `is Err` arm returns) the rest of the block sees `result` as the `Ok`:
+`result.value`, no `when`, no `unwrap` ([language](../language.md#sealed-interfaces-and-is)).
+
 Which type says what: `T?` is *absent* (a lookup, `parseInt`: there is no reason to give), `Result<T>` is *failed, and here is why*, `panic` is a bug (an index, a division). A failure of the world must never be a panic.
 
 A failure passes through layers by being rebuilt for each layer's `T`: `is Err<int> -> Err<string>(port.error)`, as `portLabel` does in tests/cases/modules/result.ab (three layers: text, port, label). The error is the same `Failure`, so nothing is converted. Written shorter: see "Propagation" below.
