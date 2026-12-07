@@ -101,6 +101,19 @@ try {
     if (missingStdlib.ok || !missingStdlib.diagnostics.includes("E_IMPORT_NOT_FOUND") || missingStdlib.diagnostics.includes(hint)) {
         fail(`unexpected companion-file guidance for a missing standard module: ${missingStdlib.diagnostics}`);
     }
+    // The browser's compiler does not build kernels: each @kernel function is refused once, naming itself, and a program
+    // that calls none of them is untouched.
+    const kernels = await run([
+        'import "abla/kernel"', 'import "abla/io"', "",
+        "@kernel", "fun first(out: KernelU32Buffer, n: int) {", "    val i = kernelGlobalId()", "    if (i < n) out.store(i, i)", "}", "",
+        "@kernel", "fun second(out: KernelU32Buffer, n: int) {", "    val i = kernelGlobalId()", "    if (i < n) out.store(i, 2 * i)", "}", "",
+        'fun main { println("not reached") }', ""].join("\n"));
+    const refused = kernels.diagnostics.split("\n").filter((line) => line.startsWith("error[E_SEMANTIC]: kernel."));
+    if (kernels.ok || refused.length !== 2 || !refused[0].startsWith("error[E_SEMANTIC]: kernel.unavailable:first:") ||
+        !refused[1].startsWith("error[E_SEMANTIC]: kernel.unavailable:second:") ||
+        !kernels.diagnostics.includes("built by ablac, not in the browser")) {
+        fail(`a @kernel function is not refused once each as built by ablac: ${JSON.stringify(refused)}\n${kernels.diagnostics.slice(0, 800)}`);
+    }
     // Where each error is (host.mjs locateDiagnostics): a parse error, a semantic error, a run-time error with the functions it was in
     // (at their own declarations, though the wrapper imports main.ab under an alias and so rewrites its names), and an error in a
     // companion file, each as `--> file:line:column` in the text and as a location; the wrapper's eval.ab never shows.
