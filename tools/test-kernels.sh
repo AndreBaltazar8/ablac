@@ -167,16 +167,18 @@ for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-
         fail "$case: kernelMsl() differs from the golden .metal: $(head -20 "$out/$case.diff")"
     ! grep -q goto "$out/$case.metal" || fail "$case: the Metal lowering emitted a goto"
 done
-# The f32x4 stores are one 16-byte float4 store in the MSL too (msl-store4.ab), as in the PTX (store4-ptx.ab): store4's
-# helper has it, taken when the four elements are inside and the address is 16-byte aligned, beside its checked stores a
-# lane, for device and threadgroup memory; store4Aligned is that store alone. msl-run compares their values, which four
-# scalar stores also get right.
+# The f32x4 stores are one 16-byte store in the MSL too (msl-store4.ab), as in the PTX (store4-ptx.ab): store4's helper
+# has it as a packed_float4 store (no alignment to test: a pointer in Metal's device or threadgroup space is not cast to
+# an integer), taken when the four elements are inside, beside its checked stores a lane, for device and threadgroup
+# memory; store4Aligned is the aligned float4 store alone. msl-run compares their values at offsets 0, 1 and 3, which
+# four scalar stores also get right.
 store4=$out/msl-store4.metal
 for space in device threadgroup; do
     awk "/^static inline void abla_store4_f32_$space\\(/{on=1} on{print} on && /^}\$/{on=0}" "$store4" > "$out/store4-msl-$space.metal"
-    grep -qF "*($space float4*)(p + u) = v;" "$out/store4-msl-$space.metal" &&
-        grep -qF "((unsigned long)(p + u) & 15UL) == 0UL" "$out/store4-msl-$space.metal" ||
-        fail "msl-store4: store4 in $space memory has no aligned 16-byte float4 store: $(head -6 "$out/store4-msl-$space.metal")"
+    grep -qF "*($space packed_float4*)(p + u) = packed_float4(v);" "$out/store4-msl-$space.metal" ||
+        fail "msl-store4: store4 in $space memory has no packed_float4 store: $(head -6 "$out/store4-msl-$space.metal")"
+    ! grep -qE 'unsigned long\)\(p|uintptr|& 15UL' "$out/store4-msl-$space.metal" ||
+        fail "msl-store4: store4 in $space memory casts a pointer to an integer: $(head -6 "$out/store4-msl-$space.metal")"
 done
 for kernel in stores4:checked stores4Shared:shared stores4Aligned:aligned; do
     IFS=: read -r name file <<< "$kernel"

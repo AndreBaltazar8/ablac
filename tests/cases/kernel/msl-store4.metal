@@ -9,8 +9,8 @@ static inline float4 abla_load4_f32_device(device float* p, unsigned long n, lon
 
 static inline void abla_store4_f32_device(device float* p, unsigned long n, long i, float4 v) {
     const unsigned long u = (unsigned long)i;
-    if (i >= 0 && u + 3UL < n && ((unsigned long)(p + u) & 15UL) == 0UL) {
-        *(device float4*)(p + u) = v;
+    if (i >= 0 && u + 3UL < n) {
+        *(device packed_float4*)(p + u) = packed_float4(v);
         return;
     }
     if (u < n) p[u] = v.x;
@@ -29,8 +29,8 @@ static inline void abla_store4_f32_device(device float* p, unsigned long n, long
 
 static inline void abla_store4_f32_threadgroup(threadgroup float* p, unsigned long n, long i, float4 v) {
     const unsigned long u = (unsigned long)i;
-    if (i >= 0 && u + 3UL < n && ((unsigned long)(p + u) & 15UL) == 0UL) {
-        *(threadgroup float4*)(p + u) = v;
+    if (i >= 0 && u + 3UL < n) {
+        *(threadgroup packed_float4*)(p + u) = packed_float4(v);
         return;
     }
     if (u < n) p[u] = v.x;
