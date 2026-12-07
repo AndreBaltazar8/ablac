@@ -25,6 +25,7 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | [migrating-to-v0.2.81.md](migrating-to-v0.2.81.md) | Changes in v0.2.81 that can stop a build or change behaviour; more are added as they land |
 | [migrating-to-v0.2.82.md](migrating-to-v0.2.82.md) | Changes in v0.2.82 that can stop a build or change behaviour; more are added as they land |
 | [migrating-to-v0.2.83.md](migrating-to-v0.2.83.md) | Changes in v0.2.83 that can stop a build or change behaviour; more are added as they land |
+| [migrating-to-v0.2.85.md](migrating-to-v0.2.85.md) | Changes in v0.2.85 that can stop a build or change behaviour; more are added as they land |
 | [diagnostics.md](diagnostics.md) | How to read compiler errors, and what each code means |
 | [debugging.md](debugging.md) | Debug builds, stack traces, panics |
 

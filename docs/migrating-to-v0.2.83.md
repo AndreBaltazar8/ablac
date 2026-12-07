@@ -15,7 +15,6 @@ the release. If you are coming from an older release than v0.2.82, read
 | A `when` over a sealed generic interface that misses a class, also one nothing makes | `when.non-exhaustive:<interface>` | [5](#5-a-when-over-a-sealed-generic-interface-names-every-class) |
 | A closure that changes a captured array or map, given where a plain function type is taken | `function.argument:…` with help naming `FnMut` | [6](#6-a-closure-that-changes-a-captured-array-or-map) |
 | `result ?? return` in a function that returns a `Result<R>` hands the failure to the caller | nothing breaks: it was an error before (`null-default.non-null`); on a `Result` anywhere else it is now `result.propagate-type:<type>` | [7](#7-result--return) |
-| Something after the expression of a one-line `fun`, `val` or `var` declaration, on its line | `E_PARSE_STATEMENT_SEPARATOR` for text that was skipped without a word | [8](#8-text-after-the-expression-of-a-declaration) |
 
 ## 1. A class that holds a resource, and a plain interface
 
@@ -157,11 +156,3 @@ a plain function that is not a place of its own (a function's name, a function p
 `abla/result` gains a way to pass a failure up: in a function whose declared result is `Result<R>`, `val x = call() ?? return` takes the value of a `Result<T>`, and on an `Err`
 returns `Err<R>` with the same `Failure` ([results](stdlib/result.md#propagation-result--return)). It was an error before (`null-default.non-null`), so no program changes meaning. The error for a
 `Result` that `??` can't be used on is now `result.propagate-type:<type>`; a default is written `result.valueOrNull() ?? default`.
-
-## 8. Text after the expression of a declaration
-
-The rest of the line after the value of a `fun f() = value`, `val x = value` or `var x = value` was skipped without a word: `fun main(): int = 0 "open` and
-`fun main(): int = 0 )` built. It is now `E_PARSE_STATEMENT_SEPARATOR` (`expected a newline, `;`, or `}` after statement`), as it was for a statement in a block. A program
-that built with such text had it ignored: the line was written with a typo, or with something that never ran.
-
-**Fix:** delete the text, or put it on a new line (or after a `;`) as its own declaration or statement.
