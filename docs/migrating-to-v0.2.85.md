@@ -12,6 +12,7 @@ release than v0.2.82.
 |---|---|---|
 | Something after the expression of a one-line `fun`, `val` or `var` declaration, on its line | `E_PARSE_STATEMENT_SEPARATOR` for text that was skipped without a word | [1](#1-text-after-the-expression-of-a-declaration) |
 | `f64(n)`, `f32(n)`, `int(x)`, `u8(x)` convert between integers and floats; an integer literal beside a narrower integer takes its type (`b + 1`); a narrower integer beside an `int` in arithmetic is an `int` (`b + n`) | nothing that compiled changes meaning; a call with an integer literal to overloads of `u64` and another integer width is now `call.overload-ambiguous` | [2](#2-number-conversions-integer-literals-and-widening) |
+| A call of one of 33 library extension functions on a built-in type (`trim`, `split`, `removeLast`, `parseInt`, ...) without the module's import | it builds now; your own extension of the same name and receiver wins silently where the import made it `symbol.duplicate`; `W_UNUSED_IMPORT` may now be reported for an `abla/text`, `abla/array`, `abla/integer` or `abla/map` import | [3](#3-library-extension-functions-on-built-in-types-need-no-import) |
 
 ## 1. Text after the expression of a declaration
 
@@ -48,3 +49,25 @@ Three additions, all of what was an error, so no program that compiled reads dif
 
 **What can change:** `f(5)` where `f` is overloaded for `u64` and for another integer width such as `i32` was `f(i32)`, since a `u64` took no literal; it is now
 `call.overload-ambiguous:f(i64)`, as `f(u8)` and `f(i32)` already were. Give the call the type: `f(i32(5))`.
+
+## 3. Library extension functions on built-in types need no import
+
+The 33 extension functions the standard library declares on `string`, `array<T>`, `Map<K, V>` and the integer types (the list is in
+[the language guide](language.md#methods-of-built-in-types-need-no-import)) resolve without `import "abla/text"`, `"abla/array"`, `"abla/integer"` or `"abla/map"`.
+Nothing that built before stops building, and these can change:
+
+- **Your own extension of the same name and receiver wins.** With the import, `fun string.trim(): string` was `symbol.duplicate:string.trim`; now yours is
+  used and the library's is left out, with no message. A program that renamed its function to get past that error keeps working. An extension with other
+  parameter types (`fun string.trim(chars: string)`) is an overload and both stay, with the import.
+- **`W_UNUSED_IMPORT` for an import that only these names needed.** `import "abla/text"` in a module that only calls `trim` is still a use. The warning
+  appears for an import that named a module for methods your own declarations now replace, and the line can go.
+- **A module is loaded when a call names it.** A program that called none of the names has no change in what it compiles; one that called them with
+  the import loads the same modules. One that now omits the import loads the module at the first call. `contains` and `sorted` load both
+  `abla/text` and `abla/array`, because the receiver's type is not known when the call is found. A call is found by its text: a name in a comment is not,
+  a name in a string is, and loads its module for nothing.
+- **A name your program or a loaded library module also declares is not found.** A class or an extension function of the program, or a library module
+  that is loaded (`Path.entries()` of `abla/fs`), with a method of the same name keeps the prelude from loading a module for that name, since the call may
+  be that one's: a call that needs it is `method.unknown`, and its help says to import the module, as before.
+
+**Fix:** none needed. To keep the explicit lines (they still work), leave them; to drop them, delete the `import "abla/text"`-style lines whose
+warnings you see.
