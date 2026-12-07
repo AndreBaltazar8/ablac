@@ -32,7 +32,7 @@ check overload-ambiguous-single 1 "call.overload-ambiguous:pick"
 check named-argument-required 1 "E_NAMED_ARGUMENT_REQUIRED" "source[named-argument]:$project_root/tests/cases/modules/named-argument-required.ab:"
 # `m["a"]` on a Map is one error that names `get`; a fractional index one that names the conversion.
 check map-index-read 1 "index.receiver:map:string:i64" 'use `m.get("a")`, which gives `int?`'
-check index-float 1 "index.type" 'an index is an `int`, and this one is `f64`' 'f64ToInt(value)'
+check index-float 1 "index.type" 'an index is an `int`, and this one is `f64`' '`int(value)` drops the fraction'
 # The hidden locals of `??` and `?.` are never named, nor their ownership help given.
 hidden() { # the last check's diagnostics name no generated local
     local file=$1 name
