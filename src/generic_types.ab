@@ -1347,11 +1347,19 @@ fun bootstrapGenericBind(
     if (receiver != "") {
         bootstrapGenericUnify(owner, bootstrapGenericParse(receiver), parameters, bindings)
     }
-    // The type expected of the call's result binds first.
+    // The type expected of the call's result binds first, a typed local's or a return's. One expected of an argument
+    // position binds only what the call's own arguments leave unbound (`take(id(Circle()))` instantiates `id` at
+    // `Circle`): it is kept apart in `tentative`, read for the types the arguments expect and for the parameters they
+    // leave unbound.
+    val tentative: array<string> = []
+    for (parameter in parameters) tentative.append("")
+    val fallback = analyzer.genericFallbackBegin == expression.begin &&
+        analyzer.genericFallbackEnd == expression.end
+    val target = if (fallback) tentative else bindings
     if (analyzer.genericExpectedBegin == expression.begin &&
         analyzer.genericExpectedEnd == expression.end && analyzer.genericExpected != "") {
         val expected = bootstrapGenericParse(analyzer.genericExpected)
-        bootstrapGenericUnify(result, expected, parameters, bindings)
+        bootstrapGenericUnify(result, expected, parameters, target)
         // A class expected as an interface's instance (`Failed("x")` where a
         // `Result<int>` is expected, `class Failed<T> : Result<T>`): its
         // conformance to that interface binds.
@@ -1359,7 +1367,7 @@ fun bootstrapGenericBind(
             for (conformance in analyzer.generics.declarations[template].conformances) {
                 val pattern = bootstrapGenericPattern(conformance, analyzer.generics)
                 if (pattern.instance && pattern.head == expected.head) {
-                    bootstrapGenericUnify(pattern, expected, parameters, bindings)
+                    bootstrapGenericUnify(pattern, expected, parameters, target)
                 }
             }
         }
@@ -1391,7 +1399,13 @@ fun bootstrapGenericBind(
             // A generic call written as the argument binds from the parameter's type, once what that names is bound
             // (`Ok(failed("x", "y"))` where a `Result<int>` is expected binds `Ok`'s T from it first).
             if (value.kind == "call" && parameter >= 0 && parameter < patterns.size) {
-                val wanted = bootstrapGenericSubstitute(patterns[parameter], parameters, bindings)
+                val known: array<string> = []
+                var slot = 0
+                while (slot < bindings.size) {
+                    known.append(if (bindings[slot] != "") bindings[slot] else tentative[slot])
+                    slot = slot + 1
+                }
+                val wanted = bootstrapGenericSubstitute(patterns[parameter], parameters, known)
                 if (!bootstrapGenericMentions(wanted, parameters)) {
                     analyzer.expectArgument(bootstrapGenericTypeString(wanted), value, false)
                 }
@@ -1425,6 +1439,13 @@ fun bootstrapGenericBind(
             }
         }
         child = child + 1
+    }
+    if (fallback) {
+        var slot = 0
+        while (slot < bindings.size) {
+            if (bindings[slot] == "") bindings[slot] = tentative[slot]
+            slot = slot + 1
+        }
     }
     bootstrapGenericBindFromBounds(analyzer, parameters, bounds, bindings)
     var lambda = 0
