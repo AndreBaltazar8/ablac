@@ -865,6 +865,7 @@ test-serial: ablac
 	tools/test-release-runtime.sh $(COMPILER)
 	tools/test-tool-object-cache.sh $(COMPILER)
 	tools/test-native-cstring.sh $(COMPILER)
+	tools/test-socket-id.sh $(COMPILER)
 	tools/test-frontend-scaling.sh $(COMPILER)
 	tools/test-frontend-locals-scaling.sh $(COMPILER)
 	tools/test-native-locals-scaling.sh $(COMPILER)

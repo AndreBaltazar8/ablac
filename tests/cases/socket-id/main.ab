@@ -1,0 +1,36 @@
+// A socket's descriptor number kept as a SocketId: `detach()` gives a connection up into one, the id reads, writes, closes and is watched by a
+// poller without any trusted code, and `adopt()` makes the connection again.
+import "abla/io"
+import "abla/net"
+import "abla/memory"
+
+fun main: int {
+    var failed = 0
+    val listener = tcpListen(0)
+    val port = listener.localPort()
+    val client = tcpConnect(ipv4Loopback(port), 5000)
+    val server = listener.accept()
+    val clientId = client.detach()
+    val serverId = server.detach()
+    if (client.descriptor >= 0 || server.descriptor >= 0) { println("a detached connection still owns its descriptor"); failed = failed + 1 }
+    if (clientId.descriptor < 0 || serverId.descriptor < 0) { println("an id holds no descriptor"); failed = failed + 1 }
+    if (!clientId.setNonblocking(false) || !serverId.setNonblocking(false)) { println("setNonblocking failed"); failed = failed + 1 }
+    if (clientId.pendingError() != 0) { println("a pending error on a fresh socket"); failed = failed + 1 }
+    val written = clientId.writeCompact("hello", 0)
+    if (!written.succeeded() || written.written != 5) { println("write: ${written.status}"); failed = failed + 1 }
+    val read = serverId.readResult(16)
+    if (!read.hasData() || read.bytes != "hello") { println("read: ${read.status} '${read.bytes}'"); failed = failed + 1 }
+    val poller = socketPoller()
+    if (!poller.watch(serverId) || !poller.unwatch(serverId)) { println("watch or unwatch failed"); failed = failed + 1 }
+    // The connection made again owns the descriptor and reads as before.
+    val back = serverId.adopt()
+    val second = clientId.writeCompact("again", 0)
+    val again = back.readResult(16)
+    if (!second.succeeded() || again.bytes != "again") { println("adopted read: '${again.bytes}'"); failed = failed + 1 }
+    // Closing the client's id ends the stream for the server.
+    if (!clientId.close()) { println("close failed"); failed = failed + 1 }
+    val eof = back.readResult(16)
+    if (!eof.reachedEof()) { println("no end of stream after close: ${eof.status}"); failed = failed + 1 }
+    if (failed == 0) println("socket-id ok")
+    42 + failed
+}
