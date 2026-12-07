@@ -14711,6 +14711,16 @@ class BootstrapAnalyzer(
         result
     }
 
+    /** In the probe, `type` (a callee's parameter type) is expected of the call `argument`: a generic call there binds
+     *  its type parameters from it, as it does from a `val`'s declared type or a return type. Nothing for a type that
+     *  isn't known whole, or one that names the callee's own type parameter. */
+    fun expectArgument(type: string, argument: BootstrapExpression, generic: bool): void {
+        if (!this.generics.probing || generic || argument.kind != "call" || type == "" ||
+            bootstrapGenericFind(type, "unknown", 0) >= 0) return
+        bootstrapGenericExpect(this, type, argument)
+        return
+    }
+
     fun methodParameterType(
         owner: string,
         method: string,
@@ -14922,12 +14932,81 @@ class BootstrapAnalyzer(
         )
     }
 
+    /** The type every function declared as `name` that takes `count` arguments names for argument `at`, else "" (they
+     *  differ there, one is generic, or none takes `count`): what a call of an overloaded name expects of the argument. */
+    fun declaredParameterAt(name: string, count: int, at: int): string {
+        var common = ""
+        var seen = false
+        for (declaration in this.declarations) {
+            if (declaration.name != name || declaration.kind != "fun") continue
+            var required = 0
+            var parameter = 0
+            while (parameter < declaration.parameters.size) {
+                if (parameter >= declaration.parameterDefaults.size ||
+                    declaration.parameterDefaults[parameter].kind == "missing") {
+                    required = required + 1
+                }
+                parameter = parameter + 1
+            }
+            if (count < required || count > declaration.parameterTypes.size) continue
+            if (declaration.typeParameters.size > 0) return ""
+            val type = bootstrapNormalizeType(declaration.parameterTypes[at])
+            if (!seen) {
+                common = type
+                seen = true
+            } else if (common != type) return ""
+        }
+        common
+    }
+
+    /** The type every candidate of `key` that takes `count` arguments declares for argument `at`: "" when they differ
+     *  there, when a candidate is generic, or when none takes `count`. Only an unambiguous type is expected of a generic
+     *  call written there. */
+    fun overloadParameterAt(owner: string, key: string, count: int, at: int): string {
+        var common = ""
+        var seen = false
+        var candidate = 0
+        while (candidate < this.overloads.keys.size) {
+            val index = this.overloadDeclarationIndex(owner, this.overloads.names[candidate])
+            if (this.overloads.keys[candidate] == key && index >= 0) {
+                val declaration = this.overloadDeclaration(owner, index)
+                var required = 0
+                var parameter = 0
+                while (parameter < declaration.parameters.size) {
+                    if (parameter >= declaration.parameterDefaults.size ||
+                        declaration.parameterDefaults[parameter].kind == "missing") {
+                        required = required + 1
+                    }
+                    parameter = parameter + 1
+                }
+                if (count >= required && count <= declaration.parameterTypes.size) {
+                    if (declaration.typeParameters.size > 0) return ""
+                    val type = bootstrapNormalizeType(declaration.parameterTypes[at])
+                    if (!seen) {
+                        common = type
+                        seen = true
+                    } else if (common != type) return ""
+                }
+            }
+            candidate = candidate + 1
+        }
+        common
+    }
+
     /** The type of an overloaded free call, else "" (nothing inferred). */
     fun inferOverloadedCall(expression: BootstrapExpression): string {
         if (!this.overloads.has(expression.text, false) ||
             this.hasVisibleLocal(expression.text)) return ""
         val types: array<string> = []
-        for (child in expression.children) types.append(this.infer(child))
+        var position = 0
+        for (child in expression.children) {
+            if (this.generics.probing && child.kind == "call") {
+                this.expectArgument(
+                    this.overloadParameterAt("", expression.text, expression.children.size, position), child, false)
+            }
+            types.append(this.infer(child))
+            position = position + 1
+        }
         // An invalid argument stands for an error already reported (a failed
         // subparser's stand-in): it picks no candidate, and is no new error.
         if (bootstrapHasInvalidChild(expression, 0)) return "unknown"
@@ -14944,6 +15023,11 @@ class BootstrapAnalyzer(
         val types: array<string> = []
         var argument = 1
         while (argument < expression.children.size) {
+            if (this.generics.probing && expression.children[argument].kind == "call") {
+                this.expectArgument(
+                    this.overloadParameterAt(receiver, key, expression.children.size - 1, argument - 1),
+                    expression.children[argument], false)
+            }
             types.append(this.infer(expression.children[argument]))
             argument = argument + 1
         }
@@ -20477,6 +20561,25 @@ fun bootstrapInferCall(
     val classDeclarationIndex = if (symbolKind == "class")
         analyzer.typeDeclarations.find(expression.text)
     else -1
+    // A generic call written as an argument binds from the parameter's type, when the callee is one function whose
+    // parameters name no type parameter of its own. (The scan runs only for a call with a call among its arguments.)
+    var calleeIsGeneric = true
+    var overloadedCallee = false
+    if (analyzer.generics.probing) {
+        var callArgument = false
+        for (child in expression.children) if (child.kind == "call") callArgument = true
+        if (callArgument) {
+            val calleeFunction = if (localCallable) -1 else analyzer.functionIndexOf(expression.text)
+            calleeIsGeneric = (calleeFunction >= 0 && analyzer.declarations[calleeFunction].typeParameters.size > 0) ||
+                (classDeclarationIndex >= 0 && analyzer.declarations[classDeclarationIndex].typeParameters.size > 0) ||
+                (!localCallable && analyzer.overloads.has(expression.text, false))
+            if (!calleeIsGeneric && !localCallable) {
+                var same = 0
+                for (declaration in analyzer.declarations) if (declaration.name == expression.text) same = same + 1
+                overloadedCallee = same > 1
+            }
+        }
+    }
     while (argument < expression.children.size) {
         var expectedArgument = "unknown"
         if (bootstrapIsFunctionType(functionType)) {
@@ -20516,6 +20619,10 @@ fun bootstrapInferCall(
         if (expectedArgument == "f32") {
             analyzer.recordContextualLiteral(expression.children[argument], "f32")
         }
+        analyzer.expectArgument(
+            if (overloadedCallee) analyzer.declaredParameterAt(expression.text, expression.children.size, argument)
+            else expectedArgument,
+            expression.children[argument], calleeIsGeneric)
         resolvedArgumentTypes.append(
             analyzer.infer(expression.children[argument])
         )
@@ -21465,6 +21572,7 @@ fun bootstrapInferMemberCall(
                 expected
             )
             analyzer.contextualizeArrayLiteral(expression.children[argument], expected)
+            analyzer.expectArgument(expected, expression.children[argument], false)
             val actual = analyzer.infer(expression.children[argument])
             if (bootstrapImplicitIntegerNarrowing(
                 expected, analyzer.scalarValueType(actual),
