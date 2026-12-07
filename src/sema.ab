@@ -3006,6 +3006,14 @@ fun bootstrapRuntimeFixtureSource(sourceIdentity: string): bool =
 // A key per identifier, call or assignment, built for every occurrence the analysis and the lowering look at (a million
 // allocations on the compiler's own source): the source by its short key (bootstrapSourceKey), not its path, or a
 // build's peak followed the length of the path (an absolute one cost ~75 MB over a relative one, #814).
+/** The key of an `is` refinement: the value (an identifier) narrowed to `type` where it is written in `source`. */
+fun bootstrapTypeRefinementSite(source: string, expression: BootstrapExpression, type: string): string =
+    "type:${bootstrapSourceKey(source)}:${expression.begin}:${expression.text}:$type"
+
+/** The key of a refinement by a test of null: the condition where it is written in `source`, and whether it holds there. */
+fun bootstrapNullableRefinementSite(source: string, expression: BootstrapExpression, conditionIsTrue: bool): string =
+    "null:${bootstrapSourceKey(source)}:${expression.begin}:${expression.end}:${expression.kind}:$conditionIsTrue"
+
 fun bootstrapIdentifierKey(source: string, expression: BootstrapExpression): string =
     "${bootstrapSourceKey(source)}:${expression.begin}:${expression.text}"
 
@@ -4438,7 +4446,9 @@ class BootstrapSemanticResult(
     // declaration has the name (BootstrapAnalyzer.shadowedIdentifiers), which
     // lowering's name scans skip (bootstrapIdentifierKey keys).
     val shadowedIdentifiers: array<string> = [],
-    val methodTargets: BootstrapResolvedMethodTargets = bootstrapResolvedMethodTargets()
+    val methodTargets: BootstrapResolvedMethodTargets = bootstrapResolvedMethodTargets(),
+    // Where the analysis narrowed a value's type (BootstrapAnalyzer.refinementSites): the only places lowering does.
+    val refinementSites: array<string> = []
 )
 
 // Compile-time effects are deliberately represented as a compact bitset. The
@@ -11670,6 +11680,9 @@ class BootstrapAnalyzer(
     // rather than looking the name up again, where the local is gone and a
     // global of the same name (of any module) would answer.
     val shadowedIdentifiers: BootstrapStringSet = bootstrapStringSet(),
+    // Where this analysis gave a value a narrower type (a test of null, an `is` arm): lowering narrows it there and nowhere else
+    // (bootstrapTypeRefinementSite, bootstrapNullableRefinementSite), so the call it lowers is the one this checked.
+    val refinementSites: BootstrapStringSet = bootstrapStringSet(),
     // The typed-expression requests by their begin offset (typedRequestIndex), built as far as the request arrays reach, and the
     // recorded calls by theirs (typedCallRecorded): a request is looked up for every expression the analysis visits, and every call
     // recorded is checked against the ones already recorded, which were linear scans of both lists.
@@ -12884,6 +12897,7 @@ class BootstrapAnalyzer(
                     if (borrowed) "borrow:$refined" else refined
                 )
                 this.refinementScopes.append(this.currentScope)
+                this.refinementSites.add(bootstrapNullableRefinementSite(this.currentSourceIdentity, expression, conditionIsTrue))
             }
         }
     }
@@ -12898,6 +12912,7 @@ class BootstrapAnalyzer(
             this.refinementNames.append(this.visibleRefinementBinding(name))
             this.refinementTypes.append(if (borrowed) "borrow:$type" else type)
             this.refinementScopes.append(this.currentScope)
+            this.refinementSites.add(bootstrapTypeRefinementSite(this.currentSourceIdentity, expression, type))
         }
         return
     }
@@ -19619,7 +19634,8 @@ class BootstrapAnalyzer(
             ),
             this.contextualLiterals,
             this.shadowedIdentifiers.keys,
-            this.methodTargets
+            this.methodTargets,
+            this.refinementSites.keys
         )
     }
 }

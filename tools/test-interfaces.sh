@@ -103,6 +103,15 @@ rejected plain-into-resource 'interface.plain-into-resource:Handle:Plain'
 rejected drop-member 'interface.drop-member:Handle'
 rejected cast-resource 'interface.cast-resource@'
 rejected cast-resource-identity 'interface.cast-resource@'
+# A `var` subject of an `is` arm keeps its declared type, and its calls are that type's (tests/cases/modules/refinement-var-subject.ab,
+# interp/jit/auto rows in expected-pass.txt); a `val` has the arm's.
+"$compiler" build "$project_root/tests/cases/modules/refinement-var-subject.ab" -o "$output_directory/refinement-var-subject" --no-cache
+set +e
+output=$("$output_directory/refinement-var-subject")
+status=$?
+set -e
+[[ $status == 42 && $output == "shape-size any any/any any any 11 kept" ]] ||
+    { echo "interfaces: refinement-var-subject ($status) printed: $output"; exit 1; }
 rejected not-conforming 'function.argument:measure@'
 rejected cast-impossible 'interface.cast@' ':Shape:Label' 'cast-impossible.ab:19:17'
 rejected extend-unknown 'interface.extend-unknown:Missing'

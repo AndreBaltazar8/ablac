@@ -367,6 +367,9 @@ var bootstrapIrGlobalInitializer: bool = false
 var bootstrapIrExportRuntime: bool = false
 // A reload of `ablac run --live` is compiling (live_reload.ab): its new variables' initializer enters the runtime.
 var bootstrapIrLiveReload: bool = false
+// Where the analysis of the program being lowered narrowed a value's type (BootstrapSemanticResult.refinementSites): lowering
+// narrows it there and nowhere else, so a call there is lowered as the analysis typed it.
+var bootstrapIrRefinementSites: BootstrapStringSet = bootstrapStringSet()
 // Decision #51 B: a temporary is dropped right after the call that borrowed it, not at the end of its statement.
 val bootstrapIrDropTemporariesAfterCall: bool = false
 
@@ -1221,6 +1224,7 @@ fun bootstrapIrContextFingerprint(
         )
         alias = alias + 1
     }
+    for (site in analyzed.refinementSites) hash = bootstrapIrHashText(hash, site, factor, modulus)
     hash
 }
 
@@ -6424,7 +6428,8 @@ class BootstrapLowerer(
             val nonNullWhenTrue =
                 bootstrapNullableRefinementNonNullWhenTrue(expression)
             if (bootstrapIsNullableType(element) &&
-                conditionIsTrue == nonNullWhenTrue) {
+                conditionIsTrue == nonNullWhenTrue &&
+                bootstrapIrRefinementSites.contains(bootstrapNullableRefinementSite(bootstrapIrSourceIdentity, expression, conditionIsTrue))) {
                 val refined = bootstrapNullableElementType(element)
                 this.refinementNames.append(
                     if (this.isLocal(name)) this.storageFor(name) else name
@@ -6437,11 +6442,13 @@ class BootstrapLowerer(
         }
     }
 
-    /** In an `is` arm: the subject (a local or parameter) has the type tested. */
+    /** In an `is` arm: the subject (a local or parameter) has the type tested, where the analysis gave it that type (not a `var`,
+     *  which may change after the test): the members and extensions a call selects are then the ones the analysis checked. */
     fun addTypeRefinement(expression: BootstrapExpression, type: string): void {
         if (expression.kind != "identifier") return
         val name = expression.text
-        if (this.isLocal(name) || this.isParameter(name)) {
+        if ((this.isLocal(name) || this.isParameter(name)) &&
+            bootstrapIrRefinementSites.contains(bootstrapTypeRefinementSite(bootstrapIrSourceIdentity, expression, type))) {
             val current = if (this.isLocal(name)) this.lowerLocalType(name)
                 else this.lowerParameterType(name)
             this.refinementNames.append(
@@ -14322,7 +14329,12 @@ fun bootstrapLowerParsedCached(
             [],
             []
         )
-        lowerer.lower(parsed, contextFirst, contextSecond, cache, pruneUnused)
+        // (Restored after: compile-time code is lowered for an analysis of its own while another program is.)
+        val outerSites = bootstrapIrRefinementSites
+        bootstrapIrRefinementSites = bootstrapStringSetOf(analyzed.refinementSites)
+        val program = lowerer.lower(parsed, contextFirst, contextSecond, cache, pruneUnused)
+        bootstrapIrRefinementSites = outerSites
+        program
     }
     bootstrapAssertIrEmptyArrays()
     lowered
