@@ -5851,6 +5851,7 @@ class BootstrapEvaluator(
             ctBridgeLoopbackTarget(this, builtinName)
         } else -1
         val errorsBefore = this.errors
+        if (builtinName.startsWith("compiler") && !bootstrapCheckCompilerBuiltinArity(this, expression, builtinName)) return BOOTSTRAP_EVAL_STOPPED
         if (routed >= 0) {
             if (builtinName.startsWith("parser") &&
                 !bootstrapCheckParserBuiltinArity(this, expression, builtinName)) return BOOTSTRAP_EVAL_STOPPED
@@ -14013,6 +14014,36 @@ fun bootstrapParserBuiltinArity(name: string): int {
         name == "parserTemplatePartIsText") return 3
     if (name == "parserRawGuardNestedEntries" || name == "parserRawWrapTopLevelRecord") return 4
     -1
+}
+
+// A call of a `compiler*` builtin with more or fewer arguments than its extern declares: the cases read their arguments by position,
+// so each would index past the call's arguments (a panic) where this is an error with the call's place. Externs without a declaration
+// in the program are not checked.
+fun bootstrapCheckCompilerBuiltinArity(
+    var evaluator: BootstrapEvaluator,
+    expression: BootstrapExpression,
+    name: string
+): bool {
+    var node = evaluator.firstNamed(name)
+    while (node >= 0) {
+        val declaration = evaluator.declarations[evaluator.namedDeclaration(node)]
+        if (declaration.name == name && declaration.kind == "extern") {
+            val actual = expression.children.size
+            val most = declaration.parameters.size
+            var least = most
+            while (least > 0 && least - 1 < declaration.parameterDefaults.size &&
+                declaration.parameterDefaults[least - 1].kind != "missing") least = least - 1
+            if (actual >= least && actual <= most) return true
+            evaluator.errors += 1
+            evaluator.recordEvaluatorDiagnostic("E_EVAL_INTRINSIC_ARITY",
+                "$name expects ${if (least == most) "$most" else "$least to $most"} arguments, got $actual")
+            evaluator.diagnostics =
+                "${evaluator.diagnostics}source[evaluator]:${evaluator.sourceIdentity}:${expression.begin}:${expression.end}\n"
+            return false
+        }
+        node = evaluator.nextNamed(node)
+    }
+    true
 }
 
 fun bootstrapCheckParserBuiltinArity(
