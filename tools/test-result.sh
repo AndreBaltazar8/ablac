@@ -38,6 +38,22 @@ check_rejected invalid-propagate-default 'result.propagate-type:Result<i64>' one
 check_rejected invalid-propagate-resource 'result.propagate-type:ResourceResult<Ticket>' one
 check_rejected invalid-propagate-nullable 'result.propagate-subject:nullable:i64' one
 check_rejected invalid-propagate-fake 'result.propagate-subject:Fake' one
+check_rejected invalid-propagate-lambda 'a lambda doesn'\''t count' one
+check_rejected invalid-ok-void-missing 'write `ok()` (abla/result)'
+
+# A step with no value (Result<void>, ok()), isOk/isErr/failureOrNull, withDetail on the way up (tests/cases/modules/result-unit.ab).
+output="$output_directory/result-unit"
+rm -f "$output"
+"$compiler" build "$project_root/tests/cases/modules/result-unit.ab" -o "$output"
+set +e
+actual=$("$project_root/tools/run-limited.sh" "$output")
+status=$?
+set -e
+if [[ $status -ne 42 || $actual != $'ok 5 send.negative (connect: host b) true false false true true true true check.zero 8\nunit ok' ]]; then
+    echo "result: result-unit expected 42 and its lines, got $status" >&2
+    echo "$actual" >&2
+    exit 1
+fi
 
 output="$output_directory/unwrap-panic"
 rm -f "$output"

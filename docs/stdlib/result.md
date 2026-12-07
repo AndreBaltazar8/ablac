@@ -37,13 +37,22 @@ fun main {
 | `Err<T>(error)` | the failure; `T` is the type the call would have returned, so the pair is one `Result<T>` |
 | `Failure(code, message, detail = "")` | `code` is stable and meant for a program to branch on, `message` is for a person, `detail` is what the code can't say (the input). One class for the whole library, so a failure moves up through layers as it is |
 | `failed<T>(code, message, detail = "")` | `Err<T>(Failure(...))` |
+| `ok()` | `Ok<void>`: a `Result<void>` that went well, for a step that can fail but gives nothing back ([below](#a-step-with-no-value-resultvoid)) |
+| `result.isOk()`, `result.isErr()` | whether the call went well, whether it failed |
+| `result.failureOrNull()` | the `Failure`, or `null` when the call went well (`step().failureOrNull()?.message`) |
+| `result.withDetail(text)` | the same result, an `Err`'s detail with `text` added before it (`"text: detail"`, or `text` alone when it had none): context a layer adds as the failure passes up |
 | `result.valueOrNull()` | the value, or `null`: the bridge to `T?` (`?? default`, `?? return`); the reason is dropped |
 | `result.unwrap()` | the value, or a `panic` naming the failure (`unwrap of an Err: disk.full: no space left`, with `: detail` after the message when the `Failure` has a detail), for a caller that has shown it can't fail: a test, `main` |
 | `value.orFail(code, message, detail = "")` | the bridge from `T?`: `Ok` of the value, or `Err` when it is `null` |
 
 Which type says what: `T?` is *absent* (a lookup, `parseInt`: there is no reason to give), `Result<T>` is *failed, and here is why*, `panic` is a bug (an index, a division). A failure of the world must never be a panic.
 
-A failure passes through layers by being rebuilt for each layer's `T`: `is Err<int> -> Err<string>(port.error)`, as `portLabel` does in tests/cases/modules/result.ab (three layers: text, port, label). The error is the same `Failure`, so nothing is converted. Not yet written shorter: see "Propagation" below.
+A failure passes through layers by being rebuilt for each layer's `T`: `is Err<int> -> Err<string>(port.error)`, as `portLabel` does in tests/cases/modules/result.ab (three layers: text, port, label). The error is the same `Failure`, so nothing is converted. Written shorter: see "Propagation" below.
+
+`failed` and `Ok` take their type from where the result goes, as other generic calls do: in a function declared `Result<int>`,
+`failed("port.range", "...")` is a `Result<int>` and `Ok(number)` an `Ok<int>`; the `<int>` is needed only where nothing says
+the type (`val r = failed<int>(...)`). A lambda whose expected function type returns a `Result<T>` returns one too:
+`{ k -> Ok(k > 0) }` is a `(int) -> Result<bool>` there.
 
 ## A resource as the value
 
@@ -140,3 +149,49 @@ The three helpers (`__ablaResultFailed`, `__ablaResultFailure`, `__ablaResultVal
 - A `ResourceResult` is not propagated (`result.propagate-type:ResourceResult<T>`): its value is a resource, moved out of the arm of a `when`.
 - `x ?? return` on a nullable is unchanged in a function that returns `void`; in a function that returns a `Result<R>` a bare `x ?? return` takes a Result, so on a nullable it is `result.propagate-subject:<type>` (write `x ?? return failed<R>(code, message)`).
 - The compiler's own sources and the standard library do not use it before the next seed release.
+
+The statement form passes a failure up and drops the value: `send(header) ?? return` is a whole statement, the step's value
+(if it has one) unused. A condition is checked by returning the failure, as any early return is written:
+
+```abla
+import "abla/result"
+
+fun reserve(seats: int, free: int): Result<int> {
+    if (seats <= 0) return failed("seats.count", "reserve at least one seat")
+    if (seats > free) return failed("seats.full", "not enough free seats", "$seats > $free")
+    Ok(free - seats)
+}
+```
+
+`withDetail` adds what this layer knows before passing the failure on, the code and message kept:
+`connect(host).withDetail("host $host") ?? return` gives a `Failure` whose detail is `host db1: ...` (before what the detail already said).
+
+## A step with no value: `Result<void>`
+
+A step that can fail but gives nothing back returns `Result<void>`, and ends in `ok()`. Its caller writes the statement form:
+
+```abla
+import "abla/io"
+import "abla/result"
+
+fun send(bytes: int): Result<void> {
+    if (bytes < 0) return failed("send.negative", "cannot send a negative count")
+    ok()
+}
+
+fun handshake(host: string): Result<void> {
+    send(1) ?? return
+    send(-1).withDetail("host $host") ?? return
+    ok()
+}
+
+fun main {
+    val failure = handshake("db1").failureOrNull()
+    if (failure != null) println("${failure.code}: ${failure.message} (${failure.detail})")
+}
+// output:
+// send.negative: cannot send a negative count (host db1)
+```
+
+`ok()` is `Ok<void>` (its value is the one value of `void`); `Ok<void>()` without it is `E_NAMED_ARGUMENT_REQUIRED`, which says to
+write `ok()`. `when`, `isOk`, `failureOrNull`, `unwrap` and `?? return` work on it as on any `Result<T>`.
