@@ -11762,6 +11762,13 @@ class BootstrapAnalyzer(
         else -1
     }
 
+    /** Whether `type` is an interface, or an instance of a generic one (`Result<int>`). */
+    fun isInterfaceType(type: string): bool {
+        if (this.interfaceDeclaration(type) >= 0) return true
+        val generic = bootstrapGenericInstanceGeneric(type)
+        generic != "" && this.interfaceDeclaration(generic) >= 0
+    }
+
     /** Whether the class `type` conforms to `interfaceName`: it declares so,
      *  or an `extend type : interfaceName` does. */
     fun conformsTo(type: string, interfaceName: string): bool {
@@ -17729,9 +17736,11 @@ class BootstrapAnalyzer(
             // an assignment there is used (ownership.assignment-value).
             val result = bootstrapFunctionResultType(expected)
             val lambdaKey = "${this.currentSourceIdentity}:${expression.begin}:${expression.end}"
-            if (bootstrapIsNullableType(result) || bootstrapIsNarrowIntegerType(result)) {
+            if (bootstrapIsNullableType(result) || bootstrapIsNarrowIntegerType(result) || this.isInterfaceType(result)) {
                 this.contextualLambdaResults.set(lambdaKey, result)
             } else this.contextualLambdaResults.remove(lambdaKey)
+            // A lambda that returns a lambda (`(int) -> (int) -> Shape`): the inner one is expected to be the result's function type.
+            if (bootstrapIsFunctionType(result)) this.contextualizeLambdaParameters(body, result)
             if (result != "void" && result != "unknown") {
                 bootstrapCollectUsedAssignments(body, true, this.usedAssignments)
             }
@@ -19661,7 +19670,14 @@ fun bootstrapInferLambda(
     val previousYieldedType = analyzer.yieldedType
     val previousBody = analyzer.currentBody
     analyzer.currentBody = expression
-    analyzer.currentResultType = "inferred"
+    // Where the expected function type returns an interface (`(int) -> Result<bool>`), the body and its `return`s are checked
+    // against it as a named function's are against its declared result, and the lambda returns it: `{ k -> Ok(k > 0) }`.
+    val expectedResult = analyzer.contextualLambdaResults.get(
+        "${analyzer.currentSourceIdentity}:${expression.begin}:${expression.end}"
+    )
+    val interfaceResult = if (expression.kind != "lambda.generator" && expectedResult != null &&
+        analyzer.isInterfaceType(expectedResult)) expectedResult else ""
+    analyzer.currentResultType = if (interfaceResult != "") interfaceResult else "inferred"
     analyzer.currentBorrowResultSource = ""
     analyzer.returnedType = "unknown"
     analyzer.loopDepth = 0
@@ -19703,7 +19719,9 @@ fun bootstrapInferLambda(
         parameter = parameter + 1
     }
     val body = expression.children[expression.children.size - 1]
+    if (interfaceResult != "") bootstrapGenericExpect(analyzer, interfaceResult, body)
     var bodyType = analyzer.infer(body)
+    val ownType = bodyType
     analyzer.validateBorrowReturn(body, bodyType, "lambda")
     if (bodyType == "never") {
         // A generator whose body never ends (`while (true) { yield … }`)
@@ -19715,6 +19733,10 @@ fun bootstrapInferLambda(
         if (analyzer.returnedType != "unknown") {
             bodyType = bootstrapJoinTypes(bodyType, analyzer.returnedType)
         } else bodyType = bodyType
+    }
+    // (Each `return` was checked against the interface already, by bootstrapInferReturn; a body of another type keeps its own.)
+    if (interfaceResult != "" && (ownType == "never" || (ownType != interfaceResult && analyzer.typesCompatible(interfaceResult, ownType)))) {
+        bodyType = interfaceResult
     }
     if (bodyType == "null") {
         val contextual = analyzer.contextualLambdaResults.get(

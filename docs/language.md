@@ -1286,6 +1286,12 @@ fun main {
   function ([classes](#classes) has the details). So a callback parameter
   named like a global function calls the callback.
 - `return` inside a lambda returns from the lambda.
+- Where the expected function type returns an interface, the lambda returns it, as a function
+  declared so does: `val shape: (int) -> Shape = { k -> Square(k) }` with `class Square: Shape`,
+  or `{ k -> Ok(k > 0) }` as a `(int) -> Result<bool>`. Its body and each `return` may be any class
+  that implements it (`return.type` otherwise), and the result keeps a function's checks: a
+  closure that changes a capture is still `FnMut`, a region's memory still stays in the region.
+  That holds for a lambda that returns a lambda too (`(int) -> (int) -> Shape`).
 - A parameter may be `var`, as a function's may: `{ var c: Counter -> c.value += 1 }`, or
   `{ var c -> ... }` where the expected function type is `(var: Counter) -> ...`. The caller
   lends the value for the call and the lambda changes it in place, with the rules of a function's

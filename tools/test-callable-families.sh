@@ -43,6 +43,18 @@ if [[ $status -ne 42 ]] || [[ $(cat "$output_directory/lambda-var-parameter.out"
     exit 1
 fi
 
+# A lambda where the expected function type returns an interface (a Result among them) returns that interface.
+"$compiler" build "$project_root/tests/cases/modules/lambda-interface-result.ab" -o "$output_directory/lambda-interface-result"
+set +e
+"$project_root/tools/run-limited.sh" "$output_directory/lambda-interface-result" > "$output_directory/lambda-interface-result.out"
+status=$?
+set -e
+if [[ $status -ne 42 ]] || [[ $(cat "$output_directory/lambda-interface-result.out") != $'ticket 7\nreleased 7\n9 9 3 true true true 9 10 12 1' ]]; then
+    echo "callable families: lambda-interface-result expected 42 and its lines, got $status" >&2
+    cat "$output_directory/lambda-interface-result.out" >&2
+    exit 1
+fi
+
 fixtures=(
     invalid-fnmut-parameter-mode
     invalid-fnonce-parameter-mode
@@ -66,6 +78,11 @@ fixtures+=(invalid-lambda-var-parameter-kept invalid-lambda-var-parameter-return
     invalid-lambda-var-parameter-type invalid-lambda-var-parameter-mode)
 diagnostics+=('ownership.borrow-escape:append:ticket' 'ownership.borrow-escape:lambda:ticket' 'move.local'
     'ownership.mutable-borrow-type:lambda' ':function:(var:Tally,var:Tally)->i64:function:(var:Tally,Tally)->i64')
+# A lambda that returns an interface keeps a named function's checks: each `return`, FnMut, a region's memory, a resource in a
+# plain interface.
+fixtures+=(invalid-lambda-interface-return invalid-lambda-interface-fnmut invalid-lambda-interface-region invalid-lambda-interface-affine)
+diagnostics+=('return.type@' 'initializer is `mut:function:(int)->Shape`' 'region.escape:append'
+    'interface.affine-into-plain:Result<Ticket>:Ok<Ticket>')
 
 index=0
 while [[ $index -lt ${#fixtures[@]} ]]; do
