@@ -451,7 +451,8 @@ fun main {
   and wraps at 8 bits like `b + b` (`250 + 10` is 4), `[b, 1]` is an `array<u8>`, and a `u64` is wanted by `take(5)` and `val x: u64 = 5`. It must fit, as an argument must
   (`b + 300` is `integer.narrowing`). A narrower integer (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`) beside an `int` that is no literal is widened to `int` in
   `+ - * / % & | ^`: `b + n` is an `int` (it does not wrap at 8 bits as `b + b` does), as an `int` argument takes a `u8` as it is. Only to `int`: a `u64` is not widened
-  (`arithmetic.type`: write the conversion), nor is one narrow type to another (`u8 + u16`), and `val c: u8 = b + n` is `integer.narrowing`.
+  (`arithmetic.type`: write the conversion), nor is one narrow type to another (`u8 + u16`), and `val c: u8 = b + n` is `integer.narrowing`. The widening is in
+  operators only: an array literal of a `u8` and an `int` (`[b, n]`) does not widen (write `[int(b), n]`).
 
 ### Floating point
 
