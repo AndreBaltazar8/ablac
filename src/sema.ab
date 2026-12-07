@@ -11734,6 +11734,9 @@ class BootstrapAnalyzer(
     // arguments leave unbound.
     var genericFallbackBegin: int = -1,
     var genericFallbackEnd: int = -1,
+    // W_TRUSTED_UNUSED: set when the body of a trusted function being analyzed used something only trusted code may (a trusted
+    // extern, a trusted-only declaration, field or constructor).
+    var trustNeeded: bool = false,
     // The locals by name (localIndex.last, then .previous): a name's lookup
     // walks only the locals of that name, not every local of the function.
     var localIndex: BootstrapLocalIndex = bootstrapLocalIndex(),
@@ -14477,7 +14480,7 @@ class BootstrapAnalyzer(
      *  standard library's own annotation: a field that is an address, or whose value its class changes in place, as ByteBuffer's
      *  stage, decision #193 A), from code that is neither trusted nor in the class's own module: `native.trust:<owner>.<field>`. */
     fun checkTrustedField(owner: string, field: string, begin: int, end: int): void {
-        if (this.trustedDepth > 0) return
+        if (this.trustedDepth > 0 && !bootstrapUnusedTrustedRequested) return
         // Every field read comes here: first the few names any class lists, gathered once.
         if (!this.trustedFieldNamesReady) {
             this.trustedFieldNamesReady = true
@@ -15375,10 +15378,29 @@ class BootstrapAnalyzer(
         ""
     }
 
+    /** W_TRUSTED_UNUSED (opt-in): `declaration`, a trusted function (a method of `owner`), whose body used nothing that needs trust. A body is
+     *  analyzed more than once; one analysis that needed trust clears the function (bootstrapTrustedNeeded). */
+    fun noteTrustedUnused(declaration: BootstrapDeclaration, owner: string): void {
+        if (!bootstrapUnusedTrustedRequested || !declaration.isTrusted || this.currentGeneratedNamespace != "") return
+        val place = "${this.currentSourceIdentity}:${declaration.begin}"
+        if (this.trustNeeded) {
+            bootstrapTrustedNeeded.set(place, true)
+            return
+        }
+        bootstrapTrustedUnused.append(BootstrapUnusedTrusted(
+            this.currentSourceIdentity, declaration.begin, declaration.end,
+            if (owner == "") declaration.name else "$owner.${declaration.name}"))
+        return
+    }
+
     // A use of `name`, a trusted-only declaration (`spec` its marker), from code that is not trusted, at `begin`..`end`:
     // `native.trust:<name>` in the "error" phase; in the "warn" phase a warning, once per place, and the build goes on.
     // A declaration reached through an aliased import is named as its source spells it, not by its module-qualified name.
     fun reportTrustedOnly(qualified: string, spec: string, begin: int, end: int) {
+    if (this.trustedDepth > 0) {
+        this.trustNeeded = true
+        return
+    }
         val name = bootstrapCanonicalDeclarationSourceName(qualified)
         val separator = spec.indexOf(":")
         val head = if (separator >= 0) spec.slice(0, separator) else spec
@@ -19297,7 +19319,9 @@ class BootstrapAnalyzer(
                 )
                 bootstrapGenericExpect(this, this.currentResultType, declaration.expression)
                 this.contextualizeLambdaParameters(declaration.expression, this.currentResultType)
+                this.trustNeeded = false
                 val actual = this.infer(declaration.expression)
+                this.noteTrustedUnused(declaration, "")
                 bootstrapRecordBodyResult(this, declaration, index, actual)
                 this.validateBorrowReturn(
                     declaration.expression,
@@ -19500,7 +19524,9 @@ class BootstrapAnalyzer(
                 )
                 bootstrapGenericExpect(this, this.currentResultType, method.expression)
                 this.contextualizeLambdaParameters(method.expression, this.currentResultType)
+                this.trustNeeded = false
                 val actual = this.infer(method.expression)
+                this.noteTrustedUnused(method, owner.name)
                 bootstrapRecordBodyResult(
                     this, method, this.selectedMethodHandle(owner.name, method.name), actual
                 )
@@ -19936,7 +19962,7 @@ fun bootstrapInferIdentifier(
     // A region lambda taken as a value may be called with anything: its stores of its parameters taint their targets (X8).
     if (analyzer.regionDepth > 0) analyzer.regionApplyLambdaTaints(expression.text, [], false)
     // A trusted-only standard-library function taken as a value (#1226), which a call through the value would get around.
-    if (analyzer.trustedDepth == 0 && (kind == "fun" || kind == "extern") && analyzer.visibleLocalIndex(expression.text) < 0) {
+    if ((analyzer.trustedDepth == 0 || bootstrapUnusedTrustedRequested) && (kind == "fun" || kind == "extern") && analyzer.visibleLocalIndex(expression.text) < 0) {
         val trustedOnly = analyzer.trustedOnlySpec(expression.text)
         if (trustedOnly != "") analyzer.reportTrustedOnly(expression.text, trustedOnly, expression.begin, expression.end)
     }
@@ -20456,12 +20482,12 @@ fun bootstrapInferCall(
         // What the callee stores into a region local it is given may be outer memory: X8.
         analyzer.regionTaintCallArguments(expression.text, expression.children, 0)
     }
-    if (!localCallable && analyzer.functionRequiresTrust(expression.text) &&
-        analyzer.trustedDepth == 0) {
-        analyzer.fail("native.trust:${bootstrapCanonicalDeclarationSourceName(expression.text)}")
+    if (!localCallable && analyzer.functionRequiresTrust(expression.text)) {
+        if (analyzer.trustedDepth == 0) analyzer.fail("native.trust:${bootstrapCanonicalDeclarationSourceName(expression.text)}")
+        else analyzer.trustNeeded = true
     }
     // A trusted-only standard-library function or constructor (#1226), from code that is not trusted.
-    if (!localCallable && analyzer.trustedDepth == 0 && !analyzer.functionRequiresTrust(expression.text)) {
+    if (!localCallable && (analyzer.trustedDepth == 0 || bootstrapUnusedTrustedRequested) && !analyzer.functionRequiresTrust(expression.text)) {
         val trustedOnly = analyzer.trustedOnlySpec(expression.text)
         if (trustedOnly != "") analyzer.reportTrustedOnly(expression.text, trustedOnly, expression.begin, expression.end)
     }
@@ -21548,7 +21574,7 @@ fun bootstrapInferMemberCall(
         if (parameterCount >= 0) analyzer.checkStrictMember(receiver, expression.text, expression.begin)
         // A trusted-only extension function (#1226), from code that is not trusted: a plain call is checked where calls
         // are, a member call here.
-        if (parameterCount >= 0 && analyzer.trustedDepth == 0) {
+        if (parameterCount >= 0 && (analyzer.trustedDepth == 0 || bootstrapUnusedTrustedRequested)) {
             analyzer.checkTrustedOnlyMember(receiver, expression.text, expression.begin, expression.end)
         }
         if (parameterCount < 0 && receiver == "unknown" && analyzer.errors > 0) {
@@ -21740,7 +21766,7 @@ fun bootstrapInferMemberAssign(
     val receiver = bootstrapBorrowElementType(rawReceiver)
     // A field of a trusted-only class (#1226, decision #161 A) is written only from trusted code: the class's own functions rely on
     // what its fields hold (a buffer's `closed`, a device's handles), as they rely on how it was made. Reading one stays open.
-    if (analyzer.trustedDepth == 0) analyzer.checkTrustedOnlyField(receiver, expression.text, expression.begin, expression.end)
+    if (analyzer.trustedDepth == 0 || bootstrapUnusedTrustedRequested) analyzer.checkTrustedOnlyField(receiver, expression.text, expression.begin, expression.end)
     // A write must obey the same module visibility as a field read.
     val privateField = analyzer.privateExtensionModule(receiver, expression.text)
     if (privateField != "") {
@@ -23086,7 +23112,7 @@ fun bootstrapInferAssign(
             else "`${expression.text}` is declared here with `val`")
     }
     // A field of a trusted-only class written by its bare name (in a method, or an extension function of the class): as a member write.
-    if (analyzer.trustedDepth == 0 && !analyzer.hasVisibleLocal(expression.text) && analyzer.currentOwner != "" &&
+    if ((analyzer.trustedDepth == 0 || bootstrapUnusedTrustedRequested) && !analyzer.hasVisibleLocal(expression.text) && analyzer.currentOwner != "" &&
         analyzer.fieldType(analyzer.currentOwner, expression.text) != "unknown") {
         analyzer.checkTrustedOnlyField(analyzer.currentOwner, expression.text, expression.begin, expression.end)
     }

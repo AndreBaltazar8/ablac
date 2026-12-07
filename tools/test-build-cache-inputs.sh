@@ -103,6 +103,10 @@ fun answer(ignored: int): int {
 }
 fun main: int = answer(0)
 ABLA
+cat > "$out/trusted.ab" <<'ABLA'
+trusted fun plain(x: int): int = x + 1
+fun main: int = plain(41)
+ABLA
 cat > "$out/redundant.ab" <<'ABLA'
 fun main: int {
     val n: u8 = 41
@@ -172,6 +176,7 @@ test_case() {
             after_flags+=(--warn-unused-declarations); diagnostic=W_UNUSED_DECLARATION ;;
         warning-json) input="$out/json-construction.ab"; after_flags+=(--warn-json-construction)
             diagnostic=W_JSON_CONSTRUCTION ;;
+        warning-trusted) input="$out/trusted.ab"; after_flags+=(--warn-unused-trusted); diagnostic=W_TRUSTED_UNUSED ;;
         warning-redundant) input="$out/redundant.ab"; after_flags+=(--warn-redundant-conversions)
             diagnostic=W_REDUNDANT_CONVERSION ;;
         warning-regex) input="$out/regex-construction.ab"; after_flags+=(--warn-regex-construction)

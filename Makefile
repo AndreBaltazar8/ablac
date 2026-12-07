@@ -564,6 +564,7 @@ test-serial: ablac
 	tools/test-integer-literal-operand.sh $(COMPILER)
 	tools/test-integer-widening.sh $(COMPILER)
 	tools/test-redundant-conversions.sh $(COMPILER)
+	tools/test-unused-trusted.sh $(COMPILER)
 	tools/test-named-method-arguments.sh $(COMPILER)
 	tools/test-auto-copy.sh $(COMPILER)
 	tools/test-named-overloads.sh $(COMPILER)

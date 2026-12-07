@@ -588,6 +588,7 @@ Warnings do not by themselves refuse a build. These categories are separate:
 | `W_UNUSED_LOCAL` | Opt in with `--warn-unused-locals`; an unused local binding in the project's own checked code |
 | `W_UNUSED_PARAMETER` | Opt in with `--warn-unused-parameters`; an unused parameter, with exported/native/protocol cases excluded |
 | `W_REDUNDANT_CONVERSION` | Opt in with `--warn-redundant-conversions`; a conversion that does nothing: `int(x)` of an `int`, or `int(x)` of a narrower integer where an `int` is taken as it is (an argument of a function with no overload, a constructor's, a declared local's initializer); the editor's `redundantConversions` setting gives it a fix that removes the conversion |
+| `W_TRUSTED_UNUSED` | Opt in with `--warn-unused-trusted`; a `trusted fun` or method of the project whose body uses nothing that needs trust (no trusted extern, no trusted-only declaration, no write of a trusted-only class's field). Calling another trusted function needs none. Drop `trusted`, or keep it where its callers rely on it as the audit marker |
 | `W_UNUSED_DECLARATION` | Opt in with `--warn-unused-declarations`; unused declarations/members/fields, subject to conservative references and exemptions |
 
 The opt-in checks bypass the native build cache. Leading `_` marks deliberately
