@@ -87,7 +87,7 @@ for (let index = first; index < first + count; index++) {
   if (process.env.FUZZ_ADD_MAIN === "1" && !/\bfun main\b/.test(source)) source += "\nfun main: int = 0\n";
   const work = path.join(outDir, "work.ab"); fs.writeFileSync(work, source);
   const [cmd, args] = limit(compiler, ["--emit-llvm", work]);
-  const r = spawnSync(cmd, args, { timeout: seconds * 1000, killSignal: "SIGKILL", stdio: ["ignore", "ignore", "pipe"], maxBuffer: 1 << 28, env: { ...process.env, ABLA_DEBUG: "0" } });
+  const r = spawnSync(cmd, args, { timeout: seconds * 1000, killSignal: "SIGKILL", stdio: ["ignore", "ignore", "pipe"], maxBuffer: 1 << 28, env: { ...process.env, ABLA_DEBUG: "0", ABLA_COMPILE_EVAL_TIME_LIMIT: process.env.ABLA_COMPILE_EVAL_TIME_LIMIT ?? "5" } });
   tally.runs++;
   const stderr = (r.stderr ?? Buffer.alloc(0)).toString("latin1");
   if (r.error && r.error.code === "ETIMEDOUT") { noteFinding("hang", labels.join(","), `no answer in ${seconds} s`, file, source, labels, index); continue; }
@@ -96,7 +96,9 @@ for (let index = first; index < first + count; index++) {
   tally.refused++;
   const lines = stderr.split("\n"); const errors = []; for (let i = 0; i < lines.length; i++) if (/^error\[/.test(lines[i])) errors.push(i);
   if (errors.length === 0) { noteFinding("silent", `${r.status}`, `exit ${r.status} with no error line: ${lines.filter(Boolean).slice(0, 2).join(" | ").slice(0, 200)}`, file, source, labels, index); continue; }
-  for (const i of errors) {
+  // A build node --emit-llvm cannot run (E_BUILD_COMMAND_UNSUPPORTED) leaves what depends on its result unevaluated: the errors after it are no findings.
+  const buildRefused = /^error\[E_BUILD_COMMAND_UNSUPPORTED\]/m.test(stderr);
+  for (const i of buildRefused ? [] : errors) {
     const near = lines.slice(i + 1, i + 4).join("\n");
     if (!/^\s*--> |^source\[/m.test(near)) { const code = /^error\[(\w+)\]/.exec(lines[i])[1]; if (!knownNopos.has(code)) noteFinding("nopos", code, `${lines[i].slice(0, 160)}`, file, source, labels, index); }
   }

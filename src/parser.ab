@@ -73,6 +73,12 @@ fun bootstrapTypeCloseCount(kind: int): int =
     else if (kind == BOOTSTRAP_TOKEN_SHIFT_RIGHT) 2
     else if (kind == BOOTSTRAP_TOKEN_SHIFT_UNSIGNED) 3 else 0
 
+// A name or type quoted in a message: on one line and not longer than sixty bytes, as a mutated file can make either the rest of the file.
+fun bootstrapParserShown(text: string): string {
+    val line = if (text.indexOf("\n") >= 0) text.replace("\n", " ") else text
+    if (line.size > 60) line.slice(0, 60) + "..." else line
+}
+
 fun BootstrapParser.prepareTypeClose(depth: int): void {
     if (depth <= 0) return
     val token = this.tokens[this.position]
@@ -1505,8 +1511,10 @@ class BootstrapParser(
         }
     }
 
-    fun parseType(stopOnRightParen: bool): string {
-        var type = ""
+    fun parseType(): string {
+        // The token texts are joined once at the end: appending to a string per token is quadratic in a long type.
+        val pieces: array<string> = []
+        var written = false
         var angles = 0
         var parentheses = 0
         var finished = false
@@ -1519,24 +1527,26 @@ class BootstrapParser(
                  this.at(BOOTSTRAP_TOKEN_RBRACE) ||
                  this.at(BOOTSTRAP_TOKEN_NEWLINE) || this.at(BOOTSTRAP_TOKEN_SEMICOLON) ||
                  // `fun f(): T where …`: a reserved generic constraint.
-                    (type != "" && this.atWord("where")) ||
+                    (written && this.atWord("where")) ||
                     bootstrapTypeCloseCount(this.tokens[this.position].kind()) > 0)) {
                 finished = true
             } else if (angles == 0 && parentheses == 0 &&
-                (this.at(BOOTSTRAP_TOKEN_COMMA) || (stopOnRightParen &&
-                    this.at(BOOTSTRAP_TOKEN_RPAREN)))) {
+                // A `)` that closes nothing the type opened ends it, as in `class Box: int)`: it is no part of the type.
+                (this.at(BOOTSTRAP_TOKEN_COMMA) || this.at(BOOTSTRAP_TOKEN_RPAREN))) {
                 finished = true
             } else {
                 if (this.at(BOOTSTRAP_TOKEN_LESS)) angles = angles + 1
                 angles = angles - bootstrapTypeCloseCount(this.tokens[this.position].kind())
                 if (this.at(BOOTSTRAP_TOKEN_LPAREN)) parentheses = parentheses + 1
                 if (this.at(BOOTSTRAP_TOKEN_RPAREN)) parentheses = parentheses - 1
-                type = "$type${bootstrapTokenText(this.source, this.tokens[this.position])}"
+                // (A line break inside parentheses is whitespace here, and no part of the type's text.)
+                if (!this.at(BOOTSTRAP_TOKEN_NEWLINE)) pieces.append(bootstrapTokenText(this.source, this.tokens[this.position]))
+                written = true
                 this.position = this.position + 1
                 finished = finished
             }
         }
-        this.kernelBuffersType(type)
+        this.kernelBuffersType(pieces.join(""))
     }
 
     // `type` with `KernelBuffers<B, N>` spelled as abla/kernel's class for N (bootstrapKernelBuffersSpelling), or the
@@ -1580,7 +1590,7 @@ class BootstrapParser(
             parameters.append(bootstrapTokenText(this.source, name))
             var declaredType = "inferred"
             if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
-                declaredType = this.parseType(true)
+                declaredType = this.parseType()
                 types.append(declaredType)
             } else types.append("unknown")
             if (this.atWord("by")) {
@@ -1976,7 +1986,7 @@ class BootstrapParser(
         this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
         var declaredType = "inferred"
         if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
-            declaredType = this.parseType(false)
+            declaredType = this.parseType()
         }
         var initializer = BootstrapExpression(
             "missing",
@@ -3883,7 +3893,7 @@ class BootstrapParser(
         val name = bootstrapTokenText(this.source, nameToken)
         this.position = this.position + 2
         val typeStart = this.position
-        val type = this.parseType(true)
+        val type = this.parseType()
         // The type as written, for the call `lazyField<T>()` (as parsePostfixOn spells type arguments).
         var typeText = ""
         var token = typeStart
@@ -4073,7 +4083,7 @@ class BootstrapParser(
                 }
             }
             if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
-                resultType = this.parseType(false)
+                resultType = this.parseType()
             }
             // `where T : Shape`: a generic's constraints.
             if (this.atWord("where")) {
@@ -4111,7 +4121,7 @@ class BootstrapParser(
             if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
                 var more = true
                 while (more) {
-                    conformances.append(this.parseType(false))
+                    conformances.append(this.parseType())
                     more = this.consume(BOOTSTRAP_TOKEN_COMMA)
                 }
             }
@@ -4150,11 +4160,11 @@ class BootstrapParser(
             }
         } else if (kind == "type") {
             this.expect(BOOTSTRAP_TOKEN_EQUAL)
-            resultType = this.parseType(false)
+            resultType = this.parseType()
             this.skipToDeclarationEnd()
         } else {
             if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
-                resultType = this.parseType(false)
+                resultType = this.parseType()
             }
             if (this.consumeWord("by")) {
                 val byBegin = this.tokens[this.position - 1].begin()
@@ -4243,10 +4253,10 @@ class BootstrapParser(
         var underlying = "int"
         if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
             val typeBegin = this.tokens[this.position].begin()
-            underlying = this.parseType(false)
+            underlying = this.parseType()
             if (!bootstrapEnumBounds(underlying).valid) {
                 // (Only the start of a very long type: a message is not the size of the text it is about.)
-                val shown = if (underlying.size > 60) underlying.slice(0, 60) + "..." else underlying
+                val shown = bootstrapParserShown(underlying)
                 this.failAt("ENUM_UNDERLYING", "an enum's type is an integer type, not `$shown`", typeBegin,
                     this.tokens[this.position - 1].end(), "write `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64` or `int`")
                 underlying = "int"
@@ -4258,13 +4268,26 @@ class BootstrapParser(
         val values: array<int> = []
         var next = 0
         this.skipSeparators()
+        val errorsAtBody = this.errors
         while (!this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_END)) {
+            // (A body that is nothing but mistakes is read to its end by the same check, over every earlier variant, and answered with an
+            // error each: after a hundred the rest of it is skipped.)
+            if (this.errors - errorsAtBody >= 100) {
+                var depth = 0
+                while (!this.at(BOOTSTRAP_TOKEN_END) && !(depth == 0 && this.at(BOOTSTRAP_TOKEN_RBRACE))) {
+                    if (this.at(BOOTSTRAP_TOKEN_LBRACE)) depth = depth + 1
+                    if (this.at(BOOTSTRAP_TOKEN_RBRACE)) depth = depth - 1
+                    this.position = this.position + 1
+                }
+                break
+            }
             val variant = this.tokens[this.position]
             val before = this.position
             this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
             val variantName = bootstrapTokenText(this.source, variant)
+            val shownName = bootstrapParserShown(variantName)
             if (this.at(BOOTSTRAP_TOKEN_LPAREN)) {
-                this.failAt("ENUM_VARIANT_DATA", "an enum variant carries no data yet: `$variantName(...)` is not supported",
+                this.failAt("ENUM_VARIANT_DATA", "an enum variant carries no data yet: `$shownName(...)` is not supported",
                     variant.begin(), this.tokens[this.position].end(),
                     "a variant with data is a class implementing a `sealed interface`")
                 this.skipBalanced(BOOTSTRAP_TOKEN_LPAREN, BOOTSTRAP_TOKEN_RPAREN)
@@ -4291,21 +4314,21 @@ class BootstrapParser(
                     value = if (wrapped) 0 - magnitude else magnitude
                     if (!bootstrapEnumLiteralFits(underlying, literal.text, negative)) {
                         fits = false
-                        this.failAt("ENUM_RANGE", "the number ${if (negative) "-" else ""}${if (wrapped) "${u64(value)}" else literal.text} of `$variantName` does not fit `$underlying`",
+                        this.failAt("ENUM_RANGE", "the number ${if (negative) "-" else ""}${if (wrapped) "${u64(value)}" else literal.text} of `$shownName` does not fit `${bootstrapParserShown(underlying)}`",
                             valueBegin, written.end)
                     }
                     if (negative) value = 0 - value
                 } else {
-                    this.failAt("ENUM_VALUE", "the value of `$variantName` is an integer literal", valueBegin, written.end,
+                    this.failAt("ENUM_VALUE", "the value of `$shownName` is an integer literal", valueBegin, written.end,
                         "write a number such as `= 7`, `= -1`, `= 0x20` or `= 'a'`")
                 }
             }
             if (fits && followsLargest) {
                 fits = false
-                this.failAt("ENUM_RANGE", "`$variantName` follows the largest number of `$underlying`: write its number", variant.begin(),
+                this.failAt("ENUM_RANGE", "`$shownName` follows the largest number of `${bootstrapParserShown(underlying)}`: write its number", variant.begin(),
                     variant.end())
             } else if (fits && !bootstrapEnumFits(bounds, value)) {
-                this.failAt("ENUM_RANGE", "the number $value of `$variantName` does not fit `$underlying`", variant.begin(),
+                this.failAt("ENUM_RANGE", "the number $value of `$shownName` does not fit `${bootstrapParserShown(underlying)}`", variant.begin(),
                     this.tokens[this.position - 1].end())
             }
             if (variantName == "fromValue") {
@@ -4318,12 +4341,12 @@ class BootstrapParser(
             for (earlier in 0 until names.size) {
                 if (!sameName && names[earlier] == variantName) {
                     sameName = true
-                    this.failAt("ENUM_DUPLICATE_NAME", "`$name` has two variants named `$variantName`", variant.begin(), variant.end())
+                    this.failAt("ENUM_DUPLICATE_NAME", "`$name` has two variants named `$shownName`", variant.begin(), variant.end())
                 }
                 if (!sameValue && values[earlier] == value) {
                     sameValue = true
                     this.failAt("ENUM_DUPLICATE_VALUE",
-                        "`${names[earlier]}` and `$variantName` of `$name` are both ${bootstrapEnumText(underlying, value)}", variant.begin(), variant.end(),
+                        "`${bootstrapParserShown(names[earlier])}` and `$shownName` of `$name` are both ${bootstrapEnumText(underlying, value)}", variant.begin(), variant.end(),
                         "give one of them another value")
                 }
                 if (sameName && sameValue) break
@@ -4380,7 +4403,7 @@ class BootstrapParser(
         this.expect(BOOTSTRAP_TOKEN_COLON)
         var more = true
         while (more) {
-            conformances.append(this.parseType(false))
+            conformances.append(this.parseType())
             more = this.consume(BOOTSTRAP_TOKEN_COMMA)
         }
         this.skipToDeclarationEnd()

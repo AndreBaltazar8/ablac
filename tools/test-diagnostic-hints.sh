@@ -30,6 +30,8 @@ check() { # file count expected… (count = number of `error[` lines)
 
 check invalid-method-unknown 1 "method.unknown:string.fooBar"
 check invalid-declaration-trailing 1 "E_PARSE_STATEMENT_SEPARATOR"
+check invalid-type-stray-paren 1 "E_PARSE_TOP_LEVEL_DECLARATION" "source[parser]:"
+check invalid-import-comment-path 1 "E_IMPORT_PATH_UNQUOTED" "source[import]:"
 check invalid-method-missing-import 1 "method.unknown:string.trim" 'help: `trim` is declared in abla/text; add `import "abla/text"`'
 check invalid-method-unknown-template 1 "method.unknown:C.fooBar"
 check invalid-safe-call 1 "safe-call.non-null:M"

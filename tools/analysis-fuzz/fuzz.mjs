@@ -141,7 +141,9 @@ function session(index) {
     child.on("close", (code, signal) => {
       if (done) return; done = true; clearInterval(poll); clearTimeout(timer); tally.sessions++;
       const outputBytes = out.reduce((n, b) => n + b.length, 0);
-      if (outputBytes > 300 * 1048576) { note("output", "huge", `${outputBytes} bytes of replies, peak ${peak} KB, ${Math.round((Date.now() - started) / 1000)} s (${lines.length} request lines, ${Buffer.byteLength(lines.map((l) => l.text).join("\n"))} bytes in)`, index, bytes); tally.sessions++; resolve(); return; }
+      // A document snapshot carries the document's text (and each declaration its place), so the replies grow with what was sent: the limit is 300 MB or four times the input.
+      const inputBytes = lines.reduce((n, l) => n + Buffer.byteLength(l.text) + 1, 0);
+      if (outputBytes > Math.max(300 * 1048576, 4 * inputBytes)) { note("output", "huge", `${outputBytes} bytes of replies, peak ${peak} KB, ${Math.round((Date.now() - started) / 1000)} s (${lines.length} request lines, ${Buffer.byteLength(lines.map((l) => l.text).join("\n"))} bytes in)`, index, bytes); tally.sessions++; resolve(); return; }
       const replies = Buffer.concat(out).toString("utf8").split("\n"); if (replies[replies.length - 1] === "") replies.pop();
       const label = `${lines.length} lines, ${bytes.length} bytes, ${exact ? "well-formed" : "mixed"}`;
       let bad = false;
