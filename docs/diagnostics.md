@@ -302,6 +302,7 @@ fun main {}
 | `E_COMPILER_TRANSFORM_INTERFACE` | `compiler.declareInterface` or `compiler.addConformance` outside a transform, or without its handle and names ([compiler API](compiler-api.md#interfaces)) |
 | `E_PARSE_NOT_YET_SUPPORTED` | reserved syntax: a `where` clause, `const` type parameters, a `sealed class`, `internal` |
 | `generic.cannot-infer:<f>:<T>` | nothing at a call binds type parameter `T`: write the type arguments out (`f<int>(…)`) or give the result an expected type ([generics](language.md#generics)); a class's generic method is named by its class (`Bag.remap`) |
+| `generic.cast-arguments:<C>` | `x is C` (or `x as? C`, an `is C` arm) names a generic class without type arguments, and the type of `x` is not a type `C` conforms to: write them (`x is C<int>`) |
 | `generic.arity:<f>:<expected>:<written>` | the wrong number of type arguments written out, or a generic class's type with the wrong number; at a generic method's or extension's call, the type arguments written name only the parameters the receiver's type doesn't fix |
 | `generic.instantiation-depth:<f>` | `f`'s instances make ever larger instances (`f(Box(x))` in `f`) |
 | `generic.overload:<f>` | a generic function sharing its name (and receiver) with another function |

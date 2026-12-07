@@ -24,6 +24,12 @@ check_rejected() {
     fi
     [[ ! -e $output ]] || exit 1
     # (A refused `?? return` is one error, not the ones it would have led to; a name whose value was refused is unknown after, as for any refused value.)
+    # (`strict`: no follow-on at all, as a nullable subject has the type its element would give.)
+    if [[ ${3:-} == strict && $(grep -c '^error\[' "$output.err") -ne 1 ]]; then
+        echo "result: $fixture gave more than one error" >&2
+        sed -n '1,40p' "$output.err" >&2
+        exit 1
+    fi
     if [[ ${3:-} == one && $(grep '^error\[' "$output.err" | grep -vc '^error\[E_SEMANTIC\]: identifier:') -ne 1 ]]; then
         echo "result: $fixture gave more than one error" >&2
         sed -n '1,40p' "$output.err" >&2
@@ -36,7 +42,7 @@ check_rejected invalid-resource-payload 'interface.affine-into-plain:Result<Tick
 check_rejected invalid-propagate-not-result 'result.propagate-type:Result<i64>' one
 check_rejected invalid-propagate-default 'result.propagate-type:Result<i64>' one
 check_rejected invalid-propagate-resource 'result.propagate-type:ResourceResult<Ticket>' one
-check_rejected invalid-propagate-nullable 'result.propagate-subject:nullable:i64' one
+check_rejected invalid-propagate-nullable 'result.propagate-subject:nullable:i64' strict
 check_rejected invalid-propagate-fake 'result.propagate-subject:Fake' one
 check_rejected invalid-propagate-lambda 'a lambda doesn'\''t count' one
 check_rejected invalid-ok-void-missing 'write `ok()` (abla/result)'

@@ -1642,6 +1642,49 @@ fun bootstrapGenericInferCall(var analyzer: BootstrapAnalyzer,
     bootstrapGenericResultType(analyzer, template, call)
 }
 
+/** In the probe: the type of `value is Ok` / `value as? Ok`, a generic class named without type arguments. The arguments are
+ *  the subject's: the class's own conformance (`class Ok<T>(…): Result<T>`) is matched against the subject's type (`Result<int>`).
+ *  The instance's name (also recorded as a request and as the node's rewrite), or "" when `expression` names no generic class
+ *  written bare; "unknown" with an error when the arguments can't be told. */
+fun bootstrapGenericBareCast(
+    var analyzer: BootstrapAnalyzer,
+    expression: BootstrapExpression,
+    subject: string
+): string {
+    val text = expression.text
+    if (text.size == 0 || bootstrapGenericFind(text, "<", 0) >= 0) return ""
+    val template = analyzer.generics.findFree(text)
+    if (template < 0 || analyzer.generics.declarations[template].kind != "class") return ""
+    val parameters = bootstrapGenericParameterNames(analyzer.generics.declarations[template])
+    if (parameters.size == 0) return ""
+    val bindings: array<string> = []
+    for (parameter in parameters) bindings.append("")
+    val actual = bootstrapGenericParse(bootstrapBorrowElementType(
+        if (bootstrapIsNullableType(subject)) bootstrapNullableElementType(subject) else subject
+    ))
+    if (actual.instance && actual.head == "${analyzer.generics.ids[template]}" && actual.arguments.size == parameters.size) {
+        // The value is already an instance of the class (`Ok<int>`): its arguments.
+        for (index in 0 until parameters.size) bindings[index] = bootstrapGenericTypeString(actual.arguments[index])
+    } else {
+        for (conformance in analyzer.generics.declarations[template].conformances) {
+            bootstrapGenericUnify(bootstrapGenericPattern(conformance, analyzer.generics), actual, parameters, bindings)
+        }
+    }
+    for (binding in bindings) {
+        if (binding == "") {
+            bootstrapGenericFailure(analyzer, expression, "generic.cast-arguments:${bootstrapSourceVisibleType(analyzer.generics.names[template])}")
+            return "unknown"
+        }
+    }
+    val name = bootstrapGenericInstanceName("${analyzer.generics.ids[template]}", bindings)
+    analyzer.genericRequests.append(name)
+    analyzer.genericResolutions.append(BootstrapOverloadResolution(
+        analyzer.currentSourceIdentity, expression.begin, expression.end,
+        expression.kind, expression.text, expression.kind, name
+    ))
+    name
+}
+
 /** The extensions of the program written for one receiver type, not for a generic one (`array:i64.last`): bootstrapInstantiateGenericsIn. */
 var bootstrapGenericConcreteExtensions: BootstrapStringSet = bootstrapStringSet()
 

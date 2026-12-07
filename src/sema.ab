@@ -3278,6 +3278,8 @@ fun bootstrapSemanticHelp(code: string): string {
             "`result ?? return` hands a Result's failure to the caller, so it is written in a function whose own result is a `Result<R>` (and not for a `ResourceResult`: move the value out in the arm of a `when`); a lambda doesn't count, even one that returns a Result, since its `return` leaves only the lambda: write a named function, or take the value out with a `when`; for a default, write `result.valueOrNull() ?? default`"
         "result.propagate-subject" ->
             "in a function that returns a `Result<R>`, a bare `x ?? return` takes a `Result` as `x` (its failure leaves the function); for a nullable `x` give the failure: `x ?? return failed<R>(code, message)`, and a `ResourceResult` is moved out in the arm of a `when`"
+        "generic.cast-arguments" ->
+            "a generic class named without type arguments in `is` or `as?` takes them from the value tested, which must be a type the class conforms to (`result is Ok` for a `Result<int>`): write them out (`x is Box<int>`)"
         "null-default.non-null" ->
             "the left side of `??` is never null, so the default is never used: drop the `?? ...`"
         "null-default.type" ->
@@ -12081,7 +12083,18 @@ class BootstrapAnalyzer(
         val operand = bootstrapBorrowElementType(this.infer(expression.children[0]))
         val source = if (bootstrapIsNullableType(operand))
             bootstrapNullableElementType(operand) else operand
-        val target = bootstrapNormalizeType(expression.text)
+        // `x ?? return` in a function that returns a Result (parser.ab, bootstrapResultPropagation) on something that is no Result:
+        // the one error, and what follows (its `== null`, the `.value`) is of an unknown type.
+        if (expression.text == "Ok" && expression.children[0].kind == "identifier" &&
+            bootstrapTextContains(expression.children[0].text, "__abla_null_default_") && !bootstrapIsResultType(bootstrapNormalizeType(source))) {
+            this.fail("result.propagate-subject:$operand")
+            bootstrapResultSubjectPayload = if (bootstrapIsNullableType(operand)) bootstrapNullableElementType(operand) else "unknown"
+            return "unknown"
+        }
+        // `value is Ok`: the arguments of a generic class named bare are the value's (generic_types.ab).
+        val bare = bootstrapGenericBareCast(this, expression, operand)
+        if (bare == "unknown") return "unknown"
+        val target = bootstrapNormalizeType(if (bare != "") bare else expression.text)
         // A cast to a type the value has already (its own type, or an interface it conforms to) cannot fail: it is a null check.
         val sourceIndex = if (operand == "unknown") -1 else this.typeDeclarations.find(source)
         val certain = sourceIndex >= 0 &&
@@ -12900,6 +12913,21 @@ class BootstrapAnalyzer(
         expression: BootstrapExpression,
         conditionIsTrue: bool
     ): void {
+        // `(value as? Type) != null` (what `value is Type` is): `value` has the type where the test holds.
+        if ((expression.kind == "!=" || expression.kind == "==") && expression.children.size == 2 &&
+            (expression.children[0].kind == "as?" || (expression.children[0].kind == "invalid" && expression.children[0].children.size == 1)) &&
+            expression.children[1].kind == "null") {
+            if (conditionIsTrue == (expression.kind == "!=")) {
+                if (expression.children[0].kind == "as?") {
+                    this.addTypeRefinement(expression.children[0].children[0], bootstrapNormalizeType(expression.children[0].text))
+                } else if (expression.children[0].children[0].kind == "identifier") {
+                    // A refused test (a bare generic class with nothing to take its arguments from): what the then branch does with the value
+                    // is not refused again (bootstrapInferIf forgets the name after it).
+                    bootstrapRefusedCastNames.append(expression.children[0].children[0].text)
+                }
+            }
+            return
+        }
         val name = bootstrapNullableRefinementName(expression)
         if (name != "" && this.hasVisibleLocal(name) &&
             this.visibleLocalKind(name) != "var") {
@@ -18444,6 +18472,16 @@ class BootstrapAnalyzer(
             result = bootstrapInferCallValue(this, expression, result)
         }
         else if ((kindHead == 109 && kind == "member")) {
+            // The value of a refused `x ?? return` (inferInterfaceCast): what the subject would have given, so what uses it is not refused for that.
+            if (bootstrapResultSubjectPayload.size > 0 && expression.text == "value" && expression.children.size == 1 &&
+                expression.children[0].kind == "identifier" && expression.children[0].text.endsWith("_ok") &&
+                bootstrapTextContains(expression.children[0].text, "__abla_null_default_")) {
+                val payload = bootstrapResultSubjectPayload
+                bootstrapResultSubjectPayload = ""
+                return payload
+            }
+            if (bootstrapRefusedCastNames.size > 0 && expression.children.size == 1 && expression.children[0].kind == "identifier" &&
+                this.errors > 0 && bootstrapAffineNamesContain(bootstrapRefusedCastNames, expression.children[0].text)) return "unknown"
             result = bootstrapInferMember(this, expression, result)
         }
         else if ((kindHead == 105 && kind == "index")) {
@@ -21617,17 +21655,11 @@ fun bootstrapInferMemberCall(
         }
         if (parameterCount < 0 && receiver == "unknown" && analyzer.errors > 0) {
             // The receiver already failed (a class named as a value): no second error at the same place.
-        } else if (parameterCount < 0 && expression.text == "__ablaResultFailed" && expression.children[0].kind == "identifier" &&
-            bootstrapTextContains(expression.children[0].text, "__abla_null_default_")) {
-            // `x ?? return` in a function that returns a Result (parser.ab, bootstrapResultPropagation) on something that is no Result.
-            analyzer.fail("result.propagate-subject:$receiver")
-        } else if (parameterCount < 0 && (expression.text == "__ablaResultFailure" || expression.text == "__ablaResultValue") &&
+        } else if (parameterCount < 0 && expression.text == "__ablaResultFailure" &&
             expression.children[0].kind == "identifier" && bootstrapTextContains(expression.children[0].text, "__abla_null_default_") &&
             analyzer.errors > 0) {
-            // The rest of that `?? return`: its test was refused as `result.propagate-subject`, which is the one error. (What a nullable
-            // subject would have given is its element, so what uses it is not refused for that.)
-            return if (expression.text == "__ablaResultValue" && bootstrapIsNullableType(receiver)) bootstrapNullableElementType(receiver)
-                else "unknown"
+            // The rest of that `?? return`: its type test was refused as `result.propagate-subject` (inferInterfaceCast), which is the one error.
+            return "unknown"
         } else if (parameterCount < 0) {
             analyzer.fail(
                 "method.unknown:${receiver}.${expression.text}@${expression.begin}"
@@ -23470,9 +23502,7 @@ fun bootstrapInferIf(
     val condition = analyzer.infer(expression.children[0])
     // `result ?? return` on something that is no Result (parser.ab, resultPropagation), or a Result under `??` that is no propagation
     // (bootstrapInferComparison), was refused at its test: that is the one error, not what its branches would add.
-    if (analyzer.errors > 0 && ((condition == "unknown" && expression.children[0].kind == "member.call" &&
-        expression.children[0].text == "__ablaResultFailed") ||
-        (expression.text == "??" && bootstrapResultRefusedAt == expression.children[0].begin))) {
+    if (analyzer.errors > 0 && expression.text == "??" && bootstrapResultRefusedAt == expression.children[0].begin) {
         // (What the expression would have been had it been written right: the Result's payload, so what uses it is not refused for that.)
         val payload = if (bootstrapResultRefusedAt == expression.children[0].begin) bootstrapResultRefusedPayload else "unknown"
         bootstrapResultRefusedAt = -1
@@ -23484,6 +23514,7 @@ fun bootstrapInferIf(
     bootstrapGenericExpect(analyzer, expected, expression.children[1])
     val thenType = analyzer.infer(expression.children[1])
     analyzer.leaveScope(previousThenScope)
+    if (bootstrapRefusedCastNames.size > 0) bootstrapRefusedCastNames = []
     var thenNever = thenType == "never" &&
         bootstrapBranchEndsInCall(expression.children[1])
     var elseNever = false
@@ -23792,6 +23823,12 @@ fun bootstrapInferWhen(
             analyzer.addNullableRefinement(bootstrapWhenNotNullCondition(expression), true)
         }
         val match = expression.children[branch]
+        // The type of an `is` arm: a generic class written bare takes the subject's arguments.
+        var armType = ""
+        if (match.kind == "is") {
+            armType = bootstrapGenericBareCast(analyzer, match, subject)
+            if (armType == "") armType = match.text
+        }
         if (match.kind == "missing") {
             if (hasElse) analyzer.fail("when.else-duplicate")
             if (branch + 2 < expression.children.size) {
@@ -23800,7 +23837,7 @@ fun bootstrapInferWhen(
             hasElse = true
             bootstrapSemanticUnit()
         } else if (match.kind == "is") {
-            val target = bootstrapNormalizeType(match.text)
+            val target = bootstrapNormalizeType(armType)
             if (target == subjectElement ||
                 !bootstrapTypeConformsVia(analyzer.declarations, analyzer.declarationNames, target,
                     subjectElement)) {
@@ -23842,7 +23879,7 @@ fun bootstrapInferWhen(
         val previousScope = if (tested || sharedIs) analyzer.enterScope() else 0
         if (tested) {
             analyzer.addTypeRefinement(
-                expression.children[0], bootstrapNormalizeType(match.text)
+                expression.children[0], bootstrapNormalizeType(armType)
             )
         }
         if (sharedIs) analyzer.addNullableRefinement(bootstrapWhenNotNullCondition(expression), true)
@@ -24094,6 +24131,10 @@ fun bootstrapOrderedComparisonType(type: string): bool =
 
 /** Where a `??` on a Result was refused (`result.propagate-type`), so the `if` the parser made of it is not typed again for its branches. */
 var bootstrapResultRefusedAt: int = -1
+/** The type a refused `x ?? return` (a subject that is no Result) has: its element when the subject is nullable. Read at the `.value` the parser wrote. */
+var bootstrapResultSubjectPayload: string = ""
+/** The names a refused `is` test of a bare generic class (generic.cast-arguments) was made on, while its then branch is typed. */
+var bootstrapRefusedCastNames: array<string> = []
 var bootstrapResultRefusedPayload: string = "unknown"
 
 /** Whether `type` is an instance of `Result` or `ResourceResult` of abla/result (a generic's instance is named by the generic and its arguments). */

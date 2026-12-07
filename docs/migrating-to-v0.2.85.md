@@ -141,3 +141,16 @@ Both were errors, so nothing that built changes:
   another type is `return.type`. A closure that changes a capture is still `FnMut`, and a lambda that returns a lambda passes the expected inner type on.
 - **A `when` whose first arm is `null` is nullable.** `when (k) { 0 -> null; else -> Box(k) }` was typed `void`, so a function declared `Box?` with it as
   its body was `function.result`. It is a `Box?`, as the same `when` with its `null` arm later was.
+
+## 8. `x is T` is an expression, and a generic class can be named bare in `is`
+
+Nothing that built changes:
+
+- **`value is Type` is a `bool`.** It is `(value as? Type) != null`, and where it holds (the `then` of an `if`, the right side of `&&`, the `else` of
+  `!(value is Type)`) a parameter or `val` has the type. A generic class written without type arguments in `is` or `as?` takes the value's:
+  `result is Ok` for a `Result<int>` tests `Ok<int>`, and an `is Ok ->` arm of a `when` does the same (`generic.cast-arguments` when the value's type
+  gives none).
+- **`abla/result` no longer has `__ablaResultFailed` and `__ablaResultValue`.** They were the compiler's own, for `result ?? return`, which now
+  holds the result and tests it once with `as? Ok`; a program that called them (they were never documented) writes `result is Err` or `result.valueOrNull()`.
+
+**Fix:** none for programs that built, bar the helpers above.

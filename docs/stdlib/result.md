@@ -139,11 +139,12 @@ nothing is converted between layers. It is written as the parser writes it (the 
 
 ```
 { val t = parseNumber(text)
-  if (t.__ablaResultFailed()) return Err<R>(t.__ablaResultFailure())
-  t.__ablaResultValue() }
+  val t_ok = t as? Ok
+  if (t_ok == null) return Err<R>(t.__ablaResultFailure())
+  t_ok.value }
 ```
 
-The three helpers (`__ablaResultFailed`, `__ablaResultFailure`, `__ablaResultValue`) are the compiler's own, in `abla/result`; a program does not write them. Rules:
+One type test decides (`Ok` takes the arguments of `t`, as in `t is Ok`). The helper `__ablaResultFailure` is the compiler's own, in `abla/result`; a program does not write it. Rules:
 
 - It is only legal in a function whose declared result is `Result<R>` (a block body or an `=` body). In any other function, in a lambda (a `return` there leaves the lambda) or with
   a value of another type it is `result.propagate-type:<type>`.

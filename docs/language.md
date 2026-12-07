@@ -1550,6 +1550,15 @@ fun main {
   otherwise (a nullable interface value too). A class that doesn't conform to
   the interface can never be the result, so naming one is an error
   (`interface.cast`).
+- **`is`** asks the same as an expression: `shape is Square` is a `bool`
+  (it is written `(shape as? Square) != null`). Where the test holds,
+  `shape` (a parameter or a `val`) has the type: in the `then` of an
+  `if`, on the right of `&&`, and in the `else` of `!(shape is Square)`;
+  it is still a `Shape` elsewhere. A generic class written without
+  type arguments takes the value's: `result is Ok` for a `Result<int>` tests
+  `Ok<int>`, in an expression and in a `when` arm (`is Ok -> result.value`),
+  also in a generic function (`generic.cast-arguments` when the value's type
+  gives none).
 - **Inheritance.** `interface Solid : Shape, Named { … }` extends other
   interfaces. A `Solid` stands wherever a `Shape` is expected, a class that
   conforms to `Solid` conforms to `Shape` too and answers its members, and a

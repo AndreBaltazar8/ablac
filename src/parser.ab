@@ -3614,6 +3614,18 @@ class BootstrapParser(
                 this.at(BOOTSTRAP_TOKEN_LESS) || this.at(BOOTSTRAP_TOKEN_LESS_EQUAL) ||
                 this.at(BOOTSTRAP_TOKEN_GREATER) || this.at(BOOTSTRAP_TOKEN_GREATER_EQUAL)
         }
+        // `value is Type`: whether the value is an instance of the class (or of one conforming to the interface),
+        // written as `(value as? Type) != null`, which every tier already runs; the true branch of a test on it sees the type.
+        if (this.atContextualKeyword("is", BOOTSTRAP_TOKEN_IDENTIFIER)) {
+            this.position = this.position + 1
+            val type = this.parseCastType()
+            val end = this.tokens[this.position - 1].end()
+            val cast = BootstrapExpression("as?", type, expression.begin, end, [expression])
+            expression = BootstrapExpression("!=", "!=", expression.begin, end, [
+                cast,
+                BootstrapExpression("null", "", end, end, [])
+            ])
+        }
         expression
     }
 
@@ -5391,10 +5403,12 @@ fun bootstrapResultPayload(resultType: string): string {
  *  a failure of `payload`, the same `Failure` (a5's propagation in docs/stdlib/result.md):
  *
  *      { val t = subject
- *        if (t.__ablaResultFailed()) return Err<payload>(t.__ablaResultFailure())
- *        t.__ablaResultValue() }
+ *        val t_ok = t as? Ok
+ *        if (t_ok == null) return Err<payload>(t.__ablaResultFailure())
+ *        t_ok.value }
  *
- *  Not an `if` with the null test: a Result is never null (`null-default.non-null`), and its value is taken by the stdlib's own helpers. */
+ *  One type test on the success path (`as? Ok` takes the subject's arguments, as `t is Ok` does). Not an `if` with the null test of the subject:
+ *  a Result is never null (`null-default.non-null`). */
 fun bootstrapResultPropagation(subject: BootstrapExpression, name: string, mark: BootstrapToken, leave: BootstrapExpression,
     payload: string): BootstrapExpression {
     val at = mark.begin()
@@ -5403,16 +5417,24 @@ fun bootstrapResultPropagation(subject: BootstrapExpression, name: string, mark:
     val failure = BootstrapExpression("return", "", at, leave.end, [
         BootstrapExpression("call", "Err<$payload>", at, leave.end, [failed])
     ])
-    val test = BootstrapExpression("member.call", "__ablaResultFailed", at, at + 1, [held])
     val local = BootstrapExpression("local.val", name, subject.begin, subject.end, [
         subject,
         BootstrapExpression("type", "inferred", subject.begin, subject.begin, [])
     ])
+    // The one type test of the success path: `held as? Ok` (the arguments are the subject's, as for `held is Ok`), null for an `Err`.
+    val okName = "${name}_ok"
+    val okHeld = BootstrapExpression("identifier", okName, at, at + 1, [])
+    val okLocal = BootstrapExpression("local.val", okName, subject.begin, subject.end, [
+        BootstrapExpression("as?", "Ok", subject.begin, subject.end, [held]),
+        BootstrapExpression("type", "inferred", subject.begin, subject.begin, [])
+    ])
+    val test = BootstrapExpression("==", "==", at, at + 1, [okHeld, BootstrapExpression("null", "", at, at + 1, [])])
     BootstrapExpression("block", "?? return", subject.begin, leave.end, [
         local,
         // (Each statement begins where the subject does, as nullGuard's do: the formatter breaks a line at a statement's beginning, and the `??` is no place for one.)
+        okLocal,
         BootstrapExpression("if", "", subject.begin, leave.end, [test, failure, BootstrapExpression("missing", "", leave.end, leave.end, [])]),
-        BootstrapExpression("member.call", "__ablaResultValue", subject.begin, leave.end, [held])
+        BootstrapExpression("member", "value", subject.begin, leave.end, [okHeld])
     ])
 }
 
