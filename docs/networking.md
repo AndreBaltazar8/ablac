@@ -83,6 +83,15 @@ nonzero server ports retain the requested reuse behavior.
 closed, and error readiness without giving the poller ownership of watched
 sockets.
 
+
+### Sockets kept by number: `SocketId`
+
+A queue, a pool slot or a poller's table stores sockets as numbers. `connection.detach()` gives a `TcpConnection` up into a
+`SocketId`, a plain value that holds the descriptor: `id.readResult(max)`, `id.writeCompact(text, offset)`, `id.receive(max, result)`,
+`id.setNonblocking()`, `id.pendingError()` and `id.close()` act on it, `poller.watch(id)` and `poller.unwatch(id)` register it, and
+`id.adopt()` makes the connection again. None of it needs a trusted function. Whoever holds the id owns the descriptor: an id is not
+closed when it is dropped, and using one after `close()` or `adopt()` names whatever has that number by then. Making an id from a
+number (`SocketId(5)`) is trusted-only, as wrapping a number in a connection is.
 ## Unix-domain streams
 
 `unixSocketAddress(path)` selects a filesystem pathname; `unixAbstractAddress(name)`
