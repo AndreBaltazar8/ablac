@@ -19627,6 +19627,10 @@ fun bootstrapInferIdentifier(
     result
 }
 
+/** Whether a lambda's parameter is declared `var` (`{ var c -> … }`). */
+fun bootstrapLambdaParameterIsVar(parameter: BootstrapExpression): bool =
+    parameter.children.size > 1 && parameter.children[1].kind == "lambda.parameter.var"
+
 @noinline
 fun bootstrapInferLambda(
     var analyzer: BootstrapAnalyzer,
@@ -19672,11 +19676,16 @@ fun bootstrapInferLambda(
             parameterType = bootstrapNormalizeType(
                 found.children[0].text
             )
+            // `{ var c: Counter -> … }`: lent for the call and changed in place, as a function's `var` parameter is.
+            val mutable = bootstrapLambdaParameterIsVar(found)
+            if (mutable && parameterType != "unknown" && !analyzer.typeIsBorrowTracked(parameterType)) {
+                analyzer.fail("ownership.mutable-borrow-type:lambda")
+            }
             if (parameter > 0) parameters = "$parameters,"
-            parameters = "$parameters$parameterType"
+            parameters = "$parameters${if (mutable) "var:" else ""}$parameterType"
             analyzer.locals.append(BootstrapSymbol(
                 found.text,
-                "parameter",
+                if (mutable) "mutable.parameter" else "parameter",
                 parameterType,
                 analyzer.currentScope,
                 "",
@@ -20892,10 +20901,14 @@ fun bootstrapInferMemberCall(
                 analyzer.fail("mutex.with.arity")
                 result = "unknown"
             } else {
+                // The callback runs once, under the lock, before `with` returns: a named function or a lambda
+                // (`{ var c -> c.n += 1 }`, which takes its parameter's type from the element), and one that changes
+                // what it captured too.
                 val callbackExpression = expression.children[1]
+                analyzer.contextualizeLambdaParameters(callbackExpression,
+                    "function:(var:${bootstrapMutexElementType(receiver)})->unknown")
                 val callback = analyzer.infer(callbackExpression)
-                if (callbackExpression.kind != "identifier" ||
-                    !bootstrapIsFunctionType(callback) ||
+                if (!bootstrapIsFunctionType(callback) || bootstrapIsOnceFunctionType(callback) ||
                     bootstrapFunctionParameterCount(callback) != 1) {
                     analyzer.fail("mutex.with.callback")
                 }

@@ -31,6 +31,18 @@ if [[ $status -ne 42 ]] || [[ $(cat "$output_directory/collection-mutation.out")
     exit 1
 fi
 
+# A lambda's `var` parameter, written or taken from the expected type, as Mutex.with and a context route take one.
+"$compiler" build "$project_root/tests/cases/modules/lambda-var-parameter.ab" -o "$output_directory/lambda-var-parameter"
+set +e
+"$project_root/tools/run-limited.sh" "$output_directory/lambda-var-parameter" > "$output_directory/lambda-var-parameter.out"
+status=$?
+set -e
+if [[ $status -ne 42 ]] || [[ $(cat "$output_directory/lambda-var-parameter.out") != "1 11 11 16 41 42 42 43 17 17 2 2" ]]; then
+    echo "callable families: lambda-var-parameter expected 42 and its line, got $status" >&2
+    cat "$output_directory/lambda-var-parameter.out" >&2
+    exit 1
+fi
+
 fixtures=(
     invalid-fnmut-parameter-mode
     invalid-fnonce-parameter-mode
@@ -48,6 +60,12 @@ for method in append take-at truncate clear map-set map-remove map-clear map-tak
 done
 fixtures+=(invalid-closure-collection-stored)
 diagnostics+=('constructor.argument:Box')
+# A lambda's `var` parameter follows a function's: a resource lent to it isn't kept, returned or moved out; an integer isn't lent;
+# and where the expected type says `var`, a lambda without it is another function type.
+fixtures+=(invalid-lambda-var-parameter-kept invalid-lambda-var-parameter-returned invalid-lambda-var-parameter-moved
+    invalid-lambda-var-parameter-type invalid-lambda-var-parameter-mode)
+diagnostics+=('ownership.borrow-escape:append:ticket' 'ownership.borrow-escape:lambda:ticket' 'move.local'
+    'ownership.mutable-borrow-type:lambda' ':function:(var:Tally,var:Tally)->i64:function:(var:Tally,Tally)->i64')
 
 index=0
 while [[ $index -lt ${#fixtures[@]} ]]; do

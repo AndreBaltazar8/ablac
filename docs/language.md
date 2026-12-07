@@ -1286,6 +1286,13 @@ fun main {
   function ([classes](#classes) has the details). So a callback parameter
   named like a global function calls the callback.
 - `return` inside a lambda returns from the lambda.
+- A parameter may be `var`, as a function's may: `{ var c: Counter -> c.value += 1 }`, or
+  `{ var c -> ... }` where the expected function type is `(var: Counter) -> ...`. The caller
+  lends the value for the call and the lambda changes it in place, with the rules of a function's
+  `var` parameter ([ownership.md](ownership.md#closures-and-ownership)).
+  Where the expected type says `var`, the lambda says it too: `{ c -> ... }` there is another
+  function type (`function.argument`). A lambda that starts `{ var f: (int) -> int ...` starts
+  with a local of a function type, as before, so a `var` parameter can't be given a function type.
 - Lambdas that change a capture are `FnMut`, and `move { ... }` lambdas are
   `FnOnce`. Both are affine
   ([ownership.md](ownership.md#closures-and-ownership)).

@@ -19,8 +19,8 @@ if [[ $status -ne 42 ]]; then
     exit 1
 fi
 
-fixtures=(invalid-mutex-callback-mode invalid-mutex-element)
-diagnostics=('mutex.with.callback-mode' 'mutex.element-affine:Counter')
+fixtures=(invalid-mutex-callback-mode invalid-mutex-lambda-callback-type invalid-mutex-element)
+diagnostics=('mutex.with.callback-mode' 'mutex.with.callback-type' 'mutex.element-affine:Counter')
 index=0
 while [[ $index -lt ${#fixtures[@]} ]]; do
     output="$output_directory/${fixtures[$index]}"

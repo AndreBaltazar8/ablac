@@ -1100,17 +1100,22 @@ fun main {
     val other = state.clone()
     state.with(increment)
     println("${other.with(increment)}")
+    var reads = 0
+    println("${state.with { var counter -> reads += 1; counter.value * 10 }} after $reads read")
 }
 // output:
 // 42
+// 420 after 1 read
 ```
 
 `Shared`, `Weak` and `Mutex` accept only affine payloads
 (`shared.element-affine`, `mutex.element-affine`): ordinary classes and arrays
 already alias freely, and wrapping them would promise a safety the language
 can't enforce yet. `Cell` rejects managed and affine payloads
-(`cell.element-copy`). `Mutex.with` rejects a lambda or a callback of the
-wrong shape (`mutex.with.callback`, `mutex.with.callback-mode`).
+(`cell.element-copy`). `Mutex.with` takes a function or a lambda of one `var`
+parameter, `{ var counter -> ... }`, which may change what it captures (an
+`FnMut`): it runs once, under the lock, before `with` returns. A callback of
+another shape is refused (`mutex.with.callback`, `mutex.with.callback-mode`).
 
 ## Closures and ownership
 
@@ -1176,6 +1181,12 @@ fun main {
   `mapped`, `sortedBy`, `any`, `all`, `kernelRunCpu`, `kernelRunCpuGrid`
   and `kernelRunCpuShared`, so `xs.mapped { x -> seen.append(x); x * 2 }`
   builds.
+- A lambda's parameter may be `var` (`{ var t: Tally -> t.hits += 1 }`, or
+  `{ var t -> ... }` where the expected type says `var`): it is lent for the
+  call, with the rules of a function's `var` parameter, so a resource lent
+  this way can't be kept, returned or moved out
+  (`ownership.borrow-escape`, `move.local`). Changing it doesn't make the
+  lambda an `FnMut`, since it changes nothing the lambda captured.
 - An ordinary `{ ... }` closure can't capture a resource
   (`ownership.capture-move-required`). `move { ... }` moves every affine
   variable it uses into the closure when the closure is created. Calling the

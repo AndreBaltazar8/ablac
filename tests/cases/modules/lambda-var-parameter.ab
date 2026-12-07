@@ -1,0 +1,63 @@
+// A lambda may declare a `var` parameter, as a function may: `{ var t: Tally -> … }`, or `{ var t -> … }` where the expected
+// function type says `var`. The caller lends the value for the call and the lambda changes it in place. Mutex.with takes such a
+// lambda, one that changes what it captures too, and a context router takes one as a handler.
+import "abla/http"
+import "abla/io"
+
+resource class Counter(var value: int)
+class Tally(var hits: int, val seen: array<string>)
+
+fun applyTo(var tally: Tally, f: (var: Tally) -> int): int = f(tally)
+
+fun increment(var counter: Counter): int {
+    counter.value += 1
+    counter.value
+}
+
+fun main: int {
+    var tally = Tally(0, [])
+    val bump = { var t: Tally ->
+        t.hits += 1
+        t.hits
+    }
+    val a = bump(tally)
+    val b = applyTo(tally, { var t ->
+        t.hits += 10
+        t.seen.append("b")
+        t.hits
+    })
+    val c = applyTo(tally) { var t -> t.hits }
+    val add = { var t: Tally, n: int ->
+        t.hits += n
+        t.hits
+    }
+    val d = add(tally, 5)
+
+    val state = Mutex(Counter(40))
+    val e = state.with { var counter -> counter.value += 1; counter.value }
+    var total = 0
+    val f = state.with { var counter: Counter ->
+        counter.value += 1
+        total += counter.value
+        counter.value
+    }
+    val g = state.with(increment)
+
+    val router = httpContextRouter<Tally>()
+    router.get("/hit", { request, var app ->
+        app.hits += 1
+        app.seen.append(request.path)
+        httpText("${app.hits}")
+    })
+    val hit = router.dispatch(httpGet("/hit"), tally).body
+
+    // A lambda that starts with a local of a function type starts with a local, as it always did.
+    val twice = {
+        var step: (int) -> int = { x: int -> x + 1 }
+        step(step(0))
+    }
+
+    println("$a $b $c $d $e $f $total $g $hit ${tally.hits} ${tally.seen.size} ${twice()}")
+    // 1 11 11 16 41 42 42 43 17 17 2 2
+    g - 1
+}

@@ -1582,6 +1582,25 @@ class BootstrapParser(
         type
     }
 
+    /** Whether a `var` here starts a lambda's parameter (`{ var c -> …`, `{ var c: Counter, d -> …`) rather than a local: a name
+     *  follows, and an `->` comes before the line, the statement or a block ends. A parameter of a function type is written
+     *  without `var` here (its `->` would read as the local's type). */
+    fun atLambdaVarParameter(): bool {
+        if (!this.at(BOOTSTRAP_TOKEN_VAR) || this.position + 1 >= this.tokens.size ||
+            this.tokens[this.position + 1].kind() != BOOTSTRAP_TOKEN_IDENTIFIER) return false
+        var ahead = this.position + 2
+        while (ahead < this.tokens.size) {
+            val kind = this.tokens[ahead].kind()
+            // `{ var f: (int) -> int = … }` is a local of a function type, as it always was: an `->` after a `)` is a type's.
+            if (kind == BOOTSTRAP_TOKEN_ARROW && this.tokens[ahead - 1].kind() == BOOTSTRAP_TOKEN_RPAREN) return false
+            if (kind == BOOTSTRAP_TOKEN_ARROW) return true
+            if (kind == BOOTSTRAP_TOKEN_EQUAL || kind == BOOTSTRAP_TOKEN_NEWLINE || kind == BOOTSTRAP_TOKEN_SEMICOLON ||
+                kind == BOOTSTRAP_TOKEN_LBRACE || kind == BOOTSTRAP_TOKEN_RBRACE || kind == BOOTSTRAP_TOKEN_END) return false
+            ahead = ahead + 1
+        }
+        false
+    }
+
     fun parseLambda(): BootstrapExpression {
         val start = this.tokens[this.position]
         this.expect(BOOTSTRAP_TOKEN_LBRACE)
@@ -1603,25 +1622,32 @@ class BootstrapParser(
 
         if (this.consume(BOOTSTRAP_TOKEN_ARROW)) {
             hasArrow = true
-        } else if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER)) {
+        } else if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) || this.atLambdaVarParameter()) {
             var parsingParameters = true
             while (parsingParameters) {
+                // `{ var c: Counter -> … }`: a parameter the lambda may change, lent like a function's `var` parameter.
+                val mutable = this.atLambdaVarParameter()
+                if (mutable) this.position = this.position + 1
                 val name = this.tokens[this.position]
                 this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
                 var type = "unknown"
                 if (this.consume(BOOTSTRAP_TOKEN_COLON)) type = this.parseLambdaType()
+                val parameterChildren = [BootstrapExpression(
+                    "type",
+                    type,
+                    name.begin(),
+                    this.tokens[this.position].begin(),
+                    []
+                )]
+                if (mutable) parameterChildren.append(BootstrapExpression(
+                    "lambda.parameter.var", "var", name.begin(), name.end(), []
+                ))
                 parameters.append(BootstrapExpression(
                     "lambda.parameter",
                     bootstrapTokenText(this.source, name),
                     name.begin(),
                     this.tokens[this.position].begin(),
-                    [BootstrapExpression(
-                        "type",
-                        type,
-                        name.begin(),
-                        this.tokens[this.position].begin(),
-                        []
-                    )]
+                    parameterChildren
                 ))
                 if (this.consume(BOOTSTRAP_TOKEN_COMMA)) {
                     this.skipSeparators()
