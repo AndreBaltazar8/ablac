@@ -3006,6 +3006,25 @@ fun bootstrapRuntimeFixtureSource(sourceIdentity: string): bool =
 // A key per identifier, call or assignment, built for every occurrence the analysis and the lowering look at (a million
 // allocations on the compiler's own source): the source by its short key (bootstrapSourceKey), not its path, or a
 // build's peak followed the length of the path (an absolute one cost ~75 MB over a relative one, #814).
+/** The receiver type of the extension each member call of the last analysis selected (bootstrapRecordExtensionCall): the
+ *  evaluator calls that one, as compiled code does, where it would otherwise select by the value's class. */
+var bootstrapExtensionCallOwners: Map<string, string> = Map()
+
+/** The key of the member call `expression` written in `source` (a generic instance's source is its file's). */
+fun bootstrapExtensionCallKey(source: string, expression: BootstrapExpression): string =
+    "${bootstrapSourceKey(bootstrapGenericSourceFile(source))}:${expression.begin}:${expression.end}:${expression.text}"
+
+/** Records that the member call `expression` in `source` selects the extension on `owner`. */
+fun bootstrapRecordExtensionCall(var calls: Map<string, string>, source: string, expression: BootstrapExpression, owner: string): void {
+    calls.set(bootstrapExtensionCallKey(source, expression), owner)
+    return
+}
+
+/** The receiver type of the extension the analysis found the member call `expression` in `source` to select, or "" (also when
+ *  the file isn't known: a call elsewhere at the same place may be another one). */
+fun bootstrapExtensionCallOwner(source: string, expression: BootstrapExpression): string =
+    if (source == "") "" else bootstrapExtensionCallOwners.get(bootstrapExtensionCallKey(source, expression)) ?? ""
+
 /** The key of an `is` refinement: the value (an identifier) narrowed to `type` where it is written in `source`. */
 fun bootstrapTypeRefinementSite(source: string, expression: BootstrapExpression, type: string): string =
     "type:${bootstrapSourceKey(source)}:${expression.begin}:${expression.text}:$type"
@@ -11683,6 +11702,8 @@ class BootstrapAnalyzer(
     // Where this analysis gave a value a narrower type (a test of null, an `is` arm): lowering narrows it there and nowhere else
     // (bootstrapTypeRefinementSite, bootstrapNullableRefinementSite), so the call it lowers is the one this checked.
     val refinementSites: BootstrapStringSet = bootstrapStringSet(),
+    // The receiver type of the extension each member call selects (bootstrapRecordExtensionCall), published for the evaluator.
+    val extensionCalls: Map<string, string> = Map(),
     // The typed-expression requests by their begin offset (typedRequestIndex), built as far as the request arrays reach, and the
     // recorded calls by theirs (typedCallRecorded): a request is looked up for every expression the analysis visits, and every call
     // recorded is checked against the ones already recorded, which were linear scans of both lists.
@@ -19599,6 +19620,7 @@ class BootstrapAnalyzer(
         if (!probe) bootstrapCheckThreadGlobals(this)
         if (!probe && this.stmEnabled) bootstrapCheckStm(this)
         if (!probe) bootstrapPublishInferredResults(this)
+        if (!probe) bootstrapExtensionCallOwners = this.extensionCalls
         // Probes may still have unresolved calls: choose origins only once
         // the concrete program is available, so shared-site counts are final.
         if (!probe && this.errors > 0) {
@@ -21740,6 +21762,12 @@ fun bootstrapInferMemberCall(
             1
         )
         resolvedTarget = analyzer.selectedMethodHandle(receiver, expression.text)
+        // The extension the call selects by its receiver's type, for the evaluator, which would select by the value's class.
+        if (resolvedTarget >= 0 && resolvedTarget < analyzer.declarations.size &&
+            analyzer.declarations[resolvedTarget].extensionOwner != "") {
+            bootstrapRecordExtensionCall(analyzer.extensionCalls, analyzer.currentSourceIdentity, expression,
+                bootstrapNormalizeType(analyzer.declarations[resolvedTarget].extensionOwner))
+        }
         analyzer.recordTypedCall(
             expression,
             result,
