@@ -230,6 +230,15 @@ provides fixed-signature call-through-address operations for native extension
 entry points. Each operation encodes its exact pointer and integer lanes; there
 is no unchecked variadic call surface.
 
+`NativeByteBuffer` reads and writes more than bytes without a trusted function: `loadU16`, `loadU32`, `loadI32`, `loadI64`,
+`loadF32` and `loadF64`, and `storeU16`, `storeU32`, `storeI64`, `storeF32` and `storeF64`, at any byte offset (no alignment
+needed) in native byte order. A load of a closed buffer, or of a range that does not lie wholly inside, reads zero; the matching
+store returns false and writes nothing. For memory the program does not own (a mapped file, a staging buffer a driver filled),
+a trusted function makes a `NativeView` with `nativeView(address, bytes)`: the same checked accessors over that range
+(`load`, `loadU16`, ..., `slice(offset, length)` for a sub-view, null when it is not wholly inside). The view owns nothing and
+cannot know when the memory goes away, so the trusted function that made it vouches for that; the code that reads it needs no
+`trusted`, as `byteAt(address)` and `u32At(address)` helpers over a raw address did.
+
 A NUL-terminated native string becomes an Abla string with `nativeCString`,
 which copies it: the string stays valid after the native memory is released or
 reused. `borrowNativeCString` reads it in place, without a copy, and is valid

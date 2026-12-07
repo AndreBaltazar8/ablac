@@ -1,0 +1,70 @@
+// The checked typed accessors of NativeByteBuffer and NativeView: loads of 16, 32 and 64 bits, signed and float, at any byte
+// offset; a closed buffer or a range that is not wholly inside reads zero and stores nothing; a view of foreign memory and its
+// sub-views check the same. Ordinary code uses them; only the trusted `nativeView` makes a view from an address.
+import "abla/io"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+var failures = 0
+
+fun expect(name: string, ok: bool) {
+    if (!ok) {
+        failures = failures + 1
+        println("FAILED $name")
+    }
+}
+
+fun buffers() {
+    val buffer = nativeByteBuffer(16)
+    expect("store u16", buffer.storeU16(1, 0xBEEF))
+    expect("load u16 unaligned", buffer.loadU16(1) == 0xBEEF)
+    expect("load u16 bytes", buffer.load(1) == 0xEF && buffer.load(2) == 0xBE)
+    expect("store u32", buffer.storeU32(4, 0xDEADBEEF))
+    expect("load u32", buffer.loadU32(4) == 0xDEADBEEF)
+    expect("load i32 negative", buffer.loadI32(4) == 0xDEADBEEF - 4294967296)
+    expect("store i32 negative", buffer.storeU32(8, -5) && buffer.loadI32(8) == -5 && buffer.loadU32(8) == 4294967291)
+    expect("f32", buffer.storeF32(0, f32(1.5)) && buffer.loadF32(0) == f32(1.5))
+    expect("f64", buffer.storeF64(8, 2.25) && buffer.loadF64(8) == 2.25)
+    expect("u16 keeps the low 16 bits", buffer.storeU16(0, 0x12345) && buffer.loadU16(0) == 0x2345)
+    // The range must lie wholly inside: the last full word is at capacity - size.
+    expect("u32 at the end", buffer.storeU32(12, 7) && buffer.loadU32(12) == 7)
+    expect("u32 past the end", !buffer.storeU32(13, 1) && buffer.loadU32(13) == 0)
+    expect("u16 past the end", !buffer.storeU16(15, 1) && buffer.loadU16(15) == 0)
+    expect("f64 past the end", !buffer.storeF64(9, 1.0) && buffer.loadF64(9) == 0.0)
+    expect("negative offset", !buffer.storeU32(-1, 1) && buffer.loadU32(-1) == 0)
+    expect("huge offset does not wrap", !buffer.storeU32(9223372036854775807, 1) && buffer.loadU16(9223372036854775807) == 0)
+    expect("a failed store changed nothing", buffer.loadU32(12) == 7)
+    buffer.close()
+    expect("closed load", buffer.loadU32(0) == 0 && buffer.loadF64(0) == 0.0)
+    expect("closed store", !buffer.storeU32(0, 1) && !buffer.storeF32(0, f32(1.0)))
+}
+
+fun views() {
+    val owner = nativeByteBuffer(32)
+    expect("fill", owner.storeU32(8, 0x01020304) && owner.storeF64(16, 0.5))
+    val view = trustedView(owner, 8, 16)
+    expect("view capacity", view.capacity == 16)
+    expect("view u32", view.loadU32(0) == 0x01020304 && view.load(0) == 4 && view.load(3) == 1)
+    expect("view f64", view.loadF64(8) == 0.5)
+    expect("view store reaches the owner", view.storeU16(4, 0xABCD) && owner.loadU16(12) == 0xABCD)
+    expect("view i32", view.storeU32(4, -2) && view.loadI32(4) == -2)
+    expect("view past the end", !view.storeU32(13, 1) && view.loadU32(13) == 0 && view.load(16) == 0 && !view.store(16, 1))
+    val part = view.slice(8, 8)
+    expect("slice", part != null && part.capacity == 8 && part.loadF64(0) == 0.5)
+    expect("slice outside", view.slice(9, 8) == null && view.slice(-1, 4) == null && view.slice(0, -1) == null)
+    expect("slice at the end", view.slice(16, 0) != null && view.slice(8, 9) == null)
+    expect("empty views", trustedView(owner, 0, 0).capacity == 0 && trustedEmpty().loadU32(0) == 0 && !trustedEmpty().storeU32(0, 1))
+    owner.close()
+}
+
+trusted fun trustedView(owner: NativeByteBuffer, offset: int, bytes: int): NativeView =
+    nativeView(nativePointerAddress(owner.pointerAt(offset)), bytes)
+
+trusted fun trustedEmpty(): NativeView = nativeView(0, 64)
+
+fun main(): int {
+    buffers()
+    views()
+    println("native-view $failures")
+    42 + failures
+}

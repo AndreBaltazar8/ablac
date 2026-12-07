@@ -12,6 +12,7 @@ trusted noescape fun ablaUnsafeFree(pointer: i64*): void =
     __ablaRuntimeFree(ablaRuntimePointerAddress(pointer))
 
 import "abla/unsafe/memory/raw"
+import "abla/float"
 
 // Returns the borrowed address of NUL-terminated string storage, which is valid while `value` remains live.
 trusted noescape extern:"intrinsic" fun ablaUnsafeCStringAddress(value: string): int
@@ -265,6 +266,147 @@ trusted fun NativeByteBuffer.storePointer(
     offset: int,
     value: i64*
 ): bool = nativeByteBufferStorePointer(this, offset, value)
+
+// The checked accessors below read and write at a byte `offset`, in native byte order, with no alignment needed. A load of a
+// closed buffer or of a range that does not lie wholly inside returns zero; a store of one returns false and writes nothing.
+// The range check is `offset <= capacity - size`, as `offset + size` wraps for an offset near 2^63.
+
+// Reads two bytes as an unsigned integer starting at byte `offset`, or zero when closed or out of bounds.
+trusted fun NativeByteBuffer.loadU16(offset: int): int {
+    if (this.closed || offset < 0 || offset > this.capacity - 2) 0
+    else ablaUnsafeLoadU16(ablaUnsafePointerOffset(this.address, offset))
+}
+
+// Reads four bytes as an unsigned integer starting at byte `offset`, or zero when closed or out of bounds.
+trusted fun NativeByteBuffer.loadU32(offset: int): int {
+    if (this.closed || offset < 0 || offset > this.capacity - 4) 0
+    else ablaUnsafeLoadU32(ablaUnsafePointerOffset(this.address, offset))
+}
+
+// Reads four bytes as a signed 32-bit integer starting at byte `offset`, or zero when closed or out of bounds.
+trusted fun NativeByteBuffer.loadI32(offset: int): int {
+    val word = this.loadU32(offset)
+    if (word >= 2147483648) word - 4294967296 else word
+}
+
+// Reads four bytes as an f32 starting at byte `offset`, or 0.0 when closed or out of bounds.
+trusted fun NativeByteBuffer.loadF32(offset: int): f32 = f32FromBits(u32(this.loadU32(offset)))
+
+// Reads eight bytes as an f64 starting at byte `offset`, or 0.0 when closed or out of bounds.
+trusted fun NativeByteBuffer.loadF64(offset: int): f64 = f64FromBits(this.loadI64(offset))
+
+// Stores the low 16 bits of `value` at byte `offset`. Returns false when closed or out of bounds.
+trusted fun NativeByteBuffer.storeU16(offset: int, value: int): bool {
+    if (this.closed || offset < 0 || offset > this.capacity - 2) return false
+    ablaUnsafeStoreU16(ablaUnsafePointerOffset(this.address, offset), value)
+    true
+}
+
+// Stores the low 32 bits of `value` at byte `offset` (an unsigned or a signed 32-bit integer). Returns false when closed or out of bounds.
+trusted fun NativeByteBuffer.storeU32(offset: int, value: int): bool {
+    if (this.closed || offset < 0 || offset > this.capacity - 4) return false
+    ablaUnsafeStoreU32(ablaUnsafePointerOffset(this.address, offset), value)
+    true
+}
+
+// Stores `value` as four bytes at byte `offset`. Returns false when closed or out of bounds.
+trusted fun NativeByteBuffer.storeF32(offset: int, value: f32): bool =
+    this.storeU32(offset, int(f32ToBits(value)))
+
+// Stores `value` as eight bytes at byte `offset`. Returns false when closed or out of bounds.
+trusted fun NativeByteBuffer.storeF64(offset: int, value: f64): bool =
+    this.storeI64(offset, f64ToBits(value))
+
+// A checked window onto native memory this program does not own (a mapped file, a staging buffer a driver filled): an address
+// and a length, with the same bounds-checked accessors as NativeByteBuffer. It owns nothing and cannot know when the memory goes
+// away, so it must not be used after the owner releases it.
+@__abla_trusted_only("error: make one with nativeView(address, bytes) in a trusted function")
+class NativeView(
+    val address: i64*,
+    val capacity: int
+)
+
+// A view of `bytes` bytes at `address`. Trusted: the caller vouches that the range is readable (and writable if stored to) for
+// as long as the view is used. A negative length or a zero address gives an empty view.
+@__abla_trusted_only("error")
+trusted fun nativeView(address: int, bytes: int): NativeView =
+    if (address == 0 || bytes <= 0) NativeView(nativeNullPointer(), 0)
+    else NativeView(nativePointerFromAddress(address), bytes)
+
+// The sub-view of `length` bytes at byte `offset`, or null when it does not lie wholly inside.
+trusted fun NativeView.slice(offset: int, length: int): NativeView? =
+    if (offset < 0 || length < 0 || offset > this.capacity - length) null
+    else NativeView(ablaUnsafePointerOffset(this.address, offset), length)
+
+// Reads an unsigned byte at `index`, or zero when out of bounds.
+trusted fun NativeView.load(index: int): int {
+    if (index < 0 || index >= this.capacity) 0
+    else ablaUnsafeLoadU8(ablaUnsafePointerOffset(this.address, index))
+}
+
+// Reads two bytes as an unsigned integer starting at byte `offset`, or zero when out of bounds.
+trusted fun NativeView.loadU16(offset: int): int {
+    if (offset < 0 || offset > this.capacity - 2) 0
+    else ablaUnsafeLoadU16(ablaUnsafePointerOffset(this.address, offset))
+}
+
+// Reads four bytes as an unsigned integer starting at byte `offset`, or zero when out of bounds.
+trusted fun NativeView.loadU32(offset: int): int {
+    if (offset < 0 || offset > this.capacity - 4) 0
+    else ablaUnsafeLoadU32(ablaUnsafePointerOffset(this.address, offset))
+}
+
+// Reads four bytes as a signed 32-bit integer starting at byte `offset`, or zero when out of bounds.
+trusted fun NativeView.loadI32(offset: int): int {
+    val word = this.loadU32(offset)
+    if (word >= 2147483648) word - 4294967296 else word
+}
+
+// Reads eight bytes as a native signed integer starting at byte `offset`, or zero when out of bounds.
+trusted fun NativeView.loadI64(offset: int): int {
+    if (offset < 0 || offset > this.capacity - 8) 0
+    else ablaUnsafeLoadI64(ablaUnsafePointerOffset(this.address, offset))
+}
+
+// Reads four bytes as an f32 starting at byte `offset`, or 0.0 when out of bounds.
+trusted fun NativeView.loadF32(offset: int): f32 = f32FromBits(u32(this.loadU32(offset)))
+
+// Reads eight bytes as an f64 starting at byte `offset`, or 0.0 when out of bounds.
+trusted fun NativeView.loadF64(offset: int): f64 = f64FromBits(this.loadI64(offset))
+
+// Stores the low byte of `value` at byte `index`. Returns false when out of bounds.
+trusted fun NativeView.store(index: int, value: int): bool {
+    if (index < 0 || index >= this.capacity) return false
+    ablaUnsafeStoreU8(ablaUnsafePointerOffset(this.address, index), value)
+    true
+}
+
+// Stores the low 16 bits of `value` at byte `offset`. Returns false when out of bounds.
+trusted fun NativeView.storeU16(offset: int, value: int): bool {
+    if (offset < 0 || offset > this.capacity - 2) return false
+    ablaUnsafeStoreU16(ablaUnsafePointerOffset(this.address, offset), value)
+    true
+}
+
+// Stores the low 32 bits of `value` at byte `offset`. Returns false when out of bounds.
+trusted fun NativeView.storeU32(offset: int, value: int): bool {
+    if (offset < 0 || offset > this.capacity - 4) return false
+    ablaUnsafeStoreU32(ablaUnsafePointerOffset(this.address, offset), value)
+    true
+}
+
+// Stores `value` as eight bytes at byte `offset`. Returns false when out of bounds.
+trusted fun NativeView.storeI64(offset: int, value: int): bool {
+    if (offset < 0 || offset > this.capacity - 8) return false
+    ablaUnsafeStoreI64(ablaUnsafePointerOffset(this.address, offset), value)
+    true
+}
+
+// Stores `value` as four bytes at byte `offset`. Returns false when out of bounds.
+trusted fun NativeView.storeF32(offset: int, value: f32): bool = this.storeU32(offset, int(f32ToBits(value)))
+
+// Stores `value` as eight bytes at byte `offset`. Returns false when out of bounds.
+trusted fun NativeView.storeF64(offset: int, value: f64): bool = this.storeI64(offset, f64ToBits(value))
 
 // Transfers this allocation into a string of `length` bytes and marks the buffer closed. Returns an empty string for a closed buffer or a length below zero or at least capacity. A rejected length leaves an open buffer unchanged.
 trusted fun NativeByteBuffer.adoptString(length: int): string {
