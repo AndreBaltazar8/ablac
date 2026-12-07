@@ -30,6 +30,18 @@ if [[ $actual != "$expected" ]]; then
     exit 1
 fi
 
+# A `when` whose first arm is `null` is nullable (when-null-arm.ab), as one whose `null` comes later is.
+"$compiler" build "$cases/when-null-arm.ab" -o "$output_directory/when-null-arm"
+set +e
+actual=$("$project_root/tools/run-limited.sh" "$output_directory/when-null-arm")
+status=$?
+set -e
+if [[ $status -ne 42 || $actual != "true 4 true 1 4 true 3 zero true many true" ]]; then
+    echo "null operators: when-null-arm expected 42 and its line, got $status" >&2
+    echo "$actual" >&2
+    exit 1
+fi
+
 check() { # file count expected… (count = number of `error[` lines)
     local file=$1 count=$2 status errors diagnostics; shift 2
     set +e
