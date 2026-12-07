@@ -2824,6 +2824,11 @@ fun bootstrapIsMapBuiltinMethod(name: string): bool =
     name == "get" || name == "has" || name == "set" || name == "remove" ||
     name == "keys" || name == "values" || name == "clear" || name == "take"
 
+/** Whether `declaration` is a generic's own declaration, with its type parameters in its types: an instance of it
+ *  (named for its type arguments) keeps the list but has the arguments in its types. */
+fun bootstrapDeclarationIsTemplate(declaration: BootstrapDeclaration): bool =
+    declaration.typeParameters.size > 0 && !bootstrapIsGenericInstanceName(declaration.name)
+
 /** Whether a function was published as a member `name__<types>` of an overload set. */
 fun bootstrapHasOverloadMember(declarations: array<BootstrapDeclaration>, name: string): bool {
     val prefix = "${name}__"
@@ -14932,6 +14937,38 @@ class BootstrapAnalyzer(
         )
     }
 
+    /** The type every method `name` of `owner` that takes `count` arguments names for argument `at`, else "" (they differ
+     *  there, one is generic, or none takes `count`): what a method call expects of the argument. */
+    fun methodParameterAt(owner: string, name: string, count: int, at: int): string {
+        var common = ""
+        var seen = false
+        var entry = 0
+        while (entry < this.methodDeclarations.declarations.size) {
+            val declaration = this.methodDeclarations.declarations[entry]
+            if (declaration.name == name && this.methodDeclarations.owners[entry] == owner) {
+                var required = 0
+                var parameter = 0
+                while (parameter < declaration.parameters.size) {
+                    if (parameter >= declaration.parameterDefaults.size ||
+                        declaration.parameterDefaults[parameter].kind == "missing") {
+                        required = required + 1
+                    }
+                    parameter = parameter + 1
+                }
+                if (count >= required && count <= declaration.parameterTypes.size) {
+                    if (bootstrapDeclarationIsTemplate(declaration)) return ""
+                    val type = bootstrapNormalizeType(declaration.parameterTypes[at])
+                    if (!seen) {
+                        common = type
+                        seen = true
+                    } else if (common != type) return ""
+                }
+            }
+            entry = entry + 1
+        }
+        common
+    }
+
     /** The type every function declared as `name` that takes `count` arguments names for argument `at`, else "" (they
      *  differ there, one is generic, or none takes `count`): what a call of an overloaded name expects of the argument. */
     fun declaredParameterAt(name: string, count: int, at: int): string {
@@ -14949,7 +14986,7 @@ class BootstrapAnalyzer(
                 parameter = parameter + 1
             }
             if (count < required || count > declaration.parameterTypes.size) continue
-            if (declaration.typeParameters.size > 0) return ""
+            if (bootstrapDeclarationIsTemplate(declaration)) return ""
             val type = bootstrapNormalizeType(declaration.parameterTypes[at])
             if (!seen) {
                 common = type
@@ -14980,7 +15017,7 @@ class BootstrapAnalyzer(
                     parameter = parameter + 1
                 }
                 if (count >= required && count <= declaration.parameterTypes.size) {
-                    if (declaration.typeParameters.size > 0) return ""
+                    if (bootstrapDeclarationIsTemplate(declaration)) return ""
                     val type = bootstrapNormalizeType(declaration.parameterTypes[at])
                     if (!seen) {
                         common = type
@@ -20570,8 +20607,8 @@ fun bootstrapInferCall(
         for (child in expression.children) if (child.kind == "call") callArgument = true
         if (callArgument) {
             val calleeFunction = if (localCallable) -1 else analyzer.functionIndexOf(expression.text)
-            calleeIsGeneric = (calleeFunction >= 0 && analyzer.declarations[calleeFunction].typeParameters.size > 0) ||
-                (classDeclarationIndex >= 0 && analyzer.declarations[classDeclarationIndex].typeParameters.size > 0) ||
+            calleeIsGeneric = (calleeFunction >= 0 && bootstrapDeclarationIsTemplate(analyzer.declarations[calleeFunction])) ||
+                (classDeclarationIndex >= 0 && bootstrapDeclarationIsTemplate(analyzer.declarations[classDeclarationIndex])) ||
                 (!localCallable && analyzer.overloads.has(expression.text, false))
             if (!calleeIsGeneric && !localCallable) {
                 var same = 0
@@ -21572,7 +21609,11 @@ fun bootstrapInferMemberCall(
                 expected
             )
             analyzer.contextualizeArrayLiteral(expression.children[argument], expected)
-            analyzer.expectArgument(expected, expression.children[argument], false)
+            if (analyzer.generics.probing && expression.children[argument].kind == "call") {
+                analyzer.expectArgument(
+                    analyzer.methodParameterAt(receiver, expression.text, expression.children.size - 1, argument - 1),
+                    expression.children[argument], false)
+            }
             val actual = analyzer.infer(expression.children[argument])
             if (bootstrapImplicitIntegerNarrowing(
                 expected, analyzer.scalarValueType(actual),
