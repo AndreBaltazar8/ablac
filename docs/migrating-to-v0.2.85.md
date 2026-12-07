@@ -13,6 +13,10 @@ release than v0.2.82.
 | Something after the expression of a one-line `fun`, `val` or `var` declaration, on its line | `E_PARSE_STATEMENT_SEPARATOR` for text that was skipped without a word | [1](#1-text-after-the-expression-of-a-declaration) |
 | `f64(n)`, `f32(n)`, `int(x)`, `u8(x)` convert between integers and floats; an integer literal beside a narrower integer takes its type (`b + 1`); a narrower integer beside an `int` in arithmetic is an `int` (`b + n`) | nothing that compiled changes meaning; a call with an integer literal to overloads of `u64` and another integer width is now `call.overload-ambiguous` | [2](#2-number-conversions-integer-literals-and-widening) |
 | A call of one of 33 library extension functions on a built-in type (`trim`, `split`, `removeLast`, `parseInt`, ...) without the module's import | it builds now; your own extension of the same name and receiver wins silently where the import made it `symbol.duplicate`; `W_UNUSED_IMPORT` may now be reported for an `abla/text`, `abla/array`, `abla/integer` or `abla/map` import | [3](#3-library-extension-functions-on-built-in-types-need-no-import) |
+| `abla/result` gains `ok()`, `isOk()`, `isErr()`, `failureOrNull()` and `withDetail(text)` | your own generic `fun <T> Result<T>.isOk()` (or one of the others) is `generic.overload:isOk`; your own `fun ok()` and one written for an instance (`fun Result<int>.isOk()`) still win | [4](#4-ablaresult-ok-isok-iserr-failureornull-and-withdetail) |
+| An extension written for an instance of a generic class beside a generic one of the same name (`fun Box<int>.show()`, `fun <T> Box<T>.show()`) | **changes meaning:** a call on a `Box<int>` calls `Box<int>`'s, where it called the generic one | [5](#5-the-more-specific-extension-on-a-generic-classs-instance) |
+| An extension of an interface is found on a class that implements it (`Square(2).twice()` with `fun Shape.twice()`, `Ok(1).isOk()`) | it builds now, where it was `method.unknown`; nothing that built changes | [6](#6-an-interfaces-extension-on-its-classes) |
+| A lambda whose expected function type returns an interface returns it (`{ k -> Ok(k > 0) }` as a `(int) -> Result<bool>`); a `when` whose first arm is `null` is nullable | they build now, where they were `local.initializer`, `function.argument` or `function.result`; a wrong `return` in such a lambda is `return.type` | [7](#7-lambdas-returning-an-interface-and-a-when-whose-first-arm-is-null) |
 
 ## 1. Text after the expression of a declaration
 
@@ -71,3 +75,64 @@ Nothing that built before stops building, and these can change:
 
 **Fix:** none needed. To keep the explicit lines (they still work), leave them; to drop them, delete the `import "abla/text"`-style lines whose
 warnings you see.
+
+## 4. abla/result: ok(), isOk, isErr, failureOrNull and withDetail
+
+`ok()` is the `Result<void>` of a step that went well and gives nothing back (`Ok<void>()` without it is `E_NAMED_ARGUMENT_REQUIRED`, which now says to write
+`ok()`); `isOk()`, `isErr()` and `failureOrNull()` read a result without a `when`; `withDetail(text)` adds a layer's context to an `Err`'s detail as it passes up
+(`connect(host).withDetail("host $host") ?? return`). See [results](stdlib/result.md).
+
+A program that declared one of these names itself:
+
+- **A generic extension of the name on `Result<T>`** (`fun <T> Result<T>.isOk(): bool`) is `generic.overload:isOk`: two generic extensions of one name on one receiver.
+- **One written for an instance** (`fun Result<int>.isOk()`) is the more specific one ([5](#5-the-more-specific-extension-on-a-generic-classs-instance)): it is called
+  on a `Result<int>`, abla/result's on every other.
+- **A top-level `fun ok()`** of the program is the one a call names, as before.
+
+**Fix:** delete your generic extension (abla/result's does the same), or give it another name.
+
+## 5. The more specific extension on a generic class's instance
+
+Beside a generic extension (`fun <T> Box<T>.show()`), one written for an instance of the class (`fun Box<int>.show()`) is now the one a call on that instance
+makes, as `fun array<int>.last()` already was for an array. It was the generic one, with no message: the one written for the instance was never called.
+Nested instances (`Box<Box<int>>`) and several type parameters (`Pair<int, string>`) are the same.
+
+```abla
+import "abla/io"
+
+class Box<T>(val value: T)
+
+fun <T> Box<T>.show(): string = "a box"
+fun Box<int>.show(): string = "a box of ${this.value}"
+
+fun main {
+    println("${Box(3).show()}; ${Box("x").show()}")
+}
+// output:
+// a box of 3; a box
+```
+
+v0.2.84 printed `a box; a box`.
+
+**Fix:** none if the instance's extension is what you meant. If a program relied on the generic one there, delete the instance's or give it another name.
+
+## 6. An interface's extension on its classes
+
+An extension of an interface (`fun Shape.twice()`) was found only on a value typed as the interface: `Square(2).twice()` was `method.unknown`, and
+`Ok(1).isOk()` needed a value typed `Result<int>`. It is now found on every class that implements the interface, generic ones included
+(`fun <T> Result<T>.isOk()` on an `Ok<int>`). The more specific comes first: the class's own method or extension of the name, then a direct
+interface's before an inherited one's, then one written for an interface's instance (`fun Holds<int>.describe()`) before the generic one. A class
+that implements no such interface is `method.unknown`, as before.
+
+**Fix:** none: a call that built found the class's own member, which still comes first.
+
+## 7. Lambdas returning an interface, and a `when` whose first arm is `null`
+
+Both were errors, so nothing that built changes:
+
+- **A lambda where the expected function type returns an interface returns it.** `val f: (int) -> Result<bool> = { k -> Ok(k > 0) }` and
+  `{ k -> Square(k) }` as a `(int) -> Shape` were `local.initializer` (or `function.argument` as an argument): the lambda's type returned the body's
+  class. Its body and each `return` are now checked against the interface, as a named function's are against its declared result: a `return` of
+  another type is `return.type`. A closure that changes a capture is still `FnMut`, and a lambda that returns a lambda passes the expected inner type on.
+- **A `when` whose first arm is `null` is nullable.** `when (k) { 0 -> null; else -> Box(k) }` was typed `void`, so a function declared `Box?` with it as
+  its body was `function.result`. It is a `Box?`, as the same `when` with its `null` arm later was.
