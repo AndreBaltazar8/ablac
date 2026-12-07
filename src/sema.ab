@@ -6898,7 +6898,82 @@ fun bootstrapRegionResolvedMemberIsUnsafe(
     if (owner.endsWith("?")) owner = owner.slice(0, owner.size - 1)
     val key = "$owner.$name"
     if (owner != "" && summary.declaredMembers.contains(key)) return summary.unsafe.contains(key)
+    // (A nullable receiver, `nullable:Shape`, is the interface it holds when it is not null.)
+    val interfaceOwner = if (bootstrapIsNullableType(owner)) bootstrapNullableElementType(owner) else owner
+    if (interfaceOwner != "") {
+        val verdict = bootstrapRegionInterfaceMemberVerdict(summary, interfaceOwner, name)
+        if (verdict >= 0) return verdict == 1
+    }
     summary.unsafeMembers.contains(name)
+}
+
+// The implementers of each interface (the classes, and the types an `extend T : I` names, that conform to it, directly or through
+// another interface), found once per interface, and whether each `Interface.member` is a member of one.
+var bootstrapRegionInterfaceImplementers: Map<string, array<string>> = Map()
+var bootstrapRegionInterfaceMembers: Map<string, int> = Map()
+
+/** Whether a call of `owner.name` on an interface `owner` may keep a value past a region, judged by the bodies of the types that
+ *  implement the interface (and its default body), not by every method of that name: 1 when one of them may, 0 when none does, -1
+ *  when this is no interface member whose every implementation is known here (the caller then goes by the name, as any `….name`
+ *  might answer it). */
+fun bootstrapRegionInterfaceMemberVerdict(
+    summary: BootstrapRegionCallSummary,
+    owner: string,
+    name: string
+): int {
+    val key = "$owner.$name"
+    var member = bootstrapRegionInterfaceMembers.get(key) ?? -1
+    if (member < 0) {
+        member = 0
+        if (bootstrapInterfaceIndexIn(summary.declarations, owner) >= 0) {
+            for (candidate in bootstrapInterfaceAllMembers(summary.declarations, owner)) {
+                if (candidate.name == name) member = 1
+            }
+        }
+        bootstrapRegionInterfaceMembers.set(key, member)
+    }
+    if (member == 0) return -1
+    bootstrapRegionInterfaceImplementersUnsafe(summary, owner, name)
+}
+
+fun bootstrapRegionInterfaceImplementersUnsafe(
+    summary: BootstrapRegionCallSummary,
+    owner: string,
+    name: string
+): int {
+    var implementers = bootstrapRegionInterfaceImplementers.get(owner) ?? []
+    if (!bootstrapRegionInterfaceImplementers.has(owner)) {
+        implementers = []
+        val names = bootstrapDeclarationNameIndex(summary.declarations)
+        val seen = bootstrapStringSet()
+        for (declaration in summary.declarations) {
+            if (declaration.kind != "class" && declaration.kind != "extend") continue
+            if (seen.contains(declaration.name)) continue
+            seen.add(declaration.name)
+            var conforms = false
+            for (conformed in bootstrapClassInterfacesOf(summary.declarations, names, declaration.name)) {
+                if (conformed == owner) conforms = true
+            }
+            if (conforms) implementers.append(declaration.name)
+        }
+        bootstrapRegionInterfaceImplementers.set(owner, implementers)
+    }
+    // A default body of the interface or of one it extends answers for an implementer that gives none of its own.
+    var unsafe = summary.unsafe.contains("$owner.$name") || summary.unsafe.contains("$owner.${name}__default")
+    for (implementer in implementers) {
+        val body = "$implementer.$name"
+        if (summary.declaredMembers.contains(body)) {
+            if (summary.unsafe.contains(body)) unsafe = true
+            continue
+        }
+        val provider = bootstrapDefaultInterface(summary.declarations, implementer, name)
+        if (provider == "?") return -1
+        if (provider == "") return -1
+        if (summary.unsafe.contains(body) || summary.unsafe.contains("$provider.$name") ||
+            summary.unsafe.contains("$provider.${name}__default")) unsafe = true
+    }
+    // (No type implements it in the program: a call on it never runs, as when its only implementer is generic and never made.)
+    if (unsafe) 1 else 0
 }
 
 class BootstrapRegionBindings(val names: array<string>, val types: array<string>)
@@ -10365,6 +10440,8 @@ fun bootstrapBuildRegionCallSummary(
     bootstrapRegionLocalsDependent = []
     bootstrapRegionMethodOuter = Map()
     bootstrapRegionMethodBodies = Map()
+    bootstrapRegionInterfaceImplementers = Map()
+    bootstrapRegionInterfaceMembers = Map()
     bootstrapRegionMethodOuterBuilt = false
     bootstrapRegionFunctionFields = Map()
     bootstrapRegionFunctionFieldsBuilt = false
