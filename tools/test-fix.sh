@@ -8,7 +8,8 @@
 # file unchanged. W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab,
 # W_LOGICAL_ASSIGNMENT on logical.ab against logical.expected.ab,
 # W_BYTE_NUMBER on bytes.ab against bytes.expected.ab, and the default fixes of W_COPY_CALL, W_POSITIONAL_CONSTRUCTOR and W_INDEX_LOOP on copy.ab,
-# positional.ab and index.ab; several files and a directory (multi/), and a program with compile-time code (compile-time.ab).
+# positional.ab and index.ab; several files and a directory (multi/), a program with compile-time code (compile-time.ab), and code a
+# subparser runs (subparser/).
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
 # The checks run in build/fix, so a relative compiler path is taken from where the script was started.
@@ -114,7 +115,17 @@ cp "$cases/compile-time.ab" ct.ab
 cmp -s ct.ab "$cases/compile-time.expected.ab" || { diff ct.ab "$cases/compile-time.expected.ab" || true; fail "compile-time code: not compile-time.expected.ab" ct.log; }
 grep -q "^skipped W_REDUNDANT_CONVERSION .*ct.ab:8: graph analysis is incomplete" ct.log || fail "compile-time code: the fix inside a # site was not left" ct.log
 
-for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/logical.ab" logical.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab "$cases/index.ab" index.ab folder/main.ab folder/other.ab "$cases/compile-time.ab" ct.ab; do
+# Code run at compile time (subparser/): `named` in word.ab runs inside `$word`, which the analysis does not expand, so its
+# fix is left; the one in main.ab is applied.
+rm -rf subparser
+cp -r "$cases/subparser" subparser
+"$compiler" fix subparser --write > subparser.log 2>&1 || fail "a subparser failed" subparser.log
+for file in main word; do
+    cmp -s "subparser/$file.ab" "$cases/subparser.expected/$file.ab" || { diff "subparser/$file.ab" "$cases/subparser.expected/$file.ab" || true; fail "a subparser: $file.ab is not subparser.expected/$file.ab" subparser.log; }
+done
+grep -q "^skipped W_SIZE_COMPARISON .*word.ab:6: the code runs at compile time" subparser.log || fail "a subparser: the fix in code run at compile time was not left" subparser.log
+
+for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/logical.ab" logical.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab "$cases/index.ab" index.ab folder/main.ab folder/other.ab "$cases/compile-time.ab" ct.ab "$cases/subparser/main.ab" subparser/main.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
     set +e
     ./program

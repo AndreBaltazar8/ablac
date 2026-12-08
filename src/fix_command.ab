@@ -28,6 +28,7 @@ import "fix_imports.ab"
 import "analysis_graph.ab"
 import "analysis_service.ab"
 import "eval.ab"
+import "module_paths.ab"
 
 val BOOTSTRAP_FIX_ROUNDS = 5
 
@@ -348,6 +349,106 @@ fun bootstrapFixParses(original: string, edited: BootstrapFixApplied): bool {
     true
 }
 
+/** The code, by file path, that compile-time evaluation runs and the analysis does not (a subparser, a `#` site): the functions
+ *  declared `compile`, the declarations a pending `#` site names, and those named in turn in their bodies; each as the begin and
+ *  end of its declaration. The analysis checks a fix there only as code that runs in the program, so it is no check of what the
+ *  fix does at compile time. (The standard library's are left out: no fix edits it.) */
+fun bootstrapFixCompileTimeSpans(result: Json): Map<string, array<int>> {
+    val spans: Map<string, array<int>> = Map()
+    val library = "file://${bootstrapStandardLibraryRoot()}"
+    val held: array<Json> = []
+    var any = result.get("pending").isArray() && result.get("pending").size() > 0
+    for (document in result.get("documents").values) {
+        if (document.getString("uri").startsWith(library)) continue
+        held.append(document)
+        if (document.getString("text").contains("compile ")) any = true
+    }
+    if (!any) return spans
+    val uris: Map<string, string> = Map()
+    val begins: Map<string, int> = Map()
+    val ends: Map<string, int> = Map()
+    val occurrences: Map<string, Json> = Map()
+    val reached: Map<string, bool> = Map()
+    val queue: array<string> = []
+    for (each in held) {
+        // (The held answer keeps a document's symbols and occurrences as their JSON text: read as the editor would read them.)
+        val document = jsonParse(jsonStringify(each), JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true)).value
+        val uri = document.getString("uri")
+        val text = document.getString("text")
+        occurrences.set(uri, document.get("occurrences"))
+        for (symbol in document.get("symbols").values) {
+            val id = symbol.getString("id")
+            val begin = symbol.get("range").getInt("start")
+            val end = symbol.get("range").getInt("end")
+            uris.set(id, uri)
+            begins.set(id, begin)
+            ends.set(id, end)
+            // `compile fun` (also `private compile fun`): the words on the line before the name.
+            val name = symbol.get("selectionRange").getInt("start")
+            if (symbol.getString("kind") == "function" && begin >= 0 && name > begin && name <= text.size) {
+                val head = text.slice(begin, name)
+                val line = head.slice(head.lastIndexOf("\n") + 1, head.size)
+                if ((line.startsWith("compile ") || line.contains(" compile ")) && !reached.has(id)) {
+                    reached.set(id, true)
+                    queue.append(id)
+                }
+            }
+        }
+    }
+    val pending = result.get("pending")
+    if (pending.isArray()) {
+        for (site in jsonParse(jsonStringify(pending), JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true)).value.values) {
+            val named = occurrences.get(site.getString("uri")) ?? jsonNull()
+            if (!named.isArray()) continue
+            for (occurrence in named.values) {
+                val at = occurrence.get("range").getInt("start")
+                val id = occurrence.getString("declarationId")
+                if (at >= site.get("range").getInt("start") && at < site.get("range").getInt("end") && uris.has(id) && !reached.has(id)) {
+                    reached.set(id, true)
+                    queue.append(id)
+                }
+            }
+        }
+    }
+    var next = 0
+    while (next < queue.size) {
+        val id = queue[next]
+        next = next + 1
+        val uri = uris.get(id) ?? ""
+        val begin = begins.get(id) ?? 0
+        val end = ends.get(id) ?? 0
+        val path = uri.slice(7, uri.size)
+        val list = spans.get(path) ?? []
+        list.append(begin)
+        list.append(end)
+        spans.set(path, list)
+        val named = occurrences.get(uri) ?? jsonNull()
+        if (!named.isArray()) continue
+        for (occurrence in named.values) {
+            val at = occurrence.get("range").getInt("start")
+            val called = occurrence.getString("declarationId")
+            if (at >= begin && at < end && uris.has(called) && !reached.has(called)) {
+                reached.set(called, true)
+                queue.append(called)
+            }
+        }
+    }
+    spans
+}
+
+/** Whether an edit of `fix` is in one of `spans` (begin, end, ...). */
+fun bootstrapFixInSpans(fix: BootstrapFixCandidate, spans: array<int>): bool {
+    var index = 0
+    while (index + 1 < spans.size) {
+        for (edit in 0 until fix.begins.size) {
+            if (fix.begins[edit] < spans[index + 1] && fix.ends[edit] > spans[index]) return true
+            if (fix.begins[edit] == fix.ends[edit] && fix.begins[edit] >= spans[index] && fix.begins[edit] < spans[index + 1]) return true
+        }
+        index = index + 2
+    }
+    false
+}
+
 /** The 1-based line `offset` is on. */
 fun bootstrapFixLine(text: string, offset: int): int {
     var line = 1
@@ -493,6 +594,8 @@ fun bootstrapFixCommand(arguments: array<string>): int {
                 if (known.has(reached)) covered.set(reached, true)
             }
             val revision = result.getString("revision")
+            // (Code a subparser or a `#` site runs: the analysis does not run it, so a fix there is left.)
+            val compileTime = bootstrapFixCompileTimeSpans(result)
             // The fixes of each file that pass the first check, together.
             val planned: Map<string, array<BootstrapFixCandidate>> = Map()
             val texts: Map<string, string> = Map()
@@ -510,6 +613,11 @@ fun bootstrapFixCommand(arguments: array<string>): int {
                     val key = bootstrapFixKey(path, text, fix)
                     if (session.refused.has(key)) continue
                     if (bootstrapFixOverlaps(fix, taken)) continue
+                    if (bootstrapFixInSpans(fix, compileTime.get(path) ?? [])) {
+                        skipped.append("skipped ${fix.code} $path:${bootstrapFixLine(text, fix.at)}: the code runs at compile time, which the analysis does not run")
+                        session.refused.set(key, "compile-time")
+                        continue
+                    }
                     if (!bootstrapFixParses(text, bootstrapFixApply(text, [fix]))) {
                         skipped.append("skipped ${fix.code} $path:${bootstrapFixLine(text, fix.at)}: the edited text does not parse to the same program")
                         session.refused.set(key, "parse")
