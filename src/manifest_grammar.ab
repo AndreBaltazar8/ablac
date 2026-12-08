@@ -10,12 +10,14 @@
 //   - `key = value` with a bare key (`[A-Za-z0-9_-]+`) or, in [exports] and [imports], a quoted one too, and a value that is a basic string without escapes (`"..."`), a one-line
 //     array of those, an integer or true / false, and in [dependencies] an inline table `{ git = "...", rev = "..." }` (the keys git, rev, tag, branch), and nothing after the value
 //     (a trailing comment is not read the same way by every reader, so there is none).
-// The keys the readers look for (name, version, entry, visibility, compileCapabilities, wasmHostImports, nativeLibraries) are admitted only before the first table or in
-// [project] or [package], once in the file, with a string (an array for the capability, import and library lists). [dependencies] holds dependencies, [exports] and [imports] pairs of
+// The keys the readers look for are admitted only before the first table or in [project] or [package], once in the file.
+// The capability, import and library lists are arrays, wasmSharedMemoryMaxBytes is an integer, and the other keys are strings. [dependencies] holds dependencies, [exports] and [imports] pairs of
 // quoted strings, [dependencyCompileCapabilities] names with arrays of strings; any other table holds keys the readers do not look for.
 // A lock line is blank, a comment, `version = <integer>` before the first record, `[[package]]`, or `key = "string"` inside a record with one of the nine keys, once.
+import "abla/integer"
 import "abla/text"
 import "abla/sys/linux/fs"
+import "abla/sys/linux/io"
 
 class ManifestValue(val kind: int, val end: int)
 
@@ -155,8 +157,10 @@ private fun manifestArrayEnd(text: string, at: int): int {
     -1
 }
 
+private val WASM_SHARED_MEMORY_MAX_KEY = "wasmSharedMemoryMaxBytes"
+
 private fun manifestKnownKey(key: string): bool =
-    key == "name" || key == "version" || key == "entry" || key == "visibility" || key == "compileCapabilities" || key == "wasmHostImports" || key == "nativeLibraries"
+    key == "name" || key == "version" || key == "entry" || key == "visibility" || key == "compileCapabilities" || key == "wasmHostImports" || key == "nativeLibraries" || key == WASM_SHARED_MEMORY_MAX_KEY
 
 private fun manifestListKey(key: string): bool = key == "compileCapabilities" || key == "wasmHostImports" || key == "nativeLibraries"
 
@@ -457,7 +461,9 @@ private fun manifestGrammarCheck(text: string, lock: bool, lossy: string): strin
         }
         if (manifestKnownKey(key)) {
             if (kind != "root" && kind != "identity") return "line $number: '$key' is read from the top of the file, [project] or [package], not from [$table]"
-            if (manifestListKey(key) != (value.kind == MANIFEST_VALUE_ARRAY) || (!manifestListKey(key) && value.kind != MANIFEST_VALUE_STRING)) return "line $number: '$key' has the wrong kind of value"
+            val expected = if (key == WASM_SHARED_MEMORY_MAX_KEY) MANIFEST_VALUE_SCALAR
+                else if (manifestListKey(key)) MANIFEST_VALUE_ARRAY else MANIFEST_VALUE_STRING
+            if (value.kind != expected) return "line $number: '$key' has the wrong kind of value"
             if (known.contains(",$key,")) return "line $number: '$key' a second time"
             known = "$known$key,"
         } else if (value.kind == MANIFEST_VALUE_INLINE_TABLE) {
@@ -484,6 +490,26 @@ fun bootstrapManifestGrammarProblem(text: string, lock: bool): string = bootstra
 /** The text of the manifest (or, with `lock`, the lock) at `path` when it is within the grammar, else "": a file with a line outside it reads as an empty one, so no reader sees
  *  what a TOML parser would not (`bootstrapManifestProblem` says why, where there is a diagnostic to put it in). */
 fun bootstrapManifestText(path: string, lock: bool): string = bootstrapManifestScan(Path(path).readText(), lock).text
+
+/** The maximum byte length of imported shared memory, or zero when the manifest is invalid. */
+fun bootstrapWasmSharedMemoryLimit(path: Path): int {
+    val manifest = bootstrapManifestScan(path.readText(), false)
+    if (manifest.problem != "") {
+        linuxPrintStandardError("error[E_MANIFEST_GRAMMAR]: ${path.text}: ${manifest.problem}\n")
+        return 0
+    }
+    for (line in manifest.text.split("\n")) {
+        val equals = line.indexOf("=")
+        if (equals < 0 || line.slice(0, equals).trim() != WASM_SHARED_MEMORY_MAX_KEY) continue
+        val bytes = line.slice(equals + 1, line.size).trim().parseInt() ?? 0
+        if (bytes >= 65536 && bytes <= 4294967296 && bytes % 65536 == 0) return bytes
+        linuxPrintStandardError(
+            "error[E_WASM_SHARED_MEMORY_MAX]: ${path.text}: $WASM_SHARED_MEMORY_MAX_KEY must be an integer multiple of 65536 bytes from 65536 to 4294967296\n"
+        )
+        return 0
+    }
+    1073741824
+}
 
 /** The diagnostic for the manifest or lock at `path` when it is outside the grammar, else "" (also for a file that is not there). */
 fun bootstrapManifestProblem(path: string, lock: bool): string {

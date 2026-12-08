@@ -66,6 +66,18 @@ resolution. Creation permissions come from the host.
 [test-wasm-wasi.sh](../tools/test-wasm-wasi.sh) exercises development and
 release commands under Wasmtime when it is installed.
 
+### Shared-memory Wasm modules
+
+Build with `--target wasm32-wasi-threads` to import shared WebAssembly memory
+as `env.memory`. The host supplies a shared `WebAssembly.Memory` with a
+maximum. The module declares a 1 GiB maximum by default. Set
+`wasmSharedMemoryMaxBytes` in `abla.toml` to choose another maximum in bytes.
+Use a multiple of 65,536 between the module's required initial memory and
+4 GiB. Browser hosts need cross-origin isolation through COOP and COEP.
+
+This target provides the shared-memory code generation and linking needed
+for WebAssembly threads. The Wasm runtime currently runs one Abla thread.
+
 ## Evidence matrix
 
 “Release CI” below means the manually dispatched

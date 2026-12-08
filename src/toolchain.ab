@@ -9,6 +9,7 @@ import "backend/llvm/backend.ab"
 import "backend/llvm/coverage.ab"
 import "backend/llvm/analysis.ab"
 import "module.ab"
+import "manifest_grammar.ab"
 import "ct_native.ab"
 import "lexer.ab"
 import "sourcemap.ab"
@@ -1064,7 +1065,7 @@ fun bootstrapTargetDescriptor(name: string): BootstrapTargetDescriptor {
             true
         )
     }
-    if (name == "wasm32-wasi") {
+    if (name == "wasm32-wasi" || name == "wasm32-wasi-threads") {
         result = BootstrapTargetDescriptor(
             name, "wasm32-unknown-wasip1", "wasm", false, true, "", "wasm-ld", "none", true
         )
@@ -1220,7 +1221,7 @@ fun bootstrapCBoundaryHelp(target: string): string =
     else "help: a program with a C boundary builds for x86-64 Linux, where it links the system's glibc\n"
 
 fun bootstrapSupportedTargets(): string =
-    "x86_64-linux, aarch64-linux, riscv64-linux, x86_64-macos, arm64-macos, x86_64-windows, aarch64-windows, x86_64-windows-freestanding (no runtime), wasm32-wasi"
+    "x86_64-linux, aarch64-linux, riscv64-linux, x86_64-macos, arm64-macos, x86_64-windows, aarch64-windows, x86_64-windows-freestanding (no runtime), wasm32-wasi, wasm32-wasi-threads"
 
 class BootstrapNativeBuild(
     val status: int,
@@ -1640,6 +1641,8 @@ trusted fun bootstrapSetLlvmWasmExceptions(enabled: bool): void {
 fun bootstrapWasmExceptionOptions(): array<string> =
     if (bootstrapLlvmWasmUnwinding) ["--wasm-enable-eh", "--wasm-use-legacy-eh"] else []
 
+private val BOOTSTRAP_WASM_THREAD_FEATURES = "+atomics,+bulk-memory"
+
 // Optimizes the module the backend kept (bootstrapLlvmHoldModule) with a fast build's
 // passes and writes its WebAssembly object, as opt and llc -O0 would: the target
 // machine's data layout (which opt gives a module without one), static relocations
@@ -1673,7 +1676,8 @@ trusted fun bootstrapEmitHeldWasmObject(
     val exceptions = bootstrapLlvmWasmUnwinding
     if (exceptions) bootstrapSetLlvmWasmExceptions(true)
     if (status == 0) {
-        machine = LLVMCreateTargetMachine(target.load(), triple, "", "", 0, 1, 0)
+        val features = if (bootstrapLlvmWasmThreads) BOOTSTRAP_WASM_THREAD_FEATURES else ""
+        machine = LLVMCreateTargetMachine(target.load(), triple, "", features, 0, 1, 0)
         if (pointerIsNull(machine)) status = 166
     }
     if (status == 0) {
@@ -1692,10 +1696,12 @@ trusted fun bootstrapEmitHeldWasmObject(
     // A large module is generated as units, by child compilers at once.
     val units = status == 0 && bootstrapCodegenUnitsFor(module)
     if (units) {
+        val wasmKind = if (bootstrapLlvmWasmThreads) "wasm-threads" else "wasm"
+        val kind = if (exceptions) "$wasmKind-eh" else wasmKind
         val counts = bootstrapWriteCodegenUnits(module, objectPath)
         bootstrapDisposeHeldModule()
         status = if (counts.size == 0) 145 else bootstrapRunCodegenUnits(
-            if (exceptions) "wasm-eh" else "wasm", llvmTriple, objectPath, places, counts
+            kind, llvmTriple, objectPath, places, counts
         )
     }
     // Codegen starts from a fresh context: the old one still holds what building
@@ -2136,8 +2142,9 @@ trusted fun bootstrapEmitCodegenUnit(
     val target = nativePointerCell(nullPointer)
     val context = LLVMContextCreate()
     LLVMContextSetDiscardValueNames(context, 1)
-    val wasm = kind == "wasm" || kind == "wasm-eh"
-    val exceptions = kind == "wasm-eh"
+    val wasm = kind == "wasm" || kind.startsWith("wasm-")
+    val threaded = kind == "wasm-threads" || kind == "wasm-threads-eh"
+    val exceptions = wasm && kind.endsWith("-eh")
     val plan = bootstrapReadCodegenUnitPlan(planPath)
     var status = if (index >= 0) 0 else 2
     if (status == 0 && LLVMCreateMemoryBufferWithContentsOfFile(
@@ -2184,7 +2191,8 @@ trusted fun bootstrapEmitCodegenUnit(
     // and LLJIT emulates them, which no target machine made through the C API can.
     val jit = kind == "native-jit"
     if (status == 0) {
-        machine = if (wasm) LLVMCreateTargetMachine(target.load(), triple, "", "", 0, 1, 0)
+        val features = if (threaded) BOOTSTRAP_WASM_THREAD_FEATURES else ""
+        machine = if (wasm) LLVMCreateTargetMachine(target.load(), triple, "", features, 0, 1, 0)
             else if (jit) LLVMCreateTargetMachine(target.load(), triple, llvmHostCpuName(), llvmHostCpuFeatures(), 2, 2, 0)
             else LLVMCreateTargetMachine(target.load(), triple, "generic", llvmAotHostedFeatures(nativeCString(triple)), 0, 2, 0)
         if (pointerIsNull(machine)) status = 166
@@ -2410,6 +2418,7 @@ fun bootstrapExternalEmitObjectForTargetWithTools(
             if (tools.textLiterals) emitObject.argument("-xtensa-text-section-literals")
         }
         if (bootstrapTextContains(llvmTriple, "wasm")) {
+            if (bootstrapLlvmWasmThreads) emitObject.argument("-mattr=$BOOTSTRAP_WASM_THREAD_FEATURES")
             for (option in bootstrapWasmExceptionOptions()) emitObject.argument(option)
         }
         if (!verify) emitObject.argument("--disable-verify")
@@ -5347,7 +5356,12 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     targetToolsIdentity: string = "",
     fastRuntimeExports: array<string> = []
 ): BootstrapNativeBuild {
-    val wasiTarget = target.name == "wasm32-wasi"
+    val wasmThreads = target.name == "wasm32-wasi-threads"
+    val wasiTarget = wasmThreads || target.name == "wasm32-wasi"
+    val wasmMaximum = if (wasmThreads) bootstrapWasmSharedMemoryLimit(bootstrapRootManifestPath(sourcePath)) else 0
+    if (wasmThreads && wasmMaximum == 0) {
+        return BootstrapNativeBuild(1, [], false, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
     val artifact = if (wasiTarget && requestedArtifact == "executable") "module" else requestedArtifact
     val requireMain = (target.hosted && artifact == "executable") ||
         (wasiTarget && artifact == "module")
@@ -5561,6 +5575,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     }
     // The build's files are named after the artifact's final name in its own directory: Darwin's linker signs an image
     // with its file name as the identifier, and a Wasm module's name section records it.
+    val enclosingWasmThreads = bootstrapLlvmWasmThreads
+    bootstrapLlvmWasmThreads = wasmThreads
     val stem = "${scratch.directory}/${Path(outputPath).name()}"
     val publishPath = stem
     val llvmPath = "$stem.ll"
@@ -5579,7 +5595,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         "${target.name}:${target.llvmTriple}:${target.objectFormat}:${target.hosted}:${target.libcFree}:${target.entrySymbol}:${target.linkerFlavor}:${target.linkerEmulation}"
     val sdkIdentity = if (target.sdk == "") baseTargetIdentity
         else "$baseTargetIdentity:sdk=${target.sdk}"
-    val targetIdentity = if (target.linkInputs == "") sdkIdentity
+    val targetIdentity = if (wasmThreads) "$sdkIdentity:shared-memory-max=$wasmMaximum"
+        else if (target.linkInputs == "") sdkIdentity
         else "$sdkIdentity:inputs=${target.linkInputs}"
     // Cache identity needs stable content identity, not a materialized copy of
     // every imported source. Module snapshots already carry two independent
@@ -7209,9 +7226,17 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             // The embedding runtime remains responsible for validating and
             // satisfying the module/name/signature allowlist.
             linkModule.argument("--allow-undefined")
+            if (wasmThreads) {
+                linkModule.argument("--shared-memory")
+                linkModule.argument("--import-memory")
+                // Preview 1 hosts also obtain the guest memory through its export.
+                linkModule.argument("--export-memory")
+                linkModule.argument("--max-memory=$wasmMaximum")
+            }
             if (wasmLtoEligible) {
                 linkModule.argument("--lto-O3")
                 linkModule.argument("--lto-partitions=$BOOTSTRAP_WASM_LTO_PARTITIONS")
+                if (wasmThreads) linkModule.argument("-mllvm").argument("-mattr=$BOOTSTRAP_WASM_THREAD_FEATURES")
                 for (option in bootstrapWasmExceptionOptions()) {
                     linkModule.argument("-mllvm")
                     linkModule.argument(option)
@@ -7273,6 +7298,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         optimizeModule.argument("--enable-bulk-memory")
         optimizeModule.argument("--enable-simd")
         optimizeModule.argument("--enable-mutable-globals")
+        if (wasmThreads) optimizeModule.argument("--enable-threads")
         // Only a module that leaves `orElse` attempts by an exception has any.
         if (bootstrapLlvmWasmUnwinding) optimizeModule.argument("--enable-exception-handling")
         // Put the most called functions at the shortest indices, independently of LTO partition order.
@@ -7386,6 +7412,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     bootstrapFloatFormattingRequested = enclosingFloatFormatting
     bootstrapFloatBridgeProbe = enclosingFloatProbe
     bootstrapFloatBridgeAvailable = enclosingFloatAvailable
+    bootstrapLlvmWasmThreads = enclosingWasmThreads
     BootstrapNativeBuild(
         status,
         paths,

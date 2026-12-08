@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build the harness and worker-mode fixtures with Abla, then run them
-# under Node and under an installed Chrome when available.
+# Build the Wasm fixtures and run their scenarios in Node and Chrome when available.
 set -euo pipefail
 
 compiler=${1:-build/ablac}
@@ -17,19 +16,48 @@ rm -f "$output_directory/harness.wasm"
 cp "$cases/"*.mjs "$output_directory/"
 
 node tools/wasm-threads/node.mjs "$output_directory/scenario.mjs"
-cases=tests/cases/wasm-worker-loader
+worker_cases=tests/cases/wasm-worker-loader
 worker_output=build/wasm-worker-loader
 mkdir -p "$worker_output"
 rm -f "$worker_output"/{abla-worker.wasm,abla-worker.mjs,abla-worker-entry.mjs,stateful.wasm}
-"$compiler" build "$cases/build.ab" -o "$worker_output/build-driver"
+"$compiler" build "$worker_cases/build.ab" -o "$worker_output/build-driver"
 "$worker_output/build-driver"
-"$compiler" build "$cases/build-stateful.ab" -o "$worker_output/stateful-driver"
+"$compiler" build "$worker_cases/build-stateful.ab" -o "$worker_output/stateful-driver"
 "$worker_output/stateful-driver"
-"$compiler" build "$cases/stateful.ab" -o "$worker_output/stateful"
+"$compiler" build "$worker_cases/stateful.ab" -o "$worker_output/stateful"
 "$worker_output/stateful"
-cp "$cases/scenario.mjs" "$worker_output/"
+cp "$worker_cases/scenario.mjs" "$worker_output/"
 node tools/wasm-threads/node.mjs "$worker_output/scenario.mjs"
 
+export ABLA_CACHE_DIR="$PWD/$output_directory/cache"
+for profile in fast release; do
+    flags=()
+    [[ $profile == release ]] || flags+=(--fast)
+    "$compiler" build "$cases/shared.ab" --target wasm32-wasi-threads --no-debug \
+        "${flags[@]}" -o "$output_directory/shared-$profile.wasm"
+done
+
+custom="$output_directory/custom"
+mkdir -p "$custom"
+cp "$cases/shared.ab" "$custom/main.ab"
+printf 'wasmSharedMemoryMaxBytes = 8388608\n' > "$custom/abla.toml"
+"$compiler" build "$custom/main.ab" --target wasm32-wasi-threads --fast --no-debug \
+    -o "$output_directory/shared-custom.wasm"
+cp "$output_directory/shared-custom.wasm" "$custom/cold.wasm"
+"$compiler" build "$custom/main.ab" --target wasm32-wasi-threads --fast --no-debug \
+    -o "$output_directory/shared-custom.wasm"
+cmp "$custom/cold.wasm" "$output_directory/shared-custom.wasm"
+for invalid in 65537 4295032832; do
+    printf 'wasmSharedMemoryMaxBytes = %s\n' "$invalid" > "$custom/abla.toml"
+    if "$compiler" build "$custom/main.ab" --target wasm32-wasi-threads --fast \
+        -o "$custom/invalid.wasm" > "$custom/invalid.log" 2>&1; then
+        echo "wasm threads: accepted invalid memory maximum $invalid" >&2
+        exit 1
+    fi
+    grep -q 'E_WASM_SHARED_MEMORY_MAX' "$custom/invalid.log"
+done
+
+node tools/wasm-threads/node.mjs "$output_directory/shared.mjs"
 cases=tests/cases/wasm-worker-lifecycle
 rm -f "$worker_output/lifecycle.wasm"
 "$compiler" build "$cases/build.ab" -o "$worker_output/lifecycle-driver"
@@ -54,6 +82,7 @@ node tools/wasm-threads/node.mjs "$codec_output/scenario.mjs"
 for name in google-chrome google-chrome-stable chromium chromium-browser; do
     if chrome=$(command -v "$name"); then
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" scenario.mjs
+        node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" shared.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario-lifecycle.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$codec_output" scenario.mjs --no-isolation
