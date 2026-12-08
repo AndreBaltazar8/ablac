@@ -247,19 +247,23 @@ jobs:
       - if: matrix.platform == 'linux'
         name: Package the dynamic Linux toolchain (an opt-in extra asset; the static package is the default)
         run: |
+          # wasm-opt is the repo's nix pin's Binaryen (a static build, so it needs no loader or libraries in the package), the same
+          # version the gate and the Linux CI jobs run; not the container's apt one.
+          wasm_opt_root=$(nix-build --no-out-link -E 'with import ./nix/nixpkgs.nix; pkgsStatic.binaryen')
+          "$wasm_opt_root/bin/wasm-opt" --version
           docker run --rm \
             -v "$PWD:/abla" \
+            -v "$wasm_opt_root:/wasm-opt:ro" \
             ubuntu:22.04@sha256:3b06811b2afd352be909dd088a004166d665dc76d38b13eada33522a9d915c6f \
             bash -ceu '
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
               apt-get install -y --no-install-recommends \
-                binaryen ca-certificates curl libzstd1 patchelf xz-utils zlib1g
-              # The apt Binaryen goes into the dynamic package: report what it is (not yet held to the minimum).
-              /abla/tools/check-wasm-opt-version.sh --report
+                ca-certificates curl libzstd1 patchelf xz-utils zlib1g
+              /abla/tools/check-wasm-opt-version.sh /wasm-opt/bin/wasm-opt
               llvm_root=$(/abla/tools/install-portable-linux-llvm.sh "$(mktemp -d)")
               export ABLA_PORTABLE_LLVM_ROOT="$llvm_root"
-              export PATH="$llvm_root/bin:$PATH" LD_LIBRARY_PATH="$llvm_root/lib"
+              export PATH="/wasm-opt/bin:$llvm_root/bin:$PATH" LD_LIBRARY_PATH="$llvm_root/lib"
               /abla/tools/package-linux-toolchain.sh \
                 /abla/build/release/ablac-x86_64-linux \
                 /abla \
@@ -289,6 +293,8 @@ jobs:
             if grep -q 'not found' <<< "$dependencies"; then exit 1; fi
             grep -F "libLLVM.so.23.1 => $install_root/libexec/../lib/libLLVM.so.23.1" <<< "$dependencies"
             tools/test-external-llvm-fdiv.sh "$install_root/bin"
+            # The packaged wasm-opt is the pinned Binaryen: its version, and the minimum, in the log.
+            tools/check-wasm-opt-version.sh "$install_root/bin/wasm-opt"
             # No external LLVM tools: the archive must supply all of them.
             export PATH="$install_root/bin:/usr/bin:/bin"
           fi

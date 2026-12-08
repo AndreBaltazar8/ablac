@@ -165,7 +165,7 @@ for library in "$bundle"/lib/*.so*; do
     patchelf --set-rpath '$ORIGIN' "$library"
 done
 
-for package in binaryen clang-23 libbsd0 libclang-rt-23-dev libedit2 libffi8 libgcc-s1 \
+for package in clang-23 libbsd0 libclang-rt-23-dev libedit2 libffi8 libgcc-s1 \
     libicu70 libllvm23 liblzma5 libmd0 libstdc++6 libtinfo6 \
     libxml2 libzstd1 zlib1g; do
     copyright="/usr/share/doc/$package/copyright"
@@ -173,6 +173,15 @@ for package in binaryen clang-23 libbsd0 libclang-rt-23-dev libedit2 libffi8 lib
         cp "$copyright" "$bundle/share/licenses/$package.txt"
     fi
 done
+
+# wasm-opt is the repo's nix pin's static Binaryen (Apache-2.0), not a distribution package: it has no copyright file here, so the
+# license text of the container's base files stands for it.
+if [[ -r /usr/share/common-licenses/Apache-2.0 ]]; then
+    {
+        printf 'Binaryen (wasm-opt), from the nixpkgs pinned in nix/nixpkgs.nix, under the Apache License 2.0:\n\n'
+        cat /usr/share/common-licenses/Apache-2.0
+    } > "$bundle/share/licenses/binaryen.txt"
+fi
 
 # Add the optional installer after the executable/dependency loops above.
 "$(dirname -- "${BASH_SOURCE[0]}")/package-xtensa-installer.sh" "$bundle"
