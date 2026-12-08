@@ -74,8 +74,8 @@ cp "$cases/bytes.ab" bytes.ab
 "$compiler" fix bytes.ab --only W_BYTE_NUMBER --write > bytes.log 2>&1 || fail "W_BYTE_NUMBER failed" bytes.log
 cmp -s bytes.ab "$cases/bytes.expected.ab" || { diff bytes.ab "$cases/bytes.expected.ab" || true; fail "W_BYTE_NUMBER did not give bytes.expected.ab" bytes.log; }
 
-# W_COPY_CALL and W_POSITIONAL_CONSTRUCTOR (their own hints), taken by default: copy.ab and positional.ab.
-for hint in copy:W_COPY_CALL positional:W_POSITIONAL_CONSTRUCTOR; do
+# W_COPY_CALL, W_POSITIONAL_CONSTRUCTOR and W_WHEN_LADDER (their own hints), taken by default: copy.ab, positional.ab and ladder.ab.
+for hint in copy:W_COPY_CALL positional:W_POSITIONAL_CONSTRUCTOR ladder:W_WHEN_LADDER; do
     name=${hint%%:*}
     cp "$cases/$name.ab" "$name.ab"
     "$compiler" fix "$name.ab" --write > "$name.log" 2>&1 || fail "${hint#*:} failed" "$name.log"
@@ -83,7 +83,7 @@ for hint in copy:W_COPY_CALL positional:W_POSITIONAL_CONSTRUCTOR; do
     cmp -s "$name.ab" "$cases/$name.expected.ab" || { diff "$name.ab" "$cases/$name.expected.ab" || true; fail "${hint#*:} did not give $name.expected.ab" "$name.log"; }
 done
 
-for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab; do
+for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
     set +e
     ./program
