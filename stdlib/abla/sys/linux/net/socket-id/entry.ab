@@ -1,0 +1,53 @@
+// SocketId: a connection's descriptor number kept apart from the connection (import "abla/sys/linux/net/socket-id" where a queue, a pool slot or a poller table holds sockets by number).
+import "abla/sys/linux"
+import "abla/sys/linux/net"
+
+// A connection's descriptor number kept apart from the connection, for code that holds sockets in a queue, a pool slot or a poller's table
+// (a number is what those lists store): `connection.detach()` gives the connection up into one, the operations below act on the number,
+// and `adopt()` makes the connection again. Whoever holds the id owns the descriptor and must close it (`close()`) or adopt it: an id is
+// a plain value, so it is not closed when dropped, and using one after `close()` or `adopt()` names whatever descriptor has the number
+// by then. Only the standard library makes one from a number (a trusted wrapper that owns the descriptor): `SocketId(number)` is trusted-only.
+@__abla_trusted_only("error: a descriptor number is a capability: get a SocketId from TcpConnection.detach, keep that one, and give the connection back with adopt(); to use a number from elsewhere, use a small trusted wrapper that owns it")
+class SocketId(val descriptor: int)
+
+// Gives this connection up into an id: the connection owns nothing afterwards and the id owns the descriptor.
+trusted fun TcpConnection.detach(): SocketId = SocketId(this.release())
+
+// The connection that owns the id's descriptor again (use the id no more).
+trusted fun SocketId.adopt(): TcpConnection = TcpConnection(this.descriptor)
+
+// Closes the id's descriptor. Returns false when the kernel refuses.
+trusted fun SocketId.close(): bool = linuxTcpCloseDescriptor(this.descriptor)
+
+// The pending error of the socket (SO_ERROR): 0 when none.
+trusted fun SocketId.pendingError(): int = linuxSocketPendingError(this.descriptor)
+
+// Switches the socket between blocking and nonblocking.
+trusted fun SocketId.setNonblocking(enabled: bool = true): bool = linuxSocketSetNonblocking(this.descriptor, enabled)
+
+// Reads once into the reusable `result` (see linuxTcpReceiveDescriptor).
+trusted fun SocketId.receive(capacity: int, var result: SocketReceiveResult): void =
+    linuxTcpReceiveDescriptor(this.descriptor, capacity, result)
+
+// Reads up to `maximum` bytes, as TcpConnection.readResult.
+trusted fun SocketId.readResult(maximum: int = 65536): SocketReadResult {
+    var connection = TcpConnection(this.descriptor)
+    val result = connection.readResult(maximum)
+    connection.release()
+    result
+}
+
+// Writes `contents` from `offset`, as TcpConnection.writeCompact.
+trusted fun SocketId.writeCompact(contents: string, offset: int = 0): SocketWriteResult {
+    var connection = TcpConnection(this.descriptor)
+    val result = connection.writeCompact(contents, offset)
+    connection.release()
+    result
+}
+
+// Adds the socket to the poller with the requested `read` and `write` interests.
+fun SocketPoller.watch(id: SocketId, read: bool = true, write: bool = false): bool =
+    this.watchDescriptor(id.descriptor, read, write)
+
+// Removes the socket from the poller without closing it.
+fun SocketPoller.unwatch(id: SocketId): bool = this.unwatchDescriptor(id.descriptor)
