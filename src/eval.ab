@@ -7970,9 +7970,11 @@ fun bootstrapCompileSiteRemember(key: string, result: BootstrapEvalResult,
 fun bootstrapCompileSiteValue(key: string, declarations: array<BootstrapDeclaration>): BootstrapEvalResult? {
     val held = bootstrapCompileSiteResults.get(key)
     if (held != null) return held.result
-    val kept = bootstrapCompileGlobalLoad(key, declarations, [])
+    // The lambdas of the closures it holds are read into `syntax`, which the result carries: its closures index it.
+    val syntax: array<BootstrapExpression> = []
+    val kept = bootstrapCompileGlobalLoad(key, declarations, syntax)
     if (kept.kind == "invalid" || bootstrapEvalLeaves(kept)) return null
-    BootstrapEvalResult(kept, 0, "", [], [], [])
+    BootstrapEvalResult(kept, 0, "", [], [], [], syntax)
 }
 
 /** The journal is about to read or write `key`: a site result held for it goes in first. */
@@ -7983,6 +7985,50 @@ fun bootstrapCompileSiteToJournal(key: string): void {
     bootstrapCompileSiteResults.remove(key)
     val _kept = bootstrapCompileGlobalsKeep([key], [held.result.value], held.result.syntax, held.declarations)
     return
+}
+
+/** `value` with each closure in it made over for `evaluator`: a closure indexes the syntax of the evaluation that made it
+ *  (`made`), and this evaluator's own has no such lambda. The lambda is appended to this evaluator's syntax and the closure
+ *  rebuilt on it, in the containers that hold it (arrays, objects, cells), each reached once. */
+fun bootstrapEvalRemapClosures(var evaluator: BootstrapEvaluator, made: array<BootstrapExpression>,
+    var value: BootstrapEvalValue, var seen: array<BootstrapEvalValue>, var mapped: array<BootstrapEvalValue>): BootstrapEvalValue {
+    var index = 0
+    while (index < seen.size) {
+        if (seen[index] == value) return mapped[index]
+        index += 1
+    }
+    if (value.kind == "closure") {
+        if (value.integer < 0 || value.integer >= made.size) return value
+        val remade = bootstrapEvalMake("closure", evaluator.syntax.size, value.boolean, value.text, value.elements, value.owner,
+            value.fieldNames)
+        evaluator.syntax.append(made[value.integer])
+        seen.append(value)
+        mapped.append(remade)
+        var capture = 0
+        while (capture < remade.elements.size) {
+            remade.elements[capture] = bootstrapEvalRemapClosures(evaluator, made, remade.elements[capture], seen, mapped)
+            capture += 1
+        }
+        return remade
+    }
+    if (value.elements.size == 0) return value
+    seen.append(value)
+    mapped.append(value)
+    var element = 0
+    while (element < value.elements.size) {
+        value.elements[element] = bootstrapEvalRemapClosures(evaluator, made, value.elements[element], seen, mapped)
+        element += 1
+    }
+    value
+}
+
+/** A site's value as another evaluation made it (the native tier's, or an interpreter trial's), for this evaluator. */
+fun bootstrapEvalAdoptSiteValue(var evaluator: BootstrapEvaluator, made: BootstrapEvalResult): BootstrapEvalValue {
+    if (made.syntax.size == 0) return made.value
+    val seen: array<BootstrapEvalValue> = []
+    val mapped: array<BootstrapEvalValue> = []
+    var top = made.value
+    bootstrapEvalRemapClosures(evaluator, made.syntax, top, seen, mapped)
 }
 
 /** A `#` site met while evaluating: the value it already has, else its expression's, kept as the site's value.
@@ -8026,9 +8072,10 @@ fun bootstrapEvaluateCompileSiteValue(var evaluator: BootstrapEvaluator, site: B
             evaluator.errors = evaluator.errors + outcome.result.errors
             evaluator.diagnostics = "${evaluator.diagnostics}${outcome.result.diagnostics}"
             if (outcome.result.errors > 0) return BOOTSTRAP_EVAL_STOPPED
+            val adopted = bootstrapEvalAdoptSiteValue(evaluator, outcome.result)
             evaluator.globalKeys.append(key)
-            evaluator.globalValues.append(outcome.result.value)
-            return outcome.result.value
+            evaluator.globalValues.append(adopted)
+            return adopted
         }
     }
     val value = evaluator.evaluate(site.children[0])
