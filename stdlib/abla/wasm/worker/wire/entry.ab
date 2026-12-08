@@ -1,0 +1,202 @@
+// public: none
+// Runtime helpers for the compiler-generated Wasm worker bridge.
+import "abla/float"
+import "abla/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+// Cells keep the cursor shared by nested decoders without mutable borrows.
+class WorkerWireReader(val data: string, val offset: Cell<int>, val valid: Cell<bool>)
+
+// Owns a growing output buffer until it is transferred by workerWireFinish.
+@__abla_trusted_only("error: construct a writer with workerWireWriter")
+@__abla_trusted_fields("address, capacity, length, valid")
+class WorkerWireWriter(val address: Cell<int>, val capacity: Cell<int>, val length: Cell<int>, val valid: Cell<bool>)
+
+// Returns the maximum encoded message size in bytes.
+fun workerWireLimit(): int = 16777216
+// Returns the maximum item count of one encoded array.
+fun workerWireArrayLimit(): int = 1048576
+
+// Returns a reader at byte zero. An oversized message starts invalid.
+fun workerWireReader(data: string): WorkerWireReader =
+    WorkerWireReader(data, Cell(0), Cell(data.size <= workerWireLimit()))
+
+// Returns true after the reader consumes one complete, valid message.
+fun workerWireReaderDone(reader: WorkerWireReader): bool =
+    reader.valid.get() && reader.offset.get() == reader.data.size
+
+// Returns an empty writer that acquires its buffer on the first write.
+trusted fun workerWireWriter(): WorkerWireWriter = WorkerWireWriter(Cell(0), Cell(0), Cell(0), Cell(true))
+
+// Internal ABI. These are exported only from generated worker modules. The JS
+// caller owns each allocation until it releases it with workerWireRelease.
+@__abla_trusted_only("error")
+trusted fun workerWireAllocate(length: int): int {
+    if (length < 0 || length > workerWireLimit()) return 0
+    nativePointerAddress(ablaUnsafeAllocate(if (length == 0) 1 else length))
+}
+
+// Frees an owned wire allocation. A zero address has no effect.
+@__abla_trusted_only("error")
+trusted fun workerWireRelease(address: int): void {
+    if (address != 0) ablaUnsafeFree(nativePointerFromAddress(address))
+}
+
+private fun workerWireConsume(reader: WorkerWireReader, count: int): int {
+    if (!reader.valid.get() || reader.offset.get() < 0 || count < 0 || count > reader.data.size - reader.offset.get()) {
+        reader.valid.set(false)
+        return -1
+    }
+    val start = reader.offset.get()
+    reader.offset.set(reader.offset.get() + count)
+    start
+}
+
+// The generated ABI targets Wasm32, whose unaligned loads are little-endian.
+trusted fun workerWireReadWord(reader: WorkerWireReader, size: int): int {
+    if (size != 1 && size != 2 && size != 4 && size != 8) {
+        reader.valid.set(false)
+        return 0
+    }
+    val offset = workerWireConsume(reader, size)
+    if (offset < 0) return 0
+    val pointer = nativePointerFromAddress(nativeStringDataAddress(reader.data) + offset)
+    if (size == 1) return ablaUnsafeLoadU8(pointer)
+    if (size == 2) return ablaUnsafeLoadU16(pointer)
+    if (size == 4) return ablaUnsafeLoadU32(pointer)
+    ablaUnsafeLoadI64(pointer)
+}
+
+// Reads a wire boolean and marks the reader invalid for any tag above one.
+fun workerWireReadBool(reader: WorkerWireReader): bool {
+    val value = workerWireReadWord(reader, 1)
+    if (value > 1) reader.valid.set(false)
+    value == 1
+}
+
+// Reads a 32-bit float. An incomplete value marks the reader invalid.
+fun workerWireReadF32(reader: WorkerWireReader): f32 =
+    f32FromBits(u32(workerWireReadWord(reader, 4)))
+
+// Reads a 64-bit float. An incomplete value marks the reader invalid.
+fun workerWireReadF64(reader: WorkerWireReader): f64 =
+    f64FromBits(workerWireReadWord(reader, 8))
+
+// Reads a length-prefixed UTF-8 string and marks an invalid encoding or length.
+fun workerWireReadText(reader: WorkerWireReader): string {
+    val length = workerWireReadWord(reader, 4)
+    val source = workerWireConsume(reader, length)
+    if (source < 0 || length == 0) return ""
+    val text = reader.data.slice(source, source + length)
+    if (!text.isValidUtf8()) reader.valid.set(false)
+    text
+}
+
+// Decodes a length-prefixed array, stopping if its declared length or an item is invalid.
+fun <T> workerWireReadArray(reader: WorkerWireReader, width: int, var decode: FnMut(WorkerWireReader) -> T): array<T> {
+    val length = workerWireReadWord(reader, 4)
+    val values = array<T>()
+    if (!reader.valid.get() || length > workerWireArrayLimit() || width <= 0 || length > (reader.data.size - reader.offset.get()) / width) {
+        reader.valid.set(false)
+        return values
+    }
+    var index = 0
+    while (reader.valid.get() && index < length) {
+        values.append(decode(reader))
+        index = index + 1
+    }
+    values
+}
+
+private trusted fun workerWireReserve(writer: WorkerWireWriter, count: int): int {
+    if (!writer.valid.get() || count < 0 || count > workerWireLimit() - writer.length.get()) {
+        writer.valid.set(false)
+        return 0
+    }
+    val required = writer.length.get() + count
+    if (required > writer.capacity.get()) {
+        var capacity = if (writer.capacity.get() == 0) 256 else writer.capacity.get()
+        while (capacity < required) capacity = capacity * 2
+        val address = workerWireAllocate(capacity)
+        if (writer.length.get() != 0) ablaUnsafeCopyMemory(address, writer.address.get(), writer.length.get())
+        workerWireRelease(writer.address.get())
+        writer.address.set(address)
+        writer.capacity.set(capacity)
+    }
+    val start = writer.address.get() + writer.length.get()
+    writer.length.set(required)
+    start
+}
+
+// Appends a word of one, two, four or eight bytes. Marks invalid sizes and overflow.
+trusted fun workerWireWriteWord(writer: WorkerWireWriter, size: int, value: int): void {
+    if (size != 1 && size != 2 && size != 4 && size != 8) {
+        writer.valid.set(false)
+        return
+    }
+    val address = workerWireReserve(writer, size)
+    if (address == 0) return
+    val pointer = nativePointerFromAddress(address)
+    if (size == 1) ablaUnsafeStoreU8(pointer, value)
+    else if (size == 2) ablaUnsafeStoreU16(pointer, value)
+    else if (size == 4) ablaUnsafeStoreU32(pointer, value)
+    else ablaUnsafeStoreI64(pointer, value)
+}
+
+// Appends a one-byte boolean tag unless the writer has failed.
+fun workerWireWriteBool(writer: WorkerWireWriter, value: bool): void =
+    workerWireWriteWord(writer, 1, if (value) 1 else 0)
+
+// Appends a 32-bit float unless the writer has failed.
+fun workerWireWriteF32(writer: WorkerWireWriter, value: f32): void =
+    workerWireWriteWord(writer, 4, int(f32ToBits(value)))
+
+// Appends a 64-bit float unless the writer has failed.
+fun workerWireWriteF64(writer: WorkerWireWriter, value: f64): void =
+    workerWireWriteWord(writer, 8, f64ToBits(value))
+
+// Appends length-prefixed UTF-8 text. Marks invalid UTF-8 and overflow.
+trusted fun workerWireWriteText(writer: WorkerWireWriter, value: string): void {
+    if (!value.isValidUtf8()) {
+        writer.valid.set(false)
+        return
+    }
+    workerWireWriteWord(writer, 4, value.size)
+    val address = workerWireReserve(writer, value.size)
+    if (address != 0 && value.size != 0) {
+        ablaUnsafeCopyMemory(address, nativeStringDataAddress(value), value.size)
+    }
+}
+
+// Appends a length-prefixed array, stopping if its length or encoded data exceeds the limit.
+trusted fun <T> workerWireWriteArray(writer: WorkerWireWriter, values: array<T>,
+    var encode: FnMut(WorkerWireWriter, T) -> void): void {
+    if (values.size > workerWireArrayLimit()) {
+        writer.valid.set(false)
+        return
+    }
+    workerWireWriteWord(writer, 4, values.size)
+    var index = 0
+    while (writer.valid.get() && index < values.size) {
+        encode(writer, values[index])
+        index = index + 1
+    }
+}
+
+// Transfers the result buffer to the JS caller. Zero indicates an invalid
+// result. The upper half is the Wasm32 address and the lower half the length.
+trusted fun workerWireFinish(writer: WorkerWireWriter): int {
+    val address = writer.address.get()
+    val length = writer.length.get()
+    val valid = writer.valid.get()
+    writer.address.set(0)
+    writer.length.set(0)
+    writer.capacity.set(0)
+    writer.valid.set(false)
+    if (!valid) {
+        workerWireRelease(address)
+        return 0
+    }
+    (address << 32) | length
+}

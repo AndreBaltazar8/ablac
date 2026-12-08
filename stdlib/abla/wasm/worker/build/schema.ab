@@ -1,0 +1,208 @@
+// public: none
+import "abla/array"
+import "abla/compiler"
+import "abla/compiler/parser"
+import "abla/process"
+import "abla/text"
+import "abla/wasm/build"
+import "abla/wasm/worker/wire"
+
+// One reflected type and its minimum wire size, with child schemas in declaration order.
+compile class WorkerWireType(
+    val handle: int,
+    val name: string,
+    val kind: string,
+    val width: int,
+    val fields: array<string> = [],
+    val children: array<WorkerWireType> = [],
+    val source: string = ""
+)
+
+private compile fun workerIntegerWidth(name: string): int {
+    if (name == "i8" || name == "u8") return 1
+    if (name == "i16" || name == "u16") return 2
+    if (name == "i32" || name == "u32") return 4
+    if (name == "i64" || name == "u64") return 8
+    0
+}
+
+private compile fun workerUnsupported(path: string, name: string): WorkerWireType {
+    panic("unsupported Wasm worker type at $path: $name")
+}
+
+// Reflects a worker wire type. Reports the field path if it cannot be serialized.
+compile fun workerWireType(handle: int, path: string, ancestors: array<int> = []): WorkerWireType {
+    val name = compiler.typeName(handle)
+    if (ancestors.size >= 32 || ancestors.contains(handle) ||
+        compilerTypeIsNullable(handle)) {
+        return workerUnsupported(path, name)
+    }
+    val integer = workerIntegerWidth(name)
+    if (integer != 0) return WorkerWireType(handle, name, "word", integer)
+    if (name == "bool") return WorkerWireType(handle, name, "Bool", 1)
+    if (name == "f32") return WorkerWireType(handle, name, "F32", 4)
+    if (name == "f64") return WorkerWireType(handle, name, "F64", 8)
+    if (name == "string") return WorkerWireType(handle, name, "Text", 4)
+
+    val lineage: array<int> = []
+    lineage.appendAll(ancestors)
+    lineage.append(handle)
+    if (compilerTypeKind(handle) == "array") {
+        val element = workerWireType(compilerTypeElement(handle), path + "[]", lineage)
+        return WorkerWireType(handle, name, "array", 4, children = [element])
+    }
+    val declaration = compiler.classOf(handle)
+    if (declaration < 0 || compilerTypeArgumentCount(handle) != 0 ||
+        compilerClassFieldCount(declaration) == 0) return workerUnsupported(path, name)
+
+    val fields: array<string> = []
+    val children: array<WorkerWireType> = []
+    var width = 0
+    for (index in 0 until compilerClassFieldCount(declaration)) {
+        val field = compilerClassFieldName(declaration, index)
+        val fieldPath = "$path.$field"
+        if (compilerClassFieldIsDelegated(declaration, index)) {
+            return workerUnsupported(fieldPath, compilerClassFieldType(declaration, index))
+        }
+        val child = workerWireType(compilerClassFieldTypeHandle(declaration, index), fieldPath, lineage)
+        fields.append(field)
+        children.append(child)
+        width = width + child.width
+    }
+    val source = compiler.declarationSourcePath(declaration)
+    if (source == "" || compilerTypeIsAffine(handle)) return workerUnsupported(path, name)
+    WorkerWireType(handle, name, "record", width, fields, children, source)
+}
+
+private compile fun wireQuote(value: string): string =
+    "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+
+// Returns an ECMAScript literal describing the type for the generated loader.
+compile fun workerWireSchema(type: WorkerWireType): string {
+    if (type.kind == "array") return "[\"array\",${workerWireSchema(type.children[0])}]"
+    if (type.kind != "record") return wireQuote(type.name)
+    val fields: array<string> = []
+    for (index in 0 until type.fields.size) {
+        fields.append("[${wireQuote(type.fields[index])},${workerWireSchema(type.children[index])}]")
+    }
+    "[\"record\",${fields.join(",")}]"
+}
+
+// Returns the TypeScript spelling of the type exposed by the generated loader.
+compile fun workerWireTypeScript(type: WorkerWireType): string {
+    if (type.kind == "array") {
+        val element = type.children[0]
+        if (element.name == "i64") return "readonly bigint[] | BigInt64Array"
+        if (element.name == "u64") return "readonly bigint[] | BigUint64Array"
+        if (element.name == "f32") return "readonly number[] | Float32Array"
+        if (element.name == "f64") return "readonly number[] | Float64Array"
+        if (element.kind == "word") {
+            val prefix = if (element.name.startsWith("u")) "Uint" else "Int"
+            return "readonly number[] | $prefix${element.width * 8}Array"
+        }
+        return "ReadonlyArray<${workerWireTypeScript(element)}>"
+    }
+    if (type.kind == "record") {
+        val fields: array<string> = []
+        for (index in 0 until type.fields.size) {
+            fields.append("readonly ${wireQuote(type.fields[index])}: ${workerWireTypeScript(type.children[index])}")
+        }
+        return "{ ${fields.join("; ")} }"
+    }
+    if (type.name == "bool") return "boolean"
+    if (type.name == "string") return "string"
+    if (type.name == "i64" || type.name == "u64") return "bigint"
+    "number"
+}
+
+private compile fun workerWireRead(type: WorkerWireType, reader: SyntaxExpression): SyntaxExpression {
+    if (type.kind == "record") {
+        val fields: array<SyntaxExpression> = []
+        for (child in type.children) fields.append(workerWireRead(child, reader))
+        return syntaxCall(type.name, fields)
+    }
+    if (type.kind == "array") {
+        val element = type.children[0]
+        val decoder = syntaxLambda(["arrayReader"], [compiler.findType("WorkerWireReader")],
+            workerWireRead(element, syntaxIdentifier("arrayReader")), false)
+        return syntaxCall("workerWireReadArray", [reader, syntaxInteger(element.width), decoder])
+    }
+    if (type.kind != "word") return syntaxCall("workerWireRead${type.kind}", [reader])
+    val raw = syntaxCall("workerWireReadWord", [reader, syntaxInteger(type.width)])
+    if (type.name == "i64") return raw
+    syntaxCall(type.name, [raw])
+}
+
+private compile fun workerWireWrite(builder: GeneratedModuleBuilder, type: WorkerWireType,
+    writer: SyntaxExpression, value: SyntaxExpression): array<SyntaxExpression> {
+    if (type.kind == "record") {
+        val statements: array<SyntaxExpression> = []
+        for (index in 0 until type.fields.size) {
+            statements.appendAll(workerWireWrite(builder, type.children[index], writer,
+                syntaxMember(value, type.fields[index])))
+        }
+        return statements
+    }
+    if (type.kind == "array") {
+        val element = type.children[0]
+        val writerName = "arrayWriter"
+        val valueName = "arrayValue"
+        val arguments = [syntaxIdentifier(writerName), syntaxIdentifier(valueName)]
+        val body = workerWireWrite(builder, element, arguments[0], arguments[1])
+        var encode = body[0]
+        if (body.size > 1) {
+            val helper = compilerGeneratedFunction(builder, "writeRecord", [writerName, valueName],
+                [compiler.findType("WorkerWireWriter"), element.handle], compiler.findType("void"),
+                syntaxBlock(body))
+            encode = syntaxCall(helper, arguments)
+        }
+        val encoder = syntaxInferredLambda([writerName, valueName], encode, false)
+        return [syntaxCall("workerWireWriteArray", [writer, value, encoder])]
+    }
+    if (type.kind != "word") return [syntaxCall("workerWireWrite${type.kind}", [writer, value])]
+    val raw = if (type.name == "i64") value else syntaxCall("int", [value])
+    [syntaxCall("workerWireWriteWord", [writer, syntaxInteger(type.width), raw])]
+}
+
+private compile fun workerWireSources(type: WorkerWireType, var sources: array<string>): void {
+    if (type.source != "" && !sources.contains(type.source)) sources.append(type.source)
+    for (child in type.children) workerWireSources(child, sources)
+}
+
+// Stages the generated bridge and its Wasm artifact. Returns false if either cannot be staged.
+compile fun workerWireEmit(name: string, handler: FunctionReference, job: WorkerWireType,
+    result: WorkerWireType, output: string, fast: bool, cache: bool): bool {
+    val builder = compilerGeneratedModule("wasm.worker.wire", syntaxInteger(0))
+    val reader = syntaxIdentifier("reader")
+    val writer = syntaxIdentifier("writer")
+    val answer = syntaxIdentifier("answer")
+    val complete = [
+        syntaxLocal("answer", result.handle, syntaxCallTarget(handler.handle, [syntaxIdentifier("job")])),
+        syntaxLocal("writer", compiler.findType("WorkerWireWriter"), syntaxCall("workerWireWriter", []))
+    ]
+    complete.appendAll(workerWireWrite(builder, result, writer, answer))
+    complete.append(syntaxCall("workerWireFinish", [writer]))
+    val body = syntaxBlock([
+        syntaxLocal("reader", compiler.findType("WorkerWireReader"),
+            syntaxCall("workerWireReader", [syntaxIdentifier("bytes")])),
+        syntaxLocal("job", job.handle, workerWireRead(job, reader)),
+        syntaxIf(syntaxCall("workerWireReaderDone", [reader]), syntaxBlock(complete), syntaxInteger(0))
+    ])
+    val bridge = compilerGeneratedFunction(builder, "job", ["bytes"],
+        [compiler.findType("string")], compiler.findType("i64"), body)
+    // The full module builder includes the heap state the bridge's allocator
+    // needs. The independent declaration slice rejects runtime globals.
+    val entry = "$output/.abla-worker-bridge.ab"
+    val source = compiler.declarationSourcePath(handler.handle)
+    if (source == "") panic("a Wasm worker handler must be declared in a source file")
+    var sources = [source]
+    workerWireSources(job, sources)
+    workerWireSources(result, sources)
+    var imports = "import \"abla/compiler\"\nimport \"abla/wasm/worker/wire\"\n"
+    for (path in sources) imports = "${imports}import ${wireQuote(path)}\n"
+    val exports = "#compiler.exportFunction(compiler.findFunction(\"workerWireAllocate\"), \"abla_worker_alloc\")\n" +
+        "#compiler.exportFunction(compiler.findFunction(\"workerWireRelease\"), \"abla_worker_release\")\n" +
+        "#compiler.exportFunction(compiler.findFunction(\"$bridge\"), \"abla_worker_job\")\n"
+    return compilerWriteFile(entry, imports + compilerGeneratedModuleSource(builder) + "\n" + exports) &&
+        wasmBuildModule(name, entry, "$output/abla-worker.wasm", fast, cache)
+}

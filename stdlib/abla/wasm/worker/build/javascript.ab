@@ -1,0 +1,179 @@
+// public: none
+import "abla/wasm/worker/wire"
+
+// Returns the JavaScript codec and Wasm buffer adapter for a generated loader.
+compile fun workerWireJavaScript(): string =
+    "const wireLimit = ${workerWireLimit()};\nconst arrayLimit = ${workerWireArrayLimit()};\n" + """
+    const wireTextDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const wireTextEncoder = new TextEncoder();
+    const wireNumbers = {
+        i8: [1, "Int8", Int8Array],
+        u8: [1, "Uint8", Uint8Array],
+        i16: [2, "Int16", Int16Array],
+        u16: [2, "Uint16", Uint16Array],
+        i32: [4, "Int32", Int32Array],
+        u32: [4, "Uint32", Uint32Array],
+        i64: [8, "BigInt64", BigInt64Array],
+        u64: [8, "BigUint64", BigUint64Array],
+        f32: [4, "Float32", Float32Array],
+        f64: [8, "Float64", Float64Array],
+    };
+
+    function wireMinimum(schema) {
+        if (typeof schema === "string") {
+            if (schema === "bool") return 1;
+            if (schema === "string") return 4;
+            return wireNumbers[schema][0];
+        }
+        if (schema[0] === "array") return 4;
+        return schema.slice(1).reduce((size, [, field]) => size + wireMinimum(field), 0);
+    }
+
+    function encodeWireValue(schema, value) {
+        let view = new DataView(new ArrayBuffer(256));
+        let offset = 0;
+        function reserve(size) {
+            const start = offset;
+            offset += size;
+            if (offset > wireLimit) throw new RangeError("Abla worker message is too large");
+            if (offset > view.byteLength) {
+                let capacity = view.byteLength;
+                while (capacity < offset) capacity *= 2;
+                const buffer = new ArrayBuffer(capacity);
+                new Uint8Array(buffer).set(new Uint8Array(view.buffer));
+                view = new DataView(buffer);
+            }
+            return start;
+        }
+        function writeNumber(kind, number) {
+            const [size, method] = wireNumbers[kind];
+            const start = reserve(size);
+            view["set" + method](start, number, true);
+        }
+        function write(type, item, path) {
+            if (typeof type !== "string") {
+                if (type[0] === "array") {
+                    const element = type[1];
+                    const typed = typeof element === "string" && wireNumbers[element]?.[2];
+                    if (!Array.isArray(item) && !(typed && item instanceof typed)) {
+                        throw new TypeError(`Expected an array at ${path}`);
+                    }
+                    if (item.length > arrayLimit) throw new RangeError(`Array is too large at ${path}`);
+                    writeNumber("u32", item.length);
+                    for (let index = 0; index < item.length; index++) {
+                        write(element, item[index], `${path}[${index}]`);
+                    }
+                } else {
+                    if (item === null || typeof item !== "object" || Object.keys(item).length !== type.length - 1) {
+                        throw new TypeError(`Expected a record at ${path}`);
+                    }
+                    for (const [name, field] of type.slice(1)) {
+                        if (!Object.hasOwn(item, name)) throw new TypeError(`Missing field ${path}.${name}`);
+                        write(field, item[name], `${path}.${name}`);
+                    }
+                }
+                return;
+            }
+            if (type === "string") {
+                if (typeof item !== "string") throw new TypeError(`Expected text at ${path}`);
+                if (item.length > wireLimit - offset - 4) throw new RangeError(`Text is too large at ${path}`);
+                const bytes = wireTextEncoder.encode(item);
+                if (wireTextDecoder.decode(bytes) !== item) throw new TypeError(`Invalid Unicode at ${path}`);
+                writeNumber("u32", bytes.byteLength);
+                const start = reserve(bytes.byteLength);
+                new Uint8Array(view.buffer, start, bytes.byteLength).set(bytes);
+                return;
+            }
+            if (type === "bool") {
+                if (typeof item !== "boolean") throw new TypeError(`Expected a boolean at ${path}`);
+                writeNumber("u8", item ? 1 : 0);
+                return;
+            }
+            const bits = wireNumbers[type][0] * 8;
+            let valid;
+            if (type[0] === "f") valid = typeof item === "number";
+            else if (bits === 64) {
+                const narrow = type[0] === "i" ? BigInt.asIntN : BigInt.asUintN;
+                valid = typeof item === "bigint" && narrow(bits, item) === item;
+            } else {
+                const limit = 2 ** (type[0] === "i" ? bits - 1 : bits);
+                valid = Number.isInteger(item) && item >= (type[0] === "i" ? -limit : 0) && item < limit;
+            }
+            if (!valid) throw new TypeError(`Expected ${type} at ${path}`);
+            writeNumber(type, item);
+        }
+        write(schema, value, "job");
+        return view.buffer.slice(0, offset);
+    }
+
+    function decodeWireValue(schema, buffer) {
+        if (!(buffer instanceof ArrayBuffer) || buffer.byteLength > wireLimit) {
+            throw new TypeError("Invalid Abla worker result buffer");
+        }
+        const view = new DataView(buffer);
+        let offset = 0;
+        function consume(size) {
+            if (size > view.byteLength - offset) throw new TypeError("Truncated Abla worker result");
+            const start = offset;
+            offset += size;
+            return start;
+        }
+        function readNumber(kind) {
+            const [size, method] = wireNumbers[kind];
+            return view["get" + method](consume(size), true);
+        }
+        function read(type) {
+            if (typeof type !== "string") {
+                if (type[0] === "record") {
+                    return Object.fromEntries(type.slice(1).map(([name, field]) => [name, read(field)]));
+                }
+                const element = type[1];
+                const count = readNumber("u32");
+                if (count > arrayLimit || count > (view.byteLength - offset) / wireMinimum(element)) {
+                    throw new TypeError("Invalid Abla worker result array length");
+                }
+                const ArrayType = typeof element === "string" ? wireNumbers[element]?.[2] ?? Array : Array;
+                const values = new ArrayType(count);
+                for (let index = 0; index < count; index++) values[index] = read(element);
+                return values;
+            }
+            if (type === "string") {
+                const count = readNumber("u32");
+                return wireTextDecoder.decode(new Uint8Array(buffer, consume(count), count));
+            }
+            if (type === "bool") {
+                const value = readNumber("u8");
+                if (value > 1) throw new TypeError("Invalid Abla worker result boolean");
+                return value === 1;
+            }
+            return readNumber(type);
+        }
+        const result = read(schema);
+        if (offset !== view.byteLength) throw new TypeError("Trailing bytes in Abla worker result");
+        return result;
+    }
+
+    function dispatchWireJob(instance, entry, [payload]) {
+        if (!(payload instanceof ArrayBuffer) || payload.byteLength > wireLimit) return undefined;
+        const { memory, abla_worker_alloc: allocate, abla_worker_release: release } = instance.exports;
+        const input = allocate(BigInt(payload.byteLength));
+        if (input === 0n) return undefined;
+        let output = 0n;
+        try {
+            new Uint8Array(memory.buffer, Number(input), payload.byteLength).set(new Uint8Array(payload));
+            const packed = BigInt.asUintN(64, entry(Number(input), BigInt(payload.byteLength)));
+            if (packed === 0n) return undefined;
+            output = packed >> 32n;
+            const size = Number(packed & 0xFFFFFFFFn);
+            if (output === 0n || size > wireLimit) return undefined;
+            return new Uint8Array(memory.buffer, Number(output), size).slice().buffer;
+        } finally {
+            try {
+                if (output !== 0n) release(output);
+            } finally {
+                release(input);
+            }
+        }
+    }
+
+    """

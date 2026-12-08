@@ -386,9 +386,9 @@ are target-neutral linking mechanisms; frameworks choose the concrete symbols.
 ## WebAssembly worker modules
 
 A build recipe can select an ordinary Abla function from its application
-module and put it behind a browser worker pool. The initial worker ABI accepts
-one `int` argument and returns an `int`. The loader represents both as signed
-64-bit JavaScript `bigint` values.
+module and put it behind a browser worker pool. The handler takes one job and
+returns one result. The compiler derives the channel from those types and
+generates JavaScript and Abla codecs alongside the Wasm module.
 
 ```abla fragment
 import "abla/compiler"
@@ -406,11 +406,11 @@ fun main: int = if (built) 0 else 1
 ```
 
 The build recipe needs `compileCapabilities = ["filesystem.write"]` in its
-manifest so it can write the generated JavaScript modules. The handler in
-`application.ab` uses the independent-module builder, whose export roots
+manifest so it can write the generated bridge and JavaScript files. The
+`int` to `int` fast path uses the independent-module builder, whose roots
 currently cannot reach runtime globals.
 
-Serve the output directory so the generated loader can fetch
+Deploy the two generated JavaScript modules alongside the Wasm file so the loader can fetch
 `abla-worker.wasm` and start `abla-worker-entry.mjs` as a module worker.
 Omit `workers` to use the host's reported hardware concurrency. Each pool
 compiles the module once and starts its worker instances before returning.
@@ -430,3 +430,15 @@ try {
 Each worker has its own linear memory. Calls return promises, and workers take
 turns receiving requests. Node hosts can supply `createWorker(url)` and
 `loadModule(url)` to use `worker_threads` and compile a local Wasm file.
+
+Channels accept 8- to 64-bit integers, `f32`, `f64`, booleans, UTF-8 strings,
+arrays of supported types, and non-empty, non-generic classes whose fields are declared in their
+primary constructors. Fields must have distinguishable type names within
+the generated bridge's imports. The build rejects unsupported nested types
+with their field path. Use JavaScript `bigint` for `i64` and `u64`. Numeric
+arrays accept matching typed arrays or plain arrays, and return typed arrays.
+The generated `abla-worker.d.mts` declares each build's job and result types.
+
+Each encoded job or result can occupy up to 16 MiB. Individual arrays can
+contain up to 1,048,576 items. The worker transfers the encoded bytes and
+copies them at the Wasm memory boundary.

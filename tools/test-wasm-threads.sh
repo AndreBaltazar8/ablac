@@ -30,10 +30,25 @@ rm -f "$worker_output"/{abla-worker.wasm,abla-worker.mjs,abla-worker-entry.mjs,s
 cp "$cases/scenario.mjs" "$worker_output/"
 node tools/wasm-threads/node.mjs "$worker_output/scenario.mjs"
 
+cases=tests/cases/wasm-worker-codecs
+codec_output=build/wasm-worker-codecs
+mkdir -p "$codec_output"
+rm -f "$codec_output"/{abla-worker.wasm,abla-worker.mjs,abla-worker-entry.mjs,abla-worker.d.mts,.abla-worker-bridge.ab}
+"$compiler" build "$cases/build.ab" -o "$codec_output/build-driver"
+"$codec_output/build-driver"
+if "$compiler" build "$cases/unsupported.ab" -o "$codec_output/unsupported-driver" > "$codec_output/unsupported.log" 2>&1; then
+    echo 'wasm worker codecs: an unsupported nested type was accepted' >&2
+    exit 1
+fi
+grep -Fq 'unsupported Wasm worker type at job.nested.values[]: any' "$codec_output/unsupported.log"
+cp "$cases/scenario.mjs" "$codec_output/"
+node tools/wasm-threads/node.mjs "$codec_output/scenario.mjs"
+
 for name in google-chrome google-chrome-stable chromium chromium-browser; do
     if chrome=$(command -v "$name"); then
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" scenario.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario.mjs --no-isolation
+        node tools/wasm-threads/browser.mjs "$chrome" "$codec_output" scenario.mjs --no-isolation
         exit
     fi
 done
