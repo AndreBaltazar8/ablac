@@ -5,7 +5,7 @@
 # while there is a fix; --only takes the codes named. Both programs build and exit 42. The checks are tested with planted
 # fixes: ABLA_FIX_CONTROL=parse (a new text that does not parse to the same program) and =type (a conversion replaced by a string),
 # and =retype (a fix that changes a type with no error, tests/cases/fix/retype.ab), each fix left with its reason and the
-# file unchanged.
+# file unchanged. W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab.
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -62,7 +62,12 @@ grep -q '^skipped W_COMPOUND_ASSIGNMENT .*the type of `half` on line 8 changes f
     fail "control retype: the planted fix was not left for its type" retype.log
 grep -q 'val half = f32(1.5)' retype.ab || fail "control retype: the planted fix was written" retype.log
 
-for program in "$cases/existing.ab" main.ab; do
+# W_SIZE_COMPARISON: a size compared with zero, of an array, a string or a map by name or field chain (size.ab), and nothing else.
+cp "$cases/size.ab" size.ab
+"$compiler" fix size.ab --only W_SIZE_COMPARISON --write > size.log 2>&1 || fail "W_SIZE_COMPARISON failed" size.log
+cmp -s size.ab "$cases/size.expected.ab" || { diff size.ab "$cases/size.expected.ab" || true; fail "W_SIZE_COMPARISON did not give size.expected.ab" size.log; }
+
+for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
     set +e
     ./program

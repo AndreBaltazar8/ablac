@@ -326,16 +326,58 @@ private fun idiomRedundantReturn(source: string, declaration: BootstrapDeclarati
         fixes = [BootstrapFrontendFix(title, "rewrite", previous.end, last.end, "")], severity = "warning"))
 }
 
+/** The type the analysis gave the value `receiver` names: a name, or a field read (`a.b.c`, by its last name), else "". */
+private fun idiomPlainReceiverType(receiver: BootstrapExpression, occurrences: BootstrapAnalysisOccurrenceSet): string {
+    if (receiver.kind == "identifier") return idiomTypeAt(occurrences, receiver)
+    if (receiver.kind != "member" || receiver.children.size != 1 || receiver.text == "") return ""
+    // (Only a chain of names: a call or an index in it would run as many times as it is written, which the rewrite keeps, but its
+    // type is not one an occurrence gives.)
+    if (idiomPlainReceiverType(receiver.children[0], occurrences) == "") return ""
+    val name = BootstrapExpression("identifier", receiver.text, receiver.end - receiver.text.size, receiver.end, [])
+    idiomTypeAt(occurrences, name)
+}
+
+/** `x.size == 0` (also `0 == x.size`), `x.size != 0`, `x.size > 0` and `0 < x.size` on an array, a string or a map named by a
+ *  name or a chain of field names: `x.isEmpty()` or `x.isNotEmpty()`, the same test (the built-in members, 0.2.82). */
+private fun idiomSizeComparisons(source: string, expression: BootstrapExpression, occurrences: BootstrapAnalysisOccurrenceSet,
+    var diagnostics: array<BootstrapFrontendDiagnostic>, path: string): void {
+    for (child in expression.children) idiomSizeComparisons(source, child, occurrences, diagnostics, path)
+    val kind = expression.kind
+    if ((kind != "==" && kind != "!=" && kind != ">" && kind != "<") || expression.children.size != 2) return
+    val sizeFirst = expression.children[0].kind == "member" && expression.children[0].text == "size"
+    val size = if (sizeFirst) expression.children[0] else expression.children[1]
+    val zero = if (sizeFirst) expression.children[1] else expression.children[0]
+    if (size.kind != "member" || size.text != "size" || size.children.size != 1 || zero.kind != "integer" || zero.text != "0") return
+    // `x.size > 0` and `0 < x.size` test the same; `x.size < 0` and `0 > x.size` are never true and are left alone.
+    if ((kind == ">" && !sizeFirst) || (kind == "<" && sizeFirst)) return
+    val receiver = size.children[0]
+    val type = idiomPlainReceiverType(receiver, occurrences)
+    if (!(type.startsWith("array:") || type == "string" || type.startsWith("map:"))) return
+    val begin = expression.begin
+    val end = expression.end
+    if (begin < 0 || end > source.size || receiver.begin < begin || receiver.end > end) return
+    val written = source.slice(begin, end)
+    if (idiomHasComment(written) || !written.contains("size")) return
+    val empty = kind == "=="
+    val method = if (empty) "isEmpty" else "isNotEmpty"
+    val title = "Use $method()"
+    diagnostics.append(BootstrapFrontendDiagnostic("W_SIZE_COMPARISON", title, path, begin, end,
+        fixes = [BootstrapFrontendFix(title, "rewrite", begin, end, "${source.slice(receiver.begin, receiver.end)}.$method()")],
+        severity = "warning"))
+}
+
 private fun idiomDeclaration(source: string, declaration: BootstrapDeclaration,
     occurrences: BootstrapAnalysisOccurrenceSet, nullable: bool, mapped: bool,
-    var diagnostics: array<BootstrapFrontendDiagnostic>, path: string, updates: bool, var locals: Map<string, bool>): void {
+    var diagnostics: array<BootstrapFrontendDiagnostic>, path: string, updates: bool, var locals: Map<string, bool>,
+    sizes: bool = false): void {
     // A resolved occurrence in an instantiated generic body does not prove
     // that the edit is valid for every substitution.
     if (declaration.typeParameters.size != 0 || declaration.sourceIdentity != path) return
     idiomAppend(source, declaration.expression, occurrences, nullable, mapped, diagnostics, path, updates, locals)
     if (updates) idiomIndexLoops(source, declaration.expression, declaration, occurrences, diagnostics, path)
     if (source.contains("return")) idiomRedundantReturn(source, declaration, path, diagnostics)
-    for (method in declaration.methods) idiomDeclaration(source, method, occurrences, nullable, mapped, diagnostics, path, updates, locals)
+    if (sizes) idiomSizeComparisons(source, declaration.expression, occurrences, diagnostics, path)
+    for (method in declaration.methods) idiomDeclaration(source, method, occurrences, nullable, mapped, diagnostics, path, updates, locals, sizes)
 }
 
 
@@ -573,10 +615,21 @@ fun bootstrapAnalysisMappedProvider(declarations: array<BootstrapDeclaration>, p
     found
 }
 
+/** Whether `isEmpty` and `isNotEmpty` are the built-in members only: no declaration outside the standard library under `stdlib` is an
+ *  extension of that name, which a call could select instead (W_SIZE_COMPARISON is left alone then). */
+fun bootstrapAnalysisSizeHints(declarations: array<BootstrapDeclaration>, stdlib: string): bool {
+    for (declaration in declarations) {
+        if (declaration.extensionOwner == "" || declaration.sourceIdentity.startsWith(stdlib)) continue
+        if (bootstrapCanonicalDeclarationHasSourceName(declaration.name, "isEmpty") ||
+            bootstrapCanonicalDeclarationHasSourceName(declaration.name, "isNotEmpty")) return false
+    }
+    true
+}
+
 /** Append edits for recognized idioms in a checked, written module. */
 fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapParseResult,
     occurrences: BootstrapAnalysisOccurrenceSet, mappedProvider: bool,
-    var diagnostics: array<BootstrapFrontendDiagnostic>, declarations: array<BootstrapDeclaration> = []): void {
+    var diagnostics: array<BootstrapFrontendDiagnostic>, declarations: array<BootstrapDeclaration> = [], sizeHints: bool = false): void {
     if (parsed.errors != 0 || parsed.extensionErrors != 0) return
     val nullable = source.contains("==") && source.contains("null")
     var mapped = false
@@ -587,11 +640,13 @@ fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapP
     }
     // Boolean and arithmetic updates: `x = x && e`, `x = x + e`, ...
     val updates = source.contains("=")
-    if (!nullable && !mapped && !updates) return
+    // A size compared with zero: `x.size == 0` and its kin.
+    val sizes = sizeHints && source.contains(".size")
+    if (!nullable && !mapped && !updates && !sizes) return
     for (diagnostic in diagnostics) if (diagnostic.severity == "error") return
     val locals: Map<string, bool> = Map()
     for (declaration in parsed.declarations) {
-        idiomDeclaration(source, declaration, occurrences, nullable, mapped, diagnostics, path, updates, locals)
+        idiomDeclaration(source, declaration, occurrences, nullable, mapped, diagnostics, path, updates, locals, sizes)
     }
     if (declarations.size > 0) idiomPositionalCalls(source, path, parsed, occurrences, declarations, diagnostics)
     if (declarations.size > 0) idiomCopyHints(source, path, parsed, occurrences, declarations, diagnostics)
