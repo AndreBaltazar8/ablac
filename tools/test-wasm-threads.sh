@@ -78,8 +78,21 @@ for invalid in 65537 4295032832; do
     grep -q 'E_WASM_SHARED_MEMORY_MAX' "$custom/invalid.log"
 done
 
+# Until the worker bootstrap exports them, reserve and expose stack slots for
+# this fixture only. Each Wasm instance has its own mutable stack pointer.
+heap_linker="$PWD/$output_directory/heap-linker"
+mkdir -p "$heap_linker"
+wasm_linker=$(command -v wasm-ld)
+printf '#!/usr/bin/env bash\nexec %q "$@" --export=__stack_pointer --export=__stack_low --export=__stack_high --export=__heap_base\n' \
+    "$wasm_linker" > "$heap_linker/wasm-ld"
+chmod +x "$heap_linker/wasm-ld"
+ABLA_LINK_INPROCESS=0 ABLA_WASM_STACK_BYTES=4194304 PATH="$heap_linker:$PATH" \
+    "$compiler" build "$cases/heap.ab" --target wasm32-wasi-threads --stdlib-internals \
+    --fast --no-debug -o "$output_directory/heap.wasm"
+
 node tools/wasm-threads/node.mjs "$output_directory/shared.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/atomics.mjs"
+node tools/wasm-threads/node.mjs "$output_directory/heap.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/futex.mjs"
 cases=tests/cases/wasm-worker-lifecycle
 rm -f "$worker_output/lifecycle.wasm"
@@ -108,6 +121,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" shared.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" atomics.mjs
+        node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" heap.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" futex.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario-lifecycle.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$codec_output" scenario.mjs --no-isolation

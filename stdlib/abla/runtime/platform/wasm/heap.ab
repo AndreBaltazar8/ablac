@@ -1,0 +1,291 @@
+// public: none
+import "abla/runtime/scalar"
+import "../wasm.ab"
+import "./atomic.ab"
+import "./futex.ab"
+import "abla/unsafe/memory/raw"
+
+// The build installs these entry points only for wasm32-wasi-threads.
+// The lock protects allocator metadata and the transition to shared mode.
+// Registry operations may take this lock. The heap never takes the registry gate.
+trusted fun __ablaRuntimeWasmHeapLockAddress(): int = nativeStaticAllocate(16)
+
+@inline
+trusted fun __ablaRuntimeWasmHeapLock(): void =
+    __ablaRuntimeWasmFutexLock(__ablaRuntimeWasmHeapLockAddress())
+
+@inline
+trusted fun __ablaRuntimeWasmHeapUnlock(): void =
+    __ablaRuntimeWasmFutexUnlock(__ablaRuntimeWasmHeapLockAddress())
+
+@inline
+trusted fun __ablaRuntimeWasmHeapShared(): bool =
+    ablaRuntimeAtomicLoadI32(__ablaRuntimeWasmHeapLockAddress() + 4) != i32(0)
+
+// The creator calls this before publishing a job. A6 has neither a per-thread
+// region head nor a way to scan peer roots. An open region cannot cross the
+// transition, and both kinds of sweep stay disabled until A8.
+trusted fun __ablaRuntimeWasmHeapReplace_PlatformThreadsEnable(): void {
+    __ablaRuntimeWasmHeapLock()
+    if (ablaRuntimeLoadI32(__ablaRuntimeWasmHeapLockAddress() + 8) != 0) {
+        __ablaRuntimeWasmHeapUnlock()
+        ablaRuntimeTrap()
+    }
+    ablaRuntimeAtomicStoreI32(__ablaRuntimeWasmHeapLockAddress() + 4, i32(1))
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapReplace_PlatformThreadsEnabled(): bool =
+    __ablaRuntimeWasmHeapShared()
+
+// Root frames are needed until sharing starts. After that there is no sweep
+// and the old shared head must no longer link frames from worker stacks.
+trusted fun __ablaRuntimeWasmHeapWrap_RootsPush(frame: int, roots: int, count: int): int =
+    if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeRootsPushWithHeapLockHeld(frame, roots,
+        count)
+
+trusted fun __ablaRuntimeWasmHeapWrap_RootsPop(frame: int): int =
+    if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeRootsPopWithHeapLockHeld(frame)
+
+// A panic may call into the host. Do not format into unused heap capacity,
+// since another worker can claim that memory now.
+@noinline
+trusted fun __ablaRuntimeWasmHeapReplace_WasmPanicWrite(data: int, length: int): void {
+    __ablaHostWrite(i32(2), i32(__ablaRuntimeStringData("panic: ")), i32(7))
+    __ablaHostWrite(i32(2), i32(data), i32(length))
+    __ablaHostWrite(i32(2), i32(__ablaRuntimeStringData("\n")), i32(1))
+}
+
+private trusted fun __ablaRuntimeWasmHeapCheckLimit(requested: int): void {
+    val size = if (requested <= 0) 1 else requested
+    if (size > __ablaRuntimeWasmLimit - __ablaRuntimeWasmLiveBytes) {
+        __ablaRuntimeWasmHeapUnlock()
+        __ablaRuntimePlatformPanic(__ablaRuntimeStringData("memory limit exceeded"), 21)
+        ablaRuntimeTrap()
+    }
+}
+
+// Until the per-worker region state and checkpoint ownership are integrated,
+// these operations require a guest whose heap has never been shared.
+private trusted fun __ablaRuntimeWasmHeapRequireExclusive(): void {
+    if (__ablaRuntimeWasmHeapShared()) {
+        __ablaRuntimeWasmHeapUnlock()
+        ablaRuntimeTrap()
+    }
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_WasmMalloc(requested: int): int {
+    __ablaRuntimeWasmHeapLock()
+    val result = __ablaRuntimeWasmMallocWithHeapLockHeld(requested)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_WasmMallocFree(address: int): void {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmMallocFreeWithHeapLockHeld(address)
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformRawAllocate(size: int): int {
+    __ablaRuntimeWasmHeapLock()
+    val result = __ablaRuntimePlatformRawAllocateWithHeapLockHeld(size)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformRawFree(address: int): void {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimePlatformRawFreeWithHeapLockHeld(address)
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformFree(address: int): void {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimePlatformFreeWithHeapLockHeld(address)
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetLayout(address: int, layout: int): void {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimePlatformMemorySetLayoutWithHeapLockHeld(address, layout)
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryLiveBytes(): int {
+    __ablaRuntimeWasmHeapLock()
+    val result = __ablaRuntimePlatformMemoryLiveBytesWithHeapLockHeld()
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryHeapStat(which: int): int {
+    __ablaRuntimeWasmHeapLock()
+    val result = __ablaRuntimePlatformMemoryHeapStatWithHeapLockHeld(which)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+// A mutator can still be initializing or changing an object's payload while
+// the heap lock is held elsewhere. Count only stable headers in shared mode.
+private trusted fun __ablaRuntimeWasmHeapShallowCensus(): void {
+    if (__ablaRuntimeWasmCensus == 0) {
+        __ablaRuntimeWasmCensus =
+            __ablaRuntimeWasmBump((__ablaRuntimeMemoryCensusWords() * 8 + 15) & -16)
+    }
+    __ablaRuntimeMemoryCensusClear(__ablaRuntimeWasmCensus)
+    var header = __ablaRuntimeWasmAllocationHead
+    while (header != 0) {
+        val layout = ablaRuntimeLoadI64(header + 24)
+        if (layout >= 0 && layout < 16) {
+            val size = ablaRuntimeLoadI64(header + 16)
+            val block = 16 + __ablaRuntimeWasmBlockBytes(ablaRuntimeLoadI64(header - 16))
+            __ablaRuntimeMemoryCensusIncrement(__ablaRuntimeWasmCensus + layout * 8, 1)
+            __ablaRuntimeMemoryCensusIncrement(__ablaRuntimeWasmCensus + (16 + layout) * 8, size)
+            __ablaRuntimeMemoryCensusAddOverhead(__ablaRuntimeWasmCensus, block - size)
+        }
+        header = ablaRuntimeLoadI64(header + 8)
+    }
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCensusTake(): void {
+    __ablaRuntimeWasmHeapLock()
+    if (__ablaRuntimeWasmHeapShared()) __ablaRuntimeWasmHeapShallowCensus()
+    else __ablaRuntimePlatformMemoryCensusTakeWithHeapLockHeld()
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCensusWord(index: int): int {
+    __ablaRuntimeWasmHeapLock()
+    val result = __ablaRuntimePlatformMemoryCensusWordWithHeapLockHeld(index)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryLimit(): int {
+    __ablaRuntimeWasmHeapLock()
+    val result = __ablaRuntimePlatformMemoryLimitWithHeapLockHeld()
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetLimit(limit: int): void {
+    __ablaRuntimeWasmHeapLock()
+    if (limit < __ablaRuntimeWasmLiveBytes || limit > __ablaRuntimeWasmMemoryMaximum) {
+        __ablaRuntimeWasmHeapUnlock()
+        ablaRuntimeTrap()
+    }
+    __ablaRuntimePlatformMemorySetLimitWithHeapLockHeld(limit)
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetCollectionGrowth(bytes: int): void {
+    if (bytes <= 0) ablaRuntimeTrap()
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimePlatformMemorySetCollectionGrowthWithHeapLockHeld(bytes)
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetManualCollection(): void {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimePlatformMemorySetManualCollectionWithHeapLockHeld()
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCheckpoint(): int {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmHeapRequireExclusive()
+    val result = __ablaRuntimePlatformMemoryCheckpointWithHeapLockHeld()
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryReset(checkpoint: int): void {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmHeapRequireExclusive()
+    __ablaRuntimePlatformMemoryResetWithHeapLockHeld(checkpoint)
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformRegionBegin(): int {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmHeapRequireExclusive()
+    val result = __ablaRuntimePlatformRegionBeginWithHeapLockHeld()
+    val depth = __ablaRuntimeWasmHeapLockAddress() + 8
+    ablaRuntimeStoreI32(depth, ablaRuntimeLoadI32(depth) + 1)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformRegionSuspend(): int =
+    if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimePlatformRegionSuspendWithHeapLockHeld()
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformRegionEnd(regionAddress: int): void {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmHeapRequireExclusive()
+    __ablaRuntimePlatformRegionEndWithHeapLockHeld(regionAddress)
+    val depth = __ablaRuntimeWasmHeapLockAddress() + 8
+    ablaRuntimeStoreI32(depth, ablaRuntimeLoadI32(depth) - 1)
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformPromoteAllocation(address: int): int {
+    __ablaRuntimeWasmHeapLock()
+    if (__ablaRuntimeWasmRegion != 0) __ablaRuntimeWasmHeapCheckLimit(ablaRuntimeLoadI64(address -
+        16))
+    val result = __ablaRuntimePlatformPromoteAllocationWithHeapLockHeld(address)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateOwned(requested: int, layout: int,
+    owner: int): int {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmHeapCheckLimit(requested)
+    val result = __ablaRuntimePlatformAllocateOwnedWithHeapLockHeld(requested, layout, owner)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateLayout(requested: int, layout: int): int {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmHeapCheckLimit(requested)
+    val result = __ablaRuntimePlatformAllocateLayoutWithHeapLockHeld(requested, layout)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocate(requested: int): int {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmHeapCheckLimit(requested)
+    val result = __ablaRuntimePlatformAllocateWithHeapLockHeld(requested)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCollect(): int {
+    if (__ablaRuntimeWasmHeapShared()) return 0
+    __ablaRuntimeWasmHeapLock()
+    val result =
+        if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimePlatformMemoryCollectWithHeapLockHeld()
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_MemoryPressure(): int {
+    if (__ablaRuntimeWasmHeapShared()) return 0
+    __ablaRuntimeWasmHeapLock()
+    val result =
+        if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeMemoryPressureWithHeapLockHeld()
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+trusted fun __ablaRuntimeWasmHeapWrap_MemoryPressureLoop(): int {
+    if (__ablaRuntimeWasmHeapShared()) return 0
+    __ablaRuntimeWasmHeapLock()
+    val result =
+        if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeMemoryPressureLoopWithHeapLockHeld()
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}

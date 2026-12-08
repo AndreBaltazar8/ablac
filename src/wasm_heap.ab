@@ -1,0 +1,71 @@
+import "abla/text"
+import "staged_parser.ab"
+import "parser.ab"
+
+// The threaded runtime supplies wrappers for the allocator entry points. Give
+// their original bodies private-to-the-runtime names and keep the original
+// Wasm allocator's calls between those bodies under the one outer lock.
+private val WASM_HEAP_WRAP = "__ablaRuntimeWasmHeapWrap_"
+private val WASM_HEAP_REPLACE = "__ablaRuntimeWasmHeapReplace_"
+
+private fun bootstrapWasmHeapHeldCalls(
+    expression: BootstrapExpression, wrapped: Map<string, string>
+): BootstrapExpression {
+    val name = if (expression.kind == "call") (wrapped.get(expression.text) ??
+        expression.text) else expression.text
+    if (expression.children.size == 0 && name == expression.text) return expression
+    val children: array<BootstrapExpression> = []
+    for (child in expression.children) children.append(bootstrapWasmHeapHeldCalls(child, wrapped))
+    BootstrapExpression(expression.kind, name, expression.begin, expression.end, children)
+}
+
+fun bootstrapWasmHeapParse(parsed: BootstrapParseResult): BootstrapParseResult {
+    val wrapped: Map<string, string> = Map()
+    for (declaration in parsed.declarations) {
+        if (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm/heap.ab") &&
+            declaration.name.startsWith(WASM_HEAP_WRAP)) {
+            val name = ("__ablaRuntime" + declaration.name.slice(WASM_HEAP_WRAP.size,
+                declaration.name.size))
+            wrapped.set(name, "${name}WithHeapLockHeld")
+        }
+    }
+    val replaced: Map<string, bool> = Map()
+    for (declaration in parsed.declarations) {
+        if (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm/heap.ab") &&
+            declaration.name.startsWith(WASM_HEAP_REPLACE)) {
+            replaced.set(("__ablaRuntime" + declaration.name.slice(WASM_HEAP_REPLACE.size,
+                declaration.name.size)), true)
+        }
+    }
+    val declarations: array<BootstrapDeclaration> = []
+    for (declaration in parsed.declarations) {
+        if (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm.ab") &&
+            declaration.kind == "fun") {
+            if (replaced.has(declaration.name)) continue
+            val renamed = wrapped.get(declaration.name) ?? declaration.name
+            val body = bootstrapWasmHeapHeldCalls(declaration.expression, wrapped)
+            val withBody = bootstrapDeclarationWithExpression(declaration, body)
+            declarations.append(if (renamed ==
+                declaration.name) withBody else bootstrapDeclarationWithName(withBody, renamed))
+        } else if (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm/heap.ab") &&
+            declaration.name.startsWith(WASM_HEAP_WRAP)) {
+            declarations.append(bootstrapDeclarationWithName(
+                declaration, ("__ablaRuntime" + declaration.name.slice(WASM_HEAP_WRAP.size,
+                    declaration.name.size))
+            ))
+        } else if (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm/heap.ab") &&
+            declaration.name.startsWith(WASM_HEAP_REPLACE)) {
+            declarations.append(bootstrapDeclarationWithName(
+                declaration, ("__ablaRuntime" + declaration.name.slice(WASM_HEAP_REPLACE.size,
+                    declaration.name.size))
+            ))
+        } else declarations.append(declaration)
+    }
+    BootstrapParseResult(
+        declarations, parsed.actions, parsed.errors, parsed.extensionErrors,
+        parsed.compileInputPaths, parsed.compileInputContents, parsed.diagnostics,
+        parsed.declarationEdits, parsed.stackDepthStoppedSources, parsed.subparserSpans,
+        parsed.subparserUses,
+        parsed.actionSources
+    )
+}
