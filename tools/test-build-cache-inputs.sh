@@ -152,6 +152,15 @@ test_case() {
         emit-object) after_flags+=(--emit object) ;;
         emit-library) after_flags+=(--emit static-library) ;;
         named-target) after_flags+=(--target wasm32-wasi) ;;
+        wasm-shared-memory|wasm-shared-memory-max)
+            case_cwd=$directory; input=main.ab
+            printf 'fun main: int = 0\n' > "$directory/$input"
+            before_flags+=(--target wasm32-wasi)
+            after_flags+=(--target wasm32-wasi-threads)
+            if [[ $name == wasm-shared-memory-max ]]; then
+                before_flags=("${after_flags[@]}")
+                printf 'wasmSharedMemoryMaxBytes = 33554432\n' > "$directory/abla.toml"
+            fi ;;
         raw-target) input="$out/freestanding.ab"
             before_flags+=(--target-triple x86_64-unknown-linux-gnu --object-format elf)
             after_flags+=(--target-triple aarch64-unknown-linux-gnu --object-format elf) ;;
@@ -269,6 +278,12 @@ SH
         printf 'cache inputs: %s failed to prime\n' "$name" >&2
         return 1
     fi
+    case "$name" in
+        wasm-shared-memory|wasm-shared-memory-max) cp "$output" "$directory/prime.bin" ;;
+    esac
+    if [[ $name == wasm-shared-memory-max ]]; then
+        printf 'wasmSharedMemoryMaxBytes = 67108864\n' > "$directory/abla.toml"
+    fi
     run_build warm "${after_env[@]}" "$compiler" build "$input" "${after_flags[@]}" \
         --cache-dir "$directory/warm-cache" -o "$output"
     case "$name" in
@@ -319,6 +334,16 @@ SH
         fi
         cmp "$directory/warm.bin" "$output"
         if [[ -n $sidecar ]]; then cmp "$directory/warm$sidecar" "$output$sidecar"; fi
+        case "$name" in
+            wasm-shared-memory|wasm-shared-memory-max)
+                local cache_entries
+                cache_entries=$(find "$directory/warm-cache" -maxdepth 1 -type f -name 'native-*.source' | wc -l)
+                [[ $cache_entries -eq 2 ]] || { echo "cache inputs: $name needs two cache entries" >&2; return 1; }
+                if cmp -s "$directory/prime.bin" "$output"; then
+                    echo "cache inputs: $name did not change the Wasm module" >&2
+                    return 1
+                fi ;;
+        esac
     fi
     # The two outputs, line by line when they differ: cmp alone named only the first differing line.
     local stream
