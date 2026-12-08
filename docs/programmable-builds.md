@@ -444,7 +444,7 @@ Node hosts can supply `createWorker(url)` and `loadModule(url)` to use
 Node's `exit` event as an event with a numeric `code`, including zero.
 
 Channels accept 8- to 64-bit integers, `f32`, `f64`, booleans, UTF-8 strings,
-arrays of supported types, and non-empty, non-generic classes whose fields are declared in their
+`ByteBuffer` from `abla/bytes`, arrays of supported types, and non-empty, non-generic classes whose fields are declared in their
 primary constructors. Fields must have distinguishable type names within
 the generated bridge's imports. The build rejects unsupported nested types
 with their field path. Use JavaScript `bigint` for `i64` and `u64`. Numeric
@@ -456,7 +456,10 @@ contain up to 1,048,576 items. The worker transfers the encoded bytes and
 copies them at the Wasm memory boundary. Matching typed array inputs use bulk
 copies on little-endian hosts. On those hosts, numeric result arrays are views
 over one transferred result buffer, which they may share with other arrays in
-the same result.
+the same result. A `ByteBuffer` sends its initialized bytes as a snapshot,
+including arbitrary binary data. Pass a `Uint8Array` for a byte buffer in a
+JavaScript job. The loader leaves the job array attached and returns byte
+buffers as `Uint8Array` views of the transferred result packet.
 
 The meshing smoke test compares worker results with a native serial checksum
 in Node and Chrome. Run `make test-wasm-worker-mesh` for the smoke test, or

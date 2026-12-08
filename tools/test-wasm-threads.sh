@@ -101,6 +101,21 @@ rm -f "$worker_output/lifecycle.wasm"
 cp "$cases/"*.mjs "$worker_output/"
 node tools/wasm-threads/node.mjs "$worker_output/scenario-lifecycle.mjs"
 
+cases=tests/cases/wasm-worker-bytes
+byte_output=build/wasm-worker-bytes
+mkdir -p "$byte_output"
+rm -f "$byte_output"/{abla-worker.wasm,abla-worker.mjs,abla-worker-entry.mjs,abla-worker.d.mts,.abla-worker-bridge.ab}
+"$compiler" build "$cases/build.ab" -o "$byte_output/build-driver"
+"$byte_output/build-driver"
+grep -Fq 'readonly "vertices": Uint8Array' "$byte_output/abla-worker.d.mts"
+if "$compiler" build "$cases/homonym.ab" -o "$byte_output/homonym-driver" > "$byte_output/homonym.log" 2>&1; then
+    echo 'wasm worker bytes: a user class named ByteBuffer was accepted as the stdlib byte type' >&2
+    exit 1
+fi
+grep -Fq 'unsupported Wasm worker type at job.handle: any' "$byte_output/homonym.log"
+cp "$cases/scenario.mjs" "$byte_output/"
+node tools/wasm-threads/node.mjs "$byte_output/scenario.mjs"
+
 cases=tests/cases/wasm-worker-codecs
 codec_output=build/wasm-worker-codecs
 mkdir -p "$codec_output"
@@ -133,6 +148,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" heap.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" futex.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario-lifecycle.mjs --no-isolation
+        node tools/wasm-threads/browser.mjs "$chrome" "$byte_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$codec_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario.mjs --page-host --no-isolation

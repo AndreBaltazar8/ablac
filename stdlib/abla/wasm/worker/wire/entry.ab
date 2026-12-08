@@ -1,5 +1,6 @@
 // public: none
 // Runtime helpers for the compiler-generated Wasm worker bridge.
+import "abla/bytes"
 import "abla/compiler"
 import "abla/float"
 import "abla/runtime/worker-wire"
@@ -100,6 +101,19 @@ fun workerWireReadText(reader: WorkerWireReader): string {
     val text = reader.data.slice(source, source + length)
     if (!text.isValidUtf8()) reader.valid.set(false)
     text
+}
+
+// Copies length-prefixed binary bytes into a buffer owned by the guest.
+trusted fun workerWireReadBytes(reader: WorkerWireReader): ByteBuffer {
+    val length = workerWireReadWord(reader, 4)
+    val source = workerWireConsume(reader, length)
+    val result = byteBuffer()
+    if (source < 0 || length == 0) return result
+
+    val allocation = nativeByteBuffer(length + 1)
+    ablaUnsafeCopyMemory(nativePointerAddress(allocation.address), nativeStringDataAddress(reader.data) + source, length)
+    result.appendChunk(allocation.adoptString(length))
+    result
 }
 
 private fun <T> workerWireReadElements(reader: WorkerWireReader, length: int,
@@ -230,6 +244,32 @@ trusted fun workerWireWriteText(writer: WorkerWireWriter, value: string): void {
     if (address != 0 && value.size != 0) {
         ablaUnsafeCopyMemory(address, nativeStringDataAddress(value), value.size)
     }
+}
+
+// Appends a length-prefixed snapshot of a byte buffer without flattening its chunks.
+trusted fun workerWireWriteBytes(writer: WorkerWireWriter, value: ByteBuffer): void {
+    val length = value.size()
+    if (length < 0 || length > workerWireLimit()) {
+        writer.valid.set(false)
+        return
+    }
+    workerWireWriteWord(writer, 4, length)
+    val address = workerWireReserve(writer, length)
+    if (address == 0) return
+
+    var written = 0
+    for (index in 0 until value.pieceCount()) {
+        val piece = value.piece(index)
+        if (piece.size > length - written) {
+            writer.valid.set(false)
+            return
+        }
+        if (piece.size != 0) {
+            ablaUnsafeCopyMemory(address + written, nativeStringDataAddress(piece), piece.size)
+            written = written + piece.size
+        }
+    }
+    if (written != length) writer.valid.set(false)
 }
 
 private fun <T> workerWireWriteElements(writer: WorkerWireWriter, values: array<T>,
