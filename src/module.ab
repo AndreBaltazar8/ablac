@@ -4,6 +4,7 @@ import "json_construction.ab"
 import "staged_parser.ab"
 import "named_arguments.ab"
 import "package.ab"
+import "package_hooks.ab"
 import "module_paths.ab"
 import "abla/sys/linux/fs"
 import "manifest_grammar.ab"
@@ -119,7 +120,7 @@ fun bootstrapResolveImport(importer: string, requested: string): string {
             Path(bootstrapStandardLibraryRoot()).child(requested).text
             else Path(bootstrapStandardLibraryRoot()).child(requested).child("entry.ab").text
     }
-    val package = bootstrapResolvePackageImport(importer, requested)
+    val package = bootstrapPackageImportHook(importer, requested)
     if (package != "") result = package
     val normalized = bootstrapCanonicalEscapingPath(bootstrapNormalizeModulePath(result))
     // A module of a dependency imports other packages by name, the standard library, and files of its own copy: an
@@ -127,9 +128,9 @@ fun bootstrapResolveImport(importer: string, requested: string): string {
     // what the module asked for, before the root manifest's remaps (only the root may redirect an import).
     val stdlib = requested.size >= 5 && requested.slice(0, 5) == "abla/"
     if (package == "" && !stdlib) {
-        val copy = bootstrapPackageCopyRootOf(importer)
-        if (copy != "" && bootstrapPackageImportLeavesCopy(copy, normalized)) return "$normalized (an import out of its package)"
-        if (copy != "" && bootstrapPackageImportThroughEscapingLink(normalized)) return "$normalized (a symbolic link out of its package)"
+        val copy = bootstrapPackageCopyRootHook(importer)
+        if (copy != "" && bootstrapPackageLeavesCopyHook(copy, normalized)) return "$normalized (an import out of its package)"
+        if (copy != "" && bootstrapPackageEscapingLinkHook(normalized)) return "$normalized (a symbolic link out of its package)"
     }
     val resolved = bootstrapImportRemapApply(importer, normalized)
     // A standard-library file that isn't a module's entry is the library's own implementation (`// public: none` files hold
@@ -141,7 +142,7 @@ fun bootstrapResolveImport(importer: string, requested: string): string {
     }
     // A module of a dependency reached through a symbolic link that leaves the dependency is not read: the name stays a
     // file that doesn't exist, and says why.
-    if (bootstrapPackageImportThroughEscapingLink(resolved)) "$resolved (a symbolic link out of its package)" else resolved
+    if (bootstrapPackageEscapingLinkHook(resolved)) "$resolved (a symbolic link out of its package)" else resolved
 }
 
 class BootstrapImportEdge(
@@ -1043,7 +1044,7 @@ fun bootstrapCompileInputContents(identity: string): string {
     } else if (identity.startsWith(BOOTSTRAP_DEPENDENCY_FILE_INPUT)) {
         // "<prefix><root>\t<site package>\t<dependency>\t<path>" (eval.ab, compilerReadDependencyFile)
         val fields = identity.slice(BOOTSTRAP_DEPENDENCY_FILE_INPUT.size, identity.size).split("\t")
-        if (fields.size == 5) contents = bootstrapPackageDependencyFileObservation(fields[0], fields[1], fields[2], fields[3], fields[4])
+        if (fields.size == 5) contents = bootstrapPackageObservationHook(fields[0], fields[1], fields[2], fields[3], fields[4])
     } else if (ctNativeHostInputPrefix(identity) != "") {
         contents = ctNativeHostInputContents(identity)
     } else contents = Path(identity).readText()
@@ -1658,7 +1659,7 @@ fun bootstrapLiteralImportCurrent(rootManifest: string, dependency: BootstrapPac
             wrapper.child("digest").readText() == package.digest &&
             wrapper.child("source-url").readText() == package.source
     }
-    val vendor = bootstrapPackageRootOfEntry(imported, dependency.name)
+    val vendor = bootstrapPackageRootOfEntryHook(imported, dependency.name)
     vendor != "" && Path(vendor).child(".abla-revision").readText() == package.revision &&
         Path(vendor).child(".abla-digest").readText() == package.digest
 }
@@ -6640,7 +6641,7 @@ class BootstrapModuleGraph(
                                 snapshot.discovery, false, 0, identity, edge.begin, edge.end
                             )
                     if (provider.errors == 0) {
-                        var imported = bootstrapResolvePackageImport(
+                        var imported = bootstrapPackageImportHook(
                             identity, "package/${provider.dependency.name}"
                         )
                         var subpathDiagnostic = ""
@@ -6654,8 +6655,8 @@ class BootstrapModuleGraph(
                         }
                         if (subpathDiagnostic == "" && imported != "" &&
                             provider.dependency.subpaths.size > 0) {
-                            val found = bootstrapPackageFindSubpath(
-                                bootstrapPackageRootOfEntry(imported, provider.dependency.name),
+                            val found = bootstrapPackageSubpathHook(
+                                bootstrapPackageRootOfEntryHook(imported, provider.dependency.name),
                                 provider.dependency.name, provider.dependency.subpaths[0]
                             )
                             // (Spelled as the module's own path, as an entry's import is: a
