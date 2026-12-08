@@ -1,0 +1,187 @@
+import "abla/compiler"
+import "abla/wasm/build"
+
+private compile fun workerLoader(): string = """
+    const workerUrl = new URL("./abla-worker-entry.mjs", import.meta.url);
+    const moduleUrl = new URL("./abla-worker.wasm", import.meta.url);
+
+    async function fetchModule(url) {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+        return WebAssembly.compile(await response.arrayBuffer());
+    }
+
+    function startWorker(worker, bootstrap) {
+        let resolveReady;
+        let rejectReady;
+        const ready = new Promise((resolve, reject) => {
+            resolveReady = resolve;
+            rejectReady = reject;
+        });
+        const pending = new Map();
+        let failure;
+        let nextRequest = 0;
+
+        function stop(error) {
+            if (failure) return;
+            failure = error;
+            rejectReady(error);
+            for (const { reject } of pending.values()) reject(error);
+            pending.clear();
+        }
+
+        worker.addEventListener("message", ({ data }) => {
+            if (data.type === "ready") {
+                resolveReady();
+            } else if (data.type === "failure") {
+                stop(new Error(data.message));
+            } else if (data.type === "result") {
+                const request = pending.get(data.id);
+                if (!request) return;
+                pending.delete(data.id);
+                request.resolve(data.value);
+            }
+        });
+        worker.addEventListener("error", event => {
+            stop(event.error ?? new Error(event.message || "Abla worker failed"));
+        });
+        worker.addEventListener("messageerror", () => stop(new Error("Abla worker message could not be decoded")));
+        try {
+            worker.postMessage({ type: "bootstrap", ...bootstrap });
+        } catch (error) {
+            stop(error);
+        }
+
+        return {
+            ready,
+            invoke(args) {
+                if (failure) return Promise.reject(failure);
+                return new Promise((resolve, reject) => {
+                    const id = nextRequest++;
+                    pending.set(id, { resolve, reject });
+                    try {
+                        worker.postMessage({ type: "invoke", id, args });
+                    } catch (error) {
+                        pending.delete(id);
+                        reject(error);
+                    }
+                });
+            },
+            async close() {
+                stop(new Error("Abla worker pool is closed"));
+                await worker.terminate();
+            },
+        };
+    }
+
+    // Shared startup for workers using private or imported memory.
+    export async function startAblaWorkerPool(module, url, { createWorker, size, bootstrap }) {
+        if (!Number.isSafeInteger(size) || size < 1) {
+            throw new RangeError("Abla worker pool size must be a positive integer");
+        }
+        const workers = [];
+        const ready = [];
+        let closing;
+        function close() {
+            closing ??= Promise.all(workers.map(worker => worker.close())).then(() => undefined);
+            return closing;
+        }
+        try {
+            for (let index = 0; index < size; index++) {
+                const configuration = bootstrap(index);
+                const worker = startWorker(createWorker(url), { ...configuration, module });
+                workers.push(worker);
+                ready.push(worker.ready);
+            }
+            await Promise.all(ready);
+        } catch (error) {
+            await Promise.allSettled([...ready, close()]);
+            throw error;
+        }
+        return { workers, close };
+    }
+
+    export async function loadAblaWorkers({
+        createWorker = url => new Worker(url, { type: "module" }),
+        loadModule = fetchModule,
+        size = configuredSize || globalThis.navigator?.hardwareConcurrency || 1,
+    } = {}) {
+        const module = await loadModule(moduleUrl);
+        const pool = await startAblaWorkerPool(module, workerUrl, {
+            createWorker,
+            size,
+            bootstrap: () => ({ entry: "abla_worker_job" }),
+        });
+        let next = 0;
+        return {
+            size,
+            run(job, workerIndex = next++ % size) {
+                if (typeof job !== "bigint" || BigInt.asIntN(64, job) !== job) {
+                    return Promise.reject(new TypeError("Abla worker job must be a signed 64-bit bigint"));
+                }
+                if (!Number.isInteger(workerIndex) || workerIndex < 0 || workerIndex >= size) {
+                    return Promise.reject(new RangeError("Abla worker index is out of range"));
+                }
+                return pool.workers[workerIndex].invoke([job]);
+            },
+            close: pool.close,
+        };
+    }
+
+    // A worker entry may supply imports, initialize its instance, and install its
+    // own dispatch policy using the bootstrap configuration.
+    export function serveAblaWorker({
+        createImports = ({ memory }) => memory ? { env: { memory } } : {},
+        prepare = () => {},
+    } = {}) {
+        let started = false;
+        let entry;
+        self.addEventListener("message", async ({ data }) => {
+            try {
+                if (data.type === "bootstrap" && !started) {
+                    started = true;
+                    const instance = await WebAssembly.instantiate(data.module, createImports(data));
+                    entry = data.entry === undefined ? undefined : instance.exports[data.entry];
+                    if (data.entry !== undefined && typeof entry !== "function") {
+                        throw new Error(`Missing Abla worker export ${data.entry}`);
+                    }
+                    await prepare(instance, data);
+                    self.postMessage({ type: "ready" });
+                } else if (data.type === "invoke" && entry) {
+                    const value = entry(...data.args);
+                    self.postMessage({ type: "result", id: data.id, value });
+                }
+            } catch (error) {
+                entry = undefined;
+                self.postMessage({ type: "failure", message: error.message || String(error) });
+            }
+        });
+    }
+
+    """
+
+/// Emits a worker Wasm module and its two JavaScript modules in `output`.
+/// The handler must be a top-level function from int to int. A zero worker count
+/// selects the host default. Returns false if the handler or build is rejected.
+compile fun wasmBuildWorker(
+    name: string,
+    handler: FunctionReference,
+    output: string,
+    workers: int = 0,
+    fast: bool = false,
+    cache: bool = true
+): bool {
+    if (handler.handle < 0 || workers < 0) return false
+    if (compiler.functionOwner(handler.handle) != "" ||
+        compiler.parameterCount(handler.handle) != 1 ||
+        compiler.parameterType(handler.handle, 0) != "i64" ||
+        compiler.resultType(handler.handle) != "i64") return false
+
+    val module = compiler.newModule(name)
+    if (!module.use(handler.exported("abla_worker_job"))) return false
+    if (!module.emitWasm("$output/abla-worker.wasm", fast, cache)) return false
+    val loader = "const configuredSize = $workers;\n\n" + workerLoader()
+    return compilerWriteFile("$output/abla-worker.mjs", loader) &&
+        compilerWriteFile("$output/abla-worker-entry.mjs",
+            "import { serveAblaWorker } from \"./abla-worker.mjs\";\nserveAblaWorker();\n")
+}

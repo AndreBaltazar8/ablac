@@ -382,3 +382,51 @@ case where LLVM or a target backend can introduce the symbol only after that
 reachability pass, such as freestanding memory or integer-division helpers. It
 retains a local definition without adding a public ABI export. Both operations
 are target-neutral linking mechanisms; frameworks choose the concrete symbols.
+
+## WebAssembly worker modules
+
+A build recipe can select an ordinary Abla function from its application
+module and put it behind a browser worker pool. The initial worker ABI accepts
+one `int` argument and returns an `int`. The loader represents both as signed
+64-bit JavaScript `bigint` values.
+
+```abla fragment
+import "abla/compiler"
+import "abla/wasm/worker/build"
+import "./application.ab"
+
+#compilerGrant("filesystem.write")
+
+val built = #wasmBuildWorker(
+    "application-worker", compiler.function("compute"), "build/worker",
+    workers = 4
+)
+
+fun main: int = if (built) 0 else 1
+```
+
+The build recipe needs `compileCapabilities = ["filesystem.write"]` in its
+manifest so it can write the generated JavaScript modules. The handler in
+`application.ab` uses the independent-module builder, whose export roots
+currently cannot reach runtime globals.
+
+Serve the output directory so the generated loader can fetch
+`abla-worker.wasm` and start `abla-worker-entry.mjs` as a module worker.
+Omit `workers` to use the host's reported hardware concurrency. Each pool
+compiles the module once and starts its worker instances before returning.
+
+```js
+import { loadAblaWorkers } from "./build/worker/abla-worker.mjs";
+
+const pool = await loadAblaWorkers();
+try {
+    const result = await pool.run(19n);
+    console.log(result);
+} finally {
+    await pool.close();
+}
+```
+
+Each worker has its own linear memory. Calls return promises, and workers take
+turns receiving requests. Node hosts can supply `createWorker(url)` and
+`loadModule(url)` to use `worker_threads` and compile a local Wasm file.
