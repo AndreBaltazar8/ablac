@@ -50,6 +50,21 @@ WebAssembly.instantiate(readFileSync(process.argv[2]), {}).then(({ instance }) =
 });
 NODE
 
+# A named argument in generated syntax is written as `name = value`: the generated call is Input(base = 42), not Input().
+named_wasm="$project_root/build/independent-named.wasm"
+rm -f "$named_wasm"
+"$compiler" build \
+    "$project_root/tests/cases/program-build/independent-named-argument.ab" \
+    -o "$output_directory/named-root" --fast
+node --disable-wasm-trap-handler - "$named_wasm" <<'NODE'
+const { readFileSync } = require("node:fs");
+WebAssembly.instantiate(readFileSync(process.argv[2]), {}).then(({ instance }) => {
+    if (instance.exports.independent_answer() !== 42n) {
+        throw new Error("a generated named argument did not reach the constructor");
+    }
+});
+NODE
+
 set +e
 "$compiler" build \
     "$project_root/tests/cases/program-build/invalid-independent-module-reference.ab" \
