@@ -24,7 +24,7 @@ define install_launcher
 endef
 
 .PHONY: all bootstrap ablac ablac-dev playground self-rebuild test test-full test-serial test-wide-integers-full check compile benchmark \
-	benchmark-network clean prepare-test-driver
+	benchmark-network clean prepare-test-driver test-wasm-threads
 
 all: ablac
 
@@ -101,6 +101,9 @@ test-full: ablac
 # suite runs a quick one. `make test-full` runs it as well.
 test-wide-integers-full: ablac
 	for type in uint256 int256 uint128 int128; do WIDE_FULL=1 tools/test-wide-integers.sh $(COMPILER) $$type || exit 1; done
+
+test-wasm-threads: ablac
+	tools/test-wasm-threads.sh $(COMPILER)
 
 test-serial: ablac
 	tools/test-readiness.sh
@@ -258,6 +261,7 @@ test-serial: ablac
 	tools/test-compile-time-long-data.sh $(COMPILER)
 	tools/test-cast-chain.sh $(COMPILER)
 	tools/test-wasm-host.sh $(COMPILER)
+	tools/test-wasm-threads.sh $(COMPILER)
 	tools/test-wasm-random.sh $(COMPILER)
 	tools/test-wasm-wasi.sh $(COMPILER)
 	tools/test-browser-frontend.sh $(COMPILER)
