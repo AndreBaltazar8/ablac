@@ -134,7 +134,7 @@ fun workerWireZeroF32(): f32 = 0.0
 fun workerWireZeroF64(): f64 = 0.0
 
 // Decodes an aligned array of fixed-width numbers into fresh guest storage.
-trusted fun <T> workerWireReadNumericArray(reader: WorkerWireReader, width: int, signed: bool,
+fun <T> workerWireReadNumericArray(reader: WorkerWireReader, width: int, signed: bool,
     var allocate: FnMut(int) -> array<T>, var decode: FnMut(WorkerWireReader) -> T): array<T> {
     val length = workerWireReadWord(reader, 4)
     if (!reader.valid.get() || length > workerWireArrayLimit() || !workerWireWordWidth(width)) {
@@ -144,20 +144,30 @@ trusted fun <T> workerWireReadNumericArray(reader: WorkerWireReader, width: int,
     val padding = (0 - reader.offset.get()) & (width - 1)
     val start = workerWireConsume(reader, padding + length * width)
     if (start < 0) return array<T>()
-    val address = nativeStringDataAddress(reader.data) + start
-    for (index in 0 until padding) {
-        if (ablaUnsafeLoadU8(nativePointerFromAddress(address + index)) != 0) {
-            reader.valid.set(false)
-            return array<T>()
-        }
+    if (!workerWirePaddingIsZero(reader.data, start, padding)) {
+        reader.valid.set(false)
+        return array<T>()
     }
     if (length == 0) return array<T>()
     val values = allocate(length)
-    if (runtimeWorkerUnpackArray(values, address + padding, length, width, signed)) return values
+    if (workerWireUnpackNumericBytes(values, reader.data, start + padding, length, width, signed)) return values
 
     reader.offset.set(start + padding)
     workerWireReadElements(reader, length, decode)
 }
+
+private trusted fun workerWirePaddingIsZero(data: string, start: int, padding: int): bool {
+    if (padding == 0) return true
+    val address = nativeStringDataAddress(data) + start
+    for (index in 0 until padding) {
+        if (ablaUnsafeLoadU8(nativePointerFromAddress(address + index)) != 0) return false
+    }
+    true
+}
+
+private trusted fun workerWireUnpackNumericBytes(values: any, data: string, start: int,
+    length: int, width: int, signed: bool): bool =
+    runtimeWorkerUnpackArray(values, nativeStringDataAddress(data) + start, length, width, signed)
 
 private trusted fun workerWireReserve(writer: WorkerWireWriter, count: int): int {
     if (!writer.valid.get() || count < 0 || count > workerWireLimit() - writer.length.get()) {
@@ -243,23 +253,30 @@ trusted fun <T> workerWireWriteArray(writer: WorkerWireWriter, values: array<T>,
 }
 
 // Appends an aligned array of fixed-width numbers to the shared message buffer.
-trusted fun <T> workerWireWriteNumericArray(writer: WorkerWireWriter, values: array<T>, width: int,
+fun <T> workerWireWriteNumericArray(writer: WorkerWireWriter, values: array<T>, width: int,
     var encode: FnMut(WorkerWireWriter, T) -> void): void {
-    val length = values.size
+    if (!workerWireWriteNumericBytes(writer, values, values.size, width)) {
+        workerWireWriteElements(writer, values, encode)
+    }
+}
+
+// Returns false only when the caller must use the element encoder.
+private trusted fun workerWireWriteNumericBytes(writer: WorkerWireWriter, values: any,
+    length: int, width: int): bool {
     if (length > workerWireArrayLimit() || !workerWireWordWidth(width)) {
         writer.valid.set(false)
-        return
+        return true
     }
     workerWireWriteWord(writer, 4, length)
     val offset = writer.length.get()
     val padding = (0 - offset) & (width - 1)
     val address = workerWireReserve(writer, padding + length * width)
-    if (address == 0) return
+    if (address == 0) return true
     for (index in 0 until padding) ablaUnsafeStoreU8(nativePointerFromAddress(address + index), 0)
-    if (runtimeWorkerPackArray(values, address + padding, length, width)) return
+    if (runtimeWorkerPackArray(values, address + padding, length, width)) return true
 
     writer.length.set(offset + padding)
-    workerWireWriteElements(writer, values, encode)
+    false
 }
 
 // Transfers the result buffer to the JS caller. Zero indicates an invalid
