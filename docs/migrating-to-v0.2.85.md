@@ -17,6 +17,7 @@ release than v0.2.82.
 | An extension written for an instance of a generic class beside a generic one of the same name (`fun Box<int>.show()`, `fun <T> Box<T>.show()`) | **changes meaning:** a call on a `Box<int>` calls `Box<int>`'s, where it called the generic one | [5](#5-the-more-specific-extension-on-a-generic-classs-instance) |
 | An extension of an interface is found on a class that implements it (`Square(2).twice()` with `fun Shape.twice()`, `Ok(1).isOk()`) | it builds now, where it was `method.unknown`; nothing that built changes | [6](#6-an-interfaces-extension-on-its-classes) |
 | A lambda whose expected function type returns an interface returns it (`{ k -> Ok(k > 0) }` as a `(int) -> Result<bool>`); a `when` whose first arm is `null` is nullable | they build now, where they were `local.initializer`, `function.argument` or `function.result`; a wrong `return` in such a lambda is `return.type` | [7](#7-lambdas-returning-an-interface-and-a-when-whose-first-arm-is-null) |
+| Where `x is T` does not hold, a value of a sealed interface with one other class is that class (the `else`, after `if (r is Err) return …`) | `r.value` builds after the early return; **can change meaning:** a call there that has an extension or overload for that class picks it where it picked the interface's | [9](#9-the-one-class-left-after-x-is-t-does-not-hold) |
 
 ## 1. Text after the expression of a declaration
 
@@ -154,3 +155,16 @@ Nothing that built changes:
   holds the result and tests it once with `as? Ok`; a program that called them (they were never documented) writes `result is Err` or `result.valueOrNull()`.
 
 **Fix:** none for programs that built, bar the helpers above.
+
+## 9. The one class left after `x is T` does not hold
+
+Where a test `x is T` does not hold, a parameter or `val` of a sealed interface with one class left besides `T` has that class's type: in the `else`
+of the `if`, in the rest of the block after an `if` that leaves where the test holds (`if (result is Err) return …`), and after a `when` whose
+arms that leave are `is` arms with one class left beside them (`is Err -> return …`). `result.value` then builds without a `when`. With two or
+more classes left, a nullable value or a `var`, the value keeps its type, as before.
+
+A program that built sees one difference: in those places the value's type is the class, so a call with an extension or an overload written for
+the class (`fun Square.label()` beside `fun Shape.label()`) now picks the class's, the more specific one, in compiled code and in `#` code alike.
+
+**Fix:** none, unless the class's extension was not meant for that call: then call the interface's through a value of its type
+(`val shape: Shape = s`).
