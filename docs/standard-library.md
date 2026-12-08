@@ -235,7 +235,7 @@ is no unchecked variadic call surface.
 needed) in native byte order. A load of a closed buffer, or of a range that does not lie wholly inside, reads zero; the matching
 store returns false and writes nothing. For memory the program does not own (a mapped file, a staging buffer a driver filled),
 a trusted function makes a `NativeView` with `nativeView(address, bytes)`: the same checked accessors over that range
-(`load`, `loadU16`, ..., `slice(offset, length)` for a sub-view, null when it is not wholly inside). The view owns nothing and
+(`load`, `loadU16`, ..., `subview(offset, length)` for a sub-view, null when it is not wholly inside). The view owns nothing and
 cannot know when the memory goes away, so the trusted function that made it vouches for that; the code that reads it needs no
 `trusted`, as `byteAt(address)` and `u32At(address)` helpers over a raw address did.
 
