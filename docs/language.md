@@ -668,7 +668,9 @@ fun main {
 `get` returns `V?`; `isEmpty()` and `isNotEmpty()` need no import; `import "abla/map"` adds
 `getOrDefault(key, fallback)` for values that are integers, floats, `bool` or `string` (`m.get(key) ?? fallback` for others); `remove` returns whether the key was present; `keys()`
 and `values()` return arrays in insertion order; `clear()` empties the map.
-A map without a declared type is `map.untyped`, other key types are
+A `Map()` with no type takes one from where it goes (`val m: Map<string, int> = Map()`, an argument, a field) or, for a local
+(`var seen = Map()`), from its first `set`: `seen.set("a", true)` makes it a `Map<string, bool>`. Reading one before
+anything types it is `map.untyped` (write `Map<string, int>()`), other key types are
 `map.key-type`, and a constructor type that isn't `Map<K, V>` is `map.type`.
 
 ### Nullable types

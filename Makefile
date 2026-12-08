@@ -574,6 +574,7 @@ test-serial: ablac
 	tools/test-resource-unconstructed-drop.sh $(COMPILER)
 	tools/test-backend-unsupported-stops.sh $(COMPILER)
 	tools/test-map-growth.sh $(COMPILER)
+	tools/test-map-inferred.sh $(COMPILER)
 	tools/test-string-equal.sh $(COMPILER)
 	tools/test-definite-assignment.sh $(COMPILER)
 	tools/test-shared-ownership.sh $(COMPILER)

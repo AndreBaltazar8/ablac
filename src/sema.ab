@@ -11764,6 +11764,10 @@ class BootstrapAnalyzer(
     val extensionCalls: Map<string, string> = Map(),
     // The sized integer type each value stored into a place of one is stored as (noteStoreType), published for the evaluator.
     val storeTypes: Map<string, string> = Map(),
+    // A local made by an untyped `Map()` (`var m = Map()`), by its identity: where that call begins and ends, so its first `set`
+    // gives it the key's and the value's types (inferMapCall) and lowering builds it as that map.
+    val untypedMapBegins: Map<string, int> = Map(),
+    val untypedMapEnds: Map<string, int> = Map(),
     // The typed-expression requests by their begin offset (typedRequestIndex), built as far as the request arrays reach, and the
     // recorded calls by theirs (typedCallRecorded): a request is looked up for every expression the analysis visits, and every call
     // recorded is checked against the ones already recorded, which were linear scans of both lists.
@@ -13010,6 +13014,27 @@ class BootstrapAnalyzer(
                 this.refinementSites.add(bootstrapNullableRefinementSite(this.currentSourceIdentity, expression, conditionIsTrue))
             }
         }
+    }
+
+    /** The local `receiver` names when it is a map made by an untyped `Map()` that no `set` has typed yet, else -1. */
+    fun untypedMapLocal(receiver: BootstrapExpression): int {
+        if (receiver.kind != "identifier") return -1
+        val index = this.visibleLocalIndex(receiver.text)
+        if (index < 0 || this.locals[index].type != "map:unknown:unknown" || !this.untypedMapBegins.has(this.locals[index].identity)) return -1
+        index
+    }
+
+    /** Gives the local at `index`, made by an untyped `Map()`, the map type `type` from here on, and lowering that call the type. */
+    fun typeUntypedMap(index: int, type: string): void {
+        val local = this.locals[index]
+        this.locals[index] = BootstrapSymbol(local.name, local.kind, type, local.scope, local.borrowSource, local.identity)
+        val begin = this.untypedMapBegins.get(local.identity) ?? -1
+        val end = this.untypedMapEnds.get(local.identity) ?? -1
+        if (begin < 0 || end < 0 || bootstrapTypeMentions(type, "unknown")) return
+        val text = bootstrapLiftTypeText(type)
+        if (bootstrapNormalizeType(text) != type) return
+        this.contextualLiterals.add(this.currentSourceIdentity, begin, end, text)
+        return
     }
 
     /** The value `stored` goes into a place of type `target` (an assignment, a field, an element, a map's or a cell's value): when that
@@ -18024,14 +18049,16 @@ class BootstrapAnalyzer(
         rawReceiver: string,
         receiver: string
     ): string {
-        val key = bootstrapMapKeyType(receiver)
-        val value = bootstrapMapValueType(receiver)
+        var key = bootstrapMapKeyType(receiver)
+        var value = bootstrapMapValueType(receiver)
         val method = expression.text
-        if (key == "unknown") {
+        // `var m = Map()` and then `m.set(k, v)`: the first `set` gives the map the key's and the value's types.
+        val untypedLocal = if (key == "unknown" && method == "set" && expression.children.size == 3) this.untypedMapLocal(expression.children[0]) else -1
+        if (key == "unknown" && untypedLocal < 0) {
             this.fail(
-                "map.untyped: declare its type, as in val m: Map<string, int> = Map()"
+                "map.untyped: give it its types, as in Map<string, int>(), or set a key and a value first"
             )
-        } else if (key != "string" && key != "i64" &&
+        } else if (key != "unknown" && key != "string" && key != "i64" &&
                    // A generic's `K` (generics.ab): each instance checks its own.
                    !bootstrapIsGenericParameterClass(key)) {
             this.fail("map.key-type:$key")
@@ -18062,15 +18089,28 @@ class BootstrapAnalyzer(
         } else {
             if (arity >= 2) {
                 val keyType = this.infer(expression.children[1])
+                if (untypedLocal >= 0) {
+                    key = bootstrapBorrowElementType(this.scalarValueType(keyType))
+                    if (key != "string" && key != "i64") this.fail("map.key-type:$key")
+                }
                 if (!bootstrapTypesCompatible(key, keyType)) {
                     this.fail("map.$method.key:$key:$keyType")
                 }
             }
             if (method == "set") {
                 // A lambda takes its parameter types from the value type.
-                this.contextualizeLambdaParameters(expression.children[2], value)
-                this.contextualizeArrayLiteral(expression.children[2], value)
+                if (untypedLocal < 0) {
+                    this.contextualizeLambdaParameters(expression.children[2], value)
+                    this.contextualizeArrayLiteral(expression.children[2], value)
+                }
                 val stored = this.infer(expression.children[2])
+                if (untypedLocal >= 0) {
+                    value = bootstrapBorrowElementType(stored)
+                    // (A value of no type of its own, `null` or `[]`, gives the map none: it still needs one written.)
+                    if (value == "null" || value == "void" || bootstrapTypeMentions(value, "unknown") || bootstrapTypeMentions(key, "unknown")) {
+                        this.fail("map.untyped: give it its types, as in Map<string, int>(), or set a key and a value first")
+                    } else this.typeUntypedMap(untypedLocal, "map:$key:$value")
+                }
                 if (bootstrapIsBorrowType(stored)) {
                     this.fail("ownership.borrow-store:map.set")
                     this.noteBorrowedValue(expression.children[2])
@@ -23200,6 +23240,12 @@ fun bootstrapInferLocal(
             analyzer.fail("stm.resource:${expression.text}@${expression.begin}")
         }
         analyzer.noteLocalDeclared(expression)
+        if (type == "map:unknown:unknown" && hasInitializer && expression.children[0].kind == "call" &&
+            expression.children[0].text == "Map" && expression.children[0].children.size == 0) {
+            val identity = "abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}"
+            analyzer.untypedMapBegins.set(identity, expression.children[0].begin)
+            analyzer.untypedMapEnds.set(identity, expression.children[0].end)
+        }
         analyzer.locals.append(BootstrapSymbol(
             expression.text,
             kind,
