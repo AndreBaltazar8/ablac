@@ -19,6 +19,8 @@ const createWorker = (url) => {
     worker.on("error", (error) => adapter.dispatchEvent(
         Object.assign(new Event("error"), { error, message: error.message }),
     ));
+    worker.on("messageerror", () => adapter.dispatchEvent(new Event("messageerror")));
+    worker.on("exit", code => adapter.dispatchEvent(Object.assign(new Event("exit"), { code })));
     adapter.postMessage = (...args) => worker.postMessage(...args);
     adapter.terminate = () => worker.terminate();
     return adapter;

@@ -30,6 +30,13 @@ rm -f "$worker_output"/{abla-worker.wasm,abla-worker.mjs,abla-worker-entry.mjs,s
 cp "$cases/scenario.mjs" "$worker_output/"
 node tools/wasm-threads/node.mjs "$worker_output/scenario.mjs"
 
+cases=tests/cases/wasm-worker-lifecycle
+rm -f "$worker_output/lifecycle.wasm"
+"$compiler" build "$cases/build.ab" -o "$worker_output/lifecycle-driver"
+"$worker_output/lifecycle-driver"
+cp "$cases/"*.mjs "$worker_output/"
+node tools/wasm-threads/node.mjs "$worker_output/scenario-lifecycle.mjs"
+
 cases=tests/cases/wasm-worker-codecs
 codec_output=build/wasm-worker-codecs
 mkdir -p "$codec_output"
@@ -48,6 +55,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
     if chrome=$(command -v "$name"); then
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" scenario.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario.mjs --no-isolation
+        node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario-lifecycle.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$codec_output" scenario.mjs --no-isolation
         exit
     fi

@@ -427,9 +427,21 @@ try {
 }
 ```
 
-Each worker has its own linear memory. Calls return promises, and workers take
-turns receiving requests. Node hosts can supply `createWorker(url)` and
-`loadModule(url)` to use `worker_threads` and compile a local Wasm file.
+Each worker has its own linear memory and runs one job at a time. Calls
+return promises. The loader chooses a live worker with the fewest outstanding
+jobs, and `pool.run(job, workerIndex)` selects a worker explicitly. Set
+`maxQueued` in the loader options to change the number of waiting jobs per
+worker. The default is 16. A full queue rejects the call immediately.
+
+A trap or exit retires that worker and rejects its active and waiting jobs.
+Guest exit errors carry the numeric `exitCode`. Calling `pool.close()` rejects
+outstanding jobs and terminates the pool. The optional
+`onWorkerFailure({ index, error, phase })` hook runs once per unexpected
+worker failure, before termination. The phase is `bootstrap` or `running`.
+
+Node hosts can supply `createWorker(url)` and `loadModule(url)` to use
+`worker_threads` and compile a local Wasm file. Their worker adapter forwards
+Node's `exit` event as an event with a numeric `code`, including zero.
 
 Channels accept 8- to 64-bit integers, `f32`, `f64`, booleans, UTF-8 strings,
 arrays of supported types, and non-empty, non-generic classes whose fields are declared in their
