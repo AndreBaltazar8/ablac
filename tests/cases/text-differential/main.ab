@@ -4,6 +4,7 @@
 // them line by line with Node's.
 import "abla/io"
 import "abla/text"
+import "abla/array/query"
 import "abla/integer"
 import "abla/bytes"
 import "abla/json"
@@ -61,6 +62,85 @@ fun jsonTree(value: Json): string {
     buffer.toText()
 }
 
+/** The ints of an array argument: "none" or the elements separated by commas. */
+fun intList(value: string): array<int> {
+    val result: array<int> = []
+    if (value != "none") for (part in value.split(",")) result.append(number(part))
+    result
+}
+
+/** The strings of an array argument: "none" or the elements as hex, separated by commas. */
+fun stringList(value: string): array<string> {
+    val result: array<string> = []
+    if (value != "none") for (part in value.split(",")) result.append(fromHex(part))
+    result
+}
+
+/** A test of an int: x > t, x == t, x < t, x % 3 == t % 3, or false. */
+fun intTest(kind: int, t: int, x: int): bool =
+    if (kind == 0) x > t else if (kind == 1) x == t else if (kind == 2) x < t else if (kind == 3) x % 3 == t % 3 else false
+
+/** A key of an int, wrapping: x, -x, x * 3 + t, x % 7 or t - x. */
+fun intKey(kind: int, t: int, x: int): int =
+    if (kind == 0) x else if (kind == 1) -x else if (kind == 2) x * 3 + t else if (kind == 3) x % 7 else t - x
+
+/** A test of a string: size > t, size == t, starts with "a", or starts with `first`. */
+fun stringTest(kind: int, t: int, x: string, first: string): bool =
+    if (kind == 0) x.size > t else if (kind == 1) x.size == t else if (kind == 2) x.startsWith("a") else x.startsWith(first)
+
+/** "<size> <element> ..." for the ints. */
+fun intsText(values: array<int>): string {
+    var text = "${values.size}"
+    for (value in values) text = "$text $value"
+    text
+}
+
+/** The text of an int that may be missing. */
+fun orNullText(value: int?): string = if (value == null) "null" else "${value}"
+
+/** The answer to a case on an array of ints, strings or f64, or "" when `op` is no such case. */
+fun arrayAnswer(op: string, fields: array<string>): string {
+    if (op == "arrSumF") {
+        val values: array<f64> = []
+        if (fields[1] != "none") for (part in fields[1].split(",")) values.append(f64FromBits(number(part)))
+        val total = values.sum()
+        return if (total != total) "nan" else "${f64ToBits(total)}"
+    }
+    if (op.startsWith("arrStr")) {
+        val values = stringList(fields[1])
+        val kind = number(fields[2])
+        val t = number(fields[3])
+        val first = if (values.size > 0) values[0].slice(0, if (values[0].size > 0) 1 else 0) else ""
+        if (op == "arrStrFilter") {
+            val kept = values.filter({ x -> stringTest(kind, t, x, first) })
+            var text = "${kept.size}"
+            for (x in kept) text = "$text ${toHex(x)}"
+            return text
+        }
+        if (op == "arrStrCount") return "${values.count({ x -> stringTest(kind, t, x, first) })}"
+        if (op == "arrStrFirstOrNull") {
+            val found = values.firstOrNull({ x -> stringTest(kind, t, x, first) })
+            return if (found == null) "null" else "some ${toHex(found)}"
+        }
+        if (op == "arrStrIndexOfFirst") return "${values.indexOfFirst({ x -> stringTest(kind, t, x, first) })}"
+        return ""
+    }
+    val values = intList(fields[1])
+    if (op == "arrSum") return "${values.sum()}"
+    val kind = number(fields[2])
+    val t = number(fields[3])
+    if (op == "arrFilter") return intsText(values.filter({ x -> intTest(kind, t, x) }))
+    if (op == "arrCount") return "${values.count({ x -> intTest(kind, t, x) })}"
+    if (op == "arrFirstOrNull") return orNullText(values.firstOrNull({ x -> intTest(kind, t, x) }))
+    if (op == "arrIndexOfFirst") return "${values.indexOfFirst({ x -> intTest(kind, t, x) })}"
+    if (op == "arrSumOf") return "${values.sumOf({ x -> intKey(kind, t, x) })}"
+    if (op == "arrMaxOfOrNull") return orNullText(values.maxOfOrNull({ x -> intKey(kind, t, x) }))
+    if (op == "arrMinOfOrNull") return orNullText(values.minOfOrNull({ x -> intKey(kind, t, x) }))
+    if (op == "arrMaxOf") return "${values.maxOf({ x -> intKey(kind, t, x) })}"
+    if (op == "arrMinOf") return "${values.minOf({ x -> intKey(kind, t, x) })}"
+    ""
+}
+
 /** The answer to one case. */
 fun answer(fields: array<string>): string {
     val op = fields[0]
@@ -71,7 +151,23 @@ fun answer(fields: array<string>): string {
     }
     if (op == "utf8Encode") return toHex(utf8Encode(number(fields[1])))
     if (op == "jsonFloat") return toHex(jsonStringify(ablaJsonValue(f64FromBits(number(fields[1])))))
+    if (op.startsWith("arr")) return arrayAnswer(op, fields)
     val s = fromHex(fields[1])
+    if (op == "removePrefix") return toHex(s.removePrefix(fromHex(fields[2])))
+    if (op == "removeSuffix") return toHex(s.removeSuffix(fromHex(fields[2])))
+    if (op == "substringBefore" || op == "substringAfter" || op == "substringBeforeLast" || op == "substringAfterLast") {
+        val separator = fromHex(fields[2])
+        val withMissing = fields[3] != "default"
+        val missing = fromHex(fields[3])
+        if (op == "substringBefore") return toHex(if (withMissing) s.substringBefore(separator, missing) else s.substringBefore(separator))
+        if (op == "substringAfter") return toHex(if (withMissing) s.substringAfter(separator, missing) else s.substringAfter(separator))
+        if (op == "substringBeforeLast") return toHex(if (withMissing) s.substringBeforeLast(separator, missing) else s.substringBeforeLast(separator))
+        return toHex(if (withMissing) s.substringAfterLast(separator, missing) else s.substringAfterLast(separator))
+    }
+    if (op == "splitOnce") {
+        val pair = s.splitOnce(fromHex(fields[2]))
+        return if (pair == null) "null" else "pair ${toHex(pair.first)} ${toHex(pair.second)}"
+    }
     if (op == "split") {
         val pieces = s.split(fromHex(fields[2]))
         var text = "${pieces.size}"

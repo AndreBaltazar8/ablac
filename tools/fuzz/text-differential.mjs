@@ -291,6 +291,61 @@ Object.assign(ops, {
     // and the infinities.
     jsonFloat: () => { const b = jsonFloats(); return [[b], hex(JSON.stringify(fromBits(b)))]; },
 });
+// abla/text's prefix, suffix and separator helpers (removePrefix .. splitOnce): String's own startsWith, endsWith, indexOf and lastIndexOf,
+// which answer 0 and the length for an empty separator as Abla does. `missing` is the argument that stands in for "no separator" ("-" is
+// the empty string, "default" leaves the argument out, so the whole text comes back).
+const missingArg = (s) => { const r = below(3); return r === 0 ? ["default", s] : r === 1 ? ["-", ""] : (() => { const m = text(3); return [hex(m), m]; })(); };
+Object.assign(ops, {
+    removePrefix: () => { const s = text(8), n = below(2) ? s.slice(0, below(s.length + 1)) : needle(s); return [[S(s), S(n)], hex(s.startsWith(n) ? s.slice(n.length) : s)]; },
+    removeSuffix: () => { const s = text(8), n = below(2) ? s.slice(below(s.length + 1)) : needle(s); return [[S(s), S(n)], hex(s.endsWith(n) ? s.slice(0, s.length - n.length) : s)]; },
+    substringBefore: () => { const s = text(10), n = needle(s), [arg, m] = missingArg(s), i = s.indexOf(n); return [[S(s), S(n), arg], hex(i < 0 ? m : s.slice(0, i))]; },
+    substringAfter: () => { const s = text(10), n = needle(s), [arg, m] = missingArg(s), i = s.indexOf(n); return [[S(s), S(n), arg], hex(i < 0 ? m : s.slice(i + n.length))]; },
+    substringBeforeLast: () => { const s = text(10), n = needle(s), [arg, m] = missingArg(s), i = s.lastIndexOf(n); return [[S(s), S(n), arg], hex(i < 0 ? m : s.slice(0, i))]; },
+    substringAfterLast: () => { const s = text(10), n = needle(s), [arg, m] = missingArg(s), i = s.lastIndexOf(n); return [[S(s), S(n), arg], hex(i < 0 ? m : s.slice(i + n.length))]; },
+    splitOnce: () => { const s = text(10), n = needle(s), i = s.indexOf(n); return [[S(s), S(n)], i < 0 ? "null" : `pair ${hex(s.slice(0, i))} ${hex(s.slice(i + n.length))}`]; },
+});
+
+// abla/array/query on arrays of int (the values are int64: the sums and keys wrap as Abla's `+`, `*` and `-` do), of f64 and of string. An array is
+// "none" or its elements separated by commas; a block is a kind and an int `t` that stand for one of the small lambdas the harness has.
+const wrap = (x) => BigInt.asIntN(64, x);
+const small = () => BigInt(below(21) - 10);
+const big = () => pick([9223372036854775807n, -9223372036854775808n, 4611686018427387904n, -4611686018427387905n, 3037000500n, -3037000500n]);
+const intElement = () => below(5) === 0 ? big() : small();
+const ints = (max) => Array.from({ length: below(max + 1) }, intElement);
+const intList = (xs) => xs.length === 0 ? "none" : xs.join(",");
+const predKinds = 5, keyKinds = 5;
+// kind 0: x > t, 1: x == t, 2: x < t, 3: x % 3 == t % 3 (a truncated remainder, as Abla's), 4: false
+const test = (kind, t, x) => kind === 0 ? x > t : kind === 1 ? x === t : kind === 2 ? x < t : kind === 3 ? x % 3n === t % 3n : false;
+// kind 0: x, 1: -x, 2: x * 3 + t, 3: x % 7, 4: t - x (all wrapping)
+const key = (kind, t, x) => wrap(kind === 0 ? x : kind === 1 ? -x : kind === 2 ? x * 3n + t : kind === 3 ? x % 7n : t - x);
+const intCase = (build) => () => { const xs = ints(9), kind = below(predKinds), t = small(); return [[intList(xs), `${kind}`, `${t}`], build(xs, kind, t)]; };
+const keyCase = (build, nonEmpty = false) => () => { const xs = nonEmpty ? [intElement(), ...ints(8)] : ints(8), kind = below(keyKinds), t = small(); return [[intList(xs), `${kind}`, `${t}`], build(xs, kind, t)]; };
+const sumOver = (xs) => xs.reduce((total, x) => wrap(total + x), 0n);
+const listText = (xs) => `${xs.length}${xs.map((x) => ` ${x}`).join("")}`;
+const orNull = (v) => v === undefined ? "null" : `${v}`;
+// Strings: kind 0: size > t, 1: size == t, 2: starts with "a", 3: starts with the array's first piece
+const stringTest = (kind, t, x, first) => kind === 0 ? BigInt(x.length) > t : kind === 1 ? BigInt(x.length) === t : kind === 2 ? x.startsWith("a") : x.startsWith(first);
+const stringCase = (build) => () => { const xs = Array.from({ length: below(7) }, () => text(3)), kind = below(4), t = BigInt(below(4)); return [[xs.length === 0 ? "none" : xs.map(hex).join(","), `${kind}`, `${t}`], build(xs, kind, t, xs.length > 0 ? xs[0].slice(0, 1) : "")]; };
+// f64 elements as their signed bits: 0, small and large doubles, no NaN or infinity as an element (a sum may reach one: then "nan" or its bits)
+const doubles = () => Array.from({ length: below(8) }, () => pick([0, -0, 0.5, -0.5, 1e308, -1e308, 1.7976931348623157e308, 5e-324, 0.1, 0.2, 0.3, 2 ** 53, 1, -1]));
+Object.assign(ops, {
+    arrFilter: intCase((xs, kind, t) => listText(xs.filter((x) => test(kind, t, x)))),
+    arrCount: intCase((xs, kind, t) => `${xs.filter((x) => test(kind, t, x)).length}`),
+    arrFirstOrNull: intCase((xs, kind, t) => orNull(xs.find((x) => test(kind, t, x)))),
+    arrIndexOfFirst: intCase((xs, kind, t) => `${xs.findIndex((x) => test(kind, t, x))}`),
+    arrSum: () => { const xs = ints(9); return [[intList(xs)], `${sumOver(xs)}`]; },
+    arrSumOf: keyCase((xs, kind, t) => `${sumOver(xs.map((x) => key(kind, t, x)))}`),
+    arrMaxOfOrNull: keyCase((xs, kind, t) => xs.length === 0 ? "null" : `${xs.map((x) => key(kind, t, x)).reduce((a, b) => b > a ? b : a)}`),
+    arrMinOfOrNull: keyCase((xs, kind, t) => xs.length === 0 ? "null" : `${xs.map((x) => key(kind, t, x)).reduce((a, b) => b < a ? b : a)}`),
+    // An empty array stops the program (a panic): maxOf and minOf are run on non-empty arrays.
+    arrMaxOf: keyCase((xs, kind, t) => `${xs.map((x) => key(kind, t, x)).reduce((a, b) => b > a ? b : a)}`, true),
+    arrMinOf: keyCase((xs, kind, t) => `${xs.map((x) => key(kind, t, x)).reduce((a, b) => b < a ? b : a)}`, true),
+    arrSumF: () => { const xs = doubles(); const total = xs.reduce((a, x) => a + x, 0); return [[xs.length === 0 ? "none" : xs.map(doubleBits).join(",")], Number.isNaN(total) ? "nan" : doubleBits(total)]; },
+    arrStrFilter: stringCase((xs, kind, t, first) => `${xs.filter((x) => stringTest(kind, t, x, first)).length} ${xs.filter((x) => stringTest(kind, t, x, first)).map(hex).join(" ")}`.trimEnd()),
+    arrStrCount: stringCase((xs, kind, t, first) => `${xs.filter((x) => stringTest(kind, t, x, first)).length}`),
+    arrStrFirstOrNull: stringCase((xs, kind, t, first) => { const x = xs.find((e) => stringTest(kind, t, e, first)); return x === undefined ? "null" : `some ${hex(x)}`; }),
+    arrStrIndexOfFirst: stringCase((xs, kind, t, first) => `${xs.findIndex((x) => stringTest(kind, t, x, first))}`),
+});
 const names = Object.keys(ops);
 const count = Number(countText);
 if (mode === "compare") {
