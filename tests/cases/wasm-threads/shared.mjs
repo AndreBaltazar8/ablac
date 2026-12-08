@@ -13,6 +13,8 @@ export default async function check({ loadModule }) {
         ["shared-fast.wasm", 16_384],
         ["shared-release.wasm", 16_384],
         ["shared-custom.wasm", 128],
+        ["shared-eh-fast.wasm", 16_384],
+        ["shared-eh-release.wasm", 16_384],
     ]) {
         const module = await loadModule(new URL(file, import.meta.url));
         const imports = { wasi_snapshot_preview1: {} };
@@ -34,6 +36,16 @@ export default async function check({ loadModule }) {
         const memory = new WebAssembly.Memory({ initial, maximum, shared: true });
         const instance = new WebAssembly.Instance(module, { ...imports, env: { memory } });
         if (instance.exports.memory !== memory) throw new Error(`${file}: wrong memory export`);
-        if (instance.exports.calculate(4n) !== 26n) throw new Error(`${file}: wrong result`);
+        if (file.startsWith("shared-eh-")) {
+            const counter = new BigInt64Array(memory.buffer, memory.buffer.byteLength - 8, 1);
+            const address = BigInt(counter.byteOffset);
+            const retry = instance.exports.retryCase;
+            if (retry(address, 11n) !== -1n || retry(address, 3n) !== 3n ||
+                retry(address, 8n) !== -1n || Atomics.load(counter, 0) !== 3n) {
+                throw new Error(`${file}: wrong retry, stock, or counter result`);
+            }
+        } else if (instance.exports.calculate(4n) !== 26n) {
+            throw new Error(`${file}: wrong result`);
+        }
     }
 }

@@ -33,6 +33,13 @@ export ABLA_CACHE_DIR="$PWD/$output_directory/cache"
 for profile in fast release; do
     flags=()
     [[ $profile == release ]] || flags+=(--fast)
+    eh="$output_directory/shared-eh-$profile"
+    "$compiler" build "$cases/shared-eh.ab" --target wasm32-wasi-threads --stdlib-internals \
+        --no-debug --no-cache "${flags[@]}" -o "$eh.wasm"
+    llvm-objdump -d "$eh.wasm" > "$eh.dis"
+    grep -Eq '^[[:space:]]*[[:xdigit:]]+:.*[[:space:]]try([[:space:]]|$)' "$eh.dis"
+    grep -Eq '^[[:space:]]*[[:xdigit:]]+:.*[[:space:]]catch_all([[:space:]]|$)' "$eh.dis"
+    grep -Fq 'i64.atomic.rmw.add' "$eh.dis"
     "$compiler" build "$cases/shared.ab" --target wasm32-wasi-threads --no-debug \
         "${flags[@]}" -o "$output_directory/shared-$profile.wasm"
 done
