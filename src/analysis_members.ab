@@ -1,0 +1,121 @@
+// `query/members` (analysis-members-v1): what a receiver's `.` can call that the editor cannot list from the class's own symbols: the
+// extension functions of its type. For the member being typed at `offset` (after a `.`) the answer names the receiver's type as the
+// compiler typed it, and each extension function of that type whose name begins with what is typed: those the program's own modules declare
+// (this module's, and the modules it imports directly), and the standard library's, with the import line of one this module does not import
+// yet (`import "abla/array/query"`, its offset and text, as the missing-imports fix writes it). The modules of the extension prelude (abla/text,
+// abla/array, abla/integer, abla/map) need none. It reads the held answer's snapshot and the
+// standard library's index (read once per process, the first time anything asks); analyze does not build either.
+import "abla/json"
+import "abla/text"
+import "analysis_graph.ab"
+import "analysis_service.ab"
+import "frontend_diagnostics.ab"
+import "prelude.ab"
+import "sema.ab"
+
+/** The extension owner a type of the analysis names (`array:i64` is `array`, `map:string:i64` is `Map`, `i64` is `int`): "" for none. */
+fun bootstrapAnalysisMemberOwner(type: string): string {
+    if (type == "" || type.startsWith("nullable:")) return ""
+    var end = 0
+    while (end < type.size && type[end] != 58 && type[end] != 60) end = end + 1
+    val base = type.slice(0, end)
+    if (base == "i64") "int" else if (base == "map") "Map" else base
+}
+
+private fun memberWord(byte: int): bool =
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || byte == 95 || (byte >= 97 && byte <= 122)
+
+/** Whether `module` is one the extension prelude loads for a call of its names on a built-in receiver, with no import. */
+private fun memberPrelude(module: string): bool {
+    for (each in BOOTSTRAP_PRELUDE_MODULES) if (each == module) return true
+    false
+}
+
+private fun memberImported(document: Json, module: string): bool {
+    if (memberPrelude(module)) return true
+    for (entry in document.get("imports").values) {
+        val source = entry.getString("source")
+        if (source == module) return true
+        for (target in bootstrapStandardReexports.get(source) ?? []) if (target == module) return true
+    }
+    false
+}
+
+fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
+    val uri = params.getString("uri")
+    if (!bootstrapAnalysisGraphUriValid(uri)) return bootstrapAnalysisError(id, "invalid_params", "members requires a local absolute file URI")
+    val index = this.graphQueryIndex
+    if (params.getString("revision") != "${this.revision}" || index == null || index.revision != this.revision) {
+        return bootstrapAnalysisError(id, "stale_revision", "analysis revision is stale")
+    }
+    val path = bootstrapAnalysisGraphPath(uri)
+    val document = index.documents.get(path)
+    val set = index.occurrences.get(path)
+    if (document == null || set == null || index.snapshot.get("pending").size() != 0) return bootstrapAnalysisResponse(id, jsonNull())
+    val text = document.getString("text")
+    val cursor = params.getInt("offset")
+    if (cursor < 0 || cursor > text.size) return bootstrapAnalysisError(id, "invalid_params", "offset is outside the document")
+    var begin = cursor
+    while (begin > 0 && memberWord(text[begin - 1])) begin = begin - 1
+    // The receiver ends at the `.` before what is typed.
+    if (begin == 0 || text[begin - 1] != 46) return bootstrapAnalysisResponse(id, jsonNull())
+    val dot = begin - 1
+    var low = 0
+    var high = set.begins.size
+    while (low < high) {
+        val middle = low + (high - low) / 2
+        if (set.begins[middle] < dot) low = middle + 1
+        else high = middle
+    }
+    var type = ""
+    var at = low - 1
+    while (at >= 0 && low - at <= 64 && type == "") {
+        if (set.ends[at] == dot && set.types[at] != "") type = set.types[at]
+        at = at - 1
+    }
+    val owner = bootstrapAnalysisMemberOwner(type)
+    if (owner == "") return bootstrapAnalysisResponse(id, jsonNull())
+    val prefix = text.slice(begin, cursor).lowercase()
+    val items: array<Json> = []
+    val seen: Map<string, bool> = Map()
+    // The program's own modules: this one and those it imports directly, read as text the way the standard library's index is (a module
+    // imported for nothing but its extension functions is not among the snapshot's documents).
+    val own: array<array<string>> = [[uri, text]]
+    for (entry in document.get("imports").values) {
+        val moduleUri = entry.getString("uri")
+        if (moduleUri.contains("/stdlib/") || !moduleUri.endsWith(".ab") || !bootstrapAnalysisGraphUriValid(moduleUri)) continue
+        own.append([moduleUri, bootstrapAnalysisGraphModules.acquire(bootstrapAnalysisGraphPath(moduleUri)).source])
+    }
+    for (module in own) {
+        for (line in module[1].split("\n")) {
+            val declared = bootstrapDeclaredTopLevelName(line)
+            val dotAt = declared.indexOf(".")
+            if (dotAt <= 0 || declared.slice(0, dotAt) != owner) continue
+            val member = declared.slice(dotAt + 1, declared.size)
+            if (member == "" || member.contains(".") || !member.lowercase().startsWith(prefix)) continue
+            val key = "$member\n${module[0]}"
+            if (seen.has(key)) continue
+            seen.set(key, true)
+            var signature = line.trim()
+            if (signature.endsWith("{")) signature = signature.slice(0, signature.size - 1).trim()
+            items.append($json {"name": member, "kind": "function", "signature": signature, "module": module[0], "imported": true})
+        }
+    }
+    for (found in bootstrapStandardExtensions(owner, prefix)) {
+        val key = "${found[0]}\n${found[1]}"
+        if (seen.has(key)) continue
+        seen.set(key, true)
+        var line = found[2].trim()
+        if (line.endsWith("{")) line = line.slice(0, line.size - 1).trim()
+        if (memberImported(document, found[1])) {
+            items.append($json {"name": found[0], "kind": "function", "signature": line, "module": found[1], "imported": true})
+        } else {
+            val fixes = bootstrapFrontendImportFix(text, found[1])
+            if (fixes.size == 0) continue
+            items.append($json {"name": found[0], "kind": "function", "signature": line, "module": found[1], "imported": false,
+                "import": {"offset": fixes[0].begin, "newText": fixes[0].newText}})
+        }
+        if (items.size >= 200) break
+    }
+    bootstrapAnalysisResponse(id, $json {"receiver": {"type": type, "owner": owner}, "items": jsonArray(items)})
+}

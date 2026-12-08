@@ -814,11 +814,58 @@ async function destructuredNames(mode) {
     await s.close();
 }
 
+// query/members (analysis-members-v1): after a `.`, the extension functions of the receiver's type. `xs.fil` on an array lists `filter` of
+// abla/array/query with the import line that module needs (its offset and text) while main.ab does not import it, and the same name without
+// an import once it does; a project module's extension is listed as imported when main.ab imports that module; a string lists the standard
+// library's `trim`, which the extension prelude needs no import for. A cursor not after a `.` or after a receiver the compiler typed with no extension owner answers null. Asking builds
+// nothing analyze needs: the answer is the same with or without a first query.
+async function membersQuery(mode) {
+    const lib = 'class Box(val n: int)\nfun Box.twice(): int = n * 2\nfun <T> array<T>.second(): T = this[1]\n';
+    const head = 'import "abla/io"\nimport "./lib.ab"\n';
+    const body = 'fun main {\n    val xs = [1, 2, 3]\n    val a = xs.fil\n    val s = "abc"\n    val b = s.tri\n    val c = xs.sec\n    val box = Box(1)\n    val d = box.tw\n    val e = 5\n}\n';
+    const p = fixture(`members-${mode}`, { 'main.ab': head + body, 'lib.ab': lib });
+    const s = await start(p, { mode });
+    const a = await s.analyze();
+    const main = path.join(p, 'main.ab');
+    const text = head + body;
+    const ask = async (marker, params = {}) => {
+        const at = text.indexOf(marker) + marker.length;
+        return (await s.rpc('query/members', { uri: uri(main), offset: at, revision: a.revision, ...params })).result;
+    };
+    const filter = await ask('xs.fil');
+    assert.equal(filter.receiver.owner, 'array');
+    const found = filter.items.find((x) => x.name === 'filter');
+    assert.ok(found, JSON.stringify(filter));
+    assert.equal(found.module, 'abla/array/query');
+    assert.equal(found.imported, false);
+    assert.equal(found.import.newText, 'import "abla/array/query"\n');
+    assert.ok(Number.isInteger(found.import.offset) && found.import.offset >= 0);
+    assert.ok(found.signature.includes('filter'), found.signature);
+    assert.ok(filter.items.every((x) => x.name.toLowerCase().startsWith('fil')), JSON.stringify(filter.items.map((x) => x.name)));
+    const second = (await ask('xs.sec')).items.find((x) => x.name === 'second');
+    assert.ok(second && second.imported === true && second.module.endsWith('/lib.ab') && !('import' in second), JSON.stringify(second));
+    const trim = (await ask('s.tri')).items.find((x) => x.name === 'trim');
+    assert.ok(trim && trim.module === 'abla/text' && trim.imported === true && !('import' in trim), JSON.stringify(trim)); // (the prelude: no import)
+    const twice = (await ask('box.tw')).items.find((x) => x.name === 'twice');
+    assert.ok(twice && twice.imported === true, JSON.stringify(twice));
+    // After the import is written, the same name is imported (the document changes, the revision with it).
+    await succeeded(s, 'document/open', { uri: uri(main), version: 1, text: head.replace('import "abla/io"\n', 'import "abla/io"\nimport "abla/array/query"\n') + body });
+    const b = await s.analyze();
+    const withImport = (await s.rpc('query/members', { uri: uri(main), offset: (head + 'import "abla/array/query"\n').length + body.indexOf('xs.fil') + 6, revision: (await s.analyze()).revision })).result;
+    const again = withImport === null ? undefined : withImport.items.find((x) => x.name === 'filter');
+    assert.ok(again && again.imported === true && !('import' in again), JSON.stringify(withImport));
+    assert.ok(b.revision !== a.revision);
+    // Not after a `.`: nothing to list.
+    assert.equal((await s.rpc('query/members', { uri: uri(main), offset: 3, revision: (await s.analyze()).revision })).result, null);
+    await s.close();
+}
+
 // An enum's cases are symbols of its type, as a class's fields are (an editor lists them for `Button.` and finds, hovers and renames
 // them): each use of `Button.Ghost` names its case, and `value`, `fromValue` and `"$b"` need no symbol of their own.
 async function enumCases(mode) {
     const main = [
         'enum Button { Sm, Md = 5, Ghost }',
+        'type Meters = f64',
         'fun Button.label(): string = when (this) {',
         '    Button.Sm -> "small"',
         '    Button.Md -> "medium"',
@@ -849,6 +896,9 @@ async function enumCases(mode) {
     }
     const type = d.symbols.find((x) => x.name === 'Button' && x.topLevel);
     assert.ok(type, 'the enum is a symbol');
+    // An editor draws an enum as an enum: its symbol is `enum` (the parser makes it a nominal `type` with variants), a nominal scalar stays `type`.
+    assert.equal(type.kind, 'enum');
+    assert.equal(d.symbols.find((x) => x.name === 'Meters' && x.topLevel).kind, 'type');
     await s.close();
 }
 
@@ -2899,7 +2949,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, hint_replay: incrementalHintReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), destructured_names: () => destructuredNames('graph-v1'), destructured_names_v2: () => destructuredNames('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), relative_import_fix: () => relativeImportFix('graph-v1'), prelude_calls: () => preludeCalls('graph-v1'), prelude_calls_v2: () => preludeCalls('graph-v2'), relative_import_fix_v2: () => relativeImportFix('graph-v2'), generic_type_names: () => genericTypeNames('graph-v1'), generic_type_names_v2: () => genericTypeNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
+const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, hint_replay: incrementalHintReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), destructured_names: () => destructuredNames('graph-v1'), destructured_names_v2: () => destructuredNames('graph-v2'), members: () => membersQuery('graph-v1'), members_v2: () => membersQuery('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), relative_import_fix: () => relativeImportFix('graph-v1'), prelude_calls: () => preludeCalls('graph-v1'), prelude_calls_v2: () => preludeCalls('graph-v2'), relative_import_fix_v2: () => relativeImportFix('graph-v2'), generic_type_names: () => genericTypeNames('graph-v1'), generic_type_names_v2: () => genericTypeNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

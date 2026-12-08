@@ -22323,6 +22323,8 @@ fun bootstrapInferAwait(
 // never reads it. The runtime's, the platforms' and the built-ins' modules are left out: a program does not import them.
 var bootstrapStandardIndexReady = false
 var bootstrapStandardIndex: Map<string, array<string>> = Map()
+// The declaration line of each indexed name ("name\nmodule"), for the editor's list of what a receiver can call (query/members).
+var bootstrapStandardLines: Map<string, string> = Map()
 
 fun bootstrapStandardIndexSkipped(module: string): bool =
     module.startsWith("abla/runtime") || module.startsWith("abla/builtins") || module.contains("/platform") ||
@@ -22392,7 +22394,11 @@ fun bootstrapStandardIndexModule(source: string, module: string): void {
             continue
         }
         val name = bootstrapDeclaredTopLevelName(line)
-        if (name != "") bootstrapStandardIndexAdd(name, module)
+        if (name != "") {
+            bootstrapStandardIndexAdd(name, module)
+            // (An extension only: the editor lists them for a receiver.)
+            if (name.contains(".")) bootstrapStandardLines.set("$name\n$module", if (line.size > 200) line.slice(0, 200) else line)
+        }
     }
     return
 }
@@ -22515,14 +22521,46 @@ fun bootstrapStandardIndexWalk(directory: Path, module: string): void {
     return
 }
 
-/** The standard-library modules that declare `name` (a function or class, or `receiver.method`), at most a few, in
- *  path order; empty when none does. */
-fun bootstrapStandardDeclarationModules(name: string): array<string> {
+/** The index of the standard library's declarations, read once per process, the first time something asks. */
+fun bootstrapStandardIndexEnsure(): void {
     if (!bootstrapStandardIndexReady) {
         bootstrapStandardIndexReady = true
         val root = Path(bootstrapHintStandardLibraryRoot())
         if (root.child("abla").info().isDirectory()) bootstrapStandardIndexWalk(root.child("abla"), "abla")
     }
+    return
+}
+
+/** The extension functions `owner.<name>` of the standard library whose name begins with `prefix` (ignoring case): for each,
+ *  [name, module as programs import it, the declaration line], in name order. */
+fun bootstrapStandardExtensions(owner: string, prefix: string): array<array<string>> {
+    bootstrapStandardIndexEnsure()
+    val lead = "$owner."
+    val wanted = prefix.lowercase()
+    val found: array<array<string>> = []
+    for (key in bootstrapStandardIndex.keys()) {
+        if (!key.startsWith(lead)) continue
+        val member = key.slice(lead.size, key.size)
+        if (member == "" || member.contains(".") || !member.lowercase().startsWith(wanted)) continue
+        for (module in bootstrapStandardDeclarationModules(key)) {
+            found.append([member, module, bootstrapStandardLines.get("$key\n$module") ?? bootstrapStandardLines.get("$key\n${bootstrapStandardDirectModule(key, module)}") ?? ""])
+        }
+    }
+    found
+}
+
+/** The module that declares `key` itself when `facade` is the module that re-exports it ("" when it is `facade`'s own or none). */
+fun bootstrapStandardDirectModule(key: string, facade: string): string {
+    for (target in bootstrapStandardReexports.get(facade) ?? []) {
+        for (declaring in bootstrapStandardIndex.get(key) ?? []) if (declaring == target) return declaring
+    }
+    ""
+}
+
+/** The standard-library modules that declare `name` (a function or class, or `receiver.method`), at most a few, in
+ *  path order; empty when none does. */
+fun bootstrapStandardDeclarationModules(name: string): array<string> {
+    bootstrapStandardIndexEnsure()
     // A module that another re-exports is suggested as the one that re-exports it (one level, the case in the
     // standard library).
     val declared = bootstrapStandardIndex.get(name) ?? []

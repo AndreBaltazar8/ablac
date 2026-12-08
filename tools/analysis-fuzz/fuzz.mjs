@@ -69,7 +69,7 @@ function build(index) {
   const initial = { workspaceRoots: field(() => [ws]), analysisMode: mode, clientName: field(() => "fuzz"), clientVersion: field(() => "1"), unusedImports: field(() => true), unusedLocals: field(() => true), unusedParameters: field(() => rand() < 0.5), unusedDeclarations: field(() => true), jsonConstruction: field(() => true), regexConstruction: field(() => true), entryPoints: field(() => [path.join(ws, "main.ab")]) };
   if (rand() < 0.9) send("initialize", initial); else if (rand() < 0.5) raw("{\"schema\":1,\"id\":1,\"method\":\"initialize\"}");
   const total = 5 + pick(rand() < 0.1 ? 3000 : 120);
-  const methods = ["document/open", "document/change", "document/close", "analyze", "analyze", "query/definition", "query/hover", "query/references", "query/resolve", "query/supertypes", "query/subtypes", "query/implementations", "query/missingImports", "refactor/validate", "format", "cancel", "initialize", "debug/heap", "nonsense", "shutdown"];
+  const methods = ["document/open", "document/change", "document/close", "analyze", "analyze", "query/definition", "query/hover", "query/references", "query/resolve", "query/supertypes", "query/subtypes", "query/implementations", "query/missingImports", "query/members", "refactor/validate", "format", "cancel", "initialize", "debug/heap", "nonsense", "shutdown"];
   for (let i = 0; i < total; i++) {
     const r = rand();
     if (r < 0.08) { // raw garbage
@@ -89,6 +89,7 @@ function build(index) {
       case "document/open": case "document/change": send(method, { uri: uri(), version: version(), text: field(text) }); break;
       case "document/close": send(method, { uri: uri() }); break;
       case "analyze": send(method, rand() < 0.5 ? {} : { roots: field(() => [path.join(ws, "main.ab")]), since: field(() => `r${pick(5)}`), fields: field(() => one([["diagnostics"], ["symbols"], ["occurrences"], ["diagnostics", "symbols", "occurrences"], ["diagnostics", "diagnostics"], ["nonsense"]])) }); break;
+      case "query/members": send(method, { uri: uri(), offset: offset(), revision: field(() => `${pick(8)}`) }); break;
       case "query/definition": case "query/hover": case "query/references": case "query/supertypes": case "query/subtypes": case "query/implementations":
         send(method, { uri: uri(), offset: offset(), revision: field(() => `${pick(8)}`) }); break;
       case "query/resolve": send(method, { id: field(() => `s${pick(9)}`), revision: field(() => `${pick(8)}`) }); break;
