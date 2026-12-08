@@ -1,0 +1,336 @@
+// narrow_dispatch_check (#648): the static type a value has where a test of its class narrows it, and the width an
+// integer takes where a place declares one, on every tier alike. The analysis, the lowering and the compile-time
+// evaluator each choose by these, so a place where they disagree prints differently under `#` or natively.
+// Each check declares a sealed interface S with two or three classes (A, B, C), an extension `S.ext()` and, for some
+// classes, the class's own; an overload `ov(S)` and, for some classes, `ov(A)`; and a method `tag()` that every class
+// has (chosen by the value's class). The subject forms: the then and else of `s is X` (and of `!(s is X)`, `s is X && ...`),
+// the rest of the block after `if (s is X) return`, after a `when` whose `is` arms leave, the arms of a `when`, a `var`
+// tested and reassigned (it keeps S), and a lambda that captures the narrowed value. Where the value has one class left it
+// is that class. The integer forms: a class whose `var` field of a narrow type (u8, u16, u32, i8, i16, i32) is changed
+// by methods that take the type (`add(step: T)`, `+=`, a result written as a literal), a lambda of `(T) -> T`, an
+// extension on T and a local `var` of T reassigned: each wraps at the type's width. The generator works out each value
+// the same way; a lambda's capture is compared between the modes only.
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+
+val ND_TYPES: array<string> = ["u8", "u16", "u32", "i8", "i16", "i32"]
+
+fun ndBits(ty: string): int = if (ty == "u8" || ty == "i8") 8 else if (ty == "u16" || ty == "i16") 16 else 32
+
+fun ndSigned(ty: string): bool = ty.startsWith("i")
+
+/** `value` as the integer type `ty` keeps it: its low bits, signed for an i type. */
+fun ndWrap(value: int, ty: string): int {
+    val modulus = 1 << ndBits(ty)
+    var low = ((value % modulus) + modulus) % modulus
+    if (ndSigned(ty) && low >= modulus / 2) low = low - modulus
+    low
+}
+
+/** A literal of `ty` that fits it. */
+fun FuzzGen.ndLiteral(ty: string): int {
+    val bits = ndBits(ty)
+    val roll = this.r.below(4)
+    if (ndSigned(ty)) {
+        val high = (1 << (bits - 1)) - 1
+        if (roll == 0) return high
+        if (roll == 1) return -high - 1
+        return this.r.range(-60, 60)
+    }
+    val top = (1 << bits) - 1
+    if (roll == 0) return top
+    if (roll == 1) return top - this.r.below(3)
+    this.r.range(0, 120)
+}
+
+fun ndLiteralText(value: int): string = if (value < 0) "($value)" else "$value"
+
+fun ndClass(index: int, cls: int): string = ["NdA", "NdB", "NdC"][cls] + "$index"
+
+/** What `ndShow(x.ext(), ov(x), x.tag())` gives for a value of class `cls` holding `v`, seen as `seen` (-1 the interface). */
+class NdModel(val classes: int, val ownExt: array<bool>, val extMul: array<int>, val extAdd: array<int>,
+    val ownOv: array<bool>, val ovAdd: array<int>)
+
+fun ndUse(model: NdModel, seen: int, cls: int, v: int): string {
+    val ext = if (seen >= 0 && model.ownExt[seen]) v * model.extMul[seen] + model.extAdd[seen] else 7
+    val ov = if (seen >= 0 && model.ownOv[seen]) 600 + model.ovAdd[seen] + v else 500
+    val tag = v * 3 + cls
+    "$ext,$ov,$tag"
+}
+
+/** The class a value is where it is none of `excluded`: the one left, else -1 (the interface). */
+fun ndRemaining(classes: int, excluded: array<int>): int {
+    var left = -1
+    var count = 0
+    for (cls in 0 until classes) {
+        var out = false
+        for (e in excluded) {
+            if (e == cls) out = true
+        }
+        if (!out) {
+            left = cls
+            count = count + 1
+        }
+    }
+    if (count == 1) left else -1
+}
+
+fun FuzzGen.narrowDispatchCheck(index: int): FuzzCheck {
+    val sealed = "NdS$index"
+    val classes = this.r.range(2, 3)
+    val ownExt: array<bool> = []
+    val extMul: array<int> = []
+    val extAdd: array<int> = []
+    val ownOv: array<bool> = []
+    val ovAdd: array<int> = []
+    for (cls in 0 until classes) {
+        ownExt.append(this.r.chance(0.7))
+        extMul.append(this.r.range(2, 9))
+        extAdd.append(this.r.range(-20, 40))
+        ownOv.append(this.r.chance(0.6))
+        ovAdd.append(this.r.range(0, 90))
+    }
+    val model = NdModel(classes, ownExt, extMul, extAdd, ownOv, ovAdd)
+    val lines: array<string> = [
+        "sealed interface $sealed {",
+        "    fun tag(): int",
+        "}",
+        "fun $sealed.ext(): int = 7",
+        "fun ndOv$index(s: $sealed): int = 500",
+        "fun ndShow$index(a: int, b: int, c: int): string = \"\$a,\$b,\$c\""]
+    for (cls in 0 until classes) {
+        val name = ndClass(index, cls)
+        lines.append("class $name(val v: int) : $sealed {")
+        lines.append("    fun tag(): int = this.v * 3 + $cls")
+        lines.append("}")
+        if (ownExt[cls]) lines.append("fun $name.ext(): int = this.v * ${extMul[cls]} + ${ndLiteralText(extAdd[cls])}")
+        if (ownOv[cls]) lines.append("fun ndOv$index(x: $name): int = 600 + ${ovAdd[cls]} + x.v")
+    }
+    val use = "ndShow$index(s.ext(), ndOv$index(s), s.tag())"
+    // the items every subject form runs over
+    val count = this.r.range(2, 5)
+    val itemClass: array<int> = []
+    val itemValue: array<int> = []
+    val made: array<string> = []
+    for (k in 0 until count) {
+        val cls = this.r.below(classes)
+        val v = this.r.range(-5, 40)
+        itemClass.append(cls)
+        itemValue.append(v)
+        made.append("${ndClass(index, cls)}(${ndLiteralText(v)})")
+    }
+    val body: array<string> = ["    var out = \"\"", "    var checked = \"\"",
+        "    val items: array<$sealed> = [${textJoin(made, ", ")}]"]
+    val expected: array<string> = []
+    val forms = this.r.range(2, 4)
+    for (f in 0 until forms) {
+        val form = this.r.below(9)
+        val helper = "ndF${index}x$f"
+        val x = this.r.below(classes)
+        val xName = ndClass(index, x)
+        // the value each item gives, or "" where only the modes are compared
+        val values: array<string> = []
+        if (form == 0) {
+            lines.append("fun $helper(s: $sealed): string = if (s is $xName) \"t:\" + $use else \"e:\" + $use")
+            for (k in 0 until count) {
+                values.append(if (itemClass[k] == x) "t:" + ndUse(model, x, x, itemValue[k])
+                    else "e:" + ndUse(model, ndRemaining(classes, [x]), itemClass[k], itemValue[k]))
+            }
+        } else if (form == 1) {
+            lines.append("fun $helper(s: $sealed): string = if (!(s is $xName)) \"n:\" + $use else \"y:\" + $use")
+            for (k in 0 until count) {
+                values.append(if (itemClass[k] == x) "y:" + ndUse(model, x, x, itemValue[k])
+                    else "n:" + ndUse(model, ndRemaining(classes, [x]), itemClass[k], itemValue[k]))
+            }
+        } else if (form == 2) {
+            val bound = this.r.range(-5, 40)
+            lines.append("fun $helper(s: $sealed): string = if (s is $xName && s.v > ${ndLiteralText(bound)}) \"t:\" + $use else \"e:\" + $use")
+            for (k in 0 until count) {
+                values.append(if (itemClass[k] == x && itemValue[k] > bound) "t:" + ndUse(model, x, x, itemValue[k])
+                    else "e:" + ndUse(model, -1, itemClass[k], itemValue[k]))
+            }
+        } else if (form == 3) {
+            lines.append("fun $helper(s: $sealed): string {")
+            lines.append("    if (s is $xName) return \"r:\" + $use")
+            lines.append("    \"a:\" + $use")
+            lines.append("}")
+            for (k in 0 until count) {
+                values.append(if (itemClass[k] == x) "r:" + ndUse(model, x, x, itemValue[k])
+                    else "a:" + ndUse(model, ndRemaining(classes, [x]), itemClass[k], itemValue[k]))
+            }
+        } else if (form == 4) {
+            // a statement `when` whose `is` arms leave, then the rest of the block
+            val leaving: array<int> = [x]
+            if (classes == 3 && this.r.chance(0.5)) leaving.append((x + 1) % 3)
+            lines.append("fun $helper(s: $sealed): string {")
+            lines.append("    when (s) {")
+            for (cls in leaving) lines.append("        is ${ndClass(index, cls)} -> return \"w$cls:\" + $use")
+            lines.append("        else -> {}")
+            lines.append("    }")
+            lines.append("    \"a:\" + $use")
+            lines.append("}")
+            for (k in 0 until count) {
+                var leaves = false
+                for (cls in leaving) {
+                    if (cls == itemClass[k]) leaves = true
+                }
+                values.append(if (leaves) "w${itemClass[k]}:" + ndUse(model, itemClass[k], itemClass[k], itemValue[k])
+                    else "a:" + ndUse(model, ndRemaining(classes, leaving), itemClass[k], itemValue[k]))
+            }
+        } else if (form == 5) {
+            // an expression `when` with an arm for each class
+            lines.append("fun $helper(s: $sealed): string = when (s) {")
+            for (cls in 0 until classes) lines.append("    is ${ndClass(index, cls)} -> \"m$cls:\" + $use")
+            lines.append("}")
+            for (k in 0 until count) values.append("m${itemClass[k]}:" + ndUse(model, itemClass[k], itemClass[k], itemValue[k]))
+        } else if (form == 6) {
+            // a `var` keeps its declared type where it is tested, and after it is reassigned
+            val other = this.r.below(count)
+            lines.append("fun $helper(start: $sealed, next: $sealed): string {")
+            lines.append("    var s = start")
+            lines.append("    if (s is $xName) {")
+            lines.append("        val before = $use")
+            lines.append("        s = next")
+            lines.append("        return \"v:\" + before + \"/\" + $use")
+            lines.append("    }")
+            lines.append("    when (s) {")
+            lines.append("        is $xName -> return \"never\"")
+            lines.append("        else -> { s = next }")
+            lines.append("    }")
+            lines.append("    \"o:\" + $use")
+            lines.append("}")
+            for (k in 0 until count) {
+                val next = ndUse(model, -1, itemClass[other], itemValue[other])
+                values.append(if (itemClass[k] == x) "v:" + ndUse(model, -1, x, itemValue[k]) + "/" + next else "o:" + next)
+            }
+            body.append("    for (k in 0 until items.size) {")
+            body.append("        val piece = $helper(items[k], items[$other])")
+            body.append("        out = out + piece + \";\"")
+            body.append("        checked = checked + piece + \";\"")
+            body.append("    }")
+            for (value in values) expected.append("$value;")
+            continue
+        } else if (form == 7) {
+            // a lambda that captures the narrowed value: compared between the modes only
+            lines.append("fun $helper(s: $sealed): string {")
+            lines.append("    if (s is $xName) {")
+            lines.append("        val show: () -> string = { $use }")
+            lines.append("        return \"l:\" + show()")
+            lines.append("    }")
+            lines.append("    val rest: () -> string = { $use }")
+            lines.append("    \"k:\" + rest()")
+            lines.append("}")
+            for (k in 0 until count) values.append("")
+        } else {
+            // a `val` local narrowed, not a parameter
+            lines.append("fun $helper(given: $sealed): string {")
+            lines.append("    val s = given")
+            lines.append("    if (s is $xName) return \"q:\" + $use")
+            lines.append("    \"p:\" + $use")
+            lines.append("}")
+            for (k in 0 until count) {
+                values.append(if (itemClass[k] == x) "q:" + ndUse(model, x, x, itemValue[k])
+                    else "p:" + ndUse(model, ndRemaining(classes, [x]), itemClass[k], itemValue[k]))
+            }
+        }
+        body.append("    for (k in 0 until items.size) {")
+        body.append("        val piece = $helper(items[k])")
+        body.append("        out = out + piece + \";\"")
+        if (values[0] != "") body.append("        checked = checked + piece + \";\"")
+        body.append("    }")
+        if (values[0] != "") {
+            for (value in values) expected.append("$value;")
+        }
+    }
+    // the integer forms
+    val ty = ND_TYPES[this.r.below(ND_TYPES.size)]
+    val holder = "NdN$index"
+    val peak = this.ndLiteral(ty)
+    lines.append("interface NdI$index {")
+    lines.append("    fun bump(k: $ty): $ty")
+    lines.append("    fun twice(k: $ty): $ty = k + k")
+    lines.append("}")
+    lines.append("class $holder(var f: $ty) : NdI$index {")
+    lines.append("    fun bump(k: $ty): $ty = this.f - k")
+    lines.append("    fun add(step: $ty): $ty {")
+    lines.append("        this.f = this.f + step")
+    lines.append("        this.f")
+    lines.append("    }")
+    lines.append("    fun addTo(step: $ty): $ty {")
+    lines.append("        this.f += step")
+    lines.append("        this.f")
+    lines.append("    }")
+    lines.append("    fun times(k: $ty): $ty = this.f * k")
+    lines.append("    fun peak(): $ty = ${ndLiteralText(peak)}")
+    lines.append("}")
+    lines.append("fun $ty.nd${index}x(k: $ty): $ty = this * k + this")
+    lines.append("fun ndBump$index(i: NdI$index, k: $ty): $ty = i.bump(k)")
+    val start = this.ndLiteral(ty)
+    body.append("    val n = $holder(${ndLiteralText(start)})")
+    body.append("    var nums = \"\"")
+    var field = start
+    val numbers: array<string> = []
+    val steps = this.r.range(3, 7)
+    for (s in 0 until steps) {
+        val op = this.r.below(9)
+        if (op == 0 || op == 1) {
+            val step = this.ndLiteral(ty)
+            body.append("    nums = nums + \"\${int(n.${if (op == 0) "add" else "addTo"}(${ndLiteralText(step)}))},\"")
+            field = ndWrap(field + step, ty)
+            numbers.append("$field,")
+        } else if (op == 2) {
+            // an argument converted from an int
+            val raw = this.r.range(-70000, 70000)
+            body.append("    nums = nums + \"\${int(n.add($ty(${ndLiteralText(raw)})))},\"")
+            field = ndWrap(field + ndWrap(raw, ty), ty)
+            numbers.append("$field,")
+        } else if (op == 3) {
+            val k = this.r.range(0, 50)
+            body.append("    nums = nums + \"\${int(n.times($k))},\"")
+            numbers.append("${ndWrap(field * k, ty)},")
+        } else if (op == 4) {
+            val step = this.r.range(0, 9)
+            body.append("    nums = nums + \"\${int(n.peak() + $step)},\"")
+            numbers.append("${ndWrap(peak + step, ty)},")
+        } else if (op == 5) {
+            val step = this.r.range(0, 9)
+            body.append("    val g$s: ($ty) -> $ty = { x -> x + $step }")
+            body.append("    nums = nums + \"\${int(g$s(n.f))},\"")
+            numbers.append("${ndWrap(field + step, ty)},")
+        } else if (op == 7) {
+            // through the interface: the class's method
+            val k = this.ndLiteral(ty)
+            body.append("    nums = nums + \"\${int(ndBump$index(n, ${ndLiteralText(k)}))},\"")
+            numbers.append("${ndWrap(field - k, ty)},")
+        } else if (op == 8) {
+            // the interface's default body
+            val k = this.ndLiteral(ty)
+            body.append("    nums = nums + \"\${int(n.twice(${ndLiteralText(k)}))},\"")
+            numbers.append("${ndWrap(k + k, ty)},")
+        } else {
+            val k = this.r.range(0, 9)
+            body.append("    nums = nums + \"\${int(n.f.nd${index}x($k))},\"")
+            numbers.append("${ndWrap(field * k + field, ty)},")
+        }
+    }
+    // a local `var` of the type, reassigned and added to
+    val first = this.ndLiteral(ty)
+    val second = this.ndLiteral(ty)
+    val third = this.r.range(0, 9)
+    body.append("    var w: $ty = ${ndLiteralText(first)}")
+    body.append("    w = w + ${ndLiteralText(second)}")
+    body.append("    w += $third")
+    body.append("    nums = nums + \"\${int(w)}\"")
+    numbers.append("${ndWrap(ndWrap(first + second, ty) + third, ty)}")
+    body.append("    out = out + nums")
+    body.append("    checked = checked + nums")
+    for (number in numbers) expected.append(number)
+    body.append("    val expected = \"${textJoin(expected, "")}\"")
+    body.append("    if (expected != checked) return \"FUZZ_ORACLE_FAILURE:\" + checked")
+    body.append("    out")
+    lines.append("fun c$index(): string {")
+    for (line in body) lines.append(line)
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
