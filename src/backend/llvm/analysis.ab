@@ -1,4 +1,5 @@
 import "../../ir.ab"
+import "../../ct_init.ab"
 import "../../eval.ab"
 import "../../eval_checks.ab"
 import "debug.ab"
@@ -685,6 +686,42 @@ fun bootstrapLlvmBlockingNative(instruction: BootstrapInstruction): bool =
      (bootstrapIrBlockingNativeSymbol(instruction.text) || bootstrapLlvmIsHostImport(instruction.text))) ||
     (instruction.opcode == "extern.intrinsic" && instruction.text == "ablaLinuxSyscall")
 
+// Poll at a user entry in a recursive direct-call component. Indirect
+// calls and native dispatchers can re-enter user code, so their caller
+// also polls on entry even when the direct graph has no cycle.
+fun bootstrapLlvmWasmEntryPolls(program: BootstrapIrProgram,
+    functionIndex: BootstrapLlvmNameIndex): array<bool> {
+    if (!bootstrapLlvmWasmThreads) return []
+    val count = program.functions.size
+    val entries: array<bool> = filledArray(count, false)
+    val starts: array<int> = [0]
+    val targets: array<int> = []
+    for (index, function in program.functions) {
+        for (instruction in function.instructions) {
+            var target = -1
+            if (instruction.opcode == "call") target = functionIndex.find(instruction.text)
+            if (instruction.opcode == "resource.drop") {
+                target = functionIndex.find(bootstrapDropFunctionName(instruction.text))
+            }
+            if (target >= 0) targets.append(target)
+            if (target == index || instruction.opcode == "call.indirect" ||
+                instruction.opcode == "call.indirect.once" ||
+                (instruction.opcode == "extern.c" && bootstrapLlvmEntersGeneratedCode(instruction.text))) {
+                entries[index] = true
+            }
+        }
+        starts.append(targets.size)
+    }
+    val components = bootstrapInitComponents(count, starts, targets)
+    val sizes: array<int> = filledArray(count, 0)
+    for (component in components) sizes[component] += 1
+    for (index, function in program.functions) {
+        entries[index] = bootstrapLlvmWasmLoopRendezvous(function) &&
+            (entries[index] || sizes[components[index]] > 1)
+    }
+    entries
+}
+
 // `rawAllocation`: a call of the runtime's allocator counts too, wherever it is (a runtime implementation's, or
 // ablaUnsafeAllocate's): the export thunks' question is not whether a function may collect but whether it uses the heap
 // at all, which the first entry of a shared library makes shared (the lock live) before any other thread gets in. An
@@ -695,7 +732,8 @@ fun bootstrapLlvmCollectingFunctions(
     functionIndex: BootstrapLlvmNameIndex,
     addressTaken: array<bool>,
     automaticPressure: bool,
-    rawAllocation: bool
+    rawAllocation: bool,
+    wasmEntryPolls: array<bool>
 ): array<bool> {
     val result: array<bool> = []
     var function = 0
@@ -708,7 +746,8 @@ fun bootstrapLlvmCollectingFunctions(
             program.functions[function].name ==
                 "__ablaRuntimePlatformMemoryCollect" ||
             // A freeze parks behind another thread's collection like a collection does: a caller roots what it passes.
-            program.functions[function].name == "__ablaRuntimePlatformMemoryFreeze"
+            program.functions[function].name == "__ablaRuntimePlatformMemoryFreeze" ||
+            (function < wasmEntryPolls.size && wasmEntryPolls[function])
         var instruction = 0
         while (instruction < program.functions[function].instructions.size) {
             val candidate = program.functions[function].instructions[instruction]
@@ -736,6 +775,8 @@ fun bootstrapLlvmCollectingFunctions(
         // A spin wait has a safe point on its back edge (bootstrapLlvmLoopSafePoints), so its function collects.
         if (automaticPressure && !runtimeImplementation && !direct &&
             bootstrapLlvmHasSpinLoop(program.functions[function])) direct = true
+        if (bootstrapLlvmWasmLoopRendezvous(program.functions[function]) && !direct &&
+            bootstrapLlvmLoops(program.functions[function]).starts.size != 0) direct = true
         result.append(direct)
         function = function + 1
     }
@@ -889,6 +930,11 @@ fun bootstrapLlvmLoops(function: BootstrapIrFunction): BootstrapLlvmLoops {
     BootstrapLlvmLoops(loopStarts, loopEnds)
 }
 
+// Threaded Wasm needs rendezvous sites even in loops that never allocate.
+fun bootstrapLlvmWasmLoopRendezvous(function: BootstrapIrFunction): bool =
+    bootstrapLlvmWasmThreads && !bootstrapLlvmRuntimeFunction(function) &&
+        !bootstrapLlvmModuleInitializer(function.name)
+
 // Where a loop's back edge runs a pressure safe point: a jump or branch back to a label
 // at or before it, when an instruction from that label to it may allocate. A function's
 // own safe point runs once per call, where it pushes its frame, so a loop whose
@@ -899,6 +945,12 @@ fun bootstrapLlvmLoops(function: BootstrapIrFunction): BootstrapLlvmLoops {
 fun bootstrapLlvmLoopSafePoints(function: BootstrapIrFunction, pressure: bool,
     program: BootstrapIrProgram, nativeIndex: BootstrapLlvmNameIndex): array<bool> {
     val points: array<bool> = []
+    val rendezvous = bootstrapLlvmWasmLoopRendezvous(function)
+    if (rendezvous) {
+        for (instruction in function.instructions) points.append(false)
+        for (end in bootstrapLlvmLoops(function).ends) points[end] = true
+        return points
+    }
     val allocations: array<int> = []
     // Instructions that read memory other threads write (an atomic or volatile access), counted the same way.
     val pollable = !bootstrapLlvmRuntimeFunction(function)

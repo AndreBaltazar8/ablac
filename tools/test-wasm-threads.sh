@@ -88,6 +88,28 @@ ABLA_WASM_STACK_BYTES=4194304 \
     "$compiler" build "$cases/heap.ab" --target wasm32-wasi-threads --stdlib-internals \
     --fast --no-debug -o "$output_directory/heap.wasm"
 
+# A cooperative stop uses disjoint stacks and shared registry records even
+# before worker bootstrapping supplies the current slot and root cell.
+ABLA_LINK_INPROCESS=0 ABLA_WASM_STACK_BYTES=4194304 PATH="$heap_linker:$PATH" \
+    "$compiler" build "$cases/collector-registry.ab" --target wasm32-wasi-threads --stdlib-internals \
+    --fast --no-debug -o "$output_directory/collector-registry.wasm"
+for fixture in collector-loop collector-recursion; do
+    for target in wasm32-wasi wasm32-wasi-threads; do
+        ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$cases/$fixture.ab" --target "$target" \
+            --fast --no-debug --no-cache -o "$output_directory/$fixture-$target.wasm"
+    done
+    if rg -q 'call .*@abla_runtime_memory_pressure_loop' "$output_directory/$fixture-wasm32-wasi.wasm.ll"; then
+        echo "wasm threads: the ordinary target gained a rendezvous safepoint" >&2
+        exit 1
+    fi
+    threaded="$output_directory/$fixture-wasm32-wasi-threads.wasm.ll"
+    rg -q 'call .*@abla_runtime_memory_pressure_loop' "$threaded"
+    if [[ $fixture == collector-recursion ]]; then
+        [[ $(rg -c 'call .*@abla_runtime_memory_pressure_loop' "$threaded") -ge 2 ]]
+    fi
+done
+node tools/wasm-threads/node.mjs "$output_directory/collector-registry.mjs"
+
 node tools/wasm-threads/node.mjs "$output_directory/shared.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/atomics.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/heap.mjs"
@@ -144,6 +166,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" atomics.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" heap.mjs
+        node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" collector-registry.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" futex.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario-lifecycle.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$byte_output" scenario.mjs --no-isolation

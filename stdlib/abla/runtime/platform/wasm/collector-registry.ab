@@ -1,0 +1,275 @@
+// public: none
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+import "./atomic.ab"
+import "./futex.ab"
+import "../wasi.ab"
+
+// Header: gate, stop epoch, progress epoch, and slot count. Each slot
+// contains an aligned u32 TLS root-head address, the acknowledged epoch,
+// blocking depth, and
+// outer-region depth. A zero root-head address means an inactive slot.
+// The gate owns all plain words and the lifecycle. Peers consume the stop
+// and progress epochs atomically when they do not hold the gate.
+private val WASM_REGISTRY_HEADER_BYTES: int = 16
+private val WASM_REGISTRY_SLOT_BYTES: int = 16
+private val WASM_REGISTRY_ADDRESS_MASK: int = 4294967295
+
+/// Gives the storage required for a registry, including main's slot.
+trusted fun __ablaRuntimeWasmRegistryBytes(slots: int): int {
+    if (slots <= 0 ||
+        slots > (WASM_REGISTRY_ADDRESS_MASK - WASM_REGISTRY_HEADER_BYTES) / WASM_REGISTRY_SLOT_BYTES) {
+        ablaRuntimeTrap()
+    }
+    WASM_REGISTRY_HEADER_BYTES + slots * WASM_REGISTRY_SLOT_BYTES
+}
+
+/// Initializes a zero-filled registry before any guest execution can register.
+trusted fun __ablaRuntimeWasmRegistryInitialize(registry: int, slots: int): void {
+    val bytes = __ablaRuntimeWasmRegistryBytes(slots)
+    if (registry <= 0 || (registry & 7) != 0 ||
+        registry > WASM_REGISTRY_ADDRESS_MASK - bytes + 1) ablaRuntimeTrap()
+    ablaRuntimeStoreI32(registry + 12, slots)
+}
+
+private @inline trusted fun __ablaRuntimeWasmRegistrySlot(registry: int, index: int): int {
+    if (index < 0 || index >= ablaRuntimeLoadI32(registry + 12)) ablaRuntimeTrap()
+    registry + WASM_REGISTRY_HEADER_BYTES + index * WASM_REGISTRY_SLOT_BYTES
+}
+
+private @inline trusted fun __ablaRuntimeWasmRegistryEpoch(registry: int): i32 =
+    ablaRuntimeAtomicLoadI32(registry + 4)
+
+private @inline trusted fun __ablaRuntimeWasmRegistryRequested(epoch: i32): bool =
+    (int(epoch) & 1) != 0
+
+/// Tests whether this cohort has a stop request without taking the gate.
+@inline
+trusted fun __ablaRuntimeWasmRegistryStopRequested(registry: int): bool =
+    __ablaRuntimeWasmRegistryRequested(__ablaRuntimeWasmRegistryEpoch(registry))
+
+private trusted fun __ablaRuntimeWasmRegistryProgress(registry: int): void {
+    ablaRuntimeAtomicFetchAddI32(registry + 8, i32(1))
+    ablaRuntimeWasmAtomicNotify(registry + 8, i32(1))
+}
+
+private trusted fun __ablaRuntimeWasmRegistryLockForEntry(registry: int): void {
+    while (true) {
+        __ablaRuntimeWasmFutexLock(registry)
+        val epoch = __ablaRuntimeWasmRegistryEpoch(registry)
+        if (!__ablaRuntimeWasmRegistryRequested(epoch)) return
+        __ablaRuntimeWasmFutexUnlock(registry)
+        ablaRuntimeWasmAtomicWait32(registry + 4, epoch, -1)
+    }
+}
+
+/// Registers a logical execution after its roots cell is initialized.
+trusted fun __ablaRuntimeWasmRegistryRegister(registry: int, index: int, rootHead: int): void {
+    if (rootHead <= 0 || (rootHead & 3) != 0 || rootHead > WASM_REGISTRY_ADDRESS_MASK - 3) {
+        ablaRuntimeTrap()
+    }
+    val slot = __ablaRuntimeWasmRegistrySlot(registry, index)
+    __ablaRuntimeWasmRegistryLockForEntry(registry)
+    if (ablaRuntimeLoadI32(slot) != 0) {
+        __ablaRuntimeWasmFutexUnlock(registry)
+        ablaRuntimeTrap()
+    }
+    ablaRuntimeStoreI32(slot, rootHead)
+    __ablaRuntimeWasmFutexUnlock(registry)
+}
+
+/// Retires an execution after it has completed cleanup and published surviving references.
+trusted fun __ablaRuntimeWasmRegistryUnregister(registry: int, index: int): void {
+    val slot = __ablaRuntimeWasmRegistrySlot(registry, index)
+    __ablaRuntimeWasmFutexLock(registry)
+    if (ablaRuntimeLoadI32(slot) == 0 || ablaRuntimeLoadI32(slot + 8) != 0 ||
+        ablaRuntimeLoadI32(slot + 12) != 0) {
+        __ablaRuntimeWasmFutexUnlock(registry)
+        ablaRuntimeTrap()
+    }
+    ablaRuntimeStoreI64(slot, 0)
+    if (__ablaRuntimeWasmRegistryStopRequested(registry)) __ablaRuntimeWasmRegistryProgress(registry)
+    __ablaRuntimeWasmFutexUnlock(registry)
+}
+
+/// Parks at a requested stop after this execution has published its live roots.
+trusted fun __ablaRuntimeWasmRegistryPark(registry: int, index: int): void {
+    val slot = __ablaRuntimeWasmRegistrySlot(registry, index)
+    while (true) {
+        __ablaRuntimeWasmFutexLock(registry)
+        if (ablaRuntimeLoadI32(slot) == 0 || ablaRuntimeLoadI32(slot + 8) != 0) {
+            __ablaRuntimeWasmFutexUnlock(registry)
+            ablaRuntimeTrap()
+        }
+        val epoch = __ablaRuntimeWasmRegistryEpoch(registry)
+        if (!__ablaRuntimeWasmRegistryRequested(epoch)) {
+            ablaRuntimeStoreI32(slot + 4, 0)
+            __ablaRuntimeWasmFutexUnlock(registry)
+            return
+        }
+        ablaRuntimeStoreI32(slot + 4, int(epoch))
+        __ablaRuntimeWasmRegistryProgress(registry)
+        __ablaRuntimeWasmFutexUnlock(registry)
+        ablaRuntimeWasmAtomicWait32(registry + 4, epoch, -1)
+    }
+}
+
+/// Marks the roots stable before entering an audited blocking boundary.
+trusted fun __ablaRuntimeWasmRegistryBlockEnter(registry: int, index: int): void {
+    val slot = __ablaRuntimeWasmRegistrySlot(registry, index)
+    __ablaRuntimeWasmFutexLock(registry)
+    val depth = ablaRuntimeLoadI32(slot + 8)
+    if (ablaRuntimeLoadI32(slot) == 0 || depth == 2147483647) {
+        __ablaRuntimeWasmFutexUnlock(registry)
+        ablaRuntimeTrap()
+    }
+    ablaRuntimeStoreI32(slot + 8, depth + 1)
+    if (depth == 0 && __ablaRuntimeWasmRegistryStopRequested(registry)) {
+        __ablaRuntimeWasmRegistryProgress(registry)
+    }
+    __ablaRuntimeWasmFutexUnlock(registry)
+}
+
+/// Leaves a blocking boundary, waiting out a stop before exposing mutable roots.
+trusted fun __ablaRuntimeWasmRegistryBlockLeave(registry: int, index: int): void {
+    val slot = __ablaRuntimeWasmRegistrySlot(registry, index)
+    while (true) {
+        __ablaRuntimeWasmFutexLock(registry)
+        val depth = ablaRuntimeLoadI32(slot + 8)
+        if (depth <= 0) {
+            __ablaRuntimeWasmFutexUnlock(registry)
+            ablaRuntimeTrap()
+        }
+        val epoch = __ablaRuntimeWasmRegistryEpoch(registry)
+        if (depth > 1 || !__ablaRuntimeWasmRegistryRequested(epoch)) {
+            ablaRuntimeStoreI32(slot + 8, depth - 1)
+            __ablaRuntimeWasmFutexUnlock(registry)
+            return
+        }
+        __ablaRuntimeWasmFutexUnlock(registry)
+        ablaRuntimeWasmAtomicWait32(registry + 4, epoch, -1)
+    }
+}
+
+/// Starts tracking a region lifetime before allocating into the region.
+trusted fun __ablaRuntimeWasmRegistryRegionEnter(registry: int, index: int): void {
+    val slot = __ablaRuntimeWasmRegistrySlot(registry, index)
+    while (true) {
+        __ablaRuntimeWasmFutexLock(registry)
+        val depth = ablaRuntimeLoadI32(slot + 12)
+        if (ablaRuntimeLoadI32(slot) == 0 || depth == 2147483647) {
+            __ablaRuntimeWasmFutexUnlock(registry)
+            ablaRuntimeTrap()
+        }
+        if (!__ablaRuntimeWasmRegistryStopRequested(registry)) {
+            ablaRuntimeStoreI32(slot + 12, depth + 1)
+            __ablaRuntimeWasmFutexUnlock(registry)
+            return
+        }
+        __ablaRuntimeWasmFutexUnlock(registry)
+        __ablaRuntimeWasmRegistryPark(registry, index)
+    }
+}
+
+/// Ends a tracked region lifetime after its last page is retired.
+trusted fun __ablaRuntimeWasmRegistryRegionLeave(registry: int, index: int): void {
+    val slot = __ablaRuntimeWasmRegistrySlot(registry, index)
+    __ablaRuntimeWasmFutexLock(registry)
+    val depth = ablaRuntimeLoadI32(slot + 12)
+    if (depth <= 0) {
+        __ablaRuntimeWasmFutexUnlock(registry)
+        ablaRuntimeTrap()
+    }
+    ablaRuntimeStoreI32(slot + 12, depth - 1)
+    __ablaRuntimeWasmFutexUnlock(registry)
+}
+
+private trusted fun __ablaRuntimeWasmRegistryHasRegion(registry: int, slots: int): bool {
+    for (index in 0 until slots) {
+        val slot = registry + WASM_REGISTRY_HEADER_BYTES + index * WASM_REGISTRY_SLOT_BYTES
+        if (ablaRuntimeLoadI32(slot + 12) != 0) return true
+    }
+    false
+}
+
+private trusted fun __ablaRuntimeWasmRegistryQuiescent(
+    registry: int, slots: int, owner: int, epoch: i32
+): bool {
+    for (index in 0 until slots) {
+        if (index == owner) continue
+        val slot = registry + WASM_REGISTRY_HEADER_BYTES + index * WASM_REGISTRY_SLOT_BYTES
+        if (ablaRuntimeLoadI32(slot) != 0 && ablaRuntimeLoadI32(slot + 8) == 0 &&
+            i32(ablaRuntimeLoadI32(slot + 4)) != epoch) return false
+    }
+    true
+}
+
+private trusted fun __ablaRuntimeWasmRegistryClock(): int {
+    val scratch = nativeStackAllocate(8)
+    if (__ablaWasiClock(i32(1), i64(1), i32(scratch)) != i32(0)) return -1
+    ablaRuntimeLoadI64(scratch)
+}
+
+private trusted fun __ablaRuntimeWasmRegistryRelease(registry: int, epoch: i32): void {
+    ablaRuntimeAtomicStoreI32(registry + 4, i32(int(epoch) + 1))
+    __ablaRuntimeWasmFutexUnlock(registry)
+    ablaRuntimeWasmAtomicNotify(registry + 4, i32(2147483647))
+}
+
+/// Stops the cohort, returning an odd epoch with the gate held or zero on failure.
+trusted fun __ablaRuntimeWasmRegistryTryStop(registry: int, owner: int, timeoutNs: int): i32 {
+    if (timeoutNs < 0) ablaRuntimeTrap()
+    val ownerSlot = __ablaRuntimeWasmRegistrySlot(registry, owner)
+    val slots = ablaRuntimeLoadI32(registry + 12)
+    __ablaRuntimeWasmFutexLock(registry)
+    if (ablaRuntimeLoadI32(ownerSlot) == 0 || ablaRuntimeLoadI32(ownerSlot + 8) != 0) {
+        __ablaRuntimeWasmFutexUnlock(registry)
+        ablaRuntimeTrap()
+    }
+    val previous = __ablaRuntimeWasmRegistryEpoch(registry)
+    if (__ablaRuntimeWasmRegistryRequested(previous)) {
+        __ablaRuntimeWasmFutexUnlock(registry)
+        __ablaRuntimeWasmRegistryPark(registry, owner)
+        return i32(0)
+    }
+    if (__ablaRuntimeWasmRegistryHasRegion(registry, slots)) {
+        __ablaRuntimeWasmFutexUnlock(registry)
+        return i32(0)
+    }
+    val epoch = i32(int(previous) + 1)
+    ablaRuntimeAtomicStoreI32(registry + 4, epoch)
+    if (__ablaRuntimeWasmRegistryQuiescent(registry, slots, owner, epoch)) return epoch
+    // The host clock runs outside the gate; only this owner can clear the request.
+    __ablaRuntimeWasmFutexUnlock(registry)
+    val started = __ablaRuntimeWasmRegistryClock()
+    var remaining = if (started < 0) 0 else timeoutNs
+    while (true) {
+        __ablaRuntimeWasmFutexLock(registry)
+        if (__ablaRuntimeWasmRegistryQuiescent(registry, slots, owner, epoch)) return epoch
+        if (remaining <= 0) {
+            __ablaRuntimeWasmRegistryRelease(registry, epoch)
+            return i32(0)
+        }
+        val progress = ablaRuntimeAtomicLoadI32(registry + 8)
+        __ablaRuntimeWasmFutexUnlock(registry)
+        if (ablaRuntimeWasmAtomicWait32(registry + 8, progress, remaining) == i32(2)) {
+            remaining = 0
+        } else {
+            val now = __ablaRuntimeWasmRegistryClock()
+            remaining = if (now < started) 0 else timeoutNs - (now - started)
+        }
+    }
+    i32(0)
+}
+
+/// Resumes every peer and releases the gate after a successful stop.
+trusted fun __ablaRuntimeWasmRegistryResume(registry: int, epoch: i32): void {
+    if (!__ablaRuntimeWasmRegistryRequested(epoch) || __ablaRuntimeWasmRegistryEpoch(registry) != epoch) {
+        ablaRuntimeTrap()
+    }
+    __ablaRuntimeWasmRegistryRelease(registry, epoch)
+}
+
+/// Reads a slot's root-head cell while the stop owner holds the gate.
+trusted fun __ablaRuntimeWasmRegistryRootCell(registry: int, index: int): int =
+    ablaRuntimeLoadI32(__ablaRuntimeWasmRegistrySlot(registry, index)) & WASM_REGISTRY_ADDRESS_MASK
