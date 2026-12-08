@@ -6,6 +6,7 @@
 # fixes: ABLA_FIX_CONTROL=parse (a new text that does not parse to the same program) and =type (a conversion replaced by a string),
 # and =retype (a fix that changes a type with no error, tests/cases/fix/retype.ab), each fix left with its reason and the
 # file unchanged. W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab,
+# W_LOGICAL_ASSIGNMENT on logical.ab against logical.expected.ab,
 # W_BYTE_NUMBER on bytes.ab against bytes.expected.ab, and the default fixes of W_COPY_CALL and W_POSITIONAL_CONSTRUCTOR on copy.ab and
 # positional.ab; several files and a directory (multi/), and a program with compile-time code (compile-time.ab).
 set -euo pipefail
@@ -71,6 +72,12 @@ cp "$cases/size.ab" size.ab
 "$compiler" fix size.ab --only W_SIZE_COMPARISON --write > size.log 2>&1 || fail "W_SIZE_COMPARISON failed" size.log
 cmp -s size.ab "$cases/size.expected.ab" || { diff size.ab "$cases/size.expected.ab" || true; fail "W_SIZE_COMPARISON did not give size.expected.ab" size.log; }
 
+# W_LOGICAL_ASSIGNMENT: `ok = ok && x` is `ok &&= x`, and `||` the same (logical.ab); another name on the left is left alone.
+cp "$cases/logical.ab" logical.ab
+"$compiler" fix logical.ab --only W_LOGICAL_ASSIGNMENT --write > logical.log 2>&1 || fail "W_LOGICAL_ASSIGNMENT failed" logical.log
+grep -qF "W_LOGICAL_ASSIGNMENT 3" logical.log || fail "W_LOGICAL_ASSIGNMENT: not three fixes" logical.log
+cmp -s logical.ab "$cases/logical.expected.ab" || { diff logical.ab "$cases/logical.expected.ab" || true; fail "W_LOGICAL_ASSIGNMENT did not give logical.expected.ab" logical.log; }
+
 # W_BYTE_NUMBER: a byte of a string or an array<u8> compared with a printable number has it written as its character (bytes.ab).
 cp "$cases/bytes.ab" bytes.ab
 "$compiler" fix bytes.ab --only W_BYTE_NUMBER --write > bytes.log 2>&1 || fail "W_BYTE_NUMBER failed" bytes.log
@@ -106,7 +113,7 @@ cp "$cases/compile-time.ab" ct.ab
 cmp -s ct.ab "$cases/compile-time.expected.ab" || { diff ct.ab "$cases/compile-time.expected.ab" || true; fail "compile-time code: not compile-time.expected.ab" ct.log; }
 grep -q "^skipped W_REDUNDANT_CONVERSION .*ct.ab:8: graph analysis is incomplete" ct.log || fail "compile-time code: the fix inside a # site was not left" ct.log
 
-for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab folder/main.ab folder/other.ab "$cases/compile-time.ab" ct.ab; do
+for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/logical.ab" logical.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab folder/main.ab folder/other.ab "$cases/compile-time.ab" ct.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
     set +e
     ./program

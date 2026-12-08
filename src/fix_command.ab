@@ -59,8 +59,9 @@ class BootstrapFixCandidate(val code: string, val at: int, val begins: array<int
 class BootstrapFixSession(val service: BootstrapAnalysisService, var initialized: bool, var analyses: int, var version: int,
     val opened: Map<string, string>, val refused: Map<string, string>, var files: Json, var passed: Json)
 
-/** A replaced range, in the text before (`oldBegin`, `oldEnd`) and after (`newBegin`, `newEnd`) the edits. */
-class BootstrapFixHole(val oldBegin: int, val oldEnd: int, val newBegin: int, val newEnd: int)
+/** A replaced range, in the text before (`oldBegin`, `oldEnd`) and after (`newBegin`, `newEnd`) the edits, and the spaces and tabs
+ *  that follow it in both (`blanks`). */
+class BootstrapFixHole(val oldBegin: int, val oldEnd: int, val newBegin: int, val newEnd: int, val blanks: int)
 
 fun bootstrapFixIsCode(codes: array<string>, code: string): bool {
     for (known in codes) {
@@ -227,19 +228,26 @@ fun bootstrapFixApply(text: string, fixes: array<BootstrapFixCandidate>): Bootst
     for (index in sorted) {
         if (begins[index] < at || ends[index] > text.size) continue
         out = out + text.slice(at, begins[index]) + texts[index]
-        holes.append(BootstrapFixHole(begins[index], ends[index], begins[index] + shift, begins[index] + shift + texts[index].size))
+        var blanks = 0
+        while (ends[index] + blanks < text.size && (text[ends[index] + blanks] == 32 || text[ends[index] + blanks] == 9)) {
+            blanks = blanks + 1
+        }
+        holes.append(BootstrapFixHole(begins[index], ends[index], begins[index] + shift, begins[index] + shift + texts[index].size,
+            blanks))
         shift = shift + texts[index].size - (ends[index] - begins[index])
         at = ends[index]
     }
     BootstrapFixApplied(out + text.slice(at, text.size), holes)
 }
 
+/** Whether the tree at `begin`..`end` lies in one of `holes`. (A call's end is where the next token begins, so a call the edit
+ *  wrote ends after the blanks that follow it: `xs.isEmpty() && ok`.) */
 fun bootstrapFixInHole(begin: int, end: int, holes: array<BootstrapFixHole>, after: bool): bool {
     if (begin < 0 || end < begin) return false
     for (hole in holes) {
         val holeBegin = if (after) hole.newBegin else hole.oldBegin
         val holeEnd = if (after) hole.newEnd else hole.oldEnd
-        if (begin >= holeBegin && end <= holeEnd && (begin < holeEnd || holeBegin == holeEnd)) return true
+        if (begin >= holeBegin && end <= holeEnd + hole.blanks && (begin < holeEnd || holeBegin == holeEnd)) return true
     }
     false
 }
@@ -277,7 +285,11 @@ fun bootstrapFixSameTree(before: BootstrapExpression, after: BootstrapExpression
             return bootstrapFixSameTree(before.children[1], after.children[0], holes)
         }
     }
-    if (before.kind != after.kind || !bootstrapFixSameName(before.text, after.text)) return false
+    // `ok = ok && x` written as `ok &&= x` (W_LOGICAL_ASSIGNMENT): the same `&&` of the local and `x`, its text the spelling the
+    // edit wrote (bootstrapLogicalLocalRhs).
+    val spelled = (after.kind == "&&" || after.kind == "||") && before.text == after.kind && after.text == "${after.kind}=" &&
+        bootstrapFixInHole(after.begin, after.begin, holes, true)
+    if (before.kind != after.kind || (!spelled && !bootstrapFixSameName(before.text, after.text))) return false
     val left: array<BootstrapExpression> = []
     for (child in before.children) if (!bootstrapFixInHole(child.begin, child.end, holes, false)) left.append(child)
     val right: array<BootstrapExpression> = []
