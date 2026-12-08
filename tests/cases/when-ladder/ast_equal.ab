@@ -1,0 +1,81 @@
+// Parses two sources (the arguments: the original and the one with the editor's fix applied) with the compiler's parser and checks that the
+// syntax trees are the same apart from the chains the fix wrote as a `when`: every difference is an `if` chain of `==` tests of one subject
+// that is a `when` on it, with the same literals and bodies in the same order and the final `else` (a chain without one gets an empty
+// block). Prints "same <chains>" with how many it found, and exits 0; 1 when a difference is anything else.
+import "abla/io"
+import "abla/fs"
+import "abla/process"
+import "../../../src/parser.ab"
+
+var chains = 0
+
+fun sameChain(original: BootstrapExpression, fixed: BootstrapExpression): bool {
+    var node = original
+    var at = 1
+    while (node.kind == "if" && node.children.size == 3 && at + 1 < fixed.children.size &&
+        !(fixed.children[at].kind == "missing" && fixed.children[at].text == "else")) {
+        val test = node.children[0]
+        if (test.kind != "==" || test.children.size != 2) return false
+        if (!sameExpression(test.children[0], fixed.children[0]) || !sameExpression(test.children[1], fixed.children[at]) ||
+            !sameExpression(node.children[1], fixed.children[at + 1])) return false
+        node = node.children[2]
+        at = at + 2
+    }
+    if (at < 7 || at + 2 != fixed.children.size || fixed.children[at].kind != "missing" || fixed.children[at].text != "else") return false
+    chains = chains + 1
+    val rest = fixed.children[at + 1]
+    if (node.kind == "missing") return rest.kind == "block" && rest.children.size == 0
+    sameExpression(node, rest)
+}
+
+fun sameExpression(original: BootstrapExpression, fixed: BootstrapExpression): bool {
+    if (original.kind == "if" && fixed.kind == "when") return sameChain(original, fixed)
+    if (original.kind != fixed.kind || original.text != fixed.text || original.children.size != fixed.children.size) return false
+    var index = 0
+    while (index < original.children.size) {
+        if (!sameExpression(original.children[index], fixed.children[index])) return false
+        index = index + 1
+    }
+    true
+}
+
+fun sameDeclaration(original: BootstrapDeclaration, fixed: BootstrapDeclaration): bool {
+    if (original.kind != fixed.kind || original.name != fixed.name || original.parameters.size != fixed.parameters.size ||
+        original.methods.size != fixed.methods.size || original.parameterDefaults.size != fixed.parameterDefaults.size ||
+        original.resultType != fixed.resultType) return false
+    var index = 0
+    while (index < original.parameters.size) {
+        if (original.parameters[index] != fixed.parameters[index] || original.parameterTypes[index] != fixed.parameterTypes[index]) return false
+        index = index + 1
+    }
+    index = 0
+    while (index < original.parameterDefaults.size) {
+        if (!sameExpression(original.parameterDefaults[index], fixed.parameterDefaults[index])) return false
+        index = index + 1
+    }
+    index = 0
+    while (index < original.methods.size) {
+        if (!sameDeclaration(original.methods[index], fixed.methods[index])) return false
+        index = index + 1
+    }
+    sameExpression(original.expression, fixed.expression)
+}
+
+fun main: int {
+    val first = bootstrapParse(Path(processArgument(0)).readText())
+    val second = bootstrapParse(Path(processArgument(1)).readText())
+    if (first.errors != 0 || second.errors != 0 || first.declarations.size != second.declarations.size) {
+        println("parse: ${first.errors} errors and ${second.errors}, ${first.declarations.size} declarations and ${second.declarations.size}")
+        return 1
+    }
+    var index = 0
+    while (index < first.declarations.size) {
+        if (!sameDeclaration(first.declarations[index], second.declarations[index])) {
+            println("different: ${first.declarations[index].name}")
+            return 1
+        }
+        index = index + 1
+    }
+    println("same $chains")
+    0
+}

@@ -404,6 +404,143 @@ private fun idiomByteNumbers(source: string, expression: BootstrapExpression, oc
     }
 }
 
+// A chain `if (x == "a") ... else if (x == "b") ... else ...` of three or more tests of one name (or field chain) against
+// distinct string or integer literals is a `when` on the value. Only the text between the branch bodies is rewritten (the
+// bodies are copied as written), so a statement stays a statement and an expression an expression. The subject has no call,
+// and a branch body runs after the last test it follows, so a `when` that reads the subject once sees what the chain saw.
+private fun idiomLadderSubject(expression: BootstrapExpression): bool {
+    if (expression.kind == "identifier") return true
+    expression.kind == "member" && expression.children.size == 1 && idiomLadderSubject(expression.children[0])
+}
+
+/** "s:<text>" for a string literal, "i:<value>" for an integer or character literal (a character literal is an integer
+ *  node whose text is its value), "" for anything else. */
+private fun idiomLadderLiteral(expression: BootstrapExpression): string {
+    if (expression.kind == "string" && expression.children.size == 0) return "s:" + expression.text
+    if (expression.kind == "integer" && expression.children.size == 0) return "i:" + expression.text
+    if (expression.kind == "unary-" && expression.children.size == 1 && expression.children[0].kind == "integer" &&
+        expression.children[0].children.size == 0) return "i:-" + expression.children[0].text
+    ""
+}
+
+private fun idiomIsSpace(byte: int): bool = byte == 32 || byte == 9 || byte == 10 || byte == 13
+
+/** Whether `actual` is `expected` with white space added or dropped between bytes. */
+private fun idiomSameWithoutSpace(actual: string, expected: string): bool {
+    var a = 0
+    var e = 0
+    var same = true
+    var done = false
+    while (!done) {
+        while (a < actual.size && idiomIsSpace(actual[a])) a = a + 1
+        while (e < expected.size && idiomIsSpace(expected[e])) e = e + 1
+        if (a >= actual.size || e >= expected.size) {
+            same = a >= actual.size && e >= expected.size
+            done = true
+        } else if (actual[a] != expected[e]) {
+            same = false
+            done = true
+        } else {
+            a = a + 1
+            e = e + 1
+        }
+    }
+    same
+}
+
+/** The text of `body`, its lines after the first moved right by four so the arm sits one level in. */
+private fun idiomLadderBody(source: string, body: BootstrapExpression): string {
+    val text = source.slice(body.begin, body.end)
+    var result = ""
+    var start = 0
+    for (at in 0 until text.size) {
+        if (text[at] == 10) {
+            result = result + text.slice(start, at + 1)
+            start = at + 1
+            if (start < text.size && text[start] != 10 && text[start] != 13) result = result + "    "
+        }
+    }
+    result + text.slice(start, text.size)
+}
+
+/** The number of tests of the ladder that starts at `ladder` (0 when it is not one the hint rewrites); the hint, when it is. */
+private fun idiomWhenLadder(source: string, path: string, ladder: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, var diagnostics: array<BootstrapFrontendDiagnostic>): int {
+    if (ladder.begin < 0 || ladder.end > source.size || ladder.end - ladder.begin > 16384) return 0
+    val keys: array<string> = []
+    val literals: array<string> = []
+    val bodies: array<BootstrapExpression> = []
+    var subject = ""
+    var subjectType = ""
+    var node = ladder
+    var cursor = ladder.begin
+    while (node.kind == "if" && node.children.size == 3) {
+        val test = node.children[0]
+        val body = node.children[1]
+        if (test.kind != "==" || test.text != "==" || test.children.size != 2) break
+        val left = test.children[0]
+        val right = test.children[1]
+        val key = idiomLadderLiteral(right)
+        if (key == "" || !idiomLadderSubject(left) || left.begin < 0 || right.end > source.size ||
+            body.begin < cursor || body.end > source.size || body.end < body.begin) break
+        val text = source.slice(left.begin, left.end)
+        val literal = source.slice(right.begin, right.end)
+        if (keys.size == 0) {
+            subject = text
+            // A field is resolved at its own name, the last bytes of the chain.
+            val name = if (left.kind == "member") BootstrapExpression("identifier", left.text, left.end - left.text.size, left.end, [])
+                else left
+            subjectType = idiomTypeAt(occurrences, name)
+        } else if (text != subject) break
+        if (!idiomSameWithoutSpace(source.slice(cursor, body.begin),
+            (if (keys.size == 0) "" else "else") + "if($text==$literal)")) break
+        for (earlier in keys) if (earlier == key) return 0
+        keys.append(key)
+        literals.append(literal)
+        bodies.append(body)
+        cursor = body.end
+        node = node.children[2]
+    }
+    if (keys.size < 3) return 0
+    val integer = subjectType == "int" || subjectType == "i64" || subjectType == "u8" || subjectType == "u16" ||
+        subjectType == "u32" || subjectType == "u64" || subjectType == "i8" || subjectType == "i16" || subjectType == "i32"
+    if (subjectType != "string" && !integer) return 0
+    for (key in keys) if (key.startsWith("s:") != (subjectType == "string")) return 0
+    val whole = source.slice(ladder.begin, ladder.end)
+    if (idiomHasComment(whole) || whole.contains("\"\"\"")) return 0
+    var other = ""
+    if (node.kind == "missing") {
+        if (cursor > ladder.end || source.slice(cursor, ladder.end).trim() != "") return 0
+        other = "else -> {}"
+    } else {
+        if (node.begin < cursor || node.end > ladder.end || !idiomSameWithoutSpace(source.slice(cursor, node.begin), "else") ||
+            source.slice(node.end, ladder.end).trim() != "") return 0
+        other = "else -> " + idiomLadderBody(source, node)
+    }
+    var lineStart = ladder.begin
+    while (lineStart > 0 && source[lineStart - 1] != 10) lineStart = lineStart - 1
+    var indent = ""
+    var at = lineStart
+    while (at < ladder.begin && (source[at] == 32 || source[at] == 9)) {
+        indent = indent + source.slice(at, at + 1)
+        at = at + 1
+    }
+    var text = "when ($subject) {"
+    for (index in 0 until keys.size) text = text + "\n$indent    ${literals[index]} -> ${idiomLadderBody(source, bodies[index])}"
+    text = text + "\n$indent    $other\n$indent}"
+    val title = "Use when on the value"
+    diagnostics.append(BootstrapFrontendDiagnostic("W_WHEN_LADDER", title, path, ladder.begin, ladder.end,
+        fixes = [BootstrapFrontendFix(title, "rewrite", ladder.begin, ladder.end, text)], severity = "warning"))
+    keys.size
+}
+
+private fun idiomWhenLadders(source: string, path: string, expression: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    // A ladder inside a hinted one is hinted after the fix: two rewrites of overlapping text would not both apply.
+    if (expression.kind == "if" && idiomWhenLadder(source, path, expression, occurrences, diagnostics) > 0) return
+    for (child in expression.children) idiomWhenLadders(source, path, child, occurrences, diagnostics)
+}
+
 private fun idiomDeclaration(source: string, declaration: BootstrapDeclaration,
     occurrences: BootstrapAnalysisOccurrenceSet, nullable: bool, mapped: bool,
     var diagnostics: array<BootstrapFrontendDiagnostic>, path: string, updates: bool, var locals: Map<string, bool>,
@@ -416,6 +553,7 @@ private fun idiomDeclaration(source: string, declaration: BootstrapDeclaration,
     if (source.contains("return")) idiomRedundantReturn(source, declaration, path, diagnostics)
     if (sizes) idiomSizeComparisons(source, declaration.expression, occurrences, diagnostics, path)
     if (source.contains("[")) idiomByteNumbers(source, declaration.expression, occurrences, diagnostics, path)
+    if (source.contains("else if")) idiomWhenLadders(source, path, declaration.expression, occurrences, diagnostics)
     for (method in declaration.methods) idiomDeclaration(source, method, occurrences, nullable, mapped, diagnostics, path, updates, locals, sizes)
 }
 
@@ -683,7 +821,7 @@ fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapP
     val sizes = sizeHints && source.contains(".size")
     // A byte compared with a number: `text[i] == 47`.
     val bytes = source.contains("[")
-    if (!nullable && !mapped && !updates && !sizes && !bytes) return
+    if (!nullable && !mapped && !updates && !sizes && !bytes && !source.contains("else if")) return
     for (diagnostic in diagnostics) if (diagnostic.severity == "error") return
     val locals: Map<string, bool> = Map()
     for (declaration in parsed.declarations) {
