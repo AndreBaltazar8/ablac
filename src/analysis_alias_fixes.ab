@@ -1,0 +1,131 @@
+// Editor quick fixes for the two ways an import's names get in each other's way:
+//   - E_IMPORT_UNQUALIFIED_AMBIGUOUS (two unaliased imports expose one name): one fix for each of the two imports, which gives that import
+//     an alias (`import "./b.ab" as b`), so the name stays the other module's and the aliased module's names are written `b.name`;
+//   - a name the module writes bare that one of its aliased imports declares (the errors the first fix leads to: `call.target`, `identifier`
+//     of E_SEMANTIC, or E_NAME_NOT_IMPORTED): the fix writes `b.name`, in place of the "add the import" help that would import the module twice.
+// Both are choices (kind "replace"): `ablac fix` takes them only when `--only` names the code, and its same-tree check refuses the second.
+import "frontend_diagnostics.ab"
+import "module.ab"
+import "module_paths.ab"
+import "parser.ab"
+import "abla/text"
+
+class BootstrapAliasEdge(val spec: string, val path: string, val alias: string, val end: int, val exported: bool)
+
+/** The `.ab` imports of a module, each with the path it names. */
+private fun aliasEdges(path: string, text: string): array<BootstrapAliasEdge> {
+    val found: array<BootstrapAliasEdge> = []
+    val slash = path.lastIndexOf("/")
+    val directory = if (slash >= 0) path.slice(0, slash) else "."
+    for (edge in bootstrapScanImports(text).edges) {
+        if (edge.provider || edge.contractOnly || !edge.source.endsWith(".ab") || edge.source.contains("\"")) continue
+        found.append(BootstrapAliasEdge(edge.source, bootstrapNormalizeModulePath("$directory/${edge.source}"), edge.alias, edge.end, edge.exported))
+    }
+    found
+}
+
+private fun aliasIsWord(byte: int): bool =
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || byte == 95 || (byte >= 97 && byte <= 122)
+
+/** The alias `spec` is given: its file's name (`./shapes/ids.ab` is `ids`), kept clear of the names the module declares and the aliases it has. */
+private fun aliasFor(spec: string, taken: Map<string, bool>): string {
+    var stem = spec.slice(spec.lastIndexOf("/") + 1, spec.size)
+    if (stem.endsWith(".ab")) stem = stem.slice(0, stem.size - 3)
+    var name = ""
+    for (index in 0 until stem.size) {
+        name = name + (if (aliasIsWord(stem[index])) stem.slice(index, index + 1) else "_")
+    }
+    if (name == "" || (name[0] >= 48 && name[0] <= 57)) name = "m$name"
+    while (taken.has(name)) name = "${name}Module"
+    name
+}
+
+/** The path a message names after `mark`, up to `stop`: "" when it does not. */
+private fun aliasBetween(message: string, mark: string, stop: string): string {
+    val start = message.indexOf(mark)
+    if (start < 0) return ""
+    val rest = message.slice(start + mark.size, message.size)
+    val end = rest.indexOf(stop)
+    if (end < 0) "" else rest.slice(0, end)
+}
+
+/** The name of an E_SEMANTIC `call.target:name` or `identifier:name`, "" for any other. */
+private fun aliasUnknownName(message: string): string {
+    for (mark in ["call.target:", "identifier:"]) {
+        val start = message.indexOf(mark)
+        if (start < 0) continue
+        var end = start + mark.size
+        while (end < message.size && aliasIsWord(message[end])) end = end + 1
+        return message.slice(start + mark.size, end)
+    }
+    ""
+}
+
+private fun aliasDeclares(declarations: array<BootstrapDeclaration>, path: string, name: string): bool {
+    for (declaration in declarations) {
+        // (A module's declarations carry a module prefix in their canonical name when it is imported under an alias.)
+        if (declaration.sourceIdentity == path && !declaration.isPrivate && bootstrapCanonicalDeclarationHasSourceName(declaration.name, name) &&
+            bootstrapDeclarationNamesModuleMember(declaration)) return true
+    }
+    false
+}
+
+fun bootstrapAnalysisAliasFixes(path: string, text: string, declarations: array<BootstrapDeclaration>,
+    var values: array<BootstrapFrontendDiagnostic>): void {
+    var relevant = false
+    for (value in values) {
+        if (value.code == "E_IMPORT_UNQUALIFIED_AMBIGUOUS" || value.code == "E_NAME_NOT_IMPORTED" || value.code == "E_SEMANTIC") relevant = true
+    }
+    if (!relevant || !text.contains("import ")) return
+    val edges = aliasEdges(path, text)
+    val taken: Map<string, bool> = Map()
+    for (declaration in declarations) if (declaration.sourceIdentity == path && declaration.name != "") taken.set(declaration.name, true)
+    for (edge in edges) if (edge.alias != "") taken.set(edge.alias, true)
+    for (value in values) {
+        if (value.code == "E_IMPORT_UNQUALIFIED_AMBIGUOUS" && value.fixes.size == 0) {
+            val parts = value.message.split("`")
+            if (parts.size < 6 || !parts[0].contains("unqualified declaration")) continue
+            val name = parts[1]
+            val paths = [bootstrapNormalizeModulePath(parts[3]), bootstrapNormalizeModulePath(parts[5])]
+            for (side in 0 until 2) {
+                for (edge in edges) {
+                    if (edge.path != paths[side] || edge.alias != "" || edge.exported) continue
+                    val alias = aliasFor(edge.spec, taken)
+                    val other = paths[1 - side]
+                    val kept = other.slice(other.lastIndexOf("/") + 1, other.size)
+                    val title = "Import \"${edge.spec}\" as $alias (`$name` stays ${kept}'s)"
+                    value.fixes.append(BootstrapFrontendFix(title, "replace", edge.end, edge.end, " as $alias"))
+                    break
+                }
+            }
+            continue
+        }
+        var name = ""
+        var declaring = ""
+        if (value.code == "E_SEMANTIC") name = aliasUnknownName(value.message)
+        if (value.code == "E_NAME_NOT_IMPORTED") {
+            val parts = value.message.split("`")
+            if (parts.size >= 3) name = parts[1]
+            declaring = bootstrapNormalizeModulePath(aliasBetween(value.message, "` is declared in ", ", which"))
+        }
+        if (name == "") continue
+        // The one aliased import that declares the name (two would be a choice the fix does not make).
+        var alias = ""
+        var matches = 0
+        for (edge in edges) {
+            if (edge.alias == "" || (declaring != "" && edge.path != declaring)) continue
+            if (aliasDeclares(declarations, edge.path, name)) {
+                alias = edge.alias
+                matches = matches + 1
+            }
+        }
+        if (matches != 1) continue
+        // A call's range can be its opening bracket, after the name.
+        var start = -1
+        if (value.begin >= 0 && value.begin + name.size <= text.size && text.slice(value.begin, value.begin + name.size) == name) start = value.begin
+        else if (value.begin - name.size >= 0 && value.begin <= text.size && text.slice(value.begin - name.size, value.begin) == name) start = value.begin - name.size
+        if (start < 0 || (start > 0 && (aliasIsWord(text[start - 1]) || text[start - 1] == 46))) continue
+        if (value.code == "E_NAME_NOT_IMPORTED") value.fixes.truncate(0)
+        value.fixes.append(BootstrapFrontendFix("Write $alias.$name", "replace", start, start, "$alias."))
+    }
+}

@@ -3221,7 +3221,10 @@ fun main {
 - Without an alias, every top-level declaration of the imported module is
   visible by its short name. Two unaliased imports that expose the same name
   make that name ambiguous: `E_IMPORT_UNQUALIFIED_AMBIGUOUS`. Source order
-  never picks a winner, so add an alias.
+  never picks a winner, so add an alias (the editor offers one for either
+  import, and then `alias.name` where a name of the aliased module stands
+  bare). A module that declares the name itself needs none: its own
+  declaration hides what its imports expose under that name.
 - Visibility is program-wide by default. A declaration that isn't `private`
   is visible by its short name in every module of the program, including
   modules that don't import its module, directly or at all. Importing still
