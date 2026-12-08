@@ -5,7 +5,8 @@
 # while there is a fix; --only takes the codes named. Both programs build and exit 42. The checks are tested with planted
 # fixes: ABLA_FIX_CONTROL=parse (a new text that does not parse to the same program) and =type (a conversion replaced by a string),
 # and =retype (a fix that changes a type with no error, tests/cases/fix/retype.ab), each fix left with its reason and the
-# file unchanged. W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab.
+# file unchanged. W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab,
+# W_BYTE_NUMBER on bytes.ab against bytes.expected.ab.
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -67,7 +68,12 @@ cp "$cases/size.ab" size.ab
 "$compiler" fix size.ab --only W_SIZE_COMPARISON --write > size.log 2>&1 || fail "W_SIZE_COMPARISON failed" size.log
 cmp -s size.ab "$cases/size.expected.ab" || { diff size.ab "$cases/size.expected.ab" || true; fail "W_SIZE_COMPARISON did not give size.expected.ab" size.log; }
 
-for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab; do
+# W_BYTE_NUMBER: a byte of a string or an array<u8> compared with a printable number has it written as its character (bytes.ab).
+cp "$cases/bytes.ab" bytes.ab
+"$compiler" fix bytes.ab --only W_BYTE_NUMBER --write > bytes.log 2>&1 || fail "W_BYTE_NUMBER failed" bytes.log
+cmp -s bytes.ab "$cases/bytes.expected.ab" || { diff bytes.ab "$cases/bytes.expected.ab" || true; fail "W_BYTE_NUMBER did not give bytes.expected.ab" bytes.log; }
+
+for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/bytes.ab" bytes.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
     set +e
     ./program
