@@ -88,6 +88,43 @@ fun main {
 // true false
 ```
 
+## Filtering, counting and totals
+
+These are in `abla/array/query`: `import "abla/array/query"` first (a call without it is `method.unknown`, and its help names the import). `any`'s rule for resources holds for the ones that only look: `count`, `firstOrNull`, `indexOfFirst`, `sum`, `sumOf` and the `maxOf`/`minOf` family borrow each element.
+`filter` copies the kept elements into a fresh array, so it needs copyable elements, as `mapped` does (numbers, strings, arrays of those, classes of plain fields; not a resource or a generic class's instance).
+
+| Call | Result |
+|---|---|
+| `values.filter { v -> test }` | a fresh array of the elements the test is true of |
+| `values.count { v -> test }` | how many |
+| `values.firstOrNull { v -> test }` | the first such element (lent, as `first()` does), or `null` |
+| `values.indexOfFirst { v -> test }` | its position, or `-1` |
+| `values.sumOf { v -> int }` | the total (`0` for an empty array) |
+| `ints.sum()`, `floats.sum()` | the total of an `array<int>` or `array<f64>` |
+| `values.maxOf { v -> int }`, `values.minOf { v -> int }` | the largest (smallest) of what the block returns; an empty array panics |
+| `values.maxOfOrNull { v -> int }`, `minOfOrNull` | the same, `null` for an empty array |
+
+`sumOf`, `maxOf` and `minOf` take a block that returns an `int`; for floats and strings write a loop (`sum()` does take an `array<f64>`). They are meant to become one
+generic function each once the language has an `Ordered` bound (a number or a string, anything with `<`), which will accept every program that uses them today.
+A map's `entries()` is an array, so all of these work on it: `scores.entries().maxOf { e -> e.value }`.
+
+```abla
+import "abla/array/query"
+import "abla/io"
+
+class Order(val id: int, val total: int)
+
+fun main {
+    val orders = [Order(1, 40), Order(2, 90), Order(3, 25)]
+    val big = orders.filter { order -> order.total > 30 }
+    println("${big.size} ${orders.count { order -> order.total < 30 }} ${orders.sumOf { order -> order.total }} ${orders.maxOf { order -> order.total }}")
+    println("${(orders.firstOrNull { order -> order.total > 50 })?.id ?? -1} ${orders.indexOfFirst { order -> order.id == 3 }}")
+}
+// output:
+// 2 1 155 90
+// 2 2
+```
+
 ## Appending another array
 
 `values.appendAll(more)` appends each element of `more` to the end of `values`,
