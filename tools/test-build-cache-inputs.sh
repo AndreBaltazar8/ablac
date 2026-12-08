@@ -161,6 +161,12 @@ test_case() {
                 before_flags=("${after_flags[@]}")
                 printf 'wasmSharedMemoryMaxBytes = 33554432\n' > "$directory/abla.toml"
             fi ;;
+        wasm-opt-level)
+            before_flags=(--target wasm32-wasi)
+            after_flags=(--target wasm32-wasi --wasm-opt-level 2) ;;
+        wasm-simd128)
+            before_flags=(--target wasm32-wasi)
+            after_flags=(--target wasm32-wasi --wasm-simd128) ;;
         raw-target) input="$out/freestanding.ab"
             before_flags+=(--target-triple x86_64-unknown-linux-gnu --object-format elf)
             after_flags+=(--target-triple aarch64-unknown-linux-gnu --object-format elf) ;;
@@ -287,7 +293,7 @@ SH
     run_build warm "${after_env[@]}" "$compiler" build "$input" "${after_flags[@]}" \
         --cache-dir "$directory/warm-cache" -o "$output"
     case "$name" in
-        ct-passes|ct-tier|ct-time|ct-trial|ct-units)
+        ct-passes|ct-tier|ct-time|ct-trial|ct-units|wasm-opt-level|wasm-simd128)
             local cache_entries
             cache_entries=$(find "$directory/warm-cache" -maxdepth 1 -type f -name 'native-*.source' | wc -l)
             [[ $cache_entries -eq 2 ]] ;;

@@ -339,9 +339,13 @@ build: nothing there can be stale, so `--no-cache` leaves it on;
 (default 2048: past it the oldest objects go). See
 [llvm-backend.md](llvm-backend.md#code-generation-units).
 
-A release WebAssembly module ends with Binaryen's `wasm-opt -O3`, run with as many
-workers as the online CPUs, up to 4 (its output does not depend on the count);
-`ABLA_WASM_OPT_CORES=<n>` sets it.
+A release WebAssembly module uses Clang `-O1` before LTO, then
+Binaryen's `wasm-opt -O3`. Use `--wasm-opt-level 1`, `2`, or `3` to select
+Clang's prelink level and `--wasm-simd128` to enable automatic SIMD128 code
+generation. These options apply to release Wasm modules, including those
+emitted by a build program. LTO and Binaryen still use O3. Binaryen uses up
+to four workers by default.
+`ABLA_WASM_OPT_CORES=<n>` sets the worker count without changing the output.
 
 A Wasm module links with a 1 MiB shadow stack, which keeps its committed memory floor low. `ABLA_WASM_STACK_BYTES=<n>` (65536 to 67108864, a multiple of 16) sets it for a
 build whose module recurses deeply; the browser compiler (`src/browser_main.ab`) is linked with 4 MiB wherever it is built (the tool chain knows the entry), which raises the depth its parser reaches from about

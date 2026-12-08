@@ -1644,6 +1644,11 @@ fun bootstrapWasmExceptionOptions(): array<string> =
 
 private val BOOTSTRAP_WASM_THREAD_FEATURES = "+atomics,+bulk-memory"
 
+// A build driver can request SIMD for the release Wasm modules it produces.
+var bootstrapWasmSimd128Requested = false
+private val BOOTSTRAP_WASM_DEFAULT_OPT_LEVEL = "1"
+var bootstrapWasmOptLevel = BOOTSTRAP_WASM_DEFAULT_OPT_LEVEL
+
 // Optimizes the module the backend kept (bootstrapLlvmHoldModule) with a fast build's
 // passes and writes its WebAssembly object, as opt and llc -O0 would: the target
 // machine's data layout (which opt gives a module without one), static relocations
@@ -5625,8 +5630,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // (The record directory is named by its key: bootstrapReleaseRuntimePlan.)
     val releaseRuntimeIdentity = if (bootstrapReleaseRuntimeDirectory == "") ""
         else "\nabla-release-runtime:${Path(bootstrapReleaseRuntimeDirectory).name()}"
-    val sourceIdentity =
-        "$graphIdentity$runtimeIdentity$collectorIdentity$releaseRuntimeIdentity\nabla-manifest:${manifest.size}\n$manifest\nabla-target:$targetIdentity\nabla-artifact:$artifact\nabla-debug:$bootstrapLlvmDebugInfo$debugDirectory\nabla-backtrace:$bootstrapLlvmBacktrace${if (bootstrapLlvmWasmNames) "\nabla-wasm-names:true" else ""}\nabla-prune:$bootstrapLlvmPruneRuntime\nabla-background-free-default:$bootstrapLlvmBackgroundFreeDefault${if (bootstrapLlvmValgrind) "\nabla-valgrind:true" else ""}\nabla-compile-eval:${bootstrapCtCacheIdentity()}\nabla-warn-unused-imports:${bootstrapUnusedImportsWanted()}"
     // Release hosted executables may keep their ordinary relocatable sidecar
     // (on request), but the executable itself is optimized across the
     // generated program and runtime boundary. LLVM-backed compiler programs
@@ -5647,6 +5650,13 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         releaseProfile && target.objectFormat != "coff" && target.name != "riscv64-linux"
     val wasmLtoEligible = target.objectFormat == "wasm" &&
         artifact == "module" && releaseProfile
+    val wasmSimd128 = wasmLtoEligible && bootstrapWasmSimd128Requested
+    val wasmSimdIdentity = if (wasmSimd128)
+        "\nabla-wasm-simd128:true" else ""
+    val wasmOptIdentity = if (wasmLtoEligible && bootstrapWasmOptLevel != BOOTSTRAP_WASM_DEFAULT_OPT_LEVEL)
+        "\nabla-wasm-opt-level:$bootstrapWasmOptLevel" else ""
+    val sourceIdentity =
+        "$graphIdentity$runtimeIdentity$collectorIdentity$releaseRuntimeIdentity\nabla-manifest:${manifest.size}\n$manifest\nabla-target:$targetIdentity\nabla-artifact:$artifact\nabla-debug:$bootstrapLlvmDebugInfo$debugDirectory\nabla-backtrace:$bootstrapLlvmBacktrace${if (bootstrapLlvmWasmNames) "\nabla-wasm-names:true" else ""}$wasmSimdIdentity$wasmOptIdentity\nabla-prune:$bootstrapLlvmPruneRuntime\nabla-background-free-default:$bootstrapLlvmBackgroundFreeDefault${if (bootstrapLlvmValgrind) "\nabla-valgrind:true" else ""}\nabla-compile-eval:${bootstrapCtCacheIdentity()}\nabla-warn-unused-imports:${bootstrapUnusedImportsWanted()}"
     val ltoEligible = hostedLtoEligible || wasmLtoEligible
     // A release Wasm module links only its LTO object, rebuilt from the LLVM
     // IR: an ordinary object of the module would be optimized and generated
@@ -6591,13 +6601,14 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         }
         // The Wasm module already went through LLVM preparation, and wasm-ld
         // will optimize across the whole module at O3.
-        compileLtoProgram.argument(if (wasmLtoEligible) "-O1" else "-O2")
+        compileLtoProgram.argument(if (wasmLtoEligible) "-O$bootstrapWasmOptLevel" else "-O2")
         compileLtoProgram.argument("-flto")
         compileLtoProgram.argument("-Wno-unused-command-line-argument")
         if (wasmLtoEligible) {
             compileLtoProgram.argument("--target=${target.llvmTriple}")
             compileLtoProgram.argument("-ffreestanding")
             compileLtoProgram.argument("-fno-stack-protector")
+            if (wasmSimd128) compileLtoProgram.argument("-msimd128")
         }
         if (macTarget) {
             compileLtoProgram.argument("--target=${target.llvmTriple}")
@@ -7240,7 +7251,13 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             if (wasmLtoEligible) {
                 linkModule.argument("--lto-O3")
                 linkModule.argument("--lto-partitions=$BOOTSTRAP_WASM_LTO_PARTITIONS")
-                if (wasmThreads) linkModule.argument("-mllvm").argument("-mattr=$BOOTSTRAP_WASM_THREAD_FEATURES")
+                if (wasmThreads) {
+                    val features = if (wasmSimd128) "$BOOTSTRAP_WASM_THREAD_FEATURES,+simd128"
+                        else BOOTSTRAP_WASM_THREAD_FEATURES
+                    linkModule.argument("-mllvm").argument("-mattr=$features")
+                } else if (wasmSimd128) {
+                    linkModule.argument("-mllvm").argument("-mattr=+simd128")
+                }
                 for (option in bootstrapWasmExceptionOptions()) {
                     linkModule.argument("-mllvm")
                     linkModule.argument(option)
