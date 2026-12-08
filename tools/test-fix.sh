@@ -7,8 +7,8 @@
 # and =retype (a fix that changes a type with no error, tests/cases/fix/retype.ab), each fix left with its reason and the
 # file unchanged. W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab,
 # W_LOGICAL_ASSIGNMENT on logical.ab against logical.expected.ab,
-# W_BYTE_NUMBER on bytes.ab against bytes.expected.ab, and the default fixes of W_COPY_CALL and W_POSITIONAL_CONSTRUCTOR on copy.ab and
-# positional.ab; several files and a directory (multi/), and a program with compile-time code (compile-time.ab).
+# W_BYTE_NUMBER on bytes.ab against bytes.expected.ab, and the default fixes of W_COPY_CALL, W_POSITIONAL_CONSTRUCTOR and W_INDEX_LOOP on copy.ab,
+# positional.ab and index.ab; several files and a directory (multi/), and a program with compile-time code (compile-time.ab).
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
 # The checks run in build/fix, so a relative compiler path is taken from where the script was started.
@@ -83,8 +83,9 @@ cp "$cases/bytes.ab" bytes.ab
 "$compiler" fix bytes.ab --only W_BYTE_NUMBER --write > bytes.log 2>&1 || fail "W_BYTE_NUMBER failed" bytes.log
 cmp -s bytes.ab "$cases/bytes.expected.ab" || { diff bytes.ab "$cases/bytes.expected.ab" || true; fail "W_BYTE_NUMBER did not give bytes.expected.ab" bytes.log; }
 
-# W_COPY_CALL, W_POSITIONAL_CONSTRUCTOR and W_WHEN_LADDER (their own hints), taken by default: copy.ab, positional.ab and ladder.ab.
-for hint in copy:W_COPY_CALL positional:W_POSITIONAL_CONSTRUCTOR ladder:W_WHEN_LADDER; do
+# W_COPY_CALL, W_POSITIONAL_CONSTRUCTOR, W_WHEN_LADDER and W_INDEX_LOOP (their own hints), taken by default: copy.ab, positional.ab,
+# ladder.ab and index.ab.
+for hint in copy:W_COPY_CALL positional:W_POSITIONAL_CONSTRUCTOR ladder:W_WHEN_LADDER index:W_INDEX_LOOP; do
     name=${hint%%:*}
     cp "$cases/$name.ab" "$name.ab"
     "$compiler" fix "$name.ab" --write > "$name.log" 2>&1 || fail "${hint#*:} failed" "$name.log"
@@ -113,7 +114,7 @@ cp "$cases/compile-time.ab" ct.ab
 cmp -s ct.ab "$cases/compile-time.expected.ab" || { diff ct.ab "$cases/compile-time.expected.ab" || true; fail "compile-time code: not compile-time.expected.ab" ct.log; }
 grep -q "^skipped W_REDUNDANT_CONVERSION .*ct.ab:8: graph analysis is incomplete" ct.log || fail "compile-time code: the fix inside a # site was not left" ct.log
 
-for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/logical.ab" logical.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab folder/main.ab folder/other.ab "$cases/compile-time.ab" ct.ab; do
+for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/logical.ab" logical.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab "$cases/index.ab" index.ab folder/main.ab folder/other.ab "$cases/compile-time.ab" ct.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
     set +e
     ./program

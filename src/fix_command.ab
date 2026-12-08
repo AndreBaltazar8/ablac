@@ -241,13 +241,17 @@ fun bootstrapFixApply(text: string, fixes: array<BootstrapFixCandidate>): Bootst
 }
 
 /** Whether the tree at `begin`..`end` lies in one of `holes`. (A call's end is where the next token begins, so a call the edit
- *  wrote ends after the blanks that follow it: `xs.isEmpty() && ok`.) */
+ *  wrote ends after the blanks that follow it: `xs.isEmpty() && ok`. An empty tree the parser makes where text was written or
+ *  removed, such as the inferred type of `val r = Ins(x = m ?? n)` at the start of its value, is at the hole's begin on one side
+ *  and may be at its end on the other: it is in the hole at either.) */
 fun bootstrapFixInHole(begin: int, end: int, holes: array<BootstrapFixHole>, after: bool): bool {
     if (begin < 0 || end < begin) return false
     for (hole in holes) {
         val holeBegin = if (after) hole.newBegin else hole.oldBegin
         val holeEnd = if (after) hole.newEnd else hole.oldEnd
         if (begin >= holeBegin && end <= holeEnd + hole.blanks && (begin < holeEnd || holeBegin == holeEnd)) return true
+        val otherEmpty = if (after) hole.oldBegin == hole.oldEnd else hole.newBegin == hole.newEnd
+        if (begin == end && otherEmpty && (begin == holeBegin || begin == holeEnd)) return true
     }
     false
 }
@@ -289,7 +293,11 @@ fun bootstrapFixSameTree(before: BootstrapExpression, after: BootstrapExpression
     // edit wrote (bootstrapLogicalLocalRhs).
     val spelled = (after.kind == "&&" || after.kind == "||") && before.text == after.kind && after.text == "${after.kind}=" &&
         bootstrapFixInHole(after.begin, after.begin, holes, true)
-    if (before.kind != after.kind || (!spelled && !bootstrapFixSameName(before.text, after.text))) return false
+    // A `for` whose head the edit wrote (W_INDEX_LOOP: `for (i in 0 until xs.size) { val x = xs[i]` is `for (x in xs) {`): its text
+    // is the name the head binds, the edit's.
+    val head = before.kind == "for" && bootstrapFixInHole(before.begin, before.begin, holes, false) &&
+        bootstrapFixInHole(after.begin, after.begin, holes, true)
+    if (before.kind != after.kind || (!spelled && !head && !bootstrapFixSameName(before.text, after.text))) return false
     val left: array<BootstrapExpression> = []
     for (child in before.children) if (!bootstrapFixInHole(child.begin, child.end, holes, false)) left.append(child)
     val right: array<BootstrapExpression> = []
