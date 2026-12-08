@@ -42,13 +42,13 @@ check_rejected invalid-not-a-subtype 'interface.cast@'
 check_rejected invalid-no-cast-after 'member:Square.r'
 check_rejected invalid-bare-unrelated 'generic.cast-arguments:Box'
 # After `if (r is Err) return` the one class left (tests/cases/modules/early-return-cast.ab; interp/jit/auto rows in expected-pass.txt); not
-# with two left, a nullable value or a `var`.
+# with two left (or one left out only in a nested block, which may not run), a nullable value or a `var`.
 "$compiler" build "$project_root/tests/cases/modules/early-return-cast.ab" -o "$output_directory/early-return-cast"
 set +e
 output=$("$output_directory/early-return-cast")
 status=$?
 set -e
-[[ $status -eq 42 && $output == $'ok: s\n3 in sum 5 -1 why.not - 40 -2 3 200' ]] ||
+[[ $status -eq 42 && $output == $'ok: s\n3 in sum 5 -1 why.not - 40 -2 3 200\n1 20 300 -1 4 5' ]] ||
     { echo "is expression: early-return-cast ($status): $output" >&2; exit 1; }
 # There the class's extension and overload are the ones called (tests/cases/modules/remaining-class-extension.ab; interp/jit/auto rows in
 # expected-pass.txt), in a release and a --fast build.
@@ -64,6 +64,7 @@ for mode in release fast; do
         { echo "is expression: remaining-class-extension ($mode, $status): $output" >&2; exit 1; }
 done
 check_rejected invalid-early-return-three 'member:Shape.r'
+check_rejected invalid-early-return-scoped 'member:Signal.c'
 check_rejected invalid-early-return-nullable 'member:nullable:Result<i64>.value'
 check_rejected invalid-early-return-var 'member:Result<i64>.value'
 echo "is expression: \`x is T\` tests the class and casts where it holds (and after an early return, the one class left), bare \`is Ok\` takes the value's arguments; the wrong uses are refused"

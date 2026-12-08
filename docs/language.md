@@ -1608,7 +1608,9 @@ fun main {
   an `if` that leaves where it holds, `if (result is Err) return …`, or after
   a `when` whose `is Err` arm leaves), a value of a sealed interface with one
   class left is that class: `result.value` of the `Ok`, as a value is not null
-  after `if (x == null) return`. With two or more classes left, a nullable
+  after `if (x == null) return`. The tests that leave add up: of `A`, `B`
+  and `C`, after `if (x is A) return` and `if (x is B) return` (or a `when`
+  arm and an `if`), `x` is the `C`. With two or more classes left, a nullable
   value or a `var`, it keeps its type.
 - **Inheritance.** `interface Solid : Shape, Named { … }` extends other
   interfaces. A `Solid` stands wherever a `Shape` is expected, a class that
