@@ -574,6 +574,7 @@ test-serial: ablac
 	tools/test-when-ladder.sh $(COMPILER)
 	tools/test-redundant-this.sh $(COMPILER)
 	tools/test-alias-fixes.sh $(COMPILER)
+	tools/test-text-fixes.sh $(COMPILER)
 	tools/test-unused-trusted.sh $(COMPILER)
 	tools/test-named-method-arguments.sh $(COMPILER)
 	tools/test-auto-copy.sh $(COMPILER)

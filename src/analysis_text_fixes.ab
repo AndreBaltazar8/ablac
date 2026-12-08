@@ -1,0 +1,97 @@
+// Editor quick fix for a class written in a string template (`string.interpolation:P`): declares `fun P.text(): string` after the class,
+// writing its name and the fields a template can insert (strings, integers, bool, char, enums and nominal scalars, and floats where abla/float/text is imported), and
+// writes `.text()` after the inserted value. A choice (kind "replace"). Left out: a generic class, a resource class, a class declared in
+// another file, a class that already has a `text` (a method or an extension), a `secret` field, and any field a template cannot insert.
+import "frontend_diagnostics.ab"
+import "parser.ab"
+import "sema.ab"
+import "simd_types.ab"
+import "abla/text"
+
+private fun textIsWord(byte: int): bool =
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || byte == 95 || (byte >= 97 && byte <= 122)
+
+/** Whether a template inserts a field of this type as it is: no fix writes a conversion. */
+private fun textInsertable(type: string, enums: Map<string, bool>, floats: bool): bool {
+    if (type == "string" || type == "bool" || type == "char" || type == "int" || type == "i8" || type == "i16" || type == "i32" ||
+        type == "i64" || type == "u8" || type == "u16" || type == "u32" || type == "u64") return true
+    if ((type == "f64" || type == "f32") && floats) return true
+    enums.has(type)
+}
+
+fun bootstrapAnalysisTextFixes(path: string, text: string, declarations: array<BootstrapDeclaration>, written: array<BootstrapDeclaration>,
+    var values: array<BootstrapFrontendDiagnostic>): void {
+    for (value in values) {
+        if (value.code != "E_SEMANTIC" || value.fixes.size > 0) continue
+        val mark = "string.interpolation:"
+        val at = value.message.indexOf(mark)
+        if (at < 0) continue
+        var end = at + mark.size
+        while (end < value.message.size && textIsWord(value.message[end])) end = end + 1
+        if (end < value.message.size && value.message[end] != 64) continue
+        val name = value.message.slice(at + mark.size, end)
+        if (name == "") continue
+        var found = -1
+        var declared = false
+        // The enums (and nominal scalars) of this file, as written: kind "type"; a template inserts the variant name or the wrapped value.
+        val enums: Map<string, bool> = Map()
+        for (declaration in written) if (declaration.kind == "type") enums.set(declaration.name, true)
+        for (index in 0 until declarations.size) {
+            val declaration = declarations[index]
+            if (declaration.kind == "class" && declaration.name == name) {
+                // (The class of this file is the one the fix writes the function for.)
+                if (found < 0 || declaration.sourceIdentity == path) found = index
+                for (method in declaration.methods) if (bootstrapCanonicalDeclarationHasSourceName(method.name, "text")) declared = true
+            }
+            if (declaration.extensionOwner == name && bootstrapCanonicalDeclarationHasSourceName(declaration.name, "text")) declared = true
+        }
+        if (found < 0) continue
+        val declaration = declarations[found]
+        val title = if (declared) "Write .text()" else "Add fun $name.text()"
+        // The inserted value of the template, from the error's place to the `}` that closes it, gets `.text()` when it is one primary expression.
+        val use: array<BootstrapFrontendFix> = []
+        // (The error's place can be inside the value: a constructor's argument. The part starts after the `${` before it.)
+        var from = value.begin
+        if (value.begin >= 0 && value.begin < text.size) {
+            val open = text.slice(0, value.begin + 1).lastIndexOf("\${")
+            if (open >= 0 && !text.slice(open, value.begin).contains("\n") && !text.slice(open, value.begin).contains("\"")) from = open + 2
+        }
+        var cursor = from
+        var depth = 0
+        while (cursor >= 0 && cursor < text.size) {
+            val byte = text[cursor]
+            if (byte == 40 || byte == 91 || byte == 123) depth = depth + 1
+            else if (byte == 41 || byte == 93) depth = depth - 1
+            else if (byte == 125) {
+                if (depth == 0) break
+                depth = depth - 1
+            } else if (byte == 10 || byte == 34) {
+                cursor = -1
+                break
+            }
+            cursor = cursor + 1
+        }
+        if (cursor > from && cursor < text.size && bootstrapFrontendIsPrimary(text.slice(from, cursor))) {
+            use.append(BootstrapFrontendFix(title, "replace", cursor, cursor, ".text()"))
+        }
+        if (declared) {
+            // The class has a text; the use only has to call it.
+            if (use.size > 0) value.fixes.append(use[0])
+            continue
+        }
+        if (declaration.sourceIdentity != path || declaration.typeParameters.size != 0 || declaration.isResource || declaration.begin < 0 ||
+            declaration.end > text.size || declaration.end < 1 || (text[declaration.end - 1] != 125 && text[declaration.end - 1] != 41)) continue
+        val floats = text.contains("import \"abla/float/text\"")
+        var shown = ""
+        for (index in 0 until declaration.parameters.size) {
+            if (index >= declaration.parameterKinds.size || index >= declaration.parameterTypes.size) break
+            val kind = declaration.parameterKinds[index]
+            val type = declaration.parameterTypes[index]
+            if ((kind != "val" && kind != "var") || bootstrapIsSecretType(type) || !textInsertable(type, enums, floats)) continue
+            val field = declaration.parameters[index]
+            shown = shown + (if (shown == "") "" else ", ") + "$field=\${$field}"
+        }
+        val function = "\n\nfun $name.text(): string = \"$name${if (shown == "") "" else "($shown)"}\""
+        value.fixes.append(BootstrapFrontendFix(title, "replace", declaration.end, declaration.end, function, use))
+    }
+}
