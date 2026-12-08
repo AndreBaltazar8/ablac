@@ -8,16 +8,20 @@ import "abla/unsafe/memory/raw"
 // The build installs these entry points only for wasm32-wasi-threads.
 // The lock protects allocator metadata and the transition to shared mode.
 // Registry operations may take this lock. The heap never takes the registry gate.
+/// Returns the address of the shared heap mutex and transition state.
 trusted fun __ablaRuntimeWasmHeapLockAddress(): int = nativeStaticAllocate(16)
 
+/// Acquires the shared heap mutex.
 @inline
 trusted fun __ablaRuntimeWasmHeapLock(): void =
     __ablaRuntimeWasmFutexLock(__ablaRuntimeWasmHeapLockAddress())
 
+/// Releases the shared heap mutex.
 @inline
 trusted fun __ablaRuntimeWasmHeapUnlock(): void =
     __ablaRuntimeWasmFutexUnlock(__ablaRuntimeWasmHeapLockAddress())
 
+/// Reports whether the guest heap has entered shared mode.
 @inline
 trusted fun __ablaRuntimeWasmHeapShared(): bool =
     ablaRuntimeAtomicLoadI32(__ablaRuntimeWasmHeapLockAddress() + 4) != i32(0)
@@ -25,6 +29,7 @@ trusted fun __ablaRuntimeWasmHeapShared(): bool =
 // The creator calls this before publishing a job. A6 has neither a per-thread
 // region head nor a way to scan peer roots. An open region cannot cross the
 // transition, and both kinds of sweep stay disabled until A8.
+/// Enters shared heap mode before the first job is published.
 trusted fun __ablaRuntimeWasmHeapReplace_PlatformThreadsEnable(): void {
     __ablaRuntimeWasmHeapLock()
     if (ablaRuntimeLoadI32(__ablaRuntimeWasmHeapLockAddress() + 8) != 0) {
@@ -35,20 +40,24 @@ trusted fun __ablaRuntimeWasmHeapReplace_PlatformThreadsEnable(): void {
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Reports whether the guest may use the heap from several workers.
 trusted fun __ablaRuntimeWasmHeapReplace_PlatformThreadsEnabled(): bool =
     __ablaRuntimeWasmHeapShared()
 
 // Root frames are needed until sharing starts. After that there is no sweep
 // and the old shared head must no longer link frames from worker stacks.
+/// Links a root frame while the guest has exclusive access to the heap.
 trusted fun __ablaRuntimeWasmHeapWrap_RootsPush(frame: int, roots: int, count: int): int =
     if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeRootsPushWithHeapLockHeld(frame, roots,
         count)
 
+/// Unlinks an exclusive-mode root frame while root tracking is active.
 trusted fun __ablaRuntimeWasmHeapWrap_RootsPop(frame: int): int =
     if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeRootsPopWithHeapLockHeld(frame)
 
 // A panic may call into the host. Do not format into unused heap capacity,
 // since another worker can claim that memory now.
+/// Writes a panic without using scratch space in the shared heap.
 @noinline
 trusted fun __ablaRuntimeWasmHeapReplace_WasmPanicWrite(data: int, length: int): void {
     __ablaHostWrite(i32(2), i32(__ablaRuntimeStringData("panic: ")), i32(7))
@@ -74,6 +83,7 @@ private trusted fun __ablaRuntimeWasmHeapRequireExclusive(): void {
     }
 }
 
+/// Allocates from the Wasm heap under its mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_WasmMalloc(requested: int): int {
     __ablaRuntimeWasmHeapLock()
     val result = __ablaRuntimeWasmMallocWithHeapLockHeld(requested)
@@ -81,12 +91,14 @@ trusted fun __ablaRuntimeWasmHeapWrap_WasmMalloc(requested: int): int {
     result
 }
 
+/// Returns a block to the Wasm allocator under its mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_WasmMallocFree(address: int): void {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmMallocFreeWithHeapLockHeld(address)
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Allocates untracked memory under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformRawAllocate(size: int): int {
     __ablaRuntimeWasmHeapLock()
     val result = __ablaRuntimePlatformRawAllocateWithHeapLockHeld(size)
@@ -94,24 +106,28 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformRawAllocate(size: int): int {
     result
 }
 
+/// Returns an untracked allocation under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformRawFree(address: int): void {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimePlatformRawFreeWithHeapLockHeld(address)
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Releases a tracked allocation under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformFree(address: int): void {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimePlatformFreeWithHeapLockHeld(address)
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Updates an allocation's recorded layout under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetLayout(address: int, layout: int): void {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimePlatformMemorySetLayoutWithHeapLockHeld(address, layout)
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Reads the total live allocation size under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryLiveBytes(): int {
     __ablaRuntimeWasmHeapLock()
     val result = __ablaRuntimePlatformMemoryLiveBytesWithHeapLockHeld()
@@ -119,6 +135,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryLiveBytes(): int {
     result
 }
 
+/// Reads a heap statistic under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryHeapStat(which: int): int {
     __ablaRuntimeWasmHeapLock()
     val result = __ablaRuntimePlatformMemoryHeapStatWithHeapLockHeld(which)
@@ -148,6 +165,7 @@ private trusted fun __ablaRuntimeWasmHeapShallowCensus(): void {
     }
 }
 
+/// Records a heap census, limited to stable headers in shared mode.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCensusTake(): void {
     __ablaRuntimeWasmHeapLock()
     if (__ablaRuntimeWasmHeapShared()) __ablaRuntimeWasmHeapShallowCensus()
@@ -155,6 +173,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCensusTake(): void {
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Reads a census word under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCensusWord(index: int): int {
     __ablaRuntimeWasmHeapLock()
     val result = __ablaRuntimePlatformMemoryCensusWordWithHeapLockHeld(index)
@@ -162,6 +181,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCensusWord(index: int): int 
     result
 }
 
+/// Reads the live allocation limit under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryLimit(): int {
     __ablaRuntimeWasmHeapLock()
     val result = __ablaRuntimePlatformMemoryLimitWithHeapLockHeld()
@@ -169,6 +189,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryLimit(): int {
     result
 }
 
+/// Validates and records a live allocation limit under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetLimit(limit: int): void {
     __ablaRuntimeWasmHeapLock()
     if (limit < __ablaRuntimeWasmLiveBytes || limit > __ablaRuntimeWasmMemoryMaximum) {
@@ -179,6 +200,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetLimit(limit: int): void {
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Sets how much allocation growth triggers a collection.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetCollectionGrowth(bytes: int): void {
     if (bytes <= 0) ablaRuntimeTrap()
     __ablaRuntimeWasmHeapLock()
@@ -186,12 +208,14 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetCollectionGrowth(bytes: i
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Switches the collector to manual operation under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetManualCollection(): void {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimePlatformMemorySetManualCollectionWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Records a heap checkpoint while the heap is still exclusive.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCheckpoint(): int {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmHeapRequireExclusive()
@@ -200,6 +224,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCheckpoint(): int {
     result
 }
 
+/// Restores an exclusive heap to the supplied checkpoint.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryReset(checkpoint: int): void {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmHeapRequireExclusive()
@@ -207,6 +232,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryReset(checkpoint: int): void
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Opens a region and records its depth while the heap is still exclusive.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformRegionBegin(): int {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmHeapRequireExclusive()
@@ -217,9 +243,11 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformRegionBegin(): int {
     result
 }
 
+/// Suspends the current region in exclusive mode and returns its address.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformRegionSuspend(): int =
     if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimePlatformRegionSuspendWithHeapLockHeld()
 
+/// Closes the indicated exclusive-mode region and updates the open-region depth.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformRegionEnd(regionAddress: int): void {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmHeapRequireExclusive()
@@ -229,6 +257,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformRegionEnd(regionAddress: int): voi
     __ablaRuntimeWasmHeapUnlock()
 }
 
+/// Promotes an allocation out of its region under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformPromoteAllocation(address: int): int {
     __ablaRuntimeWasmHeapLock()
     if (__ablaRuntimeWasmRegion != 0) __ablaRuntimeWasmHeapCheckLimit(ablaRuntimeLoadI64(address -
@@ -238,6 +267,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformPromoteAllocation(address: int): i
     result
 }
 
+/// Allocates tracked memory with a layout and owner under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateOwned(requested: int, layout: int,
     owner: int): int {
     __ablaRuntimeWasmHeapLock()
@@ -247,6 +277,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateOwned(requested: int, layo
     result
 }
 
+/// Allocates tracked memory with a layout under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateLayout(requested: int, layout: int): int {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmHeapCheckLimit(requested)
@@ -255,6 +286,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateLayout(requested: int, lay
     result
 }
 
+/// Allocates tracked memory under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocate(requested: int): int {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmHeapCheckLimit(requested)
@@ -263,6 +295,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocate(requested: int): int {
     result
 }
 
+/// Collects an exclusive heap and returns zero once it is shared.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCollect(): int {
     if (__ablaRuntimeWasmHeapShared()) return 0
     __ablaRuntimeWasmHeapLock()
@@ -272,6 +305,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCollect(): int {
     result
 }
 
+/// Checks for collection pressure before sharing without sweeping a shared heap.
 trusted fun __ablaRuntimeWasmHeapWrap_MemoryPressure(): int {
     if (__ablaRuntimeWasmHeapShared()) return 0
     __ablaRuntimeWasmHeapLock()
@@ -281,6 +315,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_MemoryPressure(): int {
     result
 }
 
+/// Checks for collection pressure at a loop safepoint while the heap is exclusive.
 trusted fun __ablaRuntimeWasmHeapWrap_MemoryPressureLoop(): int {
     if (__ablaRuntimeWasmHeapShared()) return 0
     __ablaRuntimeWasmHeapLock()
