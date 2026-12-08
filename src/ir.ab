@@ -370,6 +370,19 @@ var bootstrapIrLiveReload: bool = false
 // Where the analysis of the program being lowered narrowed a value's type (BootstrapSemanticResult.refinementSites): lowering
 // narrows it there and nowhere else, so a call there is lowered as the analysis typed it.
 var bootstrapIrRefinementSites: BootstrapStringSet = bootstrapStringSet()
+// The class the analysis found a value to be where its sealed interface has one left (bootstrapRemainingRefinementSite), by site.
+var bootstrapIrRemainingTypes: Map<string, string> = Map()
+
+/** The `<site>=<class>` entries among the analysis's refinement sites (bootstrapRemainingRefinementSite), as a map. */
+fun bootstrapIrRemainingTypesOf(sites: array<string>): Map<string, string> {
+    var types: Map<string, string> = Map()
+    for (site in sites) {
+        if (!site.startsWith("rest:")) continue
+        val mark = site.indexOf("=")
+        if (mark > 0) types.set(site.slice(0, mark), site.slice(mark + 1, site.size))
+    }
+    types
+}
 // Decision #51 B: a temporary is dropped right after the call that borrowed it, not at the end of its statement.
 val bootstrapIrDropTemporariesAfterCall: bool = false
 
@@ -6422,7 +6435,7 @@ class BootstrapLowerer(
             expression.children[0].kind == "as?" && expression.children[1].kind == "null") {
             if (conditionIsTrue == (expression.kind == "!=")) {
                 this.addTypeRefinement(expression.children[0].children[0], bootstrapNormalizeType(expression.children[0].text))
-            }
+            } else this.addRemainingRefinement(expression.children[0].children[0])
             return
         }
         val name = bootstrapNullableRefinementName(expression)
@@ -6449,6 +6462,15 @@ class BootstrapLowerer(
                 this.refinementScopes.append(this.currentScope)
             }
         }
+    }
+
+    /** Where the test of a value's class does not hold, or after a `when` whose `is` arms leave: the one class its sealed interface has left,
+     *  where the analysis found one (bootstrapRemainingRefinementSite). */
+    fun addRemainingRefinement(expression: BootstrapExpression): void {
+        if (expression.kind != "identifier" || bootstrapIrRemainingTypes.size == 0) return
+        val type = bootstrapIrRemainingTypes.get(bootstrapRemainingRefinementSite(bootstrapIrSourceIdentity, expression)) ?? ""
+        if (type != "") this.addTypeRefinement(expression, type)
+        return
     }
 
     /** In an `is` arm: the subject (a local or parameter) has the type tested, where the analysis gave it that type (not a `var`,
@@ -11445,6 +11467,8 @@ fun bootstrapLowerBlock(
         if (after != "") lowerer.addNullableRefinements(
             lowered.children[0], after == "true"
         )
+        // After a `when` whose `is Err` arm returns, its subject is what the sealed interface has left (as the analysis found).
+        if (lowered.kind == "when" && lowered.children.size > 0) lowerer.addRemainingRefinement(lowered.children[0])
         if (lowered.kind == "local.val" || lowered.kind == "local.var") {
             if (!capturesCollected) {
                 lowerer.collectCapturedNames(expression, captured)
@@ -14340,9 +14364,12 @@ fun bootstrapLowerParsedCached(
         )
         // (Restored after: compile-time code is lowered for an analysis of its own while another program is.)
         val outerSites = bootstrapIrRefinementSites
+        val outerRemaining = bootstrapIrRemainingTypes
         bootstrapIrRefinementSites = bootstrapStringSetOf(analyzed.refinementSites)
+        bootstrapIrRemainingTypes = bootstrapIrRemainingTypesOf(analyzed.refinementSites)
         val program = lowerer.lower(parsed, contextFirst, contextSecond, cache, pruneUnused)
         bootstrapIrRefinementSites = outerSites
+        bootstrapIrRemainingTypes = outerRemaining
         program
     }
     bootstrapAssertIrEmptyArrays()

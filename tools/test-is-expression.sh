@@ -50,6 +50,19 @@ status=$?
 set -e
 [[ $status -eq 42 && $output == $'ok: s\n3 in sum 5 -1 why.not - 40 -2 3 200' ]] ||
     { echo "is expression: early-return-cast ($status): $output" >&2; exit 1; }
+# There the class's extension and overload are the ones called (tests/cases/modules/remaining-class-extension.ab; interp/jit/auto rows in
+# expected-pass.txt), in a release and a --fast build.
+for mode in release fast; do
+    flags=()
+    [[ $mode == fast ]] && flags=(--fast)
+    "$compiler" build "$project_root/tests/cases/modules/remaining-class-extension.ab" -o "$output_directory/remaining-class-extension-$mode" "${flags[@]}"
+    set +e
+    output=$("$output_directory/remaining-class-extension-$mode")
+    status=$?
+    set -e
+    [[ $status -eq 42 && $output == 'square 13 203|square 13 203|square 13 203|shape 1 100|circle' ]] ||
+        { echo "is expression: remaining-class-extension ($mode, $status): $output" >&2; exit 1; }
+done
 check_rejected invalid-early-return-three 'member:Shape.r'
 check_rejected invalid-early-return-nullable 'member:nullable:Result<i64>.value'
 check_rejected invalid-early-return-var 'member:Result<i64>.value'
