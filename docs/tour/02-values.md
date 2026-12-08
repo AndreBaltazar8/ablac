@@ -14,6 +14,54 @@ Use `count += 1` to write `count = count + 1` and `count -= 1` to write
 
 See [types](../language.md#types) and the [text API](../stdlib/text.md).
 
+## Converting numbers
+
+A numeric type name is a function: `f64(n)` and `f32(n)` make a float from an integer, `int(x)`, `u8(x)` and `i32(x)`
+make an integer from a float. A float becomes an integer by dropping its fraction, and a float outside the range stops at
+the type's end (`u8(300.0)` is 255); an integer converted to a narrower integer keeps its low bits (`u8(300)` is 44). No
+import is needed for the conversion itself (printing the float in a template needs `abla/float/text`). See [numbers and conversions](../language.md#types).
+
+[Runnable source](../../tests/cases/tour/02-conversions.ab):
+
+```abla run source=../../tests/cases/tour/02-conversions.ab
+import "abla/float/text"
+import "abla/io"
+
+fun main {
+    val items = 7
+    val average = f64(items) / 2.0
+    val whole = int(average)
+    val clipped = u8(300.0)
+    val wrapped = u8(300)
+    println("$average $whole $clipped $wrapped")
+}
+// output:
+// 3.5 3 255 44
+```
+
+## Text methods without an import
+
+Common methods on `string`, arrays, maps and integers work with no `import` line for them: `trim()`, `parseInt()`,
+`removePrefix()`, `splitOnce()` and `getOrDefault()` among them. The compiler loads the library module the first time a
+program calls one. `splitOnce` gives a pair, or `null` when the separator is absent, so `?? return` (from the errors chapter)
+leaves `main` for a line without `=`, and `val (key, value) = ...` names both parts. The [language reference](../language.md)
+lists the names.
+
+[Runnable source](../../tests/cases/tour/02-library.ab):
+
+```abla run source=../../tests/cases/tour/02-library.ab
+import "abla/io"
+
+fun main {
+    val raw = "  width=42  "
+    val (key, value) = raw.trim().splitOnce("=") ?? return
+    val doubled = (value.parseInt() ?? 0) * 2
+    println("${key.removePrefix("wi")} $doubled")
+}
+// output:
+// dth 84
+```
+
 [Runnable source](../../tests/cases/tour/02-values.ab):
 
 ```abla run source=../../tests/cases/tour/02-values.ab

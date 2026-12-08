@@ -1,7 +1,8 @@
 # Classes and interfaces
 
-A class lists constructor properties as `val` or `var`. Methods can refer to
-those properties. An interface declares operations; the class explicitly
+A class lists constructor properties as `val` or `var`. Methods name those
+properties directly (`width`, not `this.width`; `this.` is only needed when a parameter or
+local has the same name). An interface declares operations; the class explicitly
 names the interfaces it implements after `:`. Merely having matching method
 names does not make a class conform.
 
@@ -79,6 +80,46 @@ fun main {
 // square of side 3
 // area 10
 // no shape
+```
+
+## Testing a class: `is`
+
+`shape is Circle` is a bool, and where it holds (the `then` of an `if`, the right side of `&&`) `shape` has the class's
+type. After `if (shape is Circle) return ...` the rest of the block knows what is left: with one class remaining in a
+sealed interface, `shape` is a `Square` there, so `shape.side` needs no `when`.
+
+[Runnable source](../../tests/cases/tour/04-narrowing.ab):
+
+```abla run source=../../tests/cases/tour/04-narrowing.ab
+import "abla/io"
+
+sealed interface Shape {
+    fun area(): int
+}
+
+class Circle(val radius: int) : Shape {
+    fun area(): int = 3 * radius * radius
+}
+class Square(val side: int) : Shape {
+    fun area(): int = side * side
+}
+
+fun describe(shape: Shape): string {
+    if (shape is Circle) return "circle of radius ${shape.radius}"
+    "square of side ${shape.side}"
+}
+
+fun main {
+    println(describe(Circle(2)))
+    println(describe(Square(3)))
+    val shape: Shape = Square(4)
+    val large = shape is Square && shape.side > 3
+    println("large square: $large")
+}
+// output:
+// circle of radius 2
+// square of side 3
+// large square: true
 ```
 
 ## Enums

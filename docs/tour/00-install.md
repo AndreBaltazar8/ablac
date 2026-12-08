@@ -34,7 +34,7 @@ first program.
 
 ## Start a project
 
-With v0.2.82 or a current build, create and run a starter app
+With v0.2.85 or a current build, create and run a starter app
 from a directory you own:
 
 ```sh

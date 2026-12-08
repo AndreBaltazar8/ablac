@@ -51,4 +51,16 @@ A release build with `-g` has source lines but omits the development
 build's variable descriptions. See [debugging](../debugging.md) for DWARF,
 crash stacks, WebAssembly source maps and debugger source-path mapping.
 
+## Let the compiler fix the small things
+
+Some warnings come with a fix that keeps what the program means: an import nothing uses, a conversion that converts
+nothing, a `return` at the end of a body that returns nothing. `ablac fix` applies them. It prints a diff and writes
+nothing until you add `--write`; `--check` exits 1 while a fix is left (for CI), and a fix that is a choice, such as a
+did-you-mean, is only applied when `--only` names its code. See [the toolchain reference](../toolchain.md).
+
+```sh
+ablac fix src            # show the fixes as a diff
+ablac fix src --write    # apply them
+```
+
 [Previous](13-repl.md) · [Tour](README.md)

@@ -18,6 +18,45 @@ position, write `for (i, n in numbers)`: `i` counts from 0, so the last index is
 one less than the size. To read every entry of a map, `import "abla/map"` and
 write `for ((key, value) in counts.entries())`.
 
+## Filtering and totals
+
+`import "abla/array/query"` adds `filter`, `count`, `firstOrNull`, `sum`, `maxOf` and their relatives (without the import
+the compiler's message names it). A block takes the element as a parameter and returns what to test or add up; `filter`
+copies the kept elements into a new array. A `Map()` with no type arguments takes its key and value types from its
+first `set`; read before any `set`, it is an error, and `Map<string, int>()` says the types outright.
+
+[Runnable source](../../tests/cases/tour/07-query.ab):
+
+```abla run source=../../tests/cases/tour/07-query.ab
+import "abla/array/query"
+import "abla/io"
+
+fun main {
+    val prices = [12, 5, 30, 8]
+    val large = prices.filter { p -> p > 10 }
+    println("${large.size} large, ${prices.count { p -> p < 10 }} small, total ${prices.sum()}")
+    println("first over 20: ${(prices.firstOrNull { p -> p > 20 }) ?? -1}, largest ${prices.maxOf { p -> p }}")
+}
+// output:
+// 2 large, 2 small, total 55
+// first over 20: 30, largest 30
+```
+
+[Runnable source](../../tests/cases/tour/07-map-inferred.ab):
+
+```abla run source=../../tests/cases/tour/07-map-inferred.ab
+import "abla/io"
+
+fun main {
+    var seen = Map()
+    seen.set("a", true)
+    seen.set("b", false)
+    println("${seen.size} keys, a is ${seen.getOrDefault("a", false)}, c is ${seen.getOrDefault("c", false)}")
+}
+// output:
+// 2 keys, a is true, c is false
+```
+
 See [arrays](../language.md#arrays), [maps](../language.md#maps), and
 [array operations](../stdlib/arrays.md).
 
