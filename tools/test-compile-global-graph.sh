@@ -50,6 +50,13 @@ for mode in interp jit auto; do
     actual=$("$out/kept-tvar-$mode")
     [[ $actual == '0 0 0 0 10' ]] || { printf 'kept TVar mismatch (%s): %s\n' "$mode" "$actual" >&2; exit 1; }
 done
+# The closure a `#` site makes, dropped by the code that bound it, leaves the site's kept value whole.
+for mode in interp jit; do
+    ABLA_COMPILE_EVAL=$mode "$compiler" build tests/cases/compile-global-graph/site-closure.ab \
+        -o "$out/site-closure-$mode" --fast --no-cache >"$out/site-closure-$mode.log" 2>&1
+    actual=$("$out/site-closure-$mode")
+    [[ $actual == '1 2' ]] || { printf 'site closure mismatch (%s): %s\n' "$mode" "$actual" >&2; exit 1; }
+done
 "$compiler" build tests/cases/compile-global-graph/codec.ab \
     -o "$out/codec" --fast --no-cache >"$out/codec.log" 2>&1
 "$out/codec"
