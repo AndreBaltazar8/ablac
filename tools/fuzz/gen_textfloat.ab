@@ -1,0 +1,238 @@
+// text_float_check (#648): text and floats where the compile-time evaluator has its own implementation and compiled code
+// the library's: strings of multi-byte UTF-8 indexed by byte, sliced (also inside a code point, read as bytes), measured
+// in code points and searched; f64 values given by their bits (ends, subnormals, -0.0, the infinities, values near powers
+// of ten) and made by arithmetic, written by f64Text and interpolation (shortest round trip), read back by f64Parse, and
+// decimal texts parsed; a Map's keys and values in insertion order after sets, overwrites, removals and re-insertions; a
+// stable sortedBy with ties and a byte-order sort of strings; and the same kinds of values made by `#` code (a string, an
+// f64, a Map and a sorted array as module values) read by the program. The generator works each value out with the same
+// library functions, natively; a NaN is tested, not written (its sign is unspecified).
+import "abla/text"
+import "abla/float"
+import "abla/float/text"
+import "./prng.ab"
+import "./gen.ab"
+
+val TF_PIECES: array<string> = ["a", "Z", "é", "ß", "日本", "😀", "Ω", "x", "ğ", "€", " ", "-", "語"]
+val TF_KEYS: array<string> = ["k", "é", "日", "z", "aa", "😀", "b", "ü", "q"]
+
+/** A digest of a string's bytes: its size and a positional sum, so a text with an invalid sequence is printed as numbers. */
+fun tfDigest(text: string): string {
+    var sum = 0
+    for (k in 0 until text.size) sum = (sum * 31 + text[k] * (k + 1)) % 1000000007
+    "${text.size}/$sum"
+}
+
+fun tfDigestSource(index: int): array<string> = [
+    "fun tfDigest$index(text: string): string {",
+    "    var sum = 0",
+    "    for (k in 0 until text.size) sum = (sum * 31 + text[k] * (k + 1)) % 1000000007",
+    "    \"\${text.size}/\$sum\"",
+    "}"]
+
+/** An f64 by its bits: an end, a subnormal, a zero, an infinity, near a power of ten, or random. */
+fun FuzzGen.tfBits(): int {
+    val roll = this.r.below(10)
+    if (roll == 0) return this.r.pickInt([0, 1, 4503599627370495, 4503599627370496, 9218868437227405311])
+    if (roll == 1) return this.r.pickInt([-9223372036854775807 - 1, 9218868437227405312, -4503599627370496])
+    if (roll == 2) return f64ToBits(f64FromInt(this.r.range(-1000000, 1000000)) / 1000.0)
+    if (roll == 3) return f64ToBits(f64Parse(this.r.pick(["0.1", "0.2", "0.3", "1e21", "1e-7", "123456789012345680000", "5e-324", "1.7976931348623157e308", "9007199254740993", "0.000001", "1e+300"])))
+    if (roll == 4) return this.r.next() & 9218868437227405311
+    if (roll == 5) return f64ToBits(f64FromInt(this.r.range(-99, 99)))
+    this.r.next()
+}
+
+fun tfIsNaN(bits: int): bool {
+    val value = f64FromBits(bits)
+    value != value
+}
+
+fun FuzzGen.textFloatCheck(index: int): FuzzCheck {
+    val lines: array<string> = []
+    for (line in tfDigestSource(index)) lines.append(line)
+    val body: array<string> = ["    var out = \"\""]
+    val expected: array<string> = []
+    // text
+    val pieces: array<string> = []
+    for (k in 0 until this.r.range(2, 6)) pieces.append(this.r.pick(TF_PIECES))
+    val text = textJoin(pieces, "")
+    body.append("    val t = \"$text\"")
+    body.append("    out = out + \"\${t.size};\${t.codePointCount()};\${tfDigest$index(t)};\"")
+    expected.append("${text.size};${text.codePointCount()};${tfDigest(text)};")
+    for (q in 0 until this.r.range(2, 5)) {
+        val roll = this.r.below(6)
+        if (roll == 0 && text.size > 0) {
+            val at = this.r.below(text.size)
+            body.append("    out = out + \"\${t[$at]};\"")
+            expected.append("${text[at]};")
+        } else if (roll == 1) {
+            val begin = this.r.below(text.size + 1)
+            val end = begin + this.r.below(text.size - begin + 1)
+            body.append("    out = out + tfDigest$index(t.slice($begin, $end)) + \";\"")
+            expected.append("${tfDigest(text.slice(begin, end))};")
+        } else if (roll == 2) {
+            val count = text.codePointCount()
+            val begin = this.r.below(count + 1)
+            val end = begin + this.r.below(count - begin + 1)
+            body.append("    out = out + tfDigest$index(t.codePointSlice($begin, $end)) + \";\" + \"\${t.codePointAt($begin)};\"")
+            expected.append("${tfDigest(text.codePointSlice(begin, end))};${text.codePointAt(begin)};")
+        } else if (roll == 3) {
+            val needle = this.r.pick(TF_PIECES)
+            body.append("    val n$q = \"$needle\"")
+            body.append("    out = out + \"\${t.indexOf(n$q)},\${t.lastIndexOf(n$q)},\${t.split(n$q).size};\"")
+            expected.append("${text.indexOf(needle)},${text.lastIndexOf(needle)},${text.split(needle).size};")
+        } else if (roll == 4) {
+            body.append("    out = out + tfDigest$index(t.uppercase() + t.lowercase() + t.replace(\"é\", \"e\")) + \";\"")
+            expected.append("${tfDigest(text.uppercase() + text.lowercase() + text.replace("é", "e"))};")
+        } else {
+            val begin = this.r.below(text.size + 1)
+            val end = begin + this.r.below(text.size - begin + 1)
+            body.append("    out = out + \"\${t.slice($begin, $end).isValidUtf8()},\${(t + t.slice($begin, $end)).codePointCount()};\"")
+            val part = text.slice(begin, end)
+            expected.append("${part.isValidUtf8()},${(text + part).codePointCount()};")
+        }
+    }
+    // floats
+    for (q in 0 until this.r.range(2, 5)) {
+        val aBits = this.tfBits()
+        val bBits = this.tfBits()
+        val a = f64FromBits(aBits)
+        val b = f64FromBits(bBits)
+        val roll = this.r.below(5)
+        if (roll == 0) {
+            body.append("    val f$q = f64FromBits($aBits)")
+            if (tfIsNaN(aBits)) {
+                body.append("    out = out + \"\${f$q != f$q};\"")
+                expected.append("true;")
+            } else {
+                body.append("    out = out + f64Text(f$q) + \";\" + \"\${f$q};\" + \"\${f64ToBits(f64Parse(f64Text(f$q))) == $aBits};\"")
+                // (-0.0 is written "0", which reads back as +0.0)
+                expected.append("${f64Text(a)};${f64Text(a)};${f64ToBits(f64Parse(f64Text(a))) == aBits};")
+            }
+        } else if (roll <= 2) {
+            val op = this.r.pick(["+", "-", "*", "/"])
+            val result = if (op == "+") a + b else if (op == "-") a - b else if (op == "*") a * b else a / b
+            body.append("    val g$q = f64FromBits($aBits) $op f64FromBits($bBits)")
+            if (result != result) {
+                body.append("    out = out + \"\${g$q != g$q};\"")
+                expected.append("true;")
+            } else {
+                body.append("    out = out + \"\${g$q}\" + \";\" + \"\${f64ToBits(g$q)};\"")
+                expected.append("${f64Text(result)};${f64ToBits(result)};")
+            }
+        } else if (roll == 3) {
+            // a decimal text parsed
+            val textual = this.r.pick(["0.1", "-0", "1e21", "1e-7", "2.5e-324", "1.7976931348623157e308", "1.8e308", "-1.8e308",
+                "9007199254740993", "0.30000000000000004", "123.456", "-0.000001", "4.9e-324", "100", "1e+300", "0.1e1"])
+            body.append("    val p$q = f64Parse(\"$textual\")")
+            body.append("    out = out + \"\${f64ToBits(p$q)};\"")
+            expected.append("${f64ToBits(f64Parse(textual))};")
+        } else {
+            // an f32 of it, written as the f64 of the same value
+            body.append("    val h$q = f32(f64FromBits($aBits))")
+            if (tfIsNaN(aBits)) {
+                body.append("    out = out + \"\${h$q != h$q};\"")
+                expected.append("true;")
+            } else {
+                body.append("    out = out + f64Text(f64(h$q)) + \";\"")
+                expected.append("${f64Text(f64(f32(a)))};")
+            }
+        }
+    }
+    // a map's order
+    var model: Map<string, int> = Map()
+    body.append("    var m: Map<string, int> = Map()")
+    for (q in 0 until this.r.range(4, 10)) {
+        val key = this.r.pick(TF_KEYS)
+        if (this.r.chance(0.25)) {
+            body.append("    m.remove(\"$key\")")
+            model.remove(key)
+        } else {
+            val v = this.r.range(-50, 50)
+            body.append("    m.set(\"$key\", $v)")
+            model.set(key, v)
+        }
+    }
+    body.append("    for (key in m.keys()) out = out + key + \"=\" + \"\${m.get(key) ?? 0},\"")
+    body.append("    out = out + \";\"")
+    for (key in model.keys()) expected.append("$key=${model.get(key) ?? 0},")
+    expected.append(";")
+    // a stable sort with ties, and strings in byte order
+    val items: array<int> = []
+    for (q in 0 until this.r.range(3, 9)) items.append(this.r.range(0, 4) * 1000 + q)
+    val itemText: array<string> = []
+    for (item in items) itemText.append("$item")
+    body.append("    val items: array<int> = [${textJoin(itemText, ", ")}]")
+    body.append("    for (item in items.sortedBy { x, y -> x / 1000 < y / 1000 }) out = out + \"\${item % 1000},\"")
+    for (item in items.sortedBy { x, y -> x / 1000 < y / 1000 }) expected.append("${item % 1000},")
+    val words: array<string> = []
+    val wordText: array<string> = []
+    for (q in 0 until this.r.range(2, 6)) {
+        val word = this.r.pick(TF_PIECES) + this.r.pick(TF_KEYS)
+        words.append(word)
+        wordText.append("\"$word\"")
+    }
+    body.append("    val words: array<string> = [${textJoin(wordText, ", ")}]")
+    body.append("    out = out + \";\" + tfDigest$index(textJoin(words.sorted(), \"|\")) + \";\"")
+    expected.append(";${tfDigest(textJoin(words.sorted(), "|"))};")
+    // the same kinds of values made by `#` code
+    val madeBits = this.tfBits()
+    val made = f64FromBits(madeBits) * 3.0
+    val madePiece = this.r.pick(TF_PIECES)
+    lines.append("fun tfMakeText$index(): string = \"$text\".slice(0, ${text.size}) + \"$madePiece\"")
+    lines.append("val tfMadeText$index: string = #tfMakeText$index()")
+    lines.append("fun tfMakeFloat$index(): f64 = f64FromBits($madeBits) * 3.0")
+    lines.append("val tfMadeFloat$index: f64 = #tfMakeFloat$index()")
+    // a string cut inside a code point (no valid UTF-8) and an f32, made by `#` code
+    val cutEnd = this.r.below(text.size + 1)
+    lines.append("fun tfMakeCut$index(): string = \"$text\".slice(0, $cutEnd)")
+    lines.append("val tfMadeCut$index: string = #tfMakeCut$index()")
+    val narrowBits = this.tfBits()
+    val narrow = f32(f64FromBits(narrowBits))
+    lines.append("fun tfMakeF32$index(): f32 = f32(f64FromBits($narrowBits))")
+    lines.append("val tfMadeF32$index: f32 = #tfMakeF32$index()")
+    if (narrow != narrow) body.append("    out = out + \"\${tfMadeF32$index != tfMadeF32$index};\"")
+    else body.append("    out = out + f64Text(f64(tfMadeF32$index)) + \";\"")
+    body.append("    out = out + tfDigest$index(tfMadeCut$index) + \"\${tfMadeCut$index.isValidUtf8()};\"")
+    if (narrow != narrow) expected.append("true;") else expected.append("${f64Text(f64(narrow))};")
+    expected.append("${tfDigest(text.slice(0, cutEnd))}${text.slice(0, cutEnd).isValidUtf8()};")
+    lines.append("fun tfMakeMap$index(): Map<string, int> {")
+    lines.append("    var made: Map<string, int> = Map()")
+    var madeModel: Map<string, int> = Map()
+    for (q in 0 until this.r.range(3, 7)) {
+        val key = this.r.pick(TF_KEYS)
+        if (this.r.chance(0.25)) {
+            lines.append("    made.remove(\"$key\")")
+            madeModel.remove(key)
+        } else {
+            lines.append("    made.set(\"$key\", $q)")
+            madeModel.set(key, q)
+        }
+    }
+    lines.append("    made")
+    lines.append("}")
+    lines.append("val tfMadeMap$index: Map<string, int> = #tfMakeMap$index()")
+    lines.append("fun tfMakeSorted$index(): array<int> {")
+    lines.append("    val base: array<int> = [${textJoin(itemText, ", ")}]")
+    lines.append("    val sorted: array<int> = []")
+    lines.append("    for (item in base.sortedBy { x, y -> x / 1000 < y / 1000 }) sorted.append(item)")
+    lines.append("    sorted")
+    lines.append("}")
+    lines.append("val tfMadeSorted$index: array<int> = #tfMakeSorted$index()")
+    body.append("    out = out + tfDigest$index(tfMadeText$index) + \";\"")
+    if (made != made) body.append("    out = out + \"\${tfMadeFloat$index != tfMadeFloat$index};\"")
+    else body.append("    out = out + \"\${tfMadeFloat$index};\${f64ToBits(tfMadeFloat$index)};\"")
+    body.append("    for (key in tfMadeMap$index.keys()) out = out + key + \"=\" + \"\${tfMadeMap$index.get(key) ?? 0},\"")
+    body.append("    for (item in tfMadeSorted$index) out = out + \"\${item % 1000},\"")
+    expected.append("${tfDigest(text + madePiece)};")
+    if (made != made) expected.append("true;") else expected.append("${f64Text(made)};${f64ToBits(made)};")
+    for (key in madeModel.keys()) expected.append("$key=${madeModel.get(key) ?? 0},")
+    for (item in items.sortedBy { x, y -> x / 1000 < y / 1000 }) expected.append("${item % 1000},")
+    body.append("    val expected = \"${textJoin(expected, "")}\"")
+    body.append("    if (expected != out) return \"FUZZ_ORACLE_FAILURE:\" + out")
+    body.append("    out")
+    lines.append("fun c$index(): string {")
+    for (line in body) lines.append(line)
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
+
