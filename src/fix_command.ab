@@ -338,9 +338,9 @@ fun bootstrapFixSameDeclaration(before: BootstrapDeclaration, after: BootstrapDe
     true
 }
 
-/** The first check: `edited` (`original` with `holes`) parses, to the same declarations and trees outside the holes. */
-fun bootstrapFixParses(original: string, edited: BootstrapFixApplied): bool {
-    val before = bootstrapParse(original)
+/** The first check: `edited` (the text `before` was parsed from, with `holes`) parses, to the same declarations and trees outside
+ *  the holes. */
+fun bootstrapFixParses(before: BootstrapParseResult, edited: BootstrapFixApplied): bool {
     val after = bootstrapParse(edited.text)
     if (after.errors > before.errors || before.declarations.size != after.declarations.size) return false
     for (index in 0 until before.declarations.size) {
@@ -447,6 +447,41 @@ fun bootstrapFixInSpans(fix: BootstrapFixCandidate, spans: array<int>): bool {
         index = index + 2
     }
     false
+}
+
+/** Of `fixes` (of `text`, parsed as `before`), those the first check takes together; a fix the check refuses alone goes to `refused`.
+ *  All of them are tried at once, then each half, so a file whose fixes all pass is parsed twice, not twice a fix; when the halves
+ *  pass apart and not together, the second's fixes are added one at a time. */
+fun bootstrapFixSelect(text: string, before: BootstrapParseResult, fixes: array<BootstrapFixCandidate>,
+    var refused: array<BootstrapFixCandidate>): array<BootstrapFixCandidate> {
+    if (fixes.isEmpty()) return []
+    if (bootstrapFixParses(before, bootstrapFixApply(text, fixes))) {
+        val all: array<BootstrapFixCandidate> = []
+        for (fix in fixes) all.append(fix)
+        return all
+    }
+    if (fixes.size == 1) {
+        refused.append(fixes[0])
+        return []
+    }
+    val front: array<BootstrapFixCandidate> = []
+    val back: array<BootstrapFixCandidate> = []
+    for (index in 0 until fixes.size) if (index < fixes.size / 2) front.append(fixes[index]) else back.append(fixes[index])
+    val first = bootstrapFixSelect(text, before, front, refused)
+    val second = bootstrapFixSelect(text, before, back, refused)
+    val both: array<BootstrapFixCandidate> = []
+    for (fix in first) both.append(fix)
+    for (fix in second) both.append(fix)
+    if (first.isEmpty() || second.isEmpty() || bootstrapFixParses(before, bootstrapFixApply(text, both))) return both
+    val kept: array<BootstrapFixCandidate> = []
+    for (fix in first) kept.append(fix)
+    for (fix in second) {
+        val trial: array<BootstrapFixCandidate> = []
+        for (fixed in kept) trial.append(fixed)
+        trial.append(fix)
+        if (bootstrapFixParses(before, bootstrapFixApply(text, trial))) kept.append(fix)
+    }
+    kept
 }
 
 /** The 1-based line `offset` is on. */
@@ -607,27 +642,25 @@ fun bootstrapFixCommand(arguments: array<string>): int {
                 // would read them.)
                 val document = jsonParse(jsonStringify(held), JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true)).value
                 val text = document.getString("text")
-                val taken: array<BootstrapFixCandidate> = []
+                val tried: array<BootstrapFixCandidate> = []
                 for (fix in bootstrapFixCandidates(document, only)) {
                     // (A fix left in an earlier round is not tried again: it is listed already.)
                     val key = bootstrapFixKey(path, text, fix)
                     if (session.refused.has(key)) continue
-                    if (bootstrapFixOverlaps(fix, taken)) continue
+                    if (bootstrapFixOverlaps(fix, tried)) continue
                     if (bootstrapFixInSpans(fix, compileTime.get(path) ?? [])) {
                         skipped.append("skipped ${fix.code} $path:${bootstrapFixLine(text, fix.at)}: the code runs at compile time, which the analysis does not run")
                         session.refused.set(key, "compile-time")
                         continue
                     }
-                    if (!bootstrapFixParses(text, bootstrapFixApply(text, [fix]))) {
-                        skipped.append("skipped ${fix.code} $path:${bootstrapFixLine(text, fix.at)}: the edited text does not parse to the same program")
-                        session.refused.set(key, "parse")
-                        continue
-                    }
-                    val trial: array<BootstrapFixCandidate> = []
-                    for (fixed in taken) trial.append(fixed)
-                    trial.append(fix)
-                    if (!bootstrapFixParses(text, bootstrapFixApply(text, trial))) continue
-                    taken.append(fix)
+                    tried.append(fix)
+                }
+                // (The file is parsed once, and its fixes together: bootstrapFixSelect.)
+                val unparsed: array<BootstrapFixCandidate> = []
+                val taken = if (tried.isEmpty()) tried else bootstrapFixSelect(text, bootstrapParse(text), tried, unparsed)
+                for (fix in unparsed) {
+                    skipped.append("skipped ${fix.code} $path:${bootstrapFixLine(text, fix.at)}: the edited text does not parse to the same program")
+                    session.refused.set(bootstrapFixKey(path, text, fix), "parse")
                 }
                 if (taken.isNotEmpty()) {
                     planned.set(path, taken)
