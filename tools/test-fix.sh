@@ -10,6 +10,8 @@
 # positional.ab.
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
+# The checks run in build/fix, so a relative compiler path is taken from where the script was started.
+[[ $compiler == /* ]] || compiler=$PWD/$compiler
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cases="$project_root/tests/cases/fix"
 work="$project_root/build/fix"
