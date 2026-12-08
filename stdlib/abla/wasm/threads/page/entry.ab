@@ -166,15 +166,20 @@ compile fun wasmThreadedPageJavaScript(): string =
         }
     }
 
-    export function createAblaPageIO(bootstrap) {
+    function postPageWrite(fd, copy) {
+        const count = copy.byteLength;
+        self.postMessage({ type: "abla-page-write", fd, bytes: copy.buffer }, [copy.buffer]);
+        return count;
+    }
+
+    class AblaPageReadError extends Error {}
+
+    export function createAblaPageIO(bootstrap, { wait = Atomics.wait } = {}) {
         const { words, bytes } = mailbox(bootstrap.pageIO);
         let id = 0;
         return {
             write(fd, source) {
-                const copy = Uint8Array.from(source);
-                const count = copy.byteLength;
-                self.postMessage({ type: "abla-page-write", fd, bytes: copy.buffer }, [copy.buffer]);
-                return count;
+                return postPageWrite(fd, Uint8Array.from(source));
             },
             // The caller copies the borrowed reply before consume returns.
             read(length, consume) {
@@ -188,12 +193,106 @@ compile fun wasmThreadedPageJavaScript(): string =
                     if (Atomics.load(words, closed)) throw new Error("Abla page I/O closed");
                     if (Atomics.load(words, answered) === id) {
                         const count = Atomics.load(words, byteCount);
-                        if (count < 0) throw new Error("Abla page read failed");
+                        if (count < 0) throw new AblaPageReadError("Abla page read failed");
                         consume(bytes.subarray(0, count));
                         return count;
                     }
-                    Atomics.wait(words, epoch, observed);
+                    wait(words, epoch, observed);
                 }
+            },
+        };
+    }
+
+    const wasiBadf = 8;
+    const wasiFault = 21;
+    const wasiIo = 29;
+    const wasiNomem = 48;
+    const wasiOverflow = 61;
+
+    // WASI Preview 1 wasm32 iovecs contain a u32 address and a u32 length.
+    // Validate the entire vector before sending output or changing guest memory.
+    function pageWasiIovecs(memory, iovs, count, result) {
+        const view = new DataView(memory.buffer);
+        const first = iovs >>> 0;
+        const entries = count >>> 0;
+        const actual = result >>> 0;
+        if (actual > view.byteLength - 4 || entries * 8 > view.byteLength - first) {
+            return { error: wasiFault };
+        }
+
+        const parts = [];
+        let length = 0;
+        for (let index = 0; index < entries; index++) {
+            const at = first + index * 8;
+            const address = view.getUint32(at, true);
+            const size = view.getUint32(at + 4, true);
+            if (size > view.byteLength - address) return { error: wasiFault };
+            if (size > 0xffffffff - length) return { error: wasiOverflow };
+            if (size !== 0) parts.push(new Uint8Array(view.buffer, address, size));
+            length += size;
+        }
+        return { view, parts, length, actual };
+    }
+
+    // Only the synchronous mailbox wait is a parked host call. The reply
+    // scatter and the result store run after the guard has left.
+    export function createAblaPageWasiIO(bootstrap, {
+        enterHostWait = () => {}, leaveHostWait = () => {},
+    } = {}) {
+        const io = createAblaPageIO(bootstrap, {
+            wait(words, index, observed) {
+                const token = enterHostWait();
+                try {
+                    return Atomics.wait(words, index, observed);
+                } finally {
+                    leaveHostWait(token);
+                }
+            },
+        });
+        return {
+            fd_read(fd, iovs, count, nread) {
+                if (fd !== 0) return wasiBadf;
+                const vector = pageWasiIovecs(bootstrap.memory, iovs, count, nread);
+                if (vector.error) return vector.error;
+                let read;
+                try {
+                    read = io.read(vector.length, bytes => {
+                        let offset = 0;
+                        for (const part of vector.parts) {
+                            if (offset === bytes.byteLength) break;
+                            const end = Math.min(offset + part.byteLength, bytes.byteLength);
+                            part.set(bytes.subarray(offset, end));
+                            offset = end;
+                        }
+                    });
+                } catch (error) {
+                    if (error instanceof AblaPageReadError) return wasiIo;
+                    throw error;
+                }
+                vector.view.setUint32(vector.actual, read, true);
+                return 0;
+            },
+            fd_write(fd, iovs, count, nwritten) {
+                if (fd !== 1 && fd !== 2) return wasiBadf;
+                const vector = pageWasiIovecs(bootstrap.memory, iovs, count, nwritten);
+                if (vector.error) return vector.error;
+                if (vector.length !== 0) {
+                    let bytes;
+                    try {
+                        bytes = new Uint8Array(vector.length);
+                    } catch (error) {
+                        if (error instanceof RangeError) return wasiNomem;
+                        throw error;
+                    }
+                    let offset = 0;
+                    for (const part of vector.parts) {
+                        bytes.set(part, offset);
+                        offset += part.byteLength;
+                    }
+                    postPageWrite(fd, bytes);
+                }
+                vector.view.setUint32(vector.actual, vector.length, true);
+                return 0;
             },
         };
     }

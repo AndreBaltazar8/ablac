@@ -157,6 +157,7 @@ rm -f "$page_output"/{abla-worker.mjs,abla-thread-page.mjs}
 "$page_output/build-driver"
 cp "$cases/"*.mjs "$page_output/"
 node tools/wasm-threads/node.mjs "$page_output/scenario.mjs"
+node tools/wasm-threads/node.mjs "$page_output/scenario-wasi.mjs"
 
 for name in google-chrome google-chrome-stable chromium chromium-browser; do
     if chrome=$(command -v "$name"); then
@@ -171,6 +172,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$byte_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$codec_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario.mjs --page-host
+        node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario-wasi.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario.mjs --page-host --no-isolation
         exit
     fi
