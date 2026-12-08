@@ -50,6 +50,10 @@ fun main {
 | `textJoin(parts, separator = "")` | the parts with the separator between them |
 | `parts.join(separator = "")` | the same operation as an `array<string>` method |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | without ASCII whitespace at the ends |
+| `s.removePrefix(p)`, `s.removeSuffix(p)` | without `p` at the start (end), or `s` itself when it is not there |
+| `s.substringBefore(sep, missing = s)`, `s.substringAfter(sep, missing = s)` | the text before (after) the first `sep`; `missing` when `sep` does not occur |
+| `s.substringBeforeLast(sep, missing = s)`, `s.substringAfterLast(sep, missing = s)` | the same around the last `sep` |
+| `s.splitOnce(sep)` | `Pair(before, after)` around the first `sep`, or `null`: `val (key, value) = line.splitOnce("=") ?? return` |
 | `s.replace(old, replacement)` | every occurrence replaced, left to right; an empty `old` replaces nothing |
 | `s.uppercase()`, `s.lowercase()` | ASCII letters mapped; other bytes unchanged |
 | `s.repeat(count)` | `count` copies |
