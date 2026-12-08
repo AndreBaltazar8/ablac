@@ -2987,7 +2987,7 @@ fun bootstrapLlvmSlotAccessor(name: string): bool =
         name == "ablaRuntimeStoreSlotI32" || name == "ablaRuntimeStoreSlotI64" ||
         name == "ablaRuntimeLoadSlotU8" || name == "ablaRuntimeStoreSlotU8"
 
-fun bootstrapLlvmCoreIntrinsic(name: string): bool =
+private fun bootstrapLlvmBaseCoreIntrinsic(name: string): bool =
     bootstrapSimdIntrinsic(name) ||
     name == "ablaCountLeadingZerosU32" ||
     name == "ablaRuntimeValueAddress" ||
@@ -3104,6 +3104,23 @@ fun bootstrapLlvmCoreIntrinsic(name: string): bool =
     name == "ablaRuntimeWasmMemorySize" ||
     name == "ablaRuntimeWasmMemoryGrow"
 
+fun bootstrapLlvmCoreIntrinsic(name: string): bool =
+    bootstrapLlvmBaseCoreIntrinsic(name) ||
+    bootstrapLlvmWasmAtomicOperation(name) != BootstrapWasmAtomicOperation.None
+
+enum BootstrapWasmAtomicOperation { None, Load, Store, CompareExchange, Add, Exchange, Wait, Notify }
+
+fun bootstrapLlvmWasmAtomicOperation(name: string): BootstrapWasmAtomicOperation = when (name) {
+    "ablaRuntimeAtomicLoadI32" -> BootstrapWasmAtomicOperation.Load
+    "ablaRuntimeAtomicStoreI32" -> BootstrapWasmAtomicOperation.Store
+    "ablaRuntimeAtomicCompareExchangeI32" -> BootstrapWasmAtomicOperation.CompareExchange
+    "ablaRuntimeAtomicFetchAddI32" -> BootstrapWasmAtomicOperation.Add
+    "ablaRuntimeAtomicExchangeI32" -> BootstrapWasmAtomicOperation.Exchange
+    "ablaRuntimeWasmAtomicWait32" -> BootstrapWasmAtomicOperation.Wait
+    "ablaRuntimeWasmAtomicNotify" -> BootstrapWasmAtomicOperation.Notify
+    else -> BootstrapWasmAtomicOperation.None
+}
+
 fun bootstrapLlvmCoreIntrinsicInteger(
     backend: BootstrapLlvmBackend,
     storage: BootstrapLlvmFunctionStorage,
@@ -3132,6 +3149,75 @@ fun bootstrapLlvmCoreIntrinsicInteger(
         "runtime.intrinsic.integer", false, [true]
     )
     result
+}
+
+private fun bootstrapLlvmWasmAtomicOperand(
+    backend: BootstrapLlvmBackend,
+    storage: BootstrapLlvmFunctionStorage,
+    value: int
+): i64* = LLVMBuildTrunc(
+    backend.builder, bootstrapLlvmCoreIntrinsicInteger(backend, storage, value),
+    backend.i32Type, "runtime.atomic.word"
+)
+
+private fun bootstrapLlvmEmitWasmAtomic(
+    backend: BootstrapLlvmBackend,
+    var storage: BootstrapLlvmFunctionStorage,
+    instruction: BootstrapInstruction,
+    operation: BootstrapWasmAtomicOperation
+): bool {
+    if (!bootstrapLlvmWasmThreads || !bootstrapLlvmTargetIsWasi(backend.targetTriple)) return false
+    val operands = instruction.operands
+    val expectedCount = when (operation) {
+        BootstrapWasmAtomicOperation.Load -> 1
+        BootstrapWasmAtomicOperation.CompareExchange, BootstrapWasmAtomicOperation.Wait -> 3
+        else -> 2
+    }
+    if (operands.size != expectedCount) return false
+    val pointer = LLVMBuildIntToPtr(
+        backend.builder, bootstrapLlvmCoreIntrinsicInteger(backend, storage, operands[0]),
+        backend.pointerType, "runtime.atomic.pointer"
+    )
+    if (operation == BootstrapWasmAtomicOperation.Load) {
+        val loaded = LLVMBuildLoad2(backend.builder, backend.i32Type, pointer, "runtime.atomic.load")
+        LLVMSetOrdering(loaded, 4)
+        LLVMSetAlignment(loaded, 4)
+        bootstrapLlvmSetNativeValue(backend, storage, instruction.result, loaded)
+        return true
+    }
+
+    val word = bootstrapLlvmWasmAtomicOperand(backend, storage, operands[1])
+    if (operation == BootstrapWasmAtomicOperation.Store) {
+        val stored = LLVMBuildStore(backend.builder, word, pointer)
+        LLVMSetOrdering(stored, 5)
+        LLVMSetAlignment(stored, 4)
+        bootstrapLlvmInitializeVoidValue(backend, storage.values[instruction.result])
+        return true
+    }
+    val result = if (operation == BootstrapWasmAtomicOperation.CompareExchange) {
+        val replacement = bootstrapLlvmWasmAtomicOperand(backend, storage, operands[2])
+        val pair = LLVMBuildAtomicCmpXchg(backend.builder, pointer, word, replacement, 7, 7, 0)
+        LLVMBuildExtractValue(backend.builder, pair, 0, "runtime.atomic.exchange.observed")
+    } else if (operation == BootstrapWasmAtomicOperation.Add || operation == BootstrapWasmAtomicOperation.Exchange) {
+        // LLVM's RMW operation numbers are 0 for exchange and 1 for add.
+        val opcode: i32 = if (operation == BootstrapWasmAtomicOperation.Add) 1 else 0
+        LLVMBuildAtomicRMW(backend.builder, opcode, pointer, word, 7, 0)
+    } else {
+        val wait = operation == BootstrapWasmAtomicOperation.Wait
+        val parameters = [backend.pointerType, backend.i32Type]
+        val arguments = [pointer, word]
+        if (wait) {
+            parameters.append(backend.i64Type)
+            arguments.append(bootstrapLlvmCoreIntrinsicInteger(backend, storage, operands[2]))
+        }
+        val intrinsic = bootstrapLlvmDeclare(
+            backend, if (wait) "llvm.wasm.memory.atomic.wait32" else "llvm.wasm.memory.atomic.notify",
+            backend.i32Type, parameters, false, []
+        )
+        bootstrapLlvmCall(backend, intrinsic, arguments, "runtime.wasm.atomic", false, [])
+    }
+    bootstrapLlvmSetNativeValue(backend, storage, instruction.result, result)
+    true
 }
 
 fun bootstrapLlvmCoreIntrinsicConstantString(
@@ -3907,16 +3993,14 @@ fun bootstrapLlvmUnsafeExactZeroArgumentCall(name: string): bool =
         bootstrapLlvmUnsafeEncodedExactCallKinds(name).size == 0) ||
     name == "ablaUnsafeCallU32Zero" || name == "ablaUnsafeCallI32Zero"
 
-fun bootstrapLlvmEmitCoreIntrinsic(
+private fun bootstrapLlvmEmitCoreIntrinsic(
     backend: BootstrapLlvmBackend,
     var storage: BootstrapLlvmFunctionStorage,
     var retainedLinkedData: array<i64*>,
     irFunction: BootstrapIrFunction,
     instruction: BootstrapInstruction
 ): bool {
-    var supported = bootstrapLlvmCoreIntrinsic(instruction.text)
-    if (!supported) return supported
-
+    var supported = true
     val name = instruction.text
     if (bootstrapSimdIntrinsic(name)) {
         return bootstrapLlvmEmitSimdIntrinsic(backend, storage, instruction, irFunction.targetFeatures)
@@ -9287,18 +9371,23 @@ fun bootstrapLlvmEmitFunction(
         }
         if (reachable && (opcodeHead == 101 && opcode == "extern.intrinsic")) {
             matched = true
-            if (bootstrapLlvmCoreIntrinsic(instruction.text)) {
+            if (bootstrapLlvmBaseCoreIntrinsic(instruction.text)) {
                 bootstrapLlvmNativeBracket(backend, instruction, bootstrapLlvmRuntimeFunction(function), true)
                 supported = bootstrapLlvmEmitCoreIntrinsic(
                     backend, storage, retainedLinkedData,
                     function, instruction
                 )
                 bootstrapLlvmNativeBracket(backend, instruction, bootstrapLlvmRuntimeFunction(function), false)
-            } else bootstrapLlvmRuntimeCall(
+            } else {
+                val operation = bootstrapLlvmWasmAtomicOperation(instruction.text)
+                if (operation != BootstrapWasmAtomicOperation.None) {
+                    supported = bootstrapLlvmEmitWasmAtomic(backend, storage, instruction, operation)
+                } else bootstrapLlvmRuntimeCall(
                     backend, instruction.text,
                     storage.values[instruction.result],
                     bootstrapLlvmInstructionInputs(storage, instruction)
                 )
+            }
         }
         if (reachable && ((opcodeHead == 99 && opcode == "call.indirect") ||
                           (opcodeHead == 99 && opcode == "call.indirect.once"))) {
@@ -9665,6 +9754,9 @@ fun bootstrapLlvmEmitFunction(
                     instruction.text.startsWith("nativeXtensa") &&
                     !bootstrapTextContains(backend.targetTriple, "xtensa"))
                     "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: function `${function.name}` calls `${instruction.text}`, which only an Xtensa target has, on `${backend.targetTriple}`: build with --target-triple\n"
+                else if (opcode == "extern.intrinsic" && !bootstrapLlvmWasmThreads &&
+                    bootstrapLlvmWasmAtomicOperation(instruction.text) != BootstrapWasmAtomicOperation.None)
+                    "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: ${instruction.text} requires --target wasm32-wasi-threads\n"
                 else "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: function `${function.name}` cannot lower result `${instruction.result}` `${opcode}` target `${instruction.text}`\n"
             )
             errors = errors + 1

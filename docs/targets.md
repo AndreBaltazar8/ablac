@@ -13,7 +13,7 @@ The compiler's built-in `--target` list is `x86_64-linux`, `aarch64-linux`,
 `aarch64-windows` (hosted programs: the runtime and standard library over
 `kernel32`; each is the target the Windows compiler selects for itself),
 `x86_64-windows-freestanding` (a freestanding program: its own entry, no
-runtime and no standard library), and `wasm32-wasi`. Before v0.2.81,
+runtime and no standard library), `wasm32-wasi`, and `wasm32-wasi-threads`. Before v0.2.81,
 `x86_64-windows` was the freestanding target and the hosted one was
 `x86_64-windows-hosted`, which `--target` still accepts as another name for
 `x86_64-windows` ([migrating to v0.2.80](migrating-to-v0.2.80.md#11-x86_64-windows-is-the-hosted-windows-target)).
@@ -75,8 +75,9 @@ maximum. The module declares a 1 GiB maximum by default. Set
 Use a multiple of 65,536 between the module's required initial memory and
 4 GiB. Browser hosts need cross-origin isolation through COOP and COEP.
 
-This target provides the shared-memory code generation and linking needed
-for WebAssembly threads. The Wasm runtime currently runs one Abla thread.
+This target provides shared-memory code generation and linking for
+WebAssembly threads, including atomics and the runtime's wait and notify
+intrinsics. The Wasm runtime currently runs one Abla thread.
 
 ## Evidence matrix
 

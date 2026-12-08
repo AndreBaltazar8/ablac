@@ -42,7 +42,19 @@ for profile in fast release; do
     grep -Fq 'i64.atomic.rmw.add' "$eh.dis"
     "$compiler" build "$cases/shared.ab" --target wasm32-wasi-threads --no-debug \
         "${flags[@]}" -o "$output_directory/shared-$profile.wasm"
+    "$compiler" build "$cases/atomics.ab" --target wasm32-wasi-threads --stdlib-internals \
+        --no-debug "${flags[@]}" -o "$output_directory/atomics-$profile.wasm"
 done
+ABLA_LLVM_OUT_OF_PROCESS=1 "$compiler" build "$cases/atomics.ab" --target wasm32-wasi-threads \
+    --stdlib-internals --fast --no-debug -o "$output_directory/atomics-external.wasm"
+ABLA_CODEGEN_UNITS=2 ABLA_CODEGEN_UNITS_MINIMUM=1 "$compiler" build "$cases/atomics.ab" \
+    --target wasm32-wasi-threads --stdlib-internals --fast --no-debug -o "$output_directory/atomics-units.wasm"
+if "$compiler" build "$cases/atomics.ab" --target wasm32-wasi --stdlib-internals --fast \
+    -o "$output_directory/atomics-unshared.wasm" > "$output_directory/atomics-unshared.log" 2>&1; then
+    echo "wasm threads: unshared target accepted threaded intrinsics" >&2
+    exit 1
+fi
+grep -q 'requires --target wasm32-wasi-threads' "$output_directory/atomics-unshared.log"
 
 custom="$output_directory/custom"
 mkdir -p "$custom"
@@ -65,6 +77,7 @@ for invalid in 65537 4295032832; do
 done
 
 node tools/wasm-threads/node.mjs "$output_directory/shared.mjs"
+node tools/wasm-threads/node.mjs "$output_directory/atomics.mjs"
 cases=tests/cases/wasm-worker-lifecycle
 rm -f "$worker_output/lifecycle.wasm"
 "$compiler" build "$cases/build.ab" -o "$worker_output/lifecycle-driver"
@@ -91,6 +104,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" scenario.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" shared.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario.mjs --no-isolation
+        node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" atomics.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario-lifecycle.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$codec_output" scenario.mjs --no-isolation
         exit
