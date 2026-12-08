@@ -774,6 +774,7 @@ test-serial: ablac
 	tools/test-unroll-count.sh $(COMPILER)
 	tools/test-wasm-backtrace.sh $(COMPILER)
 	tools/test-wasm-names.sh $(COMPILER)
+	tools/test-wasm-opt-version.sh
 	tools/test-android-extension.sh $(COMPILER)
 	tools/test-android-link.sh $(COMPILER)
 	tools/test-android-seccomp.sh $(COMPILER)
