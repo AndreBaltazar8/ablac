@@ -136,6 +136,8 @@ complete program before analysis:
 | `exportFunction`, `exportCheckedFunction`, `internalFunction`, `requiredInternalFunction` | [foreign exports](#programmable-build-nodes) |
 | `writeFile(path, contents)` | stage an output file (needs `filesystem.write`) |
 
+A name given to these calls is the one the module writes. In a module imported under an alias (`import "shapes.ab" as shapes`) it finds that module's own declaration (`findBinding("volume")`, `conformsTo(type, "Hashable")`, `instantiate("Box", [...])`), and the only one in the program when the call is made from another module.
+
 The lower-level `compiler*` functions (`compilerFindFunction`, ...) are the
 versioned ABI underneath; the standard library uses them, and new code should
 prefer the `compiler` methods. Typed inspection of expressions, used by

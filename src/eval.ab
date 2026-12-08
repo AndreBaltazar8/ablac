@@ -6730,8 +6730,19 @@ fun bootstrapEvalGenericSpelling(evaluator: BootstrapEvaluator, text: string): s
     var angle = false
     for (byte in text) if (byte == 60) angle = true
     if (!angle) return text
-    val spelled = bootstrapGenericSpelledName(text, bootstrapGenericTableOf(evaluator.declarations))
-    if (bootstrapIsGenericInstanceName(spelled)) spelled else text
+    val table = bootstrapGenericTableOf(evaluator.declarations)
+    val spelled = bootstrapGenericSpelledName(text, table)
+    if (bootstrapIsGenericInstanceName(spelled)) return spelled
+    // A generic of a module imported under an alias, by its source name: the calling module's own, or the only one.
+    val head = bootstrapGenericCalleeName(text)
+    if (table.findFree(head) < 0) {
+        val template = table.findVisible(head, evaluator.sourceIdentity)
+        if (template >= 0) {
+            val qualified = bootstrapGenericSpelledName("${table.names[template]}${text.slice(head.size, text.size)}", table)
+            if (bootstrapIsGenericInstanceName(qualified)) return qualified
+        }
+    }
+    text
 }
 
 // The name tests that gate bootstrapEvaluateIntrinsicCall's handlers, made once per name: an intrinsic call is
@@ -8269,14 +8280,15 @@ fun bootstrapEvaluateUncommon(
     else -> bootstrapEvalInvalid()
 }
 
-/** A class (or function) named `name` in its source whose name carries its
- *  module's prefix (a private one, or any in a module imported under an
- *  alias): the calling module's own when the evaluation knows it, else the
- *  only one in the program. -1 when there is none, or more than one. */
+/** A class, function or top-level binding (`kind`: "class", "fun" or "value") named
+ *  `name` in its source whose name carries its module's prefix (a private
+ *  one, or any in a module imported under an alias): the calling module's
+ *  own when the evaluation knows it, else the only one in the program. -1
+ *  when there is none, or more than one. */
 fun bootstrapEvalPrivateHandle(
     evaluator: BootstrapEvaluator,
     name: string,
-    wantClass: bool
+    kind: string
 ): int {
     var own = -1
     var only = -1
@@ -8285,7 +8297,8 @@ fun bootstrapEvalPrivateHandle(
     while (index < evaluator.declarations.size) {
         val declaration = evaluator.declarations[index]
         if (declaration.extensionOwner == "" && declaration.name != name &&
-            (if (wantClass) declaration.kind == "class"
+            (if (kind == "class") declaration.kind == "class"
+             else if (kind == "value") bootstrapDeclarationIsValue(declaration.kind)
              else declaration.kind == "fun" || declaration.kind == "compile.fun") &&
             bootstrapSourceVisibleType(declaration.name) == name) {
             if (declaration.sourceIdentity == evaluator.sourceIdentity) own = index
@@ -11964,7 +11977,7 @@ fun bootstrapEvaluateCallCompiler(
             declarationIndex = declarationIndex + 1
         }
         // The calling module's own private function, by its source name.
-        if (handle < 0) handle = bootstrapEvalPrivateHandle(evaluator, name.text, false)
+        if (handle < 0) handle = bootstrapEvalPrivateHandle(evaluator, name.text, "fun")
         result = bootstrapEvalInteger(handle)
     }
     if (targetName == "compilerIsPrivate") {
@@ -11987,6 +12000,8 @@ fun bootstrapEvaluateCallCompiler(
                 candidate.name == name.text) handle = declaration
             declaration = declaration + 1
         }
+        // The calling module's own binding, or the only one, by its source name (a module imported under an alias).
+        if (handle < 0) handle = bootstrapEvalPrivateHandle(evaluator, name.text, "value")
         result = bootstrapEvalInteger(handle)
     }
     if (targetName == "compilerBindingName" ||
@@ -12307,7 +12322,7 @@ fun bootstrapEvaluateCallCompiler(
     // program's others (a generated declaration asks the generics pass for
     // it); elsewhere it must exist already. Either way, its name as written.
     if (targetName == "compilerInstantiate") {
-        val spelling = bootstrapEvalJournalArg(evaluator, expression, 0).text
+        val written = bootstrapEvalJournalArg(evaluator, expression, 0).text
         // While a round of lowering runs, the generics themselves are in its
         // raw program (the analyzed one has only their instances).
         val known: array<BootstrapDeclaration> = []
@@ -12316,8 +12331,17 @@ fun bootstrapEvaluateCallCompiler(
             for (declaration in bootstrapCompileRoundRaw) known.append(declaration)
         }
         val table = bootstrapGenericTableOf(known)
-        val generic = bootstrapGenericCalleeName(spelling)
-        val template = table.findFree(generic)
+        var generic = bootstrapGenericCalleeName(written)
+        var spelling = written
+        var template = table.findFree(generic)
+        if (template < 0) {
+            // A generic of a module imported under an alias, by its source name: the calling module's own, or the only one.
+            template = table.findVisible(generic, evaluator.sourceIdentity)
+            if (template >= 0) {
+                spelling = "${table.names[template]}${written.slice(generic.size, written.size)}"
+                generic = table.names[template]
+            }
+        }
         val instance = bootstrapGenericSpelledName(spelling, table)
         var exists = false
         for (declaration in evaluator.declarations) {
@@ -12373,7 +12397,7 @@ fun bootstrapEvaluateCallCompiler(
             }
             declaration = declaration + 1
         }
-        if (handle < 0) handle = bootstrapEvalPrivateHandle(evaluator, name, true)
+        if (handle < 0) handle = bootstrapEvalPrivateHandle(evaluator, name, "class")
         result = bootstrapEvalInteger(handle)
     }
     if (targetName == "compilerClassTypeParameterCount" ||

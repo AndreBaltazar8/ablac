@@ -122,8 +122,12 @@ fun bootstrapReceiverIndex(declarations: array<BootstrapDeclaration>): Bootstrap
 }
 
 /** The top-level names a plain call can reach: functions, constructors,
- *  values (a function value is called too). */
-fun bootstrapReceiverGlobalNames(declarations: array<BootstrapDeclaration>): array<string> {
+ *  values (a function value is called too). `module` is the identity of the
+ *  module whose code is rewritten (bootstrapCanonicalDeclarationModuleIdentity
+ *  of a declaration's name, "" for a module imported without an alias): a
+ *  module imported under an alias has its declarations named with its prefix,
+ *  and its own code calls them by the names written. */
+fun bootstrapReceiverGlobalNames(declarations: array<BootstrapDeclaration>, module: string): array<string> {
     val names: array<string> = []
     for (declaration in declarations) {
         if (declaration.extensionOwner == "" &&
@@ -131,6 +135,9 @@ fun bootstrapReceiverGlobalNames(declarations: array<BootstrapDeclaration>): arr
              declaration.kind == "extern" || declaration.kind == "class" ||
              declaration.kind == "val" || declaration.kind == "var")) {
             names.append(declaration.name)
+            if (module != "" && bootstrapCanonicalDeclarationModuleIdentity(declaration.name) == module) {
+                names.append(bootstrapCanonicalDeclarationSourceName(declaration.name))
+            }
         }
     }
     names
@@ -288,7 +295,11 @@ class BootstrapReceiverContext(
     val scope: BootstrapExpectedScope,
     val callees: BootstrapExpectedCallees,
     // The `type X = <scalar>` declarations' names.
-    val nominals: array<string>
+    val nominals: array<string>,
+    // The prefix of a module imported under an alias (`__abla_module_<hex>__`), "" for any other: a call of a
+    // top-level function that a member of the receiver shares a name with is left written plainly there, and goes
+    // to the module's own declaration under its prefix.
+    val prefix: string
 )
 
 /** `methodNames` and `fieldNames` are the receiver's members' names
@@ -328,6 +339,11 @@ fun bootstrapReceiverRewrite(
             return BootstrapExpression("member.call", name, expression.begin, expression.end,
                 arguments)
         }
+        if (expression.kind == "call" && context.prefix != "" &&
+            bootstrapReceiverNameIn(globals, "${context.prefix}$name")) {
+            return BootstrapExpression("call", "${context.prefix}$name", expression.begin, expression.end,
+                children)
+        }
         if (fieldNames.contains(name)) {
             if (expression.kind == "identifier") {
                 return BootstrapExpression(
@@ -360,7 +376,8 @@ fun bootstrapReceiverRewriteBody(
     callees: BootstrapExpectedCallees,
     methodNames: BootstrapStringSet,
     fieldNames: BootstrapStringSet,
-    nominals: array<string>
+    nominals: array<string>,
+    prefix: string
 ): BootstrapDeclaration {
     var bound: array<string> = []
     for (parameter in declaration.parameters) bound.append(parameter)
@@ -373,7 +390,7 @@ fun bootstrapReceiverRewriteBody(
         bootstrapReceiverRewrite(
             declaration.expression,
             BootstrapReceiverContext(
-                members, boundNames, globals, scope, callees, nominals
+                members, boundNames, globals, scope, callees, nominals, prefix
             ),
             methodNames,
             fieldNames
@@ -381,9 +398,35 @@ fun bootstrapReceiverRewriteBody(
     )
 }
 
+/** `__abla_module_<hex>__` at the start of `name`, or "". */
+fun bootstrapReceiverPrefixOf(name: string): string {
+    val delimiter = bootstrapCanonicalNameDelimiter(name)
+    if (delimiter >= 0) name.slice(0, delimiter + 2) else ""
+}
+
+/** The position in `lists` of the globals the code of the module `declarationName` is declared in calls (made once for
+ *  each module; `modules` holds the module identities). */
+fun bootstrapReceiverGlobalsIndex(
+    var modules: array<string>,
+    var lists: array<array<string>>,
+    declarations: array<BootstrapDeclaration>,
+    declarationName: string
+): int {
+    val module = bootstrapCanonicalDeclarationModuleIdentity(declarationName)
+    var index = 0
+    while (index < modules.size) {
+        if (modules[index] == module) return index
+        index = index + 1
+    }
+    modules.append(module)
+    lists.append(bootstrapReceiverGlobalNames(declarations, module))
+    modules.size - 1
+}
+
 fun bootstrapResolveReceiverNames(parsed: BootstrapParseResult): BootstrapParseResult {
     var index = bootstrapReceiverIndex(parsed.declarations)
-    val globals = bootstrapReceiverGlobalNames(parsed.declarations)
+    val globalModules: array<string> = []
+    val globalLists: array<array<string>> = []
     val world = bootstrapExpectedWorld(parsed.declarations)
     val callees = bootstrapExpectedCallees(parsed.declarations)
     val nominals: array<string> = []
@@ -401,11 +444,12 @@ fun bootstrapResolveReceiverNames(parsed: BootstrapParseResult): BootstrapParseR
             val members = index.of(declaration.name)
             val methodNames = bootstrapStringSetOf(members.methods)
             val fieldNames = bootstrapStringSetOf(members.fields)
+            val globals = globalLists[bootstrapReceiverGlobalsIndex(globalModules, globalLists, parsed.declarations, declaration.name)]
             val methods: array<BootstrapDeclaration> = []
             for (method in declaration.methods) {
                 methods.append(bootstrapReceiverRewriteBody(
                     method, members, globals, declaration.name, world, callees,
-                    methodNames, fieldNames, nominals
+                    methodNames, fieldNames, nominals, bootstrapReceiverPrefixOf(declaration.name)
                 ))
             }
             rewritten = bootstrapDeclarationWithMethods(declaration, methods)
@@ -415,10 +459,11 @@ fun bootstrapResolveReceiverNames(parsed: BootstrapParseResult): BootstrapParseR
             declaration.extensionOwner != "") {
             val members = index.of(declaration.extensionOwner)
             if (members.methods.size > 0 || members.fields.size > 0) {
+                val globals = globalLists[bootstrapReceiverGlobalsIndex(globalModules, globalLists, parsed.declarations, declaration.name)]
                 rewritten = bootstrapReceiverRewriteBody(
                     declaration, members, globals, declaration.extensionOwner, world, callees,
                     bootstrapStringSetOf(members.methods), bootstrapStringSetOf(members.fields),
-                    nominals
+                    nominals, bootstrapReceiverPrefixOf(declaration.name)
                 )
                 changed = true
             }
