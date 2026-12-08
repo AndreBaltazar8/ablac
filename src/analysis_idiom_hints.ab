@@ -338,6 +338,107 @@ private fun idiomDeclaration(source: string, declaration: BootstrapDeclaration,
     for (method in declaration.methods) idiomDeclaration(source, method, occurrences, nullable, mapped, diagnostics, path, updates, locals)
 }
 
+
+// A call of a class's constructor with this many arguments or more, none named, is hinted: the call names what each argument is.
+private val IDIOM_POSITIONAL_LIMIT = 10
+
+/** The class declarations of the program by the id the editor names them by (bootstrapAnalysisDeclarationId): what a constructor call's
+ *  name resolves to in the occurrence table. Only a class with no type parameters and no generated origin is kept. */
+private fun idiomClassesById(declarations: array<BootstrapDeclaration>): Map<string, BootstrapDeclaration> {
+    val classes: Map<string, BootstrapDeclaration> = Map()
+    for (declaration in declarations) {
+        if (declaration.kind == "class" && declaration.typeParameters.size == 0 && declaration.generatedNamespace == "" &&
+            declaration.extensionOwner == "") {
+            // (The id as the occurrence table names it: the internal one, or the stable one when the session asks for stable ids.)
+            classes.set(bootstrapAnalysisDeclarationId(declaration), declaration)
+            classes.set("abla:${declaration.sourceIdentity}#${bootstrapAnalysisStableName(declaration)}${bootstrapAnalysisStableSignature(declaration)}", declaration)
+        }
+    }
+    classes
+}
+
+private fun idiomPlainName(name: string): bool {
+    if (name.size == 0 || name.startsWith("__abla")) return false
+    var index = 0
+    while (index < name.size) {
+        val byte = name[index]
+        val letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+        if (!(letter || (index > 0 && byte >= 48 && byte <= 57))) return false
+        index = index + 1
+    }
+    true
+}
+
+/** The edits that name the arguments of the constructor call `call` of `class`, or no edits when one of the guards fails: each argument
+ *  must begin right after the call's `(` (the first) or a `,` (the others), so a parenthesis the argument's AST omits is never in the way
+ *  (the insertion would land inside it), and no argument is already named or a lambda. */
+private fun idiomPositionalEdits(source: string, call: BootstrapExpression, owner: BootstrapDeclaration): array<BootstrapFrontendFix> {
+    val none: array<BootstrapFrontendFix> = []
+    val arguments = call.children
+    if (arguments.size < IDIOM_POSITIONAL_LIMIT || arguments.size > owner.parameters.size) return none
+    if (call.begin < 0 || call.end > source.size || call.end - call.begin > 4096) return none
+    val seen: Map<string, bool> = Map()
+    for (index in 0 until arguments.size) {
+        val name = owner.parameters[index]
+        if (!idiomPlainName(name) || seen.get(name) != null) return none
+        seen.set(name, true)
+        val argument = arguments[index]
+        if (argument.kind == "named.argument" || argument.kind == "lambda" || argument.kind == "lambda.move" ||
+            argument.begin < 0 || argument.end > call.end || argument.begin >= argument.end) return none
+    }
+    // The call's `(` follows its name; the first argument follows it, the others a `,`.
+    var open = call.begin + call.text.size
+    while (open < source.size && (source[open] == 32 || source[open] == 9)) open = open + 1
+    if (open >= source.size || source[open] != 40) return none
+    val edits: array<BootstrapFrontendFix> = []
+    for (index in 0 until arguments.size) {
+        val argument = arguments[index]
+        var before = argument.begin - 1
+        while (before > open && (source[before] == 32 || source[before] == 9 || source[before] == 10 || source[before] == 13)) before = before - 1
+        val expected = if (index == 0) 40 else 44
+        if (before < open || source[before] != expected || (index == 0 && before != open)) return none
+        edits.append(BootstrapFrontendFix("Name the argument", "rewrite", argument.begin, argument.begin, "${owner.parameters[index]} = "))
+    }
+    edits
+}
+
+private fun idiomWideCalls(expression: BootstrapExpression, var wide: array<BootstrapExpression>): void {
+    if (expression.kind == "call" && expression.children.size >= IDIOM_POSITIONAL_LIMIT) wide.append(expression)
+    for (child in expression.children) idiomWideCalls(child, wide)
+}
+
+private fun idiomDeclarationWideCalls(declaration: BootstrapDeclaration, var wide: array<BootstrapExpression>): void {
+    idiomWideCalls(declaration.expression, wide)
+    for (method in declaration.methods) idiomDeclarationWideCalls(method, wide)
+}
+
+/** W_POSITIONAL_CONSTRUCTOR: a call of a class's constructor that passes ten or more arguments by position, with the edits that name
+ *  each one after its constructor parameter (a rewrite of kind "rewrite": insertions only, so the arguments, their order and the
+ *  text between them are as written). */
+private fun idiomPositionalCalls(source: string, path: string, parsed: BootstrapParseResult,
+    occurrences: BootstrapAnalysisOccurrenceSet, declarations: array<BootstrapDeclaration>,
+    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    val wide: array<BootstrapExpression> = []
+    for (declaration in parsed.declarations) {
+        if (declaration.typeParameters.size == 0 && declaration.sourceIdentity == path) idiomDeclarationWideCalls(declaration, wide)
+    }
+    if (wide.size == 0) return
+    val classes = idiomClassesById(declarations)
+    for (call in wide) {
+        val index = idiomOccurrenceAt(occurrences, call.begin, call.begin + call.text.size)
+        if (index < 0) continue
+        val owner = classes.get(occurrences.ids[index])
+        if (owner == null) continue
+        val edits = idiomPositionalEdits(source, call, owner)
+        if (edits.size == 0) continue
+        val title = "Name the arguments of `${call.text}(...)`"
+        val rest: array<BootstrapFrontendFix> = []
+        for (at in 1 until edits.size) rest.append(edits[at])
+        val first = edits[0]
+        diagnostics.append(BootstrapFrontendDiagnostic("W_POSITIONAL_CONSTRUCTOR", title, path, call.begin, call.begin + call.text.size,
+            fixes = [BootstrapFrontendFix(title, "rewrite", first.begin, first.end, first.newText, rest)], severity = "warning"))
+    }
+}
 /** The standard extension is the only possible target of the introduced
  * member call. If another extension named mapped is loaded, skip the hint. */
 fun bootstrapAnalysisMappedProvider(declarations: array<BootstrapDeclaration>, provider: string): bool {
@@ -360,7 +461,7 @@ fun bootstrapAnalysisMappedProvider(declarations: array<BootstrapDeclaration>, p
 /** Append edits for recognized idioms in a checked, written module. */
 fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapParseResult,
     occurrences: BootstrapAnalysisOccurrenceSet, mappedProvider: bool,
-    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    var diagnostics: array<BootstrapFrontendDiagnostic>, declarations: array<BootstrapDeclaration> = []): void {
     if (parsed.errors != 0 || parsed.extensionErrors != 0) return
     val nullable = source.contains("==") && source.contains("null")
     var mapped = false
@@ -377,6 +478,7 @@ fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapP
     for (declaration in parsed.declarations) {
         idiomDeclaration(source, declaration, occurrences, nullable, mapped, diagnostics, path, updates, locals)
     }
+    if (declarations.size > 0) idiomPositionalCalls(source, path, parsed, occurrences, declarations, diagnostics)
 }
 
 /** The uses of `main`'s parameter `name` in `expression` that the program's arguments replace (`name.size` is
