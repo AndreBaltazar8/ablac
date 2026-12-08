@@ -3014,16 +3014,46 @@ var bootstrapExtensionCallOwners: Map<string, string> = Map()
 fun bootstrapExtensionCallKey(source: string, expression: BootstrapExpression): string =
     "${bootstrapSourceKey(bootstrapGenericSourceFile(source))}:${expression.begin}:${expression.end}:${expression.text}"
 
+/** Records `answer` for `key`, unless the place already has another: then "?", none (two instances of a generic body share
+ *  their places, and may select or store differently). */
+fun bootstrapRecordPlaceAnswer(var answers: Map<string, string>, key: string, answer: string): void {
+    val known = answers.get(key)
+    answers.set(key, if (known == null || known == answer) answer else "?")
+    return
+}
+
 /** Records that the member call `expression` in `source` selects the extension on `owner`. */
 fun bootstrapRecordExtensionCall(var calls: Map<string, string>, source: string, expression: BootstrapExpression, owner: string): void {
-    calls.set(bootstrapExtensionCallKey(source, expression), owner)
+    bootstrapRecordPlaceAnswer(calls, bootstrapExtensionCallKey(source, expression), owner)
     return
 }
 
 /** The receiver type of the extension the analysis found the member call `expression` in `source` to select, or "" (also when
  *  the file isn't known: a call elsewhere at the same place may be another one). */
-fun bootstrapExtensionCallOwner(source: string, expression: BootstrapExpression): string =
-    if (source == "") "" else bootstrapExtensionCallOwners.get(bootstrapExtensionCallKey(source, expression)) ?? ""
+fun bootstrapExtensionCallOwner(source: string, expression: BootstrapExpression): string {
+    if (source == "") return ""
+    val owner = bootstrapExtensionCallOwners.get(bootstrapExtensionCallKey(source, expression)) ?? ""
+    if (owner == "?") "" else owner
+}
+
+/** The integer type each value the last analysis found stored into a place of one (bootstrapRecordStoreType) is stored as: the
+ *  evaluator gives the value that width there, as compiled code does (`p.f = 255` for a u8 field; `w = 255`, `a[0] = x`,
+ *  `a.append(x)`, `m.set(k, x)`, `c.set(x)`). */
+var bootstrapStoreTypes: Map<string, string> = Map()
+
+fun bootstrapIsSizedIntegerName(name: string): bool =
+    name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "i8" || name == "i16" || name == "i32"
+
+/** The key of the value `expression` stored where it is written in `source`. */
+fun bootstrapStoreTypeKey(source: string, expression: BootstrapExpression): string =
+    "${bootstrapSourceKey(bootstrapGenericSourceFile(source))}:${expression.begin}:${expression.end}:${expression.kind}"
+
+/** The integer type the analysis found the value `expression` in `source` stored as, or "". */
+fun bootstrapStoreType(source: string, expression: BootstrapExpression): string {
+    if (source == "") return ""
+    val type = bootstrapStoreTypes.get(bootstrapStoreTypeKey(source, expression)) ?? ""
+    if (type == "?") "" else type
+}
 
 /** The key of an `is` refinement: the value (an identifier) narrowed to `type` where it is written in `source`. */
 fun bootstrapTypeRefinementSite(source: string, expression: BootstrapExpression, type: string): string =
@@ -11712,6 +11742,8 @@ class BootstrapAnalyzer(
     val refinementSites: BootstrapStringSet = bootstrapStringSet(),
     // The receiver type of the extension each member call selects (bootstrapRecordExtensionCall), published for the evaluator.
     val extensionCalls: Map<string, string> = Map(),
+    // The sized integer type each value stored into a place of one is stored as (noteStoreType), published for the evaluator.
+    val storeTypes: Map<string, string> = Map(),
     // The typed-expression requests by their begin offset (typedRequestIndex), built as far as the request arrays reach, and the
     // recorded calls by theirs (typedCallRecorded): a request is looked up for every expression the analysis visits, and every call
     // recorded is checked against the ones already recorded, which were linear scans of both lists.
@@ -12958,6 +12990,18 @@ class BootstrapAnalyzer(
                 this.refinementSites.add(bootstrapNullableRefinementSite(this.currentSourceIdentity, expression, conditionIsTrue))
             }
         }
+    }
+
+    /** The value `stored` goes into a place of type `target` (an assignment, a field, an element, a map's or a cell's value): when that
+     *  is a sized integer (or a nominal one, or either nullable), the evaluator stores it as that type (bootstrapStoreTypes). */
+    fun noteStoreType(stored: BootstrapExpression, target: string): void {
+        // (Most places are an int, a string, a bool or an array: nothing to look up for those. The types given are normalized.)
+        if (target == "i64" || target == "string" || target == "bool" || target.startsWith("array<")) return
+        var type = if (bootstrapIsBorrowType(target)) bootstrapBorrowElementType(target) else target
+        if (bootstrapIsNullableType(type)) type = bootstrapNullableElementType(type)
+        if (!bootstrapIsSizedIntegerName(type) && !bootstrapIsSizedIntegerName(this.scalarTypeUnderlying(type))) return
+        bootstrapRecordPlaceAnswer(this.storeTypes, bootstrapStoreTypeKey(this.currentSourceIdentity, stored), type)
+        return
     }
 
     /** Where a value of a sealed interface (a local or parameter that isn't `var`, not nullable) is none of `excluded`, and one class of the
@@ -17995,7 +18039,7 @@ class BootstrapAnalyzer(
                     value, this.scalarValueType(stored), expression.children[2]
                 )) {
                     this.fail("integer.narrowing:map.set@${expression.children[2].begin}:$value:$stored")
-                }
+                } else this.noteStoreType(expression.children[2], value)
                 this.validateOwnershipTransfer(
                     value, expression.children[2], "argument.map.set"
                 )
@@ -19684,6 +19728,7 @@ class BootstrapAnalyzer(
         if (!probe && this.stmEnabled) bootstrapCheckStm(this)
         if (!probe) bootstrapPublishInferredResults(this)
         if (!probe) bootstrapExtensionCallOwners = this.extensionCalls
+        if (!probe) bootstrapStoreTypes = this.storeTypes
         // Probes may still have unresolved calls: choose origins only once
         // the concrete program is available, so shared-site counts are final.
         if (!probe && this.errors > 0) {
@@ -21301,6 +21346,7 @@ fun bootstrapInferIndexAssign(
         bootstrapArrayElementType(receiver), analyzer.scalarValueType(value), expression.children[2])) {
         analyzer.fail("integer.narrowing:index.assign@${expression.children[2].begin}:${bootstrapArrayElementType(receiver)}:$value")
     } else {
+        analyzer.noteStoreType(expression.children[2], bootstrapArrayElementType(receiver))
         // A store into an element is a transfer like a field's and an append's: `list[i] = item` kept `item` alive beside the
         // element and dropped the one object twice (once with the local, once with the array) when its type holds a resource
         // (todo #1039: a TLS connection's AES key, freed twice). `move(item)` gives it away.
@@ -21442,7 +21488,7 @@ fun bootstrapInferMemberCall(
                     element, analyzer.scalarValueType(value), expression.children[1]
                 )) {
                     analyzer.fail("integer.narrowing:cell.set@${expression.children[1].begin}:$element:$value")
-                }
+                } else analyzer.noteStoreType(expression.children[1], element)
             }
             result = "void"
         } else {
@@ -21555,7 +21601,7 @@ fun bootstrapInferMemberCall(
                 expression.children[1]
             )) {
                 analyzer.fail("integer.narrowing:append@${expression.children[1].begin}:${bootstrapArrayElementType(receiver)}:$value")
-            }
+            } else analyzer.noteStoreType(expression.children[1], bootstrapArrayElementType(receiver))
             analyzer.validateOwnershipTransfer(
                 bootstrapArrayElementType(receiver),
                 expression.children[1],
@@ -21925,7 +21971,7 @@ fun bootstrapInferMemberAssign(
     } else if (bootstrapImplicitIntegerNarrowing(
         expected, analyzer.scalarValueType(actual), expression.children[1])) {
         analyzer.fail("integer.narrowing:${receiver}.${expression.text}@${expression.children[1].begin}:$expected:$actual")
-    }
+    } else analyzer.noteStoreType(expression.children[1], expected)
     analyzer.validateOwnershipTransfer(
         expected,
         expression.children[1],
@@ -23182,7 +23228,7 @@ fun bootstrapInferAssign(
     } else if (bootstrapImplicitIntegerNarrowing(
         target, analyzer.scalarValueType(value), expression.children[0])) {
         analyzer.fail("integer.narrowing:${expression.text}@${expression.children[0].begin}:$target:$value")
-    }
+    } else analyzer.noteStoreType(expression.children[0], target)
     if (delegated) {
         val delegateType = analyzer.delegateType(expression.text)
         if (!analyzer.isRuntimeValueType(delegateType)) analyzer.stmNote(
