@@ -29,14 +29,16 @@ val BOOTSTRAP_FIX_ROUNDS = 5
 /** The codes applied by default: fixes that keep what the program means. */
 val BOOTSTRAP_FIX_DEFAULT_CODES: array<string> = ["W_UNUSED_IMPORT", "E_NAME_NOT_IMPORTED", "W_REDUNDANT_CONVERSION",
     "W_JSON_CONSTRUCTION", "W_REGEX_CONSTRUCTION", "W_REDUNDANT_RETURN", "W_INDEX_LOOP", "W_ARRAY_MAPPED",
-    "W_COMPOUND_ASSIGNMENT", "W_LOGICAL_ASSIGNMENT", "W_NULLABLE_EARLY_EXIT", "W_SIZE_COMPARISON", "W_BYTE_NUMBER"]
+    "W_COMPOUND_ASSIGNMENT", "W_LOGICAL_ASSIGNMENT", "W_NULLABLE_EARLY_EXIT", "W_SIZE_COMPARISON", "W_BYTE_NUMBER",
+    "W_COPY_CALL", "W_POSITIONAL_CONSTRUCTOR"]
 
 val BOOTSTRAP_FIX_DESCRIPTIONS: array<string> = ["removes an import nothing uses", "adds the import a name needs",
     "removes a conversion that converts nothing", "builds hand-made JSON with \$json", "builds a hand-made regex with \$regex",
     "drops a `return` that ends a void body", "iterates over the values instead of their indexes", "turns an append loop into mapped",
     "writes `x = x + y` as `x += y`", "writes `b = b && c` as `b &&= c`", "joins a binding and its null check into `?? return`",
     "writes `x.size == 0` as `x.isEmpty()` (and `!= 0`, `> 0` as `x.isNotEmpty()`)",
-    "writes a byte's number as its character: `text[i] == 47` as `text[i] == '/'`"]
+    "writes a byte's number as its character: `text[i] == 47` as `text[i] == '/'`",
+    "writes a rebuild that changes a field or two as the value's `.copy(...)`", "names each argument of a constructor call with ten or more"]
 
 val BOOTSTRAP_FIX_USAGE = "usage: ablac fix <file.ab | directory>... [--write] [--check] [--only CODE,...] [--list]\n" +
     "  prints the editor's quick fixes for those files as a diff; --write applies them, --check exits 1 when there is one,\n" +
@@ -212,6 +214,8 @@ fun bootstrapFixInHole(begin: int, end: int, holes: array<BootstrapFixHole>, aft
 /** Whether `after` is `before` with only the holes changed: the same kinds and texts, the children paired in order once those
  *  inside a hole (removed, written or replaced there) are left out. Offsets are not compared. */
 fun bootstrapFixSameTree(before: BootstrapExpression, after: BootstrapExpression, holes: array<BootstrapFixHole>): bool {
+    // (A tree the edit replaced whole, such as a function's expression body, is the edit's.)
+    if (bootstrapFixInHole(before.begin, before.end, holes, false) && bootstrapFixInHole(after.begin, after.end, holes, true)) return true
     if (before.kind != after.kind || before.text != after.text) return false
     val left: array<BootstrapExpression> = []
     for (child in before.children) if (!bootstrapFixInHole(child.begin, child.end, holes, false)) left.append(child)
@@ -219,9 +223,21 @@ fun bootstrapFixSameTree(before: BootstrapExpression, after: BootstrapExpression
     for (child in after.children) if (!bootstrapFixInHole(child.begin, child.end, holes, true)) right.append(child)
     if (left.size != right.size) return false
     for (index in 0 until left.size) {
-        if (!bootstrapFixSameTree(left[index], right[index], holes)) return false
+        // An argument the fix named (W_POSITIONAL_CONSTRUCTOR: `name = ` written before it, its value as it was) is the argument.
+        val named = right[index].kind == "named.argument" && left[index].kind != "named.argument" &&
+            right[index].children.size == 1 && bootstrapFixNamedByHole(right[index], holes)
+        if (!bootstrapFixSameTree(left[index], if (named) right[index].children[0] else right[index], holes)) return false
     }
     true
+}
+
+/** Whether the name of the named argument `argument` (in the text after the edits) is text a fix wrote in front of its value. */
+fun bootstrapFixNamedByHole(argument: BootstrapExpression, holes: array<BootstrapFixHole>): bool {
+    val value = argument.children[0]
+    for (hole in holes) {
+        if (hole.oldBegin == hole.oldEnd && argument.begin >= hole.newBegin && argument.begin < hole.newEnd && value.begin >= hole.newEnd) return true
+    }
+    false
 }
 
 fun bootstrapFixSameDeclaration(before: BootstrapDeclaration, after: BootstrapDeclaration, holes: array<BootstrapFixHole>): bool {

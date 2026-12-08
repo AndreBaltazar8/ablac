@@ -6,7 +6,8 @@
 # fixes: ABLA_FIX_CONTROL=parse (a new text that does not parse to the same program) and =type (a conversion replaced by a string),
 # and =retype (a fix that changes a type with no error, tests/cases/fix/retype.ab), each fix left with its reason and the
 # file unchanged. W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab,
-# W_BYTE_NUMBER on bytes.ab against bytes.expected.ab.
+# W_BYTE_NUMBER on bytes.ab against bytes.expected.ab, and the default fixes of W_COPY_CALL and W_POSITIONAL_CONSTRUCTOR on copy.ab and
+# positional.ab.
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -73,7 +74,16 @@ cp "$cases/bytes.ab" bytes.ab
 "$compiler" fix bytes.ab --only W_BYTE_NUMBER --write > bytes.log 2>&1 || fail "W_BYTE_NUMBER failed" bytes.log
 cmp -s bytes.ab "$cases/bytes.expected.ab" || { diff bytes.ab "$cases/bytes.expected.ab" || true; fail "W_BYTE_NUMBER did not give bytes.expected.ab" bytes.log; }
 
-for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/bytes.ab" bytes.ab; do
+# W_COPY_CALL and W_POSITIONAL_CONSTRUCTOR (their own hints), taken by default: copy.ab and positional.ab.
+for hint in copy:W_COPY_CALL positional:W_POSITIONAL_CONSTRUCTOR; do
+    name=${hint%%:*}
+    cp "$cases/$name.ab" "$name.ab"
+    "$compiler" fix "$name.ab" --write > "$name.log" 2>&1 || fail "${hint#*:} failed" "$name.log"
+    grep -qF "${hint#*:} 1" "$name.log" || fail "${hint#*:} was not applied by default" "$name.log"
+    cmp -s "$name.ab" "$cases/$name.expected.ab" || { diff "$name.ab" "$cases/$name.expected.ab" || true; fail "${hint#*:} did not give $name.expected.ab" "$name.log"; }
+done
+
+for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
     set +e
     ./program
