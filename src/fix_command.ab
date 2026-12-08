@@ -1,6 +1,7 @@
 // `ablac fix <file.ab | directory>... [--write] [--check] [--only CODE,...] [--list]`: applies the editor's quick fixes to files.
 //
-// The fixes are the editor service's own (`ablac analyze --stdio`, run as a child of this compiler): the diagnostics' fixes and the
+// The fixes are the editor service's own (the service of `ablac analyze --stdio`, run in this process and kept for the whole command,
+// so that each analysis after the first reuses what the earlier ones typed): the diagnostics' fixes and the
 // idiom hints' rewrites, for the files named and the `.ab` files under the directories named (a package's copy, `build/`, `.git`
 // and links are not followed). By default only the fixes that keep what the program means are applied (kind `rewrite`, `remove`
 // or `import`, of the codes `--list` shows); a fix that is a choice (a did-you-mean, `?.`, a rename to `_x`) is applied only
@@ -18,11 +19,15 @@ import "abla/sys/linux"
 import "abla/sys/linux/fs"
 import "abla/sys/linux/io"
 import "abla/sys/linux/process"
+import "abla/memory"
 import "abla/json"
 import "abla/array"
 import "abla/text"
 import "parser.ab"
 import "fix_imports.ab"
+import "analysis_graph.ab"
+import "analysis_service.ab"
+import "eval.ab"
 
 val BOOTSTRAP_FIX_ROUNDS = 5
 
@@ -47,6 +52,12 @@ val BOOTSTRAP_FIX_USAGE = "usage: ablac fix <file.ab | directory>... [--write] [
 
 /** One fix of one document: its code, where its diagnostic is, and its edits (offsets in the text it was made for). */
 class BootstrapFixCandidate(val code: string, val at: int, val begins: array<int>, val ends: array<int>, val texts: array<string>)
+
+/** The analysis service of one `ablac fix`: the requests it handled, the analyses among them, the text of each document it was
+ *  given (with `document/open`, at the version `version`), the fixes left so far with their reasons (by bootstrapFixKey), the uris
+ *  of the files named (the documents a validation answers with) and the snapshot of the last validation that passed. */
+class BootstrapFixSession(val service: BootstrapAnalysisService, var initialized: bool, var analyses: int, var version: int,
+    val opened: Map<string, string>, val refused: Map<string, string>, var files: Json, var passed: Json)
 
 /** A replaced range, in the text before (`oldBegin`, `oldEnd`) and after (`newBegin`, `newEnd`) the edits. */
 class BootstrapFixHole(val oldBegin: int, val oldEnd: int, val newBegin: int, val newEnd: int)
@@ -75,21 +86,41 @@ fun bootstrapFixCollect(path: Path, var files: array<string>): void {
 }
 
 /** Runs the editor service with `requests` (JSON lines) and answers by request id. */
-fun bootstrapFixService(scratch: string, round: string, requests: array<string>): Map<int, Json> {
-    val input = "$scratch/requests-$round.jsonl"
-    val output = "$scratch/answers-$round.jsonl"
-    Path(input).writeText(requests.join("\n") + "\n")
-    linuxCommand("/proc/self/exe").argument("analyze").argument("--stdio").environment("ABLA_ANALYSIS_BUDGET_MS", "600000")
-        .input(input).output(output)
-        .errors("$scratch/errors-$round.log").run()
+/** The answers of `session`'s service to `requests`, by id. The service is initialized once, and a document is opened only when its
+ *  text is not the one it has: what is unchanged stays typed from the analyses before. */
+fun bootstrapFixService(var session: BootstrapFixSession, requests: array<string>): Map<int, Json> {
     val answers: Map<int, Json> = Map()
-    for (line in Path(output).readText().split("\n")) {
-        if (line.trim() == "") continue
-        // (An answer holds every document the analysis read, the standard library's too: megabytes.)
-        val parsed = jsonParse(line, JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true))
+    for (line in requests) {
+        val parsed = jsonParse(line, bootstrapAnalysisRequestLimits())
         if (!parsed.succeeded) continue
-        val answer = parsed.value
-        if (answer.get("id").isNumber()) answers.set(answer.getInt("id"), answer)
+        var request = parsed.value
+        val method = request.getString("method")
+        if (method == "initialize") {
+            if (session.initialized) continue
+            session.initialized = true
+        } else if (method == "document/open") {
+            val uri = request.get("params").getString("uri")
+            val text = request.get("params").getString("text")
+            if (session.opened.has(uri) && session.opened.get(uri) == text) continue
+            session.opened.set(uri, text)
+            session.version = session.version + 1
+            request = $json {"schema": 1, "id": request.getInt("id"), "method": "document/open", "params": {
+                "uri": uri, "version": session.version, "text": text}}
+        }
+        // (An analyze answer holds every document the analysis read, the standard library's too: megabytes. The service keeps it
+        // for this process as it is, not encoded.)
+        bootstrapAnalysisHoldAnswers = true
+        bootstrapAnalysisHeldAnswer = jsonNull()
+        val response = bootstrapAnalysisAnswer(session.service, request, method, 600000, session.analyses)
+        bootstrapAnalysisHoldAnswers = false
+        if (method == "analyze") session.analyses = session.analyses + 1
+        if (!bootstrapAnalysisHeldAnswer.isNull()) {
+            answers.set(bootstrapAnalysisHeldAnswer.getInt("id"), bootstrapAnalysisHeldAnswer)
+            bootstrapAnalysisHeldAnswer = jsonNull()
+            continue
+        }
+        val answer = jsonParse(response, JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true))
+        if (answer.succeeded && answer.value.get("id").isNumber()) answers.set(answer.value.getInt("id"), answer.value)
     }
     answers
 }
@@ -403,6 +434,14 @@ fun bootstrapFixCommand(arguments: array<string>): int {
         linuxPrintStandardError("fix: cannot make a private directory under $temporaryDirectory\n")
         return 2
     }
+    // The service as `ablac analyze --stdio` sets it up: four threads collect, and what the evaluator keeps goes in the private directory.
+    memorySetGcWorkers(4)
+    bootstrapProcessScratchBase = scratch
+    bootstrapAnalysisConfigureEvalMemory()
+    val uris: array<Json> = []
+    for (file in files) uris.append(jsonString("file://$file"))
+    val session = BootstrapFixSession(BootstrapAnalysisService([], [], 1, false, true), false, 0, 1, Map(), Map(), jsonArray(uris),
+        jsonNull())
     val known: Map<string, bool> = Map()
     for (file in files) known.set(file, true)
     val original: Map<string, string> = Map()
@@ -413,20 +452,15 @@ fun bootstrapFixCommand(arguments: array<string>): int {
     // One analysis an entry: a graph analysis takes one root, and reaches the modules it imports. The files named are taken in
     // order, each one no earlier entry's analysis reached.
     val covered: Map<string, bool> = Map()
-    var step = 0
     for (entry in files) {
         if (covered.has(entry)) continue
         covered.set(entry, true)
         var round = 0
         while (round < BOOTSTRAP_FIX_ROUNDS) {
-            // (A dry run's earlier rounds are unsaved documents of the service: what --write would have written.)
+            // (The earlier rounds' edits are documents of the service, written or not: a dry run's are what --write would have written.)
             val unsaved: Map<string, string> = Map()
-            if (!write) for (path in current.keys()) unsaved.set(path, current.get(path) ?? "")
-            val prelude = bootstrapFixPrelude(roots, [entry], unsaved, only)
-            val collect: array<string> = []
-            for (line in prelude) collect.append(line)
-            collect.append($jsons {"schema": 1, "id": 9999, "method": "shutdown", "params": {}})
-            val answers = bootstrapFixService(scratch, "$step-$round-collect", collect)
+            for (path in current.keys()) unsaved.set(path, current.get(path) ?? "")
+            val answers = bootstrapFixService(session, bootstrapFixPrelude(roots, [entry], unsaved, only))
             val analysis = answers.get(1000) ?? jsonNull()
             val result = analysis.get("result")
             if (result.isNull() || !result.get("documents").isArray() || result.get("documents").size() == 0) {
@@ -443,15 +477,22 @@ fun bootstrapFixCommand(arguments: array<string>): int {
             val planned: Map<string, array<BootstrapFixCandidate>> = Map()
             val texts: Map<string, string> = Map()
             val baselines: Map<string, Json> = Map()
-            for (document in result.get("documents").values) {
-                val path = document.getString("uri").slice(7, document.getString("uri").size)
+            for (held in result.get("documents").values) {
+                val path = held.getString("uri").slice(7, held.getString("uri").size)
                 if (!known.has(path)) continue
+                // (The service holds a document's symbols and occurrences as their JSON text: a named file's are read as the editor
+                // would read them.)
+                val document = jsonParse(jsonStringify(held), JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true)).value
                 val text = document.getString("text")
                 val taken: array<BootstrapFixCandidate> = []
                 for (fix in bootstrapFixCandidates(document, only)) {
+                    // (A fix left in an earlier round is not tried again: it is listed already.)
+                    val key = bootstrapFixKey(path, text, fix)
+                    if (session.refused.has(key)) continue
                     if (bootstrapFixOverlaps(fix, taken)) continue
                     if (!bootstrapFixParses(text, bootstrapFixApply(text, [fix]))) {
                         skipped.append("skipped ${fix.code} $path:${bootstrapFixLine(text, fix.at)}: the edited text does not parse to the same program")
+                        session.refused.set(key, "parse")
                         continue
                     }
                     val trial: array<BootstrapFixCandidate> = []
@@ -469,7 +510,8 @@ fun bootstrapFixCommand(arguments: array<string>): int {
             if (planned.keys().isEmpty()) break
             // The second check: the program with the edits, as the service analyses it; all of a round at once, then each file
             // of a refused round alone, then each fix of a refused file alone.
-            val accepted = bootstrapFixValidate(scratch, "$step-$round", prelude, revision, planned, skipped, texts, baselines)
+            session.passed = jsonNull()
+            val accepted = bootstrapFixValidate(session, revision, planned, skipped, texts, baselines)
             if (accepted.keys().isEmpty()) break
             for (path in accepted.keys()) {
                 val fixes = accepted.get(path) ?? []
@@ -485,9 +527,11 @@ fun bootstrapFixCommand(arguments: array<string>): int {
                 for (fix in fixes) counts.set(fix.code, (counts.get(fix.code) ?? 0) + 1)
                 applied = applied + fixes.size
             }
+            // (The validation that passed analysed the program with this round's edits: when it offers no fix not tried yet in the
+            // files named, another round would find none, and its analysis is not made.)
+            if (!bootstrapFixMore(session, known, only)) break
             round = round + 1
         }
-        step = step + 1
     }
     Path(scratch).removeTree()
     if (!write) {
@@ -512,6 +556,19 @@ fun bootstrapFixCommand(arguments: array<string>): int {
     if (check && applied > 0) 1 else 0
 }
 
+/** Whether the snapshot of the last validation that passed (the program with the round's edits) offers a fix in a file named that
+ *  no round has left yet; true when there is no such snapshot. */
+fun bootstrapFixMore(session: BootstrapFixSession, known: Map<string, bool>, only: array<string>): bool {
+    if (!session.passed.get("documents").isArray()) return true
+    for (document in session.passed.get("documents").values) {
+        val path = document.getString("uri").slice(7, document.getString("uri").size)
+        if (!known.has(path)) continue
+        val text = document.getString("text")
+        for (fix in bootstrapFixCandidates(document, only)) if (!session.refused.has(bootstrapFixKey(path, text, fix))) return true
+    }
+    false
+}
+
 /** The edits of `fixes` (several files) as the service's refactor/validate takes them. */
 fun bootstrapFixEdits(fixes: Map<string, array<BootstrapFixCandidate>>): Json {
     val edits: array<Json> = []
@@ -525,68 +582,106 @@ fun bootstrapFixEdits(fixes: Map<string, array<BootstrapFixCandidate>>): Json {
     jsonArray(edits)
 }
 
-/** The fixes of `planned` the program takes: all of them when the service finds no new error with them all, else the files that pass
- *  alone, else, in a file that does not, its fixes that pass alone. Each fix left is listed in `skipped`. */
-fun bootstrapFixValidate(scratch: string, round: string, prelude: array<string>, revision: string,
+/** The fixes of `planned` the program takes: all of them when the service finds no new error with them all; else the set is halved
+ *  (in the order of the files and their fixes), a half that passes is taken and one that does not is halved again, down to the fix
+ *  that does not pass alone, which is left with its reason (listed in `skipped`, and remembered so that a later round does not try it
+ *  again). A few fixes left among many cost a few analyses each, not one analysis a fix. */
+fun bootstrapFixValidate(var session: BootstrapFixSession, revision: string,
     planned: Map<string, array<BootstrapFixCandidate>>, var skipped: array<string>, texts: Map<string, string>,
     baselines: Map<string, Json>): Map<string, array<BootstrapFixCandidate>> {
-    val sets: array<Map<string, array<BootstrapFixCandidate>>> = [planned]
-    val paths = planned.keys()
-    for (path in paths) {
-        val alone: Map<string, array<BootstrapFixCandidate>> = Map()
-        alone.set(path, planned.get(path) ?? [])
-        sets.append(alone)
+    val all = bootstrapFixRunValidations(session, revision, [planned])
+    val verdict = bootstrapFixVerdict(all, 0, planned, texts, baselines)
+    if (verdict == "") {
+        session.passed = (all.get(2000) ?? jsonNull()).get("result").get("snapshot")
+        return planned
     }
-    val answers = bootstrapFixRunValidations(scratch, "$round-files", prelude, revision, sets)
-    if (bootstrapFixVerdict(answers, 0, sets[0], texts, baselines) == "") return planned
-    val accepted: Map<string, array<BootstrapFixCandidate>> = Map()
-    val single: array<Map<string, array<BootstrapFixCandidate>>> = []
     val owners: array<string> = []
-    val singleFixes: array<BootstrapFixCandidate> = []
-    for (index in 0 until paths.size) {
-        if (bootstrapFixVerdict(answers, index + 1, sets[index + 1], texts, baselines) == "") accepted.set(paths[index], planned.get(paths[index]) ?? [])
-        else {
-            for (fix in planned.get(paths[index]) ?? []) {
-                val alone: Map<string, array<BootstrapFixCandidate>> = Map()
-                alone.set(paths[index], [fix])
-                single.append(alone)
-                owners.append(paths[index])
-                singleFixes.append(fix)
-            }
+    val fixes: array<BootstrapFixCandidate> = []
+    for (path in planned.keys()) {
+        for (fix in planned.get(path) ?? []) {
+            owners.append(path)
+            fixes.append(fix)
         }
     }
-    if (single.isEmpty()) return accepted
-    val each = bootstrapFixRunValidations(scratch, "$round-fixes", prelude, revision, single)
-    for (index in 0 until single.size) {
-        val fix = singleFixes[index]
-        val verdict = bootstrapFixVerdict(each, index, single[index], texts, baselines)
-        if (verdict == "") {
-            val list: array<BootstrapFixCandidate> = []
-            for (kept in accepted.get(owners[index]) ?? []) list.append(kept)
-            list.append(fix)
-            accepted.set(owners[index], list)
-        } else {
-            skipped.append("skipped ${fix.code} ${owners[index]}:${bootstrapFixLine(texts.get(owners[index]) ?? "", fix.at)}: $verdict")
-        }
+    val keep: array<bool> = []
+    for (index in 0 until fixes.size) keep.append(false)
+    bootstrapFixBisect(session, revision, owners, fixes, 0, fixes.size, verdict, skipped, texts, baselines, keep)
+    val accepted: Map<string, array<BootstrapFixCandidate>> = Map()
+    for (index in 0 until fixes.size) {
+        if (!keep[index]) continue
+        val list: array<BootstrapFixCandidate> = []
+        for (kept in accepted.get(owners[index]) ?? []) list.append(kept)
+        list.append(fixes[index])
+        accepted.set(owners[index], list)
     }
-    // (Fixes that pass alone may still not pass together: the next round finds again those this one could not take.)
-    val together = bootstrapFixRunValidations(scratch, "$round-together", prelude, revision, [accepted])
-    if (bootstrapFixVerdict(together, 0, accepted, texts, baselines) == "") return accepted
+    if (accepted.keys().isEmpty()) return accepted
+    // (Halves that pass each alone may still not pass together: the next round finds again those this one could not take.)
+    val together = bootstrapFixRunValidations(session, revision, [accepted])
+    if (bootstrapFixVerdict(together, 0, accepted, texts, baselines) == "") {
+        session.passed = (together.get(2000) ?? jsonNull()).get("result").get("snapshot")
+        return accepted
+    }
     val none: Map<string, array<BootstrapFixCandidate>> = Map()
     none
 }
 
-fun bootstrapFixRunValidations(scratch: string, round: string, prelude: array<string>, revision: string,
+/** The fixes `from` until `to` of `fixes` (each in the file of the same place in `owners`), which together the program does not take
+ *  (`verdict`): those of a half that passes are marked in `keep`, a half that does not is halved again, and a fix that does not pass
+ *  alone is left. */
+fun bootstrapFixBisect(var session: BootstrapFixSession, revision: string, owners: array<string>, fixes: array<BootstrapFixCandidate>,
+    from: int, to: int, verdict: string, var skipped: array<string>, texts: Map<string, string>, baselines: Map<string, Json>,
+    var keep: array<bool>): void {
+    if (to - from == 1) {
+        val text = texts.get(owners[from]) ?? ""
+        skipped.append("skipped ${fixes[from].code} ${owners[from]}:${bootstrapFixLine(text, fixes[from].at)}: $verdict")
+        session.refused.set(bootstrapFixKey(owners[from], text, fixes[from]), verdict)
+        return
+    }
+    val middle = from + (to - from) / 2
+    for (half in [0, 1]) {
+        val begin = if (half == 0) from else middle
+        val stop = if (half == 0) middle else to
+        val set: Map<string, array<BootstrapFixCandidate>> = Map()
+        for (index in begin until stop) {
+            val list: array<BootstrapFixCandidate> = []
+            for (kept in set.get(owners[index]) ?? []) list.append(kept)
+            list.append(fixes[index])
+            set.set(owners[index], list)
+        }
+        val answers = bootstrapFixRunValidations(session, revision, [set])
+        val found = bootstrapFixVerdict(answers, 0, set, texts, baselines)
+        if (found == "") {
+            for (index in begin until stop) keep[index] = true
+        } else bootstrapFixBisect(session, revision, owners, fixes, begin, stop, found, skipped, texts, baselines, keep)
+    }
+}
+
+/** What names `fix` of `path` across rounds, whose offsets move with the edits before it: its code, the text of its line, and each
+ *  edit's old and new text. */
+fun bootstrapFixKey(path: string, text: string, fix: BootstrapFixCandidate): string {
+    var lineBegin = if (fix.at <= text.size) fix.at else text.size
+    while (lineBegin > 0 && text[lineBegin - 1] != 10) lineBegin = lineBegin - 1
+    var lineEnd = lineBegin
+    while (lineEnd < text.size && text[lineEnd] != 10) lineEnd = lineEnd + 1
+    val parts: array<string> = [path, fix.code, text.slice(lineBegin, lineEnd)]
+    for (index in 0 until fix.begins.size) {
+        val begin = fix.begins[index]
+        val end = fix.ends[index]
+        parts.append(if (begin >= 0 && begin <= end && end <= text.size) text.slice(begin, end) else "")
+        parts.append(fix.texts[index])
+    }
+    parts.join("\n\n")
+}
+
+fun bootstrapFixRunValidations(var session: BootstrapFixSession, revision: string,
     sets: array<Map<string, array<BootstrapFixCandidate>>>): Map<int, Json> {
     val requests: array<string> = []
-    for (line in prelude) requests.append(line)
     for (index in 0 until sets.size) {
         requests.append($jsons {"schema": 1, "id": 2000 + index, "method": "refactor/validate", "params": {
             "baseRevision": revision, "edits": bootstrapFixEdits(sets[index]), "diagnostics": "errors",
-            "unreachedDocuments": true, "pendingAllowed": true}})
+            "unreachedDocuments": true, "pendingAllowed": true, "documents": session.files}})
     }
-    requests.append($jsons {"schema": 1, "id": 9999, "method": "shutdown", "params": {}})
-    bootstrapFixService(scratch, round, requests)
+    bootstrapFixService(session, requests)
 }
 
 /** "" when the program takes the edits of `set` (validation `index` of `answers`): refactor/validate finds it valid, and in each
