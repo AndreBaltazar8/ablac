@@ -129,7 +129,7 @@ private compile fun workerLoader(): string = """
 
     // Shared startup for workers using private or imported memory.
     export async function startAblaWorkerPool(module, url, {
-        createWorker, size, bootstrap, maxQueued = defaultQueueLimit, onWorkerFailure = () => {},
+        createWorker, size, bootstrap, maxQueued = defaultQueueLimit, onWorkerFailure = () => {}, signal,
     }) {
         if (!Number.isSafeInteger(size) || size < 1) {
             throw new RangeError("Abla worker pool size must be a positive integer");
@@ -147,8 +147,14 @@ private compile fun workerLoader(): string = """
             });
             return closing;
         }
+        function abortStartup() {
+            void close().catch(() => {});
+        }
+
+        signal?.addEventListener("abort", abortStartup, { once: true });
         try {
             for (let index = 0; index < size; index++) {
+                signal?.throwIfAborted();
                 let configuration;
                 let endpoint;
                 try {
@@ -164,9 +170,13 @@ private compile fun workerLoader(): string = """
                 ready.push(worker.ready);
             }
             await Promise.all(ready);
+            signal?.throwIfAborted();
         } catch (error) {
             await Promise.allSettled([...ready, close()]);
+            signal?.throwIfAborted();
             throw error;
+        } finally {
+            signal?.removeEventListener("abort", abortStartup);
         }
         return { workers, close };
     }

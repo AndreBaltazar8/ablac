@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const [chrome, caseDirectory, scenarioFile, isolation] = process.argv.slice(2);
+const [chrome, caseDirectory, scenarioFile, ...flags] = process.argv.slice(2);
 const caseRoot = resolve(caseDirectory);
 const harness = fileURLToPath(new URL(".", import.meta.url));
 const scenario = "/case/" + scenarioFile.split(sep).map(encodeURIComponent).join("/");
@@ -24,7 +24,7 @@ const result = new Promise((resolve, reject) => {
     fail = reject;
 });
 const server = createServer(async (request, response) => {
-    if (isolation !== "--no-isolation") {
+    if (!flags.includes("--no-isolation")) {
         response.setHeader("Cross-Origin-Opener-Policy", "same-origin");
         response.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
     }
@@ -68,6 +68,7 @@ try {
     const { port } = server.address();
     const url = new URL(`http://127.0.0.1:${port}/`);
     url.searchParams.set("scenario", scenario);
+    if (flags.includes("--page-host")) url.searchParams.set("page-host", "");
     browser = spawn(chrome, [
         "--headless", "--no-first-run", "--no-default-browser-check",
         "--disable-background-networking", `--user-data-dir=${profile}`, url.href,

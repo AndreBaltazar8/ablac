@@ -1,0 +1,201 @@
+// public: none
+
+// Returns the maximum byte length of one synchronous page I/O reply.
+fun wasmThreadedPageReplyLimit(): int = 65536
+
+// Emits the A10 page supervisor and the worker-side page I/O adapter.
+compile fun wasmThreadedPageJavaScript(): string =
+    "const replyLimit = ${wasmThreadedPageReplyLimit()};\n" + """
+    import { startAblaWorkerPool } from "./abla-worker.mjs";
+
+    const epoch = 0;
+    const closed = 1;
+    const answered = 2;
+    const byteCount = 3;
+    const headerBytes = 4 * Int32Array.BYTES_PER_ELEMENT;
+
+    function mailbox(buffer) {
+        return {
+            words: new Int32Array(buffer, 0, 4),
+            bytes: new Uint8Array(buffer, headerBytes),
+        };
+    }
+
+    function wake(words) {
+        Atomics.add(words, epoch, 1);
+        Atomics.notify(words, epoch);
+    }
+
+    function nextRequest(id) {
+        return id === 0x7fffffff ? 1 : id + 1;
+    }
+
+    async function fetchModule(url) {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+        return WebAssembly.compileStreaming(response);
+    }
+
+    // A4 supplies the shared memory and bootstrap metadata through createCohort.
+    // The returned hooks own the scheduler's start gate and fatal publication.
+    export async function runAblaThreadedPage({
+        moduleUrl, workerUrl, createCohort,
+        childCount = globalThis.navigator?.hardwareConcurrency || 1,
+        createWorker = url => new Worker(url, { type: "module" }),
+        loadModule = fetchModule,
+        write = () => {},
+        read = () => new Uint8Array(0),
+    }) {
+        if (globalThis.crossOriginIsolated === false) {
+            throw new Error("Abla Wasm threads require cross-origin isolation (COOP/COEP)");
+        }
+        if (!Number.isSafeInteger(childCount + 1) || childCount < 1) {
+            throw new RangeError("Abla child worker count must be a positive integer");
+        }
+        const module = await loadModule(moduleUrl);
+        const cohort = createCohort(module, childCount);
+        const slots = [];
+        const lifetime = new AbortController();
+        let finish;
+        const done = new Promise(resolve => { finish = resolve; });
+        let ended = false;
+        let started = false;
+
+        function stop(outcome) {
+            ended = true;
+            for (const { words } of slots) {
+                Atomics.store(words, closed, 1);
+                wake(words);
+            }
+            lifetime.abort(outcome.error);
+            finish(outcome);
+        }
+
+        function fail(failure) {
+            if (ended) return;
+            let error = failure.error;
+            try {
+                const published = cohort.onWorkerFailure(failure);
+                if (published instanceof Error) error = published;
+            } catch (publicationError) {
+                error = new AggregateError([error, publicationError], error.message);
+            }
+            stop({ error });
+        }
+
+        function attach(url) {
+            const index = slots.length;
+            const buffer = new SharedArrayBuffer(headerBytes + replyLimit);
+            const { words, bytes } = mailbox(buffer);
+            const worker = createWorker(url);
+            slots.push({ words });
+            let reading = false;
+            let request = 0;
+            worker.addEventListener("message", async ({ data }) => {
+                if (ended) return;
+                try {
+                    if (data.type === "abla-main-exit") {
+                        if (index !== 0 || !started || !Number.isInteger(data.code) || data.code < 0 || data.code > 255) {
+                            throw new Error("Invalid Abla guest-main exit");
+                        }
+                        stop({ code: data.code });
+                    } else if (data.type === "abla-page-write") {
+                        write(index, data.fd, new Uint8Array(data.bytes));
+                    } else if (data.type === "abla-page-read") {
+                        if (reading || data.id !== nextRequest(request) ||
+                            !Number.isInteger(data.length) || data.length < 1 || data.length > replyLimit) {
+                            throw new Error("Invalid Abla page read request");
+                        }
+                        reading = true;
+                        request = data.id;
+                        let count = -1;
+                        try {
+                            const reply = await read(index, data.length, lifetime.signal);
+                            if (ended) return;
+                            if (reply instanceof Uint8Array && reply.length <= data.length) {
+                                bytes.set(reply);
+                                count = reply.length;
+                            }
+                        } catch {
+                            if (ended) return;
+                        }
+                        reading = false;
+                        Atomics.store(words, byteCount, count);
+                        Atomics.store(words, answered, request);
+                        wake(words);
+                    }
+                } catch (error) {
+                    const cause = error instanceof Error ? error : new Error(String(error));
+                    fail({ index, error: cause, phase: started ? "running" : "bootstrap" });
+                }
+            });
+            return {
+                addEventListener: (...args) => worker.addEventListener(...args),
+                postMessage(message, transfer) {
+                    if (message.type === "bootstrap") message = { ...message, pageIO: buffer };
+                    worker.postMessage(message, transfer);
+                },
+                terminate: () => worker.terminate(),
+            };
+        }
+
+        const pool = await startAblaWorkerPool(module, workerUrl, {
+            createWorker: attach,
+            size: childCount + 1,
+            bootstrap: index => cohort.bootstrap(index),
+            onWorkerFailure: fail,
+            signal: lifetime.signal,
+        }).catch(error => {
+            throw lifetime.signal.aborted ? lifetime.signal.reason : error;
+        });
+        try {
+            if (!ended) {
+                started = true;
+                try {
+                    cohort.releaseStart();
+                } catch (error) {
+                    const cause = error instanceof Error ? error : new Error(String(error));
+                    fail({ index: 0, error: cause, phase: "bootstrap" });
+                }
+            }
+            const result = await done;
+            if (result.error) throw result.error;
+            return result.code;
+        } finally {
+            await pool.close();
+        }
+    }
+
+    export function createAblaPageIO(bootstrap) {
+        const { words, bytes } = mailbox(bootstrap.pageIO);
+        let id = 0;
+        return {
+            write(fd, source) {
+                const copy = Uint8Array.from(source);
+                const count = copy.byteLength;
+                self.postMessage({ type: "abla-page-write", fd, bytes: copy.buffer }, [copy.buffer]);
+                return count;
+            },
+            // The caller copies the borrowed reply before consume returns.
+            read(length, consume) {
+                if (!Number.isSafeInteger(length) || length < 0) throw new RangeError("Invalid Abla page read length");
+                const requested = Math.min(length, replyLimit);
+                if (requested === 0) return 0;
+                id = nextRequest(id);
+                self.postMessage({ type: "abla-page-read", id, length: requested });
+                for (;;) {
+                    const observed = Atomics.load(words, epoch);
+                    if (Atomics.load(words, closed)) throw new Error("Abla page I/O closed");
+                    if (Atomics.load(words, answered) === id) {
+                        const count = Atomics.load(words, byteCount);
+                        if (count < 0) throw new Error("Abla page read failed");
+                        consume(bytes.subarray(0, count));
+                        return count;
+                    }
+                    Atomics.wait(words, epoch, observed);
+                }
+            },
+        };
+    }
+
+    """

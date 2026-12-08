@@ -115,6 +115,15 @@ grep -Fq 'unsupported Wasm worker type at job.nested.values[]: any' "$codec_outp
 cp "$cases/scenario.mjs" "$codec_output/"
 node tools/wasm-threads/node.mjs "$codec_output/scenario.mjs"
 
+cases=tests/cases/wasm-threaded-page
+page_output=build/wasm-threaded-page
+mkdir -p "$page_output"
+rm -f "$page_output"/{abla-worker.mjs,abla-thread-page.mjs}
+"$compiler" build "$cases/build.ab" -o "$page_output/build-driver"
+"$page_output/build-driver"
+cp "$cases/"*.mjs "$page_output/"
+node tools/wasm-threads/node.mjs "$page_output/scenario.mjs"
+
 for name in google-chrome google-chrome-stable chromium chromium-browser; do
     if chrome=$(command -v "$name"); then
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" scenario.mjs
@@ -125,6 +134,8 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" futex.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario-lifecycle.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$codec_output" scenario.mjs --no-isolation
+        node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario.mjs --page-host
+        node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario.mjs --page-host --no-isolation
         exit
     fi
 done
