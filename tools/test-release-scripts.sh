@@ -502,8 +502,9 @@ expect_fail "a bad tag" "$notes" 9.9.9 "$draft" --convergence "$convergence_note
 
 # --- gate.sh and gate-release.sh --dry-run, on two made-up trees: one with tools/bootstrap-stages.sh, one without.
 gate=$project_root/tools/gate.sh
-# The dry runs below check each slot's own cores, so a GATE_CPUS the caller's gate was given must not reach them.
-unset GATE_CPUS
+# The dry runs below check each slot's own cores and job count, so a GATE_CPUS or GATE_JOBS the caller's gate was given must
+# not reach them.
+unset GATE_CPUS GATE_JOBS
 release_gate=$project_root/tools/gate-release.sh
 old_tree=$work/tree-old
 new_tree=$work/tree-new
