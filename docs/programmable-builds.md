@@ -454,3 +454,8 @@ The generated `abla-worker.d.mts` declares each build's job and result types.
 Each encoded job or result can occupy up to 16 MiB. Individual arrays can
 contain up to 1,048,576 items. The worker transfers the encoded bytes and
 copies them at the Wasm memory boundary.
+
+The meshing smoke test compares worker results with a native serial checksum
+in Node and Chrome. Run `make test-wasm-worker-mesh` for the smoke test, or
+`tools/test-wasm-worker-mesh.sh build/ablac 256` for the full probe. It reports
+startup, full-mesh and checksum-only timings for 1, 4 and 12 workers.

@@ -17,6 +17,7 @@ try {
     });
     if (!result.ok) throw new Error(result.error);
     console.log("wasm threads: Node scenario passed");
+    if (result.report !== undefined) console.log(JSON.stringify(result.report));
 } finally {
     await worker.terminate();
 }

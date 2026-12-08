@@ -24,7 +24,7 @@ define install_launcher
 endef
 
 .PHONY: all bootstrap ablac ablac-dev playground self-rebuild test test-full test-serial test-wide-integers-full check compile benchmark \
-	benchmark-network clean prepare-test-driver test-wasm-threads
+	benchmark-network clean prepare-test-driver test-wasm-threads test-wasm-worker-mesh
 
 all: ablac
 
@@ -104,6 +104,9 @@ test-wide-integers-full: ablac
 
 test-wasm-threads: ablac
 	tools/test-wasm-threads.sh $(COMPILER)
+
+test-wasm-worker-mesh: ablac
+	tools/test-wasm-worker-mesh.sh $(COMPILER)
 
 test-serial: ablac
 	tools/test-readiness.sh
@@ -262,6 +265,7 @@ test-serial: ablac
 	tools/test-cast-chain.sh $(COMPILER)
 	tools/test-wasm-host.sh $(COMPILER)
 	tools/test-wasm-threads.sh $(COMPILER)
+	tools/test-wasm-worker-mesh.sh $(COMPILER)
 	tools/test-wasm-random.sh $(COMPILER)
 	tools/test-wasm-wasi.sh $(COMPILER)
 	tools/test-browser-frontend.sh $(COMPILER)

@@ -39,8 +39,8 @@ const loadModule = async (url) => {
 async function run(scenario) {
     try {
         const { default: check } = await import(scenario);
-        await check({ createWorker, loadModule });
-        self.postMessage({ ok: true });
+        const report = await check({ createWorker, loadModule });
+        self.postMessage({ ok: true, report });
     } catch (error) {
         self.postMessage({ ok: false, error: error?.stack || String(error) });
     }

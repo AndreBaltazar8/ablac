@@ -82,6 +82,7 @@ try {
     const outcome = await result;
     if (!outcome.ok) throw new Error(outcome.error);
     console.log("wasm threads: Chrome scenario passed");
+    if (outcome.report !== undefined) console.log(JSON.stringify(outcome.report));
 } finally {
     clearTimeout(timer);
     server.close();
