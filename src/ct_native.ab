@@ -1386,6 +1386,37 @@ trusted fun ctNativeEvaluateExternCall(
     }
     // No C call once the evaluation has failed (its arguments are made-up values: see ctNativeEvaluateIntrinsic).
     if (evaluator.errors > 0) return bootstrapEvalInvalid()
+    ctNativeExternCalls.call(evaluator, expression, declaration)
+}
+
+// What makes the C call: a native compiler installs the one that loads the library, finds the symbol and runs a thunk
+// (ctNativeCInstall, native_install.ab); one that cannot (the browser's, browser_main.ab) never reaches that code, and a call it
+// is granted answers with a diagnostic.
+interface CtNativeExternCalls {
+    fun call(var evaluator: BootstrapEvaluator, expression: BootstrapExpression, declaration: BootstrapDeclaration): BootstrapEvalValue
+}
+
+class CtNativeNoExternCalls : CtNativeExternCalls {
+    fun call(var evaluator: BootstrapEvaluator, expression: BootstrapExpression, declaration: BootstrapDeclaration): BootstrapEvalValue {
+        evaluator.errors = evaluator.errors + 1
+        evaluator.recordEvaluatorDiagnostic(
+            "E_COMPILE_NATIVE_UNAVAILABLE",
+            "compile-time call to extern:\"c\" `${bootstrapCanonicalDeclarationSourceName(declaration.name)}`: this compiler has no native code"
+        )
+        bootstrapEvalInvalid()
+    }
+}
+
+var ctNativeExternCalls: CtNativeExternCalls = CtNativeNoExternCalls()
+
+// The C call itself (what ctNativeEvaluateExternCall does once the call is allowed): the library, the symbol, the thunk.
+@noinline
+trusted fun ctNativeEvaluateExternCallNative(
+    var evaluator: BootstrapEvaluator,
+    expression: BootstrapExpression,
+    declaration: BootstrapDeclaration
+): BootstrapEvalValue {
+    val name = bootstrapCanonicalDeclarationSourceName(declaration.name)
     // A non-local jump can't cross the interpreter: its buffer would name a frame of the compiler's own
     // stack, or none. (The runtime's panic recovery ends in _longjmp.)
     if (name == "_longjmp" || name == "longjmp" || name == "siglongjmp" || name == "_setjmp" ||
@@ -2341,3 +2372,13 @@ fun ctNativeDeadlinePassed(var evaluator: BootstrapEvaluator, at: BootstrapExpre
 // The time limit's message, the same in both tiers.
 fun bootstrapCtTimeLimitMessage(seconds: int): string =
     "compile-time evaluation ran past the time limit ($seconds s; ABLA_COMPILE_EVAL_TIME_LIMIT)"
+
+// A native compiler runs compile-time C calls with this (ctNativeCInstall).
+class CtNativeCExternCalls : CtNativeExternCalls {
+    fun call(var evaluator: BootstrapEvaluator, expression: BootstrapExpression, declaration: BootstrapDeclaration): BootstrapEvalValue =
+        ctNativeEvaluateExternCallNative(evaluator, expression, declaration)
+}
+
+trusted fun ctNativeCInstall(): void {
+    ctNativeExternCalls = CtNativeCExternCalls()
+}
