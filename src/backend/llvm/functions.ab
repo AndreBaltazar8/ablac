@@ -420,9 +420,36 @@ fun bootstrapLlvmIsTableConstant(opcode: string): bool =
     opcode == "const.i64" || opcode == "const.f64" ||
     opcode == "const.bool" || opcode == "const.string"
 
-fun bootstrapLlvmConstantTables(
+// The values a static scalar global's store ignores (the global holds its constant, the
+// store reads nothing): in a module initializer, the operands of such global.store
+// instructions. Empty elsewhere.
+fun bootstrapLlvmStaticStoreOperands(
+    backend: BootstrapLlvmBackend,
+    program: BootstrapIrProgram,
     function: BootstrapIrFunction,
     valueCount: int
+): array<bool> {
+    val operands: array<bool> = []
+    if (!bootstrapLlvmModuleInitializer(function.name)) return operands
+    var index = 0
+    while (index < valueCount) {
+        operands.append(false)
+        index = index + 1
+    }
+    for (instruction in function.instructions) {
+        if (instruction.opcode == "global.store" && instruction.left >= 0 &&
+            instruction.left < valueCount &&
+            !pointerIsNull(bootstrapLlvmStaticScalarGlobal(backend, program, instruction.text))) {
+            operands[instruction.left] = true
+        }
+    }
+    operands
+}
+
+fun bootstrapLlvmConstantTables(
+    function: BootstrapIrFunction,
+    valueCount: int,
+    staticOperands: array<bool>
 ): BootstrapLlvmConstantTables {
     // Made whole (filledArray), not grown an element at a time: this runs for every function.
     val producer: array<int> = filledArray(valueCount, 0 - 1)
@@ -471,7 +498,11 @@ fun bootstrapLlvmConstantTables(
         table.append(constant)
         val left = instruction.left
         val right = instruction.right
-        if (left >= 0 && left < valueCount) uses[left] = uses[left] + 1
+        if (left >= 0 && left < valueCount) {
+            uses[left] = uses[left] + 1
+            if (left < staticOperands.size && staticOperands[left] &&
+                instruction.opcode == "global.store") tableUses[left] = tableUses[left] + 1
+        }
         if (right >= 0 && right < valueCount) uses[right] = uses[right] + 1
         operand = 0
         while (operand < instruction.operands.size) {
@@ -8360,8 +8391,10 @@ fun bootstrapLlvmEmitFunction(
     val scalarPlan = bootstrapLlvmBuildScalarPlan(
         program, function, functionIndex, nativeIndex, localIndex
     )
+    val valueCount = bootstrapLlvmValueCount(function)
     var tables = bootstrapLlvmConstantTables(
-        function, bootstrapLlvmValueCount(function)
+        function, valueCount,
+        bootstrapLlvmStaticStoreOperands(backend, program, function, valueCount)
     )
     bootstrapLlvmStackClosureFlags =
         if (functionId < bootstrapLlvmStackClosureSitesAll.size)
