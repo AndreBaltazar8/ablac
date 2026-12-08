@@ -541,6 +541,104 @@ private fun idiomWhenLadders(source: string, path: string, expression: Bootstrap
     for (child in expression.children) idiomWhenLadders(source, path, child, occurrences, diagnostics)
 }
 
+
+// A field read or written as `this.x` inside a method of its class, where `x` alone names the same field: the hint (opt-in, initialize
+// `redundantThis`) removes the `this.`. A field's bare name beats a top-level name and a function of the same name in a method, so only
+// what is bound inside the method matters. `x` is left alone for the whole method when anything in it named `x` (a parameter, a local, a
+// loop variable, a lambda parameter, a name argument) is not that field, by the analysis's resolved ids, and where the method has a
+// generic class or a parameter of that name. Methods of classes only: not an extension, a function or an initializer.
+private fun idiomThisSites(source: string, expression: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, var begins: array<int>, var names: array<string>, var ids: array<string>): void {
+    if ((expression.kind == "member" || expression.kind == "member.assign") && expression.children.size >= 1 &&
+        expression.children[0].kind == "identifier" && expression.children[0].text == "this" &&
+        expression.children[0].end - expression.children[0].begin == 4 && expression.begin == expression.children[0].begin) {
+        val at = expression.begin
+        val name = expression.text
+        if (at >= 0 && at + 5 + name.size <= source.size && source.slice(at, at + 5) == "this." &&
+            source.slice(at + 5, at + 5 + name.size) == name) {
+            val occurrence = idiomOccurrenceAt(occurrences, at + 5, at + 5 + name.size)
+            if (occurrence >= 0 && occurrences.ids[occurrence].contains("field:")) {
+                var seen = false
+                for (known in begins) if (known == at) seen = true
+                if (!seen) {
+                    begins.append(at)
+                    names.append(name)
+                    ids.append(occurrences.ids[occurrence])
+                }
+            }
+        }
+    }
+    for (child in expression.children) idiomThisSites(source, child, occurrences, begins, names, ids)
+}
+
+/** Whether the name at `begin` follows a `.` (a member of something else: it does not name a local or a field bare). */
+private fun idiomAfterDot(source: string, begin: int): bool {
+    var at = begin - 1
+    while (at >= 0 && idiomIsSpace(source[at])) at = at - 1
+    at >= 0 && source[at] == 46
+}
+
+private fun idiomRedundantThisMethod(source: string, path: string, method: BootstrapDeclaration,
+    occurrences: BootstrapAnalysisOccurrenceSet, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (method.typeParameters.size != 0 || method.begin < 0 || method.end > source.size || method.end - method.begin > 65536) return
+    val begins: array<int> = []
+    val names: array<string> = []
+    val ids: array<string> = []
+    idiomThisSites(source, method.expression, occurrences, begins, names, ids)
+    if (begins.size == 0) return
+    // Anything in the method's range named like a field that resolves to something else keeps its `this.`.
+    val blocked: Map<string, bool> = Map()
+    for (index in 0 until names.size) {
+        for (parameter in method.parameters) if (parameter == names[index]) blocked.set(names[index], true)
+    }
+    var low = 0
+    var high = occurrences.begins.size
+    while (low < high) {
+        val middle = low + (high - low) / 2
+        if (occurrences.begins[middle] < method.begin) low = middle + 1
+        else high = middle
+    }
+    while (low < occurrences.begins.size && occurrences.begins[low] < method.end) {
+        val end = occurrences.ends[low]
+        if (end <= method.end && end - occurrences.begins[low] <= 128 && !idiomAfterDot(source, occurrences.begins[low])) {
+            val text = source.slice(occurrences.begins[low], end)
+            for (index in 0 until names.size) {
+                if (names[index] == text && ids[index] != occurrences.ids[low]) blocked.set(text, true)
+            }
+        }
+        low = low + 1
+    }
+    for (index in 0 until begins.size) {
+        if (blocked.get(names[index]) != null || idiomBindings(method.expression, names[index]) != idiomAssignments(method.expression, names[index])) continue
+        val at = begins[index]
+        val title = "Name the field without this."
+        diagnostics.append(BootstrapFrontendDiagnostic("W_REDUNDANT_THIS", title, path, at, at + 5 + names[index].size,
+            fixes = [BootstrapFrontendFix(title, "rewrite", at, at + 5, "")], severity = "warning"))
+    }
+}
+
+// How often `name` is assigned by a bare `name = ...` (idiomBindings counts these with the declarations; an assignment is a binding of
+// nothing). A bare assignment of the field is no reason to keep `this.`: it names the field when no local has the name, which the
+// resolved ids above already check.
+private fun idiomAssignments(expression: BootstrapExpression, name: string): int {
+    var count = 0
+    if (expression.kind == "assign" && expression.text == name) count = 1
+    for (child in expression.children) count = count + idiomAssignments(child, name)
+    count
+}
+
+private fun idiomRedundantThis(source: string, path: string, parsed: BootstrapParseResult,
+    occurrences: BootstrapAnalysisOccurrenceSet, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    for (declaration in parsed.declarations) {
+        if (declaration.sourceIdentity != path) continue
+        // An extension function of a class reaches its receiver's fields by their bare names too (and they beat a top-level name).
+        if (declaration.kind == "fun" && declaration.extensionOwner != "" && !declaration.extensionOwner.contains("<") &&
+            !declaration.extensionOwner.contains("?")) idiomRedundantThisMethod(source, path, declaration, occurrences, diagnostics)
+        if (declaration.kind != "class" || declaration.typeParameters.size != 0) continue
+        for (method in declaration.methods) idiomRedundantThisMethod(source, path, method, occurrences, diagnostics)
+    }
+}
+
 private fun idiomDeclaration(source: string, declaration: BootstrapDeclaration,
     occurrences: BootstrapAnalysisOccurrenceSet, nullable: bool, mapped: bool,
     var diagnostics: array<BootstrapFrontendDiagnostic>, path: string, updates: bool, var locals: Map<string, bool>,
@@ -806,7 +904,7 @@ fun bootstrapAnalysisSizeHints(declarations: array<BootstrapDeclaration>, stdlib
 /** Append edits for recognized idioms in a checked, written module. */
 fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapParseResult,
     occurrences: BootstrapAnalysisOccurrenceSet, mappedProvider: bool,
-    var diagnostics: array<BootstrapFrontendDiagnostic>, declarations: array<BootstrapDeclaration> = [], sizeHints: bool = false): void {
+    var diagnostics: array<BootstrapFrontendDiagnostic>, declarations: array<BootstrapDeclaration> = [], sizeHints: bool = false, redundantThis: bool = false): void {
     if (parsed.errors != 0 || parsed.extensionErrors != 0) return
     val nullable = source.contains("==") && source.contains("null")
     var mapped = false
@@ -829,6 +927,7 @@ fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapP
     }
     if (declarations.size > 0) idiomPositionalCalls(source, path, parsed, occurrences, declarations, diagnostics)
     if (declarations.size > 0) idiomCopyHints(source, path, parsed, occurrences, declarations, diagnostics)
+    if (redundantThis && source.contains("this.")) idiomRedundantThis(source, path, parsed, occurrences, diagnostics)
 }
 
 /** The uses of `main`'s parameter `name` in `expression` that the program's arguments replace (`name.size` is

@@ -1,0 +1,88 @@
+// Parses two sources (the arguments: the original and the one with the editor's fix applied) with the compiler's parser and checks that the
+// syntax trees are the same apart from the `this.` the fix removed: every difference is a `member` of `this` that is an `identifier` of its
+// name, or a `member.assign` on `this` that is an `assign` of the name. Prints "same <removed>" with how many it found, and exits 0; 1 when a
+// difference is anything else.
+import "abla/io"
+import "abla/fs"
+import "abla/process"
+import "../../../src/parser.ab"
+
+var removed = 0
+
+fun onThis(expression: BootstrapExpression): bool =
+    expression.children.size > 0 && expression.children[0].kind == "identifier" && expression.children[0].text == "this"
+
+// The hidden locals the parser makes for `x ?? return` and `a?.b` are named by the offset they sit at, which moves with the edit.
+fun sameName(original: string, fixed: string): bool {
+    if (original == fixed) return true
+    for (prefix in ["__abla_null_default_", "__abla_safe_call_"]) {
+        if (original.startsWith(prefix) && fixed.startsWith(prefix)) return original.endsWith("_ok") == fixed.endsWith("_ok")
+    }
+    false
+}
+
+fun sameExpression(original: BootstrapExpression, fixed: BootstrapExpression): bool {
+    if (original.kind == "member" && onThis(original) && original.children.size == 1 && fixed.kind == "identifier" &&
+        fixed.text == original.text && fixed.children.size == 0) {
+        removed = removed + 1
+        return true
+    }
+    if (original.kind == "member.assign" && onThis(original) && fixed.kind == "assign" && fixed.text == original.text &&
+        fixed.children.size == original.children.size - 1) {
+        removed = removed + 1
+        var at = 1
+        while (at < original.children.size) {
+            if (!sameExpression(original.children[at], fixed.children[at - 1])) return false
+            at = at + 1
+        }
+        return true
+    }
+    if (original.kind != fixed.kind || !sameName(original.text, fixed.text) || original.children.size != fixed.children.size) return false
+    var index = 0
+    while (index < original.children.size) {
+        if (!sameExpression(original.children[index], fixed.children[index])) return false
+        index = index + 1
+    }
+    true
+}
+
+fun sameDeclaration(original: BootstrapDeclaration, fixed: BootstrapDeclaration): bool {
+    if (original.kind != fixed.kind || original.name != fixed.name || original.parameters.size != fixed.parameters.size ||
+        original.methods.size != fixed.methods.size || original.parameterDefaults.size != fixed.parameterDefaults.size ||
+        original.resultType != fixed.resultType) return false
+    var index = 0
+    while (index < original.parameters.size) {
+        if (original.parameters[index] != fixed.parameters[index] || original.parameterTypes[index] != fixed.parameterTypes[index]) return false
+        index = index + 1
+    }
+    index = 0
+    while (index < original.parameterDefaults.size) {
+        if (!sameExpression(original.parameterDefaults[index], fixed.parameterDefaults[index])) return false
+        index = index + 1
+    }
+    index = 0
+    while (index < original.methods.size) {
+        if (!sameDeclaration(original.methods[index], fixed.methods[index])) return false
+        index = index + 1
+    }
+    sameExpression(original.expression, fixed.expression)
+}
+
+fun main: int {
+    val first = bootstrapParse(Path(processArgument(0)).readText())
+    val second = bootstrapParse(Path(processArgument(1)).readText())
+    if (first.errors != 0 || second.errors != 0 || first.declarations.size != second.declarations.size) {
+        println("parse: ${first.errors} errors and ${second.errors}, ${first.declarations.size} declarations and ${second.declarations.size}")
+        return 1
+    }
+    var index = 0
+    while (index < first.declarations.size) {
+        if (!sameDeclaration(first.declarations[index], second.declarations[index])) {
+            println("different: ${first.declarations[index].name}")
+            return 1
+        }
+        index = index + 1
+    }
+    println("same $removed")
+    0
+}

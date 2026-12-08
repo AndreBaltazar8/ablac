@@ -102,10 +102,11 @@ fun bootstrapFixPrelude(roots: array<string>, files: array<string>, unsaved: Map
     for (file in files) documents.append(jsonString(file))
     val wantsLocals = bootstrapFixIsCode(only, "W_UNUSED_LOCAL")
     val wantsParameters = bootstrapFixIsCode(only, "W_UNUSED_PARAMETER")
+    val wantsThis = bootstrapFixIsCode(only, "W_REDUNDANT_THIS")
     val requests: array<string> = [$jsons {"schema": 1, "id": 1, "method": "initialize", "params": {
         "workspaceRoots": jsonArray(workspace), "clientName": "ablac-fix", "clientVersion": "1", "analysisMode": "graph-v2",
         "unusedImports": true, "redundantConversions": true, "jsonConstruction": true, "regexConstruction": true,
-        "unusedLocals": wantsLocals, "unusedParameters": wantsParameters}}]
+        "unusedLocals": wantsLocals, "unusedParameters": wantsParameters, "redundantThis": wantsThis}}]
     var id = 2
     for (path in unsaved.keys()) {
         requests.append($jsons {"schema": 1, "id": id, "method": "document/open", "params": {
@@ -212,12 +213,40 @@ fun bootstrapFixInHole(begin: int, end: int, holes: array<BootstrapFixHole>, aft
     false
 }
 
+/** Whether two names are the same, the hidden locals the parser makes for `x ?? return` and `a?.b` (`__abla_null_default_<offset>`,
+ *  `__abla_safe_call_<offset>`, and `<name>_ok`) being the same when only the offset in them moved with the edit. */
+fun bootstrapFixSameName(before: string, after: string): bool {
+    if (before == after) return true
+    for (prefix in ["__abla_null_default_", "__abla_safe_call_"]) {
+        if (before.size > prefix.size && after.size > prefix.size && before.slice(0, prefix.size) == prefix &&
+            after.slice(0, prefix.size) == prefix) {
+            val beforeOk = before.size > prefix.size + 3 && before.slice(before.size - 3, before.size) == "_ok"
+            val afterOk = after.size > prefix.size + 3 && after.slice(after.size - 3, after.size) == "_ok"
+            if (beforeOk != afterOk) return false
+            val beforeEnd = if (beforeOk) before.size - 3 else before.size
+            val afterEnd = if (afterOk) after.size - 3 else after.size
+            for (at in prefix.size until beforeEnd) if (before[at] < 48 || before[at] > 57) return false
+            for (at in prefix.size until afterEnd) if (after[at] < 48 || after[at] > 57) return false
+            return true
+        }
+    }
+    false
+}
+
 /** Whether `after` is `before` with only the holes changed: the same kinds and texts, the children paired in order once those
  *  inside a hole (removed, written or replaced there) are left out. Offsets are not compared. */
 fun bootstrapFixSameTree(before: BootstrapExpression, after: BootstrapExpression, holes: array<BootstrapFixHole>): bool {
     // (A tree the edit replaced whole, such as a function's expression body, is the edit's.)
     if (bootstrapFixInHole(before.begin, before.end, holes, false) && bootstrapFixInHole(after.begin, after.end, holes, true)) return true
-    if (before.kind != after.kind || before.text != after.text) return false
+    // `this.x` written as `x` (W_REDUNDANT_THIS): the field read or assigned by its bare name, the `this` receiver gone with its hole.
+    if (before.text == after.text && before.children.size > 0 && before.children[0].kind == "identifier" &&
+        before.children[0].text == "this" && bootstrapFixInHole(before.children[0].begin, before.children[0].end + 1, holes, false)) {
+        if (before.kind == "member" && before.children.size == 1 && after.kind == "identifier" && after.children.size == 0) return true
+        if (before.kind == "member.assign" && before.children.size == 2 && after.kind == "assign" && after.children.size == 1) {
+            return bootstrapFixSameTree(before.children[1], after.children[0], holes)
+        }
+    }
+    if (before.kind != after.kind || !bootstrapFixSameName(before.text, after.text)) return false
     val left: array<BootstrapExpression> = []
     for (child in before.children) if (!bootstrapFixInHole(child.begin, child.end, holes, false)) left.append(child)
     val right: array<BootstrapExpression> = []

@@ -1359,6 +1359,49 @@ fun main {
 // ada: 15
 ```
 
+- A property is read and assigned by its bare name inside a method
+  (`balance += amount`), and so is a method called (`describe()`); `this.` in
+  front of it means the same and is not needed. A lambda in a method does the
+  same: it reads and assigns the receiver's properties by name, with no
+  capture to write. `this.name` is needed only where a nearer name hides the
+  property: a parameter, local, lambda parameter or loop variable of the same
+  name (`this.count = count`), or a member named like a scalar conversion
+  (`this.u32(x)`); and `this` alone is needed to hand the receiver on
+  (`list.add(this)`). The editor can drop the redundant ones
+  ([`W_REDUNDANT_THIS`](diagnostics.md)).
+
+```abla
+import "abla/io"
+
+class Counter(var count: int, val step: int) {
+    fun bump(): void {
+        count += step
+        return
+    }
+
+    fun reset(count: int): void {
+        this.count = count
+        return
+    }
+
+    fun later(extra: int): int {
+        val add = { n: int -> count + n }
+        add(extra)
+    }
+}
+
+fun main {
+    val counter = Counter(1, 5)
+    counter.bump()
+    println("${counter.count} ${counter.later(10)}")
+    counter.reset(100)
+    println("${counter.count} ${counter.later(1)}")
+}
+// output:
+// 6 16
+// 100 101
+```
+
 - Construction is a call: `Point(3, 4)`, with defaults and named arguments
   like any function (`constructor.arity`, `constructor.argument`).
 - A name in a method resolves level by level: a local or parameter, then a

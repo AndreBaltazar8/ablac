@@ -692,7 +692,7 @@ Use the schema and message shapes in `tests/analysis-graph/session.mjs` and
 
 Graph clients can request `unusedImports`, `unusedLocals`, `unusedParameters`,
 `unusedDeclarations`, `unusedTrusted` (`W_TRUSTED_UNUSED`) and `redundantConversions` in initialize (the last gives each
-`W_REDUNDANT_CONVERSION` a fix that removes the conversion). These editor settings are explicit
+`W_REDUNDANT_CONVERSION` a fix that removes the conversion) and `redundantThis` (`W_REDUNDANT_THIS`, a fix that removes a `this.` the bare name makes needless). These editor settings are explicit
 client requests; the batch build's default unused-import warning does not
 make all editor warning categories implicit. The service does not evaluate
 compile-time program bodies as the removed legacy analysis path did.
