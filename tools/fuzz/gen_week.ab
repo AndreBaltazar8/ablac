@@ -1,0 +1,211 @@
+// Checks of what came in 0.2.86: `is` and the narrowing it brings (in an `if`, on the right of `&&`, in the `else` of `!(x is T)`,
+// in `when` arms, and after an early return that leaves one class of a sealed interface), a `Map()` typed by its first `set`, the
+// text and array helpers (abla/text, abla/array/query), and closures in compile-time code (`#`) beside the same code run in the
+// program. Each check is a function returning a string the modes must agree on.
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+
+fun FuzzGen.isNarrowCheck(index: int): FuzzCheck {
+    val s = "FzS$index"
+    val count = this.r.range(2, 4)
+    val lines: array<string> = ["sealed interface $s {", "    fun tag(): int", "}", ""]
+    for (n in 0 until count) {
+        // FzK0 has an int, FzK1 a string, FzK2 two ints, FzK3 an int array
+        val fields = when (n) {
+            0 -> "val a: int"
+            1 -> "val b: string"
+            2 -> "val c: int, val d: int"
+            else -> "val e: array<int>"
+        }
+        lines.append("class FzK$n$index($fields) : $s {")
+        lines.append("    fun tag(): int = ${n + 1}")
+        lines.append("}")
+        lines.append("")
+    }
+    val show = "fzShow$index"
+    lines.append("fun $show(v: $s): string {")
+    lines.append("    var out = \"\"")
+    val steps = this.r.range(2, 6)
+    for (step in 0 until steps) {
+        val k = this.r.below(count)
+        val name = "FzK$k$index"
+        val field = fuzzWeekField(k, "v")
+        val form = this.r.pick(["if", "and", "not", "when", "asq"])
+        if (form == "if") {
+            lines.append("    if (v is $name) out = out + \"i${k}:\" + " + field + " + \";\" else out = out + \"n${k}:\${v.tag()};\"")
+        } else if (form == "and") {
+            val bound = this.r.range(-3, 40)
+            lines.append("    if (v is $name && v.tag() == ${k + 1} && " + fuzzWeekNumber(k, "v") + " > $bound) out = out + \"a${k}:\" + " +
+                field + " + \";\"")
+        } else if (form == "not") {
+            lines.append("    if (!(v is $name)) out = out + \"x${k};\" else out = out + \"y${k}:\" + " + field + " + \";\"")
+        } else if (form == "when") {
+            lines.append("    out = out + when (v) {")
+            for (n in 0 until count) {
+                if (n == k && count > 2) continue
+                lines.append("        is FzK$n$index -> \"w$n:\" + " + fuzzWeekField(n, "v") + " + \";\"")
+            }
+            if (count > 2) lines.append("        else -> \"we:\${v.tag()};\"")
+            lines.append("    }")
+        } else {
+            lines.append("    val q$step = v as? $name")
+            lines.append("    out = out + (if (q$step == null) \"q-;\" else \"q${k}:\" + " + fuzzWeekField(k, "q$step") + " + \";\")")
+        }
+    }
+    // An early return for every class but the last: what is left is that class, its field read with no test.
+    for (n in 0 until count - 1) {
+        lines.append("    if (v is FzK$n$index) return out + \"r$n:\" + " + fuzzWeekField(n, "v"))
+    }
+    lines.append("    out + \"last:\" + " + fuzzWeekField(count - 1, "v"))
+    lines.append("}")
+    lines.append("")
+    lines.append("fun c$index(): string {")
+    val items: array<string> = []
+    val total = this.r.range(2, 6)
+    for (n in 0 until total) items.append(this.weekInstance(this.r.below(count), index))
+    lines.append("    val all: array<$s> = [${textJoin(items, ", ")}]")
+    lines.append("    var out = \"\"")
+    lines.append("    for (v in all) out = out + $show(v) + \"|\"")
+    lines.append("    out")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
+
+/** The text of class FzK<n>'s field read on `v`. */
+fun fuzzWeekField(n: int, v: string): string = when (n) {
+    0 -> "\"\${$v.a}\""
+    1 -> "$v.b"
+    2 -> "\"\${$v.c + $v.d}\""
+    else -> "\"\${$v.e.size}\""
+}
+
+/** A number read from class FzK<n>'s fields on `v`. */
+fun fuzzWeekNumber(n: int, v: string): string = when (n) {
+    0 -> "$v.a"
+    1 -> "$v.b.size"
+    2 -> "$v.c - $v.d"
+    else -> "$v.e.size"
+}
+
+fun FuzzGen.weekInstance(n: int, index: int): string = when (n) {
+    0 -> "FzK0$index(${this.r.range(-50, 50)})"
+    1 -> "FzK1$index(\"${this.r.pick(["", "x", "hello", "a b", "zz9"])}\")"
+    2 -> "FzK2$index(${this.r.range(-9, 30)}, ${this.r.range(-9, 30)})"
+    else -> "FzK3$index([${this.r.range(0, 9)}, ${this.r.range(0, 9)}])"
+}
+
+fun FuzzGen.mapInferCheck(index: int): FuzzCheck {
+    val lines: array<string> = ["fun c$index(): string {", "    var out = \"\""]
+    val keyInt = this.r.below(2) == 0
+    val valueKind = this.r.pick(["int", "string", "bool", "f64"])
+    lines.append("    var m = Map()")
+    val keys: array<string> = []
+    val count = this.r.range(1, 7)
+    for (n in 0 until count) {
+        val key = if (keyInt) "${this.r.range(-5, 12)}" else "\"${this.r.pick(["a", "b", "", "key", "a b", "zz"])}\""
+        keys.append(key)
+        lines.append("    m.set($key, ${this.weekValue(valueKind)})")
+    }
+    val steps = this.r.range(2, 7)
+    for (step in 0 until steps) {
+        val key = if (this.r.below(3) == 0) (if (keyInt) "99" else "\"missing\"") else keys[this.r.below(keys.size)]
+        val kind = this.r.pick(["get", "has", "remove", "set", "size", "keys", "default"])
+        if (kind == "get") lines.append("    out = out + \"g:\${m.get($key) ?? ${this.weekValue(valueKind)}};\"")
+        else if (kind == "has") lines.append("    out = out + \"h:\${m.has($key)};\"")
+        else if (kind == "remove") lines.append("    out = out + \"r:\${m.remove($key)}:\${m.size};\"")
+        else if (kind == "set") lines.append("    m.set($key, ${this.weekValue(valueKind)})")
+        else if (kind == "size") lines.append("    out = out + \"s:\${m.size}:\${m.isEmpty()}:\${m.isNotEmpty()};\"")
+        else if (kind == "keys") lines.append("    for (k in m.keys()) out = out + \"k:\${k},\"")
+        else lines.append("    out = out + \"d:\${m.getOrDefault($key, ${this.weekValue(valueKind)})};\"")
+    }
+    lines.append("    for (v in m.values()) out = out + \"v:\${v},\"")
+    lines.append("    out")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
+
+fun FuzzGen.weekValue(kind: string): string = when (kind) {
+    "int" -> "${this.r.range(-100, 100)}"
+    "string" -> "\"${this.r.pick(["", "x", "yz", "hello"])}\""
+    "bool" -> this.r.pick(["true", "false"])
+    else -> this.r.pick(["0.5", "-1.25", "3.0", "1e3", "0.1"])
+}
+
+fun FuzzGen.helpersCheck(index: int): FuzzCheck {
+    val lines: array<string> = ["fun c$index(): string {", "    var out = \"\""]
+    val words = ["", "a", "a.b", "a.b.c", "..", "key=value", "x=y=z", "pre-fix", "fix", "abc.def.ghi", "==", "trailing."]
+    val separators = [".", "=", "-", "", "b", "zz", ".."]
+    val steps = this.r.range(3, 8)
+    for (step in 0 until steps) {
+        val word = "\"${this.r.pick(words)}\""
+        val sep = "\"${this.r.pick(separators)}\""
+        val kind = this.r.pick(["removePrefix", "removeSuffix", "substringBefore", "substringAfter", "substringBeforeLast",
+            "substringAfterLast", "missing", "splitOnce", "array"])
+        if (kind == "missing") {
+            val call = this.r.pick(["substringBefore", "substringAfter", "substringBeforeLast", "substringAfterLast"])
+            lines.append("    out = out + \"[\" + $word.$call($sep, \"none\") + \"]\"")
+        } else if (kind == "splitOnce") {
+            lines.append("    val p$step = $word.splitOnce($sep)")
+            lines.append("    out = out + (if (p$step == null) \"[-]\" else \"[\" + p$step.first + \"|\" + p$step.second + \"]\")")
+        } else if (kind == "array") {
+            val values: array<string> = []
+            for (n in 0 until this.r.range(0, 7)) values.append("${this.r.range(-20, 20)}")
+            val bound = this.r.range(-10, 10)
+            lines.append("    val xs$step: array<int> = [${textJoin(values, ", ")}]")
+            val call = this.r.pick(["filter", "count", "firstOrNull", "indexOfFirst", "sum", "sumOf", "maxOf", "minOf",
+                "maxOfOrNull", "minOfOrNull"])
+            if (call == "filter") lines.append("    for (x in xs$step.filter { x -> x > $bound }) out = out + \"\${x},\"")
+            else if (call == "count") lines.append("    out = out + \"c\${xs$step.count { x -> x % 3 == 0 || x > $bound }};\"")
+            else if (call == "firstOrNull") lines.append("    out = out + \"f\${xs$step.firstOrNull { x -> x < $bound } ?? 999};\"")
+            else if (call == "indexOfFirst") lines.append("    out = out + \"i\${xs$step.indexOfFirst { x -> x == $bound }};\"")
+            else if (call == "sum") lines.append("    out = out + \"s\${xs$step.sum()};\"")
+            else if (call == "sumOf") lines.append("    out = out + \"o\${xs$step.sumOf { x -> x * x - $bound }};\"")
+            else if (call == "maxOfOrNull" || call == "minOfOrNull") {
+                lines.append("    out = out + \"m\${xs$step.$call { x -> x - $bound } ?? -999};\"")
+            } else {
+                // maxOf and minOf stop the program on an empty array: only on one that is not.
+                if (values.size == 0) lines.append("    out = out + \"e;\"")
+                else lines.append("    out = out + \"n\${xs$step.$call { x -> x * $bound }};\"")
+            }
+        } else {
+            lines.append("    out = out + \"[\" + $word.$kind($sep) + \"]\"")
+        }
+    }
+    lines.append("    out")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
+
+fun FuzzGen.ctClosureCheck(index: int): FuzzCheck {
+    val name = "fzCt$index"
+    val lines: array<string> = ["fun $name(seed: int): int {"]
+    lines.append("    var calls = 0")
+    lines.append("    val base = seed + ${this.r.range(-5, 9)}")
+    lines.append("    val f = { x: int -> x * ${this.r.range(-3, 5)} + base }")
+    lines.append("    val bump = { calls += 1 }")
+    lines.append("    var acc = ${this.r.range(-10, 10)}")
+    val steps = this.r.range(2, 6)
+    for (step in 0 until steps) {
+        val kind = this.r.pick(["call", "bump", "array", "loop", "nested"])
+        if (kind == "call") lines.append("    acc = acc + f(acc % 17)")
+        else if (kind == "bump") lines.append("    bump()\n    acc = acc + calls")
+        else if (kind == "array") {
+            lines.append("    val fs$step: array<(int) -> int> = [f, { n: int -> n - calls }, { n: int -> n * 2 + base }]")
+            lines.append("    for (g in fs$step) acc = g(acc) % 1000")
+        } else if (kind == "loop") {
+            lines.append("    for (i in 0 until ${this.r.range(1, 6)}) acc = (acc + f(i)) % 997")
+        } else {
+            lines.append("    val outer$step = { y: int -> { z: int -> y + z + calls } }")
+            lines.append("    acc = acc + outer$step(acc % 13)(${this.r.range(0, 9)})")
+        }
+    }
+    lines.append("    acc")
+    lines.append("}")
+    lines.append("")
+    val seed = this.r.range(-20, 20)
+    lines.append("val ${name}Kept: int = #$name($seed)")
+    lines.append("")
+    lines.append("fun c$index(): string = \"\${${name}Kept}=\${$name($seed)}\"")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
