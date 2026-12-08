@@ -18,7 +18,12 @@ async function exercise({ createWorker, loadModule }, file) {
     const memory = new WebAssembly.Memory({ initial: 64, maximum: 64, shared: true });
     const guest = instantiate(module, memory);
     const address = BigInt(memory.buffer.byteLength - 65_536);
-    const words = new Int32Array(memory.buffer, Number(address), 5);
+    const words = new Int32Array(memory.buffer, Number(address), 21);
+    const mutex = 0;
+    const condition = 16;
+    const counter = 18;
+    const turn = 19;
+    const exchanges = 20;
     const workers = [];
 
     function run(operation, argument) {
@@ -35,11 +40,17 @@ async function exercise({ createWorker, loadModule }, file) {
     }
 
     try {
+        Atomics.store(words, mutex, -1);
+        Atomics.store(words, condition, -1);
+        guest.initialize(address);
+        assertEqual(Atomics.load(words, mutex), 0);
+        assertEqual(Atomics.load(words, condition), 0);
+
         // waitAsync registers before returning. The contended unlock must
         // wake it even if no other operation touches this word afterward.
         guest.lock(address);
-        assertEqual(Atomics.exchange(words, 0, 2), 1);
-        const wake = Atomics.waitAsync(words, 0, 2);
+        assertEqual(Atomics.exchange(words, mutex, 2), 1);
+        const wake = Atomics.waitAsync(words, mutex, 2);
         assertEqual(wake.async, true);
         guest.unlock(address);
         let timer;
@@ -51,35 +62,35 @@ async function exercise({ createWorker, loadModule }, file) {
         } finally {
             clearTimeout(timer);
         }
-        assertEqual(Atomics.load(words, 0), 0);
+        assertEqual(Atomics.load(words, mutex), 0);
 
         // Wake a real Wasm waiter without unlocking. It has to try again
         // and go back to sleep before it can enter the critical section.
         guest.lock(address);
         const increment = run("increment", 1);
         await Promise.all([increment, (async () => {
-            await wakeWaiter(words, 0);
-            await wakeWaiter(words, 0);
-            assertEqual(Atomics.load(words, 2), 0);
+            await wakeWaiter(words, mutex);
+            await wakeWaiter(words, mutex);
+            assertEqual(Atomics.load(words, counter), 0);
             guest.unlock(address);
         })()]);
-        assertEqual(Atomics.load(words, 2), 1);
+        assertEqual(Atomics.load(words, counter), 1);
 
         await Promise.all(Array.from({ length: 4 }, () => run("increment", 10_000)));
-        assertEqual(Atomics.load(words, 2), 40_001);
+        assertEqual(Atomics.load(words, counter), 40_001);
 
         // A notification alone must not finish the condition wait.
         const waiting = run("wait");
         await Promise.all([waiting, (async () => {
-            await wakeWaiter(words, 1);
-            await wakeWaiter(words, 1);
+            await wakeWaiter(words, condition);
+            await wakeWaiter(words, condition);
             guest.broadcast(address);
         })()]);
-        assertEqual(Atomics.load(words, 1), 1);
+        assertEqual(Atomics.load(words, condition), 1);
 
         await Promise.all([run("pingPong", 0), run("pingPong", 1)]);
-        assertEqual(Atomics.load(words, 3), 0);
-        assertEqual(Atomics.load(words, 4), 4000);
+        assertEqual(Atomics.load(words, turn), 0);
+        assertEqual(Atomics.load(words, exchanges), 4000);
     } finally {
         await Promise.all(workers.map((worker) => worker.terminate()));
     }
