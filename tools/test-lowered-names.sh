@@ -15,7 +15,7 @@ fail() { echo "lowered names: $*" >&2; exit 1; }
 
 for refused in extension-free:symbol.lowered:extension_int_twice extension-split:symbol.lowered:extension_Pair_box_size \
     method-free:symbol.lowered:Counter_next lambda-free:symbol.lowered:lambda_32_46_0__main \
-    generic-free:symbol.duplicate:pickFirst private-free:symbol.duplicate:__abla_module_; do
+    generic-free:symbol.duplicate:pickFirst private-free:symbol.duplicate:privTwice; do
     IFS=: read -r name rule detail <<< "$refused"
     status=0
     "$compiler" build "$cases/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
