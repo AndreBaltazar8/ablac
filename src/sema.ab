@@ -2479,6 +2479,26 @@ fun bootstrapIsIntegerLiteralOperand(expression: BootstrapExpression): bool =
     expression.kind == "integer" ||
         (expression.kind == "unary-" && expression.children.size == 1 && expression.children[0].kind == "integer")
 
+/** Whether `expression` is made of number literals only (`0.5`, `-1`, `2.0 * 3.0`): its type is the one its place gives it. */
+fun bootstrapIsContextTypedLiteral(expression: BootstrapExpression): bool {
+    if (expression.kind == "integer" || expression.kind == "float") return true
+    if (expression.kind == "unary-" && expression.children.size == 1) return bootstrapIsContextTypedLiteral(expression.children[0])
+    if ((expression.kind == "+" || expression.kind == "-" || expression.kind == "*" || expression.kind == "/" || expression.kind == "%") &&
+        expression.children.size == 2) {
+        return bootstrapIsContextTypedLiteral(expression.children[0]) && bootstrapIsContextTypedLiteral(expression.children[1])
+    }
+    false
+}
+
+/** The type literals-only `expression` (bootstrapIsContextTypedLiteral) has where nothing gives it one: `f64` with a float in it, else `int`. */
+fun bootstrapLiteralDefaultType(expression: BootstrapExpression): string {
+    if (expression.kind == "float") return "f64"
+    for (child in expression.children) {
+        if (bootstrapLiteralDefaultType(child) == "f64") return "f64"
+    }
+    "i64"
+}
+
 /** An integer type narrower than int, which an int argument cannot reach without a conversion. */
 fun bootstrapIsNarrowIntegerType(type: string): bool =
     type == "i8" || type == "u8" || type == "char" || type == "i16" || type == "u16" || type == "i32" || type == "u32"
@@ -13222,9 +13242,20 @@ class BootstrapAnalyzer(
         val target = bootstrapNormalizeType(conversion.text)
         bootstrapConversionFrom.set("${this.currentSourceIdentity}:${conversion.begin}:${conversion.end}", operand)
         if (operand == target && bootstrapIsNumericScalarType(target)) {
+            // A literal (`f32(0.0)`, `u8(-1 + 3)`) has the conversion's type because the conversion gives it: written alone it is an
+            // `int` or an `f64`. Unless that is the type, the conversion is redundant only where the place expects the type (noteWidened).
+            val operandExpression = conversion.children[0]
+            if (bootstrapIsContextTypedLiteral(operandExpression) && target != bootstrapLiteralDefaultType(operandExpression)) {
+                bootstrapLiteralConversionTarget.set("${this.currentSourceIdentity}:${conversion.begin}:${conversion.end}", target)
+                return
+            }
             bootstrapRedundantConversionFound.append(BootstrapRedundantConversion(
                 this.currentSourceIdentity, conversion.begin, conversion.end,
                 "`${conversion.text}(...)` of ${bootstrapShownType(operand)} converts nothing: write the value"))
+        } else if (operand == "i64" && (bootstrapIsNarrowIntegerType(target) || target == "u64") &&
+            bootstrapIsIntegerLiteralOperand(conversion.children[0]) && !bootstrapImplicitIntegerNarrowing(target, "i64", conversion.children[0])) {
+            // `u8(7)`: an integer literal that fits the type, which a place expecting the type takes as it is (noteWidened).
+            bootstrapLiteralConversionTarget.set("${this.currentSourceIdentity}:${conversion.begin}:${conversion.end}", target)
         }
         return
     }
@@ -13232,7 +13263,18 @@ class BootstrapAnalyzer(
     /** W_REDUNDANT_CONVERSION: `argument`, given where `expected` is the type of the place (an argument, an initializer), is `int(x)` of a
      *  narrower integer `x`, which an `int` place takes without the conversion. */
     fun noteWidened(argument: BootstrapExpression, expected: string): void {
-        if (!bootstrapRedundantConversionsRequested || this.currentGeneratedNamespace != "" || argument.kind != "call" ||
+        if (!bootstrapRedundantConversionsRequested || this.currentGeneratedNamespace != "") return
+        // A literal's conversion (noteConversion) where the place expects its type: the literal takes the type without it.
+        if (argument.kind == "call" && argument.children.size == 1) {
+            val literalTarget = bootstrapLiteralConversionTarget.get("${this.currentSourceIdentity}:${argument.begin}:${argument.end}")
+            if (literalTarget != null && bootstrapNormalizeType(expected) == literalTarget) {
+                bootstrapRedundantConversionFound.append(BootstrapRedundantConversion(
+                    this.currentSourceIdentity, argument.begin, argument.end,
+                    "`${argument.text}(...)` of ${bootstrapShownType(literalTarget)} converts nothing here, where ${bootstrapShownType(literalTarget)} is expected: write the value"))
+                return
+            }
+        }
+        if (argument.kind != "call" ||
             argument.children.size != 1 || bootstrapNormalizeType(expected) != "i64" || bootstrapNormalizeType(argument.text) != "i64") return
         val from = bootstrapConversionFrom.get("${this.currentSourceIdentity}:${argument.begin}:${argument.end}")
         if (from == null || from == "i64" || !bootstrapIsIntegerScalarType(from)) return

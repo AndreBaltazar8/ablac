@@ -2,6 +2,8 @@
 # W_REDUNDANT_CONVERSION, opt-in (--warn-redundant-conversions): `int(x)` of an `int`, `f64(x)` of an `f64`, and the widening of a narrower integer to
 # `int` where an `int` is wanted anyway (an argument of a function with no overload, a constructor's, a declared local's initializer) are named;
 # a conversion that changes the value, a nominal type's, one that chooses an overload, and one that gives an inferred local its type are not.
+# A literal's conversion (`f32(0.0)`, `u8(255)`) is named only where the place expects the type (a declared local, an argument): written
+# alone the literal is an `int` or an `f64`, so `var s = f32(0.0)` keeps it.
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -12,8 +14,8 @@ log="$output_directory/warn.log"
 "$compiler" build "$project_root/tests/cases/redundant-conversion/main.ab" -o "$output_directory/program" --no-cache --warn-redundant-conversions > "$log" 2>&1 ||
     fail "the case did not build" "$log"
 count=$(grep -c 'warning\[W_REDUNDANT_CONVERSION\]' "$log" || true)
-[[ $count == 7 ]] || fail "$count warnings, not 7" "$log"
-for text in '`int(...)` of int converts nothing' '`f64(...)` of f64 converts nothing' '`u8(...)` of u8 converts nothing' '`int(...)` widens u8 to `int`'; do
+[[ $count == 10 ]] || fail "$count warnings, not 10" "$log"
+for text in '`f32(...)` of f32 converts nothing here, where f32 is expected' '`u8(...)` of u8 converts nothing here, where u8 is expected' '`int(...)` of int converts nothing' '`f64(...)` of f64 converts nothing' '`u8(...)` of u8 converts nothing' '`int(...)` widens u8 to `int`'; do
     grep -qF -- "$text" "$log" || fail "no warning '$text'" "$log"
 done
 plain="$output_directory/plain.log"
@@ -25,7 +27,7 @@ status=$?
 set -e
 [[ $status -eq 61 ]] || fail "the program exited with $status, not 61"
 
-# The editor's analysis (initialize `redundantConversions`): the same seven as warnings, each with a fix that writes the operand where the call
+# The editor's analysis (initialize `redundantConversions`): the same ten as warnings, each with a fix that writes the operand where the call
 # was; every fix applied, the program is the same and has none left; and none without the option.
 editor="$output_directory/editor"
 rm -rf "$editor.d"; mkdir -p "$editor.d"
@@ -47,7 +49,7 @@ const answers = fs.readFileSync(process.argv[1], "utf8").trim().split("\n").map(
 const fail = (message) => { console.error("editor: " + message); process.exit(1); };
 const document = answers.find((a) => a.id === 2).result.documents.find((d) => d.uri.endsWith("/main.ab"));
 const warned = document.diagnostics.filter((d) => d.code === "W_REDUNDANT_CONVERSION");
-if (warned.length !== 7) fail("not seven warnings: " + JSON.stringify(document.diagnostics));
+if (warned.length !== 10) fail("not ten warnings: " + JSON.stringify(document.diagnostics));
 const bytes = Buffer.from(document.text);
 const edits = [];
 for (const d of warned) {
@@ -73,7 +75,7 @@ set +e
 status=$?
 set -e
 [[ $status -eq 61 ]] || fail "the fixed program exited with $status, not 61"
-# (Only the conversions that change something are left: the same 7 are gone.)
+# (Only the conversions that change something, or give a literal its type, are left: the same 10 are gone.)
 [[ $(grep -c 'warning\[W_REDUNDANT_CONVERSION\]' "$fixed_log" || true) == 0 ]] || fail "the fixed program still has warnings" "$fixed_log"
 node -e '
 const fs = require("fs");
