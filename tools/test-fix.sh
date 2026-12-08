@@ -4,7 +4,8 @@
 # the diff and leaves the file as it was; --write gives existing.expected.ab, and a second run has nothing to do; --check exits 1
 # while there is a fix; --only takes the codes named. Both programs build and exit 42. The checks are tested with planted
 # fixes: ABLA_FIX_CONTROL=parse (a new text that does not parse to the same program) and =type (a conversion replaced by a string),
-# each fix left with its reason and the file unchanged.
+# and =retype (a fix that changes a type with no error, tests/cases/fix/retype.ab), each fix left with its reason and the
+# file unchanged.
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -53,6 +54,13 @@ for control in parse type; do
     grep -q "^skipped W_REDUNDANT_CONVERSION .*$want" "$control.log" || fail "control $control: the planted fix was not left" "$control.log"
     grep -q 'int(n)' "$control.ab" || fail "control $control: the planted fix was written" "$control.log"
 done
+
+# A fix that parses to the same program and adds no error, but changes a type (retype.ab: `f32(1.5)` written as `1.5`), is left.
+cp "$cases/retype.ab" retype.ab
+ABLA_FIX_CONTROL=retype "$compiler" fix retype.ab --write > retype.log 2>&1 || fail "control retype failed" retype.log
+grep -q '^skipped W_COMPOUND_ASSIGNMENT .*the type of `half` on line 8 changes from f32 to f64' retype.log ||
+    fail "control retype: the planted fix was not left for its type" retype.log
+grep -q 'val half = f32(1.5)' retype.ab || fail "control retype: the planted fix was written" retype.log
 
 for program in "$cases/existing.ab" main.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log

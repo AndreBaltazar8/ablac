@@ -7,7 +7,8 @@
 // when `--only` names its code. Each fix passes two checks, or it is left and listed with its reason:
 //   - the edited file parses, and to the same syntax tree as before outside the edited text (bootstrapFixSameTree);
 //   - the program, analysed with the edits (the service's `refactor/validate`), has no error it did not have, its analysis is
-//     complete, and no symbol outside the edited files changes.
+//     complete, no symbol outside the edited files changes, and every name outside the edited text keeps its type
+//     (bootstrapFixTypesKept: a type changed at the edit, which reaches its uses without an error, is a change of meaning).
 // The edits of a round are applied together; a fix that exposes another is taken in the next round, up to BOOTSTRAP_FIX_ROUNDS.
 // Without `--write` nothing is written: the changes are printed as a diff (the next rounds see them as unsaved documents);
 // `--check` exits 1 when there is something to fix (for CI). With no file or directory named, it prints its usage and changes
@@ -127,7 +128,8 @@ fun bootstrapFixCandidates(document: Json, only: array<string>): array<Bootstrap
         val ends: array<int> = []
         val texts: array<string> = []
         // The checks' own test (tools/test-fix.sh): ABLA_FIX_CONTROL=parse makes every new text one that does not parse to the same
-        // program, =type a redundant conversion's a string, which parses but is the wrong type.
+        // program, =type a redundant conversion's a string, which parses but is the wrong type, =retype (below) one that changes a type
+        // with no error.
         val control = linuxEnvironment("ABLA_FIX_CONTROL")
         for (edit in fix.get("edits").values) {
             begins.append(edit.get("range").getInt("start"))
@@ -136,6 +138,14 @@ fun bootstrapFixCandidates(document: Json, only: array<string>): array<Bootstrap
             if (control.found && control.value == "parse") newText = "$newText + ("
             if (control.found && control.value == "type" && code == "W_REDUNDANT_CONVERSION") newText = "\"text\""
             texts.append(newText)
+        }
+        // (=retype: the fix writes the first `= f32(1.5)` of the file's code as `= 1.5` instead, which changes a type and no more.)
+        val text = document.getString("text")
+        val assigned = text.indexOf("= f32(1.5)")
+        val conversion = if (assigned >= 0) assigned + 2 else -1
+        if (control.found && control.value == "retype" && conversion >= 0) {
+            found.append(BootstrapFixCandidate(code, diagnostic.get("range").getInt("start"), [conversion], [conversion + 8], ["1.5"]))
+            continue
         }
         if (begins.size > 0) found.append(BootstrapFixCandidate(code, diagnostic.get("range").getInt("start"), begins, ends, texts))
     }
@@ -365,6 +375,7 @@ fun bootstrapFixCommand(arguments: array<string>): int {
         // The fixes of each file that pass the first check, together.
         val planned: Map<string, array<BootstrapFixCandidate>> = Map()
         val texts: Map<string, string> = Map()
+        val baselines: Map<string, Json> = Map()
         for (document in result.get("documents").values) {
             val path = document.getString("uri").slice(7, document.getString("uri").size)
             if (!known.has(path)) continue
@@ -385,12 +396,13 @@ fun bootstrapFixCommand(arguments: array<string>): int {
             if (taken.isNotEmpty()) {
                 planned.set(path, taken)
                 texts.set(path, text)
+                baselines.set(path, document)
             }
         }
         if (planned.keys().isEmpty()) break
         // The second check: the program with the edits, as the service analyses it; all of a round at once, then each file
         // of a refused round alone, then each fix of a refused file alone.
-        val accepted = bootstrapFixValidate(scratch, "$round", prelude, revision, planned, skipped, texts)
+        val accepted = bootstrapFixValidate(scratch, "$round", prelude, revision, planned, skipped, texts, baselines)
         if (accepted.keys().isEmpty()) break
         for (path in accepted.keys()) {
             val fixes = accepted.get(path) ?? []
@@ -447,7 +459,8 @@ fun bootstrapFixEdits(fixes: Map<string, array<BootstrapFixCandidate>>): Json {
 /** The fixes of `planned` the program takes: all of them when the service finds no new error with them all, else the files that pass
  *  alone, else, in a file that does not, its fixes that pass alone. Each fix left is listed in `skipped`. */
 fun bootstrapFixValidate(scratch: string, round: string, prelude: array<string>, revision: string,
-    planned: Map<string, array<BootstrapFixCandidate>>, var skipped: array<string>, texts: Map<string, string>): Map<string, array<BootstrapFixCandidate>> {
+    planned: Map<string, array<BootstrapFixCandidate>>, var skipped: array<string>, texts: Map<string, string>,
+    baselines: Map<string, Json>): Map<string, array<BootstrapFixCandidate>> {
     val sets: array<Map<string, array<BootstrapFixCandidate>>> = [planned]
     val paths = planned.keys()
     for (path in paths) {
@@ -456,13 +469,13 @@ fun bootstrapFixValidate(scratch: string, round: string, prelude: array<string>,
         sets.append(alone)
     }
     val answers = bootstrapFixRunValidations(scratch, "$round-files", prelude, revision, sets)
-    if (bootstrapFixValid(answers, 0)) return planned
+    if (bootstrapFixVerdict(answers, 0, sets[0], texts, baselines) == "") return planned
     val accepted: Map<string, array<BootstrapFixCandidate>> = Map()
     val single: array<Map<string, array<BootstrapFixCandidate>>> = []
     val owners: array<string> = []
     val singleFixes: array<BootstrapFixCandidate> = []
     for (index in 0 until paths.size) {
-        if (bootstrapFixValid(answers, index + 1)) accepted.set(paths[index], planned.get(paths[index]) ?? [])
+        if (bootstrapFixVerdict(answers, index + 1, sets[index + 1], texts, baselines) == "") accepted.set(paths[index], planned.get(paths[index]) ?? [])
         else {
             for (fix in planned.get(paths[index]) ?? []) {
                 val alone: Map<string, array<BootstrapFixCandidate>> = Map()
@@ -477,19 +490,19 @@ fun bootstrapFixValidate(scratch: string, round: string, prelude: array<string>,
     val each = bootstrapFixRunValidations(scratch, "$round-fixes", prelude, revision, single)
     for (index in 0 until single.size) {
         val fix = singleFixes[index]
-        if (bootstrapFixValid(each, index)) {
+        val verdict = bootstrapFixVerdict(each, index, single[index], texts, baselines)
+        if (verdict == "") {
             val list: array<BootstrapFixCandidate> = []
             for (kept in accepted.get(owners[index]) ?? []) list.append(kept)
             list.append(fix)
             accepted.set(owners[index], list)
         } else {
-            val reason = (each.get(2000 + index) ?? jsonNull()).get("result").getString("reason")
-            skipped.append("skipped ${fix.code} ${owners[index]}:${bootstrapFixLine(texts.get(owners[index]) ?? "", fix.at)}: $reason")
+            skipped.append("skipped ${fix.code} ${owners[index]}:${bootstrapFixLine(texts.get(owners[index]) ?? "", fix.at)}: $verdict")
         }
     }
     // (Fixes that pass alone may still not pass together: the next round finds again those this one could not take.)
     val together = bootstrapFixRunValidations(scratch, "$round-together", prelude, revision, [accepted])
-    if (bootstrapFixValid(together, 0)) return accepted
+    if (bootstrapFixVerdict(together, 0, accepted, texts, baselines) == "") return accepted
     val none: Map<string, array<BootstrapFixCandidate>> = Map()
     none
 }
@@ -507,7 +520,60 @@ fun bootstrapFixRunValidations(scratch: string, round: string, prelude: array<st
     bootstrapFixService(scratch, round, requests)
 }
 
-fun bootstrapFixValid(answers: Map<int, Json>, index: int): bool {
-    val answer = answers.get(2000 + index) ?? return false
-    answer.get("result").get("valid").isBoolean() && answer.get("result").get("valid").asBoolean()
+/** "" when the program takes the edits of `set` (validation `index` of `answers`): refactor/validate finds it valid, and in each
+ *  edited file every name keeps its type (bootstrapFixTypesKept); else why not. */
+fun bootstrapFixVerdict(answers: Map<int, Json>, index: int, set: Map<string, array<BootstrapFixCandidate>>,
+    texts: Map<string, string>, baselines: Map<string, Json>): string {
+    val answer = answers.get(2000 + index) ?? return "the analysis gave no answer"
+    val result = answer.get("result")
+    if (!(result.get("valid").isBoolean() && result.get("valid").asBoolean())) {
+        val reason = result.getString("reason")
+        return if (reason == "") "the analysis refused the edit" else reason
+    }
+    for (path in set.keys()) {
+        val before = baselines.get(path) ?? continue
+        var after = jsonNull()
+        for (document in result.get("snapshot").get("documents").values) {
+            if (document.getString("uri") == "file://$path") after = document
+        }
+        if (after.isNull()) return "the analysis with the edits has no $path"
+        val text = texts.get(path) ?? ""
+        val changed = bootstrapFixTypesKept(before, after, bootstrapFixApply(text, set.get(path) ?? []).holes, text)
+        if (changed != "") return changed
+    }
+    ""
+}
+
+/** "" when every name `before` (a document analysed without the edits) gives a type, outside `holes`, is at its place in `after`
+ *  (the document analysed with them) with that type; else the first that is not. A name of no type before (`unknown`: one an
+ *  added import makes known) may take one. */
+fun bootstrapFixTypesKept(before: Json, after: Json, holes: array<BootstrapFixHole>, text: string): string {
+    val found: Map<string, string> = Map()
+    for (occurrence in after.get("occurrences").values) {
+        if (!occurrence.has("type")) continue
+        found.set("${occurrence.get("range").getInt("start")}:${occurrence.getString("name")}", occurrence.getString("type"))
+    }
+    for (occurrence in before.get("occurrences").values) {
+        if (!occurrence.has("type")) continue
+        val wanted = occurrence.getString("type")
+        if (wanted == "" || wanted == "unknown") continue
+        val start = occurrence.get("range").getInt("start")
+        val end = occurrence.get("range").getInt("end")
+        var shift = 0
+        var touched = false
+        for (hole in holes) {
+            if (hole.oldEnd <= start && hole.oldBegin < hole.oldEnd || hole.oldEnd < start) {
+                shift = shift + (hole.newEnd - hole.newBegin) - (hole.oldEnd - hole.oldBegin)
+            } else if (hole.oldBegin <= start && hole.oldEnd == hole.oldBegin && hole.oldBegin == start) {
+                shift = shift + (hole.newEnd - hole.newBegin)
+            } else if (hole.oldBegin < end) touched = true
+        }
+        if (touched) continue
+        val name = occurrence.getString("name")
+        val now = found.get("${start + shift}:$name") ?? ""
+        if (now != wanted) {
+            return "the type of `$name` on line ${bootstrapFixLine(text, start)} changes from $wanted to ${if (now == "") "nothing" else now}"
+        }
+    }
+    ""
 }
