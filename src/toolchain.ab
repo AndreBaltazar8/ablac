@@ -3029,6 +3029,40 @@ fun bootstrapWasmStackBytes(sourcePath: string): int {
     if (text.size > 0 && index == text.size && bytes >= 65536 && bytes <= 67108864 && bytes % 16 == 0) bytes else fallback
 }
 
+/** The oldest Binaryen release a threaded Wasm build may run (tools/wasm-opt-min-version holds the same number for CI): older ones rewrite shared memory and atomics differently. */
+val bootstrapWasmOptThreadsMinimum: int = 132
+
+/** What the first threaded-target `wasm-opt --version` of this process found: "" before it ran, "ok" when it met the minimum, else the error text. */
+var bootstrapWasmOptThreadsVerdict: string = ""
+
+/** "" when `wasm-opt` on PATH is at least the minimum Binaryen, else the error text with the version found, the minimum and the path. Asked once per process. */
+fun bootstrapWasmOptThreadsProblem(): string {
+    if (bootstrapWasmOptThreadsVerdict == "") {
+        val path = linuxExecutablePath("wasm-opt")
+        val output = if (path == "") "" else linuxCommand("wasm-opt").argument("--version").captureText()
+        // "wasm-opt version 132 (version_132)", or the older "wasm-opt version_105".
+        val marker = output.indexOf("version")
+        var index = if (marker < 0) output.size else marker + 7
+        while (index < output.size && (output[index] == 32 || output[index] == 95)) index = index + 1
+        var found = 0
+        var digits = 0
+        while (index < output.size && output[index] >= 48 && output[index] <= 57 && digits < 9) {
+            found = found * 10 + output[index] - 48
+            digits = digits + 1
+            index = index + 1
+        }
+        val minimum = bootstrapWasmOptThreadsMinimum
+        bootstrapWasmOptThreadsVerdict = if (path == "")
+            "error[E_BUILD_WASM_OPT_VERSION]: wasm32-wasi-threads needs `wasm-opt` (Binaryen $minimum or newer), and none was found on PATH\nhelp: run it inside `nix-shell`, or install Binaryen $minimum or newer and put `wasm-opt` on PATH\n"
+        else if (digits == 0)
+            "error[E_BUILD_WASM_OPT_VERSION]: `$path --version` prints no version number; wasm32-wasi-threads needs Binaryen $minimum or newer\n"
+        else if (found < minimum)
+            "error[E_BUILD_WASM_OPT_VERSION]: wasm32-wasi-threads needs Binaryen $minimum or newer, and `$path` is version $found\nhelp: run it inside `nix-shell` (its Binaryen is the pinned one), or put a newer `wasm-opt` first on PATH\n"
+        else "ok"
+    }
+    if (bootstrapWasmOptThreadsVerdict == "ok") "" else bootstrapWasmOptThreadsVerdict
+}
+
 fun bootstrapWasmOptCores(): int {
     val configured = linuxEnvironment("ABLA_WASM_OPT_CORES")
     var detected = if (configured.found) configured.value else ""
@@ -7302,6 +7336,14 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // would not keep the DWARF line tables (or keeps them very slowly).
     if (status == 0 && target.objectFormat == "wasm" &&
         artifact == "module" && releaseProfile && !bootstrapLlvmDebugInfo) {
+        if (wasmThreads) {
+            val wasmOptProblem = bootstrapWasmOptThreadsProblem()
+            if (wasmOptProblem != "") {
+                linuxPrintStandardError(wasmOptProblem)
+                status = 147
+                failureKind = "reported"
+            }
+        }
         val optimizeModule = linuxCommand("env")
         // Binaryen otherwise sizes its worker pool from every visible host
         // CPU, which can deadlock in constrained build sandboxes with a very
@@ -7333,7 +7375,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         optimizeModule.argument(publishPath)
         optimizeModule.argument("-o")
         optimizeModule.argument(optimizedWasmPath)
-        status = bootstrapRunTool(optimizeModule)
+        if (status == 0) status = bootstrapRunTool(optimizeModule)
         if (status == 0 && !Path(optimizedWasmPath).moveTo(
             Path(publishPath)
         )) {
