@@ -439,6 +439,121 @@ private fun idiomPositionalCalls(source: string, path: string, parsed: Bootstrap
             fixes = [BootstrapFrontendFix(title, "rewrite", first.begin, first.end, first.newText, rest)], severity = "warning"))
     }
 }
+
+// A constructor call that takes every field but one or two from one value (`OnePaint(p.op, p.x, p.y - d, p.w, ...)`) is `p.copy(y = ...)`.
+private val IDIOM_COPY_MINIMUM = 5
+
+/** A field type without its nullable or array wrapper (`array:Wide`, `nullable:Wide` are `Wide`). */
+private fun bootstrapArrayOrNullableElement(type: string): string {
+    var element = bootstrapNormalizeType(type)
+    while (bootstrapIsNullableType(element) || bootstrapIsArrayType(element)) {
+        element = if (bootstrapIsNullableType(element)) bootstrapNullableElementType(element) else bootstrapArrayElementType(element)
+    }
+    element
+}
+
+/** Whether `expression` is a plain read: literals, names, member reads and operators, and no call, assignment or lambda (so evaluating it
+ *  cannot change what the other fields of the receiver read). */
+private fun idiomPureValue(expression: BootstrapExpression): bool {
+    val kind = expression.kind
+    if (kind == "call" || kind == "member.call" || kind == "call.value" || kind == "assign" || kind == "lambda" || kind == "lambda.move" ||
+        kind == "index.assign" || kind == "member.assign" || kind == "block" || kind == "if" || kind == "when" || kind == "return") return false
+    for (child in expression.children) if (!idiomPureValue(child)) return false
+    true
+}
+
+/** The text of `v.copy(field = replacement, ...)` for the constructor call `call` of `owner`, or "" when the call is not one: the arguments are
+ *  the constructor's parameters in order, at least all but two are `v.<that parameter>` of one identifier `v` of the class's type, the rest are
+ *  plain reads (idiomPureValue) and there is no comment in the call. */
+private fun idiomCopyText(source: string, call: BootstrapExpression, owner: BootstrapDeclaration,
+    occurrences: BootstrapAnalysisOccurrenceSet, resources: Map<string, bool>): string {
+    val arguments = call.children
+    if (arguments.size < IDIOM_COPY_MINIMUM || arguments.size != owner.parameters.size) return ""
+    if (call.begin < 0 || call.end > source.size || call.end - call.begin > 4096 || idiomHasComment(source.slice(call.begin, call.end))) return ""
+    if (owner.isResource) return ""
+    for (type in owner.parameterTypes) {
+        val element = bootstrapSourceVisibleType(bootstrapArrayOrNullableElement(type))
+        if (element == "" || resources.get(element) != null) return ""
+    }
+    var receiver = ""
+    var kept = 0
+    for (index in 0 until arguments.size) {
+        val argument = arguments[index]
+        if (argument.kind == "named.argument" || argument.kind == "lambda" || argument.kind == "lambda.move") return ""
+        if (argument.kind == "member" && argument.text == owner.parameters[index] && argument.children.size == 1 &&
+            argument.children[0].kind == "identifier") {
+            val name = argument.children[0]
+            if (receiver == "" || receiver == name.text) {
+                val type = idiomTypeAt(occurrences, name)
+                if (bootstrapSourceVisibleType(bootstrapBorrowElementType(type)) == bootstrapSourceVisibleType(owner.name)) {
+                    receiver = name.text
+                    kept = kept + 1
+                    continue
+                }
+            }
+        }
+        if (!idiomPureValue(argument)) return ""
+    }
+    val replaced = arguments.size - kept
+    if (receiver == "" || replaced == 0 || replaced > 2) return ""
+    // Each replaced argument is a whole argument: after the `(` or a `,`, before a `,` or the `)`.
+    var open = call.begin + call.text.size
+    while (open < source.size && (source[open] == 32 || source[open] == 9)) open = open + 1
+    if (open >= source.size || source[open] != 40) return ""
+    var text = ""
+    for (index in 0 until arguments.size) {
+        val argument = arguments[index]
+        val kind = argument.kind
+        if (kind == "member" && argument.text == owner.parameters[index] && argument.children.size == 1 &&
+            argument.children[0].kind == "identifier" && argument.children[0].text == receiver) continue
+        var before = argument.begin - 1
+        while (before > open && (source[before] == 32 || source[before] == 9 || source[before] == 10 || source[before] == 13)) before = before - 1
+        var after = argument.end
+        while (after < source.size && (source[after] == 32 || source[after] == 9 || source[after] == 10 || source[after] == 13)) after = after + 1
+        val expected = if (index == 0) 40 else 44
+        if (before < open || source[before] != expected || (index == 0 && before != open) || after >= source.size ||
+            (source[after] != 44 && source[after] != 41) || argument.begin >= argument.end || argument.end > call.end) return ""
+        text = if (text == "") "${owner.parameters[index]} = ${source.slice(argument.begin, argument.end)}"
+            else "$text, ${owner.parameters[index]} = ${source.slice(argument.begin, argument.end)}"
+    }
+    "$receiver.copy($text)"
+}
+
+private fun idiomCopyCalls(expression: BootstrapExpression, var found: array<BootstrapExpression>): void {
+    if (expression.kind == "call" && expression.children.size >= IDIOM_COPY_MINIMUM) found.append(expression)
+    for (child in expression.children) idiomCopyCalls(child, found)
+}
+
+private fun idiomDeclarationCopyCalls(declaration: BootstrapDeclaration, var found: array<BootstrapExpression>): void {
+    idiomCopyCalls(declaration.expression, found)
+    for (method in declaration.methods) idiomDeclarationCopyCalls(method, found)
+}
+
+/** W_COPY_CALL: a constructor call that is a `.copy(...)` of one value with a field or two changed, with the one edit that writes it. */
+private fun idiomCopyHints(source: string, path: string, parsed: BootstrapParseResult, occurrences: BootstrapAnalysisOccurrenceSet,
+    declarations: array<BootstrapDeclaration>, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    val found: array<BootstrapExpression> = []
+    for (declaration in parsed.declarations) {
+        if (declaration.typeParameters.size == 0 && declaration.sourceIdentity == path) idiomDeclarationCopyCalls(declaration, found)
+    }
+    if (found.size == 0) return
+    val classes = idiomClassesById(declarations)
+    val resources: Map<string, bool> = Map()
+    for (declaration in declarations) {
+        if (declaration.kind == "class" && declaration.isResource) resources.set(bootstrapSourceVisibleType(declaration.name), true)
+    }
+    for (call in found) {
+        val index = idiomOccurrenceAt(occurrences, call.begin, call.begin + call.text.size)
+        if (index < 0) continue
+        val owner = classes.get(occurrences.ids[index])
+        if (owner == null) continue
+        val text = idiomCopyText(source, call, owner, occurrences, resources)
+        if (text == "") continue
+        val title = "Use `copy` instead of rebuilding `${call.text}`"
+        diagnostics.append(BootstrapFrontendDiagnostic("W_COPY_CALL", title, path, call.begin, call.end,
+            fixes = [BootstrapFrontendFix(title, "rewrite", call.begin, call.end, text)], severity = "warning"))
+    }
+}
 /** The standard extension is the only possible target of the introduced
  * member call. If another extension named mapped is loaded, skip the hint. */
 fun bootstrapAnalysisMappedProvider(declarations: array<BootstrapDeclaration>, provider: string): bool {
@@ -479,6 +594,7 @@ fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapP
         idiomDeclaration(source, declaration, occurrences, nullable, mapped, diagnostics, path, updates, locals)
     }
     if (declarations.size > 0) idiomPositionalCalls(source, path, parsed, occurrences, declarations, diagnostics)
+    if (declarations.size > 0) idiomCopyHints(source, path, parsed, occurrences, declarations, diagnostics)
 }
 
 /** The uses of `main`'s parameter `name` in `expression` that the program's arguments replace (`name.size` is
