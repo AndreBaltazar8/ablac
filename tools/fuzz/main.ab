@@ -16,6 +16,7 @@
 //   tools/fuzz/run --seeds ... --libc               libc_check only (strtod, strtof, strtol, libm): native run vs compile-time jit, no interpreter, no Wasm
 //   tools/fuzz/run --seeds ... --shared-globals     compile-time code sharing ordinary globals, interp/jit/auto
 //   tools/fuzz/run --seeds ... --module-graphs      provider graphs: no cache, then cached phases and provider edits
+//   tools/fuzz/run --seeds ... --alias-graphs       modules declaring the same names, each imported under an alias (aliases.ab)
 //   tools/fuzz/run --seeds ... --subparser-graphs   subparser-built calls: no cache, cached phases, a provider edit
 //   tools/fuzz/run --seeds ... --cross-target-tiers one Wasm child built at compile time under interp, jit and auto
 //   tools/fuzz/run --seeds ... --integer-stores     an int stored into a narrower integer: refused or exact, in every site
@@ -51,6 +52,7 @@ import "./modes.ab"
 import "./verdict.ab"
 import "./oracle.ab"
 import "./graphs.ab"
+import "./aliases.ab"
 import "./gen_regex.ab"
 import "./stores.ab"
 import "./regionstores.ab"
@@ -104,7 +106,8 @@ class FuzzOptions(
     var recordCommand: string,
     var recordCompiler: string,
     var regionPoison: bool = false,
-    var baseline: string = ""
+    var baseline: string = "",
+    var aliasGraphs: bool = false
 )
 
 val FUZZ_WORK = "build/fuzz-abla"
@@ -199,6 +202,8 @@ fun fuzzOptions(root: string): FuzzOptions {
                 options.checkHostless = true
             } else if (argument == "--shared-globals") {
                 options.sharedGlobals = true
+            } else if (argument == "--alias-graphs") {
+                options.aliasGraphs = true
             } else if (argument == "--module-graphs") {
                 options.moduleGraphs = true
             } else if (argument == "--subparser-graphs") {
@@ -253,13 +258,13 @@ fun fuzzOptions(root: string): FuzzOptions {
         fuzzUsageError = "libc_check requires --libc (no interpreter, no Wasm mode)"
     }
     var campaigns = 0
-    for (on in [options.sharedGlobals, options.moduleGraphs, options.subparserGraphs, options.crossTargetTiers,
+    for (on in [options.sharedGlobals, options.moduleGraphs, options.aliasGraphs, options.subparserGraphs, options.crossTargetTiers,
         options.hostedTasks, options.checkRefusals, options.checkHostless, options.integerStores, options.regionStores, options.regionPoison, options.runtimeSeals, options.formatter, options.compileTimeTiers,
         options.strictFlat, options.libc]) {
         if (on) campaigns = campaigns + 1
     }
     if (campaigns > 1) fuzzUsageError = "choose one campaign at a time"
-    if ((options.moduleGraphs || options.subparserGraphs || options.crossTargetTiers) &&
+    if ((options.moduleGraphs || options.aliasGraphs || options.subparserGraphs || options.crossTargetTiers) &&
         (options.focus != "" || options.panics || options.program != "")) {
         fuzzUsageError = "graph and tier campaigns cannot be combined with --focus, --panics or --program"
     }
@@ -577,7 +582,7 @@ fun fuzzRecordEnd(var record: FuzzRecord, status: int): int {
 
 /** The seed campaign the options select, as the record names it. */
 fun fuzzCampaignName(options: FuzzOptions): string =
-    if (options.moduleGraphs) "module-graphs" else if (options.subparserGraphs) "subparser-graphs"
+    if (options.moduleGraphs) "module-graphs" else if (options.aliasGraphs) "alias-graphs" else if (options.subparserGraphs) "subparser-graphs"
     else if (options.crossTargetTiers) "cross-target-tiers" else if (options.integerStores) "integer-stores" else if (options.regionStores) "region-stores"
     else if (options.regionPoison) "region-poison"
     else if (options.runtimeSeals) "runtime-seals"
@@ -681,13 +686,16 @@ fun main: int {
     }
     if (options.checkHostless) return fuzzCheckHostlessCapabilities(runner)
     if (options.checkRefusals) return fuzzCheckSubparserRefusals(runner)
-    if (options.moduleGraphs || options.subparserGraphs || options.crossTargetTiers) {
+    if (options.moduleGraphs || options.aliasGraphs || options.subparserGraphs || options.crossTargetTiers) {
         var failed = 0
         for (seed in options.seeds) {
             var found = ""
             if (options.moduleGraphs) {
                 found = fuzzRunModuleGraph(runner, seed, options.keep)
                 if (found == "") println("graph seed $seed: no-cache, cached cold/warm/discovery-hit and provider edits agree in all six modes")
+            } else if (options.aliasGraphs) {
+                found = fuzzRunAliasGraph(runner, seed, options.keep)
+                if (found == "") println("alias seed $seed: modules declaring the same names, imported under aliases, agree in all six modes")
             } else if (options.subparserGraphs) {
                 found = fuzzRunSubparserGraph(runner, seed, options.keep)
                 if (found == "") println("subparser seed $seed: no-cache, cached cold/warm/helper-hit and provider edit agree in all six modes")

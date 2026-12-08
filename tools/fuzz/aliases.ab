@@ -1,0 +1,89 @@
+// Alias graphs: two to four modules that declare the same names (a constant, a private helper, a function, a class with a method,
+// an interface and a class conforming to it, a generic function), each imported under an alias, in all six modes. A module's own
+// code names its declarations bare (a module imported under an alias reaches them as an unaliased one does), the program names them
+// through the alias, and one variant imports one module plainly besides a function of the program's own of a name it declares
+// (the program's wins). The expected line is computed here.
+import "abla/io"
+import "abla/fs"
+import "./prng.ab"
+import "./gen.ab"
+import "./modes.ab"
+import "./verdict.ab"
+import "./graphs.ab"
+
+/** Module `i`'s source: every module declares the same names. */
+fun fuzzAliasModule(base: int, factor: int): string =
+    "val base = $base\n" +
+    "private fun helper(n: int): int = n * $factor + base\n" +
+    "fun twice(n: int): int = n + n\n" +
+    "fun value(n: int): int = helper(n) + twice(n)\n" +
+    "class Item(val n: int) {\n    fun score(): int = helper(this.n)\n}\n" +
+    "interface Scored {\n    fun score(): int\n}\n" +
+    "class Wrap(val n: int) : Scored {\n    fun score(): int = value(this.n) + Item(this.n).score()\n}\n" +
+    "fun make(n: int): Scored = Wrap(n)\n" +
+    "fun <T> second(items: array<T>): T = items[1]\n"
+
+fun fuzzAliasValue(n: int, base: int, factor: int): int = n * factor + base + n + n
+
+fun fuzzRunAliasGraph(runner: FuzzRunner, seed: int, keep: bool): string {
+    val directory = "build/fuzz-abla/alias$seed"
+    val absolute = "${runner.root}/$directory"
+    if (Path(absolute).exists()) Path(absolute).removeTree()
+    Path(absolute).createDirectories()
+    val r = prngSeeded(seed)
+    val count = r.range(2, 4)
+    val bases: array<int> = []
+    val factors: array<int> = []
+    var imports = ""
+    // The plain-import variant: module 0 imported without an alias, and the program's own `value` hides module 0's.
+    val plain = seed % 2 == 0
+    for (i in 0 until count) {
+        bases.append(r.range(-20, 40))
+        factors.append(r.range(1, 7))
+        Path("$absolute/m$i.ab").writeText(fuzzAliasModule(bases[i], factors[i]))
+        imports = imports + (if (plain && i == 0) "import \"./m$i.ab\"\n" else "import \"./m$i.ab\" as M$i\n")
+    }
+    var own = if (plain) "fun value(n: int): int = n - 1000\n" else ""
+    // A class of the program conforming to an aliased module's interface, and values typed through the alias.
+    val last = count - 1
+    own = own + "class Mine(val n: int) : M$last.Scored {\n    fun score(): int = this.n * 3\n}\n" +
+        "fun total(items: array<M$last.Scored>): int {\n    var sum = 0\n    for (item in items) sum += item.score()\n    sum\n}\n"
+    val parts: array<string> = []
+    var expected = ""
+    for (i in 1 until count) {
+        val n = r.range(-9, 30)
+        val k = r.range(0, 20)
+        parts.append("\${M$i.value($n)},\${M$i.Item($k).score()},\${M$i.make($n).score()},\${M$i.second([$k, $n])},\${M$i.base}")
+        val value = fuzzAliasValue(n, bases[i], factors[i])
+        expected = expected + "$value,${k * factors[i] + bases[i]},${value + n * factors[i] + bases[i]},$n,${bases[i]};"
+    }
+    val m = r.range(-9, 9)
+    val w = r.range(-9, 9)
+    val item = r.range(0, 9)
+    own = own + "fun typed(): int {\n    val held: M$last.Item = M$last.Item($item)\n    val scored: M$last.Scored = Mine($item)\n" +
+        "    held.score() + scored.score()\n}\n"
+    parts.append("\${total([Mine($m), M$last.make($w)])},\${typed()}")
+    val made = fuzzAliasValue(w, bases[last], factors[last]) + w * factors[last] + bases[last]
+    expected = expected + "${m * 3 + made},${item * factors[last] + bases[last] + item * 3};"
+    // Module 0: through its alias, or plainly with the program's own `value` winning.
+    val n0 = r.range(-9, 30)
+    if (plain) {
+        parts.append("\${value($n0)},\${make($n0).score()}")
+        val value = fuzzAliasValue(n0, bases[0], factors[0])
+        expected = expected + "${n0 - 1000},${value + n0 * factors[0] + bases[0]};"
+    } else {
+        parts.append("\${M0.value($n0)},\${M0.make($n0).score()}")
+        val value = fuzzAliasValue(n0, bases[0], factors[0])
+        expected = expected + "$value,${value + n0 * factors[0] + bases[0]};"
+    }
+    Path("$absolute/abla.toml").writeText("name = \"fuzz-aliases\"\nversion = \"0.1.0\"\nentry = \"program.ab\"\n")
+    val prelude = "import \"abla/io\"\n" + imports + own
+    var body = ""
+    for (part in parts) body = body + part + ";"
+    val lines = ["fun c0(): string = \"$body\""]
+    val results = runner.allModes(directory, prelude, [FuzzCheck(lines, "c0()", "str", 0)], true)
+    val found = fuzzAllExpected(results, "c0=$expected\n")
+    if (found != "") return "alias seed $seed: $found; retained $directory"
+    if (!keep) Path(absolute).removeTree()
+    ""
+}
