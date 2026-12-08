@@ -509,8 +509,10 @@ shows the codes it takes by default: the fixes that keep what the program means 
 converts nothing, a hand-built JSON value or regex, and the editor's idiom hints such as a `return` that ends a void body or
 `x = x + y`). A fix that is a choice (a did-you-mean, a rename to `_x`) is applied only when `--only` names its code. Each
 fix is kept only when the edited file parses to the same program apart from the edited text and the program, analysed with
-the edits, has no new error and keeps every other file's declarations; any other fix is listed with its reason. With no
-file or directory named it prints its usage and changes nothing.
+the edits, has no new error and keeps every other file's declarations; any other fix is listed with its reason. Each file
+is analysed as a program from itself, together with the named files it imports, so a file only another named file imports
+is fixed with that one. The analysis does not run compile-time code (`#` sites): a fix inside one is left, the others are
+applied. With no file or directory named it prints its usage and changes nothing.
 
 Unused locals, parameters and declarations are separate opt-in checks:
 `--warn-unused-locals` (`W_UNUSED_LOCAL`), `--warn-unused-parameters`

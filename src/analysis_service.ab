@@ -1489,6 +1489,24 @@ fun bootstrapAnalysisSnapshotPreservesUneditedSymbols(
 
 fun bootstrapAnalysisOwnedString(value: string): string = "$value"
 
+/** Whether `snapshot` is incomplete only for the compile-time sites it lists as pending: its documents are there and it has no issue. */
+fun bootstrapAnalysisOnlyPending(snapshot: Json): bool =
+    snapshot.get("documents").isArray() && snapshot.get("documents").size() > 0 && !snapshot.has("issues") &&
+        snapshot.get("pending").isArray() && snapshot.get("pending").size() > 0
+
+/** Whether an edit of `edits` overlaps a compile-time site `snapshot` lists as pending (in the same document). */
+fun bootstrapAnalysisEditsTouchPending(snapshot: Json, edits: Json): bool {
+    if (!edits.isArray() || !snapshot.get("pending").isArray()) return true
+    for (site in snapshot.get("pending").values) {
+        val begin = site.get("range").getInt("start")
+        val end = site.get("range").getInt("end")
+        for (edit in edits.values) {
+            if (edit.getString("uri") == site.getString("uri") && edit.getInt("start") < end && begin < edit.getInt("end")) return true
+        }
+    }
+    false
+}
+
 fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = false): Json {
     val graphBaseline = this.graphSnapshot()
     if (bootstrapAnalysisBudgetExpired())
@@ -1613,9 +1631,14 @@ fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = f
     }
 
     val baseline = graphBaseline
+    // (`"pendingAllowed": true`, as `ablac fix` asks: a graph incomplete only for its compile-time sites, which the analysis does not
+    // evaluate, is taken when no edit touches one of them and the edited program has as many. The fixes it validates keep what the
+    // program means, so what a compile-time site computes from code an edit changed is what it computed before.)
+    val pendingAllowed = params.get("pendingAllowed").isBoolean() && params.get("pendingAllowed").asBoolean() &&
+        bootstrapAnalysisOnlyPending(baseline) && !bootstrapAnalysisEditsTouchPending(baseline, edits)
     // A compiler-planned import repair can complete a graph that stopped in
     // strict import checking. All client-supplied refactors need a complete base.
-    if (!baseline.get("complete").asBoolean() && !missingImports) {
+    if (!baseline.get("complete").asBoolean() && !missingImports && !pendingAllowed) {
         return $json {
             "valid": false,
             "reason": "graph analysis is incomplete; compile-time evaluation was not performed"
@@ -1626,7 +1649,8 @@ fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = f
     val prospective = if (valid) candidate.snapshot() else jsonNull()
     if (bootstrapAnalysisBudgetExpired())
         return $json {"valid": false, "reason": "analysis incomplete: request time budget exceeded"}
-    if (valid && !prospective.get("complete").asBoolean()) {
+    if (valid && !prospective.get("complete").asBoolean() && !(pendingAllowed && bootstrapAnalysisOnlyPending(prospective) &&
+        prospective.get("pending").size() == baseline.get("pending").size())) {
         valid = false
         reason =
             "prospective graph analysis is incomplete; compile-time evaluation was not performed"

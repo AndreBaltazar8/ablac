@@ -384,7 +384,10 @@ fun bootstrapFixCommand(arguments: array<string>): int {
             return 2
         }
         bootstrapFixCollect(Path(absolute), files)
-        roots.append(if (Path(absolute).linkInfo().kind == 2) absolute else Path(absolute).parent().text)
+        val root = if (Path(absolute).linkInfo().kind == 2) absolute else Path(absolute).parent().text
+        var seen = false
+        for (known in roots) if (known == root) seen = true
+        if (!seen) roots.append(root)
     }
     if (files.isEmpty()) {
         linuxPrintStandardError("fix: no .ab file under ${paths.join(" ")}\n")
@@ -407,66 +410,84 @@ fun bootstrapFixCommand(arguments: array<string>): int {
     val counts: Map<string, int> = Map()
     val skipped: array<string> = []
     var applied = 0
-    var round = 0
-    while (round < BOOTSTRAP_FIX_ROUNDS) {
-        // (A dry run's earlier rounds are unsaved documents of the service: what --write would have written.)
-        val unsaved: Map<string, string> = Map()
-        if (!write) for (path in current.keys()) unsaved.set(path, current.get(path) ?? "")
-        val prelude = bootstrapFixPrelude(roots, files, unsaved, only)
-        val collect: array<string> = []
-        for (line in prelude) collect.append(line)
-        collect.append($jsons {"schema": 1, "id": 9999, "method": "shutdown", "params": {}})
-        val answers = bootstrapFixService(scratch, "$round-collect", collect)
-        val analysis = answers.get(1000) ?? break
-        val result = analysis.get("result")
-        val revision = result.getString("revision")
-        // The fixes of each file that pass the first check, together.
-        val planned: Map<string, array<BootstrapFixCandidate>> = Map()
-        val texts: Map<string, string> = Map()
-        val baselines: Map<string, Json> = Map()
-        for (document in result.get("documents").values) {
-            val path = document.getString("uri").slice(7, document.getString("uri").size)
-            if (!known.has(path)) continue
-            val text = document.getString("text")
-            val taken: array<BootstrapFixCandidate> = []
-            for (fix in bootstrapFixCandidates(document, only)) {
-                if (bootstrapFixOverlaps(fix, taken)) continue
-                if (!bootstrapFixParses(text, bootstrapFixApply(text, [fix]))) {
-                    skipped.append("skipped ${fix.code} $path:${bootstrapFixLine(text, fix.at)}: the edited text does not parse to the same program")
-                    continue
+    // One analysis an entry: a graph analysis takes one root, and reaches the modules it imports. The files named are taken in
+    // order, each one no earlier entry's analysis reached.
+    val covered: Map<string, bool> = Map()
+    var step = 0
+    for (entry in files) {
+        if (covered.has(entry)) continue
+        covered.set(entry, true)
+        var round = 0
+        while (round < BOOTSTRAP_FIX_ROUNDS) {
+            // (A dry run's earlier rounds are unsaved documents of the service: what --write would have written.)
+            val unsaved: Map<string, string> = Map()
+            if (!write) for (path in current.keys()) unsaved.set(path, current.get(path) ?? "")
+            val prelude = bootstrapFixPrelude(roots, [entry], unsaved, only)
+            val collect: array<string> = []
+            for (line in prelude) collect.append(line)
+            collect.append($jsons {"schema": 1, "id": 9999, "method": "shutdown", "params": {}})
+            val answers = bootstrapFixService(scratch, "$step-$round-collect", collect)
+            val analysis = answers.get(1000) ?? jsonNull()
+            val result = analysis.get("result")
+            if (result.isNull() || !result.get("documents").isArray() || result.get("documents").size() == 0) {
+                if (round == 0) skipped.append("skipped $entry: the analysis of it gave no documents")
+                break
+            }
+            // (Every named file this analysis reached is done with it: one later in the list is no entry of its own.)
+            for (document in result.get("documents").values) {
+                val reached = document.getString("uri").slice(7, document.getString("uri").size)
+                if (known.has(reached)) covered.set(reached, true)
+            }
+            val revision = result.getString("revision")
+            // The fixes of each file that pass the first check, together.
+            val planned: Map<string, array<BootstrapFixCandidate>> = Map()
+            val texts: Map<string, string> = Map()
+            val baselines: Map<string, Json> = Map()
+            for (document in result.get("documents").values) {
+                val path = document.getString("uri").slice(7, document.getString("uri").size)
+                if (!known.has(path)) continue
+                val text = document.getString("text")
+                val taken: array<BootstrapFixCandidate> = []
+                for (fix in bootstrapFixCandidates(document, only)) {
+                    if (bootstrapFixOverlaps(fix, taken)) continue
+                    if (!bootstrapFixParses(text, bootstrapFixApply(text, [fix]))) {
+                        skipped.append("skipped ${fix.code} $path:${bootstrapFixLine(text, fix.at)}: the edited text does not parse to the same program")
+                        continue
+                    }
+                    val trial: array<BootstrapFixCandidate> = []
+                    for (fixed in taken) trial.append(fixed)
+                    trial.append(fix)
+                    if (!bootstrapFixParses(text, bootstrapFixApply(text, trial))) continue
+                    taken.append(fix)
                 }
-                val trial: array<BootstrapFixCandidate> = []
-                for (fixed in taken) trial.append(fixed)
-                trial.append(fix)
-                if (!bootstrapFixParses(text, bootstrapFixApply(text, trial))) continue
-                taken.append(fix)
+                if (taken.isNotEmpty()) {
+                    planned.set(path, taken)
+                    texts.set(path, text)
+                    baselines.set(path, document)
+                }
             }
-            if (taken.isNotEmpty()) {
-                planned.set(path, taken)
-                texts.set(path, text)
-                baselines.set(path, document)
+            if (planned.keys().isEmpty()) break
+            // The second check: the program with the edits, as the service analyses it; all of a round at once, then each file
+            // of a refused round alone, then each fix of a refused file alone.
+            val accepted = bootstrapFixValidate(scratch, "$step-$round", prelude, revision, planned, skipped, texts, baselines)
+            if (accepted.keys().isEmpty()) break
+            for (path in accepted.keys()) {
+                val fixes = accepted.get(path) ?? []
+                val before = texts.get(path) ?? ""
+                if (!original.has(path)) original.set(path, before)
+                val edited = bootstrapFixApply(before, fixes).text
+                current.set(path, edited)
+                if (write && !Path(path).writeTextAtomic(edited)) {
+                    linuxPrintStandardError("fix: cannot write $path\n")
+                    Path(scratch).removeTree()
+                    return 2
+                }
+                for (fix in fixes) counts.set(fix.code, (counts.get(fix.code) ?? 0) + 1)
+                applied = applied + fixes.size
             }
+            round = round + 1
         }
-        if (planned.keys().isEmpty()) break
-        // The second check: the program with the edits, as the service analyses it; all of a round at once, then each file
-        // of a refused round alone, then each fix of a refused file alone.
-        val accepted = bootstrapFixValidate(scratch, "$round", prelude, revision, planned, skipped, texts, baselines)
-        if (accepted.keys().isEmpty()) break
-        for (path in accepted.keys()) {
-            val fixes = accepted.get(path) ?? []
-            val before = texts.get(path) ?? ""
-            if (!original.has(path)) original.set(path, before)
-            val edited = bootstrapFixApply(before, fixes).text
-            current.set(path, edited)
-            if (write && !Path(path).writeTextAtomic(edited)) {
-                linuxPrintStandardError("fix: cannot write $path\n")
-                Path(scratch).removeTree()
-                return 2
-            }
-            for (fix in fixes) counts.set(fix.code, (counts.get(fix.code) ?? 0) + 1)
-            applied = applied + fixes.size
-        }
-        round = round + 1
+        step = step + 1
     }
     Path(scratch).removeTree()
     if (!write) {
@@ -562,7 +583,7 @@ fun bootstrapFixRunValidations(scratch: string, round: string, prelude: array<st
     for (index in 0 until sets.size) {
         requests.append($jsons {"schema": 1, "id": 2000 + index, "method": "refactor/validate", "params": {
             "baseRevision": revision, "edits": bootstrapFixEdits(sets[index]), "diagnostics": "errors",
-            "unreachedDocuments": true}})
+            "unreachedDocuments": true, "pendingAllowed": true}})
     }
     requests.append($jsons {"schema": 1, "id": 9999, "method": "shutdown", "params": {}})
     bootstrapFixService(scratch, round, requests)

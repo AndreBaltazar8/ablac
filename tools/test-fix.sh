@@ -7,7 +7,7 @@
 # and =retype (a fix that changes a type with no error, tests/cases/fix/retype.ab), each fix left with its reason and the
 # file unchanged. W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab,
 # W_BYTE_NUMBER on bytes.ab against bytes.expected.ab, and the default fixes of W_COPY_CALL and W_POSITIONAL_CONSTRUCTOR on copy.ab and
-# positional.ab.
+# positional.ab; several files and a directory (multi/), and a program with compile-time code (compile-time.ab).
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
 # The checks run in build/fix, so a relative compiler path is taken from where the script was started.
@@ -85,7 +85,28 @@ for hint in copy:W_COPY_CALL positional:W_POSITIONAL_CONSTRUCTOR ladder:W_WHEN_L
     cmp -s "$name.ab" "$cases/$name.expected.ab" || { diff "$name.ab" "$cases/$name.expected.ab" || true; fail "${hint#*:} did not give $name.expected.ab" "$name.log"; }
 done
 
-for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab; do
+# Several files, and a directory (multi/): one analysis an entry, the first named file no earlier analysis reached. Named, main.ab and
+# other.ab are fixed and lib.ab, which main.ab imports but is not named, is left as it is; the directory has all three fixed.
+rm -rf named folder
+cp -r "$cases/multi" named
+cp -r "$cases/multi" folder
+"$compiler" fix named/main.ab named/other.ab --write > named.log 2>&1 || fail "two files failed" named.log
+grep -qF "applied 2 fix(es) in 2 file(s)" named.log || fail "two files: not two fixes in two files" named.log
+cmp -s named/lib.ab "$cases/multi/lib.ab" || fail "two files: lib.ab, not named, was changed" named.log
+"$compiler" fix folder --write > folder.log 2>&1 || fail "a directory failed" folder.log
+grep -qF "applied 3 fix(es) in 3 file(s)" folder.log || fail "a directory: not three fixes in three files" folder.log
+for file in main lib other; do
+    cmp -s "folder/$file.ab" "$cases/multi.expected/$file.ab" || fail "a directory: $file.ab is not multi.expected/$file.ab" folder.log
+    [[ $file == lib ]] || cmp -s "named/$file.ab" "$cases/multi.expected/$file.ab" || fail "two files: $file.ab is not multi.expected/$file.ab" named.log
+done
+
+# A program with compile-time code (compile-time.ab): the fix away from its `#` sites is applied, the one inside a site is left.
+cp "$cases/compile-time.ab" ct.ab
+"$compiler" fix ct.ab --write > ct.log 2>&1 || fail "compile-time code failed" ct.log
+cmp -s ct.ab "$cases/compile-time.expected.ab" || { diff ct.ab "$cases/compile-time.expected.ab" || true; fail "compile-time code: not compile-time.expected.ab" ct.log; }
+grep -q "^skipped W_REDUNDANT_CONVERSION .*ct.ab:8: graph analysis is incomplete" ct.log || fail "compile-time code: the fix inside a # site was not left" ct.log
+
+for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab folder/main.ab folder/other.ab "$cases/compile-time.ab" ct.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
     set +e
     ./program
