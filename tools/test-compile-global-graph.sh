@@ -42,6 +42,14 @@ if ABLA_COMPILE_EVAL=interp ABLA_EVAL_STEP_LIMIT=200 "$compiler" build \
 fi
 grep -Fq 'E_EVAL_STEP_LIMIT' "$out/stopped.log"
 [[ $(grep -c '^error\[' "$out/stopped.log") == 1 ]] || { cat "$out/stopped.log" >&2; exit 1; }
+# A global held by a TVar is kept between compile-time evaluations like any other: the `#` inside the
+# evaluated function runs first and leaves nothing, the same in every mode.
+for mode in interp jit auto; do
+    ABLA_COMPILE_EVAL=$mode "$compiler" build tests/cases/compile-global-graph/kept-tvar.ab \
+        -o "$out/kept-tvar-$mode" --fast --no-cache >"$out/kept-tvar-$mode.log" 2>&1
+    actual=$("$out/kept-tvar-$mode")
+    [[ $actual == '0 0 0 0 10' ]] || { printf 'kept TVar mismatch (%s): %s\n' "$mode" "$actual" >&2; exit 1; }
+done
 "$compiler" build tests/cases/compile-global-graph/codec.ab \
     -o "$out/codec" --fast --no-cache >"$out/codec.log" 2>&1
 "$out/codec"
