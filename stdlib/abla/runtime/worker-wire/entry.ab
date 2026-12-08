@@ -1,0 +1,127 @@
+// public: none
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "../../simd/byte-lanes.ab"
+import "abla/unsafe/memory/raw"
+
+// Compact the low bytes of 64-bit dense array words in 16-byte blocks.
+private @inline trusted fun workerPack32(source: int): u8x16 =
+    u8x16Shuffle(u8x16LoadAddress(source), u8x16LoadAddress(source + 16),
+        0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27)
+
+private @inline trusted fun workerPack16(source: int): u8x16 =
+    u8x16Shuffle(workerPack32(source), workerPack32(source + 32),
+        0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29)
+
+private @inline trusted fun workerPack8(source: int): u8x16 =
+    u8x16Shuffle(workerPack16(source), workerPack16(source + 64),
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+
+// Returns zero unless the array uses ordinary dense numeric words and has the
+// requested length. Tracked array storage is borrowed only for the copy.
+private @inline trusted fun workerDenseWords(values: any, count: int): int {
+    if (__ablaRuntimeTag(values) != 7) return 0
+    if (__ablaRuntimeArrayLengthI64(values) != count) return 0
+    __ablaRuntimeArrayDenseWords(values)
+}
+
+// Copies a dense numeric array to a caller-owned packed destination. Returns
+// false for a different storage layout or unsupported word width.
+@__abla_trusted_only("error")
+trusted fun runtimeWorkerPackArray(values: any, destination: int, count: int, width: int): bool {
+    if (count < 0 || count > 1048576 ||
+        (width != 1 && width != 2 && width != 4 && width != 8)) return false
+    if (count == 0) return true
+    val source = workerDenseWords(values, count)
+    if (source == 0) return false
+    if (width == 8) {
+        ablaUnsafeCopyMemory(destination, source, count * 8)
+        return true
+    }
+
+    val block = 16 / width
+    var index = 0
+    while (index <= count - block) {
+        val at = source + index * 8
+        val packed = if (width == 4) workerPack32(at)
+            else if (width == 2) workerPack16(at) else workerPack8(at)
+        packed.storeAddress(destination + index * width)
+        index = index + block
+    }
+    while (index < count) {
+        val word = ablaRuntimeLoadI64(source + index * 8)
+        val out = nativePointerFromAddress(destination + index * width)
+        if (width == 1) ablaUnsafeStoreU8(out, word)
+        else if (width == 2) ablaUnsafeStoreU16(out, word)
+        else ablaUnsafeStoreU32(out, word)
+        index = index + 1
+    }
+    true
+}
+
+private @inline fun workerSignBytes(value: u8x16, signed: bool): u8x16 {
+    if (!signed) return u8x16Splat(0)
+    value.ge(u8x16Splat(128))
+}
+
+// Expand one byte vector through successive powers of two. Each shuffle
+// fills the new high bytes from the original lane's sign or from zero.
+private @inline trusted fun workerUnpack32(value: u8x16, destination: int, signed: bool): void {
+    val fill = workerSignBytes(value, signed)
+    u8x16Shuffle(value, fill, 0, 1, 2, 3, 19, 19, 19, 19, 4, 5, 6, 7, 23, 23, 23, 23)
+        .storeAddress(destination)
+    u8x16Shuffle(value, fill, 8, 9, 10, 11, 27, 27, 27, 27, 12, 13, 14, 15, 31, 31, 31, 31)
+        .storeAddress(destination + 16)
+}
+
+private @inline trusted fun workerUnpack16(value: u8x16, destination: int, signed: bool): void {
+    val fill = workerSignBytes(value, signed)
+    workerUnpack32(u8x16Shuffle(value, fill, 0, 1, 17, 17, 2, 3, 19, 19, 4, 5, 21, 21, 6, 7, 23, 23),
+        destination, signed)
+    workerUnpack32(u8x16Shuffle(value, fill, 8, 9, 25, 25, 10, 11, 27, 27, 12, 13, 29, 29, 14, 15, 31, 31),
+        destination + 32, signed)
+}
+
+private @inline trusted fun workerUnpack8(value: u8x16, destination: int, signed: bool): void {
+    val fill = workerSignBytes(value, signed)
+    workerUnpack16(u8x16Shuffle(value, fill, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23),
+        destination, signed)
+    workerUnpack16(u8x16Shuffle(value, fill, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31),
+        destination + 64, signed)
+}
+
+// Copies packed bytes into a fresh dense numeric array of the requested length.
+// Returns false if the array uses a different layout or width is unsupported.
+@__abla_trusted_only("error")
+trusted fun runtimeWorkerUnpackArray(values: any, source: int, count: int, width: int, signed: bool): bool {
+    if (count < 0 || count > 1048576 ||
+        (width != 1 && width != 2 && width != 4 && width != 8)) return false
+    if (count == 0) return true
+    val destination = workerDenseWords(values, count)
+    if (destination == 0) return false
+    if (width == 8) {
+        ablaUnsafeCopyMemory(destination, source, count * 8)
+        return true
+    }
+
+    val block = 16 / width
+    var index = 0
+    while (index <= count - block) {
+        val packed = u8x16LoadAddress(source + index * width)
+        val at = destination + index * 8
+        if (width == 4) workerUnpack32(packed, at, signed)
+        else if (width == 2) workerUnpack16(packed, at, signed)
+        else workerUnpack8(packed, at, signed)
+        index = index + block
+    }
+    while (index < count) {
+        val at = nativePointerFromAddress(source + index * width)
+        val bits = if (width == 1) ablaUnsafeLoadU8(at)
+            else if (width == 2) ablaUnsafeLoadU16(at) else ablaUnsafeLoadU32(at)
+        val shift = 64 - width * 8
+        val word = if (signed) (bits << shift) >> shift else bits
+        ablaRuntimeStoreI64(destination + index * 8, word)
+        index = index + 1
+    }
+    true
+}

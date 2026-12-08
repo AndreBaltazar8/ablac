@@ -19,6 +19,9 @@ compile fun workerWireJavaScript(): string =
         f64: [8, "Float64", Float64Array],
     };
 
+    const wireLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+    const wirePadding = (offset, width) => -offset & (width - 1);
+
     function wireMinimum(schema) {
         if (typeof schema === "string") {
             if (schema === "bool") return 1;
@@ -54,12 +57,20 @@ compile fun workerWireJavaScript(): string =
             if (typeof type !== "string") {
                 if (type[0] === "array") {
                     const element = type[1];
-                    const typed = typeof element === "string" && wireNumbers[element]?.[2];
-                    if (!Array.isArray(item) && !(typed && item instanceof typed)) {
-                        throw new TypeError(`Expected an array at ${path}`);
-                    }
+                    const numeric = typeof element === "string" && wireNumbers[element];
+                    const typed = numeric && item instanceof numeric[2];
+                    if (!Array.isArray(item) && !typed) throw new TypeError(`Expected an array at ${path}`);
                     if (item.length > arrayLimit) throw new RangeError(`Array is too large at ${path}`);
                     writeNumber("u32", item.length);
+                    if (numeric) {
+                        reserve(wirePadding(offset, numeric[0]));
+                        if (typed && (wireLittleEndian || numeric[0] === 1)) {
+                            const start = reserve(item.byteLength);
+                            new Uint8Array(view.buffer, start, item.byteLength)
+                                .set(new Uint8Array(item.buffer, item.byteOffset, item.byteLength));
+                            return;
+                        }
+                    }
                     for (let index = 0; index < item.length; index++) {
                         write(element, item[index], `${path}[${index}]`);
                     }
@@ -132,8 +143,19 @@ compile fun workerWireJavaScript(): string =
                 if (count > arrayLimit || count > (view.byteLength - offset) / wireMinimum(element)) {
                     throw new TypeError("Invalid Abla worker result array length");
                 }
-                const ArrayType = typeof element === "string" ? wireNumbers[element]?.[2] ?? Array : Array;
-                const values = new ArrayType(count);
+                const numeric = typeof element === "string" && wireNumbers[element];
+                if (numeric) {
+                    const [width, , ArrayType] = numeric;
+                    const padding = wirePadding(offset, width);
+                    const start = consume(padding);
+                    for (let byte = start; byte < offset; byte++) {
+                        if (view.getUint8(byte) !== 0) throw new TypeError("Invalid Abla worker array padding");
+                    }
+                    if (wireLittleEndian || width === 1) {
+                        return new ArrayType(buffer, consume(count * width), count);
+                    }
+                }
+                const values = new (numeric ? numeric[2] : Array)(count);
                 for (let index = 0; index < count; index++) values[index] = read(element);
                 return values;
             }

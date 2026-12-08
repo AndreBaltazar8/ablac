@@ -2,6 +2,7 @@
 // Runtime helpers for the compiler-generated Wasm worker bridge.
 import "abla/compiler"
 import "abla/float"
+import "abla/runtime/worker-wire"
 import "abla/text"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
@@ -101,20 +102,61 @@ fun workerWireReadText(reader: WorkerWireReader): string {
     text
 }
 
-// Decodes a length-prefixed array, stopping if its declared length or an item is invalid.
-fun <T> workerWireReadArray(reader: WorkerWireReader, width: int, var decode: FnMut(WorkerWireReader) -> T): array<T> {
-    val length = workerWireReadWord(reader, 4)
+private fun <T> workerWireReadElements(reader: WorkerWireReader, length: int,
+    var decode: FnMut(WorkerWireReader) -> T): array<T> {
     val values = array<T>()
-    if (!reader.valid.get() || length > workerWireArrayLimit() || width <= 0 || length > (reader.data.size - reader.offset.get()) / width) {
-        reader.valid.set(false)
-        return values
-    }
     var index = 0
     while (reader.valid.get() && index < length) {
         values.append(decode(reader))
         index = index + 1
     }
     values
+}
+
+// Decodes a length-prefixed array, stopping if its declared length or an item is invalid.
+fun <T> workerWireReadArray(reader: WorkerWireReader, width: int,
+    var decode: FnMut(WorkerWireReader) -> T): array<T> {
+    val length = workerWireReadWord(reader, 4)
+    if (!reader.valid.get() || length > workerWireArrayLimit() || width <= 0 ||
+        length > (reader.data.size - reader.offset.get()) / width) {
+        reader.valid.set(false)
+        return array<T>()
+    }
+    workerWireReadElements(reader, length, decode)
+}
+
+private fun workerWireWordWidth(width: int): bool = width == 1 || width == 2 || width == 4 || width == 8
+
+// Supplies a typed zero for a fresh f32 array.
+fun workerWireZeroF32(): f32 = 0.0
+
+// Supplies a typed zero for a fresh f64 array.
+fun workerWireZeroF64(): f64 = 0.0
+
+// Decodes an aligned array of fixed-width numbers into fresh guest storage.
+trusted fun <T> workerWireReadNumericArray(reader: WorkerWireReader, width: int, signed: bool,
+    var allocate: FnMut(int) -> array<T>, var decode: FnMut(WorkerWireReader) -> T): array<T> {
+    val length = workerWireReadWord(reader, 4)
+    if (!reader.valid.get() || length > workerWireArrayLimit() || !workerWireWordWidth(width)) {
+        reader.valid.set(false)
+        return array<T>()
+    }
+    val padding = (0 - reader.offset.get()) & (width - 1)
+    val start = workerWireConsume(reader, padding + length * width)
+    if (start < 0) return array<T>()
+    val address = nativeStringDataAddress(reader.data) + start
+    for (index in 0 until padding) {
+        if (ablaUnsafeLoadU8(nativePointerFromAddress(address + index)) != 0) {
+            reader.valid.set(false)
+            return array<T>()
+        }
+    }
+    if (length == 0) return array<T>()
+    val values = allocate(length)
+    if (runtimeWorkerUnpackArray(values, address + padding, length, width, signed)) return values
+
+    reader.offset.set(start + padding)
+    workerWireReadElements(reader, length, decode)
 }
 
 private trusted fun workerWireReserve(writer: WorkerWireWriter, count: int): int {
@@ -180,6 +222,15 @@ trusted fun workerWireWriteText(writer: WorkerWireWriter, value: string): void {
     }
 }
 
+private fun <T> workerWireWriteElements(writer: WorkerWireWriter, values: array<T>,
+    var encode: FnMut(WorkerWireWriter, T) -> void): void {
+    var index = 0
+    while (writer.valid.get() && index < values.size) {
+        encode(writer, values[index])
+        index = index + 1
+    }
+}
+
 // Appends a length-prefixed array, stopping if its length or encoded data exceeds the limit.
 trusted fun <T> workerWireWriteArray(writer: WorkerWireWriter, values: array<T>,
     var encode: FnMut(WorkerWireWriter, T) -> void): void {
@@ -188,11 +239,27 @@ trusted fun <T> workerWireWriteArray(writer: WorkerWireWriter, values: array<T>,
         return
     }
     workerWireWriteWord(writer, 4, values.size)
-    var index = 0
-    while (writer.valid.get() && index < values.size) {
-        encode(writer, values[index])
-        index = index + 1
+    workerWireWriteElements(writer, values, encode)
+}
+
+// Appends an aligned array of fixed-width numbers to the shared message buffer.
+trusted fun <T> workerWireWriteNumericArray(writer: WorkerWireWriter, values: array<T>, width: int,
+    var encode: FnMut(WorkerWireWriter, T) -> void): void {
+    val length = values.size
+    if (length > workerWireArrayLimit() || !workerWireWordWidth(width)) {
+        writer.valid.set(false)
+        return
     }
+    workerWireWriteWord(writer, 4, length)
+    val offset = writer.length.get()
+    val padding = (0 - offset) & (width - 1)
+    val address = workerWireReserve(writer, padding + length * width)
+    if (address == 0) return
+    for (index in 0 until padding) ablaUnsafeStoreU8(nativePointerFromAddress(address + index), 0)
+    if (runtimeWorkerPackArray(values, address + padding, length, width)) return
+
+    writer.length.set(offset + padding)
+    workerWireWriteElements(writer, values, encode)
 }
 
 // Transfers the result buffer to the JS caller. Zero indicates an invalid

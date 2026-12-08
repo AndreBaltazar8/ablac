@@ -28,6 +28,7 @@ function fixtures() {
             stamp: (BigInt(random()) << 32n) | BigInt(random()),
             height: Math.fround((random() | 0) / 37),
         });
+        const lanes = (Type, length, next) => Type.from({ length: length + 4 }, next).subarray(2, length + 2);
         return {
             enabled: index % 2 === 0,
             title: words[index % words.length],
@@ -35,21 +36,42 @@ function fixtures() {
             locations: Float64Array.from({ length: index % 15 }, () => (random() | 0) / 91),
             history: Array.from({ length: index % 4 }, sample),
             labels: [["α", "\0"], [], words.slice(0, index % words.length)],
+            numbers: {
+                signedBytes: lanes(Int8Array, 19, random),
+                bytes: lanes(Uint8Array, 19, random),
+                signedShorts: lanes(Int16Array, 11, random),
+                shorts: lanes(Uint16Array, 11, random),
+                signedWords: lanes(Int32Array, 7, random),
+                words: lanes(Uint32Array, 7, random),
+                signedLongs: lanes(BigInt64Array, 7, () => BigInt(random()) << 35n),
+                longs: lanes(BigUint64Array, 7, () => (BigInt(random()) << 32n) | BigInt(random())),
+                floats: lanes(Float32Array, 7, () => (random() | 0) / 37),
+            },
         };
     });
     jobs[0].marker = -(1n << 63n);
     jobs[1].marker = (1n << 63n) - 1n;
     jobs[1].history[0].stamp = (1n << 64n) - 1n;
     jobs[2].locations = new Float64Array([-0, NaN, Infinity, -Infinity, Number.MIN_VALUE]);
+    jobs[2].numbers.floats.set([-0, NaN, Infinity, -Infinity, -(2 ** -149)]);
+    jobs[2].numbers.signedWords[4] = -(2 ** 31);
+    jobs[2].numbers.signedShorts[8] = -(2 ** 15);
+    jobs[2].numbers.signedBytes[7] = -128;
     jobs[3].locations = Float64Array.from({ length: 16384 }, (_, index) => index / 8);
     return jobs;
 }
 
 function reference(job) {
+    const n = job.numbers;
     return structuredClone({
         recorded: job,
         marker: job.marker ^ 562681n,
         category: job.enabled ? job.title + " ✓" : "disabled",
+        numericSample: {
+            small: n.signedBytes[7], byte: n.bytes[16], short: n.signedShorts[8],
+            ushort: n.shorts[7], word: n.signedWords[4], uword: n.words[3],
+            stamp: n.longs[2], height: n.floats[4],
+        },
     });
 }
 
@@ -75,8 +97,9 @@ export default async function check(host) {
                 addEventListener(type, listener) {
                     worker.addEventListener(type, event => {
                         if (corruptReply && type === "message" && event.data.type === "result") {
-                            corruptReply = false;
-                            listener({ data: { ...event.data, value: event.data.value.slice(0, 1) } });
+                            const value = corruptReply(event.data.value);
+                            corruptReply = undefined;
+                            listener({ data: { ...event.data, value } });
                         } else listener(event);
                     });
                 },
@@ -94,6 +117,10 @@ export default async function check(host) {
     const jobs = fixtures();
     function checkResult(result, job, index) {
         if (!same(result, reference(job))) throw new Error(`structuredClone differential mismatch at job ${index}`);
+        const { locations, numbers } = result.recorded;
+        if (Object.values(numbers).some(array => array.buffer !== locations.buffer)) {
+            throw new Error("expected numeric result views over one transferred buffer");
+        }
     }
 
     try {
@@ -108,7 +135,20 @@ export default async function check(host) {
         await rejects(() => pool.run({ ...job, history: [{ ...job.history[0], stamp: -1n }] }), "job.history[0].stamp");
         await rejects(() => pool.run({ ...job, title: "\uD800" }), "job.title");
 
+        // The first numeric array follows a bool, a UTF-8 string and an i64.
+        // This fixture requires padding after its length.
+        function corruptPadding(payload) {
+            const view = new DataView(payload);
+            const end = 1 + 4 + view.getUint32(1, true) + 8 + 4;
+            if (end % 8 === 0 || view.getUint8(end) !== 0) throw new Error("expected array padding");
+            view.setUint8(end, 1);
+            return payload;
+        }
+        checkResult(await pool.run({
+            ...job, locations: Array.from(job.locations),
+        }, 0), job, "plain numeric array");
         const malformed = [
+            corruptPadding,
             payload => payload.slice(0, payload.byteLength - 1),
             payload => {
                 const longer = new Uint8Array(payload.byteLength + 1);
@@ -140,8 +180,10 @@ export default async function check(host) {
             checkResult(await pool.run(job, 0), job, "after invalid input");
         }
 
-        corruptReply = true;
+        corruptReply = payload => payload.slice(0, 1);
         await rejects(() => pool.run(job, 0), "Truncated Abla worker result");
+        corruptReply = corruptPadding;
+        await rejects(() => pool.run(job, 0), "Invalid Abla worker array padding");
         checkResult(await pool.run(job, 0), job, "after invalid reply");
     } finally {
         await pool.close();

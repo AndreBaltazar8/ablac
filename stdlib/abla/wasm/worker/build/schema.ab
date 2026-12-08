@@ -115,6 +115,9 @@ compile fun workerWireTypeScript(type: WorkerWireType): string {
     "number"
 }
 
+private compile fun workerWireNumeric(type: WorkerWireType): bool =
+    type.kind == "word" || type.kind == "F32" || type.kind == "F64"
+
 private compile fun workerWireRead(type: WorkerWireType, reader: SyntaxExpression): SyntaxExpression {
     if (type.kind == "record") {
         val fields: array<SyntaxExpression> = []
@@ -125,7 +128,16 @@ private compile fun workerWireRead(type: WorkerWireType, reader: SyntaxExpressio
         val element = type.children[0]
         val decoder = syntaxLambda(["arrayReader"], [compiler.findType("WorkerWireReader")],
             workerWireRead(element, syntaxIdentifier("arrayReader")), false)
-        return syntaxCall("workerWireReadArray", [reader, syntaxInteger(element.width), decoder])
+        val width = syntaxInteger(element.width)
+        if (!workerWireNumeric(element)) return syntaxCall("workerWireReadArray", [reader, width, decoder])
+        val zero = if (element.name == "i64") syntaxInteger(0)
+            else if (element.kind == "word") syntaxCall(element.name, [syntaxInteger(0)])
+            else syntaxCall("workerWireZero${element.kind}", [])
+        val length = "arrayLength"
+        val allocate = syntaxLambda([length], [compiler.findType("i64")],
+            syntaxCall("filledArray", [syntaxIdentifier(length), zero]), false)
+        val signed = syntaxBoolean(element.kind == "word" && element.name.startsWith("i"))
+        return syntaxCall("workerWireReadNumericArray", [reader, width, signed, allocate, decoder])
     }
     if (type.kind != "word") return syntaxCall("workerWireRead${type.kind}", [reader])
     val raw = syntaxCall("workerWireReadWord", [reader, syntaxInteger(type.width)])
@@ -157,6 +169,9 @@ private compile fun workerWireWrite(builder: GeneratedModuleBuilder, type: Worke
             encode = syntaxCall(helper, arguments)
         }
         val encoder = syntaxInferredLambda([writerName, valueName], encode, false)
+        if (workerWireNumeric(element)) {
+            return [syntaxCall("workerWireWriteNumericArray", [writer, value, syntaxInteger(element.width), encoder])]
+        }
         return [syntaxCall("workerWireWriteArray", [writer, value, encoder])]
     }
     if (type.kind != "word") return [syntaxCall("workerWireWrite${type.kind}", [writer, value])]
