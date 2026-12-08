@@ -1,5 +1,6 @@
 // public: none
 // Runtime helpers for the compiler-generated Wasm worker bridge.
+import "abla/compiler"
 import "abla/float"
 import "abla/text"
 import "abla/unsafe/memory"
@@ -31,17 +32,20 @@ trusted fun workerWireWriter(): WorkerWireWriter = WorkerWireWriter(Cell(0), Cel
 
 // Internal ABI. These are exported only from generated worker modules. The JS
 // caller owns each allocation until it releases it with workerWireRelease.
-@__abla_trusted_only("error")
-trusted fun workerWireAllocate(length: int): int {
+private trusted fun workerWireAllocate(length: int): int {
     if (length < 0 || length > workerWireLimit()) return 0
     nativePointerAddress(ablaUnsafeAllocate(if (length == 0) 1 else length))
 }
 
 // Frees an owned wire allocation. A zero address has no effect.
-@__abla_trusted_only("error")
-trusted fun workerWireRelease(address: int): void {
+private trusted fun workerWireRelease(address: int): void {
     if (address != 0) ablaUnsafeFree(nativePointerFromAddress(address))
 }
+
+// Registers the private buffer functions as symbols on a generated Wasm bridge.
+compile fun workerWireExportBuffers(): bool =
+    compilerExportFunction(compilerFindFunction("workerWireAllocate"), "abla_worker_alloc") &&
+    compilerExportFunction(compilerFindFunction("workerWireRelease"), "abla_worker_release")
 
 private fun workerWireConsume(reader: WorkerWireReader, count: int): int {
     if (!reader.valid.get() || reader.offset.get() < 0 || count < 0 || count > reader.data.size - reader.offset.get()) {
@@ -53,15 +57,19 @@ private fun workerWireConsume(reader: WorkerWireReader, count: int): int {
     start
 }
 
-// The generated ABI targets Wasm32, whose unaligned loads are little-endian.
-trusted fun workerWireReadWord(reader: WorkerWireReader, size: int): int {
+// Reads a little-endian word after checking its width and the reader bounds.
+fun workerWireReadWord(reader: WorkerWireReader, size: int): int {
     if (size != 1 && size != 2 && size != 4 && size != 8) {
         reader.valid.set(false)
         return 0
     }
     val offset = workerWireConsume(reader, size)
     if (offset < 0) return 0
-    val pointer = nativePointerFromAddress(nativeStringDataAddress(reader.data) + offset)
+    workerWireLoadWord(reader.data, offset, size)
+}
+
+private trusted fun workerWireLoadWord(data: string, offset: int, size: int): int {
+    val pointer = nativePointerFromAddress(nativeStringDataAddress(data) + offset)
     if (size == 1) return ablaUnsafeLoadU8(pointer)
     if (size == 2) return ablaUnsafeLoadU16(pointer)
     if (size == 4) return ablaUnsafeLoadU32(pointer)
@@ -130,7 +138,10 @@ private trusted fun workerWireReserve(writer: WorkerWireWriter, count: int): int
 }
 
 // Appends a word of one, two, four or eight bytes. Marks invalid sizes and overflow.
-trusted fun workerWireWriteWord(writer: WorkerWireWriter, size: int, value: int): void {
+fun workerWireWriteWord(writer: WorkerWireWriter, size: int, value: int): void =
+    workerWireStoreWord(writer, size, value)
+
+private trusted fun workerWireStoreWord(writer: WorkerWireWriter, size: int, value: int): void {
     if (size != 1 && size != 2 && size != 4 && size != 8) {
         writer.valid.set(false)
         return
