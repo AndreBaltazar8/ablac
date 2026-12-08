@@ -1,0 +1,48 @@
+// public: none
+import "abla/runtime/platform/wasm/atomic.ab"
+import "abla/runtime/platform/wasm/thread-abi.ab"
+import "abla/runtime/scalar"
+
+// The eight-byte platform handle slot in the thread control contains its
+// state (queued, running, done or failed) followed by the assigned pool slot.
+trusted fun __ablaRuntimeWasmThreadJoin(handle: int): bool {
+    val failure = __ablaRuntimeWasmThreadFailureAddress()
+    while (true) {
+        val reason = ablaRuntimeAtomicLoadI32(failure)
+        if (reason != i32(0)) __ablaRuntimeWasmThreadReportFailure(reason)
+        val state = ablaRuntimeAtomicLoadI32(handle)
+        if (state == i32(2) || state == i32(3)) {
+            // A failed job is published after the cohort reason. Check that
+            // reason before letting the caller touch the result or heap.
+            val terminalReason = ablaRuntimeAtomicLoadI32(failure)
+            if (state == i32(3) || terminalReason != i32(0)) {
+                __ablaRuntimeWasmThreadReportFailure(terminalReason)
+            }
+            return true
+        }
+
+        // The job can be released as soon as the join sees DONE. Only wait on
+        // stable pool epochs, including while the job has no assigned slot.
+        val slot = ablaRuntimeAtomicLoadI32(handle + 4)
+        val epoch = if (slot < i32(0)) __ablaRuntimeWasmThreadQueueEpochAddress()
+            else __ablaRuntimeWasmThreadCompletionEpochAddress(slot)
+        val sequence = ablaRuntimeAtomicLoadI32(epoch)
+        if (ablaRuntimeAtomicLoadI32(handle) != state ||
+            ablaRuntimeAtomicLoadI32(handle + 4) != slot) continue
+        val laterReason = ablaRuntimeAtomicLoadI32(failure)
+        if (laterReason != i32(0)) __ablaRuntimeWasmThreadReportFailure(laterReason)
+
+        // Admission keeps a set of pool workers from all blocking while the
+        // work they are joining is still queued. It also checks for failure.
+        val admission = __ablaRuntimeWasmThreadBeginJoinWait(handle)
+        if (admission == i32(0)) continue
+        if (admission == i32(2)) __ablaRuntimeWasmThreadReportFailure(i32(3))
+        if (admission == i32(3)) {
+            __ablaRuntimeWasmThreadReportFailure(ablaRuntimeAtomicLoadI32(failure))
+        }
+        if (admission != i32(1)) ablaRuntimeTrap()
+        ablaRuntimeWasmAtomicWait32(epoch, sequence, -1)
+        __ablaRuntimeWasmThreadEndJoinWait()
+    }
+    false
+}
