@@ -939,6 +939,7 @@ fun BootstrapAnalysisService.graphDropSide(): void {
     this.graphSidePath = ""
     this.graphSideText = ""
     this.graphSideDiagnostics = null
+    this.graphSideDocument = null
 }
 
 /** Types the outside document graphSidePath as its own entry, between the main entry's analyses: its diagnostics, with its
@@ -952,6 +953,7 @@ fun BootstrapAnalysisService.graphTypeOutside(): void {
     if (path == "" || text == this.graphSideText) return
     this.graphSideText = text
     this.graphSideDiagnostics = null
+    this.graphSideDocument = null
     val before = memoryLiveBytes()
     if (before > bootstrapAnalysisSideBudget()) {
         if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
@@ -969,7 +971,10 @@ fun BootstrapAnalysisService.graphTypeOutside(): void {
     val documents = answer.get("documents")
     if (answer.has("entry") && documents.isArray()) {
         for (document in documents.values) {
-            if (document.getString("uri") == uri) this.graphSideDiagnostics = document.get("diagnostics")
+            if (document.getString("uri") == uri) {
+                this.graphSideDiagnostics = document.get("diagnostics")
+                this.graphSideDocument = document
+            }
         }
     }
     if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
@@ -1026,7 +1031,13 @@ fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
         val uri = bootstrapAnalysisGraphUri(path)
         fingerprints.set(uri, if (typedNow) "typed|${document.version}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}"
             else "outside|${document.version}|${outside.fingerprint}")
-        added.append(bootstrapAnalysisGraphDocumentJson(uri, document.version, document.text, jsonArray([]), jsonArray([]),
+        // Typed on its own, it carries what that analysis found of it: the symbols and occurrences a client navigates by.
+        val typedDocument = this.graphSideDocument
+        if (typedNow && typedDocument != null) {
+            fingerprints.set(uri, "typed|${document.version}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}|${typedDocument.get("symbols").size()}")
+            added.append(bootstrapAnalysisGraphDocumentJson(uri, document.version, document.text, typedDocument.get("symbols"),
+                typedDocument.get("occurrences"), diagnostics, typedDocument.get("imports")))
+        } else added.append(bootstrapAnalysisGraphDocumentJson(uri, document.version, document.text, jsonArray([]), jsonArray([]),
             diagnostics))
     }
     // The side entry goes with its document (closed, or now a module of the graph).
@@ -1141,7 +1152,11 @@ fun BootstrapAnalysisService.graphMaterializeDocument(document: Json): Json {
         if (key == "symbols") {
             values.append(jsonRawUnchecked(bootstrapAnalysisGraphSymbolText(value, source)))
         } else if (key == "occurrences" && value.isNull() && index != null) {
-            val set = index.occurrences.get(bootstrapAnalysisGraphPath(document.getString("uri")))
+            val path = bootstrapAnalysisGraphPath(document.getString("uri"))
+            val own = index.occurrences.get(path)
+            // The outside document typed on its own (graphSideIndexFor) has its occurrences in the side index.
+            val side = this.graphSideQueryIndex
+            val set = if (own != null) own else if (side != null && path == this.graphSidePath) side.occurrences.get(path) else null
             values.append(if (set != null) jsonRawUnchecked(bootstrapAnalysisOccurrenceSetText(source, set)) else value)
         } else values.append(value)
     }
@@ -2636,6 +2651,32 @@ fun BootstrapAnalysisService.graphDebugHeap(): Json {
 /** `query/resolve` (analysis-resolve-v1): the symbol an id names, with its documentation, at the current revision. A client
  *  lists completions from the answer's symbols and asks for an item's documentation, signature (`detail`) and module (`uri`)
  *  only when one is selected (completionItem/resolve). */
+/** The index of the analysis that answers about `path`, when the entry's own does not: an open document the entry does not import,
+ *  typed on its own (graphTypeOutside; the one held side entry is this one's, another document's is let go), at the revision asked
+ *  about; null when it is not open, was not typed (over the memory budget) or has no analysis of its own. */
+fun BootstrapAnalysisService.graphSideIndexFor(path: string): BootstrapAnalysisGraphQueryIndex? {
+    var text = ""
+    var open = false
+    for (document in this.overlays) {
+        if (document.active && bootstrapAnalysisGraphPath(document.path) == path) {
+            text = document.text
+            open = true
+        }
+    }
+    if (!open) return null
+    if (this.graphSidePath != path) {
+        this.graphDropSide()
+        this.graphSidePath = path
+    }
+    val before = this.graphSideQueryIndex
+    // Typed for another revision of the program (a module it reads changed since): typed again.
+    if (this.graphSideText == text && (before == null || before.revision != this.revision)) this.graphSideText = ""
+    if (this.graphSideText != text) this.graphTypeOutside()
+    val side = this.graphSideQueryIndex
+    if (side == null || side.revision != this.revision || !side.documents.has(path)) return null
+    side
+}
+
 fun BootstrapAnalysisService.graphResolve(id: int, params: Json): string {
     if (!params.get("id").isString()) return bootstrapAnalysisError(id, "invalid_params", "resolve requires a symbol id")
     val snapshot = this.graphSnapshot()
@@ -2651,11 +2692,16 @@ fun BootstrapAnalysisService.graphResolve(id: int, params: Json): string {
         return bootstrapAnalysisError(id, "analysis_incomplete", "no project entry is available for this query")
     }
     val symbol = index.symbols.get(params.getString("id"))
+    // A symbol of the outside document typed on its own (graphSideIndexFor holds it).
+    val side = this.graphSideQueryIndex
+    val outsideSymbol = if (symbol == null && side != null && this.graphSidePath != "" && side.revision == this.revision)
+        side.symbols.get(params.getString("id")) else null
     bootstrapAnalysisResponse(id, $json {
         "revision": snapshot.get("revision"),
         "complete": snapshot.get("complete"),
         "pending": snapshot.get("pending"),
-        "value": if (symbol != null) index.withDocumentation(symbol) else jsonNull()
+        "value": if (symbol != null) index.withDocumentation(symbol)
+            else if (outsideSymbol != null && side != null) side.withDocumentation(outsideSymbol) else jsonNull()
     })
 }
 
@@ -2672,10 +2718,20 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
         requestedRevision.asString() != snapshot.getString("revision"))) {
         return bootstrapAnalysisError(id, "stale_revision", "analysis revision is stale")
     }
-    val index = this.graphQueryIndex
-    if (index == null || !snapshot.has("entry") || index.revision != this.revision) {
+    val mainIndex = this.graphQueryIndex
+    if (mainIndex == null || !snapshot.has("entry") || mainIndex.revision != this.revision) {
         return bootstrapAnalysisError(id, "analysis_incomplete",
             "no project entry is available for this query")
+    }
+    var index = mainIndex
+    var outside = false
+    if (mainIndex.documents.get(bootstrapAnalysisGraphPath(uri)) == null) {
+        // An open document the entry does not import answers from its own analysis.
+        val side = this.graphSideIndexFor(bootstrapAnalysisGraphPath(uri))
+        if (side != null) {
+            index = side
+            outside = true
+        }
     }
     val document = index.documents.get(bootstrapAnalysisGraphPath(uri))
     if (document == null) return bootstrapAnalysisError(id, "document_not_analyzed",
@@ -2713,7 +2769,12 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
         }
     } else {
         // One location object per occurrence: only this query needs them, so they are made on its first use for a generation.
-        if (this.graphReferencesRevision != this.revision) {
+        if (outside) {
+            if (this.graphSideReferencesRevision != this.revision) {
+                this.graphSideReferences = bootstrapAnalysisGraphBuildReferences(index)
+                this.graphSideReferencesRevision = this.revision
+            }
+        } else if (this.graphReferencesRevision != this.revision) {
             this.graphReferences = bootstrapAnalysisGraphBuildReferences(index)
             if (bootstrapAnalysisBudgetExpired()) {
                 val _incomplete = this.graphBudgetIncomplete()
@@ -2721,7 +2782,7 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
             }
             this.graphReferencesRevision = this.revision
         }
-        val references = this.graphReferences.get(identity)
+        val references = if (outside) this.graphSideReferences.get(identity) else this.graphReferences.get(identity)
         value = if (references != null) jsonArray(references) else jsonArray([])
     }
     bootstrapAnalysisResponse(id, $json {
