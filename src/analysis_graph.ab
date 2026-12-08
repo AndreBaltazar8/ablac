@@ -947,9 +947,15 @@ fun BootstrapAnalysisService.graphDropSide(): void {
 fun BootstrapAnalysisService.graphTypeOutside(): void {
     val path = this.graphSidePath
     var text = ""
+    var held = false
     for (document in this.overlays) {
-        if (document.active && bootstrapAnalysisGraphPath(document.path) == path) text = document.text
+        if (document.active && bootstrapAnalysisGraphPath(document.path) == path) {
+            text = document.text
+            held = true
+        }
     }
+    // A file of the workspace no editor has open is read from disk (graphSideIndexFor: a query asks about it).
+    if (!held && path != "" && Path(path).info().isFile()) text = Path(path).readText()
     if (path == "" || text == this.graphSideText) return
     this.graphSideText = text
     this.graphSideDiagnostics = null
@@ -2651,6 +2657,45 @@ fun BootstrapAnalysisService.graphDebugHeap(): Json {
 /** `query/resolve` (analysis-resolve-v1): the symbol an id names, with its documentation, at the current revision. A client
  *  lists completions from the answer's symbols and asks for an item's documentation, signature (`detail`) and module (`uri`)
  *  only when one is selected (completionItem/resolve). */
+/** Whether `path` is a source file under one of the workspace's roots (not a package's or a build's copy). */
+fun BootstrapAnalysisService.graphWorkspaceFile(path: string): bool {
+    for (root in this.roots) {
+        val directory = bootstrapAnalysisGraphPath(root)
+        if (path.size > directory.size && path.startsWith(directory) && (directory.endsWith("/") || path[directory.size] == 47)) {
+            // (Below the root: the folders that hold a package's or a build's copies are not the workspace's sources.)
+            val below = path.slice(directory.size, path.size)
+            return !below.contains("/.abla/") && !below.contains("/build/") && !below.contains("/node_modules/")
+        }
+    }
+    false
+}
+
+/** `query/document` (analysis-document-v1): the analysis of one document with its symbols, occurrences and diagnostics, whether the
+ *  entry's graph has it or it is typed on its own (a file of the workspace the graph does not reach, open or not). The answer is the
+ *  document as an analyze answer carries it. Null when the document has no analysis (not a workspace source, or over the memory budget). */
+fun BootstrapAnalysisService.graphDocument(id: int, params: Json): string {
+    val uri = params.getString("uri")
+    if (!bootstrapAnalysisGraphUriValid(uri)) return bootstrapAnalysisError(id, "invalid_params", "document requires a local absolute file URI")
+    val snapshot = this.graphSnapshot()
+    if (bootstrapAnalysisBudgetExpired()) return bootstrapAnalysisError(id, "analysis_incomplete", "request time budget exceeded")
+    val requestedRevision = params.get("revision")
+    if (!requestedRevision.isNull() && (!requestedRevision.isString() || requestedRevision.asString() != snapshot.getString("revision"))) {
+        return bootstrapAnalysisError(id, "stale_revision", "analysis revision is stale")
+    }
+    val mainIndex = this.graphQueryIndex
+    if (mainIndex == null || !snapshot.has("entry") || mainIndex.revision != this.revision) {
+        return bootstrapAnalysisError(id, "analysis_incomplete", "no project entry is available for this query")
+    }
+    val path = bootstrapAnalysisGraphPath(uri)
+    val own = mainIndex.documents.get(path)
+    val found = if (own != null) own else {
+        val side = this.graphSideIndexFor(path)
+        if (side == null) null else side.documents.get(path)
+    }
+    if (found == null) return bootstrapAnalysisResponse(id, $json {"revision": snapshot.get("revision"), "document": jsonNull()})
+    bootstrapAnalysisResponse(id, $json {"revision": snapshot.get("revision"), "document": this.graphMaterializeDocument(found)})
+}
+
 /** The index of the analysis that answers about `path`, when the entry's own does not: an open document the entry does not import,
  *  typed on its own (graphTypeOutside; the one held side entry is this one's, another document's is let go), at the revision asked
  *  about; null when it is not open, was not typed (over the memory budget) or has no analysis of its own. */
@@ -2662,6 +2707,11 @@ fun BootstrapAnalysisService.graphSideIndexFor(path: string): BootstrapAnalysisG
             text = document.text
             open = true
         }
+    }
+    // A file of the workspace no editor has open is typed from disk.
+    if (!open && path.endsWith(".ab") && this.graphWorkspaceFile(path) && Path(path).info().isFile()) {
+        text = Path(path).readText()
+        open = true
     }
     if (!open) return null
     if (this.graphSidePath != path) {
