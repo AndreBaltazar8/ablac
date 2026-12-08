@@ -23,4 +23,4 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         exit
     fi
 done
-echo "wasm threads: Chrome smoke skipped (no installed Chrome or Chromium found)"
+echo "wasm threads: Chrome smoke skipped: no Chrome or Chromium found on PATH"
