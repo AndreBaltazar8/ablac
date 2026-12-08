@@ -115,6 +115,12 @@ check("run: a runtime error names itself and retains program stderr",
 const echo = 'import "abla/io"\n\nfun main {\n    val line = readLine()\n    println("got ${line}")\n}\n';
 const input = await run(module, base, new Map([["main.ab", echo]]), { stdin: "ping\n" });
 check("run: standard input", input.ok && input.stdout === "got ping\n", JSON.stringify({ stdout: input.stdout, diagnostics: input.diagnostics.slice(0, 160) }));
+// An `orElse` that retries: the browser module checks and evaluates the program with the compiler's own runtime, which has no
+// unwinding versions of attempt and abandon (the WebAssembly platform has), and must not ask for them.
+const retried = 'import "abla/io"\n\nvar stock: int by TVar(10)\n\nfun take(wanted: int): int = atomic {\n    atomic {\n        stock -= wanted\n        if (stock < 0) retry\n        wanted\n    } orElse { 0 }\n}\n\nfun main {\n    println("${take(4)} ${take(4)} ${take(4)}")\n}\n';
+const retriedRun = await run(module, base, new Map([["main.ab", retried]]));
+check("run: an orElse that retries", retriedRun.ok && retriedRun.stdout === "4 4 0\n",
+    JSON.stringify({ stdout: retriedRun.stdout, diagnostics: retriedRun.diagnostics.slice(0, 200) }));
 // A loop of 800,000 small objects: the module collects them (a Wasm module collects only when asked to, src/browser_main.ab), so it stays far
 // below the 2.4 GB it took when nothing was collected.
 const churn = 'import "abla/io"\n\nclass Node(val value: int, val next: Node?)\n\nfun sumList(node: Node?): int = if (node == null) 0 else node.value + sumList(node.next)\n\nfun churn(round: int): int {\n    var list: Node? = null\n    for (index in 0 until 40) list = Node(index + round, list)\n    sumList(list)\n}\n\nfun main: int {\n    var total = 0\n    for (round in 0 until 20000) total = total + churn(round)\n    println("total $total")\n    0\n}\n';
