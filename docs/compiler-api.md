@@ -120,7 +120,7 @@ complete program before analysis:
 | `functions()`, `findFunction(name)`, `functionsAnnotated(annotation)` | find function handles (`-1` when not found) |
 | `compilerContractFunctionsAnnotated(annotation)` | the functions an `import contract` brought, by annotation (signatures only; `functionsAnnotated` leaves them out) |
 | `compilerClassTypeParameterCount(class)`, `compilerClassTypeParameterName(class, index)` | a generic class's type parameters |
-| `functionName`, `functionIdentity`, `functionModuleIdentity`, `functionOwner`, `parameterCount`, `parameterName`, `parameterType`, `resultType`, `annotationCount`, `annotation`, `isCompileOnly`, `isTrusted`, `isExternal` | read a function's signature and metadata |
+| `functionName`, `functionIdentity`, `functionModuleIdentity`, `declarationSourcePath`, `functionOwner`, `parameterCount`, `parameterName`, `parameterType`, `resultType`, `annotationCount`, `annotation`, `isCompileOnly`, `isTrusted`, `isExternal` | read a function's signature and metadata |
 | `bindings()`, `findBinding(name)`, `bindingName`, `bindingIsMutable`, `bindingIsDelegated`, `bindingExposedType`, `bindingDelegateType`, `bindingGetter`, `bindingSetter`, `bindingCanReplaceDelegate`, `bindingByBegin`, `bindingByEnd` | read top-level bindings ([below](#binding-reflection)) |
 | `transform(handler)` | register a transform (only as a literal top-level action) |
 | `replaceFunctionBody(function, source)`, `addFunctionAnnotation(function, name)` | change the program, from a transform or a `#expression` ([committing changes](compile-time.md#committing-program-changes)) |
@@ -153,6 +153,7 @@ compile extern:"compiler" fun compilerFindFunction(name: string): int
 compile extern:"compiler" fun compilerFunctionName(handle: int): string
 compile extern:"compiler" fun compilerFunctionCanonicalIdentity(handle: int): string
 compile extern:"compiler" fun compilerFunctionModuleIdentity(handle: int): string
+compile extern:"compiler" fun compilerDeclarationSourcePath(handle: int): string
 compile extern:"compiler" fun compilerFunctionParameterCount(handle: int): int
 compile extern:"compiler" fun compilerFunctionParameterType(handle: int, parameter: int): string
 compile extern:"compiler" fun compilerFunctionResultType(handle: int): string
@@ -189,6 +190,10 @@ in the same module carry a canonical prefix. Results contain annotation names,
 including local exports; the query does not promise that the linker
 will expose them publicly. Assembly labels, data objects, linker aliases and
 exports staged by `compiler.exportFunction` are outside this query.
+
+`compiler.declarationSourcePath(handle)` returns the declaring file's absolute
+path, or an empty string for a virtual declaration. The compiler resolves
+this path from its loaded declaration without a filesystem capability.
 
 The static compiler's JIT table in `src/static_libc_symbols.ab` is a checked-in
 reflection snapshot so bootstrap seeds need no new reflection ABI. Regenerate
