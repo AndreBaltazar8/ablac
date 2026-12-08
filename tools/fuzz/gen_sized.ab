@@ -1,0 +1,233 @@
+// sized_arith_check (#648): arithmetic at a sized integer type (u8, u16, u32, i8, i16, i32 and int), where the compile-time
+// evaluator works out each width itself and compiled code has the machine's: `+ - * / % & | ^ ~`, shifts by counts inside,
+// at and past the width and negative (docs/language.md: zero), `>>` arithmetic for a signed type and logical for an unsigned
+// one, `>>>` logical, the smallest signed value divided by -1 (itself, remainder 0), compound assignments (`+= -= *= /= %=`)
+// on a local of the type, a nominal type over it (arithmetic gives the underlying type), conversions from an int (low bits)
+// and from an f64 or f32 (toward zero, saturating at the type's ends, NaN 0) at and next to the ends, and values made by `#`
+// code at the type (a module `val`, an array and a nominal value) used by the program. The generator works out each value.
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+import "./gen_narrow.ab"
+
+val SA_TYPES: array<string> = ["u8", "u16", "u32", "i8", "i16", "i32", "int"]
+val SA_OPS: array<string> = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"]
+
+fun saBits(ty: string): int = if (ty == "int") 64 else ndBits(ty)
+
+fun saSigned(ty: string): bool = ty == "int" || ty.startsWith("i")
+
+fun saWrap(value: int, ty: string): int = if (ty == "int") value else ndWrap(value, ty)
+
+fun saMin(ty: string): int = if (ty == "int") -9223372036854775807 - 1 else if (saSigned(ty)) -(1 << (saBits(ty) - 1)) else 0
+
+fun saMax(ty: string): int = if (ty == "int") 9223372036854775807 else if (saSigned(ty)) (1 << (saBits(ty) - 1)) - 1 else (1 << saBits(ty)) - 1
+
+/** `a op b` at the type `ty` (a and b its values; b is no zero for `/` and `%`, and an int count for a shift). */
+fun saApply(op: string, a: int, b: int, ty: string): int {
+    val bits = saBits(ty)
+    if (op == "+") return saWrap(a + b, ty)
+    if (op == "-") return saWrap(a - b, ty)
+    if (op == "*") return saWrap(a * b, ty)
+    if (op == "/") return saWrap(a / b, ty)
+    if (op == "%") return saWrap(a % b, ty)
+    if (op == "&") return saWrap(a & b, ty)
+    if (op == "|") return saWrap(a | b, ty)
+    if (op == "^") return saWrap(a ^ b, ty)
+    if (b < 0 || b >= bits) return 0
+    if (op == "<<") return saWrap(a << b, ty)
+    if (op == ">>") return saWrap(if (saSigned(ty)) a >> b else a >>> b, ty)
+    // >>>: the type's bits as unsigned, shifted
+    val unsigned = if (bits == 64) a else a & ((1 << bits) - 1)
+    saWrap(unsigned >>> b, ty)
+}
+
+/** `value` written at the type: a conversion from an int (no literal of a signed type's smallest value fits it). */
+fun saTyped(value: int, ty: string): string = if (ty == "int") saLiteralText(value) else "$ty(${saLiteralText(value)})"
+
+fun saLiteralText(value: int): string =
+    if (value == -9223372036854775807 - 1) "(-9223372036854775807 - 1)" else if (value < 0) "($value)" else "$value"
+
+/** A value and the text that gives it at the type. */
+class SaTerm(val text: string, val value: int)
+
+class SaScope(val index: int, val ty: string, val locals: array<string>, val values: array<int>, val counts: array<string>,
+    val countValues: array<int>, val nominal: string)
+
+/** A literal of `ty` that fits it: an end, next to one, or small. */
+fun FuzzGen.saLiteral(ty: string): int {
+    val roll = this.r.below(6)
+    if (roll == 0) return saMax(ty)
+    if (roll == 1) return saMin(ty)
+    if (roll == 2) return saMax(ty) - this.r.below(3)
+    if (roll == 3 && saSigned(ty)) return saMin(ty) + this.r.below(3)
+    if (saSigned(ty)) this.r.range(-40, 40) else this.r.range(0, 80)
+}
+
+/** A float that converts to `ty`: its text and the integer it gives (toward zero, saturating, NaN 0). */
+fun FuzzGen.saFloatTerm(scope: SaScope): SaTerm {
+    val ty = scope.ty
+    val wide = ty == "int" || ty == "i32" || ty == "u32"
+    val f32 = this.r.chance(0.3)
+    val roll = this.r.below(if (ty == "int") 4 else 8)
+    var text = ""
+    var value = 0
+    if (roll == 0) {
+        val k = this.r.range(-300, 300)
+        val fraction = this.r.pick([".25", ".75", ".5", ".0"])
+        text = if (k < 0) "$k$fraction" else "$k$fraction"
+        value = if (k > saMax(ty)) saMax(ty) else if (k < saMin(ty)) saMin(ty) else k
+        // -0.75 truncates to 0, as does any value between -1 and 0
+    } else if (roll == 1) {
+        text = "1e30"
+        value = saMax(ty)
+    } else if (roll == 2) {
+        text = "-1e30"
+        value = saMin(ty)
+    } else if (roll == 3) {
+        return SaTerm("$ty(ndNaN${scope.index}())", 0)
+    } else if (f32 && wide) {
+        // an f32 next to a 32-bit end may round to it: only the f64 there
+        return this.saFloatTerm(scope)
+    } else if (roll == 4) {
+        text = "${saMax(ty)}.5"
+        value = saMax(ty)
+    } else if (roll == 5) {
+        text = "${saMax(ty) + 1}.0"
+        value = saMax(ty)
+    } else if (roll == 6) {
+        text = if (saMin(ty) == 0) "-0.5" else "${saMin(ty)}.5"
+        value = saMin(ty)
+    } else {
+        text = "${saMin(ty) - 1}.0"
+        value = saMin(ty)
+    }
+    val literal = if (text.startsWith("-")) "($text)" else text
+    SaTerm(if (f32) "$ty(f32($literal))" else "$ty($literal)", value)
+}
+
+/** An operand of the type: a local, a literal, an int's low bits, a float's conversion, a nominal value's underlying one. */
+fun FuzzGen.saLeaf(scope: SaScope): SaTerm {
+    val ty = scope.ty
+    val roll = this.r.below(10)
+    if (roll < 3 && scope.locals.size > 0) {
+        val at = this.r.below(scope.locals.size)
+        return SaTerm(scope.locals[at], scope.values[at])
+    }
+    if (roll == 3 && ty != "int") {
+        val raw = this.r.range(-300000, 300000) * (if (this.r.chance(0.3)) 65537 else 1)
+        return SaTerm("$ty(${saLiteralText(raw)})", saWrap(raw, ty))
+    }
+    if (roll == 4) return this.saFloatTerm(scope)
+    if (roll == 5 && scope.nominal != "") {
+        // the nominal type's value, which arithmetic takes as the underlying type
+        val v = this.saLiteral(ty)
+        return SaTerm("${scope.nominal}(${saLiteralText(v)})", v)
+    }
+    val v = this.saLiteral(ty)
+    // a literal beside the type takes it; on its own (a leaf at the top) it is written with the type's name
+    SaTerm(if (ty == "int") saLiteralText(v) else "$ty(${saLiteralText(v)})", v)
+}
+
+fun FuzzGen.saExpr(scope: SaScope, depth: int): SaTerm {
+    if (depth <= 0 || this.r.chance(0.3)) return this.saLeaf(scope)
+    val ty = scope.ty
+    if (this.r.chance(0.1)) {
+        val inner = this.saExpr(scope, depth - 1)
+        return SaTerm("(~${inner.text})", saWrap(~inner.value, ty))
+    }
+    val op = SA_OPS[this.r.below(SA_OPS.size)]
+    val left = this.saExpr(scope, depth - 1)
+    if (op == "<<" || op == ">>" || op == ">>>") {
+        // the count: an int local (inside, at and past the width, negative) or a small literal
+        if (this.r.chance(0.7) && scope.counts.size > 0) {
+            val at = this.r.below(scope.counts.size)
+            return SaTerm("(${left.text} $op ${scope.counts[at]})", saApply(op, left.value, scope.countValues[at], ty))
+        }
+        val count = this.r.below(saBits(ty))
+        return SaTerm("(${left.text} $op $count)", saApply(op, left.value, count, ty))
+    }
+    if ((op == "/" || op == "%") && saSigned(ty) && this.r.chance(0.3)) {
+        // the smallest value by -1: itself, remainder 0
+        val minus = if (ty == "int") "(-1)" else "$ty(-1)"
+        val smallest = if (ty == "int") saLiteralText(saMin(ty)) else "$ty(${saLiteralText(saMin(ty))})"
+        return SaTerm("($smallest $op $minus)", saApply(op, saMin(ty), -1, ty))
+    }
+    var right = this.saExpr(scope, depth - 1)
+    if ((op == "/" || op == "%") && right.value == 0) right = SaTerm(if (ty == "int") "7" else "$ty(7)", 7)
+    SaTerm("(${left.text} $op ${right.text})", saApply(op, left.value, right.value, ty))
+}
+
+fun FuzzGen.sizedArithCheck(index: int): FuzzCheck {
+    val lines: array<string> = ["fun ndNaN$index(): f64 {", "    val zero = 0.0", "    zero / zero", "}"]
+    val body: array<string> = ["    var out = \"\""]
+    val expected: array<string> = []
+    val types = this.r.range(1, 3)
+    for (t in 0 until types) {
+        val ty = SA_TYPES[this.r.below(SA_TYPES.size)]
+        val nominal = if (ty != "int" && this.r.chance(0.5)) "SaN${index}x$t" else ""
+        if (nominal != "") lines.append("type $nominal = $ty")
+        val scope = SaScope(index, ty, [], [], [], [], nominal)
+        // locals of the type and int shift counts
+        for (k in 0 until this.r.range(1, 3)) {
+            val v = this.saLiteral(ty)
+            val name = "a${t}x$k"
+            body.append("    val $name: $ty = ${saTyped(v, ty)}")
+            scope.locals.append(name)
+            scope.values.append(v)
+        }
+        val bits = saBits(ty)
+        for (k in 0 until 2) {
+            val count = this.r.pickInt([0, 1, bits - 1, bits, bits + 1, bits + 7, -1, -3, this.r.below(bits)])
+            val name = "s${t}x$k"
+            body.append("    val $name = ${saLiteralText(count)}")
+            scope.counts.append(name)
+            scope.countValues.append(count)
+        }
+        // expressions
+        for (e in 0 until this.r.range(3, 6)) {
+            val term = this.saExpr(scope, 3)
+            body.append("    out = out + \"\${int(${term.text})},\"")
+            expected.append("${term.value},")
+        }
+        // compound assignments on a local of the type
+        var current = this.saLiteral(ty)
+        body.append("    var v$t: $ty = ${saTyped(current, ty)}")
+        for (c in 0 until this.r.range(2, 5)) {
+            val op = this.r.pick(["+", "-", "*", "/", "%"])
+            var term = this.saLeaf(scope)
+            if ((op == "/" || op == "%") && term.value == 0) term = SaTerm(if (ty == "int") "3" else "$ty(3)", 3)
+            body.append("    v$t $op= ${term.text}")
+            current = saApply(op, current, term.value, ty)
+        }
+        body.append("    out = out + \"\${int(v$t)},\"")
+        expected.append("$current,")
+        // values made by `#` code at the type: a module val, an array and a nominal value
+        val made = this.saExpr(scope, 2)
+        val madeLocals = made.text.contains("a${t}x") || made.text.contains("s${t}x")
+        val made2 = if (madeLocals) this.saLeaf(SaScope(index, ty, [], [], [], [], nominal)) else made
+        lines.append("fun saMake${index}x$t(): $ty = ${made2.text}")
+        lines.append("val saMade${index}x$t: $ty = #saMake${index}x$t()")
+        val e0 = this.saLiteral(ty)
+        val e1 = this.saFloatTerm(SaScope(index, ty, [], [], [], [], nominal))
+        lines.append("fun saArray${index}x$t(): array<$ty> = [${if (ty == "int") saLiteralText(e0) else "$ty(${saLiteralText(e0)})"}, ${e1.text}]")
+        lines.append("val saMadeArray${index}x$t: array<$ty> = #saArray${index}x$t()")
+        val one = if (ty == "int") "1" else "$ty(1)"
+        body.append("    out = out + \"\${int(saMade${index}x$t + $one)},\${int(saMadeArray${index}x$t[0] + saMadeArray${index}x$t[1])},\"")
+        expected.append("${saApply("+", made2.value, 1, ty)},${saApply("+", e0, e1.value, ty)},")
+        if (nominal != "") {
+            val nv = this.saLiteral(ty)
+            lines.append("fun saNominal${index}x$t(): $nominal = $nominal(${saLiteralText(nv)})")
+            lines.append("val saMadeNominal${index}x$t: $nominal = #saNominal${index}x$t()")
+            body.append("    out = out + \"\${int(saMadeNominal${index}x$t * $ty(3))},\"")
+            expected.append("${saApply("*", nv, 3, ty)},")
+        }
+    }
+    body.append("    val expected = \"${textJoin(expected, "")}\"")
+    body.append("    if (expected != out) return \"FUZZ_ORACLE_FAILURE:\" + out")
+    body.append("    out")
+    lines.append("fun c$index(): string {")
+    for (line in body) lines.append(line)
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
