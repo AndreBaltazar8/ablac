@@ -766,7 +766,40 @@ fun bootstrapFixValidate(var session: BootstrapFixSession, revision: string,
     }
     val keep: array<bool> = []
     for (index in 0 until fixes.size) keep.append(false)
-    bootstrapFixBisect(session, revision, owners, fixes, 0, fixes.size, verdict, skipped, texts, baselines, keep)
+    // (Where the refused set's errors are, when the analysis says: the fixes in those declarations are halved, not all of them, once
+    // the others pass together.)
+    val suspect = bootstrapFixSuspects((all.get(2000) ?? jsonNull()).get("result").get("introduced"), owners, fixes, planned, texts)
+    val rest: Map<string, array<BootstrapFixCandidate>> = Map()
+    val suspectOwners: array<string> = []
+    val suspectFixes: array<BootstrapFixCandidate> = []
+    for (index in 0 until fixes.size) {
+        if (suspect[index]) {
+            suspectOwners.append(owners[index])
+            suspectFixes.append(fixes[index])
+        } else {
+            val list: array<BootstrapFixCandidate> = []
+            for (kept in rest.get(owners[index]) ?? []) list.append(kept)
+            list.append(fixes[index])
+            rest.set(owners[index], list)
+        }
+    }
+    var narrowed = false
+    if (suspectFixes.isNotEmpty() && suspectFixes.size < fixes.size &&
+        bootstrapFixVerdict(bootstrapFixRunValidations(session, revision, [rest]), 0, rest, texts, baselines) == "") {
+        narrowed = true
+        val suspectKeep: array<bool> = []
+        for (index in 0 until suspectFixes.size) suspectKeep.append(false)
+        bootstrapFixBisect(session, revision, suspectOwners, suspectFixes, 0, suspectFixes.size, verdict, skipped, texts, baselines,
+            suspectKeep)
+        var next = 0
+        for (index in 0 until fixes.size) {
+            if (suspect[index]) {
+                keep[index] = suspectKeep[next]
+                next = next + 1
+            } else keep[index] = true
+        }
+    }
+    if (!narrowed) bootstrapFixBisect(session, revision, owners, fixes, 0, fixes.size, verdict, skipped, texts, baselines, keep)
     val accepted: Map<string, array<BootstrapFixCandidate>> = Map()
     for (index in 0 until fixes.size) {
         if (!keep[index]) continue
@@ -789,6 +822,61 @@ fun bootstrapFixValidate(var session: BootstrapFixSession, revision: string,
 /** The fixes `from` until `to` of `fixes` (each in the file of the same place in `owners`), which together the program does not take
  *  (`verdict`): those of a half that passes are marked in `keep`, a half that does not is halved again, and a fix that does not pass
  *  alone is left. */
+/** For each of `fixes` (of the files `owners`), whether it is in a top-level declaration (a class's method, in a class) where
+ *  one of `introduced` (refactor/validate's errors of the edited program, `{uri, range}`) is, or in an edit one is in: all `false`
+ *  when none is in a file of the set. */
+fun bootstrapFixSuspects(introduced: Json, owners: array<string>, fixes: array<BootstrapFixCandidate>,
+    planned: Map<string, array<BootstrapFixCandidate>>, texts: Map<string, string>): array<bool> {
+    val suspect: array<bool> = []
+    for (index in 0 until fixes.size) suspect.append(false)
+    if (!introduced.isArray()) return suspect
+    for (error in introduced.values) {
+        val uri = error.getString("uri")
+        if (!uri.startsWith("file://")) continue
+        val path = uri.slice(7, uri.size)
+        val text = texts.get(path) ?? continue
+        // The error's place in the text before the edits: its own edit's when it is in one.
+        val at = error.get("range").getInt("start")
+        var old = at
+        var inEdit = -1
+        for (hole in bootstrapFixApply(text, planned.get(path) ?? []).holes) {
+            if (at >= hole.newEnd) old = at - (hole.newEnd - hole.oldEnd)
+            else if (at >= hole.newBegin) inEdit = hole.oldBegin
+        }
+        if (inEdit >= 0) old = inEdit
+        var begin = -1
+        var end = -1
+        for (declaration in bootstrapParse(text).declarations) {
+            var from = declaration.begin
+            var to = declaration.end
+            if (declaration.expression.begin >= 0 && declaration.expression.begin < from) from = declaration.expression.begin
+            if (declaration.expression.end > to) to = declaration.expression.end
+            if (old >= from && old <= to) {
+                begin = from
+                end = to
+                for (method in declaration.methods) {
+                    var methodFrom = method.begin
+                    var methodTo = method.end
+                    if (method.expression.begin >= 0 && method.expression.begin < methodFrom) methodFrom = method.expression.begin
+                    if (method.expression.end > methodTo) methodTo = method.expression.end
+                    if (old >= methodFrom && old <= methodTo) {
+                        begin = methodFrom
+                        end = methodTo
+                    }
+                }
+            }
+        }
+        if (begin < 0) continue
+        for (index in 0 until fixes.size) {
+            if (owners[index] != path) continue
+            for (edit in 0 until fixes[index].begins.size) {
+                if (fixes[index].begins[edit] <= end && fixes[index].ends[edit] >= begin) suspect[index] = true
+            }
+        }
+    }
+    suspect
+}
+
 fun bootstrapFixBisect(var session: BootstrapFixSession, revision: string, owners: array<string>, fixes: array<BootstrapFixCandidate>,
     from: int, to: int, verdict: string, var skipped: array<string>, texts: Map<string, string>, baselines: Map<string, Json>,
     var keep: array<bool>): void {

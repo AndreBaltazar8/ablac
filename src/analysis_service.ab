@@ -1661,11 +1661,13 @@ fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = f
         reason =
             "prospective graph analysis is incomplete; compile-time evaluation was not performed"
     }
+    var introduced = jsonNull()
     if (valid && bootstrapAnalysisSnapshotIntroducesDiagnostic(
         baseline, prospective, params.getString("diagnostics") == "errors"
     )) {
         valid = false
         reason = "prospective edit introduces compiler diagnostics"
+        introduced = bootstrapAnalysisSnapshotIntroducedDiagnostics(baseline, prospective, params.getString("diagnostics") == "errors")
     }
     if (valid && !bootstrapAnalysisSnapshotPreservesUneditedSymbols(
         baseline, prospective, edits, params.get("unreachedDocuments").isBoolean() && params.get("unreachedDocuments").asBoolean()
@@ -1678,7 +1680,32 @@ fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = f
     if (valid && missingImports) $json {"valid": true}
     else if (valid) $json {"valid": true, "snapshot": candidate.graphMaterialize(
         if (params.get("documents").isArray()) bootstrapAnalysisSnapshotOnly(prospective, params.get("documents")) else prospective)}
+    else if (!introduced.isNull()) $json {"valid": false, "reason": reason, "introduced": introduced}
     else $json {"valid": false, "reason": reason}
+}
+
+/** The diagnostics `prospective` has more of than `baseline` (by document, code and message; each of such a kind, the first 32), as
+ *  `{uri, range, code}`: where a refused edit's errors are, which `ablac fix` reads to find the edit among many. */
+fun bootstrapAnalysisSnapshotIntroducedDiagnostics(baseline: Json, prospective: Json, errorsOnly: bool): Json {
+    val found: array<Json> = []
+    val documents = prospective.get("documents")
+    if (!documents.isArray()) return jsonArray(found)
+    for (document in documents.values) {
+        val uri = document.getString("uri")
+        val diagnostics = document.get("diagnostics")
+        if (!diagnostics.isArray()) continue
+        for (candidate in diagnostics.values) {
+            if (found.size >= 32) return jsonArray(found)
+            if (errorsOnly && candidate.has("severity")) continue
+            val code = candidate.getString("code")
+            val message = candidate.getString("message")
+            if (bootstrapAnalysisSnapshotDiagnosticCount(prospective, uri, code, message) >
+                bootstrapAnalysisSnapshotDiagnosticCount(baseline, uri, code, message)) {
+                found.append($json {"uri": uri, "range": candidate.get("range"), "code": code})
+            }
+        }
+    }
+    jsonArray(found)
 }
 
 /** `snapshot` with only the documents of `uris` (refactor/validate's `"documents"`, as `ablac fix` asks: the files it fixes, not the
