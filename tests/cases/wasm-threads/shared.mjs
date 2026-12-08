@@ -1,3 +1,5 @@
+import { instantiate } from "./atomic-instance.mjs";
+
 function mustReject(module, memory, imports, label) {
     try {
         new WebAssembly.Instance(module, { ...imports, env: { memory } });
@@ -6,6 +8,58 @@ function mustReject(module, memory, imports, label) {
         throw error;
     }
     throw new Error(`module accepted ${label}`);
+}
+
+function checkStack(guest, file) {
+    const { __stack_pointer: stack, __stack_low: low, __stack_high: high, __heap_base: heap } = guest;
+    if (![stack, low, high, heap].every(value => value instanceof WebAssembly.Global)) {
+        throw new Error(`${file}: missing stack or heap export`);
+    }
+    if (stack.value !== high.value || low.value < 0 || low.value >= high.value ||
+        high.value > heap.value || low.value % 16 !== 0 || high.value % 16 !== 0) {
+        throw new Error(`${file}: invalid stack bounds or initial pointer`);
+    }
+    stack.value = high.value - 16;
+    stack.value = high.value;
+    if ("__tls_base" in guest) throw new Error(`${file}: __tls_base must be private`);
+}
+
+function checkTls(guest, file, required) {
+    const { __tls_size: size, __tls_align: alignment, __wasm_init_tls: initialize } = guest;
+    if (!required && size === undefined && alignment === undefined && initialize === undefined) return;
+    if (!(size instanceof WebAssembly.Global) || !(alignment instanceof WebAssembly.Global) ||
+        typeof initialize !== "function" || size.value < 0 || alignment.value < 0 ||
+        required !== (size.value > 0) || (required && alignment.value === 0)) {
+        throw new Error(`${file}: invalid TLS exports`);
+    }
+    if (required) return { size: size.value, alignment: alignment.value, initialize };
+}
+
+async function checkTlsInstances(loadModule, file) {
+    const module = await loadModule(new URL(file, import.meta.url));
+    const memory = new WebAssembly.Memory({ initial: 64, maximum: 16_384, shared: true });
+    const first = instantiate(module, memory);
+    const second = instantiate(module, memory);
+    const bytes = new Uint8Array(memory.buffer);
+
+    function initialize(guest, floor) {
+        checkStack(guest, file);
+        const tls = checkTls(guest, file, true);
+        const base = Math.ceil(floor / tls.alignment) * tls.alignment;
+        tls.initialize(base);
+        const cell = Number(guest.tlsCell());
+        if (cell < base || cell >= base + tls.size || bytes[cell] !== 42) {
+            throw new Error(`${file}: invalid initialized TLS cell`);
+        }
+        return { next: base + tls.size, cell };
+    }
+
+    const a = initialize(first, first.__heap_base.value);
+    bytes[a.cell] = 37;
+    const b = initialize(second, a.next);
+    if (a.cell === b.cell || bytes[a.cell] !== 37 || Number(first.tlsCell()) !== a.cell) {
+        throw new Error(`${file}: TLS regions alias`);
+    }
 }
 
 export default async function check({ loadModule }) {
@@ -36,6 +90,8 @@ export default async function check({ loadModule }) {
         const memory = new WebAssembly.Memory({ initial, maximum, shared: true });
         const instance = new WebAssembly.Instance(module, { ...imports, env: { memory } });
         if (instance.exports.memory !== memory) throw new Error(`${file}: wrong memory export`);
+        checkStack(instance.exports, file);
+        checkTls(instance.exports, file, false);
         if (file.startsWith("shared-eh-")) {
             const counter = new BigInt64Array(memory.buffer, memory.buffer.byteLength - 8, 1);
             const address = BigInt(counter.byteOffset);
@@ -47,5 +103,8 @@ export default async function check({ loadModule }) {
         } else if (instance.exports.calculate(4n) !== 26n) {
             throw new Error(`${file}: wrong result`);
         }
+    }
+    for (const profile of ["fast", "release"]) {
+        await checkTlsInstances(loadModule, `shared-tls-${profile}.wasm`);
     }
 }

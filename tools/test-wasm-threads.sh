@@ -42,6 +42,8 @@ for profile in fast release; do
     grep -Fq 'i64.atomic.rmw.add' "$eh.dis"
     "$compiler" build "$cases/shared.ab" --target wasm32-wasi-threads --no-debug \
         "${flags[@]}" -o "$output_directory/shared-$profile.wasm"
+    "$compiler" build "$cases/shared-tls.ab" --target wasm32-wasi-threads --stdlib-internals \
+        --no-debug "${flags[@]}" -o "$output_directory/shared-tls-$profile.wasm"
     "$compiler" build "$cases/atomics.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$output_directory/atomics-$profile.wasm"
     "$compiler" build "$cases/futex.ab" --target wasm32-wasi-threads --stdlib-internals \
@@ -78,15 +80,8 @@ for invalid in 65537 4295032832; do
     grep -q 'E_WASM_SHARED_MEMORY_MAX' "$custom/invalid.log"
 done
 
-# Until the worker bootstrap exports them, reserve and expose stack slots for
-# this fixture only. Each Wasm instance has its own mutable stack pointer.
-heap_linker="$PWD/$output_directory/heap-linker"
-mkdir -p "$heap_linker"
-wasm_linker=$(command -v wasm-ld)
-printf '#!/usr/bin/env bash\nexec %q "$@" --export=__stack_pointer --export=__stack_low --export=__stack_high --export=__heap_base\n' \
-    "$wasm_linker" > "$heap_linker/wasm-ld"
-chmod +x "$heap_linker/wasm-ld"
-ABLA_LINK_INPROCESS=0 ABLA_WASM_STACK_BYTES=4194304 PATH="$heap_linker:$PATH" \
+# The fixture carves its worker stacks from this linker reservation.
+ABLA_WASM_STACK_BYTES=4194304 \
     "$compiler" build "$cases/heap.ab" --target wasm32-wasi-threads --stdlib-internals \
     --fast --no-debug -o "$output_directory/heap.wasm"
 
