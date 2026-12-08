@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# `ablac fix`: the editor's quick fixes applied to files (tests/cases/fix/existing.ab: an unused import, a conversion that converts
+# nothing, a trailing `return` of a void body, `x = x + y`). With no path it prints its usage and changes nothing; a dry run prints
+# the diff and leaves the file as it was; --write gives existing.expected.ab, and a second run has nothing to do; --check exits 1
+# while there is a fix; --only takes the codes named. Both programs build and exit 42. The checks are tested with planted
+# fixes: ABLA_FIX_CONTROL=parse (a new text that does not parse to the same program) and =type (a conversion replaced by a string),
+# each fix left with its reason and the file unchanged.
+set -euo pipefail
+compiler=${1:-build/ablac.bin}
+project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cases="$project_root/tests/cases/fix"
+work="$project_root/build/fix"
+fail() { echo "fix: $1"; [[ -f ${2:-} ]] && cat "$2"; exit 1; }
+rm -rf "$work"; mkdir -p "$work"
+cd "$work"
+cp "$cases/existing.ab" main.ab
+
+set +e
+"$compiler" fix > none.log 2>&1
+status=$?
+set -e
+[[ $status -eq 2 ]] && grep -q '^usage: ablac fix' none.log || fail "no path: not the usage ($status)" none.log
+cmp -s main.ab "$cases/existing.ab" || fail "no path changed a file"
+
+"$compiler" fix main.ab > dry.log 2>&1 || fail "the dry run failed" dry.log
+cmp -s main.ab "$cases/existing.ab" || fail "the dry run changed the file"
+grep -qxF -- '-    total = total + 1' dry.log && grep -qxF -- '+    total += 1' dry.log && grep -qxF -- '-    return' dry.log ||
+    fail "the dry run's diff" dry.log
+grep -qF 'would apply 5 fix(es) in 1 file(s) (W_COMPOUND_ASSIGNMENT 1, W_REDUNDANT_CONVERSION 1, W_REDUNDANT_RETURN 1, W_UNUSED_IMPORT 2); 0 left' dry.log ||
+    fail "the dry run's count" dry.log
+
+set +e
+"$compiler" fix main.ab --check > check.log 2>&1
+status=$?
+set -e
+[[ $status -eq 1 ]] || fail "--check exited $status with fixes to make" check.log
+
+"$compiler" fix main.ab --write > write.log 2>&1 || fail "--write failed" write.log
+cmp -s main.ab "$cases/existing.expected.ab" || { diff main.ab "$cases/existing.expected.ab" || true; fail "--write did not give existing.expected.ab"; }
+"$compiler" fix main.ab --write > again.log 2>&1 || fail "the second run failed" again.log
+grep -qF 'applied 0 fix(es) in 0 file(s); 0 left' again.log || fail "the second run found more" again.log
+"$compiler" fix main.ab --check > check2.log 2>&1 || fail "--check exited non-zero with nothing to fix" check2.log
+
+cp "$cases/existing.ab" only.ab
+"$compiler" fix only.ab --only W_REDUNDANT_RETURN --write > only.log 2>&1 || fail "--only failed" only.log
+grep -qF 'applied 1 fix(es) in 1 file(s) (W_REDUNDANT_RETURN 1)' only.log && grep -q 'int(n)' only.ab && ! grep -qx '    return' only.ab ||
+    fail "--only W_REDUNDANT_RETURN changed more or less" only.log
+
+for control in parse type; do
+    cp "$cases/existing.ab" "$control.ab"
+    ABLA_FIX_CONTROL=$control "$compiler" fix "$control.ab" --write > "$control.log" 2>&1 || fail "control $control failed" "$control.log"
+    want=$([[ $control == parse ]] && echo 'the edited text does not parse to the same program' || echo 'prospective edit introduces compiler diagnostics')
+    grep -q "^skipped W_REDUNDANT_CONVERSION .*$want" "$control.log" || fail "control $control: the planted fix was not left" "$control.log"
+    grep -q 'int(n)' "$control.ab" || fail "control $control: the planted fix was written" "$control.log"
+done
+
+for program in "$cases/existing.ab" main.ab; do
+    "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
+    set +e
+    ./program
+    status=$?
+    set -e
+    [[ $status -eq 42 ]] || fail "$program exited $status, not 42"
+done
+echo "fix: usage with no path, a dry run's diff, --write, a second run with nothing to do, --check, --only, and both checks refuse a planted fix; the program is the same"

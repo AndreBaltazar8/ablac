@@ -502,6 +502,16 @@ fix-imports [<file.ab> | --project <dir>] --prune [--dry-run]` removes the warne
 last import of a file with a `#compilerGrant`, never one in another project), builds again and puts back any file whose
 build got worse, and refuses a build that stops in the front end.
 
+`ablac fix <file.ab | directory>...` applies the editor's quick fixes to those files and the `.ab` files under those
+directories (not a package's copy, `build/` or a link). By default it prints them as a diff and writes nothing; `--write`
+applies them, `--check` exits 1 while there is one (for CI), `--only W_CODE,...` takes the codes named only, and `--list`
+shows the codes it takes by default: the fixes that keep what the program means (an unused import, a conversion that
+converts nothing, a hand-built JSON value or regex, and the editor's idiom hints such as a `return` that ends a void body or
+`x = x + y`). A fix that is a choice (a did-you-mean, a rename to `_x`) is applied only when `--only` names its code. Each
+fix is kept only when the edited file parses to the same program apart from the edited text and the program, analysed with
+the edits, has no new error and keeps every other file's declarations; any other fix is listed with its reason. With no
+file or directory named it prints its usage and changes nothing.
+
 Unused locals, parameters and declarations are separate opt-in checks:
 `--warn-unused-locals` (`W_UNUSED_LOCAL`), `--warn-unused-parameters`
 (`W_UNUSED_PARAMETER`) and `--warn-unused-declarations`

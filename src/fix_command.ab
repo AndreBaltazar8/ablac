@@ -1,0 +1,513 @@
+// `ablac fix <file.ab | directory>... [--write] [--check] [--only CODE,...] [--list]`: applies the editor's quick fixes to files.
+//
+// The fixes are the editor service's own (`ablac analyze --stdio`, run as a child of this compiler): the diagnostics' fixes and the
+// idiom hints' rewrites, for the files named and the `.ab` files under the directories named (a package's copy, `build/`, `.git`
+// and links are not followed). By default only the fixes that keep what the program means are applied (kind `rewrite`, `remove`
+// or `import`, of the codes `--list` shows); a fix that is a choice (a did-you-mean, `?.`, a rename to `_x`) is applied only
+// when `--only` names its code. Each fix passes two checks, or it is left and listed with its reason:
+//   - the edited file parses, and to the same syntax tree as before outside the edited text (bootstrapFixSameTree);
+//   - the program, analysed with the edits (the service's `refactor/validate`), has no error it did not have, its analysis is
+//     complete, and no symbol outside the edited files changes.
+// The edits of a round are applied together; a fix that exposes another is taken in the next round, up to BOOTSTRAP_FIX_ROUNDS.
+// Without `--write` nothing is written: the changes are printed as a diff (the next rounds see them as unsaved documents);
+// `--check` exits 1 when there is something to fix (for CI). With no file or directory named, it prints its usage and changes
+// nothing.
+
+import "abla/sys/linux"
+import "abla/sys/linux/fs"
+import "abla/sys/linux/io"
+import "abla/sys/linux/process"
+import "abla/json"
+import "abla/array"
+import "abla/text"
+import "parser.ab"
+import "fix_imports.ab"
+
+val BOOTSTRAP_FIX_ROUNDS = 5
+
+/** The codes applied by default: fixes that keep what the program means. */
+val BOOTSTRAP_FIX_DEFAULT_CODES: array<string> = ["W_UNUSED_IMPORT", "E_NAME_NOT_IMPORTED", "W_REDUNDANT_CONVERSION",
+    "W_JSON_CONSTRUCTION", "W_REGEX_CONSTRUCTION", "W_REDUNDANT_RETURN", "W_INDEX_LOOP", "W_ARRAY_MAPPED",
+    "W_COMPOUND_ASSIGNMENT", "W_LOGICAL_ASSIGNMENT", "W_NULLABLE_EARLY_EXIT"]
+
+val BOOTSTRAP_FIX_DESCRIPTIONS: array<string> = ["removes an import nothing uses", "adds the import a name needs",
+    "removes a conversion that converts nothing", "builds hand-made JSON with \$json", "builds a hand-made regex with \$regex",
+    "drops a `return` that ends a void body", "iterates over the values instead of their indexes", "turns an append loop into mapped",
+    "writes `x = x + y` as `x += y`", "writes `b = b && c` as `b &&= c`", "joins a binding and its null check into `?? return`"]
+
+val BOOTSTRAP_FIX_USAGE = "usage: ablac fix <file.ab | directory>... [--write] [--check] [--only CODE,...] [--list]\n" +
+    "  prints the editor's quick fixes for those files as a diff; --write applies them, --check exits 1 when there is one,\n" +
+    "  --only takes these codes only (also a fix that is a choice), --list shows the codes applied by default\n"
+
+/** One fix of one document: its code, where its diagnostic is, and its edits (offsets in the text it was made for). */
+class BootstrapFixCandidate(val code: string, val at: int, val begins: array<int>, val ends: array<int>, val texts: array<string>)
+
+/** A replaced range, in the text before (`oldBegin`, `oldEnd`) and after (`newBegin`, `newEnd`) the edits. */
+class BootstrapFixHole(val oldBegin: int, val oldEnd: int, val newBegin: int, val newEnd: int)
+
+fun bootstrapFixIsCode(codes: array<string>, code: string): bool {
+    for (known in codes) {
+        if (known == code) return true
+    }
+    false
+}
+
+/** The `.ab` files `path` names: itself, or the ones under it (links, a package's copy, `build/`, `.git` and `secrets/` left out). */
+fun bootstrapFixCollect(path: Path, var files: array<string>): void {
+    val info = path.linkInfo()
+    if (info.kind == 1) {
+        if (path.text.endsWith(".ab")) files.append(path.text)
+        return
+    }
+    if (info.kind != 2) return
+    val name = path.name()
+    if (name == ".abla" || name == "build" || name == ".git" || name == "node_modules" || name == "secrets") return
+    val children: array<string> = []
+    for (child in path.entries()) children.append(child.text)
+    for (child in children.sorted()) bootstrapFixCollect(Path(child), files)
+    return
+}
+
+/** Runs the editor service with `requests` (JSON lines) and answers by request id. */
+fun bootstrapFixService(scratch: string, round: string, requests: array<string>): Map<int, Json> {
+    val input = "$scratch/requests-$round.jsonl"
+    val output = "$scratch/answers-$round.jsonl"
+    Path(input).writeText(requests.join("\n") + "\n")
+    linuxCommand("/proc/self/exe").argument("analyze").argument("--stdio").environment("ABLA_ANALYSIS_BUDGET_MS", "600000")
+        .input(input).output(output)
+        .errors("$scratch/errors-$round.log").run()
+    val answers: Map<int, Json> = Map()
+    for (line in Path(output).readText().split("\n")) {
+        if (line.trim() == "") continue
+        // (An answer holds every document the analysis read, the standard library's too: megabytes.)
+        val parsed = jsonParse(line, JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true))
+        if (!parsed.succeeded) continue
+        val answer = parsed.value
+        if (answer.get("id").isNumber()) answers.set(answer.getInt("id"), answer)
+    }
+    answers
+}
+
+/** The first requests of every run: initialize (the opt-in diagnostics that have fixes), the unsaved documents, analyze. */
+fun bootstrapFixPrelude(roots: array<string>, files: array<string>, unsaved: Map<string, string>, only: array<string>): array<string> {
+    val workspace: array<Json> = []
+    for (root in roots) workspace.append(jsonString(root))
+    val documents: array<Json> = []
+    for (file in files) documents.append(jsonString(file))
+    val wantsLocals = bootstrapFixIsCode(only, "W_UNUSED_LOCAL")
+    val wantsParameters = bootstrapFixIsCode(only, "W_UNUSED_PARAMETER")
+    val requests: array<string> = [$jsons {"schema": 1, "id": 1, "method": "initialize", "params": {
+        "workspaceRoots": jsonArray(workspace), "clientName": "ablac-fix", "clientVersion": "1", "analysisMode": "graph-v2",
+        "unusedImports": true, "redundantConversions": true, "jsonConstruction": true, "regexConstruction": true,
+        "unusedLocals": wantsLocals, "unusedParameters": wantsParameters}}]
+    var id = 2
+    for (path in unsaved.keys()) {
+        requests.append($jsons {"schema": 1, "id": id, "method": "document/open", "params": {
+            "uri": "file://$path", "version": 1, "text": unsaved.get(path) ?? ""}})
+        id = id + 1
+    }
+    requests.append($jsons {"schema": 1, "id": 1000, "method": "analyze", "params": {"roots": jsonArray(documents)}})
+    requests
+}
+
+/** The fixes the analysis offers for `path`, of the codes taken (by default, or `only`), in order of place. */
+fun bootstrapFixCandidates(document: Json, only: array<string>): array<BootstrapFixCandidate> {
+    val found: array<BootstrapFixCandidate> = []
+    for (diagnostic in document.get("diagnostics").values) {
+        val code = diagnostic.getString("code")
+        val fixes = diagnostic.get("fixes")
+        if (!fixes.isArray() || fixes.size() == 0) continue
+        val fix = fixes.at(0)
+        val kind = fix.getString("kind")
+        val named = bootstrapFixIsCode(only, code)
+        val taken = if (only.size > 0) named
+            else bootstrapFixIsCode(BOOTSTRAP_FIX_DEFAULT_CODES, code) && (kind == "rewrite" || kind == "remove" || kind == "import")
+        if (!taken) continue
+        val begins: array<int> = []
+        val ends: array<int> = []
+        val texts: array<string> = []
+        // The checks' own test (tools/test-fix.sh): ABLA_FIX_CONTROL=parse makes every new text one that does not parse to the same
+        // program, =type a redundant conversion's a string, which parses but is the wrong type.
+        val control = linuxEnvironment("ABLA_FIX_CONTROL")
+        for (edit in fix.get("edits").values) {
+            begins.append(edit.get("range").getInt("start"))
+            ends.append(edit.get("range").getInt("end"))
+            var newText = edit.getString("newText")
+            if (control.found && control.value == "parse") newText = "$newText + ("
+            if (control.found && control.value == "type" && code == "W_REDUNDANT_CONVERSION") newText = "\"text\""
+            texts.append(newText)
+        }
+        if (begins.size > 0) found.append(BootstrapFixCandidate(code, diagnostic.get("range").getInt("start"), begins, ends, texts))
+    }
+    found
+}
+
+/** Whether `fix` touches a range one of `taken` touches (or is next to it at the same offset). */
+fun bootstrapFixOverlaps(fix: BootstrapFixCandidate, taken: array<BootstrapFixCandidate>): bool {
+    for (other in taken) {
+        for (a in 0 until fix.begins.size) {
+            for (b in 0 until other.begins.size) {
+                if (fix.begins[a] < other.ends[b] && other.begins[b] < fix.ends[a]) return true
+                if (fix.begins[a] == other.begins[b]) return true
+            }
+        }
+    }
+    false
+}
+
+/** `text` with the edits of `fixes` applied, and the holes they leave (bootstrapFixSameTree). */
+class BootstrapFixApplied(val text: string, val holes: array<BootstrapFixHole>)
+
+fun bootstrapFixApply(text: string, fixes: array<BootstrapFixCandidate>): BootstrapFixApplied {
+    val begins: array<int> = []
+    val ends: array<int> = []
+    val texts: array<string> = []
+    for (fix in fixes) {
+        for (index in 0 until fix.begins.size) {
+            begins.append(fix.begins[index])
+            ends.append(fix.ends[index])
+            texts.append(fix.texts[index])
+        }
+    }
+    // In order of place: the text is copied up to each edit, its new text written, and the shift kept for the holes.
+    val order: array<int> = []
+    for (index in 0 until begins.size) order.append(index)
+    val sorted = order.sortedBy { a, b -> begins[a] < begins[b] }
+    var out = ""
+    var at = 0
+    var shift = 0
+    val holes: array<BootstrapFixHole> = []
+    for (index in sorted) {
+        if (begins[index] < at || ends[index] > text.size) continue
+        out = out + text.slice(at, begins[index]) + texts[index]
+        holes.append(BootstrapFixHole(begins[index], ends[index], begins[index] + shift, begins[index] + shift + texts[index].size))
+        shift = shift + texts[index].size - (ends[index] - begins[index])
+        at = ends[index]
+    }
+    BootstrapFixApplied(out + text.slice(at, text.size), holes)
+}
+
+fun bootstrapFixInHole(begin: int, end: int, holes: array<BootstrapFixHole>, after: bool): bool {
+    if (begin < 0 || end < begin) return false
+    for (hole in holes) {
+        val holeBegin = if (after) hole.newBegin else hole.oldBegin
+        val holeEnd = if (after) hole.newEnd else hole.oldEnd
+        if (begin >= holeBegin && end <= holeEnd && (begin < holeEnd || holeBegin == holeEnd)) return true
+    }
+    false
+}
+
+/** Whether `after` is `before` with only the holes changed: the same kinds and texts, the children paired in order once those
+ *  inside a hole (removed, written or replaced there) are left out. Offsets are not compared. */
+fun bootstrapFixSameTree(before: BootstrapExpression, after: BootstrapExpression, holes: array<BootstrapFixHole>): bool {
+    if (before.kind != after.kind || before.text != after.text) return false
+    val left: array<BootstrapExpression> = []
+    for (child in before.children) if (!bootstrapFixInHole(child.begin, child.end, holes, false)) left.append(child)
+    val right: array<BootstrapExpression> = []
+    for (child in after.children) if (!bootstrapFixInHole(child.begin, child.end, holes, true)) right.append(child)
+    if (left.size != right.size) return false
+    for (index in 0 until left.size) {
+        if (!bootstrapFixSameTree(left[index], right[index], holes)) return false
+    }
+    true
+}
+
+fun bootstrapFixSameDeclaration(before: BootstrapDeclaration, after: BootstrapDeclaration, holes: array<BootstrapFixHole>): bool {
+    if (before.kind != after.kind || before.name != after.name || before.resultType != after.resultType ||
+        before.extensionOwner != after.extensionOwner || before.parameters.size != after.parameters.size ||
+        before.methods.size != after.methods.size) return false
+    for (index in 0 until before.parameters.size) {
+        if (before.parameters[index] != after.parameters[index]) return false
+        if (index < before.parameterTypes.size && index < after.parameterTypes.size &&
+            before.parameterTypes[index] != after.parameterTypes[index]) return false
+    }
+    if (!bootstrapFixSameTree(before.expression, after.expression, holes)) return false
+    for (index in 0 until before.methods.size) {
+        if (!bootstrapFixSameDeclaration(before.methods[index], after.methods[index], holes)) return false
+    }
+    true
+}
+
+/** The first check: `edited` (`original` with `holes`) parses, to the same declarations and trees outside the holes. */
+fun bootstrapFixParses(original: string, edited: BootstrapFixApplied): bool {
+    val before = bootstrapParse(original)
+    val after = bootstrapParse(edited.text)
+    if (after.errors > before.errors || before.declarations.size != after.declarations.size) return false
+    for (index in 0 until before.declarations.size) {
+        if (!bootstrapFixSameDeclaration(before.declarations[index], after.declarations[index], edited.holes)) return false
+    }
+    true
+}
+
+/** The 1-based line `offset` is on. */
+fun bootstrapFixLine(text: string, offset: int): int {
+    var line = 1
+    for (index in 0 until (if (offset < text.size) offset else text.size)) if (text[index] == 10) line = line + 1
+    line
+}
+
+/** The changes from `before` to `after`, as unified-diff hunks without context (both are split into lines; a hunk ends where the
+ *  lines meet again within 200 lines of each other). */
+fun bootstrapFixDiff(path: string, before: string, after: string): string {
+    val old = before.split("\n")
+    val new = after.split("\n")
+    var out = "--- a/$path\n+++ b/$path\n"
+    var i = 0
+    var j = 0
+    while (i < old.size || j < new.size) {
+        if (i < old.size && j < new.size && old[i] == new[j]) {
+            i = i + 1
+            j = j + 1
+            continue
+        }
+        // The nearest place the two meet again: k lines further in total.
+        var meetI = old.size
+        var meetJ = new.size
+        var found = false
+        var k = 1
+        while (!found && k <= 400) {
+            var a = 0
+            while (!found && a <= k) {
+                val b = k - a
+                if (i + a < old.size && j + b < new.size && old[i + a] == new[j + b]) {
+                    meetI = i + a
+                    meetJ = j + b
+                    found = true
+                }
+                a = a + 1
+            }
+            k = k + 1
+        }
+        out = out + "@@ -${i + 1},${meetI - i} +${j + 1},${meetJ - j} @@\n"
+        for (line in i until meetI) out = out + "-${old[line]}\n"
+        for (line in j until meetJ) out = out + "+${new[line]}\n"
+        i = meetI
+        j = meetJ
+    }
+    out
+}
+
+fun bootstrapFixCommand(arguments: array<string>): int {
+    val paths: array<string> = []
+    var write = false
+    var check = false
+    var only: array<string> = []
+    var index = 0
+    while (index < arguments.size) {
+        val value = arguments[index]
+        if (value == "--write") write = true
+        else if (value == "--check") check = true
+        else if (value == "--list") {
+            for (code in 0 until BOOTSTRAP_FIX_DEFAULT_CODES.size) {
+                linuxPrintStandardOutput("${BOOTSTRAP_FIX_DEFAULT_CODES[code]}  ${BOOTSTRAP_FIX_DESCRIPTIONS[code]}\n")
+            }
+            return 0
+        } else if (value == "--only" && index + 1 < arguments.size) {
+            only = arguments[index + 1].split(",")
+            index = index + 1
+        } else if (!value.startsWith("-")) paths.append(value)
+        else {
+            linuxPrintStandardError(BOOTSTRAP_FIX_USAGE)
+            return 2
+        }
+        index = index + 1
+    }
+    // Nothing named, nothing changed: never the current directory by surprise.
+    if (paths.isEmpty()) {
+        linuxPrintStandardError(BOOTSTRAP_FIX_USAGE)
+        return 2
+    }
+    val files: array<string> = []
+    val roots: array<string> = []
+    for (path in paths) {
+        val absolute = bootstrapFixImportsAbsolute(path)
+        if (!Path(absolute).exists()) {
+            linuxPrintStandardError("fix: $path does not exist\n")
+            return 2
+        }
+        bootstrapFixCollect(Path(absolute), files)
+        roots.append(if (Path(absolute).linkInfo().kind == 2) absolute else Path(absolute).parent().text)
+    }
+    if (files.isEmpty()) {
+        linuxPrintStandardError("fix: no .ab file under ${paths.join(" ")}\n")
+        return 2
+    }
+    var temporaryDirectory = "/tmp"
+    for (name in ["TMP", "TEMP", "TMPDIR"]) {
+        val temporary = linuxEnvironment(name)
+        if (temporary.found && temporary.value != "") temporaryDirectory = temporary.value
+    }
+    val scratch = bootstrapFixImportsScratch(temporaryDirectory)
+    if (scratch == "") {
+        linuxPrintStandardError("fix: cannot make a private directory under $temporaryDirectory\n")
+        return 2
+    }
+    val known: Map<string, bool> = Map()
+    for (file in files) known.set(file, true)
+    val original: Map<string, string> = Map()
+    val current: Map<string, string> = Map()
+    val counts: Map<string, int> = Map()
+    val skipped: array<string> = []
+    var applied = 0
+    var round = 0
+    while (round < BOOTSTRAP_FIX_ROUNDS) {
+        // (A dry run's earlier rounds are unsaved documents of the service: what --write would have written.)
+        val unsaved: Map<string, string> = Map()
+        if (!write) for (path in current.keys()) unsaved.set(path, current.get(path) ?? "")
+        val prelude = bootstrapFixPrelude(roots, files, unsaved, only)
+        val collect: array<string> = []
+        for (line in prelude) collect.append(line)
+        collect.append($jsons {"schema": 1, "id": 9999, "method": "shutdown", "params": {}})
+        val answers = bootstrapFixService(scratch, "$round-collect", collect)
+        val analysis = answers.get(1000) ?? break
+        val result = analysis.get("result")
+        val revision = result.getString("revision")
+        // The fixes of each file that pass the first check, together.
+        val planned: Map<string, array<BootstrapFixCandidate>> = Map()
+        val texts: Map<string, string> = Map()
+        for (document in result.get("documents").values) {
+            val path = document.getString("uri").slice(7, document.getString("uri").size)
+            if (!known.has(path)) continue
+            val text = document.getString("text")
+            val taken: array<BootstrapFixCandidate> = []
+            for (fix in bootstrapFixCandidates(document, only)) {
+                if (bootstrapFixOverlaps(fix, taken)) continue
+                if (!bootstrapFixParses(text, bootstrapFixApply(text, [fix]))) {
+                    skipped.append("skipped ${fix.code} $path:${bootstrapFixLine(text, fix.at)}: the edited text does not parse to the same program")
+                    continue
+                }
+                val trial: array<BootstrapFixCandidate> = []
+                for (fixed in taken) trial.append(fixed)
+                trial.append(fix)
+                if (!bootstrapFixParses(text, bootstrapFixApply(text, trial))) continue
+                taken.append(fix)
+            }
+            if (taken.isNotEmpty()) {
+                planned.set(path, taken)
+                texts.set(path, text)
+            }
+        }
+        if (planned.keys().isEmpty()) break
+        // The second check: the program with the edits, as the service analyses it; all of a round at once, then each file
+        // of a refused round alone, then each fix of a refused file alone.
+        val accepted = bootstrapFixValidate(scratch, "$round", prelude, revision, planned, skipped, texts)
+        if (accepted.keys().isEmpty()) break
+        for (path in accepted.keys()) {
+            val fixes = accepted.get(path) ?? []
+            val before = texts.get(path) ?? ""
+            if (!original.has(path)) original.set(path, before)
+            val edited = bootstrapFixApply(before, fixes).text
+            current.set(path, edited)
+            if (write && !Path(path).writeTextAtomic(edited)) {
+                linuxPrintStandardError("fix: cannot write $path\n")
+                Path(scratch).removeTree()
+                return 2
+            }
+            for (fix in fixes) counts.set(fix.code, (counts.get(fix.code) ?? 0) + 1)
+            applied = applied + fixes.size
+        }
+        round = round + 1
+    }
+    Path(scratch).removeTree()
+    if (!write) {
+        // (Paths as given relative to the current directory when they are under it.)
+        val here = bootstrapFixImportsAbsolute(".")
+        for (path in current.keys().sorted()) {
+            val shown = if (path.startsWith("$here/")) path.slice(here.size + 1, path.size) else path
+            linuxPrintStandardOutput(bootstrapFixDiff(shown, original.get(path) ?? "", current.get(path) ?? ""))
+        }
+    }
+    // (A fix left in one round is offered again in the next: it is listed once.)
+    val listed: Map<string, bool> = Map()
+    for (line in skipped) {
+        if (listed.has(line)) continue
+        listed.set(line, true)
+        linuxPrintStandardOutput("$line\n")
+    }
+    val byCode: array<string> = []
+    for (code in counts.keys().sorted()) byCode.append("$code ${counts.get(code) ?? 0}")
+    linuxPrintStandardOutput("fix: ${if (write) "applied" else "would apply"} $applied fix(es) in ${current.keys().size} file(s)" +
+        "${if (byCode.isEmpty()) "" else " (${byCode.join(", ")})"}; ${listed.keys().size} left\n")
+    if (check && applied > 0) 1 else 0
+}
+
+/** The edits of `fixes` (several files) as the service's refactor/validate takes them. */
+fun bootstrapFixEdits(fixes: Map<string, array<BootstrapFixCandidate>>): Json {
+    val edits: array<Json> = []
+    for (path in fixes.keys()) {
+        for (fix in fixes.get(path) ?? []) {
+            for (index in 0 until fix.begins.size) {
+                edits.append($json {"uri": "file://$path", "start": fix.begins[index], "end": fix.ends[index], "newText": fix.texts[index]})
+            }
+        }
+    }
+    jsonArray(edits)
+}
+
+/** The fixes of `planned` the program takes: all of them when the service finds no new error with them all, else the files that pass
+ *  alone, else, in a file that does not, its fixes that pass alone. Each fix left is listed in `skipped`. */
+fun bootstrapFixValidate(scratch: string, round: string, prelude: array<string>, revision: string,
+    planned: Map<string, array<BootstrapFixCandidate>>, var skipped: array<string>, texts: Map<string, string>): Map<string, array<BootstrapFixCandidate>> {
+    val sets: array<Map<string, array<BootstrapFixCandidate>>> = [planned]
+    val paths = planned.keys()
+    for (path in paths) {
+        val alone: Map<string, array<BootstrapFixCandidate>> = Map()
+        alone.set(path, planned.get(path) ?? [])
+        sets.append(alone)
+    }
+    val answers = bootstrapFixRunValidations(scratch, "$round-files", prelude, revision, sets)
+    if (bootstrapFixValid(answers, 0)) return planned
+    val accepted: Map<string, array<BootstrapFixCandidate>> = Map()
+    val single: array<Map<string, array<BootstrapFixCandidate>>> = []
+    val owners: array<string> = []
+    val singleFixes: array<BootstrapFixCandidate> = []
+    for (index in 0 until paths.size) {
+        if (bootstrapFixValid(answers, index + 1)) accepted.set(paths[index], planned.get(paths[index]) ?? [])
+        else {
+            for (fix in planned.get(paths[index]) ?? []) {
+                val alone: Map<string, array<BootstrapFixCandidate>> = Map()
+                alone.set(paths[index], [fix])
+                single.append(alone)
+                owners.append(paths[index])
+                singleFixes.append(fix)
+            }
+        }
+    }
+    if (single.isEmpty()) return accepted
+    val each = bootstrapFixRunValidations(scratch, "$round-fixes", prelude, revision, single)
+    for (index in 0 until single.size) {
+        val fix = singleFixes[index]
+        if (bootstrapFixValid(each, index)) {
+            val list: array<BootstrapFixCandidate> = []
+            for (kept in accepted.get(owners[index]) ?? []) list.append(kept)
+            list.append(fix)
+            accepted.set(owners[index], list)
+        } else {
+            val reason = (each.get(2000 + index) ?? jsonNull()).get("result").getString("reason")
+            skipped.append("skipped ${fix.code} ${owners[index]}:${bootstrapFixLine(texts.get(owners[index]) ?? "", fix.at)}: $reason")
+        }
+    }
+    // (Fixes that pass alone may still not pass together: the next round finds again those this one could not take.)
+    val together = bootstrapFixRunValidations(scratch, "$round-together", prelude, revision, [accepted])
+    if (bootstrapFixValid(together, 0)) return accepted
+    val none: Map<string, array<BootstrapFixCandidate>> = Map()
+    none
+}
+
+fun bootstrapFixRunValidations(scratch: string, round: string, prelude: array<string>, revision: string,
+    sets: array<Map<string, array<BootstrapFixCandidate>>>): Map<int, Json> {
+    val requests: array<string> = []
+    for (line in prelude) requests.append(line)
+    for (index in 0 until sets.size) {
+        requests.append($jsons {"schema": 1, "id": 2000 + index, "method": "refactor/validate", "params": {
+            "baseRevision": revision, "edits": bootstrapFixEdits(sets[index]), "diagnostics": "errors",
+            "unreachedDocuments": true}})
+    }
+    requests.append($jsons {"schema": 1, "id": 9999, "method": "shutdown", "params": {}})
+    bootstrapFixService(scratch, round, requests)
+}
+
+fun bootstrapFixValid(answers: Map<int, Json>, index: int): bool {
+    val answer = answers.get(2000 + index) ?? return false
+    answer.get("result").get("valid").isBoolean() && answer.get("result").get("valid").asBoolean()
+}

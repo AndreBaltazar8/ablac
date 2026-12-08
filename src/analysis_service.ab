@@ -1403,7 +1403,9 @@ fun bootstrapAnalysisSnapshotDiagnosticCount(
 
 fun bootstrapAnalysisSnapshotIntroducesDiagnostic(
     baseline: Json,
-    prospective: Json
+    prospective: Json,
+    // (`refactor/validate` with `"diagnostics": "errors"`, as `ablac fix` asks: a warning or hint the edit brings to light is no refusal.)
+    errorsOnly: bool = false
 ): bool {
     var introduced = false
     val documents = prospective.get("documents")
@@ -1416,6 +1418,10 @@ fun bootstrapAnalysisSnapshotIntroducesDiagnostic(
         while (!introduced && diagnostics.isArray() &&
             diagnostic < diagnostics.size()) {
             val candidate = diagnostics.at(diagnostic)
+            if (errorsOnly && candidate.has("severity")) {
+                diagnostic = diagnostic + 1
+                continue
+            }
             val code = candidate.getString("code")
             val message = candidate.getString("message")
             val candidateCount = bootstrapAnalysisSnapshotDiagnosticCount(
@@ -1445,7 +1451,10 @@ fun bootstrapAnalysisEditsUri(edits: Json, uri: string): bool {
 fun bootstrapAnalysisSnapshotPreservesUneditedSymbols(
     baseline: Json,
     prospective: Json,
-    edits: Json
+    edits: Json,
+    // (`refactor/validate` with `"unreachedDocuments": true`, as `ablac fix` asks: a document the edited program no longer reaches,
+    // a module only an unused import named, is no change to it.)
+    unreachedAllowed: bool = false
 ): bool {
     var preserved = true
     val baselineDocuments = baseline.get("documents")
@@ -1458,16 +1467,18 @@ fun bootstrapAnalysisSnapshotPreservesUneditedSymbols(
         if (!bootstrapAnalysisEditsUri(edits, uri)) {
             var afterIndex = 0
             var matched = false
+            var found = false
             while (!matched && prospectiveDocuments.isArray() &&
                 afterIndex < prospectiveDocuments.size()) {
                 val after = prospectiveDocuments.at(afterIndex)
                 if (after.getString("uri") == uri) {
+                    found = true
                     matched = jsonStringify(before.get("symbols")) ==
                         jsonStringify(after.get("symbols"))
                 }
                 afterIndex = afterIndex + 1
             }
-            if (!matched) preserved = false
+            if (!matched && (found || !unreachedAllowed)) preserved = false
         }
         document = document + 1
     }
@@ -1619,13 +1630,13 @@ fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = f
             "prospective graph analysis is incomplete; compile-time evaluation was not performed"
     }
     if (valid && bootstrapAnalysisSnapshotIntroducesDiagnostic(
-        baseline, prospective
+        baseline, prospective, params.getString("diagnostics") == "errors"
     )) {
         valid = false
         reason = "prospective edit introduces compiler diagnostics"
     }
     if (valid && !bootstrapAnalysisSnapshotPreservesUneditedSymbols(
-        baseline, prospective, edits
+        baseline, prospective, edits, params.get("unreachedDocuments").isBoolean() && params.get("unreachedDocuments").asBoolean()
     )) {
         valid = false
         reason = "prospective edit changes symbols outside edited documents"
