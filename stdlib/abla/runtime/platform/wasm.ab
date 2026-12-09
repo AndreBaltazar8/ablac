@@ -743,14 +743,22 @@ trusted fun __ablaRuntimeWasmMallocFree(address: int): void {
 
 // --- tracked heap + precise collector ----------------------------------------
 // A port of the hosted runtime's collector (platform/host.ab) onto the block
-// allocator above. Tracked allocations form an intrusive list behind a 32-byte
-// header [previous, next, size, layout-or-region]; the collector marks from
-// compiler-published root frames using each allocation's layout, then frees
-// everything unmarked. Collection only happens at explicit or
-// pressure-triggered safe points inside functions the compiler rooted.
-var __ablaRuntimeWasmAllocationHead: int = 0
-/// Holds the last header in the tracked-allocation list.
-var __ablaRuntimeWasmAllocationTail: int = 0
+// allocator above. A tracked allocation has a 32-byte header [table index, 0,
+// size, layout-or-region]; the collector marks from compiler-published root
+// frames using each allocation's layout, then frees everything unmarked.
+// Collection only happens at explicit or pressure-triggered safe points inside
+// functions the compiler rooted.
+//
+// The allocation table holds the tracked headers in allocation order (wasm32
+// addresses, 4 bytes each), and each header its index there. A free empties its
+// entry, and trailing empty entries go at once, so the last entry is always the
+// latest allocation still held (checkpoints, resets). A collection reads the
+// table in order, finds the header of a pointer to a payload's start through the
+// index the header holds, and compacts the table, as the host's registry does.
+var __ablaRuntimeWasmObjects: int = 0
+/// The table's entries in use (empty ones among them), and its room.
+var __ablaRuntimeWasmObjectSlots: int = 0
+var __ablaRuntimeWasmObjectCapacity: int = 0
 /// Counts currently tracked guest allocations.
 var __ablaRuntimeWasmAllocationCount: int = 0
 /// Counts current tracked guest payload bytes.
@@ -775,12 +783,17 @@ var __ablaRuntimeWasmCollectionEnabled: bool = false
 var __ablaRuntimeWasmCollectionThreshold: int = 33554432
 // Least growth of the tracked heap past what a collection kept before the next.
 var __ablaRuntimeWasmCollectionGrowth: int = 67108864
-/// Holds the base of the temporary collection hash table keyed by payload address.
-var __ablaRuntimeWasmCollectionIndex: int = 0
 /// Holds the number of allocation ranges indexed for the current collection.
 var __ablaRuntimeWasmCollectionCount: int = 0
-/// Holds the current capacity of the collection hash table.
-var __ablaRuntimeWasmCollectionIndexCapacity: int = 0
+// For a pointer that is not to a payload's start (an unaligned string view, a pointer inside a payload), a bitmap of the
+// tracked headers' addresses, one bit per 16 bytes from StartsBase: the nearest header at or below the pointer is the only
+// allocation that can hold it. Made at the first such pointer a collection meets (most meet none), in a block that stays
+// between collections (a quarter more than asked when it grows).
+var __ablaRuntimeWasmStarts: int = 0
+var __ablaRuntimeWasmStartsBytes: int = 0
+var __ablaRuntimeWasmStartsBase: int = 0
+var __ablaRuntimeWasmStartsWords: int = 0
+var __ablaRuntimeWasmStartsBuilt: bool = false
 /// Holds the lower byte bound of allocations considered during marking.
 var __ablaRuntimeWasmCollectionMinimum: int = 0
 /// Holds the upper byte bound of allocations considered during marking.
@@ -789,8 +802,6 @@ var __ablaRuntimeWasmCollectionMaximum: int = 0
 var __ablaRuntimeWasmCollectionWorklist: int = 0
 /// Counts allocation headers awaiting tracing on the mark worklist.
 var __ablaRuntimeWasmCollectionWorklistCount: int = 0
-/// Holds the address of the temporary sorted allocation-range table.
-var __ablaRuntimeWasmCollectionRanges: int = 0
 /// Holds the temporary buffer used by the guest collector.
 var __ablaRuntimeWasmCollectionScratch: int = 0
 /// Holds the size of the guest collector's temporary buffer in bytes.
@@ -809,14 +820,41 @@ val __ablaRuntimeWasmRegionPageBytes: int = 1048576
 // (a burst's pages would otherwise stay pinned, as linear memory never shrinks).
 val __ablaRuntimeWasmRegionCachedPages: int = 4
 
-/// Removes a header from the tracked-allocation list and updates its accounting.
-trusted fun __ablaRuntimeWasmUnlink(header: int): void {
-    val previous = ablaRuntimeLoadI64(header)
-    val next = ablaRuntimeLoadI64(header + 8)
-    if (previous == 0) __ablaRuntimeWasmAllocationHead = next
-    else ablaRuntimeStoreI64(previous + 8, next)
-    if (next == 0) __ablaRuntimeWasmAllocationTail = previous
-    else ablaRuntimeStoreI64(next, previous)
+/// Takes a tracked header out of the allocation table: its entry is emptied, and trailing empty entries go.
+trusted fun __ablaRuntimeWasmObjectsRemove(header: int): void {
+    __ablaRuntimeWasmScratchPut(__ablaRuntimeWasmObjects, ablaRuntimeLoadI64(header), 0)
+    var slots = __ablaRuntimeWasmObjectSlots
+    while (slots > 0 && __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slots - 1) == 0) slots = slots - 1
+    __ablaRuntimeWasmObjectSlots = slots
+}
+
+/// The latest tracked allocation still held (its header), or 0.
+@inline
+trusted fun __ablaRuntimeWasmObjectsLast(): int =
+    if (__ablaRuntimeWasmObjectSlots == 0) 0
+    else __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, __ablaRuntimeWasmObjectSlots - 1)
+
+/// Doubles the allocation table's room (4,096 entries at first).
+@noinline
+trusted fun __ablaRuntimeWasmObjectsGrow(): void {
+    val slots = __ablaRuntimeWasmObjectSlots
+    val capacity = if (__ablaRuntimeWasmObjectCapacity == 0) 4096 else __ablaRuntimeWasmObjectCapacity * 2
+    val entries = __ablaRuntimeWasmMalloc(capacity * 4)
+    var index = 0
+    while (index < slots) {
+        __ablaRuntimeWasmScratchPut(entries, index, __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, index))
+        index = index + 1
+    }
+    if (__ablaRuntimeWasmObjects != 0) __ablaRuntimeWasmMallocFree(__ablaRuntimeWasmObjects)
+    __ablaRuntimeWasmObjects = entries
+    __ablaRuntimeWasmObjectCapacity = capacity
+}
+
+/// Stores header `header` at index `slot` of the allocation table, and the index in the header.
+@inline
+trusted fun __ablaRuntimeWasmObjectsPlace(header: int, slot: int): void {
+    ablaRuntimeStoreI64(header, slot)
+    __ablaRuntimeWasmScratchPut(__ablaRuntimeWasmObjects, slot, header)
 }
 
 // Collector scratch entries are wasm32 addresses, 4 bytes each.
@@ -830,100 +868,110 @@ trusted fun __ablaRuntimeWasmScratchPut(base: int, index: int, value: int): void
     ablaRuntimeStoreI32(base + index * 4, value)
 }
 
-/// Returns the hashed slot for a tracked payload in the collection index.
-@inline
-trusted fun __ablaRuntimeWasmCollectionIndexSlot(payload: int): int =
-    ((payload >> 4) * -7046029254386353131) &
-        (__ablaRuntimeWasmCollectionIndexCapacity - 1)
-
-/// Indexes the given allocation header by its payload address.
-@inline
-trusted fun __ablaRuntimeWasmCollectionIndexInsert(header: int): void {
-    val mask = __ablaRuntimeWasmCollectionIndexCapacity - 1
-    var slot = __ablaRuntimeWasmCollectionIndexSlot(header + 32)
-    while (__ablaRuntimeWasmScratchAt(__ablaRuntimeWasmCollectionIndex,
-        slot) != 0) slot = (slot + 1) & mask
-    __ablaRuntimeWasmScratchPut(__ablaRuntimeWasmCollectionIndex, slot, header)
+/// Makes the start bitmap of the collection's allocations (__ablaRuntimeWasmStarts).
+@noinline
+trusted fun __ablaRuntimeWasmStartsBuild(): void {
+    val started = __ablaRuntimeWasmGcClock()
+    val base = (__ablaRuntimeWasmCollectionMinimum - 32) & -16
+    val words = ((__ablaRuntimeWasmCollectionMaximum - base) >> 10) + 1
+    if (words * 8 > __ablaRuntimeWasmStartsBytes) {
+        if (__ablaRuntimeWasmStarts != 0) __ablaRuntimeWasmMallocFree(__ablaRuntimeWasmStarts)
+        // Freed, the old block is on a free list: a reclaim in the allocation below must not take it for its bitmap.
+        __ablaRuntimeWasmStarts = 0
+        __ablaRuntimeWasmStartsBytes = words * 8 + words * 2
+        __ablaRuntimeWasmStarts = __ablaRuntimeWasmMalloc(__ablaRuntimeWasmStartsBytes)
+    }
+    val bitmap = __ablaRuntimeWasmStarts
+    var word = 0
+    while (word < words) {
+        ablaRuntimeStoreI64(bitmap + word * 8, 0)
+        word = word + 1
+    }
+    var slot = 0
+    while (slot < __ablaRuntimeWasmCollectionCount) {
+        val header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slot)
+        if (header != 0) {
+            val bit = (header - base) >> 4
+            val at = bitmap + (bit >> 6) * 8
+            ablaRuntimeStoreI64(at, ablaRuntimeLoadI64(at) | (1 << (bit & 63)))
+        }
+        slot = slot + 1
+    }
+    __ablaRuntimeWasmStartsBase = base
+    __ablaRuntimeWasmStartsWords = words
+    __ablaRuntimeWasmStartsBuilt = true
+    __ablaRuntimeWasmGcSortNs = __ablaRuntimeWasmGcClock() - started
 }
 
-// Tracked headers are 16-byte aligned 32-bit addresses. Stable radix passes
-// order the remaining 28 bits for interior-pointer lookup. Until marking
-// starts, the empty worklist doubles as the scatter buffer.
-/// Sorts the range index by header address, borrowing the unfilled hash table for its histogram.
-trusted fun __ablaRuntimeWasmCollectionRangesSort(count: int): void {
-    if (count < 2) return
-    val histogram = __ablaRuntimeWasmCollectionIndex
-    var width = 4
-    while (width < 10 && (1 << width) < __ablaRuntimeWasmCollectionIndexCapacity) {
-        width = width + 1
+/// The index of the highest set bit of a nonzero word.
+trusted fun __ablaRuntimeWasmHighestBit(bits: int): int {
+    var word = bits
+    var index = 0
+    if ((word >>> 32) != 0) {
+        index = index + 32
+        word = word >>> 32
     }
-    var source = __ablaRuntimeWasmCollectionRanges
-    var target = __ablaRuntimeWasmCollectionWorklist
-    var shift = 4
-    while (shift < 32) {
-        val bits = if (shift + width > 32) 32 - shift else width
-        val buckets = 1 << bits
-        val mask = buckets - 1
-        var bucket = 0
-        while (bucket < buckets) {
-            __ablaRuntimeWasmScratchPut(histogram, bucket, 0)
-            bucket = bucket + 1
-        }
-        var index = 0
-        while (index < count) {
-            val header = __ablaRuntimeWasmScratchAt(source, index)
-            val digit = (header >> shift) & mask
-            val frequency = __ablaRuntimeWasmScratchAt(histogram, digit)
-            __ablaRuntimeWasmScratchPut(histogram, digit, frequency + 1)
-            index = index + 1
-        }
-        var offset = 0
-        bucket = 0
-        while (bucket < buckets) {
-            val frequency = __ablaRuntimeWasmScratchAt(histogram, bucket)
-            __ablaRuntimeWasmScratchPut(histogram, bucket, offset)
-            offset = offset + frequency
-            bucket = bucket + 1
-        }
-        index = 0
-        while (index < count) {
-            val header = __ablaRuntimeWasmScratchAt(source, index)
-            val digit = (header >> shift) & mask
-            val cursor = __ablaRuntimeWasmScratchAt(histogram, digit)
-            __ablaRuntimeWasmScratchPut(target, cursor, header)
-            __ablaRuntimeWasmScratchPut(histogram, digit, cursor + 1)
-            index = index + 1
-        }
-        val sorted = target
-        target = source
-        source = sorted
-        shift = shift + width
+    if ((word >>> 16) != 0) {
+        index = index + 16
+        word = word >>> 16
     }
-    __ablaRuntimeWasmCollectionRanges = source
-    __ablaRuntimeWasmCollectionWorklist = target
+    if ((word >>> 8) != 0) {
+        index = index + 8
+        word = word >>> 8
+    }
+    if ((word >>> 4) != 0) {
+        index = index + 4
+        word = word >>> 4
+    }
+    if ((word >>> 2) != 0) {
+        index = index + 2
+        word = word >>> 2
+    }
+    if ((word >>> 1) != 0) index = index + 1
+    index
 }
 
-/// Returns the header of an allocation containing the address or zero when none matches.
+// The last collection's phases, for memoryHeapStat 128 to 139 (the host runtime has the same numbers): 128 its setup, 129 the
+// enumeration of the allocations, 130 their index by address (here the start bitmap), 131 a hash of them, 132 the roots, 133 the trace, 134 the sweep and
+// 135 its whole pause, in nanoseconds; 136 the allocation table's entries it read, 137 the bytes it freed and 138 the bytes it
+// kept; 139 the longest pause of any collection so far (ns). 129 and 131 are 0: the table needs neither.
+var __ablaRuntimeWasmGcPhases: int = 0
+/// Nanoseconds the collection under way has spent on the start bitmap for interior pointers.
+var __ablaRuntimeWasmGcSortNs: int = 0
+
+/// The clock the phases are timed with, in nanoseconds: 0 for now, so that a collecting module imports no clock (a module
+/// imports only the host functions its program reaches); a program will opt into timing (the host's clock_ns) on its own.
 @inline
+trusted fun __ablaRuntimeWasmGcClock(): int = 0
+
+/// Stores phase word `index` of the last collection (__ablaRuntimeWasmGcPhases).
+trusted fun __ablaRuntimeWasmGcPhase(index: int, value: int): void {
+    if (__ablaRuntimeWasmGcPhases == 0) __ablaRuntimeWasmGcPhases = __ablaRuntimeWasmBump(96)
+    ablaRuntimeStoreI64(__ablaRuntimeWasmGcPhases + index * 8, value)
+}
+
+/// Phase word `index` of the last collection, 0 before the first.
+trusted fun __ablaRuntimeWasmGcPhaseAt(index: int): int =
+    if (__ablaRuntimeWasmGcPhases == 0) 0 else ablaRuntimeLoadI64(__ablaRuntimeWasmGcPhases + index * 8)
+
+/// Returns the header of an allocation containing the address or zero when none matches: the nearest header at or below
+/// the address's own (32 bytes before it), from the start bitmap, if its payload holds the address.
 trusted fun __ablaRuntimeWasmCollectionContaining(candidate: int): int {
-    var lower = 0
-    var upper = __ablaRuntimeWasmCollectionCount
-    while (lower < upper) {
-        val middle = lower + (upper - lower) / 2
-        val header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmCollectionRanges, middle)
-        if (header + 32 <= candidate) lower = middle + 1
-        else upper = middle
+    if (!__ablaRuntimeWasmStartsBuilt) __ablaRuntimeWasmStartsBuild()
+    val base = __ablaRuntimeWasmStartsBase
+    if (candidate - 32 < base) return 0
+    val bit = (candidate - 32 - base) >> 4
+    var word = bit >> 6
+    if (word >= __ablaRuntimeWasmStartsWords) return 0
+    var bits = ablaRuntimeLoadI64(__ablaRuntimeWasmStarts + word * 8) & ((2 << (bit & 63)) - 1)
+    while (bits == 0) {
+        if (word == 0) return 0
+        word = word - 1
+        bits = ablaRuntimeLoadI64(__ablaRuntimeWasmStarts + word * 8)
     }
-    var containing = 0
-    if (lower > 0) {
-        val header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmCollectionRanges, (lower - 1))
-        val payload = header + 32
-        val size = ablaRuntimeLoadI64(header + 16)
-        if (candidate >= payload && candidate - payload < size) {
-            containing = header
-        }
-    }
-    containing
+    val header = base + (word * 64 + __ablaRuntimeWasmHighestBit(bits)) * 16
+    val payload = header + 32
+    if (candidate >= payload && candidate - payload < ablaRuntimeLoadI64(header + 16)) header else 0
 }
 
 // Region pages carry a 32-byte control header: next, capacity, used, and
@@ -1002,17 +1050,14 @@ trusted fun __ablaRuntimeWasmRegionAllocate(size: int): int {
 /// Allocates and records a guest payload with its layout and returns its address.
 trusted fun __ablaRuntimeWasmTrackedAllocate(size: int, layout: int): int {
     if (size > __ablaRuntimeWasmMemoryMaximum) ablaRuntimeTrap()
+    // Room in the table first, so that its growth never sees a header it does not list.
+    if (__ablaRuntimeWasmObjectSlots == __ablaRuntimeWasmObjectCapacity) __ablaRuntimeWasmObjectsGrow()
     val header = __ablaRuntimeWasmMalloc(size + 32)
-    ablaRuntimeStoreI64(header, __ablaRuntimeWasmAllocationTail)
     ablaRuntimeStoreI64(header + 8, 0)
     ablaRuntimeStoreI64(header + 16, size)
     ablaRuntimeStoreI64(header + 24, layout)
-    if (__ablaRuntimeWasmAllocationTail == 0) {
-        __ablaRuntimeWasmAllocationHead = header
-    } else {
-        ablaRuntimeStoreI64(__ablaRuntimeWasmAllocationTail + 8, header)
-    }
-    __ablaRuntimeWasmAllocationTail = header
+    __ablaRuntimeWasmObjectsPlace(header, __ablaRuntimeWasmObjectSlots)
+    __ablaRuntimeWasmObjectSlots = __ablaRuntimeWasmObjectSlots + 1
     __ablaRuntimeWasmAllocationCount = __ablaRuntimeWasmAllocationCount + 1
     val payload = header + 32
     val end = payload + size
@@ -1062,7 +1107,7 @@ trusted fun __ablaRuntimePlatformFree(address: int): void {
             val owner = ablaRuntimeLoadI64(header + 24)
             if (owner >= 0 && owner < 48) {
                 if (owner == 12) __ablaRuntimeWasmMarkerCount = __ablaRuntimeWasmMarkerCount - 1
-                __ablaRuntimeWasmUnlink(header)
+                __ablaRuntimeWasmObjectsRemove(header)
                 __ablaRuntimeWasmMallocFree(header)
                 __ablaRuntimeWasmAllocationCount =
                     __ablaRuntimeWasmAllocationCount - 1
@@ -1081,7 +1126,7 @@ trusted fun __ablaRuntimePlatformFree(address: int): void {
 
 // A marker allocation (layout 12) the collector keeps; see the host runtime.
 trusted fun __ablaRuntimePlatformMemoryCheckpoint(): int {
-    var marker = __ablaRuntimeWasmAllocationTail
+    var marker = __ablaRuntimeWasmObjectsLast()
     if (marker == 0 || ablaRuntimeLoadI64(marker + 24) != 12) {
         marker = __ablaRuntimeWasmTrackedAllocate(8, 12) - 32
         __ablaRuntimeWasmMarkerCount = __ablaRuntimeWasmMarkerCount + 1
@@ -1095,37 +1140,42 @@ var __ablaRuntimeWasmMarkerCount: int = 0
 /// Moves tracked `payload` (the latest allocation) to before every marker younger than tracked `owner`: a rope's flat
 /// copy made after a checkpoint the rope is older than was freed by that checkpoint's reset while the rope still
 /// pointed at it (see the host runtime's __ablaRuntimeHostPlaceBeforeMarkers). The walk back from the tail stops at the
-/// owner or past the oldest live marker, so it is no longer than a reset of that marker.
+/// owner or past the oldest live marker, so it is no longer than a reset of that marker. The entries from that marker
+/// on move up one place in the table, and the payload takes the marker's.
 trusted fun __ablaRuntimeWasmPlaceBeforeMarkers(payload: int, owner: int): void {
     val header = payload - 32
     val ownerHeader = owner - 32
     val ownerLayout = ablaRuntimeLoadI64(ownerHeader + 24)
     if (ownerLayout < 0 || ownerLayout >= 48 || ownerLayout == 12) return
-    var node = ablaRuntimeLoadI64(header)
+    val from = ablaRuntimeLoadI64(header)
+    var slot = from - 1
     var seen = 0
-    var earliest = 0
-    while (node != 0 && node != ownerHeader && seen < __ablaRuntimeWasmMarkerCount) {
-        if (ablaRuntimeLoadI64(node + 24) == 12) {
-            earliest = node
+    var earliest = -1
+    while (slot >= 0 && seen < __ablaRuntimeWasmMarkerCount) {
+        val node = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slot)
+        if (node == ownerHeader) slot = 0
+        else if (node != 0 && ablaRuntimeLoadI64(node + 24) == 12) {
+            earliest = slot
             seen = seen + 1
         }
-        node = ablaRuntimeLoadI64(node)
+        slot = slot - 1
     }
-    if (earliest == 0) return
-    __ablaRuntimeWasmUnlink(header)
-    val previous = ablaRuntimeLoadI64(earliest)
-    ablaRuntimeStoreI64(header, previous)
-    ablaRuntimeStoreI64(header + 8, earliest)
-    ablaRuntimeStoreI64(earliest, header)
-    if (previous == 0) __ablaRuntimeWasmAllocationHead = header
-    else ablaRuntimeStoreI64(previous + 8, header)
+    if (earliest < 0) return
+    var at = from
+    while (at > earliest) {
+        val moving = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, at - 1)
+        __ablaRuntimeWasmScratchPut(__ablaRuntimeWasmObjects, at, moving)
+        if (moving != 0) ablaRuntimeStoreI64(moving, at)
+        at = at - 1
+    }
+    __ablaRuntimeWasmObjectsPlace(header, earliest)
 }
 
 /// Releases tracked allocations made after the checkpoint.
 trusted fun __ablaRuntimePlatformMemoryReset(checkpoint: int): void {
-    while (__ablaRuntimeWasmAllocationTail != checkpoint) {
-        if (__ablaRuntimeWasmAllocationTail == 0) ablaRuntimeTrap()
-        __ablaRuntimePlatformFree(__ablaRuntimeWasmAllocationTail + 32)
+    while (__ablaRuntimeWasmObjectsLast() != checkpoint) {
+        if (__ablaRuntimeWasmObjectsLast() == 0) ablaRuntimeTrap()
+        __ablaRuntimePlatformFree(__ablaRuntimeWasmObjectsLast() + 32)
     }
 }
 
@@ -1176,6 +1226,7 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
     if (which == 9) return __ablaRuntimeWasmParked
     if (which == 10) return __ablaRuntimeWasmRegionPageCacheCount
     if (which == 11) return __ablaRuntimeWasmReclaimsByBitmap
+    if (which >= 128 && which < 140) return __ablaRuntimeWasmGcPhaseAt(which - 128)
     // 16 + k: bytes parked on size class k's free list.
     if (which >= 16 && which < 16 + __ablaRuntimeWasmClassCount && __ablaRuntimeWasmFreeLists !=
         0) {
@@ -1201,16 +1252,19 @@ trusted fun __ablaRuntimePlatformMemoryCensusTake(): void {
             __ablaRuntimeWasmBump((__ablaRuntimeMemoryCensusWords() * 8 + 15) & -16)
     }
     __ablaRuntimeMemoryCensusClear(__ablaRuntimeWasmCensus)
-    var header = __ablaRuntimeWasmAllocationHead
-    while (header != 0) {
-        // The header, and the block's: its own header word and its size class's
-        // room past the allocation.
-        val block = 16 + __ablaRuntimeWasmBlockBytes(ablaRuntimeLoadI64(header - 16))
-        val size = ablaRuntimeLoadI64(header + 16)
-        __ablaRuntimeMemoryCensusCount(
-            __ablaRuntimeWasmCensus, header + 32, size, ablaRuntimeLoadI64(header + 24), block - size
-        )
-        header = ablaRuntimeLoadI64(header + 8)
+    var slot = 0
+    while (slot < __ablaRuntimeWasmObjectSlots) {
+        val header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slot)
+        if (header != 0) {
+            // The header, and the block's: its own header word and its size class's
+            // room past the allocation.
+            val block = 16 + __ablaRuntimeWasmBlockBytes(ablaRuntimeLoadI64(header - 16))
+            val size = ablaRuntimeLoadI64(header + 16)
+            __ablaRuntimeMemoryCensusCount(
+                __ablaRuntimeWasmCensus, header + 32, size, ablaRuntimeLoadI64(header + 24), block - size
+            )
+        }
+        slot = slot + 1
     }
 }
 
@@ -1300,22 +1354,20 @@ trusted fun __ablaRuntimeWasmMarkPointer(candidate: int): bool {
         candidate < __ablaRuntimeWasmCollectionMinimum ||
         candidate >= __ablaRuntimeWasmCollectionMaximum) return false
     var header = 0
-    // Most traced references are aligned starts. An unaligned string view
-    // needs containment lookup and cannot hit an exact-payload hash entry.
+    // Most traced references are aligned starts: the word before such a payload's header holds its table index, which
+    // lists that header. (Past the lowest payload, the 32 bytes before the candidate are linear memory.) Anything else, an
+    // unaligned string view or a pointer inside a payload, needs the containment lookup.
     if ((candidate & 15) == 0) {
-        val mask = __ablaRuntimeWasmCollectionIndexCapacity - 1
-        var slot = __ablaRuntimeWasmCollectionIndexSlot(candidate)
-        header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmCollectionIndex, slot)
-        while (header != 0 && header + 32 != candidate) {
-            slot = (slot + 1) & mask
-            header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmCollectionIndex, slot)
-        }
+        val at = candidate - 32
+        val slot = ablaRuntimeLoadI64(at)
+        if (u64(slot) < u64(__ablaRuntimeWasmCollectionCount) &&
+            __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slot) == at) header = at
     }
     if (header == 0) header = __ablaRuntimeWasmCollectionContaining(candidate)
     if (header == 0) return false
     val layout = ablaRuntimeLoadI64(header + 24)
     if (layout < 0 || layout >= 16) return false
-    // Containment lookup checked the range. A hash hit may be zero-sized.
+    // Containment lookup checked the range. An exact hit may be zero-sized.
     if (ablaRuntimeLoadI64(header + 16) <= 0) return false
     ablaRuntimeStoreI64(header + 24, layout + 16)
     val work = __ablaRuntimeWasmCollectionWorklistCount
@@ -1471,17 +1523,16 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
     if (__ablaRuntimeWasmRegion != 0) return 0
     __ablaRuntimeWasmCollections = __ablaRuntimeWasmCollections + 1
     val before = __ablaRuntimeWasmLiveBytes
-    val allocationCount = __ablaRuntimeWasmAllocationCount
+    // The table's entries bound the allocations (freed ones leave empty entries).
+    val allocationCount = __ablaRuntimeWasmObjectSlots
     if (allocationCount == 0) return 0
-    var indexCapacity = 16
-    while (indexCapacity < allocationCount * 2) {
-        indexCapacity = indexCapacity * 2
-    }
-    // The worklist, the sorted ranges and the index share one scratch block
-    // that stays between collections (a quarter more than asked when it
-    // grows): freed after each, it was carved up by small blocks, and every
-    // collection grew linear memory by its size again.
-    val scratchBytes = (allocationCount * 2 + indexCapacity) * 4
+    val started = __ablaRuntimeWasmGcClock()
+    __ablaRuntimeWasmGcSortNs = 0
+    // The worklist is a scratch block that stays between collections (a
+    // quarter more than asked when it grows): freed after each, it was carved
+    // up by small blocks, and every collection grew linear memory by its size
+    // again.
+    val scratchBytes = allocationCount * 4
     if (scratchBytes > __ablaRuntimeWasmCollectionScratchBytes) {
         __ablaRuntimeWasmMallocFree(__ablaRuntimeWasmCollectionScratch)
         // Freed, the old block is on a free list: a reclaim in the allocation below must not take it for its bitmap.
@@ -1491,60 +1542,59 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
             __ablaRuntimeWasmMalloc(__ablaRuntimeWasmCollectionScratchBytes)
     }
     __ablaRuntimeWasmCollectionWorklist = __ablaRuntimeWasmCollectionScratch
-    __ablaRuntimeWasmCollectionRanges =
-        __ablaRuntimeWasmCollectionWorklist + allocationCount * 4
-    __ablaRuntimeWasmCollectionIndex =
-        __ablaRuntimeWasmCollectionRanges + allocationCount * 4
-    __ablaRuntimeWasmCollectionIndexCapacity = indexCapacity
+    __ablaRuntimeWasmStartsBuilt = false
     __ablaRuntimeWasmCollectionCount = allocationCount
     __ablaRuntimeWasmCollectionWorklistCount = 0
-    var range = 0
-    var indexedHeader = __ablaRuntimeWasmAllocationTail
-    while (indexedHeader != 0) {
-        __ablaRuntimeWasmScratchPut(__ablaRuntimeWasmCollectionRanges, range, indexedHeader)
-        range = range + 1
-        indexedHeader = ablaRuntimeLoadI64(indexedHeader)
-    }
-    if (range != allocationCount) ablaRuntimeTrap()
-    __ablaRuntimeWasmCollectionRangesSort(allocationCount)
-    var indexSlot = 0
-    while (indexSlot < indexCapacity) {
-        __ablaRuntimeWasmScratchPut(__ablaRuntimeWasmCollectionIndex, indexSlot, 0)
-        indexSlot = indexSlot + 1
-    }
-    range = 0
-    while (range < allocationCount) {
-        __ablaRuntimeWasmCollectionIndexInsert(
-            __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmCollectionRanges, range)
-        )
-        range = range + 1
-    }
+    val prepared = __ablaRuntimeWasmGcClock()
     __ablaRuntimeWasmMarkRootValues()
+    val rooted = __ablaRuntimeWasmGcClock()
+    val sortedInRoots = __ablaRuntimeWasmGcSortNs
     __ablaRuntimeWasmTraceMarkedAllocations()
+    val traced = __ablaRuntimeWasmGcClock()
     // Sweep: layout 10 allocations and checkpoint markers (12) are pinned;
     // marked ones (state >= 32) are unmarked for the next cycle; everything
-    // else is garbage. The headers are read from the sorted ranges (every
-    // allocation at the start of this collection, none made since), in address
-    // order with no load depending on the last, not by chasing the allocation
-    // list; freeing unlinks from that list, which keeps its allocation order
-    // for checkpoints (MemoryReset).
+    // else is garbage, freed here. The table is read in order (every
+    // allocation at the start of this collection, none made since), and the
+    // survivors move down over the freed entries, keeping their allocation
+    // order for checkpoints (MemoryReset), each header taking its new index.
+    var kept = 0
     var swept = 0
     while (swept < allocationCount) {
-        val header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmCollectionRanges, swept)
-        val state = ablaRuntimeLoadI64(header + 24)
-        if (state == 10 || state == 12) {
-            ablaRuntimeStoreI64(header + 24, state)
-        } else if (state >= 0 && state < 16) {
-            __ablaRuntimePlatformFree(header + 32)
-        } else ablaRuntimeStoreI64(header + 24, state - 32)
+        val header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, swept)
+        if (header != 0) {
+            val state = ablaRuntimeLoadI64(header + 24)
+            if (state >= 0 && state < 16 && state != 10 && state != 12) {
+                __ablaRuntimeWasmLiveBytes = __ablaRuntimeWasmLiveBytes - ablaRuntimeLoadI64(header + 16)
+                __ablaRuntimeWasmAllocationCount = __ablaRuntimeWasmAllocationCount - 1
+                __ablaRuntimeWasmMallocFree(header)
+            } else {
+                if (state >= 16) ablaRuntimeStoreI64(header + 24, state - 32)
+                if (kept != swept) __ablaRuntimeWasmObjectsPlace(header, kept)
+                kept = kept + 1
+            }
+        }
         swept = swept + 1
     }
+    __ablaRuntimeWasmObjectSlots = kept
+    val finished = __ablaRuntimeWasmGcClock()
+    // The phases (memoryHeapStat 128 to 139), as nanoseconds: the table needs no enumeration and no hash; the sort is the
+    // start bitmap for interior pointers, when the collection needed it.
+    __ablaRuntimeWasmGcPhase(0, prepared - started)
+    __ablaRuntimeWasmGcPhase(1, 0)
+    __ablaRuntimeWasmGcPhase(2, __ablaRuntimeWasmGcSortNs)
+    __ablaRuntimeWasmGcPhase(3, 0)
+    __ablaRuntimeWasmGcPhase(4, rooted - prepared - sortedInRoots)
+    __ablaRuntimeWasmGcPhase(5, traced - rooted - (__ablaRuntimeWasmGcSortNs - sortedInRoots))
+    __ablaRuntimeWasmGcPhase(6, finished - traced)
+    __ablaRuntimeWasmGcPhase(7, finished - started)
+    __ablaRuntimeWasmGcPhase(8, allocationCount)
+    __ablaRuntimeWasmGcPhase(9, before - __ablaRuntimeWasmLiveBytes)
+    __ablaRuntimeWasmGcPhase(10, __ablaRuntimeWasmLiveBytes)
+    if (finished - started > __ablaRuntimeWasmGcPhaseAt(11)) __ablaRuntimeWasmGcPhase(11, finished - started)
     __ablaRuntimeWasmCollectionCount = 0
     __ablaRuntimeWasmCollectionWorklist = 0
     __ablaRuntimeWasmCollectionWorklistCount = 0
-    __ablaRuntimeWasmCollectionRanges = 0
-    __ablaRuntimeWasmCollectionIndex = 0
-    __ablaRuntimeWasmCollectionIndexCapacity = 0
+    __ablaRuntimeWasmStartsBuilt = false
     before - __ablaRuntimeWasmLiveBytes
 }
 
