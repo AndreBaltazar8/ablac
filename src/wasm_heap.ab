@@ -7,10 +7,23 @@ import "parser.ab"
 // Wasm allocator's calls between those bodies under the one outer lock.
 private val WASM_HEAP_WRAP = "__ablaRuntimeWasmHeapWrap_"
 private val WASM_HEAP_REPLACE = "__ablaRuntimeWasmHeapReplace_"
+private val WASM_THREAD_REPLACE = "__ablaRuntimeWasmThreadReplace_"
 
 private fun bootstrapWasmRuntimeReplacementSource(source: string): bool =
     source.endsWith("/abla/runtime/platform/wasm/heap.ab") ||
         source.endsWith("/abla/runtime/platform/wasm/threads-state.ab")
+
+private fun bootstrapWasmPlatformReplacement(declaration: BootstrapDeclaration): string {
+    if (bootstrapWasmRuntimeReplacementSource(declaration.sourceIdentity) &&
+        declaration.name.startsWith(WASM_HEAP_REPLACE)) {
+        return "__ablaRuntime" + declaration.name.slice(WASM_HEAP_REPLACE.size, declaration.name.size)
+    }
+    if (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm/threads.ab") &&
+        declaration.name.startsWith(WASM_THREAD_REPLACE)) {
+        return "__ablaRuntime" + declaration.name.slice(WASM_THREAD_REPLACE.size, declaration.name.size)
+    }
+    ""
+}
 
 private fun bootstrapWasmHeapHeldCalls(
     expression: BootstrapExpression, wrapped: Map<string, string>
@@ -45,17 +58,16 @@ fun bootstrapWasmHeapParse(parsed: BootstrapParseResult): BootstrapParseResult {
     }
     val replaced: Map<string, bool> = Map()
     for (declaration in parsed.declarations) {
-        if (bootstrapWasmRuntimeReplacementSource(declaration.sourceIdentity) &&
-            declaration.name.startsWith(WASM_HEAP_REPLACE)) {
-            replaced.set(("__ablaRuntime" + declaration.name.slice(WASM_HEAP_REPLACE.size,
-                declaration.name.size)), true)
-        }
+        val name = bootstrapWasmPlatformReplacement(declaration)
+        if (name != "") replaced.set(name, true)
     }
     val declarations: array<BootstrapDeclaration> = []
     for (declaration in parsed.declarations) {
+        if (declaration.kind == "fun" && replaced.has(declaration.name) &&
+            (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm.ab") ||
+                declaration.sourceIdentity.endsWith("/abla/runtime/self/entry.ab"))) continue
         if (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm.ab") &&
             declaration.kind == "fun") {
-            if (replaced.has(declaration.name)) continue
             val renamed = wrapped.get(declaration.name) ?? declaration.name
             val body = bootstrapWasmHeapHeldCalls(declaration.expression, wrapped)
             val withBody = bootstrapDeclarationWithExpression(declaration, body)
@@ -67,13 +79,10 @@ fun bootstrapWasmHeapParse(parsed: BootstrapParseResult): BootstrapParseResult {
                 declaration, ("__ablaRuntime" + declaration.name.slice(WASM_HEAP_WRAP.size,
                     declaration.name.size))
             ))
-        } else if (bootstrapWasmRuntimeReplacementSource(declaration.sourceIdentity) &&
-            declaration.name.startsWith(WASM_HEAP_REPLACE)) {
-            declarations.append(bootstrapDeclarationWithName(
-                declaration, ("__ablaRuntime" + declaration.name.slice(WASM_HEAP_REPLACE.size,
-                    declaration.name.size))
-            ))
-        } else declarations.append(declaration)
+        } else {
+            val name = bootstrapWasmPlatformReplacement(declaration)
+            declarations.append(if (name == "") declaration else bootstrapDeclarationWithName(declaration, name))
+        }
     }
     BootstrapParseResult(
         declarations, parsed.actions, parsed.errors, parsed.extensionErrors,

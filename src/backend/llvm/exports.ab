@@ -2227,6 +2227,26 @@ fun bootstrapLlvmEmitWasiStart(backend: BootstrapLlvmBackend, arguments: i64*, m
     return
 }
 
+// A child already has its stack and TLS and shares main's initialized memory.
+// Call its runtime entry directly, without the ordinary export startup wrapper.
+fun bootstrapLlvmEmitWasmThreadStart(backend: BootstrapLlvmBackend): void {
+    val threadEntry = LLVMGetNamedFunction(backend.module, "abla_runtime_thread_entry")
+    if (pointerIsNull(threadEntry) || LLVMIsDeclaration(threadEntry) != 0) return
+    val start = bootstrapLlvmDeclare(
+        backend, "__ablaThreadStart", backend.voidType, [backend.i32Type], false, [false]
+    )
+    bootstrapLlvmAddStringFunctionAttribute(
+        backend, start, "wasm-export-name", "__ablaThreadStart"
+    )
+    val entry = LLVMAppendBasicBlockInContext(backend.context, start, "entry")
+    LLVMPositionBuilderAtEnd(backend.builder, entry)
+    val control = LLVMBuildIntToPtr(
+        backend.builder, LLVMGetParam(start, 0), backend.pointerType, "control"
+    )
+    bootstrapLlvmCall(backend, threadEntry, [control], "", false, [false])
+    LLVMBuildRetVoid(backend.builder)
+}
+
 fun bootstrapLlvmEmitMain(
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram,
@@ -2436,6 +2456,9 @@ fun bootstrapLlvmEmitMain(
         )
         bootstrapNoteDiagnosedLoweringErrors(1)
         errors = errors + 1
+    }
+    if (bootstrapLlvmWasmThreads && bootstrapLlvmTargetIsWasi(backend.targetTriple)) {
+        bootstrapLlvmEmitWasmThreadStart(backend)
     }
     errors
 }
