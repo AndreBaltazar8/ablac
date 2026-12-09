@@ -1,8 +1,72 @@
 // public: none
 import "./atomic.ab"
+import "./futex.ab"
 import "./thread-abi.ab"
 import "./thread-join.ab"
 import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/unsafe/memory/raw"
+
+// Keep the ordinary control fields at their original offsets. Its tail
+// contains a wasm32 AblaRootFrame, one root pointer, the reverse link, and
+// a box for the control. This roots both its capture and its eventual result.
+private val WASM_THREAD_ROOT_FRAME: int = 88
+private val WASM_THREAD_ROOT_POINTER: int = 16
+private val WASM_THREAD_ROOT_NEWER: int = 20
+private val WASM_THREAD_ROOT_BOX: int = 24
+private val WASM_THREAD_CONTROL_BYTES: int = 136
+
+// The mutex protects publication and unlinking. A stopped collector can
+// read the chain once the handshake guarantees every mutator is quiescent.
+private trusted fun wasmThreadRootList(): int = nativeStaticAllocate(16)
+
+private @inline trusted fun wasmThreadRootAddress(at: int): int =
+    ablaRuntimeLoadI32(at) & 4294967295
+
+/// Returns the current job chain head while the collector has stopped the mutators.
+trusted fun __ablaRuntimeWasmJobRoots(): int =
+    wasmThreadRootAddress(wasmThreadRootList() + 8)
+
+private trusted fun wasmThreadRetain(control: int): void {
+    val frame = control + WASM_THREAD_ROOT_FRAME
+    val list = wasmThreadRootList()
+    __ablaRuntimeCopyValue(ablaRuntimeMakeValue(13, 0, control, 0),
+        frame + WASM_THREAD_ROOT_BOX)
+    ablaRuntimeStoreI32(frame + 4, frame + WASM_THREAD_ROOT_POINTER)
+    ablaRuntimeStoreI64(frame + 8, 1)
+    ablaRuntimeStoreI32(frame + WASM_THREAD_ROOT_POINTER, frame + WASM_THREAD_ROOT_BOX)
+    ablaRuntimeStoreI32(frame + WASM_THREAD_ROOT_NEWER, 0)
+    __ablaRuntimeWasmFutexLock(list)
+    val older = wasmThreadRootAddress(list + 8)
+    ablaRuntimeStoreI32(frame, older)
+    if (older != 0) {
+        ablaRuntimeStoreI32(older + WASM_THREAD_ROOT_NEWER, frame)
+    }
+    ablaRuntimeStoreI32(list + 8, frame)
+    __ablaRuntimeWasmFutexUnlock(list)
+}
+
+private trusted fun wasmThreadRetire(control: int): void {
+    val frame = control + WASM_THREAD_ROOT_FRAME
+    val list = wasmThreadRootList()
+    __ablaRuntimeWasmFutexLock(list)
+    val older = wasmThreadRootAddress(frame)
+    val newer = wasmThreadRootAddress(frame + WASM_THREAD_ROOT_NEWER)
+    if (newer != 0) ablaRuntimeStoreI32(newer, older)
+    else ablaRuntimeStoreI32(list + 8, older)
+    if (older != 0) {
+        ablaRuntimeStoreI32(older + WASM_THREAD_ROOT_NEWER, newer)
+    }
+    __ablaRuntimeWasmFutexUnlock(list)
+}
+
+trusted fun __ablaRuntimeWasmThreadReplace_ThreadAllocateControl(): int =
+    __ablaRuntimeAllocateLayout(WASM_THREAD_CONTROL_BYTES, 11)
+
+trusted fun __ablaRuntimeWasmThreadReplace_ThreadFreeControl(control: int): void {
+    wasmThreadRetire(control)
+    __ablaRuntimeFree(control)
+}
 
 trusted fun __ablaRuntimeWasmThreadReplace_PlatformThreadCreate(
     handle: int,
@@ -10,9 +74,11 @@ trusted fun __ablaRuntimeWasmThreadReplace_PlatformThreadCreate(
     control: int
 ): bool {
     if (handle == 0 || entry == 0 || control == 0) ablaRuntimeTrap()
+    wasmThreadRetain(control)
     if (__ablaRuntimeWasmThreadSpawn(i32(handle), i32(control)) == i32(1)) return true
     val failure = ablaRuntimeAtomicLoadI32(__ablaRuntimeWasmThreadFailureAddress())
     if (failure != i32(0)) __ablaRuntimeWasmThreadReportFailure(failure)
+    wasmThreadRetire(control)
     false
 }
 
