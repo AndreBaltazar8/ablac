@@ -6,6 +6,7 @@
 // abla/array, abla/integer, abla/map) need none. It reads the held answer's snapshot and the
 // standard library's index (read once per process, the first time anything asks); analyze does not build either.
 import "abla/json"
+import "abla/sys/linux/fs"
 import "abla/text"
 import "analysis_graph.ab"
 import "analysis_service.ab"
@@ -239,4 +240,152 @@ fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: 
         if (items.size >= 200) break
     }
     items
+}
+
+// The names of the project's other modules, by file: what a file declares at its top level (a name and its declaration line), kept while the
+// file stays as it was (its size and revision, or the open document's version).
+var bootstrapImportableSignatures: Map<string, string> = Map()
+var bootstrapImportableNames: Map<string, array<array<string>>> = Map()
+
+/** What kind of declaration a top-level line is (`fun`, `class`, `interface`, `enum`, `val`, `var`, or `type`). */
+fun bootstrapImportableKind(line: string): string {
+    for (word in line.split(" ")) {
+        if (word == "fun") return "function"
+        if (word == "class" || word == "interface" || word == "enum") return word
+        if (word == "val") return "value"
+        if (word == "var") return "variable"
+        if (word == "type") return "class"
+    }
+    "function"
+}
+
+/** The import spelling of `target` in the module `importer` (both absolute paths): relative to the importer's folder. */
+fun bootstrapImportableSpelling(importer: string, target: string): string {
+    val from = importer.split("/")
+    val to = target.split("/")
+    var common = 0
+    while (common < from.size - 1 && common < to.size - 1 && from[common] == to[common]) common = common + 1
+    var out = ""
+    for (index in common until from.size - 1) out = "$out../"
+    for (index in common until to.size) out = if (index == common) "$out${to[index]}" else "$out/${to[index]}"
+    out
+}
+
+/** The .ab files below a workspace folder (the ignored folders left out), at most `limit` of them. */
+fun bootstrapImportableWalk(directory: Path, var files: array<Path>, limit: int): void {
+    if (files.size >= limit) return
+    for (entry in directory.entries()) {
+        if (files.size >= limit) return
+        val info = entry.info()
+        if (info.isDirectory()) {
+            if (!bootstrapAnalysisIgnoredDirectory(entry.name()) && entry.name() != ".abla") bootstrapImportableWalk(entry, files, limit)
+        } else if (info.isFile() && entry.extension() == "ab") files.append(entry)
+    }
+    return
+}
+
+/** `query/importable` (analysis-importable-v1): the names that begin with `prefix` that the module at `uri` does not see, from the project's other
+ *  modules and the standard library's, each with the import line that makes it visible (its offset and text, as the missing-imports fix writes it). */
+fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
+    val uri = params.getString("uri")
+    if (!bootstrapAnalysisGraphUriValid(uri)) return bootstrapAnalysisError(id, "invalid_params", "importable requires a local absolute file URI")
+    val mainIndex = this.graphQueryIndex
+    if (params.getString("revision") != "${this.revision}" || mainIndex == null || mainIndex.revision != this.revision) {
+        return bootstrapAnalysisError(id, "stale_revision", "analysis revision is stale")
+    }
+    val prefix = params.getString("prefix")
+    if (prefix == "") return bootstrapAnalysisResponse(id, jsonNull())
+    val path = bootstrapAnalysisGraphPath(uri)
+    val sideIndex = if (mainIndex.documents.get(path) == null) this.graphSideIndexFor(path) else null
+    val index = if (sideIndex != null) sideIndex else mainIndex
+    val document = index.documents.get(path)
+    if (document == null || index.snapshot.get("pending").size() != 0) return bootstrapAnalysisResponse(id, jsonNull())
+    val text = document.getString("text")
+    val wanted = prefix.lowercase()
+    val imported: Map<string, bool> = Map()
+    for (entry in document.get("imports").values) {
+        imported.set(entry.getString("source"), true)
+        imported.set(entry.getString("uri"), true)
+    }
+    val items: array<Json> = []
+    val seen: Map<string, bool> = Map()
+    // The project's other modules.
+    val files: array<Path> = []
+    for (root in this.roots) bootstrapImportableWalk(Path(bootstrapAnalysisGraphPath(root)), files, 4000)
+    val paths: array<string> = []
+    for (file in files) paths.append(file.text)
+    for (overlay in this.overlays) {
+        if (overlay.active && overlay.path.endsWith(".ab") && this.graphWorkspaceFile(overlay.path)) {
+            var known = false
+            for (existing in paths) if (existing == overlay.path) known = true
+            if (!known) paths.append(overlay.path)
+        }
+    }
+    for (file in paths) {
+        if (items.size >= 60) break
+        if (file == path || !this.graphWorkspaceFile(file) || imported.has(bootstrapAnalysisGraphUri(file))) continue
+        var signature = ""
+        var source = ""
+        var open = false
+        for (overlay in this.overlays) {
+            if (overlay.active && overlay.path == file) {
+                signature = "o${overlay.version}"
+                source = overlay.text
+                open = true
+            }
+        }
+        if (!open) {
+            val info = Path(file).info()
+            signature = "${info.size}:${info.revision}"
+        }
+        if (bootstrapImportableSignatures.get(file) != signature) {
+            if (!open) source = Path(file).readText()
+            val names: array<array<string>> = []
+            for (line in source.split("\n")) {
+                val name = bootstrapDeclaredTopLevelName(line)
+                if (name == "" || name.contains(".")) continue
+                var shown = line.trim()
+                if (shown.endsWith("{")) shown = shown.slice(0, shown.size - 1).trim()
+                names.append([name, if (shown.size > 200) shown.slice(0, 200) else shown])
+            }
+            bootstrapImportableNames.set(file, names)
+            bootstrapImportableSignatures.set(file, signature)
+        }
+        val spelling = bootstrapImportableSpelling(path, file)
+        for (declared in bootstrapImportableNames.get(file) ?? []) {
+            if (!declared[0].lowercase().startsWith(wanted)) continue
+            val key = "${declared[0]}\n$file"
+            if (seen.has(key)) continue
+            val fixes = bootstrapFrontendImportFix(text, spelling)
+            if (fixes.size == 0) continue
+            seen.set(key, true)
+            items.append($json {"name": declared[0], "kind": bootstrapImportableKind(declared[1]), "signature": declared[1], "module": bootstrapAnalysisGraphUri(file),
+                "import": {"offset": fixes[0].begin, "newText": fixes[0].newText}})
+            if (items.size >= 60) break
+        }
+    }
+    // The standard library's.
+    bootstrapStandardIndexEnsure()
+    val standard: array<string> = []
+    for (name in bootstrapStandardIndex.keys()) {
+        if (!name.contains(".") && name.lowercase().startsWith(wanted)) standard.append(name)
+    }
+    for (name in standard) {
+        if (items.size >= 60) break
+        for (module in bootstrapStandardDeclarationModules(name)) {
+            if (imported.has(module)) continue
+            val key = "$name\n$module"
+            if (seen.has(key)) continue
+            val line = bootstrapStandardLines.get(key) ?? bootstrapStandardLines.get("$name\n${bootstrapStandardDirectModule(name, module)}") ?? ""
+            if (line == "") continue
+            val fixes = bootstrapFrontendImportFix(text, module)
+            if (fixes.size == 0) continue
+            seen.set(key, true)
+            var shown = line.trim()
+            if (shown.endsWith("{")) shown = shown.slice(0, shown.size - 1).trim()
+            items.append($json {"name": name, "kind": bootstrapImportableKind(shown), "signature": shown, "module": module,
+                "import": {"offset": fixes[0].begin, "newText": fixes[0].newText}})
+        }
+    }
+    bootstrapAnalysisResponse(id, $json {"items": jsonArray(items)})
 }
