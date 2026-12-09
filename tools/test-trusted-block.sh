@@ -65,9 +65,9 @@ refused seeded-after 'E_SEMANTIC native.trust:TcpConnection.descriptor'
 build unused --warn-unused-trusted
 [[ $status == 0 ]] || fail "unused did not build: $(head -4 "$out/unused.log")"
 count=$(grep -c 'warning\[W_TRUSTED_UNUSED\]' "$out/unused.log" || true)
-[[ $count == 3 ]] || fail "unused: $count warnings, not 3: $(grep W_TRUSTED_UNUSED "$out/unused.log")"
+[[ $count == 4 ]] || fail "unused: $count warnings, not 4: $(grep W_TRUSTED_UNUSED "$out/unused.log")"
 ! grep -q '`leaky` is `trusted`' "$out/unused.log" || fail "unused: leaky is named but its lambda uses the function's trust"
-[[ $(grep -c 'block uses nothing that needs trust' "$out/unused.log") == 2 ]] || fail "unused: the plain block and leaky's block are not both named"
+[[ $(grep -c 'block uses nothing that needs trust' "$out/unused.log") == 3 ]] || fail "unused: the plain block and both of leaky's blocks must be named"
 grep -q 'this `trusted("…") { }` block uses nothing that needs trust' "$out/unused.log" || fail "unused: the plain block is not named"
 grep -q '`wrapper` is `trusted` but uses nothing that needs trust' "$out/unused.log" || fail "unused: wrapper is not named"
 [[ $("$out/unused") == "42 true true true" ]] || fail "unused printed: $("$out/unused")"
