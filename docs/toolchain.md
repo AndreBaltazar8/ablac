@@ -712,8 +712,11 @@ Use the schema and message shapes in `tests/analysis-graph/session.mjs` and
 `tools/test-analysis-service.sh`, rather than sending Abla expressions on stdin.
 
 Graph clients can request `unusedImports`, `unusedLocals`, `unusedParameters`,
-`unusedDeclarations`, `unusedTrusted` (`W_TRUSTED_UNUSED`) and `redundantConversions` in initialize (the last gives each
-`W_REDUNDANT_CONVERSION` a fix that removes the conversion) and `redundantThis` (`W_REDUNDANT_THIS`, a fix that removes a `this.` the bare name makes needless). These editor settings are explicit
+`unusedDeclarations`, `unusedTrusted`, `redundantConversions` and `redundantThis`
+in initialize. `unusedTrusted` gives each `W_TRUSTED_UNUSED` hint a fix that
+removes the unnecessary modifier. `ablac fix --only W_TRUSTED_UNUSED` enables
+this fix explicitly. `redundantConversions` offers to remove an unnecessary
+conversion, and `redundantThis` offers to remove an unnecessary `this.`. These editor settings are explicit
 client requests; the batch build's default unused-import warning does not
 make all editor warning categories implicit. The service does not evaluate
 compile-time program bodies as the removed legacy analysis path did.

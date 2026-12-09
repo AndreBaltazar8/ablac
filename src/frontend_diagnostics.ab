@@ -7,6 +7,7 @@ import "abla/json"
 import "abla/text"
 import "json_construction.ab"
 import "diagnostic_positions.ab"
+import "lexer.ab"
 
 // One edit that fixes a diagnostic, as data: the client applies [begin, end) -> newText and needs no help text.
 // kind "replace" (a choice: a did-you-mean, the name's own range, or `?.` for a value that can be null), "import" (a missing
@@ -277,7 +278,7 @@ fun bootstrapFrontendDiagnosticJson(value: BootstrapFrontendDiagnostic): Json {
     }
     // The editor greys these out using LSP's DiagnosticTag.Unnecessary.
     val unnecessary = value.code == "W_UNUSED_IMPORT" || value.code == "W_UNUSED_LOCAL" ||
-        value.code == "W_UNUSED_PARAMETER" || value.code == "W_UNUSED_DECLARATION"
+        value.code == "W_UNUSED_PARAMETER" || value.code == "W_UNUSED_DECLARATION" || value.code == "W_TRUSTED_UNUSED"
     $json {
         "code": value.code,
         "message": value.message,
@@ -344,6 +345,24 @@ fun bootstrapFrontendDiagnosticCode(diagnostics: string): string {
         if (end < diagnostics.size) code = diagnostics.slice(begin, end)
     }
     code
+}
+
+// The declaration can start with visibility modifiers or annotations. The
+// lexer ignores comments and strings while we look for the actual modifier.
+fun bootstrapFrontendTrustedModifier(text: string, begin: int, end: int): int {
+    var parens = 0
+    var trustedAt = -1
+    for (token in bootstrapLex(text.slice(begin, end))) {
+        val kind = token.kind()
+        if (kind == BOOTSTRAP_TOKEN_LPAREN) parens = parens + 1
+        else if (kind == BOOTSTRAP_TOKEN_RPAREN) parens = parens - 1
+        else if (parens == 0) {
+            if (kind == BOOTSTRAP_TOKEN_FUN) return trustedAt
+            if (kind == BOOTSTRAP_TOKEN_LBRACE) return -1
+            if (kind == BOOTSTRAP_TOKEN_TRUSTED) trustedAt = begin + token.begin()
+        }
+    }
+    -1
 }
 
 fun bootstrapFrontendAppendLocatedDiagnostics(
@@ -419,6 +438,16 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
                     removal.append(BootstrapFrontendFix("Remove unused import", "remove", begin, end, ""))
                 }
             }
+            if (code == "W_TRUSTED_UNUSED") {
+                val modifier = bootstrapFrontendTrustedModifier(text, begin, end)
+                if (modifier >= 0) {
+                    begin = modifier
+                    end = modifier + "trusted".size
+                    var to = end
+                    while (to < text.size && (text[to] == 32 || text[to] == 9)) to = to + 1
+                    removal.append(BootstrapFrontendFix("Remove unused trusted modifier", "remove", begin, to, ""))
+                }
+            }
             if (code == "W_REDUNDANT_CONVERSION") {
                 // `int(x)` is `x`: the call's name and parentheses go. An operand that is more than a name, a call or a literal keeps its
                 // own parentheses, so that the code around it reads it as it did.
@@ -465,7 +494,8 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
             }
             values.append(BootstrapFrontendDiagnostic(
                 code, previousError, sourceIdentity, begin, end, [], removal,
-                if (previousError.startsWith("warning[")) "warning" else "error"
+                if (code == "W_TRUSTED_UNUSED") "hint"
+                else if (previousError.startsWith("warning[")) "warning" else "error"
             ))
             previousError = ""
             helpTarget = values.size - 1

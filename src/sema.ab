@@ -15655,14 +15655,18 @@ class BootstrapAnalyzer(
     /** W_TRUSTED_UNUSED (opt-in): `declaration`, a trusted function (a method of `owner`), whose body used nothing that needs trust. A body is
      *  analyzed more than once; one analysis that needed trust clears the function (bootstrapTrustedNeeded). */
     fun noteTrustedUnused(declaration: BootstrapDeclaration, owner: string): void {
-        if (!bootstrapUnusedTrustedRequested || !declaration.isTrusted || this.currentGeneratedNamespace != "") return
+        if (!bootstrapUnusedTrustedRequested || !declaration.isTrusted || this.currentGeneratedNamespace != "" ||
+            declaration.kind != "fun" || bootstrapDeclarationHasAnnotation(declaration, "naked")) return
+        // Pointer parameters and returns can carry a native contract at the boundary.
+        if (declaration.resultType.contains("*")) return
+        for (type in declaration.parameterTypes) if (type.contains("*")) return
         val place = "${this.currentSourceIdentity}:${declaration.begin}"
         if (this.trustNeeded) {
             bootstrapTrustedNeeded.set(place, true)
             return
         }
         bootstrapTrustedUnused.append(BootstrapUnusedTrusted(
-            this.currentSourceIdentity, declaration.begin, declaration.end,
+            this.currentSourceIdentity, declaration.begin, declaration.expression.begin,
             if (owner == "") declaration.name else "$owner.${declaration.name}"))
         return
     }
@@ -18767,6 +18771,7 @@ class BootstrapAnalyzer(
             if (bootstrapOpaqueSubparsers) {
                 // The editor does not run a package's or the user's subparser: one soft note at the site, and the value is opaque
                 // (every use of it is accepted, nothing after it cascades).
+                if (bootstrapUnusedTrustedRequested && this.trustedDepth > 0) this.trustNeeded = true
                 this.diagnostics =
                     "${this.diagnostics}warning[W_SUBPARSER_NOT_EXPANDED]: ${this.currentSourceIdentity}: subparser `\$${expression.text}` is not expanded during analysis (its code is not run in the editor)\nsource[semantic]:${this.currentSourceIdentity}:${expression.begin}:${expression.end}\n"
                 result = "opaque"
@@ -19598,6 +19603,7 @@ class BootstrapAnalyzer(
                 if (declaration.kind == "compile.fun") {
                     this.compileDepth = 1
                 } else this.compileDepth = 0
+                this.trustNeeded = false
                 parameter = 0
                 while (parameter < declaration.parameterDefaults.size) {
                     val defaultValue = declaration.parameterDefaults[parameter]
@@ -19624,7 +19630,6 @@ class BootstrapAnalyzer(
                 )
                 bootstrapGenericExpect(this, this.currentResultType, declaration.expression)
                 this.contextualizeLambdaParameters(declaration.expression, this.currentResultType)
-                this.trustNeeded = false
                 val actual = this.infer(declaration.expression)
                 this.noteTrustedUnused(declaration, "")
                 bootstrapRecordBodyResult(this, declaration, index, actual)
@@ -19806,6 +19811,7 @@ class BootstrapAnalyzer(
                 if (method.kind == "compile.fun") {
                     this.compileDepth = 1
                 } else this.compileDepth = 0
+                this.trustNeeded = false
                 parameter = 0
                 while (parameter < method.parameterDefaults.size) {
                     val defaultValue = method.parameterDefaults[parameter]
@@ -19832,7 +19838,6 @@ class BootstrapAnalyzer(
                 )
                 bootstrapGenericExpect(this, this.currentResultType, method.expression)
                 this.contextualizeLambdaParameters(method.expression, this.currentResultType)
-                this.trustNeeded = false
                 val actual = this.infer(method.expression)
                 this.noteTrustedUnused(method, owner.name)
                 bootstrapRecordBodyResult(
