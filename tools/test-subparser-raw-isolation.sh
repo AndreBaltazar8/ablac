@@ -109,3 +109,63 @@ for tier in interp bridge; do
         'error[E_EVAL_INTRINSIC_ARITY]: parserExpect expects 2 arguments, got 3'"$sema_arity"
 done
 echo 'raw isolation: trusted editor expansion, overlay edit, and opaque local provider'
+
+# A module the program imports, edited on disk between two analyses of one session (the editor's re-analysis, watch mode): its
+# imports are read again, so the raw provider it stops importing no longer bounds the program's `$rawTest` site, and the one it
+# imports again does.
+rescan="$out/rescan"
+rm -rf "$rescan"
+mkdir -p "$rescan"
+printf '%s\n' 'import "mid.ab"' '' 'fun main(): int {' '    val text = $rawTest {`a } b`}' \
+    '    return if (text == "a } b" && midValue() == 1) 0 else 1' '}' > "$rescan/main.ab"
+ABLA_STDLIB="$stdlib" node --input-type=module - "$compiler" "$rescan" <<'JS'
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const [compiler, root] = process.argv.slice(2);
+const mid = path.join(root, 'mid.ab');
+const importing = 'import "abla/raw-isolation-test"\n\nfun midValue(): int = 1\n';
+const plain = 'fun midValue(): int = 1\n';
+fs.writeFileSync(mid, importing);
+const main = pathToFileURL(path.join(root, 'main.ab')).href;
+const child = spawn(compiler, ['analyze', '--stdio'], { stdio: ['pipe', 'pipe', 'inherit'] });
+const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+let id = 0;
+const ask = async (method, params) => {
+    id += 1;
+    child.stdin.write(JSON.stringify({ schema: 1, id, method, params }) + '\n');
+    for (;;) {
+        const { value, done } = await lines.next();
+        assert.ok(!done, `no answer to ${method}`);
+        const answer = JSON.parse(value);
+        if (answer.id === id) return answer;
+    }
+};
+const codes = async () => {
+    const answer = await ask('analyze', { roots: [path.join(root, 'main.ab')], fields: ['diagnostics'] });
+    const document = answer.result.documents.find(entry => entry.uri === main);
+    assert.ok(document, JSON.stringify(answer).slice(0, 400));
+    return document.diagnostics.map(diagnostic => diagnostic.code).sort().join(',');
+};
+await ask('initialize', { workspaceRoots: [root], analysisMode: 'graph-v2' });
+const bounded = await codes();
+assert.equal(bounded, '', `with the provider imported: ${bounded}`);
+// (A new mtime even on a fast file system: the edit is a later revision.)
+fs.writeFileSync(mid, plain);
+fs.utimesSync(mid, new Date(), new Date(Date.now() + 2000));
+// (No provider bounds `$rawTest {`a } b`}` now: the text after its first `}` is no declaration. A stale read of mid.ab's
+// imports still bounds it, and the site is only W_SUBPARSER_NOT_EXPANDED.)
+const unbounded = await codes();
+assert.ok(unbounded.split(',').includes('E_PARSE_TOP_LEVEL_DECLARATION'),
+    `the provider mid.ab no longer imports still bounds the site: ${unbounded}`);
+fs.writeFileSync(mid, importing);
+fs.utimesSync(mid, new Date(), new Date(Date.now() + 4000));
+assert.equal(await codes(), '', 'the provider mid.ab imports again does not bound the site');
+await ask('shutdown', {});
+child.stdin.end();
+JS
+echo 'raw isolation: an imported module edited between analyses has its imports read again'

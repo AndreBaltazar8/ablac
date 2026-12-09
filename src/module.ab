@@ -5922,10 +5922,22 @@ class BootstrapRawImportScope(
         if (this.seen.get(path) != null) return
         this.seen.set(path, true)
         var source = ""
+        // A file's imports as its snapshot of this build scanned them (state.acquire scans each file once a build, again when
+        // it changed): a module of no raw provider site has no other text to scan, and every scope of the build reaches the
+        // same files.
+        var scanned: array<BootstrapImportEdge> = []
+        var reuse = false
         var overlay = this.overlayPaths.size - 1
         while (overlay >= 0 && this.overlayPaths[overlay] != path) overlay -= 1
         if (overlay >= 0) source = this.overlaySources[overlay]
-        else if (Path(path).info().isFile()) source = this.state.acquire(path).source
+        else if (Path(path).info().isFile()) {
+            val snapshot = this.state.acquire(path)
+            source = snapshot.source
+            if (!snapshot.mayUseRawProvider) {
+                for (edge in snapshot.importEdges) scanned.append(edge)
+                reuse = true
+            }
+        }
         if (source == "") return
         val host = if (bootstrapMayUseRawProvider(source)) {
             val plan = bootstrapRawScanImportFrame(scope, path, source)
@@ -5933,8 +5945,8 @@ class BootstrapRawImportScope(
                 source, plan.chunks, BootstrapSourceRewrite("", [], [], [], [])
             ) else ""
         } else ""
-        val scan = bootstrapScanImports(if (host == "") source else host)
-        for (edge in scan.edges) {
+        val edges = if (reuse && host == "") scanned else bootstrapScanImports(if (host == "") source else host).edges
+        for (edge in edges) {
             if (!edge.provider && !edge.contractOnly) {
                 this.collect(scope, bootstrapResolveImport(path, edge.source))
             }
