@@ -1492,7 +1492,7 @@ writes.
   threshold.
 - While a generation is prepared, analyzed and lowered, the compiler collects
   when its heap has grown by what the last collection kept, if that is more
-  than its usual step (256 MB, `ABLA_COMPILER_COLLECT_GROWTH_MB`): the
+  than its usual step (512 MB, `ABLA_COMPILER_COLLECT_GROWTH_MB`): the
   program's own analysis stays live meanwhile and every collection walks it
   again. A small slice changes nothing; the client of #1022 (about 350 MB kept)
   spends 0.9 s less in those phases, at the same peak.

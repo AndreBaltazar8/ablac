@@ -421,7 +421,7 @@ collects no more often than usual. Use it when a program is too large to run
 under stress, and make collections more frequent some other way: a smaller
 growth (`ABLA_GC_GROWTH=<bytes>`, or `memorySetCollectionGrowth`). For the
 compiler itself, `ABLA_COMPILER_COLLECT_GROWTH_MB` sets its own step (default
-256 MB; 1 collects every megabyte). A block freed while something still held
+512 MB; 1 collects every megabyte). A block freed while something still held
 its address then reads as `0xDB` bytes at the next use, not as its old bytes.
 The program reads the variable once at startup, and stress already includes
 it. `tools/test-ct-readback-collect.sh` builds with both variables: a
