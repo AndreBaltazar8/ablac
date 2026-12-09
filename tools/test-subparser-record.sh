@@ -18,14 +18,14 @@ fresh
 check "no record: opaque" "$(ask)" "call - false bound - false field - false "
 (cd "$work/p" && "$compiler" build main.ab -o "$work/main" --fast > "$work/build.log" 2>&1) || { cat "$work/build.log"; exit 1; }
 [ -n "$(record)" ] || { echo "FAIL the build recorded nothing"; cat "$work/build.log"; exit 1; }
-check "record: typed, from the last build" "$(ask)" "call - true bound - true field int false "
+check "record: typed, from the last build" "$(ask)" "call - true bound Shape true field int false "
 
 # What the record was made of changes: it is refused, and the value is opaque again.
 echo "class Shape(val sides: string)" > "$work/p/contract.ab"
 echo 'fun makeShape(sides: int): Shape = Shape("x")' >> "$work/p/contract.ab"
 check "contract edited: opaque" "$(ask)" "call - false bound - false field - false "
 cp "$root/tests/subparser-record/contract.ab" "$work/p/contract.ab"
-check "contract restored: typed" "$(ask)" "call - true bound - true field int false "
+check "contract restored: typed" "$(ask)" "call - true bound Shape true field int false "
 sed -i 's/\$shape(3)/$shape(4)/' "$work/p/main.ab"
 check "call text edited: opaque" "$(ask)" "call - false bound - false field - false "
 cp "$root/tests/subparser-record/main.ab" "$work/p/main.ab"
@@ -42,5 +42,5 @@ check "empty record: opaque" "$(ask)" "call - false bound - false field - false 
 { head -c 100 "$good"; printf 'garbage'; tail -c +108 "$good"; } > "$file"
 check "garbled record: opaque" "$(ask)" "call - false bound - false field - false "
 cp "$good" "$file"
-check "intact record again: typed" "$(ask)" "call - true bound - true field int false "
+check "intact record again: typed" "$(ask)" "call - true bound Shape true field int false "
 exit $failed

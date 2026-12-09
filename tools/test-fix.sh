@@ -64,7 +64,7 @@ done
 # A fix that parses to the same program and adds no error, but changes a type (retype.ab: `f32(1.5)` written as `1.5`), is left.
 cp "$cases/retype.ab" retype.ab
 ABLA_FIX_CONTROL=retype "$compiler" fix retype.ab --write > retype.log 2>&1 || fail "control retype failed" retype.log
-grep -q '^skipped W_COMPOUND_ASSIGNMENT .*the type of `half` on line 8 changes from f32 to f64' retype.log ||
+grep -q '^skipped W_COMPOUND_ASSIGNMENT .*the type of `half` on line 7 changes from f32 to f64' retype.log ||
     fail "control retype: the planted fix was not left for its type" retype.log
 grep -q 'val half = f32(1.5)' retype.ab || fail "control retype: the planted fix was written" retype.log
 

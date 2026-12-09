@@ -945,6 +945,7 @@ async function ownMembers(mode) {
         '    val f = make().fir',
         '    val g = b.wr',
         '    val h = rex.ba',
+        '    val nd: Box<int>? = null',
         '    val xs = boxes()',
         '    val i = xs[0].fi',
         '    val j = (b).cou',
@@ -977,6 +978,12 @@ async function ownMembers(mode) {
     assert.equal(own(dogAll, 'label').inheritedFrom, undefined, 'the override is the class\'s own');
     assert.equal(own(dogAll, 'yell').inheritedFrom, 'Loud');
     assert.equal(own(dogAll, 'shout').inheritedFrom, 'Named', 'an interface of an interface');
+    // A local's declaration has its type, before any use: a declared one and one given by its initializer.
+    const occurrences = doc(a, main).occurrences;
+    const declared = occurrences.find((x) => x.name === 'nd');
+    assert.ok(declared && /^(nullable:Box|Box<int>\?)/.test(declared.type ?? ''), JSON.stringify(declared));
+    const initialized = occurrences.find((x) => x.name === 'rex');
+    assert.ok(initialized && /^Dog/.test(initialized.type ?? ''), JSON.stringify(initialized));
     // Expression receivers: an element, a parenthesized name.
     const element = await ask('xs[0].fi');
     assert.deepEqual(element.items.filter((x) => x.own === true).map((x) => x.name), ['first'], 'an element of an array');
