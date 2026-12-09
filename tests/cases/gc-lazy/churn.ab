@@ -1,0 +1,61 @@
+import "abla/io"
+import "abla/memory"
+
+// The lazy sweep (host.ab): a collection the allocation started ends after its mark, and the sweep runs at safe points
+// afterwards. Everything here runs while such a sweep may be under way: a long-lived tree and table that survive every
+// collection, short-lived trees, strings and arrays, a checkpoint and reset, live-byte reads (which finish the sweep), and two
+// threads allocating at once. tools/test-gc-lazy.sh runs it lazily, eagerly (ABLA_GC_BACKGROUND=0), with four mark threads and
+// with poisoned frees, and the output must be the same: a survivor the lazy sweep freed would read the poison.
+class Node(val left: Node?, val right: Node?, val value: int)
+
+fun tree(depth: int, value: int): Node =
+    if (depth == 0) Node(null, null, value) else Node(tree(depth - 1, value * 2), tree(depth - 1, value * 2 + 1), value)
+
+fun sum(node: Node): int {
+    val left = node.left
+    val right = node.right
+    var total = node.value
+    if (left != null) total = total + sum(left)
+    if (right != null) total = total + sum(right)
+    total
+}
+
+fun churn(seed: int, rounds: int): int {
+    var total = 0
+    for (round in 0 until rounds) {
+        total = total + sum(tree(8, seed + round)) % 1000
+        val text = "round-$seed-$round-" + "z".repeat(round % 60)
+        total = total + text.size
+        val numbers = [round, seed, round * seed]
+        total = total + numbers[2] % 13
+    }
+    total
+}
+
+trusted fun main: int {
+    val kept = tree(15, 1)
+    val table: array<string> = []
+    for (index in 0 until 20000) table.append("kept-$index")
+    var total = 0
+    var peak = 0
+    for (phase in 0 until 6) {
+        total = total + churn(phase, 1500)
+        // A checkpoint and a reset in the middle of whatever the sweep has left.
+        val checkpoint = memoryCheckpoint()
+        val scratch: array<string> = []
+        for (index in 0 until 2000) scratch.append("scratch-$phase-$index")
+        total = total + scratch.size
+        memoryReset(checkpoint)
+        if (phase % 2 == 1) {
+            val live = memoryLiveBytes()
+            if (live > peak) peak = live
+        }
+    }
+    val first = thread { churn(100, 2000) }
+    val second = thread { churn(200, 2000) }
+    total = total + churn(300, 2000) + await first + await second
+    var tableSize = 0
+    for (text in table) tableSize = tableSize + text.size
+    println("lazy churn total $total kept ${sum(kept)} table $tableSize bounded ${peak < 268435456}")
+    0
+}

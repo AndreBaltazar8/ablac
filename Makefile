@@ -740,6 +740,7 @@ test-serial: ablac
 	tools/test-memmove.sh $(COMPILER)
 	tools/test-fork-heap.sh $(COMPILER)
 	tools/test-gc-default.sh $(COMPILER)
+	tools/test-gc-lazy.sh $(COMPILER)
 	tools/test-fork-stop.sh $(COMPILER)
 	tools/test-frozen.sh $(COMPILER)
 	tools/test-shipped-root.sh $(COMPILER)

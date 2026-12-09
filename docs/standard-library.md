@@ -440,6 +440,17 @@ batch its parent's helper was freeing. The default costs a release hosted progra
 hello world: 17 KB more code (32.0 to 49.3 KB) and a compile 0.13 s longer (0.37 to 0.50 s), and one more
 thread once a collection has garbage to free; a `--fast` build is unchanged. tools/test-gc-default.sh covers the default and the opt-outs. The compiler turns it on itself.
 
+With background freeing and adaptive pacing (no `memorySetCollectionGrowth`, no memory limit, no stress), a
+collection the allocation started **sweeps lazily**: its pause ends after the mark, and the sweep runs afterwards, a
+million registry slots at a time at the safe points (whose skip windows stay short meanwhile) and whenever an
+allocation finds its size's free list empty. A collection, a free, a reset, the census and the statistics
+(`memoryLiveBytes`, `memoryHeapStat`) finish what is left first, so they see the swept heap. The threshold counts the
+garbage not yet swept as live until it is, so the program allocates as much before the next collection as with the
+eager sweep. On binary-trees at depth 18 the collections' pauses fell from 22 ms (median) to 8 ms, and on a game-like
+loop with a 200,000-entity world (parallel mark) from 41 to 17 ms, its frame p99 from 25 to 16 ms, its peak RSS 10%
+lower. `memoryCollect()` sweeps at once. `ABLA_GC_TRACE=1` prints `gc: lazy sweep, slots N` for such a collection and
+`gc: lazy sweep unfinished, slots left N` when the next one found it unfinished. tools/test-gc-lazy.sh covers it.
+
 `memorySetLimit(bytes)` and `memorySetCollectionGrowth(bytes)` select pressure
 collection in either mode: a program that can reach either is compiled with
 pressure safe points, and the call turns collection under pressure on at run

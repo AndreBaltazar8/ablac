@@ -23,7 +23,7 @@ for mode in release fast; do
         { echo "gc trace text ($mode): status $status: $(cat "$out/run-$mode.out")" >&2; exit 1; }
     # A --fast build has no background collector by default (tools/test-gc-default.sh), so no phases or adaptive lines.
     lines=('gc: live ')
-    [[ $mode == release ]] && lines+=('gc: phases us, pages ' 'gc: adaptive, parallel ')
+    [[ $mode == release ]] && lines+=('gc: phases us, pages ' 'gc: adaptive, parallel ' 'gc: lazy sweep, slots ')
     for line in "${lines[@]}"; do
         LC_ALL=C grep -a -- "^$line" "$out/trace-$mode.txt" > /dev/null ||
             { echo "gc trace text ($mode): the trace has no \"$line\" line" >&2; exit 1; }

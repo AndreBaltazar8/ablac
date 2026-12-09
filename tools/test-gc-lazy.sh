@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# The lazy sweep (host.ab): in a release hosted Linux program (background freeing by default), a collection the allocation
+# started ends after its mark, and safe points sweep afterwards. tests/cases/gc-lazy/churn.ab runs survivors, garbage, a
+# checkpoint and reset, live-byte reads and two threads through it. The trace shows lazy sweeps, most of them done before the
+# next collection; the output is the same with the eager sweep (ABLA_GC_BACKGROUND=0), with four mark threads, and with
+# every freed block poisoned (a survivor the sweep freed would read the poison).
+set -euo pipefail
+compiler=${1:-build/ablac}
+[[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { echo 'gc lazy: x86-64 Linux only'; exit 0; }
+out=build/gc-lazy
+rm -rf "$out"
+mkdir -p "$out"
+fail() { echo "gc lazy: $1" >&2; exit 1; }
+
+"$compiler" build tests/cases/gc-lazy/churn.ab -o "$out/churn" --no-cache > "$out/build.log" 2>&1 ||
+    { cat "$out/build.log" >&2; fail "churn.ab did not build"; }
+expected=$(ABLA_GC_BACKGROUND=0 tools/run-limited.sh "$out/churn") || fail "the eager run failed"
+[[ $expected == "lazy churn total "*" bounded true" ]] || fail "the eager run printed: $expected"
+
+ABLA_GC_TRACE=1 tools/run-limited.sh "$out/churn" > "$out/lazy.out" 2> "$out/lazy.trace" || fail "the lazy run failed"
+[[ $(<"$out/lazy.out") == "$expected" ]] || fail "lazily: $(<"$out/lazy.out"), eagerly: $expected"
+lazy=$(grep -c '^gc: lazy sweep, slots ' "$out/lazy.trace" || true)
+unfinished=$(grep -c '^gc: lazy sweep unfinished' "$out/lazy.trace" || true)
+(( lazy >= 5 )) || fail "only $lazy lazy sweeps"
+# The safe points sweep faster than the program allocates: the next collection rarely finds a sweep left to finish (a sweep
+# that only an empty free list moves leaves about one in six).
+(( unfinished * 10 <= lazy )) || fail "$unfinished of $lazy lazy sweeps were left for the next collection"
+
+for setting in ABLA_GC_WORKERS=4 ABLA_GC_POISON=1; do
+    result=$(env "$setting" tools/run-limited.sh "$out/churn") || fail "$setting: the run failed"
+    [[ $result == "$expected" ]] || fail "$setting: $result, eagerly: $expected"
+done
+echo "gc lazy: $lazy lazy sweeps ($unfinished left to the next collection), the eager, threaded and poisoned runs agree"
