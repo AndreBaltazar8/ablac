@@ -122,6 +122,11 @@ artifact container; executable remains the default. Libraries without `main`
 must explicitly publish at least one supported foreign adapter through the
 compiler API; internal Abla symbols remain hidden.
 
+`ablac --emit-llvm <file.ab>` writes host LLVM IR to standard output for a
+program with `main` or a module with a foreign export. For a module without
+either, use `ablac build <file.ab> --emit object -o module.o`. Set
+`ABLA_KEEP_LLVM_TEXT=1` on that build to keep the IR in `module.o.ll`.
+
 An x86-64 or AArch64 Linux executable without C-library dependencies links no C library. It is a static
 position-independent executable with its own entry point, memory routines,
 system calls and threads, and it imports nothing. The compiler links libc and

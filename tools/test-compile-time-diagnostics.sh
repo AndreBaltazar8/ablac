@@ -88,6 +88,25 @@ build_fails no-main.ab "$log"
 [[ $(grep -c '^error\[' "$log") -eq 1 ]] || fail "no-main: not one error" "$log"
 grep -q '^error\[E_NO_MAIN\]' "$log" || fail "no-main: no E_NO_MAIN" "$log"
 
+# LLVM text emission can run in a checkout where its usual scratch path is unavailable.
+mkdir "$output/no-scratch"
+touch "$output/no-scratch/build"
+log=$output/emit-llvm-no-main.log
+if (cd "$output/no-scratch" && "$compiler" --emit-llvm "$cases/no-main.ab" --offline) \
+    >"$output/no-main.ll" 2>"$log"; then
+    fail "emit-llvm: no-main.ab built" "$log"
+fi
+[[ ! -s $output/no-main.ll ]] || fail "emit-llvm: wrote IR after failure" "$log"
+[[ $(grep -c '^error\[' "$log") -eq 1 ]] || fail "emit-llvm: not one error" "$log"
+grep -q '^error\[E_NO_MAIN\]' "$log" || fail "emit-llvm: no E_NO_MAIN" "$log"
+grep -q '^help: .*--emit object' "$log" || fail "emit-llvm: no help for a library object" "$log"
+grep -q '^help: .*--emit object' "$output/no-main.log" ||
+    fail "no-main: no help for a library object" "$output/no-main.log"
+log=$output/object-no-main.log
+(cd "$cases" && "$compiler" build no-main.ab --emit object --fast -o "$output/library.o") \
+    >"$log" 2>&1 || fail "object: no-main.ab did not build" "$log"
+[[ -s $output/library.o ]] || fail "object: missing library.o" "$log"
+
 # A main with parameters (the entry calls it with none, so it built and trapped at start) is refused once, with the help.
 log=$output/main-parameters.log
 build_fails main-parameters.ab "$log"
