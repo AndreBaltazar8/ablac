@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Resolve unqualified imports at each use, using the same candidates at run and build time.
+set -euo pipefail
+project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+compiler=${1:-build/ablac}
+case $compiler in /*) ;; *) compiler=$project_root/$compiler ;; esac
+cases=$project_root/tests/cases/import-use-resolution
+mkdir -p "$project_root/build"
+output=$(mktemp -d "$project_root/build/import-use-resolution.XXXXXX")
+trap 'rm -rf "$output"' EXIT
+
+expect_status_42() {
+    local status=0
+    "$@" > "$output/run.log" 2>&1 || status=$?
+    if [[ $status != 42 ]]; then
+        cat "$output/run.log" >&2
+        printf 'Expected exit 42, got %s: %s\n' "$status" "$*" >&2
+        exit 1
+    fi
+}
+
+for fixture in unused disjoint disjoint-reversed mixed named shadow reexports aliased constructor type-and-value generic; do
+    for engine in interp jit auto; do
+        ABLA_COMPILE_EVAL=$engine "$compiler" build "$cases/$fixture.ab" -o "$output/$fixture" --no-cache
+        expect_status_42 "$output/$fixture"
+    done
+    expect_status_42 "$compiler" run --jit "$cases/$fixture.ab"
+done
+
+reject() {
+    local fixture=$1 name=$2
+    shift 2
+    if "$compiler" build "$cases/$fixture.ab" -o "$output/rejected" --no-cache "$@" > "$output/error.log" 2>&1; then
+        printf '%s unexpectedly built\n' "$fixture" >&2
+        exit 1
+    fi
+    if ! grep -Fq 'E_IMPORT_UNQUALIFIED_AMBIGUOUS' "$output/error.log" ||
+        ! grep -Fq "$(printf 'unqualified declaration `%s`' "$name")" "$output/error.log" ||
+        ! grep -Fq 'left.ab' "$output/error.log" ||
+        ! grep -Fq 'right.ab' "$output/error.log"; then
+        cat "$output/error.log" >&2
+        printf 'Missing ambiguity details for %s\n' "$fixture" >&2
+        exit 1
+    fi
+}
+
+reject ambiguous-call tied
+reject ambiguous-value shared
+reject ambiguous-type Shape
+reject ambiguous-reexport shared
+reject unused shared --strict-imports=error
+node - "$compiler" "$cases" <<'JS'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
+
+const [compiler, fixtures] = process.argv.slice(2);
+const entry = path.join(fixtures, "editor.ab");
+const uri = pathToFileURL(entry).href;
+const source = fs.readFileSync(entry, "utf8");
+const position = (needle) => Buffer.byteLength(source.slice(0, source.indexOf(needle)));
+const calls = [["pick(20)", "left.ab"], ['pick("abc', "right.ab"]];
+const changed = source.replace("pick(20)", "tied(20)");
+const requests = [
+  ["initialize", { workspaceRoots: [fixtures], clientName: "import-use-resolution", clientVersion: "1", analysisMode: "graph-v2" }],
+  ["analyze", { roots: [entry] }],
+  ...calls.flatMap(([needle]) => ["query/definition", "query/hover"].map(method =>
+    [method, { uri, offset: position(needle) }])),
+  ["document/open", { uri, version: 1, text: changed }],
+  ["analyze", { roots: [entry] }],
+  ["query/definition", { uri, offset: position("pick(20)") }],
+  ["document/change", { uri, version: 2, text: source }],
+  ["analyze", { roots: [entry] }],
+  ["query/definition", { uri, offset: position("pick(20)") }],
+  ["shutdown", {}],
+];
+const run = spawnSync(compiler, ["analyze", "--stdio"], {
+  input: requests.map(([method, params], id) => JSON.stringify({ schema: 1, id: id + 1, method, params })).join("\n") + "\n",
+  encoding: "utf8",
+  maxBuffer: 8 * 1024 * 1024,
+});
+assert.equal(run.status, 0, run.stderr);
+const responses = run.stdout.trim().split("\n").map(line => JSON.parse(line));
+for (const [i, [, module]] of calls.entries()) {
+  const definition = responses.find(response => response.id === 3 + i * 2)?.result?.value;
+  const hover = responses.find(response => response.id === 4 + i * 2)?.result?.value;
+  assert.equal(definition?.uri, pathToFileURL(path.join(fixtures, module)).href);
+  assert.equal(hover?.symbol?.uri, definition.uri);
+  assert.equal(hover?.type, "int");
+}
+const result = id => responses.find(response => response.id === id)?.result;
+for (const [, module] of calls) {
+  const declaration = result(2).documents.find(document =>
+    document.uri === pathToFileURL(path.join(fixtures, module)).href);
+  assert.ok(declaration?.symbols.some(symbol => symbol.name === "pick"));
+}
+const ambiguous = result(8).documents.find(document => document.uri === uri);
+assert.ok(ambiguous.diagnostics.some(diagnostic =>
+  diagnostic.code === "E_IMPORT_UNQUALIFIED_AMBIGUOUS"));
+assert.equal(result(9)?.value, null);
+assert.equal(result(12)?.value?.uri, pathToFileURL(path.join(fixtures, "left.ab")).href);
+JS
+echo 'import use resolution: overloads, shadowing, ambiguity and eager checking'

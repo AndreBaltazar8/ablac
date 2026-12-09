@@ -1,3 +1,4 @@
+import "source_rewrite.ab"
 import "parser.ab"
 import "f32_literal.ab"
 // Named-call selection uses sema's inference and lexical scopes. This cache is
@@ -14,7 +15,8 @@ import "abla/sys/linux/process"
 class BootstrapNamedChoice(
     val source: string, val begin: int, val end: int, val kind: string, val text: string,
     val declaration: int, val method: int, val member: bool, val result: string,
-    val autoCopy: bool = false, val copyUnavailable: string = ""
+    val autoCopy: bool = false, val copyUnavailable: string = "",
+    val ambiguity: array<string> = []
 )
 class BootstrapNamedProbe(val choices: array<BootstrapNamedChoice>) {
     fun find(source: string, expression: BootstrapExpression): BootstrapNamedChoice? {
@@ -41,6 +43,8 @@ fun bootstrapNamedProbeBody(expression: BootstrapExpression): bool {
     if (bootstrapIsDestructureRead(expression)) return true
     if ((expression.kind == "call" || expression.kind == "member.call") &&
         bootstrapNamedHasArguments(expression)) return true
+    if (expression.kind == "call" &&
+        bootstrapImportedOverloadOf(bootstrapNamedCallBase(expression.text)) != null) return true
     for (child in expression.children) if (bootstrapNamedProbeBody(child)) return true
     false
 }
@@ -80,6 +84,7 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer,
     if (previous != null) return previous.result
     val named = bootstrapNamedHasArguments(expression)
     val name = bootstrapNamedCallBase(expression.text)
+    val imported = bootstrapImportedOverloadOf(name)
     val members = expression.kind == "member.call"
     if (!members && analyzer.callsLocal(expression.text, expression.children.size)) {
         return if (named) "unknown" else ""
@@ -124,7 +129,14 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer,
         index = 0
         while (index < analyzer.declarations.size) {
             val declaration = analyzer.declarations[index]
-            if (declaration.extensionOwner == "" && declaration.name == name &&
+            var matches = declaration.name == name
+            if (imported != null && declaration.extensionOwner == "") {
+                for (provider in 0 until imported.modules.size) {
+                    if (declaration.name == imported.names[provider] &&
+                        bootstrapGenericSourceFile(declaration.sourceIdentity) == imported.modules[provider]) matches = true
+                }
+            }
+            if (declaration.extensionOwner == "" && matches &&
                 (declaration.kind == "fun" || declaration.kind == "compile.fun" ||
                  declaration.kind == "class")) {
                 declarations.append(index); methods.append(-1)
@@ -165,7 +177,7 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer,
             return result
         }
     }
-    if (!named && declarations.size < 2) {
+    if (!named && imported == null && declarations.size < 2) {
         // The receiver was already inferred above: continue through sema's
         // ordinary member/generic-call inference without inferring it twice.
         if (members) {
@@ -197,6 +209,7 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer,
     var best = -1
     var bestScore = -1
     var ties = false
+    var tied = -1
     var fitting = 0
     var resultType = "unknown"
     var candidate = 0
@@ -281,16 +294,25 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer,
         if (fits) {
             fitting = fitting + 1
             if (score > bestScore) {
-                best = candidate; bestScore = score; ties = false
+                best = candidate; bestScore = score; ties = false; tied = -1
                 val returned = bootstrapGenericSubstitute(
                     bootstrapGenericPattern(declaration.resultType, analyzer.generics), parameters,
                     bindings)
                 resultType = if (declaration.kind == "class") declaration.name
                     else if (bootstrapGenericMentions(returned, parameters)) "unknown"
                     else bootstrapNormalizeType(bootstrapGenericTypeString(returned))
-            } else if (score == bestScore) ties = true
+            } else if (score == bestScore) {
+                ties = true
+                if (bootstrapGenericSourceFile(declaration.sourceIdentity) !=
+                    bootstrapGenericSourceFile(analyzer.declarations[declarations[best]].sourceIdentity)) tied = candidate
+            }
         }
         candidate = candidate + 1
+    }
+    val ambiguity: array<string> = []
+    if (imported != null && !unknown && ties && tied >= 0) {
+        ambiguity.append(bootstrapGenericSourceFile(analyzer.declarations[declarations[best]].sourceIdentity))
+        ambiguity.append(bootstrapGenericSourceFile(analyzer.declarations[declarations[tied]].sourceIdentity))
     }
     if (ties || (unknown && fitting > 1)) best = -1
     val selected = if (best >= 0) declarations[best] else -2
@@ -314,7 +336,7 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer,
     }
     cache.choices.append(BootstrapNamedChoice(analyzer.currentSourceIdentity,
         expression.begin, expression.end, expression.kind, expression.text,
-        selected, method, member, resultType))
+        selected, method, member, resultType, ambiguity = ambiguity))
     resultType
 }
 

@@ -3220,13 +3220,17 @@ fun main {
   is allowed, and each module sees the other's declarations. (A cycle of
   *packages* is `E_PACKAGE_CYCLE`, see [packages.md](packages.md).) A path
   that names no file is `E_IMPORT_NOT_FOUND`.
-- Without an alias, every top-level declaration of the imported module is
-  visible by its short name. Two unaliased imports that expose the same name
-  make that name ambiguous: `E_IMPORT_UNQUALIFIED_AMBIGUOUS`. Source order
-  never picks a winner, so add an alias (the editor offers one for either
-  import, and then `alias.name` where a name of the aliased module stands
-  bare). A module that declares the name itself needs none: its own
-  declaration hides what its imports expose under that name.
+- Without an alias, a module's public top-level declarations are available
+  by their short names. Two imports can expose the same name. A type
+  annotation considers type declarations, and a call considers callable
+  declarations. Functions from different modules participate in the same
+  overload ranking, so argument types can select one of them. A use with
+  equally good candidates from different modules reports
+  `E_IMPORT_UNQUALIFIED_AMBIGUOUS` at the name, naming the modules. Qualify
+  the use through an import alias to select a module. Local bindings and the
+  importing module's own declarations still hide imported declarations.
+  Use `--strict-imports=error` to check for collisions at the import itself,
+  including names the module never uses.
 - Visibility is program-wide by default. A declaration that isn't `private`
   is visible by its short name in every module of the program, including
   modules that don't import its module, directly or at all. Importing still
@@ -3389,8 +3393,8 @@ fun main {
   `ablac new name --lib` makes `src/lib.ab` an index over its modules.)
 - The index passes on only what the files declare without `private`; a file it
   does not list stays out of reach (strict imports say `E_NAME_NOT_IMPORTED`).
-  Two files that declare one name make it `E_IMPORT_UNQUALIFIED_AMBIGUOUS` for
-  whoever imports the index, as if they had imported both.
+  When two files expose the same short name, a module importing the index
+  resolves each use as if it had imported both files.
 - A file of the directory imports its siblings directly, not through the index:
   a file that imports the index it is part of makes a cycle of imports.
 - Importing the index loads every file it lists, used or not, as importing each
@@ -3422,11 +3426,9 @@ fun main {
   a module it doesn't see fits, the call is `E_NAME_NOT_IMPORTED` naming that
   module. When a seen one fits, it is chosen even if an unseen one would fit
   better.
-- A name that two imports pass on from different modules (an imported
-  module's own, or one an `export import` passes on) is
-  `E_IMPORT_UNQUALIFIED_AMBIGUOUS`, as for two direct imports, unless the
-  module declares the name itself. An imported module's own declaration of a
-  name hides what it passes on under that name.
+- Names passed on by `export import` participate in the same use-site lookup
+  as direct imports. An imported module's own declaration of a name hides
+  what it passes on under that name.
 - A subparser's text (`$mvcview <main class="shell">…`) is the subparser's to
   read: a word there that names a declaration elsewhere is no use of it. The
   expressions the subparser parses from the source as Abla

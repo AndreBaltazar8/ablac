@@ -56,7 +56,7 @@ done
 warned "$cases/strict-members/passed-on/unused.ab" "" \
     'warning[E_IMPORT_UNQUALIFIED_AMBIGUOUS]: unqualified declaration `shared` is exposed by both'
 if "$compiler" build "$cases/strict-members/passed-on/unused.ab" -o "$output_directory/invalid" --no-cache \
-    --strict-imports > "$output_directory/warn.err" 2>&1; then fail "passed-on/unused.ab compiled strict"; fi
+    --strict-imports=error > "$output_directory/warn.err" 2>&1; then fail "passed-on/unused.ab compiled in eager mode"; fi
 grep -qF 'error[E_IMPORT_UNQUALIFIED_AMBIGUOUS]' "$output_directory/warn.err" ||
     fail "passed-on/unused.ab lacks its strict error"
 

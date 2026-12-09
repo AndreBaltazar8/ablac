@@ -1,3 +1,4 @@
+import "source_rewrite.ab"
 import "named_overload.ab"
 // Named arguments become positional before analysis
 // (bootstrapNormalizeNamedArguments), and compile-time code's edits are
@@ -760,7 +761,10 @@ class BootstrapNamedArgumentNormalizer(
         }
         if (hasNamed) required = true
         if (!required && expression.kind == "call") {
-            val selectedTarget = this.target(bootstrapNamedCallBase(expression.text))
+            val name = bootstrapNamedCallBase(expression.text)
+            val imported = bootstrapImportedOverloadOf(name)
+            if (imported != null && imported.hasGeneric) return true
+            val selectedTarget = this.target(name)
             if (selectedTarget >= 0 &&
                 this.declarations[selectedTarget].kind == "class" &&
                 (expression.children.size <
@@ -1051,8 +1055,12 @@ class BootstrapNamedArgumentNormalizer(
                 memberTargets = own
             }
         }
+        val calledName = bootstrapNamedCallBase(result.text)
+        val imported = if (result.kind == "call" && !localCall)
+            bootstrapImportedOverloadOf(calledName) else null
+        val resolveImported = imported != null && (hasNamed || imported.hasGeneric)
         if (result.kind == "call" && !localCall) {
-            selectedTarget = this.target(bootstrapNamedCallBase(result.text))
+            selectedTarget = if (resolveImported) -2 else this.target(calledName)
         }
         if (result.kind == "member.call" && hasNamed) {
             if (memberTargets.owners.size == 0) {
@@ -1063,13 +1071,20 @@ class BootstrapNamedArgumentNormalizer(
                 else if (this.sameParameters(memberTargets)) 0
                 else -2
         }
-        if (hasNamed && (selectedTarget == -2 ||
+        if (resolveImported || (hasNamed && (selectedTarget == -2 ||
             (result.kind == "member.call" && selectedTarget >= 0 &&
-             this.differentOmittedDefaults(memberTargets, result.children)))) {
+             this.differentOmittedDefaults(memberTargets, result.children))))) {
             if (this.typeProbe == null)
                 this.typeProbe = bootstrapBuildNamedProbe(this.declarations, this.actions, this.actionSources)
             val probe = this.typeProbe
             val choice = if (probe != null) probe.find(this.sourceIdentity, expression) else null
+            if (imported != null && choice != null && choice.ambiguity.size == 2) {
+                this.errors = this.errors + 1
+                this.diagnostics = this.diagnostics +
+                    bootstrapPlainImportAmbiguity(imported.spelling, choice.ambiguity[0], choice.ambiguity[1]) +
+                    "source[semantic]:${this.sourceIdentity}:${result.begin}:${result.begin + calledName.size}\n"
+                return result
+            }
             if (choice != null && choice.declaration >= 0) {
                 selectedTarget = choice.declaration
                 if (!choice.member) selectedOverload = choice.declaration
@@ -1079,6 +1094,12 @@ class BootstrapNamedArgumentNormalizer(
                     selectedTarget = 0
                 }
             }
+        }
+        if (resolveImported && !hasNamed && selectedOverload >= 0) {
+            val target = this.declarations[selectedOverload].name
+            result = BootstrapExpression(result.kind,
+                "$target${result.text.slice(calledName.size, result.text.size)}",
+                result.begin, result.end, result.children)
         }
         if (!normalizeCall && selectedTarget >= 0 &&
             this.declarations[selectedTarget].kind == "class" &&

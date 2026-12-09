@@ -2697,30 +2697,117 @@ fun bootstrapAliasReachedModules(
     reached
 }
 
-/** The modules an alias of `target` finds `member` in: `target` alone when it
- *  declares it (as a module's own declaration shadows), else each module its
- *  `export import`s pass on that does. */
+/** The declarations an import of `target` exposes under `member`, by declaring module. A declaration
+ *  stops that branch of the export walk. A different branch can still reach a declaration it hides. */
 fun bootstrapAliasMemberModules(
     target: string,
     member: string,
     aliases: array<BootstrapModuleAlias>,
-    snapshots: array<BootstrapModuleSnapshot>
+    snapshots: array<BootstrapModuleSnapshot>,
+    summary: BootstrapAliasSummary? = null
 ): array<string> {
     val found: array<string> = []
-    for (module in bootstrapAliasReachedModules(target, aliases)) {
-        val snapshot = bootstrapSnapshotIndex(snapshots, module)
+    val visited = bootstrapStringSet()
+    val pending = [target]
+    visited.add(target)
+    var next = 0
+    while (next < pending.size) {
+        val module = pending[next]
+        val snapshot = if (summary == null) bootstrapSnapshotIndex(snapshots, module)
+            else summary.snapshotIndex.get(module) ?? -1
+        var declares = false
         if (snapshot >= 0) {
-            var declares = false
             for (declaration in snapshots[snapshot].discovery.declarations) {
-                if (declaration.name == member && !declaration.isPrivate) declares = true
+                if (declaration.name == member && !declaration.isPrivate &&
+                    bootstrapDeclarationNamesModuleMember(declaration)) declares = true
             }
-            if (declares) {
-                if (module == target) return [target]
-                found.append(module)
+        }
+        if (declares) {
+            found.append(module)
+        } else {
+            var edgeIndex = if (summary == null) 0 else summary.firstEdgeOf(module)
+            while (edgeIndex >= 0 && edgeIndex < aliases.size) {
+                val edge = aliases[edgeIndex]
+                if (edge.exported && edge.alias == "" && edge.importer == module &&
+                    !visited.contains(edge.target)) {
+                    visited.add(edge.target)
+                    pending.append(edge.target)
+                }
+                edgeIndex = if (summary == null) edgeIndex + 1 else summary.nextEdge[edgeIndex]
+            }
+        }
+        next = next + 1
+    }
+    found
+}
+
+class BootstrapPlainImportChoice(val name: string, val modules: array<string>)
+
+/** Names with more than one visible declaration module after following only unaliased re-exports. */
+fun bootstrapPlainImportChoices(
+    importer: BootstrapModuleSnapshot,
+    aliases: array<BootstrapModuleAlias>,
+    snapshots: array<BootstrapModuleSnapshot>,
+    summary: BootstrapAliasSummary
+): array<BootstrapPlainImportChoice> {
+    val result: array<BootstrapPlainImportChoice> = []
+    val roots: array<string> = []
+    var edge = summary.firstEdgeOf(importer.path)
+    while (edge >= 0) {
+        if (aliases[edge].alias == "" && aliases[edge].target != importer.path) {
+            roots.append(aliases[edge].target)
+        }
+        edge = summary.nextEdge[edge]
+    }
+    if (roots.size == 0) return result
+    if (roots.size == 1) {
+        var exported = false
+        var rootEdge = summary.firstEdgeOf(roots[0])
+        while (rootEdge >= 0 && !exported) {
+            exported = aliases[rootEdge].exported && aliases[rootEdge].alias == ""
+            rootEdge = summary.nextEdge[rootEdge]
+        }
+        if (!exported) return result
+    }
+
+    val own = bootstrapStringSet()
+    for (declaration in importer.discovery.declarations) {
+        if (bootstrapDeclarationNamesModuleMember(declaration)) own.add(declaration.name)
+    }
+    val seen = bootstrapStringSet()
+    val owners: Map<string, int> = Map()
+    val shared = bootstrapStringSet()
+    for (root in roots) {
+        for (path in bootstrapAliasReachedModules(root, aliases, summary)) {
+            if (path == importer.path || seen.contains(path)) continue
+            seen.add(path)
+            val index = summary.snapshotIndex.get(path)
+            if (index == null) continue
+            for (declaration in snapshots[index].discovery.declarations) {
+                val name = declaration.name
+                if (name == "" || declaration.isPrivate || own.contains(name) ||
+                    !bootstrapDeclarationNamesModuleMember(declaration)) continue
+                val first = owners.get(name)
+                if (first == null) owners.set(name, index)
+                else if (first != index) shared.add(name)
             }
         }
     }
-    found
+
+    for (name in shared.keys) {
+        val modules: array<string> = []
+        val providers = bootstrapStringSet()
+        for (root in roots) {
+            for (provider in bootstrapAliasMemberModules(root, name, aliases, snapshots, summary)) {
+                if (provider != importer.path && !providers.contains(provider)) {
+                    providers.add(provider)
+                    modules.append(provider)
+                }
+            }
+        }
+        if (modules.size > 1) result.append(BootstrapPlainImportChoice(name, modules))
+    }
+    result
 }
 
 fun bootstrapAliasSummary(
@@ -3244,13 +3331,13 @@ fun bootstrapModuleShadows(
                 var second = shared[group]
                 while (second >= 0 && !shadows && !sibling) {
                     if (entryModules[second] != entryModules[first] &&
-                        !bootstrapDeclarationsOverload(
+                        (!bootstrapDeclarationsOverload(
                             firstDeclaration,
                             snapshots[entryModules[second]]
                                 .discovery.declarations[
                                     entryDeclarations[second]
                                 ]
-                        )) {
+                        ) || (!bootstrapStrictImportsEagerAmbiguity && firstDeclaration.typeParameters.size > 0))) {
                         if (bootstrapModuleReaches(
                             entryModules[first], entryModules[second],
                             edgeImporters, edgeTargets, snapshots.size
@@ -3415,6 +3502,32 @@ fun bootstrapSiblingBindings(
     result
 }
 
+fun bootstrapPlainImportIsType(kind: string): bool =
+    kind == "class" || kind == "interface" || kind == "type" || kind == "enum"
+
+fun bootstrapPlainImportIsCallable(kind: string): bool =
+    kind == "fun" || kind == "extern" || kind == "compile.fun" || kind == "class"
+
+fun bootstrapPlainImportDeclaredName(path: string, name: string,
+    shadows: array<BootstrapModuleShadow>, summary: BootstrapAliasSummary
+): string {
+    val index = bootstrapModuleShadowIndex(shadows, path)
+    if (summary.targetPrefix(path) != "" ||
+        (index >= 0 && bootstrapAffineNamesContain(shadows[index].names, name))) {
+        return "${bootstrapModuleCanonicalPrefix(path)}$name"
+    }
+    name
+}
+
+fun bootstrapPlainImportCallAhead(tokens: array<BootstrapToken>, index: int): bool {
+    if (index >= tokens.size) return false
+    if (tokens[index].kind() == BOOTSTRAP_TOKEN_LPAREN) return true
+    if (tokens[index].kind() != BOOTSTRAP_TOKEN_LESS) return false
+    val end = bootstrapTypeSpanEnd(tokens, index + 1)
+    end + 1 < tokens.size && tokens[end].kind() == BOOTSTRAP_TOKEN_GREATER &&
+        tokens[end + 1].kind() == BOOTSTRAP_TOKEN_LPAREN
+}
+
 fun bootstrapRewriteModuleSource(
     snapshot: BootstrapModuleSnapshot,
     aliases: array<BootstrapModuleAlias>,
@@ -3425,7 +3538,9 @@ fun bootstrapRewriteModuleSource(
     val names: array<string> = []
     val replacements: array<string> = []
     val importedFrom = bootstrapModuleRewriteNames(snapshot, aliases, snapshots, shadows, summary, names, replacements)
-    bootstrapRewriteModuleNames(snapshot, aliases, snapshots, summary, names, replacements, importedFrom)
+    val choices = if (bootstrapStrictImportsEagerAmbiguity) []
+        else bootstrapPlainImportChoices(snapshot, aliases, snapshots, summary)
+    bootstrapRewriteModuleNames(snapshot, aliases, snapshots, shadows, summary, names, replacements, importedFrom, choices)
 }
 
 /** The names bootstrapRewriteModuleSource gives a prefix in `snapshot`, each with its replacement, appended to `names`
@@ -3551,6 +3666,8 @@ fun bootstrapModuleRewriteKey(
         if (aliases[edge].importer == snapshot.path && aliases[edge].alias != "") return ""
         edge = summary.nextEdge[edge]
     }
+    if (!bootstrapStrictImportsEagerAmbiguity &&
+        bootstrapPlainImportChoices(snapshot, aliases, snapshots, summary).size > 0) return ""
     val names: array<string> = []
     val replacements: array<string> = []
     val importedFrom = bootstrapModuleRewriteNames(snapshot, aliases, snapshots, shadows, summary, names, replacements)
@@ -3563,11 +3680,26 @@ fun bootstrapRewriteModuleNames(
     snapshot: BootstrapModuleSnapshot,
     aliases: array<BootstrapModuleAlias>,
     snapshots: array<BootstrapModuleSnapshot>,
+    shadows: array<BootstrapModuleShadow>,
     summary: BootstrapAliasSummary,
-    names: array<string>,
+    var names: array<string>,
     replacements: array<string>,
-    importedFrom: int
+    importedFrom: int,
+    choices: array<BootstrapPlainImportChoice>
 ): string {
+    val choicesByName: Map<string, int> = Map()
+    var choiceIndex = 0
+    while (choiceIndex < choices.size) {
+        choicesByName.set(choices[choiceIndex].name, choiceIndex)
+        if (!bootstrapAffineNamesContain(names, choices[choiceIndex].name)) {
+            names.append(choices[choiceIndex].name)
+        }
+        choiceIndex = choiceIndex + 1
+    }
+    val importedOverloads: array<BootstrapImportedOverload> = []
+    val emittedOverloads = bootstrapStringSet()
+    var importUseErrors = 0
+    var importUseDiagnostics = ""
     val declarationBounds = if (names.size > 0) {
         bootstrapDeclarationBoundNamesIn(snapshot.source, snapshot.discovery, bootstrapModuleTokens(snapshot))
     } else []
@@ -3602,9 +3734,17 @@ fun bootstrapRewriteModuleNames(
         var cursor = 0
         var tokenIndex = 0
         var inImport = false
+        var typeEnd = 0
         while (tokenIndex < tokens.size) {
             val token = tokens[tokenIndex]
             if (token.kind() == BOOTSTRAP_TOKEN_IMPORT) inImport = true
+            if (choices.size > 0 && (token.kind() == BOOTSTRAP_TOKEN_COLON ||
+                token.kind() == BOOTSTRAP_TOKEN_AS ||
+                (token.kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+                    bootstrapTokenText(snapshot.source, token) == "is"))) {
+                val end = bootstrapTypeSpanEnd(tokens, tokenIndex + 1)
+                if (end > typeEnd) typeEnd = end
+            }
             if (token.kind() == BOOTSTRAP_TOKEN_NEWLINE || token.kind() == BOOTSTRAP_TOKEN_SEMICOLON) {
                 inImport = false
             }
@@ -3632,7 +3772,7 @@ fun bootstrapRewriteModuleNames(
                 val memberName = bootstrapTokenText(snapshot.source, member)
                 var memberPrefix = aliasPrefixes[qualified]
                 val declaring = bootstrapAliasMemberModules(
-                    aliases[aliasEdges[qualified]].target, memberName, aliases, snapshots
+                    aliases[aliasEdges[qualified]].target, memberName, aliases, snapshots, summary
                 )
                 if (declaring.size > 0) {
                     memberPrefix = bootstrapModuleCanonicalPrefix(declaring[0])
@@ -3707,7 +3847,55 @@ fun bootstrapRewriteModuleNames(
                     output =
                         "$output${snapshot.source.slice(cursor, token.begin())}"
                     rewrittenBegins.append(output.size)
-                    output = "$output${replacements[replacement]}"
+                    val name = names[replacement]
+                    val choice = if (replacement >= importedFrom) choicesByName.get(name) else null
+                    var rewrittenName = if (replacement < replacements.size) replacements[replacement] else name
+                    if (choice != null) {
+                        val inType = tokenIndex < typeEnd
+                        val call = !inType && bootstrapPlainImportCallAhead(tokens, tokenIndex + 1)
+                        val selectedModules: array<string> = []
+                        val selectedNames: array<string> = []
+                        var hasGeneric = false
+                        for (path in choices[choice].modules) {
+                            val owner = summary.snapshotIndex.get(path)
+                            if (owner == null) continue
+                            var eligible = false
+                            for (declaration in snapshots[owner].discovery.declarations) {
+                                if (declaration.name != name || declaration.isPrivate ||
+                                    !bootstrapDeclarationNamesModuleMember(declaration)) continue
+                                if (if (inType) bootstrapPlainImportIsType(declaration.kind)
+                                    else if (call) bootstrapPlainImportIsCallable(declaration.kind)
+                                    else !bootstrapPlainImportIsType(declaration.kind)) {
+                                    eligible = true
+                                    if (declaration.typeParameters.size > 0) hasGeneric = true
+                                }
+                            }
+                            if (eligible) {
+                                selectedModules.append(path)
+                                selectedNames.append(bootstrapPlainImportDeclaredName(path, name, shadows, summary))
+                            }
+                        }
+                        if (selectedModules.size == 1) {
+                            rewrittenName = selectedNames[0]
+                        } else if (selectedModules.size > 1) {
+                            if (call) {
+                                rewrittenName = "__abla_import_choice_${bootstrapModuleCanonicalPrefix(snapshot.path)}$name"
+                                if (!emittedOverloads.contains(rewrittenName)) {
+                                    emittedOverloads.add(rewrittenName)
+                                    importedOverloads.append(BootstrapImportedOverload(
+                                        rewrittenName, name, selectedNames, selectedModules, hasGeneric
+                                    ))
+                                }
+                            } else {
+                                rewrittenName = selectedNames[0]
+                                importUseErrors = importUseErrors + 1
+                                importUseDiagnostics = "$importUseDiagnostics" +
+                                    bootstrapPlainImportAmbiguity(name, selectedModules[0], selectedModules[1]) +
+                                    "source[import-use]:${snapshot.path}:${token.begin()}:${token.end()}\n"
+                            }
+                        }
+                    }
+                    output = "$output$rewrittenName"
                     rewrittenEnds.append(output.size)
                     originalBegins.append(token.begin())
                     originalEnds.append(token.end())
@@ -3745,7 +3933,7 @@ fun bootstrapRewriteModuleNames(
     }
     bootstrapRecordSourceRewrite(BootstrapSourceRewrite(
         snapshot.path, rewrittenBegins, rewrittenEnds, originalBegins,
-        originalEnds, snapshot.source, rewritten.size
+        originalEnds, snapshot.source, rewritten.size, importedOverloads, importUseErrors, importUseDiagnostics
     ))
     rewritten
 }
@@ -4917,7 +5105,7 @@ fun bootstrapValidateStrictImports(
                     lines = "$lines$reportLine"
                 }
             }
-            if (strict[module] || warned[module]) {
+            if ((bootstrapStrictImportsEagerAmbiguity && strict[module]) || warned[module]) {
                 val ambiguity = bootstrapStrictPassedOnAmbiguity(
                     module, aliases, snapshots, names, declaring, sharedNames
                 )
@@ -6138,7 +6326,7 @@ class BootstrapModuleGraph(
                 sharesName = true
             }
         }
-        if (edge.alias == "" && sharesName) {
+        if (bootstrapStrictImportsEagerAmbiguity && edge.alias == "" && sharesName) {
             // A name the importing module declares itself hides what its imports expose under that name (language.md, "Imports").
             val own = bootstrapStringSet()
             for (declaration in importer.discovery.declarations) {
@@ -6940,6 +7128,11 @@ class BootstrapModuleGraph(
         val aliasValidation = bootstrapValidateImportAliases(
             this.aliases, this.state
         )
+        for (snapshot in preparedSnapshots) {
+            val rewrite = bootstrapSourceRewriteOf(snapshot.path)
+            this.errors = this.errors + rewrite.importUseErrors
+            this.diagnostics = "${this.diagnostics}${rewrite.importUseDiagnostics}"
+        }
         bootstrapFrontendTraceMemory("parse.aliases")
         // W_UNUSED_IMPORT warns within the program's project: the entry this graph was rooted at (the first graph
         // parsed is the program's; a compile-time graph parses later).

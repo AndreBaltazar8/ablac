@@ -1,3 +1,4 @@
+import "source_rewrite.ab"
 import "named_overload.ab"
 import "analysis_budget.ab"
 import "call_targets.ab"
@@ -14995,8 +14996,10 @@ class BootstrapAnalyzer(
     // read through the same declaration tables as ordinary calls; `owner` is
     // "" for a free function.
     fun overloadDeclarationIndex(owner: string, name: string): int =
-        if (owner == "") this.functionIndexOf(name)
-        else this.methodDeclarations.find(owner, name)
+        if (owner == "") {
+            val function = this.functionIndexOf(name)
+            if (function >= 0) function else this.typeDeclarations.find(name)
+        } else this.methodDeclarations.find(owner, name)
 
     fun overloadDeclaration(owner: string, index: int): BootstrapDeclaration =
         if (owner == "") this.declarations[index]
@@ -15016,6 +15019,8 @@ class BootstrapAnalyzer(
         var best = ""
         var bestExact = -1
         var ambiguous = false
+        var tied = ""
+        var visibleTied = ""
         // Under strict imports a module chooses among the overloads it sees: the best of those (`visibleBest`), and
         // whether any it doesn't see was a candidate.
         var visibleBest = ""
@@ -15064,7 +15069,10 @@ class BootstrapAnalyzer(
                     best = name
                     bestExact = exact
                     ambiguous = false
-                } else if (fits && exact == bestExact) ambiguous = true
+                } else if (fits && exact == bestExact) {
+                    ambiguous = true
+                    tied = name
+                }
                 // (A class's own method belongs to its type, as does an extension in the type's module: always
                 // seen.)
                 var hidden = if (moduleQualified || (owner != "" && declaration.extensionOwner == "")) 0
@@ -15075,7 +15083,10 @@ class BootstrapAnalyzer(
                     visibleBest = name
                     visibleExact = exact
                     visibleAmbiguous = false
-                } else if (fits && hidden != 1 && exact == visibleExact) visibleAmbiguous = true
+                } else if (fits && hidden != 1 && exact == visibleExact) {
+                    visibleAmbiguous = true
+                    visibleTied = name
+                }
             }
             candidate = candidate + 1
         }
@@ -15083,6 +15094,7 @@ class BootstrapAnalyzer(
             if (visibleBest != "" || visibleAmbiguous) {
                 best = visibleBest
                 ambiguous = visibleAmbiguous
+                tied = visibleTied
             } else if (best != "" && !ambiguous) {
                 // Only an overload of a module it doesn't see fits: E_NAME_NOT_IMPORTED naming that module (a member
                 // call's extension is reported where the call is checked, checkStrictMember).
@@ -15119,12 +15131,26 @@ class BootstrapAnalyzer(
                 )
             }
         }
+        val importChoice = if (owner == "") bootstrapImportedOverloadOf(key) else null
+        if (ambiguous && importChoice != null) {
+            val first = this.overloadDeclaration(owner, this.overloadDeclarationIndex(owner, best))
+            val second = this.overloadDeclaration(owner, this.overloadDeclarationIndex(owner, tied))
+            val firstModule = bootstrapGenericSourceFile(first.sourceIdentity)
+            val secondModule = bootstrapGenericSourceFile(second.sourceIdentity)
+            if (firstModule != secondModule) {
+                this.overloadFailures = this.overloadFailures +
+                    bootstrapPlainImportAmbiguity(importChoice.spelling, firstModule, secondModule) +
+                    "source[semantic]:${this.currentSourceIdentity}:${at.begin}:${at.begin + key.size}\n"
+                return ""
+            }
+        }
         if (ambiguous || (best == "" && !operatorOnly)) {
             var types = ""
             for (type in argumentTypes) types = if (types == "") type else "$types,$type"
+            val shown = if (importChoice != null) importChoice.spelling else key
             val reason = if (ambiguous) "ambiguous" else "no-match"
             this.overloadFailures =
-                "${this.overloadFailures}error[E_SEMANTIC]: call.overload-$reason:$key($types)\nsource[semantic]:${this.currentSourceIdentity}:${at.begin}:${if (at.end > at.begin) at.end else at.begin + 1}\n"
+                "${this.overloadFailures}error[E_SEMANTIC]: call.overload-$reason:$shown($types)\nsource[semantic]:${this.currentSourceIdentity}:${at.begin}:${if (at.end > at.begin) at.end else at.begin + 1}\n"
             // The `\$json` subparser wraps each value in this helper: say what the
             // literal accepts rather than naming the helper alone.
             if (!ambiguous && key == "ablaJsonValue") {
@@ -15157,6 +15183,7 @@ class BootstrapAnalyzer(
         ))
         val index = this.overloadDeclarationIndex(owner, name)
         val declaration = this.overloadDeclaration(owner, index)
+        if (declaration.kind == "class") return declaration.name
         // An inferred result is its body's (ct_infer.ab).
         bootstrapResolvedResultType(
             this,

@@ -3,7 +3,7 @@
 # program: each module's names mean the declarations its own imports reach, however far (#830). Before, the program-wide
 # names met as `symbol.duplicate:Conn` and a transitive constructor call matched the wrong class (`constructor.arity:Conn`).
 # The compile-time evaluator resolves them the same way, and an aliased module's intrinsic runs under `#` (it was refused as
-# trusted.native: the effect check read the prefixed name). A module that imports both unqualified is still
+# trusted.native: the effect check read the prefixed name). A use that matches both unqualified imports is
 # E_IMPORT_UNQUALIFIED_AMBIGUOUS.
 set -euo pipefail
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -45,6 +45,6 @@ if "$compiler" build "$cases/ambiguous/main.ab" -o "$output_directory/ambiguous"
     echo "module siblings: ambiguous/main.ab compiled" >&2
     exit 1
 fi
-grep -qF 'error[E_IMPORT_UNQUALIFIED_AMBIGUOUS]: unqualified declaration `Conn`' "$output_directory/ambiguous.err" ||
+grep -qF 'error[E_IMPORT_UNQUALIFIED_AMBIGUOUS]: unqualified declaration `connect`' "$output_directory/ambiguous.err" ||
     { cat "$output_directory/ambiguous.err" >&2; echo "module siblings: no ambiguity error" >&2; exit 1; }
-echo "module siblings: same-named declarations of sibling modules resolve by module (release, --fast, #); aliased intrinsics under #; a direct double import is ambiguous"
+echo "module siblings: same-named declarations of sibling modules resolve by module (release, --fast, #); aliased intrinsics under #; an equally good call is ambiguous"
