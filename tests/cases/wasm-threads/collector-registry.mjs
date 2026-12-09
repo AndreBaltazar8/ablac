@@ -53,7 +53,9 @@ export default async function check(host) {
             equal(await peer, "poll");
         }
 
+        equal(Boolean(guest.registry_blocked(1n)), false);
         equal(await command("block"), "block");
+        equal(Boolean(guest.registry_blocked(1n)), true);
         const blockedEpoch = stop();
         const leaving = command("unblock");
         await started(state);
@@ -63,6 +65,7 @@ export default async function check(host) {
         guest.registry_resume(blockedEpoch);
         equal(await leaving, "unblock");
         equal(Atomics.load(state, 0), 2);
+        equal(Boolean(guest.registry_blocked(1n)), false);
 
         guest.registry_region_enter(0n);
         equal(guest.registry_stop(timeout), 0n);
@@ -70,6 +73,7 @@ export default async function check(host) {
         guest.registry_region_leave(0n);
 
         equal(await command("unregister"), "unregister");
+        equal(Boolean(guest.registry_blocked(1n)), false);
         const emptyEpoch = stop();
         const joining = command("register");
         await started(state);
