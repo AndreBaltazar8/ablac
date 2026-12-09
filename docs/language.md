@@ -187,6 +187,16 @@ A template may insert strings, integers of any width (in decimal, a `u64`
 unsigned), a `char` (as its character), a nominal scalar (as the value it
 wraps), `bool`, and `f64`/`f32` (with `import "abla/float/text"`; without it
 the error says so). Other types are `string.interpolation:<type>`.
+A class that declares `: Text` is inserted as its `text()`: `"${p}"` is
+`p.text()`. `Text` is `interface Text { fun text(): string }`, declared by
+`import "abla/text/render"`, and it is opt-in: a class with a `text()` method that
+does not declare it is still `string.interpolation:<class>`, and the help says
+how to implement it (the editor offers the fix). A class gets it by `: Text`, by
+`extend C : Text` with `fun C.text(): string`, or through an interface that
+extends `Text`; generic code can require it (`fun <T: Text> show(v: T)`). A
+resource class can't implement it (a resource class doesn't conform to a plain
+interface): write `${r.text()}` there. Enums, nominal scalars and the built-in
+types are inserted as above, and a primitive is not a `Text`.
 A nullable value must be checked for `null` first
 (`string.interpolation:nullable:...`). A template made only of literal text
 and top-level `val`s holding such strings is folded into one constant at

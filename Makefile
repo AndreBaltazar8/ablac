@@ -448,6 +448,7 @@ test-serial: ablac
 	tools/test-exhaustive-when.sh $(COMPILER)
 	tools/test-character-literals.sh $(COMPILER)
 	tools/test-enums.sh $(COMPILER)
+	tools/test-text-interface.sh $(COMPILER)
 	tools/test-args.sh $(COMPILER)
 	tools/test-for-index.sh $(COMPILER)
 	tools/test-missing-tool.sh $(COMPILER)

@@ -253,7 +253,7 @@ fun main {}
 | `call.overload-ambiguous`, `call.overload-no-match` | see [overloads](language.md#overloads-and-operator-functions) |
 | `arithmetic.type@<offset>:<left>:<right>`, `bitwise.type`, `comparison.type`, `logical.type`, `unary.boolean` | operand types that don't fit the operator ([integers](language.md#integers)); `<`, `<=`, `>`, `>=` take numbers and strings only |
 | `division.zero@<offset>` | an integer divisor that is always zero ([integers](language.md#integers)) |
-| `string.interpolation:<type>` | a value a template can't insert ([strings](language.md#lexical-structure)) |
+| `string.interpolation:<type>` | a value a template can't insert ([strings](language.md#lexical-structure)); for a class the help says to implement `Text` (`import "abla/text/render"`, `class P(...) : Text` with `fun text(): string`), and the editor has a fix that writes it |
 | `array.element-type`, `index.type`, `index.receiver` | array literal and indexing errors; `m[k]` on a Map is `index.receiver`, whose help names `m.get(k)` |
 | `append.*`, `truncate.size`, `clear.arity`, `filledArray.*`, `slice.*` | array and string method errors ([arrays](language.md#arrays)) |
 | `map.untyped`, `map.key-type`, `map.<method>.*` | [Map](language.md#maps) errors |

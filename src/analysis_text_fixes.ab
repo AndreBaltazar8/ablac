@@ -1,7 +1,8 @@
-// Editor quick fix for a class written in a string template (`string.interpolation:P`): declares `fun P.text(): string` after the class,
-// writing its name and the fields a template can insert (strings, integers, bool, char, enums and nominal scalars, and floats where abla/float/text is imported), and
-// writes `.text()` after the inserted value. A choice (kind "replace"). Left out: a generic class, a resource class, a class declared in
-// another file, a class that already has a `text` (a method or an extension), a `secret` field, and any field a template cannot insert.
+// Editor quick fix for a class written in a string template (`string.interpolation:P`): makes it a `Text` (abla/text/render): `: Text` on the class,
+// and a `fun text(): string` in it writing its name and the fields a template can insert (strings, integers, bool, char, enums and nominal scalars, and
+// floats where abla/float/text is imported), and the import. For a class of another file, `extend P : Text` and `fun P.text()` at the end of this one.
+// A class that already has a `text` method gets the `: Text` and the import only. Left out: a generic class, a resource class, a class with
+// conformances already, a `secret` field, and any field a template cannot insert.
 import "frontend_diagnostics.ab"
 import "parser.ab"
 import "sema.ab"
@@ -47,40 +48,8 @@ fun bootstrapAnalysisTextFixes(path: string, text: string, declarations: array<B
         }
         if (found < 0) continue
         val declaration = declarations[found]
-        val title = if (declared) "Write .text()" else "Add fun $name.text()"
-        // The inserted value of the template, from the error's place to the `}` that closes it, gets `.text()` when it is one primary expression.
-        val use: array<BootstrapFrontendFix> = []
-        // (The error's place can be inside the value: a constructor's argument. The part starts after the `${` before it.)
-        var from = value.begin
-        if (value.begin >= 0 && value.begin < text.size) {
-            val open = text.slice(0, value.begin + 1).lastIndexOf("\${")
-            if (open >= 0 && !text.slice(open, value.begin).contains("\n") && !text.slice(open, value.begin).contains("\"")) from = open + 2
-        }
-        var cursor = from
-        var depth = 0
-        while (cursor >= 0 && cursor < text.size) {
-            val byte = text[cursor]
-            if (byte == 40 || byte == 91 || byte == 123) depth = depth + 1
-            else if (byte == 41 || byte == 93) depth = depth - 1
-            else if (byte == 125) {
-                if (depth == 0) break
-                depth = depth - 1
-            } else if (byte == 10 || byte == 34) {
-                cursor = -1
-                break
-            }
-            cursor = cursor + 1
-        }
-        if (cursor > from && cursor < text.size && bootstrapFrontendIsPrimary(text.slice(from, cursor))) {
-            use.append(BootstrapFrontendFix(title, "replace", cursor, cursor, ".text()"))
-        }
-        if (declared) {
-            // The class has a text; the use only has to call it.
-            if (use.size > 0) value.fixes.append(use[0])
-            continue
-        }
-        if (declaration.sourceIdentity != path || declaration.typeParameters.size != 0 || declaration.isResource || declaration.begin < 0 ||
-            declaration.end > text.size || declaration.end < 1 || (text[declaration.end - 1] != 125 && text[declaration.end - 1] != 41)) continue
+        val title = if (declared) "Declare $name : Text" else "Implement Text for $name"
+        if (declaration.typeParameters.size != 0 || declaration.isResource || declaration.conformances.size != 0 || declaration.begin < 0) continue
         val floats = text.contains("import \"abla/float/text\"")
         var shown = ""
         for (index in 0 until declaration.parameters.size) {
@@ -91,7 +60,50 @@ fun bootstrapAnalysisTextFixes(path: string, text: string, declarations: array<B
             val field = declaration.parameters[index]
             shown = shown + (if (shown == "") "" else ", ") + "$field=\${$field}"
         }
-        val function = "\n\nfun $name.text(): string = \"$name${if (shown == "") "" else "($shown)"}\""
-        value.fixes.append(BootstrapFrontendFix(title, "replace", declaration.end, declaration.end, function, use))
+        val function = "fun text(): string = \"$name${if (shown == "") "" else "($shown)"}\""
+        val imports = bootstrapFrontendImportFix(text, "abla/text/render")
+        val more: array<BootstrapFrontendFix> = []
+        for (added in imports) more.append(BootstrapFrontendFix(added.title, added.kind, added.begin, added.end, added.newText))
+        if (declaration.sourceIdentity != path) {
+            // A class of another file: the conformance and the function are written here, after what this file has.
+            if (declared) continue
+            val owner = "\n\nextend $name : Text\nfun $name.text(): string = \"$name${if (shown == "") "" else "($shown)"}\"\n"
+            value.fixes.append(BootstrapFrontendFix(title, "replace", text.size, text.size, owner, more))
+            continue
+        }
+        // The header's end: after the parameters' `)`, or the name.
+        if (declaration.end > text.size || declaration.end < 1) continue
+        var headerEnd = declaration.begin
+        val nameAt = text.slice(headerEnd, declaration.end).indexOf(name)
+        if (nameAt < 0) continue
+        headerEnd = headerEnd + nameAt + name.size
+        if (headerEnd < text.size && text[headerEnd] == 40) {
+            var depth = 0
+            while (headerEnd < text.size) {
+                if (text[headerEnd] == 40) depth = depth + 1
+                else if (text[headerEnd] == 41) {
+                    depth = depth - 1
+                    if (depth == 0) {
+                        headerEnd = headerEnd + 1
+                        break
+                    }
+                }
+                headerEnd = headerEnd + 1
+            }
+        }
+        var after = headerEnd
+        while (after < text.size && (text[after] == 32 || text[after] == 9)) after = after + 1
+        if (after >= text.size || text[after] == 58) continue
+        var header = " : Text"
+        if (!declared) {
+            if (text[after] == 123) {
+                // A body: the function is its first member.
+                more.append(BootstrapFrontendFix(title, "replace", after + 1, after + 1, "\n    $function"))
+            } else if (after >= declaration.end - 1 || text[after] == 10) {
+                // No body: one edit gives the conformance and a body (two inserts at one place have no order).
+                header = " : Text {\n    $function\n}"
+            } else continue
+        }
+        value.fixes.append(BootstrapFrontendFix(title, "replace", headerEnd, headerEnd, header, more))
     }
 }

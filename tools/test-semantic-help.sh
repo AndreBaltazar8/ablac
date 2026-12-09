@@ -85,7 +85,7 @@ expect nullable-print 'error[E_SEMANTIC]: string.interpolation:nullable:i64'
 expect nullable-print 'help: `${...}` puts a value into text, and this one is `int?`, which can be null: give it a default, `${value ?? ...}`, or check it first'
 build class-print
 expect class-print 'error[E_SEMANTIC]: string.interpolation:Point'
-expect class-print 'help: a class has no text in a template: write its fields (`${value.field}`), or declare `fun Point.text(): string` and write `${value.text()}`'
+expect class-print 'help: a class has no text in a template unless it implements `Text` (`import "abla/text/render"`, then `class Point(...) : Text` with a `fun text(): string`): or write its fields (`${value.field}`)'
 build arith-function
 expect arith-function 'help: `+` takes two numbers of one type, and these are `(int) -> int` and `int`'
 absent arith-function 'these are `function:'
