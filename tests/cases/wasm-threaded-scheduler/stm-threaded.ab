@@ -1,0 +1,83 @@
+import "abla/memory"
+import "abla/process/exit"
+import "abla/runtime/platform/wasm/atomic.ab"
+import "abla/runtime/platform/wasm/threads.ab"
+import "abla/runtime/self"
+import "abla/unsafe/memory/raw"
+
+private var balance: int by TVar(0)
+private var ready: int by TVar(0)
+private var rolledBack: int by TVar(0)
+
+private trusted fun raceState(): int = nativeStaticAllocate(16)
+
+private @wasmImport(["abla_host", "gc_monotonic_ns"])
+trusted noescape extern:"c" fun stmMonotonicNs(): i64
+
+// Pure work between the read and write gives the two released workers
+// overlapping transactions. The checksum keeps this work live.
+private @noinline fun mix(seed: int): int {
+    var value = seed + 1
+    for (index in 0 until 8192) {
+        value = (value * 1103515245 + index + 12345) & 65535
+    }
+    value
+}
+
+private trusted fun race(): int {
+    val state = raceState()
+    ablaRuntimeAtomicFetchAddI32(state, i32(1))
+    while (ablaRuntimeAtomicLoadI32(state + 4) == i32(0)) {}
+    var checksum = 0
+    for (index in 0 until 64) {
+        checksum += atomic {
+            val current = balance
+            val result = mix(current)
+            balance = current + 1
+            result
+        }
+    }
+    checksum
+}
+
+private trusted fun waitThenRead(): int {
+    ablaRuntimeAtomicStoreI32(raceState() + 8, i32(__ablaRuntimeWasmThreadRegistryIndex() + 1))
+    atomic {
+        rolledBack = 999
+        retry
+    } orElse {
+        val value = ready
+        if (value == 0) retry
+        value
+    }
+}
+
+trusted fun main: int {
+    memorySetManualCollection()
+    val state = raceState()
+    val first = thread { race() }
+    val second = thread { race() }
+    val deadline = int(stmMonotonicNs()) + 3000000000
+    while (ablaRuntimeAtomicLoadI32(state) != i32(2)) {
+        if (int(stmMonotonicNs()) >= deadline) exit(1)
+    }
+    ablaRuntimeAtomicStoreI32(state + 4, i32(1))
+    val firstChecksum = await first
+    val secondChecksum = await second
+    var sequential = 0
+    for (index in 0 until 128) sequential += mix(index)
+    if (atomic { balance } != 128 || firstChecksum + secondChecksum != sequential ||
+        __ablaRuntimeStmAbandoned() == 0) return 2
+
+    val waiter = thread { waitThenRead() }
+    val retryDeadline = int(stmMonotonicNs()) + 3000000000
+    while (true) {
+        val slot = int(ablaRuntimeAtomicLoadI32(state + 8)) - 1
+        if (slot > 0 && __ablaRuntimeWasmThreadRegistryBlocked(slot)) break
+        if (int(stmMonotonicNs()) >= retryDeadline) exit(3)
+    }
+    atomic { ready = 42 }
+    val result = await waiter
+    if (atomic { rolledBack } != 0) return 4
+    result
+}

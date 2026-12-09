@@ -3123,16 +3123,16 @@ fun main {
 - `atomic { a } orElse { b }` runs `b` when `a` retries, after undoing what
   `a` wrote; when `b` retries too, the whole transaction waits for a change
   to anything either read. `orElse` may follow another `orElse`.
-- With one thread (always on WebAssembly) a transaction runs directly, with
-  an undo log: there is nothing to conflict with, and a `retry` that no
-  `orElse` takes panics (`retry can never wake`), as nothing could change
-  what the block read. A panic contained by a checked export rolls the
-  transaction back. On WebAssembly an `orElse` alternative that reaches a
-  `retry` (itself, in a nested transaction or through what it calls) is left
-  by a WebAssembly exception (legacy try/catch_all, which every engine
-  shipping WebAssembly exceptions runs): only a module with such an
-  alternative is built with exception handling, and any other is built
-  without it.
+- When no other execution can overlap it, a transaction runs directly with
+  an undo log. A `retry` that no `orElse` takes panics when no peer can
+  change what the block read (`retry can never wake`). A panic contained by
+  a checked export rolls the transaction back.
+- On `wasm32-wasi-threads`, overlapping transactions use per-worker logs.
+  A worker waiting in `retry` publishes its roots so a shared collection can
+  proceed. The target uses legacy WebAssembly exception handling to unwind
+  reachable transaction attempts, including plain `atomic` blocks that
+  conflict. Ordinary `wasm32-wasi` uses that exception path for an
+  `orElse` alternative that can reach `retry`.
 - `#` code runs transactions as plain code, with the same results.
 
 ```abla

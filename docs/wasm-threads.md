@@ -185,11 +185,15 @@ allocation pressure. During a collection, workers pause at safepoints or at
 audited blocking waits such as `await`. If a worker cannot pause before the
 deadline, the collector abandons that attempt and `memoryCollect()` returns zero.
 
+## Transactions
+
+Workers can share `TVar` values and transact with `atomic { ... }`. A
+`retry` waits for a version change on a TVar that the transaction read.
+The collector can see the worker's roots while it waits. See
+[Transactions](language.md#transactions) for `retry` and `orElse`.
+
 ## Current limits
 
-- A program that starts worker threads and uses reachable `atomic { ... }`
-  transactions or `TVar` is refused with `E_WASM_THREADED_STM`. Use a `Mutex`
-  for shared mutable state in threaded Wasm.
 - The default launcher provides console I/O and process exit, with empty
   arguments and environment. Unsupported WASI Preview 1 imports can link,
   including unused imports retained by fast builds. Calling one fails with

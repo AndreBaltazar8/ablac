@@ -75,13 +75,6 @@ if "$compiler" build "$cases/atomics.ab" --target wasm32-wasi --stdlib-internals
 fi
 grep -q 'requires --target wasm32-wasi-threads' "$output_directory/atomics-unshared.log"
 
-if "$compiler" build "$cases/threaded-stm-refused.ab" --target wasm32-wasi-threads --fast \
-    --no-debug --no-cache -o "$output_directory/threaded-stm-refused.wasm" \
-    > "$output_directory/threaded-stm-refused.log" 2>&1; then
-    echo "wasm threads: a program starting workers accepted STM" >&2
-    exit 1
-fi
-grep -q 'error\[E_WASM_THREADED_STM\]' "$output_directory/threaded-stm-refused.log"
 
 custom="$output_directory/custom"
 mkdir -p "$custom"
@@ -226,6 +219,13 @@ for profile in fast release; do
         --no-debug "${flags[@]}" -o "$scheduler_output/shared-gc-$profile.wasm"
     "$compiler" build "$cases/stm-retry-parking.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$scheduler_output/stm-retry-parking-$profile.wasm"
+    for fixture in stm-threaded stm-lone-retry; do
+        stm="$scheduler_output/$fixture-$profile"
+        "$compiler" build "$cases/$fixture.ab" --target wasm32-wasi-threads --stdlib-internals \
+            --no-debug "${flags[@]}" -o "$stm.wasm"
+        llvm-objdump -d "$stm.wasm" > "$stm.dis"
+        grep -Eq '^[[:space:]]*[[:xdigit:]]+:.*[[:space:]]try([[:space:]]|$)' "$stm.dis"
+    done
     for fixture in wasi-retained wasi-clock; do
         "$compiler" build "$cases/$fixture.ab" --target wasm32-wasi-threads \
             --no-debug "${flags[@]}" -o "$scheduler_output/$fixture-$profile.wasm"
@@ -237,6 +237,7 @@ node tools/wasm-threads/node.mjs "$scheduler_output/thread.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/rendezvous.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/shared-gc.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/stm-retry-parking.mjs"
+node tools/wasm-threads/node.mjs "$scheduler_output/stm-threaded.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/wasi-imports.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/shared-weak.mjs"
 # Node exposes asynchronous worker exit even when the owner dies holding a Wasm lock.
@@ -264,6 +265,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" rendezvous.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" shared-gc.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" stm-retry-parking.mjs --page-host
+        node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" stm-threaded.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" wasi-imports.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" shared-weak.mjs --page-host
         exit
