@@ -1363,6 +1363,8 @@ trusted fun __ablaRuntimeHostThreadsShare(): void {
         __ablaRuntimePlatformMutexInitialize(mutex)
         __ablaRuntimeHostHeapMutex = mutex
     }
+    // While this is the one thread, so later threads read the block's address and never write it.
+    __ablaRuntimeHostPollBlockCreate()
 }
 
 
@@ -2255,51 +2257,49 @@ var __ablaRuntimeHostCollectionGrowth: int = __ablaRuntimeHostGcGrowthConfigured
 @inline
 trusted fun __ablaRuntimeHostNativePressure(): int = nativeStaticAllocate(8)
 
-// Tracked payload bytes ever counted live, in two counts that only grow. Each allocation adds its size to
-// __ablaRuntimeHostAllocatedBytes before it adds a registry slot or live bytes (__ablaRuntimeHostCountAllocationStart), and to
-// __ablaRuntimeHostAllocatedCounted after (__ablaRuntimeHostCountAllocated), each behind a release fence. A thread that sees
-// an allocation's slot or live bytes sees it in the first count; one that sees it in the second sees its slot and live
-// bytes. The safe point compares the first; the poll measures its window from the second (__ablaRuntimeHostPoll).
-var __ablaRuntimeHostAllocatedBytes: int = 0
-var __ablaRuntimeHostAllocatedCounted: int = 0
+/// The safe point's poll words, at the address __ablaRuntimeHostPollBlock holds: 0 the window, the value the allocated count stays under while a safe point may skip the
+/// pressure check (__ablaRuntimeMemoryPressure; below zero: closed); 8 the audit's shadow of it (ABLA_GC_POLL_AUDIT=1);
+/// 16 counts changes begun and ended (__ablaRuntimeHostPollChangeBegin and End); 24 counts the changes under way; 32 hands
+/// out the closed values, each written once; 40 the allocated count: tracked payload bytes ever counted live, which only
+/// grows (__ablaRuntimeHostCountAllocated). All of them are read and written atomically.
+///
+/// A global holds the block: static storage is per module (a --fast build's runtime object has its own), and a global is
+/// the program's one. Zero until the first poll or until threads start sharing the heap (__ablaRuntimeHostThreadsShare),
+/// whichever comes first: both run while one thread exists, so the global is written once before any other thread can
+/// read it. Until then nothing is counted and no window is open.
+var __ablaRuntimeHostPollBlock: int = 0
 
-/// The safe point's poll words: 0 the window, the value __ablaRuntimeHostAllocatedBytes stays under while a safe point may
-/// skip the pressure check (__ablaRuntimeMemoryPressure; below zero: closed); 8 the audit's shadow of it
-/// (ABLA_GC_POLL_AUDIT=1); 16 counts changes begun and ended (__ablaRuntimeHostPollChangeBegin and End); 24 counts the
-/// changes under way; 32 hands out the closed values, each written once.
-@inline
-trusted fun __ablaRuntimeHostPollAddress(): int = nativeStaticAllocate(40)
-
-/// Adds `size` bytes, about to be counted live, to the first allocated count, ahead of the allocation's registry slot and
-/// live bytes: the release fence keeps them after it.
-@inline
-trusted fun __ablaRuntimeHostCountAllocationStart(size: int): void {
-    __ablaRuntimeHostAllocatedBytes = __ablaRuntimeHostAllocatedBytes + size
-    ablaRuntimeFenceRelease()
+@noinline
+trusted fun __ablaRuntimeHostPollBlockCreate(): int {
+    if (__ablaRuntimeHostPollBlock == 0) __ablaRuntimeHostPollBlock = nativeStaticAllocate(48)
+    __ablaRuntimeHostPollBlock
 }
 
-/// Adds `size` bytes, just counted live, to the second allocated count. The release fence publishes the live bytes and
-/// registry slots written before it to any thread whose acquire (__ablaRuntimeHostPoll) reads the new count.
+/// Adds `size` bytes, about to be counted live, to the allocated count, before the allocation adds its registry slot and
+/// live bytes. Every caller holds the heap lock (or runs while no other thread exists), as the poll does when it reads the
+/// count with the live bytes and slots (__ablaRuntimeHostPoll), so there is one writer at a time.
 @inline
 trusted fun __ablaRuntimeHostCountAllocated(size: int): void {
-    ablaRuntimeFenceRelease()
-    __ablaRuntimeHostAllocatedCounted = __ablaRuntimeHostAllocatedCounted + size
+    val poll = __ablaRuntimeHostPollBlock
+    if (poll != 0) ablaRuntimeAtomicStoreI64(poll + 40, ablaRuntimeAtomicLoadI64(poll + 40) + size)
 }
 
 /// A closed value no other write of the poll words uses.
 @inline
-trusted fun __ablaRuntimeHostPollToken(): int =
-    -(ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostPollAddress() + 32, 1) + 1)
+trusted fun __ablaRuntimeHostPollToken(poll: int): int =
+    -(ablaRuntimeAtomicFetchAddI64(poll + 32, 1) + 1)
 
 /// Begins a change that can make the pressure check act sooner than an open window assumed: a threshold change (a stop
 /// request among them) or a native charge. Before the change can be seen, it closes the window, and until
 /// __ablaRuntimeHostPollChangeEnd no window opens (__ablaRuntimeHostPoll reads the count of changes under way).
 @noinline
 trusted fun __ablaRuntimeHostPollChangeBegin(): void {
-    val poll = __ablaRuntimeHostPollAddress()
+    // No block, no window (and the change ends before one can be made: both run on the one thread there is).
+    val poll = __ablaRuntimeHostPollBlock
+    if (poll == 0) return
     ablaRuntimeAtomicFetchAddI64(poll + 24, 1)
     ablaRuntimeAtomicFetchAddI64(poll + 16, 1)
-    val token = __ablaRuntimeHostPollToken()
+    val token = __ablaRuntimeHostPollToken(poll)
     ablaRuntimeAtomicStoreI64(poll, token)
     ablaRuntimeAtomicStoreI64(poll + 8, token)
 }
@@ -2307,7 +2307,8 @@ trusted fun __ablaRuntimeHostPollChangeBegin(): void {
 /// Ends a change begun with __ablaRuntimeHostPollChangeBegin, after it is made.
 @noinline
 trusted fun __ablaRuntimeHostPollChangeEnd(): void {
-    val poll = __ablaRuntimeHostPollAddress()
+    val poll = __ablaRuntimeHostPollBlock
+    if (poll == 0) return
     ablaRuntimeAtomicFetchAddI64(poll + 16, 1)
     ablaRuntimeAtomicFetchAddI64(poll + 24, -1)
 }
@@ -2337,10 +2338,9 @@ trusted fun __ablaRuntimeHostPollMargin(live: int, threshold: int): int {
 ///
 /// Why a window is safe. With a negative threshold the check returns zero at its footprint test while
 ///     live + 48 * slots + native < target.
-/// The poll reads the second allocated count A, then (after an acquire fence, so the live bytes and slots it sees include
-/// every allocation A counts) finds the room m = target - (live + 48 * slots) - native > 0, and opens the window up to
-/// A + m / 49. Safe points compare the first count, which is at least A plus every allocation not in A (an allocation
-/// counts in the first before it adds a slot or live bytes, and in the second after). Inside the window, until the first
+/// The poll reads the allocated count A with the live bytes and slots under the heap lock, which every allocation holds while
+/// it adds to all three (or no other thread exists), so they describe the same allocations; it finds the room
+/// m = target - (live + 48 * slots) - native > 0, and opens the window up to A + m / 49. Inside it, until the allocated
 /// count reaches A + m / 49:
 ///   - every allocation that adds a registry slot adds its size, at least 1 byte (requests of 0 take 1), to the live
 ///     and allocated bytes, so it grows the tracked bytes by size + 48 <= 49 * size: by at most 49 times what it adds
@@ -2358,31 +2358,32 @@ trusted fun __ablaRuntimeHostPollMargin(live: int, threshold: int): int {
 /// bytes grow by no more than the allocated bytes.
 @noinline
 trusted fun __ablaRuntimeHostPoll(): int {
-    val poll = __ablaRuntimeHostPollAddress()
+    val poll = if (__ablaRuntimeHostPollBlock != 0) __ablaRuntimeHostPollBlock else __ablaRuntimeHostPollBlockCreate()
     val audit = __ablaRuntimeHostGcPollAudit
     val word = if (audit) poll + 8 else poll
     if (audit) __ablaRuntimeHostPollAudit()
     val opened = ablaRuntimeAtomicLoadI64(word)
     // A window another thread opened since this safe point's compare covers it (audited: the window that was checked).
-    if (__ablaRuntimeHostAllocatedBytes < opened) return 0
-    val claim = __ablaRuntimeHostPollToken()
+    if (ablaRuntimeAtomicLoadI64(poll + 40) < opened) return 0
+    val claim = __ablaRuntimeHostPollToken(poll)
     val claimed = ablaRuntimeAtomicCompareExchangeI64(word, opened, claim) == opened
     val quiet = ablaRuntimeAtomicLoadI64(poll + 24) == 0
-    val allocated = __ablaRuntimeHostAllocatedCounted
-    ablaRuntimeFenceAcquire()
     val threshold = __ablaRuntimeHostCollectionThreshold
+    // The count, live bytes and slots of the same allocations: none is under way while the heap lock is held.
+    val mutex = __ablaRuntimeHostHeapLock()
+    val allocated = ablaRuntimeAtomicLoadI64(poll + 40)
     val live = __ablaRuntimeHostLiveBytes
-    if (threshold > 0) {
-        if (live < threshold) {
-            if (claimed && quiet) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + (threshold - live))
-            return 0
-        }
-    } else if (threshold < 0) {
-        val margin = __ablaRuntimeHostPollMargin(live, threshold)
-        if (margin > 0) {
-            if (claimed && quiet && margin >= 49) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + margin / 49)
-            return 0
-        }
+    val room = if (threshold > 0) threshold - live
+        else if (threshold < 0) __ablaRuntimeHostPollMargin(live, threshold)
+        else 0
+    __ablaRuntimeHostHeapUnlock(mutex)
+    if (threshold > 0 && room > 0) {
+        if (claimed && quiet) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + room)
+        return 0
+    }
+    if (threshold < 0 && room > 0) {
+        if (claimed && quiet && room >= 49) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + room / 49)
+        return 0
     }
     __ablaRuntimeHostPressureCheck(live, threshold)
 }
@@ -2396,18 +2397,18 @@ var __ablaRuntimeHostPollAudited: int = 0
 /// was under way or began during the reads.
 @noinline
 trusted fun __ablaRuntimeHostPollAudit(): void {
-    val poll = __ablaRuntimeHostPollAddress()
+    val poll = __ablaRuntimeHostPollBlock
     val changes = ablaRuntimeAtomicLoadI64(poll + 16)
     if (ablaRuntimeAtomicLoadI64(poll + 24) != 0) return
     val window = ablaRuntimeAtomicLoadI64(poll + 8)
     val threshold = __ablaRuntimeHostCollectionThreshold
+    // As the poll reads them: under the heap lock, the count and the state of the same allocations.
+    val mutex = __ablaRuntimeHostHeapLock()
     val live = __ablaRuntimeHostLiveBytes
     val passes = if (threshold > 0) live < threshold
         else threshold < 0 && __ablaRuntimeHostPollMargin(live, threshold) > 0
-    // Read after the state, behind an acquire fence: it counts every allocation whose slot or live bytes the state shows, and
-    // if it is still under the window, the state read before it was inside the window too.
-    ablaRuntimeFenceAcquire()
-    val allocated = __ablaRuntimeHostAllocatedBytes
+    val allocated = ablaRuntimeAtomicLoadI64(poll + 40)
+    __ablaRuntimeHostHeapUnlock(mutex)
     // A change whose effect the reads above saw has moved the count of changes (it begins before it can be seen).
     ablaRuntimeFence()
     if (ablaRuntimeAtomicLoadI64(poll + 16) != changes || allocated >= window) return
@@ -3033,11 +3034,10 @@ trusted fun __ablaRuntimeHostTrackedAllocate(size: int, layout: int): int {
     // Room in the registry first: a refused growth (a recovered panic) must not leave a block taken and not registered.
     if (__ablaRuntimeHostRegistrySlots == __ablaRuntimeHostRegistryCapacity) __ablaRuntimeHostRegistryGrow()
     val payload = __ablaRuntimeHostBlockAllocate(size, width) + width
-    __ablaRuntimeHostCountAllocationStart(size)
+    __ablaRuntimeHostCountAllocated(size)
     __ablaRuntimeHostRegister(payload, size, layout, width)
     if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindAllocated(payload, size)
     __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
-    __ablaRuntimeHostCountAllocated(size)
     payload
 }
 
@@ -3062,9 +3062,8 @@ trusted fun __ablaRuntimeHostAllocateBody(
     }
     val result = if (__ablaRuntimeHostRegionLoad() != 0) {
         val result: int = __ablaRuntimeHostRegionAllocate(size)
-        __ablaRuntimeHostCountAllocationStart(size)
-        __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
         __ablaRuntimeHostCountAllocated(size)
+        __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
         result
     } else __ablaRuntimeHostTrackedAllocate(size, layout)
     __ablaRuntimeHostHeapUnlock(mutex)
@@ -3107,11 +3106,10 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
                 __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes - total
                 if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindHeader(free, width)
                 val payload = free + width
-                __ablaRuntimeHostCountAllocationStart(size)
+                __ablaRuntimeHostCountAllocated(size)
                 __ablaRuntimeHostWriteHeader(payload, size, layout, slots, (32 - width) >> 2)
                 if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindAllocated(payload, size)
                 __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
-                __ablaRuntimeHostCountAllocated(size)
                 return payload
             }
         }
@@ -5818,7 +5816,9 @@ trusted fun __ablaRuntimeHostGcPollAuditConfigured(): bool {
 // word, the pressure check would return zero at once (__ablaRuntimeHostPoll says why), so the safe point skips it.
 // Past it, __ablaRuntimeHostPoll opens the next window or runs the check.
 trusted fun __ablaRuntimeMemoryPressure(): int {
-    if (__ablaRuntimeHostAllocatedBytes < ablaRuntimeLoadI64(__ablaRuntimeHostPollAddress())) return 0
+    // Atomic loads (plain moves on x86-64): a loop that allocates nothing still sees a window closed by another thread.
+    val poll = __ablaRuntimeHostPollBlock
+    if (poll != 0 && ablaRuntimeAtomicLoadI64(poll + 40) < ablaRuntimeAtomicLoadI64(poll)) return 0
     __ablaRuntimeHostPoll()
 }
 
@@ -6243,9 +6243,8 @@ trusted fun __ablaRuntimeHostFrozenMark(address: int): void {
 
 /// Counts a new group's bytes as live (frozen.ab; the live count is the prebuilt runtime's shared state, so it is written here).
 trusted fun __ablaRuntimeHostFrozenAccount(bytes: int): void {
-    __ablaRuntimeHostCountAllocationStart(bytes)
-    __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + bytes
     __ablaRuntimeHostCountAllocated(bytes)
+    __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + bytes
 }
 
 // After the mark: the groups the reached ones point at are reached too, and what none reached goes back to the window.
