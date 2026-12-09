@@ -50,15 +50,18 @@ async function fixture(host, mode) {
             "scheduled jobs missed or changed results");
         check(Atomics.load(words, 8) === 0, "deliberate main exit was published as a failure");
     } else {
-        check(outcome instanceof Error && outcome.message.includes("thread worker 0 failed: thread pool exhausted"),
-            `wrong admission failure: ${outcome}`);
-        check(Atomics.load(words, 8) === 3 && Atomics.load(words, 9) === 0,
-            "pool exhaustion was not published through the fatal ABI");
+        const [reason, detail] = mode === 1 ? [3, "thread pool exhausted"] :
+            [1, "stack overflow or invalid memory access"];
+        check(outcome instanceof Error && outcome.message.includes(`thread worker 0 failed: ${detail}`),
+            `wrong worker failure: ${outcome}`);
+        check(Atomics.load(words, 8) === reason && Atomics.load(words, 9) === 0,
+            "worker failure was not published through the fatal ABI");
     }
 }
 
 export default async function checkScheduler(host) {
     await fixture(host, 0);
     await fixture(host, 1);
-    return { queueCapacity: 2, resultSum: 39, exhausted: true, tlsReset: true };
+    await fixture(host, 2);
+    return { queueCapacity: 2, resultSum: 39, exhausted: true, tlsReset: true, namedTrap: true };
 }
