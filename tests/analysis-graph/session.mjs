@@ -853,6 +853,60 @@ async function destructuredNames(mode) {
 // an import once it does; a project module's extension is listed as imported when main.ab imports that module; a string lists the standard
 // library's `trim`, which the extension prelude needs no import for. A cursor not after a `.` or after a receiver the compiler typed with no extension owner answers null. Asking builds
 // nothing analyze needs: the answer is the same with or without a first query.
+async function ownMembers(mode) {
+    const body = [
+        'class Box<T>(val item: T) {',
+        '    fun first(): T = item',
+        '    fun count(): int = 1',
+        '    fun wrap(by: T): Box<T> = this',
+        '}',
+        'class Page(val next: string?, val tag: string)',
+        'fun make(): Box<Page> = Box(Page("x", "t"))',
+        'fun main {',
+        '    val b = Box(1)',
+        '    val n: Box<int>? = null',
+        '    val c = b.fi',
+        '    val d = n?.cou',
+        '    val e = make().item.ta',
+        '    val f = make().fir',
+        '    val g = b.wr',
+        '}',
+        '',
+    ].join('\n');
+    const p = fixture(`own-members-${mode}`, { 'main.ab': body });
+    const s = await start(p, { mode });
+    const a = await s.analyze();
+    const main = path.join(p, 'main.ab');
+    const ask = async (marker) => (await s.rpc('query/members', { uri: uri(main), offset: body.indexOf(marker) + marker.length, revision: a.revision })).result;
+    const names = (answer) => answer.items.map((x) => x.name).sort();
+    const own = (answer, name) => answer.items.find((x) => x.name === name && x.own === true);
+    // A generic instance: its fields and methods, the type argument put in.
+    const all = await ask('b.');
+    assert.equal(all.receiver.owner, 'Box');
+    assert.deepEqual(names(all).filter((x) => ['item', 'first', 'count', 'wrap'].includes(x)), ['count', 'first', 'item', 'wrap'], JSON.stringify(names(all)));
+    assert.ok(own(all, 'first').signature.includes('first(): int'), JSON.stringify(own(all, 'first')));
+    assert.ok(own(all, 'wrap').signature.includes('wrap(by: int): Box<int>'), JSON.stringify(own(all, 'wrap')));
+    assert.ok(own(all, 'item').signature.includes('item') && own(all, 'item').signature.includes('int') && own(all, 'item').kind === 'property', JSON.stringify(own(all, 'item')));
+    const typed = await ask('b.fi');
+    assert.deepEqual(typed.items.filter((x) => x.own === true).map((x) => x.name), ['first'], 'the prefix is what is typed before the cursor');
+    // A nullable receiver, `?.`.
+    assert.ok(own(await ask('n?.'), 'count'), 'nullable receiver');
+    // A chain: a field of a call's result, a method of a call's result.
+    const tag = own(await ask('make().item.'), 'tag');
+    assert.ok(tag && tag.signature.includes('string'), JSON.stringify(tag));
+    const first = own(await ask('make().'), 'first');
+    assert.ok(first && first.signature.includes('first(): Page'), JSON.stringify(first));
+    // Text that does not parse (`b.` and nothing after it): the editor names the receiver's type from an earlier analysis.
+    const broken = body.replace('val g = b.wr', 'val g = b.');
+    await succeeded(s, 'document/open', { uri: uri(main), version: 1, text: broken });
+    const after = await s.analyze();
+    const named = (await s.rpc('query/members', { uri: uri(main), offset: broken.indexOf('b.\n') + 2, revision: after.revision, type: 'Box__abla_generic_i64' })).result;
+    assert.ok(named !== null && own(named, 'first') && own(named, 'first').signature.includes('first(): int'), JSON.stringify(named));
+    const none = (await s.rpc('query/members', { uri: uri(main), offset: broken.indexOf('b.\n') + 2, revision: after.revision })).result;
+    assert.equal(none, null, 'no type of its own, none named');
+    await s.close();
+}
+
 async function membersQuery(mode) {
     const lib = 'class Box(val n: int)\nfun Box.twice(): int = n * 2\nfun <T> array<T>.second(): T = this[1]\n';
     const head = 'import "abla/io"\nimport "./lib.ab"\n';
@@ -3422,7 +3476,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, disk_stale: diskStale, inferred_replay: inferredReplay, hint_replay: incrementalHintReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), destructured_names: () => destructuredNames('graph-v1'), destructured_names_v2: () => destructuredNames('graph-v2'), outside_queries: () => outsideQueries('graph-v1'), outside_queries_v2: () => outsideQueries('graph-v2'), members: () => membersQuery('graph-v1'), members_v2: () => membersQuery('graph-v2'), resource_fields: () => resourceFields('graph-v1'), resource_fields_v2: () => resourceFields('graph-v2'), generic_bodies: () => genericBodies('graph-v1'), generic_bodies_v2: () => genericBodies('graph-v2'), template_names: () => templateNames('graph-v1'), template_names_v2: () => templateNames('graph-v2'), outside_rewritten: () => outsideRewrittenTypes('graph-v1'), outside_rewritten_v2: () => outsideRewrittenTypes('graph-v2'), inferred_details: () => inferredDetails('graph-v1'), inferred_details_v2: () => inferredDetails('graph-v2'), delegated_fields: () => delegatedFields('graph-v1'), delegated_fields_v2: () => delegatedFields('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), relative_import_fix: () => relativeImportFix('graph-v1'), prelude_calls: () => preludeCalls('graph-v1'), prelude_calls_v2: () => preludeCalls('graph-v2'), relative_import_fix_v2: () => relativeImportFix('graph-v2'), generic_type_names: () => genericTypeNames('graph-v1'), generic_type_names_v2: () => genericTypeNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2'), pending_replay: pendingReplay };
+const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, disk_stale: diskStale, inferred_replay: inferredReplay, hint_replay: incrementalHintReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), destructured_names: () => destructuredNames('graph-v1'), destructured_names_v2: () => destructuredNames('graph-v2'), outside_queries: () => outsideQueries('graph-v1'), outside_queries_v2: () => outsideQueries('graph-v2'), members: () => membersQuery('graph-v1'), members_v2: () => membersQuery('graph-v2'), resource_fields: () => resourceFields('graph-v1'), resource_fields_v2: () => resourceFields('graph-v2'), generic_bodies: () => genericBodies('graph-v1'), generic_bodies_v2: () => genericBodies('graph-v2'), template_names: () => templateNames('graph-v1'), template_names_v2: () => templateNames('graph-v2'), outside_rewritten: () => outsideRewrittenTypes('graph-v1'), outside_rewritten_v2: () => outsideRewrittenTypes('graph-v2'), inferred_details: () => inferredDetails('graph-v1'), inferred_details_v2: () => inferredDetails('graph-v2'), delegated_fields: () => delegatedFields('graph-v1'), delegated_fields_v2: () => delegatedFields('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), relative_import_fix: () => relativeImportFix('graph-v1'), prelude_calls: () => preludeCalls('graph-v1'), prelude_calls_v2: () => preludeCalls('graph-v2'), relative_import_fix_v2: () => relativeImportFix('graph-v2'), generic_type_names: () => genericTypeNames('graph-v1'), generic_type_names_v2: () => genericTypeNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2'), pending_replay: pendingReplay, own_members: () => ownMembers('graph-v1'), own_members_v2: () => ownMembers('graph-v2') };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

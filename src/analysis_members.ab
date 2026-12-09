@@ -10,15 +10,21 @@ import "abla/text"
 import "analysis_graph.ab"
 import "analysis_service.ab"
 import "frontend_diagnostics.ab"
+import "generic_types.ab"
 import "prelude.ab"
 import "sema.ab"
 
 /** The extension owner a type of the analysis names (`array:i64` is `array`, `map:string:i64` is `Map`, `i64` is `int`): "" for none. */
-fun bootstrapAnalysisMemberOwner(type: string): string {
-    if (type == "" || type.startsWith("nullable:")) return ""
+fun bootstrapAnalysisMemberOwner(written: string): string {
+    // (A nullable receiver's members are its type's, for `x?.`.)
+    val type = if (written.startsWith("nullable:")) written.slice(9, written.size) else written
+    if (type == "") return ""
     var end = 0
     while (end < type.size && type[end] != 58 && type[end] != 60) end = end + 1
-    val base = type.slice(0, end)
+    var base = type.slice(0, end)
+    // An instance of a generic is named for its generic and its type arguments (`Box__abla_generic_i64`).
+    val instance = base.indexOf(BOOTSTRAP_GENERIC_MARK)
+    if (instance > 0) base = base.slice(0, instance)
     if (base == "i64") "int" else if (base == "map") "Map" else base
 }
 
@@ -53,8 +59,10 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     val sideIndex = if (mainIndex.documents.get(path) == null) this.graphSideIndexFor(path) else null
     val index = if (sideIndex != null) sideIndex else mainIndex
     val document = index.documents.get(path)
-    val set = index.occurrences.get(path)
-    if (document == null || set == null || index.snapshot.get("pending").size() != 0) return bootstrapAnalysisResponse(id, jsonNull())
+    // (Text that does not parse has no occurrences: the editor may name the receiver's type itself, from an earlier analysis.)
+    val found = index.occurrences.get(path)
+    val set = if (found != null) found else BootstrapAnalysisOccurrenceSet([], [], [], [])
+    if (document == null || (found == null && !params.get("type").isString()) || index.snapshot.get("pending").size() != 0) return bootstrapAnalysisResponse(id, jsonNull())
     val text = document.getString("text")
     val cursor = params.getInt("offset")
     if (cursor < 0 || cursor > text.size) return bootstrapAnalysisError(id, "invalid_params", "offset is outside the document")
@@ -62,7 +70,20 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     while (begin > 0 && memberWord(text[begin - 1])) begin = begin - 1
     // The receiver ends at the `.` before what is typed.
     if (begin == 0 || text[begin - 1] != 46) return bootstrapAnalysisResponse(id, jsonNull())
-    val dot = begin - 1
+    var dot = begin - 1
+    // `x?.`: the receiver ends before the `?`. A call closes the receiver with `)`: it is the name before the parentheses, whose type the compiler
+    // gave as what the call returns (`done.value().`, `a.b.c().`).
+    if (dot > 0 && text[dot - 1] == 63) dot = dot - 1
+    if (dot > 0 && text[dot - 1] == 41) {
+        var depth = 0
+        var open = dot - 1
+        while (open >= 0 && !(text[open] == 40 && depth == 1)) {
+            if (text[open] == 41) depth = depth + 1
+            else if (text[open] == 40) depth = depth - 1
+            open = open - 1
+        }
+        if (open > 0) dot = open
+    }
     var low = 0
     var high = set.begins.size
     while (low < high) {
@@ -76,6 +97,8 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
         if (set.ends[at] == dot && set.types[at] != "") type = set.types[at]
         at = at - 1
     }
+    // (Text being typed does not parse and has no type of its own: the editor names the receiver's type from an earlier analysis.)
+    if (type == "" && params.get("type").isString()) type = params.getString("type")
     val owner = bootstrapAnalysisMemberOwner(type)
     if (owner == "") return bootstrapAnalysisResponse(id, jsonNull())
     val prefix = text.slice(begin, cursor).lowercase()
@@ -83,6 +106,8 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     val seen: Map<string, bool> = Map()
     // The program's own modules: this one and those it imports directly, read as text the way the standard library's index is (a module
     // imported for nothing but its extension functions is not among the snapshot's documents).
+    // The members of the receiver's own class, its type arguments put in (`first(): T` of a `Box<int>` is `first(): int`).
+    for (found in bootstrapAnalysisOwnMembers(index, owner, type, prefix)) items.append(found)
     val own: array<array<string>> = [[uri, text]]
     for (entry in document.get("imports").values) {
         val moduleUri = entry.getString("uri")
@@ -121,4 +146,97 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
         if (items.size >= 200) break
     }
     bootstrapAnalysisResponse(id, $json {"receiver": {"type": type, "owner": owner}, "items": jsonArray(items)})
+}
+
+/** The names `parameters` of a generic's declaration line (`class Box<T, U : Shape>(...)` is T and U), from the first `<` before its `(`. */
+fun bootstrapAnalysisTypeParameterNames(signature: string): array<string> {
+    val names: array<string> = []
+    var open = signature.indexOf("<")
+    val paren = signature.indexOf("(")
+    if (open < 0 || (paren >= 0 && paren < open)) return names
+    var depth = 0
+    var current = ""
+    var bound = false
+    var index = open
+    while (index < signature.size) {
+        val byte = signature[index]
+        if (byte == 60) {
+            depth = depth + 1
+            if (depth > 1) bound = true
+        } else if (byte == 62) {
+            depth = depth - 1
+            if (depth == 0) {
+                if (current.trim() != "") names.append(current.trim())
+                return names
+            }
+        } else if (depth == 1 && byte == 44) {
+            if (current.trim() != "") names.append(current.trim())
+            current = ""
+            bound = false
+        } else if (depth == 1 && byte == 58) {
+            bound = true
+        } else if (depth == 1 && !bound) current = "$current${signature.slice(index, index + 1)}"
+        index = index + 1
+    }
+    names
+}
+
+/** `text` with each word that is one of `names` replaced by the matching one of `values`. */
+fun bootstrapAnalysisSubstituteWords(text: string, names: array<string>, values: array<string>): string {
+    if (names.size == 0) return text
+    var output = ""
+    var index = 0
+    while (index < text.size) {
+        if (memberWord(text[index])) {
+            var end = index
+            while (end < text.size && memberWord(text[end])) end = end + 1
+            val word = text.slice(index, end)
+            var replacement = word
+            for (position in 0 until names.size) {
+                if (names[position] == word && position < values.size) replacement = values[position]
+            }
+            output = "$output$replacement"
+            index = end
+        } else {
+            output = "$output${text.slice(index, index + 1)}"
+            index = index + 1
+        }
+    }
+    output
+}
+
+/** The fields and methods the class `owner` declares (the program's, the imported modules' and the standard library's, as the snapshot has them),
+ *  with the type arguments of `type` (an instance's name) in the place of its type parameters. */
+fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: string, type: string, prefix: string): array<Json> {
+    val items: array<Json> = []
+    val classes: Map<string, array<string>> = Map()
+    for (candidate in index.symbols.values()) {
+        val kind = candidate.getString("kind")
+        if ((kind == "class" || kind == "interface" || kind == "enum") && candidate.getString("name") == owner) {
+            val signature = if (candidate.has("signature")) candidate.getString("signature") else ""
+            classes.set(candidate.getString("id"), bootstrapAnalysisTypeParameterNames(signature))
+        }
+    }
+    if (classes.keys().size == 0) return items
+    val written = if (type.startsWith("nullable:")) type.slice(9, type.size) else type
+    val arguments: array<string> = []
+    val mark = written.indexOf(BOOTSTRAP_GENERIC_MARK)
+    if (mark > 0) for (argument in bootstrapGenericInstanceArguments(written)) arguments.append(bootstrapShownType(argument))
+    val seen: Map<string, bool> = Map()
+    for (member in index.symbols.values()) {
+        if (!member.has("containerId")) continue
+        val names = classes.get(member.getString("containerId"))
+        if (names == null) continue
+        val kind = member.getString("kind")
+        if (kind != "function" && kind != "property") continue
+        val name = member.getString("name")
+        if (name == "" || name.startsWith("__") || !name.lowercase().startsWith(prefix) || seen.has(name)) continue
+        var signature = if (member.has("signature")) member.getString("signature") else "$name: ${member.getString("detail")}"
+        if (signature.startsWith("private ")) continue
+        seen.set(name, true)
+        signature = bootstrapAnalysisSubstituteWords(signature, names, arguments)
+        items.append($json {"name": name, "kind": kind, "signature": signature, "module": member.getString("uri"), "imported": true, "own": true})
+        if (items.size >= 200) break
+    }
+    items
 }
