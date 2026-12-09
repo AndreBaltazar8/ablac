@@ -1,0 +1,205 @@
+# WebAssembly threads
+
+Use `wasm32-wasi-threads` when Abla threads need to work on the same state.
+The generated launcher starts guest main in a dedicated worker and schedules
+`thread { ... }` jobs on a pool of child workers. All instances use the same
+shared WebAssembly memory, with a separate stack for each worker.
+
+## Build a threaded program
+
+Save this program as `app.ab`. The two threads use cloned handles to one
+`Mutex`. Each call to `with` holds the lock while it updates the counter, so the
+first update returns 1 and the second returns 2, regardless of which thread
+gets the lock first. `await` joins the child and returns its result.
+
+```abla
+import "abla/io"
+
+resource class Counter(var value: int)
+
+fun increment(var counter: Counter): int {
+    counter.value += 1
+    counter.value
+}
+
+fun main {
+    val counter = Mutex(Counter(0))
+    val childCounter = counter.clone()
+    val child = thread { childCounter.with(increment) }
+    val parentResult = counter.with(increment)
+    val childResult = await child
+    println("Sum of results: ${parentResult + childResult}")
+}
+// output:
+// Sum of results: 3
+```
+
+Save the following manifest as `abla.toml` in the same directory. The
+filesystem capability lets the launcher generator write its output files.
+The three memory settings below show their defaults and can be omitted.
+
+```toml
+compileCapabilities = ["filesystem.write"]
+wasmSharedMemoryMaxBytes = 1073741824
+wasmThreadStackSlots = 8
+wasmThreadStackBytes = 1048576
+```
+
+Save this build helper as `generate.ab`. It stages the launcher and its
+support files alongside the Wasm module.
+
+```abla fragment
+import "abla/compiler"
+import "abla/wasm/threads/build"
+
+#compilerGrant("filesystem.write")
+
+val emitted = #wasmEmitThreadLauncher("build/threads")
+
+fun main: int = if (emitted) 0 else 1
+```
+
+Run these commands from the directory containing the three files. The
+threaded target requires Binaryen's `wasm-opt` version 132 or later.
+
+```sh
+mkdir -p build/threads
+ablac build app.ab --target wasm32-wasi-threads -o build/threads/app.wasm
+ablac build generate.ab --fast -o build/generate
+./build/generate
+```
+
+## Load it in a browser
+
+Serve `build/threads` from HTTPS or localhost. Set both headers so the page
+can use shared memory, and serve `app.wasm` with the `application/wasm`
+content type.
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+Save this as `build/threads/index.html` and open it through the server.
+Keep all the generated `.mjs` files next to `app.wasm`.
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<title>Abla Wasm threads</title>
+<pre id="output"></pre>
+<script type="module">
+import { runAblaThreads } from "./abla-threads.mjs";
+
+const output = document.querySelector("#output");
+const decoder = new TextDecoder();
+try {
+    const code = await runAblaThreads({
+        moduleUrl: new URL("./app.wasm", import.meta.url),
+        childCount: 1,
+        memory: new WebAssembly.Memory({ initial: 256, maximum: 16384, shared: true }),
+        write(_worker, _fd, bytes) {
+            output.textContent += decoder.decode(bytes, { stream: true });
+        },
+    });
+    output.textContent += decoder.decode();
+    if (code !== 0) output.textContent += `Guest exited with status ${code}\n`;
+} catch (error) {
+    output.textContent += `${error.message}\n`;
+}
+</script>
+```
+
+The example displays `Sum of results: 3`. The loader resolves to guest main's
+exit code, rejects on worker failure, and shuts down the cohort on exit.
+
+## Load it in Node.js
+
+Use the same generated launcher. Node needs a module loader for local files
+and a `worker_threads` adapter for the browser-style worker events used by
+the launcher. Save this adapter and entry point as `build/threads/run.mjs`,
+then run `node build/threads/run.mjs` from the project directory.
+
+```js
+import { readFile } from "node:fs/promises";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { runAblaThreads } from "./abla-threads.mjs";
+
+function createWorker(url) {
+    const worker = new Worker(new URL(import.meta.url), {
+        workerData: { entry: url.href },
+    });
+    const adapter = new EventTarget();
+    worker.on("message", data => adapter.dispatchEvent(new MessageEvent("message", { data })));
+    worker.on("messageerror", error => adapter.dispatchEvent(new MessageEvent("messageerror", { data: error })));
+    worker.on("error", error => adapter.dispatchEvent(Object.assign(new Event("error"), { error })));
+    worker.on("exit", code => adapter.dispatchEvent(Object.assign(new Event("exit"), { code })));
+    adapter.postMessage = (...args) => worker.postMessage(...args);
+    adapter.terminate = () => worker.terminate();
+    return adapter;
+}
+
+if (isMainThread) {
+    process.exitCode = await runAblaThreads({
+        moduleUrl: new URL("./app.wasm", import.meta.url),
+        childCount: 1,
+        memory: new WebAssembly.Memory({ initial: 256, maximum: 16384, shared: true }),
+        createWorker,
+        loadModule: async url => WebAssembly.compile(await readFile(url)),
+        write(_worker, fd, bytes) {
+            (fd === 2 ? process.stderr : process.stdout).write(bytes);
+        },
+    });
+} else {
+    globalThis.self = new EventTarget();
+    self.postMessage = (...args) => parentPort.postMessage(...args);
+    await import(workerData.entry);
+    parentPort.on("message", data => self.dispatchEvent(new MessageEvent("message", { data })));
+}
+```
+
+## Size memory and the worker pool
+
+| Manifest key | Default | What it controls |
+| --- | --- | --- |
+| `wasmSharedMemoryMaxBytes` | 1 GiB | The maximum size of the whole shared linear memory. Use a multiple of 65,536 bytes from the module's required initial size up to 4 GiB. |
+| `wasmThreadStackSlots` | 8 | The number of child stacks to reserve at link time. Guest main has an additional stack. Use a positive integer. |
+| `wasmThreadStackBytes` | 1 MiB | The size of each stack. Use a positive multiple of 16 bytes. The combined reservation, including guest main and scheduler storage, must fit in 64 MiB. |
+
+Supply fresh shared `WebAssembly.Memory` for each run. Its sizes are in
+64 KiB pages. The examples start with 16 MiB and set a maximum of
+16,384 pages (1 GiB). The initial size must cover the module's required
+initial memory, including the full linked stack reserve. If you change the
+manifest maximum, use that maximum in pages in the host code.
+
+Set `childCount` when calling the loader to choose how many children to start.
+The default uses the host's reported hardware concurrency, or one if
+unavailable. The loader caps requests above the linked reservation and warns
+once. To increase the cap, raise `wasmThreadStackSlots` and rebuild.
+
+## Current limits
+
+- Garbage collection cannot reclaim objects in the shared heap once it
+  becomes shared with child threads. Allocation-heavy programs can exhaust
+  shared memory.
+- A program that starts worker threads and uses reachable `atomic { ... }`
+  transactions or `TVar` is refused with `E_WASM_THREADED_STM`. Use a `Mutex`
+  for shared mutable state in threaded Wasm.
+- The default launcher provides console I/O and process exit, with empty
+  arguments and environment. Unsupported WASI Preview 1 imports can link,
+  including unused imports retained by fast builds. Calling one fails with
+  the WASI function's name. A custom worker entry passed as `workerUrl` can
+  call `serveAblaThread({ createImports })` to supply additional handlers.
+
+## When to use worker mode
+
+Use [WebAssembly worker modules](programmable-builds.md#webassembly-worker-modules)
+when jobs can take a typed input and return a result independently. Each
+worker owns its linear memory, and the generated channel moves jobs and
+results between the host and the pool. This mode works in browsers without
+cross-origin isolation. Use the threaded target when workers need shared
+state and Abla's `thread`, `Mutex`, and `await` semantics.
+
+For the language rules on capture and joining, see
+[Threads](concurrency.md#threads). For other Wasm targets, see
+[Target support](targets.md).

@@ -363,7 +363,8 @@ The generated browser launcher reads the settings from the compiled Wasm
 module and caps the requested child pool before spawning any workers. It logs
 one warning when a request exceeds the reserved slots, with the required and
 linked byte counts and the manifest setting to raise before rebuilding.
-Supply fresh shared Wasm memory for each launched process.
+Supply fresh shared Wasm memory for each launched process. See the
+[WebAssembly threads guide](wasm-threads.md) for a build and host setup.
 
 An extension-defined target with linker flavor and emulation `none` may use
 any object triple implemented by the installed LLVM and emit an `object` or

@@ -68,6 +68,9 @@ release commands under Wasmtime when it is installed.
 
 ### Shared-memory Wasm modules
 
+See [WebAssembly threads](wasm-threads.md) for a complete program and
+loader examples for browsers and Node.js.
+
 Build with `--target wasm32-wasi-threads` to import shared WebAssembly memory
 as `env.memory`. The host supplies a shared `WebAssembly.Memory` with a
 maximum. The module declares a 1 GiB maximum by default. Set

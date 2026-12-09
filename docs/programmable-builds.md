@@ -385,6 +385,8 @@ are target-neutral linking mechanisms; frameworks choose the concrete symbols.
 
 ## WebAssembly worker modules
 
+For threads that share guest memory, see [WebAssembly threads](wasm-threads.md).
+
 A build recipe can select an ordinary Abla function from its application
 module and put it behind a browser worker pool. The handler takes one job and
 returns one result. The compiler derives the channel from those types and
