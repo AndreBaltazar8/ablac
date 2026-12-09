@@ -1079,6 +1079,7 @@ async function inferredDetails(mode) {
         'fun half(x: int) = x / 2',
         'fun label(n: int) = "n$n"',
         'fun written(x: int): int = x',
+        'fun flip(x: int) = x',
         'fun <T> pick(a: T, b: T) = a',
         'fun nothing() { }',
         'class Box<T>(val item: T) {',
@@ -1090,6 +1091,7 @@ async function inferredDetails(mode) {
         '}',
         'fun main: int {',
         '    val b = Box(1)',
+        '    val z = flip(3)',
         '    return half(8) + label(2).size + written(1) + pick(1, 2) + b.first() + b.size() + Plain(2).twice()',
         '}',
         '',
@@ -1101,6 +1103,7 @@ async function inferredDetails(mode) {
     const d = doc(a, path.join(p, 'main.ab'));
     const detail = (name) => d.symbols.filter((x) => x.name === name && x.kind === 'function').map((x) => x.detail);
     assert.deepEqual(detail('half'), ['fun int']);
+    assert.deepEqual(detail('flip'), ['fun int']);
     assert.deepEqual(detail('label'), ['fun string']);
     assert.deepEqual(detail('written'), ['fun int']);
     assert.deepEqual(detail('twice'), ['fun int']);
@@ -1108,6 +1111,13 @@ async function inferredDetails(mode) {
     // A generic function's, and a generic class's method's, keep `inferred`: the checker typed each body for an instance.
     assert.deepEqual(detail('first'), ['fun inferred']);
     assert.deepEqual(detail('pick'), ['fun inferred']);
+    // An edit of a body changes what the checker infers: the detail follows it (the edit is not replayed).
+    const file = path.join(p, 'main.ab');
+    await succeeded(s, 'document/open', { uri: uri(file), version: 1, text: main });
+    noErrors(await s.analyze());
+    await succeeded(s, 'document/change', { uri: uri(file), version: 2, text: main.replace('fun flip(x: int) = x', 'fun flip(x: int) = "s"') });
+    const after = await s.analyze();
+    assert.deepEqual(doc(after, file).symbols.filter((x) => x.name === 'flip').map((x) => x.detail), ['fun string'], JSON.stringify(errors(after)));
     await s.close();
 }
 
