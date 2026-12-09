@@ -52,7 +52,7 @@ for name in Point.doubled Point.plus describe; do
         fail "$name is not warned about once"
 done
 
-# A name two imports pass on through `export import` (strict rejects the import; flat builds it).
+# The migration warning still reports an unused overlap through `export import`.
 warned "$cases/strict-members/passed-on/unused.ab" "" \
     'warning[E_IMPORT_UNQUALIFIED_AMBIGUOUS]: unqualified declaration `shared` is exposed by both'
 if "$compiler" build "$cases/strict-members/passed-on/unused.ab" -o "$output_directory/invalid" --no-cache \
