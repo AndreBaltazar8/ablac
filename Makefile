@@ -524,6 +524,7 @@ test-serial: ablac
 	tools/test-when-null.sh $(COMPILER)
 	tools/test-when-string-arms.sh $(COMPILER)
 	tools/test-scalar-call-results.sh $(COMPILER)
+	tools/test-filled-array-kinds.sh $(COMPILER)
 	tools/test-when-is-group.sh $(COMPILER)
 	tools/test-is-expression.sh $(COMPILER)
 	tools/test-init-order.sh $(COMPILER)
