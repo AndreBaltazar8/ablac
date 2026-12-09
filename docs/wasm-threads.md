@@ -177,11 +177,16 @@ The default uses the host's reported hardware concurrency, or one if
 unavailable. The loader caps requests above the linked reservation and warns
 once. To increase the cap, raise `wasmThreadStackSlots` and rebuild.
 
+## Garbage collection
+
+Use `memoryCollect()` to reclaim unreachable objects in the shared heap. Use
+`memorySetCollectionGrowth()` or `memorySetLimit()` to enable collections under
+allocation pressure. During a collection, workers pause at safepoints or at
+audited blocking waits such as `await`. If a worker cannot pause before the
+deadline, the collector abandons that attempt and `memoryCollect()` returns zero.
+
 ## Current limits
 
-- Garbage collection cannot reclaim objects in the shared heap once it
-  becomes shared with child threads. Allocation-heavy programs can exhaust
-  shared memory.
 - A program that starts worker threads and uses reachable `atomic { ... }`
   transactions or `TVar` is refused with `E_WASM_THREADED_STM`. Use a `Mutex`
   for shared mutable state in threaded Wasm.
