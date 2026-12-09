@@ -113,6 +113,11 @@ try {
 The example displays `Sum of results: 3`. The loader resolves to guest main's
 exit code, rejects on worker failure, and shuts down the cohort on exit.
 
+Guest main and child workers can read realtime and monotonic clocks through
+`abla/process/time`. The loader maps each worker's clock onto the same
+high-resolution timeline using its time origin. Synchronous sleeps block
+the calling guest worker and let the browser page continue handling events.
+
 ## Load it in Node.js
 
 Use the same generated launcher. Node needs a module loader for local files

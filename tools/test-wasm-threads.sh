@@ -226,7 +226,7 @@ for profile in fast release; do
         llvm-objdump -d "$stm.wasm" > "$stm.dis"
         grep -Eq '^[[:space:]]*[[:xdigit:]]+:.*[[:space:]]try([[:space:]]|$)' "$stm.dis"
     done
-    for fixture in wasi-retained wasi-clock; do
+    for fixture in wasi-retained wasi-clock wasi-time wasi-unsupported; do
         "$compiler" build "$cases/$fixture.ab" --target wasm32-wasi-threads \
             --no-debug "${flags[@]}" -o "$scheduler_output/$fixture-$profile.wasm"
     done

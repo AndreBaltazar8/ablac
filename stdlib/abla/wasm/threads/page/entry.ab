@@ -209,6 +209,7 @@ compile fun wasmThreadedPageJavaScript(): string =
 
     const wasiBadf = 8;
     const wasiFault = 21;
+    const wasiInval = 28;
     const wasiIo = 29;
     const wasiNomem = 48;
     const wasiOverflow = 61;
@@ -243,6 +244,12 @@ compile fun wasmThreadedPageJavaScript(): string =
     export function createAblaPageWasiIO(bootstrap, {
         enterHostWait = () => {}, leaveHostWait = () => {},
     } = {}) {
+        // Worker time origins are on the same timeline; performance.now()
+        // alone would restart at zero in each worker. Keep the epoch-sized
+        // integer separate from fractional milliseconds for nanosecond math.
+        const origin = performance.timeOrigin;
+        const whole = Math.floor(origin);
+        const originNs = BigInt(whole) * 1000000n + BigInt(Math.floor((origin - whole) * 1e6));
         const io = createAblaPageIO(bootstrap, {
             wait(words, index, observed) {
                 const token = enterHostWait();
@@ -254,6 +261,14 @@ compile fun wasmThreadedPageJavaScript(): string =
             },
         });
         return {
+            clock_time_get(clock, _precision, result) {
+                if (clock !== 0 && clock !== 1) return wasiInval;
+                const view = new DataView(bootstrap.memory.buffer);
+                const at = result >>> 0;
+                if (at > view.byteLength - 8) return wasiFault;
+                view.setBigUint64(at, originNs + BigInt(Math.floor(performance.now() * 1e6)), true);
+                return 0;
+            },
             fd_read(fd, iovs, count, nread) {
                 if (fd !== 0) return wasiBadf;
                 const vector = pageWasiIovecs(bootstrap.memory, iovs, count, nread);
