@@ -18,7 +18,7 @@ count=$(grep -c 'warning\[W_TRUSTED_UNUSED\]' "$log" || true)
 for name in 'Probe.size' 'plain' 'callsTrusted' 'hidden'; do
     grep -qF -- "\`$name\` is \`trusted\` but uses nothing that needs trust" "$log" || fail "no warning for $name" "$log"
 done
-for name in addressOf firstByte defaultAddress pointerIdentity markClosed 'Probe.peek'; do
+for name in addressOf firstByte defaultAddress pointerIdentity markClosed 'Probe.peek' passthrough; do
     ! grep -qF -- "\`$name\` is \`trusted\`" "$log" || fail "$name is named but needs trust" "$log"
 done
 plain="$output_directory/plain.log"
