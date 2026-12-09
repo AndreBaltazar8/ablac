@@ -13,12 +13,20 @@ export default async function check(host) {
         if (code !== 42) throw new Error(`${profile} threaded STM returned ${code}, expected 42`);
 
         const decoder = new TextDecoder();
-        let stderr = "";
-        const lone = await run("stm-lone-retry", (_worker, fd, bytes) => {
-            if (fd === 2) stderr += decoder.decode(bytes, { stream: true });
-        });
-        if (lone !== 101 || !stderr.includes("retry can never wake: no other thread can change what the transaction read")) {
-            throw new Error(`${profile} lone STM retry returned ${lone}: ${stderr}`);
+        let stdout = "";
+        let outcome;
+        try {
+            outcome = await run("stm-lone-retry", (_worker, fd, bytes) => {
+                if (fd === 1) stdout += decoder.decode(bytes, { stream: true });
+            });
+        } catch (error) {
+            outcome = error;
+        }
+        // WASI panics trap and the threaded supervisor reports the guest failure.
+        if (stdout !== "retrying with no live peer\n" ||
+            !(outcome instanceof Error && outcome.message.includes("Abla guest main failed:") &&
+                outcome.message.includes("unreachable"))) {
+            throw new Error(`${profile} lone STM retry produced ${JSON.stringify(stdout)} and ${outcome}`);
         }
     }
 }
