@@ -51,6 +51,7 @@ for profile in fast release; do
 done
 "$compiler" build "$cases/shared-tls.ab" --target wasm32-wasi-threads --stdlib-internals \
     --fast -g --no-cache -o "$output_directory/shared-tls-debug.wasm"
+grep -Fq 'shared-tls.ab' "$output_directory/shared-tls-debug.wasm.map"
 ABLA_LLVM_OUT_OF_PROCESS=1 "$compiler" build "$cases/atomics.ab" --target wasm32-wasi-threads \
     --stdlib-internals --fast --no-debug -o "$output_directory/atomics-external.wasm"
 ABLA_CODEGEN_UNITS=2 ABLA_CODEGEN_UNITS_MINIMUM=1 "$compiler" build "$cases/atomics.ab" \
