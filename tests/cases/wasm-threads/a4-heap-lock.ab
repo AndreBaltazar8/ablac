@@ -1,0 +1,43 @@
+import "abla/runtime/self"
+import "abla/runtime/platform/wasm/heap.ab"
+
+private @wasmImport(["abla_host", "a4_hold_heap_lock"])
+trusted noescape extern:"c" fun a4HoldHeapLockHost(): void
+
+private @wasmImport(["abla_host", "a4_heap_event"])
+trusted noescape extern:"c" fun a4HeapEvent(phase: i32, address: i32): void
+
+@export("a4_heap_lock_address")
+trusted fun a4HeapLockAddress(): i32 = i32(__ablaRuntimeWasmHeapLockAddress())
+
+@export("a4_hold_heap_lock")
+trusted fun a4HoldHeapLock(): void {
+    __ablaRuntimeWasmHeapLock()
+    a4HoldHeapLockHost()
+    __ablaRuntimeWasmHeapUnlock()
+}
+
+@export("a4_allocate")
+trusted fun a4Allocate(size: i32): i32 =
+    i32(__ablaRuntimePlatformAllocateLayout(int(size), 1))
+
+private trusted fun a4RunAllocatorPeer(): i32 {
+    a4HeapEvent(i32(2), a4HeapLockAddress())
+    a4Allocate(i32(64))
+}
+
+trusted fun main {
+    val owner = thread {
+        a4HeapEvent(i32(0), a4HeapLockAddress())
+        a4HoldHeapLock()
+    }
+    val first = thread { a4RunAllocatorPeer() }
+    val second = thread { a4RunAllocatorPeer() }
+    // Thread creation allocates each control block under the same lock.
+    // Let the owner take the lock only after all three jobs are published.
+    a4HeapEvent(i32(3), a4HeapLockAddress())
+    await owner
+    await first
+    await second
+    return
+}
