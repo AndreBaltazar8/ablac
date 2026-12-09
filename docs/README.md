@@ -26,10 +26,8 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | [migrating-to-v0.2.82.md](migrating-to-v0.2.82.md) | Changes in v0.2.82 that can stop a build or change behaviour; more are added as they land |
 | [migrating-to-v0.2.83.md](migrating-to-v0.2.83.md) | Changes in v0.2.83 that can stop a build or change behaviour; more are added as they land |
 | [migrating-to-v0.2.85.md](migrating-to-v0.2.85.md) | Changes in v0.2.85 that can stop a build or change behaviour; more are added as they land |
-| [Import ambiguity migration](migrating-import-ambiguity.md) | Use-site resolution and the eager import checking option |
-| [migrating-generic-ordering.md](migrating-generic-ordering.md) | Using ordering operators in generic code and giving a class an order |
 | [migrating-to-v0.2.86.md](migrating-to-v0.2.86.md) | Changes in v0.2.86 that can stop a build or change behaviour; more are added as they land |
-| [migrating-to-v0.2.88.md](migrating-to-v0.2.88.md) | Changes in v0.2.88 that can stop a build or change behaviour; more are added as they land |
+| [migrating-to-v0.2.89.md](migrating-to-v0.2.89.md) | Changes in v0.2.89 that can stop a build or change behaviour (import ambiguity, generic ordering, `Text`, arrays typed by their first append); also covers v0.2.87 (never released) and v0.2.88 |
 | [diagnostics.md](diagnostics.md) | How to read compiler errors, and what each code means |
 | [debugging.md](debugging.md) | Debug builds, stack traces, panics |
 
