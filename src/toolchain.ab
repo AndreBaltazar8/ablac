@@ -1995,6 +1995,31 @@ fun BootstrapWasmReader.limits(): void {
     if ((flags & 1) != 0) this.unsigned()
 }
 
+// A successful wasm-opt can skip StackCheck if it cannot find LLVM's
+// stack pointer. Require the guard's exported setter before publishing.
+private fun bootstrapWasmHasStackGuard(path: string): bool {
+    val reader = BootstrapWasmReader(Path(path).readText(), 8)
+    while (!reader.ended()) {
+        val section = reader.byte()
+        val length = reader.unsigned()
+        val end = reader.at + length
+        if (end > reader.data.size) return false
+        if (section == 7) {
+            var count = reader.unsigned()
+            while (count > 0 && reader.at < end) {
+                val name = reader.name()
+                val kind = reader.byte()
+                reader.unsigned()
+                if (kind == 0 && name == "__set_stack_limits" && reader.at <= end) return true
+                count = count - 1
+            }
+            return false
+        }
+        reader.at = end
+    }
+    false
+}
+
 // Whether the linked WebAssembly module at `path` imports the function
 // `write` from `abla_host`: its import section (id 2) is walked entry by
 // entry, so bytes of other sections that spell the same names do not count.
@@ -7319,10 +7344,11 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             linkModule.argument("stack-size=${bootstrapWasmStackBytes(sourcePath)}")
             // Give Binaryen the same function names with and without --wasm-names:
             // they break ties when it sorts functions. Its writer only emits the
-            // name section for --wasm-names and --backtrace.
+            // name section for --wasm-names and --backtrace. StackCheck
+            // also needs LLVM's internal stack-pointer name, including in fast builds.
             if (!bootstrapLlvmDebugInfo) {
-                linkModule.argument(if (wasmLtoEligible || bootstrapLlvmBacktrace || bootstrapLlvmWasmNames)
-                    "--strip-debug" else "--strip-all")
+                linkModule.argument(if (wasmLtoEligible || wasmThreads ||
+                    bootstrapLlvmBacktrace || bootstrapLlvmWasmNames) "--strip-debug" else "--strip-all")
             }
             linkModule.argument(if (!wasmLtoEligible)
                 objectPath
@@ -7393,6 +7419,13 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         optimizeModule.argument("-o")
         optimizeModule.argument(optimizedWasmPath)
         if (status == 0) status = bootstrapRunTool(optimizeModule)
+        if (status == 0 && wasmThreads && !bootstrapWasmHasStackGuard(optimizedWasmPath)) {
+            linuxPrintStandardError(
+                "error[E_BUILD_WASM_STACK_GUARD]: wasm-opt did not emit __set_stack_limits for the threaded module\n"
+            )
+            status = 147
+            failureKind = "reported"
+        }
         if (status == 0 && !Path(optimizedWasmPath).moveTo(
             Path(publishPath)
         )) {
