@@ -21,5 +21,6 @@ async function hover(needle, skip) {
   return v ? `${v.type === '' || v.type === 'opaque' ? '-' : v.type} ${v.fromLastBuild}` : 'none';
 }
 console.log('call', await hover('$shape', 1));
+console.log('bound', await hover('value =', 1));
 console.log('field', await hover('value.sides', 7));
 p.stdin.end(); p.kill();

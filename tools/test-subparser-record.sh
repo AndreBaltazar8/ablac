@@ -15,32 +15,32 @@ ask() { (cd "$work/p" && node "$root/tests/subparser-record/run.mjs" "$compiler"
 record() { find "$ABLA_CACHE_DIR" -name '*.subparsers' 2>/dev/null | head -1; }
 
 fresh
-check "no record: opaque" "$(ask)" "call - false field - false "
+check "no record: opaque" "$(ask)" "call - false bound - false field - false "
 (cd "$work/p" && "$compiler" build main.ab -o "$work/main" --fast > "$work/build.log" 2>&1) || { cat "$work/build.log"; exit 1; }
 [ -n "$(record)" ] || { echo "FAIL the build recorded nothing"; cat "$work/build.log"; exit 1; }
-check "record: typed, from the last build" "$(ask)" "call - true field i64 false "
+check "record: typed, from the last build" "$(ask)" "call - true bound - true field int false "
 
 # What the record was made of changes: it is refused, and the value is opaque again.
 echo "class Shape(val sides: string)" > "$work/p/contract.ab"
 echo 'fun makeShape(sides: int): Shape = Shape("x")' >> "$work/p/contract.ab"
-check "contract edited: opaque" "$(ask)" "call - false field - false "
+check "contract edited: opaque" "$(ask)" "call - false bound - false field - false "
 cp "$root/tests/subparser-record/contract.ab" "$work/p/contract.ab"
-check "contract restored: typed" "$(ask)" "call - true field i64 false "
+check "contract restored: typed" "$(ask)" "call - true bound - true field int false "
 sed -i 's/\$shape(3)/$shape(4)/' "$work/p/main.ab"
-check "call text edited: opaque" "$(ask)" "call - false field - false "
+check "call text edited: opaque" "$(ask)" "call - false bound - false field - false "
 cp "$root/tests/subparser-record/main.ab" "$work/p/main.ab"
 echo "// edited" >> "$work/p/handler.ab"
-check "handler module edited: opaque" "$(ask)" "call - false field - false "
+check "handler module edited: opaque" "$(ask)" "call - false bound - false field - false "
 cp "$root/tests/subparser-record/handler.ab" "$work/p/handler.ab"
 
 # A partial, an empty and a garbled record are misses, never a wrong type.
 file=$(record); good="$work/good.record"; cp "$file" "$good"
 head -c $(( $(stat -c %s "$good") / 2 )) "$good" > "$file"
-check "truncated record: opaque" "$(ask)" "call - false field - false "
+check "truncated record: opaque" "$(ask)" "call - false bound - false field - false "
 : > "$file"
-check "empty record: opaque" "$(ask)" "call - false field - false "
+check "empty record: opaque" "$(ask)" "call - false bound - false field - false "
 { head -c 100 "$good"; printf 'garbage'; tail -c +108 "$good"; } > "$file"
-check "garbled record: opaque" "$(ask)" "call - false field - false "
+check "garbled record: opaque" "$(ask)" "call - false bound - false field - false "
 cp "$good" "$file"
-check "intact record again: typed" "$(ask)" "call - true field i64 false "
+check "intact record again: typed" "$(ask)" "call - true bound - true field int false "
 exit $failed

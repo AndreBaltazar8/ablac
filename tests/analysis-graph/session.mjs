@@ -380,7 +380,7 @@ async function queries() {
     const definition = (await s.rpc('query/definition', params)).result;
     assert.equal(definition.value.uri, uri(path.join(p, 'dep.ab')));
     const hover = (await s.rpc('query/hover', params)).result;
-    assert.equal(hover.value.type, 'i64');
+    assert.equal(hover.value.type, 'int');
     const refs = (await s.rpc('query/references', params)).result.value;
     assert.equal(refs.length, 2);
     assert.deepEqual(new Set(refs.map((x) => x.uri)), new Set([uri(path.join(p, 'main.ab')), uri(path.join(p, 'dep.ab'))]));
@@ -396,7 +396,7 @@ async function queries() {
     assert.equal(updated.value.type, 'string');
     await s.rpc('document/close', { uri: uri(path.join(p, 'dep.ab')) });
     const restored = (await s.rpc('query/hover', current)).result;
-    assert.equal(restored.value.type, 'i64');
+    assert.equal(restored.value.type, 'int');
     fs.writeFileSync(path.join(p, 'dep.ab'), 'fun answer: string = "on disk"\n');
     const changed = (await s.rpc('query/hover', current)).result;
     assert.equal(changed.value.type, 'string');
@@ -1790,7 +1790,7 @@ fun main: int {
         assert.notEqual(local, twin, 'same spelling in one file is distinct');
         assert.notEqual(twin, remote, 'same spelling across files is distinct');
         assert.notEqual(local, remote, 'same spelling across literals is distinct');
-        await assertDefinition(initial, text, 'local.month', mainPath, 'month', 'month', 'nullable:string');
+        await assertDefinition(initial, text, 'local.month', mainPath, 'month', 'month', 'string?');
         await assertDefinition(initial, text, 'raw.day', mainPath, 'day', 'day', 'string');
         const shifted = '// moved 😀\n' + text;
         await s.rpc('document/open', { uri: uri(mainPath), version: 1, text: shifted });
