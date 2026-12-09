@@ -20,6 +20,9 @@ self.addEventListener("message", ({ data }) => {
             guest.registry_garbage(data.count);
             guest.registry_block(1n);
             break;
+        case "region-idle":
+            if (guest.registry_region_active()) throw new Error("peer saw the main worker's region");
+            break;
         case "block":
             guest.registry_block(1n);
             guest.registry_block(1n);

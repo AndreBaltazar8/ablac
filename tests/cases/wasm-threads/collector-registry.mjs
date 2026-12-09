@@ -79,6 +79,12 @@ export default async function check(host) {
         equal(await joining, "register");
         equal(Atomics.load(state, 0), 2);
 
+        const region = guest.registry_open_region();
+        equal(Boolean(guest.registry_region_active()), true);
+        equal(await command("region-idle"), "region-idle");
+        guest.registry_close_region(region);
+        equal(Boolean(guest.registry_region_active()), false);
+
         guest.registry_share();
         guest.registry_graph(0n, 123n);
         guest.registry_graph(2n, 321n);

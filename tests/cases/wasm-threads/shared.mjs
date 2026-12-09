@@ -123,11 +123,7 @@ export default async function check({ loadModule }) {
         if (instance.exports.memory !== memory) throw new Error(`${file}: wrong memory export`);
         checkStack(instance.exports, file);
         setStack(instance.exports);
-        const tls = checkTls(instance.exports, file, false);
-        if (tls) {
-            const floor = instance.exports.__stack_low.value;
-            tls.initialize(Math.ceil(floor / tls.alignment) * tls.alignment);
-        }
+        checkTls(instance.exports, file, false);
         if (file.startsWith("shared-eh-")) {
             const counter = new BigInt64Array(memory.buffer, memory.buffer.byteLength - 8, 1);
             const address = BigInt(counter.byteOffset);

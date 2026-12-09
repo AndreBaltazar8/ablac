@@ -1,3 +1,5 @@
+import { setStack } from "./atomic-instance.mjs";
+
 export function instantiateRegistry(module, memory, slot) {
     const wasi = {};
     for (const { module: namespace, name, kind } of WebAssembly.Module.imports(module)) {
@@ -11,9 +13,7 @@ export function instantiateRegistry(module, memory, slot) {
         return 0;
     };
     const guest = new WebAssembly.Instance(module, { env: { memory }, wasi_snapshot_preview1: wasi }).exports;
-    const stackBytes = 262_144;
-    const stackTop = guest.__stack_high.value - stackBytes * slot;
-    if (stackTop - stackBytes < guest.__stack_low.value) throw new Error("registry stack exceeds reservation");
-    guest.__stack_pointer.value = stackTop;
+    if (guest.__tls_size.value < 8) throw new Error("registry fixture needs root and region TLS");
+    setStack(guest, slot, 262_144);
     return guest;
 }

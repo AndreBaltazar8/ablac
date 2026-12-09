@@ -1,13 +1,12 @@
 import "abla/runtime/platform/wasm/collector-registry.ab"
 import "abla/runtime/platform/wasm/heap.ab"
+import "abla/runtime/platform/wasm/threads-state.ab"
 import "abla/runtime/scalar"
 import "abla/unsafe/memory/raw"
 
 fun main {}
 
 private fun __ablaRuntimeRegistryProbe(): int = nativeStaticAllocate(48)
-
-private fun __ablaRuntimeRegistryProbeHeads(): int = nativeStaticAllocate(8)
 
 @export("registry_init")
 trusted fun initialize(): void {
@@ -16,8 +15,8 @@ trusted fun initialize(): void {
 
 @export("registry_register")
 trusted fun register(slot: int): void {
-    val head = __ablaRuntimeRegistryProbeHeads() + slot * 4
-    ablaRuntimeStoreI32(head, 100 + slot)
+    val head = __ablaRuntimeWasmRootFrameAddress()
+    __ablaRuntimeWasmRootFrameStore(100 + slot)
     __ablaRuntimeWasmRegistryRegister(__ablaRuntimeRegistryProbe(), slot, head)
 }
 
@@ -61,6 +60,15 @@ trusted fun regionEnter(slot: int): void =
 trusted fun regionLeave(slot: int): void =
     __ablaRuntimeWasmRegistryRegionLeave(__ablaRuntimeRegistryProbe(), slot)
 
+@export("registry_open_region")
+trusted fun openRegion(): int = __ablaRuntimePlatformRegionBegin()
+
+@export("registry_close_region")
+trusted fun closeRegion(region: int): void = __ablaRuntimePlatformRegionEnd(region)
+
+@export("registry_region_active")
+trusted fun regionActive(): bool = __ablaRuntimePlatformRegionActive()
+
 @export("registry_root")
 trusted fun root(slot: int): int {
     val cell = __ablaRuntimeWasmRegistryRootCell(__ablaRuntimeRegistryProbe(), slot)
@@ -80,13 +88,18 @@ trusted fun makeGraph(index: int, checksum: int): void {
     ablaRuntimeStoreI64(payload, leaf)
     ablaRuntimeStoreI64(payload + 8, 0)
     ablaRuntimeStoreI64(leaf, checksum)
-    ablaRuntimeStoreI32(frame, 0)
-    ablaRuntimeStoreI32(frame + 4, frame + 16)
-    ablaRuntimeStoreI64(frame + 8, 1)
     ablaRuntimeStoreI32(frame + 16, frame + 24)
     ablaRuntimeStoreI64(frame + 24, 6)
     ablaRuntimeStoreI64(frame + 32, payload)
-    if (index < 2) ablaRuntimeStoreI32(__ablaRuntimeRegistryProbeHeads() + index * 4, frame)
+    if (index < 2) {
+        if (__ablaRuntimeWasmRootFrameLoad() == frame) __ablaRuntimeRootsPop(frame)
+        else __ablaRuntimeWasmRootFrameStore(0)
+        __ablaRuntimeRootsPush(frame, frame + 16, 1)
+    } else {
+        ablaRuntimeStoreI32(frame, 0)
+        ablaRuntimeStoreI32(frame + 4, frame + 16)
+        ablaRuntimeStoreI64(frame + 8, 1)
+    }
 }
 
 @export("registry_garbage")

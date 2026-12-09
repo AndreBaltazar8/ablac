@@ -28,9 +28,8 @@ trusted fun __ablaRuntimeWasmHeapUnlock(): void =
 trusted fun __ablaRuntimeWasmHeapShared(): bool =
     ablaRuntimeAtomicLoadI32(__ablaRuntimeWasmHeapLockAddress() + 4) != i32(0)
 
-// The creator calls this before publishing a job. A6 has neither a per-thread
-// region head nor a way to scan peer roots. An open region cannot cross the
-// transition, and both kinds of sweep stay disabled until A8.
+// The creator calls this before publishing a job. An open region cannot cross
+// the transition while the production collector registry is still dormant.
 /// Enters shared heap mode before the first job is published.
 trusted fun __ablaRuntimeWasmHeapReplace_PlatformThreadsEnable(): void {
     __ablaRuntimeWasmHeapLock()
@@ -93,16 +92,25 @@ trusted fun __ablaRuntimeWasmHeapReplace_PlatformConditionWait(condition: int, m
 trusted fun __ablaRuntimeWasmHeapReplace_PlatformConditionBroadcast(condition: int): void =
     __ablaRuntimeWasmFutexConditionBroadcast(condition)
 
-// Root frames are needed until sharing starts. After that there is no sweep
-// and the old shared head must no longer link frames from worker stacks.
-/// Links a root frame while the guest has exclusive access to the heap.
-trusted fun __ablaRuntimeWasmHeapWrap_RootsPush(frame: int, roots: int, count: int): int =
-    if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeRootsPushWithHeapLockHeld(frame, roots,
-        count)
+/// Reads the current worker's root-frame head.
+@inline
+trusted fun __ablaRuntimeWasmRootFrameLoad(): int =
+    __ablaRuntimeWasmLoadAddress(__ablaRuntimeWasmRootFrameAddress())
 
-/// Unlinks an exclusive-mode root frame while root tracking is active.
-trusted fun __ablaRuntimeWasmHeapWrap_RootsPop(frame: int): int =
-    if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeRootsPopWithHeapLockHeld(frame)
+/// Updates the current worker's root-frame head.
+@inline
+trusted fun __ablaRuntimeWasmRootFrameStore(address: int): void =
+    ablaRuntimeStoreI32(__ablaRuntimeWasmRootFrameAddress(), address)
+
+/// Reads the current worker's effective allocation region.
+@inline
+trusted fun __ablaRuntimeWasmRegionLoad(): int =
+    __ablaRuntimeWasmLoadAddress(__ablaRuntimeWasmRegionAddress())
+
+/// Updates the current worker's effective allocation region.
+@inline
+trusted fun __ablaRuntimeWasmRegionStore(address: int): void =
+    ablaRuntimeStoreI32(__ablaRuntimeWasmRegionAddress(), address)
 
 // A panic may call into the host. Do not format into unused heap capacity,
 // since another worker can claim that memory now.
@@ -309,7 +317,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformRegionEnd(regionAddress: int): voi
 /// Promotes an allocation out of its region under the heap mutex.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformPromoteAllocation(address: int): int {
     __ablaRuntimeWasmHeapLock()
-    if (__ablaRuntimeWasmRegion != 0) __ablaRuntimeWasmHeapCheckLimit(ablaRuntimeLoadI64(address -
+    if (__ablaRuntimeWasmRegionLoad() != 0) __ablaRuntimeWasmHeapCheckLimit(ablaRuntimeLoadI64(address -
         16))
     val result = __ablaRuntimePlatformPromoteAllocationWithHeapLockHeld(address)
     __ablaRuntimeWasmHeapUnlock()
@@ -354,7 +362,7 @@ private var __ablaRuntimeWasmCollectJobRoots: int = 0
 trusted fun __ablaRuntimeWasmHeapReplace_WasmMarkRootValues(): void {
     val registry = __ablaRuntimeWasmCollectRegistry
     if (registry == 0) {
-        __ablaRuntimeWasmMarkRootChain(__ablaRuntimeWasmRootFrame)
+        __ablaRuntimeWasmMarkRootChain(__ablaRuntimeWasmRootFrameLoad())
         return
     }
     __ablaRuntimeWasmMarkRootChain(__ablaRuntimeWasmCollectGlobalRoots)
