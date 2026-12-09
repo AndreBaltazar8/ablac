@@ -1137,6 +1137,94 @@ class BootstrapAnalysisOccurrenceSet(
     val types: array<string>
 )
 
+/** A name a declaration binds, with where the binding is in force: [from, to) in the source. */
+class BootstrapAnalysisBinder(val name: string, val id: string, val from: int, val to: int)
+
+/**
+ * The names of a body's parameters, locals, `for` variables and lambda parameters with the places they can be read, as the language scopes
+ * them: a parameter in all of its function, a local after its statement to the end of its block, a loop variable in its body, a lambda
+ * parameter in its lambda. The ids are the ones the symbols have (bootstrapAnalysisCollectLocalSymbols). `enclosingEnd` is where the block or
+ * lambda the expression stands in ends.
+ */
+fun bootstrapAnalysisCollectBinders(
+    expression: BootstrapExpression,
+    sourceIdentity: string,
+    enclosingEnd: int,
+    var binders: array<BootstrapAnalysisBinder>
+): void {
+    var next = enclosingEnd
+    if (expression.kind == "block") next = expression.end
+    if (expression.kind == "lambda") {
+        next = expression.end
+        for (child in expression.children) {
+            if (child.kind == "lambda.parameter" && child.text != "") {
+                binders.append(BootstrapAnalysisBinder(child.text, "abla:$sourceIdentity:${child.begin}:parameter:${child.text}", child.begin, expression.end))
+            }
+        }
+    }
+    if ((expression.kind == "local.val" || expression.kind == "local.var") && expression.text != "" && !expression.text.startsWith("abla ")) {
+        binders.append(BootstrapAnalysisBinder(expression.text, "abla:$sourceIdentity:${expression.begin}:local:${expression.text}", expression.end, enclosingEnd))
+    }
+    if (expression.kind == "for" && expression.children.size == 2) {
+        val name = bootstrapForName(expression)
+        if (name != "" && !name.startsWith("abla ")) {
+            binders.append(BootstrapAnalysisBinder(name, "abla:$sourceIdentity:${expression.begin}:for:$name", expression.children[1].begin, expression.end))
+        }
+    }
+    for (child in expression.children) bootstrapAnalysisCollectBinders(child, sourceIdentity, next, binders)
+}
+
+/** The binders of every function and method of a module (the parameters of each, from its start to its end). */
+fun bootstrapAnalysisModuleBinders(parsed: BootstrapParseResult): Map<string, array<BootstrapAnalysisBinder>> {
+    val all: array<BootstrapAnalysisBinder> = []
+    for (found in parsed.declarations) {
+        bootstrapAnalysisDeclarationBinders(found, all)
+        for (member in found.methods) bootstrapAnalysisDeclarationBinders(member, all)
+    }
+    // By name, each name's binders in the order they start (a lookup scans only those of its own declaration).
+    val byName: Map<string, array<BootstrapAnalysisBinder>> = Map()
+    for (binder in all) {
+        val known = byName.get(binder.name)
+        if (known == null) byName.set(binder.name, [binder]) else known.append(binder)
+    }
+    for (name in byName.keys()) {
+        val list = byName.get(name)
+        if (list != null && list.size > 1) byName.set(name, list.sortedBy { a, b -> a.from < b.from })
+    }
+    byName
+}
+
+fun bootstrapAnalysisDeclarationBinders(declaration: BootstrapDeclaration, var binders: array<BootstrapAnalysisBinder>): void {
+    // (A class's own parameters are its fields, which its methods read by name through the receiver; not looked up here.)
+    if (declaration.kind != "class" && !bootstrapDeclarationIsEnum(declaration)) {
+        for (parameter in 0 until declaration.parameters.size) {
+            binders.append(BootstrapAnalysisBinder(declaration.parameters[parameter],
+                "abla:${declaration.sourceIdentity}:${declaration.begin}:parameter:$parameter:${declaration.parameters[parameter]}",
+                declaration.begin, declaration.end))
+        }
+    }
+    bootstrapAnalysisCollectBinders(declaration.expression, declaration.sourceIdentity, declaration.end, binders)
+}
+
+/** The id of the innermost binder of `name` in force at `at`, "" for none. `declarationBegin` is where the declaration `at` is in begins: a
+ *  name's binders before it are another declaration's. */
+fun bootstrapAnalysisBinderAt(binders: Map<string, array<BootstrapAnalysisBinder>>, name: string, at: int, declarationBegin: int): string {
+    val list = binders.get(name) ?? return ""
+    var low = 0
+    var high = list.size
+    while (low < high) {
+        val middle = low + (high - low) / 2
+        if (list[middle].from < declarationBegin) low = middle + 1
+        else high = middle
+    }
+    var found = ""
+    while (low < list.size && list[low].from <= at) {
+        if (at < list[low].to) found = list[low].id
+        low = low + 1
+    }
+    found
+}
+
 fun bootstrapAnalysisOccurrenceSet(
     source: string,
     sourceIdentity: string,
@@ -1211,6 +1299,9 @@ fun bootstrapAnalysisOccurrenceSet(
             for (parameter in member.typeParameters) typeParameters.set(bootstrapAnalysisTypeParameterName(parameter), true)
         }
     }
+    // Names the typed analysis left unresolved (a generic function nothing instantiates, a lambda's body) are read as the language scopes them.
+    val binders = bootstrapAnalysisModuleBinders(parsed)
+    var binderDeclaration = 0
     // The class a token is in (the declarations are in source order, and so are the tokens), and that class's methods by name.
     var enclosing = 0
     var classMethods: Map<string, string> = Map()
@@ -1268,6 +1359,18 @@ fun bootstrapAnalysisOccurrenceSet(
                     }
                     val sibling = classMethods.get(name)
                     if (sibling != null) declarationId = sibling
+                }
+            }
+            if (declarationId == "" && binders.has(name) && !(index > 0 && tokens[index - 1].kind() == BOOTSTRAP_TOKEN_DOT) &&
+                !(index + 1 < tokens.size && tokens[index + 1].kind() == BOOTSTRAP_TOKEN_LPAREN) &&
+                // (Not the name of a named argument, `f(size = 2)`.)
+                !(index > 0 && index + 1 < tokens.size && tokens[index + 1].kind() == BOOTSTRAP_TOKEN_EQUAL &&
+                    (tokens[index - 1].kind() == BOOTSTRAP_TOKEN_LPAREN || tokens[index - 1].kind() == BOOTSTRAP_TOKEN_COMMA))) {
+                while (binderDeclaration < parsed.declarations.size && parsed.declarations[binderDeclaration].end <= token.begin()) {
+                    binderDeclaration = binderDeclaration + 1
+                }
+                if (binderDeclaration < parsed.declarations.size && parsed.declarations[binderDeclaration].begin <= token.begin()) {
+                    declarationId = bootstrapAnalysisBinderAt(binders, name, token.begin(), parsed.declarations[binderDeclaration].begin)
                 }
             }
             if (declarationId == "") {
