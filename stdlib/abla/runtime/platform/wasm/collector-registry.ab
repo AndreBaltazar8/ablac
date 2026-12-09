@@ -3,7 +3,6 @@ import "abla/runtime/scalar"
 import "abla/unsafe/memory/raw"
 import "./atomic.ab"
 import "./futex.ab"
-import "../wasi.ab"
 
 // Header: gate, stop epoch, progress epoch, and slot count. Each slot
 // contains an aligned u32 TLS root-head address, the acknowledged epoch,
@@ -132,23 +131,29 @@ trusted fun __ablaRuntimeWasmRegistryBlockEnter(registry: int, index: int): void
 
 /// Leaves a blocking boundary, waiting out a stop before exposing mutable roots.
 trusted fun __ablaRuntimeWasmRegistryBlockLeave(registry: int, index: int): void {
+    if (!__ablaRuntimeWasmRegistryBlockLeaveIfIn(registry, index)) ablaRuntimeTrap()
+}
+
+/// Leaves one level of a blocking boundary and returns false when no boundary is active.
+trusted fun __ablaRuntimeWasmRegistryBlockLeaveIfIn(registry: int, index: int): bool {
     val slot = __ablaRuntimeWasmRegistrySlot(registry, index)
     while (true) {
         __ablaRuntimeWasmFutexLock(registry)
         val depth = ablaRuntimeLoadI32(slot + 8)
-        if (depth <= 0) {
+        if (depth == 0) {
             __ablaRuntimeWasmFutexUnlock(registry)
-            ablaRuntimeTrap()
+            return false
         }
         val epoch = __ablaRuntimeWasmRegistryEpoch(registry)
         if (depth > 1 || !__ablaRuntimeWasmRegistryRequested(epoch)) {
             ablaRuntimeStoreI32(slot + 8, depth - 1)
             __ablaRuntimeWasmFutexUnlock(registry)
-            return
+            return true
         }
         __ablaRuntimeWasmFutexUnlock(registry)
         ablaRuntimeWasmAtomicWait32(registry + 4, epoch, -1)
     }
+    false
 }
 
 /// Starts tracking a region lifetime before allocating into the region.
@@ -204,11 +209,8 @@ private trusted fun __ablaRuntimeWasmRegistryQuiescent(
     true
 }
 
-private trusted fun __ablaRuntimeWasmRegistryClock(): int {
-    val scratch = nativeStackAllocate(8)
-    if (__ablaWasiClock(i32(1), i64(1), i32(scratch)) != i32(0)) return -1
-    ablaRuntimeLoadI64(scratch)
-}
+private @wasmImport(["abla_host", "gc_monotonic_ns"])
+trusted noescape extern:"c" fun wasmRegistryMonotonicNs(): i64
 
 private trusted fun __ablaRuntimeWasmRegistryRelease(registry: int, epoch: i32): void {
     ablaRuntimeAtomicStoreI32(registry + 4, i32(int(epoch) + 1))
@@ -241,7 +243,7 @@ trusted fun __ablaRuntimeWasmRegistryTryStop(registry: int, owner: int, timeoutN
     if (__ablaRuntimeWasmRegistryQuiescent(registry, slots, owner, epoch)) return epoch
     // The host clock runs outside the gate; only this owner can clear the request.
     __ablaRuntimeWasmFutexUnlock(registry)
-    val started = __ablaRuntimeWasmRegistryClock()
+    val started = int(wasmRegistryMonotonicNs())
     var remaining = if (started < 0) 0 else timeoutNs
     while (true) {
         __ablaRuntimeWasmFutexLock(registry)
@@ -255,7 +257,7 @@ trusted fun __ablaRuntimeWasmRegistryTryStop(registry: int, owner: int, timeoutN
         if (ablaRuntimeWasmAtomicWait32(registry + 8, progress, remaining) == i32(2)) {
             remaining = 0
         } else {
-            val now = __ablaRuntimeWasmRegistryClock()
+            val now = int(wasmRegistryMonotonicNs())
             remaining = if (now < started) 0 else timeoutNs - (now - started)
         }
     }

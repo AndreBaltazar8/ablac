@@ -5,6 +5,7 @@ import "./atomic.ab"
 import "./collector-registry.ab"
 import "./futex.ab"
 import "./threads-state.ab"
+import "./threads.ab"
 import "abla/unsafe/memory/raw"
 
 // The build installs these entry points only for wasm32-wasi-threads.
@@ -402,22 +403,33 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCollect(): int {
     result
 }
 
-/// Checks for collection pressure before sharing without sweeping a shared heap.
+private @inline trusted fun wasmSharedSafepoint(): int {
+    __ablaRuntimeWasmThreadRendezvous()
+    0
+}
+
+/// Checks for pressure on an exclusive heap or cooperates with a requested shared stop.
 trusted fun __ablaRuntimeWasmHeapWrap_MemoryPressure(): int {
-    if (__ablaRuntimeWasmHeapShared()) return 0
+    if (__ablaRuntimeWasmHeapShared()) return wasmSharedSafepoint()
     __ablaRuntimeWasmHeapLock()
-    val result =
-        if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeMemoryPressureWithHeapLockHeld()
+    if (__ablaRuntimeWasmHeapShared()) {
+        __ablaRuntimeWasmHeapUnlock()
+        return wasmSharedSafepoint()
+    }
+    val result = __ablaRuntimeMemoryPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
     result
 }
 
-/// Checks for collection pressure at a loop safepoint while the heap is exclusive.
+/// Polls for a requested shared stop on a loop back edge, including in manual collection mode.
 trusted fun __ablaRuntimeWasmHeapWrap_MemoryPressureLoop(): int {
-    if (__ablaRuntimeWasmHeapShared()) return 0
+    if (__ablaRuntimeWasmHeapShared()) return wasmSharedSafepoint()
     __ablaRuntimeWasmHeapLock()
-    val result =
-        if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimeMemoryPressureLoopWithHeapLockHeld()
+    if (__ablaRuntimeWasmHeapShared()) {
+        __ablaRuntimeWasmHeapUnlock()
+        return wasmSharedSafepoint()
+    }
+    val result = __ablaRuntimeMemoryPressureLoopWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
     result
 }

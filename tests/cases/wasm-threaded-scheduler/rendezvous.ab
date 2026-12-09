@@ -1,0 +1,75 @@
+import "abla/runtime/memory"
+import "abla/runtime/platform/wasm.ab"
+import "abla/runtime/platform/wasm/atomic.ab"
+import "abla/runtime/platform/wasm/collector-registry.ab"
+import "abla/runtime/platform/wasm/threads.ab"
+import "abla/unsafe/memory/raw"
+
+private trusted fun rendezvousState(): int = nativeStaticAllocate(16)
+
+private trusted fun runWithLiveRoot(): int {
+    val state = rendezvousState()
+    val retained = [41, 1]
+    ablaRuntimeAtomicStoreI32(state, i32(1))
+    // The test releases this loop only after the registry stop completes.
+    // The compiler must publish retained and poll on the back edge.
+    while (ablaRuntimeAtomicLoadI32(state + 4) == i32(0)) {}
+    retained[0] + retained[1]
+}
+
+private trusted fun stopDuringJoin(): int {
+    while (!__ablaRuntimeWasmThreadRegistryBlocked(0)) {}
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    val owner = __ablaRuntimeWasmThreadRegistryIndex()
+    val epoch = __ablaRuntimeWasmRegistryTryStop(registry, owner, 2000000000)
+    if (epoch == i32(0)) return 0
+    val root = __ablaRuntimeWasmRegistryRootCell(registry, 0)
+    __ablaRuntimeWasmRegistryResume(registry, epoch)
+    if (root == 0) 0 else 42
+}
+
+private trusted fun waitOnCondition(): int {
+    val state = rendezvousState()
+    val mutex = state + 8
+    val condition = state + 12
+    __ablaRuntimePlatformMutexLockBlocking(mutex)
+    __ablaRuntimePlatformConditionWait(condition, mutex)
+    __ablaRuntimePlatformMutexUnlock(mutex)
+    42
+}
+
+trusted fun main: int {
+    runtimeMemorySetManualCollection()
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    val owner = __ablaRuntimeWasmThreadRegistryIndex()
+    val state = rendezvousState()
+    if (registry == 0 || owner != 0) return 1
+
+    val looping = thread { runWithLiveRoot() }
+    while (ablaRuntimeAtomicLoadI32(state) == i32(0)) {}
+    val loopEpoch = __ablaRuntimeWasmRegistryTryStop(registry, owner, 2000000000)
+    var liveRoot = false
+    if (loopEpoch != i32(0)) {
+        val root = __ablaRuntimeWasmRegistryRootCell(registry, 1)
+        liveRoot = root != 0 && ablaRuntimeLoadI32(root) != 0
+        __ablaRuntimeWasmRegistryResume(registry, loopEpoch)
+    }
+    ablaRuntimeAtomicStoreI32(state + 4, i32(1))
+    val loopResult = await looping
+    if (!liveRoot || loopResult != 42) return 2
+
+    val joining = thread { stopDuringJoin() }
+    val joinResult = await joining
+    if (joinResult != 42) return 3
+
+    val waiting = thread { waitOnCondition() }
+    while (!__ablaRuntimeWasmThreadRegistryBlocked(1)) {}
+    val conditionEpoch = __ablaRuntimeWasmRegistryTryStop(registry, owner, 2000000000)
+    // The notification may wake the peer during the stop. It must reacquire
+    // the registry gate before touching guest state or reacquiring the mutex.
+    __ablaRuntimePlatformConditionBroadcast(state + 12)
+    if (conditionEpoch != i32(0)) __ablaRuntimeWasmRegistryResume(registry, conditionEpoch)
+    val conditionResult = await waiting
+    if (conditionEpoch == i32(0) || conditionResult != 42) return 4
+    42
+}

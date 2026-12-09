@@ -13,12 +13,49 @@ import "abla/unsafe/memory/raw"
 private @inline trusted fun wasmThreadRegistryCell(): int = nativeStaticAllocate(8)
 
 private @inline trusted fun wasmThreadRegistrationCell(): int =
-    nativeThreadLocalBytes("\x00\x00\x00\x00")
+    nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00")
 
 /// Returns this execution's collector slot, or -1 outside a registered execution.
 @inline
 trusted fun __ablaRuntimeWasmThreadRegistryIndex(): int =
     ablaRuntimeLoadI32(wasmThreadRegistrationCell()) - 1
+
+/// Returns this execution's registry, or zero when it is unregistered.
+@inline
+trusted fun __ablaRuntimeWasmThreadRegistryAddress(): int =
+    ablaRuntimeLoadI32(wasmThreadRegistrationCell() + 4) & 4294967295
+
+/// Checks for a stop request after the caller has published its live roots.
+@inline
+trusted fun __ablaRuntimeWasmThreadRendezvous(): void {
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    if (registry != 0 && __ablaRuntimeWasmRegistryStopRequested(registry)) {
+        __ablaRuntimeWasmRegistryPark(registry, __ablaRuntimeWasmThreadRegistryIndex())
+    }
+}
+
+/// Publishes stable roots before the execution enters an audited blocking wait.
+trusted fun __ablaRuntimeWasmThreadReplace_PlatformNativeEnter(): void {
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    if (registry != 0) {
+        __ablaRuntimeWasmRegistryBlockEnter(registry, __ablaRuntimeWasmThreadRegistryIndex())
+    }
+}
+
+/// Honors a pending stop before returning to guest code from a blocking wait.
+trusted fun __ablaRuntimeWasmThreadReplace_PlatformNativeLeave(): void {
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    if (registry != 0) {
+        __ablaRuntimeWasmRegistryBlockLeave(registry, __ablaRuntimeWasmThreadRegistryIndex())
+    }
+}
+
+/// Returns to guest code only if this execution was in a blocking boundary.
+trusted fun __ablaRuntimeWasmThreadReplace_PlatformNativeLeaveIfIn(): bool {
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    registry != 0 &&
+        __ablaRuntimeWasmRegistryBlockLeaveIfIn(registry, __ablaRuntimeWasmThreadRegistryIndex())
+}
 
 /// Observes an execution's native-blocking state for threaded runtime fixtures.
 trusted fun __ablaRuntimeWasmThreadRegistryBlocked(index: int): bool {
@@ -45,15 +82,17 @@ trusted fun __ablaRuntimeWasmThreadReplace_PlatformThreadRegister(): void {
     if (ablaRuntimeLoadI32(registration) != 0) ablaRuntimeTrap()
     __ablaRuntimeWasmRegistryRegister(registry, index, __ablaRuntimeWasmRootFrameAddress())
     ablaRuntimeStoreI32(registration, index + 1)
+    ablaRuntimeStoreI32(registration + 4, registry)
 }
 
 /// Retires this logical execution while its stack and TLS remain installed.
 trusted fun __ablaRuntimeWasmThreadReplace_PlatformThreadUnregister(): void {
-    val index = __ablaRuntimeWasmThreadRegistryIndex()
-    if (index < 0) return
-    val registry = int(ablaRuntimeAtomicLoadI32(wasmThreadRegistryCell())) & 4294967295
-    __ablaRuntimeWasmRegistryUnregister(registry, index)
-    ablaRuntimeStoreI32(wasmThreadRegistrationCell(), 0)
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    if (registry == 0) return
+    __ablaRuntimeWasmRegistryUnregister(registry, __ablaRuntimeWasmThreadRegistryIndex())
+    val registration = wasmThreadRegistrationCell()
+    ablaRuntimeStoreI32(registration + 4, 0)
+    ablaRuntimeStoreI32(registration, 0)
 }
 
 // Keep the ordinary control fields at their original offsets. Its tail
