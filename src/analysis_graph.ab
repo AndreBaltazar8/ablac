@@ -518,7 +518,9 @@ class BootstrapAnalysisTyped(val present: bool, val clean: bool, val declaration
 /** Types the project and holds the program in bootstrapAnalysisTypedProgram until bootstrapAnalysisConvertTyped. */
 fun bootstrapAnalysisTypeProject(written: BootstrapParseResult, begins: array<int>, ends: array<int>, kinds: array<string>,
     sources: array<string>): BootstrapAnalysisTyped {
+    bootstrapGenericCollectInferred = true
     val analysis = bootstrapFrontendTypeProject(written, begins, ends, kinds, sources)
+    bootstrapGenericCollectInferred = false
     bootstrapAnalysisTypedProgram = analysis
     if (analysis == null) return BootstrapAnalysisTyped(false, false, [])
     BootstrapAnalysisTyped(true, analysis.semantic.errors == 0 && analysis.semantic.extensionErrors == 0 && analysis.semantic.diagnostics == "",
@@ -560,6 +562,9 @@ fun bootstrapAnalysisReleaseHeld(): void {
     bootstrapAnalysisConvertedSemantic = null
     bootstrapAnalysisConvertedIndex = null
     bootstrapAnalysisInferredFunctions = Map()
+    bootstrapGenericInferredSources = []
+    bootstrapGenericInferredBegins = []
+    bootstrapGenericInferredTypes = []
     return
 }
 
@@ -615,20 +620,9 @@ fun bootstrapAnalysisGraphEditSpan(before: string, after: string): array<int> {
 fun bootstrapAnalysisGraphInferredDetails(symbols: Json, sourceIdentity: string): Json? {
     var changed = false
     val values: array<Json> = []
-    // (The checker types a generic function's body once for each instance it is used with, so what it inferred is one instance's
-    // type, not the declaration's: those keep `inferred`.)
-    val generic: Map<string, bool> = Map()
-    for (symbol in symbols.values) {
-        val signature = if (symbol.has("signature")) symbol.getString("signature") else ""
-        val paren = signature.indexOf("(")
-        val head = if (paren >= 0) signature.slice(0, paren) else signature
-        if (head.indexOf("<") >= 0) generic.set(symbol.getString("id"), true)
-    }
     for (symbol in symbols.values) {
         var replacement = symbol
-        if (symbol.getString("detail").endsWith(" inferred") && symbol.getString("kind") == "function" &&
-            generic.get(symbol.getString("id")) == null &&
-            !(symbol.has("containerId") && generic.get(symbol.getString("containerId")) != null)) {
+        if (symbol.getString("detail").endsWith(" inferred") && symbol.getString("kind") == "function") {
             val found = bootstrapAnalysisInferredFunctions.get("$sourceIdentity:${symbol.get("range").get("start").asInt()}")
             if (found != null) {
                 val inferred = found
@@ -652,6 +646,9 @@ fun bootstrapAnalysisReleaseConverted(): void {
     bootstrapAnalysisConvertedSemantic = null
     bootstrapAnalysisConvertedIndex = null
     bootstrapAnalysisInferredFunctions = Map()
+    bootstrapGenericInferredSources = []
+    bootstrapGenericInferredBegins = []
+    bootstrapGenericInferredTypes = []
     return
 }
 
@@ -687,11 +684,22 @@ fun bootstrapAnalysisGraphSemantic(
     for (entry in 0 until inferredOf.begins.size) {
         val result = inferredOf.types[entry]
         if (result == "" || result == "?" || result == "inferred") continue
+        // (An instance of a generic is typed with its type arguments: not what the declaration's detail says; see below.)
+        if (inferredOf.sources[entry].contains(BOOTSTRAP_GENERIC_SOURCE_MARK)) continue
         val index = bootstrapAnalysisGraphDocumentIndex(documents, inferredOf.sources[entry], lookup)
         if (index < 0) continue
         val document = documents[index]
         val begin = document.rewrite.original(inferredOf.begins[entry])
         if (begin >= 0) bootstrapAnalysisInferredFunctions.set("${document.document.path}:$begin", result)
+    }
+    // A generic's own body, typed with its parameters: what its detail says, over what an instance of it was inferred.
+    for (entry in 0 until bootstrapGenericInferredBegins.size) {
+        val index = bootstrapAnalysisGraphDocumentIndex(documents, bootstrapGenericInferredSources[entry], lookup)
+        if (index < 0) continue
+        val document = documents[index]
+        val begin = document.rewrite.original(bootstrapGenericInferredBegins[entry])
+        val result = bootstrapGenericInferredTypes[entry]
+        if (begin >= 0 && result != "" && result != "?" && result != "inferred") bootstrapAnalysisInferredFunctions.set("${document.document.path}:$begin", result)
     }
     val calls: array<BootstrapTypedCall> = []
     for (call in semantic.typedCalls) {

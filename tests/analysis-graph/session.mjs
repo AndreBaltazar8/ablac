@@ -1085,6 +1085,7 @@ async function inferredDetails(mode) {
         'class Box<T>(val item: T) {',
         '    fun first() = item',
         '    fun size() = 3',
+        '    fun wrap() = Box(item)',
         '}',
         'class Plain(val n: int) {',
         '    fun twice() = n * 2',
@@ -1107,10 +1108,11 @@ async function inferredDetails(mode) {
     assert.deepEqual(detail('label'), ['fun string']);
     assert.deepEqual(detail('written'), ['fun int']);
     assert.deepEqual(detail('twice'), ['fun int']);
-    assert.deepEqual(detail('size'), ['fun inferred']);
-    // A generic function's, and a generic class's method's, keep `inferred`: the checker typed each body for an instance.
-    assert.deepEqual(detail('first'), ['fun inferred']);
-    assert.deepEqual(detail('pick'), ['fun inferred']);
+    assert.deepEqual(detail('size'), ['fun int']);
+    // A generic's own body, typed with its type parameters: the detail says `T`, not what one instance of it gave.
+    assert.deepEqual(detail('first'), ['fun T']);
+    assert.deepEqual(detail('pick'), ['fun T']);
+    assert.deepEqual(detail('wrap'), ['fun Box<T>']);
     // An edit of a body changes what the checker infers: the detail follows it (the edit is not replayed).
     const file = path.join(p, 'main.ab');
     await succeeded(s, 'document/open', { uri: uri(file), version: 1, text: main });
