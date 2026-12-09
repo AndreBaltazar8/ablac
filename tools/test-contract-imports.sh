@@ -217,18 +217,34 @@ for name in contract-only full-first contract-first api-full-elsewhere api-full-
 done
 printf '%s\n' 'contract transitive: class reached through another module passed'
 
-# A module imported for its contract by one module and in full by another has its own imports checked the same in either order
-# (duplicate alias, duplicate target, alias against a declaration, unqualified ambiguity): the build is refused, and the import errors
-# are the same ones, each once, whichever module the program imports first (tests/cases/import-edge-upgrade: server.ab is the module).
+# A module imported for its contract and in full has the same import checks whichever view loads first.
+# Both ambiguity fixtures declare overlapping `shared` functions without using either of them.
 upgrade="$project_root/tests/cases/import-edge-upgrade"
+for name in ambiguous ambiguous-later; do
+    for order in contract-first full-first; do
+        program="$output/upgrade-$name-$order"
+        "$compiler" build "$upgrade/$name/$order.ab" -o "$program" --fast --no-cache
+        "$program"
+    done
+done
+
+# Duplicate aliases, duplicate targets and alias/declaration collisions are import errors in either order.
+# Explicit eager checking also rejects an unused overlap, once whichever view loads first.
 import_errors() { grep -o 'error\[E_IMPORT_[A-Z_]*\]' "$1" | sort | uniq -c | sed 's/^ *//'; }
 for name in dup-alias dup-target collision ambiguous ambiguous-later; do
+    flags=()
+    case "$name" in ambiguous*) flags+=(--strict-imports=error) ;; esac
     for order in contract-first full-first; do
-        if "$compiler" build "$upgrade/$name/$order.ab" -o "$output/upgrade-$name-$order" --fast --no-cache \
+        if "$compiler" build "$upgrade/$name/$order.ab" -o "$output/upgrade-$name-$order" --fast --no-cache "${flags[@]}" \
             > "$output/upgrade-$name-$order.err" 2>&1; then
             echo "import edge upgrade: $name/$order unexpectedly compiled"; exit 1
         fi
     done
+    if [[ $name == ambiguous* && $(import_errors "$output/upgrade-$name-full-first.err") != '1 error[E_IMPORT_UNQUALIFIED_AMBIGUOUS]' ]]; then
+        echo "import edge upgrade: $name did not report one eager ambiguity"
+        cat "$output/upgrade-$name-full-first.err"
+        exit 1
+    fi
     [[ -n $(import_errors "$output/upgrade-$name-full-first.err") ]] || { echo "import edge upgrade: $name reports no import error"; exit 1; }
     [[ $(import_errors "$output/upgrade-$name-contract-first.err") == "$(import_errors "$output/upgrade-$name-full-first.err")" ]] || {
         echo "import edge upgrade: $name differs by order:"
@@ -236,4 +252,4 @@ for name in dup-alias dup-target collision ambiguous ambiguous-later; do
         exit 1
     }
 done
-printf '%s\n' 'import edge upgrade: the same import errors in either order'
+printf '%s\n' 'import edge upgrade: unused overlaps build and eager checks agree in both orders'
