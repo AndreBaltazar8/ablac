@@ -451,6 +451,13 @@ loop with a 200,000-entity world (parallel mark) from 41 to 17 ms, its frame p99
 lower. `memoryCollect()` sweeps at once. `ABLA_GC_TRACE=1` prints `gc: lazy sweep, slots N` for such a collection and
 `gc: lazy sweep unfinished, slots left N` when the next one found it unfinished. tools/test-gc-lazy.sh covers it.
 
+`memoryHeapStat(128)` to `memoryHeapStat(139)` describe the last collection, with the same numbers on native and
+WebAssembly targets: its setup, the enumeration of the allocations, their index by address, a hash of them, the
+roots, the trace, the sweep and its whole pause (nanoseconds), then the allocations it read, the bytes it freed and
+kept, and the longest pause so far. A native program has them always. A WebAssembly module times its collections only
+when its program calls `memorySetGcPhaseTiming(true)`, which is what makes it import the host's `clock_ns`; one that
+never does imports nothing for it and reads 0 for the times. tools/test-gc-phases.sh covers both.
+
 `memorySetLimit(bytes)` and `memorySetCollectionGrowth(bytes)` select pressure
 collection in either mode: a program that can reach either is compiled with
 pressure safe points, and the call turns collection under pressure on at run

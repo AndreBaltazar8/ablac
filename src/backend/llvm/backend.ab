@@ -1226,6 +1226,39 @@ fun bootstrapProgramWantsBackgroundFree(parsed: BootstrapParseResult): bool {
     false
 }
 
+/** Whether the program times its collections' phases (memorySetGcPhaseTiming in its own code): the WebAssembly runtime's
+ *  collector then reads the host's clock (bootstrapGcPhaseTimingParse), and a program that never asks imports no clock for it. */
+fun bootstrapProgramWantsGcPhaseTiming(parsed: BootstrapParseResult): bool =
+    bootstrapProgramCallsMemorySetting(parsed, "memorySetGcPhaseTiming", "runtimeMemorySetGcPhaseTiming")
+
+/** `parsed` whose __ablaRuntimeWasmGcClock has __ablaRuntimeWasmGcClockTimed's body: the WebAssembly collector's phases read
+ *  the host's clock. A target without the WebAssembly runtime has neither and is unchanged (its collector times itself). */
+fun bootstrapGcPhaseTimingParse(parsed: BootstrapParseResult): BootstrapParseResult {
+    var body = BootstrapExpression("missing", "", 0, 0, [])
+    var target = false
+    for (declaration in parsed.declarations) {
+        if (declaration.kind == "fun" && declaration.name == "__ablaRuntimeWasmGcClockTimed") body = declaration.expression
+        if (declaration.kind == "fun" && declaration.name == "__ablaRuntimeWasmGcClock") target = true
+    }
+    if (body.kind == "missing" && target) bootstrapRuntimeDeclarationMissing(
+        "timed collection phases (memorySetGcPhaseTiming)", "__ablaRuntimeWasmGcClockTimed")
+    if (body.kind != "missing" && !target) bootstrapRuntimeDeclarationMissing(
+        "timed collection phases (memorySetGcPhaseTiming)", "__ablaRuntimeWasmGcClock")
+    if (body.kind == "missing") return parsed
+    val declarations: array<BootstrapDeclaration> = []
+    for (declaration in parsed.declarations) declarations.append(
+        if (declaration.kind == "fun" && declaration.name == "__ablaRuntimeWasmGcClock")
+            bootstrapDeclarationWithExpression(declaration, body)
+        else declaration
+    )
+    BootstrapParseResult(
+        declarations, parsed.actions, parsed.errors, parsed.extensionErrors,
+        parsed.compileInputPaths, parsed.compileInputContents, parsed.diagnostics,
+        parsed.declarationEdits, parsed.stackDepthStoppedSources, parsed.subparserSpans, parsed.subparserUses,
+        parsed.actionSources
+    )
+}
+
 /** `parsed` whose collection is the host runtime's one with background freeing
  *  (__ablaRuntimeHostBackgroundMemoryCollect's body, same signature, analyzed with the
  *  program): built only for a program that turns it on, so any other program's
@@ -1651,6 +1684,7 @@ private @noinline fun bootstrapPrepareLlvmCompilation(
     // unwinding pairs): no lowering demands those as functions, so the hint cannot name them.
     val hookNames: array<string> = []
     if (bootstrapProgramWantsBackgroundFree(written)) hookNames.append("__ablaRuntimeHostBackgroundMemoryCollect")
+    if (bootstrapProgramWantsGcPhaseTiming(written)) hookNames.append("__ablaRuntimeWasmGcClockTimed")
     if (bootstrapTextContains(targetTriple, "wasm")) {
         for (name in BOOTSTRAP_WASM_UNWINDING) hookNames.append(name)
     }
@@ -1784,9 +1818,11 @@ private @noinline fun bootstrapPrepareLlvmCompilation(
     // Threaded WASI uses the unwinding hooks for plain transactions too.
     // Lower them before LLVM reachability decides whether they are needed.
     val threadedWasi = bootstrapLlvmWasmThreads && bootstrapLlvmTargetIsWasi(targetTriple)
-    val chosen = if (bootstrapLlvmWasmUnwinding || threadedWasi) bootstrapWasmUnwindingParse(parsed)
+    val collector = if (bootstrapLlvmWasmUnwinding || threadedWasi) bootstrapWasmUnwindingParse(parsed)
         else if (bootstrapProgramWantsBackgroundFree(parsed)) bootstrapBackgroundFreeParse(parsed)
         else parsed
+    // Timed collection phases swap the WebAssembly collector's clock, whichever collection the program has.
+    val chosen = if (bootstrapProgramWantsGcPhaseTiming(parsed)) bootstrapGcPhaseTimingParse(collector) else collector
     val program = bootstrapLowerParsedCached(
         if (bootstrapLlvmValgrind) bootstrapValgrindParse(chosen) else chosen,
         analyzed, cache, pruneUnused

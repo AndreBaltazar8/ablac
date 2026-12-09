@@ -1636,6 +1636,13 @@ trusted fun __ablaRuntimeHostStwMilliseconds(): int {
 }
 
 // CLOCK_MONOTONIC in microseconds, for the phase times of a traced collection (ABLA_GC_TRACE).
+/// The monotonic clock in nanoseconds (the collection's phases, memoryHeapStat 128 to 139).
+private trusted fun __ablaRuntimeHostGcNanoseconds(): int {
+    val scratch = __ablaRuntimeHostStwClockScratch()
+    __ablaRuntimeOsMonotonicTime(scratch)
+    ablaRuntimeLoadI64(scratch) * 1000000000 + ablaRuntimeLoadI64(scratch + 8)
+}
+
 private trusted fun __ablaRuntimeHostStwMicroseconds(): int {
     val scratch = __ablaRuntimeHostStwClockScratch()
     __ablaRuntimeOsMonotonicTime(scratch)
@@ -3337,6 +3344,16 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
     else if (which == 12) ablaRuntimeLoadI64(__ablaRuntimeHostFrozenState() + 32)
     else if (which == 13) __ablaRuntimeHostCollectionKept
     else if (which == 14) __ablaRuntimeHostCollections
+    else if (which == 128) __ablaRuntimeHostGcPhaseSetup
+    else if (which == 130) __ablaRuntimeHostGcPhaseIndex
+    else if (which == 132) __ablaRuntimeHostGcPhaseRoots
+    else if (which == 133) __ablaRuntimeHostGcPhaseTrace
+    else if (which == 134) __ablaRuntimeHostGcPhaseSweep
+    else if (which == 135) __ablaRuntimeHostGcPhaseTotal
+    else if (which == 136) __ablaRuntimeHostGcPhaseObjects
+    else if (which == 137) __ablaRuntimeHostGcPhaseFreed
+    else if (which == 138) __ablaRuntimeHostCollectionKept
+    else if (which == 139) __ablaRuntimeHostGcPhaseLongest
     else 0
 }
 
@@ -3472,6 +3489,38 @@ trusted fun __ablaRuntimePlatformMemorySetStressStride(stride: int): void {
     __ablaRuntimeHostGcStressStride = stride
     return
 }
+
+// The last collection's phases, for memoryHeapStat 128 to 139 (the WebAssembly runtime has the same numbers): 128 its setup,
+// 129 the enumeration of the allocations (0: the registry is the list), 130 their index by address (the page directory, when
+// the collection built one), 131 a hash of them (0), 132 the roots, 133 the trace, 134 the sweep and 135 its whole pause, in
+// nanoseconds; 136 the registry slots it read, 137 the bytes it freed and 138 the bytes it kept; 139 the longest pause of any
+// collection so far (ns).
+var __ablaRuntimeHostGcPhaseSetup: int = 0
+var __ablaRuntimeHostGcPhaseIndex: int = 0
+var __ablaRuntimeHostGcPhaseRoots: int = 0
+var __ablaRuntimeHostGcPhaseTrace: int = 0
+var __ablaRuntimeHostGcPhaseSweep: int = 0
+var __ablaRuntimeHostGcPhaseTotal: int = 0
+var __ablaRuntimeHostGcPhaseObjects: int = 0
+var __ablaRuntimeHostGcPhaseFreed: int = 0
+var __ablaRuntimeHostGcPhaseLongest: int = 0
+
+/// Records a finished collection's phases (__ablaRuntimeHostGcPhaseSetup and the rest).
+trusted fun __ablaRuntimeHostGcPhasesRecord(setup: int, index: int, roots: int, trace: int, sweep: int, total: int,
+    objects: int, freed: int): void {
+    __ablaRuntimeHostGcPhaseSetup = setup
+    __ablaRuntimeHostGcPhaseIndex = index
+    __ablaRuntimeHostGcPhaseRoots = roots
+    __ablaRuntimeHostGcPhaseTrace = trace
+    __ablaRuntimeHostGcPhaseSweep = sweep
+    __ablaRuntimeHostGcPhaseTotal = total
+    __ablaRuntimeHostGcPhaseObjects = objects
+    __ablaRuntimeHostGcPhaseFreed = freed
+    if (total > __ablaRuntimeHostGcPhaseLongest) __ablaRuntimeHostGcPhaseLongest = total
+}
+
+/// The native collector times every collection (a vDSO clock read a phase); the request changes nothing here.
+trusted fun __ablaRuntimePlatformMemorySetGcPhaseTiming(enabled: bool): void {}
 
 /// Changes whether the host collector emits trace output.
 trusted fun __ablaRuntimePlatformMemorySetTrace(on: bool): void {
@@ -5118,6 +5167,7 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
     __ablaRuntimeHostLazyFinish()
     val before = __ablaRuntimeHostLiveBytes
     val traceStart = if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostStwMilliseconds() else 0
+    val gcStarted = __ablaRuntimeHostGcNanoseconds()
     // The registry's slots bound the allocations (freed ones leave holes).
     val allocationCount = __ablaRuntimeHostRegistrySlots
     if (allocationCount == 0) {
@@ -5180,6 +5230,7 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
     __ablaRuntimeHostCollectionMapped = 0
     __ablaRuntimeHostCollectionMappedCount = 0
     __ablaRuntimeHostSmallListsSettle()
+    val gcMarked = __ablaRuntimeHostGcNanoseconds()
     __ablaRuntimeHostCollectionSweep()
     __ablaRuntimeHostMarkBitsEnd()
     __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(
@@ -5199,6 +5250,10 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
     __ablaRuntimeHostCollectionWorklistCount = 0
     __ablaRuntimeHostCollectionRanges = 0
     val freed = before - __ablaRuntimeHostLiveBytes
+    // Its phases (memoryHeapStat 128 to 139): the mark with its roots, then the sweep.
+    val gcFinished = __ablaRuntimeHostGcNanoseconds()
+    __ablaRuntimeHostGcPhasesRecord(0, 0, 0, gcMarked - gcStarted, gcFinished - gcMarked, gcFinished - gcStarted,
+        allocationCount, freed)
     __ablaRuntimeHostCollectionKept = __ablaRuntimeHostLiveBytes
     __ablaRuntimeHostCollections = __ablaRuntimeHostCollections + 1
     if (__ablaRuntimeHostCollectionGrowth == 0) {
@@ -5286,6 +5341,7 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
     __ablaRuntimeHostLazyFinish()
     val before = __ablaRuntimeHostLiveBytes
     val traceStart = if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostStwMilliseconds() else 0
+    val gcStarted = __ablaRuntimeHostGcNanoseconds()
     // The registry's slots bound the allocations (freed ones leave holes).
     val allocationCount = __ablaRuntimeHostRegistrySlots
     if (allocationCount == 0) {
@@ -5318,26 +5374,26 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
         else __ablaRuntimeHostGcAdaptiveEligible(allocationCount))
     val useParallel = workers && (forced || (timed && __ablaRuntimeHostGcUseAdaptiveParallel()))
     __ablaRuntimeHostMarkBitsBegin(allocationCount)
-    val phaseStart = if (__ablaRuntimeHostGcTrace || timed) __ablaRuntimeHostStwMicroseconds() else 0
+    val phaseStart = __ablaRuntimeHostGcNanoseconds()
     __ablaRuntimeHostCollectionLookupBegin(useParallel)
-    val phasePages = if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostStwMicroseconds() else 0
+    val phasePages = __ablaRuntimeHostGcNanoseconds()
     if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostCollectionReadingRoots = true
     __ablaRuntimeHostMarkRootValues()
     if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostCollectionReadingRoots = false
-    val phaseRoots = if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostStwMicroseconds() else 0
+    val phaseRoots = __ablaRuntimeHostGcNanoseconds()
     if (useParallel) __ablaRuntimeHostTraceParallel(__ablaRuntimeHostGcWorkers)
     else __ablaRuntimeHostTraceMarkedAllocations()
-    val phaseMark = if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostStwMicroseconds() else 0
+    val phaseMark = __ablaRuntimeHostGcNanoseconds()
     __ablaRuntimeHostFrozenReclaim()
     __ablaRuntimeHostCollectionLookupEnd()
     __ablaRuntimeHostSmallListsSettle()
-    val phaseSettle = if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostStwMicroseconds() else 0
+    val phaseSettle = __ablaRuntimeHostGcNanoseconds()
     if (__ablaRuntimeHostGcTrace && background) {
         // Microseconds of each phase of the pause (the sweep's own phases are on its line): page directory, roots, mark, frozen and small-list settle.
-        __ablaRuntimeHostStwTrace("gc: phases us, pages ", 21, phasePages - phaseStart, " roots ", 7)
-        __ablaRuntimeHostStwTrace("", 0, phaseRoots - phasePages, " mark ", 6)
-        __ablaRuntimeHostStwTrace("", 0, phaseMark - phaseRoots, " settle ", 8)
-        __ablaRuntimeHostStwTrace("", 0, phaseSettle - phaseMark, "\n", 1)
+        __ablaRuntimeHostStwTrace("gc: phases us, pages ", 21, (phasePages - phaseStart) / 1000, " roots ", 7)
+        __ablaRuntimeHostStwTrace("", 0, (phaseRoots - phasePages) / 1000, " mark ", 6)
+        __ablaRuntimeHostStwTrace("", 0, (phaseMark - phaseRoots) / 1000, " settle ", 8)
+        __ablaRuntimeHostStwTrace("", 0, (phaseSettle - phaseMark) / 1000, "\n", 1)
     }
     // A collection the allocation pressure started sweeps lazily when its pacing is adaptive and no limit or stress applies
     // (__ablaRuntimeHostLazyStep), after a serial or a parallel mark.
@@ -5349,10 +5405,10 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
             if (lazy) __ablaRuntimeHostLazyBegin() else __ablaRuntimeHostSweepParallel(__ablaRuntimeHostSweepThreads())
         } else if (lazy) __ablaRuntimeHostLazyBegin()
         else __ablaRuntimeHostBackgroundSweep()
-        val phaseSwept = if (__ablaRuntimeHostGcTrace || timed) __ablaRuntimeHostStwMicroseconds() else 0
+        val phaseSwept = __ablaRuntimeHostGcNanoseconds()
         if (timed) {
             // A lazy collection's pause has no sweep: it is not compared with eager ones.
-            if (!lazy) __ablaRuntimeHostGcAdaptiveRecord(useParallel, phaseSwept - phaseStart, allocationCount)
+            if (!lazy) __ablaRuntimeHostGcAdaptiveRecord(useParallel, (phaseSwept - phaseStart) / 1000, allocationCount)
             if (__ablaRuntimeHostGcTrace) {
                 val state = __ablaRuntimeHostGcAdaptiveState()
                 __ablaRuntimeHostStwTrace("gc: adaptive, parallel ", 23, if (useParallel) 1 else 0, " ratio parallel/serial (thousandths) ", 37)
@@ -5362,8 +5418,8 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
         }
         __ablaRuntimeHostFreeStart()
         if (__ablaRuntimeHostGcTrace) {
-            __ablaRuntimeHostStwTrace("gc: phases us, sweep ", 21, phaseSwept - phaseSettle, " free start ", 12)
-            __ablaRuntimeHostStwTrace("", 0, __ablaRuntimeHostStwMicroseconds() - phaseSwept, "\n", 1)
+            __ablaRuntimeHostStwTrace("gc: phases us, sweep ", 21, (phaseSwept - phaseSettle) / 1000, " free start ", 12)
+            __ablaRuntimeHostStwTrace("", 0, (__ablaRuntimeHostGcNanoseconds() - phaseSwept) / 1000, "\n", 1)
         }
     } else __ablaRuntimeHostCollectionSweep()
     __ablaRuntimeHostMarkBitsEnd()
@@ -5384,6 +5440,11 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
     __ablaRuntimeHostCollectionWorklistCount = 0
     __ablaRuntimeHostCollectionRanges = 0
     val freed = before - __ablaRuntimeHostLiveBytes
+    // Its phases (memoryHeapStat 128 to 139): the page directory is the index, the settle part of the trace; after a lazy one the
+    // sweep is what its pause had of it, and the bytes it freed come with the steps.
+    val gcFinished = __ablaRuntimeHostGcNanoseconds()
+    __ablaRuntimeHostGcPhasesRecord(phaseStart - gcStarted, phasePages - phaseStart, phaseRoots - phasePages,
+        phaseSettle - phaseRoots, gcFinished - phaseSettle, gcFinished - gcStarted, allocationCount, freed)
     __ablaRuntimeHostCollectionKept = __ablaRuntimeHostLiveBytes
     __ablaRuntimeHostCollections = __ablaRuntimeHostCollections + 1
     if (__ablaRuntimeHostCollectionGrowth == 0) {
