@@ -59,7 +59,9 @@ node - "$compiler" "$cases" <<'JS'
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const { createInterface } = require("node:readline");
 const { pathToFileURL } = require("node:url");
 
 const [compiler, fixtures] = process.argv.slice(2);
@@ -82,30 +84,51 @@ const requests = [
   ["query/definition", { uri, offset: position("pick(20)") }],
   ["shutdown", {}],
 ];
-const run = spawnSync(compiler, ["analyze", "--stdio"], {
-  input: requests.map(([method, params], id) => JSON.stringify({ schema: 1, id: id + 1, method, params })).join("\n") + "\n",
-  encoding: "utf8",
-  maxBuffer: 8 * 1024 * 1024,
+async function checkEditor() {
+  const child = spawn(compiler, ["analyze", "--stdio"]);
+  const closed = once(child, "close");
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let diagnostics = "";
+  child.stderr.setEncoding("utf8").on("data", chunk => { diagnostics += chunk; });
+  const responses = [];
+  try {
+    for (const [index, [method, params]] of requests.entries()) {
+      const id = index + 1;
+      child.stdin.write(JSON.stringify({ schema: 1, id, method, params }) + "\n");
+      const reply = await lines.next();
+      assert.ok(!reply.done, `${method} closed analysis: ${diagnostics}`);
+      const response = JSON.parse(reply.value);
+      assert.equal(response.id, id, reply.value);
+      responses.push(response);
+    }
+  } finally {
+    child.stdin.end();
+  }
+  const [status, signal] = await closed;
+  assert.equal(status, 0, diagnostics || signal);
+  for (const [i, [, module]] of calls.entries()) {
+    const definition = responses.find(response => response.id === 3 + i * 2)?.result?.value;
+    const hover = responses.find(response => response.id === 4 + i * 2)?.result?.value;
+    assert.equal(definition?.uri, pathToFileURL(path.join(fixtures, module)).href);
+    assert.equal(hover?.symbol?.uri, definition.uri);
+    assert.equal(hover?.type, "int");
+  }
+  const result = id => responses.find(response => response.id === id)?.result;
+  for (const [, module] of calls) {
+    const declaration = result(2).documents.find(document =>
+      document.uri === pathToFileURL(path.join(fixtures, module)).href);
+    assert.ok(declaration?.symbols.some(symbol => symbol.name === "pick"));
+  }
+  const ambiguous = result(8).documents.find(document => document.uri === uri);
+  assert.ok(ambiguous.diagnostics.some(diagnostic =>
+    diagnostic.code === "E_IMPORT_UNQUALIFIED_AMBIGUOUS"));
+  assert.equal(result(9)?.value, null);
+  assert.equal(result(12)?.value?.uri, pathToFileURL(path.join(fixtures, "left.ab")).href);
+}
+
+checkEditor().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
 });
-assert.equal(run.status, 0, run.stderr);
-const responses = run.stdout.trim().split("\n").map(line => JSON.parse(line));
-for (const [i, [, module]] of calls.entries()) {
-  const definition = responses.find(response => response.id === 3 + i * 2)?.result?.value;
-  const hover = responses.find(response => response.id === 4 + i * 2)?.result?.value;
-  assert.equal(definition?.uri, pathToFileURL(path.join(fixtures, module)).href);
-  assert.equal(hover?.symbol?.uri, definition.uri);
-  assert.equal(hover?.type, "int");
-}
-const result = id => responses.find(response => response.id === id)?.result;
-for (const [, module] of calls) {
-  const declaration = result(2).documents.find(document =>
-    document.uri === pathToFileURL(path.join(fixtures, module)).href);
-  assert.ok(declaration?.symbols.some(symbol => symbol.name === "pick"));
-}
-const ambiguous = result(8).documents.find(document => document.uri === uri);
-assert.ok(ambiguous.diagnostics.some(diagnostic =>
-  diagnostic.code === "E_IMPORT_UNQUALIFIED_AMBIGUOUS"));
-assert.equal(result(9)?.value, null);
-assert.equal(result(12)?.value?.uri, pathToFileURL(path.join(fixtures, "left.ab")).href);
 JS
 echo 'import use resolution: overloads, shadowing, ambiguity and eager checking'
