@@ -1341,10 +1341,15 @@ fun bootstrapLlvmReturnExportValue(
 // global. The frame is never popped; the
 // runtimes unlink outer frames from beneath it when they pop, and a slice's
 // exports initialize first, before any frame of theirs is pushed.
+// Threaded Wasm links one permanent frame directly into shared memory.
 fun bootstrapLlvmEmitStaticGlobalRoots(
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram
 ): void {
+    val permanent = if (bootstrapLlvmWasmThreads) LLVMGetNamedGlobal(
+        backend.module, bootstrapLlvmGlobalSymbol("__ablaRuntimeWasmPermanentRoots")
+    ) else nativeNullPointer()
+    if (bootstrapLlvmWasmThreads && pointerIsNull(permanent)) return
     val globalIndex = bootstrapLlvmGlobalIndex(program)
     val roots: array<i64*> = []
     var global = 0
@@ -1379,8 +1384,19 @@ fun bootstrapLlvmEmitStaticGlobalRoots(
         val frame = LLVMAddGlobal(
             backend.module, backend.rootFrameType, "abla.wasm.global.gc.frame"
         )
-        LLVMSetInitializer(frame, LLVMConstNull(backend.rootFrameType))
         LLVMSetLinkage(frame, llvmInternalLinkage())
+        if (bootstrapLlvmWasmThreads) {
+            val fields = llvmPointerVector(3)
+            fields.set(0, LLVMConstNull(backend.pointerType))
+            fields.set(1, rootsGlobal)
+            fields.set(2, LLVMConstInt(backend.i64Type, roots.size, 0))
+            LLVMSetInitializer(frame, LLVMConstNamedStruct(backend.rootFrameType, fields.pointer(), 3))
+            LLVMSetGlobalConstant(frame, 1)
+            fields.drop()
+            LLVMSetInitializer(permanent, LLVMConstPtrToInt(frame, backend.i32Type))
+            return
+        }
+        LLVMSetInitializer(frame, LLVMConstNull(backend.rootFrameType))
         val push = bootstrapLlvmDeclare(
             backend, "abla_runtime_roots_push", backend.voidType,
             [backend.pointerType, backend.pointerType, backend.i64Type],
@@ -1471,7 +1487,7 @@ fun bootstrapLlvmEmitExportInitializer(
         )
         // Export-only entry needs its globals rooted during initialization too.
         // The initialized flag above prevents recursive publication of this frame.
-        bootstrapLlvmEmitStaticGlobalRoots(backend, program)
+        if (!bootstrapLlvmWasmThreads) bootstrapLlvmEmitStaticGlobalRoots(backend, program)
         bootstrapLlvmCall(
             backend,
             LLVMGetNamedFunction(
@@ -2293,11 +2309,13 @@ fun bootstrapLlvmEmitMain(
         var globalRootsType: i64* = nativeNullPointer()
         var globalRootCount = 0
         var global = 0
-        while (global < globalIndex.names.size) {
-            if (bootstrapLlvmGlobalScalarType(
-                program, globalIndex.names[global]
-            ) == "") globalRootCount = globalRootCount + 1
-            global = global + 1
+        if (!bootstrapLlvmWasmThreads) {
+            while (global < globalIndex.names.size) {
+                if (bootstrapLlvmGlobalScalarType(
+                    program, globalIndex.names[global]
+                ) == "") globalRootCount = globalRootCount + 1
+                global = global + 1
+            }
         }
         if (globalRootCount > 0) {
             globalFrame = LLVMBuildAlloca(

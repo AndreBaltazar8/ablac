@@ -90,6 +90,7 @@ export default async function check(host) {
         equal(Boolean(guest.registry_region_active()), false);
 
         guest.registry_share();
+        guest.registry_set_global(4321n);
         guest.registry_graph(0n, 123n);
         guest.registry_graph(2n, 321n);
         guest.registry_graph(3n, 456n);
@@ -105,6 +106,7 @@ export default async function check(host) {
             equal(guest.registry_checksum(1n), 999n + round);
             equal(guest.registry_checksum(2n), 321n);
             equal(guest.registry_checksum(3n), 456n);
+            equal(guest.registry_global_checksum(), 4321n);
         }
         equal(await command("unregister"), "unregister");
         guest.registry_unregister(0n);
