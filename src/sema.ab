@@ -11774,6 +11774,8 @@ class BootstrapAnalyzer(
     // gives it the key's and the value's types (inferMapCall) and lowering builds it as that map.
     val untypedMapBegins: Map<string, int> = Map(),
     val untypedMapEnds: Map<string, int> = Map(),
+    val untypedArrayBegins: Map<string, int> = Map(),
+    val untypedArrayEnds: Map<string, int> = Map(),
     // The typed-expression requests by their begin offset (typedRequestIndex), built as far as the request arrays reach, and the
     // recorded calls by theirs (typedCallRecorded): a request is looked up for every expression the analysis visits, and every call
     // recorded is checked against the ones already recorded, which were linear scans of both lists.
@@ -13046,6 +13048,34 @@ class BootstrapAnalyzer(
         val text = bootstrapLiftTypeText(type)
         if (bootstrapNormalizeType(text) != type) return
         this.contextualLiterals.add(this.currentSourceIdentity, begin, end, text)
+        return
+    }
+
+    /** The local `receiver` names when it is an array made by an empty `[]` that no `append` has typed yet, else -1. */
+    fun untypedArrayLocal(receiver: BootstrapExpression): int {
+        if (receiver.kind != "identifier") return -1
+        val index = this.visibleLocalIndex(receiver.text)
+        if (index < 0 || this.locals[index].type != "array:unknown" || !this.untypedArrayBegins.has(this.locals[index].identity)) return -1
+        index
+    }
+
+    /** Gives the local at `index`, made by an empty `[]`, the element type of the first value appended to it from here on, and lowering that
+     *  literal the array type. A value of no type of its own (`null`, `[]`) leaves the local as it was. */
+    fun typeUntypedArray(index: int, appended: string): void {
+        val element = bootstrapBorrowElementType(appended)
+        if (element == "null" || element == "void" || element == "unknown" || bootstrapTypeMentions(element, "unknown") ||
+            bootstrapTypeMentions(element, "inferred")) return
+        val type = "array:$element"
+        val local = this.locals[index]
+        val begin = this.untypedArrayBegins.get(local.identity) ?? -1
+        val end = this.untypedArrayEnds.get(local.identity) ?? -1
+        if (begin < 0 || end < 0) return
+        val text = bootstrapLiftTypeText(type)
+        if (bootstrapNormalizeType(text) != type) return
+        val literal = bootstrapExpectedArrayType(text)
+        if (literal == "") return
+        this.locals[index] = BootstrapSymbol(local.name, local.kind, type, local.scope, local.borrowSource, local.identity)
+        this.contextualLiterals.add(this.currentSourceIdentity, begin, end, literal)
         return
     }
 
@@ -21807,6 +21837,7 @@ fun bootstrapInferMemberCall(
     } else
     if (expression.text == "append" &&
         bootstrapIsArrayType(receiver)) {
+        val untypedArrayLocal = if (receiver == "array:unknown" && expression.children.size == 2) analyzer.untypedArrayLocal(expression.children[0]) else -1
         if (bootstrapIsBorrowType(rawReceiver)) {
             analyzer.fail("ownership.borrow-mutation:append")
         }
@@ -21829,6 +21860,8 @@ fun bootstrapInferMemberCall(
             analyzer.contextualizeArrayLiteral(expression.children[1],
                 bootstrapArrayElementType(receiver))
             val value = analyzer.infer(expression.children[1])
+            // `val out = []` and then `out.append(e)`: the first append gives the local the element type of `e` (as a Map's first `set` does).
+            if (untypedArrayLocal >= 0) analyzer.typeUntypedArray(untypedArrayLocal, value)
             if (bootstrapIsBorrowType(value)) {
                 analyzer.fail("ownership.borrow-store:append")
                 analyzer.noteBorrowedValue(expression.children[1])
@@ -23462,6 +23495,12 @@ fun bootstrapInferLocal(
             val identity = "abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}"
             analyzer.untypedMapBegins.set(identity, expression.children[0].begin)
             analyzer.untypedMapEnds.set(identity, expression.children[0].end)
+        }
+        if (type == "array:unknown" && hasInitializer && expression.children[0].kind == "array" && expression.children[0].text == "" &&
+            expression.children[0].children.size == 0) {
+            val identity = "abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}"
+            analyzer.untypedArrayBegins.set(identity, expression.children[0].begin)
+            analyzer.untypedArrayEnds.set(identity, expression.children[0].end)
         }
         analyzer.locals.append(BootstrapSymbol(
             expression.text,

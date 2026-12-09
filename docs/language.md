@@ -624,6 +624,12 @@ fun main {
 // 2 true 2
 ```
 
+An empty `[]` with no type written takes one from where it goes (`val none: array<string> = []`, an argument, a field) or, for a
+local (`val out = []`), from its first `append`: `out.append("x")` makes it an `array<string>`, and the elements read, loop and map
+with that type from there on, as a `Map()` local's do after its first `set`. Before that first append (or in a lambda made before
+it) the element type is still unknown, so `out[0]` is a type error there; a value of another type after it is `append.value`. A first
+append of `null` or `[]` gives no type: the local stays as it was.
+
 ```abla
 import "abla/io"
 
