@@ -88,9 +88,8 @@ ABLA_WASM_STACK_BYTES=4194304 \
     "$compiler" build "$cases/heap.ab" --target wasm32-wasi-threads --stdlib-internals \
     --fast --no-debug -o "$output_directory/heap.wasm"
 
-# A cooperative stop uses disjoint stacks and shared registry records even
-# before worker bootstrapping supplies the current slot and root cell.
-ABLA_LINK_INPROCESS=0 ABLA_WASM_STACK_BYTES=4194304 PATH="$heap_linker:$PATH" \
+# Use the same stack reservation for the registry fixture's worker stacks and TLS.
+ABLA_WASM_STACK_BYTES=4194304 \
     "$compiler" build "$cases/collector-registry.ab" --target wasm32-wasi-threads --stdlib-internals \
     --fast --no-debug -o "$output_directory/collector-registry.wasm"
 for fixture in collector-loop collector-recursion; do
