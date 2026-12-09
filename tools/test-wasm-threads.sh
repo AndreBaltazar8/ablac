@@ -138,6 +138,15 @@ for fixture in collector-loop collector-recursion; do
 done
 node tools/wasm-threads/node.mjs "$output_directory/collector-registry.mjs"
 
+# An arbitrary host import can re-enter Wasm even when its spelling names a native blocking call.
+opaque_import="$output_directory/collector-opaque-host.wasm"
+ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$cases/collector-opaque-host.ab" \
+    --target wasm32-wasi-threads --fast --no-debug --no-cache -o "$opaque_import"
+if grep -Eq 'call .*@abla_runtime_native_(enter|leave)' "$opaque_import.ll"; then
+    echo "wasm threads: an unaudited host import publishes a blocked collector slot" >&2
+    exit 1
+fi
+
 node tools/wasm-threads/node.mjs "$output_directory/shared.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/stm-eh.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/atomics.mjs"
