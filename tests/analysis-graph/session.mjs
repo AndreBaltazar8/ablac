@@ -917,7 +917,19 @@ async function ownMembers(mode) {
         '}',
         'class Page(val next: string?, val tag: string)',
         'fun make(): Box<Page> = Box(Page("x", "t"))',
+        'interface Named {',
+        '    fun label(): string',
+        '    fun shout(): string = this.label()',
+        '}',
+        'interface Loud : Named {',
+        '    fun yell(): string = this.shout()',
+        '}',
+        'class Dog(val legs: int) : Loud {',
+        '    fun label(): string = "d"',
+        '    fun bark(): int = 1',
+        '}',
         'fun main {',
+        '    val rex = Dog(4)',
         '    val b = Box(1)',
         '    val n: Box<int>? = null',
         '    val c = b.fi',
@@ -925,6 +937,7 @@ async function ownMembers(mode) {
         '    val e = make().item.ta',
         '    val f = make().fir',
         '    val g = b.wr',
+        '    val h = rex.ba',
         '}',
         '',
     ].join('\n');
@@ -944,6 +957,16 @@ async function ownMembers(mode) {
     assert.ok(own(all, 'item').signature.includes('item') && own(all, 'item').signature.includes('int') && own(all, 'item').kind === 'property', JSON.stringify(own(all, 'item')));
     const typed = await ask('b.fi');
     assert.deepEqual(typed.items.filter((x) => x.own === true).map((x) => x.name), ['first'], 'the prefix is what is typed before the cursor');
+    // Members inherited from a superclass and an interface (its default method too), each name once, the nearest declaration's.
+    const dog = await ask('rex.ba');
+    assert.deepEqual(dog.items.filter((x) => x.own === true).map((x) => x.name), ['bark']);
+    const dogAll = await ask('val h = rex.');
+    const dogNames = dogAll.items.filter((x) => x.own === true).map((x) => x.name).sort();
+    assert.deepEqual(dogNames, ['bark', 'label', 'legs', 'shout', 'yell'], JSON.stringify(dogNames));
+    assert.equal(dogAll.items.filter((x) => x.name === 'label').length, 1, 'an override once');
+    assert.equal(own(dogAll, 'label').inheritedFrom, undefined, 'the override is the class\'s own');
+    assert.equal(own(dogAll, 'yell').inheritedFrom, 'Loud');
+    assert.equal(own(dogAll, 'shout').inheritedFrom, 'Named', 'an interface of an interface');
     // A nullable receiver, `?.`.
     assert.ok(own(await ask('n?.'), 'count'), 'nullable receiver');
     // A chain: a field of a call's result, a method of a call's result.
