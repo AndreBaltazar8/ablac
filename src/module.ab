@@ -3878,22 +3878,24 @@ fun bootstrapRewriteModuleNames(
                         val typeUse = inType || receiverType
                         val selectedModules: array<string> = []
                         val selectedNames: array<string> = []
+                        val notes = if (call && !typeUse) null else BootstrapImportCandidateNotes()
                         var hasGeneric = false
                         for (path in choices[choice].modules) {
                             val owner = summary.snapshotIndex.get(path)
                             if (owner == null) continue
-                            var eligible = false
+                            var eligibleBegin = -1
                             for (declaration in snapshots[owner].discovery.declarations) {
                                 if (declaration.name != name || declaration.isPrivate ||
                                     !bootstrapDeclarationNamesModuleMember(declaration)) continue
                                 if (if (typeUse) bootstrapPlainImportIsType(declaration.kind)
                                     else if (call) bootstrapPlainImportIsCallable(declaration.kind)
                                     else !bootstrapPlainImportIsType(declaration.kind)) {
-                                    eligible = true
+                                    if (eligibleBegin < 0) eligibleBegin = declaration.begin
                                     if (declaration.typeParameters.size > 0) hasGeneric = true
                                 }
                             }
-                            if (eligible) {
+                            if (eligibleBegin >= 0) {
+                                if (notes != null) notes.add(path, eligibleBegin)
                                 selectedModules.append(path)
                                 selectedNames.append(bootstrapPlainImportDeclaredName(path, name, shadows, summary))
                             }
@@ -3909,12 +3911,12 @@ fun bootstrapRewriteModuleNames(
                                         rewrittenName, name, selectedNames, selectedModules, hasGeneric
                                     ))
                                 }
-                            } else {
+                            } else if (notes != null) {
                                 rewrittenName = selectedNames[0]
                                 importUseErrors = importUseErrors + 1
-                                importUseDiagnostics = "$importUseDiagnostics" +
-                                    bootstrapPlainImportAmbiguity(name, selectedModules[0], selectedModules[1]) +
-                                    "source[import]:${snapshot.path}:${token.begin()}:${token.end()}\n"
+                                importUseDiagnostics = importUseDiagnostics + notes.diagnostic(
+                                    name, "source[import]:${snapshot.path}:${token.begin()}:${token.end()}\n", false
+                                )
                             }
                         }
                     }
@@ -4113,7 +4115,7 @@ fun bootstrapModuleDeclarationNote(declarations: array<BootstrapDeclaration>, na
     for (declaration in declarations) {
         if (declaration.name == name && declaration.extensionOwner == "") {
             val source = if (declaration.sourceIdentity != "") declaration.sourceIdentity else path
-            return "note: `$name` is declared in `$path` here\nsource[related]:$source:${declaration.begin}:${declaration.begin + 1}\n"
+            return bootstrapImportDeclarationNote(name, path, source, declaration.begin, "related")
         }
     }
     ""

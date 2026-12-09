@@ -42,9 +42,23 @@ reject() {
         printf 'Missing ambiguity details for %s\n' "$fixture" >&2
         exit 1
     fi
+    if (($# == 0)); then
+        local note_count=2
+        if [[ $fixture == ambiguous-named ]]; then
+            note_count=3
+            grep -q '^note: .*third.ab` here$' "$output/error.log" ||
+                { cat "$output/error.log" >&2; exit 1; }
+        fi
+        if [[ $(grep -c '^note: .* is declared in .* here$' "$output/error.log") != "$note_count" ]]; then
+            cat "$output/error.log" >&2
+            printf 'Expected %s declaration notes for %s\n' "$note_count" "$fixture" >&2
+            exit 1
+        fi
+    fi
 }
 
 reject ambiguous-call tied
+reject ambiguous-named tied
 reject ambiguous-value shared
 reject ambiguous-type Shape
 reject ambiguous-reexport shared
