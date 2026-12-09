@@ -3884,7 +3884,14 @@ tests.checked_interface = async () => {
 };
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
+// ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
+// exactly one part and a new one lands in one of them without anyone listing it.
+const shard = process.env.ANALYSIS_TEST_SHARD ? process.env.ANALYSIS_TEST_SHARD.split('/').map(Number) : null;
+if (shard && !(shard.length === 2 && shard[0] >= 1 && shard[1] >= 1 && shard[0] <= shard[1])) throw new Error('ANALYSIS_TEST_SHARD is i/n');
+let position = -1;
 for (const [name, test] of Object.entries(tests)) {
+    position++;
+    if (shard && position % shard[1] !== shard[0] - 1) continue;
     if (filter && !filter.includes(name)) continue;
     await test();
     console.log('ok', name);

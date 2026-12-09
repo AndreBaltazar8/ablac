@@ -206,7 +206,8 @@ test-serial: ablac
 	tools/test-diagnostic-related.sh $(COMPILER)
 	tools/test-analysis-refactor-session.sh $(COMPILER)
 	tools/test-frontend-analysis.sh $(COMPILER)
-	tools/test-analysis-graph.sh $(COMPILER)
+	tools/test-analysis-graph.sh $(COMPILER) 1/2
+	tools/test-analysis-graph.sh $(COMPILER) 2/2
 	node tests/analysis-graph/scaling.mjs $(COMPILER)
 	tools/test-builtin-docs.sh $(COMPILER)
 	tools/test-analysis-memory.sh $(COMPILER)
