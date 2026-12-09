@@ -159,6 +159,16 @@ cp "$cases/"*.mjs "$page_output/"
 node tools/wasm-threads/node.mjs "$page_output/scenario.mjs"
 node tools/wasm-threads/node.mjs "$page_output/scenario-wasi.mjs"
 
+cases=tests/cases/wasm-threaded-scheduler
+scheduler_output=build/wasm-threaded-scheduler
+mkdir -p "$scheduler_output"
+"$compiler" build "$cases/build.ab" -o "$scheduler_output/build-driver"
+"$scheduler_output/build-driver"
+ABLA_WASM_STACK_BYTES=2097152 "$compiler" build "$cases/jobs.ab" \
+    --target wasm32-wasi-threads --stdlib-internals --fast --no-debug -o "$scheduler_output/jobs.wasm"
+cp "$cases/"*.mjs "$scheduler_output/"
+node tools/wasm-threads/node.mjs "$scheduler_output/scenario.mjs"
+
 for name in google-chrome google-chrome-stable chromium chromium-browser; do
     if chrome=$(command -v "$name"); then
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" scenario.mjs
@@ -174,6 +184,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario-wasi.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario.mjs --page-host --no-isolation
+        node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" scenario.mjs --page-host
         exit
     fi
 done

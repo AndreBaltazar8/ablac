@@ -1,0 +1,392 @@
+// public: none
+import "abla/compiler"
+import "abla/wasm/threads/page"
+import "abla/wasm/worker/build"
+
+// Returns the default per-instance stack size used by the threaded launcher.
+fun wasmThreadDefaultStackBytes(): int = 65536
+
+// Returns the scheduler, launcher, and bootstrap for a shared-memory Wasm program.
+compile fun wasmThreadSchedulerJavaScript(): string =
+    "const defaultStackBytes = ${wasmThreadDefaultStackBytes()};\n" + """
+    import { serveAblaWorker } from "./abla-worker.mjs";
+    import { createAblaPageWasiIO, runAblaThreadedPage } from "./abla-thread-page.mjs";
+
+    const lock = 0;
+    const lockEpoch = 1;
+    const queueEpoch = 2;
+    const start = 3;
+    const queueHead = 4;
+    const queueLength = 5;
+    const waiting = 6;
+    const failureClaim = 7;
+    const failure = 8;
+    const failureSlot = failure + 1;
+    const failureLength = failure + 2;
+    const detailOffset = (failureLength + 1) * 4;
+    const detailLimit = 256;
+    const slotBase = (detailOffset + detailLimit) / 4;
+
+    const queued = 0;
+    const running = 1;
+    const done = 2;
+    const failed = 3;
+    const trap = 1;
+    const workerLost = 2;
+    const exhausted = 3;
+    const handleOffset = 72;
+
+    const align = (address, alignment) => Math.ceil(address / alignment) * alignment;
+    const completion = slot => slotBase + (slot + 1) * 2;
+    const reported = slot => completion(slot) + 1;
+    const queueBase = count => completion(count);
+    const description = slot => slot === -2 ? "thread launcher" :
+        (slot === -1 ? "guest main" : `thread worker ${slot}`);
+
+    function wake(words, at) {
+        Atomics.add(words, at, 1);
+        Atomics.notify(words, at);
+    }
+
+    function poolWords(memory, address, count, capacity) {
+        return new Int32Array(memory.buffer, address, queueBase(count) + capacity * 2);
+    }
+
+    function uintExport(guest, name) {
+        const value = guest[name]?.value;
+        if (!Number.isInteger(value)) throw new Error(`Missing threaded Wasm export ${name}`);
+        return value >>> 0;
+    }
+
+    function prepareThread(guest, config) {
+        const { memory, size, capacity, slot, stackBytes, metadata } = config;
+        const low = uintExport(guest, "__stack_low");
+        const high = uintExport(guest, "__stack_high");
+        const heap = uintExport(guest, "__heap_base");
+        const stack = guest.__stack_pointer;
+        if (guest.memory !== memory || !(stack instanceof WebAssembly.Global) ||
+            (stack.value >>> 0) !== high || low >= high || high > heap ||
+            heap > memory.buffer.byteLength || low % 16 !== 0 || high % 16 !== 0) {
+            throw new Error("Invalid threaded Wasm stack reservation");
+        }
+
+        const tlsSize = guest.__tls_size === undefined ? 0 : uintExport(guest, "__tls_size");
+        let tlsBase = 0;
+        let reserved = low + (queueBase(size) + capacity * 2) * 4;
+        if (tlsSize !== 0) {
+            const alignment = uintExport(guest, "__tls_align");
+            if (alignment === 0 || (alignment & (alignment - 1)) !== 0 ||
+                typeof guest.__wasm_init_tls !== "function") {
+                throw new Error("Invalid threaded Wasm TLS exports");
+            }
+            const stride = align(tlsSize, alignment);
+            const first = align(reserved, alignment);
+            tlsBase = first + (slot + 1) * stride;
+            reserved = first + (size + 1) * stride;
+        }
+        if (reserved > high - (size + 1) * stackBytes) {
+            throw new Error("Threaded Wasm stack reservation is too small for the worker pool");
+        }
+
+        const stackHigh = high - (slot + 1) * stackBytes;
+        stack.value = stackHigh;
+        guest.__set_stack_limits?.(stackHigh, stackHigh - stackBytes);
+        function resetTls() {
+            if (tlsSize !== 0) guest.__wasm_init_tls(tlsBase);
+        }
+        resetTls();
+
+        const shared = new Int32Array(metadata);
+        const previous = Atomics.compareExchange(shared, 0, -1, low);
+        if (previous !== -1 && (previous >>> 0) !== low) throw new Error("Inconsistent threaded Wasm layout");
+        return { address: low, words: poolWords(memory, low, size, capacity), resetTls };
+    }
+
+    // Only the event-loop supervisor publishes the first fatal record. It
+    // never needs the scheduler, heap, or initialization lock to do so.
+    export function createCohort({ memory, childCount, stackBytes = defaultStackBytes, queueCapacity = 1024 }) {
+        if (!(memory instanceof WebAssembly.Memory) || !(memory.buffer instanceof SharedArrayBuffer)) {
+            throw new TypeError("Abla threads require an imported shared WebAssembly.Memory");
+        }
+        if (!Number.isSafeInteger(childCount) || childCount < 1 ||
+            !Number.isSafeInteger(stackBytes) || stackBytes < 16 || stackBytes % 16 !== 0 ||
+            !Number.isSafeInteger(queueCapacity) || queueCapacity < 1 ||
+            (childCount + 1) * stackBytes + (queueBase(childCount) + queueCapacity * 2) * 4 > memory.buffer.byteLength) {
+            throw new RangeError("Invalid Abla thread pool or stack reservation");
+        }
+        const metadata = new SharedArrayBuffer(4);
+        const shared = new Int32Array(metadata);
+        Atomics.store(shared, 0, -1);
+        let terminal;
+        return {
+            bootstrap(index) {
+                const slot = index - 1;
+                return {
+                    memory, metadata, size: childCount, capacity: queueCapacity, stackBytes,
+                    role: index === 0 ? "main" : "child", slot, label: description(slot),
+                };
+            },
+            releaseStart() {
+                const address = Atomics.load(shared, 0);
+                if (terminal) throw terminal;
+                if (address === -1) throw new Error("Missing shared thread pool layout");
+                const words = poolWords(memory, address >>> 0, childCount, queueCapacity);
+                Atomics.store(words, start, 1);
+                Atomics.notify(words, start);
+            },
+            onWorkerFailure({ index, error, phase }) {
+                if (terminal) return terminal;
+                const slot = index >= 0 && index <= childCount ? index - 1 : -2;
+                terminal = new Error(`Abla ${description(slot)} failed: ${error.message}`, { cause: error });
+                const raw = Atomics.load(shared, 0);
+                if (raw === -1) return terminal;
+                const address = raw >>> 0;
+                const words = poolWords(memory, address, childCount, queueCapacity);
+                if (Atomics.compareExchange(words, failureClaim, 0, 1) === 0) {
+                    const reason = phase === "bootstrap" || slot === -2 ? workerLost :
+                        (Atomics.load(words, reported(slot)) || workerLost);
+                    const bytes = new Uint8Array(detailLimit);
+                    const { written } = new TextEncoder().encodeInto(terminal.message, bytes);
+                    new Uint8Array(memory.buffer, address + detailOffset, detailLimit).set(bytes);
+                    Atomics.store(words, failureSlot, slot);
+                    Atomics.store(words, failureLength, written);
+                    Atomics.store(words, failure, reason);
+                    wake(words, lockEpoch);
+                    wake(words, queueEpoch);
+                    for (let child = -1; child < childCount; child++) wake(words, completion(child));
+                    Atomics.store(words, start, -1);
+                    Atomics.notify(words, start);
+                }
+                return terminal;
+            },
+        };
+    }
+
+    // A cohort owns a fresh shared memory for the lifetime of the guest process.
+    export function runAblaThreads({ memory, stackBytes, queueCapacity, ...options }) {
+        return runAblaThreadedPage({
+            workerUrl: new URL("./abla-thread-entry.mjs", import.meta.url),
+            ...options,
+            createCohort: (_module, childCount) => createCohort({ memory, childCount, stackBytes, queueCapacity }),
+        });
+    }
+
+    class ThreadFailure extends Error {
+        constructor(reason) {
+            super(reason === exhausted ? "thread pool exhausted while joining" : "thread cohort failed");
+            this.reason = reason;
+        }
+    }
+
+    class ProcessExit extends Error {
+        constructor(code) {
+            super(`Abla guest exited (${code & 255})`);
+            this.code = code & 255;
+        }
+    }
+
+    function scheduler(config, layout) {
+        const { memory, slot, size, capacity } = config;
+        const { words, address } = layout;
+        const queue = queueBase(size);
+        let admitted = false;
+
+        function unlock() {
+            Atomics.store(words, lock, 0);
+            wake(words, lockEpoch);
+        }
+
+        function acquire() {
+            for (;;) {
+                const observed = Atomics.load(words, lockEpoch);
+                if (Atomics.load(words, failure)) return false;
+                if (Atomics.compareExchange(words, lock, 0, 1) === 0) {
+                    if (!Atomics.load(words, failure)) return true;
+                    unlock();
+                    return false;
+                }
+                if (Atomics.load(words, failure)) return false;
+                Atomics.wait(words, lockEpoch, observed);
+            }
+        }
+
+        function handleWords(handle) {
+            const pointer = handle >>> 0;
+            const buffer = memory.buffer;
+            if (pointer % 4 !== 0 || pointer > buffer.byteLength - 8) {
+                throw new Error("Invalid Abla thread handle");
+            }
+            return new Int32Array(buffer, pointer, 2);
+        }
+
+        return {
+            imports: {
+                thread_spawn(handle, control) {
+                    if ((control >>> 0) === 0 || (handle >>> 0) !== (control >>> 0) + handleOffset) {
+                        throw new Error("Invalid Abla thread control");
+                    }
+                    const job = handleWords(handle);
+                    if (!acquire()) throw new ThreadFailure(Atomics.load(words, failure));
+                    try {
+                        const length = Atomics.load(words, queueLength);
+                        if (length === capacity) return 0;
+                        const tail = (Atomics.load(words, queueHead) + length) % capacity;
+                        Atomics.store(job, 0, queued);
+                        Atomics.store(job, 1, -1);
+                        Atomics.store(words, queue + tail * 2, handle);
+                        Atomics.store(words, queue + tail * 2 + 1, control);
+                        Atomics.store(words, queueLength, length + 1);
+                        wake(words, queueEpoch);
+                        return 1;
+                    } finally {
+                        unlock();
+                    }
+                },
+                thread_begin_join_wait(handle) {
+                    if (!acquire()) return 3;
+                    try {
+                        const state = Atomics.load(handleWords(handle), 0);
+                        if (state === failed) return 3;
+                        if (state === done) return 0;
+                        if (slot < 0) return 1;
+                        if (admitted) throw new Error("Duplicate Abla join admission");
+                        const parked = Atomics.load(words, waiting);
+                        // Main has a dedicated worker and cannot drain the child queue.
+                        if (parked + 1 === size) return 2;
+                        Atomics.store(words, waiting, parked + 1);
+                        admitted = true;
+                        return 1;
+                    } finally {
+                        unlock();
+                    }
+                },
+                thread_end_join_wait() {
+                    if (!admitted || !acquire()) return;
+                    try {
+                        Atomics.sub(words, waiting, 1);
+                        admitted = false;
+                    } finally {
+                        unlock();
+                    }
+                },
+                thread_queue_epoch: () => address + queueEpoch * 4,
+                thread_completion_epoch(child) {
+                    if (child < 0 || child >= size) throw new Error("Invalid Abla thread slot");
+                    return address + completion(child) * 4;
+                },
+                thread_failure_address: () => address + failure * 4,
+                thread_pool_slot: () => slot,
+                thread_pool_size: () => size,
+                thread_report_failure(reason) {
+                    throw new ThreadFailure(Atomics.load(words, failure) || reason || trap);
+                },
+            },
+            runChild(entry) {
+                for (;;) {
+                    const observed = Atomics.load(words, queueEpoch);
+                    if (!acquire()) return;
+                    let job;
+                    let control;
+                    try {
+                        const length = Atomics.load(words, queueLength);
+                        if (length !== 0) {
+                            const head = Atomics.load(words, queueHead);
+                            job = handleWords(Atomics.load(words, queue + head * 2));
+                            control = Atomics.load(words, queue + head * 2 + 1);
+                            Atomics.store(words, queueHead, (head + 1) % capacity);
+                            Atomics.store(words, queueLength, length - 1);
+                            Atomics.store(job, 1, slot);
+                            Atomics.store(job, 0, running);
+                            wake(words, queueEpoch);
+                        }
+                    } finally {
+                        unlock();
+                    }
+                    if (Atomics.load(words, failure)) return;
+                    if (job === undefined) {
+                        Atomics.wait(words, queueEpoch, observed);
+                        continue;
+                    }
+                    entry(control);
+                    Atomics.store(job, 0, done);
+                    // A joiner may free the handle now. Wake through stable storage.
+                    wake(words, completion(slot));
+                    layout.resetTls();
+                }
+            },
+        };
+    }
+
+    function emptyWasiVector(memory, count, size) {
+        const view = new DataView(memory.buffer);
+        if ((count >>> 0) > view.byteLength - 4 || (size >>> 0) > view.byteLength - 4) return 21;
+        view.setUint32(count >>> 0, 0, true);
+        view.setUint32(size >>> 0, 0, true);
+        return 0;
+    }
+
+    export function serveAblaThread({ createImports = () => ({}) } = {}) {
+        let active;
+        serveAblaWorker({
+            createImports(config) {
+                const extra = createImports(config);
+                const host = { ...extra.abla_host };
+                for (const name of ["spawn", "begin_join_wait", "end_join_wait", "queue_epoch",
+                    "completion_epoch", "failure_address", "pool_slot", "pool_size", "report_failure"]) {
+                    host[`thread_${name}`] = (...args) => active.imports[`thread_${name}`](...args);
+                }
+                const emptyVector = (count, size) => emptyWasiVector(config.memory, count, size);
+                return {
+                    ...extra,
+                    env: { ...extra.env, memory: config.memory },
+                    abla_host: host,
+                    wasi_snapshot_preview1: {
+                        args_sizes_get: emptyVector, args_get: () => 0,
+                        environ_sizes_get: emptyVector, environ_get: () => 0,
+                        ...createAblaPageWasiIO(config),
+                        ...extra.wasi_snapshot_preview1,
+                        proc_exit(code) { throw new ProcessExit(code); },
+                    },
+                };
+            },
+            prepare(instance, config) {
+                const guest = instance.exports;
+                const layout = prepareThread(guest, config);
+                active = scheduler(config, layout);
+                const main = config.role === "main";
+                const entry = main ? guest._start : guest.__ablaThreadStart;
+                if (typeof entry !== "function") throw new Error(main ? "Missing _start" : "Missing __ablaThreadStart");
+                setTimeout(() => {
+                    const { words } = layout;
+                    while (Atomics.load(words, start) === 0 && !Atomics.load(words, failure)) {
+                        Atomics.wait(words, start, 0);
+                    }
+                    if (Atomics.load(words, failure)) return;
+                    try {
+                        if (main) {
+                            entry();
+                            self.postMessage({ type: "abla-main-exit", code: 0 });
+                        } else active.runChild(entry);
+                    } catch (error) {
+                        if (main && error instanceof ProcessExit) {
+                            self.postMessage({ type: "abla-main-exit", code: error.code });
+                        } else {
+                            const reason = error instanceof ThreadFailure ? error.reason : trap;
+                            Atomics.store(words, reported(config.slot), reason);
+                            self.postMessage({ type: "failure", message: error?.message || String(error) });
+                        }
+                    }
+                }, 0);
+            },
+        });
+    }
+
+    """
+
+// Stages the shared-memory launcher beside its Wasm artifact.
+compile fun wasmEmitThreadLauncher(output: string): bool =
+    compilerWriteFile("$output/abla-worker.mjs", wasmWorkerLoaderJavaScript()) &&
+    compilerWriteFile("$output/abla-thread-page.mjs", wasmThreadedPageJavaScript()) &&
+    compilerWriteFile("$output/abla-threads.mjs", wasmThreadSchedulerJavaScript()) &&
+    compilerWriteFile("$output/abla-thread-entry.mjs",
+        "import { serveAblaThread } from \"./abla-threads.mjs\";\nserveAblaThread();\n")

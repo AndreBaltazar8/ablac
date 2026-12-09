@@ -1,0 +1,114 @@
+import "abla/runtime/platform/wasm/atomic.ab"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/unsafe/memory/raw"
+
+@wasmImport(["abla_host", "thread_spawn"])
+trusted noescape extern:"c" fun spawn(handle: i32, control: i32): i32
+@wasmImport(["abla_host", "thread_begin_join_wait"])
+trusted noescape extern:"c" fun beginJoin(handle: i32): i32
+@wasmImport(["abla_host", "thread_end_join_wait"])
+trusted noescape extern:"c" fun endJoin(): void
+@wasmImport(["abla_host", "thread_queue_epoch"])
+trusted noescape extern:"c" fun queueEpoch(): i32
+@wasmImport(["abla_host", "thread_completion_epoch"])
+trusted noescape extern:"c" fun completionEpoch(slot: i32): i32
+@wasmImport(["abla_host", "thread_failure_address"])
+trusted noescape extern:"c" fun failureAddress(): i32
+@wasmImport(["abla_host", "thread_pool_slot"])
+trusted noescape extern:"c" fun slot(): i32
+@wasmImport(["abla_host", "thread_pool_size"])
+trusted noescape extern:"c" fun poolSize(): i32
+@wasmImport(["abla_host", "thread_report_failure"])
+trusted noescape extern:"c" fun reportFailure(reason: i32): void
+
+@wasmImport(["abla_host", "fixture_mode"])
+trusted noescape extern:"c" fun fixtureMode(): i32
+@wasmImport(["abla_host", "fixture_hold"])
+trusted noescape extern:"c" fun fixtureHold(): void
+@wasmImport(["abla_host", "fixture_wait_for_hold"])
+trusted noescape extern:"c" fun fixtureWaitForHold(): void
+@wasmImport(["abla_host", "fixture_release"])
+trusted noescape extern:"c" fun fixtureRelease(): void
+@wasmImport(["abla_host", "fixture_done"])
+trusted noescape extern:"c" fun fixtureDone(sum: i32): void
+
+private trusted fun newControl(value: int): int {
+    val block = __ablaRuntimePlatformAllocateLayout(80, 1)
+    ablaRuntimeStoreI32(block, value)
+    block
+}
+
+private trusted fun queue(control: int): bool = spawn(i32(control + 72), i32(control)) == i32(1)
+
+private trusted fun join(control: int): int {
+    val handle = control + 72
+    val fatal = int(failureAddress()) & 4294967295
+    while (true) {
+        val reason = ablaRuntimeAtomicLoadI32(fatal)
+        if (reason != i32(0)) reportFailure(reason)
+        val state = ablaRuntimeAtomicLoadI32(handle)
+        if (state == i32(2)) return ablaRuntimeLoadI32(control + 24)
+        val assigned = ablaRuntimeAtomicLoadI32(handle + 4)
+        val rawEpoch = if (assigned < i32(0)) queueEpoch() else completionEpoch(assigned)
+        val epoch = int(rawEpoch) & 4294967295
+        val before = ablaRuntimeAtomicLoadI32(epoch)
+        if (state != ablaRuntimeAtomicLoadI32(handle) || assigned != ablaRuntimeAtomicLoadI32(handle + 4)) continue
+        val admission = beginJoin(i32(handle))
+        if (admission == i32(0)) continue
+        if (admission == i32(2)) reportFailure(i32(3))
+        if (admission == i32(3)) reportFailure(ablaRuntimeAtomicLoadI32(fatal))
+        ablaRuntimeWasmAtomicWait32(epoch, before, -1)
+        endJoin()
+    }
+    0
+}
+
+@export("__ablaThreadStart")
+trusted fun threadStart(control: i32): void {
+    val address = int(control) & 4294967295
+    val tag = ablaRuntimeLoadI32(address)
+    if (slot() < i32(0) || poolSize() != i32(1)) ablaRuntimeTrap()
+    val tls = nativeThreadLocalBytes("\x2a\x00\x00\x00")
+    if (ablaRuntimeLoadI32(tls) != 42) ablaRuntimeTrap()
+    ablaRuntimeStoreI32(tls, 99)
+    if (tag == 100) {
+        fixtureHold()
+        ablaRuntimeStoreI32(address + 24, 1)
+        return
+    }
+    if (tag == 101) {
+        val nested = newControl(3)
+        if (!queue(nested)) ablaRuntimeTrap()
+        join(nested)
+        ablaRuntimeTrap()
+    }
+    ablaRuntimeStoreI32(address + 24, tag * tag)
+}
+
+trusted fun main: int {
+    __ablaRuntimePlatformThreadsEnable()
+    val tls = nativeThreadLocalBytes("\x2a\x00\x00\x00")
+    if (slot() != i32(-1) || ablaRuntimeLoadI32(tls) != 42) ablaRuntimeTrap()
+    ablaRuntimeStoreI32(tls, 137)
+    if (fixtureMode() == i32(1)) {
+        val initial = newControl(101)
+        if (!queue(initial)) ablaRuntimeTrap()
+        join(initial)
+        ablaRuntimeTrap()
+    }
+    val blocker = newControl(100)
+    val first = newControl(2)
+    val second = newControl(3)
+    val rejected = newControl(5)
+    if (!queue(blocker)) ablaRuntimeTrap()
+    fixtureWaitForHold()
+    if (!queue(first) || !queue(second) || queue(rejected)) ablaRuntimeTrap()
+    fixtureRelease()
+    val total = join(blocker) + join(first) + join(second)
+    if (!queue(rejected)) ablaRuntimeTrap()
+    val last = join(rejected)
+    if (ablaRuntimeLoadI32(tls) != 137) ablaRuntimeTrap()
+    fixtureDone(i32(total + last))
+    0
+}
