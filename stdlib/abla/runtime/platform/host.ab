@@ -2442,9 +2442,10 @@ var __ablaRuntimeHostCollectionMaximum: int = 0
 var __ablaRuntimeHostCollectionWorklist: int = 0
 /// Counts pending payload addresses in the serial mark worklist.
 var __ablaRuntimeHostCollectionWorklistCount: int = 0
-/// A serial mark's marks: one bit per registry slot (zeroed at the collection's start, freed at its end), or 0 when the
-/// mark is parallel and marks headers (+16 queued, +32 traced). With the bits, a header keeps its slot and layout through
-/// the mark, so the sweep rewrites only the headers of survivors that move, and skips a run of 64 marked slots that do not.
+/// A collection's marks: one bit per registry slot (zeroed at the collection's start, freed at its end; a parallel mark
+/// claims a bit by a compare-and-swap of its word). With the bits, a header keeps its slot and layout through the mark, so
+/// the sweep rewrites only the headers of survivors that move, and skips a run of 64 marked slots that do not. 0 outside a
+/// collection, where the mark code still works on headers (+16 queued, +32 traced).
 var __ablaRuntimeHostMarkBits: int = 0
 // For each 64 KiB page holding the start of a small allocation's payload, the directory has
 // a bitmap with one bit per 16 bytes. Page entries hold the page number plus one and its bitmap.
@@ -4223,7 +4224,7 @@ trusted fun __ablaRuntimeHostTraceMarkedAllocations(): void {
 
 // ---- Parallel mark ---------------------------------------------------------------
 // The mark of __ablaRuntimeHostTraceMarkedAllocations on n threads (the collecting thread and n - 1 started for the mark):
-// each claims an object by a compare-and-swap of its state word (layout -> layout + 16; the loser of a race leaves it),
+// each claims an object by a compare-and-swap of its slot's word in the mark bitmap (the loser of a race leaves it),
 // keeps a stack of its own claimed payloads (4,096 entries), and gives half of it to a shared pool (the collection's work
 // list, under a spin lock) when the stack fills or when another thread has run dry; a thread with nothing takes from the
 // pool, and the mark is over when no thread is busy and the pool is empty. The page directory answers every candidate
@@ -4344,7 +4345,10 @@ private trusted fun __ablaRuntimeHostMarkPointerParallel(context: int, candidate
     if (payload == 0) return
     val packed = ablaRuntimeAtomicLoadI64(payload - 8)
     if ((packed & 63) >= 16) return
-    if (ablaRuntimeAtomicCompareExchangeI64(payload - 8, packed, packed + 16) != packed) return
+    val bits = __ablaRuntimeHostMarkBits
+    if (bits != 0) {
+        if (!__ablaRuntimeHostMarkBitClaim(bits, packed >>> 6)) return
+    } else if (ablaRuntimeAtomicCompareExchangeI64(payload - 8, packed, packed + 16) != packed) return
     var count = ablaRuntimeLoadI64(context + 8)
     if (count == __ablaRuntimeHostMarkStack) {
         __ablaRuntimeHostMarkDonate(context, __ablaRuntimeHostMarkStack / 2)
@@ -4469,10 +4473,13 @@ private trusted fun __ablaRuntimeHostMarkTakeRange(context: int): bool {
 private trusted fun __ablaRuntimeHostMarkTraceParallel(context: int, payload: int): void {
     val packed = ablaRuntimeLoadI64(payload - 8)
     val state = packed & 63
-    // Only the thread that claimed it is here, once: any other state is a double claim.
-    if (state < 16 || state >= 32) ablaRuntimeTrap()
-    val layout = state - 16
-    ablaRuntimeStoreI64(payload - 8, packed + 16)
+    // With header marks only the thread that claimed it is here, once: any other state is a double claim. With the bitmap the
+    // header holds the layout throughout, and the claim's compare-and-swap made the claim one.
+    val headerMarks = __ablaRuntimeHostMarkBits == 0
+    if (headerMarks && (state < 16 || state >= 32)) ablaRuntimeTrap()
+    if (!headerMarks && state >= 16) ablaRuntimeTrap()
+    val layout = state & 15
+    if (headerMarks) ablaRuntimeStoreI64(payload - 8, packed + 16)
     val size = ablaRuntimeLoadI64(payload - 16)
     if (layout == 0 || layout == 2 || layout == 3) __ablaRuntimeHostMarkScan(context, payload, size, layout)
     if (layout == 4 && size >= 24) {
@@ -4646,6 +4653,20 @@ trusted fun __ablaRuntimeHostTraceParallel(workers: int): void {
 
 // Free what the marker did not reach; clear the marks of what it did. What is
 // kept moves down the registry in its order, closing the empty slots.
+/// Sets `slot`'s bit in the mark bitmap `bits` by a compare-and-swap of its word, for a parallel mark: whether this call set it
+/// (another thread may have, first).
+trusted fun __ablaRuntimeHostMarkBitClaim(bits: int, slot: int): bool {
+    val word = bits + (slot >>> 6) * 8
+    val bit = 1 << (slot & 63)
+    var marks = ablaRuntimeAtomicLoadI64(word)
+    while ((marks & bit) == 0) {
+        val seen = ablaRuntimeAtomicCompareExchangeI64(word, marks, marks | bit)
+        if (seen == marks) return true
+        marks = seen
+    }
+    false
+}
+
 /// Makes a zeroed mark bitmap for `count` registry slots (__ablaRuntimeHostMarkBits).
 trusted fun __ablaRuntimeHostMarkBitsBegin(count: int): void {
     val bits = ablaRuntimePointerAddress(__ablaRuntimeHostCalloc((count + 63) >>> 6, 8))
@@ -5237,8 +5258,7 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
     val timed = workers && !forced && (if (stress) allocationCount >= 65536
         else __ablaRuntimeHostGcAdaptiveEligible(allocationCount))
     val useParallel = workers && (forced || (timed && __ablaRuntimeHostGcUseAdaptiveParallel()))
-    // A parallel mark claims objects by their headers; a serial one marks the slot bitmap.
-    if (!useParallel) __ablaRuntimeHostMarkBitsBegin(allocationCount)
+    __ablaRuntimeHostMarkBitsBegin(allocationCount)
     val phaseStart = if (__ablaRuntimeHostGcTrace || timed) __ablaRuntimeHostStwMicroseconds() else 0
     __ablaRuntimeHostCollectionLookupBegin(useParallel)
     val phasePages = if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostStwMicroseconds() else 0
@@ -5330,13 +5350,13 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
 // __ablaRuntimeHostBackgroundSweep on n threads, in four passes over the registry in n slices (one thread each, the collecting thread
 // one of them), so that the pause has no serial walk of the registry. The collection's worklist (allocation count words, dead once the
 // mark is done) is the scratch array: no second array is allocated.
-//  1 (parallel): for each entry, the header's state tells garbage from kept. Garbage is poisoned (stress), its size counted, and either
+//  1 (parallel): for each entry, the mark bitmap tells garbage from kept (a run of 64 marked slots is counted unread). Garbage is poisoned (stress), its size counted, and either
 //    pushed on the worker's own small-block lists (what __ablaRuntimeHostBlockKept would keep; the lists are spliced into the global
-//    ones afterwards) and its slot zeroed, or tagged (the entry's bit 1) for the helper. Kept: the mark is cleared (state - 32). Each
+//    ones afterwards) and its slot zeroed, or tagged (the entry's bit 1) for the helper. Kept: counted. Each
 //    worker counts its kept and tagged entries.
 //  (serial, n steps) the counts give each slice its place in the dense registry (kept entries) and in the scratch array's tagged part.
 //  3 (parallel, no header is read of a tagged entry): the slice's kept entries go to the scratch array, in order, at their place, and each
-//    kept payload receives its new slot and unmarked state; tagged native block addresses go to the scratch array after the
+//    kept payload that moves receives its new slot (one that stays keeps its header); tagged native block addresses go to the scratch array after the
 //    kept ones.
 //  4 (parallel, n slices of the dense registry): the kept entries are copied from the scratch array to the registry.
 //  (serial) the tagged entries are appended to the helper's batch.
@@ -5361,12 +5381,17 @@ private trusted fun __ablaRuntimeHostSweepPassA(context: int): void {
     var added = 0
     var kept = 0
     var tagged = 0
+    val bits = __ablaRuntimeHostMarkBits
     while (slot < end) {
+        if (bits != 0 && __ablaRuntimeHostMarkedRun(bits, slot, end)) {
+            kept = kept + 64
+            slot = slot + 64
+        } else {
         val entry = ablaRuntimeLoadI64(registry + slot * 8)
         if (entry != 0) {
             val payload = entry & -16
             val state = ablaRuntimeLoadI64(payload - 8) & 63
-            if (state < 16 && state != 10 && state != 12) {
+            if (state < 16 && state != 10 && state != 12 && !__ablaRuntimeHostSweepMarked(bits, slot, state)) {
                 val width = __ablaRuntimeHostEntryWidth(entry)
                 val header = payload - width
                 val size = ablaRuntimeLoadI64(payload - 16)
@@ -5390,6 +5415,7 @@ private trusted fun __ablaRuntimeHostSweepPassA(context: int): void {
             }
         }
         slot = slot + 1
+        }
     }
     ablaRuntimeStoreI64(context + 16, freed)
     ablaRuntimeStoreI64(context + 24, added)
@@ -5407,6 +5433,7 @@ private trusted fun __ablaRuntimeHostSweepPassPlace(context: int): void {
     var slot = ablaRuntimeLoadI64(context)
     val end = ablaRuntimeLoadI64(context + 8)
     var keep = ablaRuntimeLoadI64(context + 1120)
+    val bits = __ablaRuntimeHostMarkBits
     val tagBase = ablaRuntimeLoadI64(__ablaRuntimeHostSweepShared() + 24)
     var tag = ablaRuntimeLoadI64(context + 1128)
     while (slot < end) {
@@ -5417,9 +5444,11 @@ private trusted fun __ablaRuntimeHostSweepPassPlace(context: int): void {
                 tag = tag + 1
             } else {
                 ablaRuntimeStoreI64(scratch + keep * 8, entry)
-                val payload = entry & -16
-                val layout = ablaRuntimeLoadI64(payload - 8) & 15
-                ablaRuntimeStoreI64(payload - 8, (keep << 6) | layout)
+                if (bits == 0 || keep != slot) {
+                    val payload = entry & -16
+                    val layout = ablaRuntimeLoadI64(payload - 8) & 15
+                    ablaRuntimeStoreI64(payload - 8, (keep << 6) | layout)
+                }
                 keep = keep + 1
             }
         }
