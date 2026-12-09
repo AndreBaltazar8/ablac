@@ -905,6 +905,12 @@ async function importableNames(mode) {
     // Nothing without a prefix, and an import the document has is not offered again.
     assert.equal(await ask(''), null);
     assert.ok(!(await ask('helperS')).items.some((x) => x.name === 'helperSeen'), 'a name of an imported module');
+    // A compile-time site the analysis has not evaluated (`#42`) does not stop the answer.
+    await succeeded(s, 'document/open', { uri: uri(main), version: 1, text: files['main.ab'] + 'val pending = #42\n' });
+    const pending = await s.analyze();
+    assert.equal(pending.pending.length, 1);
+    const during = (await s.rpc('query/importable', { uri: uri(main), revision: pending.revision, prefix: 'help' })).result;
+    assert.ok(during !== null && during.items.some((x) => x.name === 'helperThing'), JSON.stringify(during));
     await s.close();
 }
 
@@ -917,6 +923,7 @@ async function ownMembers(mode) {
         '}',
         'class Page(val next: string?, val tag: string)',
         'fun make(): Box<Page> = Box(Page("x", "t"))',
+        'fun boxes(): array<Box<int>> = [Box(1)]',
         'interface Named {',
         '    fun label(): string',
         '    fun shout(): string = this.label()',
@@ -938,6 +945,9 @@ async function ownMembers(mode) {
         '    val f = make().fir',
         '    val g = b.wr',
         '    val h = rex.ba',
+        '    val xs = boxes()',
+        '    val i = xs[0].fi',
+        '    val j = (b).cou',
         '}',
         '',
     ].join('\n');
@@ -967,6 +977,10 @@ async function ownMembers(mode) {
     assert.equal(own(dogAll, 'label').inheritedFrom, undefined, 'the override is the class\'s own');
     assert.equal(own(dogAll, 'yell').inheritedFrom, 'Loud');
     assert.equal(own(dogAll, 'shout').inheritedFrom, 'Named', 'an interface of an interface');
+    // Expression receivers: an element, a parenthesized name.
+    const element = await ask('xs[0].fi');
+    assert.deepEqual(element.items.filter((x) => x.own === true).map((x) => x.name), ['first'], 'an element of an array');
+    assert.ok(own(await ask('(b).cou'), 'count'), 'a parenthesized receiver');
     // A nullable receiver, `?.`.
     assert.ok(own(await ask('n?.'), 'count'), 'nullable receiver');
     // A chain: a field of a call's result, a method of a call's result.

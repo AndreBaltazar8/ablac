@@ -48,6 +48,64 @@ private fun memberImported(document: Json, module: string): bool {
     false
 }
 
+/** The compiler's type of the occurrence that ends at `end` (a name, or the name of a call, which has what the call returns): "" for none. */
+fun bootstrapMemberTypeEndingAt(set: BootstrapAnalysisOccurrenceSet, end: int): string {
+    var low = 0
+    var high = set.begins.size
+    while (low < high) {
+        val middle = low + (high - low) / 2
+        if (set.begins[middle] < end) low = middle + 1
+        else high = middle
+    }
+    var at = low - 1
+    while (at >= 0 && low - at <= 64) {
+        if (set.ends[at] == end && set.types[at] != "") return set.types[at]
+        at = at - 1
+    }
+    ""
+}
+
+/** The type of the receiver expression that ends at `end` (just before a `.`, `?.` or `!.`): a name, a call's result (`f(x)`), a parenthesized
+ *  expression, an element of an array or a map (`xs[0]`), the value of a nullable (`x!`) or the same under `?`. "" when it is none of these. */
+fun bootstrapMemberReceiverType(set: BootstrapAnalysisOccurrenceSet, text: string, end: int, depth: int): string {
+    if (depth > 8 || end <= 0) return ""
+    val last = text[end - 1]
+    if (last == 63) return bootstrapMemberReceiverType(set, text, end - 1, depth + 1)
+    if (last == 33) {
+        val inner = bootstrapMemberReceiverType(set, text, end - 1, depth + 1)
+        return if (inner.startsWith("nullable:")) inner.slice(9, inner.size) else inner
+    }
+    if (last == 41) {
+        var depthOfParens = 0
+        var open = end - 1
+        while (open >= 0 && !(text[open] == 40 && depthOfParens == 1)) {
+            if (text[open] == 41) depthOfParens = depthOfParens + 1
+            else if (text[open] == 40) depthOfParens = depthOfParens - 1
+            open = open - 1
+        }
+        if (open < 0) return ""
+        // A call: the name before the parentheses; otherwise the parentheses hold the expression.
+        if (open > 0 && memberWord(text[open - 1])) return bootstrapMemberTypeEndingAt(set, open)
+        return bootstrapMemberReceiverType(set, text, end - 1, depth + 1)
+    }
+    if (last == 93) {
+        var depthOfBrackets = 0
+        var open = end - 1
+        while (open >= 0 && !(text[open] == 91 && depthOfBrackets == 1)) {
+            if (text[open] == 93) depthOfBrackets = depthOfBrackets + 1
+            else if (text[open] == 91) depthOfBrackets = depthOfBrackets - 1
+            open = open - 1
+        }
+        if (open <= 0) return ""
+        var base = bootstrapMemberReceiverType(set, text, open, depth + 1)
+        if (base.startsWith("nullable:")) base = base.slice(9, base.size)
+        if (base.startsWith("array:")) return base.slice(6, base.size)
+        if (bootstrapIsMapType(base)) return bootstrapMapValueType(base)
+        return ""
+    }
+    bootstrapMemberTypeEndingAt(set, end)
+}
+
 fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     val uri = params.getString("uri")
     if (!bootstrapAnalysisGraphUriValid(uri)) return bootstrapAnalysisError(id, "invalid_params", "members requires a local absolute file URI")
@@ -63,7 +121,7 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     // (Text that does not parse has no occurrences: the editor may name the receiver's type itself, from an earlier analysis.)
     val found = index.occurrences.get(path)
     val set = if (found != null) found else BootstrapAnalysisOccurrenceSet([], [], [], [])
-    if (document == null || (found == null && !params.get("type").isString()) || index.snapshot.get("pending").size() != 0) return bootstrapAnalysisResponse(id, jsonNull())
+    if (document == null || (found == null && !params.get("type").isString())) return bootstrapAnalysisResponse(id, jsonNull())
     val text = document.getString("text")
     val cursor = params.getInt("offset")
     if (cursor < 0 || cursor > text.size) return bootstrapAnalysisError(id, "invalid_params", "offset is outside the document")
@@ -71,33 +129,7 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     while (begin > 0 && memberWord(text[begin - 1])) begin = begin - 1
     // The receiver ends at the `.` before what is typed.
     if (begin == 0 || text[begin - 1] != 46) return bootstrapAnalysisResponse(id, jsonNull())
-    var dot = begin - 1
-    // `x?.`: the receiver ends before the `?`. A call closes the receiver with `)`: it is the name before the parentheses, whose type the compiler
-    // gave as what the call returns (`done.value().`, `a.b.c().`).
-    if (dot > 0 && text[dot - 1] == 63) dot = dot - 1
-    if (dot > 0 && text[dot - 1] == 41) {
-        var depth = 0
-        var open = dot - 1
-        while (open >= 0 && !(text[open] == 40 && depth == 1)) {
-            if (text[open] == 41) depth = depth + 1
-            else if (text[open] == 40) depth = depth - 1
-            open = open - 1
-        }
-        if (open > 0) dot = open
-    }
-    var low = 0
-    var high = set.begins.size
-    while (low < high) {
-        val middle = low + (high - low) / 2
-        if (set.begins[middle] < dot) low = middle + 1
-        else high = middle
-    }
-    var type = ""
-    var at = low - 1
-    while (at >= 0 && low - at <= 64 && type == "") {
-        if (set.ends[at] == dot && set.types[at] != "") type = set.types[at]
-        at = at - 1
-    }
+    var type = bootstrapMemberReceiverType(set, text, begin - 1, 0)
     // (Text being typed does not parse and has no type of its own: the editor names the receiver's type from an earlier analysis.)
     if (type == "" && params.get("type").isString()) type = params.getString("type")
     val owner = bootstrapAnalysisMemberOwner(type)
@@ -241,7 +273,13 @@ fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: 
     val written = if (type.startsWith("nullable:")) type.slice(9, type.size) else type
     val arguments: array<string> = []
     val mark = written.indexOf(BOOTSTRAP_GENERIC_MARK)
-    if (mark > 0) for (argument in bootstrapGenericInstanceArguments(written)) arguments.append(bootstrapShownType(argument))
+    if (mark > 0) {
+        for (argument in bootstrapGenericInstanceArguments(written)) arguments.append(bootstrapShownType(argument))
+    } else {
+        // The type as the program writes it (`Box<int>`): its arguments as written.
+        val open = written.indexOf("<")
+        if (open > 0 && written.endsWith(">")) for (argument in bootstrapGenericSplitTopLevel(written.slice(open + 1, written.size - 1))) arguments.append(argument.trim())
+    }
     val byClass: Map<string, array<Json>> = Map()
     for (member in index.symbols.values()) {
         if (!member.has("containerId")) continue
@@ -332,7 +370,7 @@ fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
     val sideIndex = if (mainIndex.documents.get(path) == null) this.graphSideIndexFor(path) else null
     val index = if (sideIndex != null) sideIndex else mainIndex
     val document = index.documents.get(path)
-    if (document == null || index.snapshot.get("pending").size() != 0) return bootstrapAnalysisResponse(id, jsonNull())
+    if (document == null) return bootstrapAnalysisResponse(id, jsonNull())
     val text = document.getString("text")
     val wanted = prefix.lowercase()
     val imported: Map<string, bool> = Map()
