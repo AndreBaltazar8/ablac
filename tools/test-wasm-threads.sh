@@ -40,6 +40,15 @@ for profile in fast release; do
     grep -Eq '^[[:space:]]*[[:xdigit:]]+:.*[[:space:]]try([[:space:]]|$)' "$eh.dis"
     grep -Eq '^[[:space:]]*[[:xdigit:]]+:.*[[:space:]]catch_all([[:space:]]|$)' "$eh.dis"
     grep -Fq 'i64.atomic.rmw.add' "$eh.dis"
+    for fixture in stm-plain-eh stm-nested-unwind; do
+        stm="$output_directory/$fixture-$profile"
+        "$compiler" build "$cases/$fixture.ab" --target wasm32-wasi-threads --stdlib-internals \
+            --no-debug --no-cache "${flags[@]}" -o "$stm.wasm"
+        llvm-objdump -d "$stm.wasm" > "$stm.dis"
+        grep -Eq '^[[:space:]]*[[:xdigit:]]+:.*[[:space:]]try([[:space:]]|$)' "$stm.dis"
+        grep -Eq '^[[:space:]]*[[:xdigit:]]+:.*[[:space:]]catch_all([[:space:]]|$)' "$stm.dis"
+        grep -Fq 'i64.atomic.rmw.add' "$stm.dis"
+    done
     "$compiler" build "$cases/shared.ab" --target wasm32-wasi-threads --no-debug \
         "${flags[@]}" -o "$output_directory/shared-$profile.wasm"
     "$compiler" build "$cases/shared-tls.ab" --target wasm32-wasi-threads --stdlib-internals \
@@ -127,6 +136,7 @@ done
 node tools/wasm-threads/node.mjs "$output_directory/collector-registry.mjs"
 
 node tools/wasm-threads/node.mjs "$output_directory/shared.mjs"
+node tools/wasm-threads/node.mjs "$output_directory/stm-eh.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/atomics.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/heap.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/futex.mjs"
@@ -213,6 +223,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
     if chrome=$(command -v "$name"); then
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" scenario.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" shared.mjs
+        node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" stm-eh.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" atomics.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" heap.mjs

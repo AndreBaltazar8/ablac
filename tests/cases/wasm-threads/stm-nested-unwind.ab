@@ -1,0 +1,32 @@
+import "abla/runtime/self"
+
+fun main {}
+
+private @noinline fun retryThroughFrames(depth: int): int {
+    if (depth == 0) retry
+    // Keep a managed value live across each call so the generated root
+    // frame occupies the linear-memory stack when the deepest call retries.
+    val kept = ["$depth"]
+    val answer = retryThroughFrames(depth - 1)
+    answer + kept[0].size
+}
+
+private fun nested(): int = atomic {
+    var total = 0
+    // All the abandoned frames together exceed the host's stack slice.
+    for (round in 0 until 96) {
+        val value = atomic {
+            val inner = atomic { retryThroughFrames(48) } orElse { 3 }
+            if (inner != 3) -1 else retryThroughFrames(48)
+        } orElse { 7 }
+        total += value
+    }
+    total
+}
+
+@export("unwind")
+trusted fun unwind(counter: int): int {
+    val result = nested()
+    ablaRuntimeAtomicFetchAddI64(counter, 1)
+    result
+}

@@ -389,6 +389,12 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
         bootstrapNoteDiagnosedLoweringErrors(1)
         return BootstrapLlvmEmission("", program.errors + 1, "")
     }
+    if (bootstrapLlvmWasmThreads && wasi && !bootstrapLlvmWasmUnwinding) {
+        // Preparation installed the unwinding body. Enable the Wasm EH
+        // features only when the program can actually enter that attempt.
+        val attempt = functionIndex.find("__ablaRuntimePlatformAttempt")
+        bootstrapLlvmWasmUnwinding = attempt >= 0 && exportReachability.functions[attempt]
+    }
     bootstrapLlvmPruneBridgesFinal = pruning
     if (ios) {
         index = 0
@@ -1040,10 +1046,9 @@ fun bootstrapLlvmMaterializeUsedWrappers(
     return
 }
 
-// Whether the module being built is a WebAssembly one whose `orElse`
-// alternatives can retry (bootstrapSemanticWasmUnwinds): its attempts are left
-// by an exception (bootstrapWasmUnwindingParse, bootstrapLlvmDefineStmInvoke),
-// and it alone is built with exception handling (toolchain.ab).
+// Whether this WebAssembly module leaves STM attempts by exception. Ordinary
+// Wasm needs it for retrying orElse alternatives. Threaded WASI also needs it
+// for reachable plain transactions, which may have to abandon on a conflict.
 var bootstrapLlvmWasmUnwinding = false
 // The graph owner requests one semantic probe before running user actions.
 // Nested CT compilations leave this off and cannot consume the request.
@@ -1772,7 +1777,10 @@ private @noinline fun bootstrapPrepareLlvmCompilation(
     val globals = if (round == 0) bootstrapSnapshotCompileGlobals() else globalsBefore
     if (round > 0) bootstrapRestoreCompileGlobals(globals)
     val _earlierRoundEdits = bootstrapTakeCompileRoundEdits()
-    val chosen = if (bootstrapLlvmWasmUnwinding) bootstrapWasmUnwindingParse(parsed)
+    // Threaded WASI uses the unwinding hooks for plain transactions too.
+    // Lower them before LLVM reachability decides whether they are needed.
+    val threadedWasi = bootstrapLlvmWasmThreads && bootstrapLlvmTargetIsWasi(targetTriple)
+    val chosen = if (bootstrapLlvmWasmUnwinding || threadedWasi) bootstrapWasmUnwindingParse(parsed)
         else if (bootstrapProgramWantsBackgroundFree(parsed)) bootstrapBackgroundFreeParse(parsed)
         else parsed
     val program = bootstrapLowerParsedCached(
