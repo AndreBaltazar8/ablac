@@ -1051,7 +1051,7 @@ async function outsideRewrittenTypes(mode) {
     const files = {
         'main.ab': 'import "lib.ab"\nfun main: int = visible()\n',
         'lib.ab': 'private fun hidden(): int = 1\n\nfun visible(): int = hidden()\n\ninterface Svc {\n    fun a(): int\n}\nclass Impl(var next: int) : Svc {\n    fun a(): int = next\n}\nfun makeImpl(): Impl = Impl(1)\n',
-        'a/b/side.ab': 'import "../../lib.ab"\nfun other(): int {\n    var s: Svc = makeImpl()\n    0\n}\n',
+        'a/b/side.ab': 'import "../../lib.ab"\nfun other(): int {\n    var s: Svc = makeImpl()\n    val r = Impl(2)\n    r.next = 3\n    return visible() + r.next + r.a()\n}\n',
     };
     const p = fixture(`outside-rewritten-${mode}`, files);
     // No manifest: the entry is named to the analysis (the rewrite's prefix is then relative to the entry's directory).
@@ -1062,11 +1062,12 @@ async function outsideRewrittenTypes(mode) {
     await s.analyze();
     const a = await s.analyze();
     const d = doc(a, path.join(p, 'a/b/side.ab'));
-    assert.ok(d !== undefined && d.occurrences.length >= 4, 'the outside file is typed');
-    for (const name of ['Svc']) {
+    assert.ok(d !== undefined && d.occurrences.length >= 10, 'the outside file is typed');
+    // The type, the function, the field and the method of the module, as the entry's analysis names them.
+    for (const [name, count] of [['Svc', 1], ['Impl', 1], ['makeImpl', 1], ['visible', 1], ['next', 2], ['a', 1]]) {
         const uses = d.occurrences.filter((o) => o.name === name);
-        assert.ok(uses.length >= 1, name);
-        for (const o of uses) assert.ok(o.declarationId !== undefined && /lib\.ab[#:]/.test(o.declarationId) && o.declarationId.endsWith(name), `${name}: ${JSON.stringify(o)}`);
+        assert.equal(uses.length, count, `${name}: ${JSON.stringify(uses)}`);
+        for (const o of uses) assert.ok(o.declarationId !== undefined && /lib\.ab[#:]/.test(o.declarationId), `${name}: ${JSON.stringify(o)}`);
     }
     await s.close();
 }
