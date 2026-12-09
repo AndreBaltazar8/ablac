@@ -176,7 +176,7 @@ mkdir -p "$scheduler_output"
 "$compiler" build "$cases/jobs.ab" \
     --target wasm32-wasi-threads --stdlib-internals --fast --no-debug -o "$scheduler_output/jobs.wasm"
 "$compiler" build "$cases/thread.ab" \
-    --target wasm32-wasi-threads --fast --no-debug -o "$scheduler_output/thread.wasm"
+    --target wasm32-wasi-threads --stdlib-internals --fast --no-debug -o "$scheduler_output/thread.wasm"
 "$compiler" build tests/cases/wasm-threads/a4-heap-lock.ab \
     --target wasm32-wasi-threads --stdlib-internals --fast --no-debug -o "$scheduler_output/a4-heap-lock.wasm"
 cp "$cases/"*.mjs "$scheduler_output/"

@@ -1,11 +1,53 @@
 // public: none
 import "./atomic.ab"
+import "./collector-registry.ab"
 import "./futex.ab"
 import "./thread-abi.ab"
 import "./thread-join.ab"
+import "./threads-state.ab"
+import "../wasm.ab"
 import "abla/runtime/scalar"
 import "abla/runtime/self"
 import "abla/unsafe/memory/raw"
+
+private @inline trusted fun wasmThreadRegistryCell(): int = nativeStaticAllocate(8)
+
+private @inline trusted fun wasmThreadRegistrationCell(): int =
+    nativeThreadLocalBytes("\x00\x00\x00\x00")
+
+/// Returns this execution's collector slot, or -1 outside a registered execution.
+@inline
+trusted fun __ablaRuntimeWasmThreadRegistryIndex(): int =
+    ablaRuntimeLoadI32(wasmThreadRegistrationCell()) - 1
+
+/// Registers the current logical execution with its worker-local root head.
+trusted fun __ablaRuntimeWasmThreadReplace_PlatformThreadRegister(): void {
+    val index = int(__ablaRuntimeWasmThreadPoolSlot()) + 1
+    val cell = wasmThreadRegistryCell()
+    var registry = int(ablaRuntimeAtomicLoadI32(cell)) & 4294967295
+    if (registry == 0) {
+        // The WASI main worker initializes the registry before it can enqueue a job.
+        // A module entered only through exports can still use the heap with GC inhibited.
+        if (index != 0) return
+        val slots = int(__ablaRuntimeWasmThreadPoolSize()) + 1
+        registry = __ablaRuntimePlatformRawAllocate(__ablaRuntimeWasmRegistryBytes(slots))
+        __ablaRuntimeWasmRegistryInitialize(registry, slots)
+        ablaRuntimeAtomicStoreI32(cell, i32(registry))
+    }
+    val registration = wasmThreadRegistrationCell()
+    if (ablaRuntimeLoadI32(registration) != 0) ablaRuntimeTrap()
+    __ablaRuntimeWasmRegistryRegister(registry, index, __ablaRuntimeWasmRootFrameAddress())
+    ablaRuntimeStoreI32(registration, index + 1)
+}
+
+/// Retires this logical execution while its stack and TLS remain installed.
+trusted fun __ablaRuntimeWasmThreadReplace_PlatformThreadUnregister(): void {
+    val index = __ablaRuntimeWasmThreadRegistryIndex()
+    if (index < 0) return
+    val registry = int(ablaRuntimeAtomicLoadI32(wasmThreadRegistryCell())) & 4294967295
+    __ablaRuntimeWasmRegistryUnregister(registry, index)
+    ablaRuntimeStoreI32(wasmThreadRegistrationCell(), 0)
+}
 
 // Keep the ordinary control fields at their original offsets. Its tail
 // contains a wasm32 AblaRootFrame, one root pointer, the reverse link, and

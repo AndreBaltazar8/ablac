@@ -2206,17 +2206,20 @@ fun bootstrapLlvmEmitFreestandingStart(backend: BootstrapLlvmBackend): void {
 
 // WASI commands enter without parameters. The Abla platform adapter provides
 // the C-style argv/envp block expected by the ordinary main wrapper.
-fun bootstrapLlvmEmitWasiStart(backend: BootstrapLlvmBackend, arguments: i64*, main: i64*): void {
+fun bootstrapLlvmEmitWasiStart(backend: BootstrapLlvmBackend, arguments: i64*, main: i64*,
+    register: i64*, unregister: i64*): void {
     LLVMSetVisibility(main, llvmHiddenVisibility())
     val start = bootstrapLlvmDeclare(backend, "_start", backend.voidType, [], false, [])
     val entry = LLVMAppendBasicBlockInContext(backend.context, start, "entry")
     LLVMPositionBuilderAtEnd(backend.builder, entry)
+    if (!pointerIsNull(register)) bootstrapLlvmCall(backend, register, [], "", false, [])
     val slot = LLVMBuildAlloca(backend.builder, backend.i32Type, "argc.slot")
     val slotAddress = LLVMBuildPtrToInt(backend.builder, slot, backend.i64Type, "argc.address")
     val argv = bootstrapLlvmCall(backend, arguments, [slotAddress], "argv", false, [false])
     val argc = LLVMBuildLoad2(backend.builder, backend.i32Type, slot, "argc")
     val argvPointer = LLVMBuildIntToPtr(backend.builder, argv, backend.pointerType, "argv.pointer")
     val status = bootstrapLlvmCall(backend, main, [argc, argvPointer], "status", false, [false, false])
+    if (!pointerIsNull(unregister)) bootstrapLlvmCall(backend, unregister, [], "", false, [])
     val exit = bootstrapLlvmDeclare(backend, "__ablaWasiExit", backend.voidType,
         [backend.i32Type], false, [false])
     bootstrapLlvmAddStringFunctionAttribute(backend, exit, "wasm-import-module", "wasi_snapshot_preview1")
@@ -2445,8 +2448,25 @@ fun bootstrapLlvmEmitMain(
         if (bootstrapLlvmWindowsSyscallSymbol != "") bootstrapLlvmEmitWindowsLibc(backend)
         if (requireMain && bootstrapLlvmTargetIsWasi(backend.targetTriple)) {
             val arguments = functionIndex.find("__ablaRuntimeWasiArguments")
+            var register: i64* = nativeNullPointer()
+            var unregister: i64* = nativeNullPointer()
+            if (bootstrapLlvmWasmThreads) {
+                val threadEntry = LLVMGetNamedFunction(backend.module, "abla_runtime_thread_entry")
+                if (!pointerIsNull(threadEntry) && LLVMIsDeclaration(threadEntry) == 0) {
+                    val enter = functionIndex.find("__ablaRuntimePlatformThreadRegister")
+                    val leave = functionIndex.find("__ablaRuntimePlatformThreadUnregister")
+                    if (enter >= 0 && leave >= 0) {
+                        register = LLVMGetNamedFunction(backend.module,
+                            bootstrapLlvmDirectFunctionSymbol(identities.symbols[enter]))
+                        unregister = LLVMGetNamedFunction(backend.module,
+                            bootstrapLlvmDirectFunctionSymbol(identities.symbols[leave]))
+                    }
+                }
+            }
             if (arguments >= 0) bootstrapLlvmEmitWasiStart(
-                backend, LLVMGetNamedFunction(backend.module, bootstrapLlvmDirectFunctionSymbol(identities.symbols[arguments])), main
+                backend, LLVMGetNamedFunction(backend.module,
+                    bootstrapLlvmDirectFunctionSymbol(identities.symbols[arguments])), main,
+                register, unregister
             )
         }
     }
