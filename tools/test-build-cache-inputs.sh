@@ -176,6 +176,7 @@ test_case() {
         coverage) after_flags+=(--coverage-functions) ;;
         strict) input="$out/flat.ab"; before_flags+=(--flat-imports); after_flags+=(--strict-imports)
             expected=1; diagnostic=E_NAME_NOT_IMPORTED ;;
+        strict-eager) before_flags+=(--strict-imports); after_flags+=(--strict-imports=error) ;;
         strict-warn) input="$out/flat.ab"; before_flags+=(--flat-imports); after_flags+=(--strict-imports=warn)
             diagnostic='warning[E_NAME_NOT_IMPORTED]' ;;
         # A build with --stdlib-internals is never cached (bypass): the same program built next without the flag, from the same cache, must
