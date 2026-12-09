@@ -43,6 +43,8 @@ var bootstrapAnalysisTypedProgram: BootstrapFrontendAnalysis? = null
 // The converted semantic result and the occurrence index of the analysis that is running, held here for the same reason: the occurrence
 // sets of the documents read them, and bootstrapAnalysisReleaseConverted lets them go before the answer is built.
 var bootstrapAnalysisConvertedSemantic: BootstrapSemanticResult? = null
+/** The result types the checker inferred for functions written without one, by `path:begin` of the declaration as the editor sees it. */
+var bootstrapAnalysisInferredFunctions: Map<string, string> = Map()
 var bootstrapAnalysisConvertedIndex: BootstrapAnalysisOccurrenceIndex? = null
 
 /** What the service keeps between analyses, per byte of the project's source (the module parses, symbols and snapshots: 541 MB for the
@@ -557,13 +559,52 @@ fun bootstrapAnalysisReleaseHeld(): void {
     bootstrapAnalysisTypedProgram = null
     bootstrapAnalysisConvertedSemantic = null
     bootstrapAnalysisConvertedIndex = null
+    bootstrapAnalysisInferredFunctions = Map()
     return
+}
+
+/** `symbols` (null when none changes) with the detail of each function written without a result type (`fun inferred`) giving the type the checker inferred,
+ *  as the program would write it (`fun int`, `fun string?`). */
+fun bootstrapAnalysisGraphInferredDetails(symbols: Json, sourceIdentity: string): Json? {
+    var changed = false
+    val values: array<Json> = []
+    // (The checker types a generic function's body once for each instance it is used with, so what it inferred is one instance's
+    // type, not the declaration's: those keep `inferred`.)
+    val generic: Map<string, bool> = Map()
+    for (symbol in symbols.values) {
+        val signature = if (symbol.has("signature")) symbol.getString("signature") else ""
+        val paren = signature.indexOf("(")
+        val head = if (paren >= 0) signature.slice(0, paren) else signature
+        if (head.indexOf("<") >= 0) generic.set(symbol.getString("id"), true)
+    }
+    for (symbol in symbols.values) {
+        var replacement = symbol
+        if (symbol.getString("detail").endsWith(" inferred") && symbol.getString("kind") == "function" &&
+            generic.get(symbol.getString("id")) == null &&
+            !(symbol.has("containerId") && generic.get(symbol.getString("containerId")) != null)) {
+            val found = bootstrapAnalysisInferredFunctions.get("$sourceIdentity:${symbol.get("range").get("start").asInt()}")
+            if (found != null) {
+                val inferred = found
+                val keys: array<string> = []
+                val fields: array<Json> = []
+                for (position in 0 until symbol.keys.size) {
+                    keys.append(symbol.keys[position])
+                    fields.append(if (symbol.keys[position] == "detail") jsonString("fun ${bootstrapShownType(inferred)}") else symbol.values[position])
+                }
+                replacement = jsonObject(keys, fields)
+                changed = true
+            }
+        }
+        values.append(replacement)
+    }
+    if (changed) jsonArray(values) else null
 }
 
 /** Lets the converted result and its index go (before the answer is built, and on a way out of the analysis that skips that). */
 fun bootstrapAnalysisReleaseConverted(): void {
     bootstrapAnalysisConvertedSemantic = null
     bootstrapAnalysisConvertedIndex = null
+    bootstrapAnalysisInferredFunctions = Map()
     return
 }
 
@@ -593,6 +634,17 @@ fun bootstrapAnalysisGraphSemantic(
                     name.kind, bootstrapAnalysisGraphCanonical(aliases, identity)))
             }
         }
+    }
+    bootstrapAnalysisInferredFunctions = Map()
+    val inferredOf = semantic.inferredResults
+    for (entry in 0 until inferredOf.begins.size) {
+        val result = inferredOf.types[entry]
+        if (result == "" || result == "?" || result == "inferred") continue
+        val index = bootstrapAnalysisGraphDocumentIndex(documents, inferredOf.sources[entry], lookup)
+        if (index < 0) continue
+        val document = documents[index]
+        val begin = document.rewrite.original(inferredOf.begins[entry])
+        if (begin >= 0) bootstrapAnalysisInferredFunctions.set("${document.document.path}:$begin", result)
     }
     val calls: array<BootstrapTypedCall> = []
     for (call in semantic.typedCalls) {
@@ -2231,16 +2283,20 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             // (Not for an outside file typed on its own, graphTypeOutside: only its diagnostics are read.)
             if (this.graphEntryOverride == "" && importSource == null && bootstrapAnalysisGraphHasNotImported(diagnostics)) importSource = bootstrapAnalysisGraphImportSource()
             val imports = bootstrapAnalysisGraphImportsOf(project, document.document.path)
+            // (What the checker inferred can change with another file, so a document's symbols are part of what its fingerprint says.)
+            val inferredSymbols = bootstrapAnalysisGraphInferredDetails(document.exported, document.document.path)
+            val typedSymbols = if (inferredSymbols != null) inferredSymbols else document.exported
+            val inferredHash = if (this.graphStableIds && inferredSymbols != null) bootstrapAnalysisGraphHash(jsonStringify(inferredSymbols)) else ""
             if (this.graphStableIds) {
                 fingerprints.set(document.document.uri,
-                    "${document.document.version}|${document.key}|${bootstrapAnalysisGraphSetHash(set)}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}|${bootstrapAnalysisGraphHash(jsonStringify(imports))}")
+                    "${document.document.version}|${document.key}|${bootstrapAnalysisGraphSetHash(set)}|${inferredHash}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}|${bootstrapAnalysisGraphHash(jsonStringify(imports))}")
                 fingerprintUris.append(document.document.uri)
             }
             // The occurrences are left out (null) here: the text of a document's set is made when an answer carries the document
             // (graphMaterialize), not for the documents a `since` answer leaves out.
             values.append(bootstrapAnalysisGraphDocumentJson(
                 document.document.uri, document.document.version, document.document.text,
-                document.exported, jsonNull(), diagnostics, imports
+                typedSymbols, jsonNull(), diagnostics, imports
             ))
         }
         // The converted result and its index are not read again: let them go before the answer is built.
