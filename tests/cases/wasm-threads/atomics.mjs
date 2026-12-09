@@ -37,7 +37,7 @@ async function exercise({ createWorker, loadModule }, file) {
                 else if (data === (wait ? 0 : "done")) resolve();
                 else reject(new Error(`unexpected worker result ${data}`));
             });
-            worker.postMessage({ module, memory, address, repetitions, wait });
+            worker.postMessage({ module, memory, slot: workers.length, address, repetitions, wait });
         }));
         const notify = async () => {
             await ready;

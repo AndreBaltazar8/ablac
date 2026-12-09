@@ -35,7 +35,7 @@ async function exercise({ createWorker, loadModule }, file) {
                 if (data === "done") resolve();
                 else reject(new Error(`unexpected worker result ${data}`));
             }, { once: true });
-            worker.postMessage({ module, memory, address, operation, argument });
+            worker.postMessage({ module, memory, slot: workers.length, address, operation, argument });
         });
     }
 

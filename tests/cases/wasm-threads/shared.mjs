@@ -1,4 +1,4 @@
-import { instantiate } from "./atomic-instance.mjs";
+import { instantiate, setStack } from "./atomic-instance.mjs";
 
 function mustReject(module, memory, imports, label) {
     try {
@@ -29,36 +29,67 @@ function checkTls(guest, file, required) {
     if (!required && size === undefined && alignment === undefined && initialize === undefined) return;
     if (!(size instanceof WebAssembly.Global) || !(alignment instanceof WebAssembly.Global) ||
         typeof initialize !== "function" || size.value < 0 || alignment.value < 0 ||
-        required !== (size.value > 0) || (required && alignment.value === 0)) {
+        (required && size.value === 0) || (size.value > 0 && alignment.value === 0)) {
         throw new Error(`${file}: invalid TLS exports`);
     }
-    if (required) return { size: size.value, alignment: alignment.value, initialize };
+    if (size.value > 0) return { size: size.value, alignment: alignment.value, initialize };
 }
 
 async function checkTlsInstances(loadModule, file) {
     const module = await loadModule(new URL(file, import.meta.url));
     const memory = new WebAssembly.Memory({ initial: 64, maximum: 16_384, shared: true });
-    const first = instantiate(module, memory);
-    const second = instantiate(module, memory);
+    const first = instantiate(module, memory, 0);
+    const second = instantiate(module, memory, 1);
     const bytes = new Uint8Array(memory.buffer);
+    const words = new DataView(memory.buffer);
 
     function initialize(guest, floor) {
-        checkStack(guest, file);
         const tls = checkTls(guest, file, true);
         const base = Math.ceil(floor / tls.alignment) * tls.alignment;
         tls.initialize(base);
-        const cell = Number(guest.tlsCell());
-        if (cell < base || cell >= base + tls.size || bytes[cell] !== 42) {
-            throw new Error(`${file}: invalid initialized TLS cell`);
+        const addresses = [guest.tlsCell(), guest.rootCell(), guest.regionCell()].map(Number);
+        if (new Set(addresses).size !== addresses.length ||
+            addresses.some(cell => cell < base || cell + 4 > base + tls.size || cell % 4 !== 0)) {
+            throw new Error(`${file}: invalid TLS cell addresses`);
         }
-        return { next: base + tls.size, cell };
+        const [cell, root, region] = addresses;
+        if (bytes[cell] !== 42 || words.getInt32(root, true) !== 0 ||
+            words.getInt32(region, true) !== 0 || guest.stmDescriptor() !== 0n) {
+            throw new Error(`${file}: TLS initial state is wrong`);
+        }
+        return { next: base + tls.size, base, cell, root, region };
     }
 
-    const a = initialize(first, first.__heap_base.value);
+    const a = initialize(first, first.__stack_low.value);
     bytes[a.cell] = 37;
+    words.setInt32(a.root, 123, true);
+    words.setInt32(a.region, 456, true);
+    first.setStmDescriptor(0x1234_5678_9abcn);
     const b = initialize(second, a.next);
-    if (a.cell === b.cell || bytes[a.cell] !== 37 || Number(first.tlsCell()) !== a.cell) {
+    if (a.cell === b.cell || bytes[a.cell] !== 37 || Number(first.tlsCell()) !== a.cell ||
+        words.getInt32(a.root, true) !== 123 || words.getInt32(a.region, true) !== 456 ||
+        first.stmDescriptor() !== 0x1234_5678_9abcn) {
         throw new Error(`${file}: TLS regions alias`);
+    }
+    initialize(first, a.base);
+
+    const high = second.__stack_pointer.value;
+    const frame = Number(second.writeFrame());
+    if (frame < high - 65_536 || frame + 128 > high || words.getInt32(frame, true) !== 42) {
+        throw new Error(`${file}: the leaf did not use its stack slot`);
+    }
+    second.__set_stack_limits(high, high - 32);
+    bytes.fill(0x5a, high - 256, high - 32);
+    let trapped = false;
+    try {
+        second.writeFrame();
+    } catch (error) {
+        if (!(error instanceof WebAssembly.RuntimeError)) throw error;
+        trapped = true;
+    }
+    if (!trapped || second.__stack_pointer.value !== high ||
+        bytes.subarray(high - 256, high - 32).some(byte => byte !== 0x5a)) {
+        throw new Error(`${file}: stack overflow did not trap before the frame write`);
     }
 }
 
@@ -91,7 +122,12 @@ export default async function check({ loadModule }) {
         const instance = new WebAssembly.Instance(module, { ...imports, env: { memory } });
         if (instance.exports.memory !== memory) throw new Error(`${file}: wrong memory export`);
         checkStack(instance.exports, file);
-        checkTls(instance.exports, file, false);
+        setStack(instance.exports);
+        const tls = checkTls(instance.exports, file, false);
+        if (tls) {
+            const floor = instance.exports.__stack_low.value;
+            tls.initialize(Math.ceil(floor / tls.alignment) * tls.alignment);
+        }
         if (file.startsWith("shared-eh-")) {
             const counter = new BigInt64Array(memory.buffer, memory.buffer.byteLength - 8, 1);
             const address = BigInt(counter.byteOffset);
@@ -104,7 +140,7 @@ export default async function check({ loadModule }) {
             throw new Error(`${file}: wrong result`);
         }
     }
-    for (const profile of ["fast", "release"]) {
+    for (const profile of ["fast", "release", "debug"]) {
         await checkTlsInstances(loadModule, `shared-tls-${profile}.wasm`);
     }
 }

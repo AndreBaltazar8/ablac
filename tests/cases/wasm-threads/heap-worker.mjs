@@ -16,11 +16,7 @@ function withRanges(ranges, body) {
 }
 
 self.addEventListener("message", ({ data: { module, memory, rangesBuffer, barrier, id, count } }) => {
-    const guest = instantiate(module, memory);
-    const stackBytes = 262_144;
-    const stackTop = guest.__stack_high.value - stackBytes * (id + 1);
-    if (stackTop - stackBytes < guest.__stack_low.value) throw new Error("worker stack exceeds reservation");
-    guest.__stack_pointer.value = stackTop;
+    const guest = instantiate(module, memory, id + 1, 262_144);
     const ranges = new Int32Array(rangesBuffer);
     const start = new Int32Array(barrier);
     Atomics.add(start, 0, 1);

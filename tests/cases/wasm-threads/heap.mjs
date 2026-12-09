@@ -47,7 +47,7 @@ function mustTrap(operation) {
 export default async function check(host) {
     const module = await host.loadModule(new URL("heap.wasm", import.meta.url));
     const memory = new WebAssembly.Memory({ initial: 80, maximum: 2048, shared: true });
-    const guest = instantiate(module, memory);
+    const guest = instantiate(module, memory, 0, 262_144);
     const baseline = guest.live();
     // Before publication, the ordinary single-mutator collection still works.
     guest.allocate(128n);

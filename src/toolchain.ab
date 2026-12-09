@@ -5640,7 +5640,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     val sdkIdentity = if (target.sdk == "") baseTargetIdentity
         else "$baseTargetIdentity:sdk=${target.sdk}"
     val targetIdentity = if (wasmThreads)
-        "$sdkIdentity:shared-memory-max=$wasmMaximum:stack-tls-exports-v1"
+        "$sdkIdentity:shared-memory-max=$wasmMaximum:stack-tls-guard-v1"
         else if (target.linkInputs == "") sdkIdentity
         else "$sdkIdentity:inputs=${target.linkInputs}"
     // Cache identity needs stable content identity, not a materialized copy of
@@ -7343,13 +7343,12 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             Path(ltoObjectPath).remove()
         }
     }
-    // Release wasm modules receive a target-aware whole-module pass after
-    // LLVM and LLD have exposed the final control-flow and call graph. Fast
-    // builds intentionally skip this work to preserve short edit cycles, and
-    // so does a release build with debug information: Binaryen's rewrite
-    // would not keep the DWARF line tables (or keeps them very slowly).
+    // Optimize release modules after LLVM and LLD have exposed the final
+    // call graph. Threaded modules also need the stack guard in fast and
+    // debug builds. Those builds run the guard without the optimizing passes.
+    val optimizeWasmRelease = releaseProfile && !bootstrapLlvmDebugInfo
     if (status == 0 && target.objectFormat == "wasm" &&
-        artifact == "module" && releaseProfile && !bootstrapLlvmDebugInfo) {
+        artifact == "module" && (optimizeWasmRelease || wasmThreads)) {
         if (wasmThreads) {
             val wasmOptProblem = bootstrapWasmOptThreadsProblem()
             if (wasmOptProblem != "") {
@@ -7378,14 +7377,18 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         if (wasmThreads) optimizeModule.argument("--enable-threads")
         // Only a module that leaves `orElse` attempts by an exception has any.
         if (bootstrapLlvmWasmUnwinding) optimizeModule.argument("--enable-exception-handling")
-        // Put the most called functions at the shortest indices, independently of LTO partition order.
-        optimizeModule.argument("--reorder-functions")
-        // (Binaryen drops the name section unless asked to keep it.)
-        if (bootstrapLlvmBacktrace || bootstrapLlvmWasmNames) optimizeModule.argument("-g")
-        optimizeModule.argument("-O3")
-        // LLVM has already inlined at link time. Repeating the optimizing inliner
-        // here dominates Binaryen time on large modules (#1189).
-        optimizeModule.argument("--skip-pass=inlining-optimizing")
+        // Keep names when requested, and preserve DWARF for guard-only debug builds.
+        if (optimizeWasmRelease) {
+            // Short function indices go to the most called functions.
+            optimizeModule.argument("--reorder-functions")
+            if (bootstrapLlvmBacktrace || bootstrapLlvmWasmNames) optimizeModule.argument("-g")
+            optimizeModule.argument("-O3")
+            // Repeating LLVM's link-time inlining dominates Binaryen time (#1189).
+            optimizeModule.argument("--skip-pass=inlining-optimizing")
+        } else if (bootstrapLlvmDebugInfo || bootstrapLlvmBacktrace || bootstrapLlvmWasmNames) {
+            optimizeModule.argument("-g")
+        }
+        if (wasmThreads) optimizeModule.argument("--stack-check")
         optimizeModule.argument(publishPath)
         optimizeModule.argument("-o")
         optimizeModule.argument(optimizedWasmPath)

@@ -1,7 +1,7 @@
 import { instantiate } from "./atomic-instance.mjs";
 
-self.addEventListener("message", ({ data: { module, memory, address, repetitions, wait } }) => {
-    const guest = instantiate(module, memory);
+self.addEventListener("message", ({ data: { module, memory, slot, address, repetitions, wait } }) => {
+    const guest = instantiate(module, memory, slot);
     guest.increment(address, repetitions);
     if (wait) {
         self.postMessage("waiting");
