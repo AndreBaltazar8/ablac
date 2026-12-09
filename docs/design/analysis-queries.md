@@ -13,7 +13,7 @@ The JSON-lines schema-1 envelope is unchanged. New methods:
 | Method | Result `value` |
 | --- | --- |
 | `query/definition` | The declaration's existing symbol record, or null |
-| `query/hover` | `{range, type, symbol}` at an identifier, or null |
+| `query/hover` | `{range, type, symbol}` at an identifier, or null; on the keyword of a `trusted("reason") { }` block `{range, type: null, symbol: null, trustedReason}` |
 | `query/references` | `{uri, range}` locations, including the declaration |
 | `query/supertypes` | Symbol records of a class's or interface's direct supertypes |
 | `query/subtypes` | Symbol records of the classes and interfaces directly below one |

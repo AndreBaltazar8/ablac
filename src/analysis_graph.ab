@@ -2951,6 +2951,47 @@ fun BootstrapAnalysisService.graphResolve(id: int, params: Json): string {
     })
 }
 
+fun bootstrapAnalysisWordByte(byte: int): bool =
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+
+/** The begin of the keyword `trusted` that `offset` is on, when it opens a block `trusted("reason") { … }` (a comment line is not looked
+ *  into), else -1. The reason is read at `reason` by bootstrapAnalysisTrustedReason. */
+fun bootstrapAnalysisTrustedKeywordAt(text: string, offset: int): int {
+    if (offset < 0 || offset > text.size) return -1
+    var begin = offset
+    while (begin > 0 && bootstrapAnalysisWordByte(text[begin - 1])) begin = begin - 1
+    var end = begin
+    while (end < text.size && bootstrapAnalysisWordByte(text[end])) end = end + 1
+    if (end - begin != 7 || offset >= end || text.slice(begin, end) != "trusted") return -1
+    var lineStart = begin
+    while (lineStart > 0 && text[lineStart - 1] != 10) lineStart = lineStart - 1
+    var at = lineStart
+    while (at + 1 < begin) {
+        if (text[at] == 47 && text[at + 1] == 47) return -1
+        at = at + 1
+    }
+    var open = end
+    while (open < text.size && (text[open] == 32 || text[open] == 9)) open = open + 1
+    if (open >= text.size || text[open] != 40) return -1
+    begin
+}
+
+/** The reason of the block whose keyword `trusted` begins at `begin`: the string literal after `(`, "" when it is not a plain one. */
+fun bootstrapAnalysisTrustedReason(text: string, begin: int): string {
+    var at = begin + 7
+    while (at < text.size && text[at] != 40) at = at + 1
+    at = at + 1
+    while (at < text.size && (text[at] == 32 || text[at] == 9 || text[at] == 10)) at = at + 1
+    if (at >= text.size || text[at] != 34) return ""
+    at = at + 1
+    val start = at
+    while (at < text.size && text[at] != 34) {
+        if (text[at] == 92 || text[at] == 10) return ""
+        at = at + 1
+    }
+    if (at >= text.size) "" else text.slice(start, at)
+}
+
 fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): string {
     val uri = params.getString("uri")
     if (!bootstrapAnalysisGraphUriValid(uri) || !params.get("offset").intAvailable() ||
@@ -3008,7 +3049,16 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
     } else if (method == "query/definition") {
         if (symbol != null) value = index.withDocumentation(symbol)
     } else if (method == "query/hover") {
-        if (found >= 0) value = $json {
+        // The keyword of `trusted("reason") { … }` is no name: hover gives the reason that the block's author wrote.
+        val trustedAt = if (found < 0) bootstrapAnalysisTrustedKeywordAt(document.getString("text"), offset) else -1
+        if (trustedAt >= 0) value = $json {
+            "range": {"start": trustedAt, "end": trustedAt + 7},
+            "type": jsonNull(),
+            "symbol": jsonNull(),
+            "trustedReason": bootstrapAnalysisTrustedReason(document.getString("text"), trustedAt),
+            "fromLastBuild": false
+        }
+        else if (found >= 0) value = $json {
             "range": {"start": occurrences.begins[found], "end": occurrences.ends[found]},
             "type": bootstrapAnalysisShownOccurrenceType(occurrences.types[found]),
             "symbol": if (symbol != null) index.withDocumentation(symbol) else jsonNull(),

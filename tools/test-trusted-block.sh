@@ -10,6 +10,8 @@
 #   - narrowed-before.ab and narrowed-after.ab (a trusted function of abla-postgres's shape, and the same with blocks around its two
 #     trusted lines) print the same; the seeded mistake of seeded-before.ab (a stray reset of the descriptor) builds, and the same
 #     line in seeded-after.ab, beside the blocks, is refused;
+#   - `ablac doc` lists the blocks of a function with the line and reason of each, and the editor's hover on the keyword
+#     gives the reason (tests/analysis-graph/session.mjs, trusted_hover);
 #   - with --warn-unused-trusted a block that uses nothing needing trust is named (W_TRUSTED_UNUSED), a block that does is
 #     not, and a trusted function whose only trusted use is in a block of its own is named too, and one whose block holds a
 #     lambda that uses the function's trust is not (the lambda is credited to the function, never to the block).
@@ -71,4 +73,28 @@ count=$(grep -c 'warning\[W_TRUSTED_UNUSED\]' "$out/unused.log" || true)
 grep -q 'this `trusted("…") { }` block uses nothing that needs trust' "$out/unused.log" || fail "unused: the plain block is not named"
 grep -q '`wrapper` is `trusted` but uses nothing that needs trust' "$out/unused.log" || fail "unused: wrapper is not named"
 [[ $("$out/unused") == "42 true true true" ]] || fail "unused printed: $("$out/unused")"
+# `ablac doc` lists a function's blocks with their reasons and the line of each (a copy of the standard library's shape: abla/<module>/entry.ab).
+mkdir -p "$out/doc-root/abla/probe"
+cat > "$out/doc-root/abla/probe/entry.ab" <<'EOT'
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+/** The first byte's address is known. */
+fun addressKnown(buffer: NativeByteBuffer): bool {
+    val known = trusted("the buffer is open: this is the address it was made with") { nativePointerAddress(buffer.address) != 0 }
+    known
+}
+
+/** No block here. */
+fun plainValue(): int = 42
+EOT
+"$compiler" doc --stdlib "$out/doc-root" --output "$out/doc-out" > "$out/doc.log" 2>&1 || fail "doc failed: $(head -4 "$out/doc.log")"
+page=$out/doc-out/probe.md
+[[ -f $page ]] || page=$(find "$out/doc-out" -name 'probe*.md' -print -quit)
+grep -q -- '- line 6: the buffer is open: this is the address it was made with' "$page" || fail "doc: the block and its reason are not listed: $(grep -n -i 'trusted' "$page" | head -3)"
+[[ $(grep -c 'Trusted blocks' "$page") == 1 ]] || fail "doc: a function without a block has a listing"
+
+# Hover on the keyword gives the reason (the analysis service's query/hover).
+ANALYSIS_TEST_FILTER=trusted_hover ABLA_SYSROOT="$root" ABLA_COMPILE_EVAL=jit node tests/analysis-graph/session.mjs "$compiler" > "$out/hover.log" 2>&1 || fail "hover: $(tail -4 "$out/hover.log")"
+
 echo "trusted block: accepted, 6 refusals and a parse error, and the unused-trust warnings checked"
