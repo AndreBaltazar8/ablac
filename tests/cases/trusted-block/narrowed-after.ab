@@ -1,0 +1,45 @@
+// The same function with the two lines in `trusted("…") { }` blocks: the rest is checked as ordinary code.
+import "abla/io"
+import "abla/sys/linux/net"
+
+// A stand-in for the TLS handshake of abla-postgres: steps until it is done.
+class Handshake(var steps: int, var reason: string = "") {
+    fun start(descriptor: int): int = if (descriptor < 0) 0 else descriptor + 1
+    fun step(handle: int): int {
+        this.steps = this.steps + 1
+        if (this.steps < 3) 2 else 1
+    }
+}
+
+fun upgrade(var connection: TcpConnection, var shake: Handshake, attempts: int): int {
+    val handle = shake.start(connection.descriptor)
+    if (handle == 0) {
+        connection.close()
+        return 0
+    }
+    var connected = false
+    var tries = 0
+    while (!connected && tries < attempts) {
+        tries = tries + 1
+        if (shake.step(handle) == 1) connected = true
+    }
+    if (!connected) {
+        shake.reason = "the handshake did not finish"
+        trusted("the handshake gave the connection up: detached, so nothing closes it twice") {
+            connection.descriptor = -1
+        }
+        return 0
+    }
+    trusted("the handshake owns the descriptor now: detached, so nothing closes it twice") {
+        connection.descriptor = -1
+    }
+    handle
+}
+
+fun main {
+    val shake = Handshake(0)
+    var connection = trusted("a number no open descriptor has") { TcpConnection(77) }
+    val handle = upgrade(connection, shake, 5)
+    val detached = connection.descriptor
+    println("$handle ${shake.steps} $detached")
+}

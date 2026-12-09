@@ -7,6 +7,9 @@
 #     is a trusted field written beside it;
 #   - a lambda made inside a block is not trusted (`native.trust`, one error);
 #   - a block without its reason, with an empty or a templated one, and a reason without a block are parse errors;
+#   - narrowed-before.ab and narrowed-after.ab (a trusted function of abla-postgres's shape, and the same with blocks around its two
+#     trusted lines) print the same; the seeded mistake of seeded-before.ab (a stray reset of the descriptor) builds, and the same
+#     line in seeded-after.ab, beside the blocks, is refused;
 #   - with --warn-unused-trusted a block that uses nothing needing trust is named (W_TRUSTED_UNUSED), a block that does is
 #     not, and a trusted function whose only trusted use is in a block of its own is named too, and one whose block holds a
 #     lambda that uses the function's trust is not (the lambda is credited to the function, never to the block).
@@ -48,6 +51,16 @@ refused template-reason 'E_PARSE_TRUSTED_REASON the reason of a `trusted` block 
 # (A reason and no block: the missing block, and the statement that follows it, are both reported.)
 build no-body
 [[ $status != 0 ]] && grep -q 'E_PARSE_TRUSTED_BODY' "$out/no-body.log" || fail "no-body: $(head -4 "$out/no-body.log")"
+
+# A real function narrowed (the shape of abla-postgres's PgPureTls.upgrade: trusted for two lines that reset a descriptor
+# number): whole and narrowed print the same, and a mistake seeded into the part nobody audited as trusted (a stray reset of the
+# descriptor number) is accepted by the trusted function and refused beside the blocks.
+for name in narrowed-before narrowed-after seeded-before; do
+    build "$name"
+    [[ $status == 0 ]] || fail "$name did not build: $(head -4 "$out/$name.log")"
+    [[ $("$out/$name") == "78 3 -1" ]] || fail "$name printed: $("$out/$name")"
+done
+refused seeded-after 'E_SEMANTIC native.trust:TcpConnection.descriptor'
 
 build unused --warn-unused-trusted
 [[ $status == 0 ]] || fail "unused did not build: $(head -4 "$out/unused.log")"
