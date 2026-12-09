@@ -3352,8 +3352,9 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
     else if (which == 135) __ablaRuntimeHostGcPhaseTotal
     else if (which == 136) __ablaRuntimeHostGcPhaseObjects
     else if (which == 137) __ablaRuntimeHostGcPhaseFreed
-    else if (which == 138) __ablaRuntimeHostCollectionKept
+    else if (which == 138) __ablaRuntimeHostGcPhaseKept
     else if (which == 139) __ablaRuntimeHostGcPhaseLongest
+    else if (which == 140) __ablaRuntimeHostLazySweeps
     else 0
 }
 
@@ -3503,6 +3504,7 @@ var __ablaRuntimeHostGcPhaseSweep: int = 0
 var __ablaRuntimeHostGcPhaseTotal: int = 0
 var __ablaRuntimeHostGcPhaseObjects: int = 0
 var __ablaRuntimeHostGcPhaseFreed: int = 0
+var __ablaRuntimeHostGcPhaseKept: int = 0
 var __ablaRuntimeHostGcPhaseLongest: int = 0
 
 /// Records a finished collection's phases (__ablaRuntimeHostGcPhaseSetup and the rest).
@@ -3516,6 +3518,8 @@ trusted fun __ablaRuntimeHostGcPhasesRecord(setup: int, index: int, roots: int, 
     __ablaRuntimeHostGcPhaseTotal = total
     __ablaRuntimeHostGcPhaseObjects = objects
     __ablaRuntimeHostGcPhaseFreed = freed
+    // Kept: what the mark reached when the sweep is left to the safe points (the live bytes still count its garbage).
+    __ablaRuntimeHostGcPhaseKept = if (__ablaRuntimeHostLazyEnd != 0) __ablaRuntimeHostMarkedBytes else __ablaRuntimeHostLiveBytes
     if (total > __ablaRuntimeHostGcPhaseLongest) __ablaRuntimeHostGcPhaseLongest = total
 }
 
@@ -5950,6 +5954,8 @@ trusted fun __ablaRuntimeHostBackgroundSweep(): void {
 // budget from the bytes the mark reached); each step lowers it by the bytes it frees, and the end sets it from the swept
 // footprint, so the allocation the program may do before the next collection is what an eager sweep would leave it.
 
+/// Lazy sweeps begun (memoryHeapStat 140).
+var __ablaRuntimeHostLazySweeps: int = 0
 /// The end of the lazy sweep's range (the registry's slots when the collection ended), or 0 when none is under way.
 var __ablaRuntimeHostLazyEnd: int = 0
 /// The next slot the lazy sweep reads.
@@ -6002,6 +6008,7 @@ trusted fun __ablaRuntimeHostLazyBegin(): void {
     __ablaRuntimeHostLazyCursor = 0
     __ablaRuntimeHostLazyKept = 0
     __ablaRuntimeHostLazyEnd = __ablaRuntimeHostRegistrySlots
+    __ablaRuntimeHostLazySweeps = __ablaRuntimeHostLazySweeps + 1
     __ablaRuntimeHostStwTrace("gc: lazy sweep, slots ", 22, __ablaRuntimeHostLazyEnd, "\n", 1)
 }
 
@@ -6025,7 +6032,7 @@ trusted fun __ablaRuntimeHostLazyStep(count: int): void {
     val stop = if (end - slot > count) slot + count else end
     var freed = 0
     while (slot < stop) {
-        if (kept == slot && __ablaRuntimeHostMarkedRun(bits, slot, end)) {
+        if (kept == slot && slot + 64 <= stop && __ablaRuntimeHostMarkedRun(bits, slot, end)) {
             slot = slot + 64
             kept = slot
         } else {

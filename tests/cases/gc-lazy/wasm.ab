@@ -1,0 +1,64 @@
+import "abla/memory"
+
+// The WebAssembly lazy sweep (wasm.ab): with pressure collections on, each one the allocation starts leaves its sweep to the
+// safe points after it. A kept tree and table, garbage trees, string views into garbage strings (the start bitmap), and a
+// checkpoint and reset between collections; tools/test-gc-lazy.sh runs it beside an instance that never collects, and their
+// results must agree, the collecting one's memory bounded and its lazy sweeps counted (memoryHeapStat 140).
+class Node(val left: Node?, val right: Node?, val value: int)
+// A ring: each link reaches the next and the last the first, so the mark meets every one of them again (it must mark each once).
+class Link(val value: int, var next: Link?)
+
+val table: array<string> = []
+var kept: Node? = null
+val ring: array<Link> = []
+
+fun tree(depth: int, value: int): Node =
+    if (depth == 0) Node(null, null, value) else Node(tree(depth - 1, value * 2), tree(depth - 1, value * 2 + 1), value)
+
+fun sum(node: Node): int {
+    val left = node.left
+    val right = node.right
+    var total = node.value
+    if (left != null) total = total + sum(left)
+    if (right != null) total = total + sum(right)
+    total
+}
+
+fun view(round: int): string {
+    val text = "[view-$round-" + "v".repeat(round % 40) + "]"
+    text.slice(1, text.size - 1)
+}
+
+@export("setup")
+trusted fun setup(collecting: i32): int {
+    if (collecting != 0) memorySetCollectionGrowth(1048576) else memorySetManualCollection()
+    kept = tree(12, 1)
+    for (index in 0 until 4000) table.append("kept-$index")
+    for (index in 0 until 2000) ring.append(Link(index, null))
+    for (index in 0 until 2000) ring[index].next = ring[(index + 1) % 2000]
+    0
+}
+
+@export("churn")
+trusted fun churn(round: i32): int {
+    val r = int(round)
+    var total = 0
+    for (index in 0 until 40) total = total + sum(tree(7, r + index)) % 1000
+    val held = view(r)
+    val checkpoint = memoryCheckpoint()
+    val scratch: array<string> = []
+    for (index in 0 until 300) scratch.append("scratch-$r-$index")
+    total = total + scratch.size
+    memoryReset(checkpoint)
+    val k = kept
+    if (k != null) total = total + sum(k) % 997
+    val link = ring[r % ring.size].next
+    if (link != null) total = total + link.value % 3
+    total + held.size + table[r % table.size].size
+}
+
+@export("lazySweeps")
+fun lazySweeps(): int = memoryHeapStat(140)
+
+@export("collections")
+fun collections(): int = memoryHeapStat(5)

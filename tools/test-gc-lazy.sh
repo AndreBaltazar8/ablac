@@ -3,7 +3,8 @@
 # started ends after its mark, and safe points sweep afterwards. tests/cases/gc-lazy/churn.ab runs survivors, garbage, a
 # checkpoint and reset, live-byte reads and two threads through it. The trace shows lazy sweeps, most of them done before the
 # next collection; the output is the same with the eager sweep (ABLA_GC_BACKGROUND=0), with four mark threads, and with
-# every freed block poisoned (a survivor the sweep freed would read the poison).
+# every freed block poisoned (a survivor the sweep freed would read the poison). The WebAssembly collector's lazy sweep
+# agrees with an instance that never collects.
 set -euo pipefail
 compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
@@ -33,4 +34,11 @@ for setting in ABLA_GC_WORKERS=4 ABLA_GC_POISON=1; do
     result=$(env "$setting" tools/run-limited.sh "$out/churn") || fail "$setting: the run failed"
     [[ $result == "$expected" ]] || fail "$setting: $result, eagerly: $expected"
 done
-echo "gc lazy: $lazy lazy sweeps ($unfinished left to the next collection), the eager, threaded and poisoned runs agree"
+# The WebAssembly collector's lazy sweep (tests/cases/gc-lazy/wasm.ab): pressure collections that leave their sweep to the safe
+# points, beside an instance that never collects.
+"$compiler" build tests/cases/gc-lazy/build-wasm.ab -o "$out/build-wasm" --no-cache > "$out/build-wasm.log" 2>&1 ||
+    { cat "$out/build-wasm.log" >&2; fail "the module's driver did not build"; }
+"$out/build-wasm" || fail "wasm.ab did not build"
+# (A mark that met an object again and traced it again would go round the ring for ever: the timeout fails it.)
+wasm=$(timeout 120 node tests/cases/gc-lazy/run-wasm.mjs "$out/lazy.wasm" 400) || fail "WebAssembly: $wasm"
+echo "gc lazy: $lazy lazy sweeps ($unfinished left to the next collection), the eager, threaded and poisoned runs agree; ${wasm#gc lazy wasm: }"
