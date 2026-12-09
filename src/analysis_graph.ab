@@ -563,13 +563,51 @@ fun bootstrapAnalysisReleaseHeld(): void {
     return
 }
 
-/** Whether a function in `symbols` is written without a result type: its detail carries what the checker inferred, which a replay
- *  of an edit (it does not type again) cannot bring up to date. */
-fun bootstrapAnalysisGraphHasInferredResult(symbols: Json): bool {
+/** Whether a function in `symbols` is written without a result type (its detail carries what the checker inferred, which a replay
+ *  of an edit, not typing again, cannot bring up to date) and overlaps `begin` until `end`; an `end` below `begin` is any of them. */
+fun bootstrapAnalysisGraphHasInferredResult(symbols: Json, begin: int = 0, end: int = -1): bool {
     for (symbol in symbols.values) {
-        if (symbol.getString("kind") == "function" && symbol.getString("detail").endsWith(" inferred")) return true
+        if (symbol.getString("kind") != "function" || !symbol.getString("detail").endsWith(" inferred")) continue
+        if (end < begin) return true
+        val range = symbol.get("range")
+        if (range.get("start").asInt() <= end && range.get("end").asInt() >= begin) return true
     }
     return false
+}
+
+/** `symbols` of a document edited without typing again, with the inferred details its previous answer (`old`) had: an edit that is
+ *  not in a function written without a result type leaves what is inferred for them as it was. */
+fun bootstrapAnalysisGraphKeepInferred(symbols: Json, old: Json): Json {
+    val kept: Map<string, string> = Map()
+    for (symbol in old.values) {
+        val detail = symbol.getString("detail")
+        if (symbol.getString("kind") == "function" && detail.startsWith("fun ") && !detail.endsWith(" inferred")) kept.set(symbol.getString("id"), detail)
+    }
+    val values: array<Json> = []
+    for (symbol in symbols.values) {
+        val earlier = if (symbol.getString("kind") == "function" && symbol.getString("detail").endsWith(" inferred")) kept.get(symbol.getString("id")) else null
+        if (earlier == null) {
+            values.append(symbol)
+            continue
+        }
+        val keys: array<string> = []
+        val fields: array<Json> = []
+        for (position in 0 until symbol.keys.size) {
+            keys.append(symbol.keys[position])
+            fields.append(if (symbol.keys[position] == "detail") jsonString(earlier) else symbol.values[position])
+        }
+        values.append(jsonObject(keys, fields))
+    }
+    jsonArray(values)
+}
+
+/** Where `after` differs from `before`, in the text of `after`: [begin, end]. */
+fun bootstrapAnalysisGraphEditSpan(before: string, after: string): array<int> {
+    var begin = 0
+    while (begin < before.size && begin < after.size && before[begin] == after[begin]) begin = begin + 1
+    var tail = 0
+    while (tail < before.size - begin && tail < after.size - begin && before[before.size - 1 - tail] == after[after.size - 1 - tail]) tail = tail + 1
+    [begin, after.size - tail]
 }
 
 /** `symbols` (null when none changes) with the detail of each function written without a result type (`fun inferred`) giving the type the checker inferred,
@@ -1830,9 +1868,11 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     val doc = documents[changed]
     val changedPath = doc.document.path
     val original = previous.snapshot.get("documents").values[changed]
-    if (bootstrapAnalysisGraphHasInferredResult(doc.symbols)) return bootstrapAnalysisRejectReplay("inferred result")
     if (doc.hostSource != "") return bootstrapAnalysisRejectReplay("rewritten host source")
     val oldText = original.getString("text")
+    // An edit inside a function written without a result type can change what is inferred for it (the editing is not typed again).
+    val editSpan = bootstrapAnalysisGraphEditSpan(oldText, doc.document.text)
+    if (bootstrapAnalysisGraphHasInferredResult(doc.symbols, editSpan[0], editSpan[1])) return bootstrapAnalysisRejectReplay("inferred result")
     val plain = bootstrapAnalysisBodyChange(oldText, doc.document.text)
     val inert = plain != null && bootstrapAnalysisPlainBodyChange(doc.parsed, plain)
     val scalar = if (!inert && checkScalar) bootstrapAnalysisScalarChange(oldText, doc.document.text,
@@ -1881,9 +1921,11 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
         bootstrapAnalysisCheckInterface(previous, documents, project.written,
             bootstrapAnalysisGraphNames(documents, nameDocuments), builtins, changed, splice) else null
     if (interfaceEdit != null && dependentSets == null) return bootstrapAnalysisRejectReplay("interface dependencies")
-    if (interfaceEdit != null) {
+    if (interfaceEdit != null && dependentSets != null) {
+        // A result type that changed reaches what is inferred from it: in the edited document and in the ones rechecked as dependents.
         for (item in documents) {
-            if (bootstrapAnalysisGraphHasInferredResult(item.symbols)) return bootstrapAnalysisRejectReplay("inferred result")
+            if ((item.document.path == changedPath || dependentSets.get(bootstrapAnalysisGraphPath(item.document.uri)) != null) &&
+                bootstrapAnalysisGraphHasInferredResult(item.symbols)) return bootstrapAnalysisRejectReplay("inferred result")
         }
     }
     val updated = if (dependentSets != null) dependentSets.get(path)
@@ -1936,8 +1978,12 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
         }
         // A body edit leaves the imports as they were.
         val imports = old.get("imports")
+        // (What is inferred for the functions written without a result type is what the answer before had: see the checks above.)
+        val symbolsHere = if (index == changed) bootstrapAnalysisGraphKeepInferred(bootstrapAnalysisStableSymbols(document.symbols, document.stable), original.get("symbols"))
+            else old.get("symbols")
+        val inferredHash = if (bootstrapAnalysisGraphHasInferredResult(document.symbols)) "|${bootstrapAnalysisGraphHash(jsonStringify(symbolsHere))}" else ""
         val fingerprint = if (index == changed || rechecked != null)
-            "${document.document.version}|${document.key}|${bootstrapAnalysisGraphSetHash(set)}|${bootstrapAnalysisGraphHash(diagnosticText)}|${bootstrapAnalysisGraphHash(jsonStringify(imports))}"
+            "${document.document.version}|${document.key}|${bootstrapAnalysisGraphSetHash(set)}|${bootstrapAnalysisGraphHash(diagnosticText)}|${bootstrapAnalysisGraphHash(jsonStringify(imports))}$inferredHash"
             else this.graphFingerprint("${previous.revision}", uri)
         if (fingerprint == "") return bootstrapAnalysisRejectReplay("fingerprint missing")
         fingerprints.set(uri, fingerprint)
@@ -1945,7 +1991,7 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
         sets.set(key, set)
         values.append(if (index != changed) old else bootstrapAnalysisGraphDocumentJson(
             uri, document.document.version, document.document.text,
-            bootstrapAnalysisStableSymbols(document.symbols, document.stable), jsonNull(), diagnostics, imports
+            symbolsHere, jsonNull(), diagnostics, imports
         ))
     }
     val generated: Map<string, Json> = Map()
@@ -2301,7 +2347,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             // (What the checker inferred can change with another file, so a document's symbols are part of what its fingerprint says.)
             val inferredSymbols = bootstrapAnalysisGraphInferredDetails(document.exported, document.document.path)
             val typedSymbols = if (inferredSymbols != null) inferredSymbols else document.exported
-            val inferredHash = if (this.graphStableIds && inferredSymbols != null) "|${bootstrapAnalysisGraphHash(jsonStringify(inferredSymbols))}" else ""
+            val inferredHash = if (this.graphStableIds && bootstrapAnalysisGraphHasInferredResult(document.exported)) "|${bootstrapAnalysisGraphHash(jsonStringify(typedSymbols))}" else ""
             if (this.graphStableIds) {
                 fingerprints.set(document.document.uri,
                     "${document.document.version}|${document.key}|${bootstrapAnalysisGraphSetHash(set)}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}|${bootstrapAnalysisGraphHash(jsonStringify(imports))}$inferredHash")
