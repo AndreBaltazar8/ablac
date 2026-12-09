@@ -1,0 +1,105 @@
+import "abla/memory"
+import "abla/runtime/platform/wasm.ab"
+import "abla/runtime/platform/wasm/atomic.ab"
+import "abla/runtime/platform/wasm/threads.ab"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/unsafe/memory/raw"
+
+private @wasmImport(["abla_host", "gc_monotonic_ns"])
+trusted noescape extern:"c" fun retryMonotonicNs(): i64
+
+private trusted fun retryState(): int = nativeStaticAllocate(16)
+
+// Construct the runtime TVar layout directly so this test can exercise the
+// wait and commit leaves while the public threaded STM diagnostic is enabled.
+private trusted fun retryFixtureVariable(value: int): int {
+    val variable = __ablaRuntimeAllocateLayout(40, 7)
+    ablaRuntimeStoreI64(variable, 0)
+    ablaRuntimeStoreI64(variable + 8, -2)
+    __ablaRuntimeCopyValue(value, variable + 16)
+    variable
+}
+
+private trusted fun retryFixtureBox(variable: int): any =
+    ablaRuntimeMakeValue(14, 0, variable, 0)
+
+private trusted fun keepOnlyInReadLog(descriptor: int): void {
+    val variable = retryFixtureVariable(35)
+    __ablaRuntimeStmLogRead(descriptor, retryFixtureBox(variable), 0)
+}
+
+private trusted fun waitForVersion(): int {
+    val variable = ablaRuntimeAtomicLoadI64(retryState() + 8)
+    val descriptor = __ablaRuntimeStmDescriptor()
+    __ablaRuntimeStmBegin(descriptor)
+    __ablaRuntimeStmLogRead(descriptor, retryFixtureBox(variable), 0)
+    keepOnlyInReadLog(descriptor)
+    ablaRuntimeAtomicStoreI32(retryState(), i32(__ablaRuntimeWasmThreadRegistryIndex() + 1))
+    __ablaRuntimeStmAwaitChange(descriptor)
+    // A runtime integer slot stores its payload at +8.
+    val changed = ablaRuntimeLoadI64(variable + 24)
+    val readLog = ablaRuntimeLoadI64(descriptor + 64)
+    val rootedVariable = ablaRuntimeLoadI64(readLog + 32 + 8)
+    val retained = ablaRuntimeLoadI64(rootedVariable + 24)
+    __ablaRuntimeStmEnd(descriptor)
+    changed + retained
+}
+
+private trusted fun commitValue(variable: int, value: int): bool {
+    val descriptor = __ablaRuntimeStmDescriptor()
+    __ablaRuntimeStmBegin(descriptor)
+    __ablaRuntimeStmWriteLogged(descriptor, retryFixtureBox(variable), variable, value)
+    val committed = __ablaRuntimeStmCommit(descriptor)
+    __ablaRuntimeStmEnd(descriptor)
+    committed
+}
+
+// A successful notify proves there is a waiter on the condition address.
+// This does not advance its sequence, so the first wake is spurious.
+private trusted fun observeConditionWait(condition: int): bool {
+    val deadline = int(retryMonotonicNs()) + 3000000000
+    while (int(retryMonotonicNs()) < deadline) {
+        if (ablaRuntimeWasmAtomicNotify(condition, i32(1)) == i32(1)) return true
+    }
+    false
+}
+
+private fun discardAllocation(seed: int): int {
+    val values: array<int> = []
+    for (index in 0 until 8192) values.append(seed + index)
+    values[8191]
+}
+
+trusted fun main: int {
+    memorySetManualCollection()
+    val variable = retryFixtureVariable(0)
+    val unrelated = retryFixtureVariable(0)
+    val state = retryState()
+    val condition = __ablaRuntimeStmState() + 192 + 2 * __ablaRuntimePlatformMutexBytes()
+    ablaRuntimeAtomicStoreI64(state + 8, variable)
+    val waiter = thread { waitForVersion() }
+
+    val deadline = int(retryMonotonicNs()) + 3000000000
+    var parked = false
+    while (!parked && int(retryMonotonicNs()) < deadline) {
+        val slot = int(ablaRuntimeAtomicLoadI32(state)) - 1
+        if (slot > 0) parked = __ablaRuntimeWasmThreadRegistryBlocked(slot)
+    }
+    if (!parked || !observeConditionWait(condition) || !observeConditionWait(condition)) return 1
+
+    val beforeSignal = ablaRuntimeAtomicLoadI32(condition)
+    if (!commitValue(unrelated, 1) || ablaRuntimeAtomicLoadI32(condition) == beforeSignal ||
+        !observeConditionWait(condition)) return 2
+
+    if (discardAllocation(4) != 8195) return 3
+    val beforeCollection = memoryHeapStat(5)
+    val reclaimed = memoryCollect()
+    if (reclaimed <= 0 || memoryHeapStat(5) <= beforeCollection ||
+        !__ablaRuntimeWasmThreadRegistryBlocked(int(ablaRuntimeAtomicLoadI32(state)) - 1)) return 4
+
+    if (!commitValue(variable, 7)) return 5
+    val result = await waiter
+    if (!__ablaRuntimePlatformOnlyTransactor()) return 6
+    result
+}
