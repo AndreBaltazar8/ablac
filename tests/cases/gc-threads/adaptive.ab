@@ -1,0 +1,43 @@
+// Default (adaptive) pacing under real pressure, with threads (tools/test-gc-adaptive-pressure.sh): three threads and main churn
+// short-lived arrays, far past the collector's floor, while each keeps a small result. Collections run (a safe point under the
+// target calls nothing, one past it collects), the other threads stop for each one, no stop is abandoned, and every result is
+// right. About 120 collections keep the heap near 8 MB; a safe point that missed the target would collect once (the first
+// threshold is in payload bytes) and let the heap grow to about 1 GB. The program exits 42.
+import "abla/io"
+import "abla/memory"
+
+fun churn(seed: int, rounds: int): int {
+    var kept = 0
+    var round = 0
+    while (round < rounds) {
+        val block: array<int> = filledArray(1024, seed + round)
+        kept += block[1023] % 7
+        round += 1
+    }
+    kept
+}
+
+fun expected(seed: int, rounds: int): int {
+    var kept = 0
+    for (round in 0 until rounds) kept += (seed + round) % 7
+    kept
+}
+
+fun main: int {
+    val collectionsBefore = memoryHeapStat(14)
+    val stoppedBefore = memoryHeapStat(7)
+    val abandonedBefore = memoryHeapStat(8)
+    val first = thread { churn(1, 30000) }
+    val second = thread { churn(2, 30000) }
+    val third = thread { churn(3, 30000) }
+    val own = churn(4, 30000)
+    val results = [await first, await second, await third, own]
+    var right = true
+    for (index in 0 until 4) if (results[index] != expected(index + 1, 30000)) right = false
+    val collections = memoryHeapStat(14) - collectionsBefore
+    val stopped = memoryHeapStat(7) - stoppedBefore
+    val abandoned = memoryHeapStat(8) - abandonedBefore
+    val bounded = memoryHeapStat(4) < 268435456
+    println("right=$right collected=${collections >= 10} stopped=${stopped >= 10} bounded=$bounded abandoned=$abandoned")
+    if (right && collections >= 10 && stopped >= 10 && bounded && abandoned == 0) 42 else 1
+}

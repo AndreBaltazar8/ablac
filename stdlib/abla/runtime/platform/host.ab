@@ -1780,7 +1780,7 @@ trusted fun __ablaRuntimeHostStwStop(): int {
     ablaRuntimeStoreI64(stw + 48, me)
     ablaRuntimeStoreI64(stw + 56, __ablaRuntimeHostCollectionThreshold)
     // Every other thread's next safe point calls the collector.
-    __ablaRuntimeHostCollectionThreshold = 0
+    __ablaRuntimeHostSetThreshold(0)
     // The wait is the collector's own wall time, so on a loaded machine a thread that is not scheduled looks like one that
     // never parks. Each time this thread itself was off the CPU between two polls (a 20 us sleep that took 2 ms or more) the
     // deadline moves by that time, since the thread that has to park was probably off it too; the total is capped at ten
@@ -1869,7 +1869,7 @@ trusted fun __ablaRuntimeHostStwStop(): int {
                 }
                 ablaRuntimeStoreI64(stw + 48, 0)
                 ablaRuntimeStoreI64(stw + 128, __ablaRuntimeHostStwMilliseconds() + 10 * __ablaRuntimeHostStwWaitMilliseconds())
-                __ablaRuntimeHostCollectionThreshold = ablaRuntimeLoadI64(stw + 56)
+                __ablaRuntimeHostSetThreshold(ablaRuntimeLoadI64(stw + 56))
                 ablaRuntimeAtomicStoreI64(stw, token + 1)
                 __ablaRuntimeFutexWake(stw, 2147483647)
                 return 0
@@ -1887,7 +1887,7 @@ trusted fun __ablaRuntimeHostStwRelease(restore: bool): void {
     val me = __ablaRuntimeHostStwRecord()
     if (me == 0 || ablaRuntimeLoadI64(stw + 48) != me) return
     ablaRuntimeStoreI64(stw + 48, 0)
-    if (restore) __ablaRuntimeHostCollectionThreshold = ablaRuntimeLoadI64(stw + 56)
+    if (restore) __ablaRuntimeHostSetThreshold(ablaRuntimeLoadI64(stw + 56))
     __ablaRuntimeHostStwUnclaim(ablaRuntimeAtomicLoadI64(stw))
     __ablaRuntimeFutexUnlock(stw + 8)
     ablaRuntimeAtomicStoreI64(stw, ablaRuntimeAtomicLoadI64(stw) + 1)
@@ -2101,7 +2101,12 @@ trusted fun __ablaRuntimePlatformRawAllocate(size: int): int {
     // Charged whatever the pacing: reading __ablaRuntimeHostCollectionGrowth here (set by a
     // startup call) would give every export that allocates raw memory the lazy initialization
     // guard (tools/test-ct.sh's hardware CTR fixture), and a calloc dwarfs one atomic add.
-    if (size > 0) ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostNativePressure(), size)
+    if (size > 0) {
+        // A charge raises the pressure check's footprint: it closes any window first.
+        __ablaRuntimeHostPollChangeBegin()
+        ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostNativePressure(), size)
+        __ablaRuntimeHostPollChangeEnd()
+    }
     address
 }
 
@@ -2250,6 +2255,170 @@ var __ablaRuntimeHostCollectionGrowth: int = __ablaRuntimeHostGcGrowthConfigured
 @inline
 trusted fun __ablaRuntimeHostNativePressure(): int = nativeStaticAllocate(8)
 
+// Tracked payload bytes ever counted live, in two counts that only grow. Each allocation adds its size to
+// __ablaRuntimeHostAllocatedBytes before it adds a registry slot or live bytes (__ablaRuntimeHostCountAllocationStart), and to
+// __ablaRuntimeHostAllocatedCounted after (__ablaRuntimeHostCountAllocated), each behind a release fence. A thread that sees
+// an allocation's slot or live bytes sees it in the first count; one that sees it in the second sees its slot and live
+// bytes. The safe point compares the first; the poll measures its window from the second (__ablaRuntimeHostPoll).
+var __ablaRuntimeHostAllocatedBytes: int = 0
+var __ablaRuntimeHostAllocatedCounted: int = 0
+
+/// The safe point's poll words: 0 the window, the value __ablaRuntimeHostAllocatedBytes stays under while a safe point may
+/// skip the pressure check (__ablaRuntimeMemoryPressure; below zero: closed); 8 the audit's shadow of it
+/// (ABLA_GC_POLL_AUDIT=1); 16 counts changes begun and ended (__ablaRuntimeHostPollChangeBegin and End); 24 counts the
+/// changes under way; 32 hands out the closed values, each written once.
+@inline
+trusted fun __ablaRuntimeHostPollAddress(): int = nativeStaticAllocate(40)
+
+/// Adds `size` bytes, about to be counted live, to the first allocated count, ahead of the allocation's registry slot and
+/// live bytes: the release fence keeps them after it.
+@inline
+trusted fun __ablaRuntimeHostCountAllocationStart(size: int): void {
+    __ablaRuntimeHostAllocatedBytes = __ablaRuntimeHostAllocatedBytes + size
+    ablaRuntimeFenceRelease()
+}
+
+/// Adds `size` bytes, just counted live, to the second allocated count. The release fence publishes the live bytes and
+/// registry slots written before it to any thread whose acquire (__ablaRuntimeHostPoll) reads the new count.
+@inline
+trusted fun __ablaRuntimeHostCountAllocated(size: int): void {
+    ablaRuntimeFenceRelease()
+    __ablaRuntimeHostAllocatedCounted = __ablaRuntimeHostAllocatedCounted + size
+}
+
+/// A closed value no other write of the poll words uses.
+@inline
+trusted fun __ablaRuntimeHostPollToken(): int =
+    -(ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostPollAddress() + 32, 1) + 1)
+
+/// Begins a change that can make the pressure check act sooner than an open window assumed: a threshold change (a stop
+/// request among them) or a native charge. Before the change can be seen, it closes the window, and until
+/// __ablaRuntimeHostPollChangeEnd no window opens (__ablaRuntimeHostPoll reads the count of changes under way).
+@noinline
+trusted fun __ablaRuntimeHostPollChangeBegin(): void {
+    val poll = __ablaRuntimeHostPollAddress()
+    ablaRuntimeAtomicFetchAddI64(poll + 24, 1)
+    ablaRuntimeAtomicFetchAddI64(poll + 16, 1)
+    val token = __ablaRuntimeHostPollToken()
+    ablaRuntimeAtomicStoreI64(poll, token)
+    ablaRuntimeAtomicStoreI64(poll + 8, token)
+}
+
+/// Ends a change begun with __ablaRuntimeHostPollChangeBegin, after it is made.
+@noinline
+trusted fun __ablaRuntimeHostPollChangeEnd(): void {
+    val poll = __ablaRuntimeHostPollAddress()
+    ablaRuntimeAtomicFetchAddI64(poll + 16, 1)
+    ablaRuntimeAtomicFetchAddI64(poll + 24, -1)
+}
+
+/// Sets the collection threshold, closing any window first. Every write of the threshold goes through here.
+trusted fun __ablaRuntimeHostSetThreshold(value: int): void {
+    __ablaRuntimeHostPollChangeBegin()
+    __ablaRuntimeHostCollectionThreshold = value
+    __ablaRuntimeHostPollChangeEnd()
+}
+
+/// The room under the adaptive target (-threshold) that __ablaRuntimeHostPressureCheck's footprint test leaves: the
+/// target less the tracked bytes (live plus 48 per registry slot) and the native charge. Above zero exactly when that test
+/// returns zero; zero otherwise.
+@inline
+trusted fun __ablaRuntimeHostPollMargin(live: int, threshold: int): int {
+    val tracked = live + __ablaRuntimeHostRegistrySlots * 48
+    val target = -threshold
+    if (tracked >= target) return 0
+    val native = ablaRuntimeAtomicLoadI64(__ablaRuntimeHostNativePressure())
+    if (u64(native) >= u64(target - tracked)) return 0
+    target - tracked - native
+}
+
+/// What a safe point whose allocated bytes reached the window runs. It opens the next window when the pressure check would
+/// return zero at once (a payload threshold not reached, or room under the adaptive target), and runs the check otherwise.
+///
+/// Why a window is safe. With a negative threshold the check returns zero at its footprint test while
+///     live + 48 * slots + native < target.
+/// The poll reads the second allocated count A, then (after an acquire fence, so the live bytes and slots it sees include
+/// every allocation A counts) finds the room m = target - (live + 48 * slots) - native > 0, and opens the window up to
+/// A + m / 49. Safe points compare the first count, which is at least A plus every allocation not in A (an allocation
+/// counts in the first before it adds a slot or live bytes, and in the second after). Inside the window, until the first
+/// count reaches A + m / 49:
+///   - every allocation that adds a registry slot adds its size, at least 1 byte (requests of 0 take 1), to the live
+///     and allocated bytes, so it grows the tracked bytes by size + 48 <= 49 * size: by at most 49 times what it adds
+///     to the allocated bytes. Live bytes counted without a slot (regions, frozen groups) grow them by their size only.
+///     So while fewer than m / 49 bytes are allocated, the tracked bytes grow by less than m;
+///   - frees, sweeps and region ends only lower the live bytes and slots, and never lower the allocated bytes, so
+///     they cannot widen the window;
+///   - a native charge raises the third term, and a threshold change (a stop request sets zero) moves the target or the
+///     test itself. Each is a change (__ablaRuntimeHostPollChangeBegin), which closes the window before it can be seen,
+///     and no window opens while one is under way: the poll first claims the window word with a closed value of its
+///     own, then reads the count of changes under way, and opens its window by a compare-exchange from that value, which
+///     fails if anything wrote the word since.
+/// So a safe point skips only where the check would have returned zero at its footprint test. With a positive threshold
+/// the check is the payload compare live < threshold; the window up to A + (threshold - live) keeps it, since the live
+/// bytes grow by no more than the allocated bytes.
+@noinline
+trusted fun __ablaRuntimeHostPoll(): int {
+    val poll = __ablaRuntimeHostPollAddress()
+    val audit = __ablaRuntimeHostGcPollAudit
+    val word = if (audit) poll + 8 else poll
+    if (audit) __ablaRuntimeHostPollAudit()
+    val opened = ablaRuntimeAtomicLoadI64(word)
+    // A window another thread opened since this safe point's compare covers it (audited: the window that was checked).
+    if (__ablaRuntimeHostAllocatedBytes < opened) return 0
+    val claim = __ablaRuntimeHostPollToken()
+    val claimed = ablaRuntimeAtomicCompareExchangeI64(word, opened, claim) == opened
+    val quiet = ablaRuntimeAtomicLoadI64(poll + 24) == 0
+    val allocated = __ablaRuntimeHostAllocatedCounted
+    ablaRuntimeFenceAcquire()
+    val threshold = __ablaRuntimeHostCollectionThreshold
+    val live = __ablaRuntimeHostLiveBytes
+    if (threshold > 0) {
+        if (live < threshold) {
+            if (claimed && quiet) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + (threshold - live))
+            return 0
+        }
+    } else if (threshold < 0) {
+        val margin = __ablaRuntimeHostPollMargin(live, threshold)
+        if (margin > 0) {
+            if (claimed && quiet && margin >= 49) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + margin / 49)
+            return 0
+        }
+    }
+    __ablaRuntimeHostPressureCheck(live, threshold)
+}
+
+/// Safe points that ABLA_GC_POLL_AUDIT=1 found inside a window (each checked by __ablaRuntimeHostPollAudit).
+var __ablaRuntimeHostPollAudited: int = 0
+
+/// ABLA_GC_POLL_AUDIT=1: windows open on the shadow word only, so every safe point still reaches __ablaRuntimeHostPoll,
+/// and each that a window would have skipped is checked here: the pressure check must return zero at once (a payload
+/// threshold not reached, or room under the adaptive target), or the program panics. A sample is dropped when a change
+/// was under way or began during the reads.
+@noinline
+trusted fun __ablaRuntimeHostPollAudit(): void {
+    val poll = __ablaRuntimeHostPollAddress()
+    val changes = ablaRuntimeAtomicLoadI64(poll + 16)
+    if (ablaRuntimeAtomicLoadI64(poll + 24) != 0) return
+    val window = ablaRuntimeAtomicLoadI64(poll + 8)
+    val threshold = __ablaRuntimeHostCollectionThreshold
+    val live = __ablaRuntimeHostLiveBytes
+    val passes = if (threshold > 0) live < threshold
+        else threshold < 0 && __ablaRuntimeHostPollMargin(live, threshold) > 0
+    // Read after the state, behind an acquire fence: it counts every allocation whose slot or live bytes the state shows, and
+    // if it is still under the window, the state read before it was inside the window too.
+    ablaRuntimeFenceAcquire()
+    val allocated = __ablaRuntimeHostAllocatedBytes
+    // A change whose effect the reads above saw has moved the count of changes (it begins before it can be seen).
+    ablaRuntimeFence()
+    if (ablaRuntimeAtomicLoadI64(poll + 16) != changes || allocated >= window) return
+    __ablaRuntimeHostPollAudited = __ablaRuntimeHostPollAudited + 1
+    if (!passes) {
+        __ablaRuntimePlatformPanic(
+            __ablaRuntimeStringData("gc poll audit: a skipped safe point would have collected"), 56
+        )
+    }
+}
+
 /// Returns live tracked payload bytes plus estimated registry overhead.
 @inline
 trusted fun __ablaRuntimeHostTrackedPressure(): int =
@@ -2268,6 +2437,9 @@ var __ablaRuntimeHostGcStress: bool = __ablaRuntimeHostGcStressConfigured()
 // ABLA_GC_POISON=1 (read once, at startup): the sweeps poison what they free, as under stress, while collections come
 // no more often than usual (docs/debugging.md). Stress poisons either way.
 var __ablaRuntimeHostGcPoison: bool = __ablaRuntimeHostGcPoisonConfigured()
+// ABLA_GC_POLL_AUDIT=1 (read once, at startup): every safe point runs the poll, which checks each one a skip window
+// would have skipped (__ablaRuntimeHostPollAudit).
+var __ablaRuntimeHostGcPollAudit: bool = __ablaRuntimeHostGcPollAuditConfigured()
 /// Counts registry slots considered by the current collection.
 var __ablaRuntimeHostCollectionCount: int = 0
 // Whether a collection has run (memorySetCollectionGrowth moves the first one only).
@@ -2861,9 +3033,11 @@ trusted fun __ablaRuntimeHostTrackedAllocate(size: int, layout: int): int {
     // Room in the registry first: a refused growth (a recovered panic) must not leave a block taken and not registered.
     if (__ablaRuntimeHostRegistrySlots == __ablaRuntimeHostRegistryCapacity) __ablaRuntimeHostRegistryGrow()
     val payload = __ablaRuntimeHostBlockAllocate(size, width) + width
+    __ablaRuntimeHostCountAllocationStart(size)
     __ablaRuntimeHostRegister(payload, size, layout, width)
     if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindAllocated(payload, size)
     __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
+    __ablaRuntimeHostCountAllocated(size)
     payload
 }
 
@@ -2888,7 +3062,9 @@ trusted fun __ablaRuntimeHostAllocateBody(
     }
     val result = if (__ablaRuntimeHostRegionLoad() != 0) {
         val result: int = __ablaRuntimeHostRegionAllocate(size)
+        __ablaRuntimeHostCountAllocationStart(size)
         __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
+        __ablaRuntimeHostCountAllocated(size)
         result
     } else __ablaRuntimeHostTrackedAllocate(size, layout)
     __ablaRuntimeHostHeapUnlock(mutex)
@@ -2931,9 +3107,11 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
                 __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes - total
                 if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindHeader(free, width)
                 val payload = free + width
+                __ablaRuntimeHostCountAllocationStart(size)
                 __ablaRuntimeHostWriteHeader(payload, size, layout, slots, (32 - width) >> 2)
                 if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindAllocated(payload, size)
                 __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
+                __ablaRuntimeHostCountAllocated(size)
                 return payload
             }
         }
@@ -2965,7 +3143,11 @@ trusted fun __ablaRuntimeHostFreeUnlocked(address: int): void {
                 val slot = packed >>> 6
                 if (slot >= __ablaRuntimeHostRegistrySlots ||
                     (ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8) & -16) != address) ablaRuntimeTrap()
-                if (state == 10) ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostNativePressure(), size)
+                if (state == 10) {
+                    __ablaRuntimeHostPollChangeBegin()
+                    ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostNativePressure(), size)
+                    __ablaRuntimeHostPollChangeEnd()
+                }
                 if (state == 12) __ablaRuntimeHostMarkerRemove(address)
                 val entry = __ablaRuntimeHostUnregister(slot)
                 val width = __ablaRuntimeHostEntryWidth(entry)
@@ -3200,9 +3382,9 @@ trusted fun __ablaRuntimePlatformMemorySetLimit(limit: int): void {
     __ablaRuntimeHostCollectionEnabled = true
     val latest = limit - limit / 4
     if (__ablaRuntimeHostCollectionThreshold > latest) {
-        __ablaRuntimeHostCollectionThreshold = latest
+        __ablaRuntimeHostSetThreshold(latest)
     } else if (__ablaRuntimeHostCollectionThreshold < -latest) {
-        __ablaRuntimeHostCollectionThreshold = -latest
+        __ablaRuntimeHostSetThreshold(-latest)
     }
     return
 }
@@ -3228,19 +3410,19 @@ trusted fun __ablaRuntimePlatformMemorySetCollectionGrowth(bytes: int): void {
             val growth = if (__ablaRuntimeHostCollected) bytes else bytes / 2
             val live = __ablaRuntimeHostLiveBytes
             val room = __ablaRuntimeHostLimit - live
-            __ablaRuntimeHostCollectionThreshold = live + if (growth < room) growth else room
+            __ablaRuntimeHostSetThreshold(live + if (growth < room) growth else room)
         }
         return
     }
     val next = __ablaRuntimeHostLiveBytes + bytes
     if (__ablaRuntimeHostCollectionThreshold > next) {
-        __ablaRuntimeHostCollectionThreshold = next
+        __ablaRuntimeHostSetThreshold(next)
     } else if (!__ablaRuntimeHostCollected && !__ablaRuntimeHostGcStress && bytes > previous &&
         __ablaRuntimeHostCollectionThreshold > 0) {
         // A larger step moves the first collection by half the difference, from where the first step put it. Counted from
         // the live bytes now, a step asked for again before the first collection (the analysis service asks at each
         // analysis) moved the threshold ahead of a heap that, never collected, kept growing.
-        __ablaRuntimeHostCollectionThreshold = __ablaRuntimeHostCollectionThreshold + (bytes - previous) / 2
+        __ablaRuntimeHostSetThreshold(__ablaRuntimeHostCollectionThreshold + (bytes - previous) / 2)
     }
     return
 }
@@ -3263,7 +3445,7 @@ trusted fun __ablaRuntimePlatformMemorySetManualCollection(): void {
 // growth rule's next value at the next collection.
 trusted fun __ablaRuntimePlatformMemorySetStress(on: bool): void {
     __ablaRuntimeHostGcStress = on
-    if (on) __ablaRuntimeHostCollectionThreshold = 0
+    if (on) __ablaRuntimeHostSetThreshold(0)
     return
 }
 
@@ -4774,7 +4956,7 @@ trusted fun __ablaRuntimeHostFinishAdaptiveGc(stopped: int): int {
         next = live + if (step < remaining) step else remaining
     }
     if (__ablaRuntimeHostGcStress) next = 0
-    __ablaRuntimeHostCollectionThreshold = next
+    __ablaRuntimeHostSetThreshold(next)
     if (stopped == 1) ablaRuntimeStoreI64(__ablaRuntimeHostStwAddress() + 56, next)
     if (__ablaRuntimeHostGcTrace) {
         __ablaRuntimeHostStwTrace("gc: native charge ", 18, charged, " next ", 6)
@@ -5597,7 +5779,7 @@ trusted fun __ablaRuntimeHostGcGrowthConfigured(): int {
         digit = ablaRuntimeLoadU8(at)
     }
     if (digit != 0 || bytes < 1048576) return 0
-    __ablaRuntimeHostCollectionThreshold = if (bytes / 2 < 33554432) bytes / 2 else 33554432
+    __ablaRuntimeHostSetThreshold(if (bytes / 2 < 33554432) bytes / 2 else 33554432)
     bytes
 }
 
@@ -5610,7 +5792,7 @@ trusted fun __ablaRuntimeHostGcStressConfigured(): bool {
     )))
     val stress = value != 0 && ablaRuntimeLoadU8(value) == 49 &&
         ablaRuntimeLoadU8(value + 1) == 0
-    if (stress) __ablaRuntimeHostCollectionThreshold = 0
+    if (stress) __ablaRuntimeHostSetThreshold(0)
     stress
 }
 
@@ -5623,14 +5805,21 @@ trusted fun __ablaRuntimeHostGcPoisonConfigured(): bool {
     value != 0 && ablaRuntimeLoadU8(value) == 49 && ablaRuntimeLoadU8(value + 1) == 0
 }
 
-// Each allocating function has a safe point. Keep the payload comparison
-// inline and share the decision when the heap reaches its threshold or uses
-// automatic pacing.
+// Whether the environment says ABLA_GC_POLL_AUDIT=1.
+@noinline
+trusted fun __ablaRuntimeHostGcPollAuditConfigured(): bool {
+    val value = ablaRuntimePointerAddress(__ablaRuntimeHostGetenv(ablaRuntimePointerFromAddress(
+        __ablaRuntimeWord0("ABLA_GC_POLL_AUDIT")
+    )))
+    value != 0 && ablaRuntimeLoadU8(value) == 49 && ablaRuntimeLoadU8(value + 1) == 0
+}
+
+// Each allocating function has a safe point. One compare stays inline: while the bytes allocated stay under the poll
+// word, the pressure check would return zero at once (__ablaRuntimeHostPoll says why), so the safe point skips it.
+// Past it, __ablaRuntimeHostPoll opens the next window or runs the check.
 trusted fun __ablaRuntimeMemoryPressure(): int {
-    val threshold = __ablaRuntimeHostCollectionThreshold
-    val live = __ablaRuntimeHostLiveBytes
-    if (live < threshold) return 0
-    __ablaRuntimeHostPressureCheck(live, threshold)
+    if (__ablaRuntimeHostAllocatedBytes < ablaRuntimeLoadI64(__ablaRuntimeHostPollAddress())) return 0
+    __ablaRuntimeHostPoll()
 }
 
 /// Checks whether allocation pressure requires a collection and returns zero after the safe point.
@@ -5639,13 +5828,7 @@ trusted fun __ablaRuntimeHostPressureCheck(live: int, threshold: int): int {
     // A stop in progress uses zero, including in manual collection mode.
     if (!__ablaRuntimeHostCollectionEnabled && (threshold != 0 ||
         (ablaRuntimeAtomicLoadI64(__ablaRuntimeHostStwAddress()) & 1) == 0)) return 0
-    if (threshold < 0) {
-        val tracked = live + __ablaRuntimeHostRegistrySlots * 48
-        val target = -threshold
-        if (tracked < target && u64(ablaRuntimeAtomicLoadI64(
-            __ablaRuntimeHostNativePressure()
-        )) < u64(target - tracked)) return 0
-    }
+    if (threshold < 0 && __ablaRuntimeHostPollMargin(live, threshold) > 0) return 0
     if (__ablaRuntimeHostRegionLoad() != 0) return 0
     // Stress with a stride (memorySetStressStride): only every n-th safe point collects, unless a stop is under way.
     if (threshold == 0 && __ablaRuntimeHostGcStressStride > 1 && __ablaRuntimeHostGcStress &&
@@ -5697,7 +5880,7 @@ trusted fun __ablaRuntimeHostPressureCollect(): int {
         return 0
     }
     if (__ablaRuntimeHostCollectionGrowth == 0) {
-        if (__ablaRuntimeHostForkNoCollect) __ablaRuntimeHostCollectionThreshold = __ablaRuntimeHostLimit
+        if (__ablaRuntimeHostForkNoCollect) __ablaRuntimeHostSetThreshold(__ablaRuntimeHostLimit)
         __ablaRuntimeHostStwRelease(false)
         __ablaRuntimeHostScrubCollectorStack()
         return 0
@@ -5725,7 +5908,7 @@ trusted fun __ablaRuntimeHostPressureCollect(): int {
             if (near > __ablaRuntimeHostLimit) __ablaRuntimeHostLimit else near
         } else latest
     }
-    __ablaRuntimeHostCollectionThreshold = if (__ablaRuntimeHostGcStress) 0 else next
+    __ablaRuntimeHostSetThreshold(if (__ablaRuntimeHostGcStress) 0 else next)
     __ablaRuntimeHostStwRelease(false)
     __ablaRuntimeHostScrubCollectorStack()
     0
@@ -6060,7 +6243,9 @@ trusted fun __ablaRuntimeHostFrozenMark(address: int): void {
 
 /// Counts a new group's bytes as live (frozen.ab; the live count is the prebuilt runtime's shared state, so it is written here).
 trusted fun __ablaRuntimeHostFrozenAccount(bytes: int): void {
+    __ablaRuntimeHostCountAllocationStart(bytes)
     __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + bytes
+    __ablaRuntimeHostCountAllocated(bytes)
 }
 
 // After the mark: the groups the reached ones point at are reached too, and what none reached goes back to the window.

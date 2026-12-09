@@ -444,6 +444,14 @@ the resets would have freed, so it is for one build or one run. The program read
 ABLA_MEMORY_RESET_POISON=1 build/ablac build --project tests/cases/kernel-cuda --emit object -o /tmp/k.o
 ```
 
+### Safe point audit: `ABLA_GC_POLL_AUDIT=1`
+
+A safe point compares one count inline and skips the collector's pressure check while the bytes allocated stay inside a
+window the last full check opened (it is sized so the check would return at once anyway). `ABLA_GC_POLL_AUDIT=1` keeps
+every safe point on the full path and checks each one a window would have skipped: if the check would not have returned at
+once there, the program panics with `gc poll audit: a skipped safe point would have collected`. It is for testing the
+runtime (tools/test-gc-adaptive-pressure.sh). The program reads the variable once at startup.
+
 ## valgrind, rr, perf and heaptrack (Linux)
 
 ### Valgrind

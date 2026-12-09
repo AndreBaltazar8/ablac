@@ -1,0 +1,71 @@
+// The safe point's skip windows (tools/test-gc-adaptive-pressure.sh; built with --stdlib-internals, for the runtime's raw
+// allocation). A window opens at a safe point that finds room under the adaptive target, and safe points skip the pressure
+// check until enough is allocated to close it. Three things must end one early or keep inside it:
+//   - small objects, first, while no thread has started and they take the allocator's fast path: churning 16-byte nodes
+//     grows the tracked bytes by 4 per byte allocated, which a window must allow for (under ABLA_GC_POLL_AUDIT=1 a safe
+//     point it skipped that the check would not have passed panics);
+//   - a native charge: 256 MB of raw memory, with almost nothing allocated after it, is collected at the next safe point;
+//   - a stop: a thread spinning in a loop that allocates one small object in a million rounds (the loop keeps its
+//     back-edge safe point, and its window would not close for minutes) parks for each of ten collections main asks for,
+//     and none is abandoned.
+// The program exits 42.
+import "abla/io"
+import "abla/memory"
+import "abla/process/time"
+import "abla/runtime/platform/host.ab"
+
+class Node(val left: Node?, val right: Node?)
+class Box(val value: int)
+
+fun tree(depth: int): Node = if (depth == 0) Node(null, null) else Node(tree(depth - 1), tree(depth - 1))
+
+fun count(node: Node): int {
+    val left = node.left
+    val right = node.right
+    if (left != null && right != null) 1 + count(left) + count(right) else 1
+}
+
+fun word(round: int): int = "r$round".size
+
+trusted fun charge(bytes: int): int = __ablaRuntimePlatformRawAllocate(bytes)
+
+fun spin(rounds: int): int {
+    var value = 0
+    var index = 0
+    while (index < rounds) {
+        value = (value * 31 + index) % 1000003
+        if (index % 1000000 == 0) value = (value + Box(index).value) % 1000003
+        index += 1
+    }
+    value
+}
+
+fun main: int {
+    // Small objects.
+    var nodes = 0
+    for (round in 0 until 200) nodes += count(tree(12))
+
+    // A charge in a window.
+    var total = 0
+    for (round in 0 until 1000) total += word(round)
+    val beforeCharge = memoryHeapStat(14)
+    if (charge(268435456) == 0) return 2
+    for (round in 0 until 100) total += word(round)
+    val chargeCollected = memoryHeapStat(14) > beforeCharge
+
+    // A stop in a window.
+    val spinner = thread { spin(200000000) }
+    sleep(50)
+    val stoppedBefore = memoryHeapStat(7)
+    val abandonedBefore = memoryHeapStat(8)
+    for (round in 0 until 10) {
+        memoryCollect()
+        sleep(5)
+    }
+    val stopped = memoryHeapStat(7) - stoppedBefore
+    val abandoned = memoryHeapStat(8) - abandonedBefore
+    val spun = await spinner
+
+    println("charge=$chargeCollected stopped=${stopped >= 10} abandoned=$abandoned nodes=$nodes")
+    if (chargeCollected && stopped >= 10 && abandoned == 0 && spun >= 0 && nodes == 200 * 8191 && total > 0) 42 else 1
+}
