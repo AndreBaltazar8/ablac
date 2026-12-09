@@ -11,7 +11,7 @@
 //     array of those, an integer or true / false, and in [dependencies] an inline table `{ git = "...", rev = "..." }` (the keys git, rev, tag, branch), and nothing after the value
 //     (a trailing comment is not read the same way by every reader, so there is none).
 // The keys the readers look for are admitted only before the first table or in [project] or [package], once in the file.
-// The capability, import and library lists are arrays, wasmSharedMemoryMaxBytes is an integer, and the other keys are strings. [dependencies] holds dependencies, [exports] and [imports] pairs of
+// The capability, import and library lists are arrays, the Wasm memory and stack settings are integers, and the other keys are strings. [dependencies] holds dependencies, [exports] and [imports] pairs of
 // quoted strings, [dependencyCompileCapabilities] names with arrays of strings; any other table holds keys the readers do not look for.
 // A lock line is blank, a comment, `version = <integer>` before the first record, `[[package]]`, or `key = "string"` inside a record with one of the nine keys, once.
 import "abla/integer"
@@ -158,9 +158,14 @@ private fun manifestArrayEnd(text: string, at: int): int {
 }
 
 private val WASM_SHARED_MEMORY_MAX_KEY = "wasmSharedMemoryMaxBytes"
+private val WASM_THREAD_STACK_SLOTS_KEY = "wasmThreadStackSlots"
+private val WASM_THREAD_STACK_BYTES_KEY = "wasmThreadStackBytes"
+
+private fun manifestWasmIntegerKey(key: string): bool =
+    key == WASM_SHARED_MEMORY_MAX_KEY || key == WASM_THREAD_STACK_SLOTS_KEY || key == WASM_THREAD_STACK_BYTES_KEY
 
 private fun manifestKnownKey(key: string): bool =
-    key == "name" || key == "version" || key == "entry" || key == "visibility" || key == "compileCapabilities" || key == "wasmHostImports" || key == "nativeLibraries" || key == WASM_SHARED_MEMORY_MAX_KEY
+    key == "name" || key == "version" || key == "entry" || key == "visibility" || key == "compileCapabilities" || key == "wasmHostImports" || key == "nativeLibraries" || manifestWasmIntegerKey(key)
 
 private fun manifestListKey(key: string): bool = key == "compileCapabilities" || key == "wasmHostImports" || key == "nativeLibraries"
 
@@ -461,7 +466,7 @@ private fun manifestGrammarCheck(text: string, lock: bool, lossy: string): strin
         }
         if (manifestKnownKey(key)) {
             if (kind != "root" && kind != "identity") return "line $number: '$key' is read from the top of the file, [project] or [package], not from [$table]"
-            val expected = if (key == WASM_SHARED_MEMORY_MAX_KEY) MANIFEST_VALUE_SCALAR
+            val expected = if (manifestWasmIntegerKey(key)) MANIFEST_VALUE_SCALAR
                 else if (manifestListKey(key)) MANIFEST_VALUE_ARRAY else MANIFEST_VALUE_STRING
             if (value.kind != expected) return "line $number: '$key' has the wrong kind of value"
             if (known.contains(",$key,")) return "line $number: '$key' a second time"
@@ -491,24 +496,60 @@ fun bootstrapManifestGrammarProblem(text: string, lock: bool): string = bootstra
  *  what a TOML parser would not (`bootstrapManifestProblem` says why, where there is a diagnostic to put it in). */
 fun bootstrapManifestText(path: string, lock: bool): string = bootstrapManifestScan(Path(path).readText(), lock).text
 
-/** The maximum byte length of imported shared memory, or zero when the manifest is invalid. */
-fun bootstrapWasmSharedMemoryLimit(path: Path): int {
+val bootstrapWasmThreadStackLimit = 67108864
+
+class BootstrapWasmThreadSettings(val memoryMaximum: int, val slots: int, val stackBytes: int)
+
+fun BootstrapWasmThreadSettings.stackReservation(): int =
+    // A dedicated main slot, space for the scheduler and TLS, and per-instance bookkeeping.
+    (this.slots + 1) * (this.stackBytes + 16) + 65536
+
+/** The threaded link settings, or null when the manifest was rejected. */
+fun bootstrapWasmThreadSettings(path: Path): BootstrapWasmThreadSettings? {
     val manifest = bootstrapManifestScan(path.readText(), false)
     if (manifest.problem != "") {
         linuxPrintStandardError("error[E_MANIFEST_GRAMMAR]: ${path.text}: ${manifest.problem}\n")
-        return 0
+        return null
     }
+    var maximum = 1073741824
+    var slots = 8
+    var stackBytes = 1048576
     for (line in manifest.text.split("\n")) {
         val equals = line.indexOf("=")
-        if (equals < 0 || line.slice(0, equals).trim() != WASM_SHARED_MEMORY_MAX_KEY) continue
-        val bytes = line.slice(equals + 1, line.size).trim().parseInt() ?? 0
-        if (bytes >= 65536 && bytes <= 4294967296 && bytes % 65536 == 0) return bytes
-        linuxPrintStandardError(
-            "error[E_WASM_SHARED_MEMORY_MAX]: ${path.text}: $WASM_SHARED_MEMORY_MAX_KEY must be an integer multiple of 65536 bytes from 65536 to 4294967296\n"
-        )
-        return 0
+        if (equals < 0) continue
+        val key = line.slice(0, equals).trim()
+        if (!manifestWasmIntegerKey(key)) continue
+        val value = line.slice(equals + 1, line.size).trim().parseInt() ?? 0
+        if (key == WASM_SHARED_MEMORY_MAX_KEY) {
+            if (value < 65536 || value > 4294967296 || value % 65536 != 0) {
+                linuxPrintStandardError(
+                    "error[E_WASM_SHARED_MEMORY_MAX]: ${path.text}: $key must be an integer multiple of 65536 bytes from 65536 to 4294967296\n"
+                )
+                return null
+            }
+            maximum = value
+        } else if (key == WASM_THREAD_STACK_SLOTS_KEY) {
+            if (value < 1 || value > bootstrapWasmThreadStackLimit / 16) {
+                linuxPrintStandardError("error[E_WASM_THREAD_STACK]: ${path.text}: $key must be a positive child worker count within the 64 MiB reservation limit\n")
+                return null
+            }
+            slots = value
+        } else {
+            if (value < 16 || value > bootstrapWasmThreadStackLimit || value % 16 != 0) {
+                linuxPrintStandardError("error[E_WASM_THREAD_STACK]: ${path.text}: $key must be a positive multiple of 16 bytes within the 64 MiB reservation limit\n")
+                return null
+            }
+            stackBytes = value
+        }
     }
-    1073741824
+    val settings = BootstrapWasmThreadSettings(maximum, slots, stackBytes)
+    if (settings.stackReservation() > bootstrapWasmThreadStackLimit) {
+        linuxPrintStandardError(
+            "error[E_WASM_THREAD_STACK]: ${path.text}: $WASM_THREAD_STACK_SLOTS_KEY and $WASM_THREAD_STACK_BYTES_KEY require ${settings.stackReservation()} bytes including guest main and scheduler storage; the limit is $bootstrapWasmThreadStackLimit bytes\n"
+        )
+        return null
+    }
+    settings
 }
 
 /** The diagnostic for the manifest or lock at `path` when it is outside the grammar, else "" (also for a file that is not there). */

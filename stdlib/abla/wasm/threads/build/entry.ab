@@ -4,7 +4,7 @@ import "abla/wasm/threads/page"
 import "abla/wasm/worker/build"
 
 // Returns the default per-instance stack size used by the threaded launcher.
-fun wasmThreadDefaultStackBytes(): int = 65536
+fun wasmThreadDefaultStackBytes(): int = 1048576
 
 // Returns the scheduler, launcher, and bootstrap for a shared-memory Wasm program.
 compile fun wasmThreadSchedulerJavaScript(): string =
@@ -59,14 +59,15 @@ compile fun wasmThreadSchedulerJavaScript(): string =
     }
 
     function prepareThread(guest, config) {
-        const { memory, size, capacity, slot, stackBytes, metadata } = config;
+        const { memory, size, capacity, slot, stackBytes, linkedBytes, metadata } = config;
         const low = uintExport(guest, "__stack_low");
         const high = uintExport(guest, "__stack_high");
         const heap = uintExport(guest, "__heap_base");
         const stack = guest.__stack_pointer;
         if (guest.memory !== memory || !(stack instanceof WebAssembly.Global) ||
             (stack.value >>> 0) !== high || low >= high || high > heap ||
-            heap > memory.buffer.byteLength || low % 16 !== 0 || high % 16 !== 0) {
+            heap > memory.buffer.byteLength || low % 16 !== 0 || high % 16 !== 0 ||
+            (linkedBytes !== undefined && high - low !== linkedBytes)) {
             throw new Error("Invalid threaded Wasm stack reservation");
         }
 
@@ -87,7 +88,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         const required = reserved - low + (size + 1) * stackBytes;
         if (required > high - low) {
             throw new Error(`Threaded Wasm needs ${required} stack reservation bytes for ${size} child workers; ` +
-                `linked with ${high - low}. Increase ABLA_WASM_STACK_BYTES or reduce childCount.`);
+                `linked with ${high - low}. Raise ABLA_WASM_STACK_BYTES or reduce childCount.`);
         }
 
         const stackHigh = high - (slot + 1) * stackBytes;
@@ -106,7 +107,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
 
     // Only the event-loop supervisor publishes the first fatal record. It
     // never needs the scheduler, heap, or initialization lock to do so.
-    export function createCohort({ memory, childCount, stackBytes = defaultStackBytes, queueCapacity = 1024 }) {
+    export function createCohort({ memory, childCount, stackBytes = defaultStackBytes, linkedBytes, queueCapacity = 1024 }) {
         if (!(memory instanceof WebAssembly.Memory) || !(memory.buffer instanceof SharedArrayBuffer)) {
             throw new TypeError("Abla threads require an imported shared WebAssembly.Memory");
         }
@@ -121,10 +122,11 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         Atomics.store(shared, 0, -1);
         let terminal;
         return {
+            childCount,
             bootstrap(index) {
                 const slot = index - 1;
                 return {
-                    memory, metadata, size: childCount, capacity: queueCapacity, stackBytes,
+                    memory, metadata, size: childCount, capacity: queueCapacity, stackBytes, linkedBytes,
                     role: index === 0 ? "main" : "child", slot, label: description(slot),
                 };
             },
@@ -164,12 +166,42 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         };
     }
 
+    function stackReservation(slots, stackBytes) {
+        return (BigInt(slots) + 1n) * (BigInt(stackBytes) + 16n) + 65536n;
+    }
+
+    function threadPoolSettings(module) {
+        const sections = WebAssembly.Module.customSections(module, "abla.thread-pool");
+        if (sections.length !== 1 || sections[0].byteLength !== 12) {
+            throw new Error("Missing or invalid Abla thread pool settings. Rebuild for wasm32-wasi-threads.");
+        }
+        const view = new DataView(sections[0]);
+        const slots = view.getUint32(0, true);
+        const stackBytes = view.getUint32(4, true);
+        const linkedBytes = view.getUint32(8, true);
+        if (slots === 0 || stackBytes === 0 || stackBytes % 16 !== 0 || linkedBytes % 16 !== 0 ||
+            stackReservation(slots, stackBytes) > BigInt(linkedBytes)) {
+            throw new Error("Invalid Abla thread pool stack reservation");
+        }
+        return { slots, stackBytes, linkedBytes };
+    }
+
     // A cohort owns a fresh shared memory for the lifetime of the guest process.
-    export function runAblaThreads({ memory, stackBytes, queueCapacity, ...options }) {
+    export function runAblaThreads({ memory, queueCapacity, warn = message => console.warn(message), ...options }) {
         return runAblaThreadedPage({
             workerUrl: new URL("./abla-thread-entry.mjs", import.meta.url),
             ...options,
-            createCohort: (_module, childCount) => createCohort({ memory, childCount, stackBytes, queueCapacity }),
+            createCohort(module, requested) {
+                const { slots, stackBytes, linkedBytes } = threadPoolSettings(module);
+                const childCount = Math.min(requested, slots);
+                if (requested > slots) {
+                    const required = stackReservation(requested, stackBytes);
+                    warn(`Abla Wasm threads capped the pool from ${requested} to ${slots} child workers. ` +
+                        `Requested pool needs at least ${required} bytes; linked reservation is ${linkedBytes} bytes. ` +
+                        `Raise wasmThreadStackSlots in abla.toml and rebuild to use more workers.`);
+                }
+                return createCohort({ memory, childCount, stackBytes, linkedBytes, queueCapacity });
+            },
         });
     }
 

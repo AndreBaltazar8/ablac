@@ -3039,7 +3039,7 @@ fun bootstrapFastInlineThreshold(): int {
 
 // The shadow stack of a linked WebAssembly module: 1 MiB, which keeps the committed linear-memory floor of an ordinary Wasm guest low, or the whole number of bytes in
 // ABLA_WASM_STACK_BYTES (64 KiB to 64 MiB, a multiple of 16) for a module that recurses deeply: the browser compiler (src/browser_main.ab, however it is built) takes 4 MiB.
-fun bootstrapWasmStackBytes(sourcePath: string): int {
+fun bootstrapWasmStackBytes(sourcePath: string, threadedMinimum: int = 0): int {
     // The browser compiler recurses deeply (its parser stops at the nesting limit src/browser_main.ab sets, which assumes this stack): wherever it is built, by
     // tools/build-playground.sh or by a test, it links with 4 MiB.
     val fallback = if (sourcePath == "browser_main.ab" || sourcePath.endsWith("/browser_main.ab")) 4194304 else 1048576
@@ -3051,7 +3051,27 @@ fun bootstrapWasmStackBytes(sourcePath: string): int {
         bytes = bytes * 10 + text[index] - 48
         index = index + 1
     }
-    if (text.size > 0 && index == text.size && bytes >= 65536 && bytes <= 67108864 && bytes % 16 == 0) bytes else fallback
+    val configuredBytes = if (text.size > 0 && index == text.size && bytes >= 65536 &&
+        bytes <= bootstrapWasmThreadStackLimit && bytes % 16 == 0) bytes else 0
+    if (threadedMinimum != 0) {
+        if (configuredBytes > threadedMinimum) return configuredBytes
+        return threadedMinimum
+    }
+    if (configuredBytes == 0) fallback else configuredBytes
+}
+
+// Emitted after optimization so hosts can size the pool without instantiating the guest.
+private fun bootstrapWasmThreadPoolSection(settings: BootstrapWasmThreadSettings, reservation: int): string {
+    val name = "abla.thread-pool"
+    var bytes = byteBuffer()
+    bytes.appendByteValue(0)
+    bootstrapSourceMapAppendLeb(bytes, 1 + name.size + 12)
+    bootstrapSourceMapAppendLeb(bytes, name.size)
+    bytes.appendText(name)
+    for (value in [settings.slots, settings.stackBytes, reservation]) {
+        for (byte in 0 until 4) bytes.appendByteValue((value >> (byte * 8)) & 255)
+    }
+    bytes.toText()
 }
 
 /** The oldest Binaryen release a threaded Wasm build may run (tools/wasm-opt-min-version holds the same number for CI): older ones rewrite shared memory and atomics differently. */
@@ -5423,10 +5443,13 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
 ): BootstrapNativeBuild {
     val wasmThreads = target.name == "wasm32-wasi-threads"
     val wasiTarget = wasmThreads || target.name == "wasm32-wasi"
-    val wasmMaximum = if (wasmThreads) bootstrapWasmSharedMemoryLimit(bootstrapRootManifestPath(sourcePath)) else 0
-    if (wasmThreads && wasmMaximum == 0) {
+    val wasmThreadSettings = if (wasmThreads) bootstrapWasmThreadSettings(bootstrapRootManifestPath(sourcePath)) else null
+    if (wasmThreads && wasmThreadSettings == null) {
         return BootstrapNativeBuild(1, [], false, 0, 0, 0, 0, 0, 0, 0, 0)
     }
+    val wasmMaximum = if (wasmThreadSettings != null) wasmThreadSettings.memoryMaximum else 0
+    val wasmThreadReservation = if (wasmThreadSettings != null)
+        bootstrapWasmStackBytes(sourcePath, wasmThreadSettings.stackReservation()) else 0
     val artifact = if (wasiTarget && requestedArtifact == "executable") "module" else requestedArtifact
     val requireMain = (target.hosted && artifact == "executable") ||
         (wasiTarget && artifact == "module")
@@ -5668,8 +5691,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         "${target.name}:${target.llvmTriple}:${target.objectFormat}:${target.hosted}:${target.libcFree}:${target.entrySymbol}:${target.linkerFlavor}:${target.linkerEmulation}"
     val sdkIdentity = if (target.sdk == "") baseTargetIdentity
         else "$baseTargetIdentity:sdk=${target.sdk}"
-    val targetIdentity = if (wasmThreads)
-        "$sdkIdentity:shared-memory-max=$wasmMaximum:stack-tls-guard-v1"
+    val targetIdentity = if (wasmThreadSettings != null)
+        "$sdkIdentity:shared-memory-max=$wasmMaximum:stack-tls-guard-v1:thread-pool-v1=${wasmThreadSettings.slots}/${wasmThreadSettings.stackBytes}/$wasmThreadReservation"
         else if (target.linkInputs == "") sdkIdentity
         else "$sdkIdentity:inputs=${target.linkInputs}"
     // Cache identity needs stable content identity, not a materialized copy of
@@ -7341,11 +7364,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 }
             }
             linkModule.argument("-z")
-            // Keep the module's committed linear-memory floor aligned with
-            // ordinary Wasm guests. One MiB remains generous for Abla's
-            // iterative runtime paths while avoiding a two-MiB charge before the
-            // function handles its first request.
-            linkModule.argument("stack-size=${bootstrapWasmStackBytes(sourcePath)}")
+            val stackBytes = if (wasmThreads) wasmThreadReservation else bootstrapWasmStackBytes(sourcePath)
+            linkModule.argument("stack-size=$stackBytes")
             // Give Binaryen the same function names with and without --wasm-names:
             // they break ties when it sorts functions. Its writer only emits the
             // name section for --wasm-names and --backtrace. StackCheck
@@ -7450,6 +7470,11 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         artifact == "module" && bootstrapLlvmDebugInfo) {
         status = bootstrapWasmDebugArtifacts(publishPath, outputPath, bootstrapHostLlvmTool("llvm-dwarfdump"))
         if (status != 0) failureKind = "reported"
+    }
+    if (status == 0 && wasmThreadSettings != null && artifact == "module" &&
+        !Path(publishPath).appendText(bootstrapWasmThreadPoolSection(wasmThreadSettings, wasmThreadReservation))) {
+        status = 143
+        failureKind = "io"
     }
     if (debugMapNamesObject && objectPath == "$outputPath.o") {
         // (The rename kept the file: its inode, size and modification time are the ones it had.)

@@ -351,15 +351,18 @@ A Wasm module links with a 1 MiB shadow stack, which keeps its committed memory 
 build whose module recurses deeply; the browser compiler (`src/browser_main.ab`) is linked with 4 MiB wherever it is built (the tool chain knows the entry), which raises the depth its parser reaches from about
 160 nested blocks to the engine's own stack limit near 450 levels. It is a cache key.
 
-For `wasm32-wasi-threads`, the browser launcher carves this reservation into
-one stack for guest main and one per child worker. It uses 64 KiB per stack by
-default and also reserves space for the scheduler and each instance's TLS.
-Pass an explicit `childCount` when you ship a fixed reservation. For example,
-12 child workers with the default stack size fit in a 2 MiB reservation for
-programs with small TLS blocks. If you use the default hardware-concurrency
-count, size `ABLA_WASM_STACK_BYTES` for the worker counts you intend to support.
-The launcher checks the actual stack, scheduler and TLS layout before running
-`_start` and reports the required and linked byte counts if they do not fit.
+For `wasm32-wasi-threads`, set `wasmThreadStackSlots` in `abla.toml` to reserve
+child stacks at link time. It defaults to eight child workers. The linker also
+reserves one stack for guest main and space for the scheduler and per-instance
+TLS. `wasmThreadStackBytes` defaults to 1 MiB per stack and accepts multiples of
+16 bytes. The combined reservation must fit within 64 MiB. A valid
+`ABLA_WASM_STACK_BYTES` can raise the total floor for larger TLS blocks or a
+larger scheduler queue.
+
+The generated browser launcher reads the settings from the compiled Wasm
+module and caps the requested child pool before spawning any workers. It logs
+one warning when a request exceeds the reserved slots, with the required and
+linked byte counts and the manifest setting to raise before rebuilding.
 Supply fresh shared Wasm memory for each launched process.
 
 An extension-defined target with linker flavor and emulation `none` may use

@@ -29,7 +29,7 @@ ledger=tools/build-cache-inputs.tsv
         sed 's/^/launcher\t/'
     sed -n '/^fun bootstrapLinkReadsEnvironment(/,/^$/p' src/toolchain.ab |
         rg -o '"[A-Z_]+=?"' | tr -d '"=' | sed 's/^/linker-env\t/'
-    sed -n 's/^private val WASM_SHARED_MEMORY_MAX_KEY = "\([^"]*\)"/manifest\t\1/p' src/manifest_grammar.ab
+    sed -n 's/^private val \(WASM_SHARED_MEMORY_MAX_KEY\|WASM_THREAD_STACK_\(BYTES\|SLOTS\)_KEY\) = "\([^"]*\)"/manifest\t\3/p' src/manifest_grammar.ab
     sed -n 's/^    val wasmThreads = target.name == "\([^"]*\)"/target\t\1/p' src/toolchain.ab
 } | sort -u > "$out/discovered"
 awk -F '\t' '!/^#/ && NF {print $1 "\t" $2}' "$ledger" | sort -u > "$out/classified"
@@ -152,15 +152,17 @@ test_case() {
         emit-object) after_flags+=(--emit object) ;;
         emit-library) after_flags+=(--emit static-library) ;;
         named-target) after_flags+=(--target wasm32-wasi) ;;
-        wasm-shared-memory|wasm-shared-memory-max)
+        wasm-shared-memory|wasm-shared-memory-max|wasm-thread-stack-bytes|wasm-thread-stack-slots)
             case_cwd=$directory; input=main.ab
             printf 'fun main: int = 0\n' > "$directory/$input"
             before_flags+=(--target wasm32-wasi)
             after_flags+=(--target wasm32-wasi-threads)
-            if [[ $name == wasm-shared-memory-max ]]; then
-                before_flags=("${after_flags[@]}")
-                printf 'wasmSharedMemoryMaxBytes = 33554432\n' > "$directory/abla.toml"
-            fi ;;
+            if [[ $name != wasm-shared-memory ]]; then before_flags=("${after_flags[@]}"); fi
+            case "$name" in
+                wasm-shared-memory-max) printf 'wasmSharedMemoryMaxBytes = 33554432\n' ;;
+                wasm-thread-stack-bytes) printf 'wasmThreadStackBytes = 65536\n' ;;
+                wasm-thread-stack-slots) printf 'wasmThreadStackSlots = 2\n' ;;
+            esac > "$directory/abla.toml" ;;
         wasm-opt-level)
             before_flags=(--target wasm32-wasi)
             after_flags=(--target wasm32-wasi --wasm-opt-level 2) ;;
@@ -285,11 +287,13 @@ SH
         return 1
     fi
     case "$name" in
-        wasm-shared-memory|wasm-shared-memory-max) cp "$output" "$directory/prime.bin" ;;
+        wasm-shared-memory|wasm-shared-memory-max|wasm-thread-stack-bytes|wasm-thread-stack-slots) cp "$output" "$directory/prime.bin" ;;
     esac
-    if [[ $name == wasm-shared-memory-max ]]; then
-        printf 'wasmSharedMemoryMaxBytes = 67108864\n' > "$directory/abla.toml"
-    fi
+    case "$name" in
+        wasm-shared-memory-max) printf 'wasmSharedMemoryMaxBytes = 67108864\n' > "$directory/abla.toml" ;;
+        wasm-thread-stack-bytes) printf 'wasmThreadStackBytes = 131072\n' > "$directory/abla.toml" ;;
+        wasm-thread-stack-slots) printf 'wasmThreadStackSlots = 4\n' > "$directory/abla.toml" ;;
+    esac
     run_build warm "${after_env[@]}" "$compiler" build "$input" "${after_flags[@]}" \
         --cache-dir "$directory/warm-cache" -o "$output"
     case "$name" in
@@ -341,7 +345,7 @@ SH
         cmp "$directory/warm.bin" "$output"
         if [[ -n $sidecar ]]; then cmp "$directory/warm$sidecar" "$output$sidecar"; fi
         case "$name" in
-            wasm-shared-memory|wasm-shared-memory-max)
+            wasm-shared-memory|wasm-shared-memory-max|wasm-thread-stack-bytes|wasm-thread-stack-slots)
                 local cache_entries
                 cache_entries=$(find "$directory/warm-cache" -maxdepth 1 -type f -name 'native-*.source' | wc -l)
                 [[ $cache_entries -eq 2 ]] || { echo "cache inputs: $name needs two cache entries" >&2; return 1; }

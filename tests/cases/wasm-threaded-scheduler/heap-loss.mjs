@@ -22,7 +22,7 @@ export default async function checkHeapLoss(host) {
         ...host,
         moduleUrl: new URL("./a4-heap-lock.wasm", import.meta.url),
         workerUrl: new URL("./heap-worker.mjs", import.meta.url),
-        memory, stackBytes: 65536, queueCapacity: 8, childCount: 3,
+        memory, queueCapacity: 8, childCount: 3,
         createWorker(url) {
             const worker = host.createWorker(url);
             const endpoint = { terminations: 0 };

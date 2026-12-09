@@ -37,7 +37,7 @@ compile fun wasmThreadedPageJavaScript(): string =
     }
 
     // A4 supplies the shared memory and bootstrap metadata through createCohort.
-    // The returned hooks own the scheduler's start gate and fatal publication.
+    // The returned hooks own the start gate and fatal publication, and may cap the child count.
     export async function runAblaThreadedPage({
         moduleUrl, workerUrl, createCohort,
         childCount = globalThis.navigator?.hardwareConcurrency || 1,
@@ -49,11 +49,15 @@ compile fun wasmThreadedPageJavaScript(): string =
         if (globalThis.crossOriginIsolated === false) {
             throw new Error("Abla Wasm threads require cross-origin isolation (COOP/COEP)");
         }
-        if (!Number.isSafeInteger(childCount + 1) || childCount < 1) {
+        if (!Number.isSafeInteger(childCount) || childCount < 1 || childCount === Number.MAX_SAFE_INTEGER) {
             throw new RangeError("Abla child worker count must be a positive integer");
         }
         const module = await loadModule(moduleUrl);
         const cohort = createCohort(module, childCount);
+        const actualChildCount = cohort.childCount ?? childCount;
+        if (!Number.isSafeInteger(actualChildCount) || actualChildCount < 1 || actualChildCount > childCount) {
+            throw new RangeError("Invalid Abla cohort child worker count");
+        }
         const slots = [];
         const lifetime = new AbortController();
         let finish;
@@ -141,7 +145,7 @@ compile fun wasmThreadedPageJavaScript(): string =
 
         const pool = await startAblaWorkerPool(module, workerUrl, {
             createWorker: attach,
-            size: childCount + 1,
+            size: actualChildCount + 1,
             bootstrap: index => cohort.bootstrap(index),
             onWorkerFailure: fail,
             signal: lifetime.signal,

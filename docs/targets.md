@@ -75,9 +75,11 @@ maximum. The module declares a 1 GiB maximum by default. Set
 Use a multiple of 65,536 between the module's required initial memory and
 4 GiB. Browser hosts need cross-origin isolation through COOP and COEP.
 
-This target provides shared-memory code generation and linking for
-WebAssembly threads, including atomics and the runtime's wait and notify
-intrinsics. The Wasm runtime currently runs one Abla thread.
+The generated launcher runs guest main in a dedicated worker and executes
+`thread { ... }` jobs in child instances of the same compiled module. Use
+`wasmThreadStackSlots` and `wasmThreadStackBytes` in `abla.toml` to configure the
+link-time stack reservation. The launcher caps the child pool to the reserved
+slots. See [the toolchain reference](toolchain.md) for sizing.
 
 ## Evidence matrix
 

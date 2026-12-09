@@ -66,7 +66,7 @@ grep -q 'requires --target wasm32-wasi-threads' "$output_directory/atomics-unsha
 custom="$output_directory/custom"
 mkdir -p "$custom"
 cp "$cases/shared.ab" "$custom/main.ab"
-printf 'wasmSharedMemoryMaxBytes = 8388608\n' > "$custom/abla.toml"
+printf 'wasmSharedMemoryMaxBytes = 8388608\nwasmThreadStackBytes = 65536\n' > "$custom/abla.toml"
 "$compiler" build "$custom/main.ab" --target wasm32-wasi-threads --fast --no-debug \
     -o "$output_directory/shared-custom.wasm"
 cp "$output_directory/shared-custom.wasm" "$custom/cold.wasm"
@@ -81,6 +81,15 @@ for invalid in 65537 4295032832; do
         exit 1
     fi
     grep -q 'E_WASM_SHARED_MEMORY_MAX' "$custom/invalid.log"
+done
+for invalid in 'wasmThreadStackSlots = 0' 'wasmThreadStackBytes = 65537' 'wasmThreadStackSlots = 64'; do
+    printf '%s\n' "$invalid" > "$custom/abla.toml"
+    if "$compiler" build "$custom/main.ab" --target wasm32-wasi-threads --fast --no-debug \
+        -o "$custom/invalid.wasm" > "$custom/invalid.log" 2>&1; then
+        echo "wasm threads: accepted invalid stack reservation $invalid" >&2
+        exit 1
+    fi
+    grep -q 'E_WASM_THREAD_STACK' "$custom/invalid.log"
 done
 
 # The fixture carves its worker stacks from this linker reservation.
@@ -164,11 +173,11 @@ scheduler_output=build/wasm-threaded-scheduler
 mkdir -p "$scheduler_output"
 "$compiler" build "$cases/build.ab" -o "$scheduler_output/build-driver"
 "$scheduler_output/build-driver"
-ABLA_WASM_STACK_BYTES=2097152 "$compiler" build "$cases/jobs.ab" \
+"$compiler" build "$cases/jobs.ab" \
     --target wasm32-wasi-threads --stdlib-internals --fast --no-debug -o "$scheduler_output/jobs.wasm"
-ABLA_WASM_STACK_BYTES=2097152 "$compiler" build "$cases/thread.ab" \
+"$compiler" build "$cases/thread.ab" \
     --target wasm32-wasi-threads --fast --no-debug -o "$scheduler_output/thread.wasm"
-ABLA_WASM_STACK_BYTES=2097152 "$compiler" build tests/cases/wasm-threads/a4-heap-lock.ab \
+"$compiler" build tests/cases/wasm-threads/a4-heap-lock.ab \
     --target wasm32-wasi-threads --stdlib-internals --fast --no-debug -o "$scheduler_output/a4-heap-lock.wasm"
 cp "$cases/"*.mjs "$scheduler_output/"
 node tools/wasm-threads/node.mjs "$scheduler_output/scenario.mjs"

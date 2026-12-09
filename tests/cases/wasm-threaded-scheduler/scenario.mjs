@@ -13,7 +13,7 @@ async function fixture(host, mode) {
         ...host,
         moduleUrl: new URL("./jobs.wasm", import.meta.url),
         workerUrl: new URL("./jobs-worker.mjs", import.meta.url),
-        memory, stackBytes: 65536, queueCapacity: 2, childCount: 1,
+        memory, queueCapacity: 2, childCount: 1,
         createWorker(url) {
             const worker = host.createWorker(url);
             const endpoint = { terminations: 0 };
