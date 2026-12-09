@@ -15,6 +15,33 @@ fs.mkdirSync(root, { recursive: true });
 const uri = (file) => pathToFileURL(file).href;
 const bytes = (text) => Buffer.byteLength(text);
 
+// Whole replies are compared as text first, and a mismatch reports where they first differ with a short excerpt of each side (assert.deepEqual of
+// two large replies made node build a diff of both: it ran to 112 GB when a replay and a full typing disagreed).
+function stable(value) {
+    if (Array.isArray(value)) return '[' + value.map(stable).join(',') + ']';
+    if (value !== null && typeof value === 'object') {
+        return '{' + Object.keys(value).sort().filter((key) => value[key] !== undefined).map((key) => JSON.stringify(key) + ':' + stable(value[key])).join(',') + '}';
+    }
+    return JSON.stringify(value) ?? 'undefined';
+}
+function firstDifference(left, right, where, depth = 0) {
+    if (depth > 40 || left === right) return null;
+    const objects = left !== null && right !== null && typeof left === 'object' && typeof right === 'object' && Array.isArray(left) === Array.isArray(right);
+    if (!objects) return stable(left) === stable(right) ? null : { where, left, right };
+    const keys = [...new Set([...Object.keys(left), ...Object.keys(right)])].sort();
+    for (const key of keys) {
+        const found = firstDifference(left[key], right[key], where + '.' + key, depth + 1);
+        if (found !== null) return found;
+    }
+    return null;
+}
+function sameReply(actual, expected, message = 'replies differ') {
+    if (stable(actual) === stable(expected)) return;
+    const found = firstDifference(actual, expected, '') ?? { where: '', left: actual, right: expected };
+    const excerpt = (value) => (stable(value) ?? '').slice(0, 300);
+    assert.fail(`${message}: at ${found.where || '(root)'}: actual ${excerpt(found.left)} / expected ${excerpt(found.right)}`);
+}
+
 class Session {
     constructor(project, { mode = 'graph-v1', initialize = true, env = process.env, log = 'service.stderr', unusedImports = false } = {}) {
         this.id = 0;
@@ -2056,10 +2083,10 @@ async function inferredReplay() {
     let revision;
     const check = async (label) => {
         const [a, b] = await Promise.all(sessions.map(session => session.analyze()));
-        assert.deepEqual(a, b, label);
+        sameReply(a, b, label);
         if (revision !== undefined) {
             const [actual, expected] = await Promise.all(sessions.map(s => s.rpc('analyze', { since: revision })));
-            assert.deepEqual(actual, expected, label + ' delta');
+            sameReply(actual, expected, label + ' delta');
         }
         revision = a.revision;
         const details = doc(a, path.join(p, 'dep.ab')).symbols.filter((x) => x.name === 'twice' || x.name === 'label').map((x) => x.detail);
@@ -2107,16 +2134,16 @@ async function incrementalBodyReplay() {
     let revision;
     const check = async (label) => {
         const [a, b] = await Promise.all(sessions.map(session => session.analyze()));
-        assert.deepEqual(a, b, label);
+        sameReply(a, b, label);
         if (revision !== undefined) {
             const [actual, expected] = await Promise.all(sessions.map(s => s.rpc('analyze', { since: revision })));
-            assert.deepEqual(actual, expected, label + ' delta');
+            sameReply(actual, expected, label + ' delta');
         }
         revision = a.revision;
         const editor = { uri: uri(path.join(p, 'main.ab')), offset: bytes(main.slice(0, main.indexOf('answer()'))), revision };
         for (const method of ['query/definition', 'query/hover', 'query/references']) {
             const [actual, expected] = await Promise.all(sessions.map(s => s.rpc(method, editor)));
-            assert.deepEqual(actual, expected, label + ' ' + method);
+            sameReply(actual, expected, label + ' ' + method);
         }
         return fs.readFileSync(replay.log, 'utf8').split('\n').filter(line => line.includes('replayed a type-inert')).length;
     };
@@ -2194,12 +2221,12 @@ async function pendingReplay() {
     const versions = {};
     const check = async (label) => {
         const [a, b] = await Promise.all(sessions.map(session => session.analyze()));
-        assert.deepEqual(a, b, label);
+        sameReply(a, b, label);
         assert.ok(a.pending.length >= 1, label + ': the site is pending');
         const editor = { uri: uri(path.join(p, 'main.ab')), offset: bytes(main.slice(0, main.indexOf('answer()'))), revision: a.revision };
         for (const method of ['query/definition', 'query/hover', 'query/references']) {
             const [actual, expected] = await Promise.all(sessions.map(s => s.rpc(method, editor)));
-            assert.deepEqual(actual, expected, label + ' ' + method);
+            sameReply(actual, expected, label + ' ' + method);
         }
         return fs.readFileSync(replay.log, 'utf8').split('\n').filter(line => line.includes('replayed a type-inert')).length;
     };
@@ -2266,7 +2293,7 @@ async function incrementalHintReplay() {
     const sessions = [replay, full];
     const check = async (label) => {
         const [a, b] = await Promise.all(sessions.map(session => session.analyze()));
-        assert.deepEqual(a, b, label);
+        sameReply(a, b, label);
         const hints = doc(a, path.join(p, 'main.ab')).diagnostics.map((d) => d.code).filter((c) => c === 'W_POSITIONAL_CONSTRUCTOR' || c === 'W_COPY_CALL').sort();
         assert.deepEqual(hints, ['W_COPY_CALL', 'W_POSITIONAL_CONSTRUCTOR'], label);
         return fs.readFileSync(replay.log, 'utf8').split('\n').filter(line => line.includes('replayed a type-inert')).length;
@@ -2313,7 +2340,7 @@ async function incrementalUnusedImportReplay() {
     const check = async (text, expectedHits, warnings) => {
         const [snapshot, reference] = await Promise.all(sessions.map(s => s.analyze()));
         assert.equal(snapshot.complete, true);
-        assert.deepEqual(snapshot, reference);
+        sameReply(snapshot, reference);
         const edited = doc(snapshot, file);
         assert.deepEqual(edited.diagnostics.map(d => d.code), Array(warnings).fill('W_UNUSED_IMPORT'));
         const diagnostic = edited.diagnostics.find(d => d.message.includes('unused.ab'));
@@ -2324,7 +2351,7 @@ async function incrementalUnusedImportReplay() {
         assert.equal(removed, 'import "unused.ab"\n');
         if (revision !== undefined) {
             const [actual, expected] = await Promise.all(sessions.map(s => s.rpc('analyze', { since: revision })));
-            assert.deepEqual(actual, expected);
+            sameReply(actual, expected);
         }
         revision = snapshot.revision;
         const log = fs.readFileSync(replay.log, 'utf8');
@@ -3522,7 +3549,7 @@ async function idleRelease() {
     await pause(300);
     assert.equal(releases(s), 1, 'released again with no analysis between');
     const again = await s.analyze();
-    assert.deepEqual(again, first);
+    sameReply(again, first);
     assert.equal(await released(s, 2), 2, 'no release after the second analysis');
     await s.close();
 }
@@ -3632,10 +3659,10 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
     let version = 0;
     const check = async (text, expectedHits) => {
         const [actual, expected] = await Promise.all(sessions.map(s => s.analyze()));
-        assert.deepEqual(actual, expected);
+        sameReply(actual, expected);
         if (revision !== undefined) {
             const [delta, ref] = await Promise.all(sessions.map(s => s.rpc('analyze', { since: revision })));
-            assert.deepEqual(delta, ref);
+            sameReply(delta, ref);
         }
         revision = actual.revision;
         const expression = text.slice(head.length, -rest.length);
@@ -3647,7 +3674,7 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
             : { uri: uri(file), offset: bytes(text.slice(0, use)), revision };
         for (const method of ['query/definition', 'query/hover', 'query/references']) {
             const [found, ref] = await Promise.all(sessions.map(s => s.rpc(method, editor)));
-            assert.deepEqual(found, ref);
+            sameReply(found, ref);
         }
         const log = fs.readFileSync(replay.log, 'utf8');
         assert.equal(log.match(/rechecked one scalar body/g)?.length ?? 0, expectedHits, log);
@@ -3656,7 +3683,7 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
             const at = bytes(text.slice(0, text.lastIndexOf('7')));
             const params = { baseRevision: revision, edits: [{ uri: uri(file), start: at, end: at + 1, newText: '8' }] };
             const [found, ref] = await Promise.all(sessions.map(s => s.rpc('refactor/validate', params)));
-            assert.deepEqual(found, ref);
+            sameReply(found, ref);
             assert.equal(found.result.valid, true, found.result.reason);
         }
     };
@@ -3794,7 +3821,7 @@ async function checkedScalarBody(calls = false, operators = false, locals = fals
                     assert.ok(!('error' in await session.rpc(libraryVersion === 1 ? 'document/open' : 'document/change', { uri: uri(library), version: libraryVersion, text })));
                 }
                 const [actual, expected] = await Promise.all(sessions.map(s => s.analyze()));
-                assert.deepEqual(actual, expected);
+                sameReply(actual, expected);
                 revision = actual.revision;
             };
             // While `twice` returns `bool`, the body is an error, which full typing reports. Once the library is back (fully typed again,
@@ -3888,16 +3915,16 @@ tests.checked_interface = async () => {
     let revision;
     const check = async expected => {
         const [actual, oracle] = await Promise.all(sessions.map(s => s.analyze()));
-        assert.deepEqual(actual, oracle);
+        sameReply(actual, oracle);
         if (revision !== undefined) {
             const [delta, ref] = await Promise.all(sessions.map(s => s.rpc('analyze', { since: revision })));
-            assert.deepEqual(delta, ref);
+            sameReply(delta, ref);
         }
         revision = actual.revision;
         for (const method of ['query/definition', 'query/hover', 'query/references']) {
             const params = { uri: dependent, offset, revision };
             const [reply, ref] = await Promise.all(sessions.map(s => s.rpc(method, params)));
-            assert.deepEqual(reply, ref);
+            sameReply(reply, ref);
         }
         const log = fs.readFileSync(replay.log, 'utf8');
         assert.equal(log.match(/rechecked scalar interface and dependents/g)?.length ?? 0, expected, log);
@@ -3924,7 +3951,7 @@ tests.checked_interface = async () => {
         const [checked, oracle] = await Promise.all(sessions.map(s => s.rpc('refactor/validate', {
             baseRevision: revision, edits: [{ uri: provider, start, end: bytes(base) - 1, newText: 'f64 = 4.0' }],
         })));
-        assert.deepEqual(checked, oracle);
+        sameReply(checked, oracle);
         assert.equal(checked.result.valid, true, checked.result.reason);
         const extraReader = reader + 'fun anotherCondition(): bool = true\n' +
             'fun withAnotherCall(): bool = anotherCondition() && (interfaceSample() == interfaceSample())\n';
