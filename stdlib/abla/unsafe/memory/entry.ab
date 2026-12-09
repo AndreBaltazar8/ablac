@@ -62,13 +62,17 @@ resource class NativePointerCell(
 resource class NativeByteBuffer(
     val address: i64*,
     val capacity: int,
-    var closed: bool
+    var closed: bool,
+    // The bytes the checked accessors may touch: the capacity while open, zero once closed or adopted, so each accessor's one bounds
+    // comparison also refuses a closed buffer (a separate read of `closed` in every load was a third of a load loop's time).
+    var limit: int
 ) {
     // Frees the buffer storage if it has not already been closed or adopted.
     trusted fun drop(): void {
         if (!closed) {
             ablaUnsafeFree(address)
             closed = true
+            limit = 0
         }
     }
 }
@@ -178,18 +182,18 @@ trusted fun borrowNativeCString(value: i64*): string =
 trusted fun nativeByteBuffer(capacity: int): NativeByteBuffer {
     var size = capacity
     if (size < 0) size = 0
-    NativeByteBuffer(ablaUnsafeAllocate(size), size, false)
+    NativeByteBuffer(ablaUnsafeAllocate(size), size, false, size)
 }
 
 // Reads an unsigned byte at `index`, or zero for a closed buffer or an out-of-bounds index.
 trusted fun NativeByteBuffer.load(index: int): int {
-    if (this.closed || index < 0 || index >= this.capacity) 0
+    if (index < 0 || index >= this.limit) 0
     else ablaUnsafeLoadU8(ablaUnsafePointerOffset(this.address, index))
 }
 
 // Reads eight bytes as a native signed integer starting at byte `offset`. Returns zero when closed or the full word does not fit. The word must end by `capacity`: the check is `offset <= capacity - 8`, as `offset + 8` wraps for an offset near 2^63 (here and in the stores).
 trusted fun NativeByteBuffer.loadI64(offset: int): int {
-    if (this.closed || offset < 0 || offset > this.capacity - 8) 0
+    if (offset < 0 || offset > this.limit - 8) 0
     else ablaUnsafeLoadI64(ablaUnsafePointerOffset(this.address, offset))
 }
 
@@ -209,7 +213,7 @@ trusted fun nativeByteBufferStore(
     value: int
 ): bool {
     var stored = false
-    if (!buffer.closed && index >= 0 && index < buffer.capacity) {
+    if (index >= 0 && index < buffer.limit) {
         ablaUnsafeStoreU8(
             ablaUnsafePointerOffset(buffer.address, index),
             value
@@ -230,7 +234,7 @@ trusted fun nativeByteBufferStoreI64(
     value: int
 ): bool {
     var stored = false
-    if (!buffer.closed && offset >= 0 && offset <= buffer.capacity - 8) {
+    if (offset >= 0 && offset <= buffer.limit - 8) {
         ablaUnsafeStoreI64(
             ablaUnsafePointerOffset(buffer.address, offset),
             value
@@ -251,7 +255,7 @@ trusted fun nativeByteBufferStorePointer(
     value: i64*
 ): bool {
     var stored = false
-    if (!buffer.closed && offset >= 0 && offset <= buffer.capacity - 8) {
+    if (offset >= 0 && offset <= buffer.limit - 8) {
         ablaUnsafeStorePointer(
             ablaUnsafePointerOffset(buffer.address, offset),
             value
@@ -273,13 +277,13 @@ trusted fun NativeByteBuffer.storePointer(
 
 // Reads two bytes as an unsigned integer starting at byte `offset`, or zero when closed or out of bounds.
 trusted fun NativeByteBuffer.loadU16(offset: int): int {
-    if (this.closed || offset < 0 || offset > this.capacity - 2) 0
+    if (offset < 0 || offset > this.limit - 2) 0
     else ablaUnsafeLoadU16(ablaUnsafePointerOffset(this.address, offset))
 }
 
 // Reads four bytes as an unsigned integer starting at byte `offset`, or zero when closed or out of bounds.
 trusted fun NativeByteBuffer.loadU32(offset: int): int {
-    if (this.closed || offset < 0 || offset > this.capacity - 4) 0
+    if (offset < 0 || offset > this.limit - 4) 0
     else ablaUnsafeLoadU32(ablaUnsafePointerOffset(this.address, offset))
 }
 
@@ -297,14 +301,14 @@ trusted fun NativeByteBuffer.loadF64(offset: int): f64 = f64FromBits(this.loadI6
 
 // Stores the low 16 bits of `value` at byte `offset`. Returns false when closed or out of bounds.
 trusted fun NativeByteBuffer.storeU16(offset: int, value: int): bool {
-    if (this.closed || offset < 0 || offset > this.capacity - 2) return false
+    if (offset < 0 || offset > this.limit - 2) return false
     ablaUnsafeStoreU16(ablaUnsafePointerOffset(this.address, offset), value)
     true
 }
 
 // Stores the low 32 bits of `value` at byte `offset` (an unsigned or a signed 32-bit integer). Returns false when closed or out of bounds.
 trusted fun NativeByteBuffer.storeU32(offset: int, value: int): bool {
-    if (this.closed || offset < 0 || offset > this.capacity - 4) return false
+    if (offset < 0 || offset > this.limit - 4) return false
     ablaUnsafeStoreU32(ablaUnsafePointerOffset(this.address, offset), value)
     true
 }
@@ -417,6 +421,7 @@ trusted fun NativeByteBuffer.adoptString(length: int): string {
         )
         result = ablaUnsafeAdoptString(this.address, length)
         this.closed = true
+        this.limit = 0
     }
     result
 }
@@ -427,6 +432,7 @@ trusted fun NativeByteBuffer.close(): bool {
     if (!this.closed) {
         ablaUnsafeFree(this.address)
         this.closed = true
+        this.limit = 0
         released = true
     }
     released
