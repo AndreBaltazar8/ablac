@@ -28,6 +28,7 @@ import "fix_imports.ab"
 import "analysis_graph.ab"
 import "analysis_service.ab"
 import "eval.ab"
+import "module.ab"
 import "module_paths.ab"
 
 val BOOTSTRAP_FIX_ROUNDS = 5
@@ -87,6 +88,63 @@ fun bootstrapFixCollect(path: Path, var files: array<string>): void {
     return
 }
 
+/** Finds the nearest manifest's project entry, using the same rules as a project build. Caches the answer per directory. */
+fun bootstrapFixProjectEntry(file: string, var cache: Map<string, string>): string {
+    var directory = Path(file).parent().text
+    val visited: array<string> = []
+    var found = ""
+    var done = false
+    while (!done) {
+        if (cache.has(directory)) {
+            found = cache.get(directory) ?? ""
+            done = true
+        } else {
+            visited.append(directory)
+            val manifest = Path(directory).child("abla.toml")
+            if (manifest.exists()) {
+                val project = bootstrapProjectDescriptor(directory)
+                if (project.valid && Path(project.entry).info().isFile()) found = bootstrapNormalizeModulePath(project.entry)
+                done = true
+            } else {
+                val parent = Path(directory).parent().text
+                if (parent == directory || parent == "") done = true
+                else directory = parent
+            }
+        }
+    }
+    for (visit in visited) cache.set(visit, found)
+    found
+}
+
+/** Returns the first error in a document, or an empty string. The service omits severity for errors. */
+private fun bootstrapFixFirstError(document: Json): string {
+    for (diagnostic in document.get("diagnostics").values) {
+        if (diagnostic.has("severity")) continue
+        val code = diagnostic.getString("code")
+        val prefix = "error[$code]: "
+        val line = diagnostic.getString("message").split("\n")[0]
+        return "$code: ${if (line.startsWith(prefix)) line.slice(prefix.size, line.size) else line}"
+    }
+    ""
+}
+
+// A clean result covers a requested file. An error in another entry's graph
+// leaves the file eligible for its own analysis.
+private fun bootstrapFixRecordDocuments(result: Json, known: Map<string, bool>,
+    var covered: Map<string, bool>, var incomplete: Map<string, string>): void {
+    for (document in result.get("documents").values) {
+        val path = bootstrapAnalysisGraphPath(document.getString("uri"))
+        if (!known.has(path)) continue
+        val failure = bootstrapFixFirstError(document)
+        if (failure == "") {
+            covered.set(path, true)
+            incomplete.set(path, "")
+        } else if ((incomplete.get(path) ?? failure) != "") {
+            incomplete.set(path, failure)
+        }
+    }
+}
+
 /** Runs the editor service with `requests` (JSON lines) and answers by request id. */
 /** The answers of `session`'s service to `requests`, by id. The service is initialized once, and a document is opened only when its
  *  text is not the one it has: what is unchanged stays typed from the analyses before. */
@@ -144,7 +202,7 @@ fun bootstrapFixPrelude(roots: array<string>, files: array<string>, unsaved: Map
     var id = 2
     for (path in unsaved.keys()) {
         requests.append($jsons {"schema": 1, "id": id, "method": "document/open", "params": {
-            "uri": "file://$path", "version": 1, "text": unsaved.get(path) ?? ""}})
+            "uri": bootstrapAnalysisGraphUri(path), "version": 1, "text": unsaved.get(path) ?? ""}})
         id = id + 1
     }
     requests.append($jsons {"schema": 1, "id": 1000, "method": "analyze", "params": {"roots": jsonArray(documents)}})
@@ -418,7 +476,7 @@ fun bootstrapFixCompileTimeSpans(result: Json): Map<string, array<int>> {
         val uri = uris.get(id) ?? ""
         val begin = begins.get(id) ?? 0
         val end = ends.get(id) ?? 0
-        val path = uri.slice(7, uri.size)
+        val path = bootstrapAnalysisGraphPath(uri)
         val list = spans.get(path) ?? []
         list.append(begin)
         list.append(end)
@@ -596,7 +654,7 @@ fun bootstrapFixCommand(arguments: array<string>): int {
     bootstrapProcessScratchBase = scratch
     bootstrapAnalysisConfigureEvalMemory()
     val uris: array<Json> = []
-    for (file in files) uris.append(jsonString("file://$file"))
+    for (file in files) uris.append(jsonString(bootstrapAnalysisGraphUri(file)))
     val session = BootstrapFixSession(BootstrapAnalysisService([], [], 1, false, true), false, 0, 1, Map(), Map(), jsonArray(uris),
         jsonNull())
     val known: Map<string, bool> = Map()
@@ -609,7 +667,22 @@ fun bootstrapFixCommand(arguments: array<string>): int {
     // One analysis an entry: a graph analysis takes one root, and reaches the modules it imports. The files named are taken in
     // order, each one no earlier entry's analysis reached.
     val covered: Map<string, bool> = Map()
-    for (entry in files) {
+    // The packages' own entries come first: one analysis from an entry types all it reaches (every named file among them that has no
+    // error there), so a file that is no entry of its own is hinted like the rest. A file still unreached, or with an error there, is
+    // analysed as an entry of its own after them.
+    val analysisEntries: array<string> = []
+    val manifests: Map<string, string> = Map()
+    val projectEntries: Map<string, bool> = Map()
+    for (file in files) {
+        val packageEntry = bootstrapFixProjectEntry(file, manifests)
+        if (packageEntry == "" || projectEntries.has(packageEntry)) continue
+        projectEntries.set(packageEntry, true)
+        analysisEntries.append(packageEntry)
+    }
+    for (file in files) analysisEntries.append(file)
+    // Why a named file has no typed analysis: the first error of the last analysis that reached it ("" when one reached it without).
+    val incomplete: Map<string, string> = Map()
+    for (entry in analysisEntries) {
         if (covered.has(entry)) continue
         covered.set(entry, true)
         var round = 0
@@ -621,14 +694,15 @@ fun bootstrapFixCommand(arguments: array<string>): int {
             val analysis = answers.get(1000) ?? jsonNull()
             val result = analysis.get("result")
             if (result.isNull() || !result.get("documents").isArray() || result.get("documents").size() == 0) {
-                if (round == 0) skipped.append("skipped $entry: the analysis of it gave no documents")
+                if (round == 0 && known.has(entry)) {
+                    val issues = result.get("issues").values
+                    val issue = if (issues.size > 0) issues[0] else analysis.get("error")
+                    val message = issue.getString("message")
+                    incomplete.set(entry, if (message != "") "${issue.getString("code")}: $message" else "analysis gave no document")
+                }
                 break
             }
-            // (Every named file this analysis reached is done with it: one later in the list is no entry of its own.)
-            for (document in result.get("documents").values) {
-                val reached = document.getString("uri").slice(7, document.getString("uri").size)
-                if (known.has(reached)) covered.set(reached, true)
-            }
+            bootstrapFixRecordDocuments(result, known, covered, incomplete)
             val revision = result.getString("revision")
             // (Code a subparser or a `#` site runs: the analysis does not run it, so a fix there is left.)
             val compileTime = bootstrapFixCompileTimeSpans(result)
@@ -637,7 +711,7 @@ fun bootstrapFixCommand(arguments: array<string>): int {
             val texts: Map<string, string> = Map()
             val baselines: Map<string, Json> = Map()
             for (held in result.get("documents").values) {
-                val path = held.getString("uri").slice(7, held.getString("uri").size)
+                val path = bootstrapAnalysisGraphPath(held.getString("uri"))
                 if (!known.has(path)) continue
                 // (The service holds a document's symbols and occurrences as their JSON text: a named file's are read as the editor
                 // would read them.)
@@ -675,6 +749,7 @@ fun bootstrapFixCommand(arguments: array<string>): int {
             session.passed = jsonNull()
             val accepted = bootstrapFixValidate(session, revision, planned, skipped, texts, baselines)
             if (accepted.keys().isEmpty()) break
+            bootstrapFixRecordDocuments(session.passed, known, covered, incomplete)
             for (path in accepted.keys()) {
                 val fixes = accepted.get(path) ?? []
                 val before = texts.get(path) ?? ""
@@ -696,9 +771,9 @@ fun bootstrapFixCommand(arguments: array<string>): int {
         }
     }
     Path(scratch).removeTree()
+    val here = bootstrapFixImportsAbsolute(".")
     if (!write) {
         // (Paths as given relative to the current directory when they are under it.)
-        val here = bootstrapFixImportsAbsolute(".")
         for (path in current.keys().sorted()) {
             val shown = if (path.startsWith("$here/")) path.slice(here.size + 1, path.size) else path
             linuxPrintStandardOutput(bootstrapFixDiff(shown, original.get(path) ?? "", current.get(path) ?? ""))
@@ -711,10 +786,24 @@ fun bootstrapFixCommand(arguments: array<string>): int {
         listed.set(line, true)
         linuxPrintStandardOutput("$line\n")
     }
+    // A file no analysis typed has no hints whatever it holds: say so, not "0 fixes".
+    var unhinted = 0
+    for (file in known.keys().sorted()) {
+        val reason = incomplete.get(file) ?? "analysis gave no document"
+        if (reason == "") continue
+        unhinted = unhinted + 1
+        if (unhinted <= 20) {
+            val shown = if (file.startsWith("$here/")) file.slice(here.size + 1, file.size) else file
+            linuxPrintStandardOutput("no hints: analysis incomplete ($reason) in $shown\n")
+        }
+    }
+    if (unhinted > 20) linuxPrintStandardOutput("no hints: analysis incomplete in ${unhinted - 20} more file(s)\n")
     val byCode: array<string> = []
     for (code in counts.keys().sorted()) byCode.append("$code ${counts.get(code) ?? 0}")
-    linuxPrintStandardOutput("fix: ${if (write) "applied" else "would apply"} $applied fix(es) in ${current.keys().size} file(s)" +
-        "${if (byCode.isEmpty()) "" else " (${byCode.join(", ")})"}; ${listed.keys().size} left\n")
+    if (applied > 0 || unhinted == 0 || listed.keys().size > 0) {
+        linuxPrintStandardOutput("fix: ${if (write) "applied" else "would apply"} $applied fix(es) in ${current.keys().size} file(s)" +
+            "${if (byCode.isEmpty()) "" else " (${byCode.join(", ")})"}; ${listed.keys().size} left\n")
+    }
     if (check && applied > 0) 1 else 0
 }
 
@@ -723,7 +812,7 @@ fun bootstrapFixCommand(arguments: array<string>): int {
 fun bootstrapFixMore(session: BootstrapFixSession, known: Map<string, bool>, only: array<string>): bool {
     if (!session.passed.get("documents").isArray()) return true
     for (document in session.passed.get("documents").values) {
-        val path = document.getString("uri").slice(7, document.getString("uri").size)
+        val path = bootstrapAnalysisGraphPath(document.getString("uri"))
         if (!known.has(path)) continue
         val text = document.getString("text")
         for (fix in bootstrapFixCandidates(document, only)) if (!session.refused.has(bootstrapFixKey(path, text, fix))) return true
@@ -735,9 +824,10 @@ fun bootstrapFixMore(session: BootstrapFixSession, known: Map<string, bool>, onl
 fun bootstrapFixEdits(fixes: Map<string, array<BootstrapFixCandidate>>): Json {
     val edits: array<Json> = []
     for (path in fixes.keys()) {
+        val uri = bootstrapAnalysisGraphUri(path)
         for (fix in fixes.get(path) ?? []) {
             for (index in 0 until fix.begins.size) {
-                edits.append($json {"uri": "file://$path", "start": fix.begins[index], "end": fix.ends[index], "newText": fix.texts[index]})
+                edits.append($json {"uri": uri, "start": fix.begins[index], "end": fix.ends[index], "newText": fix.texts[index]})
             }
         }
     }
@@ -834,7 +924,7 @@ fun bootstrapFixSuspects(introduced: Json, owners: array<string>, fixes: array<B
     for (error in introduced.values) {
         val uri = error.getString("uri")
         if (!uri.startsWith("file://")) continue
-        val path = uri.slice(7, uri.size)
+        val path = bootstrapAnalysisGraphPath(uri)
         val text = texts.get(path) ?? continue
         // The error's place in the text before the edits: its own edit's when it is in one.
         val at = error.get("range").getInt("start")
@@ -946,9 +1036,10 @@ fun bootstrapFixVerdict(answers: Map<int, Json>, index: int, set: Map<string, ar
     }
     for (path in set.keys()) {
         val before = baselines.get(path) ?? continue
+        val uri = before.getString("uri")
         var after = jsonNull()
         for (document in result.get("snapshot").get("documents").values) {
-            if (document.getString("uri") == "file://$path") after = document
+            if (document.getString("uri") == uri) after = document
         }
         if (after.isNull()) return "the analysis with the edits has no $path"
         val text = texts.get(path) ?? ""

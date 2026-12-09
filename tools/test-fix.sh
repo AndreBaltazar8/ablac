@@ -109,6 +109,38 @@ for file in main lib other; do
     [[ $file == lib ]] || cmp -s "named/$file.ab" "$cases/multi.expected/$file.ab" || fail "two files: $file.ab is not multi.expected/$file.ab" named.log
 done
 
+# Only the project entry loads the type of the constructor. Fix that library
+# alone, using the entry for context and preserving every other file.
+cp -r "$cases/project-entry" "project entry"
+"$compiler" fix "project entry/src/lib.ab" --only W_POSITIONAL_CONSTRUCTOR --write > entry.log 2>&1 ||
+    fail "project entry: fix failed" entry.log
+grep -qF 'W_POSITIONAL_CONSTRUCTOR 1' entry.log &&
+    grep -qF 'Wide(a = 42, b = 2,' "project entry/src/lib.ab" ||
+    fail "project entry: library was not fixed through the entry graph" entry.log
+for file in main types; do
+    cmp -s "project entry/src/$file.ab" "$cases/project-entry/src/$file.ab" ||
+        fail "project entry: an unrequested file was changed"
+done
+
+# The default project entry is src/main.ab. It gives the same result.
+cp -r "$cases/project-entry" default-entry
+sed -i '/^entry =/d' default-entry/abla.toml
+"$compiler" fix default-entry/src/lib.ab --only W_POSITIONAL_CONSTRUCTOR > default-entry.log 2>&1 ||
+    fail "default project entry: fix failed" default-entry.log
+grep -qF 'W_POSITIONAL_CONSTRUCTOR 1' default-entry.log ||
+    fail "default project entry: no hint" default-entry.log
+
+# Strict imports make Wide unimported through the entry, and unknown when
+# retrying the named file alone. Report the latter to prove it was retried.
+cp -r "$cases/project-entry" incomplete
+sed -i 's/"flat"/"imports"/' incomplete/abla.toml
+"$compiler" fix incomplete/src/lib.ab --only W_POSITIONAL_CONSTRUCTOR > incomplete.log 2>&1 ||
+    fail "incomplete analysis: fix failed" incomplete.log
+grep -q '^no hints: analysis incomplete (E_SEMANTIC: call.target:Wide.*) in incomplete/src/lib.ab$' incomplete.log ||
+    fail "incomplete analysis: no error from the file's own analysis" incomplete.log
+! grep -q '^fix: would apply 0' incomplete.log ||
+    fail "incomplete analysis: printed a zero-fix summary" incomplete.log
+
 # A program with compile-time code (compile-time.ab): the fix away from its `#` sites is applied, the one inside a site is left.
 cp "$cases/compile-time.ab" ct.ab
 "$compiler" fix ct.ab --write > ct.log 2>&1 || fail "compile-time code failed" ct.log
