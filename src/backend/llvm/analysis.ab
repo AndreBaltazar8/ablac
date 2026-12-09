@@ -104,6 +104,34 @@ fun bootstrapLlvmNeedsHostRuntime(program: BootstrapIrProgram, nativeConcurrency
     needed
 }
 
+private fun bootstrapLlvmThreadedStmUses(instructions: array<BootstrapInstruction>): int {
+    var uses = 0
+    for (instruction in instructions) {
+        if (instruction.opcode == "thread.create") uses = uses | 1
+        if (instruction.opcode == "call") {
+            val name = instruction.text
+            if (name == "__ablaRuntimeStmAtomic" || name == "__ablaRuntimeStmOrElse" ||
+                name == "__ablaRuntimeStmRetry" || name == "__ablaRuntimeTVarCreate" ||
+                name == "__ablaRuntimeStmRead" || name == "__ablaRuntimeStmWrite") uses = uses | 2
+        }
+        if (uses == 3) return uses
+    }
+    uses
+}
+
+// The shared target can still run the single-instance STM runtime, including
+// its Wasm unwind path, as long as the program cannot start a worker.
+fun bootstrapLlvmNeedsThreadedStm(program: BootstrapIrProgram, reachable: array<bool>): bool {
+    var uses = bootstrapLlvmThreadedStmUses(program.instructions)
+    if (uses == 3) return true
+    for (index in 0 until program.functions.size) {
+        if (!reachable[index]) continue
+        uses = uses | bootstrapLlvmThreadedStmUses(program.functions[index].instructions)
+        if (uses == 3) return true
+    }
+    false
+}
+
 // Does the program collect under allocation pressure, which makes every
 // allocating function a rooted safe point? A hosted native program with `main`
 // does by default; it opts out (manual collection: only `memoryCollect()`

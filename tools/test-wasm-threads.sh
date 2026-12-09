@@ -63,6 +63,14 @@ if "$compiler" build "$cases/atomics.ab" --target wasm32-wasi --stdlib-internals
 fi
 grep -q 'requires --target wasm32-wasi-threads' "$output_directory/atomics-unshared.log"
 
+if "$compiler" build "$cases/threaded-stm-refused.ab" --target wasm32-wasi-threads --fast \
+    --no-debug --no-cache -o "$output_directory/threaded-stm-refused.wasm" \
+    > "$output_directory/threaded-stm-refused.log" 2>&1; then
+    echo "wasm threads: a program starting workers accepted STM" >&2
+    exit 1
+fi
+grep -q 'error\[E_WASM_THREADED_STM\]' "$output_directory/threaded-stm-refused.log"
+
 custom="$output_directory/custom"
 mkdir -p "$custom"
 cp "$cases/shared.ab" "$custom/main.ab"
