@@ -8,6 +8,7 @@
 #   - root: the root defines a trusted function and an extern:"c" declaration itself: built (every case does);
 #   - trusted, extern: a dependency's definition without the line is refused naming dependency, function, line and
 #     the line to add; with the line it builds and runs;
+#   - block: the same for a `trusted("…") { }` block in a dependency's ordinary function;
 #   - orc: a dependency using abla/llvm/orc (trusted-only, #192 A) is native.trust from ordinary code, and from a trusted
 #     function needs the line;
 #   - transitive: a leaf's definition needs the root's line for the leaf, the middle package's line is not enough;
@@ -83,9 +84,22 @@ fun dependencyValue(): string = "${doubled(21)}"'
 extern_source='extern:"c" fun labs(value: int): int
 fun dependencyValue(): string = "${labs(-42)}"'
 
-for kind in trusted extern; do
-    source=$trusted_source
-    [[ $kind == trusted ]] || source=$extern_source
+# (A `trusted("…") { }` block of an ordinary function is trusted code: the same line is needed.)
+block_source='import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+fun dependencyValue(): string {
+    val buffer = nativeByteBuffer(8)
+    val known = trusted("the buffer is open") { nativePointerAddress(buffer.address) != 0 }
+    buffer.close()
+    return "${if (known) 42 else 0}"
+}'
+
+for kind in trusted extern block; do
+    case $kind in
+        trusted) source=$trusted_source ;;
+        extern) source=$extern_source ;;
+        block) source=$block_source ;;
+    esac
     repository "$out/$kind/dep" dep "$source"
     commit "$out/$kind/dep" dependency
     application "$kind" dep

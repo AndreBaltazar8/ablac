@@ -1734,7 +1734,7 @@ class BootstrapParser(
         this.skipSeparators()
         if (this.at(BOOTSTRAP_TOKEN_FUN) || this.at(BOOTSTRAP_TOKEN_CLASS) ||
             this.at(BOOTSTRAP_TOKEN_INTERFACE) || this.at(BOOTSTRAP_TOKEN_AT) ||
-            this.at(BOOTSTRAP_TOKEN_TRUSTED) || this.at(BOOTSTRAP_TOKEN_NOESCAPE) ||
+            (this.at(BOOTSTRAP_TOKEN_TRUSTED) && !this.atTrustedBlock()) || this.at(BOOTSTRAP_TOKEN_NOESCAPE) ||
             this.at(BOOTSTRAP_TOKEN_RESOURCE) || this.at(BOOTSTRAP_TOKEN_EXTERN) ||
             this.at(BOOTSTRAP_TOKEN_COMPILE)) {
             return this.parseDeclarationBlock(start)
@@ -2630,6 +2630,47 @@ class BootstrapParser(
         BootstrapExpression("atomic", "", start.begin(), body.end, [body])
     }
 
+    /** At `trusted(` or `trusted {` in an expression: a trusted block, not the `trusted fun` / `trusted extern` modifier. */
+    fun atTrustedBlock(): bool =
+        this.at(BOOTSTRAP_TOKEN_TRUSTED) && this.position + 1 < this.tokens.size &&
+        (this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_LPAREN ||
+         this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_LBRACE)
+
+    /** `trusted("why this is safe") { … }`: a "trusted" node (text = the reason) over its block. The reason is a string literal
+     *  without `${}`, not empty: the safety argument that the review tools list. */
+    fun parseTrustedBlock(): BootstrapExpression {
+        val start = this.tokens[this.position]
+        this.position = this.position + 1
+        var reason = ""
+        if (this.at(BOOTSTRAP_TOKEN_LPAREN)) {
+            this.position = this.position + 1
+            val written = this.parseExpression()
+            if (written.kind == "string" && written.text.trim() != "") {
+                reason = written.text
+            } else this.failAt(
+                "TRUSTED_REASON",
+                "the reason of a `trusted` block is a string literal, not empty and without `\${}`",
+                written.begin,
+                written.end,
+                "say why the code is safe: `trusted(\"the length is checked above\") { … }`"
+            )
+            this.expect(BOOTSTRAP_TOKEN_RPAREN)
+        } else this.fail(
+            "TRUSTED_REASON",
+            "a `trusted` block needs its reason",
+            "`trusted(\"why the code is safe\") { … }`"
+        )
+        this.skipSeparators()
+        if (!this.at(BOOTSTRAP_TOKEN_LBRACE)) {
+            this.fail("TRUSTED_BODY", "expected a block after `trusted(\"…\")`")
+            BootstrapExpression("trusted", reason, start.begin(), start.end(),
+                [BootstrapExpression("invalid", "", start.end(), start.end(), [])])
+        } else {
+            val body = this.parseBlock()
+            BootstrapExpression("trusted", reason, start.begin(), body.end, [body])
+        }
+    }
+
     fun parseRegion(): BootstrapExpression {
         val start = this.tokens[this.position]
         this.position = this.position + 1
@@ -2825,6 +2866,8 @@ class BootstrapParser(
             this.parseIf()
         } else if (this.at(BOOTSTRAP_TOKEN_WHEN)) {
             this.parseWhen()
+        } else if (this.atTrustedBlock()) {
+            this.parseTrustedBlock()
         } else if (this.atContextualKeyword("region", BOOTSTRAP_TOKEN_LBRACE)) {
             this.parseRegion()
         } else if (this.atContextualKeyword("atomic", BOOTSTRAP_TOKEN_LBRACE)) {

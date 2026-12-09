@@ -11841,6 +11841,12 @@ class BootstrapAnalyzer(
     // W_TRUSTED_UNUSED: set when the body of a trusted function being analyzed used something only trusted code may (a trusted
     // extern, a trusted-only declaration, field or constructor).
     var trustNeeded: bool = false,
+    // How many `trusted("…") { }` blocks around the code being analyzed add to trustedDepth (a lambda inside one is not trusted:
+    // it may run after the block, so it gets trustedDepth - trustedBlocks).
+    var trustedBlocks: int = 0,
+    // W_TRUSTED_UNUSED: a lambda made inside a block keeps the grant of the function around the block, not the block's: what it used
+    // is credited to the function (set here, and read when the block ends), never to the block.
+    var trustLeaked: bool = false,
     // The locals by name (localIndex.last, then .previous): a name's lookup
     // walks only the locals of that name, not every local of the function.
     var localIndex: BootstrapLocalIndex = bootstrapLocalIndex(),
@@ -15675,6 +15681,19 @@ class BootstrapAnalyzer(
         return
     }
 
+    /** W_TRUSTED_UNUSED (opt-in) for a `trusted("…") { }` block: its candidate record (name "" is a block) unless one analysis of it needed trust
+     *  (bootstrapTrustedNeeded), as noteTrustedUnused does for a function. */
+    fun noteTrustedBlock(expression: BootstrapExpression): void {
+        if (!bootstrapUnusedTrustedRequested || this.currentGeneratedNamespace != "") return
+        val place = "${this.currentSourceIdentity}:${expression.begin}"
+        if (this.trustNeeded) {
+            bootstrapTrustedNeeded.set(place, true)
+            return
+        }
+        // (The place is the keyword, not the block, so the editor marks `trusted` and not the code inside.)
+        bootstrapTrustedUnused.append(BootstrapUnusedTrusted(this.currentSourceIdentity, expression.begin, expression.begin + 7, ""))
+    }
+
     // A use of `name`, a trusted-only declaration (`spec` its marker), from code that is not trusted, at `begin`..`end`:
     // `native.trust:<name>` in the "error" phase; in the "warn" phase a warning, once per place, and the build goes on.
     // A declaration reached through an aliased import is named as its source spells it, not by its module-qualified name.
@@ -16163,7 +16182,7 @@ class BootstrapAnalyzer(
             fresh = allFresh
         }
         if (!fresh &&
-            (expression.kind == "compile" || expression.kind == "region") &&
+            (expression.kind == "compile" || expression.kind == "region" || expression.kind == "trusted") &&
             expression.children.size > 0) {
             fresh = this.expressionProducesFreshManagedReference(
                 expression.children[0], depth, allowVisibleLocals
@@ -17803,7 +17822,7 @@ class BootstrapAnalyzer(
             }
             return matches
         }
-        if ((expression.kind == "compile" || expression.kind == "region") &&
+        if ((expression.kind == "compile" || expression.kind == "region" || expression.kind == "trusted") &&
             expression.children.size > 0) {
             return this.managedReferenceMatchesContract(
                 expression.children[0], contract
@@ -18100,7 +18119,7 @@ class BootstrapAnalyzer(
             }
         }
         if (source == "" &&
-            (expression.kind == "compile" || expression.kind == "region") &&
+            (expression.kind == "compile" || expression.kind == "region" || expression.kind == "trusted") &&
             expression.children.size > 0) {
             source = this.managedReturnParameterSource(expression.children[0])
         }
@@ -18629,6 +18648,9 @@ class BootstrapAnalyzer(
         }
         else if ((kindHead == 114 && kind == "region")) {
             result = bootstrapInferRegion(this, expression, result)
+        }
+        else if ((kindHead == 116 && kind == "trusted")) {
+            result = bootstrapInferTrusted(this, expression, result)
         }
         else if ((kindHead == 97 && kind == "array")) {
             result = bootstrapInferArray(this, expression, result)
@@ -19328,6 +19350,7 @@ class BootstrapAnalyzer(
         this.returnedType = "unknown"
         this.loopDepth = 0
         this.trustedDepth = 0
+        this.trustedBlocks = 0
         this.regionDepth = 0
         this.regionScope = -1
         this.compileDepth = 0
@@ -19599,6 +19622,7 @@ class BootstrapAnalyzer(
                 this.returnedType = "unknown"
                 this.loopDepth = 0
                 this.trustedDepth = 0
+                this.trustedBlocks = 0
                 this.regionDepth = 0
                 this.regionScope = -1
                 if (declaration.isTrusted) this.trustedDepth = 1
@@ -19608,6 +19632,7 @@ class BootstrapAnalyzer(
                     this.compileDepth = 1
                 } else this.compileDepth = 0
                 this.trustNeeded = false
+                this.trustLeaked = false
                 parameter = 0
                 while (parameter < declaration.parameterDefaults.size) {
                     val defaultValue = declaration.parameterDefaults[parameter]
@@ -19807,6 +19832,7 @@ class BootstrapAnalyzer(
                 this.returnedType = "unknown"
                 this.loopDepth = 0
                 this.trustedDepth = 0
+                this.trustedBlocks = 0
                 this.regionDepth = 0
                 this.regionScope = -1
                 if (method.isTrusted) this.trustedDepth = 1
@@ -19816,6 +19842,7 @@ class BootstrapAnalyzer(
                     this.compileDepth = 1
                 } else this.compileDepth = 0
                 this.trustNeeded = false
+                this.trustLeaked = false
                 parameter = 0
                 while (parameter < method.parameterDefaults.size) {
                     val defaultValue = method.parameterDefaults[parameter]
@@ -20126,6 +20153,29 @@ fun bootstrapInferCompile(
             siteGrants)
     val problem = if (lifted) bootstrapLiftTypeProblem(analyzer, result) else ""
     if (problem != "") analyzer.fail("compile.result: $problem")
+    result
+}
+
+/** `trusted("reason") { … }`: the block is analyzed as the body of a trusted function is (trustedDepth above 0), and has the type of
+ *  its block. Whether it used anything that needs trust is recorded for W_TRUSTED_UNUSED (noteTrustedBlock). */
+@noinline
+fun bootstrapInferTrusted(
+    var analyzer: BootstrapAnalyzer,
+    expression: BootstrapExpression,
+    initial: string
+): string {
+    val previousDepth = analyzer.trustedDepth
+    val previousNeeded = analyzer.trustNeeded
+    analyzer.trustNeeded = false
+    analyzer.trustedDepth = previousDepth + 1
+    analyzer.trustedBlocks = analyzer.trustedBlocks + 1
+    val result = analyzer.infer(expression.children[0])
+    analyzer.trustedBlocks = analyzer.trustedBlocks - 1
+    analyzer.trustedDepth = previousDepth
+    analyzer.noteTrustedBlock(expression)
+    // (The block supplies its own trust: a trusted function around it that uses nothing else still has an unneeded modifier,
+    // unless a lambda made in the block used the function's.)
+    analyzer.trustNeeded = previousNeeded || analyzer.trustLeaked
     result
 }
 
@@ -20445,7 +20495,20 @@ fun bootstrapInferLambda(
     }
     val body = expression.children[expression.children.size - 1]
     if (interfaceResult != "") bootstrapGenericExpect(analyzer, interfaceResult, body)
+    // A lambda inside a `trusted("…") { }` block is not trusted: it may run after the block (a function's own trusted lambdas are).
+    val enclosingTrusted = analyzer.trustedDepth
+    val enclosingTrustedBlocks = analyzer.trustedBlocks
+    analyzer.trustedDepth = enclosingTrusted - enclosingTrustedBlocks
+    analyzer.trustedBlocks = 0
+    val enclosingNeeded = analyzer.trustNeeded
+    if (enclosingTrustedBlocks > 0) analyzer.trustNeeded = false
     var bodyType = analyzer.infer(body)
+    if (enclosingTrustedBlocks > 0) {
+        if (analyzer.trustNeeded) analyzer.trustLeaked = true
+        analyzer.trustNeeded = enclosingNeeded
+    }
+    analyzer.trustedDepth = enclosingTrusted
+    analyzer.trustedBlocks = enclosingTrustedBlocks
     val ownType = bodyType
     analyzer.validateBorrowReturn(body, bodyType, "lambda")
     if (bodyType == "never") {

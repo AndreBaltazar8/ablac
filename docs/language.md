@@ -4092,9 +4092,9 @@ fun vadd(a: KernelF32Buffer, b: KernelF32Buffer, c: KernelF32Buffer, n: int) {
 
 ## Trusted native implementations
 
-Abla has no general unsafe block. Raw native operations (pointers, raw
-memory, foreign functions that take pointers) are declared `trusted`, and
-only a `trusted` function may call them.
+Raw native operations (pointers, raw memory, foreign functions that take
+pointers) are declared `trusted`, and only a `trusted` function, or a
+[`trusted` block](#trusted-blocks) inside an ordinary one, may call them.
 
 **Use the library's checked types before writing a `trusted` function.** Memory:
 `NativeByteBuffer` (owned) and `NativeView` (memory the program does not own: a
@@ -4107,7 +4107,7 @@ writes and reports its pending error, and a `SecureFile` writes (`write`,
 `writeBuffer`, `writeView`) and closes
 ([networking](networking.md#sockets-kept-by-number-socketid)). A one-line
 `trusted fun byteAt(address: int)` or `closeDescriptor(descriptor: int)` is
-usually one of these; write a `trusted` function when none of them fits, and put
+usually one of these; write a `trusted` function, or a `trusted` block, when none of them fits, and put
 the safety argument in it:
 
 ```abla fragment
@@ -4128,6 +4128,42 @@ manifest names it under `[dependencyCompileCapabilities]` as
 build fails with `E_PACKAGE_TRUSTED_DENIED`
 ([packages.md](packages.md#trusted-and-extern-code-in-a-dependency)). The root
 project and the standard library define trusted code freely.
+
+### Trusted blocks
+
+When only a few lines of a function need the raw operation, mark those lines
+and nothing else. `trusted("reason") { … }` is a block expression whose value
+is its last expression:
+
+```abla fragment
+fun checksum(buffer: NativeByteBuffer, count: int): int {
+    if (count < 0 || count > buffer.size) return -1
+    var sum = 0
+    for (i in 0 until count) {
+        sum = sum + trusted("i is below count, which is at most the buffer's size") {
+            platformRead(buffer.pointerAt(i))
+        }
+    }
+    sum
+}
+```
+
+- The reason is required: a string literal, not empty and without `${}`. It is
+  the safety argument, next to the code that relies on it, and the review tools
+  list it.
+- Inside the block the rules are those of a `trusted` function's body: trusted
+  externs, the standard library's trusted-only declarations and fields, and
+  other trusted functions may be used. Types, ownership, regions and bounds
+  checks are unchanged. The same use in the rest of the function is still
+  `native.trust`, so a raw access added later outside the block is refused.
+- A lambda, `thread`, `task` or `generator` body made inside a block is not
+  trusted, as it may run after the block: it needs a block of its own. (A
+  `trusted fun`'s lambdas are trusted.)
+- A dependency's block needs the same `trusted.native` grant as a `trusted`
+  function ([packages.md](packages.md#trusted-and-extern-code-in-a-dependency)).
+- `--warn-unused-trusted` (and the editor's hint) names a block that uses
+  nothing needing trust, and a `trusted` function whose only trusted uses are in
+  blocks of their own.
 
 A project's own `extern` declarations without `trusted` can be called from
 ordinary code (decision #139). They are the project's own unchecked boundary:
