@@ -1,0 +1,51 @@
+import "abla/memory"
+import "abla/runtime/platform/wasm/atomic.ab"
+import "abla/unsafe/memory/raw"
+
+private class Retained(val value: int)
+
+private var permanent: Retained? = null
+
+private trusted fun sharedGcState(): int = nativeStaticAllocate(8)
+
+private trusted fun keepWorkerRoot(): int {
+    val state = sharedGcState()
+    val retained = Retained(37)
+    ablaRuntimeAtomicStoreI32(state, i32(1))
+    while (ablaRuntimeAtomicLoadI32(state + 4) == i32(0)) {}
+    retained.value
+}
+
+private fun churn(seed: int): int {
+    val items: array<int> = []
+    for (index in 0 until 8192) items.append(seed + index)
+    items[8191]
+}
+
+trusted fun main: int {
+    memorySetManualCollection()
+    permanent = Retained(5)
+    val state = sharedGcState()
+    val peer = thread { keepWorkerRoot() }
+    while (ablaRuntimeAtomicLoadI32(state) == i32(0)) {}
+
+    val first = churn(1)
+    val beforeExplicit = memoryHeapStat(5)
+    val reclaimed = memoryCollect()
+    val explicit = reclaimed > 0 && memoryHeapStat(5) > beforeExplicit
+
+    memorySetCollectionGrowth(65536)
+    val beforePressure = memoryHeapStat(5)
+    var total = 0
+    for (round in 0 until 12) total += churn(round)
+    val automatic = memoryHeapStat(5) > beforePressure
+
+    ablaRuntimeAtomicStoreI32(state + 4, i32(1))
+    val result = await peer
+    val global = permanent
+    if (!explicit) return 1
+    if (!automatic) return 2
+    if (result != 37 || global == null || global.value != 5) return 3
+    if (first != 8192 || total != 98358) return 4
+    42
+}

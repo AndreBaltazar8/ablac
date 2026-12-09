@@ -29,6 +29,19 @@ trusted fun __ablaRuntimeWasmHeapUnlock(): void =
 trusted fun __ablaRuntimeWasmHeapShared(): bool =
     ablaRuntimeAtomicLoadI32(__ablaRuntimeWasmHeapLockAddress() + 4) != i32(0)
 
+private @inline trusted fun wasmPressureDueWithHeapLockHeld(): bool =
+    __ablaRuntimeWasmCollectionEnabled && __ablaRuntimeWasmLiveBytes >= __ablaRuntimeWasmCollectionThreshold
+
+private @inline trusted fun wasmPublishPressureWithHeapLockHeld(): void =
+    ablaRuntimeAtomicStoreI32(__ablaRuntimeWasmHeapLockAddress() + 12,
+        if (wasmPressureDueWithHeapLockHeld()) i32(1) else i32(0))
+
+private @inline trusted fun wasmChargeCollectionPressureWithHeapLockHeld(): void {
+    if (wasmPressureDueWithHeapLockHeld()) {
+        ablaRuntimeAtomicStoreI32(__ablaRuntimeWasmHeapLockAddress() + 12, i32(1))
+    }
+}
+
 // The creator calls this before publishing a job. An open region cannot cross
 // the transition while the production collector registry is still dormant.
 /// Enters shared heap mode before the first job is published.
@@ -39,6 +52,7 @@ trusted fun __ablaRuntimeWasmHeapReplace_PlatformThreadsEnable(): void {
         ablaRuntimeTrap()
     }
     ablaRuntimeAtomicStoreI32(__ablaRuntimeWasmHeapLockAddress() + 4, i32(1))
+    wasmPublishPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
 }
 
@@ -255,6 +269,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetLimit(limit: int): void {
         ablaRuntimeTrap()
     }
     __ablaRuntimePlatformMemorySetLimitWithHeapLockHeld(limit)
+    wasmPublishPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
 }
 
@@ -263,6 +278,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetCollectionGrowth(bytes: i
     if (bytes <= 0) ablaRuntimeTrap()
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimePlatformMemorySetCollectionGrowthWithHeapLockHeld(bytes)
+    wasmPublishPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
 }
 
@@ -270,6 +286,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetCollectionGrowth(bytes: i
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemorySetManualCollection(): void {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimePlatformMemorySetManualCollectionWithHeapLockHeld()
+    wasmPublishPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
 }
 
@@ -331,6 +348,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateOwned(requested: int, layo
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmHeapCheckLimit(requested)
     val result = __ablaRuntimePlatformAllocateOwnedWithHeapLockHeld(requested, layout, owner)
+    wasmChargeCollectionPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
     result
 }
@@ -340,6 +358,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateLayout(requested: int, lay
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmHeapCheckLimit(requested)
     val result = __ablaRuntimePlatformAllocateLayoutWithHeapLockHeld(requested, layout)
+    wasmChargeCollectionPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
     result
 }
@@ -349,6 +368,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocate(requested: int): int {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmHeapCheckLimit(requested)
     val result = __ablaRuntimePlatformAllocateWithHeapLockHeld(requested)
+    wasmChargeCollectionPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
     result
 }
@@ -361,6 +381,9 @@ private var __ablaRuntimeWasmCollectJobRoots: int = 0
 
 /// Holds the shared frame for managed globals, initialized by the threaded emitter.
 var __ablaRuntimeWasmPermanentRoots: i32 = i32(0)
+
+/// Set by the threaded emitter when this module retains the worker entry.
+var __ablaRuntimeWasmCollectorCohort: bool = false
 
 /// Marks permanent, queued-job and registered guest frames during a stopped collection.
 trusted fun __ablaRuntimeWasmHeapReplace_WasmMarkRootValues(): void {
@@ -379,32 +402,59 @@ trusted fun __ablaRuntimeWasmHeapReplace_WasmMarkRootValues(): void {
     }
 }
 
-/// Sweeps the heap while the caller owns a successful stop and supplies stable global and job frame chains.
-trusted fun __ablaRuntimeWasmCollectStopped(registry: int, globalRoots: int, jobRoots: int): int {
+private trusted fun wasmCollectStopped(registry: int, globalRoots: int, jobRoots: int, pressure: bool): int {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmCollectRegistry = registry
     __ablaRuntimeWasmCollectGlobalRoots = globalRoots
     __ablaRuntimeWasmCollectJobRoots = jobRoots
-    val reclaimed = __ablaRuntimePlatformMemoryCollectWithHeapLockHeld()
+    val reclaimed = if (pressure) __ablaRuntimeMemoryPressureWithHeapLockHeld()
+        else __ablaRuntimePlatformMemoryCollectWithHeapLockHeld()
     __ablaRuntimeWasmCollectRegistry = 0
     __ablaRuntimeWasmCollectGlobalRoots = 0
     __ablaRuntimeWasmCollectJobRoots = 0
+    wasmPublishPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
     reclaimed
 }
 
-/// Collects an exclusive heap and returns zero once it is shared.
+/// Sweeps the heap while the caller owns a successful stop and supplies stable global and job frame chains.
+trusted fun __ablaRuntimeWasmCollectStopped(registry: int, globalRoots: int, jobRoots: int): int =
+    wasmCollectStopped(registry, globalRoots, jobRoots, false)
+
+private trusted fun wasmCollectShared(pressure: bool): int {
+    if (!__ablaRuntimeWasmCollectorCohort) return 0
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    if (registry == 0) return 0
+    val index = __ablaRuntimeWasmThreadRegistryIndex()
+    val epoch = __ablaRuntimeWasmRegistryTryStop(registry, index, 100000000)
+    if (epoch == i32(0)) return 0
+    val reclaimed = wasmCollectStopped(registry, 0, __ablaRuntimeWasmJobRoots(), pressure)
+    __ablaRuntimeWasmRegistryResume(registry, epoch)
+    reclaimed
+}
+
+/// Collects the guest heap, stopping registered workers before a shared sweep.
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCollect(): int {
-    if (__ablaRuntimeWasmHeapShared()) return 0
+    if (__ablaRuntimeWasmHeapShared()) return wasmCollectShared(false)
     __ablaRuntimeWasmHeapLock()
-    val result =
-        if (__ablaRuntimeWasmHeapShared()) 0 else __ablaRuntimePlatformMemoryCollectWithHeapLockHeld()
+    if (__ablaRuntimeWasmHeapShared()) {
+        __ablaRuntimeWasmHeapUnlock()
+        return wasmCollectShared(false)
+    }
+    val result = __ablaRuntimePlatformMemoryCollectWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
     result
 }
 
 private @inline trusted fun wasmSharedSafepoint(): int {
     __ablaRuntimeWasmThreadRendezvous()
+    if (ablaRuntimeAtomicLoadI32(__ablaRuntimeWasmHeapLockAddress() + 12) != i32(0)) {
+        __ablaRuntimeWasmHeapLock()
+        val due = wasmPressureDueWithHeapLockHeld()
+        if (!due) wasmPublishPressureWithHeapLockHeld()
+        __ablaRuntimeWasmHeapUnlock()
+        if (due) return wasmCollectShared(true)
+    }
     0
 }
 

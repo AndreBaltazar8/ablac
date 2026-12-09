@@ -212,6 +212,8 @@ for profile in fast release; do
     [[ $profile == release ]] || flags+=(--fast)
     "$compiler" build "$cases/rendezvous.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$scheduler_output/rendezvous-$profile.wasm"
+    "$compiler" build "$cases/shared-gc.ab" --target wasm32-wasi-threads --stdlib-internals \
+        --no-debug "${flags[@]}" -o "$scheduler_output/shared-gc-$profile.wasm"
     for fixture in wasi-retained wasi-clock; do
         "$compiler" build "$cases/$fixture.ab" --target wasm32-wasi-threads \
             --no-debug "${flags[@]}" -o "$scheduler_output/$fixture-$profile.wasm"
@@ -221,6 +223,7 @@ cp "$cases/"*.mjs "$scheduler_output/"
 node tools/wasm-threads/node.mjs "$scheduler_output/scenario.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/thread.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/rendezvous.mjs"
+node tools/wasm-threads/node.mjs "$scheduler_output/shared-gc.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/wasi-imports.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/shared-weak.mjs"
 # Node exposes asynchronous worker exit even when the owner dies holding a Wasm lock.
@@ -246,6 +249,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" scenario.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" thread.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" rendezvous.mjs --page-host
+        node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" shared-gc.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" wasi-imports.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" shared-weak.mjs --page-host
         exit
