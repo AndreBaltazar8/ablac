@@ -12313,7 +12313,7 @@ fun bootstrapLowerCall(
             if (bootstrapIsOnceFunctionType(callableType)) {
             "call.indirect.once"
         } else "call.indirect"
-        result = lowerer.emitMany(indirectOpcode, operands, "")
+        result = bootstrapLowerIndirectResult(lowerer, lowerer.emitMany(indirectOpcode, operands, ""), callableType)
         if (bootstrapIsOnceFunctionType(callableType) &&
             bootstrapLowerIsAffineCell(lowerer, expression.text)) {
             bootstrapLowerEmptySlot(lowerer, expression.text)
@@ -12351,6 +12351,8 @@ fun bootstrapLowerCall(
                 expression.text
         } else bootstrapCanonicalDeclarationSourceName(expression.text)
     )
+    // (An intrinsic the runtime implements answers an erased value, as a function value does: bootstrapLowerIndirectResult.)
+    if (opcode == "extern.intrinsic") result = bootstrapLowerScalarResult(lowerer, result, lowerer.lowerExpressionType(expression))
     lowerer.callDone(temporaryMark)
     result
 }
@@ -12390,13 +12392,32 @@ fun bootstrapLowerCallValue(
         }
         argument = argument + 1
     }
-    result = lowerer.emitMany(
+    result = bootstrapLowerIndirectResult(lowerer, lowerer.emitMany(
         if (bootstrapIsOnceFunctionType(calleeType)) "call.indirect.once"
         else "call.indirect",
         operands,
         ""
-    )
+    ), calleeType)
     result
+}
+
+/** A call of a function value answers an erased value (the calling convention of closures). When the function type's result is an
+ *  integer or a `bool`, the answer is that scalar from here on: a local it is stored into stays native, where a loop's counter
+ *  assigned from such a call was erased, and every `+` and `<` on it went through the runtime. */
+fun bootstrapLowerIndirectResult(var lowerer: BootstrapLowerer, result: int, functionType: string): int {
+    if (result < 0) return result
+    val callable = if (bootstrapIsNullableType(functionType)) bootstrapNullableElementType(functionType) else functionType
+    if (!bootstrapIsFunctionType(callable)) return result
+    bootstrapLowerScalarResult(lowerer, result, bootstrapFunctionResultType(callable))
+}
+
+/** `result` as a scalar of `type` when that is an integer or a `bool` (scalar.cast: an erased value is unboxed, a scalar one is
+ *  itself), else `result`. */
+fun bootstrapLowerScalarResult(var lowerer: BootstrapLowerer, result: int, type: string): int {
+    if (result < 0) return result
+    val scalar = bootstrapNormalizeType(type)
+    if (scalar != "bool" && !bootstrapIsIntegerScalarType(scalar)) return result
+    lowerer.emit("scalar.cast", result, -1, scalar)
 }
 
 @noinline
