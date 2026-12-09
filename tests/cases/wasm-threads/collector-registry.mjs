@@ -78,6 +78,24 @@ export default async function check(host) {
         guest.registry_resume(emptyEpoch);
         equal(await joining, "register");
         equal(Atomics.load(state, 0), 2);
+
+        guest.registry_share();
+        guest.registry_graph(0n, 123n);
+        guest.registry_graph(2n, 321n);
+        guest.registry_graph(3n, 456n);
+        for (let round = 0n; round < 4n; round++) {
+            equal(await command("graph", { checksum: 999n + round, count: 4000n }), "graph");
+            guest.registry_garbage(6000n);
+            const epoch = stop();
+            // Each scan must keep all four graphs and reclaim the previous peer graph.
+            equal(guest.registry_collect(), 640000n + (round === 0n ? 0n : 80n));
+            guest.registry_resume(epoch);
+            equal(await command("unblock"), "unblock");
+            equal(guest.registry_checksum(0n), 123n);
+            equal(guest.registry_checksum(1n), 999n + round);
+            equal(guest.registry_checksum(2n), 321n);
+            equal(guest.registry_checksum(3n), 456n);
+        }
         equal(await command("unregister"), "unregister");
         guest.registry_unregister(0n);
     } finally {

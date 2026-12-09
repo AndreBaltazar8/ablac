@@ -15,6 +15,11 @@ self.addEventListener("message", ({ data }) => {
             while (!guest.registry_requested()) Atomics.wait(state, 0, 1, 1);
             guest.registry_poll(1n);
             break;
+        case "graph":
+            guest.registry_graph(1n, data.checksum);
+            guest.registry_garbage(data.count);
+            guest.registry_block(1n);
+            break;
         case "block":
             guest.registry_block(1n);
             guest.registry_block(1n);

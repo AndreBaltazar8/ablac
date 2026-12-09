@@ -2,6 +2,7 @@
 import "abla/runtime/scalar"
 import "../wasm.ab"
 import "./atomic.ab"
+import "./collector-registry.ab"
 import "./futex.ab"
 import "./threads-state.ab"
 import "abla/unsafe/memory/raw"
@@ -341,6 +342,42 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocate(requested: int): int {
     val result = __ablaRuntimePlatformAllocateWithHeapLockHeld(requested)
     __ablaRuntimeWasmHeapUnlock()
     result
+}
+
+// Set only while both the registry gate and heap lock are held. The regular
+// exclusive-mode collector still follows the original root-frame head.
+private var __ablaRuntimeWasmCollectRegistry: int = 0
+private var __ablaRuntimeWasmCollectGlobalRoots: int = 0
+private var __ablaRuntimeWasmCollectJobRoots: int = 0
+
+/// Marks permanent, queued-job and registered guest frames during a stopped collection.
+trusted fun __ablaRuntimeWasmHeapReplace_WasmMarkRootValues(): void {
+    val registry = __ablaRuntimeWasmCollectRegistry
+    if (registry == 0) {
+        __ablaRuntimeWasmMarkRootChain(__ablaRuntimeWasmRootFrame)
+        return
+    }
+    __ablaRuntimeWasmMarkRootChain(__ablaRuntimeWasmCollectGlobalRoots)
+    __ablaRuntimeWasmMarkRootChain(__ablaRuntimeWasmCollectJobRoots)
+    val slots = __ablaRuntimeWasmRegistryCapacity(registry)
+    for (index in 0 until slots) {
+        val cell = __ablaRuntimeWasmRegistryRootCell(registry, index)
+        if (cell != 0) __ablaRuntimeWasmMarkRootChain(__ablaRuntimeWasmLoadAddress(cell))
+    }
+}
+
+/// Sweeps the heap while the caller owns a successful stop and supplies stable global and job frame chains.
+trusted fun __ablaRuntimeWasmCollectStopped(registry: int, globalRoots: int, jobRoots: int): int {
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmCollectRegistry = registry
+    __ablaRuntimeWasmCollectGlobalRoots = globalRoots
+    __ablaRuntimeWasmCollectJobRoots = jobRoots
+    val reclaimed = __ablaRuntimePlatformMemoryCollectWithHeapLockHeld()
+    __ablaRuntimeWasmCollectRegistry = 0
+    __ablaRuntimeWasmCollectGlobalRoots = 0
+    __ablaRuntimeWasmCollectJobRoots = 0
+    __ablaRuntimeWasmHeapUnlock()
+    reclaimed
 }
 
 /// Collects an exclusive heap and returns zero once it is shared.
