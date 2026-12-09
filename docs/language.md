@@ -3385,9 +3385,9 @@ fun main: int = nextId()
 #### Methods of built-in types need no import
 
 The standard library's extension functions on built-in types (`string`, `array<T>`, `Map<K, V>`, the integer types) need no import: a call
-`"  x ".trim()` finds `trim` in `abla/text` without a line for it. There are 40 such names: `abla/text` has `trim`, `trimStart`, `trimEnd`, `startsWith`,
+`"  x ".trim()` finds `trim` in `abla/text` without a line for it. There are 42 such names: `abla/text` has `trim`, `trimStart`, `trimEnd`, `startsWith`,
 `endsWith`, `contains`, `indexOf`, `lastIndexOf`, `split`, `splitWhitespace`, `join`, `replace`, `uppercase`, `lowercase`, `repeat`, `padStart`,
-`padEnd`, `sorted`, `isValidUtf8`, `codePointAt`, `codePointSlice`, `codePointCount`, `removePrefix`, `removeSuffix`, `substringBefore`, `substringAfter`, `substringBeforeLast`,
+`padEnd`, `sorted`, `isValidUtf8`, `codePointAt`, `codePointSlice`, `codePointCount`, `removePrefix`, `removePrefixOrNull`, `removeSuffix`, `removeSuffixOrNull`, `substringBefore`, `substringAfter`, `substringBeforeLast`,
 `substringAfterLast` and `splitOnce`; `abla/array` has `mapped`, `appendAll`, `removeLast`,
 `removeAt`, `sortedBy`, `any`, `all`, `sorted` and `contains`; `abla/integer` has `parseInt` and `countLeadingZeros`; `abla/map` has `getOrDefault`
 and `entries`. The list is `src/prelude.ab`'s table, which `tools/test-prelude-index.sh` keeps equal to the library's modules. Nothing else

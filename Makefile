@@ -145,6 +145,7 @@ test-serial: ablac
 	tools/test-float-exponent-differential.sh $(COMPILER)
 	tools/test-date-differential.sh $(COMPILER)
 	tools/test-native-view-differential.sh $(COMPILER)
+	tools/test-fixed-differential.sh $(COMPILER)
 	tools/test-image-identity.sh $(COMPILER)
 	tools/test-libcall-coverage.sh
 	tools/test-release-check-static.sh

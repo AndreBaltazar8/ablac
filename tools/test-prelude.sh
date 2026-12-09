@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The extension prelude (src/prelude.ab; docs/language.md "Methods of built-in types need no import"): the library's extension functions on
-# built-in types resolve without an import. The 40 names run in tests/cases/modules/prelude-extensions.ab (with interp/jit/auto rows in
+# built-in types resolve without an import. The 42 names run in tests/cases/modules/prelude-extensions.ab (with interp/jit/auto rows in
 # tests/cases/parity/expected-pass.txt); here: the rest of the rules, each built as a program of its own.
 #   - a call with no import builds and gives the same code as the call with the import (the same modules are loaded)
 #   - another name of the module still needs its import (the refusal names abla/text), and so does println

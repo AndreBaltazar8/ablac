@@ -5,7 +5,7 @@
 # slices across invalid sequences, utf8Encode and utf8DecodeAt, on random byte strings mixing ASCII, whitespace look-alikes,
 # valid UTF-8 at each length edge and invalid UTF-8; and jsonParse (JSON.parse's limits) of random JSON texts with every
 # escape, lone surrogates, number spellings at the int and double edges, nesting at the 256-level limit and damage, and
-# jsonStringify of strings and doubles; removePrefix, removeSuffix, substringBefore, substringAfter (and the Last forms, with and without `missing`) and splitOnce; and abla/array/query's filter, count, firstOrNull, indexOfFirst, sum (int and f64), sumOf, maxOf, minOf and their OrNull forms on int64, f64 and string arrays (wrapping sums, empty and one-element arrays). Every answer must equal Node's (a double: read back as the same double). `tools/test-text-differential.sh COMPILER [SEEDS [COUNT]]` (SEEDS as FIRST-LAST).
+# jsonStringify of strings and doubles; removePrefix, removeSuffix (and their OrNull forms), substringBefore, substringAfter (and the Last forms, with and without `missing`) and splitOnce; and abla/array/query's filter, count, firstOrNull, indexOfFirst, sum (int and f64), sumOf, maxOf, minOf and their OrNull forms on int64, f64 and string arrays (wrapping sums, empty and one-element arrays). Every answer must equal Node's (a double: read back as the same double). `tools/test-text-differential.sh COMPILER [SEEDS [COUNT]]` (SEEDS as FIRST-LAST).
 set -euo pipefail
 compiler=${1:-build/ablac}
 seeds=${2:-1-3}

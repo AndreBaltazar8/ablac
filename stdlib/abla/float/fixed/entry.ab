@@ -1,0 +1,63 @@
+// A double written with a fixed number of decimals, the way JavaScript's Number#toFixed writes it.
+
+import "abla/float"
+import "abla/float/text"
+import "abla/uint128"
+
+/** 10 to the power `count` (0 to 20), which fits 67 bits. */
+private fun fixedPowerOfTen(count: int): uint128 {
+    var power = uint128(1)
+    var left = count
+    while (left > 0) {
+        power = power * uint128(10)
+        left -= 1
+    }
+    power
+}
+
+/** `value` with exactly `decimals` digits after the point (0 to 20; another count is the nearest of those), rounded from its
+ *  exact binary value, a tie going to the larger magnitude, as Number#toFixed does: `f64Fixed(1.005, 2)` is "1.00" (1.005 is
+ *  a little below), `f64Fixed(2.5, 0)` is "3", `f64Fixed(-0.001, 2)` is "-0.00" and `f64Fixed(-0.0, 2)` is "0.00". NaN, the infinities and
+ *  a magnitude of 1e21 or more are written as `f64Text` writes them. */
+fun f64Fixed(value: f64, decimals: int): string {
+    if (value != value) return "NaN"
+    val places = if (decimals < 0) 0 else if (decimals > 20) 20 else decimals
+    val bits = f64ToBits(value)
+    val negative = value < 0.0
+    val exponentBits = (bits >> 52) & 2047
+    if (exponentBits == 2047) return f64Text(value)
+    val magnitude = if (negative) -value else value
+    if (magnitude >= 1e21) return f64Text(value)
+    // magnitude = mantissa * 2^exponent
+    val fraction = bits & 4503599627370495
+    val mantissa = if (exponentBits == 0) fraction else fraction + 4503599627370496
+    val exponent = (if (exponentBits == 0) 1 else exponentBits) - 1075
+    var whole = uint128(0)
+    var scaled = uint128(0)
+    val ten = fixedPowerOfTen(places)
+    if (exponent >= 0) {
+        whole = uint128(mantissa) << exponent
+    } else {
+        val shift = -exponent
+        if (shift >= 64) {
+            // below 2^-11: the whole part is zero; the fraction is the mantissa over 2^shift
+            if (shift < 122) scaled = ((uint128(mantissa) * ten) + (uint128(1) << (shift - 1))) >>
+                shift
+        } else {
+            whole = uint128(mantissa) >> shift
+            val low = uint128(mantissa) - (whole << shift)
+            scaled = ((low * ten) + (uint128(1) << (shift - 1))) >> shift
+        }
+    }
+    if (scaled >= ten) {
+        whole = whole + uint128(1)
+        scaled = scaled - ten
+    }
+    var text = whole.toDecimal()
+    if (places > 0) {
+        var digits = scaled.toDecimal()
+        while (digits.size < places) digits = "0$digits"
+        text = "$text.$digits"
+    }
+    if (negative) "-$text" else text
+}

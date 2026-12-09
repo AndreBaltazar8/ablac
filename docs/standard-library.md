@@ -78,6 +78,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/math/v8` | `abla/math`'s declarations with the results of V8's `Math` (Node 22, x86-64), bit for bit |
 | `abla/math/fast` | `abla/math`'s declarations with fast fdlibm-style results (within about 1 ulp) |
 | `abla/float` | `f64`/`f32` conversions and bit patterns |
+| `abla/float/fixed` | `f64Fixed(value, decimals)`: a double with a fixed number of decimals, as `Number#toFixed` |
 | `abla/float/text` | shortest round-trip `f64` text and parsing; needed to interpolate floats |
 | `abla/integer` | exact integer intrinsics (`u32.countLeadingZeros()`) |
 | `abla/bits` | named functions for 64-bit bit operations |

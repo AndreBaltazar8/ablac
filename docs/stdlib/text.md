@@ -51,6 +51,7 @@ fun main {
 | `parts.join(separator = "")` | the same operation as an `array<string>` method |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | without ASCII whitespace at the ends |
 | `s.removePrefix(p)`, `s.removeSuffix(p)` | without `p` at the start (end), or `s` itself when it is not there |
+| `s.removePrefixOrNull(p)`, `s.removeSuffixOrNull(p)` | the same, or `null` when `p` is not there: `val rest = s.removePrefixOrNull("max") ?? return` |
 | `s.substringBefore(sep, missing = s)`, `s.substringAfter(sep, missing = s)` | the text before (after) the first `sep`; `missing` when `sep` does not occur |
 | `s.substringBeforeLast(sep, missing = s)`, `s.substringAfterLast(sep, missing = s)` | the same around the last `sep` |
 | `s.splitOnce(sep)` | `Pair(before, after)` around the first `sep`, or `null`: `val (key, value) = line.splitOnce("=") ?? return` |
@@ -157,3 +158,24 @@ fun main {
   `f64ParseRange(text, begin, end)` parses part of a string.
 - The results are identical at compile time and at run time, on every
   target.
+
+## `abla/float/fixed`: a fixed number of decimals
+
+`f64Fixed(value, decimals)` writes `value` with exactly `decimals` digits after
+the point, the way JavaScript's `Number#toFixed` does: the exact binary value is
+rounded and a tie goes to the larger magnitude, so `1.005` (a little below) is
+`"1.00"` and `2.5` is `"3"`. `decimals` is 0 to 20 (another count is the
+nearest of those). NaN, the infinities and a magnitude of `1e21` or more are
+written as `f64Text` writes them; `-0.0` is `"0.00"` and a small negative is
+`"-0.00"`.
+
+```abla
+import "abla/io"
+import "abla/float/fixed"
+
+fun main {
+    println("${f64Fixed(3.14159, 2)} ${f64Fixed(1.005, 2)} ${f64Fixed(2.5, 0)} ${f64Fixed(-0.001, 2)} ${f64Fixed(1234.5, 3)}")
+}
+// output:
+// 3.14 1.00 3 -0.00 1234.500
+```

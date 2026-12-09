@@ -298,6 +298,8 @@ const missingArg = (s) => { const r = below(3); return r === 0 ? ["default", s] 
 Object.assign(ops, {
     removePrefix: () => { const s = text(8), n = below(2) ? s.slice(0, below(s.length + 1)) : needle(s); return [[S(s), S(n)], hex(s.startsWith(n) ? s.slice(n.length) : s)]; },
     removeSuffix: () => { const s = text(8), n = below(2) ? s.slice(below(s.length + 1)) : needle(s); return [[S(s), S(n)], hex(s.endsWith(n) ? s.slice(0, s.length - n.length) : s)]; },
+    removePrefixOrNull: () => { const s = text(8), n = below(2) ? s.slice(0, below(s.length + 1)) : needle(s); return [[S(s), S(n)], s.startsWith(n) ? `some ${hex(s.slice(n.length))}` : "null"]; },
+    removeSuffixOrNull: () => { const s = text(8), n = below(2) ? s.slice(below(s.length + 1)) : needle(s); return [[S(s), S(n)], s.endsWith(n) ? `some ${hex(s.slice(0, s.length - n.length))}` : "null"]; },
     substringBefore: () => { const s = text(10), n = needle(s), [arg, m] = missingArg(s), i = s.indexOf(n); return [[S(s), S(n), arg], hex(i < 0 ? m : s.slice(0, i))]; },
     substringAfter: () => { const s = text(10), n = needle(s), [arg, m] = missingArg(s), i = s.indexOf(n); return [[S(s), S(n), arg], hex(i < 0 ? m : s.slice(i + n.length))]; },
     substringBeforeLast: () => { const s = text(10), n = needle(s), [arg, m] = missingArg(s), i = s.lastIndexOf(n); return [[S(s), S(n), arg], hex(i < 0 ? m : s.slice(0, i))]; },
