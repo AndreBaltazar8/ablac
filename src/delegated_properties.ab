@@ -169,28 +169,27 @@ fun bootstrapDelegatedRewriteDeclaration(
     failed: array<BootstrapExpression>,
     stands: array<BootstrapExpression>
 ): BootstrapDeclaration {
-    var rewritten = bootstrapDeclarationWithExpression(
-        declaration,
-        bootstrapDelegatedRewrite(declaration.expression, declaration.sourceIdentity, resolutions,
-            index, failed, stands)
-    )
+    val replacedBefore = bootstrapDelegatedReplaced
+    val expression = bootstrapDelegatedRewrite(declaration.expression, declaration.sourceIdentity,
+        resolutions, index, failed, stands)
+    val defaults: array<BootstrapExpression> = []
+    for (fallback in declaration.parameterDefaults) {
+        defaults.append(bootstrapDelegatedRewrite(
+            fallback, declaration.sourceIdentity, resolutions, index, failed, stands
+        ))
+    }
+    val methods: array<BootstrapDeclaration> = []
+    for (method in declaration.methods) {
+        methods.append(bootstrapDelegatedRewriteDeclaration(method, resolutions, index, failed,
+            stands))
+    }
+    // Nothing of it was replaced: the declaration stands as parsed.
+    if (bootstrapDelegatedReplaced == replacedBefore) return declaration
+    var rewritten = bootstrapDeclarationWithExpression(declaration, expression)
     if (declaration.parameterDefaults.size > 0) {
-        val defaults: array<BootstrapExpression> = []
-        for (fallback in declaration.parameterDefaults) {
-            defaults.append(bootstrapDelegatedRewrite(
-                fallback, declaration.sourceIdentity, resolutions, index, failed, stands
-            ))
-        }
         rewritten = bootstrapDeclarationWithParameterDefaults(rewritten, defaults)
     }
-    if (declaration.methods.size > 0) {
-        val methods: array<BootstrapDeclaration> = []
-        for (method in declaration.methods) {
-            methods.append(bootstrapDelegatedRewriteDeclaration(method, resolutions, index, failed,
-                stands))
-        }
-        rewritten = bootstrapDeclarationWithMethods(rewritten, methods)
-    }
+    if (declaration.methods.size > 0) rewritten = bootstrapDeclarationWithMethods(rewritten, methods)
     rewritten
 }
 
@@ -203,6 +202,13 @@ fun bootstrapDelegatedNode(
 
 /** Whether some template part is an enum (its name is written: sema.ab), so each node is asked for that too. */
 var bootstrapEnumPartRewrites = false
+
+/**
+ * How many nodes the rewrite has replaced so far: a node whose subtree gave none is kept as it
+ * is (not copied), so a program with a few enum or delegated uses does not hold a second tree
+ * of every declaration.
+ */
+var bootstrapDelegatedReplaced = 0
 
 /** `expression` with every recorded delegated property access in plain code, and a template part that is an enum named. */
 fun bootstrapDelegatedRewrite(
@@ -218,6 +224,7 @@ fun bootstrapDelegatedRewrite(
     val found = index.find(source, BootstrapExpression("enum.part:${expression.kind}", expression.text, expression.begin,
         expression.end, []))
     if (found < 0) return rewritten
+    bootstrapDelegatedReplaced = bootstrapDelegatedReplaced + 1
     bootstrapDelegatedNode("call", bootstrapEnumNameFunction(resolutions[found].name), expression, [rewritten])
 }
 
@@ -239,10 +246,12 @@ fun bootstrapDelegatedRewriteNode(
             name.end == expression.end &&
             (name.text == expression.text ||
              (expression.text.size > 13 && expression.text.slice(0, 13) == "__abla_named_"))) {
+            bootstrapDelegatedReplaced = bootstrapDelegatedReplaced + 1
             return stands[failure]
         }
         failure = failure + 1
     }
+    val replacedBefore = bootstrapDelegatedReplaced
     val children: array<BootstrapExpression> = []
     for (child in expression.children) {
         children.append(bootstrapDelegatedRewrite(child, source, resolutions, index, failed,
@@ -250,9 +259,11 @@ fun bootstrapDelegatedRewriteNode(
     }
     val found = index.find(source, expression)
     if (found < 0) {
+        if (bootstrapDelegatedReplaced == replacedBefore) return expression
         return BootstrapExpression(expression.kind, expression.text, expression.begin,
             expression.end, children)
     }
+    bootstrapDelegatedReplaced = bootstrapDelegatedReplaced + 1
     val action = resolutions[found].kind
     // An enum's variant, `.value`, name in a template, and `fromValue` (sema.ab bootstrapInferEnumVariant and the others).
     if (action == "enum.variant" && children.size == 1) {
