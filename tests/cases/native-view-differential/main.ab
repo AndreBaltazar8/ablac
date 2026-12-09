@@ -1,0 +1,141 @@
+// The checked accessors of NativeByteBuffer, NativeView and FileMap on the cases tools/fuzz/native-view-differential.mjs makes: one case per
+// input line, "<kind> <size> <hex bytes or -> <op>...", an op "L<type>:<offset>" or "S<type>:<offset>:<value>", and one answer per output
+// line: each op's result (a float as its bits, "true" or "false" for a store) and the final bytes in hex. The FileMap kind writes the bytes
+// to a file in NATIVE_VIEW_DIFFERENTIAL_ROOT and maps it (tools/test-native-view-differential.sh compares with a DataView).
+import "abla/float"
+import "abla/integer"
+import "abla/io"
+import "abla/bytes"
+import "abla/fs/secure"
+import "abla/sys/linux/process"
+import "abla/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+fun hexDigit(byte: int): int = if (byte >= 97) byte - 87 else byte - 48
+
+fun toHex(buffer: NativeByteBuffer, size: int): string {
+    if (size == 0) return "-"
+    val digits = "0123456789abcdef"
+    val out = byteBuffer()
+    for (i in 0 until size) {
+        val byte = buffer.load(i)
+        out.appendByteValue(digits[byte >> 4])
+        out.appendByteValue(digits[byte & 15])
+    }
+    out.toText()
+}
+
+fun number(text: string): int = text.parseInt() ?? 0
+
+fun fill(var buffer: NativeByteBuffer, hex: string) {
+    if (hex == "-") return
+    var at = 0
+    while (at + 1 < hex.size) {
+        buffer.store(at / 2, hexDigit(hex[at]) * 16 + hexDigit(hex[at + 1]))
+        at += 2
+    }
+}
+
+fun bufferOp(var buffer: NativeByteBuffer, op: string): string {
+    val f = op.split(":")
+    val type = f[0].slice(1, f[0].size)
+    val offset = number(f[1])
+    if (f[0][0] == 76) {
+        if (type == "u8") return "${buffer.load(offset)}"
+        if (type == "u16") return "${buffer.loadU16(offset)}"
+        if (type == "u32") return "${buffer.loadU32(offset)}"
+        if (type == "i32") return "${buffer.loadI32(offset)}"
+        if (type == "i64") return "${buffer.loadI64(offset)}"
+        if (type == "f32") return "${int(f32ToBits(buffer.loadF32(offset)))}"
+        return "${f64ToBits(buffer.loadF64(offset))}"
+    }
+    val value = number(f[2])
+    if (type == "u8") return "${buffer.store(offset, value)}"
+    if (type == "u16") return "${buffer.storeU16(offset, value)}"
+    if (type == "u32") return "${buffer.storeU32(offset, value)}"
+    if (type == "i64") return "${buffer.storeI64(offset, value)}"
+    if (type == "f32") return "${buffer.storeF32(offset, f32FromBits(u32(value)))}"
+    "${buffer.storeF64(offset, f64FromBits(value))}"
+}
+
+fun viewOp(var view: NativeView, op: string): string {
+    val f = op.split(":")
+    val type = f[0].slice(1, f[0].size)
+    val offset = number(f[1])
+    if (f[0][0] == 76) {
+        if (type == "u8") return "${view.load(offset)}"
+        if (type == "u16") return "${view.loadU16(offset)}"
+        if (type == "u32") return "${view.loadU32(offset)}"
+        if (type == "i32") return "${view.loadI32(offset)}"
+        if (type == "i64") return "${view.loadI64(offset)}"
+        if (type == "f32") return "${int(f32ToBits(view.loadF32(offset)))}"
+        return "${f64ToBits(view.loadF64(offset))}"
+    }
+    val value = number(f[2])
+    if (type == "u8") return "${view.store(offset, value)}"
+    if (type == "u16") return "${view.storeU16(offset, value)}"
+    if (type == "u32") return "${view.storeU32(offset, value)}"
+    if (type == "i64") return "${view.storeI64(offset, value)}"
+    if (type == "f32") return "${view.storeF32(offset, f32FromBits(u32(value)))}"
+    "${view.storeF64(offset, f64FromBits(value))}"
+}
+
+fun mapOp(map: FileMap, op: string): string {
+    val f = op.split(":")
+    val type = f[0].slice(1, f[0].size)
+    val offset = number(f[1])
+    if (type == "u8") return "${map.load(offset)}"
+    if (type == "u16") return "${map.loadU16(offset)}"
+    if (type == "u32") return "${map.loadU32(offset)}"
+    if (type == "i32") return "${map.loadI32(offset)}"
+    if (type == "i64") return "${map.loadI64(offset)}"
+    if (type == "f32") return "${int(f32ToBits(map.loadF32(offset)))}"
+    "${f64ToBits(map.loadF64(offset))}"
+}
+
+// Memory the program does not own is a view only trusted code makes.
+trusted fun viewOver(buffer: NativeByteBuffer): NativeView =
+    nativeView(nativePointerAddress(buffer.address), buffer.capacity)
+
+fun answer(f: array<string>): string {
+    val kind = f[0]
+    val size = number(f[1])
+    val buffer = nativeByteBuffer(size)
+    fill(buffer, f[2])
+    val initial = toHex(buffer, size)
+    var results: array<string> = []
+    if (kind == "buf") {
+        for (i in 3 until f.size) results.append(bufferOp(buffer, f[i]))
+    } else if (kind == "view") {
+        val view = viewOver(buffer)
+        for (i in 3 until f.size) results.append(viewOp(view, f[i]))
+    } else if (kind == "closed") {
+        buffer.close()
+        for (i in 3 until f.size) results.append(bufferOp(buffer, f[i]))
+    } else {
+        val directory = secureDirectory(linuxEnvironment("NATIVE_VIEW_DIFFERENTIAL_ROOT").value)
+        val out = directory.createOrTruncateFile("case.bin")
+        out.writeBuffer(buffer, 0, size)
+        out.close()
+        val input = directory.openFile("case.bin")
+        val map = input.map()
+        input.close()
+        for (i in 3 until f.size) results.append(mapOp(map, f[i]))
+        map.close()
+    }
+    val bytes = if (kind == "closed" || kind == "map") initial else toHex(buffer, size)
+    if (kind != "closed") buffer.close()
+    results.append(bytes)
+    results.join(" ")
+}
+
+fun main: int {
+    var running = true
+    while (running) {
+        val line = readInputLine()
+        if (!line.available) running = false
+        else if (line.text.size > 0) println(answer(line.text.split(" ")))
+    }
+    0
+}

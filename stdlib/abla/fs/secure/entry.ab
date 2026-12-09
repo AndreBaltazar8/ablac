@@ -360,3 +360,101 @@ trusted fun SecureFile.isRegular(): bool {
     stat.close()
     regular
 }
+
+// Creates the named file, or empties it when it exists (O_CREAT | O_TRUNC, never following a link), for writing. A negative descriptor on failure.
+trusted fun SecureDirectory.createOrTruncateFile(name: string, mode: int = 0o600): SecureFile {
+    if (this.descriptor < 0 || !secureComponent(name) || mode < 0 || mode > 0o777) return SecureFile(-22)
+    SecureFile(linuxSyscall4(257, this.descriptor, nativeCStringAddress(name),
+        1 | 64 | 512 | 131072 | 524288, mode))
+}
+
+// Writes `length` bytes of memory the program holds a checked window onto, from byte `offset` of `view`, at the file's current
+// offset. False for an invalid descriptor, a range that does not lie wholly inside the view, or a write that failed.
+trusted fun SecureFile.writeView(view: NativeView, offset: int, length: int): bool {
+    if (this.descriptor < 0 || offset < 0 || length < 0 || offset > view.capacity - length) return false
+    val address = nativePointerAddress(ablaUnsafePointerOffset(view.address, offset))
+    var written = 0
+    while (written < length) {
+        val count = linuxSyscall3(1, this.descriptor, address + written, length - written)
+        if (count == -4) continue
+        if (count <= 0) return false
+        written += count
+    }
+    true
+}
+
+// Writes `length` bytes of `buffer` from byte `offset`, at the file's current offset. False for a closed buffer, an invalid descriptor,
+// a range outside the buffer or a failed write.
+trusted fun SecureFile.writeBuffer(buffer: NativeByteBuffer, offset: int, length: int): bool {
+    if (this.descriptor < 0 || buffer.closed || offset < 0 || length < 0 || offset > buffer.capacity - length) return false
+    val address = nativePointerAddress(ablaUnsafePointerOffset(buffer.address, offset))
+    var written = 0
+    while (written < length) {
+        val count = linuxSyscall3(1, this.descriptor, address + written, length - written)
+        if (count == -4) continue
+        if (count <= 0) return false
+        written += count
+    }
+    true
+}
+
+// A read-only mapping of a whole file (PROT_READ, MAP_PRIVATE), with the checked accessors of NativeByteBuffer. `errorCode` is 0 when
+// it mapped, else the errno (22 for a file that is not a regular file or is empty). The mapping is released by `close()` or when it is
+// dropped; a file that shrinks while mapped can still fault a read, as with any mapping.
+@__abla_trusted_only("error: get a FileMap from SecureFile.map and keep that one; use nativeView for memory this program does not own")
+resource class FileMap(var address: int, val size: int, val errorCode: int, val view: NativeView) {
+    // Unmaps the file if it is still mapped.
+    trusted fun drop(): void {
+        if (this.address != 0) linuxSyscall2(11, this.address, this.size)
+        this.address = 0
+    }
+}
+
+// Maps the file read-only from its start. The descriptor may be closed afterwards.
+trusted fun SecureFile.map(): FileMap {
+    val none = nativeView(0, 0)
+    if (this.descriptor < 0) return FileMap(0, 0, 9, none)
+    val stat = nativeByteBuffer(144)
+    val measured = linuxSyscall2(5, this.descriptor, nativePointerAddress(stat.address))
+    if (measured < 0) {
+        stat.close()
+        return FileMap(0, 0, -measured, none)
+    }
+    val regular = ((stat.load(24) + stat.load(25) * 256) & 0o170000) == 0o100000
+    val size = stat.loadI64(48)
+    stat.close()
+    if (!regular || size <= 0) return FileMap(0, 0, 22, none)
+    val address = linuxSyscall6(9, 0, size, 1, 2, this.descriptor, 0)
+    if (address < 0 && address > -4096) return FileMap(0, 0, -address, none)
+    FileMap(address, size, 0, nativeView(address, size))
+}
+
+// True while the file is mapped.
+fun FileMap.mapped(): bool = this.address != 0
+
+// Unmaps the file. True when it was mapped.
+trusted fun FileMap.close(): bool {
+    if (this.address == 0) return false
+    val status = linuxSyscall2(11, this.address, this.size)
+    this.address = 0
+    status == 0
+}
+
+// The accessors read zero (a store of the view is not offered: the mapping is read-only) for an unmapped file or a range that does not lie wholly inside.
+trusted fun FileMap.load(index: int): int = if (this.address == 0) 0 else this.view.load(index)
+// Reads the unsigned 16-bit value at byte offset `offset`, or zero for an unmapped file or a range not wholly inside.
+trusted fun FileMap.loadU16(offset: int): int = if (this.address == 0) 0 else this.view.loadU16(offset)
+// Reads the unsigned 32-bit value at byte offset `offset`, or zero for an unmapped file or a range not wholly inside.
+trusted fun FileMap.loadU32(offset: int): int = if (this.address == 0) 0 else this.view.loadU32(offset)
+// Reads the signed 32-bit value at byte offset `offset`, or zero for an unmapped file or a range not wholly inside.
+trusted fun FileMap.loadI32(offset: int): int = if (this.address == 0) 0 else this.view.loadI32(offset)
+// Reads the signed 64-bit value at byte offset `offset`, or zero for an unmapped file or a range not wholly inside.
+trusted fun FileMap.loadI64(offset: int): int = if (this.address == 0) 0 else this.view.loadI64(offset)
+// Reads the 32-bit float at byte offset `offset`, or zero for an unmapped file or a range not wholly inside.
+trusted fun FileMap.loadF32(offset: int): f32 = if (this.address == 0) f32(0.0) else this.view.loadF32(offset)
+// Reads the 64-bit float at byte offset `offset`, or zero for an unmapped file or a range not wholly inside.
+trusted fun FileMap.loadF64(offset: int): f64 = if (this.address == 0) 0.0 else this.view.loadF64(offset)
+
+// The mapping's address, for handing the memory to a driver (a device copy). Trusted code only: the memory is valid until `close()`.
+@__abla_trusted_only("error: read the mapping with its checked accessors; only a trusted function hands its address to a driver")
+trusted fun FileMap.nativeAddress(): int = this.address

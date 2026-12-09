@@ -4048,7 +4048,21 @@ fun vadd(a: KernelF32Buffer, b: KernelF32Buffer, c: KernelF32Buffer, n: int) {
 
 Abla has no general unsafe block. Raw native operations (pointers, raw
 memory, foreign functions that take pointers) are declared `trusted`, and
-only a `trusted` function may call them:
+only a `trusted` function may call them.
+
+**Use the library's checked types before writing a `trusted` function.** Memory:
+`NativeByteBuffer` (owned) and `NativeView` (memory the program does not own: a
+mapped file, a driver's staging buffer; one trusted `nativeView(address, bytes)`
+call makes it) read and write 8- to 64-bit integers and floats at any offset with
+bounds checks, and `SecureFile.map()` gives a file's bytes the same way
+([standard library](standard-library.md#architecture-notes)). Descriptors: a
+`TcpConnection.detach()` gives a `SocketId` that closes, sets nonblocking, reads,
+writes and reports its pending error, and a `SecureFile` writes (`write`,
+`writeBuffer`, `writeView`) and closes
+([networking](networking.md#sockets-kept-by-number-socketid)). A one-line
+`trusted fun byteAt(address: int)` or `closeDescriptor(descriptor: int)` is
+usually one of these; write a `trusted` function when none of them fits, and put
+the safety argument in it:
 
 ```abla fragment
 trusted extern:"intrinsic" fun platformRead(address: i64*): int

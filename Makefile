@@ -144,6 +144,7 @@ test-serial: ablac
 	tools/test-codec-differential.sh $(COMPILER)
 	tools/test-float-exponent-differential.sh $(COMPILER)
 	tools/test-date-differential.sh $(COMPILER)
+	tools/test-native-view-differential.sh $(COMPILER)
 	tools/test-image-identity.sh $(COMPILER)
 	tools/test-libcall-coverage.sh
 	tools/test-release-check-static.sh
@@ -561,6 +562,7 @@ test-serial: ablac
 	tools/test-path-file-mode.sh $(COMPILER)
 	tools/test-open-nofollow.sh $(COMPILER)
 	tools/test-secure-fs.sh $(COMPILER)
+	tools/test-file-map.sh $(COMPILER)
 	tools/test-exec-path.sh $(COMPILER)
 	tools/test-xtensa-companion-offline.sh $(COMPILER)
 	tools/test-xtensa-native.sh $(COMPILER)

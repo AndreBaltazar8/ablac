@@ -1,0 +1,101 @@
+// A file is written from native memory and mapped read-only through checked accessors, in ordinary (not trusted) code:
+// SecureFile.writeBuffer, SecureFile.writeView and SecureFile.map. The directory comes from FILE_MAP_ROOT (tools/test-file-map.sh).
+import "abla/io"
+import "abla/fs/secure"
+import "abla/sys/linux/process"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+var failures = 0
+
+fun expect(name: string, ok: bool) {
+    if (!ok) {
+        failures += 1
+        println("FAILED $name")
+    }
+}
+
+// Memory this program does not own is a view only trusted code makes; the writing is checked.
+trusted fun viewWrites(out: SecureFile, source: NativeByteBuffer): bool {
+    val view = nativeView(nativePointerAddress(source.address), source.capacity)
+    out.writeView(view, 4, 8) && !out.writeView(view, 30, 8) && !out.writeView(view, -1,
+        1) && !out.writeView(nativeView(0, 0), 0, 1) &&
+        out.writeView(view, 32, 0)
+}
+
+fun main(): int {
+    val root = linuxEnvironment("FILE_MAP_ROOT").value
+    val directory = secureDirectory(root)
+    expect("directory", directory.descriptor >= 0)
+    val buffer = nativeByteBuffer(32)
+    for (index in 0 until 32) buffer.store(index, index)
+    buffer.storeU32(8, 0xDEADBEEF)
+    buffer.storeF64(16, 2.25)
+    buffer.storeF32(24, f32(1.5))
+    val out = directory.createOrTruncateFile("data.bin")
+    expect("create", out.descriptor >= 0)
+    expect("write buffer", out.writeBuffer(buffer, 0, 32))
+    expect("write buffer range", !out.writeBuffer(buffer, 1, 32) && !out.writeBuffer(buffer, -1,
+        1) && !out.writeBuffer(buffer, 0, -1))
+    expect("write buffer at the end", out.writeBuffer(buffer, 32, 0))
+    expect("close", out.close())
+    expect("write after close", !out.writeBuffer(buffer, 0, 1))
+    // The second write of the same name empties it first.
+    val again = directory.createOrTruncateFile("data.bin")
+    expect("truncate create", again.descriptor >= 0)
+    expect("rewrite", again.writeBuffer(buffer, 0, 32) && again.close())
+    val long = directory.createOrTruncateFile("view.bin")
+    expect("long first", long.writeBuffer(buffer, 0, 32) && long.close())
+    val second = directory.createOrTruncateFile("view.bin")
+    expect("write view", viewWrites(second, buffer) && second.close())
+    buffer.close()
+    expect("closed buffer", !directory.createOrTruncateFile("closed.bin").writeBuffer(buffer, 0, 1))
+    expect("bad name", directory.createOrTruncateFile("a/b").descriptor < 0)
+
+    val input = directory.openFile("data.bin")
+    expect("open", input.descriptor >= 0)
+    expect("size", input.size() == 32)
+    val mapping = input.map()
+    expect("map", mapping.errorCode == 0 && mapping.mapped() && mapping.size == 32)
+    expect("close input", input.close())
+    expect("load byte", mapping.load(5) == 5 && mapping.load(31) == 31)
+    expect("load u16", mapping.loadU16(1) == 0x0201)
+    expect("load u32",
+        mapping.loadU32(8) == 0xDEADBEEF && mapping.loadI32(8) == 0xDEADBEEF - 4294967296)
+    expect("load f64", mapping.loadF64(16) == 2.25)
+    expect("load f32", mapping.loadF32(24) == f32(1.5))
+    expect("load i64", mapping.loadI64(0) == 0x0706050403020100)
+    expect("past the end",
+        mapping.loadU32(29) == 0 && mapping.load(32) == 0 && mapping.load(-1) == 0 &&
+        mapping.loadI64(25) == 0)
+    expect("huge offset", mapping.loadU32(9223372036854775807) == 0)
+    expect("unmap", mapping.close())
+    expect("after unmap",
+        !mapping.mapped() && mapping.load(5) == 0 && mapping.loadF64(16) == 0.0 && !mapping.close())
+    expect("every accessor after unmap",
+        mapping.loadU16(1) == 0 && mapping.loadU32(8) == 0 && mapping.loadI32(8) == 0 &&
+        mapping.loadI64(0) == 0 && mapping.loadF32(24) == f32(0.0))
+
+    // Not mappable: an empty file, a directory, a closed handle.
+    val empty = directory.createOrTruncateFile("empty.bin")
+    expect("empty file", empty.close())
+    val emptyIn = directory.openFile("empty.bin")
+    val emptyMap = emptyIn.map()
+    expect("empty not mapped",
+        emptyMap.errorCode == 22 && !emptyMap.mapped() && emptyMap.load(0) == 0)
+    val closed = emptyIn.map()
+    expect("closed handle later", closed.errorCode == 22)
+    emptyIn.close()
+    expect("closed handle", emptyIn.map().errorCode == 9)
+    val viewMap = directory.openFile("view.bin").map()
+    expect("view file",
+        viewMap.mapped() && viewMap.size == 8 && viewMap.load(0) == 4 && viewMap.loadU32(4) ==
+        0xDEADBEEF)
+    val folder = directory.openFile("sub")
+    expect("a directory is not mapped", folder.descriptor >= 0 && folder.map().errorCode == 22)
+    if (failures == 0) {
+        println("file-map ok")
+        return 42
+    }
+    1
+}

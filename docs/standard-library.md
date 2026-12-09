@@ -131,7 +131,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/compression/gzip` | gzip compression and bounded single-member decompression; `gzipDecompress(input, maxOutputBytes)` collects the result, while `gzipStream` reads bounded chunks. Both reject malformed input and concatenated members. |
 | `abla/archive/tar` | Read bounded POSIX ustar files and directories from memory or a stream, rejecting traversal, duplicates, unsupported entry types and malformed archives. Names that differ only in case are kept (a case-sensitive file system holds them apart); before extracting onto a disk that folds case, `tarCaseFoldCollision(entries)` names the first two that would be one file there (ASCII letters) |
 | `abla/xtensa/companion` | Installer-internal module, not a stable public API. Offline descriptor-relative extraction spools and validates before writing payloads; limits are 512 MiB compressed and 1 GiB unpacked. The in-memory `companionValidateArchive` retains its 128 MiB / 256 MiB limits. |
-| `abla/fs/secure` | Descriptor-relative operations with component validation, bounded handle reads and directory listings, no-follow opens and no-replace rename. `replaceSymlink` requires a trusted parent; its non-symlink destination check is not atomic against a hostile writer. |
+| `abla/fs/secure` | Descriptor-relative operations with component validation, bounded handle reads and directory listings, no-follow opens and no-replace rename. A `SecureFile` also writes from native memory (`writeBuffer`, `writeView`), `createOrTruncateFile` opens a file for replacing, and `map()` maps a regular file read-only as a `FileMap` with the checked loads of `NativeByteBuffer` (`load`, `loadU16`, `loadU32`, `loadI32`, `loadI64`, `loadF32`, `loadF64`; zero outside the file), released by `close()` or on drop. `replaceSymlink` requires a trusted parent; its non-symlink destination check is not atomic against a hostile writer. |
 | `abla/fs/watch` | `fileEvents(paths)`: waits (with a timeout) for a change to files, by inotify on Linux and kqueue on macOS through system calls, no libc. A wait can also report a write that changed nothing, or on macOS another file of the same directory: compare the contents (`watchFiles`) to know. `ablac run --watch` uses it. |
 | `abla/tls/pure` | TLS client and server over raw sockets, with hostname and certificate verification |
 | `abla/websocket` | bounded RFC 6455 handshake, framing, connection lifecycle, and routed server helpers |
@@ -231,7 +231,7 @@ entry points. Each operation encodes its exact pointer and integer lanes; there
 is no unchecked variadic call surface.
 
 `NativeByteBuffer` reads and writes more than bytes without a trusted function: `loadU16`, `loadU32`, `loadI32`, `loadI64`,
-`loadF32` and `loadF64`, and `storeU16`, `storeU32`, `storeI64`, `storeF32` and `storeF64`, at any byte offset (no alignment
+`loadF32` and `loadF64`, and `storeU16`, `storeU32` (also the way to store a signed 32-bit value: the low 32 bits are kept), `storeI64`, `storeF32` and `storeF64`, at any byte offset (no alignment
 needed) in native byte order. A load of a closed buffer, or of a range that does not lie wholly inside, reads zero; the matching
 store returns false and writes nothing. For memory the program does not own (a mapped file, a staging buffer a driver filled),
 a trusted function makes a `NativeView` with `nativeView(address, bytes)`: the same checked accessors over that range
