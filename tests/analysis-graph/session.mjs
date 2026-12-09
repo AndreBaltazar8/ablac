@@ -974,8 +974,12 @@ async function ownMembers(mode) {
         '    val h = rex.ba',
         '    val nd: Box<int>? = null',
         '    val xs = boxes()',
+        '    val word = "abc"',
+        '    var total = 0',
+        '    for (loopbox in xs) total += loopbox.item',
         '    val i = xs[0].fi',
         '    val j = (b).cou',
+        '    val bt = word[0].ab',
         '}',
         '',
     ].join('\n');
@@ -1011,6 +1015,12 @@ async function ownMembers(mode) {
     assert.ok(declared && /^(nullable:Box|Box<int>\?)/.test(declared.type ?? ''), JSON.stringify(declared));
     const initialized = occurrences.find((x) => x.name === 'rex');
     assert.ok(initialized && /^Dog/.test(initialized.type ?? ''), JSON.stringify(initialized));
+    // A `for` variable's declaration has its element type, before any use of it in a member position.
+    const looped = occurrences.find((x) => x.name === 'loopbox' && x.range.start < body.indexOf('loopbox.item'));
+    assert.ok(looped && /^Box/.test(looped.type ?? ''), JSON.stringify(looped));
+    // A string's index is an integer: its members are the integer extensions'.
+    const byte = await ask('word[0].');
+    assert.equal(byte.receiver.owner, 'int', JSON.stringify(byte.receiver));
     // Expression receivers: an element, a parenthesized name.
     const element = await ask('xs[0].fi');
     assert.deepEqual(element.items.filter((x) => x.own === true).map((x) => x.name), ['first'], 'an element of an array');
