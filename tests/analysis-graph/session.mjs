@@ -3132,13 +3132,18 @@ async function allocationTrace() {
 }
 
 // After an analysis, a quiet spell of ABLA_ANALYSIS_IDLE_RELEASE_MS gives the free memory back once (until the next analysis), and
-// the service answers as before; 0 never does.
+// the service answers as before; 0 never does. A release collects first, which a loaded runner can take well past the quiet spell
+// (CI took more than the 400 ms this test once waited): the test waits up to 30 s for each release it expects.
 async function idleRelease() {
     const name = 'idle-release';
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
     const p = fixture(name, { 'main.ab': 'import "dep.ab"\nfun main: int = answer()\n', 'dep.ab': 'fun answer: int {\n    42\n}\n' });
     const releases = (session) => fs.readFileSync(session.log, 'utf8').split('\n').filter((line) => /^abla-analysis-idle released \d+ \d+$/.test(line)).length;
     const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const released = async (session, count) => {
+        for (const deadline = Date.now() + 30000; releases(session) < count && Date.now() < deadline;) await pause(50);
+        return releases(session);
+    };
     const env = { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1' };
     const never = await start(p, { mode: 'graph-v2', log: 'never.stderr', env: { ...env, ABLA_ANALYSIS_IDLE_RELEASE_MS: '0' } });
     await never.analyze();
@@ -3149,14 +3154,12 @@ async function idleRelease() {
     await pause(300);
     assert.equal(releases(s), 0, 'released before any analysis');
     const first = await s.analyze();
-    await pause(400);
-    assert.equal(releases(s), 1, 'no release after the analysis and a quiet spell');
+    assert.equal(await released(s, 1), 1, 'no release after the analysis and a quiet spell');
     await pause(300);
     assert.equal(releases(s), 1, 'released again with no analysis between');
     const again = await s.analyze();
     assert.deepEqual(again, first);
-    await pause(400);
-    assert.equal(releases(s), 2, 'no release after the second analysis');
+    assert.equal(await released(s, 2), 2, 'no release after the second analysis');
     await s.close();
 }
 
