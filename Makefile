@@ -202,6 +202,7 @@ test-serial: ablac
 	tools/test-analysis-reopen.sh $(COMPILER)
 	tools/test-analysis-large-request.sh $(COMPILER)
 	tools/test-analysis-format.sh $(COMPILER)
+	tools/test-subparser-record.sh $(COMPILER)
 	tools/test-diagnostic-related.sh $(COMPILER)
 	tools/test-analysis-refactor-session.sh $(COMPILER)
 	tools/test-frontend-analysis.sh $(COMPILER)

@@ -1,0 +1,146 @@
+// What a build's own subparsers expanded to, kept for the editor.
+//
+// The editor never runs a program's compile-time code, so a `$name(...)` of a subparser the program or a package registers is opaque
+// there. A build runs it. When the build has the cache on, it records, for each entry module, the syntax each such invocation became
+// (by the written call's place and text), and the declarations the program's compile-time code generated, which the expansion calls.
+// The editor takes a record only when everything it was made from is as it was (the compiler, each handler's module, the compile inputs
+// the build journaled and the call's text): any other record, a corrupt or partial one included, is a miss, and the call stays opaque.
+import "parser.ab"
+import "module_paths.ab"
+import "discovery_cache.ab"
+import "source_rewrite.ab"
+import "sema.ab"
+import "abla/text"
+import "abla/sys/linux/fs"
+
+class BootstrapSubparserSite(
+    val source: string,
+    val begin: int,
+    val end: int,
+    val handler: string,
+    val handlerModule: string,
+    val expression: BootstrapExpression
+)
+
+/** The invocations of the subparsers outside the standard library that this process's builds expanded (BootstrapSubparserSite), in order. */
+var bootstrapSubparserSites: array<BootstrapSubparserSite> = []
+
+/** The running compiler's identity (set by the command that serves the editor, which has toolchain.ab to compute it): a record is for one
+ *  compiler only. "" until set: the editor then uses no record. */
+var bootstrapSubparserRecordIdentity: string = ""
+
+fun bootstrapSubparserSiteNote(
+    source: string, begin: int, end: int, handler: string, handlerModule: string, expression: BootstrapExpression
+): void {
+    if (handlerModule == "") return
+    val rewrite = bootstrapSourceRewriteOf(source)
+    bootstrapSubparserSites.append(BootstrapSubparserSite(
+        source, rewrite.original(begin), rewrite.originalEnd(end), handler, handlerModule, expression
+    ))
+}
+
+/** The path as the record names it: absolute, so a build run in the project's directory and the editor agree. */
+fun bootstrapSubparserAbsolute(path: string): string =
+    if (path.startsWith("<")) path
+    else bootstrapNormalizeModulePath(if (Path(path).isAbsolute()) path else "${currentDirectory().text}/$path")
+
+/** The most journaled compile-input bytes a record keeps (a build that read more has no record: the editor then re-reads less than it needs). */
+val BOOTSTRAP_SUBPARSER_RECORD_INPUT_LIMIT = 1048576
+
+/** The most other modules a record names (each by a path and a text key). */
+val BOOTSTRAP_SUBPARSER_RECORD_MODULE_LIMIT = 8192
+
+fun bootstrapSubparserRecordPath(directory: string, entry: string): string {
+    val hashes = bootstrapDiscoveryHashes(entry)
+    "$directory/${hashes.first}-${hashes.second}.subparsers"
+}
+
+fun bootstrapSubparserTextKey(text: string): string {
+    val hashes = bootstrapDiscoveryHashes(text)
+    "${text.size}:${hashes.first}:${hashes.second}"
+}
+
+/** Writes the record of `entry`'s build: its sites in `modules`, and the declarations its compile-time code generated. Nothing is
+ *  written for a build with no such site. */
+fun bootstrapSubparserRecordWrite(
+    directory: string,
+    compilerIdentity: string,
+    entry: string,
+    modules: array<string>,
+    declarations: array<BootstrapDeclaration>,
+    inputPaths: array<string>,
+    inputContents: array<string>
+): void {
+    if (directory == "" || compilerIdentity == "" || entry == "" || bootstrapSubparserSites.size == 0) return
+    val inModules: Map<string, bool> = Map()
+    for (path in modules) inModules.set(bootstrapSubparserAbsolute(path), true)
+    var inputBytes = 0
+    for (content in inputContents) inputBytes = inputBytes + content.size
+    if (inputBytes > BOOTSTRAP_SUBPARSER_RECORD_INPUT_LIMIT) return
+    val texts: Map<string, string> = Map()
+    val sites: array<BootstrapSubparserSite> = []
+    val written: array<string> = []
+    val handlerKeys: array<string> = []
+    for (site in bootstrapSubparserSites) {
+        if (!inModules.has(bootstrapSubparserAbsolute(site.source))) continue
+        if (!texts.has(site.source)) texts.set(site.source, Path(site.source).readText())
+        val sourceText = texts.get(site.source) ?? ""
+        if (site.begin < 0 || site.end > sourceText.size || site.begin >= site.end) continue
+        if (!texts.has(site.handlerModule)) texts.set(site.handlerModule, Path(site.handlerModule).readText())
+        val handlerText = texts.get(site.handlerModule) ?? ""
+        sites.append(site)
+        written.append(sourceText.slice(site.begin, site.end))
+        handlerKeys.append(bootstrapSubparserTextKey(handlerText))
+    }
+    if (sites.size == 0) return
+    // The program's other modules, as they were: what the compile-time code generated may follow any of them (a contract a transform
+    // reads), and only the modules holding invocations are checked by the text of each. A graph of more than the limit has no record.
+    val withSites: Map<string, bool> = Map()
+    for (site in sites) withSites.set(bootstrapSubparserAbsolute(site.source), true)
+    val others: array<string> = []
+    val otherKeys: array<string> = []
+    for (path in modules) {
+        val absolute = bootstrapSubparserAbsolute(path)
+        if (withSites.has(absolute) || bootstrapStandardLibraryModuleSource(path) || absolute.startsWith("<")) continue
+        if (!Path(absolute).info().isFile()) continue
+        others.append(absolute)
+        otherKeys.append(bootstrapSubparserTextKey(Path(absolute).readText()))
+    }
+    if (others.size > BOOTSTRAP_SUBPARSER_RECORD_MODULE_LIMIT) return
+    val generated: array<BootstrapDeclaration> = []
+    for (declaration in declarations) {
+        if (declaration.sourceIdentity.startsWith("<generated:")) generated.append(declaration)
+    }
+    val out = BootstrapDiscoveryWriter()
+    out.putText("ABLA-SUBPARSERS-1")
+    out.putText(compilerIdentity)
+    out.putText(bootstrapSubparserAbsolute(entry))
+    out.putTexts(inputPaths)
+    out.putTexts(inputContents)
+    out.putTexts(others)
+    out.putTexts(otherKeys)
+    out.putCount(sites.size)
+    for (index in 0 until sites.size) {
+        val site = sites[index]
+        out.putText(bootstrapSubparserAbsolute(site.source))
+        out.putInt(site.begin)
+        out.putInt(site.end)
+        out.putText(written[index])
+        out.putText(site.handler)
+        out.putText(bootstrapSubparserAbsolute(site.handlerModule))
+        out.putText(handlerKeys[index])
+        out.putExpression(site.expression, 0)
+    }
+    out.putDeclarations(generated, 0)
+    if (!out.valid) return
+    val payload = out.out.toText()
+    val hashes = bootstrapDiscoveryHashes(payload)
+    val record = BootstrapDiscoveryWriter()
+    record.putText("ABLA-SUBPARSERS-RECORD-1")
+    record.putInt(hashes.first)
+    record.putInt(hashes.second)
+    record.putText(payload)
+    if (!record.valid) return
+    if (!Path(directory).createDirectories()) return
+    Path(bootstrapSubparserRecordPath(directory, bootstrapSubparserAbsolute(entry))).writeTextAtomic(record.out.toText())
+}

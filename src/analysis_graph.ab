@@ -14,6 +14,7 @@ import "parser.ab"
 import "sema.ab"
 import "source_rewrite.ab"
 import "staged_parser.ab"
+import "subparser_apply.ab"
 import "abla/json"
 import "abla/bytes"
 import "abla/sys/linux/fs"
@@ -2117,7 +2118,19 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         bootstrapAnalysisCollectTypedRequests(action, entry, begins, ends, kinds, sources)
     }
     bootstrapAnalysisSampleMemory("documents parsed")
-    val analyzed = bootstrapAnalysisTypeProject(project.written, begins, ends, kinds, sources)
+    // The invocations of subparsers the editor does not run, from the last build's record when it is current (subparser_apply.ab).
+    val recordFile = bootstrapSubparserRecordFile(entry)
+    var typedWritten = project.written
+    if (recordFile != "" && Path(recordFile).info().isFile()) {
+        val heldPaths: array<string> = []
+        val heldTexts: array<string> = []
+        for (document in documents) {
+            heldPaths.append(document.document.path)
+            heldTexts.append(document.document.text)
+        }
+        typedWritten = bootstrapSubparserApplyRecorded(project.written, entry, recordFile, heldPaths, heldTexts)
+    } else bootstrapSubparserAppliedReset()
+    val analyzed = bootstrapAnalysisTypeProject(typedWritten, begins, ends, kinds, sources)
     val typedDeclarations = analyzed.declarations
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     if (replay) {
@@ -2833,7 +2846,9 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
         if (found >= 0) value = $json {
             "range": {"start": occurrences.begins[found], "end": occurrences.ends[found]},
             "type": occurrences.types[found],
-            "symbol": if (symbol != null) index.withDocumentation(symbol) else jsonNull()
+            "symbol": if (symbol != null) index.withDocumentation(symbol) else jsonNull(),
+            // The type of a subparser's expansion that the last build recorded, not one this analysis worked out.
+            "fromLastBuild": bootstrapSubparserAppliedAt(bootstrapAnalysisGraphPath(uri), offset)
         }
     } else {
         // One location object per occurrence: only this query needs them, so they are made on its first use for a generation.

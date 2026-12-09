@@ -1,0 +1,259 @@
+// The editor's use of subparser_record.ab: an invocation of a subparser the editor does not run is replaced by the syntax the last
+// build expanded it to, and the declarations that build's compile-time code generated are added, so the expansion is typed like any
+// other code. A record is used only when everything it was made from is as it was: the compiler, the entry, each handler's module
+// (as the editor holds it, unsaved text included), the compile inputs the build journaled and, for each invocation, the call's text.
+// A record failing any of it, a corrupt or a partial one too, is not used and the invocations stay opaque.
+import "parser.ab"
+import "source_rewrite.ab"
+import "overload.ab"
+import "staged_parser.ab"
+import "module.ab"
+import "subparser_record.ab"
+import "discovery_cache.ab"
+import "abla/text"
+import "abla/sys/linux"
+import "abla/sys/linux/fs"
+import "abla/sys/linux/process"
+import "abla/sys/linux/io"
+import "module_paths.ab"
+
+class BootstrapSubparserStored(
+    val source: string,
+    val begin: int,
+    val end: int,
+    val text: string,
+    val handler: string,
+    val handlerModule: string,
+    val handlerKey: string,
+    val expression: BootstrapExpression
+)
+
+class BootstrapSubparserRecord(
+    val inputPaths: array<string>,
+    val inputContents: array<string>,
+    val modules: array<string>,
+    val moduleKeys: array<string>,
+    val sites: array<BootstrapSubparserStored>,
+    val generated: array<BootstrapDeclaration>
+)
+
+/** The invocations the last analysis took from a record, as "<source>:<begin>:<end>" (absolute source, written offsets): what its
+ *  answers say came from the last build. */
+var bootstrapSubparserAppliedSources: array<string> = []
+var bootstrapSubparserAppliedBegins: array<int> = []
+var bootstrapSubparserAppliedEnds: array<int> = []
+
+fun bootstrapSubparserAppliedReset(): void {
+    bootstrapSubparserAppliedSources = []
+    bootstrapSubparserAppliedBegins = []
+    bootstrapSubparserAppliedEnds = []
+}
+
+/** Whether the invocation of a subparser at `offset` of `path` was typed from the last build's record. */
+fun bootstrapSubparserAppliedAt(path: string, offset: int): bool {
+    if (bootstrapSubparserAppliedSources.size == 0) return false
+    val absolute = bootstrapSubparserAbsolute(path)
+    for (index in 0 until bootstrapSubparserAppliedSources.size) {
+        if (bootstrapSubparserAppliedSources[index] == absolute && offset >= bootstrapSubparserAppliedBegins[index] &&
+            offset < bootstrapSubparserAppliedEnds[index]) return true
+    }
+    false
+}
+
+val BOOTSTRAP_SUBPARSER_RECORD_LIMIT = 33554432
+
+/** How many invocations have been replaced: a subtree whose count did not change is kept as it is. */
+var bootstrapSubparserReplacedCount = 0
+
+fun bootstrapSubparserRecordRead(path: string, compilerIdentity: string, entry: string): BootstrapSubparserRecord? {
+    val info = Path(path).info()
+    if (!info.isFile() || info.size <= 0 || info.size > BOOTSTRAP_SUBPARSER_RECORD_LIMIT) return null
+    val record = linuxReadFile(path, info.size + 1)
+    val header = BootstrapDiscoveryReader(record)
+    if (header.getText() != "ABLA-SUBPARSERS-RECORD-1") return null
+    val first = header.getInt()
+    val second = header.getInt()
+    val payload = header.getText()
+    if (!header.valid || header.cursor != record.size) return null
+    val hashes = bootstrapDiscoveryHashes(payload)
+    if (first != hashes.first || second != hashes.second) return null
+    val body = BootstrapDiscoveryReader(payload)
+    if (body.getText() != "ABLA-SUBPARSERS-1" || body.getText() != compilerIdentity || body.getText() != entry) return null
+    val inputPaths = body.getTexts()
+    val inputContents = body.getTexts()
+    val modules = body.getTexts()
+    val moduleKeys = body.getTexts()
+    if (!body.valid || inputPaths.size != inputContents.size || modules.size != moduleKeys.size) return null
+    val count = body.getCount()
+    val sites: array<BootstrapSubparserStored> = []
+    var index = 0
+    while (body.valid && index < count) {
+        val source = body.getText()
+        val begin = body.getInt()
+        val end = body.getInt()
+        val text = body.getText()
+        val handler = body.getText()
+        val handlerModule = body.getText()
+        val handlerKey = body.getText()
+        val expression = body.getExpression(0)
+        sites.append(BootstrapSubparserStored(source, begin, end, text, handler, handlerModule, handlerKey, expression))
+        index = index + 1
+    }
+    val generated = body.getDeclarations(0)
+    if (!body.valid || body.cursor != payload.size) return null
+    BootstrapSubparserRecord(inputPaths, inputContents, modules, moduleKeys, sites, generated)
+}
+
+/** `path`'s text as the editor holds it: the unsaved one when it has one, else the file's. */
+fun bootstrapSubparserHeldText(texts: Map<string, string>, path: string): string {
+    val held = texts.get(path)
+    if (held != null) return held
+    Path(path).readText()
+}
+
+/** Whether what `record` was made of is as it was (not the call's text, which each invocation checks). */
+fun bootstrapSubparserRecordCurrent(record: BootstrapSubparserRecord, texts: Map<string, string>): bool {
+    for (index in 0 until record.inputPaths.size) {
+        if (bootstrapCompileInputContents(record.inputPaths[index]) != record.inputContents[index]) return false
+    }
+    for (index in 0 until record.modules.size) {
+        val path = record.modules[index]
+        if (!texts.has(path) && !Path(path).info().isFile()) return false
+        if (bootstrapSubparserTextKey(bootstrapSubparserHeldText(texts, path)) != record.moduleKeys[index]) return false
+    }
+    val checked: Map<string, bool> = Map()
+    for (site in record.sites) {
+        if (checked.has(site.handlerModule)) continue
+        checked.set(site.handlerModule, true)
+        if (bootstrapSubparserTextKey(bootstrapSubparserHeldText(texts, site.handlerModule)) != site.handlerKey) return false
+    }
+    true
+}
+
+/** The module's rewrite of names (source_rewrite.ab): the parse the editor types has each module's names spelled with the module
+ *  prefixes, so its offsets are not the file's; the record's are the file's. */
+fun bootstrapSubparserRewriteOf(var rewrites: Map<string, BootstrapSourceRewrite>, source: string): BootstrapSourceRewrite {
+    val known = rewrites.get(source)
+    if (known != null) return known
+    val made = bootstrapSourceRewriteOf(source)
+    rewrites.set(source, made)
+    made
+}
+
+fun bootstrapSubparserReplace(
+    expression: BootstrapExpression, source: string, sites: Map<string, BootstrapExpression>,
+    var rewrites: Map<string, BootstrapSourceRewrite>
+): BootstrapExpression {
+    if (expression.kind == "subparser.placeholder") {
+        val rewrite = bootstrapSubparserRewriteOf(rewrites, source)
+        val begin = rewrite.original(expression.begin)
+        val end = rewrite.originalEnd(expression.end)
+        val replacement = sites.get("$source:$begin:$end")
+        if (replacement != null) {
+            bootstrapSubparserAppliedSources.append(source)
+            bootstrapSubparserAppliedBegins.append(begin)
+            bootstrapSubparserAppliedEnds.append(end)
+            bootstrapSubparserReplacedCount = bootstrapSubparserReplacedCount + 1
+            // (The written call's own place, in the parse the editor types: what its answers are attributed to.)
+            return BootstrapExpression(replacement.kind, replacement.text, expression.begin, expression.end, replacement.children)
+        }
+        return expression
+    }
+    val before = bootstrapSubparserReplacedCount
+    val children: array<BootstrapExpression> = []
+    for (child in expression.children) children.append(bootstrapSubparserReplace(child, source, sites, rewrites))
+    if (bootstrapSubparserReplacedCount == before) return expression
+    BootstrapExpression(expression.kind, expression.text, expression.begin, expression.end, children)
+}
+
+fun bootstrapSubparserReplaceDeclaration(
+    declaration: BootstrapDeclaration, source: string, sites: Map<string, BootstrapExpression>,
+    var rewrites: Map<string, BootstrapSourceRewrite>
+): BootstrapDeclaration {
+    val start = bootstrapSubparserReplacedCount
+    val expression = bootstrapSubparserReplace(declaration.expression, source, sites, rewrites)
+    val afterExpression = bootstrapSubparserReplacedCount
+    val defaults: array<BootstrapExpression> = []
+    for (value in declaration.parameterDefaults) defaults.append(bootstrapSubparserReplace(value, source, sites, rewrites))
+    val afterDefaults = bootstrapSubparserReplacedCount
+    val methods: array<BootstrapDeclaration> = []
+    for (method in declaration.methods) {
+        methods.append(bootstrapSubparserReplaceDeclaration(
+            method, if (method.sourceIdentity != "") bootstrapSubparserAbsolute(method.sourceIdentity) else source, sites, rewrites
+        ))
+    }
+    if (bootstrapSubparserReplacedCount == start) return declaration
+    var result = declaration
+    if (afterExpression != start) result = bootstrapDeclarationWithExpression(result, expression)
+    if (afterDefaults != afterExpression) result = bootstrapDeclarationWithParameterDefaults(result, defaults)
+    if (bootstrapSubparserReplacedCount != afterDefaults) result = bootstrapDeclarationWithMethods(result, methods)
+    result
+}
+
+/** `written` with the invocations `record` has an expansion for replaced by it, and its generated declarations added. `texts` holds the
+ *  text of each module the editor has open (by absolute path). */
+fun bootstrapSubparserApply(
+    written: BootstrapParseResult, record: BootstrapSubparserRecord, texts: Map<string, string>
+): BootstrapParseResult {
+    bootstrapSubparserAppliedReset()
+    val sites: Map<string, BootstrapExpression> = Map()
+    val sources: Map<string, bool> = Map()
+    for (site in record.sites) {
+        val current = bootstrapSubparserHeldText(texts, site.source)
+        if (site.begin < 0 || site.end > current.size || current.slice(site.begin, site.end) != site.text) continue
+        sites.set("${site.source}:${site.begin}:${site.end}", site.expression)
+        sources.set(site.source, true)
+    }
+    if (sites.size == 0) return written
+    val absolute: Map<string, string> = Map()
+    val rewrites: Map<string, BootstrapSourceRewrite> = Map()
+    val declarations: array<BootstrapDeclaration> = []
+    for (declaration in written.declarations) {
+        if (!absolute.has(declaration.sourceIdentity)) {
+            absolute.set(declaration.sourceIdentity, bootstrapSubparserAbsolute(declaration.sourceIdentity))
+        }
+        val path = absolute.get(declaration.sourceIdentity) ?? ""
+        declarations.append(if (sources.has(path)) bootstrapSubparserReplaceDeclaration(declaration, path, sites, rewrites) else declaration)
+    }
+    val actions: array<BootstrapExpression> = []
+    for (index in 0 until written.actions.size) {
+        val source = if (index < written.actionSources.size && written.actionSources[index] != "")
+            bootstrapSubparserAbsolute(written.actionSources[index]) else ""
+        actions.append(if (source != "" && sources.has(source)) bootstrapSubparserReplace(written.actions[index], source, sites, rewrites)
+            else written.actions[index])
+    }
+    if (bootstrapSubparserAppliedSources.size == 0) return written
+    for (generated in record.generated) declarations.append(generated)
+    BootstrapParseResult(
+        declarations, actions, written.errors, written.extensionErrors, written.compileInputPaths, written.compileInputContents,
+        written.diagnostics, written.declarationEdits, written.stackDepthStoppedSources, written.subparserSpans, written.subparserUses,
+        written.actionSources
+    )
+}
+
+/** The file the last build of `entry` recorded its expansions in (where that build's cache is: ABLA_CACHE_DIR, else the entry's project's
+ *  build/.abla-cache), or "" when this compiler has no identity to match a record against. */
+fun bootstrapSubparserRecordFile(entry: string): string {
+    if (bootstrapSubparserRecordIdentity == "" || entry == "" || entry.startsWith("<")) return ""
+    val configured = linuxEnvironment("ABLA_CACHE_DIR")
+    val root = bootstrapModuleIdentityProjectRoot(entry)
+    val base = if (configured.found && configured.value != "") configured.value
+        else if (root != "") "$root/build/.abla-cache" else ""
+    if (base == "") return ""
+    bootstrapSubparserRecordPath("$base/discovery-v1-$bootstrapSubparserRecordIdentity/subparsers", bootstrapSubparserAbsolute(entry))
+}
+
+/** The record in `path` (bootstrapSubparserRecordFile, which exists), applied to `written`; `written` itself when it is not current.
+ *  `paths` and `contents` are the modules the editor holds, by path. */
+fun bootstrapSubparserApplyRecorded(
+    written: BootstrapParseResult, entry: string, path: string, paths: array<string>, contents: array<string>
+): BootstrapParseResult {
+    bootstrapSubparserAppliedReset()
+    val absoluteEntry = bootstrapSubparserAbsolute(entry)
+    val record = bootstrapSubparserRecordRead(path, bootstrapSubparserRecordIdentity, absoluteEntry)
+    if (record == null) return written
+    val texts: Map<string, string> = Map()
+    for (index in 0 until paths.size) texts.set(bootstrapSubparserAbsolute(paths[index]), contents[index])
+    if (!bootstrapSubparserRecordCurrent(record, texts)) return written
+    bootstrapSubparserApply(written, record, texts)
+}

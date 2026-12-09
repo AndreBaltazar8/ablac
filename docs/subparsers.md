@@ -550,6 +550,18 @@ fingerprints and revalidates journaled files before reuse. The native object
 cache stores bounded dual content identities and treats malformed or changed
 records as misses.
 
+## What the editor takes from the last build
+
+The editor never runs a program's own compile-time code, so a `$name(...)` of a subparser the program or a package registers is
+`opaque` there, and so is everything computed from it. A build that has its cache on records, beside the discovery records
+(`<cache>/discovery-v1-<compiler>/subparsers/`), what each such invocation expanded to and the declarations the program's compile-time
+code generated. The editor uses that record for the invocation, typing it and what follows like any other code, only when everything
+it was made from is as it was: the compiler, the entry, each handler's module, the compile inputs the build read, every other module
+of the program (the code generated may follow any of them) and the written call's text. An edit to any of them, or a record that is
+missing, partial or damaged, leaves the invocation `opaque`. A type taken from a record is marked in the hover answer
+(`"fromLastBuild": true` on the invocation): it is the last build's, not this analysis's. Records are small (one per entry module that
+has such an invocation) and safe to delete.
+
 ## A build the module graph has refused
 
 When the module graph already carries an error (an import that does not resolve, an alias, a strict-import or a package-plan error), the
