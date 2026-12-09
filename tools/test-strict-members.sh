@@ -73,9 +73,10 @@ done
    $(awk -F'\t' '$7 == "overload"' "$output_directory/report.tsv" | wc -l) == 2 ]] ||
     { echo "strict-members: the report's kinds:"; cat "$output_directory/report.tsv"; exit 1; }
 "$compiler" run "$project_root/tools/fix-imports.ab" -- "$output_directory/report.tsv" > "$output_directory/fix.out"
-# Every name is imported now; the overloads describe and label come from two unqualified imports, which is
-# ambiguous (an alias decides it), as the fixer's own help says.
-rejected "$output_directory/fixed/main.ab" --strict-imports \
+# Both modules now participate in overload selection. Eager mode still refuses the overlap.
+"$compiler" build "$output_directory/fixed/main.ab" -o "$output_directory/fixed-main" --no-cache --strict-imports
+runs "$output_directory/fixed-main" "6 4 string string"
+rejected "$output_directory/fixed/main.ab" --strict-imports=error \
     'unqualified declaration `describe` is exposed by both' 'unqualified declaration `label` is exposed by both'
 grep -q E_NAME_NOT_IMPORTED "$output_directory/rejected.err" &&
     { echo "strict-members: a name is still not imported after fix-imports:"; cat "$output_directory/rejected.err"; exit 1; }
