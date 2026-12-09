@@ -25,24 +25,32 @@ private fun bootstrapWasmPlatformReplacement(declaration: BootstrapDeclaration):
     ""
 }
 
-private fun bootstrapWasmHeapHeldCalls(
-    expression: BootstrapExpression, wrapped: Map<string, string>
+private fun bootstrapWasmRuntimeCalls(
+    expression: BootstrapExpression, wrapped: Map<string, string>, heapBody: bool
 ): BootstrapExpression {
     var kind = expression.kind
     var name = expression.text
-    // The threaded overlay routes Wasm's two per-execution fields through TLS.
-    // Keep the ordinary runtime and its optimizer inputs on the original path.
+    // Threaded execution state is TLS. The STM shared address is published
+    // atomically. Ordinary targets keep their original runtime bodies.
     if (kind == "identifier" || kind == "assign") {
-        if (name == "__ablaRuntimeWasmRootFrame" || name == "__ablaRuntimeWasmRegion") {
-            name = name + if (kind == "identifier") "Load" else "Store"
+        val storage = if (heapBody) {
+            if (name == "__ablaRuntimeWasmRootFrame" || name == "__ablaRuntimeWasmRegion") name
+            else ""
+        } else if (name == "__ablaRuntimeCurrentGenerator") "__ablaRuntimeWasmCurrentGenerator"
+        else if (name == "__ablaRuntimeStmShared") "__ablaRuntimeWasmStmShared"
+        else ""
+        if (storage != "") {
+            name = storage + if (kind == "identifier") "Load" else "Store"
             kind = "call"
         }
-    } else if (kind == "call") {
+    } else if (kind == "call" && heapBody) {
         name = wrapped.get(name) ?? name
     }
     if (expression.children.size == 0 && name == expression.text) return expression
     val children: array<BootstrapExpression> = []
-    for (child in expression.children) children.append(bootstrapWasmHeapHeldCalls(child, wrapped))
+    for (child in expression.children) {
+        children.append(bootstrapWasmRuntimeCalls(child, wrapped, heapBody))
+    }
     BootstrapExpression(kind, name, expression.begin, expression.end, children)
 }
 
@@ -69,10 +77,15 @@ fun bootstrapWasmHeapParse(parsed: BootstrapParseResult): BootstrapParseResult {
         if (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm.ab") &&
             declaration.kind == "fun") {
             val renamed = wrapped.get(declaration.name) ?? declaration.name
-            val body = bootstrapWasmHeapHeldCalls(declaration.expression, wrapped)
+            val body = bootstrapWasmRuntimeCalls(declaration.expression, wrapped, true)
             val withBody = bootstrapDeclarationWithExpression(declaration, body)
             declarations.append(if (renamed ==
                 declaration.name) withBody else bootstrapDeclarationWithName(withBody, renamed))
+        } else if (declaration.kind == "fun" &&
+            (declaration.sourceIdentity.endsWith("/abla/runtime/self/entry.ab") ||
+             declaration.sourceIdentity.endsWith("/abla/runtime/self/stm.ab"))) {
+            val body = bootstrapWasmRuntimeCalls(declaration.expression, wrapped, false)
+            declarations.append(bootstrapDeclarationWithExpression(declaration, body))
         } else if (declaration.sourceIdentity.endsWith("/abla/runtime/platform/wasm/heap.ab") &&
             declaration.name.startsWith(WASM_HEAP_WRAP)) {
             declarations.append(bootstrapDeclarationWithName(

@@ -1,4 +1,6 @@
 // public: none
+import "./atomic.ab"
+import "./futex.ab"
 import "abla/runtime/scalar"
 import "abla/unsafe/memory/raw"
 
@@ -24,3 +26,41 @@ trusted fun __ablaRuntimeWasmHeapReplace_PlatformStmDescriptor(): int =
 @inline
 trusted fun __ablaRuntimeWasmHeapReplace_PlatformStmSetDescriptor(descriptor: int): void =
     ablaRuntimeStoreI64(wasmStmDescriptorAddress(), descriptor)
+
+private @inline trusted fun wasmCurrentGeneratorAddress(): int =
+    nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00")
+
+/// Reads the active generator of the current logical execution.
+@inline
+trusted fun __ablaRuntimeWasmCurrentGeneratorLoad(): int =
+    ablaRuntimeLoadI64(wasmCurrentGeneratorAddress())
+
+/// Sets the active generator of the current logical execution.
+@inline
+trusted fun __ablaRuntimeWasmCurrentGeneratorStore(address: int): void =
+    ablaRuntimeStoreI64(wasmCurrentGeneratorAddress(), address)
+
+// This mutex also covers the STM descriptor list. Initializing STM can take
+// the heap lock for raw allocations, so the two locks must be distinct.
+private @inline trusted fun wasmGlobalState(): int = nativeStaticAllocate(8)
+
+/// Acquires the shared runtime initialization mutex and returns its address.
+trusted fun __ablaRuntimeWasmHeapReplace_PlatformGlobalLock(): int {
+    val lock = wasmGlobalState()
+    __ablaRuntimeWasmFutexLock(lock)
+    lock
+}
+
+/// Releases the shared runtime initialization mutex.
+trusted fun __ablaRuntimeWasmHeapReplace_PlatformGlobalUnlock(lock: int): void =
+    __ablaRuntimeWasmFutexUnlock(lock)
+
+/// Reads the published STM state address with acquire ordering.
+@inline
+trusted fun __ablaRuntimeWasmStmSharedLoad(): int =
+    int(ablaRuntimeAtomicLoadI32(wasmGlobalState() + 4)) & 4294967295
+
+/// Publishes the fully initialized STM state address with release ordering.
+@inline
+trusted fun __ablaRuntimeWasmStmSharedStore(address: int): void =
+    ablaRuntimeAtomicStoreI32(wasmGlobalState() + 4, i32(address))

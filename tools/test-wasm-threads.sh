@@ -57,6 +57,9 @@ for profile in fast release; do
         --no-debug "${flags[@]}" -o "$output_directory/atomics-$profile.wasm"
     "$compiler" build "$cases/futex.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$output_directory/futex-$profile.wasm"
+    ABLA_WASM_STACK_BYTES=4194304 \
+        "$compiler" build "$cases/stm-state.ab" --target wasm32-wasi-threads --stdlib-internals \
+        --no-debug "${flags[@]}" -o "$output_directory/stm-state-$profile.wasm"
 done
 "$compiler" build "$cases/shared-tls.ab" --target wasm32-wasi-threads --stdlib-internals \
     --fast -g --no-cache -o "$output_directory/shared-tls-debug.wasm"
@@ -140,6 +143,7 @@ node tools/wasm-threads/node.mjs "$output_directory/stm-eh.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/atomics.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/heap.mjs"
 node tools/wasm-threads/node.mjs "$output_directory/futex.mjs"
+node tools/wasm-threads/node.mjs "$output_directory/stm-state.mjs"
 cases=tests/cases/wasm-worker-lifecycle
 rm -f "$worker_output/lifecycle.wasm"
 "$compiler" build "$cases/build.ab" -o "$worker_output/lifecycle-driver"
@@ -229,6 +233,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" heap.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" collector-registry.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" futex.mjs
+        node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" stm-state.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario-lifecycle.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$byte_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$codec_output" scenario.mjs --no-isolation
