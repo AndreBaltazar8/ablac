@@ -15,6 +15,7 @@
 
 import "parser.ab"
 import "sema.ab"
+import "simd_types.ab"
 import "abla/text"
 
 val BOOTSTRAP_GENERIC_MARK = "__abla_generic_"
@@ -833,6 +834,64 @@ fun bootstrapGenericDirectConformances(
     result
 }
 
+val BOOTSTRAP_ORDERED_PARAMETER = "__abla_ordered_parameter"
+
+/** The bare ordering bound is independent of a user-declared generic interface of the same name. */
+fun bootstrapBuiltinOrderedBound(declarations: array<BootstrapDeclaration>, bound: string): bool =
+    bound == "Ordered" && bootstrapInterfaceIndexIn(declarations, bound) < 0
+
+/** Whether the stand-in for a generic parameter carries the built-in ordering bound. */
+fun bootstrapOrderedParameter(declaration: BootstrapDeclaration): bool =
+    bootstrapIsGenericParameterClass(declaration.name) &&
+    declaration.annotations.size == 1 && declaration.annotations[0] == BOOTSTRAP_ORDERED_PARAMETER
+
+/** Whether a type can be ordered by the scalar comparison operators. */
+fun bootstrapOrderedScalarType(type: string): bool =
+    bootstrapIsNumericScalarType(type) || type == "string" || bootstrapIsWideIntType(type)
+
+/** Identifies the standard comparison interface, including its materialized instances. */
+fun bootstrapComparableInterface(declaration: BootstrapDeclaration): bool =
+    declaration.kind == "interface" &&
+    bootstrapGenericSourceFile(declaration.sourceIdentity).endsWith("/abla/order/entry.ab") &&
+    bootstrapStandardLibraryModuleSource(declaration.sourceIdentity)
+
+/** Whether a class or a generic parameter has a Comparable interface over itself. */
+fun bootstrapComparableSelf(
+    declarations: array<BootstrapDeclaration>,
+    table: BootstrapGenericTable,
+    type: string
+): bool {
+    for (index in 0 until table.declarations.size) {
+        if (bootstrapComparableInterface(table.declarations[index])) {
+            val bound = bootstrapGenericInstanceName(table.ids[index], [type])
+            if (bootstrapGenericConformance(declarations, table, type, bound, false) != "") return true
+        }
+    }
+    for (declaration in declarations) {
+        if (!bootstrapComparableInterface(declaration)) continue
+        val arguments = bootstrapGenericInstanceArguments(declaration.name)
+        if (arguments.size == 1 && arguments[0] == type &&
+            bootstrapTypeConformsIn(declarations, type, declaration.name)) return true
+    }
+    false
+}
+
+fun bootstrapBuiltinOrderedArgument(
+    declarations: array<BootstrapDeclaration>,
+    table: BootstrapGenericTable,
+    type: string
+): bool {
+    if (bootstrapOrderedScalarType(type)) return true
+    for (declaration in declarations) {
+        if (declaration.name != type) continue
+        if (bootstrapOrderedParameter(declaration)) return true
+        if (declaration.kind == "type" && !bootstrapDeclarationIsEnum(declaration)) {
+            return bootstrapOrderedScalarType(bootstrapNormalizeType(declaration.resultType))
+        }
+    }
+    bootstrapComparableSelf(declarations, table, type)
+}
+
 /** Whether the type argument `type` satisfies the bound `bound` (an
  *  interface, or an instance of a generic one): it is the interface or
  *  conforms to it, directly or through the interfaces it conforms to. */
@@ -842,6 +901,9 @@ fun bootstrapGenericSatisfies(
     type: string,
     bound: string
 ): bool {
+    if (bootstrapBuiltinOrderedBound(declarations, bound)) {
+        return bootstrapBuiltinOrderedArgument(declarations, table, type)
+    }
     if (type == bound || bootstrapTypeConformsIn(declarations, type, bound)) return true
     bootstrapGenericConformance(declarations, table, type, bound, false) != ""
 }

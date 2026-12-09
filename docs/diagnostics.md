@@ -306,7 +306,7 @@ fun main {}
 | `generic.arity:<f>:<expected>:<written>` | the wrong number of type arguments written out, or a generic class's type with the wrong number; at a generic method's or extension's call, the type arguments written name only the parameters the receiver's type doesn't fix |
 | `generic.instantiation-depth:<f>` | `f`'s instances make ever larger instances (`f(Box(x))` in `f`) |
 | `generic.overload:<f>` | a generic function sharing its name (and receiver) with another function |
-| `generic.bound:<f>:<T>:<type>:<interface>` | a type argument that is not the bound interface and doesn't conform to it ([bounds](language.md#bounds)); a bound that is a generic interface's instance reads as one (`Ordered<i64>`) |
+| `generic.bound:<f>:<T>:<type>:<interface>` | a type argument that fails its bound ([bounds](language.md#bounds)); the diagnostic names the actual type and the bound, such as `generic.bound:greater:T:bool:Ordered` |
 | `generic.bound-not-interface:<f>:<T>:<bound>` | a type parameter's bound that names no interface |
 | `generic.interface-method:<I>.<m>` | an interface's method with type parameters of its own: a call through an interface value would need each class's instance for each type argument ([generic methods](language.md#generic-methods)) |
 | `generic.method-shadows:<C>.<m>:<T>` | a method's type parameter named like one of its class's |

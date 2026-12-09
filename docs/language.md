@@ -2549,6 +2549,50 @@ and the type arguments are written out (`idOf<int, Both>(…)`).
 - **`const` type parameters (`class Matrix<const N: int>`):** deferred, still reserved (`E_PARSE_NOT_YET_SUPPORTED`).
   They are worth building together with a fixed-size array or vector type, not alone.
 
+### Generic ordering
+
+Use `<T: Ordered>` to compare values of the same type with `<`, `>`, `<=`,
+and `>=`. Numeric scalars, `char`, strings, and nominal types over those
+scalars satisfy the bound. Generic instances use the concrete scalar
+operators, with byte order for strings and the usual floating-point
+comparisons for NaN and signed zero.
+
+Classes can opt into ordering through `Comparable<T>` from `abla/order`.
+A class that implements `Comparable` over its own type satisfies `Ordered`.
+The four relational operators compare the result of `left.compareTo(right)`
+with zero. The operands are evaluated once, from left to right. Values
+that compare to zero may still be unequal. The `==` and `!=` operators
+retain their usual equality rules.
+
+```abla
+import "abla/io"
+import "abla/order"
+
+class Job(val priority: int, val name: string) : Comparable<Job> {
+    fun compareTo(other: Job): int =
+        if (this.priority < other.priority) -1
+        else if (this.priority > other.priority) 1
+        else 0
+}
+
+fun <T: Ordered> greater(a: T, b: T): T = if (a > b) a else b
+
+fun main {
+    val bigger = greater(3, 9)
+    println("$bigger")
+    val best = greater(Job(2, "read"), Job(5, "write"))
+    println(best.name)
+}
+// output:
+// 9
+// write
+```
+
+Use `<T: Comparable<T>>` when the body needs to call `compareTo` directly.
+A comparable scalar satisfies `Ordered` through its operators. An existing
+user-defined interface such as `Ordered<T>` continues to work as an
+interface bound.
+
 ### Compile-time code per instance
 
 `#` code in a generic's body is evaluated for each instance, and in it a
