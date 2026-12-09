@@ -238,6 +238,35 @@ fun bootstrapAnalysisSubstituteWords(text: string, names: array<string>, values:
     output
 }
 
+/** The interfaces a declaration line names after its header's `:` (`class Dog(val legs: int) : Loud, Other<int> {` is Loud and Other), by name: for
+ *  the analysis that stopped before typing and has no hierarchy. */
+fun bootstrapAnalysisHeaderSupertypes(signature: string): array<string> {
+    val names: array<string> = []
+    var depth = 0
+    var colon = -1
+    var index = 0
+    while (index < signature.size && colon < 0) {
+        val byte = signature[index]
+        if (byte == 40 || byte == 60) depth = depth + 1
+        else if (byte == 41 || byte == 62) depth = depth - 1
+        else if (byte == 58 && depth == 0) colon = index
+        index = index + 1
+    }
+    if (colon < 0) return names
+    var rest = signature.slice(colon + 1, signature.size)
+    val brace = rest.indexOf("{")
+    if (brace >= 0) rest = rest.slice(0, brace)
+    for (part in bootstrapGenericSplitTopLevel(rest)) {
+        var name = part.trim()
+        val generic = name.indexOf("<")
+        if (generic > 0) name = name.slice(0, generic)
+        val dot = name.lastIndexOf(".")
+        if (dot >= 0) name = name.slice(dot + 1, name.size)
+        if (name != "") names.append(name)
+    }
+    names
+}
+
 /** The fields and methods the class `owner` has: its own, with the type arguments of `type` (an instance's name) in the place of its type parameters,
  *  then those it inherits from its superclass and interfaces (default methods included), each name once, the nearest declaration's. */
 fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: string, type: string, prefix: string): array<Json> {
@@ -256,7 +285,28 @@ fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: 
     // What it inherits: the declared supertypes, nearest first (a name only counts the first time it is met).
     val inherited: Map<string, string> = Map()
     val hierarchy = index.hierarchy
-    if (hierarchy != null) {
+    if (hierarchy == null) {
+        // (An analysis that stopped before typing has none: the headers say what each names.)
+        val byName: Map<string, string> = Map()
+        val headers: Map<string, string> = Map()
+        for (candidate in index.symbols.values()) {
+            val kind = candidate.getString("kind")
+            if (kind != "class" && kind != "interface" && kind != "enum") continue
+            if (!byName.has(candidate.getString("name"))) byName.set(candidate.getString("name"), candidate.getString("id"))
+            headers.set(candidate.getString("id"), if (candidate.has("signature")) candidate.getString("signature") else "")
+        }
+        var next = 0
+        while (next < order.size && order.size < 64) {
+            for (name in bootstrapAnalysisHeaderSupertypes(headers.get(order[next]) ?? "")) {
+                val parent = byName.get(name)
+                if (parent == null || classes.has(parent)) continue
+                classes.set(parent, [])
+                inherited.set(parent, name)
+                order.append(parent)
+            }
+            next = next + 1
+        }
+    } else {
         var next = 0
         while (next < order.size && order.size < 64) {
             for (parent in hierarchy.supertypes.get(order[next]) ?? []) {

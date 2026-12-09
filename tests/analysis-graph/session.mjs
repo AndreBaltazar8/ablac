@@ -1001,6 +1001,10 @@ async function ownMembers(mode) {
     const after = await s.analyze();
     const named = (await s.rpc('query/members', { uri: uri(main), offset: broken.indexOf('b.\n') + 2, revision: after.revision, type: 'Box__abla_generic_i64' })).result;
     assert.ok(named !== null && own(named, 'first') && own(named, 'first').signature.includes('first(): int'), JSON.stringify(named));
+    // The analysis of text that does not parse stopped before typing and has no hierarchy: what a class takes from its interfaces is read from the headers.
+    const inheritedNamed = (await s.rpc('query/members', { uri: uri(main), offset: broken.indexOf('b.\n') + 2, revision: after.revision, type: 'Dog' })).result;
+    assert.ok(inheritedNamed !== null && own(inheritedNamed, 'shout') && own(inheritedNamed, 'yell'), JSON.stringify(inheritedNamed));
+    assert.equal(own(inheritedNamed, 'yell').inheritedFrom, 'Loud');
     const none = (await s.rpc('query/members', { uri: uri(main), offset: broken.indexOf('b.\n') + 2, revision: after.revision })).result;
     assert.equal(none, null, 'no type of its own, none named');
     await s.close();
