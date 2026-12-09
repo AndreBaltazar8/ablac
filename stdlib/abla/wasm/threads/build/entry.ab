@@ -359,6 +359,29 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         return 0;
     }
 
+    function threadWasiImports(config, overrides) {
+        const namespace = "wasi_snapshot_preview1";
+        const emptyVector = (count, size) => emptyWasiVector(config.memory, count, size);
+        const wasi = {
+            __proto__: null,
+            args_sizes_get: emptyVector, args_get: () => 0,
+            environ_sizes_get: emptyVector, environ_get: () => 0,
+            ...createAblaPageWasiIO(config),
+            ...overrides,
+            proc_exit(code) { throw new ProcessExit(code); },
+        };
+        // Fast builds can retain unused stdlib imports. Report missing host
+        // capabilities if the guest calls one instead of failing every link.
+        for (const { module, name, kind } of WebAssembly.Module.imports(config.module)) {
+            if (module === namespace && kind === "function" && !Object.hasOwn(wasi, name)) {
+                wasi[name] = () => {
+                    throw new Error(`Unsupported WASI call ${namespace}.${name} in the Abla threaded host`);
+                };
+            }
+        }
+        return wasi;
+    }
+
     export function serveAblaThread({ createImports = () => ({}) } = {}) {
         let active;
         serveAblaWorker({
@@ -369,18 +392,11 @@ compile fun wasmThreadSchedulerJavaScript(): string =
                     "completion_epoch", "failure_address", "pool_slot", "pool_size", "report_failure"]) {
                     host[`thread_${name}`] = (...args) => active.imports[`thread_${name}`](...args);
                 }
-                const emptyVector = (count, size) => emptyWasiVector(config.memory, count, size);
                 return {
                     ...extra,
                     env: { ...extra.env, memory: config.memory },
                     abla_host: host,
-                    wasi_snapshot_preview1: {
-                        args_sizes_get: emptyVector, args_get: () => 0,
-                        environ_sizes_get: emptyVector, environ_get: () => 0,
-                        ...createAblaPageWasiIO(config),
-                        ...extra.wasi_snapshot_preview1,
-                        proc_exit(code) { throw new ProcessExit(code); },
-                    },
+                    wasi_snapshot_preview1: threadWasiImports(config, extra.wasi_snapshot_preview1),
                 };
             },
             prepare(instance, config) {

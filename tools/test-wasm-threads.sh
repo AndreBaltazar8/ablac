@@ -193,9 +193,18 @@ for profile in fast release; do
 done
 "$compiler" build tests/cases/wasm-threads/a4-heap-lock.ab \
     --target wasm32-wasi-threads --stdlib-internals --fast --no-debug -o "$scheduler_output/a4-heap-lock.wasm"
+for profile in fast release; do
+    flags=()
+    [[ $profile == release ]] || flags+=(--fast)
+    for fixture in wasi-retained wasi-clock; do
+        "$compiler" build "$cases/$fixture.ab" --target wasm32-wasi-threads \
+            --no-debug "${flags[@]}" -o "$scheduler_output/$fixture-$profile.wasm"
+    done
+done
 cp "$cases/"*.mjs "$scheduler_output/"
 node tools/wasm-threads/node.mjs "$scheduler_output/scenario.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/thread.mjs"
+node tools/wasm-threads/node.mjs "$scheduler_output/wasi-imports.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/shared-weak.mjs"
 # Node exposes asynchronous worker exit even when the owner dies holding a Wasm lock.
 node tools/wasm-threads/node.mjs "$scheduler_output/heap-loss.mjs"
@@ -217,6 +226,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$page_output" scenario.mjs --page-host --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" scenario.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" thread.mjs --page-host
+        node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" wasi-imports.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" shared-weak.mjs --page-host
         exit
     fi

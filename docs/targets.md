@@ -81,6 +81,12 @@ The generated launcher runs guest main in a dedicated worker and executes
 link-time stack reservation. The launcher caps the child pool to the reserved
 slots. See [the toolchain reference](toolchain.md) for sizing.
 
+The launcher provides console I/O through the page, empty arguments and
+environment by default, and guest process exit. Fast builds may retain unused
+WASI Preview 1 imports. The launcher can link those imports, and an actual
+call to an unsupported function fails with its WASI name. A custom worker
+entry can provide additional WASI handlers via `serveAblaThread({ createImports })`.
+
 ## Evidence matrix
 
 “Release CI” below means the manually dispatched
