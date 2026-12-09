@@ -1985,6 +1985,73 @@ async function incrementalBodyReplay() {
     }
 }
 
+// A project with an unevaluated compile-time site (E_ANALYSIS_CT_REQUIRED) still replays a body edit far from it, and the answer equals the
+// full typing's. An edit to the site's module, to a module with compile-time code (the site's handler), or one that adds a site is typed in full.
+async function pendingReplay() {
+    const original = 'fun answer: int {\n    42\n}\nfun afterAnswer: int = 7\n';
+    const handler = 'compile fun siteHelper: int {\n    3\n}\n';
+    const site = 'import "handler.ab"\nfun other: int {\n    1\n}\nval siteValue = #siteHelper()\n';
+    const main = 'import "dep.ab"\nimport "site.ab"\nfun main: int = answer() + other()\n';
+    const p = fixture('pending-replay', { 'main.ab': main, 'dep.ab': original, 'site.ab': site, 'handler.ab': handler });
+    const env = { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1', ABLA_ANALYSIS_CHECK: '1' };
+    delete env.ABLA_ANALYSIS_INCREMENTAL_TYPING;
+    const replay = await start(p, { mode: 'graph-v2', env, log: 'replay.stderr' });
+    const full = await start(p, { mode: 'graph-v2',
+        env: { ...env, ABLA_ANALYSIS_INCREMENTAL_TYPING: '0', ABLA_ANALYSIS_CHECK: '0' }, log: 'full.stderr' });
+    const sessions = [replay, full];
+    const texts = { 'dep.ab': original, 'site.ab': site, 'handler.ab': handler };
+    const versions = {};
+    const check = async (label) => {
+        const [a, b] = await Promise.all(sessions.map(session => session.analyze()));
+        assert.deepEqual(a, b, label);
+        assert.ok(a.pending.length >= 1, label + ': the site is pending');
+        const editor = { uri: uri(path.join(p, 'main.ab')), offset: bytes(main.slice(0, main.indexOf('answer()'))), revision: a.revision };
+        for (const method of ['query/definition', 'query/hover', 'query/references']) {
+            const [actual, expected] = await Promise.all(sessions.map(s => s.rpc(method, editor)));
+            assert.deepEqual(actual, expected, label + ' ' + method);
+        }
+        return fs.readFileSync(replay.log, 'utf8').split('\n').filter(line => line.includes('replayed a type-inert')).length;
+    };
+    const edit = async (file, text) => {
+        versions[file] = (versions[file] ?? 0) + 1;
+        const params = { uri: uri(path.join(p, file)), version: versions[file], text };
+        const method = versions[file] === 1 ? 'document/open' : 'document/change';
+        for (const session of sessions) assert.ok(!('error' in await session.rpc(method, params)));
+    };
+    try {
+        assert.equal(await check('initial'), 0);
+        let count = 0;
+        await edit('dep.ab', original.replace('    42\n', '    43\n'));
+        assert.equal(await check('far from the site replays'), ++count);
+        await edit('dep.ab', original);
+        assert.equal(await check('restored'), ++count);
+        await edit('dep.ab', original.replace('    42', '    val unusedFar = 1\n    42'));
+        assert.equal(await check('an unused binding far from the site replays'), ++count);
+        await edit('dep.ab', original);
+        assert.equal(await check('restored again'), count);
+        await edit('site.ab', site.replace('    1\n', '    2\n'));
+        assert.equal(await check('the site\'s module is typed in full'), count);
+        await edit('site.ab', site);
+        assert.equal(await check('site module restored'), count);
+        await edit('site.ab', site.replace('#siteHelper()', '#siteHelper() + 1'));
+        assert.equal(await check('the site\'s text is typed in full'), count);
+        await edit('site.ab', site);
+        await edit('handler.ab', handler.replace('    3\n', '    4\n'));
+        assert.equal(await check('the handler\'s module is typed in full'), count);
+        await edit('handler.ab', handler);
+        await edit('dep.ab', original + 'val another = #siteHelper()\n');
+        assert.equal(await check('a new site is typed in full'), count);
+        await edit('dep.ab', original);
+        assert.equal(await check('back to one site'), count);
+        await edit('dep.ab', original.replace('    42\n', '    44\n'));
+        assert.equal(await check('replays again once the sites are as they were'), ++count);
+        const log = fs.readFileSync(replay.log, 'utf8');
+        assert.ok(!/abla-analysis-check.*(?:DIFFERENT|FAILED)/.test(log), log);
+    } finally {
+        await Promise.all(sessions.map(session => session.close()));
+    }
+}
+
 // A document with W_POSITIONAL_CONSTRUCTOR and W_COPY_CALL hints doesn't stop the type-inert replay: a body edit of another document replays
 // (as it does with no hints), and the answer equals the full one, hints included. The replay refuses a snapshot whose hints it can't
 // rederive, so a hint missing from graphReplayBody's list would make every count below stay 0.
@@ -3321,7 +3388,7 @@ async function unchangedInputs() {
     await s.close();
 }
 
-const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, inferred_replay: inferredReplay, hint_replay: incrementalHintReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), destructured_names: () => destructuredNames('graph-v1'), destructured_names_v2: () => destructuredNames('graph-v2'), outside_queries: () => outsideQueries('graph-v1'), outside_queries_v2: () => outsideQueries('graph-v2'), members: () => membersQuery('graph-v1'), members_v2: () => membersQuery('graph-v2'), resource_fields: () => resourceFields('graph-v1'), resource_fields_v2: () => resourceFields('graph-v2'), generic_bodies: () => genericBodies('graph-v1'), generic_bodies_v2: () => genericBodies('graph-v2'), template_names: () => templateNames('graph-v1'), template_names_v2: () => templateNames('graph-v2'), outside_rewritten: () => outsideRewrittenTypes('graph-v1'), outside_rewritten_v2: () => outsideRewrittenTypes('graph-v2'), inferred_details: () => inferredDetails('graph-v1'), inferred_details_v2: () => inferredDetails('graph-v2'), delegated_fields: () => delegatedFields('graph-v1'), delegated_fields_v2: () => delegatedFields('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), relative_import_fix: () => relativeImportFix('graph-v1'), prelude_calls: () => preludeCalls('graph-v1'), prelude_calls_v2: () => preludeCalls('graph-v2'), relative_import_fix_v2: () => relativeImportFix('graph-v2'), generic_type_names: () => genericTypeNames('graph-v1'), generic_type_names_v2: () => genericTypeNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2') };
+const tests = { qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, inferred_replay: inferredReplay, hint_replay: incrementalHintReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), destructured_names: () => destructuredNames('graph-v1'), destructured_names_v2: () => destructuredNames('graph-v2'), outside_queries: () => outsideQueries('graph-v1'), outside_queries_v2: () => outsideQueries('graph-v2'), members: () => membersQuery('graph-v1'), members_v2: () => membersQuery('graph-v2'), resource_fields: () => resourceFields('graph-v1'), resource_fields_v2: () => resourceFields('graph-v2'), generic_bodies: () => genericBodies('graph-v1'), generic_bodies_v2: () => genericBodies('graph-v2'), template_names: () => templateNames('graph-v1'), template_names_v2: () => templateNames('graph-v2'), outside_rewritten: () => outsideRewrittenTypes('graph-v1'), outside_rewritten_v2: () => outsideRewrittenTypes('graph-v2'), inferred_details: () => inferredDetails('graph-v1'), inferred_details_v2: () => inferredDetails('graph-v2'), delegated_fields: () => delegatedFields('graph-v1'), delegated_fields_v2: () => delegatedFields('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), relative_import_fix: () => relativeImportFix('graph-v1'), prelude_calls: () => preludeCalls('graph-v1'), prelude_calls_v2: () => preludeCalls('graph-v2'), relative_import_fix_v2: () => relativeImportFix('graph-v2'), generic_type_names: () => genericTypeNames('graph-v1'), generic_type_names_v2: () => genericTypeNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2'), pending_replay: pendingReplay };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

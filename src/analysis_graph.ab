@@ -966,7 +966,26 @@ fun BootstrapAnalysisService.graphGenerationUris(revision: string): array<string
 fun bootstrapAnalysisReplayInputsCopy(held: BootstrapAnalysisReplayInputs): BootstrapAnalysisReplayInputs {
     val syntax = held.syntax.copy()
     BootstrapAnalysisReplayInputs(syntax, bootstrapModuleCopyStrings(held.metadata),
-        bootstrapModuleCopyStrings(held.syntaxImportUses), bootstrapModuleCopyStrings(held.checkedImportUses))
+        bootstrapModuleCopyStrings(held.syntaxImportUses), bootstrapModuleCopyStrings(held.checkedImportUses),
+        bootstrapModuleCopyStrings(held.pendingSites))
+}
+
+/** The unevaluated compile-time sites (the answer's pending list) as the replay compares them: where each is and its text. */
+fun bootstrapAnalysisPendingSites(pending: array<Json>, documents: array<BootstrapAnalysisGraphDocument>): array<string> {
+    val sites: array<string> = []
+    for (site in pending) {
+        val uri = site.getString("uri")
+        val begin = site.get("range").getInt("start")
+        val end = site.get("range").getInt("end")
+        var text = ""
+        for (document in documents) {
+            if (document.document.uri == uri && begin >= 0 && end >= begin && end <= document.document.text.size) {
+                text = document.document.text.slice(begin, end)
+            }
+        }
+        sites.append("${bootstrapAnalysisGraphPath(uri)}:$begin:$end:$text")
+    }
+    sites
 }
 
 /** Swaps what a load leaves of the main entry with what it left of the side one (graphTypeOutside): the entry and its modules,
@@ -1846,7 +1865,8 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     before: BootstrapAnalysisReplayInputs, after: BootstrapAnalysisReplayInputs,
     checkScalar: bool, nameDocuments: int,
     builtins: Map<string, string>): BootstrapAnalysisReplaySnapshot? {
-    if (!previous.snapshot.get("complete").asBoolean() ||
+    // (An answer left incomplete only by unevaluated compile-time sites, which the replay inputs list and the checks below hold the same.)
+    if ((!previous.snapshot.get("complete").asBoolean() && before.pendingSites.size == 0) ||
         previous.snapshot.getString("entry") != entry ||
         previous.snapshot.get("documents").values.size != documents.size) return bootstrapAnalysisRejectReplay("old snapshot")
     // A safeguard: a replayed answer keeps none, and an old answer with some also has errors the checks below refuse.
@@ -1877,6 +1897,18 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     val changedPath = doc.document.path
     val original = previous.snapshot.get("documents").values[changed]
     if (doc.hostSource != "") return bootstrapAnalysisRejectReplay("rewritten host source")
+    // A compile-time input of a site is not edited by a replay (what a site reads is journaled in the compile inputs).
+    if (before.pendingSites.size > 0) {
+        // (Nor is a module with compile-time code, which a site may call: its answer is the full typing's.)
+        for (declaration in doc.parsed.declarations) {
+            if (declaration.kind.startsWith("compile.")) return bootstrapAnalysisRejectReplay("compile code edited")
+        }
+        for (input in project.written.compileInputPaths) {
+            if (bootstrapAnalysisGraphPath(bootstrapAnalysisGraphUri(input)) == bootstrapAnalysisGraphPath(doc.document.uri)) {
+                return bootstrapAnalysisRejectReplay("compile input edited")
+            }
+        }
+    }
     val oldText = original.getString("text")
     // An edit inside a function written without a result type can change what is inferred for it (the editing is not typed again).
     val editSpan = bootstrapAnalysisGraphEditSpan(oldText, doc.document.text)
@@ -2010,7 +2042,8 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
         if (symbol != null) generated.set(id, symbol)
     }
     bootstrapAnalysisSampleAllocation("replay documents")
-    val snapshot = bootstrapAnalysisGraphSnapshotJson(this.revision, values, this.graphModeName(), true, [], entry)
+    val snapshot = bootstrapAnalysisGraphSnapshotJson(this.revision, values, this.graphModeName(), previous.snapshot.get("complete").asBoolean(),
+        previous.snapshot.get("pending").values, entry)
     BootstrapAnalysisReplaySnapshot(snapshot, sets, generated, fingerprints, uris, scalar != null, interfaceEdit != null)
 }
 
@@ -2182,8 +2215,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         for (declaration in builtinParsed.parsed.declarations) builtinDeclarations.append(declaration)
     }
     val replayInputs = if (syntax != null && syntax.replayable && project.written.errors == 0 &&
-        project.written.extensionErrors == 0 && project.written.diagnostics == "" &&
-        pending.size == 0) {
+        project.written.extensionErrors == 0 && project.written.diagnostics == "") {
         val metadata: array<string> = []
         for (index in 0 until this.graphInputPaths.size) {
             val observed = this.graphInputPaths[index]
@@ -2193,7 +2225,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             }
         }
         val syntaxImportUses: array<string> = if (this.graphUnusedImports) bootstrapImportUses.keys() else []
-        BootstrapAnalysisReplayInputs(syntax.copy(), metadata, syntaxImportUses)
+        BootstrapAnalysisReplayInputs(syntax.copy(), metadata, syntaxImportUses, [], bootstrapAnalysisPendingSites(pending, documents))
     } else null
     if (replay && linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1" && syntax != null) {
         linuxPrintStandardError("abla-analysis-typing capture ready=${replayInputs != null} valid=${syntax.replayable} bytes=${syntax.expansionBytes} errors=${project.written.errors} diagnostics=${project.written.diagnostics.size} pending=${pending.size}\n")
@@ -2210,7 +2242,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             if (reused != null) {
                 this.graphReplayInputs = BootstrapAnalysisReplayInputs(replayInputs.syntax.copy(),
                     bootstrapModuleCopyStrings(replayInputs.metadata),
-                    replayInputs.syntaxImportUses, bootstrapModuleCopyStrings(before.checkedImportUses))
+                    replayInputs.syntaxImportUses, bootstrapModuleCopyStrings(before.checkedImportUses),
+                    bootstrapModuleCopyStrings(replayInputs.pendingSites))
                 this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(reused.snapshot, this.revision, reused.sets, reused.generated,
                     prior.hierarchy, null)
                 bootstrapAnalysisSampleAllocation("query index")
@@ -2257,7 +2290,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     if (replay) {
         this.graphReplayInputs = if (replayInputs != null && analyzed.clean) {
             BootstrapAnalysisReplayInputs(replayInputs.syntax.copy(), bootstrapModuleCopyStrings(replayInputs.metadata),
-                replayInputs.syntaxImportUses, if (this.graphUnusedImports) bootstrapImportUses.keys() else [])
+                replayInputs.syntaxImportUses, if (this.graphUnusedImports) bootstrapImportUses.keys() else [],
+                bootstrapModuleCopyStrings(replayInputs.pendingSites))
         } else null
     }
     bootstrapAnalysisSampleMemory("typed")
