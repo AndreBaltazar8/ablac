@@ -79,6 +79,39 @@ fun bootstrapParserShown(text: string): string {
     if (line.size > 60) line.slice(0, 60) + "..." else line
 }
 
+/** At `<` after a name: the index of the `>` closing a list of type
+ *  arguments followed by `(` or `{` (`first<int>(xs)`, `xs.map<int> {`),
+ *  else -1. `a < b > (c)` reads as type arguments too (as in Kotlin);
+ *  as a comparison it never type-checked. */
+fun bootstrapTypeArgumentsEnd(tokens: array<BootstrapToken>, begin: int): int {
+    var index = begin
+    var angles = 0
+    var parentheses = 0
+    while (index < tokens.size) {
+        val kind = tokens[index].kind()
+        if (kind == BOOTSTRAP_TOKEN_LESS) angles = angles + 1
+        else if (bootstrapTypeCloseCount(kind) > 0) {
+            if (kind == BOOTSTRAP_TOKEN_GREATER_EQUAL) return -1
+            angles = angles - bootstrapTypeCloseCount(kind)
+        }
+        else if (kind == BOOTSTRAP_TOKEN_LPAREN) parentheses = parentheses + 1
+        else if (kind == BOOTSTRAP_TOKEN_RPAREN) parentheses = parentheses - 1
+        // (An integer: the count of `KernelBuffers<B, N>`.)
+        else if (kind != BOOTSTRAP_TOKEN_IDENTIFIER && kind != BOOTSTRAP_TOKEN_COMMA && kind != BOOTSTRAP_TOKEN_INTEGER && kind !=
+            BOOTSTRAP_TOKEN_QUESTION &&
+                 kind != BOOTSTRAP_TOKEN_ARROW && kind != BOOTSTRAP_TOKEN_DOT) return -1
+        if (angles < 0 || parentheses < 0) return -1
+        if (angles == 0) {
+            if (parentheses != 0 || index + 1 >= tokens.size) return -1
+            val next = tokens[index + 1].kind()
+            return if (next == BOOTSTRAP_TOKEN_LPAREN || next ==
+                BOOTSTRAP_TOKEN_LBRACE) index else -1
+        }
+        index = index + 1
+    }
+    -1
+}
+
 fun BootstrapParser.prepareTypeClose(depth: int): void {
     if (depth <= 0) return
     val token = this.tokens[this.position]
@@ -2680,41 +2713,6 @@ class BootstrapParser(
         )
     }
 
-    /** At `array<T>()` or `Map<K, V>()`: the position of the type's closing
-     *  `>`, else -1. */
-    /** At `<` after a name: the index of the `>` closing a list of type
-     *  arguments followed by `(` or `{` (`first<int>(xs)`, `xs.map<int> {`),
-     *  else -1. `a < b > (c)` reads as type arguments too (as in Kotlin);
-     *  as a comparison it never type-checked. */
-    fun typeArgumentsEnd(): int {
-        var index = this.position
-        var angles = 0
-        var parentheses = 0
-        while (index < this.tokens.size) {
-            val kind = this.tokens[index].kind()
-            if (kind == BOOTSTRAP_TOKEN_LESS) angles = angles + 1
-            else if (bootstrapTypeCloseCount(kind) > 0) {
-                if (kind == BOOTSTRAP_TOKEN_GREATER_EQUAL) return -1
-                angles = angles - bootstrapTypeCloseCount(kind)
-            }
-            else if (kind == BOOTSTRAP_TOKEN_LPAREN) parentheses = parentheses + 1
-            else if (kind == BOOTSTRAP_TOKEN_RPAREN) parentheses = parentheses - 1
-            // (An integer: the count of `KernelBuffers<B, N>`.)
-            else if (kind != BOOTSTRAP_TOKEN_IDENTIFIER && kind != BOOTSTRAP_TOKEN_COMMA && kind != BOOTSTRAP_TOKEN_INTEGER && kind !=
-                BOOTSTRAP_TOKEN_QUESTION &&
-                     kind != BOOTSTRAP_TOKEN_ARROW && kind != BOOTSTRAP_TOKEN_DOT) return -1
-            if (angles < 0 || parentheses < 0) return -1
-            if (angles == 0) {
-                if (parentheses != 0 || index + 1 >= this.tokens.size) return -1
-                val next = this.tokens[index + 1].kind()
-                return if (next == BOOTSTRAP_TOKEN_LPAREN || next ==
-                    BOOTSTRAP_TOKEN_LBRACE) index else -1
-            }
-            index = index + 1
-        }
-        -1
-    }
-
     /** `<T, U : Shape & Named>` after `fun` or a class's name: each
      *  parameter as `T`, or `T:Shape&Named` with its bounds. */
     fun parseTypeParameters(): array<string> {
@@ -3049,7 +3047,7 @@ class BootstrapParser(
             }
             val typeArgumentsClose = if (this.at(BOOTSTRAP_TOKEN_LESS) &&
                 (expression.kind == "identifier" || expression.kind == "member"))
-                this.typeArgumentsEnd() else -1
+                bootstrapTypeArgumentsEnd(this.tokens, this.position) else -1
             if (typeArgumentsClose >= 0) {
                 // `first<int>(xs)`, `Box<int>(1)`, `xs.map<string> { … }`:
                 // the type arguments stay in the callee's spelling

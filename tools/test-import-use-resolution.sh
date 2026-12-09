@@ -49,6 +49,12 @@ reject ambiguous-value shared
 reject ambiguous-type Shape
 reject ambiguous-reexport shared
 reject unused shared --strict-imports=error
+if "$compiler" build "$cases/own-hides-overload.ab" -o "$output/rejected" --no-cache > "$output/error.log" 2>&1; then
+    echo 'An imported overload bypassed the importing module declaration' >&2
+    exit 1
+fi
+grep -Fq 'E_SEMANTIC' "$output/error.log" || { cat "$output/error.log" >&2; exit 1; }
+
 node - "$compiler" "$cases" <<'JS'
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
