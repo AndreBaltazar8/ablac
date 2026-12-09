@@ -2132,8 +2132,9 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     if (replay) bootstrapAnalysisGraphModules.syntaxInputs = BootstrapModuleSyntaxInputs()
     bootstrapAnalysisSampleMemory("project loaded")
     this.graphObserveInputs(project, entry)
+    val statPaths = bootstrapAnalysisStatPaths(entry, project.loadedPaths)
     val loadKey = BootstrapAnalysisLoadKey(entry, project.loadedPaths, bootstrapModuleCopyStrings(project.written.compileInputPaths),
-        bootstrapModuleCopyStrings(project.written.compileInputContents))
+        bootstrapModuleCopyStrings(project.written.compileInputContents), statPaths, bootstrapAnalysisStatKeys(statPaths))
     bootstrapAnalysisSampleAllocation("inputs observed")
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     // The slot of `cached` is only set when this returns: on the way to a new generation nothing here holds the old one.
@@ -3143,6 +3144,69 @@ fun bootstrapAnalysisGraphRestamped(snapshot: Json, revision: int): Json {
     jsonObject(keys, values)
 }
 
+/** What the file system says of `path` (a regular file, a directory, nothing): a change to it, a new file in a directory, another file in its place. */
+fun bootstrapAnalysisStatKey(path: string): string {
+    val info = Path(path).info()
+    "${info.kind}:${info.size}:${info.revision}:${info.inode}:${info.changed}"
+}
+
+fun bootstrapAnalysisStatKeys(paths: array<string>): array<string> {
+    val keys: array<string> = []
+    for (path in paths) keys.append(bootstrapAnalysisStatKey(path))
+    keys
+}
+
+/** The paths whose stat a load's result depends on: each module it read, the directory of each (a module that did not exist when an import
+ *  was resolved is a new file there), and the manifests the entry's directories could hold up to its project's root. */
+fun bootstrapAnalysisStatPaths(entry: string, loaded: array<string>): array<string> {
+    val seen: Map<string, bool> = Map()
+    val paths: array<string> = []
+    for (path in loaded) {
+        if (!seen.has(path)) {
+            seen.set(path, true)
+            paths.append(path)
+        }
+        val directory = Path(path).parent().text
+        if (!seen.has(directory)) {
+            seen.set(directory, true)
+            paths.append(directory)
+        }
+        // A prepared package's markers (revision, digest, source-url) are read when its import is resolved: the load is as it was only
+        // while they are.
+        val marker = path.indexOf("/.abla/packages/")
+        if (marker >= 0) {
+            val nameBegin = marker + 16
+            var nameEnd = nameBegin
+            while (nameEnd < path.size && path[nameEnd] != 47) nameEnd = nameEnd + 1
+            val root = path.slice(0, nameEnd)
+            if (!seen.has("markers:$root")) {
+                seen.set("markers:$root", true)
+                for (name in ["revision", "digest", "source-url"]) paths.append("$root/$name")
+            }
+        }
+    }
+    var directory = Path(entry).parent()
+    val root = bootstrapModuleIdentityProjectRoot(entry)
+    var depth = 0
+    while (depth < 128) {
+        for (name in ["abla.toml", "abla.lock"]) {
+            val manifest = directory.child(name).text
+            if (!seen.has(manifest)) {
+                seen.set(manifest, true)
+                paths.append(manifest)
+            }
+        }
+        if (!seen.has(directory.text)) {
+            seen.set(directory.text, true)
+            paths.append(directory.text)
+        }
+        if (root == "" || directory.text == root || directory.parent().text == directory.text) break
+        directory = directory.parent()
+        depth = depth + 1
+    }
+    paths
+}
+
 fun BootstrapAnalysisService.graphUnchangedSinceLoad(entry: string): bool {
     val key = this.graphLoadKey ?? return false
     if (key.entry != entry || key.compilePaths.size != key.compileContents.size) return false
@@ -3152,6 +3216,19 @@ fun BootstrapAnalysisService.graphUnchangedSinceLoad(entry: string): bool {
     }
     for (index in 0 until key.compilePaths.size) {
         if (bootstrapCompileInputContents(key.compilePaths[index]) != key.compileContents[index]) return false
+    }
+    // Every file, directory and manifest of the load as it was (a few milliseconds of stats): nothing it read can differ, and the graph is
+    // not resolved again. Any one that differs sends it through the full check, which reads what changed.
+    if (key.statPaths.size > 0) {
+        var same = true
+        for (index in 0 until key.statPaths.size) {
+            if (same && bootstrapAnalysisStatKey(key.statPaths[index]) != key.statKeys[index]) {
+                same = false
+                if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") linuxPrintStandardError("abla-analysis-typing stat differs: ${key.statPaths[index]}\n")
+            }
+        }
+        if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") linuxPrintStandardError("abla-analysis-typing stat check of ${key.statPaths.size} paths: ${same}\n")
+        if (same) return true
     }
     bootstrapFrontendHostGraphUnchanged(entry, bootstrapAnalysisGraphModules, key.paths)
 }
