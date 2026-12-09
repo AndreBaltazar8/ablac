@@ -346,6 +346,10 @@ SH
         cmp "$directory/warm.bin" "$output"
         if [[ -n $sidecar ]]; then cmp "$directory/warm$sidecar" "$output$sidecar"; fi
         case "$name" in
+            strict-eager)
+                local cache_entries
+                cache_entries=$(find "$directory/warm-cache" -maxdepth 1 -type f -name 'native-*.source' | wc -l)
+                [[ $cache_entries -eq 2 ]] || { echo "cache inputs: strict and eager modes need distinct cache entries" >&2; return 1; } ;;
             wasm-shared-memory|wasm-shared-memory-max|wasm-thread-stack-bytes|wasm-thread-stack-slots)
                 local cache_entries
                 cache_entries=$(find "$directory/warm-cache" -maxdepth 1 -type f -name 'native-*.source' | wc -l)
