@@ -19,7 +19,7 @@ expect_status_42() {
     fi
 }
 
-for fixture in unused disjoint disjoint-reversed mixed named shadow reexports aliased constructor type-and-value generic; do
+for fixture in unused disjoint disjoint-reversed mixed named shadow reexports aliased constructor type-and-value generic generic-bound; do
     for engine in interp jit auto; do
         ABLA_COMPILE_EVAL=$engine "$compiler" build "$cases/$fixture.ab" -o "$output/$fixture" --no-cache
         expect_status_42 "$output/$fixture"
@@ -56,6 +56,14 @@ reject() {
         fi
     fi
 }
+
+if "$compiler" build "$cases/generic-bound-ambiguous.ab" -o "$output/rejected" --no-cache > "$output/error.log" 2>&1; then
+    echo 'Two equally good imports were accepted in a generic body' >&2
+    exit 1
+fi
+grep -Fq 'E_IMPORT_UNQUALIFIED_AMBIGUOUS' "$output/error.log"
+grep -Eq '^note: .*generic-bound-left.ab` here$' "$output/error.log"
+grep -Eq '^note: .*generic-bound-right.ab` here$' "$output/error.log"
 
 reject ambiguous-call tied
 reject ambiguous-named tied
