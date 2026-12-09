@@ -1363,8 +1363,6 @@ trusted fun __ablaRuntimeHostThreadsShare(): void {
         __ablaRuntimePlatformMutexInitialize(mutex)
         __ablaRuntimeHostHeapMutex = mutex
     }
-    // While this is the one thread, so later threads read the block's address and never write it.
-    __ablaRuntimeHostPollBlockCreate()
 }
 
 
@@ -2264,16 +2262,10 @@ trusted fun __ablaRuntimeHostNativePressure(): int = nativeStaticAllocate(8)
 /// grows (__ablaRuntimeHostCountAllocated). All of them are read and written atomically.
 ///
 /// A global holds the block: static storage is per module (a --fast build's runtime object has its own), and a global is
-/// the program's one. Zero until the first poll or until threads start sharing the heap (__ablaRuntimeHostThreadsShare),
-/// whichever comes first: both run while one thread exists, so the global is written once before any other thread can
-/// read it. Until then nothing is counted and no window is open.
-var __ablaRuntimeHostPollBlock: int = 0
-
-@noinline
-trusted fun __ablaRuntimeHostPollBlockCreate(): int {
-    if (__ablaRuntimeHostPollBlock == 0) __ablaRuntimeHostPollBlock = nativeStaticAllocate(48)
-    __ablaRuntimeHostPollBlock
-}
+/// the program's one (a val would fold to each module's own address). Its initializer folds to the block's address, a constant
+/// there before any code runs, so no reader checks for zero, and nothing writes it again. The words start at zero: the window
+/// closed, nothing counted.
+var __ablaRuntimeHostPollBlock: int = nativeStaticAllocate(48)
 
 /// Adds `size` bytes, about to be counted live, to the allocated count, before the allocation adds its registry slot and
 /// live bytes. Every caller holds the heap lock (or runs while no other thread exists), as the poll does when it reads the
@@ -2281,7 +2273,7 @@ trusted fun __ablaRuntimeHostPollBlockCreate(): int {
 @inline
 trusted fun __ablaRuntimeHostCountAllocated(size: int): void {
     val poll = __ablaRuntimeHostPollBlock
-    if (poll != 0) ablaRuntimeAtomicStoreI64(poll + 40, ablaRuntimeAtomicLoadI64(poll + 40) + size)
+    ablaRuntimeAtomicStoreI64(poll + 40, ablaRuntimeAtomicLoadI64(poll + 40) + size)
 }
 
 /// A closed value no other write of the poll words uses.
@@ -2294,9 +2286,7 @@ trusted fun __ablaRuntimeHostPollToken(poll: int): int =
 /// __ablaRuntimeHostPollChangeEnd no window opens (__ablaRuntimeHostPoll reads the count of changes under way).
 @noinline
 trusted fun __ablaRuntimeHostPollChangeBegin(): void {
-    // No block, no window (and the change ends before one can be made: both run on the one thread there is).
     val poll = __ablaRuntimeHostPollBlock
-    if (poll == 0) return
     ablaRuntimeAtomicFetchAddI64(poll + 24, 1)
     ablaRuntimeAtomicFetchAddI64(poll + 16, 1)
     val token = __ablaRuntimeHostPollToken(poll)
@@ -2308,7 +2298,6 @@ trusted fun __ablaRuntimeHostPollChangeBegin(): void {
 @noinline
 trusted fun __ablaRuntimeHostPollChangeEnd(): void {
     val poll = __ablaRuntimeHostPollBlock
-    if (poll == 0) return
     ablaRuntimeAtomicFetchAddI64(poll + 16, 1)
     ablaRuntimeAtomicFetchAddI64(poll + 24, -1)
 }
@@ -2358,7 +2347,7 @@ trusted fun __ablaRuntimeHostPollMargin(live: int, threshold: int): int {
 /// bytes grow by no more than the allocated bytes.
 @noinline
 trusted fun __ablaRuntimeHostPoll(): int {
-    val poll = if (__ablaRuntimeHostPollBlock != 0) __ablaRuntimeHostPollBlock else __ablaRuntimeHostPollBlockCreate()
+    val poll = __ablaRuntimeHostPollBlock
     val audit = __ablaRuntimeHostGcPollAudit
     val word = if (audit) poll + 8 else poll
     if (audit) __ablaRuntimeHostPollAudit()
@@ -5818,7 +5807,7 @@ trusted fun __ablaRuntimeHostGcPollAuditConfigured(): bool {
 trusted fun __ablaRuntimeMemoryPressure(): int {
     // Atomic loads (plain moves on x86-64): a loop that allocates nothing still sees a window closed by another thread.
     val poll = __ablaRuntimeHostPollBlock
-    if (poll != 0 && ablaRuntimeAtomicLoadI64(poll + 40) < ablaRuntimeAtomicLoadI64(poll)) return 0
+    if (ablaRuntimeAtomicLoadI64(poll + 40) < ablaRuntimeAtomicLoadI64(poll)) return 0
     __ablaRuntimeHostPoll()
 }
 
