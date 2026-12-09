@@ -1192,6 +1192,13 @@ fun bootstrapAnalysisCollectBinders(
     for (child in expression.children) bootstrapAnalysisCollectBinders(child, sourceIdentity, next, binders)
 }
 
+/** Where a declaration ends: a class's methods are declarations after its header, and its extent is to the end of the last one. */
+fun bootstrapAnalysisDeclarationExtent(declaration: BootstrapDeclaration): int {
+    var end = declaration.end
+    for (member in declaration.methods) if (member.end > end) end = member.end
+    end
+}
+
 /** The binders of every function and method of a module (the parameters of each, from its start to its end). */
 fun bootstrapAnalysisModuleBinders(parsed: BootstrapParseResult): Map<string, array<BootstrapAnalysisBinder>> {
     val all: array<BootstrapAnalysisBinder> = []
@@ -1213,7 +1220,18 @@ fun bootstrapAnalysisModuleBinders(parsed: BootstrapParseResult): Map<string, ar
 }
 
 fun bootstrapAnalysisDeclarationBinders(declaration: BootstrapDeclaration, var binders: array<BootstrapAnalysisBinder>): void {
-    // (A class's own parameters are its fields, which its methods read by name through the receiver; not looked up here.)
+    // A class's val and var parameters are its fields, which its methods read by name (a delegated property's assignment `count = 1` has no row
+    // of its own from the checker): in force in the whole class, under any local or parameter of the same name.
+    if (declaration.kind == "class") {
+        for (parameter in 0 until declaration.parameters.size) {
+            if (parameter < declaration.parameterKinds.size && (declaration.parameterKinds[parameter] == "val" ||
+                declaration.parameterKinds[parameter] == "var")) {
+                binders.append(BootstrapAnalysisBinder(declaration.parameters[parameter],
+                    "abla:${declaration.sourceIdentity}:${declaration.begin}:field:$parameter:${declaration.parameters[parameter]}",
+                    declaration.begin, bootstrapAnalysisDeclarationExtent(declaration)))
+            }
+        }
+    }
     if (declaration.kind != "class" && !bootstrapDeclarationIsEnum(declaration)) {
         for (parameter in 0 until declaration.parameters.size) {
             binders.append(BootstrapAnalysisBinder(declaration.parameters[parameter],
@@ -1385,7 +1403,7 @@ fun bootstrapAnalysisOccurrenceSet(
                 // (Not the name of a named argument, `f(size = 2)`.)
                 !(index > 0 && index + 1 < tokens.size && tokens[index + 1].kind() == BOOTSTRAP_TOKEN_EQUAL &&
                     (tokens[index - 1].kind() == BOOTSTRAP_TOKEN_LPAREN || tokens[index - 1].kind() == BOOTSTRAP_TOKEN_COMMA))) {
-                while (binderDeclaration < parsed.declarations.size && parsed.declarations[binderDeclaration].end <= token.begin()) {
+                while (binderDeclaration < parsed.declarations.size && bootstrapAnalysisDeclarationExtent(parsed.declarations[binderDeclaration]) <= token.begin()) {
                     binderDeclaration = binderDeclaration + 1
                 }
                 if (binderDeclaration < parsed.declarations.size && parsed.declarations[binderDeclaration].begin <= token.begin()) {

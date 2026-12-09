@@ -1089,10 +1089,16 @@ async function delegatedFields(mode) {
         '    }',
         '}',
         '',
+        'fun fill(value: string, var handler: FnMut(string) -> void): int {',
+        '    handler(value)',
+        '    return value.size',
+        '}',
+        '',
         'class Trail(var text: string by Slot(""), var count: int by Tally(0), var plain: int) {',
         '    fun bump(): int {',
         '        count += 1',
-        '        return count + plain',
+        '        val set = fill(text, { value -> text = value })',
+        '        return count + plain + set',
         '    }',
         '}',
         '',
@@ -1114,7 +1120,7 @@ async function delegatedFields(mode) {
     const a = await s.analyze();
     noErrors(a);
     const d = doc(a, path.join(p, 'main.ab'));
-    for (const [name, count] of [['text', 4], ['count', 5], ['plain', 4]]) {
+    for (const [name, count] of [['text', 6], ['count', 5], ['plain', 4]]) {
         const uses = d.occurrences.filter((o) => o.name === name);
         assert.equal(uses.length, count, `${name}: ${JSON.stringify(uses.map((o) => [o.range.start, o.declarationId]))}`);
         assert.ok(uses.every((o) => o.declarationId !== undefined && /field:/.test(o.declarationId)), `${name}: ${JSON.stringify(uses)}`);
