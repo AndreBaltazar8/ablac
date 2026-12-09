@@ -2,7 +2,8 @@
 # ABLA_GC_GROWTH=<bytes> sets the growth between collections without a rebuild. A
 # program keeping a small live heap amid much garbage stays below 8 MiB with a 2 MiB
 # step and not with the default one, keeping what it keeps either way (and under
-# ABLA_GC_STRESS=1); a value that is not decimal bytes of at least 1 MiB is ignored.
+# ABLA_GC_STRESS=1); a value that is not decimal bytes of at least 1 MiB is ignored. A step asked for again and again
+# before the first collection still collects.
 set -euo pipefail
 compiler=${1:-build/ablac}
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -34,6 +35,13 @@ native="$output_directory/native-pressure"
     fail "discarded native buffers did not trigger automatic collection"
 [[ $(ABLA_GC_GROWTH=67108864 "$native") == "native pressure false small payload true" ]] ||
     fail "explicit payload pacing counted discarded native buffers"
+
+repeat="$output_directory/repeat-growth"
+"$compiler" build "$project_root/tests/cases/gc-growth/repeat-growth.ab" \
+    -o "$repeat" --fast --no-cache
+repeated=$("$repeat")
+[[ $repeated == "repeated growth total 52428800 collected true small true" ]] ||
+    fail "a step asked for again before the first collection: '$repeated'"
 
 trim="$output_directory/trim-pressure"
 "$compiler" build "$project_root/tests/cases/gc-growth/trim-pressure.ab" \
