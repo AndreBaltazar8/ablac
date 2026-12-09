@@ -49,7 +49,9 @@ export default async function check(host) {
                 output.set(worker, text + new TextDecoder().decode(bytes));
             },
         });
-        if (status !== 42) throw new Error(`${profile} threaded sleep returned ${status}`);
+        if (status !== 42) {
+            throw new Error(`${profile} threaded sleep returned ${status}: ${[...output.values()].join("")}`);
+        }
         const after = Date.now();
         for (const [worker, role] of [[0, "main"], [1, "child"]]) {
             const match = output.get(worker)?.trim().match(new RegExp(`^${role} ([0-9]+)$`));
