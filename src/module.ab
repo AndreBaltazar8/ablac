@@ -72,6 +72,21 @@ fun bootstrapEditorExpandsSubparsersOf(path: string): bool {
 }
 
 /** Whether `source` writes `$name` (as tokens: a comment or a string naming it does not count) for a subparser of `registry`. */
+/** What an expansion of a module depends on besides its text: the subparsers registered, where it sits among the declarations and how many
+ *  there are before it, the names, kinds and types of the declarations a handler can see, and the compile effects it may use. */
+fun bootstrapModuleExpansionKey(
+    declarations: array<BootstrapDeclaration>, begin: int, count: int, registry: BootstrapSubparserRegistry, effects: int
+): string {
+    var key = "$begin:$count:$effects:${declarations.size}"
+    for (registration in registry.registrations) key = "$key|${registration.name}=${registration.handler}@${registration.availableFrom}/${registration.rawBoundary}"
+    var hash = 7
+    for (declaration in declarations) {
+        hash = (hash * 31 + declaration.name.size * 7 + declaration.kind.size) & 1152921504606846975
+        hash = (hash * 31 + declaration.resultType.size * 5 + declaration.sourceIdentity.size) & 1152921504606846975
+    }
+    "$key#$hash"
+}
+
 fun bootstrapSourceUsesSubparser(
     source: string, registry: BootstrapSubparserRegistry, hostSource: string = ""
 ): bool {
@@ -732,14 +747,26 @@ fun bootstrapModuleDiscoveryDeclaration(
     )
 }
 
+/** Set by the editor's service: the discovery of a module is kept (one per module) while its source and host source stay the same, as the
+ *  service asks for it again, for each of the modules that have raw provider sites or are reached from one, in every analysis. A build
+ *  asks once and keeps nothing. */
+var bootstrapModuleDiscoveryKept: bool = false
+val bootstrapModuleDiscoveries: Map<string, BootstrapModuleRawDiscovery> = Map()
+
 fun bootstrapModuleDiscovery(
     source: string,
     sourceIdentity: string,
     hostSource: string = ""
 ): BootstrapParseResult {
+    if (bootstrapModuleDiscoveryKept) {
+        val kept = bootstrapModuleDiscoveries.get(sourceIdentity)
+        if (kept != null && kept.source == source && kept.host == hostSource) return kept.discovery
+    }
     val parsed = if (hostSource == "") bootstrapParseWithIdentity(source, sourceIdentity)
         else bootstrapParseWithTokens(source, sourceIdentity, bootstrapRawHostTokens(hostSource))
-    bootstrapModuleDiscoveryOf(parsed)
+    val discovery = bootstrapModuleDiscoveryOf(parsed)
+    if (bootstrapModuleDiscoveryKept) bootstrapModuleDiscoveries.set(sourceIdentity, BootstrapModuleRawDiscovery(source, hostSource, discovery))
+    discovery
 }
 
 /** The discovery of a module from its full parse: every function's body left out. */
@@ -883,6 +910,20 @@ class BootstrapModuleHeldParse(
     val hostSource: string,
     val parsed: BootstrapParseResult,
     val hasLambda: bool
+)
+
+class BootstrapModuleRawDiscovery(val source: string, val host: string, val discovery: BootstrapParseResult)
+
+// What the editor holds of a module that uses a subparser of the standard library, expanded (bootstrapParseStagedRegistered): the expansion
+// is a function of the source, the host source, the subparsers registered, the declarations before the module and the compile effects,
+// all of which `key` names (acquireParsed), so it is kept while they stay the same and the module is not expanded again by each analysis.
+class BootstrapModuleHeldExpansion(
+    val source: string,
+    val hostSource: string,
+    val key: string,
+    val parsed: BootstrapParseResult,
+    val hasLambda: bool,
+    val payload: string
 )
 
 // What the editor holds of a module's prepared snapshot (bootstrapPrepareModuleSnapshot, syntax-only), across analyses
@@ -1088,7 +1129,11 @@ class BootstrapModuleSyntaxInputs(
 
     fun expanded(path: string, parsed: BootstrapParseResult): void {
         if (!this.replayable) return
-        val payload = bootstrapDiscoveryPayload(parsed)
+        this.expandedWith(path, parsed, bootstrapDiscoveryPayload(parsed))
+    }
+
+    fun expandedWith(path: string, parsed: BootstrapParseResult, payload: string): void {
+        if (!this.replayable) return
         if (payload == "" || this.expansionBytes + payload.size > 8388608 ||
             parsed.stackDepthStoppedSources.size > 0 || parsed.compileInputPaths.size > 0) {
             this.replayable = false
@@ -1134,6 +1179,8 @@ class BootstrapModuleState(
     // The editor's held parses by module path (BootstrapModuleHeldParse); BootstrapModuleGraph.parse drops the paths
     // its graph no longer has.
     val heldParses: Map<string, BootstrapModuleHeldParse> = Map(),
+    // The editor's expansions of the modules that use a subparser of the standard library (BootstrapModuleHeldExpansion), by module path.
+    val heldExpansions: Map<string, BootstrapModuleHeldExpansion> = Map(),
     // Of the modules reusedParsed counts in the editor, those with a lambda, whose declarations sema types a copy of.
     var copiedParses: int = 0,
     // The editor's discovery parses each module it reads in full: the parse, until acquireParsed takes it instead of parsing
@@ -1485,11 +1532,38 @@ class BootstrapModuleState(
                 // frozen, and is the one parsed.
                 return bootstrapModuleParseForSema(stored)
             }
+            val key = bootstrapModuleExpansionKey(declarations, currentDeclarationBegin, currentDeclarationCount, registry, allowedCompileEffects)
+            val kept = this.heldExpansions.get(snapshot.path)
+            val check = linuxEnvironment("ABLA_ANALYSIS_CHECK").value != ""
+            if (kept != null && kept.source == snapshot.source && kept.hostSource == snapshot.hostSource && kept.key == key) {
+                this.reusedParsed = this.reusedParsed + 1
+                // (ABLA_ANALYSIS_CHECK: the held expansion is made again and must be the same, which says the key names everything it depends on.)
+                if (check) {
+                    val again = bootstrapParseStagedRegistered(
+                        snapshot.source, snapshot.path, declarations, currentDeclarationBegin, currentDeclarationCount, registry,
+                        allowedCompileEffects, snapshot.hostSource, snapshot.rawSites
+                    )
+                    if (bootstrapDiscoveryPayload(again) != kept.payload) linuxWriteStandardError(
+                        "abla-analysis-check held expansion DIFFERENT: ${snapshot.path} differs from a new one\n")
+                }
+                if (this.captureSyntaxInputs) this.syntaxInputs.expandedWith(snapshot.path, kept.parsed, kept.payload)
+                return bootstrapModuleParseForSema(BootstrapModuleHeldParse(kept.source, kept.hostSource, kept.parsed, kept.hasLambda))
+            }
             val expanded = bootstrapParseStagedRegistered(
                 snapshot.source, snapshot.path, declarations, currentDeclarationBegin, currentDeclarationCount, registry,
                 allowedCompileEffects, snapshot.hostSource, snapshot.rawSites
             )
-            if (this.captureSyntaxInputs) this.syntaxInputs.expanded(snapshot.path, expanded)
+            val payload = bootstrapDiscoveryPayload(expanded)
+            if (this.captureSyntaxInputs) this.syntaxInputs.expandedWith(snapshot.path, expanded, payload)
+            // Held only when nothing of it was made at compile time beyond the text itself (inputs, edits): such a
+            // module is expanded by each analysis, as before.
+            if (payload != "" && expanded.compileInputPaths.size == 0 && expanded.declarationEdits.size == 0 &&
+                expanded.errors == 0 && expanded.extensionErrors == 0 && expanded.stackDepthStoppedSources.size == 0) {
+                bootstrapModuleEndVoidBodies(expanded)
+                val hasLambda = bootstrapModuleParseHasLambda(expanded)
+                this.heldExpansions.set(snapshot.path, BootstrapModuleHeldExpansion(snapshot.source, snapshot.hostSource, key, expanded, hasLambda, payload))
+                return bootstrapModuleParseForSema(BootstrapModuleHeldParse(snapshot.source, snapshot.hostSource, expanded, hasLambda))
+            }
             return expanded
         }
         var existing = this.frontendIndex(
