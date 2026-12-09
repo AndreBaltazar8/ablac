@@ -5694,7 +5694,9 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
     // The runtime's own atomics (the transactional memory's version words and clock):
     // an acquire load, a release store, a sequentially consistent compare-and-swap and
     // fetch-add on 64-bit words, and acquire and release fences. LLVM C API orderings:
-    // acquire 4, release 5, sequentially consistent 7.
+    // acquire 4, release 5, sequentially consistent 7. Plain loads and stores where the target has no atomics
+    // (bootstrapLlvmPlainAtomics).
+    val plain = bootstrapLlvmPlainAtomics
     if (name == "ablaRuntimeAtomicLoadI64") {
         if (instruction.operands.size != 1) supported = false
         if (instruction.operands.size == 1) {
@@ -5708,7 +5710,7 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
             val loaded = LLVMBuildLoad2(
                 backend.builder, backend.i64Type, pointer, "runtime.atomic.load"
             )
-            LLVMSetOrdering(loaded, 4)
+            if (!plain) LLVMSetOrdering(loaded, 4)
             LLVMSetAlignment(loaded, 8)
             bootstrapLlvmSetNativeValue(
                 backend, storage, instruction.result, loaded
@@ -5732,7 +5734,7 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
                 ),
                 pointer
             )
-            LLVMSetOrdering(stored, 5)
+            if (!plain) LLVMSetOrdering(stored, 5)
             LLVMSetAlignment(stored, 8)
             bootstrapLlvmInitializeVoidValue(
                 backend, storage.values[instruction.result]
@@ -5749,6 +5751,26 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
                 ),
                 backend.pointerType, "runtime.atomic.exchange.pointer"
             )
+            if (plain) {
+                val observed = LLVMBuildLoad2(backend.builder, backend.i64Type, pointer, "runtime.atomic.exchange.observed")
+                LLVMSetAlignment(observed, 8)
+                val same = LLVMBuildICmp(
+                    backend.builder, 32, observed,
+                    bootstrapLlvmCoreIntrinsicInteger(backend, storage, instruction.operands[1]), "runtime.atomic.exchange.same"
+                )
+                val written = LLVMBuildStore(
+                    backend.builder,
+                    LLVMBuildSelect(
+                        backend.builder, same,
+                        bootstrapLlvmCoreIntrinsicInteger(backend, storage, instruction.operands[2]), observed,
+                        "runtime.atomic.exchange.written"
+                    ),
+                    pointer
+                )
+                LLVMSetAlignment(written, 8)
+                bootstrapLlvmSetNativeValue(backend, storage, instruction.result, observed)
+                return supported
+            }
             val pair = LLVMBuildAtomicCmpXchg(
                 backend.builder,
                 pointer,
@@ -5780,6 +5802,21 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
                 ),
                 backend.pointerType, "runtime.atomic.add.pointer"
             )
+            if (plain) {
+                val previous = LLVMBuildLoad2(backend.builder, backend.i64Type, pointer, "runtime.atomic.add.previous")
+                LLVMSetAlignment(previous, 8)
+                val written = LLVMBuildStore(
+                    backend.builder,
+                    LLVMBuildAdd(
+                        backend.builder, previous,
+                        bootstrapLlvmCoreIntrinsicInteger(backend, storage, instruction.operands[1]), "runtime.atomic.add.sum"
+                    ),
+                    pointer
+                )
+                LLVMSetAlignment(written, 8)
+                bootstrapLlvmSetNativeValue(backend, storage, instruction.result, previous)
+                return supported
+            }
             val previous = LLVMBuildAtomicRMW(
                 backend.builder,
                 1,
