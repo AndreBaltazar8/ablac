@@ -1,0 +1,63 @@
+class Outcome(var drops: int)
+
+class ContentionResult(val passed: bool, val weak: Weak<Payload>)
+
+resource class Payload(val value: int, val outcome: Outcome) {
+    fun drop(): void {
+        outcome.drops += 1
+        return
+    }
+}
+
+resource class Gate(var arrived: int)
+
+fun arrive(var gate: Gate): int {
+    gate.arrived += 1
+    gate.arrived
+}
+
+fun ready(var gate: Gate): bool = gate.arrived == 3
+
+fun churn(shared: Shared<Payload>, weak: Weak<Payload>, gate: Mutex<Gate>): int {
+    gate.with(arrive)
+    while (!gate.with(ready)) {}
+    var total = 0
+    for (index in 0 until 20000) {
+        val retained = shared.clone()
+        val observer = weak.clone()
+        if (!observer.isAlive()) return -1
+        val upgraded = observer.upgrade()
+        if (upgraded == null) return -2
+        total += retained.get().value + upgraded.get().value
+    }
+    total
+}
+
+fun contention(outcome: Outcome): ContentionResult {
+    val shared = Shared(Payload(13, outcome))
+    val weak = shared.downgrade()
+    val gate = Mutex(Gate(0))
+    val left = shared.clone()
+    val right = shared.clone()
+    val leftWeak = weak.clone()
+    val rightWeak = weak.clone()
+    val leftGate = gate.clone()
+    val rightGate = gate.clone()
+    val first = thread { churn(left, leftWeak, leftGate) }
+    val second = thread { churn(right, rightWeak, rightGate) }
+    val local = churn(shared, weak, gate)
+    val leftResult = await first
+    val rightResult = await second
+    val passed = local == 520000 && leftResult == 520000 && rightResult == 520000 &&
+        outcome.drops == 0 && weak.isAlive()
+    ContentionResult(passed, move(weak))
+}
+
+fun main: int {
+    val outcome = Outcome(0)
+    val result = contention(outcome)
+    if (!result.passed) return 1
+    val copy = result.weak.clone()
+    if (outcome.drops != 1 || result.weak.isAlive() || copy.upgrade() != null) return 2
+    42
+}
