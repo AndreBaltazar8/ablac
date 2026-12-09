@@ -142,6 +142,7 @@ node tools/wasm-threads/node.mjs "$output_directory/collector-registry.mjs"
 opaque_import="$output_directory/collector-opaque-host.wasm"
 ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$cases/collector-opaque-host.ab" \
     --target wasm32-wasi-threads --fast --no-debug --no-cache -o "$opaque_import"
+grep -Fq 'call i32 @read()' "$opaque_import.ll"
 if grep -Eq 'call .*@abla_runtime_native_(enter|leave)' "$opaque_import.ll"; then
     echo "wasm threads: an unaudited host import publishes a blocked collector slot" >&2
     exit 1
