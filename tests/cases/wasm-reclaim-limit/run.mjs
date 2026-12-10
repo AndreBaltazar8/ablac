@@ -62,3 +62,7 @@ for (const lazy of [0, 1]) {
 
 const { instance: { exports: fit } } = await WebAssembly.instantiate(module, {});
 if (!fit.reuse_large_fit()) throw new Error("lazy allocation split a large block despite a closer fit");
+
+const { instance: { exports: repeated } } = await WebAssembly.instantiate(module, {});
+if (repeated.seed_reclaim(1) !== 4096n * 16000n) throw new Error("failed to seed swept blocks");
+if (repeated.second_miss_reclaims() !== 1n) throw new Error("growth skipped available bounded reclaim work");

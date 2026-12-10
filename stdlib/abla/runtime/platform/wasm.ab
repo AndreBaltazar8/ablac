@@ -744,10 +744,14 @@ private @runtimeImplementation trusted fun wasmReclaimBounded(): void {
         }
     }
     if (runBegin != 0) __ablaRuntimeWasmReclaimRun(runBegin, runEnd)
-    // A partial pass can settle less space than the eager pass. Retry
-    // sooner when subsequent frees make more blocks available.
-    __ablaRuntimeWasmReclaimAt = __ablaRuntimeWasmParked + __ablaRuntimeWasmReclaimStep / 8
 }
+
+// The eager watermark throttles whole-heap passes. A bounded pass
+// can leave adjacent blocks to another miss, so only require a minimum
+// amount of parked space before an allocation would grow memory.
+private @inline @runtimeImplementation trusted fun wasmReclaimReady(): bool =
+    __ablaRuntimeWasmParked >= (if (__ablaRuntimeWasmBoundedReclaim)
+        __ablaRuntimeWasmReclaimStep else __ablaRuntimeWasmReclaimAt)
 
 private @inline @runtimeImplementation trusted fun wasmReclaimOnMiss(): void {
     if (__ablaRuntimeWasmBoundedReclaim) wasmReclaimBounded()
@@ -810,7 +814,7 @@ trusted fun __ablaRuntimeWasmMalloc(requested: int): int {
             if (fallback != 0) return fallback
         }
         if (reused == 0 && __ablaRuntimeWasmHeapCursor + bytes > __ablaRuntimeWasmHeapLimit &&
-            __ablaRuntimeWasmParked >= __ablaRuntimeWasmReclaimAt) {
+            wasmReclaimReady()) {
             wasmReclaimOnMiss()
             reused = ablaRuntimeLoadI64(head)
             if (reused == 0 && __ablaRuntimeWasmBoundedReclaim) {
@@ -885,7 +889,7 @@ trusted fun __ablaRuntimeWasmMalloc(requested: int): int {
         // Nothing fits: merge what is parked before growing memory.
         if (attempt == 0 && __ablaRuntimeWasmHeapCursor + 16 + capacity >
             __ablaRuntimeWasmHeapLimit &&
-            __ablaRuntimeWasmParked >= __ablaRuntimeWasmReclaimAt) {
+            wasmReclaimReady()) {
             wasmReclaimOnMiss()
             attempt = 1
         } else attempt = 2
