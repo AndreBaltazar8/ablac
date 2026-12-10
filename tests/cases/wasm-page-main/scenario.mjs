@@ -93,6 +93,10 @@ async function exercise(options) {
                 },
                 fixture_page_step: new WebAssembly.Suspending(async (value) => {
                     if (shim.dataset.initialized !== "yes") throw new Error("page import ran before init");
+                    const nested = await page.invoke("engine_tls").then(() => undefined, error => error);
+                    if (!nested?.message.includes("already running or suspended")) {
+                        throw new Error(`page import was allowed to re-enter its own guest: ${nested}`);
+                    }
                     started();
                     await new Promise(resolve => setTimeout(resolve, 10));
                     shim.dataset.frame = String(value);
