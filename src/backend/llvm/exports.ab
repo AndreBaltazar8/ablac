@@ -2266,6 +2266,33 @@ fun bootstrapLlvmEmitWasmThreadStart(backend: BootstrapLlvmBackend): void {
     LLVMBuildRetVoid(backend.builder)
 }
 
+// A freestanding page host calls this once, after its stack, TLS and child
+// instances are ready. Later engine exports use the usual export wrappers.
+private fun bootstrapLlvmEmitWasmPageMainInit(
+    backend: BootstrapLlvmBackend,
+    functionIndex: BootstrapLlvmNameIndex,
+    identities: BootstrapLlvmFunctionIdentities
+): void {
+    val init = bootstrapLlvmDeclare(
+        backend, "__ablaPageMainInit", backend.voidType, [], false, []
+    )
+    bootstrapLlvmAddStringFunctionAttribute(
+        backend, init, "wasm-export-name", "__ablaPageMainInit"
+    )
+    val entry = LLVMAppendBasicBlockInContext(backend.context, init, "entry")
+    LLVMPositionBuilderAtEnd(backend.builder, entry)
+    val register = functionIndex.find("__ablaRuntimePlatformThreadRegister")
+    if (register >= 0 && !pointerIsNull(LLVMGetNamedFunction(backend.module, "__ablaThreadStart"))) {
+        val hook = LLVMGetNamedFunction(
+            backend.module, bootstrapLlvmDirectFunctionSymbol(identities.symbols[register])
+        )
+        if (!pointerIsNull(hook)) bootstrapLlvmCall(backend, hook, [], "", false, [])
+    }
+    val globals = LLVMGetNamedFunction(backend.module, "abla_export_ensure_initialized")
+    if (!pointerIsNull(globals)) bootstrapLlvmCall(backend, globals, [], "", false, [])
+    LLVMBuildRetVoid(backend.builder)
+}
+
 fun bootstrapLlvmEmitMain(
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram,
@@ -2487,8 +2514,11 @@ fun bootstrapLlvmEmitMain(
             )
         }
     }
-    if (bootstrapLlvmWasmThreads && bootstrapLlvmTargetIsWasi(backend.targetTriple)) {
+    if (bootstrapLlvmWasmThreads) {
         bootstrapLlvmEmitWasmThreadStart(backend)
+        if (bootstrapLlvmTargetIsBareWasm(backend.targetTriple)) {
+            bootstrapLlvmEmitWasmPageMainInit(backend, functionIndex, identities)
+        }
     }
     if (requireMain && mainId < 0 && (exports.size == 0 || bootstrapLlvmTargetIsWasi(backend.targetTriple))) {
         return "error[E_NO_MAIN]: the program has no `fun main`\nhelp: add `fun main`, or use `ablac build <file.ab> --emit object` to build a library object\n"

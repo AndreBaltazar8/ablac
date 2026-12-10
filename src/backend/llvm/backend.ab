@@ -381,7 +381,7 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
         program, exports, functionIndex,
         interruptHandlerRoots, if (pruning || wasi) reachRoots else initialNativeRoots, ios
     )
-    if (bootstrapLlvmWasmThreads && wasi && !bootstrapLlvmWasmUnwinding) {
+    if (bootstrapLlvmWasmThreads && !bootstrapLlvmWasmUnwinding) {
         // Preparation installed the unwinding body. Enable the Wasm EH
         // features only when the program can actually enter that attempt.
         val attempt = functionIndex.find("__ablaRuntimePlatformAttempt")
@@ -642,7 +642,9 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
             bootstrapLlvmGlobalSymbol("__ablaRuntimeWasmCollectorCohort"))
         if (!pointerIsNull(collectorCohort)) {
             val threadEntry = functionIndex.find("__ablaRuntimeThreadEntry")
-            val workers = threadEntry >= 0 && exportReachability.functions[threadEntry]
+            // The page can register roots and run child jobs, but cannot yet
+            // park for a shared collector rendezvous.
+            val workers = wasi && threadEntry >= 0 && exportReachability.functions[threadEntry]
             LLVMSetInitializer(collectorCohort, LLVMConstInt(backend.i1Type, if (workers) 1 else 0, 0))
             LLVMSetGlobalConstant(collectorCohort, 1)
         }
@@ -1815,10 +1817,9 @@ private @noinline fun bootstrapPrepareLlvmCompilation(
     val globals = if (round == 0) bootstrapSnapshotCompileGlobals() else globalsBefore
     if (round > 0) bootstrapRestoreCompileGlobals(globals)
     val _earlierRoundEdits = bootstrapTakeCompileRoundEdits()
-    // Threaded WASI uses the unwinding hooks for plain transactions too.
+    // Threaded Wasm uses the unwinding hooks for plain transactions too.
     // Lower them before LLVM reachability decides whether they are needed.
-    val threadedWasi = bootstrapLlvmWasmThreads && bootstrapLlvmTargetIsWasi(targetTriple)
-    val collector = if (bootstrapLlvmWasmUnwinding || threadedWasi) bootstrapWasmUnwindingParse(parsed)
+    val collector = if (bootstrapLlvmWasmUnwinding || bootstrapLlvmWasmThreads) bootstrapWasmUnwindingParse(parsed)
         else if (bootstrapProgramWantsBackgroundFree(parsed)) bootstrapBackgroundFreeParse(parsed)
         else parsed
     // Timed collection phases swap the WebAssembly collector's clock, whichever collection the program has.

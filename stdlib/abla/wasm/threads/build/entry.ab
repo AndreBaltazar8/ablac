@@ -102,7 +102,8 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         const shared = new Int32Array(metadata);
         const previous = Atomics.compareExchange(shared, 0, -1, low);
         if (previous !== -1 && (previous >>> 0) !== low) throw new Error("Inconsistent threaded Wasm layout");
-        return { address: low, words: poolWords(memory, low, size, capacity), resetTls };
+        return { address: low, words: poolWords(memory, low, size, capacity), resetTls,
+            stackLow: stackHigh - stackBytes, stackHigh, tlsBase };
     }
 
     // Only the event-loop supervisor publishes the first fatal record. It
@@ -170,7 +171,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         return (BigInt(slots) + 1n) * (BigInt(stackBytes) + 16n) + 65536n;
     }
 
-    function threadPoolSettings(module) {
+    export function threadPoolSettings(module) {
         const sections = WebAssembly.Module.customSections(module, "abla.thread-pool");
         if (sections.length !== 1 || sections[0].byteLength !== 12) {
             throw new Error("Missing or invalid Abla thread pool settings. Rebuild for wasm32-wasi-threads.");
@@ -219,7 +220,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         }
     }
 
-    function scheduler(config, layout) {
+    function scheduler(config, layout, pageTurn) {
         const { memory, slot, size, capacity } = config;
         const { words, address } = layout;
         const queue = queueBase(size);
@@ -231,16 +232,27 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         }
 
         function acquire() {
-            for (;;) {
+            const began = pageTurn === undefined ? 0 : performance.now();
+            for (let attempt = 0;; attempt++) {
                 const observed = Atomics.load(words, lockEpoch);
                 if (Atomics.load(words, failure)) return false;
-                if (Atomics.compareExchange(words, lock, 0, 1) === 0) {
+                if ((pageTurn === undefined || Atomics.load(words, lock) === 0) &&
+                    Atomics.compareExchange(words, lock, 0, 1) === 0) {
+                    if (pageTurn !== undefined && attempt !== 0) pageTurn.milliseconds += performance.now() - began;
                     if (!Atomics.load(words, failure)) return true;
                     unlock();
                     return false;
                 }
                 if (Atomics.load(words, failure)) return false;
-                Atomics.wait(words, lockEpoch, observed);
+                if (pageTurn === undefined) {
+                    Atomics.wait(words, lockEpoch, observed);
+                } else {
+                    const elapsed = performance.now() - began;
+                    if (++pageTurn.spins >= 256 || attempt >= 63 || elapsed >= 0.05 ||
+                        pageTurn.milliseconds + elapsed >= 0.2) {
+                        throw new Error("Page-main scheduler contention requires a suspending wait");
+                    }
+                }
             }
         }
 
@@ -282,6 +294,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
                         const state = Atomics.load(handleWords(handle), 0);
                         if (state === failed) return 3;
                         if (state === done) return 0;
+                        if (pageTurn !== undefined) throw new Error("Page-main join requires a suspending wait");
                         if (slot < 0) return 1;
                         if (admitted) throw new Error("Duplicate Abla join admission");
                         const parked = Atomics.load(words, waiting);
@@ -382,27 +395,64 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         return wasi;
     }
 
-    export function serveAblaThread({ createImports = () => ({}) } = {}) {
+    function threadHostImports(extra, config, getScheduler, bare) {
+        const host = { ...extra.abla_host };
+        const operations = ["spawn", "begin_join_wait", "end_join_wait", "queue_epoch",
+            "completion_epoch", "failure_address", "pool_slot", "pool_size", "report_failure"];
+        function supply(name, value) {
+            if (bare && Object.hasOwn(host, name)) throw new Error(`Reserved Wasm import abla_host.${name}`);
+            host[name] = value;
+        }
+        supply("gc_monotonic_ns", () => BigInt(Math.floor(performance.now() * 1_000_000)));
+        for (const name of operations) {
+            supply(`thread_${name}`, (...args) => getScheduler().imports[`thread_${name}`](...args));
+        }
+        if (bare) {
+            if (Object.hasOwn(extra.env ?? {}, "memory")) throw new Error("Reserved Wasm import env.memory");
+            const origin = performance.timeOrigin;
+            const whole = Math.floor(origin);
+            const originNs = BigInt(whole) * 1000000n + BigInt(Math.floor((origin - whole) * 1e6));
+            supply("clock_ns", clock => {
+                if (clock !== 0 && clock !== 1) throw new Error(`Unsupported Abla clock ${clock}`);
+                return originNs + BigInt(Math.floor(performance.now() * 1e6));
+            });
+        }
+        return { ...extra, env: { ...extra.env, memory: config.memory }, abla_host: host };
+    }
+
+    export function createAblaPageMainHost(config, extra) {
+        let active;
+        const turn = { spins: 0, milliseconds: 0 };
+        return {
+            imports: threadHostImports(extra, config, () => active, true),
+            prepare(instance) {
+                const layout = prepareThread(instance.exports, config);
+                active = scheduler(config, layout, turn);
+            },
+            beginEntry() {
+                turn.spins = 0;
+                turn.milliseconds = 0;
+            },
+        };
+    }
+
+    export function serveAblaThread({ createImports = () => ({}), bare = false } = {}) {
         let active;
         serveAblaWorker({
-            createImports(config) {
-                const extra = createImports(config);
-                const host = { ...extra.abla_host };
-                host.gc_monotonic_ns = () => BigInt(Math.floor(performance.now() * 1_000_000));
-                for (const name of ["spawn", "begin_join_wait", "end_join_wait", "queue_epoch",
-                    "completion_epoch", "failure_address", "pool_slot", "pool_size", "report_failure"]) {
-                    host[`thread_${name}`] = (...args) => active.imports[`thread_${name}`](...args);
-                }
-                return {
-                    ...extra,
-                    env: { ...extra.env, memory: config.memory },
-                    abla_host: host,
-                    wasi_snapshot_preview1: threadWasiImports(config, extra.wasi_snapshot_preview1),
-                };
+            async createImports(config) {
+                const extra = await createImports(config);
+                const imports = threadHostImports(extra, config, () => active, bare);
+                if (!bare) imports.wasi_snapshot_preview1 = threadWasiImports(config, extra.wasi_snapshot_preview1);
+                return imports;
             },
             prepare(instance, config) {
                 const guest = instance.exports;
                 const layout = prepareThread(guest, config);
+                if (bare) {
+                    config.stackLow = layout.stackLow;
+                    config.stackHigh = layout.stackHigh;
+                    config.tlsBase = layout.tlsBase;
+                }
                 active = scheduler(config, layout);
                 const main = config.role === "main";
                 const entry = main ? guest._start : guest.__ablaThreadStart;
@@ -445,3 +495,163 @@ compile fun wasmEmitThreadLauncher(output: string): bool =
     compilerWriteFile("$output/abla-threads.mjs", wasmThreadSchedulerJavaScript()) &&
     compilerWriteFile("$output/abla-thread-entry.mjs",
         "import { serveAblaThread } from \"./abla-threads.mjs\";\nserveAblaThread();\n")
+
+// Page and child launchers are separate entry modules. Both reuse the same
+// scheduler and transport as the dedicated-worker launcher.
+private compile fun wasmPageMainJavaScript(): string = """
+    import { startAblaWorkerPool } from "./abla-worker.mjs";
+    import { createCohort, createAblaPageMainHost, threadPoolSettings } from "./abla-threads.mjs";
+
+    function createMemory(module) {
+        const sections = WebAssembly.Module.customSections(module, "abla.page-memory");
+        if (sections.length !== 1 || sections[0].byteLength !== 12) {
+            throw new Error("Missing Abla page-main memory settings. Rebuild with threads=true.");
+        }
+        const view = new DataView(sections[0]);
+        const version = view.getUint32(0, true);
+        const initial = view.getUint32(4, true);
+        const maximum = view.getUint32(8, true);
+        if (version !== 1 || initial === 0 || initial > maximum || maximum > 65536) {
+            throw new Error("Invalid Abla page-main memory settings");
+        }
+        return new WebAssembly.Memory({ initial, maximum, shared: true });
+    }
+
+    // Import adapters must settle and abort their own asynchronous operations.
+    // Closing a cohort rejects host calls and retires the instance and memory.
+    export async function prepareAblaPageMain({
+        module, imports = {}, childImportsUrl,
+        childCount = navigator.hardwareConcurrency || 1,
+        createWorker = url => new Worker(url, { type: "module" }),
+    }) {
+        if (globalThis.crossOriginIsolated !== true || typeof SharedArrayBuffer !== "function") {
+            throw new Error("Abla page-main requires cross-origin isolation and SharedArrayBuffer");
+        }
+        if (typeof WebAssembly.promising !== "function" || typeof WebAssembly.Suspending !== "function") {
+            throw new Error("Abla page-main requires WebAssembly JSPI (promising and Suspending)");
+        }
+        if (typeof Atomics.waitAsync !== "function") throw new Error("Abla page-main requires Atomics.waitAsync");
+        if (!Number.isSafeInteger(childCount) || childCount < 1) {
+            throw new RangeError("Abla page-main childCount must be a positive integer");
+        }
+
+        const memory = createMemory(module);
+        const { slots, stackBytes, linkedBytes } = threadPoolSettings(module);
+        if (childCount > slots) {
+            console.warn(`Abla page-main capped the pool from ${childCount} to ${slots} child workers. ` +
+                `Linked reservation is ${linkedBytes} bytes. Raise wasmThreadStackSlots in abla.toml and rebuild.`);
+            childCount = slots;
+        }
+        const cohort = createCohort({ memory, childCount, stackBytes, linkedBytes });
+        const host = createAblaPageMainHost(cohort.bootstrap(0), imports);
+        const controller = new AbortController();
+        const workerUrl = new URL("./abla-thread-page-child.mjs", import.meta.url);
+        const factory = childImportsUrl === undefined ? undefined : new URL(childImportsUrl, document.baseURI).href;
+        const pageFunctions = WebAssembly.Module.imports(module).filter(({ module: namespace, name, kind }) =>
+            kind === "function" && Object.hasOwn(imports[namespace] ?? {}, name));
+        let pool;
+        let terminal;
+        let rejectActive;
+
+        function stop(error) {
+            terminal ??= error;
+            rejectActive?.(terminal);
+            controller.abort(terminal);
+            return pool?.close();
+        }
+
+        function failure(index, error, phase) {
+            if (terminal) return terminal;
+            const diagnostic = cohort.onWorkerFailure({ index, error, phase });
+            void stop(diagnostic)?.catch(() => {});
+            return diagnostic;
+        }
+
+        let guest;
+        const entries = new Map();
+        async function enter(name, args) {
+            if (terminal) throw terminal;
+            if (rejectActive !== undefined) throw new Error("An Abla page-main export is already running or suspended");
+            let run = entries.get(name);
+            if (run === undefined) {
+                if (!Object.hasOwn(guest, name) || typeof guest[name] !== "function") {
+                    throw new Error(`Missing Abla page-main export ${name}`);
+                }
+                run = WebAssembly.promising(guest[name]);
+                entries.set(name, run);
+            }
+            host.beginEntry();
+            const stopped = new Promise((_, reject) => { rejectActive = reject; });
+            try {
+                // Queue the guest call so synchronous reentry sees the active guard,
+                // and all rejections have a handler before Wasm can call back into JS.
+                const result = Promise.resolve().then(() => {
+                    if (terminal) throw terminal;
+                    return run(...args);
+                });
+                return await Promise.race([result, stopped]);
+            } catch (error) {
+                throw failure(0, error, "running");
+            } finally {
+                rejectActive = undefined;
+            }
+        }
+
+        try {
+            const instance = await WebAssembly.instantiate(module, host.imports);
+            guest = instance.exports;
+            host.prepare(instance);
+            pool = await startAblaWorkerPool(module, workerUrl, {
+                createWorker,
+                size: childCount,
+                signal: controller.signal,
+                bootstrap: index => ({ ...cohort.bootstrap(index + 1), factory, pageFunctions }),
+                onWorkerFailure: ({ index, error, phase }) => failure(index + 1, error, phase),
+            });
+            cohort.releaseStart();
+            await enter("__ablaPageMainInit", []);
+        } catch (error) {
+            const diagnostic = failure(-1, error, "bootstrap");
+            await pool?.close().catch(() => {});
+            throw diagnostic;
+        }
+
+        return {
+            memory,
+            invoke(name, ...args) {
+                if (typeof name !== "string" || name.startsWith("__") || name === "_start") {
+                    return Promise.reject(new Error("Cannot invoke a reserved Abla page-main export"));
+                }
+                return enter(name, args);
+            },
+            close() { return stop(new Error("Abla page-main is closed")); },
+        };
+    }
+
+    """
+
+private compile fun wasmPageChildJavaScript(): string = """
+    import { serveAblaThread } from "./abla-threads.mjs";
+
+    serveAblaThread({
+        bare: true,
+        async createImports(config) {
+            const supplied = config.factory === undefined ? {} :
+                await (await import(config.factory)).default(config);
+            const imports = { ...supplied };
+            for (const { module, name } of config.pageFunctions) {
+                if (Object.hasOwn(imports[module] ?? {}, name)) continue;
+                imports[module] = { ...imports[module], [name]() {
+                    throw new Error(`Abla thread worker called page-only import ${module}.${name}`);
+                } };
+            }
+            return imports;
+        },
+    });
+    """
+
+/// Stages the freestanding threaded embedding beside the Wasm module.
+compile fun wasmEmitPageMainLauncher(output: string): bool =
+    wasmEmitThreadLauncher(output) &&
+    compilerWriteFile("$output/abla-thread-page-main.mjs", wasmPageMainJavaScript()) &&
+    compilerWriteFile("$output/abla-thread-page-child.mjs", wasmPageChildJavaScript())

@@ -1,0 +1,31 @@
+// public: none
+import "./atomic.ab"
+import "../wasi.ab"
+import "../wasm.ab"
+import "abla/runtime/self"
+import "abla/unsafe/memory/raw"
+
+private trusted fun wasmThreadSleep(requested: int): int {
+    if (requested <= 0 || requested > (ablaRuntimeWasmMemorySize() << 16) - 16) return -14
+    val seconds = ablaRuntimeLoadI64(requested)
+    val nanos = ablaRuntimeLoadI64(requested + 8)
+    if (seconds < 0 || nanos < 0 || nanos >= 1000000000 ||
+        seconds > (9223372036854775807 - nanos) / 1000000000) return -22
+    val timeout = seconds * 1000000000 + nanos
+    if (timeout == 0) return 0
+
+    // Nothing publishes or notifies this wait word. Each guest worker,
+    // including main, can block on its own stack until the timeout expires.
+    val cell = nativeStackAllocate(4)
+    ablaRuntimeAtomicStoreI32(cell, i32(0))
+    __ablaRuntimePlatformNativeEnter()
+    val status = ablaRuntimeWasmAtomicWait32(cell, i32(0), timeout)
+    __ablaRuntimePlatformNativeLeave()
+    if (status == i32(2)) 0 else -5
+}
+
+/// Dispatches guest syscalls, with a timed shared-memory wait for nanosleep.
+trusted fun __ablaRuntimeWasmThreadReplace_WasiSyscall(number: int, a0: int, a1: int, a2: int, a3: int): int {
+    if (number == 35) return wasmThreadSleep(a0)
+    __ablaRuntimeWasiSyscallWithoutThreads(number, a0, a1, a2, a3)
+}

@@ -2104,6 +2104,59 @@ fun bootstrapWasmImportList(path: string): array<string> {
     imports
 }
 
+// The page host must create memory before the first instantiation. Read the
+// final link's limits, which include data, stack reserve, and linker padding.
+private fun bootstrapWasmPageMemorySection(path: string): string {
+    val reader = BootstrapWasmReader(Path(path).readText(), 8)
+    while (!reader.ended()) {
+        val section = reader.byte()
+        val length = reader.unsigned()
+        val sectionEnd = reader.at + length
+        if (sectionEnd > reader.data.size) return ""
+        if (section == 2) {
+            var count = reader.unsigned()
+            while (count > 0 && reader.at < sectionEnd) {
+                count = count - 1
+                val module = reader.name()
+                val field = reader.name()
+                val kind = reader.byte()
+                if (kind == 2 && module == "env" && field == "memory") {
+                    val flags = reader.unsigned()
+                    val minimum = reader.unsigned()
+                    val maximum = reader.unsigned()
+                    if (flags != 3 || minimum <= 0 || minimum > maximum ||
+                        maximum > 65536 || reader.at > sectionEnd) return ""
+                    val name = "abla.page-memory"
+                    var bytes = byteBuffer()
+                    bytes.appendByteValue(0)
+                    bootstrapSourceMapAppendLeb(bytes, 1 + name.size + 12)
+                    bootstrapSourceMapAppendLeb(bytes, name.size)
+                    bytes.appendText(name)
+                    for (value in [1, minimum, maximum]) {
+                        for (byte in 0 until 4) bytes.appendByteValue((value >> (byte * 8)) & 255)
+                    }
+                    return bytes.toText()
+                }
+                if (kind == 0) reader.unsigned()
+                else if (kind == 1) {
+                    reader.byte()
+                    reader.limits()
+                } else if (kind == 2) reader.limits()
+                else if (kind == 3) {
+                    reader.byte()
+                    reader.byte()
+                } else if (kind == 4) {
+                    reader.byte()
+                    reader.unsigned()
+                } else return ""
+            }
+            return ""
+        }
+        reader.at = sectionEnd
+    }
+    ""
+}
+
 // Whether an import `module.name` is covered by a `wasmHostImports` entry: the same text, or `module.*`.
 fun bootstrapWasmImportExpected(expected: array<string>, entry: string): bool {
     var found = false
@@ -5441,8 +5494,10 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     targetToolsIdentity: string = "",
     fastRuntimeExports: array<string> = []
 ): BootstrapNativeBuild {
-    val wasmThreads = target.name == "wasm32-wasi-threads"
-    val wasiTarget = wasmThreads || target.name == "wasm32-wasi"
+    val pageMainTarget = target.name == "wasm32-module-threads" &&
+        bootstrapLlvmTargetIsBareWasm(target.llvmTriple) && target.objectFormat == "wasm"
+    val wasiTarget = target.name == "wasm32-wasi-threads" || target.name == "wasm32-wasi"
+    val wasmThreads = target.name == "wasm32-wasi-threads" || pageMainTarget
     val wasmThreadSettings = if (wasmThreads) bootstrapWasmThreadSettings(bootstrapRootManifestPath(sourcePath)) else null
     if (wasmThreads && wasmThreadSettings == null) {
         return BootstrapNativeBuild(1, [], false, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -5567,6 +5622,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         val platform = Path(bootstrapStandardLibraryRoot()).child("abla/runtime/platform/wasm")
         graph.load(platform.child("heap.ab").text)
         graph.load(platform.child("threads.ab").text)
+        if (wasiTarget) graph.load(platform.child("thread-sleep.ab").text)
     }
     if (wasiTarget) {
         graph.load(Path(bootstrapStandardLibraryRoot()).child("abla/runtime/platform/wasi.ab").text)
@@ -7478,6 +7534,19 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         !Path(publishPath).appendText(bootstrapWasmThreadPoolSection(wasmThreadSettings, wasmThreadReservation))) {
         status = 143
         failureKind = "io"
+    }
+    if (status == 0 && pageMainTarget && artifact == "module") {
+        val memorySection = bootstrapWasmPageMemorySection(publishPath)
+        if (memorySection == "") {
+            linuxPrintStandardError(
+                "error[E_BUILD_WASM_PAGE_MEMORY]: threaded page module lacks a bounded shared env.memory import\n"
+            )
+            status = 143
+            failureKind = "reported"
+        } else if (!Path(publishPath).appendText(memorySection)) {
+            status = 143
+            failureKind = "io"
+        }
     }
     if (debugMapNamesObject && objectPath == "$outputPath.o") {
         // (The rename kept the file: its inode, size and modification time are the ones it had.)
