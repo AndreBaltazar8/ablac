@@ -1188,8 +1188,10 @@ fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
             fingerprints.set(uri, "typed|${document.version}|${bootstrapAnalysisGraphHash(jsonStringify(diagnostics))}|${typedDocument.get("symbols").size()}")
             added.append(bootstrapAnalysisGraphDocumentJson(uri, document.version, document.text, typedDocument.get("symbols"),
                 typedDocument.get("occurrences"), diagnostics, typedDocument.get("imports")))
-        } else added.append(bootstrapAnalysisGraphDocumentJson(uri, document.version, document.text, jsonArray([]), jsonArray([]),
-            diagnostics))
+        } else added.append($json {
+            "uri": uri, "version": document.version, "text": document.text,
+            "symbols": [], "occurrences": [], "diagnostics": diagnostics, "imports": [], "syntaxOnly": true
+        })
     }
     // The side entry goes with its document (closed, or now a module of the graph).
     if (this.graphSidePath != "" && !kept.has(this.graphSidePath)) {
@@ -3056,6 +3058,7 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
     val identity = if (found >= 0) occurrences.ids[found] else ""
     val symbol = index.symbols.get(identity)
     var value = jsonNull()
+    var referencesIncomplete = false
     if (method == "query/supertypes" || method == "query/subtypes" || method == "query/implementations") {
         val hierarchy = index.hierarchy
         value = if (hierarchy == null) jsonArray([]) else bootstrapAnalysisGraphHierarchyValue(index, hierarchy, method, identity)
@@ -3098,12 +3101,42 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
         }
         val references = if (outside) this.graphSideReferences.get(identity) else this.graphReferences.get(identity)
         value = if (references != null) jsonArray(references) else jsonArray([])
+        if (symbol != null) {
+            val name = symbol.getString("name")
+            for (overlay in this.overlays) {
+                if (overlay.active && !index.documents.has(bootstrapAnalysisGraphPath(overlay.path)) &&
+                    name != "" && overlay.text.contains(name)) {
+                    referencesIncomplete = true
+                    break
+                }
+            }
+        }
+    }
+
+    // The side analysis can name destinations absent from the published entry snapshot. Supply their exact revision's text
+    // so the client can convert byte offsets, including sources outside the workspace such as dependencies.
+    val sources: array<Json> = []
+    if (outside) {
+        val destinations: array<Json> = if (method == "query/references") value.values
+            else if (method == "query/definition" || method == "query/hover") (if (symbol == null) [] else [symbol])
+            else []
+        val seen: Map<string, bool> = Map()
+        for (destination in destinations) {
+            val uri = destination.getString("uri")
+            val path = bootstrapAnalysisGraphPath(uri)
+            if (seen.has(path) || mainIndex.documents.has(path)) continue
+            seen.set(path, true)
+            val source = index.documents.get(path)
+            if (source != null) sources.append($json {"uri": uri, "text": source.get("text")})
+        }
     }
     bootstrapAnalysisResponse(id, $json {
         "revision": snapshot.get("revision"),
         "complete": snapshot.get("complete"),
         "pending": snapshot.get("pending"),
-        "value": value
+        "value": value,
+        "sources": sources,
+        "referencesIncomplete": referencesIncomplete
     })
 }
 
@@ -3131,6 +3164,10 @@ fun bootstrapAnalysisGraphProjection(snapshot: Json, fields: Json): Json {
     for (document in snapshot.get("documents").values) {
         val keys = ["uri", "version", "text"]
         val values = [document.get("uri"), document.get("version"), document.get("text")]
+        if (document.has("syntaxOnly")) {
+            keys.append("syntaxOnly")
+            values.append(document.get("syntaxOnly"))
+        }
         // A document's imports are kept whatever the fields: small, and what a client resolves imported names by.
         if (document.has("imports")) {
             keys.append("imports")
