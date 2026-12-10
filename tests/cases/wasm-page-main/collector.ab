@@ -1,0 +1,186 @@
+import "abla/array"
+import "abla/memory"
+import "abla/process/time"
+import "abla/runtime/platform/wasm/atomic.ab"
+import "abla/runtime/platform/wasm/thread-wait.ab"
+import "abla/runtime/platform/wasm/threads.ab"
+import "abla/runtime/self"
+import "abla/unsafe/memory/raw"
+
+private class Retained(val value: int)
+private var jobs: array<Thread<int>> = []
+private var balance: int by TVar(0)
+
+private @wasmImport(["env", "fixture_arm_clock"])
+trusted noescape extern:"c" fun armClock(address: int): void
+
+// Child arrival and release, pressure result, page arrival and release,
+// then the independent STM clock barrier and its release.
+@export("collector_address")
+trusted fun collectorAddress(): int = nativeStaticAllocate(32)
+
+private trusted fun setWord(address: int, value: i32): void {
+    ablaRuntimeAtomicStoreI32(address, value)
+    ablaRuntimeWasmAtomicNotify(address, i32(2147483647))
+}
+
+private trusted fun awaitRelease(address: int): void {
+    while (ablaRuntimeAtomicLoadI32(address) == i32(0)) {
+        __ablaRuntimeWasmThreadWait32(address, i32(0), -1, false)
+    }
+}
+
+private trusted fun parkChild(): int {
+    val fixture = collectorAddress()
+    __ablaRuntimePlatformNativeEnter()
+    ablaRuntimeAtomicFetchAddI32(fixture, i32(1))
+    ablaRuntimeWasmAtomicNotify(fixture, i32(1))
+    awaitRelease(fixture + 4)
+    __ablaRuntimePlatformNativeLeave()
+    42
+}
+
+private @noinline fun churn(): int {
+    val items: array<int> = []
+    for (index in 0 until 8192) items.append(index + 1)
+    items[8191]
+}
+
+private @noinline fun retained(seed: int): array<Retained> {
+    val items: array<Retained> = []
+    for (index in 0 until 256) items.append(Retained(seed + index))
+    items
+}
+
+private fun retainedSum(items: array<Retained>): int {
+    var sum = 0
+    for (item in items) sum += item.value
+    sum
+}
+
+private fun generatePressure(): int {
+    memorySetManualCollection()
+    val collections = memoryHeapStat(5)
+    var total = 0
+    for (round in 0 until 4) total += churn()
+    if (total != 32768) return 0
+    val before = memoryHeapStat(4)
+    memorySetCollectionGrowth(65536)
+    val started = monotonicNanoseconds()
+    var reclaimed = 0
+    for (round in 0 until 8) {
+        if (churn() != 8192) break
+        val now = monotonicNanoseconds()
+        if (now < started || now - started > 3000000000) break
+        sleepNanoseconds(4000000)
+        if (memoryHeapStat(5) > collections) {
+            reclaimed = before - memoryHeapStat(4)
+            if (reclaimed > 0) break
+        }
+    }
+    memorySetManualCollection()
+    reclaimed
+}
+
+private trusted fun pressureAfterRelease(): int {
+    parkChild()
+    val reclaimed = generatePressure()
+    // Reuse object sizes from the page-only root fixture after the sweep.
+    val replacements = retained(-1000)
+    val reused = retainedSum(replacements)
+    val result = if (reclaimed > 0 && reused == -223360) reclaimed else -1
+    setWord(collectorAddress() + 8, i32(result))
+    result
+}
+
+@export("launch_gc_worker")
+fun launchGcWorker(pressure: bool): int {
+    if (pressure) jobs.append(thread { pressureAfterRelease() })
+    else jobs.append(thread { parkChild() })
+    jobs.size
+}
+
+@export("join_gc_worker")
+fun joinGcWorker(): int = await jobs.removeLast()
+
+@export("test_pressure")
+fun testPressure(): int = generatePressure()
+
+@export("page_root_wait")
+trusted fun pageRootWait(): int {
+    val items = retained(10)
+    val fixture = collectorAddress()
+    __ablaRuntimePlatformNativeEnter()
+    setWord(fixture + 12, i32(1))
+    awaitRelease(fixture + 16)
+    __ablaRuntimePlatformNativeLeave()
+    retainedSum(items)
+}
+
+private trusted fun pressureDuringRetry(): int {
+    val fixture = collectorAddress()
+    awaitRelease(fixture + 12)
+    val started = monotonicNanoseconds()
+    while (!__ablaRuntimeWasmThreadRegistryBlocked(0)) {
+        if (monotonicNanoseconds() - started > 3000000000) return 0
+        sleepNanoseconds(1000000)
+    }
+    val reclaimed = generatePressure()
+    val replacements = retained(-1000)
+    val valid = reclaimed > 0 && retainedSum(replacements) == -223360
+    atomic { balance = if (valid) 42 else -1 }
+    reclaimed
+}
+
+@export("launch_retry_collector")
+fun launchRetryCollector(): int {
+    jobs.append(thread { pressureDuringRetry() })
+    jobs.size
+}
+
+private @noinline fun retryThroughFrames(depth: int): int {
+    if (depth == 0) retry
+    val values: array<Retained> = [Retained(depth)]
+    retryThroughFrames(depth - 1) + values[0].value
+}
+
+@export("page_tvar_wait")
+trusted fun pageTvarWait(): int {
+    val items = retained(10)
+    setWord(collectorAddress() + 12, i32(1))
+    val answer = atomic {
+        retryThroughFrames(8)
+    } orElse {
+        val value = balance
+        if (value == 0) retry
+        value
+    }
+    retainedSum(items) + answer
+}
+
+private trusted fun workerTransaction(): int {
+    armClock(collectorAddress())
+    atomic {
+        val current = balance
+        monotonicMilliseconds()
+        balance = current + 1
+        current
+    }
+}
+
+@export("launch_conflict")
+fun launchConflict(): int {
+    memorySetManualCollection()
+    jobs.append(thread { workerTransaction() })
+    jobs.size
+}
+
+@export("page_commit")
+fun pageCommit(): int = atomic {
+    val current = balance
+    balance = current + 1
+    balance
+}
+
+@export("abandoned")
+trusted fun abandoned(): int = __ablaRuntimeStmAbandoned()

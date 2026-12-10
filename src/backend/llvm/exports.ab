@@ -2283,7 +2283,6 @@ private fun bootstrapLlvmEmitWasmPageMainInit(
     LLVMPositionBuilderAtEnd(backend.builder, entry)
     if (!pointerIsNull(LLVMGetNamedFunction(backend.module, "__ablaThreadStart"))) {
         // Enter the shared heap before startup can request a private sweep.
-        // Page cohorts leave shared sweeping disabled until a worker can own it.
         for (name in ["__ablaRuntimePlatformThreadsEnable", "__ablaRuntimePlatformThreadRegister"]) {
             val index = functionIndex.find(name)
             if (index < 0) continue
@@ -2296,6 +2295,29 @@ private fun bootstrapLlvmEmitWasmPageMainInit(
     val globals = LLVMGetNamedFunction(backend.module, "abla_export_ensure_initialized")
     if (!pointerIsNull(globals)) bootstrapLlvmCall(backend, globals, [], "", false, [])
     LLVMBuildRetVoid(backend.builder)
+}
+
+// These run on already provisioned stacks, without the user-export initializer.
+private fun bootstrapLlvmEmitWasmPageRuntimeExports(
+    backend: BootstrapLlvmBackend,
+    functionIndex: BootstrapLlvmNameIndex,
+    identities: BootstrapLlvmFunctionIdentities
+): void {
+    for (exported in bootstrapIrWasmPageLifecycleEntries()) {
+        val index = functionIndex.find("__ablaRuntimeWasm$exported")
+        if (index < 0) continue
+        val hook = LLVMGetNamedFunction(
+            backend.module, bootstrapLlvmDirectFunctionSymbol(identities.symbols[index])
+        )
+        if (pointerIsNull(hook)) continue
+        val name = "__abla$exported"
+        val wrapper = bootstrapLlvmDeclare(backend, name, backend.voidType, [], false, [])
+        bootstrapLlvmAddStringFunctionAttribute(backend, wrapper, "wasm-export-name", name)
+        val entry = LLVMAppendBasicBlockInContext(backend.context, wrapper, "entry")
+        LLVMPositionBuilderAtEnd(backend.builder, entry)
+        bootstrapLlvmCall(backend, hook, [], "", false, [])
+        LLVMBuildRetVoid(backend.builder)
+    }
 }
 
 fun bootstrapLlvmEmitMain(
@@ -2523,6 +2545,7 @@ fun bootstrapLlvmEmitMain(
         bootstrapLlvmEmitWasmThreadStart(backend)
         if (bootstrapLlvmTargetIsBareWasm(backend.targetTriple)) {
             bootstrapLlvmEmitWasmPageMainInit(backend, functionIndex, identities)
+            bootstrapLlvmEmitWasmPageRuntimeExports(backend, functionIndex, identities)
         }
     }
     if (requireMain && mainId < 0 && (exports.size == 0 || bootstrapLlvmTargetIsWasi(backend.targetTriple))) {

@@ -262,6 +262,10 @@ mkdir -p "$page_main_output"
 "$page_main_output/build-driver"
 "$compiler" build "$cases/build-release.ab" --stdlib-internals -o "$page_main_output/release-driver"
 "$page_main_output/release-driver"
+for profile in fast release; do
+    "$compiler" build "$cases/collector-$profile.ab" --stdlib-internals -o "$page_main_output/collector-$profile-driver"
+    "$page_main_output/collector-$profile-driver"
+done
 cp "$cases/"*.mjs "$page_main_output/"
 
 for name in google-chrome google-chrome-stable chromium chromium-browser; do
@@ -294,6 +298,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$page_main_output" scenario.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$page_main_output" scenario.mjs --page-host --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$page_main_output" contention.mjs --page-host
+        node tools/wasm-threads/browser.mjs "$chrome" "$page_main_output" collector.mjs --page-host
         exit
     fi
 done

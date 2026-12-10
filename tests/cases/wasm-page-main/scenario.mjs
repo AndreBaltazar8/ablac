@@ -127,7 +127,9 @@ async function exercise(options) {
         await waitForChildren(words, 8, 1);
         if (await page.invoke("engine_launch", 1n) !== 2n) throw new Error("page could not enqueue second thread");
         await waitForChildren(words, 8);
-        if (await page.invoke("engine_collect") !== 0n) throw new Error("page main swept the shared heap");
+        if (await page.invoke("engine_collect") !== 0n) {
+            throw new Error("collection swept while opaque child callbacks were active");
+        }
         const after = await page.invoke("engine_clock");
         const clockTolerance = 5_000_000n;
         if (before <= 0n || [0, 1].some(index => {
@@ -157,8 +159,14 @@ async function exercise(options) {
         if (Atomics.load(words, 3) !== expectedBytes || Atomics.load(words, 7) !== expectedBytes) {
             throw new Error("child import did not observe shared memory growth");
         }
-        if (earlyCollection !== 0n) {
-            throw new Error(`page main collected before launching any child: ${earlyCollection}`);
+        if (earlyCollection <= 0n) {
+            throw new Error(`maintenance did not reclaim memory before the first job: ${earlyCollection}`);
+        }
+        if (await page.invoke("join_contender") !== 42n || await page.invoke("join_contender") !== 42n) {
+            throw new Error("the children did not complete after the deferred collection");
+        }
+        if (await page.invoke("engine_collect_before_launch") <= 0n) {
+            throw new Error("maintenance did not collect after the deferred stop");
         }
     } finally {
         await page.close();

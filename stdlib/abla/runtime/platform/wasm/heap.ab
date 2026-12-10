@@ -5,6 +5,8 @@ import "./atomic.ab"
 import "./collector-registry.ab"
 import "./futex.ab"
 import "./heap-cache.ab"
+import "./thread-collector.ab"
+import "./thread-wait.ab"
 import "./threads-state.ab"
 import "./threads.ab"
 import "abla/unsafe/memory/raw"
@@ -17,8 +19,19 @@ trusted fun __ablaRuntimeWasmHeapLockAddress(): int = nativeStaticAllocate(16)
 
 /// Acquires the shared heap mutex.
 @inline
-trusted fun __ablaRuntimeWasmHeapLock(): void =
-    __ablaRuntimeWasmFutexLock(__ablaRuntimeWasmHeapLockAddress())
+trusted fun __ablaRuntimeWasmHeapLock(): void {
+    val lock = __ablaRuntimeWasmHeapLockAddress()
+    if (__ablaRuntimeWasmOnCollectorPage()) {
+        while (!__ablaRuntimeWasmFutexTryLock(lock)) {
+            __ablaRuntimePlatformNativeEnter()
+            val owner = ablaRuntimeAtomicLoadI32(lock)
+            if (owner != i32(0)) __ablaRuntimeWasmThreadWait32(lock, owner, -1, true)
+            // Examining the lock is safe while parked. Acquiring it is not:
+            // the collector takes the registry gate before the heap mutex.
+            __ablaRuntimePlatformNativeLeave()
+        }
+    } else __ablaRuntimeWasmFutexLock(lock)
+}
 
 /// Releases the shared heap mutex.
 @inline
@@ -474,6 +487,9 @@ private @runtimeImplementation @noinline trusted fun wasmArrayCacheRefillAndTake
 // A live descriptor was installed in a registered execution after the shared
 // latch. The slow path checks this once, and retirement clears its TLS cell.
 private @runtimeImplementation @inline trusted fun wasmArrayCacheTryAllocate(kind: int, size: int): int {
+    // Exact queries and allocation-limit recall take a synchronous registry stop.
+    // Page-main cohorts use the canonical allocation table for those operations.
+    if (__ablaRuntimeWasmPageCollectorMode) return 0
     val address = __ablaRuntimeWasmArrayCacheTake(kind, size)
     if (address != 0) return address
     if (__ablaRuntimeWasmThreadRegistryAddress() == 0 || !__ablaRuntimeWasmHeapShared() ||
@@ -573,7 +589,8 @@ private trusted fun wasmCollectStopped(registry: int, globalRoots: int, jobRoots
 trusted fun __ablaRuntimeWasmCollectStopped(registry: int, globalRoots: int, jobRoots: int): int =
     wasmCollectStopped(registry, globalRoots, jobRoots, 0)
 
-private trusted fun wasmCollectShared(mode: int): int {
+/// Runs a shared collection on a registered worker and returns the mode's byte count.
+trusted fun __ablaRuntimeWasmCollectSharedNow(mode: int): int {
     if (!__ablaRuntimeWasmCollectorCohort) return 0
     val registry = __ablaRuntimeWasmThreadRegistryAddress()
     if (registry == 0) return 0
@@ -583,6 +600,17 @@ private trusted fun wasmCollectShared(mode: int): int {
     val result = wasmCollectStopped(registry, 0, __ablaRuntimeWasmJobRoots(), mode)
     __ablaRuntimeWasmRegistryResume(registry, epoch)
     result
+}
+
+private trusted fun wasmCollectShared(mode: int): int {
+    if (__ablaRuntimeWasmPageCollectorMode) {
+        if (mode == 1) {
+            __ablaRuntimeWasmRequestPagePressure()
+            return 0
+        }
+        if (__ablaRuntimeWasmOnCollectorPage()) return __ablaRuntimeWasmRequestPageCollection(mode)
+    }
+    __ablaRuntimeWasmCollectSharedNow(mode)
 }
 
 private trusted fun wasmCollect(mode: int): int {

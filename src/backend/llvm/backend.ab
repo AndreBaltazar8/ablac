@@ -367,6 +367,17 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     if (wasiSyscall >= 0) reachRoots[wasiSyscall] = true
     if (wasiArguments >= 0) reachRoots[wasiArguments] = true
     if (wasiStringLength >= 0) reachRoots[wasiStringLength] = true
+    val pageMain = bootstrapLlvmWasmThreads && bootstrapLlvmTargetIsBareWasm(targetTriple)
+    if (pageMain) {
+        for (name in bootstrapIrWasmPageStartupEntries()) {
+            val root = functionIndex.find(name)
+            if (root >= 0) reachRoots[root] = true
+        }
+        for (exported in bootstrapIrWasmPageLifecycleEntries()) {
+            val root = functionIndex.find("__ablaRuntimeWasm$exported")
+            if (root >= 0) reachRoots[root] = true
+        }
+    }
     // A bare wasm32 program that defines __ablaRuntimeBrowserSyscall (src/browser_host.ab: the compiler's own module for a page) answers
     // its raw system calls there, in place of the runtime's four-call fallback; every other program has no such function.
     val browserSyscall = if (bootstrapLlvmTargetIsBareWasm(targetTriple)) functionIndex.find("__ablaRuntimeBrowserSyscall") else -1
@@ -379,7 +390,7 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     bootstrapLlvmPruneConcurrencyFamily = false
     val exportReachability = bootstrapLlvmReachableExports(
         program, exports, functionIndex,
-        interruptHandlerRoots, if (pruning || wasi) reachRoots else initialNativeRoots, ios
+        interruptHandlerRoots, if (pruning || wasi || pageMain) reachRoots else initialNativeRoots, ios
     )
     if (bootstrapLlvmWasmThreads && !bootstrapLlvmWasmUnwinding) {
         // Preparation installed the unwinding body. Enable the Wasm EH
@@ -642,11 +653,15 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
             bootstrapLlvmGlobalSymbol("__ablaRuntimeWasmCollectorCohort"))
         if (!pointerIsNull(collectorCohort)) {
             val threadEntry = functionIndex.find("__ablaRuntimeThreadEntry")
-            // The page can register roots and run child jobs, but cannot yet
-            // park for a shared collector rendezvous.
-            val workers = wasi && threadEntry >= 0 && exportReachability.functions[threadEntry]
+            val workers = threadEntry >= 0 && exportReachability.functions[threadEntry]
             LLVMSetInitializer(collectorCohort, LLVMConstInt(backend.i1Type, if (workers) 1 else 0, 0))
             LLVMSetGlobalConstant(collectorCohort, 1)
+        }
+        val pageCollector = LLVMGetNamedGlobal(backend.module,
+            bootstrapLlvmGlobalSymbol("__ablaRuntimeWasmPageCollectorMode"))
+        if (!pointerIsNull(pageCollector)) {
+            LLVMSetInitializer(pageCollector, LLVMConstInt(backend.i1Type, if (pageMain) 1 else 0, 0))
+            LLVMSetGlobalConstant(pageCollector, 1)
         }
     }
     bootstrapLlvmTraceMemory("declarations.end")

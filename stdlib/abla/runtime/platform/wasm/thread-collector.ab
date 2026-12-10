@@ -1,0 +1,134 @@
+// public: none
+import "./atomic.ab"
+import "./heap.ab"
+import "./thread-wait.ab"
+import "./threads.ab"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/unsafe/memory/raw"
+
+/// Set by the emitter for freestanding modules with a page-main entry.
+var __ablaRuntimeWasmPageCollectorMode: bool = false
+
+// +0 request epoch, +4 explicit ticket, +8 pressure flag,
+// +12 page startup complete, +16 aligned explicit result, +24 explicit mode.
+private @runtimeImplementation @inline trusted fun collectorRequests(): int = nativeStaticAllocate(32)
+
+/// Whether this registered page execution must publish quiescence before a wait.
+@inline
+trusted fun __ablaRuntimeWasmOnCollectorPage(): bool =
+    __ablaRuntimeWasmPageCollectorMode && __ablaRuntimeWasmThreadRegistryIndex() == 0
+
+/// Publishes page roots before an audited scheduler import may suspend.
+@inline
+trusted fun __ablaRuntimeWasmPageBeforeScheduler(): void {
+    if (__ablaRuntimeWasmOnCollectorPage()) __ablaRuntimePlatformNativeEnter()
+}
+
+/// Re-enters the page mutator after an audited scheduler import returns.
+@inline
+trusted fun __ablaRuntimeWasmPageAfterScheduler(): void {
+    if (__ablaRuntimeWasmOnCollectorPage()) __ablaRuntimePlatformNativeLeave()
+}
+
+private @runtimeImplementation trusted fun signalCollector(requests: int): void {
+    ablaRuntimeAtomicFetchAddI32(requests, i32(1))
+    ablaRuntimeWasmAtomicNotify(requests, i32(1))
+}
+
+/// Coalesces pressure notifications until the maintenance worker takes them.
+trusted fun __ablaRuntimeWasmRequestPagePressure(): void {
+    val requests = collectorRequests()
+    if (ablaRuntimeAtomicCompareExchangeI32(requests + 8, i32(0), i32(1)) == i32(0)) {
+        signalCollector(requests)
+    }
+}
+
+/// Publishes the page's roots between guest entries and opens collection requests after init.
+trusted fun __ablaRuntimeWasmPageMainIdle(): void {
+    __ablaRuntimePlatformNativeEnter()
+    ablaRuntimeAtomicStoreI32(collectorRequests() + 12, i32(1))
+}
+
+/// Clears the idle boundary only after the collector has resumed this execution.
+trusted fun __ablaRuntimeWasmPageMainResume(): void = __ablaRuntimePlatformNativeLeave()
+
+private @wasmImport(["abla_host", "gc_monotonic_ns"])
+trusted noescape extern:"c" fun pageCollectorMonotonicNs(): i64
+
+// Ticket low bits encode idle/cancelled, pending, started, and complete.
+// Only one page export can run, so a completed result stays valid until its
+// owner reads it and a later page entry publishes the next generation.
+// The page has already published stable roots. An implicit safepoint cannot
+// park this execution a second time while its blocking boundary is active.
+private @runtimeImplementation trusted fun waitForPageCollection(requests: int, ticket: i32): int {
+    val started = int(pageCollectorMonotonicNs())
+    while (true) {
+        val state = ablaRuntimeAtomicLoadI32(requests + 4)
+        if (state == ticket + i32(2)) return ablaRuntimeLoadI64(requests + 16)
+        if (state == ticket + i32(1)) {
+            // Once claimed, wait for the real result. A deadline must not
+            // report a started collection as finished or cancel its owner.
+            __ablaRuntimeWasmThreadWait32(requests + 4, state, -1, false)
+            continue
+        }
+        if (state != ticket) ablaRuntimeTrap()
+        val now = int(pageCollectorMonotonicNs())
+        val remaining = if (now < started) 0 else 100000000 - (now - started)
+        if (remaining <= 0) {
+            if (ablaRuntimeAtomicCompareExchangeI32(requests + 4, ticket, ticket - i32(1)) == ticket) {
+                return 0
+            }
+        } else {
+            __ablaRuntimeWasmThreadWait32(requests + 4, state, remaining, false)
+        }
+    }
+    0
+}
+
+/// Requests one explicit collection from main and returns the tagged result.
+trusted fun __ablaRuntimeWasmRequestPageCollection(mode: int): int {
+    val requests = collectorRequests()
+    // The host releases the maintenance worker after init and the first Idle.
+    if (ablaRuntimeAtomicLoadI32(requests + 12) == i32(0)) return 0
+    val previous = ablaRuntimeAtomicLoadI32(requests + 4)
+    val ticket = i32(int(previous & i32(-4)) + 5)
+    __ablaRuntimePlatformNativeEnter()
+    ablaRuntimeStoreI32(requests + 24, mode)
+    ablaRuntimeAtomicStoreI32(requests + 4, ticket)
+    signalCollector(requests)
+    val result = waitForPageCollection(requests, ticket)
+    __ablaRuntimePlatformNativeLeave()
+    result
+}
+
+/// Runs the reserved collector execution after the page has initialized its registry.
+trusted fun __ablaRuntimeWasmPageGcMaintenance(): void {
+    __ablaRuntimePlatformThreadRegister()
+    val requests = collectorRequests()
+    while (true) {
+        val epoch = ablaRuntimeAtomicLoadI32(requests)
+        val ticket = ablaRuntimeAtomicLoadI32(requests + 4)
+        if ((ticket & i32(3)) == i32(1) &&
+            ablaRuntimeAtomicCompareExchangeI32(requests + 4, ticket, ticket + i32(1)) == ticket) {
+            val result = __ablaRuntimeWasmCollectSharedNow(ablaRuntimeLoadI32(requests + 24))
+            ablaRuntimeStoreI64(requests + 16, result)
+            ablaRuntimeAtomicStoreI32(requests + 4, ticket + i32(2))
+            ablaRuntimeWasmAtomicNotify(requests + 4, i32(1))
+            continue
+        }
+        var timeout = -1
+        var waitingEpoch = epoch
+        if (ablaRuntimeAtomicExchangeI32(requests + 8, i32(0)) != i32(0)) {
+            if (__ablaRuntimeWasmCollectSharedNow(1) != 0) continue
+            // No progress can mean an uncooperative peer. Slow repeated
+            // pressure attempts while letting an explicit request wake us.
+            timeout = 1000000
+            waitingEpoch = ablaRuntimeAtomicLoadI32(requests)
+            if ((ablaRuntimeAtomicLoadI32(requests + 4) & i32(3)) == i32(1)) continue
+        }
+        __ablaRuntimePlatformNativeEnter()
+        __ablaRuntimeWasmThreadWait32(requests, waitingEpoch, timeout, false)
+        __ablaRuntimePlatformNativeLeave()
+    }
+}

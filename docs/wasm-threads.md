@@ -196,14 +196,14 @@ Page guest calls can suspend on contended heap and scheduler locks, joins,
 mutexes and conditions, TVar `retry` and sleep. They resume through the same
 invocation Promise. Short waits can poll within a bounded per-entry budget.
 The host yields to the browser on longer waits. Workers keep native
-blocking waits. Shared collection is disabled in page-main mode.
+blocking waits.
 
 ## Size memory and the worker pool
 
 | Manifest key | Default | What it controls |
 | --- | --- | --- |
 | `wasmSharedMemoryMaxBytes` | 1 GiB | The maximum size of the whole shared linear memory. Use a multiple of 65,536 bytes from the module's required initial size up to 4 GiB. |
-| `wasmThreadStackSlots` | 8 | The number of child stacks to reserve at link time. Guest main has an additional stack. Use a positive integer. |
+| `wasmThreadStackSlots` | 8 | The number of child stacks to reserve at link time. Guest main has an additional stack. Page-main also reserves one maintenance stack. Use a positive integer. |
 | `wasmThreadStackBytes` | 1 MiB | The size of each stack. Use a positive multiple of 16 bytes. The combined reservation, including guest main and scheduler storage, must fit in 64 MiB. |
 
 Supply fresh shared `WebAssembly.Memory` for each run. Its sizes are in
@@ -225,7 +225,7 @@ allocation pressure. During a collection, workers pause at safepoints or at
 audited blocking waits such as `await`. If a worker cannot pause before the
 deadline, the collector abandons that attempt and `memoryCollect()` returns zero.
 
-Threaded Wasm batches some small array allocations. Busy caches can grow
+Threaded WASI batches some small array allocations. Busy caches can grow
 their batches while holding at most 64 KiB per worker, including metadata.
 The runtime reconciles the batches before a collection and before reporting
 `memoryLiveBytes()`. The historical
@@ -233,6 +233,14 @@ peak in `memoryHeapStat(6)` can undercount by at most 256 KiB if cached
 allocations are freed between samples. If a heap limit or an exact heap query
 requires reclaiming unused allocation credit and the workers cannot pause
 after repeated stop attempts, the operation traps with the credit still held.
+
+In page-main mode, a dedicated maintenance worker handles allocation pressure
+and collection requests from the page. It has a separate stack and TLS and
+does not consume any of the job pool's `childCount` slots. The page publishes
+its guest roots at runtime waits and between invocations. It resumes guest work
+after the collector releases the stop. Page collection requests during
+module initialization return zero. The launcher starts the maintenance worker once
+initialization has published the page's roots.
 
 ## Transactions
 
