@@ -111,10 +111,10 @@ done
 ABLA_KEEP_LLVM_TEXT=1 ABLA_WASM_STACK_BYTES=4194304 \
     "$compiler" build "$cases/heap.ab" --target wasm32-wasi-threads --stdlib-internals \
     --fast --no-debug --no-cache -o "$output_directory/heap.wasm"
-python3 tools/check-heap-lock-polls.py "$output_directory/heap.wasm.ll" wasm
+node tools/check-heap-lock-polls.mjs "$output_directory/heap.wasm.ll" wasm
 ABLA_KEEP_LLVM_TEXT=1 "$compiler" build tests/cases/gc-lazy/churn.ab \
     --fast --no-debug --no-cache -o "$output_directory/heap-native"
-python3 tools/check-heap-lock-polls.py "$output_directory/heap-native.ll" native
+node tools/check-heap-lock-polls.mjs "$output_directory/heap-native.ll" native
 
 # Use the same stack reservation for the registry fixture's worker stacks and TLS.
 ABLA_WASM_STACK_BYTES=4194304 \
@@ -226,7 +226,7 @@ for profile in fast release; do
     ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$cases/shared-array-cache.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$scheduler_output/shared-array-cache-$profile.wasm"
     if [[ $profile == fast ]]; then
-        python3 tools/check-heap-lock-polls.py "$scheduler_output/shared-array-cache-fast.wasm.ll" array-cache
+        node tools/check-heap-lock-polls.mjs "$scheduler_output/shared-array-cache-fast.wasm.ll" array-cache
     fi
     "$compiler" build "$cases/stm-retry-parking.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$scheduler_output/stm-retry-parking-$profile.wasm"
