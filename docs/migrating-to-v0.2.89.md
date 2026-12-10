@@ -79,7 +79,7 @@ the old help said, it keeps working; adding `: Text` lets you drop the `.text()`
   own is not affected.
 - **A resource class can't be a `Text`**: the language does not let a resource class declare a plain interface. Write
   `${r.text()}`.
-- **`println(p)` still needs `println("${p}")`.** An overload of `println` for a `Text` is a separate change.
+- **`println(p)` and `print(p)` accept a `Text`** with `import "abla/text/render"`. Import `"abla/io"` for strings or a call to `println()`.
 - Generic code can require it: `fun <T: Text> show(value: T)`. A `Text` bound is not met by `int`, `string` or the other built-in
   types.
 

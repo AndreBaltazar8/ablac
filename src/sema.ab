@@ -20408,10 +20408,9 @@ fun bootstrapInferIdentifier(
         )
         if (privateModule == "") {
             // (In a --visibility-report too, for `ablac fix-imports` to add the import.)
-            bootstrapVisibilityReportStandard(
-                analyzer.currentSourceIdentity, expression.text, bootstrapStandardDeclarationModules(expression.text)
-            )
-            val help = bootstrapStandardImportHelp(expression.text)
+            val modules = bootstrapStandardDeclarationModules(expression.text)
+            bootstrapVisibilityReportStandard(analyzer.currentSourceIdentity, expression.text, modules)
+            val help = bootstrapStandardImportHelp(expression.text, modules)
             if (help != "") analyzer.diagnostics = "${analyzer.diagnostics}$help"
             else {
                 // A misspelled local, parameter or value this module can name (`widht` for `width`).
@@ -21008,49 +21007,6 @@ fun bootstrapInferCall(
     // in the source; this finds the ones a subparser's generated code calls (abla-one's `$one` calling the kit's
     // `button`), which no source text shows.
     if (symbolKind == "fun" && !localCallable) bootstrapImportUseOfImplicitCall(analyzer, expression.text)
-    // An overloaded name is published only as its `name__<types>` members; a call
-    // the overload probe couldn't resolve was reported there (ambiguous or no
-    // match), so it isn't also a missing target.
-    if (!bootstrapIsFunctionType(functionType) &&
-        symbolKind != "class" && symbolKind != "type" &&
-        primitiveType == "" &&
-        !bootstrapHasOverloadMember(analyzer.declarations, expression.text)) {
-        val privateModule = analyzer.privateModuleOf(expression.text)
-        analyzer.fail(
-            if (privateModule != "")
-                "name.private:${expression.text}:$privateModule@${expression.begin}"
-            else "call.target:${expression.text}"
-        )
-        // A name the program does not see: where the standard library declares it (`println`, abla/io).
-        if (privateModule == "") {
-            // (In a --visibility-report too, for `ablac fix-imports` to add the import.)
-            bootstrapVisibilityReportStandard(
-                analyzer.currentSourceIdentity, expression.text, bootstrapStandardDeclarationModules(expression.text)
-            )
-            val help = bootstrapStandardImportHelp(expression.text)
-            // A runtime name on a target with no runtime: why, once (a near name would mislead).
-            val runtimeHelp = bootstrapRuntimeNeutralTargetHelp(expression.text)
-            if (runtimeHelp != "") analyzer.diagnostics = "${analyzer.diagnostics}$runtimeHelp"
-            else if (help != "") analyzer.diagnostics = "${analyzer.diagnostics}$help"
-            else if (bootstrapRuntimeNeutralTarget == "" || !bootstrapIsRuntimeName(expression.text)) {
-                val localType = if (analyzer.hasVisibleLocal(expression.text)) analyzer.findType(expression.text) else ""
-                val besideFiles = if (localType != "") [] else bootstrapSiblingDeclarationFiles(
-                    bootstrapGenericSourceFile(analyzer.currentSourceIdentity), expression.text)
-                if (bootstrapIsNullableFunctionType(localType)) {
-                    // A function value that may be null: it is called after a check, not as a declared function.
-                    analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapNullableFunctionCallHelp(expression.text, localType, expression.text)}\n"
-                } else if (besideFiles.size > 0) {
-                    // Declared in a file beside this one that no module of the program imports.
-                    analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapSiblingDeclarationHelp(expression.text, besideFiles)}\n"
-                } else {
-                    // A misspelling of a function or class this module can call (`aera` for `area`); a tie names each.
-                    val near = analyzer.suggestVisibleNames(expression.text, true)
-                    if (near.size > 0) analyzer.diagnostics =
-                        "${analyzer.diagnostics}help: no function or class named `${expression.text}` is visible here; did you mean ${bootstrapNameChoices(near)}?\n"
-                }
-            }
-        }
-    }
     var argument = 0
     val resolvedArgumentTypes: array<string> = []
     val resolvedParameterTypes: array<string> = []
@@ -21125,6 +21081,50 @@ fun bootstrapInferCall(
             analyzer.infer(expression.children[argument])
         )
         argument = argument + 1
+    }
+    // An overloaded name is published only as its `name__<types>` members; a call
+    // the overload probe couldn't resolve was reported there (ambiguous or no
+    // match), so it isn't also a missing target.
+    if (!bootstrapIsFunctionType(functionType) &&
+        symbolKind != "class" && symbolKind != "type" &&
+        primitiveType == "" &&
+        !bootstrapHasOverloadMember(analyzer.declarations, expression.text)) {
+        analyzer.inferBegin = expression.begin
+        analyzer.inferSource = analyzer.currentSourceIdentity
+        val privateModule = analyzer.privateModuleOf(expression.text)
+        analyzer.fail(
+            if (privateModule != "")
+                "name.private:${expression.text}:$privateModule@${expression.begin}"
+            else "call.target:${expression.text}"
+        )
+        // A name the program does not see: where the standard library declares it (`println`, abla/io).
+        if (privateModule == "") {
+            // (In a --visibility-report too, for `ablac fix-imports` to add the import.)
+            val modules = bootstrapStandardCallModules(analyzer, expression.text, resolvedArgumentTypes)
+            bootstrapVisibilityReportStandard(analyzer.currentSourceIdentity, expression.text, modules)
+            val help = bootstrapStandardImportHelp(expression.text, modules)
+            // A runtime name on a target with no runtime: why, once (a near name would mislead).
+            val runtimeHelp = bootstrapRuntimeNeutralTargetHelp(expression.text)
+            if (runtimeHelp != "") analyzer.diagnostics = "${analyzer.diagnostics}$runtimeHelp"
+            else if (help != "") analyzer.diagnostics = "${analyzer.diagnostics}$help"
+            else if (bootstrapRuntimeNeutralTarget == "" || !bootstrapIsRuntimeName(expression.text)) {
+                val localType = if (analyzer.hasVisibleLocal(expression.text)) analyzer.findType(expression.text) else ""
+                val besideFiles = if (localType != "") [] else bootstrapSiblingDeclarationFiles(
+                    bootstrapGenericSourceFile(analyzer.currentSourceIdentity), expression.text)
+                if (bootstrapIsNullableFunctionType(localType)) {
+                    // A function value that may be null: it is called after a check, not as a declared function.
+                    analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapNullableFunctionCallHelp(expression.text, localType, expression.text)}\n"
+                } else if (besideFiles.size > 0) {
+                    // Declared in a file beside this one that no module of the program imports.
+                    analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapSiblingDeclarationHelp(expression.text, besideFiles)}\n"
+                } else {
+                    // A misspelling of a function or class this module can call (`aera` for `area`); a tie names each.
+                    val near = analyzer.suggestVisibleNames(expression.text, true)
+                    if (near.size > 0) analyzer.diagnostics =
+                        "${analyzer.diagnostics}help: no function or class named `${expression.text}` is visible here; did you mean ${bootstrapNameChoices(near)}?\n"
+                }
+            }
+        }
     }
     if (bootstrapIsFunctionType(functionType)) {
         val parameterCount =
@@ -23141,9 +23141,42 @@ fun bootstrapRuntimeNeutralTargetHelp(name: string): string {
         "modules that allocate or print do not build for it$hosted\n"
 }
 
-/** The help line for a call of `name` that nothing visible declares: where the standard library declares it, or "". */
-fun bootstrapStandardImportHelp(name: string): string {
+// The console overloads live in separate modules. Use the same candidate for the diagnostic help and the visibility report.
+fun bootstrapStandardCallModules(analyzer: BootstrapAnalyzer, name: string, arguments: array<string>): array<string> {
     val modules = bootstrapStandardDeclarationModules(name)
+    if ((name != "print" && name != "println") || modules.size < 2) return modules
+
+    val console = "abla/io"
+    val render = "abla/text/render"
+    var pick = ""
+    if (arguments.size == 0 && name == "println") {
+        pick = console
+    } else if (arguments.size == 1) {
+        val actual = bootstrapBorrowElementType(arguments[0])
+        if (analyzer.typesCompatible("string", actual)) {
+            pick = console
+        } else if (!bootstrapIsNullableType(actual)) {
+            // The interface may have a canonical alias spelling even though the call did not name the module.
+            for (declaration in analyzer.declarations) {
+                if (declaration.kind == "interface" &&
+                    bootstrapCanonicalDeclarationHasSourceName(declaration.name, "Text") &&
+                    bootstrapGenericSourceFile(declaration.sourceIdentity).endsWith("/abla/text/render/entry.ab") &&
+                    analyzer.conformsTo(actual, declaration.name)) {
+                    pick = render
+                    break
+                }
+            }
+        }
+    }
+    val matching: array<string> = []
+    for (module in modules) {
+        if ((module != console && module != render) || module == pick) matching.append(module)
+    }
+    matching
+}
+
+/** The help line for a name that nothing visible declares, or "". */
+fun bootstrapStandardImportHelp(name: string, modules: array<string>): string {
     if (modules.size == 0) return ""
     if (modules.size == 1) return "help: `$name` is declared in ${modules[0]}; add `import \"${modules[0]}\"`\n"
     var listed = ""

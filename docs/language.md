@@ -196,7 +196,10 @@ how to implement it (the editor offers the fix). A class gets it by `: Text`, by
 extends `Text`; generic code can require it (`fun <T: Text> show(v: T)`). A
 resource class can't implement it (a resource class doesn't conform to a plain
 interface): write `${r.text()}` there. Enums, nominal scalars and the built-in
-types are inserted as above, and a primitive is not a `Text`.
+types are inserted as above, and a primitive is not a `Text`. With
+`import "abla/text/render"`, `println(value)` and `print(value)` take a `Text` too
+(they write what the template would; a string and a call with no argument
+still go to `abla/io`'s, which the program imports as well).
 A nullable value must be checked for `null` first
 (`string.interpolation:nullable:...`). A template made only of literal text
 and top-level `val`s holding such strings is folded into one constant at
