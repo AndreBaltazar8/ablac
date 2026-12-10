@@ -4,12 +4,13 @@ set -euo pipefail
 export LC_ALL=C
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
-# Split the name so the inventory does not count this scanner itself.
-interpreter='py'"thon"
-pattern="(^|[^[:alnum:]_])${interpreter}(3([.][0-9]+)?)?([^[:alnum:]_]|$)"
-suffix=p"y"
+# Split the names so the inventory does not count this scanner itself.
+python_name='py'"thon"
+perl_name='pe'"rl"
+pattern="(^|[^[:alnum:]_])(${python_name}(3([.][0-9]+)?)?|${perl_name}([0-9]+([.][0-9]+)*)?)([^[:alnum:]_]|$)"
+suffixes=(p"y" p"l" p"m")
 # Also retain scripts that execute a tracked helper directly by filename.
-file_pattern="(^|[[:space:]\"'(/])[^[:space:]\"']*[.]${suffix}([[:space:]\"');|&]|$)"
+file_pattern="(^|[[:space:]\"'(/])[^[:space:]\"']*[.](${suffixes[0]}|${suffixes[1]}|${suffixes[2]})([[:space:]\"');|&]|$)"
 tracked=$(mktemp "${TMPDIR:-/tmp}/abla-lang-tracked.XXXXXXXX")
 trap 'rm -f "$tracked"' EXIT
 if ! git ls-files --stage -z >"$tracked"; then
@@ -26,7 +27,7 @@ while IFS= read -r -d '' record; do
     fi
     [[ -f $path ]] || continue
     case $path in
-        *.p"y") printf '%s\n' "$path"; continue ;;
+        *."${suffixes[0]}"|*."${suffixes[1]}"|*."${suffixes[2]}") printf '%s\n' "$path"; continue ;;
     esac
     first=
     IFS= read -r first <"$path" || true
@@ -35,7 +36,7 @@ while IFS= read -r -d '' record; do
         continue
     fi
     case $path in
-        *.sh|*.bash|*.zsh|*.mjs|*.js|*.pl|*.rb|*.nix|*.yml|*.yaml|Makefile) script=1 ;;
+        *.sh|*.bash|*.zsh|*.mjs|*.js|*.rb|*.nix|*.yml|*.yaml|Makefile) script=1 ;;
         *) script=0 ;;
     esac
     [[ $first == '#!'* ]] && script=1

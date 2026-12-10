@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# No tracked file may be a Python script or call the interpreter: there is no baseline to shrink.
+# No tracked file may contain or invoke a Python or Perl script. There is no baseline to shrink.
 set -euo pipefail
 export LC_ALL=C
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)

@@ -48,8 +48,21 @@ chmod +x 'new executable'
 git add 'new executable'
 expect_blocked 'new executable'
 git rm --cached -q 'new executable'
+perl_name='pe'"rl"
+perl_script=new.p"l"
+perl_module=Fixture.p"m"
+printf '1;\n' >"$perl_script"
+printf 'package Fixture;\n1;\n' >"$perl_module"
+printf '#!/usr/bin/env -S %s5.38.2 -w\n' "$perl_name" >new-versioned-tool
+printf '#!/bin/sh\n/usr/bin/%s -e 0\n' "$perl_name" >new-inline-call.sh
+printf '#!/bin/sh\n./%s\n' "$perl_script" >new-script-helper.sh
+for rejected in "$perl_script" "$perl_module" new-versioned-tool new-inline-call.sh new-script-helper.sh; do
+    git add "$rejected"
+    expect_blocked "$rejected"
+    git rm --cached -q "$rejected"
+done
 # A comment is not an invocation and must not require an entry.
-printf '#!/bin/sh\n# %s is mentioned here\necho ok\n' "$interpreter" >comment.sh
+printf '#!/bin/sh\n# %s and %s are mentioned here\necho ok\n' "$interpreter" "$perl_name" >comment.sh
 git add comment.sh
 bash tools/test-repo-language-guard.sh >/dev/null
 echo 'language guard: every addition fails and a tree without any passes'
