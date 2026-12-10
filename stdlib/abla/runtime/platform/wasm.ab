@@ -259,23 +259,17 @@ var __ablaRuntimeWasmFreeLists: int = 0
 /// Holds the head of the free list for large guest blocks.
 var __ablaRuntimeWasmLargeFree: int = 0
 
-// Bytes (with headers) parked on the free lists (small and large), and the
-// parked level at which the next reclaim runs.
+// Bytes (with headers) parked on the small and large free lists.
 var __ablaRuntimeWasmParked: int = 0
-/// Holds the number of parked bytes at which the next reclaim is attempted.
-var __ablaRuntimeWasmReclaimAt: int = 4194304
-// How much more must be parked after a reclaim before the next. A memory limit
-// lowers both (runtimeMemorySetLimit): a microcontroller's whole heap may be
-// smaller than these defaults, and would run out with its memory parked.
-var __ablaRuntimeWasmReclaimStep: int = 1048576
-/// Counts reclamation passes over guest free blocks.
+// Wait for some reusable space before trying a batch. A logical heap
+// limit lowers the floor for guests with small linear-memory budgets.
+var __ablaRuntimeWasmReclaimMinimum: int = 1048576
+/// Counts bounded reclamation passes over guest free blocks.
 var __ablaRuntimeWasmReclaims: int = 0
-/// Counts the reclaims that ordered the parked blocks with the bitmap (__ablaRuntimeWasmReclaimBitmap) rather than a sort.
-var __ablaRuntimeWasmReclaimsByBitmap: int = 0
 /// Counts the merged blocks found while reclaiming guest free space.
 var __ablaRuntimeWasmReclaimMerged: int = 0
-/// Uses bounded batches after this guest starts its first lazy sweep.
-var __ablaRuntimeWasmBoundedReclaim: bool = false
+/// Whether this guest has started a lazy sweep.
+var __ablaRuntimeWasmLazyStarted: bool = false
 /// Records the most free blocks one bounded reclaim removed from the lists.
 var __ablaRuntimeWasmReclaimWorkPeak: int = 0
 
@@ -324,7 +318,7 @@ trusted fun __ablaRuntimeWasmBump(bytes: int): int {
         if (step < 16) step = 16
         // For a lazy heap already at 256 MiB, keep at most 4 MiB of
         // speculative growth. The default ramp still serves smaller heaps.
-        val maximumStep = if (__ablaRuntimeWasmBoundedReclaim && heapPages >= 4096) 64 else 256
+        val maximumStep = if (__ablaRuntimeWasmLazyStarted && heapPages >= 4096) 64 else 256
         if (step > maximumStep) step = maximumStep
         if (growth < step &&
             ((currentPages + step) << 16) <=
@@ -415,85 +409,6 @@ trusted fun __ablaRuntimeWasmSpanCarve(bytes: int): int {
     0
 }
 
-// The reclaim's address buckets: [head, tail] list pairs, bumped once and reused.
-var __ablaRuntimeWasmSortBuckets: int = 0
-/// Gives the number of radix buckets used to sort guest block addresses.
-val __ablaRuntimeWasmSortBucketCount: int = 4096
-
-// Sort a list of free payloads (linked through their first word) by address (when __ablaRuntimeWasmReclaimBitmap gives no bitmap):
-// dealt into buckets that each cover a narrow slice of the heap, each bucket
-// merge-sorted, the buckets joined in order. One merge sort over the whole list
-// chased every block across the heap once per pass; a bucket's blocks sit close
-// together, so its passes stay in cache.
-trusted fun __ablaRuntimeWasmSortByAddress(list: int): int {
-    if (list == 0) return 0
-    val count = __ablaRuntimeWasmSortBucketCount
-    if (__ablaRuntimeWasmSortBuckets == 0) {
-        __ablaRuntimeWasmSortBuckets = __ablaRuntimeWasmBump(count * 16)
-    }
-    val buckets = __ablaRuntimeWasmSortBuckets
-    var i = 0
-    while (i < count * 2) {
-        ablaRuntimeStoreI64(buckets + i * 8, 0)
-        i = i + 1
-    }
-    val low = (ablaRuntimeWasmHeapBase() + 15) & -16
-    val span = __ablaRuntimeWasmHeapCursor - low + 1
-    var block = list
-    while (block != 0) {
-        val next = ablaRuntimeLoadI64(block)
-        val slot = buckets + ((block - low) * count / span) * 16
-        ablaRuntimeStoreI64(block, 0)
-        val tail = ablaRuntimeLoadI64(slot + 8)
-        if (tail == 0) {
-            ablaRuntimeStoreI64(slot, block)
-        } else {
-            ablaRuntimeStoreI64(tail, block)
-        }
-        ablaRuntimeStoreI64(slot + 8, block)
-        block = next
-    }
-    var head = 0
-    var last = 0
-    i = 0
-    while (i < count) {
-        val bucket = ablaRuntimeLoadI64(buckets + i * 16)
-        if (bucket != 0) {
-            val sorted = __ablaRuntimeWasmSortFree(bucket)
-            if (last == 0) {
-                head = sorted
-            } else {
-                ablaRuntimeStoreI64(last, sorted)
-            }
-            last = sorted
-            var next = ablaRuntimeLoadI64(last)
-            while (next != 0) {
-                last = next
-                next = ablaRuntimeLoadI64(last)
-            }
-        }
-        i = i + 1
-    }
-    head
-}
-
-// The bitmap a reclaim can order the parked blocks with, in the collector's scratch block (idle between collections, kept
-// from the last one): one bit per 16-byte granule of the heap, cleared. 0 when the scratch is missing, in use or too small:
-// the reclaim then sorts.
-trusted fun __ablaRuntimeWasmReclaimBitmap(): int {
-    if (__ablaRuntimeWasmCollectionWorklist != 0 || __ablaRuntimeWasmCollectionScratch == 0) return 0
-    val low = (ablaRuntimeWasmHeapBase() + 15) & -16
-    val words = ((__ablaRuntimeWasmHeapCursor - low) / 16 + 63) / 64
-    if (words * 8 > __ablaRuntimeWasmCollectionScratchBytes) return 0
-    val bitmap = __ablaRuntimeWasmCollectionScratch
-    var word = 0
-    while (word < words) {
-        ablaRuntimeStoreI64(bitmap + word * 8, 0)
-        word = word + 1
-    }
-    bitmap
-}
-
 // Settle one run [runBegin, runEnd) of physically adjacent parked blocks: a large block or more becomes one large free
 // block, a span or more a span, and a shorter run goes back on its class lists block by block, in address order.
 trusted fun __ablaRuntimeWasmReclaimRun(runBegin: int, runEnd: int): void {
@@ -570,95 +485,6 @@ trusted fun __ablaRuntimeWasmSortFree(list: int): int {
         size = size * 2
     }
     head
-}
-
-// Merge physically adjacent parked blocks (small and large): runs of a large
-// block or more become one large free block, runs of a span or more spans, and
-// shorter runs go back on their class lists.
-trusted fun __ablaRuntimeWasmReclaim(): void {
-    if (__ablaRuntimeWasmSpanCursor != 0) {
-        __ablaRuntimeWasmShatter(__ablaRuntimeWasmSpanCursor, __ablaRuntimeWasmSpanEnd)
-        __ablaRuntimeWasmSpanCursor = 0
-    }
-    // With a bitmap each parked block sets its header's bit as the lists are emptied (one pass over the blocks, in list
-    // order), and one scan of the bitmap meets them in address order (a second pass, sequential): a run is settled as
-    // soon as it ends. Without one, the blocks are linked into one list and sorted.
-    val bitmap = __ablaRuntimeWasmReclaimBitmap()
-    val low = (ablaRuntimeWasmHeapBase() + 15) & -16
-    var all = 0
-    var sizeClass = 0
-    while (sizeClass <= __ablaRuntimeWasmClassCount) {
-        // The class lists, then (as class `count`) the large list.
-        var block = 0
-        if (sizeClass < __ablaRuntimeWasmClassCount) {
-            val head = __ablaRuntimeWasmFreeLists + sizeClass * 8
-            block = ablaRuntimeLoadI64(head)
-            ablaRuntimeStoreI64(head, 0)
-        } else {
-            block = __ablaRuntimeWasmLargeFree
-            __ablaRuntimeWasmLargeFree = 0
-        }
-        while (block != 0) {
-            val next = ablaRuntimeLoadI64(block)
-            if (bitmap != 0) {
-                val granule = (block - 16 - low) / 16
-                val slot = bitmap + (granule >>> 6) * 8
-                ablaRuntimeStoreI64(slot, ablaRuntimeLoadI64(slot) | (1 << (granule & 63)))
-            } else {
-                ablaRuntimeStoreI64(block, all)
-                all = block
-            }
-            block = next
-        }
-        sizeClass = sizeClass + 1
-    }
-    __ablaRuntimeWasmParked = 0
-    __ablaRuntimeWasmReclaims = __ablaRuntimeWasmReclaims + 1
-    var runBegin = 0
-    var runEnd = 0
-    if (bitmap != 0) {
-        __ablaRuntimeWasmReclaimsByBitmap = __ablaRuntimeWasmReclaimsByBitmap + 1
-        val words = ((__ablaRuntimeWasmHeapCursor - low) / 16 + 63) / 64
-        var word = 0
-        while (word < words) {
-            var bits = ablaRuntimeLoadI64(bitmap + word * 8)
-            var granule = word * 64
-            while (bits != 0) {
-                if ((bits & 1) != 0) {
-                    val header = low + granule * 16
-                    val end = header + 16 + __ablaRuntimeWasmBlockBytes(ablaRuntimeLoadI64(header))
-                    if (runBegin != 0 && header == runEnd) {
-                        runEnd = end
-                    } else {
-                        if (runBegin != 0) __ablaRuntimeWasmReclaimRun(runBegin, runEnd)
-                        runBegin = header
-                        runEnd = end
-                    }
-                }
-                bits = bits >>> 1
-                granule = granule + 1
-            }
-            word = word + 1
-        }
-    } else {
-        var block = __ablaRuntimeWasmSortByAddress(all)
-        while (block != 0) {
-            val header = block - 16
-            val end = block + __ablaRuntimeWasmBlockBytes(ablaRuntimeLoadI64(header))
-            block = ablaRuntimeLoadI64(block)
-            if (runBegin != 0 && header == runEnd) {
-                runEnd = end
-            } else {
-                if (runBegin != 0) __ablaRuntimeWasmReclaimRun(runBegin, runEnd)
-                runBegin = header
-                runEnd = end
-            }
-        }
-    }
-    if (runBegin != 0) __ablaRuntimeWasmReclaimRun(runBegin, runEnd)
-    // The next growth reclaims again once another MiB has been freed.
-    __ablaRuntimeWasmReclaimAt = __ablaRuntimeWasmParked + __ablaRuntimeWasmReclaimStep
-    return
 }
 
 // The heap chooses the highest free-list heads, favoring physically nearby
@@ -750,18 +576,6 @@ private @runtimeImplementation trusted fun wasmReclaimBounded(): void {
     if (runBegin != 0) __ablaRuntimeWasmReclaimRun(runBegin, runEnd)
 }
 
-// The eager watermark throttles whole-heap passes. A bounded pass
-// can leave adjacent blocks to another miss, so only require a minimum
-// amount of parked space before an allocation would grow memory.
-private @inline @runtimeImplementation trusted fun wasmReclaimReady(): bool =
-    __ablaRuntimeWasmParked >= (if (__ablaRuntimeWasmBoundedReclaim)
-        __ablaRuntimeWasmReclaimStep else __ablaRuntimeWasmReclaimAt)
-
-private @inline @runtimeImplementation trusted fun wasmReclaimOnMiss(): void {
-    if (__ablaRuntimeWasmBoundedReclaim) wasmReclaimBounded()
-    else __ablaRuntimeWasmReclaim()
-}
-
 // The tail of a run a lazy sweep is still extending. It may be
 // carved on a miss before the sweep settles it into the ordinary lists.
 private var wasmLazyFreeStart: int = 0
@@ -833,15 +647,24 @@ trusted fun __ablaRuntimeWasmMalloc(requested: int): int {
         val head = __ablaRuntimeWasmFreeLists + sizeClass * 8
         val bytes = 16 + __ablaRuntimeWasmClassBytes(sizeClass)
         var reused = ablaRuntimeLoadI64(head)
-        if (reused == 0 && __ablaRuntimeWasmBoundedReclaim) {
+        if (reused == 0 && __ablaRuntimeWasmLazyStarted) {
             val fallback = wasmLazyTrySmall(sizeClass, bytes)
             if (fallback != 0) return fallback
         }
         if (reused == 0 && __ablaRuntimeWasmHeapCursor + bytes > __ablaRuntimeWasmHeapLimit &&
-            wasmReclaimReady()) {
-            wasmReclaimOnMiss()
+            __ablaRuntimeWasmParked >= __ablaRuntimeWasmReclaimMinimum) {
+            // With a small memory limit, a carved span can serve many
+            // consecutive misses while the bump cursor is near its end.
+            if (__ablaRuntimeWasmReclaimMinimum < 1048576) {
+                val span = __ablaRuntimeWasmSpanCarve(bytes)
+                if (span != 0) {
+                    ablaRuntimeStoreI64(span, sizeClass)
+                    return span + 16
+                }
+            }
+            wasmReclaimBounded()
             reused = ablaRuntimeLoadI64(head)
-            if (reused == 0 && __ablaRuntimeWasmBoundedReclaim) {
+            if (reused == 0 && __ablaRuntimeWasmLazyStarted) {
                 val fallback = wasmLazyTrySmall(sizeClass, bytes)
                 if (fallback != 0) return fallback
             }
@@ -867,7 +690,7 @@ trusted fun __ablaRuntimeWasmMalloc(requested: int): int {
             var next = ablaRuntimeLoadI64(candidate)
             var available = ablaRuntimeLoadI64(candidate - 16)
             if (available >= capacity) {
-                if (__ablaRuntimeWasmBoundedReclaim && available > capacity) {
+                if (__ablaRuntimeWasmLazyStarted && available > capacity) {
                     // Prefer a closer fit so a large request does not
                     // repeatedly replace blocks used for smaller requests.
                     var link = candidate
@@ -906,15 +729,15 @@ trusted fun __ablaRuntimeWasmMalloc(requested: int): int {
             previous = candidate
             candidate = next
         }
-        if (__ablaRuntimeWasmBoundedReclaim) {
+        if (__ablaRuntimeWasmLazyStarted) {
             val fallback = wasmLazyTryLarge(capacity)
             if (fallback != 0) return fallback
         }
         // Nothing fits: merge what is parked before growing memory.
         if (attempt == 0 && __ablaRuntimeWasmHeapCursor + 16 + capacity >
             __ablaRuntimeWasmHeapLimit &&
-            wasmReclaimReady()) {
-            wasmReclaimOnMiss()
+            __ablaRuntimeWasmParked >= __ablaRuntimeWasmReclaimMinimum) {
+            wasmReclaimBounded()
             attempt = 1
         } else attempt = 2
     }
@@ -1062,6 +885,12 @@ trusted fun __ablaRuntimeWasmMarkedRun(bits: int, slot: int, end: int): bool =
 /// Sweeps table entries from `from` (with `kept` survivors before it) up to `to`, with the marks `bits`: frees the garbage,
 /// moves the survivors down, and returns the bytes freed. The cursor and the survivors' count end in the globals the lazy
 /// sweep reads (__ablaRuntimeWasmLazyCursor, __ablaRuntimeWasmLazyKept).
+private @inline @runtimeImplementation trusted fun wasmEagerSettleRun(begin: int, end: int, kind: int): void {
+    if (end - begin == 16 + __ablaRuntimeWasmBlockBytes(kind)) {
+        __ablaRuntimeWasmMallocFree(begin + 16)
+    } else __ablaRuntimeWasmReclaimRun(begin, end)
+}
+
 trusted fun __ablaRuntimeWasmSweepRange(bits: int, from: int, kept: int, to: int, end: int): int {
     var slot = from
     var survivors = kept
@@ -1087,6 +916,48 @@ trusted fun __ablaRuntimeWasmSweepRange(bits: int, from: int, kept: int, to: int
             slot = slot + 1
         }
     }
+    __ablaRuntimeWasmLiveBytes = __ablaRuntimeWasmLiveBytes - freed
+    __ablaRuntimeWasmLazyCursor = slot
+    __ablaRuntimeWasmLazyKept = survivors
+    freed
+}
+
+trusted fun __ablaRuntimeWasmSweepAdjacentRange(bits: int, from: int, kept: int, to: int, end: int): int {
+    var slot = from
+    var survivors = kept
+    var freed = 0
+    var runBegin = 0
+    var runEnd = 0
+    var firstKind = 0
+    while (slot < to) {
+        if (survivors == slot && slot + 64 <= to && __ablaRuntimeWasmMarkedRun(bits, slot, end)) {
+            // 64 survivors in place: nothing to free, move or rewrite.
+            slot = slot + 64
+            survivors = slot
+        } else {
+            val header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slot)
+            if (header != 0) {
+                val state = ablaRuntimeLoadI64(header + 24)
+                if (state >= 0 && state < 16 && !wasmLayoutPinned(state) && !__ablaRuntimeWasmMarked(bits, slot)) {
+                    freed = freed + ablaRuntimeLoadI64(header + 16)
+                    __ablaRuntimeWasmAllocationCount = __ablaRuntimeWasmAllocationCount - 1
+                    val begin = header - 16
+                    val kind = ablaRuntimeLoadI64(begin)
+                    if (runEnd != begin) {
+                        if (runBegin != 0) wasmEagerSettleRun(runBegin, runEnd, firstKind)
+                        runBegin = begin
+                        firstKind = kind
+                    }
+                    runEnd = header + __ablaRuntimeWasmBlockBytes(kind)
+                } else {
+                    if (survivors != slot) __ablaRuntimeWasmObjectsPlace(header, survivors)
+                    survivors = survivors + 1
+                }
+            }
+            slot = slot + 1
+        }
+    }
+    if (runBegin != 0) wasmEagerSettleRun(runBegin, runEnd, firstKind)
     __ablaRuntimeWasmLiveBytes = __ablaRuntimeWasmLiveBytes - freed
     __ablaRuntimeWasmLazyCursor = slot
     __ablaRuntimeWasmLazyKept = survivors
@@ -1313,7 +1184,6 @@ trusted fun __ablaRuntimeWasmStartsBuild(): void {
     val words = ((__ablaRuntimeWasmCollectionMaximum - base) >> 10) + 1
     if (words * 8 > __ablaRuntimeWasmStartsBytes) {
         if (__ablaRuntimeWasmStarts != 0) __ablaRuntimeWasmMallocFree(__ablaRuntimeWasmStarts)
-        // Freed, the old block is on a free list: a reclaim in the allocation below must not take it for its bitmap.
         __ablaRuntimeWasmStarts = 0
         __ablaRuntimeWasmStartsBytes = words * 8 + words * 2
         __ablaRuntimeWasmStarts = __ablaRuntimeWasmMalloc(__ablaRuntimeWasmStartsBytes)
@@ -1689,7 +1559,7 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
     if (which == 8) return __ablaRuntimeWasmReclaimMerged
     if (which == 9) return __ablaRuntimeWasmParked
     if (which == 10) return __ablaRuntimeWasmRegionPageCacheCount
-    if (which == 11) return __ablaRuntimeWasmReclaimsByBitmap
+    if (which == 11) return 0 // The legacy full-bitmap reclaim counter.
     if (which == 13) return __ablaRuntimeWasmReclaimWorkPeak
     if (which >= 128 && which < 140) return __ablaRuntimeWasmGcPhaseAt(which - 128)
     if (which == 140) return __ablaRuntimeWasmLazySweeps
@@ -1756,8 +1626,7 @@ trusted fun __ablaRuntimePlatformMemorySetLimit(limit: int): void {
         limit > __ablaRuntimeWasmMemoryMaximum) ablaRuntimeTrap()
     __ablaRuntimeWasmLimit = limit
     __ablaRuntimeWasmCollectionEnabled = true
-    if (limit / 16 < __ablaRuntimeWasmReclaimStep) __ablaRuntimeWasmReclaimStep = limit / 16
-    if (limit / 8 < __ablaRuntimeWasmReclaimAt) __ablaRuntimeWasmReclaimAt = limit / 8
+    if (limit / 16 < __ablaRuntimeWasmReclaimMinimum) __ablaRuntimeWasmReclaimMinimum = limit / 16
     val latest = limit - limit / 4
     if (__ablaRuntimeWasmCollectionThreshold > latest) {
         __ablaRuntimeWasmCollectionThreshold = latest
@@ -2018,7 +1887,7 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int = __ablaRuntimeWasmMemoryC
 /// Marks the tracked heap now and leaves sweeping to explicit steps.
 trusted fun __ablaRuntimePlatformMemoryCollectLazily(): int {
     if (__ablaRuntimeWasmLazySweepSupported() && __ablaRuntimeWasmRegion == 0) {
-        __ablaRuntimeWasmBoundedReclaim = true
+        __ablaRuntimeWasmLazyStarted = true
     }
     __ablaRuntimeWasmMemoryCollectMode(2)
 }
@@ -2057,7 +1926,6 @@ trusted fun __ablaRuntimeWasmMemoryCollectMode(mode: int): int {
     val scratchBytes = allocationCount * 4
     if (scratchBytes > __ablaRuntimeWasmCollectionScratchBytes) {
         __ablaRuntimeWasmMallocFree(__ablaRuntimeWasmCollectionScratch)
-        // Freed, the old block is on a free list: a reclaim in the allocation below must not take it for its bitmap.
         __ablaRuntimeWasmCollectionScratch = 0
         __ablaRuntimeWasmCollectionScratchBytes = scratchBytes + scratchBytes / 4
         __ablaRuntimeWasmCollectionScratch =
@@ -2092,7 +1960,11 @@ trusted fun __ablaRuntimeWasmMemoryCollectMode(mode: int): int {
         __ablaRuntimeWasmLazyKept = 0
         __ablaRuntimeWasmLazyEnd = allocationCount
     } else {
-        __ablaRuntimeWasmSweepRange(__ablaRuntimeWasmMarkBits, 0, 0, allocationCount, allocationCount)
+        // The large sweep can return adjacent victims as a span for the
+        // next miss. Small collections keep the short per-block free loop.
+        if (allocationCount >= 262144) {
+            __ablaRuntimeWasmSweepAdjacentRange(__ablaRuntimeWasmMarkBits, 0, 0, allocationCount, allocationCount)
+        } else __ablaRuntimeWasmSweepRange(__ablaRuntimeWasmMarkBits, 0, 0, allocationCount, allocationCount)
         __ablaRuntimeWasmObjectSlots = __ablaRuntimeWasmLazyKept
         __ablaRuntimeWasmMallocFree(__ablaRuntimeWasmMarkBits)
     }
@@ -2174,7 +2046,7 @@ trusted fun __ablaRuntimeMemoryPressure(): int {
         return 0
     }
     if (__ablaRuntimeWasmLazySweepSupported() && __ablaRuntimeWasmLimit == 4294967295) {
-        __ablaRuntimeWasmBoundedReclaim = true
+        __ablaRuntimeWasmLazyStarted = true
     }
     __ablaRuntimeWasmMemoryCollectMode(1)
     // What the collection kept: after a lazy one, the garbage not yet swept is still counted live.

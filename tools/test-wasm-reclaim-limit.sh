@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# The Wasm runtime's reclaim thresholds follow a memory limit: garbage of many
-# sizes under a limit below the default thresholds gets its parked memory merged (after
-# the first collection with the bitmap in the collector's scratch, not a sort),
-# and the program finishes with its live bytes within the limit.
+# The Wasm runtime lowers its reclaim floor under a small memory limit.
+# Check the live limit, reuse across sizes and the work bound on allocation
+# misses after eager and lazy sweeps.
 set -euo pipefail
 
 compiler=${1:-build/ablac}

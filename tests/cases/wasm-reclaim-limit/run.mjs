@@ -1,7 +1,6 @@
-// A limit below the default reclaim thresholds (4 MiB parked, then every 1 MiB).
-// The runtime lowers both to limit/8 and limit/16 (runtimeMemorySetLimit), so
-// parked memory is merged at this size of heap too: with the defaults no reclaim
-// ever runs here. The program finishes with the right results, its live bytes
+// A limit below the default reclaim floor of 1 MiB parked.
+// The runtime lowers the floor to limit/16, so parked blocks can be merged
+// even on this small heap. The program finishes with the right results, its live bytes
 // within the limit. The limit bounds live bytes, not linear memory, which also
 // holds what is parked; that isn't asserted beyond a generous sanity bound.
 import { readFileSync } from "node:fs";
@@ -29,14 +28,17 @@ for (const limit of [1048576n, 2097152n]) {
     }
     const grown = BigInt(exports.memory.buffer.byteLength - baseline);
     const reclaims = exports.stat(7n);
+    const work = exports.stat(13n);
     console.log(JSON.stringify({
         limit: Number(limit), peakLive: Number(peakLive), memoryGrown: Number(grown),
-        collections: Number(exports.stat(5n)), reclaims: Number(reclaims), bitmapReclaims: Number(exports.stat(11n))
+        collections: Number(exports.stat(5n)), reclaims: Number(reclaims), peakBlocksPerBoundedReclaim: Number(work)
     }));
     if (exports.stat(5n) < 2n) throw new Error(`limit ${limit}: the garbage was never collected`);
-    if (reclaims < 1n) throw new Error(`limit ${limit}: no reclaim ran, so the thresholds did not follow the limit`);
-    // After the first collection its scratch block holds the reclaim's bitmap: the blocks are put in address order in linear time.
-    if (exports.stat(11n) < 1n) throw new Error(`limit ${limit}: no reclaim ordered its blocks by the bitmap`);
+    if (reclaims < 1n) throw new Error(`limit ${limit}: reclaim did not follow the limit`);
+    if (reclaims > 1024n) throw new Error(`limit ${limit}: reclaim ran ${reclaims} times despite available spans`);
+    if (work <= 0n || work > 2048n || exports.stat(11n) !== 0n) {
+        throw new Error(`limit ${limit}: reclaim visited ${work} free blocks`);
+    }
     if (grown > limit * 5n) throw new Error(`limit ${limit}: memory grew ${grown} bytes`);
 }
 
@@ -44,18 +46,14 @@ for (const lazy of [0, 1]) {
     const { instance: { exports } } = await WebAssembly.instantiate(module, {});
     if (exports.seed_reclaim(lazy) !== 4096n * 16000n) throw new Error("failed to seed swept blocks");
     const passes = exports.stat(7n);
-    const bitmap = exports.stat(11n);
     if (exports.force_miss(100_663_296n) !== 131n) throw new Error("large allocation was corrupted");
     const work = exports.stat(13n);
     if (exports.stat(7n) <= passes) throw new Error("fixture did not force a reclaim");
-    if (lazy) {
-        if (work !== 2048n) throw new Error(`lazy reclaim visited ${work} free blocks`);
-        if (exports.stat(11n) !== bitmap) throw new Error("lazy miss invoked full bitmap reclaim");
-        if (exports.stat(2n) + exports.stat(3n) !== exports.stat(9n)) {
-            throw new Error("a bounded pass lost parked bytes");
-        }
-    } else {
-        if (work !== 0n) throw new Error("eager miss invoked bounded reclaim");
+    if (work !== 2048n || exports.stat(11n) !== 0n) {
+        throw new Error(`reclaim in lazy mode ${lazy} visited ${work} free blocks`);
+    }
+    if (exports.stat(2n) + exports.stat(3n) !== exports.stat(9n)) {
+        throw new Error("a bounded pass lost parked bytes");
     }
     console.log(JSON.stringify({ lazy: Boolean(lazy), peakBlocksPerBoundedReclaim: Number(work) }));
 }
@@ -77,3 +75,6 @@ for (const [lazy, resident, expected] of [[0, 268435456n, 16777216n],
         throw new Error(`unexpected growth step in lazy mode ${lazy} with ${resident} resident bytes`);
     }
 }
+
+const { instance: { exports: eagerRun } } = await WebAssembly.instantiate(module, {});
+if (!eagerRun.reuse_eager_run()) throw new Error("large eager sweep did not publish reusable adjacent blocks");
