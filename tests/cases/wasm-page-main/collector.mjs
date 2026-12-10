@@ -112,6 +112,11 @@ export default async function check(host) {
         const module = await host.loadModule(new URL(`./collector-${profile}.wasm`, import.meta.url));
         await withPage(host, module, (page, words) => pressureWithPageIdle(page, words, false));
         await withPage(host, module, (page, words) => pressureWithPageIdle(page, words, true));
+        await withPage(host, module, async page => {
+            if (await page.invoke("page_collect_kept") < 1024n) {
+                throw new Error("page lazy-collection request did not return kept bytes from an eager sweep");
+            }
+        });
         await withPage(host, module, saturatedPressure);
         await withPage(host, module, forceConflict);
         await withPage(host, module, pressureDuringRetry);
