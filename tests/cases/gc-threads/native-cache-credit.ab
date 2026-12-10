@@ -1,0 +1,67 @@
+// Exercise reservations while the allocator still uses the stock locked path.
+import "abla/memory"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/sys/linux"
+import "abla/unsafe/memory/raw"
+
+trusted fun copiedProcessCode(dirty: bool): int {
+    val status = nativeStaticAllocate(8)
+    val pid = linuxSyscall0(57)
+    if (pid == 0) {
+        val safe = !__ablaRuntimeHostCacheForkReady()
+        val repaired = __ablaRuntimeHostForkNoCollect == dirty
+        val poll = __ablaRuntimeHostPollBlock
+        val closed = !dirty || (ablaRuntimeAtomicLoadI64(poll) == 0 &&
+            ablaRuntimeAtomicLoadI64(poll + 8) == 0 && ablaRuntimeAtomicLoadI64(poll + 24) == 0)
+        linuxSyscall1(231, if (safe && repaired && closed) 0 else 31)
+    }
+    if (pid < 0) return 32
+    ablaRuntimeStoreI64(status, 0)
+    if (linuxSyscall4(61, pid, status, 0, 0) != pid) return 33
+    if (ablaRuntimeLoadI64(status) != 0) 34 else 0
+}
+
+trusted fun main: int {
+    __ablaRuntimePlatformThreadsEnable()
+    if (!__ablaRuntimeHostCacheForkReady()) return 77
+    if (copiedProcessCode(false) != 0) return 3
+
+    val before = memoryHeapStat(142)
+    val mutex = __ablaRuntimeHostHeapLock()
+    val reserved = __ablaRuntimeHostCacheReserveCredit(4096, 128, 8192)
+    __ablaRuntimeHostHeapUnlock(mutex)
+    if (!reserved || memoryHeapStat(142) != before) return 4
+
+    val originalLimit = __ablaRuntimePlatformMemoryLimit()
+    __ablaRuntimePlatformMemorySetLimit(__ablaRuntimeHostLiveBytes + 8192)
+    val limitMutex = __ablaRuntimeHostHeapLock()
+    val exceeded = __ablaRuntimeHostCacheReserveCredit(4097, 1, 4097)
+    __ablaRuntimeHostHeapUnlock(limitMutex)
+    __ablaRuntimePlatformMemorySetLimit(originalLimit)
+    if (exceeded) return 10
+
+    val live = __ablaRuntimeHostLiveBytes
+    val token = __ablaRuntimeHostPollBlock
+    __ablaRuntimeHostSetThreshold(live + 8192)
+    __ablaRuntimeHostPoll()
+    if (ablaRuntimeAtomicLoadI64(token) - before != 4096) return 5
+
+    val threshold = -(__ablaRuntimeHostTrackedPressure() + 65536)
+    val unreservedRoom = __ablaRuntimeHostPollMargin(live, threshold)
+    __ablaRuntimeHostSetThreshold(threshold)
+    __ablaRuntimeHostPoll()
+    if (ablaRuntimeAtomicLoadI64(token) - before != (unreservedRoom - 4096 - 128 * 48) / 49) return 6
+
+    __ablaRuntimeHostPollChangeBegin()
+    val child = copiedProcessCode(true)
+    __ablaRuntimeHostPollChangeEnd()
+    if (child != 0 || !__ablaRuntimeHostCacheForkReady()) return 7
+
+    val returned = __ablaRuntimeHostHeapLock()
+    __ablaRuntimeHostCacheReturnCredit(4096, 128, 8192, 7168)
+    __ablaRuntimeHostHeapUnlock(returned)
+    if (memoryHeapStat(142) - before != 7168) return 8
+    if (copiedProcessCode(false) != 0) return 9
+    42
+}

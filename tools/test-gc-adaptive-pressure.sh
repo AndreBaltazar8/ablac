@@ -42,5 +42,21 @@ for mode in release fast; do
         --stdlib-internals "${flags[@]}" 2> "$output_directory/poll-window-$mode.log" ||
         { cat "$output_directory/poll-window-$mode.log" >&2; exit 1; }
     check poll-window "$mode" 'charge=true stopped=true abandoned=0 nodes=1638200'
+    if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
+        "$compiler" build "$project_root/tests/cases/gc-threads/native-cache-credit.ab" \
+            -o "$output_directory/native-cache-credit-$mode" --stdlib-internals "${flags[@]}" \
+            2> "$output_directory/native-cache-credit-$mode.log" ||
+            { cat "$output_directory/native-cache-credit-$mode.log" >&2; exit 1; }
+        status=0
+        limited env ABLA_GC_POLL_AUDIT=0 "$output_directory/native-cache-credit-$mode" || status=$?
+        if [[ $status == 77 ]]; then
+            echo "native cache credit ($mode): skipped, kernel did not provide a wipe-on-fork marker"
+        elif [[ $status != 42 ]]; then
+            echo "native cache credit ($mode): expected 42, exited $status" >&2
+            exit 1
+        else
+            echo "native cache credit ($mode): pressure, traffic and clean/dirty raw fork passed"
+        fi
+    fi
 done
 echo "gc adaptive pressure: threads under the default pacing collect, stop for each collection and stay bounded; native charges and stops end a skip window, and the audit finds no skipped safe point the check would not have passed"

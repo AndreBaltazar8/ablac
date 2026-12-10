@@ -601,6 +601,23 @@ trusted fun __ablaRuntimeHostHeapPoison(address: int, size: int): void {
 // that word, finds a 0, and repairs what the vanished threads may have left (below). Without the advice (an
 // older kernel) the word is never wiped and a fork with a lock held is not detected.
 var __ablaRuntimeHostForkPage: int = 0
+
+// Only owned Linux x86-64 heaps with a verified wipe-on-fork marker can
+// support unlocked allocation publication. Darwin and AArch64 keep their
+// existing locked allocator and child repair. The Windows syscall shim
+// rejects MADV_WIPEONFORK, so it cannot enable the cache either.
+private var hostCacheForkReady: bool = false
+
+private @inline trusted fun hostCachePlatform(): bool =
+    ablaHostOwnsRuntime() && !ablaHostIsMacOS() && ablaSimdTargetArch() == 1
+
+/// Checks the fork marker before the caller can touch a native cache.
+trusted fun __ablaRuntimeHostCacheForkReady(): bool {
+    if (!hostCachePlatform()) return false
+    __ablaRuntimeHostForkCheck()
+    hostCacheForkReady
+}
+
 // Set in a child that found the heap's lock held: nothing parked or merged before the fork is trusted, so no
 // merge ever consults a block's header from before it (a free block's links may be half written).
 var __ablaRuntimeHostHeapNoMerge: bool = false
@@ -616,8 +633,9 @@ trusted fun __ablaRuntimeHostForkArm(): void {
     val page = __ablaRuntimeHostHeapMap(4096)
     if (page == 0) return
     ablaRuntimeStoreI64(page, 1)
-    __ablaRuntimeOsWipeOnFork(page)
+    val wiped = __ablaRuntimeOsWipeOnFork(page)
     __ablaRuntimeHostForkPage = page
+    if (hostCachePlatform()) hostCacheForkReady = wiped
     return
 }
 
@@ -625,12 +643,29 @@ trusted fun __ablaRuntimeHostForkArm(): void {
 @noinline
 trusted fun __ablaRuntimeHostForkRepair(): void {
     ablaRuntimeStoreI64(__ablaRuntimeHostForkPage, 1)
+    // An inherited heap always uses the existing locked path in the child.
+    if (hostCachePlatform()) hostCacheForkReady = false
     val state = __ablaRuntimeHostHeapState()
     val lock = state + 1952
     val mutexWord = __ablaRuntimeHostHeapMutex
     var held = ablaRuntimeAtomicLoadI64(lock) != 0
     if (mutexWord != 0 && ablaRuntimeAtomicLoadI64(mutexWord) != 0) held = true
     if (held) __ablaRuntimeHostForkNoCollect = true
+    if (hostCachePlatform() && ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress()) != 0) {
+        // A raw fork may interrupt publication without an inherited lock.
+        // Leave those blocks alone and never trace the inherited registry.
+        __ablaRuntimeHostForkNoCollect = true
+        __ablaRuntimeHostHeapNoMerge = true
+        hostCacheCreditPayload = 0
+        hostCacheCreditSlots = 0
+        ablaRuntimeAtomicStoreI64(hostCacheCreditGrossAddress(), 0)
+        // The child's only writer may have inherited a poll window change
+        // begun by a thread that is gone. Close both windows before it polls.
+        val poll = __ablaRuntimeHostPollBlock
+        ablaRuntimeAtomicStoreI64(poll, 0)
+        ablaRuntimeAtomicStoreI64(poll + 8, 0)
+        ablaRuntimeAtomicStoreI64(poll + 24, 0)
+    }
     if (ablaRuntimeAtomicLoadI64(lock) != 0) {
         // Held by a thread that is gone, possibly in the middle of a list update: the parked lists, the bins,
         // the top and the cache of large mappings are dropped (their memory leaks) and nothing merges again.
@@ -2339,6 +2374,69 @@ trusted fun __ablaRuntimeHostSetThreshold(value: int): void {
     __ablaRuntimeHostPollChangeEnd()
 }
 
+// Outstanding grants cover the entire unpublished growth until reconciliation.
+// Gross credit includes reuse and cannot be returned by a local free.
+private var hostCacheCreditPayload: int = 0
+private var hostCacheCreditSlots: int = 0
+// This word also tells a raw-fork child that an unlocked publication was possible.
+// A static accessor is usable even before module initializers have run.
+private @inline trusted fun hostCacheCreditGrossAddress(): int = nativeStaticAllocate(8)
+
+/// Reserves unpublished payload, registry slots and gross traffic under the heap lock.
+trusted fun __ablaRuntimeHostCacheReserveCredit(payload: int, slots: int, gross: int): bool {
+    if (!hostCachePlatform() || !hostCacheForkReady) return false
+    if (payload <= 0 || slots <= 0 || slots > payload || gross < payload ||
+        gross > __ablaRuntimeHostLazyWindow) ablaRuntimeTrap()
+    val remaining = __ablaRuntimePlatformMemoryLimit() - __ablaRuntimeHostLiveBytes -
+        hostCacheCreditPayload
+    val outstanding = ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress())
+    if (payload > remaining || gross > 4611686018427387903 - outstanding) return false
+    if (__ablaRuntimeHostLazyEnd != 0 && !__ablaRuntimeHostLazyExplicit &&
+        gross > __ablaRuntimeHostLazyWindow - outstanding) return false
+    __ablaRuntimeHostPollChangeBegin()
+    // Publish outstanding gross credit first, so raw-fork repair recognizes
+    // an interrupted grant before any cache access can use it.
+    ablaRuntimeAtomicStoreI64(hostCacheCreditGrossAddress(), outstanding + gross)
+    hostCacheCreditPayload = hostCacheCreditPayload + payload
+    hostCacheCreditSlots = hostCacheCreditSlots + slots
+    __ablaRuntimeHostPollChangeEnd()
+    true
+}
+
+/// Returns a grant after canonical promotion under the heap lock and accounts its actual gross traffic.
+trusted fun __ablaRuntimeHostCacheReturnCredit(payload: int, slots: int, gross: int, spent: int): void {
+    if (!hostCachePlatform()) ablaRuntimeTrap()
+    val outstanding = ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress())
+    if (payload <= 0 || slots <= 0 || gross < payload ||
+        spent < 0 || spent > gross || payload > hostCacheCreditPayload ||
+        slots > hostCacheCreditSlots || gross > outstanding) ablaRuntimeTrap()
+    __ablaRuntimeHostPollChangeBegin()
+    __ablaRuntimeHostCountAllocated(spent)
+    hostCacheCreditPayload = hostCacheCreditPayload - payload
+    hostCacheCreditSlots = hostCacheCreditSlots - slots
+    ablaRuntimeAtomicStoreI64(hostCacheCreditGrossAddress(), outstanding - gross)
+    __ablaRuntimeHostPollChangeEnd()
+}
+
+/// The part of the footprint a worker can add without advancing the published allocation count.
+private @inline trusted fun hostCachePollRoom(room: int, threshold: int): int {
+    if (!hostCachePlatform() || ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress()) == 0) return room
+    if (room <= hostCacheCreditPayload) return 0
+    val afterPayload = room - hostCacheCreditPayload
+    if (threshold >= 0) return afterPayload
+    if (hostCacheCreditSlots > afterPayload / 48) return 0
+    afterPayload - hostCacheCreditSlots * 48
+}
+
+/// Maximum gross allocation a poll can skip before the next automatic lazy step.
+private @inline trusted fun hostCacheLazyPollRoom(): int {
+    val window = __ablaRuntimeHostLazyWindow
+    if (!hostCachePlatform()) return window
+    val outstanding = ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress())
+    if (outstanding >= window) return 0
+    window - outstanding
+}
+
 /// The room under the adaptive target (-threshold) that __ablaRuntimeHostPressureCheck's footprint test leaves: the
 /// target less the tracked bytes (live plus 48 per registry slot) and the native charge. Above zero exactly when that test
 /// returns zero; zero otherwise.
@@ -2372,6 +2470,8 @@ trusted fun __ablaRuntimeHostPollMargin(live: int, threshold: int): int {
 ///     and no window opens while one is under way: the poll first claims the window word with a closed value of its
 ///     own, then reads the count of changes under way, and opens its window by a compare-exchange from that value, which
 ///     fails if anything wrote the word since.
+/// Outstanding native cache grants reserve their full unpublished footprint before the same calculation, and
+/// outstanding gross credit reduces the lazy window. Grants and reconciliation close existing windows before writing.
 /// So a safe point skips only where the check would have returned zero at its footprint test. With a positive threshold
 /// the check is the payload compare live < threshold; the window up to A + (threshold - live) keeps it, since the live
 /// bytes grow by no more than the allocated bytes.
@@ -2395,18 +2495,20 @@ trusted fun __ablaRuntimeHostPoll(): int {
     val mutex = __ablaRuntimeHostHeapLock()
     val allocated = ablaRuntimeAtomicLoadI64(poll + 40)
     val live = __ablaRuntimeHostLiveBytes
-    val room = if (threshold > 0) threshold - live
+    val canonicalRoom = if (threshold > 0) threshold - live
         else if (threshold < 0) __ablaRuntimeHostPollMargin(live, threshold)
         else 0
+    val room = hostCachePollRoom(canonicalRoom, threshold)
+    val lazyRoom = if (lazy) hostCacheLazyPollRoom() else 0
     __ablaRuntimeHostHeapUnlock(mutex)
     if (threshold > 0 && room > 0) {
-        val span = if (lazy && room > __ablaRuntimeHostLazyWindow) __ablaRuntimeHostLazyWindow else room
-        if (claimed && quiet) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + span)
+        val span = if (lazy && room > lazyRoom) lazyRoom else room
+        if (claimed && quiet && span > 0) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + span)
         return 0
     }
     if (threshold < 0 && room > 0) {
-        val span = if (lazy && room / 49 > __ablaRuntimeHostLazyWindow) __ablaRuntimeHostLazyWindow else room / 49
-        if (claimed && quiet && room >= 49) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + span)
+        val span = if (lazy && room / 49 > lazyRoom) lazyRoom else room / 49
+        if (claimed && quiet && span > 0) ablaRuntimeAtomicCompareExchangeI64(word, claim, allocated + span)
         return 0
     }
     __ablaRuntimeHostPressureCheck(live, threshold)
@@ -2429,8 +2531,10 @@ trusted fun __ablaRuntimeHostPollAudit(): void {
     // As the poll reads them: under the heap lock, the count and the state of the same allocations.
     val mutex = __ablaRuntimeHostHeapLock()
     val live = __ablaRuntimeHostLiveBytes
-    val passes = if (threshold > 0) live < threshold
-        else threshold < 0 && __ablaRuntimeHostPollMargin(live, threshold) > 0
+    val room = if (threshold > 0) threshold - live
+        else if (threshold < 0) __ablaRuntimeHostPollMargin(live, threshold)
+        else 0
+    val passes = hostCachePollRoom(room, threshold) > 0
     val allocated = ablaRuntimeAtomicLoadI64(poll + 40)
     __ablaRuntimeHostHeapUnlock(mutex)
     // A change whose effect the reads above saw has moved the count of changes (it begins before it can be seen).
