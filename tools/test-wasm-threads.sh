@@ -260,6 +260,8 @@ page_main_output=build/wasm-page-main
 mkdir -p "$page_main_output"
 "$compiler" build "$cases/build.ab" -o "$page_main_output/build-driver"
 "$page_main_output/build-driver"
+"$compiler" build "$cases/build-release.ab" -o "$page_main_output/release-driver"
+"$page_main_output/release-driver"
 cp "$cases/"*.mjs "$page_main_output/"
 
 for name in google-chrome google-chrome-stable chromium chromium-browser; do
