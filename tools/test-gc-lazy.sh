@@ -34,6 +34,19 @@ for setting in ABLA_GC_WORKERS=4 ABLA_GC_POISON=1; do
     result=$(env "$setting" tools/run-limited.sh "$out/churn") || fail "$setting: the run failed"
     [[ $result == "$expected" ]] || fail "$setting: $result, eagerly: $expected"
 done
+# Hold a worker outside generated polls until it sees another thread's stop signal, then make it pace freed bytes.
+stop_stdlib="$root/$out/stop-stdlib"
+cp -a --reflink=auto "$root/stdlib" "$stop_stdlib"
+stop_host="$stop_stdlib/abla/runtime/platform/host.ab"
+sed -i 's/HostStwWaitMilliseconds(): int = 20$/HostStwWaitMilliseconds(): int = 3000/' "$stop_host"
+cat tests/cases/gc-lazy/stop-pace-hook.ab >> "$stop_host"
+ABLA_STDLIB="$stop_stdlib" "$compiler" build tests/cases/gc-lazy/stop-pace.ab --stdlib-internals \
+    --fast --no-cache -o "$out/stop-pace" > "$out/stop-pace-build.log" 2>&1 ||
+    { cat "$out/stop-pace-build.log" >&2; fail "stop-pace.ab did not build"; }
+observed=$(env -u ABLA_GC_GROWTH -u ABLA_GC_STRESS tools/run-limited.sh "$out/stop-pace") ||
+    fail "pacing during a stop: $observed"
+[[ $observed == 'lazy sweep stop: threshold 0' ]] || fail "pacing during a stop: $observed"
+
 # The WebAssembly collector's lazy sweep (tests/cases/gc-lazy/wasm.ab): pressure collections that leave their sweep to the safe
 # points, beside an instance that never collects.
 "$compiler" build tests/cases/gc-lazy/build-wasm.ab -o "$out/build-wasm" --no-cache > "$out/build-wasm.log" 2>&1 ||

@@ -1482,7 +1482,7 @@ trusted fun __ablaRuntimeExportInitEnd(): int {
 // reports as R with almost no processor time since the last look has not been scheduled: the wait goes on, up to a second.)
 // The block (static storage): 0 the word  8 the registry's lock  16 its head  24 threads numbered  32 collections
 // that stopped threads  40 stops abandoned  48 the collector's record  56 the threshold before the stop  64 frames
-// of exited threads (the permanent global-roots frames)  72 unused (the clock scratch is thread-local)  96 number scratch (32)
+// of exited threads (the permanent global-roots frames)  72 stop-threshold lock  96 number scratch (32)
 // 128 no stop starts before this time (milliseconds), after one was abandoned  136 the debug hold  144 free records
 // 160 the path of a thread's stat file (48)  208 what was read from it (256)
 private trusted fun __ablaRuntimeHostStwAddress(): int = nativeStaticAllocate(480)
@@ -1786,9 +1786,13 @@ trusted fun __ablaRuntimeHostStwStop(): int {
     }
     token = token + 1
     ablaRuntimeStoreI64(stw + 48, me)
+    // Serialize the saved threshold and the stop signal with lazy sweep pacing.
+    // The lock is released before waiting for a peer or taking the heap lock.
+    __ablaRuntimeFutexLock(stw + 72)
     ablaRuntimeStoreI64(stw + 56, __ablaRuntimeHostCollectionThreshold)
     // Every other thread's next safe point calls the collector.
     __ablaRuntimeHostSetThreshold(0)
+    __ablaRuntimeFutexUnlock(stw + 72)
     // The wait is the collector's own wall time, so on a loaded machine a thread that is not scheduled looks like one that
     // never parks. Each time this thread itself was off the CPU between two polls (a 20 us sleep that took 2 ms or more) the
     // deadline moves by that time, since the thread that has to park was probably off it too; the total is capped at ten
@@ -1965,6 +1969,7 @@ trusted fun __ablaRuntimeHostStwForkReset(): void {
     val stw = __ablaRuntimeHostStwAddress()
     val record = __ablaRuntimeHostStwRecord()
     ablaRuntimeAtomicStoreI64(stw + 8, 0)
+    ablaRuntimeAtomicStoreI64(stw + 72, 0)
     ablaRuntimeStoreI64(stw + 16, 0)
     if (record != 0) {
         ablaRuntimeStoreI64(record, 0)
@@ -6089,7 +6094,12 @@ trusted fun __ablaRuntimeHostLazyPace(extra: int): void {
     val freed = __ablaRuntimeHostLazyFreed + extra
     __ablaRuntimeHostLazyFreed = 0
     if (freed != 0 && !__ablaRuntimeHostForkNoCollect) {
-        __ablaRuntimeHostSetThreshold(__ablaRuntimeHostCollectionThreshold + freed)
+        val gate = __ablaRuntimeHostStwAddress() + 72
+        __ablaRuntimeFutexLock(gate)
+        val threshold = __ablaRuntimeHostCollectionThreshold
+        // Zero forces safe points to enter the collector during a stop or under stress.
+        if (threshold != 0) __ablaRuntimeHostSetThreshold(threshold + freed)
+        __ablaRuntimeFutexUnlock(gate)
     }
 }
 
