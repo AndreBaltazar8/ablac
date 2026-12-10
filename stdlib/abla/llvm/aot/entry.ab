@@ -99,7 +99,6 @@ private trusted fun llvmAotEmitObjectFileConfigured(
     val buffer = nativePointerCell(nullPointer)
     val message = nativePointerCell(nullPointer)
     val module = nativePointerCell(nullPointer)
-    val target = nativePointerCell(nullPointer)
     val context = LLVMContextCreate()
     var status: int = llvmInitializeNativeTarget()
     if (status == 0) status = LLVMCreateMemoryBufferWithContentsOfFile(
@@ -117,16 +116,24 @@ private trusted fun llvmAotEmitObjectFileConfigured(
         )
         if (status != 0) status = 131
     }
-    var triple = nullPointer
-    if (status == 0) {
-        triple = LLVMGetDefaultTargetTriple()
-        status = LLVMGetTargetFromTriple(
-            triple,
-            target.address,
-            message.address
-        )
-        if (status != 0) status = 132
-    }
+    if (!pointerIsNull(message.load())) LLVMDisposeMessage(message.load())
+    if (status == 0) status = llvmAotEmitModuleConfigured(module.load(), objectPath, optimizationLevel, passes)
+    if (!pointerIsNull(module.load())) LLVMDisposeModule(module.load())
+    LLVMContextDispose(context)
+    buffer.close()
+    message.close()
+    module.close()
+    status
+}
+
+private trusted fun llvmAotEmitModuleConfigured(
+    module: i64*, objectPath: string, optimizationLevel: int, passes: string
+): int {
+    val nullPointer = nativeNullPointer()
+    val target = nativePointerCell(nullPointer)
+    val message = nativePointerCell(nullPointer)
+    val triple = LLVMGetDefaultTargetTriple()
+    var status: int = if (LLVMGetTargetFromTriple(triple, target.address, message.address) == 0) 0 else 132
     var machine = nullPointer
     var layout = nullPointer
     var passOptions = nullPointer
@@ -146,14 +153,14 @@ private trusted fun llvmAotEmitObjectFileConfigured(
         else if (optimizationLevel == 0) LLVMSetTargetMachineGlobalISel(machine, 0)
     }
     if (status == 0) {
-        LLVMSetTarget(module.load(), triple)
+        LLVMSetTarget(module, triple)
         layout = LLVMCreateTargetDataLayout(machine)
-        LLVMSetModuleDataLayout(module.load(), layout)
+        LLVMSetModuleDataLayout(module, layout)
         if (passes != "") {
             passOptions = LLVMCreatePassBuilderOptions()
             status = llvmConsumeError(
                 LLVMRunPasses(
-                    module.load(),
+                    module,
                     passes,
                     machine,
                     passOptions
@@ -165,7 +172,7 @@ private trusted fun llvmAotEmitObjectFileConfigured(
     if (status == 0) {
         status = LLVMTargetMachineEmitToFile(
             machine,
-            module.load(),
+            module,
             objectPath,
             1,
             message.address
@@ -177,15 +184,20 @@ private trusted fun llvmAotEmitObjectFileConfigured(
     }
     if (!pointerIsNull(layout)) LLVMDisposeTargetData(layout)
     if (!pointerIsNull(machine)) LLVMDisposeTargetMachine(machine)
-    if (!pointerIsNull(module.load())) LLVMDisposeModule(module.load())
-    LLVMContextDispose(context)
     if (!pointerIsNull(triple)) LLVMDisposeMessage(triple)
     if (!pointerIsNull(message.load())) LLVMDisposeMessage(message.load())
-    buffer.close()
     message.close()
-    module.close()
     target.close()
     status
+}
+
+private val LLVM_AOT_RELEASE_PASSES = "default<O2>,globaldce"
+
+/// Optimizes and emits a caller-owned LLVM module using the native release profile.
+@__abla_trusted_only("error: abla/llvm/aot hands LLVM objects to native code: call it from a trusted fun (decision #192)")
+trusted fun llvmAotEmitLinkedModule(module: i64*, objectPath: string): int {
+    if (llvmInitializeNativeTarget() != 0) return 130
+    llvmAotEmitModuleConfigured(module, objectPath, 2, LLVM_AOT_RELEASE_PASSES)
 }
 
 // Reproducible release profile. The pipeline string and code-generation level
@@ -196,7 +208,7 @@ trusted fun llvmAotEmitObjectFile(irPath: string, objectPath: string): int =
         irPath,
         objectPath,
         2,
-        "default<O2>,globaldce"
+        LLVM_AOT_RELEASE_PASSES
     )
 
 // Middle profile (--o1) for tools that run long enough for code quality to
