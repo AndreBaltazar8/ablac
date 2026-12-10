@@ -49,6 +49,7 @@ async function checkStartupFailure(options) {
                 env: {
                     fixture_page_init() { throw new Error("guest initialized before its children were ready"); },
                     fixture_page_step() { throw new Error("guest started after a bootstrap failure"); },
+                    fixture_child() { throw new Error("child work ran on page"); },
                 },
             },
             childImportsUrl: new URL("./child-imports.mjs?fail=1", import.meta.url),
@@ -84,6 +85,7 @@ async function exercise(options) {
         ...options,
         imports: {
             env: {
+                fixture_child() { throw new Error("child work ran on page"); },
                 fixture_page_init() {
                     initializations++;
                     shim.dataset.initialized = "yes";
