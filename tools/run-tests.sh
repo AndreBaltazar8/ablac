@@ -89,15 +89,14 @@
 # When a command's log or input cannot be set up with errexit on, its process may end there without its record, so the run can
 # wait forever, or it may leave a record that is refused. Which one depends on bash. The runner itself still cannot end with 0.
 # While a command's log is open for it and for the shell of its process, any message that this shell prints on stderr can go to
-# that log: that perl was killed, an error in a fork, or the lines of bash -x, for example. So a line in <n>.log need not be
+# that log: that a shell was killed, an error in a fork, or the lines of bash -x, for example. So a line in <n>.log need not be
 # from the command, and the ends of the failed logs can show such lines. They change no result and no exit status. If
 # BASH_XTRACEFD names a separate trace file, the trace lines can go there, and not to <n>.log or stderr. To set up the log and
 # input, that shell also saves its own files under free numbers. If too few are free, the command is not started, so a run that
 # could work before can end with 2.
-# records_ran shows only that bash set up the two and entered the group that calls perl. If no report says that a command was
-# not started, that does not show even that. Neither shows that perl, or the command, started. A perl that is missing or cannot
-# start, and a command that perl cannot start, can
-# look like a status such as 126 or 127. That is a failure, and never a pass.
+# records_ran shows only that bash set up the two and entered the group that calls the timing shell. If no report says that a
+# command was not started, that does not show even that. Neither shows that the timing shell or the command started.
+# A missing or unstartable shell or command can look like a status such as 126 or 127.
 # Once it goes on to run its selected commands, a run that ends with 2 is INCOMPLETE, and none of its PASS lines is a test
 # result, even those before its first error. If they can be printed, these say INCOMPLETE: the PASS and FAIL result lines after
 # the runner itself counts an error (the process of a command can report one earlier), the line before the failed logs, and
@@ -201,7 +200,7 @@ free_percent() {
     fi
 }
 
-seconds_now() { perl -MTime::HiRes=time -e 'printf "%.1f\n", time'; }
+seconds_now() { node -p '(Date.now() / 1000).toFixed(1)'; }
 
 # The commands, one per line.
 if [[ -n ${RUN_TESTS_COMMANDS:-} ]]; then
@@ -583,16 +582,24 @@ start() { # n
         records_ran=0
         {
             records_ran=1
-            # perl runs the command. If it can, it reports the user and system seconds of the command and of what it ran, as far
-            # as they were waited for (`times` of the waited children).
-            PATH=$guard_path ABLA_NET_GUARD_LOG=$network_log ABLA_TEST_FAST_BUILDS=$fast_builds perl -e '
-            my $status = system("bash", "-c", $ARGV[0]);
-            my @t = times;
-            # The CPU seconds are bookkeeping: a file that cannot be written says why and leaves the command its status.
-            if (open(my $f, ">", $ARGV[1])) { printf $f "%.1f\n", $t[2] + $t[3]; close($f); }
-            else { print STDERR "run-tests: cannot record the CPU seconds in $ARGV[1]: $!\n"; }
-            exit($status == -1 ? 127 : ($status & 127) ? 128 + ($status & 127) : $status >> 8);
-        ' "$command" "$output/$n.cpu"
+            # A fresh shell's second times line counts only the command and its waited descendants.
+            PATH=$guard_path ABLA_NET_GUARD_LOG=$network_log ABLA_TEST_FAST_BUILDS=$fast_builds bash -c '
+                command_status=0
+                bash -c "$1" || command_status=$?
+                if ! { times; } >| "$2" || ! cpu=$(LC_ALL=C awk "$3" "$2") || ! printf "%s\n" "$cpu" >| "$2"; then
+                    printf "run-tests: cannot record the CPU seconds in %s\n" "$2" >&2
+                fi
+                exit "$command_status"
+            ' _ "$command" "$output/$n.cpu" '
+                NR == 2 {
+                    for (i = 1; i <= 2; i++) {
+                        split($i, part, /[ms]/)
+                        sub(/,/, ".", part[2])
+                        seconds += 60 * part[1] + part[2]
+                    }
+                    printf "%.1f\n", seconds
+                }
+            '
             status=$?
         } >"$output/$n.log" 2>&1 </dev/null
         if ((records_ran)); then

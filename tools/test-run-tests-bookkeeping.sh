@@ -158,28 +158,28 @@ echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the l
 # Starting a command, its log and its network log:
 #  C1  /dev/null that cannot be opened. It is part of the same group as the log.
 #  C2  Too few free file numbers for that group [known]. [runner] The command is then not started, and the run can end with 2.
-#  C3  [runner] Messages of the shell around a command can go to its log, such as that perl was killed or a fork error [known].
+#  C3  [runner] The shell around a command can print to its log, for example if the command is killed or fork fails [known].
 #  C4  [runner] Lines of bash -x can go to that log [known].
 #  C5  [runner] With a separate trace file (BASH_XTRACEFD), those lines can go there instead [known].
 #  C6  A log or input that cannot be set up, with errexit. Whether the command's process then leaves a record depends on bash
 #      [known]. [runner] The run can wait forever or the record can be refused, but it cannot end with 0.
 #  C7  A log or input that cannot be set up, in POSIX mode.
 #  C8  A log or input that cannot be set up, with bash -x on.
-#  C9  A perl that is missing. [runner] That can look like a status of the command, such as 127 [known].
-#  C10 A perl that cannot start. [runner] That can look like a status of the command, such as 126 [known].
-#  C11 A -1 from perl's system. [runner] That looks like a status of 127 of the command.
-#  C12 [runner] Going on to start a process does not show that the process, perl or the command started.
+#  C9  A timing shell that is missing. [runner] That can look like a status of the command, such as 127 [known].
+#  C10 A timing shell that cannot start. [runner] That can look like a status of the command, such as 126 [known].
+#  C11 A command that the timing shell cannot start. [runner] This can look like status 127.
+#  C12 [runner] Going on to start a process does not show that the process, timing shell or command started.
 #  C13 The check that the runner went on to start each selected command. A missing result is another check, which has cases.
 #  C14 A second start of a command.
 #  C15 A second result for a command.
 #  C16 A process that cannot start. [runner] A start error that bash does not report is not found [known].
 #  C17 A process that leaves no record. [runner] The run can then wait forever.
-#  C18 That records_ran=1 is the first step of its group. If it came after status=$?, no case would have to fail. Between perl
-#      and status=$?, it would change the saved status [known], and the checks before these cases would fail first.
+#  C18 That records_ran=1 is the first step of its group. If it came after status=$?, no case would have to fail. Between the
+#      timing shell and status=$?, it would change the saved status [known], and the earlier checks would fail first.
 #  C19 The reset of records_ran. Without it, in the case where the log cannot be set up, set -u should end the process, and the
 #      run should reach its time limit [known]. That needs a name that the caller did not export. Its use has a case.
 #  C20 A value of records_ran that a command's process inherits. A new subshell does not show that an old value was cleared.
-#  C21 That perl gets the same files 0, 1 and 2, and that files from the caller, such as make's, are not replaced [known].
+#  C21 That the command gets the same files 0, 1 and 2, and files from the caller, such as make's, are not replaced [known].
 #  C22 That a command that was not started never gets 97. In the code, only the branch for a set records_ran has that status. In
 #      the case where the log cannot be set up, the network log is empty, so the check that it is removed does not show this.
 #  C23 POSIX mode when the network log cannot be made. (With : in place of true, that could end the shell [known].)
@@ -198,8 +198,8 @@ echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the l
 #  R6  A status that bash loses [known]. [runner] A valid run can then fail. A status that bash wrongly gives as 0 is not found.
 #  R7  A process ID that is used again [known]. [runner] wait can give another process's status, which can hide this one's error.
 #  R8  A CPU file that cannot be removed. [runner] That is not checked.
-#  R9  [runner] A valid CPU value that a command writes itself, when perl cannot write its own.
-#  R13 A CPU file that perl can open, but not write or close. [runner] perl does not report that.
+#  R9  [runner] A valid CPU value that a command writes itself, when the timing shell cannot write its own.
+#  R13 A CPU file that the timing shell can open, but not write or close.
 #  R10 [runner] A row of results.tsv or failures.txt whose print failed can be left in part or in full [known].
 #  R11 A record that cannot be written, with no file that mv can move, or one that cannot be moved at all. [runner] The run can
 #      then wait forever.
@@ -255,7 +255,7 @@ echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the l
 #      check its program argument, and never runs that text.
 #  F14 A mark shows only that its call was claimed, not that the call's later work was done.
 #  F15 A call that has looked for "unexpected" can still claim its mark after another call makes that file.
-#  F16 The text of a long awk or perl program that a fake tool never runs.
+#  F16 The text of a long awk or shell program that a fake tool never runs.
 #  F17 "unexpected" is there, but its line cannot be added. The case fails, and a call that then looks cannot claim.
 #  F18 The line is added only in part. The case fails if the file is there.
 #  F19 "unexpected" is a link to a file. The same holds as for F17 [known].
@@ -307,7 +307,7 @@ echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the l
 #      missing one would give 1.0 or -1.0 needs an awk that takes an empty time as 0 [known].
 #  F54 That settings, aliases and functions of this shell do not reach a mark, and that a case's settings do not change one
 #      [known].
-#  F55 That the calls of the fake perl for a time do not overlap. (In the code, the runner waits for each one, or for its process.)
+#  F55 That the fake clock calls do not overlap. (The runner waits for each one, or for its process.)
 # What the checks of these cases do not see. It is [known] that $(...) removes newlines at the end, that [[ ]] ignores its
 # status, that -e, -f, -s, cat and cmp follow links, and that -e, -f and -s are false when nothing is found:
 #  V1  A planned mark that is a link to a regular file.
@@ -407,6 +407,7 @@ printf 'made-up compiler\n' > "$records/tree/build/ablac"
 records_tree=$(cd -- "$records/tree/tools/.." && pwd) || fail "cannot enter $records/tree"   # (as the runner writes it)
 real_mv=$(type -P mv) || fail "mv is not on PATH"
 real_awk=$(type -P awk) || fail "awk is not on PATH"
+real_bash=$(type -P bash) || fail "bash is not on PATH"
 records_count=0 records_starts=0
 
 # records_new <list text, as printf's format>: a new case with that command list, and no fake tool.
@@ -445,14 +446,16 @@ output() {
     exit "$3"
 }'
 records_fake() {
-    local tool=$1 text=$2 call planned=' '
+    local tool=$1 text=$2 call planned=' ' start=$records_fake_start
     shift 2
     (($# > 0)) || set -- call
     for call in "$@"; do
         records_fakes+=("$tool-$call")
         planned+="$call "
     done
-    printf '%s\n' "$records_fake_start" "planned=\"$planned\"" "$text" > "$records_dir/bin/$tool"
+    # The Bash stand-in cannot use itself as the interpreter.
+    if [[ $tool == bash ]]; then start="#!$real_bash"$'\n'${start#*$'\n'}; fi
+    printf '%s\n' "$start" "planned=\"$planned\"" "$text" > "$records_dir/bin/$tool"
     chmod +x "$records_dir/bin/$tool"
 }
 # records_run <name> <status> [VAR=value...]: runs the case, with no other variable from this environment than PATH. Each run has
@@ -467,7 +470,7 @@ records_run() {
     records_stderr=$records_dir/stderr-$records_starts
     run=(env -i PATH="$records_dir/bin:$PATH" HOME="$records/home" TMPDIR="$records/tmp" JOBS=1 RUN_TESTS_MIN_FREE=0
         RUN_TESTS_OUTPUT="$records_dir/out" RUN_TESTS_COMMANDS="$records_dir/commands" RUN_TESTS_HISTORY="$records/none"
-        CASE_DIR="$records_dir" CASE_TREE="$records_tree" CASE_START="$records_starts" REAL_MV="$real_mv" REAL_AWK="$real_awk" "$@"
+        CASE_DIR="$records_dir" CASE_TREE="$records_tree" CASE_START="$records_starts" REAL_MV="$real_mv" REAL_AWK="$real_awk" REAL_BASH="$real_bash" "$@"
         timeout 120 "$records_tree/tools/run-tests.sh" build/ablac)
     : > "$records_stderr"
     if [[ -n $records_unprintable ]]; then
@@ -789,6 +792,9 @@ elif [[ $# == 5 && $1 == -v && $2 =~ ^b=[0-9]+[.][0-9]$ && $3 == -v && $4 =~ ^e=
     $5 == "BEGIN { printf \"%d\", e - b }" ]]; then
     reached elapsed
     printf 1
+elif [[ $# == 2 && $1 == *"NR == 2 {"* && $2 == "$CASE_DIR/out/1.cpu" ]]; then
+    reached cpu
+    exec "$REAL_AWK" "$@"
 else
     unexpected "$@"
 fi' "$@"
@@ -987,7 +993,7 @@ done
 # status of the step.)
 for time in 1: 0: 1:1.0; do
     records_new 'exit 3\n'
-    records_awk order time elapsed
+    records_awk order cpu time elapsed
     records_run "a failing command, and a time step that prints '${time#*:}' and ends with ${time%%:*}" 2 \
         CASE_AWK=time CASE_STATUS="${time%%:*}" CASE_TIME="${time#*:}"
     records_says stderr 'command 1 exited 3; its record is incomplete'
@@ -1098,32 +1104,32 @@ records_says stderr 'command 1: cannot add its refused network calls to its log'
 records_one_error
 records_rows '1:97 '
 
-# records_perl [<mark>...]: a perl that runs neither the real one nor the command, whose status is 3. Call number BAD_TIME for a
-# time prints BAD_TEXT and ends with BAD_STATUS (1: the run's start, 2 and 3: the command's start and end, 4: the run's end). With
-# 0, every time is 1.0. The case's file "cpu", if there is one, has the CPU text. The arguments are more planned marks.
-records_perl() {
-    records_fake perl '
-if [[ $# == 3 && $1 == -MTime::HiRes=time && $2 == -e && $3 == "printf \"%.1f\\n\", time" ]]; then
-    for count in 1 2 3 4; do
-        [[ -e $mark-time-$count || -L $mark-time-$count ]] || break
-    done
-    reached "time-$count"
-    if ((count == BAD_TIME)); then
-        [[ -z $BAD_TEXT ]] || output "$BAD_TEXT" 1.0 "$BAD_STATUS"
-        exit "$BAD_STATUS"
-    fi
-    echo 1.0
-    exit 0
+# records_timing [<mark>...]: a wall clock and a timing shell that reports status 3 without running the recipe.
+# Clock call BAD_TIME emits BAD_TEXT and exits BAD_STATUS (1: run start, 2 and 3: command start and end, 4: run end).
+# Other calls report 1.0. The fixture file "cpu", if present, supplies the command's CPU record.
+records_timing() {
+    records_fake node '
+[[ $# == 2 && $1 == -p && $2 == "(Date.now() / 1000).toFixed(1)" ]] || unexpected "$@"
+for count in 1 2 3 4; do
+    [[ -e $mark-time-$count || -L $mark-time-$count ]] || break
+done
+reached "time-$count"
+if ((count == BAD_TIME)); then
+    [[ -z $BAD_TEXT ]] || output "$BAD_TEXT" 1.0 "$BAD_STATUS"
+    exit "$BAD_STATUS"
 fi
-[[ $# == 4 && $1 == -e && -n $2 && $3 == "exit 3" && $4 == "$CASE_DIR/out/1.cpu" ]] || unexpected "$@"
+echo 1.0' time-1 time-2 time-3 time-4 "$@"
+    records_fake bash '
+if [[ ${1:-} != -c || ${2:-} != *"{ times; }"* ]]; then exec "$REAL_BASH" "$@"; fi
+[[ $# == 6 && $3 == _ && $4 == "exit 3" && $5 == "$CASE_DIR/out/1.cpu" && -n $6 ]] || unexpected "$@"
 reached command
-[[ ! -e $CASE_DIR/cpu ]] || cat "$CASE_DIR/cpu" > "$4"
-exit 3' time-1 time-2 time-3 time-4 command "$@"
+[[ ! -e $CASE_DIR/cpu ]] || cat "$CASE_DIR/cpu" > "$5"
+exit 3' command
 }
 # records_time <call> <status> <text> <error>
 records_time() {
     records_new 'exit 3\n'
-    if [[ -n $3 ]]; then records_perl output; else records_perl; fi
+    if [[ -n $3 ]]; then records_timing output; else records_timing; fi
     records_run "time number $1, with status $2 and the text '$3'" 2 BAD_TIME="$1" BAD_STATUS="$2" BAD_TEXT="$3"
     records_says stderr "$4"
     if [[ $1 == 2 || $1 == 3 ]]; then records_says stderr 'command 1 exited 3; its record is incomplete'; fi
@@ -1142,7 +1148,7 @@ for cpu in ':0' 'x\n:0' '1\n:0' '-1.0\n:0' '1.5\n:1.5' '10,5\n:10,5'; do
     records_new 'exit 3\n'
     # shellcheck disable=SC2059
     [[ $cpu == :* ]] || printf -- "${cpu%:*}" > "$records_dir/cpu"
-    records_perl
+    records_timing
     records_run "CPU seconds of '${cpu%:*}'" 1 BAD_TIME=0
     records_says stdout '0 passed, 1 failed in '
     records_rows "1:${cpu##*:} " 5
