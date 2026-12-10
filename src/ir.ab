@@ -1,5 +1,6 @@
 import "abla/unsafe/memory/raw"
 import "source_rewrite.ab"
+import "test_call_site.ab"
 import "f32_literal.ab"
 import "simd_types.ab"
 import "eval.ab"
@@ -344,6 +345,8 @@ var bootstrapIrSourceIdentity: string = ""
 // The module whose unreachable bodies a pruning lowering still checks ("": none):
 // `--emit-llvm` checks all of the file it is given, not of what that imports.
 var bootstrapLowerEveryBodyOf: string = ""
+// Caller attribution is needed only in a program that links abla/test.
+var bootstrapIrTestCallSites: bool = false
 var bootstrapIrSourceLabel: string = ""
 // The lowered name of the function (or global) whose body is being lowered,
 // and its span: its lambdas are named after it and their span within it, so
@@ -12268,6 +12271,19 @@ fun bootstrapLowerCall(
         .lowerFunctionType(expression.text)
     // A local function value can shadow a constructor of the same name.
     val localCallable = lowerer.callsLocal(expression.text, expression.children.size)
+    if (bootstrapIrTestCallSites && bootstrapIrSourceFile >= 0 && !localCallable &&
+        bootstrapTestCallName(expression.text) && !lowerer.isGlobal(expression.text)) {
+        val index = lowerer.functionDeclarations.find(expression.text)
+        if (index >= 0) {
+            val declaration = lowerer.declarations[index]
+            val located = bootstrapTestCallAt(declaration, expression, bootstrapIrSourceIdentity)
+            if (located != expression) {
+                val entry = lowerer.functionDeclarations.find(located.text)
+                if (entry >= 0 && lowerer.declarations[entry].sourceIdentity == declaration.sourceIdentity)
+                    return bootstrapLowerCall(lowerer, located, initial)
+            }
+        }
+    }
     val classIndex = if (!localCallable && !lowerer.isGlobal(expression.text) &&
         lowerer.isClass(expression.text))
         lowerer.typeDeclarations.find(expression.text) else -1
@@ -14313,6 +14329,9 @@ fun bootstrapLowerParsedCached(
     val parsed = bootstrapAddLazyCaches(bootstrapLowerInterfaceDispatchers(
         bootstrapApplyContextualLiterals(analyzedParse, analyzed.contextualLiterals)
     ))
+    val outerTestCallSites = bootstrapIrTestCallSites
+    bootstrapIrTestCallSites = bootstrapProgramHasTestAssertions(parsed.declarations)
+    defer { bootstrapIrTestCallSites = outerTestCallSites }
     ctNativeSetLoweringGrants(parsed, analyzed.errors)
     val instructions: array<BootstrapInstruction> = []
     val functions: array<BootstrapIrFunction> = []

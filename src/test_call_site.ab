@@ -1,0 +1,67 @@
+import "abla/sys/linux/fs"
+import "module_paths.ab"
+import "parser.ab"
+import "source_rewrite.ab"
+import "generic_types.ab"
+import "abla/text"
+
+private fun bootstrapTestLibraryPath(): string =
+    bootstrapNormalizeModulePath(Path(bootstrapStandardLibraryRoot()).child("abla/test/entry.ab").text)
+
+fun bootstrapProgramHasTestAssertions(declarations: array<BootstrapDeclaration>): bool {
+    for (declaration in declarations) {
+        if (declaration.name.endsWith("__ablaTestExpectAt") &&
+            declaration.sourceIdentity == bootstrapTestLibraryPath()) return true
+    }
+    false
+}
+
+// Only the real library's assertion overloads take this compiler path.
+// Their public function types stay ordinary, including when stored as values.
+@inline fun bootstrapTestCallName(name: string): bool {
+    if (name.size < 6 || (name[0] != 101 && name[0] != 95)) return false
+    val spelling = bootstrapCanonicalDeclarationSourceName(name)
+    spelling == "expect" || spelling == "expectEqual" ||
+        spelling.startsWith("expect__") || spelling.startsWith("expectEqual__")
+}
+
+fun bootstrapTestCallAt(
+    target: BootstrapDeclaration,
+    call: BootstrapExpression,
+    sourceIdentity: string
+): BootstrapExpression {
+    if (sourceIdentity == "" || sourceIdentity.startsWith("<") ||
+        call.begin < 0 || call.end <= call.begin || target.kind != "fun" ||
+        target.extensionOwner != "") return call
+    if (target.sourceIdentity != bootstrapTestLibraryPath()) return call
+    val name = bootstrapCanonicalDeclarationSourceName(target.name)
+    var entry = ""
+    if (target.parameters.size == 2 && (name == "expect" || name.startsWith("expect__"))) {
+        entry = "__ablaTestExpectAt"
+    } else if (target.parameters.size == 3 && (name == "expectEqual" || name.startsWith("expectEqual__"))) {
+        val type = target.parameterTypes[0]
+        if (type == "int" || type == "i64") entry = "__ablaTestExpectIntAt"
+        else if (type == "string") entry = "__ablaTestExpectStringAt"
+        else if (type == "bool") entry = "__ablaTestExpectBoolAt"
+        else if (type == "f64") entry = "__ablaTestExpectFloatAt"
+    }
+    if (entry == "") return call
+
+    val file = bootstrapGenericSourceFile(sourceIdentity)
+    val rewrite = bootstrapSourceRewriteOf(file)
+    val source = if (rewrite.parsedSize >= 0) rewrite.originalSource else Path(file).readText()
+    val begin = rewrite.original(call.begin)
+    if (begin < 0 || begin >= source.size) return call
+    var line = 1
+    for (offset in 0 until begin) if (source[offset] == 10) line += 1
+    val arguments: array<BootstrapExpression> = []
+    for (argument in call.children) arguments.append(argument)
+    val location = BootstrapExpression("string", "$file:$line", call.begin, call.end, [])
+    if (arguments.size < target.parameters.size) {
+        arguments.append(BootstrapExpression("string", "", call.begin, call.end, []))
+    }
+    arguments.append(location)
+    val delimiter = bootstrapCanonicalNameDelimiter(target.name)
+    val prefix = if (delimiter < 0) "" else target.name.slice(0, delimiter + 2)
+    BootstrapExpression("call", "$prefix$entry", call.begin, call.end, arguments)
+}

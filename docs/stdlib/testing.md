@@ -20,12 +20,14 @@ fun main: int {
 
 | Function | Effect |
 |---|---|
-| `expect(condition, label)` | a check that `condition` holds; prints `FAIL <label>` when it doesn't |
-| `expectEqual(actual, expected, label)` | a check that the values are equal, for `int`, `string`, `bool` and `f64`; prints `FAIL <label>: expected <expected>, got <actual>` |
+| `expect(condition, label = "")` | records a Boolean check and can include a label explaining the check |
+| `expectEqual(actual, expected, label = "")` | compares `int`, `string`, `bool` or `f64` values and reports both values on failure |
 | `testsPassed()` | prints `<n> checks, <m> failed` and returns `0` when every check held, else `1` |
 
 Each check returns whether it held, and a failing check doesn't stop the
-program, so one run reports every failure.
+program, so one run reports every failure. A direct call reports its source
+file and one-based line number. A call through a function value still
+records the check and reports its label or values.
 
 Run test programs with `ablac test`:
 
@@ -33,7 +35,7 @@ Run test programs with `ablac test`:
 $ ablac test tests/math.ab tests/text.ab
 3 checks, 0 failed
 PASS tests/math.ab
-FAIL addition: expected 3, got 2
+FAIL tests/text.ab:5: addition: expected 3, got 2
 3 checks, 1 failed
 FAIL tests/text.ab (exit 1)
 1 passed, 1 failed

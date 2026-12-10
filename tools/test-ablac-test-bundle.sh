@@ -168,3 +168,43 @@ for run in first again repair; do
     grep -qx '2 passed, 0 failed' "$work/stable-$run.out" || fail "stable bundle results ($run)"
 done
 echo 'test bundle: unchanged generated input keeps its inode and mtime, changed content is regenerated'
+
+# Two failing assertion programs must report their own call sites in both modes.
+locations=tests/cases/test-assertion-locations
+checks="$work/locations.expected"
+cat > "$checks" <<'LINES'
+first.test.ab:7: assertion failed
+first.test.ab:8: named
+first.test.ab:9: rows: expected 42, got 41
+first.test.ab:10: expected "after", got "before"
+first.test.ab:11: expected false, got true
+first.test.ab:12: float: expected 1, got 0.5
+helpers.ab:5: aliased in helper
+second.test.ab:4: module two
+LINES
+
+for mode in bundled each; do
+    flag=
+    if [[ $mode == each ]]; then flag=--each; fi
+    status=0
+    "$compiler" test "$locations" --no-cache $flag >"$work/locations-$mode.out" 2>&1 || status=$?
+    [[ $status -eq 1 ]] || { cat "$work/locations-$mode.out" >&2; fail "assertion test exited $status"; }
+    while IFS= read -r line; do
+        grep -Fq "$locations/$line" "$work/locations-$mode.out" ||
+            { cat "$work/locations-$mode.out" >&2; fail "missing assertion location $line"; }
+    done < "$checks"
+    grep -qx '8 checks, 7 failed' "$work/locations-$mode.out" || fail "first assertion summary"
+    grep -qx '1 checks, 1 failed' "$work/locations-$mode.out" || fail "second assertion summary"
+    grep -qx '0 passed, 2 failed' "$work/locations-$mode.out" || fail "assertion suite summary"
+done
+echo 'test bundle: assertions identify caller files and lines in bundled and separate builds'
+
+for mode in interp jit auto; do
+    ABLA_COMPILE_EVAL="$mode" "$compiler" build "$locations/staged.ab" --fast --no-cache \
+        -o "$work/staged-$mode" >"$work/staged-$mode.log" 2>&1 ||
+        { cat "$work/staged-$mode.log" >&2; fail "staged assertion failed to build under $mode"; }
+    "$work/staged-$mode" || fail "staged assertion produced a different value under $mode"
+    grep -Fq "$locations/staged.ab:3: staged failure" "$work/staged-$mode.log" ||
+        { cat "$work/staged-$mode.log" >&2; fail "staged assertion did not report its location under $mode"; }
+done
+echo 'test bundle: staged assertions identify their call sites under interp, jit and auto'
