@@ -1,5 +1,6 @@
 import "abla/memory"
 import "abla/process/exit"
+import "abla/process/time"
 import "abla/runtime/platform/wasm/atomic.ab"
 import "abla/runtime/platform/wasm/threads.ab"
 import "abla/runtime/self"
@@ -14,8 +15,7 @@ private trusted fun raceState(): int = nativeStaticAllocate(16)
 private @wasmImport(["abla_host", "gc_monotonic_ns"])
 trusted noescape extern:"c" fun stmMonotonicNs(): i64
 
-// Pure work between the read and write gives the two released workers
-// overlapping transactions. The checksum keeps this work live.
+// The checksum makes the invariant check sensitive to every value read.
 private @noinline fun mix(seed: int): int {
     var value = seed + 1
     for (index in 0 until 8192) {
@@ -32,6 +32,9 @@ private trusted fun race(): int {
     for (index in 0 until 64) {
         checksum += atomic {
             val current = balance
+            // The test worker can rendezvous here, after the read and before
+            // the write. The ordinary worker just reads its clock.
+            if (index == 0) monotonicMilliseconds()
             val result = mix(current)
             balance = current + 1
             result
@@ -66,18 +69,20 @@ trusted fun main: int {
     val secondChecksum = await second
     var sequential = 0
     for (index in 0 until 128) sequential += mix(index)
-    if (atomic { balance } != 128 || firstChecksum + secondChecksum != sequential ||
-        __ablaRuntimeStmAbandoned() == 0) return 2
+    if (atomic { balance } != 128) return 3
+    if (firstChecksum + secondChecksum != sequential) return 4
+    val conflicted = __ablaRuntimeStmAbandoned() != 0
 
     val waiter = thread { waitThenRead() }
     val retryDeadline = int(stmMonotonicNs()) + 3000000000
     while (true) {
         val slot = int(ablaRuntimeAtomicLoadI32(state + 8)) - 1
         if (slot > 0 && __ablaRuntimeWasmThreadRegistryBlocked(slot)) break
-        if (int(stmMonotonicNs()) >= retryDeadline) exit(3)
+        if (int(stmMonotonicNs()) >= retryDeadline) exit(5)
     }
     atomic { ready = 42 }
     val result = await waiter
-    if (atomic { rolledBack } != 0) return 4
-    result
+    if (atomic { rolledBack } != 0) return 6
+    if (result != 42) return 7
+    if (conflicted) 42 else 2
 }
