@@ -1,6 +1,6 @@
 // Parses two sources (the arguments: the original and the one with the editor's fix applied) with the compiler's parser and checks that the
-// syntax trees are the same apart from the chains the fix wrote as a `when`: every difference is an `if` chain of `==` tests of one subject
-// that is a `when` on it, with the same literals and bodies in the same order and the final `else` (a chain without one gets an empty
+// syntax trees are the same apart from the chains the fix wrote as a `when`. Each equality in a rung, including alternatives joined with
+// `||`, has the same subject, literal and body in the new `when`. The final `else` is preserved (a chain without one gets an empty
 // block). Prints "same <chains>" with how many it found, and exits 0; 1 when a difference is anything else.
 import "abla/io"
 import "abla/fs"
@@ -9,19 +9,31 @@ import "../../../src/parser.ab"
 
 var chains = 0
 
+// The parser stores a separate match/body pair for each comma-separated alternative.
+fun sameMatches(test: BootstrapExpression, body: BootstrapExpression, fixed: BootstrapExpression, at: int): int {
+    if (test.kind == "||" && test.children.size == 2) {
+        val afterLeft = sameMatches(test.children[0], body, fixed, at)
+        if (afterLeft < 0) return -1
+        return sameMatches(test.children[1], body, fixed, afterLeft)
+    }
+    if (test.kind != "==" || test.children.size != 2 || at + 1 >= fixed.children.size) return -1
+    if (!sameExpression(test.children[0], fixed.children[0]) || !sameExpression(test.children[1], fixed.children[at]) ||
+        !sameExpression(body, fixed.children[at + 1])) return -1
+    at + 2
+}
+
 fun sameChain(original: BootstrapExpression, fixed: BootstrapExpression): bool {
     var node = original
     var at = 1
+    var rungs = 0
     while (node.kind == "if" && node.children.size == 3 && at + 1 < fixed.children.size &&
         !(fixed.children[at].kind == "missing" && fixed.children[at].text == "else")) {
-        val test = node.children[0]
-        if (test.kind != "==" || test.children.size != 2) return false
-        if (!sameExpression(test.children[0], fixed.children[0]) || !sameExpression(test.children[1], fixed.children[at]) ||
-            !sameExpression(node.children[1], fixed.children[at + 1])) return false
+        at = sameMatches(node.children[0], node.children[1], fixed, at)
+        if (at < 0) return false
         node = node.children[2]
-        at = at + 2
+        rungs = rungs + 1
     }
-    if (at < 7 || at + 2 != fixed.children.size || fixed.children[at].kind != "missing" || fixed.children[at].text != "else") return false
+    if (rungs < 3 || at + 2 != fixed.children.size || fixed.children[at].kind != "missing" || fixed.children[at].text != "else") return false
     chains = chains + 1
     val rest = fixed.children[at + 1]
     if (node.kind == "missing") return rest.kind == "block" && rest.children.size == 0

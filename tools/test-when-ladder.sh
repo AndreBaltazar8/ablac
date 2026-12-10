@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# W_WHEN_LADDER (editor analysis): tests/cases/when-ladder/main.ab has `if (x == literal) ... else if ...` chains of three or more tests of one
-# name or field chain (string, integer and character literals; an expression, a statement with no `else`, an `else` that is another `if`, a chain
-# in a chain) and the chains that must not be hinted (two tests, a name that changes, a literal twice, a call, `||`, the literal on the left, `<`,
-# a comment, a nullable subject). Each hint has one fix of kind "rewrite"; applying the hints, and the one the first round leaves (the chain
-# inside a chain), keeps the program's result (42), clears the hints, and the parser's tree of the fixed source is the original's except that each
-# chain is a `when` with the same subject, literals, bodies and `else` (ast_equal.ab).
+# W_WHEN_LADDER rewrites chains of at least three literal tests of one name or field chain, including disjunctions of distinct literals.
+# Both editor rounds and the CLI must preserve the syntax tree apart from the rewritten chains, and the original and edited programs
+# must print the same total and exit 42. The fixture also covers short and mixed chains, repeated literals, calls, reversed and ordered
+# comparisons, inline comments and nullable subjects.
 set -euo pipefail
 compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -50,7 +48,10 @@ fs.writeFileSync(out, edited);
 ' "$1" "$2" "$3" "${4:-}"
 }
 analyze "$output_directory/work" before
-apply "$output_directory/before.out" 7 "$output_directory/fixed1.ab" "else -> {}" || fail "the editor's when-ladder hints differ"
+apply "$output_directory/before.out" 8 "$output_directory/fixed1.ab" "else -> {}" || fail "the editor's when-ladder hints differ"
+grep -qF '    "a", "b" -> 1' "$output_directory/fixed1.ab" &&
+    grep -qF '    "c", "d" -> 2' "$output_directory/fixed1.ab" ||
+    fail "the disjunctions did not become comma-separated arms" "$output_directory/fixed1.ab"
 # The first round leaves the chain inside the chain.
 mkdir -p "$output_directory/round2"; cp "$output_directory/fixed1.ab" "$output_directory/round2/main.ab"
 analyze "$output_directory/round2" after1
@@ -67,7 +68,14 @@ done
 # The tree of the fixed source is the original's apart from the chains written as a `when`.
 (cd "$project_root/tests/cases/when-ladder" && "$compiler" build ast_equal.ab -o "$output_directory/ast_equal" --no-cache) > "$output_directory/ast.log" 2>&1 || fail "ast_equal did not build" "$output_directory/ast.log"
 result=$("$output_directory/ast_equal" "$output_directory/work/main.ab" "$output_directory/fixed1.ab") || fail "the trees differ: $result"
-[[ $result == "same 7" ]] || fail "expected 7 chains, got: $result"
-result=$("$output_directory/ast_equal" "$output_directory/work/main.ab" "$output_directory/fixed2.ab") || fail "the trees of the second round differ: $result"
 [[ $result == "same 8" ]] || fail "expected 8 chains, got: $result"
-echo "when-ladder: seven chains of three or more literal tests are hinted with a rewrite to a when (the tree is the same but for the chain, the result too, the hint gone after a second round for the chain in a chain); the short, mixed, repeated, call, ||, flipped, ordered, commented and nullable chains are not"
+result=$("$output_directory/ast_equal" "$output_directory/work/main.ab" "$output_directory/fixed2.ab") || fail "the trees of the second round differ: $result"
+[[ $result == "same 9" ]] || fail "expected 9 chains, got: $result"
+mkdir -p "$output_directory/cli"
+cp "$output_directory/work/main.ab" "$output_directory/cli/main.ab"
+"$compiler" fix "$output_directory/cli/main.ab" --only W_WHEN_LADDER --write > "$output_directory/cli.log" 2>&1 ||
+    fail "the CLI when-ladder fix failed" "$output_directory/cli.log"
+grep -qF 'W_WHEN_LADDER 9' "$output_directory/cli.log" &&
+    cmp -s "$output_directory/cli/main.ab" "$output_directory/fixed2.ab" ||
+    fail "the CLI did not rewrite all nine ladders to the editor result" "$output_directory/cli.log"
+echo "when-ladder: eight editor hints, one nested rewrite in the second round, and nine matching CLI rewrites preserve the branches and program result"
