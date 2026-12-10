@@ -190,8 +190,10 @@ allocation pressure. During a collection, workers pause at safepoints or at
 audited blocking waits such as `await`. If a worker cannot pause before the
 deadline, the collector abandons that attempt and `memoryCollect()` returns zero.
 
-Threaded Wasm batches some small array allocations. It reconciles the batches
-before a collection and before reporting `memoryLiveBytes()`. The historical
+Threaded Wasm batches some small array allocations. Busy caches can grow
+their batches while holding at most 64 KiB per worker, including metadata.
+The runtime reconciles the batches before a collection and before reporting
+`memoryLiveBytes()`. The historical
 peak in `memoryHeapStat(6)` can undercount by at most 256 KiB if cached
 allocations are freed between samples. If a heap limit or an exact heap query
 requires reclaiming unused allocation credit and the workers cannot pause

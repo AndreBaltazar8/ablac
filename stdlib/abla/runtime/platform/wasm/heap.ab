@@ -164,33 +164,41 @@ trusted fun __ablaRuntimeWasmHeapReplace_WasmPanicWrite(data: int, length: int):
     __ablaHostWrite(i32(2), i32(__ablaRuntimeStringData("\n")), i32(1))
 }
 
-/// Attempts a credit-only stop, returning zero with no locks held and every lease intact
-/// when quiescence is unavailable. On success, the caller owns the gate and heap lock.
-@runtimeImplementation
-trusted fun __ablaRuntimeWasmHeapTryRecallAndLock(timeoutNs: int): i32 {
+private @runtimeImplementation trusted fun wasmHeapTryCacheSyncAndLock(timeoutNs: int, recall: bool): i32 {
     if (!__ablaRuntimeWasmCollectorCohort) return i32(0)
     val registry = __ablaRuntimeWasmThreadRegistryAddress()
     val owner = __ablaRuntimeWasmThreadRegistryIndex()
     if (registry == 0 || owner < 0) return i32(0)
     val epoch = __ablaRuntimeWasmRegistryTryStop(registry, owner, timeoutNs)
     if (epoch != i32(0)) {
+        val now = if (recall) int(__ablaRuntimeWasmArrayCacheNow()) else 0
         __ablaRuntimeWasmHeapLock()
-        __ablaRuntimeWasmArrayCachePromoteStopped()
+        if (recall) __ablaRuntimeWasmArrayCachePromoteStopped(now)
+        else __ablaRuntimeWasmArrayCachePublishTrafficStopped()
     }
     epoch
 }
 
-private @runtimeImplementation @noinline trusted fun wasmHeapRecallAndLock(): i32 {
+/// Attempts a credit-only stop, returning zero with no locks held and every lease intact
+/// when quiescence is unavailable. On success, the caller owns the gate and heap lock.
+@runtimeImplementation
+trusted fun __ablaRuntimeWasmHeapTryRecallAndLock(timeoutNs: int): i32 =
+    wasmHeapTryCacheSyncAndLock(timeoutNs, true)
+
+private @runtimeImplementation @noinline trusted fun wasmHeapSyncCacheAndLock(recall: bool): i32 {
     if (!__ablaRuntimeWasmCollectorCohort) ablaRuntimeTrap()
     var attempts = 0
     while (attempts < 16) {
-        val epoch = __ablaRuntimeWasmHeapTryRecallAndLock(100000000)
+        val epoch = wasmHeapTryCacheSyncAndLock(100000000, recall)
         if (epoch != i32(0)) return epoch
         attempts = attempts + 1
     }
-    // A failed stop never makes unused credit available to another worker.
-    __ablaRuntimePanic("heap lease recall could not stop the cohort")
+    if (recall) __ablaRuntimePanic("heap lease recall could not stop the cohort")
+    __ablaRuntimePanic("heap allocation statistics could not stop the cohort")
 }
+
+private @runtimeImplementation @inline trusted fun wasmHeapRecallAndLock(): i32 =
+    wasmHeapSyncCacheAndLock(true)
 
 private @runtimeImplementation @inline trusted fun wasmHeapUnlockAfterRecall(epoch: i32): void {
     __ablaRuntimeWasmHeapUnlock()
@@ -291,7 +299,13 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryLiveBytes(): int {
 trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryHeapStat(which: int): int {
     var epoch = i32(0)
     if (which == 4 || which == 6) epoch = wasmHeapLockForLiveStats()
-    else __ablaRuntimeWasmHeapLock()
+    else {
+        __ablaRuntimeWasmHeapLock()
+        if (which == 142 && __ablaRuntimeWasmArrayCacheActive()) {
+            __ablaRuntimeWasmHeapUnlock()
+            epoch = wasmHeapSyncCacheAndLock(false)
+        }
+    }
     val result = __ablaRuntimePlatformMemoryHeapStatWithHeapLockHeld(which)
     wasmHeapUnlockAfterRecall(epoch)
     result
@@ -434,19 +448,21 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformPromoteAllocation(address: int): i
 }
 
 private @runtimeImplementation @noinline trusted fun wasmArrayCacheRefillAndTake(
-    kind: int, size: int, layout: int
+    kind: int, size: int
 ): int {
+    // The small batches preserve locality when there is only one child job.
+    val now = if (__ablaRuntimeWasmThreadLiveJobCount() > 1) int(__ablaRuntimeWasmArrayCacheNow()) else 0
     __ablaRuntimeWasmHeapLock()
     if (!__ablaRuntimeWasmArrayCacheAdmitWorker()) {
         __ablaRuntimeWasmHeapUnlock()
         return 0
     }
     var epoch = i32(0)
-    var refilled = __ablaRuntimeWasmArrayCacheRefill(kind, size, layout)
+    var refilled = __ablaRuntimeWasmArrayCacheRefill(kind, size, now)
     if (!refilled && __ablaRuntimeWasmArrayCacheReserved != 0) {
         __ablaRuntimeWasmHeapUnlock()
         epoch = wasmHeapRecallAndLock()
-        refilled = __ablaRuntimeWasmArrayCacheRefill(kind, size, layout)
+        refilled = __ablaRuntimeWasmArrayCacheRefill(kind, size, now)
     }
     val address = if (refilled) __ablaRuntimeWasmArrayCacheTake(kind, size) else 0
     wasmChargeCollectionPressureWithHeapLockHeld()
@@ -457,12 +473,12 @@ private @runtimeImplementation @noinline trusted fun wasmArrayCacheRefillAndTake
 
 // A live descriptor was installed in a registered execution after the shared
 // latch. The slow path checks this once, and retirement clears its TLS cell.
-private @runtimeImplementation @inline trusted fun wasmArrayCacheTryAllocate(kind: int, size: int, layout: int): int {
+private @runtimeImplementation @inline trusted fun wasmArrayCacheTryAllocate(kind: int, size: int): int {
     val address = __ablaRuntimeWasmArrayCacheTake(kind, size)
     if (address != 0) return address
     if (__ablaRuntimeWasmThreadRegistryAddress() == 0 || !__ablaRuntimeWasmHeapShared() ||
         __ablaRuntimeWasmThreadRegistryIndex() < 0 || __ablaRuntimeWasmMarkerCount != 0) return 0
-    wasmArrayCacheRefillAndTake(kind, size, layout)
+    wasmArrayCacheRefillAndTake(kind, size)
 }
 
 /// Allocates tracked memory with a layout and owner under the heap mutex.
@@ -471,7 +487,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateOwned(requested: int, layo
     if (__ablaRuntimeWasmCollectorCohort && layout == 1) {
         val kind = __ablaRuntimeWasmArrayCacheClass(requested, layout)
         if (kind >= 0) {
-            val address = wasmArrayCacheTryAllocate(kind, requested, layout)
+            val address = wasmArrayCacheTryAllocate(kind, requested)
             if (address != 0) return address
         }
     }
@@ -487,7 +503,7 @@ trusted fun __ablaRuntimeWasmHeapWrap_PlatformAllocateLayout(requested: int, lay
     if (__ablaRuntimeWasmCollectorCohort && layout == 4) {
         val kind = __ablaRuntimeWasmArrayCacheClass(requested, layout)
         if (kind >= 0) {
-            val address = wasmArrayCacheTryAllocate(kind, requested, layout)
+            val address = wasmArrayCacheTryAllocate(kind, requested)
             if (address != 0) return address
         }
     }
@@ -537,9 +553,9 @@ trusted fun __ablaRuntimeWasmHeapReplace_WasmMarkRootValues(): void {
 }
 
 private trusted fun wasmCollectStopped(registry: int, globalRoots: int, jobRoots: int, mode: int): int {
+    val now = if (__ablaRuntimeWasmCollectorCohort) int(__ablaRuntimeWasmArrayCacheNow()) else 0
     __ablaRuntimeWasmHeapLock()
-    val shared = __ablaRuntimeWasmHeapShared()
-    if (shared) __ablaRuntimeWasmArrayCachePromoteStopped()
+    if (__ablaRuntimeWasmHeapShared()) __ablaRuntimeWasmArrayCachePromoteStopped(now)
     __ablaRuntimeWasmCollectRegistry = registry
     __ablaRuntimeWasmCollectGlobalRoots = globalRoots
     __ablaRuntimeWasmCollectJobRoots = jobRoots

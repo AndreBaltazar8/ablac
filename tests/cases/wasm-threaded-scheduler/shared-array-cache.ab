@@ -151,8 +151,9 @@ private trusted fun checkRemoteFree(mode: int): bool {
     var queued = false
     if (ablaRuntimeAtomicLoadI32(state + 8) == i32(1)) {
         val remote = ablaRuntimeLoadI64(state)
+        val reserved = __ablaRuntimeWasmArrayCacheReserved
         __ablaRuntimePlatformFree(remote)
-        queued = cachedArray(remote) && ablaRuntimeLoadI64(remote - 16) == 32
+        queued = cachedArray(remote) && __ablaRuntimeWasmArrayCacheReserved == reserved - 32
         if (mode == 1) {
             memoryLiveBytes()
             queued = queued && __ablaRuntimeWasmArrayCacheReserved == 0
@@ -177,6 +178,79 @@ private trusted fun checkOwnerFree(): bool {
     true
 }
 
+private trusted fun refillAt(kind: int, size: int, now: int): bool {
+    __ablaRuntimeWasmHeapLock()
+    val result = __ablaRuntimeWasmArrayCacheAdmitWorker() &&
+        __ablaRuntimeWasmArrayCacheRefill(kind, size, now)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+private trusted fun takeBatch(kind: int, size: int, count: int): bool {
+    for (index in 0 until count) {
+        if (__ablaRuntimeWasmArrayCacheTake(kind, size) == 0) return false
+    }
+    __ablaRuntimeWasmArrayCacheTake(kind, size) == 0
+}
+
+private trusted fun checkAdaptiveBatches(): bool {
+    // Drive the refill policy with a fixed clock to avoid timing races.
+    val start = 1000000000
+    if (!refillAt(0, 24, start) || !refillAt(2, 64, start + 10)) return false
+    if (!takeBatch(0, 24, 16) || !takeBatch(2, 64, 16)) return false
+    if (!refillAt(0, 24, start + 20) || !takeBatch(0, 24, 32) || !takeBatch(2, 64, 32)) return false
+
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    val owner = __ablaRuntimeWasmThreadRegistryIndex()
+    val epoch = __ablaRuntimeWasmRegistryTryStop(registry, owner, 100000000)
+    if (epoch == i32(0)) return false
+    val idle = start + 20000000
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimeWasmArrayCachePromoteStopped(idle)
+    __ablaRuntimeWasmHeapUnlock()
+    __ablaRuntimeWasmRegistryResume(registry, epoch)
+
+    refillAt(0, 24, idle + 10) && takeBatch(0, 24, 16) &&
+        refillAt(2, 64, idle + 20) && takeBatch(2, 64, 16)
+}
+
+private trusted fun growFullClass(kind: int, size: int, start: int): bool {
+    var count = 16
+    while (count <= 256) {
+        if (!refillAt(kind, size, start + count) || !takeBatch(kind, size, count)) return false
+        count = count * 2
+    }
+    true
+}
+
+private trusted fun checkAdaptiveCap(): bool {
+    val start = 1000000000
+    // Separate the synthetic bursts so other classes stay full and quiet.
+    if (!growFullClass(0, 24, start) || !growFullClass(2, 64, start + 2000000)) return false
+    val backing = start + 4000000
+    if (!refillAt(1, 32, backing) || !takeBatch(1, 32, 16)) return false
+    if (!refillAt(1, 32, backing + 10) || !takeBatch(1, 32, 32)) return false
+    if (!refillAt(1, 32, backing + 20)) return false
+    var clipped = 0
+    while (__ablaRuntimeWasmArrayCacheTake(1, 32) != 0) clipped = clipped + 1
+    clipped > 32 && clipped < 64
+}
+
+private trusted fun checkAllocationTraffic(): bool {
+    val before = memoryHeapStat(142)
+    val first = newArray()
+    __ablaRuntimePlatformFree(first)
+    val second = newArray()
+    val reused = second == first && cachedArray(second)
+    val gross = memoryHeapStat(142)
+    val stayedCached = cachedArray(second)
+    __ablaRuntimePlatformFree(second)
+    // Reading the live bytes settles leases and must not charge promotion again.
+    memoryLiveBytes()
+    reused && stayedCached && gross == before + 48 && memoryHeapStat(142) == gross &&
+        memoryHeapStat(140) == 0 && memoryHeapStat(13) == 0
+}
+
 trusted fun main(): int {
     memorySetManualCollection()
     val state = arrayCacheState()
@@ -197,5 +271,11 @@ trusted fun main(): int {
     if (!checkCachedPeak()) return 7
     if (!checkOwnerFree() || !checkRemoteFree(0)) return 8
     if (!checkRemoteFree(1)) return 9
+    val adaptive = thread { checkAdaptiveBatches() }
+    if (!(await adaptive)) return 10
+    val capped = thread { checkAdaptiveCap() }
+    if (!(await capped)) return 11
+    val traffic = thread { checkAllocationTraffic() }
+    if (!(await traffic)) return 12
     42
 }

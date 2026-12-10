@@ -14,6 +14,12 @@ ROOTS = {
         "__ablaRuntimeHostHeapFreeLocked",
         "__ablaRuntimeHostLazyStep",
     ),
+    "array-cache": (
+        "__ablaRuntimeWasmArrayCacheRefill",
+        "__ablaRuntimeWasmArrayCachePromoteStopped",
+        "__ablaRuntimeWasmArrayCacheRetire",
+        "__ablaRuntimeWasmArrayCachePublishTrafficStopped",
+    ),
     "wasm": (
         "__ablaRuntimePlatformAllocateLayoutWithHeapLockHeld",
         "__ablaRuntimePlatformFreeWithHeapLockHeld",

@@ -221,8 +221,11 @@ for profile in fast release; do
         --no-debug "${flags[@]}" -o "$scheduler_output/rendezvous-$profile.wasm"
     "$compiler" build "$cases/shared-gc.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$scheduler_output/shared-gc-$profile.wasm"
-    "$compiler" build "$cases/shared-array-cache.ab" --target wasm32-wasi-threads --stdlib-internals \
+    ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$cases/shared-array-cache.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$scheduler_output/shared-array-cache-$profile.wasm"
+    if [[ $profile == fast ]]; then
+        python3 tools/check-heap-lock-polls.py "$scheduler_output/shared-array-cache-fast.wasm.ll" array-cache
+    fi
     "$compiler" build "$cases/stm-retry-parking.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$scheduler_output/stm-retry-parking-$profile.wasm"
     for fixture in stm-threaded stm-lone-retry; do
