@@ -83,6 +83,11 @@ its argument in `this` is a retaining call like a method. The check is conservat
 and so is any `ByteBuffer` append on an outer buffer. Build the value outside the region, or keep the container inside it.
 `tools/test-region-stores.sh` lists one program per kind of store.
 
+A helper called from a region can write a scalar literal or a value from a
+known module place into module storage. This check covers direct field writes,
+built-in index stores, array `append` and map `set`. For a map, both the key
+and value must qualify.
+
 **Trust rule for the standard library.** The extension check is not applied to calls made from the standard library's own
 modules. `abla/http/event` keeps connection state in the server object from inside a `region`, and that is safe only
 because it promotes what it stores (`memoryPromoteString`) before the store; the compiler does not

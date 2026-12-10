@@ -10244,6 +10244,29 @@ fun bootstrapRegionNoteOuterStore(root: string, values: Map<string, string>, sha
     return
 }
 
+// Locals that may alias module storage are tracked for finding retaining
+// receivers. Only a place rooted at actual module storage proves a stored
+// value was already outside the region.
+private fun bootstrapRegionStoredValuesAreOuter(
+    expression: BootstrapExpression, first: int,
+    values: Map<string, string>, shadowed: array<string>, summary: BootstrapRegionCallSummary
+): bool {
+    if (bootstrapRegionBodyIsLibrary || first < 1 || first >= expression.children.size) return false
+    for (index in first until expression.children.size) {
+        val source = bootstrapRegionArgumentValue(expression.children[index])
+        if (bootstrapRegionIsScalarLiteral(source)) continue
+        if (!bootstrapRegionIsNamedPlace(source)) return false
+        val root = bootstrapPlaceRootName(source)
+        val moduleType = values.get(root) ?? ""
+        if (moduleType == "" || moduleType.startsWith("delegate:") ||
+            bootstrapAffineNamesContain(shadowed, root) ||
+            bootstrapAffineNamesContain(bootstrapRegionModuleAliasNames, root)) return false
+        val type = bootstrapRegionModulePlaceType(source, values, shadowed, summary)
+        if (type == "" || type == "unknown") return false
+    }
+    return true
+}
+
 fun bootstrapRegionExpressionStoresModuleValue(
     expression: BootstrapExpression,
     values: Map<string, string>,
@@ -10347,16 +10370,25 @@ fun bootstrapRegionExpressionStoresModuleValue(
         if (type != "") {
             if (expression.kind == "member.assign" &&
                 (type == "unknown" ||
-                 bootstrapRegionFieldIsHeap(summary, type, expression.text))) {
+                 (bootstrapRegionFieldIsHeap(summary, type, expression.text) &&
+                  !bootstrapRegionStoredValuesAreOuter(expression, expression.children.size - 1, values, shadowed, summary)))) {
                 stores = true
             }
             if (expression.kind == "index.assign" &&
                 bootstrapRegionModuleValueKeepsElements(type)) {
-                stores = true
+                // Array indices are not stored. A map also keeps its key.
+                val array = bootstrapIsArrayType(type)
+                if (!(array || bootstrapIsMapType(type)) ||
+                    !bootstrapRegionStoredValuesAreOuter(expression, if (array) expression.children.size - 1 else 1,
+                        values, shadowed, summary)) stores = true
             }
             if (expression.kind == "member.call") {
                 if ((expression.text == "append" || expression.text == "set") &&
-                    bootstrapRegionModuleValueKeepsElements(type)) stores = true
+                    bootstrapRegionModuleValueKeepsElements(type)) {
+                    val builtin = (expression.text == "append" && bootstrapIsArrayType(type)) ||
+                        (expression.text == "set" && bootstrapIsMapType(type))
+                    if (!builtin || !bootstrapRegionStoredValuesAreOuter(expression, 1, values, shadowed, summary)) stores = true
+                }
                 methodCalls[0] = methodCalls[0] + 1
                 // A function a field of the place holds may be any function.
                 if (!bootstrapRegionBodyIsLibrary &&
