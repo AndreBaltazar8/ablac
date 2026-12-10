@@ -2236,6 +2236,23 @@ var __ablaRuntimeHostRegistrySlots: int = 0
 var __ablaRuntimeHostRegistryCapacity: int = 0
 /// Counts live tracked payload bytes.
 var __ablaRuntimeHostLiveBytes: int = 0
+/// Payload bytes that survive sweep without a mark because of their layout.
+var __ablaRuntimeHostPinnedBytes: int = 0
+/// Registry slots that survive sweep without a mark because of their layout.
+var __ablaRuntimeHostPinnedCount: int = 0
+/// Payload bytes owned by regions, including suspended regions.
+var __ablaRuntimeHostRegionLiveBytes: int = 0
+
+private @inline fun hostLayoutPinned(layout: int): bool = layout == 10 || layout == 12
+
+private @inline trusted fun hostAccountPinned(bytes: int, slots: int): void {
+    __ablaRuntimeHostPinnedBytes = __ablaRuntimeHostPinnedBytes + bytes
+    __ablaRuntimeHostPinnedCount = __ablaRuntimeHostPinnedCount + slots
+}
+
+private @inline trusted fun hostKeptBytes(): int =
+    __ablaRuntimeHostMarkedBytes + __ablaRuntimeHostPinnedBytes + __ablaRuntimeHostRegionLiveBytes +
+        ablaRuntimeLoadI64(__ablaRuntimeHostFrozenState() + 16)
 /// Holds the configured tracked-memory limit in bytes.
 var __ablaRuntimeHostLimit: int = 4611686018427387903
 /// Holds the free list of cached region descriptors.
@@ -3069,6 +3086,7 @@ trusted fun __ablaRuntimeHostTrackedAllocate(size: int, layout: int): int {
     val payload = __ablaRuntimeHostBlockAllocate(size, width) + width
     __ablaRuntimeHostCountAllocated(size)
     __ablaRuntimeHostRegister(payload, size, layout, width)
+    if (hostLayoutPinned(layout)) hostAccountPinned(size, 1)
     if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindAllocated(payload, size)
     __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
     payload
@@ -3097,6 +3115,7 @@ trusted fun __ablaRuntimeHostAllocateBody(
     val result = if (__ablaRuntimeHostRegionLoad() != 0) {
         val result: int = __ablaRuntimeHostRegionAllocate(size)
         __ablaRuntimeHostCountAllocated(size)
+        __ablaRuntimeHostRegionLiveBytes = __ablaRuntimeHostRegionLiveBytes + size
         __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
         result
     } else __ablaRuntimeHostTrackedAllocate(size, layout)
@@ -3165,6 +3184,7 @@ trusted fun __ablaRuntimeHostFreeUnlocked(address: int): void {
             val packed = ablaRuntimeLoadI64(address - 8)
             val state = packed & 63
             if (state == 63) {
+                __ablaRuntimeHostRegionLiveBytes = __ablaRuntimeHostRegionLiveBytes - size
                 val owner = ablaRuntimeLoadI64(address - 24)
                 ablaRuntimeStoreI64(owner + 16, ablaRuntimeLoadI64(owner + 16) - size)
                 ablaRuntimeStoreI64(address - 16, 0)
@@ -3180,6 +3200,7 @@ trusted fun __ablaRuntimeHostFreeUnlocked(address: int): void {
                     ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostNativePressure(), size)
                     __ablaRuntimeHostPollChangeEnd()
                 }
+                if (hostLayoutPinned(state)) hostAccountPinned(-size, -1)
                 if (state == 12) __ablaRuntimeHostMarkerRemove(address)
                 val entry = __ablaRuntimeHostUnregister(slot)
                 val width = __ablaRuntimeHostEntryWidth(entry)
@@ -3335,9 +3356,13 @@ trusted fun __ablaRuntimeHostResetPoisonConfigured(): bool {
 trusted fun __ablaRuntimeHostQuarantine(address: int): void {
     val mutex = __ablaRuntimeHostHeapLock()
     val size = ablaRuntimeLoadI64(address - 16)
-    val slot = ablaRuntimeLoadI64(address - 8) >>> 6
+    val packed = ablaRuntimeLoadI64(address - 8)
+    val slot = packed >>> 6
     if (slot >= __ablaRuntimeHostRegistrySlots ||
         (ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8) & -16) != address) ablaRuntimeTrap()
+    val state = packed & 63
+    if (hostLayoutPinned(state)) hostAccountPinned(-size, -1)
+    if (state == 12) __ablaRuntimeHostMarkerRemove(address)
     __ablaRuntimeHostUnregister(slot)
     __ablaRuntimeHostHeapPoison(address, size)
     __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes - size
@@ -3554,8 +3579,8 @@ trusted fun __ablaRuntimeHostGcPhasesRecord(setup: int, index: int, roots: int, 
     __ablaRuntimeHostGcPhaseTotal = total
     __ablaRuntimeHostGcPhaseObjects = objects
     __ablaRuntimeHostGcPhaseFreed = freed
-    // Kept: what the mark reached when the sweep is left to the safe points (the live bytes still count its garbage).
-    __ablaRuntimeHostGcPhaseKept = if (__ablaRuntimeHostLazyEnd != 0) __ablaRuntimeHostMarkedBytes else __ablaRuntimeHostLiveBytes
+    // The pending sweep still counts its garbage in the tracked live bytes.
+    __ablaRuntimeHostGcPhaseKept = if (__ablaRuntimeHostLazyEnd != 0) hostKeptBytes() else __ablaRuntimeHostLiveBytes
     if (total > __ablaRuntimeHostGcPhaseLongest) __ablaRuntimeHostGcPhaseLongest = total
 }
 
@@ -3574,10 +3599,25 @@ trusted fun __ablaRuntimePlatformMemorySetLayout(
     layout: int
 ): void {
     if (address == 0 || layout < 0 || layout >= 16) ablaRuntimeTrap()
+    val mutex = __ablaRuntimeHostHeapLock()
     val packed = ablaRuntimeLoadI64(address - 8)
-    if ((packed & 63) < 48) {
+    val state = packed & 63
+    if (state < 48) {
+        val pinned = hostLayoutPinned(state)
+        val nowPinned = hostLayoutPinned(layout)
+        if (pinned != nowPinned) {
+            val size = ablaRuntimeLoadI64(address - 16)
+            if (nowPinned) hostAccountPinned(size, 1) else hostAccountPinned(-size, -1)
+            val slot = packed >>> 6
+            // Adoption of a pinned buffer after the mark must survive that sweep.
+            if (pinned && slot >= __ablaRuntimeHostLazyCursor && slot < __ablaRuntimeHostLazyEnd) {
+                val word = __ablaRuntimeHostLazyBits + (slot >>> 6) * 8
+                ablaRuntimeStoreI64(word, ablaRuntimeLoadI64(word) | (1 << (slot & 63)))
+            }
+        }
         ablaRuntimeStoreI64(address - 8, (packed & -64) | layout)
     }
+    __ablaRuntimeHostHeapUnlock(mutex)
 }
 
 // The slot of `page` in a page table (where it is, or the empty slot it would take).
@@ -4152,6 +4192,7 @@ trusted fun __ablaRuntimeHostMarkNonZero(candidate: int): void {
 /// collection's root scan, the queued bit in its slot/state word.
 @inline
 trusted fun __ablaRuntimeHostClaimSerial(payload: int, packed: int): void {
+    if (hostLayoutPinned(packed & 63)) return
     val bits = __ablaRuntimeHostMarkBits
     if (bits != 0) {
         val slot = packed >>> 6
@@ -4466,7 +4507,8 @@ private trusted fun __ablaRuntimeHostMarkPointerParallel(context: int, candidate
     val payload = __ablaRuntimeHostMarkLocate(ablaRuntimeLoadI64(context + 16), candidate)
     if (payload == 0) return
     val packed = ablaRuntimeAtomicLoadI64(payload - 8)
-    if ((packed & 63) >= 16) return
+    val layout = packed & 63
+    if (layout >= 16 || hostLayoutPinned(layout)) return
     val bits = __ablaRuntimeHostMarkBits
     if (bits != 0) {
         if (!__ablaRuntimeHostMarkBitClaim(bits, packed >>> 6)) return
@@ -4857,7 +4899,7 @@ trusted fun __ablaRuntimeHostCollectionSweep(): void {
         if (entry != 0) {
             val payload = entry & -16
             val state = ablaRuntimeLoadI64(payload - 8) & 63
-            if (state < 16 && state != 10 && state != 12 && !__ablaRuntimeHostSweepMarked(bits, slot, state)) {
+            if (state < 16 && !hostLayoutPinned(state) && !__ablaRuntimeHostSweepMarked(bits, slot, state)) {
                 val width = __ablaRuntimeHostEntryWidth(entry)
                 val header = payload - width
                 val size = ablaRuntimeLoadI64(payload - 16)
@@ -5225,9 +5267,10 @@ trusted fun __ablaRuntimePlatformMemoryCollectMode(mode: int): int {
         if (__ablaRuntimeHostCollectionGrowth == 0) {
             __ablaRuntimeHostTrimAfterAdaptiveGc(__ablaRuntimeHostFinishAdaptiveGc(stopped))
         }
+        __ablaRuntimeHostGcPhaseKept = before
         __ablaRuntimeHostHeapUnlock(mutex)
         __ablaRuntimeHostStwDone(stopped)
-        return 0
+        return if (mode == 2) before else 0
     }
     __ablaRuntimeHostCollectionWorklist = ablaRuntimePointerAddress(
         __ablaRuntimeHostMalloc(allocationCount * 8)
@@ -5323,7 +5366,7 @@ trusted fun __ablaRuntimePlatformMemoryCollectMode(mode: int): int {
         __ablaRuntimeHostStwTrace("", 0, __ablaRuntimeHostHeapMapped, " parked ", 8)
         __ablaRuntimeHostStwTrace("", 0, __ablaRuntimeHostHeapParked, "\n", 1)
     }
-    val result = if (mode == 2) __ablaRuntimeHostMarkedBytes else freed
+    val result = if (mode == 2) __ablaRuntimeHostGcPhaseKept else freed
     __ablaRuntimeHostHeapUnlock(mutex)
     __ablaRuntimeHostStwDone(stopped)
     result
@@ -5407,9 +5450,10 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollectMode(mode: int): int {
         if (__ablaRuntimeHostCollectionGrowth == 0) {
             __ablaRuntimeHostTrimAfterAdaptiveGc(__ablaRuntimeHostFinishAdaptiveGc(stopped))
         }
+        __ablaRuntimeHostGcPhaseKept = before
         __ablaRuntimeHostHeapUnlock(mutex)
         __ablaRuntimeHostStwDone(stopped)
-        return 0
+        return if (mode == 2) before else 0
     }
     __ablaRuntimeHostCollectionWorklist = ablaRuntimePointerAddress(
         __ablaRuntimeHostMalloc(allocationCount * 8)
@@ -5528,7 +5572,7 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollectMode(mode: int): int {
         __ablaRuntimeHostStwTrace("", 0, __ablaRuntimeHostHeapMapped, " parked ", 8)
         __ablaRuntimeHostStwTrace("", 0, __ablaRuntimeHostHeapParked, "\n", 1)
     }
-    val result = if (mode == 2) __ablaRuntimeHostMarkedBytes else freed
+    val result = if (mode == 2) __ablaRuntimeHostGcPhaseKept else freed
     __ablaRuntimeHostHeapUnlock(mutex)
     __ablaRuntimeHostStwDone(stopped)
     result
@@ -5580,7 +5624,7 @@ private trusted fun __ablaRuntimeHostSweepPassA(context: int): void {
         if (entry != 0) {
             val payload = entry & -16
             val state = ablaRuntimeLoadI64(payload - 8) & 63
-            if (state < 16 && state != 10 && state != 12 && !__ablaRuntimeHostSweepMarked(bits, slot, state)) {
+            if (state < 16 && !hostLayoutPinned(state) && !__ablaRuntimeHostSweepMarked(bits, slot, state)) {
                 val width = __ablaRuntimeHostEntryWidth(entry)
                 val header = payload - width
                 val size = ablaRuntimeLoadI64(payload - 16)
@@ -5968,7 +6012,7 @@ trusted fun __ablaRuntimeHostBackgroundSweep(): void {
         if (entry != 0) {
             val payload = entry & -16
             val state = ablaRuntimeLoadI64(payload - 8) & 63
-            if (state < 16 && state != 10 && state != 12 && !__ablaRuntimeHostSweepMarked(bits, slot, state)) {
+            if (state < 16 && !hostLayoutPinned(state) && !__ablaRuntimeHostSweepMarked(bits, slot, state)) {
                 val width = __ablaRuntimeHostEntryWidth(entry)
                 val header = payload - width
                 val size = ablaRuntimeLoadI64(payload - 16)
@@ -6101,7 +6145,7 @@ trusted fun __ablaRuntimeHostLazyStep(count: int): void {
             if (entry != 0) {
                 val payload = entry & -16
                 val state = ablaRuntimeLoadI64(payload - 8) & 63
-                if (state < 16 && state != 10 && state != 12 && !__ablaRuntimeHostSweepMarked(bits, slot, state)) {
+                if (state < 16 && !hostLayoutPinned(state) && !__ablaRuntimeHostSweepMarked(bits, slot, state)) {
                     val width = __ablaRuntimeHostEntryWidth(entry)
                     val size = ablaRuntimeLoadI64(payload - 16)
                     freed = freed + size
@@ -6178,7 +6222,8 @@ trusted fun __ablaRuntimeHostLazyComplete(): void {
 
 /// Returns the footprint still to be removed by a pending sweep.
 trusted fun __ablaRuntimeHostLazyFootprint(): int {
-    val unreached = __ablaRuntimeHostTrackedPressure() - __ablaRuntimeHostMarkedBytes - __ablaRuntimeHostMarkedCount * 48
+    val keptSlots = __ablaRuntimeHostMarkedCount + __ablaRuntimeHostPinnedCount
+    val unreached = __ablaRuntimeHostTrackedPressure() - hostKeptBytes() - keptSlots * 48
     if (unreached > 0) unreached else 0
 }
 
@@ -6450,6 +6495,7 @@ trusted fun __ablaRuntimePlatformRegionEnd(regionAddress: int): void {
     val live = ablaRuntimeLoadI64(regionAddress + 16)
     if (live < 0 || live > __ablaRuntimeHostLiveBytes) ablaRuntimeTrap()
     __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes - live
+    __ablaRuntimeHostRegionLiveBytes = __ablaRuntimeHostRegionLiveBytes - live
     __ablaRuntimeHostRegionPagesRelease(pages)
     __ablaRuntimeHostRegionStore(parent)
     if (__ablaRuntimeHostRegionCacheCount <
