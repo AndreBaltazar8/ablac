@@ -30,7 +30,7 @@ ledger=tools/build-cache-inputs.tsv
     sed -n '/^fun bootstrapLinkReadsEnvironment(/,/^$/p' src/toolchain.ab |
         rg -o '"[A-Z_]+=?"' | tr -d '"=' | sed 's/^/linker-env\t/'
     sed -n 's/^private val \(WASM_SHARED_MEMORY_MAX_KEY\|WASM_THREAD_STACK_\(BYTES\|SLOTS\)_KEY\) = "\([^"]*\)"/manifest\t\3/p' src/manifest_grammar.ab
-    sed -n 's/^    val wasmThreads = target.name == "\([^"]*\)"/target\t\1/p' src/toolchain.ab
+    sed -nE 's/^    val (wasmThreads|pageMainTarget) = target\.name == "([^"]+)".*/target\t\2/p' src/toolchain.ab
 } | sort -u > "$out/discovered"
 awk -F '\t' '!/^#/ && NF {print $1 "\t" $2}' "$ledger" | sort -u > "$out/classified"
 diff -u "$out/classified" "$out/discovered"
