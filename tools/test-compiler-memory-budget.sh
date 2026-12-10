@@ -10,10 +10,23 @@ compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output_directory="$project_root/build/compiler-memory-budget"
 mkdir -p "$output_directory"
+# Run with the caller's memory limits and retain SIGALRM's exit status on timeouts.
+with_alarm() (
+    local child timer status=0
+    "$@" <&0 &
+    child=$!
+    set -m
+    (sleep 60 && kill -ALRM "$child" 2>/dev/null) &
+    timer=$!
+    set +m
+    wait "$child" || status=$?
+    kill -TERM -- "-$timer" 2>/dev/null || true
+    wait "$timer" 2>/dev/null || true
+    exit "$status"
+)
 for megabytes in 4 16 64; do
     set +e
-    # (perl's alarm: a wall bound on macOS and Linux alike.)
-    ABLA_MAX_MEMORY_MB=$megabytes perl -e 'alarm 60; exec @ARGV' \
+    ABLA_MAX_MEMORY_MB=$megabytes with_alarm \
         "$compiler" build "$project_root/src/orc_main.ab" \
         -o "$output_directory/compiler" --fast \
         > "$output_directory/build.out" 2> "$output_directory/build.err"
@@ -27,7 +40,7 @@ for megabytes in 4 16 64; do
 done
 # Below the budget, the address space running out first, as under the launcher's own limit: a message, not Illegal instruction.
 set +e
-(ulimit -v 400000; ABLA_MAX_MEMORY_MB=4096 perl -e 'alarm 60; exec @ARGV' \
+(ulimit -v 400000; ABLA_MAX_MEMORY_MB=4096 with_alarm \
     "$compiler" build "$project_root/src/orc_main.ab" -o "$output_directory/compiler" --fast) \
     > "$output_directory/build.out" 2> "$output_directory/build.err"
 status=$?
