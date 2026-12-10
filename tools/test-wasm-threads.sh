@@ -106,9 +106,13 @@ for invalid in 'wasmThreadStackSlots = 0' 'wasmThreadStackBytes = 65537' 'wasmTh
 done
 
 # The fixture carves its worker stacks from this linker reservation.
-ABLA_WASM_STACK_BYTES=4194304 \
+ABLA_KEEP_LLVM_TEXT=1 ABLA_WASM_STACK_BYTES=4194304 \
     "$compiler" build "$cases/heap.ab" --target wasm32-wasi-threads --stdlib-internals \
-    --fast --no-debug -o "$output_directory/heap.wasm"
+    --fast --no-debug --no-cache -o "$output_directory/heap.wasm"
+python3 tools/check-heap-lock-polls.py "$output_directory/heap.wasm.ll" wasm
+ABLA_KEEP_LLVM_TEXT=1 "$compiler" build tests/cases/gc-lazy/churn.ab \
+    --fast --no-debug --no-cache -o "$output_directory/heap-native"
+python3 tools/check-heap-lock-polls.py "$output_directory/heap-native.ll" native
 
 # Use the same stack reservation for the registry fixture's worker stacks and TLS.
 ABLA_WASM_STACK_BYTES=4194304 \
