@@ -114,6 +114,69 @@ private trusted fun checkCachedPeak(): bool {
     result
 }
 
+private trusted fun remoteFreeState(): int = nativeStaticAllocate(16)
+
+private trusted fun keepRemoteFreeUntil(mode: int): bool {
+    val state = remoteFreeState()
+    val owner = newArray()
+    val first = __ablaRuntimePlatformAllocateOwned(32, 1, owner)
+    if (!cachedArray(first)) {
+        ablaRuntimeAtomicStoreI32(state + 8, i32(-1))
+        return false
+    }
+    ablaRuntimeStoreI64(state, first)
+    ablaRuntimeAtomicStoreI32(state + 8, i32(1))
+    while (ablaRuntimeAtomicLoadI32(state + 12) == i32(0)) {}
+    if (mode == 0) {
+        // Other virgin slots are issued before refill drains the queued free.
+        var live = 0
+        for (index in 0 until 15) {
+            live = __ablaRuntimePlatformAllocateOwned(32, 1, owner)
+            if (live == first) return false
+        }
+        val reused = __ablaRuntimePlatformAllocateOwned(32, 1, owner)
+        return reused == first && cachedArray(reused) && cachedArray(live)
+    }
+    // The test arranged a stopped recall while this worker was waiting.
+    // The returned backing has no payload size, while the live owner was promoted.
+    !cachedArray(owner) && ablaRuntimeLoadI64(first - 16) == 0
+}
+
+private trusted fun checkRemoteFree(mode: int): bool {
+    val state = remoteFreeState()
+    ablaRuntimeAtomicStoreI32(state + 8, i32(0))
+    ablaRuntimeAtomicStoreI32(state + 12, i32(0))
+    val peer = if (mode == 0) thread { keepRemoteFreeUntil(0) } else thread { keepRemoteFreeUntil(1) }
+    while (ablaRuntimeAtomicLoadI32(state + 8) == i32(0)) {}
+    var queued = false
+    if (ablaRuntimeAtomicLoadI32(state + 8) == i32(1)) {
+        val remote = ablaRuntimeLoadI64(state)
+        __ablaRuntimePlatformFree(remote)
+        queued = cachedArray(remote) && ablaRuntimeLoadI64(remote - 16) == 32
+        if (mode == 1) {
+            memoryLiveBytes()
+            queued = queued && __ablaRuntimeWasmArrayCacheReserved == 0
+        }
+    }
+    ablaRuntimeAtomicStoreI32(state + 12, i32(1))
+    val result = await peer
+    queued && result
+}
+
+private trusted fun checkOwnerFree(): bool {
+    val owner = newArray()
+    val first = __ablaRuntimePlatformAllocateOwned(32, 1, owner)
+    // An owner free cannot take the heap lock, which this test already holds.
+    __ablaRuntimeWasmHeapLock()
+    __ablaRuntimePlatformFree(first)
+    __ablaRuntimeWasmHeapUnlock()
+    val reused = __ablaRuntimePlatformAllocateOwned(32, 1, owner)
+    if (reused != first || !cachedArray(reused)) return false
+    __ablaRuntimePlatformFree(reused)
+    __ablaRuntimePlatformFree(owner)
+    true
+}
+
 trusted fun main(): int {
     memorySetManualCollection()
     val state = arrayCacheState()
@@ -132,5 +195,7 @@ trusted fun main(): int {
     if (!checkCachedCharge()) return 2
     if (!checkUnavailableRecall()) return 6
     if (!checkCachedPeak()) return 7
+    if (!checkOwnerFree() || !checkRemoteFree(0)) return 8
+    if (!checkRemoteFree(1)) return 9
     42
 }

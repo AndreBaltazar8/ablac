@@ -1,12 +1,13 @@
 // public: none
 import "../wasm.ab"
+import "./atomic.ab"
 import "abla/runtime/self"
 import "abla/runtime/scalar"
 import "abla/unsafe/memory/raw"
 
 private val WASM_ARRAY_CACHE_SLOTS: int = 16
 private val WASM_ARRAY_CACHE_CLASSES: int = 3
-private val WASM_ARRAY_CACHE_CLASS_BYTES: int = 8 + WASM_ARRAY_CACHE_SLOTS * 8
+private val WASM_ARRAY_CACHE_CLASS_BYTES: int = 16 + WASM_ARRAY_CACHE_SLOTS * 8
 private val WASM_ARRAY_CACHE_LEASE: int = 262144
 // Even if every worker's physical cache is full, at most one lease worth
 // of live payload can be missing from the historical peak between samples.
@@ -32,7 +33,31 @@ private @inline trusted fun wasmArrayCacheIssued(state: int): int =
 private @inline trusted fun wasmArrayCacheCapacity(state: int): int =
     ablaRuntimeLoadI32(state + 4)
 private @inline trusted fun wasmArrayCacheSlot(state: int, index: int): int =
-    state + 8 + index * 8
+    state + 16 + index * 8
+
+// A class owns a free list whose links are in dead payloads, and a pending
+// bitmap written by remote frees under the heap lock. Only the owner (or a
+// stopped collector) moves entries from the bitmap into the free list.
+private @inline trusted fun wasmArrayCacheFreeHead(state: int): int =
+    ablaRuntimeLoadI32(state + 8) & 4294967295
+
+private @inline trusted fun wasmArrayCachePushFree(state: int, header: int): void {
+    ablaRuntimeStoreI64(header + 16, 0)
+    ablaRuntimeStoreI32(header + 32, wasmArrayCacheFreeHead(state))
+    ablaRuntimeStoreI32(state + 8, header)
+}
+
+private @runtimeImplementation trusted fun wasmArrayCacheDrainRemote(state: int): void {
+    var pending = ablaRuntimeLoadI32(state + 12)
+    if (pending == 0) return
+    ablaRuntimeStoreI32(state + 12, 0)
+    while (pending != 0) {
+        val bit = pending & -pending
+        val index = __ablaRuntimeWasmHighestBit(bit)
+        wasmArrayCachePushFree(state, ablaRuntimeLoadI64(wasmArrayCacheSlot(state, index)))
+        pending = pending ^ bit
+    }
+}
 
 /// Outstanding leases include idle credits and live payloads still in caches.
 /// A local allocation exchanges one for the other without updating this total.
@@ -60,16 +85,20 @@ trusted fun __ablaRuntimeWasmArrayCacheTake(kind: int, size: int): int {
     val remaining = ablaRuntimeLoadI64(cache + 8)
     if (remaining < size) return 0
     val state = wasmArrayCacheClassState(cache, kind)
-    val index = wasmArrayCacheIssued(state)
-    if (index >= wasmArrayCacheCapacity(state)) return 0
-    val header = ablaRuntimeLoadI64(wasmArrayCacheSlot(state, index))
+    var header = wasmArrayCacheFreeHead(state)
+    if (header != 0) ablaRuntimeStoreI32(state + 8, ablaRuntimeLoadI32(header + 32))
+    else {
+        val index = wasmArrayCacheIssued(state)
+        if (index >= wasmArrayCacheCapacity(state)) return 0
+        header = ablaRuntimeLoadI64(wasmArrayCacheSlot(state, index))
+        ablaRuntimeStoreI32(state, index + 1)
+    }
     if (kind == 0) {
         ablaRuntimeStoreI64(header + 32, 0)
         ablaRuntimeStoreI64(header + 40, 0)
         ablaRuntimeStoreI64(header + 48, 0)
     }
     ablaRuntimeStoreI64(header + 16, size)
-    ablaRuntimeStoreI32(state, index + 1)
     ablaRuntimeStoreI64(cache + 8, remaining - size)
     header + 32
 }
@@ -86,13 +115,18 @@ private @inline trusted fun wasmArrayCacheRecordPeak(total: int): void {
 trusted fun __ablaRuntimeWasmArrayCacheAdmitWorker(): bool =
     wasmArrayCacheCurrent() != 0 || wasmArrayCacheWorkers < WASM_ARRAY_CACHE_MAX_WORKERS
 
+// A remote free may inspect this word before locking while the owner
+// promotes the object, so promotion clears it with an atomic store.
+private @inline trusted fun wasmArrayCacheOwner(header: int): int =
+    int(ablaRuntimeAtomicLoadI32(header + 8)) & 4294967295
+
 private @inline trusted fun wasmArrayCacheRemoveCharge(cache: int, size: int): void {
     ablaRuntimeStoreI64(cache + 16, ablaRuntimeLoadI64(cache + 16) - size)
     __ablaRuntimeWasmArrayCacheReserved = __ablaRuntimeWasmArrayCacheReserved - size
 }
 
 private @runtimeImplementation @inline trusted fun wasmArrayCachePublish(header: int, size: int): void {
-    ablaRuntimeStoreI64(header + 8, 0)
+    ablaRuntimeAtomicStoreI32(header + 8, i32(0))
     if (__ablaRuntimeWasmObjectSlots == __ablaRuntimeWasmObjectCapacity) __ablaRuntimeWasmObjectsGrow()
     __ablaRuntimeWasmObjectsPlace(header, __ablaRuntimeWasmObjectSlots)
     __ablaRuntimeWasmObjectSlots = __ablaRuntimeWasmObjectSlots + 1
@@ -115,7 +149,7 @@ private @inline trusted fun wasmArrayCacheAccountPublished(cache: int, count: in
 trusted fun __ablaRuntimeWasmArrayCachePromote(header: int): void {
     val size = ablaRuntimeLoadI64(header + 16)
     val kind = __ablaRuntimeWasmArrayCacheClass(size, ablaRuntimeLoadI64(header + 24))
-    val cache = ablaRuntimeLoadI64(header + 8)
+    val cache = wasmArrayCacheOwner(header)
     val index = -1 - ablaRuntimeLoadI64(header)
     ablaRuntimeStoreI64(wasmArrayCacheSlot(wasmArrayCacheClassState(cache, kind), index), 0)
     wasmArrayCachePublish(header, size)
@@ -123,6 +157,7 @@ trusted fun __ablaRuntimeWasmArrayCachePromote(header: int): void {
 }
 
 private @runtimeImplementation trusted fun wasmArrayCacheFlushClass(cache: int, state: int): void {
+    wasmArrayCacheDrainRemote(state)
     var count = 0
     var bytes = 0
     for (index in 0 until wasmArrayCacheCapacity(state)) {
@@ -140,6 +175,7 @@ private @runtimeImplementation trusted fun wasmArrayCacheFlushClass(cache: int, 
     if (count != 0) wasmArrayCacheAccountPublished(cache, count, bytes)
     ablaRuntimeStoreI32(state, 0)
     ablaRuntimeStoreI32(state + 4, 0)
+    ablaRuntimeStoreI32(state + 8, 0)
 }
 
 private @runtimeImplementation trusted fun wasmArrayCacheFlush(cache: int): void {
@@ -181,12 +217,17 @@ trusted fun __ablaRuntimeWasmArrayCacheRefill(kind: int, size: int, layout: int)
             val state = wasmArrayCacheClassState(cache, index)
             ablaRuntimeStoreI32(state, 0)
             ablaRuntimeStoreI32(state + 4, 0)
+            ablaRuntimeStoreI32(state + 8, 0)
+            ablaRuntimeStoreI32(state + 12, 0)
         }
         ablaRuntimeStoreI64(head, cache)
         ablaRuntimeStoreI32(wasmArrayCacheCell(), cache)
         wasmArrayCacheWorkers = wasmArrayCacheWorkers + 1
     } else {
         wasmArrayCacheRecordPeak(__ablaRuntimeWasmLiveBytes + wasmArrayCacheLive(cache))
+    }
+    for (index in 0 until WASM_ARRAY_CACHE_CLASSES) {
+        wasmArrayCacheDrainRemote(wasmArrayCacheClassState(cache, index))
     }
     if (needed != 0) {
         var budget = if (available < WASM_ARRAY_CACHE_LEASE) available else WASM_ARRAY_CACHE_LEASE
@@ -199,7 +240,7 @@ trusted fun __ablaRuntimeWasmArrayCacheRefill(kind: int, size: int, layout: int)
         __ablaRuntimeWasmArrayCacheReserved = __ablaRuntimeWasmArrayCacheReserved + budget
     }
     val state = wasmArrayCacheClassState(cache, kind)
-    if (wasmArrayCacheIssued(state) < wasmArrayCacheCapacity(state)) return true
+    if (wasmArrayCacheFreeHead(state) != 0 || wasmArrayCacheIssued(state) < wasmArrayCacheCapacity(state)) return true
     wasmArrayCacheFlushClass(cache, state)
     for (index in 0 until WASM_ARRAY_CACHE_SLOTS) {
         val header = __ablaRuntimeWasmMallocWithHeapLockHeld(32 + size)
@@ -214,13 +255,44 @@ trusted fun __ablaRuntimeWasmArrayCacheRefill(kind: int, size: int, layout: int)
     true
 }
 
-/// Returns a tombstoned slot's logical charge while its block stays cached.
+private @inline trusted fun wasmArrayCacheFreeLocal(cache: int, state: int, header: int, size: int): void {
+    wasmArrayCachePushFree(state, header)
+    val remaining = ablaRuntimeLoadI64(cache + 8)
+    ablaRuntimeStoreI64(cache + 8, remaining + size)
+}
+
+// This path never parks after checking ownership. A remote free falls back
+// to the heap lock and resolves provenance again there.
+/// Recycles a block of the current logical worker without the heap lock.
+@inline
+trusted fun __ablaRuntimeWasmArrayCacheTryFreeLocal(header: int): bool {
+    val cache = wasmArrayCacheCurrent()
+    if (cache == 0 || wasmArrayCacheOwner(header) != cache) return false
+    val size = ablaRuntimeLoadI64(header + 16)
+    if (size == 0) return true
+    val kind = __ablaRuntimeWasmArrayCacheClass(size, ablaRuntimeLoadI64(header + 24))
+    wasmArrayCacheFreeLocal(cache, wasmArrayCacheClassState(cache, kind), header, size)
+    true
+}
+
+/// Recycles an owner slot or queues a remote free under the heap lock.
 @inline
 trusted fun __ablaRuntimeWasmArrayCacheFree(header: int): void {
     val size = ablaRuntimeLoadI64(header + 16)
     if (size == 0) return
-    wasmArrayCacheRemoveCharge(ablaRuntimeLoadI64(header + 8), size)
-    ablaRuntimeStoreI64(header + 16, 0)
+    val cache = wasmArrayCacheOwner(header)
+    val kind = __ablaRuntimeWasmArrayCacheClass(size, ablaRuntimeLoadI64(header + 24))
+    val state = wasmArrayCacheClassState(cache, kind)
+    if (cache == wasmArrayCacheCurrent()) wasmArrayCacheFreeLocal(cache, state, header, size)
+    else {
+        val bit = 1 << (-1 - ablaRuntimeLoadI64(header))
+        val pending = ablaRuntimeLoadI32(state + 12)
+        if ((pending & bit) != 0) return
+        // Return the logical charge now. Only the owner or a stopped
+        // collector can make the physical slot reusable.
+        wasmArrayCacheRemoveCharge(cache, size)
+        ablaRuntimeStoreI32(state + 12, pending | bit)
+    }
 }
 
 /// Promotes or returns this worker's blocks and credit before releasing its roots.
