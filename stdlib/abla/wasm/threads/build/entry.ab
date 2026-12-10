@@ -231,29 +231,109 @@ compile fun wasmThreadSchedulerJavaScript(): string =
             wake(words, lockEpoch);
         }
 
+        function tryAcquire() {
+            if (Atomics.load(words, failure)) return -1;
+            if (Atomics.compareExchange(words, lock, 0, 1) !== 0) return 0;
+            if (!Atomics.load(words, failure)) return 1;
+            unlock();
+            return -1;
+        }
+
         function acquire() {
-            const began = pageTurn === undefined ? 0 : performance.now();
-            for (let attempt = 0;; attempt++) {
+            for (;;) {
                 const observed = Atomics.load(words, lockEpoch);
+                const acquired = tryAcquire();
+                if (acquired !== 0) return acquired > 0;
                 if (Atomics.load(words, failure)) return false;
-                if ((pageTurn === undefined || Atomics.load(words, lock) === 0) &&
-                    Atomics.compareExchange(words, lock, 0, 1) === 0) {
-                    if (pageTurn !== undefined && attempt !== 0) pageTurn.milliseconds += performance.now() - began;
-                    if (!Atomics.load(words, failure)) return true;
-                    unlock();
-                    return false;
-                }
-                if (Atomics.load(words, failure)) return false;
-                if (pageTurn === undefined) {
-                    Atomics.wait(words, lockEpoch, observed);
-                } else {
-                    const elapsed = performance.now() - began;
-                    if (++pageTurn.spins >= 256 || attempt >= 63 || elapsed >= 0.05 ||
-                        pageTurn.milliseconds + elapsed >= 0.2) {
-                        throw new Error("Page-main scheduler contention requires a suspending wait");
-                    }
+                Atomics.wait(words, lockEpoch, observed);
+            }
+        }
+
+        function checkPageFailure() {
+            if (pageTurn.terminal !== undefined) throw pageTurn.terminal;
+            const reason = Atomics.load(words, failure);
+            if (reason) throw new ThreadFailure(reason);
+        }
+
+        function spinPast(state, index, expected) {
+            const started = performance.now();
+            for (let loads = 0; loads < 64 && pageTurn.spins < 256; loads++) {
+                const elapsed = performance.now() - started;
+                if (elapsed >= 0.05 || pageTurn.milliseconds + elapsed >= 0.2) break;
+                pageTurn.spins++;
+                if (Atomics.load(state, index) !== expected) {
+                    pageTurn.milliseconds += performance.now() - started;
+                    return true;
                 }
             }
+            pageTurn.milliseconds += performance.now() - started;
+            return false;
+        }
+
+        function delayPage(milliseconds) {
+            return new Promise(resolve => setTimeout(resolve, milliseconds));
+        }
+
+        async function waitPageWord(state, index, expected, deadline, wakeOne) {
+            for (;;) {
+                checkPageFailure();
+                if (Atomics.load(state, index) !== expected) return 1;
+                const remaining = deadline - performance.now();
+                if (remaining <= 0) return 2;
+                if (wakeOne) {
+                    // A suspended page must not consume the only wake for a Worker.
+                    await delayPage(Math.min(1, remaining));
+                } else {
+                    const wait = Atomics.waitAsync(state, index, expected, Math.min(25, remaining));
+                    const result = await wait.value;
+                    checkPageFailure();
+                    if (result === "ok") return 0;
+                    if (result === "not-equal") return 1;
+                }
+            }
+        }
+
+        function pageWait32(address, expected, timeout, wakeOne) {
+            checkPageFailure();
+            address >>>= 0;
+            const buffer = memory.buffer;
+            if (address % 4 !== 0 || address > buffer.byteLength - 4) {
+                throw new Error("Invalid page-main wait address");
+            }
+            const word = new Int32Array(buffer, address, 1);
+            if (Atomics.load(word, 0) !== expected) return 1;
+            if (timeout === 0n) return 2;
+            const deadline = timeout < 0n ? Infinity : performance.now() + Number(timeout) / 1000000;
+            if (spinPast(word, 0, expected)) return 1;
+            return waitPageWord(word, 0, expected, deadline, wakeOne);
+        }
+
+        function underLock(operation) {
+            try {
+                return operation();
+            } finally {
+                unlock();
+            }
+        }
+
+        async function acquireOnPage(operation) {
+            for (;;) {
+                checkPageFailure();
+                const observed = Atomics.load(words, lockEpoch);
+                if (tryAcquire() === 1) return underLock(operation);
+                // A competing Worker can advance the epoch before waitAsync queues.
+                // Yield a task when that happens, even if the wait returned immediately.
+                if (spinPast(words, lockEpoch, observed) ||
+                    await waitPageWord(words, lockEpoch, observed, Infinity, false) === 1) {
+                    await delayPage(0);
+                }
+            }
+        }
+
+        function withLock(operation, onFailure) {
+            if (pageTurn === undefined) return acquire() ? underLock(operation) : onFailure();
+            checkPageFailure();
+            return tryAcquire() === 1 ? underLock(operation) : acquireOnPage(operation);
         }
 
         function handleWords(handle) {
@@ -266,14 +346,14 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         }
 
         return {
+            pageWait32,
             imports: {
                 thread_spawn(handle, control) {
                     if ((control >>> 0) === 0 || (handle >>> 0) !== (control >>> 0) + handleOffset) {
                         throw new Error("Invalid Abla thread control");
                     }
                     const job = handleWords(handle);
-                    if (!acquire()) throw new ThreadFailure(Atomics.load(words, failure));
-                    try {
+                    return withLock(() => {
                         const length = Atomics.load(words, queueLength);
                         if (length === capacity) return 0;
                         const tail = (Atomics.load(words, queueHead) + length) % capacity;
@@ -284,28 +364,22 @@ compile fun wasmThreadSchedulerJavaScript(): string =
                         Atomics.store(words, queueLength, length + 1);
                         wake(words, queueEpoch);
                         return 1;
-                    } finally {
-                        unlock();
-                    }
+                    }, () => { throw new ThreadFailure(Atomics.load(words, failure)); });
                 },
                 thread_begin_join_wait(handle) {
-                    if (!acquire()) return 3;
-                    try {
+                    return withLock(() => {
                         const state = Atomics.load(handleWords(handle), 0);
                         if (state === failed) return 3;
                         if (state === done) return 0;
-                        if (pageTurn !== undefined) throw new Error("Page-main join requires a suspending wait");
                         if (slot < 0) return 1;
                         if (admitted) throw new Error("Duplicate Abla join admission");
                         const parked = Atomics.load(words, waiting);
-                        // Main has a dedicated worker and cannot drain the child queue.
+                        // Guest main cannot drain the child queue.
                         if (parked + 1 === size) return 2;
                         Atomics.store(words, waiting, parked + 1);
                         admitted = true;
                         return 1;
-                    } finally {
-                        unlock();
-                    }
+                    }, () => 3);
                 },
                 thread_end_join_wait() {
                     if (!admitted || !acquire()) return;
@@ -395,7 +469,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         return wasi;
     }
 
-    function threadHostImports(extra, config, getScheduler, bare) {
+    function threadHostImports(extra, config, getScheduler, bare, page = false) {
         const host = { ...extra.abla_host };
         const operations = ["spawn", "begin_join_wait", "end_join_wait", "queue_epoch",
             "completion_epoch", "failure_address", "pool_slot", "pool_size", "report_failure"];
@@ -405,9 +479,14 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         }
         supply("gc_monotonic_ns", () => BigInt(Math.floor(performance.now() * 1_000_000)));
         for (const name of operations) {
-            supply(`thread_${name}`, (...args) => getScheduler().imports[`thread_${name}`](...args));
+            const call = (...args) => getScheduler().imports[`thread_${name}`](...args);
+            const canSuspend = page && (name === "spawn" || name === "begin_join_wait");
+            supply(`thread_${name}`, canSuspend ? new WebAssembly.Suspending(call) : call);
         }
         if (bare) {
+            supply("thread_page_wait32", page ? new WebAssembly.Suspending(
+                (...args) => getScheduler().pageWait32(...args)
+            ) : () => { throw new Error("A Worker entered the page-main wait import"); });
             if (Object.hasOwn(extra.env ?? {}, "memory")) throw new Error("Reserved Wasm import env.memory");
             const origin = performance.timeOrigin;
             const whole = Math.floor(origin);
@@ -422,9 +501,9 @@ compile fun wasmThreadSchedulerJavaScript(): string =
 
     export function createAblaPageMainHost(config, extra) {
         let active;
-        const turn = { spins: 0, milliseconds: 0 };
+        const turn = { spins: 0, milliseconds: 0, terminal: undefined };
         return {
-            imports: threadHostImports(extra, config, () => active, true),
+            imports: threadHostImports(extra, config, () => active, true, true),
             prepare(instance) {
                 const layout = prepareThread(instance.exports, config);
                 active = scheduler(config, layout, turn);
@@ -432,6 +511,9 @@ compile fun wasmThreadSchedulerJavaScript(): string =
             beginEntry() {
                 turn.spins = 0;
                 turn.milliseconds = 0;
+            },
+            abort(error) {
+                turn.terminal = error;
             },
         };
     }
@@ -559,6 +641,7 @@ private compile fun wasmPageMainJavaScript(): string = """
 
         function stop(error) {
             terminal ??= error;
+            host.abort(terminal);
             rejectActive?.(terminal);
             controller.abort(terminal);
             return pool?.close();

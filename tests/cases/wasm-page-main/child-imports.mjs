@@ -15,6 +15,7 @@ export default function createChildImports({ memory, slot }) {
                 if (Atomics.wait(state, 9, 0, 4000) === "timed-out") {
                     throw new Error("page did not release the child");
                 }
+                if (Atomics.load(state, 9) === 2) throw new Error("fixture lock owner failed");
                 Atomics.store(state, record + 3, memory.buffer.byteLength);
                 Atomics.add(state, 10, 1);
                 Atomics.notify(state, 10);

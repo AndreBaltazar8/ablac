@@ -1,5 +1,6 @@
 import "abla/memory"
 import "abla/process/time"
+import "abla/runtime/platform/wasm/heap.ab"
 import "abla/unsafe/memory/raw"
 
 private @wasmImport(["env", "fixture_page_init"])
@@ -14,6 +15,9 @@ trusted noescape extern:"c" fun childRun(address: int, index: int, stack: int, t
 private trusted fun initialState(): array<int> = [pageInitialize(), 17, 29]
 private val state = initialState()
 private var jobs: array<Thread<int>> = []
+private resource class FixtureGate(var value: int)
+private val gate = Mutex(FixtureGate(0))
+private var ready: int by TVar(0)
 
 private trusted fun fixtureAddress(): int = nativeStaticAllocate(64)
 private trusted fun fixtureTls(): int = nativeThreadLocalBytes("\x00\x00\x00\x00")
@@ -59,3 +63,66 @@ trusted fun engineLaunch(index: int): int {
     else jobs.append(thread { runChild(1) })
     jobs.size
 }
+
+private trusted fun holdPayload(var value: FixtureGate): int {
+    val result = runChild(0)
+    value.value = 1
+    result
+}
+
+private fun changePayload(var value: FixtureGate): int {
+    value.value += 1
+    value.value
+}
+
+private trusted fun holdHeap(): int {
+    val address = fixtureAddress()
+    val stack = nativeStackAllocate(16)
+    val tls = fixtureTls()
+    __ablaRuntimeWasmHeapLock()
+    val result = childRun(address, 0, stack, tls, 0)
+    __ablaRuntimeWasmHeapUnlock()
+    result
+}
+
+private trusted fun commitAfterRelease(): int {
+    val result = runChild(0)
+    atomic { ready = result }
+    result
+}
+
+@export("launch_contender")
+trusted fun launchContender(mode: int): int {
+    if (mode == 0) jobs.append(thread { runChild(0) })
+    else if (mode == 1) {
+        val child = gate.clone()
+        jobs.append(thread { child.with(holdPayload) })
+    } else if (mode == 2) jobs.append(thread { holdHeap() })
+    else jobs.append(thread { commitAfterRelease() })
+    jobs.size
+}
+
+@export("join_contender")
+fun joinContender(): int = await jobs.removeLast()
+
+@export("launch_after_busy_children")
+fun launchAfterBusyChildren(): int {
+    jobs.append(thread { 73 })
+    jobs.size
+}
+
+@export("take_contended_mutex")
+fun takeContendedMutex(): int = gate.with(changePayload)
+
+@export("allocate_while_contended")
+fun allocateWhileContended(): int = churn()
+
+@export("retry_until_published")
+fun retryUntilPublished(): int = atomic {
+    val value = ready
+    if (value == 0) retry
+    value
+}
+
+@export("sleep_on_page")
+fun sleepOnPage(): int = if (sleepNanoseconds(25_000_000)) 42 else 1

@@ -258,9 +258,9 @@ node tools/wasm-threads/node.mjs "$scheduler_output/heap-loss.mjs"
 cases=tests/cases/wasm-page-main
 page_main_output=build/wasm-page-main
 mkdir -p "$page_main_output"
-"$compiler" build "$cases/build.ab" -o "$page_main_output/build-driver"
+"$compiler" build "$cases/build.ab" --stdlib-internals -o "$page_main_output/build-driver"
 "$page_main_output/build-driver"
-"$compiler" build "$cases/build-release.ab" -o "$page_main_output/release-driver"
+"$compiler" build "$cases/build-release.ab" --stdlib-internals -o "$page_main_output/release-driver"
 "$page_main_output/release-driver"
 cp "$cases/"*.mjs "$page_main_output/"
 
@@ -293,6 +293,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" shared-weak.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$page_main_output" scenario.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$page_main_output" scenario.mjs --page-host --no-isolation
+        node tools/wasm-threads/browser.mjs "$chrome" "$page_main_output" contention.mjs --page-host
         exit
     fi
 done
