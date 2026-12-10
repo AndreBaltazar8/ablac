@@ -1,0 +1,136 @@
+import "abla/memory"
+import "abla/runtime/platform/wasm.ab"
+import "abla/runtime/platform/wasm/atomic.ab"
+import "abla/runtime/platform/wasm/collector-registry.ab"
+import "abla/runtime/platform/wasm/heap.ab"
+import "abla/runtime/platform/wasm/heap-cache.ab"
+import "abla/runtime/platform/wasm/threads.ab"
+import "abla/runtime/self"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+private trusted fun arrayCacheState(): int = nativeStaticAllocate(8)
+
+private trusted fun cachedArray(address: int): bool = ablaRuntimeLoadI64(address - 32) < 0
+
+private trusted fun newArray(): int = __ablaRuntimePlatformAllocateLayout(24, 4)
+
+private trusted fun arrayAt(address: int): any = ablaRuntimeMakeValue(7, 0, address, 0)
+
+private trusted fun keepCachedArrays(): int {
+    val childAddress = newArray()
+    val child = arrayAt(childAddress)
+    __ablaRuntimeArrayAppend(child, 37)
+    val smallBacking = cachedArray(ablaRuntimeLoadI64(childAddress + 16))
+    for (index in 1 until 8) __ablaRuntimeArrayAppend(child, index)
+    val backing = ablaRuntimeLoadI64(childAddress + 16)
+    val parentAddress = newArray()
+    val parent = arrayAt(parentAddress)
+    __ablaRuntimeArrayAppend(parent, child)
+    val state = arrayCacheState()
+    val cached = smallBacking && cachedArray(backing) && cachedArray(parentAddress) && cachedArray(childAddress)
+    ablaRuntimeAtomicStoreI32(state, if (cached) i32(1) else i32(-1))
+    while (ablaRuntimeAtomicLoadI32(state + 4) == i32(0)) {}
+    if (cachedArray(parentAddress) || cachedArray(childAddress) || cachedArray(backing)) return -1
+    __ablaRuntimeArrayGetI64(__ablaRuntimeArrayGet(parent, 0), 0)
+}
+
+private trusted fun checkCachedCharge(): bool {
+    val before = memoryLiveBytes()
+    val first = newArray()
+    if (!cachedArray(first)) return false
+
+    // The limit fits the live header but not the unused lease. A stopped
+    // reconciliation must return that credit and promote the live header.
+    val limit = memoryLimit()
+    memorySetLimit(before + 24)
+    memorySetManualCollection()
+    if (cachedArray(first) || memoryLiveBytes() != before + 24) return false
+    __ablaRuntimePlatformFree(first)
+    if (memoryLiveBytes() != before) return false
+
+    val second = newArray()
+    val charged = cachedArray(second) && memoryLiveBytes() == before + 24 &&
+        memoryHeapStat(4) == before + 24 && memoryHeapStat(6) >= before + 24
+    __ablaRuntimePlatformFree(second)
+    if (!charged || memoryLiveBytes() != before) return false
+
+    memorySetLimit(before + 64)
+    memorySetManualCollection()
+    val leased = newArray()
+    if (!cachedArray(leased)) return false
+    // Spare credit fills the limit. The unrelated allocation fits after recall.
+    val ordinary = __ablaRuntimePlatformAllocateLayout(40, 1)
+    val recalled = !cachedArray(leased) && memoryLiveBytes() == before + 64
+    __ablaRuntimePlatformFree(ordinary)
+    __ablaRuntimePlatformFree(leased)
+    memorySetLimit(limit)
+    memorySetManualCollection()
+    recalled && memoryLiveBytes() == before
+}
+
+private trusted fun checkUnavailableRecall(): bool {
+    val registry = __ablaRuntimeWasmThreadRegistryAddress()
+    val owner = __ablaRuntimeWasmThreadRegistryIndex()
+    val leased = newArray()
+    if (!cachedArray(leased)) return false
+    val reserved = __ablaRuntimeWasmArrayCacheReserved
+    // A held registry region makes a stop unavailable without a timing race.
+    // The test changes the registry directly; shared guest regions are refused.
+    __ablaRuntimeWasmRegistryRegionEnter(registry, owner)
+    val epoch = __ablaRuntimeWasmHeapTryRecallAndLock(0)
+    if (epoch != i32(0)) {
+        __ablaRuntimeWasmHeapUnlock()
+        __ablaRuntimeWasmRegistryResume(registry, epoch)
+    }
+    __ablaRuntimeWasmRegistryRegionLeave(registry, owner)
+    val unchanged = epoch == i32(0) && reserved > 24 &&
+        __ablaRuntimeWasmArrayCacheReserved == reserved && cachedArray(leased)
+    val before = memoryHeapStat(5)
+    val live = memoryLiveBytes()
+    val recalled = !cachedArray(leased) && __ablaRuntimeWasmArrayCacheReserved == 0 &&
+        memoryHeapStat(5) == before
+    __ablaRuntimePlatformFree(leased)
+    unchanged && recalled && memoryLiveBytes() == live - 24
+}
+
+private trusted fun checkCachedPeak(): bool {
+    val anchor = __ablaRuntimePlatformAllocateLayout(memoryHeapStat(6) + 4096, 1)
+    val before = memoryLiveBytes()
+    val first = newArray()
+    val second = newArray()
+    val cached = cachedArray(first) && cachedArray(second)
+    // Refilling the backing class samples the two live headers. The subsequent
+    // peak query must also count the backing, with neither sample counting idle credit.
+    val backing = __ablaRuntimePlatformAllocateOwned(32, 1, first)
+    val refillPeak = __ablaRuntimeWasmLivePeak
+    val peak = memoryHeapStat(6)
+    __ablaRuntimePlatformFree(backing)
+    __ablaRuntimePlatformFree(first)
+    __ablaRuntimePlatformFree(second)
+    val result = cached && refillPeak == before + 48 && peak == before + 80 &&
+        memoryLiveBytes() == before && memoryHeapStat(6) == peak
+    __ablaRuntimePlatformFree(anchor)
+    result
+}
+
+trusted fun main(): int {
+    memorySetManualCollection()
+    val state = arrayCacheState()
+    val peer = thread { keepCachedArrays() }
+    while (ablaRuntimeAtomicLoadI32(state) == i32(0)) {}
+    val cached = ablaRuntimeAtomicLoadI32(state) == i32(1)
+    val before = memoryHeapStat(5)
+    memoryCollect()
+    val collected = memoryHeapStat(5) > before
+    ablaRuntimeAtomicStoreI32(state + 4, i32(1))
+    val result = await peer
+    if (!cached) return 1
+    if (!collected) return 3
+    if (result == -1) return 4
+    if (result != 37) return 5
+    if (!checkCachedCharge()) return 2
+    if (!checkUnavailableRecall()) return 6
+    if (!checkCachedPeak()) return 7
+    42
+}
