@@ -18,8 +18,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-new_session=(perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!\n"; exec @ARGV or die "exec: $!\n"')
-
 wait_for() { # file pattern
     local attempt=0
     while [[ $attempt -lt 1200 ]]; do
@@ -37,7 +35,7 @@ cd "$test_directory"
 for name in one two; do
     mkdir "$test_directory/$name"
     printf 'import "abla/io"\nfun main { println("%s-a") }\n' "$name" > "$test_directory/$name/app.ab"
-    "${new_session[@]}" env ABLA_SYSROOT="$project_root" ABLA_CACHE_DIR="$project_root/build/.abla-cache" ABLA_MAX_MEMORY_MB=2048 ABLA_MAX_SECONDS=150 \
+    setsid env ABLA_SYSROOT="$project_root" ABLA_CACHE_DIR="$project_root/build/.abla-cache" ABLA_MAX_MEMORY_MB=2048 ABLA_MAX_SECONDS=150 \
         "$compiler" serve "$test_directory/$name/app.ab" \
         > "$test_directory/$name/stdout.txt" 2> "$test_directory/$name/stderr.txt" &
     servers+=($!)
@@ -72,7 +70,7 @@ wait "${servers[1]}" 2>/dev/null || true
 servers=("${servers[0]}")
 mkdir "$test_directory/three"
 printf 'import "abla/io"\nfun main { println("three-a") }\n' > "$test_directory/three/app.ab"
-"${new_session[@]}" env ABLA_SYSROOT="$project_root" ABLA_CACHE_DIR="$project_root/build/.abla-cache" ABLA_MAX_MEMORY_MB=2048 ABLA_MAX_SECONDS=150 \
+setsid env ABLA_SYSROOT="$project_root" ABLA_CACHE_DIR="$project_root/build/.abla-cache" ABLA_MAX_MEMORY_MB=2048 ABLA_MAX_SECONDS=150 \
     "$compiler" serve "$test_directory/three/app.ab" \
     > "$test_directory/three/stdout.txt" 2> "$test_directory/three/stderr.txt" &
 servers+=($!)
@@ -97,7 +95,7 @@ compile fun spin(): int {
 val spun = #spin()
 fun main { println("slow-a $spun") }
 AB
-"${new_session[@]}" env ABLA_SYSROOT="$project_root" ABLA_CACHE_DIR="$project_root/build/.abla-cache" ABLA_MAX_MEMORY_MB=2048 ABLA_MAX_SECONDS=150 \
+setsid env ABLA_SYSROOT="$project_root" ABLA_CACHE_DIR="$project_root/build/.abla-cache" ABLA_MAX_MEMORY_MB=2048 ABLA_MAX_SECONDS=150 \
     "$compiler" serve "$test_directory/slow/app.ab" \
     > "$test_directory/slow/stdout.txt" 2> "$test_directory/slow/stderr.txt" &
 servers+=($!)

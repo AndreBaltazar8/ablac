@@ -21,11 +21,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# setsid(1) is util-linux only: start the command in a new session portably.
-# It execs in place, so a background job's $! leads the session's process
-# group and `kill -- -$!` stops it and what it started.
-new_session=(perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!\n"; exec @ARGV or die "exec: $!\n"')
-
 cp "$project_root/tests/cases/bootstrap/hot-reload-server.ab" \
     "$test_directory/app.ab"
 
@@ -48,10 +43,13 @@ wait_for_log() {
 mkdir "$test_directory/build"
 cd "$test_directory"
 export ABLA_CACHE_DIR="$project_root/build/.abla-cache"
-"${new_session[@]}" env ABLA_MAX_MEMORY_MB=1024 ABLA_MAX_SECONDS=150 \
+# Job control puts the server in a separate process group led by $!.
+set -m
+env ABLA_MAX_MEMORY_MB=1024 ABLA_MAX_SECONDS=150 \
     "$compiler" serve "$test_directory/app.ab" \
-    > "$test_directory/stdout.txt" 2> "$test_directory/stderr.txt" &
+    > "$test_directory/stdout.txt" 2> "$test_directory/stderr.txt" </dev/null &
 server=$!
+set +m
 
 wait_for_log 'reloaded generation 1'
 cp "$project_root/tests/cases/bootstrap/invalid.ab" \

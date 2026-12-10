@@ -19,8 +19,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-new_session=(perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!\n"; exec @ARGV or die "exec: $!\n"')
-
 cp "$project_root"/tests/cases/transform-reuse/*.ab "$test_directory/"
 
 wait_for() { # file pattern
@@ -39,10 +37,13 @@ wait_for() { # file pattern
 mkdir "$test_directory/build"
 cd "$test_directory"
 export ABLA_CACHE_DIR="$project_root/build/.abla-cache"
-"${new_session[@]}" env ABLA_MAX_MEMORY_MB=2048 ABLA_MAX_SECONDS=150 \
+# Job control puts the server in a separate process group led by $!.
+set -m
+env ABLA_MAX_MEMORY_MB=2048 ABLA_MAX_SECONDS=150 \
     "$compiler" serve "$test_directory/app.ab" \
-    > "$test_directory/stdout.txt" 2> "$test_directory/stderr.txt" &
+    > "$test_directory/stdout.txt" 2> "$test_directory/stderr.txt" </dev/null &
 server=$!
+set +m
 
 wait_for "$test_directory/stdout.txt" 'other=1'
 grep -q '^tagged=1 value=5 other=1$' "$test_directory/stdout.txt" ||

@@ -24,11 +24,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# setsid(1) is util-linux only: start the command in a new session portably.
-# It execs in place, so a background job's $! leads the session's process
-# group and `kill -- -$!` stops it and what it started.
-new_session=(perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!\n"; exec @ARGV or die "exec: $!\n"')
-
 if ((run_only)); then
     command=("$@")
 else
@@ -46,9 +41,12 @@ else
     command=(env ABLA_MAX_MEMORY_MB=64 ABLA_MAX_SECONDS=300 ABLA_MAX_CPU_SECONDS=15
         "$project_root/tools/run-limited.sh" "$test_directory/server")
 fi
-"${new_session[@]}" "${command[@]}" \
-    > "$test_directory/stdout.txt" 2> "$test_directory/stderr.txt" &
+# Job control puts the server in a separate process group led by $!.
+set -m
+"${command[@]}" \
+    > "$test_directory/stdout.txt" 2> "$test_directory/stderr.txt" </dev/null &
 server=$!
+set +m
 
 # The server's first stderr line is its port: wait for that line for as long as the server runs
 # (a loaded machine may start it late), not for a fixed window.

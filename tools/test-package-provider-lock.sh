@@ -47,9 +47,10 @@ restored || fail '--emit-llvm read a prepared copy whose files were changed (it 
 
 # serve installs first too: its first build runs the locked package.
 tamper
-new_session=(perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!\n"; exec @ARGV or die "exec: $!\n"')
-(cd "$app" && exec "${new_session[@]}" env ABLA_MAX_SECONDS=150 "$compiler" serve main.ab > "$test_root/serve.out" 2> "$test_root/serve.err") &
+set -m
+(cd "$app" && exec env ABLA_MAX_SECONDS=150 "$compiler" serve main.ab > "$test_root/serve.out" 2> "$test_root/serve.err" </dev/null) &
 server=$!
+set +m
 attempt=0
 while ! grep -q '^dep=' "$test_root/serve.out" 2>/dev/null; do
     attempt=$((attempt + 1))
