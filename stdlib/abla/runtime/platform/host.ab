@@ -2442,9 +2442,11 @@ var __ablaRuntimeHostCollections: int = 0
 // makes a missing root fail at once. Set here, it zeroes the threshold; the
 // safe point's check is the same compare either way.
 var __ablaRuntimeHostGcStress: bool = __ablaRuntimeHostGcStressConfigured()
-// ABLA_GC_POISON=1 (read once, at startup): the sweeps poison what they free, as under stress, while collections come
-// no more often than usual (docs/debugging.md). Stress poisons either way.
-var __ablaRuntimeHostGcPoison: bool = __ablaRuntimeHostGcPoisonConfigured()
+// Sweeps poison what they free if ABLA_GC_POISON is set. Keep both initializers literal: freeing an object can
+// drain a pending sweep, and an export that can free must not acquire a runtime initialization guard from it.
+var __ablaRuntimeHostGcPoison: bool = false
+/// Whether the first collection has read ABLA_GC_POISON.
+var __ablaRuntimeHostGcPoisonRead: bool = false
 // ABLA_GC_POLL_AUDIT=1 (read once, at startup): every safe point runs the poll, which checks each one a skip window
 // would have skipped (__ablaRuntimeHostPollAudit).
 var __ablaRuntimeHostGcPollAudit: bool = __ablaRuntimeHostGcPollAuditConfigured()
@@ -4779,6 +4781,11 @@ trusted fun __ablaRuntimeHostMarkBitClaim(bits: int, slot: int): bool {
 
 /// Makes a zeroed mark bitmap for `count` registry slots (__ablaRuntimeHostMarkBits).
 trusted fun __ablaRuntimeHostMarkBitsBegin(count: int): void {
+    // Both collectors get here with the heap locked before any sweep can read the option.
+    if (!__ablaRuntimeHostGcPoisonRead) {
+        __ablaRuntimeHostGcPoison = __ablaRuntimeHostGcPoisonConfigured()
+        __ablaRuntimeHostGcPoisonRead = true
+    }
     val bits = ablaRuntimePointerAddress(__ablaRuntimeHostCalloc((count + 63) >>> 6, 8))
     if (bits == 0) __ablaRuntimeHostOutOfMemoryFatal()
     __ablaRuntimeHostMarkBits = bits
