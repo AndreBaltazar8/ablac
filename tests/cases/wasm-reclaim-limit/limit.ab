@@ -3,6 +3,8 @@
 // until a reclaim merges it, so with thresholds too high for the limit the heap
 // keeps growing past it with its memory parked.
 import "abla/memory"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
 
 var source: string = ""
 
@@ -33,4 +35,58 @@ fun phase(size: int, bytes: int): int {
         made = made + size
     }
     total
+}
+
+// Keep a large set of physically allocated blocks live until all of their
+// addresses are available. Then remove the pins and collect to completion.
+@export("seed_reclaim")
+trusted fun seedReclaim(lazy: bool): int {
+    val addresses = filledArray(4096, 0)
+    for (index in 0 until addresses.size) {
+        val block = ablaUnsafeAllocate(16001)
+        ablaUnsafeStoreU8(block, 65)
+        addresses[index] = ablaUnsafePointerAddress(block)
+    }
+    var total = 0
+    for (address in addresses) {
+        val garbage = adoptNativeString(address, 16000)
+        total = total + garbage.size
+    }
+    if (lazy) {
+        val live = memoryHeapStat(141)
+        val kept = memoryCollectLazily()
+        if (live - kept < total || memorySweepStep(0) < addresses.size) return -1
+        while (memorySweepStep(128) != 0) {}
+    } else memoryCollect()
+    total
+}
+
+@export("force_miss")
+trusted fun forceMiss(size: int): int {
+    val buffer = nativeByteBuffer(size)
+    buffer.store(0, 65)
+    buffer.store(size - 1, 66)
+    val check = buffer.load(0) + buffer.load(size - 1)
+    buffer.close()
+    check
+}
+
+// A smaller request must leave a nearby exact fit for a later large miss.
+@export("reuse_large_fit")
+trusted fun reuseLargeFit(): bool {
+    val smallBytes = 1179648
+    val largeBytes = 2883584
+    val small = ablaUnsafeAllocate(smallBytes)
+    val large = ablaUnsafeAllocate(largeBytes)
+    ablaUnsafeFree(small)
+    ablaUnsafeFree(large)
+    memoryCollectLazily()
+    while (memorySweepStep(128) != 0) {}
+    val smallAgain = ablaUnsafeAllocate(smallBytes)
+    val largeAgain = ablaUnsafeAllocate(largeBytes)
+    val same = ablaUnsafePointerAddress(smallAgain) == ablaUnsafePointerAddress(small) &&
+        ablaUnsafePointerAddress(largeAgain) == ablaUnsafePointerAddress(large)
+    ablaUnsafeFree(smallAgain)
+    ablaUnsafeFree(largeAgain)
+    same
 }

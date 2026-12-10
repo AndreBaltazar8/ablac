@@ -476,6 +476,13 @@ frame has closed. Once the preceding sweep finishes, use selector 141 for the
 same trigger an eager collector would use. It drops explicitly freed uploads.
 Selector 142 includes the traffic from those uploads and can be sampled separately.
 
+After a Wasm guest first starts a lazy sweep, an allocation miss can merge
+a batch of up to 2,048 free blocks before growing linear memory. Selector
+13 reports the largest batch examined. On an oversized fit, the lazy
+allocator also checks up to 128 subsequent large free blocks for a closer
+fit. A guest that only collects eagerly keeps its allocation and reclaim
+policy.
+
 ```abla
 import "abla/memory"
 

@@ -1,5 +1,6 @@
 // public: none
 import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
 
 /// Returns the initial byte address of the guest heap.
 trusted noescape extern:"intrinsic" fun ablaRuntimeWasmHeapBase(): int
@@ -273,6 +274,11 @@ var __ablaRuntimeWasmReclaims: int = 0
 var __ablaRuntimeWasmReclaimsByBitmap: int = 0
 /// Counts the merged blocks found while reclaiming guest free space.
 var __ablaRuntimeWasmReclaimMerged: int = 0
+/// Uses bounded batches after this guest starts its first lazy sweep.
+var __ablaRuntimeWasmBoundedReclaim: bool = false
+/// Records the most free blocks one bounded reclaim removed from the lists.
+var __ablaRuntimeWasmReclaimWorkPeak: int = 0
+
 // The span being carved [cursor, end) and the list of further spans, each
 // starting with [next span, end].
 var __ablaRuntimeWasmSpanCursor: int = 0
@@ -651,6 +657,141 @@ trusted fun __ablaRuntimeWasmReclaim(): void {
     return
 }
 
+// The heap chooses the highest free-list heads, favoring physically nearby
+// blocks across size classes. Each candidate is [payload address, class].
+private @runtimeImplementation trusted fun wasmReclaimSift(
+    candidates: int, count: int, block: int, sizeClass: int
+): void {
+    var slot = 0
+    var child = 1
+    while (child < count) {
+        if (child + 1 < count &&
+            ablaRuntimeLoadI64(candidates + (child + 1) * 16) > ablaRuntimeLoadI64(candidates + child * 16)) {
+            child = child + 1
+        }
+        val larger = ablaRuntimeLoadI64(candidates + child * 16)
+        if (larger <= block) break
+        ablaRuntimeStoreI64(candidates + slot * 16, larger)
+        ablaRuntimeStoreI64(candidates + slot * 16 + 8, ablaRuntimeLoadI64(candidates + child * 16 + 8))
+        slot = child
+        child = slot * 2 + 1
+    }
+    ablaRuntimeStoreI64(candidates + slot * 16, block)
+    ablaRuntimeStoreI64(candidates + slot * 16 + 8, sizeClass)
+}
+
+private @runtimeImplementation trusted fun wasmReclaimBounded(): void {
+    // One candidate for each of the 64 small classes and the large list.
+    val candidates = nativeStaticAllocate(1040)
+    var count = 0
+    var sizeClass = 0
+    while (sizeClass <= __ablaRuntimeWasmClassCount) {
+        val block = if (sizeClass == __ablaRuntimeWasmClassCount) __ablaRuntimeWasmLargeFree
+            else ablaRuntimeLoadI64(__ablaRuntimeWasmFreeLists + sizeClass * 8)
+        if (block != 0) {
+            var slot = count
+            while (slot > 0) {
+                val parent = (slot - 1) / 2
+                val other = ablaRuntimeLoadI64(candidates + parent * 16)
+                if (other >= block) break
+                ablaRuntimeStoreI64(candidates + slot * 16, other)
+                ablaRuntimeStoreI64(candidates + slot * 16 + 8, ablaRuntimeLoadI64(candidates + parent * 16 + 8))
+                slot = parent
+            }
+            ablaRuntimeStoreI64(candidates + slot * 16, block)
+            ablaRuntimeStoreI64(candidates + slot * 16 + 8, sizeClass)
+            count = count + 1
+        }
+        sizeClass = sizeClass + 1
+    }
+
+    var all = 0
+    var work = 0
+    while (count != 0 && work < 2048) {
+        val block = ablaRuntimeLoadI64(candidates)
+        val bin = ablaRuntimeLoadI64(candidates + 8)
+        val next = ablaRuntimeLoadI64(block)
+        if (bin == __ablaRuntimeWasmClassCount) __ablaRuntimeWasmLargeFree = next
+        else ablaRuntimeStoreI64(__ablaRuntimeWasmFreeLists + bin * 8, next)
+        __ablaRuntimeWasmParked = __ablaRuntimeWasmParked - 16 -
+            __ablaRuntimeWasmBlockBytes(ablaRuntimeLoadI64(block - 16))
+        ablaRuntimeStoreI64(block, all)
+        all = block
+        if (next != 0) wasmReclaimSift(candidates, count, next, bin)
+        else {
+            count = count - 1
+            if (count != 0) {
+                wasmReclaimSift(candidates, count,
+                    ablaRuntimeLoadI64(candidates + count * 16), ablaRuntimeLoadI64(candidates + count * 16 + 8))
+            }
+        }
+        work = work + 1
+    }
+    if (work > __ablaRuntimeWasmReclaimWorkPeak) __ablaRuntimeWasmReclaimWorkPeak = work
+    if (all != 0) __ablaRuntimeWasmReclaims = __ablaRuntimeWasmReclaims + 1
+    var block = __ablaRuntimeWasmSortFree(all)
+    var runBegin = 0
+    var runEnd = 0
+    while (block != 0) {
+        val header = block - 16
+        val end = block + __ablaRuntimeWasmBlockBytes(ablaRuntimeLoadI64(header))
+        block = ablaRuntimeLoadI64(block)
+        if (runBegin != 0 && header == runEnd) runEnd = end
+        else {
+            if (runBegin != 0) __ablaRuntimeWasmReclaimRun(runBegin, runEnd)
+            runBegin = header
+            runEnd = end
+        }
+    }
+    if (runBegin != 0) __ablaRuntimeWasmReclaimRun(runBegin, runEnd)
+    // A partial pass can settle less space than the eager pass. Retry
+    // sooner when subsequent frees make more blocks available.
+    __ablaRuntimeWasmReclaimAt = __ablaRuntimeWasmParked + __ablaRuntimeWasmReclaimStep / 8
+}
+
+private @inline @runtimeImplementation trusted fun wasmReclaimOnMiss(): void {
+    if (__ablaRuntimeWasmBoundedReclaim) wasmReclaimBounded()
+    else __ablaRuntimeWasmReclaim()
+}
+
+// Reuse a suitable block without starting a bounded pass. Both the active
+// span and the small free lists retain their ordinary header representation.
+private @runtimeImplementation trusted fun wasmLazyTrySmall(sizeClass: int, bytes: int): int {
+    val span = __ablaRuntimeWasmSpanCursor
+    if (span != 0 && __ablaRuntimeWasmSpanEnd - span >= bytes) {
+        __ablaRuntimeWasmSpanCursor = span + bytes
+        ablaRuntimeStoreI64(span, sizeClass)
+        return span + 16
+    }
+    var larger = sizeClass + 1
+    while (larger < __ablaRuntimeWasmClassCount) {
+        val head = __ablaRuntimeWasmFreeLists + larger * 8
+        val block = ablaRuntimeLoadI64(head)
+        if (block != 0) {
+            ablaRuntimeStoreI64(head, ablaRuntimeLoadI64(block))
+            val capacity = __ablaRuntimeWasmClassBytes(larger)
+            __ablaRuntimeWasmParked = __ablaRuntimeWasmParked - 16 - capacity
+            if (capacity - bytes >= 16) {
+                ablaRuntimeStoreI64(block - 16, sizeClass)
+                __ablaRuntimeWasmShatter(block - 16 + bytes, block + capacity)
+            }
+            return block
+        }
+        larger = larger + 1
+    }
+    0
+}
+
+private @runtimeImplementation trusted fun wasmLazyTryLarge(capacity: int): int {
+    val span = __ablaRuntimeWasmSpanCursor
+    if (span != 0 && __ablaRuntimeWasmSpanEnd - span >= 16 + capacity) {
+        __ablaRuntimeWasmSpanCursor = span + 16 + capacity
+        ablaRuntimeStoreI64(span, capacity)
+        return span + 16
+    }
+    0
+}
+
 /// Returns an aligned reusable guest block address or traps if the request cannot fit.
 trusted fun __ablaRuntimeWasmMalloc(requested: int): int {
     val size = if (requested <= 0) 16 else requested
@@ -664,10 +805,18 @@ trusted fun __ablaRuntimeWasmMalloc(requested: int): int {
         val head = __ablaRuntimeWasmFreeLists + sizeClass * 8
         val bytes = 16 + __ablaRuntimeWasmClassBytes(sizeClass)
         var reused = ablaRuntimeLoadI64(head)
+        if (reused == 0 && __ablaRuntimeWasmBoundedReclaim) {
+            val fallback = wasmLazyTrySmall(sizeClass, bytes)
+            if (fallback != 0) return fallback
+        }
         if (reused == 0 && __ablaRuntimeWasmHeapCursor + bytes > __ablaRuntimeWasmHeapLimit &&
             __ablaRuntimeWasmParked >= __ablaRuntimeWasmReclaimAt) {
-            __ablaRuntimeWasmReclaim()
+            wasmReclaimOnMiss()
             reused = ablaRuntimeLoadI64(head)
+            if (reused == 0 && __ablaRuntimeWasmBoundedReclaim) {
+                val fallback = wasmLazyTrySmall(sizeClass, bytes)
+                if (fallback != 0) return fallback
+            }
         }
         if (reused != 0) {
             ablaRuntimeStoreI64(head, ablaRuntimeLoadI64(reused))
@@ -687,9 +836,30 @@ trusted fun __ablaRuntimeWasmMalloc(requested: int): int {
         var previous: int = 0
         var candidate = __ablaRuntimeWasmLargeFree
         while (candidate != 0) {
-            val next = ablaRuntimeLoadI64(candidate)
-            val available = ablaRuntimeLoadI64(candidate - 16)
+            var next = ablaRuntimeLoadI64(candidate)
+            var available = ablaRuntimeLoadI64(candidate - 16)
             if (available >= capacity) {
+                if (__ablaRuntimeWasmBoundedReclaim && available > capacity) {
+                    // Prefer a closer fit so a large request does not
+                    // repeatedly replace blocks used for smaller requests.
+                    var link = candidate
+                    var probe = next
+                    var work = 0
+                    while (probe != 0 && work < 128) {
+                        val bytes = ablaRuntimeLoadI64(probe - 16)
+                        val following = ablaRuntimeLoadI64(probe)
+                        if (bytes >= capacity && bytes < available) {
+                            previous = link
+                            candidate = probe
+                            available = bytes
+                            next = following
+                            if (bytes == capacity) break
+                        }
+                        link = probe
+                        probe = following
+                        work = work + 1
+                    }
+                }
                 if (previous == 0) __ablaRuntimeWasmLargeFree = next
                 else ablaRuntimeStoreI64(previous, next)
                 __ablaRuntimeWasmParked = __ablaRuntimeWasmParked - 16 - available
@@ -708,11 +878,15 @@ trusted fun __ablaRuntimeWasmMalloc(requested: int): int {
             previous = candidate
             candidate = next
         }
+        if (__ablaRuntimeWasmBoundedReclaim) {
+            val fallback = wasmLazyTryLarge(capacity)
+            if (fallback != 0) return fallback
+        }
         // Nothing fits: merge what is parked before growing memory.
         if (attempt == 0 && __ablaRuntimeWasmHeapCursor + 16 + capacity >
             __ablaRuntimeWasmHeapLimit &&
             __ablaRuntimeWasmParked >= __ablaRuntimeWasmReclaimAt) {
-            __ablaRuntimeWasmReclaim()
+            wasmReclaimOnMiss()
             attempt = 1
         } else attempt = 2
     }
@@ -1421,6 +1595,7 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
     if (which == 9) return __ablaRuntimeWasmParked
     if (which == 10) return __ablaRuntimeWasmRegionPageCacheCount
     if (which == 11) return __ablaRuntimeWasmReclaimsByBitmap
+    if (which == 13) return __ablaRuntimeWasmReclaimWorkPeak
     if (which >= 128 && which < 140) return __ablaRuntimeWasmGcPhaseAt(which - 128)
     if (which == 140) return __ablaRuntimeWasmLazySweeps
     if (which == 141) return __ablaRuntimeWasmLiveBytes
@@ -1746,7 +1921,12 @@ trusted fun __ablaRuntimeWasmLazySweepSupported(): bool = true
 trusted fun __ablaRuntimePlatformMemoryCollect(): int = __ablaRuntimeWasmMemoryCollectMode(0)
 
 /// Marks the tracked heap now and leaves sweeping to explicit steps.
-trusted fun __ablaRuntimePlatformMemoryCollectLazily(): int = __ablaRuntimeWasmMemoryCollectMode(2)
+trusted fun __ablaRuntimePlatformMemoryCollectLazily(): int {
+    if (__ablaRuntimeWasmLazySweepSupported() && __ablaRuntimeWasmRegion == 0) {
+        __ablaRuntimeWasmBoundedReclaim = true
+    }
+    __ablaRuntimeWasmMemoryCollectMode(2)
+}
 
 /// Sweeps up to the requested entries and returns the pending backlog.
 trusted fun __ablaRuntimePlatformMemorySweepStep(entries: int): int {
@@ -1897,6 +2077,9 @@ trusted fun __ablaRuntimeMemoryPressure(): int {
         __ablaRuntimeWasmLazyStep(__ablaRuntimeWasmLazyStepEntries)
         __ablaRuntimeWasmLazyPace()
         return 0
+    }
+    if (__ablaRuntimeWasmLazySweepSupported() && __ablaRuntimeWasmLimit == 4294967295) {
+        __ablaRuntimeWasmBoundedReclaim = true
     }
     __ablaRuntimeWasmMemoryCollectMode(1)
     // What the collection kept: after a lazy one, the garbage not yet swept is still counted live.

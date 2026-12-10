@@ -39,3 +39,26 @@ for (const limit of [1048576n, 2097152n]) {
     if (exports.stat(11n) < 1n) throw new Error(`limit ${limit}: no reclaim ordered its blocks by the bitmap`);
     if (grown > limit * 5n) throw new Error(`limit ${limit}: memory grew ${grown} bytes`);
 }
+
+for (const lazy of [0, 1]) {
+    const { instance: { exports } } = await WebAssembly.instantiate(module, {});
+    if (exports.seed_reclaim(lazy) !== 4096n * 16000n) throw new Error("failed to seed swept blocks");
+    const passes = exports.stat(7n);
+    const bitmap = exports.stat(11n);
+    if (exports.force_miss(100_663_296n) !== 131n) throw new Error("large allocation was corrupted");
+    const work = exports.stat(13n);
+    if (exports.stat(7n) <= passes) throw new Error("fixture did not force a reclaim");
+    if (lazy) {
+        if (work !== 2048n) throw new Error(`lazy reclaim visited ${work} free blocks`);
+        if (exports.stat(11n) !== bitmap) throw new Error("lazy miss invoked full bitmap reclaim");
+        if (exports.stat(2n) + exports.stat(3n) !== exports.stat(9n)) {
+            throw new Error("a bounded pass lost parked bytes");
+        }
+    } else {
+        if (work !== 0n) throw new Error("eager miss invoked bounded reclaim");
+    }
+    console.log(JSON.stringify({ lazy: Boolean(lazy), peakBlocksPerBoundedReclaim: Number(work) }));
+}
+
+const { instance: { exports: fit } } = await WebAssembly.instantiate(module, {});
+if (!fit.reuse_large_fit()) throw new Error("lazy allocation split a large block despite a closer fit");
