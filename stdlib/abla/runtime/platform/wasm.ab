@@ -321,7 +321,10 @@ trusted fun __ablaRuntimeWasmBump(bytes: int): int {
         // far from address 0, where a page count from 0 says nothing.)
         var step = (currentPages - (ablaRuntimeWasmHeapBase() >>> 16)) / 8
         if (step < 16) step = 16
-        if (step > 256) step = 256
+        // Lazy sweeps can release pages' worth of objects between misses.
+        // Leave at most 4 MiB of growth headroom after lazy mode has started.
+        val maximumStep = if (__ablaRuntimeWasmBoundedReclaim) 64 else 256
+        if (step > maximumStep) step = maximumStep
         if (growth < step &&
             ((currentPages + step) << 16) <=
                 __ablaRuntimeWasmMemoryMaximum) growth = step
@@ -1174,6 +1177,17 @@ trusted fun __ablaRuntimeWasmLazyComplete(): void {
         }
     } else kept = slots
     __ablaRuntimeWasmObjectSlots = kept
+    // A one-off startup mark can leave a much larger worklist than the
+    // settled heap needs. The bitmap owns the sweep now. Return that
+    // idle block when the surviving table no longer needs half of it.
+    val futureScratchBytes = kept * 5 // Four bytes per slot, plus the worklist's one-quarter reserve.
+    if (__ablaRuntimeWasmCollectionScratchBytes > 4194304 &&
+        futureScratchBytes < __ablaRuntimeWasmCollectionScratchBytes / 2) {
+        val scratch = __ablaRuntimeWasmCollectionScratch
+        __ablaRuntimeWasmCollectionScratch = 0
+        __ablaRuntimeWasmCollectionScratchBytes = 0
+        __ablaRuntimeWasmMallocFree(scratch)
+    }
     __ablaRuntimeWasmLazyEnd = 0
     __ablaRuntimeWasmMallocFree(__ablaRuntimeWasmLazyBits)
     __ablaRuntimeWasmLazyBits = 0

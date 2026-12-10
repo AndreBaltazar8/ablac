@@ -69,3 +69,9 @@ if (repeated.second_miss_reclaims() !== 1n) throw new Error("growth skipped avai
 
 const { instance: { exports: run } } = await WebAssembly.instantiate(module, {});
 if (!run.reuse_sweep_run()) throw new Error("lazy sweep did not preserve and reuse its unfinished run");
+
+for (const lazy of [0, 1]) {
+    const { instance: { exports: growth } } = await WebAssembly.instantiate(module, {});
+    const expected = lazy ? 4194304n : 16777216n;
+    if (growth.grow_step(lazy) !== expected) throw new Error(`unexpected growth step in lazy mode ${lazy}`);
+}
