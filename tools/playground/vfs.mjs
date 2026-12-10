@@ -2,7 +2,7 @@
 // standard library makes (open, read, write, stat, directory listing, rename, unlink). The stdlib is a read-only base
 // (a map from absolute path to bytes); every write lands in an overlay, so one base serves many compilations.
 // Paths are POSIX and absolute; a relative path is read against the working directory ("/").
-const ENOENT = 2, EIO = 5, EBADF = 9, EEXIST = 17, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENOTEMPTY = 39, ENOSYS = 38;
+const ENOENT = 2, EIO = 5, EBADF = 9, EFAULT = 14, EEXIST = 17, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENOTEMPTY = 39, ENOSYS = 38;
 const O_WRONLY = 1, O_RDWR = 2, O_CREAT = 0o100, O_EXCL = 0o200, O_TRUNC = 0o1000, O_APPEND = 0o2000, O_DIRECTORY = 0o200000;
 const AT_FDCWD = -100;
 // The most one file of the overlay may hold: a write or truncate past it fails (EIO / EINVAL) instead of allocating what the guest names.
@@ -52,8 +52,8 @@ export class Vfs {
         if (!this.removed.has(path) && this.base.has(path)) return this.base.get(path);
         return null;
     }
-    put(path, data) {
-        this.files.set(path, { data, mtime: this.clock() });
+    put(path, data, mode = 0o644) {
+        this.files.set(path, { data, mode, mtime: this.clock() });
         this.removed.delete(path);
         for (let parent = parentOf(path); !this.directories.has(parent); parent = parentOf(parent)) this.directories.add(parent);
     }
@@ -98,7 +98,8 @@ export function createSyscalls(vfs, memory, options = {}) {
         const heap = bytes();
         let end = ptr(address);
         const begin = end;
-        while (heap[end] !== 0) end++;
+        while (end < heap.length && heap[end] !== 0) end++;
+        if (end >= heap.length) throw new RangeError("unterminated path");
         return decoder.decode(heap.subarray(begin, end));
     };
     const resolve = (directory, path) => normalize(path.startsWith("/") ? path : `${directory}/${path}`);
@@ -107,12 +108,12 @@ export function createSyscalls(vfs, memory, options = {}) {
         const entry = descriptors.get(Number(dirfd));
         return entry ? resolve(entry.path, path) : null;
     };
-    const statBuffer = (address, kind, size, mtimeMs) => {
+    const statBuffer = (address, kind, size, mtimeMs, mode) => {
         const v = view();
         const base = ptr(address);
         for (let i = 0; i < 144; i += 8) v.setBigUint64(base + i, 0n, true);
         v.setBigUint64(base + 16, 1n, true);
-        v.setUint32(base + 24, kind === "directory" ? 0o040755 : 0o100644, true);
+        v.setUint32(base + 24, kind === "directory" ? 0o040755 : 0o100000 | mode, true);
         v.setBigInt64(base + 48, BigInt(size), true);
         v.setBigInt64(base + 56, 4096n, true);
         v.setBigInt64(base + 88, BigInt(Math.floor(mtimeMs / 1000)), true);
@@ -123,8 +124,8 @@ export function createSyscalls(vfs, memory, options = {}) {
         const kind = vfs.kind(path);
         if (kind === null) return -BigInt(ENOENT);
         const data = kind === "file" ? vfs.read(path) : null;
-        const mtime = vfs.files.get(path)?.mtime ?? 0;
-        return statBuffer(address, kind, data ? data.length : 4096, mtime);
+        const file = vfs.files.get(path);
+        return statBuffer(address, kind, data ? data.length : 4096, file?.mtime ?? 0, file?.mode ?? 0o644);
     };
     const open = (path, flags, mode) => {
         if (path === null) return -BigInt(EBADF);
@@ -133,14 +134,14 @@ export function createSyscalls(vfs, memory, options = {}) {
         if (kind === null) {
             if (!(flags & O_CREAT)) return -BigInt(ENOENT);
             if (vfs.kind(parentOf(path)) !== "directory") return -BigInt(ENOENT);
-            vfs.put(path, new Uint8Array(0));
+            vfs.put(path, new Uint8Array(0), mode & 0o777);
         } else {
             if (flags & O_CREAT && flags & O_EXCL) return -BigInt(EEXIST);
             if (kind === "directory" && write) return -BigInt(EISDIR);
             if (kind === "file" && flags & O_DIRECTORY) return -BigInt(ENOTDIR);
         }
         const isDirectory = vfs.kind(path) === "directory";
-        if (!isDirectory && write && (flags & O_TRUNC)) vfs.put(path, new Uint8Array(0));
+        if (!isDirectory && write && (flags & O_TRUNC)) vfs.put(path, new Uint8Array(0), vfs.files.get(path)?.mode);
         else if (!isDirectory && write && !vfs.files.has(path)) vfs.put(path, vfs.read(path).slice());
         const fd = next++;
         descriptors.set(fd, { path, position: 0, write, append: (flags & O_APPEND) !== 0, directory: isDirectory, entries: null });
@@ -173,7 +174,10 @@ export function createSyscalls(vfs, memory, options = {}) {
     const rename = (from, to) => {
         const data = vfs.read(from);
         if (data === null) return vfs.kind(from) === "directory" ? -BigInt(ENOSYS) : -BigInt(ENOENT);
-        vfs.put(to, data.slice());
+        if (from === to) return 0n;
+        if (vfs.kind(parentOf(to)) !== "directory") return -BigInt(ENOENT);
+        if (vfs.kind(to) === "directory") return -BigInt(EISDIR);
+        vfs.put(to, data.slice(), vfs.files.get(from)?.mode);
         vfs.remove(from);
         return 0n;
     };
@@ -298,6 +302,33 @@ export function createSyscalls(vfs, memory, options = {}) {
                     const data = new Uint8Array(Number(a1));
                     data.set(file.data.subarray(0, Number(a1)));
                     file.data = data;
+                    return 0n;
+                }
+                case 91: { // fchmod
+                    const entry = descriptors.get(Number(a0));
+                    if (!entry) return -BigInt(EBADF);
+                    if (entry.directory) return -BigInt(EINVAL);
+                    const mode = Number(a1) & 0o777;
+                    const file = vfs.files.get(entry.path);
+                    if (file) file.mode = mode;
+                    else {
+                        const data = vfs.read(entry.path);
+                        if (data === null) return -BigInt(ENOENT);
+                        vfs.put(entry.path, data.slice(), mode);
+                    }
+                    return 0n;
+                }
+                case 332: { // statx: all existing paths are on one mount
+                    if (!(Number(a3) & 4096)) return -BigInt(ENOSYS);
+                    const name = cstring(a1);
+                    const path = name !== "" || (Number(a2) & 4096) ? at(a0, name) : null;
+                    if (path === null || vfs.kind(path) === null) return -BigInt(ENOENT);
+                    const base = ptr(a4);
+                    const heap = bytes();
+                    if (base + 256 > heap.length) return -BigInt(EFAULT);
+                    heap.fill(0, base, base + 256);
+                    view().setUint32(base, 4096, true); // STATX_MNT_ID
+                    view().setBigUint64(base + 144, 1n, true);
                     return 0n;
                 }
                 case 74: case 75: case 72: return 0n; // fsync, fdatasync, fcntl

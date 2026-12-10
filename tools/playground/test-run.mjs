@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { runProgram } from "./run.mjs";
+import { Vfs, createSyscalls } from "./vfs.mjs";
 
 async function run(name, options = {}) {
     const input = await readFile(path.join(process.argv[2], name + ".wasm"));
@@ -61,4 +62,33 @@ assert.deepEqual(invalid.exit, { type: "exit", trap: "memory-limit" });
 const output = await run("hello", { limits: { outputBytes: 4 } });
 assert.equal(output.stdout, "hell");
 assert.deepEqual(output.exit, { type: "exit", trap: "output-limit" });
-process.stdout.write("Playground runner: streaming, preopen, exit status, watchdog, memory and output caps passed\n");
+const memory = new WebAssembly.Memory({ initial: 1 });
+const heap = new Uint8Array(memory.buffer);
+const stat = new DataView(memory.buffer);
+heap.set(new TextEncoder().encode("/seed.txt\0"), 16);
+const base = new Map([["/seed.txt", Uint8Array.of(42)]]);
+const vfs = new Vfs(base);
+const syscall = createSyscalls(vfs, () => memory);
+const fd = syscall(257, -100, 16, 0, 0);
+assert.equal(syscall(91, fd, 0o600), 0n);
+assert.equal(syscall(262, -100, 16, 256, 0), 0n);
+assert.equal(stat.getUint32(256 + 24, true), 0o100600);
+assert.equal(syscall(332, fd, 0, 4096, 4096, 512), 0n);
+assert.equal(stat.getUint32(512, true), 4096);
+assert.equal(stat.getBigUint64(512 + 144, true), 1n);
+assert.equal(syscall(332, -100, 16, 256, 4096, 768), 0n);
+assert.equal(stat.getBigUint64(768 + 144, true), 1n);
+assert.equal(syscall(332, -100, 16, 256, 4096, 65535), -14n);
+assert.equal(syscall(82, 16, 16), 0n);
+assert.equal(syscall(87, 16), 0n);
+assert.equal(vfs.read("/seed.txt"), null);
+assert.deepEqual(new Vfs(base).read("/seed.txt"), Uint8Array.of(42));
+
+const stopping = new AbortController();
+const stopped = await runProgram({ wasm: new ArrayBuffer(4), signal: stopping.signal }, () => {}, () => ({
+    addEventListener() {},
+    postMessage() { stopping.abort(); },
+    terminate() {},
+}));
+assert.deepEqual(stopped, { type: "exit", trap: "stopped" });
+process.stdout.write("Playground runner: streaming, preopen, exit status, watchdog, memory and output caps, stop, and virtual file operations passed\n");
