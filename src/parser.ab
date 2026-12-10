@@ -1117,13 +1117,18 @@ val BOOTSTRAP_PARSER_CHAIN_MESSAGE = "an else-if or `??` chain of more than $BOO
 var bootstrapParserOperatorChainLimit = 10000
 var bootstrapParserOperators = 0
 
-/** Where a tag-form subparser invocation (`$xml <a><b/></a>`) written from `begin` (its `<`) ends, for the formatter: just after the tag that closes the first
- *  element (`<x>` ... `</x>`, `<x/>`, over lines while one is open; a comment, `<![CDATA[...]]>` and `<?...?>` are text, as are a quoted attribute and a `{...}` hole),
- *  else the end of its first line. */
-fun bootstrapSubparserTagEnd(source: string, begin: int): int {
+private fun bootstrapSubparserTagNameStart(byte: int): bool =
+    (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || byte == 95 || byte == 58 || byte >= 128
+
+/** Where a tag-form subparser invocation ends, just after the first element closes. With no complete element, the
+ *  formatter keeps the first line and a speculative continuation returns -1. */
+fun bootstrapSubparserTagEnd(source: string, begin: int, keepFirstLine: bool = true): int {
     val size = source.size
-    var first = begin
-    while (first < size && source[first] != 10) first = first + 1
+    var first = -1
+    if (keepFirstLine) {
+        first = begin
+        while (first < size && source[first] != 10) first = first + 1
+    }
     var index = begin
     var depth = 0
     while (index < size) {
@@ -1159,7 +1164,7 @@ fun bootstrapSubparserTagEnd(source: string, begin: int): int {
                 if (close < 0) return first
                 index = close + 1
                 if (depth <= 0) return index
-            } else if ((next >= 97 && next <= 122) || (next >= 65 && next <= 90) || next == 95 || next == 58 || next >= 128) {
+            } else if (bootstrapSubparserTagNameStart(next)) {
                 depth = depth + 1
                 index = index + 1
                 var open = true
@@ -1188,6 +1193,18 @@ fun bootstrapSubparserTagEnd(source: string, begin: int): int {
         } else index = index + 1
     }
     if (depth <= 0) size else first
+}
+
+/** A provider may start its payload on the next line. Cross the newline only for a complete tag-shaped payload.
+ *  The provider validates the tag when the invocation is expanded. */
+fun bootstrapSubparserNextLineTagEnd(source: string, tokens: array<BootstrapToken>, position: int): int {
+    if (position >= tokens.size || tokens[position].kind() != BOOTSTRAP_TOKEN_NEWLINE) return -1
+    var next = position + 1
+    while (next < tokens.size && tokens[next].kind() == BOOTSTRAP_TOKEN_NEWLINE) next = next + 1
+    if (next >= tokens.size || tokens[next].kind() != BOOTSTRAP_TOKEN_LESS) return -1
+    val begin = tokens[next].begin()
+    if (begin + 1 >= source.size || !bootstrapSubparserTagNameStart(source[begin + 1])) return -1
+    bootstrapSubparserTagEnd(source, begin, false)
 }
 
 /** Set while the formatter parses (bootstrapFormat): a subparser invocation is then bounded for keeping it as it is, not for compiling it. */
@@ -2720,16 +2737,17 @@ class BootstrapParser(
             end = this.tokens[this.position].end()
             this.position = this.position + 1
         }
-        var finished = false
-        // The formatter's parse (bootstrapParserFormatterMode): an invocation written `$name <tag ...>text</tag>` runs to the end of its tags, past the `;`, `,`
-        // and `&` its text may hold (`&amp;`), and over lines while a tag is open: the formatter keeps the whole of it as it is. Compilation is unchanged.
-        if (bootstrapParserFormatterMode && this.at(BOOTSTRAP_TOKEN_LESS)) {
-            val stop = bootstrapSubparserTagEnd(this.source, this.tokens[this.position].begin())
+        val stop = if (name != "" && this.at(BOOTSTRAP_TOKEN_NEWLINE))
+            bootstrapSubparserNextLineTagEnd(this.source, this.tokens, this.position)
+        else if (bootstrapParserFormatterMode && this.at(BOOTSTRAP_TOKEN_LESS))
+            bootstrapSubparserTagEnd(this.source, this.tokens[this.position].begin())
+        else -1
+        var finished = stop >= 0
+        if (finished) {
             while (!this.at(BOOTSTRAP_TOKEN_END) && this.tokens[this.position].begin() < stop) {
                 if (!this.at(BOOTSTRAP_TOKEN_NEWLINE)) end = this.tokens[this.position].end()
                 this.position = this.position + 1
             }
-            finished = true
         }
         while (!finished && !this.at(BOOTSTRAP_TOKEN_END)) {
             if (this.at(BOOTSTRAP_TOKEN_LPAREN) || this.at(BOOTSTRAP_TOKEN_LBRACKET) ||

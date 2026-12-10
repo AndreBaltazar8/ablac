@@ -14,7 +14,7 @@ mkdir -p "$out"
 "$compiler" build "$cases/valid.ab" --fast -o "$out/valid"
 "$out/valid"
 
-for case in local preview-local transitive/main; do
+for case in local preview-local transitive/main tag-next-line; do
     output="$out/${case//\//-}"
     "$compiler" build "$cases/$case.ab" --fast -o "$output"
     "$output"
@@ -109,6 +109,65 @@ for tier in interp bridge; do
         'error[E_EVAL_INTRINSIC_ARITY]: parserExpect expects 2 arguments, got 3'"$sema_arity"
 done
 echo 'raw isolation: trusted editor expansion, overlay edit, and opaque local provider'
+
+# A local token provider is not evaluated by the editor. Its next-line tag
+# still belongs to the opaque invocation, so unrelated declarations parse.
+node --input-type=module - "$compiler" "$cases" <<'JS'
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const [compiler, root] = process.argv.slice(2);
+const file = path.join(root, 'tag-next-line.ab');
+const uri = pathToFileURL(file).href;
+const text = fs.readFileSync(file, 'utf8');
+const projection = { fields: ['diagnostics', 'symbols'] };
+const requests = [
+    ['initialize', { workspaceRoots: [root], analysisMode: 'graph-v2' }],
+    ['document/open', { uri, version: 1, text }],
+    ['analyze', projection],
+    ['document/change', { uri, version: 2, text: text.replace('<Number>', '< Number>') }],
+    ['analyze', projection],
+    ['shutdown', {}],
+];
+const analysis = spawnSync(compiler, ['analyze', '--stdio'], {
+    input: requests.map(([method, params], index) =>
+        JSON.stringify({ schema: 1, id: index + 1, method, params })).join('\n') + '\n',
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+});
+assert.ifError(analysis.error);
+assert.equal(analysis.status, 0, analysis.stderr || analysis.signal);
+const responses = analysis.stdout.trim().split('\n').map(JSON.parse);
+function document(id) {
+    const response = responses.find(row => row.id === id);
+    const doc = response?.result?.documents.find(entry => entry.uri === uri);
+    assert.ok(doc, JSON.stringify(response));
+    return doc;
+}
+const valid = document(3);
+assert.ok(!valid.diagnostics.some(d => d.code.startsWith('E_PARSE_')), JSON.stringify(valid.diagnostics));
+assert.ok(valid.symbols.some(symbol => symbol.name === 'main'));
+const malformed = document(5);
+assert.ok(malformed.diagnostics.some(d => d.code === 'E_PARSE_EXPRESSION'), JSON.stringify(malformed.diagnostics));
+JS
+echo 'raw isolation: a deferred tag can start on the next line, but a bare less-than token is refused'
+
+bad_tag="$out/bad-tag"
+mkdir -p "$bad_tag"
+cp "$cases/tag-provider.ab" "$bad_tag/"
+sed 's/Number/Wrong/g' "$cases/tag-next-line.ab" > "$bad_tag/main.ab"
+if "$compiler" build "$bad_tag/main.ab" --fast -o "$bad_tag/program" > "$bad_tag/build.log" 2>&1; then
+    echo 'raw isolation: the provider accepted a wrong tag' >&2
+    exit 1
+fi
+errors=$(grep '^error\[' "$bad_tag/build.log" || true)
+if [[ $errors != 'error[E_SUBPARSER_FAILURE]: expected a Number tag' ]]; then
+    cat "$bad_tag/build.log" >&2
+    exit 1
+fi
 
 # A module the program imports, edited on disk between two analyses of one session (the editor's re-analysis, watch mode): its
 # imports are read again, so the raw provider it stops importing no longer bounds the program's `$rawTest` site, and the one it
