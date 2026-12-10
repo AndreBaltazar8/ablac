@@ -163,6 +163,39 @@ if (isMainThread) {
 }
 ```
 
+## Embed a freestanding module on the page
+
+The page-main embedding is for browser engines whose guest exports need
+page-owned APIs. Build the module with `#wasmBuildModule(..., threads = true)`
+from `abla/wasm/build`. Emit its JavaScript adapters with
+`#wasmEmitPageMainLauncher(outputDirectory)` from `abla/wasm/threads/build`.
+Grant the build helper `filesystem.write` to stage the adapters.
+
+Import `prepareAblaPageMain` from `abla-thread-page-main.mjs` and pass the
+compiled `WebAssembly.Module` and the engine's `imports` object. The helper
+uses the linked memory limits and supplies `env.memory`, scheduler imports,
+and clock imports. The engine provides its remaining host functions. Set
+`childImportsUrl` to a module with a default import factory to provide
+worker-specific functions. A child calling a page-only function fails with
+the qualified import name.
+
+Wait for preparation before calling `invoke(name, ...args)`. It returns a
+Promise for the guest result. Queue input and frame calls in the engine
+while an invocation is pending. The loader rejects re-entry, including a
+synchronous callback from a guest import. Call `close()` to retire the
+instance and terminate its children. The engine must cancel or settle its
+own suspending imports and discard the retired instance and memory.
+
+Page-main requires cross-origin isolation, WebAssembly JSPI
+(`WebAssembly.promising` and `WebAssembly.Suspending`), and
+`Atomics.waitAsync`. Bootstrap reports missing capabilities. Use the
+dedicated-worker main launcher for a worker-safe workload on hosts without
+those capabilities.
+
+This embedding supports bootstrap and page exports with engine-provided
+suspending imports. Keep current page guest calls free of contended runtime
+waits. Shared collection is disabled in page-main mode.
+
 ## Size memory and the worker pool
 
 | Manifest key | Default | What it controls |
