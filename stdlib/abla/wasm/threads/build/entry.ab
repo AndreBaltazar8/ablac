@@ -16,6 +16,8 @@ compile fun wasmThreadSchedulerJavaScript(): string =
     const lockEpoch = 1;
     const queueEpoch = 2;
     const start = 3;
+    const jobsStarted = 1;
+    const maintenanceStarted = 2;
     const queueHead = 4;
     const queueLength = 5;
     const waiting = 6;
@@ -40,8 +42,12 @@ compile fun wasmThreadSchedulerJavaScript(): string =
     const completion = slot => slotBase + (slot + 1) * 2;
     const reported = slot => completion(slot) + 1;
     const queueBase = count => completion(count);
-    const description = slot => slot === -2 ? "thread launcher" :
-        (slot === -1 ? "guest main" : `thread worker ${slot}`);
+    function description(slot, childCount) {
+        if (slot === -2) return "thread launcher";
+        if (slot === -1) return "guest main";
+        if (slot === childCount) return "maintenance worker";
+        return `thread worker ${slot}`;
+    }
 
     function wake(words, at) {
         Atomics.add(words, at, 1);
@@ -59,7 +65,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
     }
 
     function prepareThread(guest, config) {
-        const { memory, size, capacity, slot, stackBytes, linkedBytes, metadata } = config;
+        const { memory, size, capacity, slot, stackBytes, linkedBytes, metadata, workerCount } = config;
         const low = uintExport(guest, "__stack_low");
         const high = uintExport(guest, "__stack_high");
         const heap = uintExport(guest, "__heap_base");
@@ -73,7 +79,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
 
         const tlsSize = guest.__tls_size === undefined ? 0 : uintExport(guest, "__tls_size");
         let tlsBase = 0;
-        let reserved = low + (queueBase(size) + capacity * 2) * 4;
+        let reserved = low + (queueBase(workerCount) + capacity * 2) * 4;
         if (tlsSize !== 0) {
             const alignment = uintExport(guest, "__tls_align");
             if (alignment === 0 || (alignment & (alignment - 1)) !== 0 ||
@@ -83,9 +89,9 @@ compile fun wasmThreadSchedulerJavaScript(): string =
             const stride = align(tlsSize, alignment);
             const first = align(reserved, alignment);
             tlsBase = first + (slot + 1) * stride;
-            reserved = first + (size + 1) * stride;
+            reserved = first + (workerCount + 1) * stride;
         }
-        const required = reserved - low + (size + 1) * stackBytes;
+        const required = reserved - low + (workerCount + 1) * stackBytes;
         if (required > high - low) {
             throw new Error(`Threaded Wasm needs ${required} stack reservation bytes for ${size} child workers; ` +
                 `linked with ${high - low}. Raise ABLA_WASM_STACK_BYTES or reduce childCount.`);
@@ -102,51 +108,55 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         const shared = new Int32Array(metadata);
         const previous = Atomics.compareExchange(shared, 0, -1, low);
         if (previous !== -1 && (previous >>> 0) !== low) throw new Error("Inconsistent threaded Wasm layout");
-        return { address: low, words: poolWords(memory, low, size, capacity), resetTls,
+        return { address: low, words: poolWords(memory, low, workerCount, capacity), resetTls,
             stackLow: stackHigh - stackBytes, stackHigh, tlsBase };
     }
 
     // Only the event-loop supervisor publishes the first fatal record. It
     // never needs the scheduler, heap, or initialization lock to do so.
-    export function createCohort({ memory, childCount, stackBytes = defaultStackBytes, linkedBytes, queueCapacity = 1024 }) {
+    export function createCohort({ memory, childCount, stackBytes = defaultStackBytes, linkedBytes, queueCapacity = 1024, maintenance = false }) {
+        const workerCount = childCount + (maintenance ? 1 : 0);
         if (!(memory instanceof WebAssembly.Memory) || !(memory.buffer instanceof SharedArrayBuffer)) {
             throw new TypeError("Abla threads require an imported shared WebAssembly.Memory");
         }
         if (!Number.isSafeInteger(childCount) || childCount < 1 ||
             !Number.isSafeInteger(stackBytes) || stackBytes < 16 || stackBytes % 16 !== 0 ||
             !Number.isSafeInteger(queueCapacity) || queueCapacity < 1 ||
-            (childCount + 1) * stackBytes + (queueBase(childCount) + queueCapacity * 2) * 4 > memory.buffer.byteLength) {
+            (workerCount + 1) * stackBytes + (queueBase(workerCount) + queueCapacity * 2) * 4 > memory.buffer.byteLength) {
             throw new RangeError("Invalid Abla thread pool or stack reservation");
         }
         const metadata = new SharedArrayBuffer(4);
         const shared = new Int32Array(metadata);
         Atomics.store(shared, 0, -1);
         let terminal;
+        function publishStart(phase) {
+            const address = Atomics.load(shared, 0);
+            if (terminal) throw terminal;
+            if (address === -1) throw new Error("Missing shared thread pool layout");
+            const words = poolWords(memory, address >>> 0, workerCount, queueCapacity);
+            Atomics.store(words, start, phase);
+            Atomics.notify(words, start);
+        }
         return {
             childCount,
             bootstrap(index) {
                 const slot = index - 1;
+                const role = index === 0 ? "main" : (slot === childCount ? "maintenance" : "child");
                 return {
-                    memory, metadata, size: childCount, capacity: queueCapacity, stackBytes, linkedBytes,
-                    role: index === 0 ? "main" : "child", slot, label: description(slot),
+                    memory, metadata, size: childCount, workerCount, capacity: queueCapacity,
+                    stackBytes, linkedBytes, role, slot, label: description(slot, childCount),
                 };
             },
-            releaseStart() {
-                const address = Atomics.load(shared, 0);
-                if (terminal) throw terminal;
-                if (address === -1) throw new Error("Missing shared thread pool layout");
-                const words = poolWords(memory, address >>> 0, childCount, queueCapacity);
-                Atomics.store(words, start, 1);
-                Atomics.notify(words, start);
-            },
+            releaseStart() { publishStart(jobsStarted); },
+            releaseMaintenance() { publishStart(maintenanceStarted); },
             onWorkerFailure({ index, error, phase }) {
                 if (terminal) return terminal;
-                const slot = index >= 0 && index <= childCount ? index - 1 : -2;
-                terminal = new Error(`Abla ${description(slot)} failed: ${error.message}`, { cause: error });
+                const slot = index >= 0 && index <= workerCount ? index - 1 : -2;
+                terminal = new Error(`Abla ${description(slot, childCount)} failed: ${error.message}`, { cause: error });
                 const raw = Atomics.load(shared, 0);
                 if (raw === -1) return terminal;
                 const address = raw >>> 0;
-                const words = poolWords(memory, address, childCount, queueCapacity);
+                const words = poolWords(memory, address, workerCount, queueCapacity);
                 if (Atomics.compareExchange(words, failureClaim, 0, 1) === 0) {
                     const reason = phase === "bootstrap" || slot === -2 ? workerLost :
                         (Atomics.load(words, reported(slot)) || workerLost);
@@ -158,7 +168,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
                     Atomics.store(words, failure, reason);
                     wake(words, lockEpoch);
                     wake(words, queueEpoch);
-                    for (let child = -1; child < childCount; child++) wake(words, completion(child));
+                    for (let child = -1; child < workerCount; child++) wake(words, completion(child));
                     Atomics.store(words, start, -1);
                     Atomics.notify(words, start);
                 }
@@ -171,7 +181,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         return (BigInt(slots) + 1n) * (BigInt(stackBytes) + 16n) + 65536n;
     }
 
-    export function threadPoolSettings(module) {
+    export function threadPoolSettings(module, maintenance = false) {
         const sections = WebAssembly.Module.customSections(module, "abla.thread-pool");
         if (sections.length !== 1 || sections[0].byteLength !== 12) {
             throw new Error("Missing or invalid Abla thread pool settings. Rebuild for wasm32-wasi-threads.");
@@ -181,7 +191,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         const stackBytes = view.getUint32(4, true);
         const linkedBytes = view.getUint32(8, true);
         if (slots === 0 || stackBytes === 0 || stackBytes % 16 !== 0 || linkedBytes % 16 !== 0 ||
-            stackReservation(slots, stackBytes) > BigInt(linkedBytes)) {
+            stackReservation(slots + (maintenance ? 1 : 0), stackBytes) > BigInt(linkedBytes)) {
             throw new Error("Invalid Abla thread pool stack reservation");
         }
         return { slots, stackBytes, linkedBytes };
@@ -221,9 +231,9 @@ compile fun wasmThreadSchedulerJavaScript(): string =
     }
 
     function scheduler(config, layout, pageTurn) {
-        const { memory, slot, size, capacity } = config;
+        const { memory, slot, size, capacity, workerCount } = config;
         const { words, address } = layout;
-        const queue = queueBase(size);
+        const queue = queueBase(workerCount);
         let admitted = false;
 
         function unlock() {
@@ -397,7 +407,7 @@ compile fun wasmThreadSchedulerJavaScript(): string =
                 },
                 thread_failure_address: () => address + failure * 4,
                 thread_pool_slot: () => slot,
-                thread_pool_size: () => size,
+                thread_pool_size: () => workerCount,
                 thread_report_failure(reason) {
                     throw new ThreadFailure(Atomics.load(words, failure) || reason || trap);
                 },
@@ -537,18 +547,26 @@ compile fun wasmThreadSchedulerJavaScript(): string =
                 }
                 active = scheduler(config, layout);
                 const main = config.role === "main";
-                const entry = main ? guest._start : guest.__ablaThreadStart;
-                if (typeof entry !== "function") throw new Error(main ? "Missing _start" : "Missing __ablaThreadStart");
+                const maintenance = config.role === "maintenance";
+                const entryName = main ? "_start" : maintenance ? "__ablaPageGcMaintenance" : "__ablaThreadStart";
+                const entry = guest[entryName];
+                if (typeof entry !== "function") throw new Error(`Missing ${entryName}`);
+                const phase = maintenance ? maintenanceStarted : jobsStarted;
                 setTimeout(() => {
                     const { words } = layout;
-                    while (Atomics.load(words, start) === 0 && !Atomics.load(words, failure)) {
-                        Atomics.wait(words, start, 0);
+                    for (;;) {
+                        const observed = Atomics.load(words, start);
+                        if (Atomics.load(words, failure)) return;
+                        if (observed >= phase) break;
+                        Atomics.wait(words, start, observed);
                     }
-                    if (Atomics.load(words, failure)) return;
                     try {
                         if (main) {
                             entry();
                             self.postMessage({ type: "abla-main-exit", code: 0 });
+                        } else if (maintenance) {
+                            entry();
+                            if (!Atomics.load(words, failure)) throw new Error("Abla maintenance loop returned");
                         } else active.runChild(entry);
                     } catch (error) {
                         if (main && error instanceof ProcessExit) {
@@ -585,7 +603,8 @@ private compile fun wasmPageMainJavaScript(): string = """
     import { createCohort, createAblaPageMainHost, threadPoolSettings } from "./abla-threads.mjs";
 
     const reservedExports = new Set([
-        "__ablaPageMainInit", "__ablaThreadStart", "__set_stack_limits", "__wasm_init_tls", "_start",
+        "__ablaPageMainInit", "__ablaPageMainIdle", "__ablaPageMainResume", "__ablaPageGcMaintenance",
+        "__ablaThreadStart", "__set_stack_limits", "__wasm_init_tls", "_start",
     ]);
 
     function createMemory(module) {
@@ -622,13 +641,13 @@ private compile fun wasmPageMainJavaScript(): string = """
         }
 
         const memory = createMemory(module);
-        const { slots, stackBytes, linkedBytes } = threadPoolSettings(module);
+        const { slots, stackBytes, linkedBytes } = threadPoolSettings(module, true);
         if (childCount > slots) {
             console.warn(`Abla page-main capped the pool from ${childCount} to ${slots} child workers. ` +
                 `Linked reservation is ${linkedBytes} bytes. Raise wasmThreadStackSlots in abla.toml and rebuild.`);
             childCount = slots;
         }
-        const cohort = createCohort({ memory, childCount, stackBytes, linkedBytes });
+        const cohort = createCohort({ memory, childCount, stackBytes, linkedBytes, maintenance: true });
         const host = createAblaPageMainHost(cohort.bootstrap(0), imports);
         const controller = new AbortController();
         const workerUrl = new URL("./abla-thread-page-child.mjs", import.meta.url);
@@ -655,10 +674,10 @@ private compile fun wasmPageMainJavaScript(): string = """
         }
 
         let guest;
+        let idle;
+        let resume;
         const entries = new Map();
-        async function enter(name, args) {
-            if (terminal) throw terminal;
-            if (rejectActive !== undefined) throw new Error("An Abla page-main export is already running or suspended");
+        function guestEntry(name) {
             let run = entries.get(name);
             if (run === undefined) {
                 if (!Object.hasOwn(guest, name) || typeof guest[name] !== "function") {
@@ -667,14 +686,26 @@ private compile fun wasmPageMainJavaScript(): string = """
                 run = WebAssembly.promising(guest[name]);
                 entries.set(name, run);
             }
+            return run;
+        }
+
+        async function enter(name, args, initializing = false) {
+            if (terminal) throw terminal;
+            if (rejectActive !== undefined) throw new Error("An Abla page-main export is already running or suspended");
+            const run = guestEntry(name);
             host.beginEntry();
             const stopped = new Promise((_, reject) => { rejectActive = reject; });
             try {
                 // Queue the guest call so synchronous reentry sees the active guard,
                 // and all rejections have a handler before Wasm can call back into JS.
-                const result = Promise.resolve().then(() => {
+                const result = Promise.resolve().then(async () => {
                     if (terminal) throw terminal;
-                    return run(...args);
+                    if (!initializing) await resume();
+                    if (terminal) throw terminal;
+                    const value = await run(...args);
+                    if (terminal) throw terminal;
+                    await idle();
+                    return value;
                 });
                 return await Promise.race([result, stopped]);
             } catch (error) {
@@ -688,15 +719,18 @@ private compile fun wasmPageMainJavaScript(): string = """
             const instance = await WebAssembly.instantiate(module, host.imports);
             guest = instance.exports;
             host.prepare(instance);
+            idle = guestEntry("__ablaPageMainIdle");
+            resume = guestEntry("__ablaPageMainResume");
             pool = await startAblaWorkerPool(module, workerUrl, {
                 createWorker,
-                size: childCount,
+                size: childCount + 1,
                 signal: controller.signal,
                 bootstrap: index => ({ ...cohort.bootstrap(index + 1), factory, pageFunctions }),
                 onWorkerFailure: ({ index, error, phase }) => failure(index + 1, error, phase),
             });
             cohort.releaseStart();
-            await enter("__ablaPageMainInit", []);
+            await enter("__ablaPageMainInit", [], true);
+            cohort.releaseMaintenance();
         } catch (error) {
             const diagnostic = failure(-1, error, "bootstrap");
             await pool?.close().catch(() => {});
