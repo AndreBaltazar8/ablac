@@ -86,13 +86,27 @@ cmp -s bytes.ab "$cases/bytes.expected.ab" || { diff bytes.ab "$cases/bytes.expe
 
 # W_COPY_CALL, W_POSITIONAL_CONSTRUCTOR, W_WHEN_LADDER and W_INDEX_LOOP (their own hints), taken by default: copy.ab, positional.ab,
 # ladder.ab and index.ab.
-for hint in copy:W_COPY_CALL positional:W_POSITIONAL_CONSTRUCTOR ladder:W_WHEN_LADDER index:W_INDEX_LOOP; do
+for hint in copy:W_COPY_CALL positional:W_POSITIONAL_CONSTRUCTOR ladder:W_WHEN_LADDER \
+    ladder-comment:W_WHEN_LADDER ladder-or:W_WHEN_LADDER index:W_INDEX_LOOP; do
     name=${hint%%:*}
     cp "$cases/$name.ab" "$name.ab"
     "$compiler" fix "$name.ab" --write > "$name.log" 2>&1 || fail "${hint#*:} failed" "$name.log"
     grep -qF "${hint#*:} 1" "$name.log" || fail "${hint#*:} was not applied by default" "$name.log"
     cmp -s "$name.ab" "$cases/$name.expected.ab" || { diff "$name.ab" "$cases/$name.expected.ab" || true; fail "${hint#*:} did not give $name.expected.ab" "$name.log"; }
 done
+cp "$cases/ladder-unhandled.ab" ladder-unhandled.ab
+"$compiler" fix ladder-unhandled.ab --only W_WHEN_LADDER --write > ladder-unhandled.log 2>&1 ||
+    fail "W_WHEN_LADDER: negative cases failed to analyze" ladder-unhandled.log
+grep -qF 'applied 0 fix(es)' ladder-unhandled.log &&
+    cmp -s ladder-unhandled.ab "$cases/ladder-unhandled.ab" ||
+    fail "W_WHEN_LADDER rewrote a mixed, duplicate, or inline-comment ladder" ladder-unhandled.log
+
+cp "$cases/annotation.ab" annotation.ab
+"$compiler" fix annotation.ab --only W_REDUNDANT_ANNOTATION --write > annotation.log 2>&1 ||
+    fail "W_REDUNDANT_ANNOTATION failed" annotation.log
+grep -qF 'W_REDUNDANT_ANNOTATION 2' annotation.log &&
+    cmp -s annotation.ab "$cases/annotation.expected.ab" ||
+    fail "W_REDUNDANT_ANNOTATION did not keep the contextual or already-used annotations" annotation.log
 
 # Several files, and a directory (multi/): one analysis an entry, the first named file no earlier analysis reached. Named, main.ab and
 # other.ab are fixed and lib.ab, which main.ab imports but is not named, is left as it is; the directory has all three fixed.
@@ -171,7 +185,7 @@ for file in main word; do
 done
 grep -q "^skipped W_SIZE_COMPARISON .*word.ab:6: the code runs at compile time" subparser.log || fail "a subparser: the fix in code run at compile time was not left" subparser.log
 
-for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/logical.ab" logical.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab "$cases/index.ab" index.ab folder/main.ab folder/other.ab "$cases/compile-time.ab" ct.ab "$cases/subparser/main.ab" subparser/main.ab; do
+for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/logical.ab" logical.ab "$cases/bytes.ab" bytes.ab "$cases/copy.ab" copy.ab "$cases/positional.ab" positional.ab "$cases/ladder.ab" ladder.ab "$cases/ladder-comment.ab" ladder-comment.ab "$cases/ladder-or.ab" ladder-or.ab ladder-unhandled.ab "$cases/annotation.ab" annotation.ab "$cases/index.ab" index.ab folder/main.ab folder/other.ab "$cases/compile-time.ab" ct.ab "$cases/subparser/main.ab" subparser/main.ab; do
     "$compiler" build "$program" -o program > build.log 2>&1 || fail "$program did not build" build.log
     set +e
     ./program

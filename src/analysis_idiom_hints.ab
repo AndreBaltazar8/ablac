@@ -419,7 +419,10 @@ private fun idiomLadderLiteral(expression: BootstrapExpression): string {
     if (expression.kind == "string" && expression.children.size == 0) return "s:" + expression.text
     if (expression.kind == "integer" && expression.children.size == 0) return "i:" + expression.text
     if (expression.kind == "unary-" && expression.children.size == 1 && expression.children[0].kind == "integer" &&
-        expression.children[0].children.size == 0) return "i:-" + expression.children[0].text
+        expression.children[0].children.size == 0) {
+        val magnitude = expression.children[0].text
+        return if (magnitude == "0") "i:0" else "i:-$magnitude"
+    }
     ""
 }
 
@@ -463,6 +466,35 @@ private fun idiomLadderBody(source: string, body: BootstrapExpression): string {
     result + text.slice(start, text.size)
 }
 
+// Only the gap before the next arm may lose a comment. A line starting
+// in the previous body or ending at the next token cannot be a whole line.
+private fun idiomLadderGap(source: string, begin: int, end: int, var comments: array<string>): string {
+    var code = ""
+    var at = begin
+    while (at < end) {
+        var lineEnd = at
+        while (lineEnd < end && source[lineEnd] != 10) lineEnd = lineEnd + 1
+        var first = at
+        while (first < lineEnd && (source[first] == 32 || source[first] == 9)) first = first + 1
+        if ((at == 0 || source[at - 1] == 10) && lineEnd < end && first + 1 < lineEnd &&
+            source[first] == 47 && source[first + 1] == 47) {
+            val commentEnd = if (lineEnd > first && source[lineEnd - 1] == 13) lineEnd - 1 else lineEnd
+            comments.append(source.slice(first, commentEnd))
+        } else code = code + source.slice(at, if (lineEnd < end) lineEnd + 1 else lineEnd)
+        at = lineEnd + 1
+    }
+    code
+}
+
+private fun idiomLadderComparisons(test: BootstrapExpression, var tests: array<BootstrapExpression>): bool {
+    if (test.kind == "==" && test.text == "==" && test.children.size == 2) {
+        tests.append(test)
+        return true
+    }
+    test.kind == "||" && test.children.size == 2 &&
+        idiomLadderComparisons(test.children[0], tests) && idiomLadderComparisons(test.children[1], tests)
+}
+
 /** The number of tests of the ladder that starts at `ladder` (0 when it is not one the hint rewrites); the hint, when it is. */
 private fun idiomWhenLadder(source: string, path: string, ladder: BootstrapExpression,
     occurrences: BootstrapAnalysisOccurrenceSet, var diagnostics: array<BootstrapFrontendDiagnostic>): int {
@@ -470,50 +502,62 @@ private fun idiomWhenLadder(source: string, path: string, ladder: BootstrapExpre
     val keys: array<string> = []
     val literals: array<string> = []
     val bodies: array<BootstrapExpression> = []
+    val notes: array<array<string>> = []
     var subject = ""
     var subjectType = ""
     var node = ladder
     var cursor = ladder.begin
     while (node.kind == "if" && node.children.size == 3) {
-        val test = node.children[0]
         val body = node.children[1]
-        if (test.kind != "==" || test.text != "==" || test.children.size != 2) break
-        val left = test.children[0]
-        val right = test.children[1]
-        val key = idiomLadderLiteral(right)
-        if (key == "" || !idiomLadderSubject(left) || left.begin < 0 || right.end > source.size ||
-            body.begin < cursor || body.end > source.size || body.end < body.begin) break
-        val text = source.slice(left.begin, left.end)
-        val literal = source.slice(right.begin, right.end)
-        if (keys.size == 0) {
-            subject = text
-            // A field is resolved at its own name, the last bytes of the chain.
-            val name = if (left.kind == "member") BootstrapExpression("identifier", left.text, left.end - left.text.size, left.end, [])
-                else left
-            subjectType = idiomTypeAt(occurrences, name)
-        } else if (text != subject) break
-        if (!idiomSameWithoutSpace(source.slice(cursor, body.begin),
-            (if (keys.size == 0) "" else "else") + "if($text==$literal)")) break
-        for (earlier in keys) if (earlier == key) return 0
-        keys.append(key)
-        literals.append(literal)
+        val tests: array<BootstrapExpression> = []
+        if (!idiomLadderComparisons(node.children[0], tests)) break
+        if (node.begin < cursor || body.begin < node.begin || body.end > ladder.end || body.end < body.begin) return 0
+        val comments: array<string> = []
+        if (!idiomSameWithoutSpace(idiomLadderGap(source, cursor, node.begin, comments),
+            if (bodies.isEmpty()) "" else "else")) return 0
+        val conditions: array<string> = []
+        val choices: array<string> = []
+        for (test in tests) {
+            val left = test.children[0]
+            val right = test.children[1]
+            val key = idiomLadderLiteral(right)
+            if (key == "" || !idiomLadderSubject(left) || left.begin < node.begin ||
+                left.end < left.begin || right.begin < left.end || right.end > body.begin ||
+                right.end < right.begin) return 0
+            val text = source.slice(left.begin, left.end)
+            if (keys.isEmpty()) {
+                subject = text
+                subjectType = idiomPlainReceiverType(left, occurrences)
+            } else if (text != subject) return 0
+            for (earlier in keys) if (earlier == key) return 0
+            keys.append(key)
+            val literal = source.slice(right.begin, right.end)
+            conditions.append("$text==$literal")
+            choices.append(literal)
+        }
+        if (!idiomSameWithoutSpace(source.slice(node.begin, body.begin), "if(${conditions.join("||")})") ||
+            idiomHasComment(source.slice(body.begin, body.end))) return 0
+        literals.append(choices.join(", "))
         bodies.append(body)
+        notes.append(comments)
         cursor = body.end
         node = node.children[2]
     }
-    if (keys.size < 3) return 0
+    if (bodies.size < 3) return 0
     val integer = subjectType == "int" || subjectType == "i64" || subjectType == "u8" || subjectType == "u16" ||
         subjectType == "u32" || subjectType == "u64" || subjectType == "i8" || subjectType == "i16" || subjectType == "i32"
     if (subjectType != "string" && !integer) return 0
     for (key in keys) if (key.startsWith("s:") != (subjectType == "string")) return 0
-    val whole = source.slice(ladder.begin, ladder.end)
-    if (idiomHasComment(whole) || whole.contains("\"\"\"")) return 0
+    if (source.slice(ladder.begin, ladder.end).contains("\"\"\"")) return 0
     var other = ""
+    val finalNotes: array<string> = []
     if (node.kind == "missing") {
         if (cursor > ladder.end || source.slice(cursor, ladder.end).trim() != "") return 0
         other = "else -> {}"
     } else {
-        if (node.begin < cursor || node.end > ladder.end || !idiomSameWithoutSpace(source.slice(cursor, node.begin), "else") ||
+        if (node.begin < cursor || node.end > ladder.end ||
+            !idiomSameWithoutSpace(idiomLadderGap(source, cursor, node.begin, finalNotes), "else") ||
+            idiomHasComment(source.slice(node.begin, node.end)) ||
             source.slice(node.end, ladder.end).trim() != "") return 0
         other = "else -> " + idiomLadderBody(source, node)
     }
@@ -526,12 +570,16 @@ private fun idiomWhenLadder(source: string, path: string, ladder: BootstrapExpre
         at = at + 1
     }
     var text = "when ($subject) {"
-    for (index in 0 until keys.size) text = text + "\n$indent    ${literals[index]} -> ${idiomLadderBody(source, bodies[index])}"
+    for (index in 0 until bodies.size) {
+        for (comment in notes[index]) text = text + "\n$indent    $comment"
+        text = text + "\n$indent    ${literals[index]} -> ${idiomLadderBody(source, bodies[index])}"
+    }
+    for (comment in finalNotes) text = text + "\n$indent    $comment"
     text = text + "\n$indent    $other\n$indent}"
     val title = "Use when on the value"
     diagnostics.append(BootstrapFrontendDiagnostic("W_WHEN_LADDER", title, path, ladder.begin, ladder.end,
         fixes = [BootstrapFrontendFix(title, "rewrite", ladder.begin, ladder.end, text)], severity = "warning"))
-    keys.size
+    bodies.size
 }
 
 private fun idiomWhenLadders(source: string, path: string, expression: BootstrapExpression,
@@ -541,6 +589,100 @@ private fun idiomWhenLadders(source: string, path: string, expression: Bootstrap
     for (child in expression.children) idiomWhenLadders(source, path, child, occurrences, diagnostics)
 }
 
+// The next written occurrence of each binding. Identity matters when another
+// local shadows it, or a call uses it somewhere other than the receiver.
+private fun idiomNextOccurrences(occurrences: BootstrapAnalysisOccurrenceSet): array<int> {
+    val size = occurrences.ids.size
+    val next = filledArray(size, -1)
+    val positions: Map<string, int> = Map()
+    var index = size
+    while (index > 0) {
+        index = index - 1
+        val id = occurrences.ids[index]
+        if (id == "") continue
+        next[index] = positions.get(id) ?? -1
+        positions.set(id, index)
+    }
+    next
+}
+
+// Context can change a numeric literal's type. Use its default type, or
+// the resolved type of a name/field, and leave context-dependent values.
+private fun idiomContainerValueType(expression: BootstrapExpression, occurrences: BootstrapAnalysisOccurrenceSet): string {
+    if (expression.kind == "string" || expression.kind == "string.template") return "string"
+    if (expression.kind == "true" || expression.kind == "false") return "bool"
+    if (expression.kind == "float32") return "f32"
+    if (bootstrapIsContextTypedLiteral(expression)) return bootstrapLiteralDefaultType(expression)
+    bootstrapNormalizeType(idiomPlainReceiverType(expression, occurrences))
+}
+
+private fun idiomContainerAnnotation(source: string, path: string, statements: array<BootstrapExpression>, index: int,
+    occurrences: BootstrapAnalysisOccurrenceSet, next: array<int>,
+    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    val binding = statements[index]
+    if ((binding.kind != "local.val" && binding.kind != "local.var") || binding.children.size != 2) return
+    val initial = binding.children[0]
+    val annotation = binding.children[1]
+    if (annotation.text == "inferred" || initial.children.size != 0) return
+    val array = initial.kind == "array" && initial.text == ""
+    val map = initial.kind == "call" && initial.text == "Map"
+    if (!array && !map) return
+
+    val begin = annotation.begin + binding.text.size
+    if (annotation.begin < 0 || begin >= initial.begin || initial.begin > source.size ||
+        source.slice(annotation.begin, begin) != binding.text) return
+    val header = source.slice(begin, initial.begin)
+    val equal = header.lastIndexOf("=")
+    if (equal < 0 || !header.trim().startsWith(":") || idiomHasComment(header) ||
+        header.slice(equal + 1, header.size).trim() != "") return
+    val declared = idiomOccurrenceAt(occurrences, annotation.begin, begin)
+    if (declared < 0) return
+    val use = next[declared]
+    if (use < 0) return
+    val at = occurrences.begins[use]
+
+    // The first use must be the receiver of a direct statement in the same
+    // block. In particular a use in a branch or in an earlier alias refuses it.
+    var statement = index + 1
+    while (statement < statements.size && statements[statement].end <= at) statement = statement + 1
+    if (statement >= statements.size) return
+    val call = statements[statement]
+    if (call.kind != "member.call" || call.children.size != (if (array) 2 else 3) ||
+        call.text != (if (array) "append" else "set")) return
+    val receiver = call.children[0]
+    if (receiver.kind != "identifier" || receiver.begin != at) return
+    val repeated = next[use]
+    if (repeated >= 0 && occurrences.begins[repeated] < call.end) return
+    val type = bootstrapNormalizeType(occurrences.types[use])
+    val first = idiomContainerValueType(call.children[1], occurrences)
+    if (first == "" || first == "unknown" || first == "inferred") return
+    if (array) {
+        if (!bootstrapIsArrayType(type) || bootstrapArrayElementType(type) != first) return
+    } else {
+        val second = idiomContainerValueType(call.children[2], occurrences)
+        if (second == "" || second == "unknown" || second == "inferred" || !bootstrapIsMapType(type) ||
+            bootstrapMapKeyType(type) != first || bootstrapMapValueType(type) != second) return
+    }
+
+    var end = begin + equal
+    while (end > begin && idiomIsSpace(source[end - 1])) end = end - 1
+    val title = "Remove the redundant collection type annotation"
+    // The parsed type spans the local's header, including the name and "=".
+    // Replace that header while leaving the name and initializer untouched.
+    val headerWithoutType = binding.text + source.slice(end, initial.begin)
+    diagnostics.append(BootstrapFrontendDiagnostic("W_REDUNDANT_ANNOTATION", title, path, begin, end,
+        fixes = [BootstrapFrontendFix(title, "rewrite", annotation.begin, initial.begin, headerWithoutType)], severity = "hint"))
+}
+
+private fun idiomContainerAnnotations(source: string, path: string, expression: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, next: array<int>, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (expression.kind == "block") {
+        for (index in 0 until expression.children.size) {
+            idiomContainerAnnotation(source, path, expression.children, index, occurrences, next, diagnostics)
+        }
+    }
+    for (child in expression.children) idiomContainerAnnotations(source, path, child, occurrences, next, diagnostics)
+}
 
 // A field read or written as `this.x` inside a method of its class, where `x` alone names the same field: the hint (opt-in, initialize
 // `redundantThis`) removes the `this.`. A field's bare name beats a top-level name and a function of the same name in a method, so only
@@ -642,7 +784,7 @@ private fun idiomRedundantThis(source: string, path: string, parsed: BootstrapPa
 private fun idiomDeclaration(source: string, declaration: BootstrapDeclaration,
     occurrences: BootstrapAnalysisOccurrenceSet, nullable: bool, mapped: bool,
     var diagnostics: array<BootstrapFrontendDiagnostic>, path: string, updates: bool, var locals: Map<string, bool>,
-    sizes: bool = false): void {
+    sizes: bool = false, collectionUses: array<int> = []): void {
     // A resolved occurrence in an instantiated generic body does not prove
     // that the edit is valid for every substitution.
     if (declaration.typeParameters.size != 0 || declaration.sourceIdentity != path) return
@@ -652,7 +794,8 @@ private fun idiomDeclaration(source: string, declaration: BootstrapDeclaration,
     if (sizes) idiomSizeComparisons(source, declaration.expression, occurrences, diagnostics, path)
     if (source.contains("[")) idiomByteNumbers(source, declaration.expression, occurrences, diagnostics, path)
     if (source.contains("else if")) idiomWhenLadders(source, path, declaration.expression, occurrences, diagnostics)
-    for (method in declaration.methods) idiomDeclaration(source, method, occurrences, nullable, mapped, diagnostics, path, updates, locals, sizes)
+    if (collectionUses.isNotEmpty()) idiomContainerAnnotations(source, path, declaration.expression, occurrences, collectionUses, diagnostics)
+    for (method in declaration.methods) idiomDeclaration(source, method, occurrences, nullable, mapped, diagnostics, path, updates, locals, sizes, collectionUses)
 }
 
 
@@ -922,8 +1065,9 @@ fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapP
     if (!nullable && !mapped && !updates && !sizes && !bytes && !source.contains("else if")) return
     for (diagnostic in diagnostics) if (diagnostic.severity == "error") return
     val locals: Map<string, bool> = Map()
+    val collectionUses = if (source.contains(".append") || source.contains(".set")) idiomNextOccurrences(occurrences) else []
     for (declaration in parsed.declarations) {
-        idiomDeclaration(source, declaration, occurrences, nullable, mapped, diagnostics, path, updates, locals, sizes)
+        idiomDeclaration(source, declaration, occurrences, nullable, mapped, diagnostics, path, updates, locals, sizes, collectionUses)
     }
     if (declarations.size > 0) idiomPositionalCalls(source, path, parsed, occurrences, declarations, diagnostics)
     if (declarations.size > 0) idiomCopyHints(source, path, parsed, occurrences, declarations, diagnostics)
