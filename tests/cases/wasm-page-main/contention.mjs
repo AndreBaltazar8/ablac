@@ -44,6 +44,42 @@ async function whileSuspended(page, entry, release) {
     return outcome;
 }
 
+async function waitForHeapRelease(page, entry, release) {
+    const waitAsync = Atomics.waitAsync;
+    let onWait;
+    let registered = false;
+    const waitStarted = new Promise(resolve => { onWait = resolve; });
+    Atomics.waitAsync = (words, index, expected, timeout) => {
+        // Leave the waiter registered long enough for an actual notification.
+        const wait = waitAsync(words, index, expected, registered ? timeout : 4000);
+        if (!registered && wait.async) {
+            registered = true;
+            onWait({ wake: wait.value });
+        }
+        return wait;
+    };
+    let timer;
+    const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("page heap waiter did not register for notification")), 1500);
+    });
+    try {
+        const outcome = page.invoke(entry).then(value => ({ value }), error => ({ error }));
+        const { wake } = await Promise.race([
+            waitStarted,
+            deadline,
+            outcome.then(({ value, error }) => {
+                throw new Error(`page heap wait settled before unlock: ${error ?? value}`);
+            }),
+        ]);
+        release();
+        if (await wake !== "ok") throw new Error("heap unlock did not notify the suspended page");
+        return await outcome;
+    } finally {
+        clearTimeout(timer);
+        Atomics.waitAsync = waitAsync;
+    }
+}
+
 async function withHeldScheduler(run) {
     const compareExchange = Atomics.compareExchange;
     const waitAsync = Atomics.waitAsync;
@@ -103,7 +139,9 @@ async function contention(host, module, mode, entry, expected, fail = false) {
             if (await page.invoke("launch_contender", mode) !== 1n) throw new Error("missing contender");
             await observeChildren(words, 1);
         }
-        const { value, error } = await whileSuspended(page, entry, release);
+        const { value, error } = await (mode === 2n && !fail
+            ? waitForHeapRelease(page, entry, release)
+            : whileSuspended(page, entry, release));
         if (fail) {
             if (!error?.message.includes("fixture lock owner failed")) {
                 throw new Error(`page heap wait did not report the failed owner: ${error ?? value}`);

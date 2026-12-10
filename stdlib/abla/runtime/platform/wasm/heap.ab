@@ -17,26 +17,44 @@ import "abla/unsafe/memory/raw"
 /// Returns the address of the shared heap mutex and transition state.
 trusted fun __ablaRuntimeWasmHeapLockAddress(): int = nativeStaticAllocate(16)
 
+// A release sequence and a one-shot page registration sit apart from the
+// native futex. The page can wait for an unlock without taking a worker wake.
+private @inline trusted fun __ablaRuntimeWasmPageHeapProgress(): int = nativeStaticAllocate(8)
+
 /// Acquires the shared heap mutex.
 @inline
 trusted fun __ablaRuntimeWasmHeapLock(): void {
     val lock = __ablaRuntimeWasmHeapLockAddress()
     if (__ablaRuntimeWasmOnCollectorPage()) {
+        val progress = __ablaRuntimeWasmPageHeapProgress()
         while (!__ablaRuntimeWasmFutexTryLock(lock)) {
             __ablaRuntimePlatformNativeEnter()
-            val owner = ablaRuntimeAtomicLoadI32(lock)
-            if (owner != i32(0)) __ablaRuntimeWasmThreadWait32(lock, owner, -1, true)
-            // Examining the lock is safe while parked. Acquiring it is not:
-            // the collector takes the registry gate before the heap mutex.
+            ablaRuntimeAtomicStoreI32(progress + 4, i32(1))
+            val epoch = ablaRuntimeAtomicLoadI32(progress)
+            if (ablaRuntimeAtomicLoadI32(lock) != i32(0)) {
+                __ablaRuntimeWasmThreadWait32(progress, epoch, -1, false)
+            }
+            ablaRuntimeAtomicStoreI32(progress + 4, i32(0))
+            // The collector takes the registry gate before the heap mutex.
+            // Rejoin the mutators before making another acquire attempt.
             __ablaRuntimePlatformNativeLeave()
         }
     } else __ablaRuntimeWasmFutexLock(lock)
 }
 
-/// Releases the shared heap mutex.
+/// Releases the shared heap mutex and signals a registered page waiter.
 @inline
-trusted fun __ablaRuntimeWasmHeapUnlock(): void =
+trusted fun __ablaRuntimeWasmHeapUnlock(): void {
     __ablaRuntimeWasmFutexUnlock(__ablaRuntimeWasmHeapLockAddress())
+    if (__ablaRuntimeWasmPageCollectorMode) {
+        val progress = __ablaRuntimeWasmPageHeapProgress()
+        if (ablaRuntimeAtomicLoadI32(progress + 4) == i32(1) &&
+            ablaRuntimeAtomicCompareExchangeI32(progress + 4, i32(1), i32(0)) == i32(1)) {
+            ablaRuntimeAtomicFetchAddI32(progress, i32(1))
+            ablaRuntimeWasmAtomicNotify(progress, i32(1))
+        }
+    }
+}
 
 /// Reports whether the guest heap has entered shared mode.
 @inline
