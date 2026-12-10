@@ -165,8 +165,6 @@ if (isMainThread) {
 
 ## Embed a freestanding module on the page
 
-Available from v0.2.90. v0.2.89 provides the page-main bootstrap.
-
 The page-main embedding is for browser engines whose guest exports need
 page-owned APIs. Build the module with `#wasmBuildModule(..., threads = true)`
 from `abla/wasm/build`. Emit its JavaScript adapters with
@@ -205,7 +203,7 @@ blocking waits.
 
 ## Run a page-main example
 
-Available from v0.2.90. The page calls the guest's `answer` export, which
+The page calls the guest's `answer` export, which
 starts a child job and awaits its result. Save these files in one directory.
 
 ```abla file=page-guest.ab

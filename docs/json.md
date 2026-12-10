@@ -99,7 +99,7 @@ The kind predicates are `isNull`, `isString`, `isNumber`, `isBoolean`,
 
 ### Read a field by kind
 
-Available from v0.2.90. On a `Json` object, `stringOrNull(key)`, `intOrNull(key)`, `boolOrNull(key)`,
+On a `Json` object, `stringOrNull(key)`, `intOrNull(key)`, `boolOrNull(key)`,
 `objectOrNull(key)` and `arrayOrNull(key)` look up the key once and return the
 typed value or Abla `null`. They return Abla `null` for a missing key, JSON
 null, or a value of another kind. `intOrNull` also returns null for fractions,

@@ -29,7 +29,7 @@ continue so one run reports every failure.
 
 ## Read a failure location
 
-Available from v0.2.90. Direct calls include the caller's file and the
+Direct calls include the caller's file and the
 one-based line number. The label is optional. Calls through function values
 still record the check and report its label or values.
 

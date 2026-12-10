@@ -38,7 +38,7 @@ fun main {
 
 ## Look up a byte by index
 
-Available from v0.2.90. `text.getOrNull(i)` from `abla/text` returns the
+`text.getOrNull(i)` from `abla/text` returns the
 same byte as `text[i]`, or `null` when the index is negative or at or
 beyond the length. The
 [checked indexing example](../tour/07-collections.md#look-up-an-index-that-may-be-missing)

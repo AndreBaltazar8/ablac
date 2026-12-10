@@ -31,7 +31,7 @@ fun main {
 
 ## Put guest code on the browser page
 
-Available from v0.2.90. Use the [page-main example](../wasm-threads.md#run-a-page-main-example)
+Use the [page-main example](../wasm-threads.md#run-a-page-main-example)
 when guest exports need browser APIs that belong to the page. The build is
 freestanding, with `#wasmBuildModule(..., threads = true)`. Prepare the guest
 from JavaScript and await its named exports. Child jobs still run in workers.

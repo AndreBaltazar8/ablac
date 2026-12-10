@@ -107,7 +107,7 @@ fun main {
 
 ## Choose an extreme or sort
 
-Available from v0.2.90. Import `abla/array/query` for `min()` and `max()`,
+Import `abla/array/query` for `min()` and `max()`,
 and to sort other ordered element types with `sorted()`. Use
 `minOrNull()` or `maxOrNull()` when the array can be empty. `maxOf` does
 something different: it returns a key chosen by your function.
@@ -131,7 +131,7 @@ fun main {
 
 ## Look up an index that may be missing
 
-Available from v0.2.90. Import `abla/array` or `abla/text` for `getOrNull`.
+Import `abla/array` or `abla/text` for `getOrNull`.
 A negative index or one at or beyond the size returns `null`. A string
 index counts bytes, so it can select one byte of a multibyte character.
 

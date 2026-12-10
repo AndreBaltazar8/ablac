@@ -532,7 +532,7 @@ A `string` is immutable UTF-8. `size` is its length in bytes; `text[i]` is
 the byte at `i` as an `int`; `slice(begin, end)` copies a byte range; `+`
 concatenates two strings. `for (b in text)` iterates over the bytes. An
 index or a range outside the string panics, like an array index
-(`slice 3..10 out of bounds for string of size 5`). Available from v0.2.90,
+(`slice 3..10 out of bounds for string of size 5`).
 `text.getOrNull(i)` from `abla/text` returns `null` on an invalid byte index.
 `<`, `<=`, `>` and `>=` compare strings byte by byte (lexicographically, so a prefix comes first and
 `"Z" < "a"`), the same at run time and at compile time:
@@ -665,7 +665,7 @@ fun main {
 The reason goes to standard error: `panic: index 5 out of bounds for array
 of size 3`.
 
-Available from v0.2.90, `array.getOrNull(i)` from `abla/array` borrows the
+`array.getOrNull(i)` from `abla/array` borrows the
 element like ordinary indexing. It returns `null` for a negative index or
 one at or beyond the array size. A stored `null` gives the same result.
 

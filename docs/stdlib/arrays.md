@@ -60,7 +60,7 @@ change the element through its index. Strings, numbers and arrays are read as th
 
 ## Read a possibly missing index
 
-Available from v0.2.90. Import `abla/array` for `values.getOrNull(index)`.
+Import `abla/array` for `values.getOrNull(index)`.
 It borrows the element when the index is in range. A missing position
 and a stored null both return `null`. The
 [checked indexing example](../tour/07-collections.md#look-up-an-index-that-may-be-missing)
@@ -203,7 +203,7 @@ val byLength = words.sortedBy { a, b -> a.size < b.size } // ["fig", "pear", "ap
 
 ### Ordered queries
 
-Available from v0.2.90. Import `abla/array/query` to sort an array of any
+Import `abla/array/query` to sort an array of any
 element type that meets `Ordered` or to find its minimum or maximum. Existing `array<int>.sorted()`
 and `array<string>.sorted()` calls keep working with their usual imports or
 the prelude. The existing `minOf` and `maxOf` still return a key selected by
