@@ -236,6 +236,35 @@ trusted fun trim(): void {
     if (__ablaRuntimeHostHeapNative()) __ablaRuntimeHostHeapTrim()
 }
 
+// Force a size-class and bin miss with a homogeneous parked pool above the merge threshold.
+// A raw address table has its own mapping; it cannot change the measured parked bytes.
+trusted fun boundedMiss(): int {
+    if (!__ablaRuntimeHostHeapNative()) return 0
+    trim()
+    val count = 65536
+    val addresses = allocate(count * 8)
+    for (index in 0 until count) {
+        ablaRuntimeStoreI64(addresses + index * 8, allocate(72))
+    }
+    for (index in 0 until count) {
+        release(ablaRuntimeLoadI64(addresses + index * 8))
+    }
+    val parked = __ablaRuntimeHostHeapStat(1)
+    val mapped = __ablaRuntimeHostHeapStat(0)
+    val result = allocate(62000)
+    val merged = parked - __ablaRuntimeHostHeapStat(1)
+    val growth = __ablaRuntimeHostHeapStat(0) - mapped
+    release(result)
+    release(addresses)
+    if (result == 0 || parked < 4194304 || merged <= 0 || merged > 2048 * 80) {
+        return fail("one miss merged $merged bytes of $parked parked")
+    }
+    if (growth > 0) return fail("the miss grew the heap by $growth instead of reusing a free run")
+    val bad = consistent("after the bounded miss")
+    trim()
+    bad
+}
+
 // Freed blocks of one size serve requests of another, and whole chunks go back when they are free.
 trusted fun coalescing(): int {
     if (!__ablaRuntimeHostHeapNative()) return 0
@@ -439,6 +468,7 @@ trusted fun churn(seed: int): int {
 
 fun main: int {
     var failures = 0
+    failures = failures + boundedMiss()
     failures = failures + sizesAndOverlap()
     failures = failures + zeroing()
     failures = failures + resizing()

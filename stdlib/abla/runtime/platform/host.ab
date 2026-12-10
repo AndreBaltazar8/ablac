@@ -306,8 +306,8 @@ trusted fun __ablaRuntimePlatformMutexDestroy(address: int): void {
 // class's list, has the bit set in the next header: freeing is a push on the list of its class and
 // allocating a pop, nothing else.
 //
-// Parked blocks are merged now and then (when allocation finds neither a parked block of its class
-// nor a free block that fits, and a good amount is parked; or when a great deal is): each is joined to
+// Parked blocks are merged now and then (in a bounded batch when allocation finds neither a parked
+// block of its class nor a free block that fits, and a good amount is parked; or in full when a great deal is): each is joined to
 // the free blocks around it, a merged block next to the unused tail of the current chunk goes back
 // into the tail, a chunk that is entirely free is unmapped, a large merged block gives its pages back
 // (madvise), and the rest wait in bins by size to serve any class, split. So a program that frees one
@@ -360,9 +360,11 @@ var __ablaRuntimeHostHeapBinned: int = 0
 // compares one word (set again whenever the chunks mapped change). It was twice: a collection's sweep parks much
 // and the merge that followed was split again by the next allocations (compiler self-build 12.2 s -> 11.1 s of
 // CPU, an editor edit loop 24.6 s -> 22.7 s, the resident peaks unchanged; an allocation that finds nothing to
-// take still merges at __ablaRuntimeHostHeapMergeAt; with nothing freed that is later allocated, up to a quarter of the chunks can stay parked).
+// take still merges a batch at __ablaRuntimeHostHeapMergeAt; with nothing freed that is later allocated, up to a quarter of the chunks can stay parked).
 // Sixteen times did not pay (docs/design/native-heap-merge.md): the merge walks the same cold lists whenever it runs.
 var __ablaRuntimeHostHeapTrigger: int = 16777216
+// Resume a miss batch at this class. Parked lists stay live between misses, so remember a class instead of a block.
+var __ablaRuntimeHostHeapMergeClass: int = 119
 // Bytes of the large mappings kept after their free (the cache of 16 slots at +2016), for the next large request.
 var __ablaRuntimeHostHeapCached: int = 0
 /// Caps the byte size of one mapped block retained for reuse.
@@ -919,6 +921,34 @@ trusted fun __ablaRuntimeHostHeapConsolidate(): void {
     return
 }
 
+/// Merges at most 2,048 parked blocks or 4 MiB (plus the final block) on an allocation miss.
+@noinline
+trusted fun __ablaRuntimeHostHeapConsolidateMiss(): void {
+    if (__ablaRuntimeHostHeapNoMerge) return
+    val state = __ablaRuntimeHostHeapState()
+    var sizeClass = __ablaRuntimeHostHeapMergeClass
+    var classes = 0
+    var blocks = 0
+    var bytes = 0
+    while (classes < __ablaRuntimeHostHeapClasses && blocks < 2048 && bytes < 4194304) {
+        val head = state + sizeClass * 8
+        val block = ablaRuntimeLoadI64(head)
+        if (block == 0) {
+            sizeClass = if (sizeClass == 0) __ablaRuntimeHostHeapClasses - 1 else sizeClass - 1
+            classes = classes + 1
+        } else {
+            val size = ablaRuntimeLoadI64(block - 8) & __ablaRuntimeHostHeapSizeMask
+            ablaRuntimeStoreI64(head, ablaRuntimeLoadI64(block))
+            __ablaRuntimeHostHeapParked = __ablaRuntimeHostHeapParked - size
+            __ablaRuntimeHostHeapMerge(block)
+            blocks = blocks + 1
+            bytes = bytes + size
+        }
+    }
+    __ablaRuntimeHostHeapMergeClass = sizeClass
+    return
+}
+
 /// Updates the native allocator's reclaim threshold from its current state.
 trusted fun __ablaRuntimeHostHeapSetTrigger(): void {
     __ablaRuntimeHostHeapTrigger = 4 * __ablaRuntimeHostHeapMergeAt()
@@ -1011,12 +1041,19 @@ trusted fun __ablaRuntimeHostHeapAllocate(size: int, zero: bool): int {
     } else {
         block = __ablaRuntimeHostHeapFromBins(sizeClass, t)
         if (block == 0 && __ablaRuntimeHostHeapParked >= __ablaRuntimeHostHeapMergeAt()) {
-            __ablaRuntimeHostHeapConsolidate()
+            __ablaRuntimeHostHeapConsolidateMiss()
             block = __ablaRuntimeHostHeapFromBins(sizeClass, t)
         }
         if (block == 0) {
-            block = __ablaRuntimeHostHeapBump(sizeClass, t)
-            if (block != 0) {
+            var bumped = __ablaRuntimeHostHeapBump(sizeClass, t)
+            if (bumped == 0 && __ablaRuntimeHostHeapParked != 0 && !__ablaRuntimeHostHeapNoMerge) {
+                // The system refused a new chunk. Try the remaining parked memory before returning failure.
+                __ablaRuntimeHostHeapConsolidate()
+                block = __ablaRuntimeHostHeapFromBins(sizeClass, t)
+                if (block == 0) bumped = __ablaRuntimeHostHeapBump(sizeClass, t)
+            }
+            if (bumped != 0) {
+                block = bumped
                 clean = block >= __ablaRuntimeHostHeapClean
                 if (block + t > __ablaRuntimeHostHeapClean) __ablaRuntimeHostHeapClean = block + t
             }

@@ -6,11 +6,16 @@ freed small block on the free list of its size class. A later allocation of that
 Two things start it:
 - **The free path:** once the parked bytes reach `__ablaRuntimeHostHeapTrigger`, that is `4 × MergeAt`, the larger of 16 MiB
   and a quarter of the mapped chunks.
-- **The allocation path:** when nothing fits and `MergeAt` is parked.
+- **An allocation miss:** when nothing fits and `MergeAt` is parked, merge at most 2,048 parked blocks or 4 MiB plus the
+  final block. Continue from the same size class on the next miss. Try the bins again and then the current chunk or a new
+  mapping. If the OS refuses the mapping, merge the remaining parked blocks before retrying.
+
+A miss batch leaves free pages in the bins for reuse. The full merge can also walk the large bin to discard pages, and
+explicit trim still reclaims all eligible parked blocks.
 
 ## What it costs
 
-These numbers are from the #1204 runtime series: perf on one E-core (CPU 25), with the master compiler (4b9a923df) making
+These numbers predate bounded miss batches. They are from the #1204 runtime series: perf on one E-core (CPU 25), with the master compiler (4b9a923df) making
 a cold release build of the tracker's JSON program.
 
 - The heap is 9.9% of the compile's user instructions and 9.3% of its cycles. Consolidate alone is 3.1% of the cycles
