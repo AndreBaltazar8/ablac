@@ -764,6 +764,15 @@ var __ablaRuntimeWasmObjectCapacity: int = 0
 var __ablaRuntimeWasmAllocationCount: int = 0
 /// Counts current tracked guest payload bytes.
 var __ablaRuntimeWasmLiveBytes: int = 0
+/// Payload bytes that survive sweep without a mark because of their layout.
+var __ablaRuntimeWasmPinnedBytes: int = 0
+/// Payload bytes owned by regions, including suspended regions.
+var __ablaRuntimeWasmRegionLiveBytes: int = 0
+
+private @inline fun wasmLayoutPinned(layout: int): bool = layout == 10 || layout == 12
+
+private @inline fun wasmKeptBytes(): int =
+    __ablaRuntimeWasmMarkedBytes + __ablaRuntimeWasmPinnedBytes + __ablaRuntimeWasmRegionLiveBytes
 /// Records the largest tracked guest payload byte count so far.
 var __ablaRuntimeWasmLivePeak: int = 0
 /// Counts completed garbage collections.
@@ -864,7 +873,7 @@ trusted fun __ablaRuntimeWasmSweepRange(bits: int, from: int, kept: int, to: int
             val header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slot)
             if (header != 0) {
                 val state = ablaRuntimeLoadI64(header + 24)
-                if (state >= 0 && state < 16 && state != 10 && state != 12 && !__ablaRuntimeWasmMarked(bits, slot)) {
+                if (state >= 0 && state < 16 && !wasmLayoutPinned(state) && !__ablaRuntimeWasmMarked(bits, slot)) {
                     freed = freed + ablaRuntimeLoadI64(header + 16)
                     __ablaRuntimeWasmAllocationCount = __ablaRuntimeWasmAllocationCount - 1
                     __ablaRuntimeWasmMallocFree(header)
@@ -1241,6 +1250,7 @@ trusted fun __ablaRuntimeWasmTrackedAllocate(size: int, layout: int): int {
     if (end > __ablaRuntimeWasmCollectionMaximum) {
         __ablaRuntimeWasmCollectionMaximum = end
     }
+    if (wasmLayoutPinned(layout)) __ablaRuntimeWasmPinnedBytes = __ablaRuntimeWasmPinnedBytes + size
     __ablaRuntimeWasmAllocatedBytes = __ablaRuntimeWasmAllocatedBytes + size
     __ablaRuntimeWasmLiveBytes = __ablaRuntimeWasmLiveBytes + size
     if (__ablaRuntimeWasmLiveBytes > __ablaRuntimeWasmLivePeak) {
@@ -1264,6 +1274,7 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
     if (__ablaRuntimeWasmRegion != 0) {
         val result: int = __ablaRuntimeWasmRegionAllocate(size)
         __ablaRuntimeWasmAllocatedBytes = __ablaRuntimeWasmAllocatedBytes + size
+        __ablaRuntimeWasmRegionLiveBytes = __ablaRuntimeWasmRegionLiveBytes + size
         __ablaRuntimeWasmLiveBytes = __ablaRuntimeWasmLiveBytes + size
         result
     } else __ablaRuntimeWasmTrackedAllocate(size, layout)
@@ -1282,6 +1293,7 @@ trusted fun __ablaRuntimePlatformFree(address: int): void {
         if (size != 0) {
             val owner = ablaRuntimeLoadI64(header + 24)
             if (owner >= 0 && owner < 48) {
+                if (wasmLayoutPinned(owner)) __ablaRuntimeWasmPinnedBytes = __ablaRuntimeWasmPinnedBytes - size
                 if (owner == 12) __ablaRuntimeWasmMarkerCount = __ablaRuntimeWasmMarkerCount - 1
                 __ablaRuntimeWasmObjectsRemove(header)
                 __ablaRuntimeWasmMallocFree(header)
@@ -1289,6 +1301,7 @@ trusted fun __ablaRuntimePlatformFree(address: int): void {
                     __ablaRuntimeWasmAllocationCount - 1
             } else {
                 // Region-owned: the page is reclaimed when the region ends.
+                __ablaRuntimeWasmRegionLiveBytes = __ablaRuntimeWasmRegionLiveBytes - size
                 ablaRuntimeStoreI64(
                     owner + 16,
                     ablaRuntimeLoadI64(owner + 16) - size
@@ -1535,6 +1548,18 @@ trusted fun __ablaRuntimePlatformMemorySetLayout(
     val header = address - 32
     val owner = ablaRuntimeLoadI64(header + 24)
     if (owner >= 0 && owner < 48) {
+        val pinned = wasmLayoutPinned(owner)
+        val nowPinned = wasmLayoutPinned(layout)
+        if (pinned != nowPinned) {
+            val size = ablaRuntimeLoadI64(header + 16)
+            __ablaRuntimeWasmPinnedBytes = __ablaRuntimeWasmPinnedBytes + (if (nowPinned) size else -size)
+            val slot = ablaRuntimeLoadI64(header)
+            // Adoption of a pinned buffer after the mark must survive that sweep.
+            if (pinned && slot >= __ablaRuntimeWasmLazyCursor && slot < __ablaRuntimeWasmLazyEnd) {
+                val word = __ablaRuntimeWasmLazyBits + (slot >>> 6) * 8
+                ablaRuntimeStoreI64(word, ablaRuntimeLoadI64(word) | (1 << (slot & 63)))
+            }
+        }
         ablaRuntimeStoreI64(header + 24, layout)
     }
 }
@@ -1557,7 +1582,7 @@ trusted fun __ablaRuntimeWasmMarkPointer(candidate: int): bool {
     if (header == 0) header = __ablaRuntimeWasmCollectionContaining(candidate)
     if (header == 0) return false
     val layout = ablaRuntimeLoadI64(header + 24)
-    if (layout < 0 || layout >= 16) return false
+    if (layout < 0 || layout >= 16 || wasmLayoutPinned(layout)) return false
     // Containment lookup checked the range. An exact hit may be zero-sized.
     if (ablaRuntimeLoadI64(header + 16) <= 0) return false
     val slot = ablaRuntimeLoadI64(header)
@@ -1743,7 +1768,10 @@ trusted fun __ablaRuntimeWasmMemoryCollectMode(mode: int): int {
     val before = __ablaRuntimeWasmLiveBytes
     // The table's entries bound the allocations (freed ones leave empty entries).
     val allocationCount = __ablaRuntimeWasmObjectSlots
-    if (allocationCount == 0) return 0
+    if (allocationCount == 0) {
+        __ablaRuntimeWasmGcPhase(10, before)
+        return if (mode >= 2) before else 0
+    }
     val started = __ablaRuntimeWasmGcClock()
     __ablaRuntimeWasmGcSortNs = 0
     // The worklist is a scratch block that stays between collections (a
@@ -1805,15 +1833,16 @@ trusted fun __ablaRuntimeWasmMemoryCollectMode(mode: int): int {
     __ablaRuntimeWasmGcPhase(6, finished - traced)
     __ablaRuntimeWasmGcPhase(7, finished - started)
     __ablaRuntimeWasmGcPhase(8, allocationCount)
-    // Kept: what the mark reached when the sweep is left to the safe points (the live bytes still count its garbage).
+    // The pending sweep still counts its garbage in the tracked live bytes.
+    val kept = if (__ablaRuntimeWasmLazyEnd != 0) wasmKeptBytes() else __ablaRuntimeWasmLiveBytes
     __ablaRuntimeWasmGcPhase(9, before - __ablaRuntimeWasmLiveBytes)
-    __ablaRuntimeWasmGcPhase(10, if (__ablaRuntimeWasmLazyEnd != 0) __ablaRuntimeWasmMarkedBytes else __ablaRuntimeWasmLiveBytes)
+    __ablaRuntimeWasmGcPhase(10, kept)
     if (finished - started > __ablaRuntimeWasmGcPhaseAt(11)) __ablaRuntimeWasmGcPhase(11, finished - started)
     __ablaRuntimeWasmCollectionCount = 0
     __ablaRuntimeWasmCollectionWorklist = 0
     __ablaRuntimeWasmCollectionWorklistCount = 0
     __ablaRuntimeWasmStartsBuilt = false
-    if (mode >= 2) __ablaRuntimeWasmMarkedBytes else before - __ablaRuntimeWasmLiveBytes
+    if (mode >= 2) kept else before - __ablaRuntimeWasmLiveBytes
 }
 
 /// Links the frame and its roots for guest collection and returns zero.
@@ -1870,10 +1899,8 @@ trusted fun __ablaRuntimeMemoryPressure(): int {
     }
     __ablaRuntimeWasmMemoryCollectMode(1)
     // What the collection kept: after a lazy one, the garbage not yet swept is still counted live.
-    val pending = if (__ablaRuntimeWasmLazyEnd == 0) 0
-        else if (__ablaRuntimeWasmLiveBytes > __ablaRuntimeWasmMarkedBytes) __ablaRuntimeWasmLiveBytes - __ablaRuntimeWasmMarkedBytes
-        else 0
-    val live = __ablaRuntimeWasmLiveBytes - pending
+    val live = if (__ablaRuntimeWasmLazyEnd == 0) __ablaRuntimeWasmLiveBytes else wasmKeptBytes()
+    val pending = __ablaRuntimeWasmLiveBytes - live
     val reserve = 67108864
     val least = __ablaRuntimeWasmCollectionGrowth
     val growth = if (live / 2 > least) {
@@ -1936,6 +1963,7 @@ trusted fun __ablaRuntimePlatformRegionEnd(regionAddress: int): void {
     val live = ablaRuntimeLoadI64(regionAddress + 16)
     if (live < 0 || live > __ablaRuntimeWasmLiveBytes) ablaRuntimeTrap()
     __ablaRuntimeWasmLiveBytes = __ablaRuntimeWasmLiveBytes - live
+    __ablaRuntimeWasmRegionLiveBytes = __ablaRuntimeWasmRegionLiveBytes - live
     __ablaRuntimeWasmRegionPagesRelease(pages)
     __ablaRuntimeWasmRegion = parent
     if (__ablaRuntimeWasmRegionCacheCount <
