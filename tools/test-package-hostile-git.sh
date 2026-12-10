@@ -44,7 +44,7 @@ refused() { # refused WHAT CODE: the update failed with CODE, left no lock and n
     [ ! -f "$app/abla.lock" ] || fail "$1: a lock was written"
     if [ -d "$cache" ] && [ -n "$(find "$cache" -type d -name source -print -quit)" ]; then fail "$1: a cache entry was left"; fi
 }
-hex2bin() { perl -e 'print pack("H*", $ARGV[0])' "$1"; }
+hex2bin() { printf '%b' "$(printf '%s' "$1" | sed 's/../\\x&/g')"; }
 cached() { find "$cache" -type d -name source -print -quit; }
 blobs_tree() { # blobs_tree "mode type sha\tname"...: a tree with those entries (a name may hold \n and \xHH)
     local entry

@@ -97,24 +97,23 @@ done
 
 temporary=$(mktemp -d "$output/cache-identity.XXXXXX")
 trap 'rm -rf -- "$temporary"' EXIT
-cp "$project_root/tests/cases/modules/contract-import.ab" "$temporary/root.ab"
+sed -e 's/contract-provider\.ab/provider.ab/' -e 's/contract-backend\.ab/backend.ab/' \
+    "$project_root/tests/cases/modules/contract-import.ab" > "$temporary/root.ab"
 cp "$project_root/tests/cases/modules/contract-provider.ab" "$temporary/provider.ab"
-cp "$project_root/tests/cases/modules/contract-backend.ab" "$temporary/backend.ab"
+sed 's/contract-server-support\.ab/support.ab/' \
+    "$project_root/tests/cases/modules/contract-backend.ab" > "$temporary/backend.ab"
 cp "$project_root/tests/cases/modules/contract-server-support.ab" \
     "$temporary/support.ab"
-perl -pi -e \
-    's/contract-provider\.ab/provider.ab/; s/contract-backend\.ab/backend.ab/' \
-    "$temporary/root.ab"
-perl -pi -e 's/contract-server-support\.ab/support.ab/' \
-    "$temporary/backend.ab"
 "$compiler" --emit-llvm "$temporary/root.ab" > "$temporary/before.ll"
-perl -pi -e 's/serverAdd\(value, bonus\)/serverAdd(value + 0, bonus)/' \
-    "$temporary/backend.ab"
+sed 's/serverAdd(value, bonus)/serverAdd(value + 0, bonus)/' \
+    "$temporary/backend.ab" > "$temporary/backend.next"
+mv "$temporary/backend.next" "$temporary/backend.ab"
 "$compiler" --emit-llvm "$temporary/root.ab" > "$temporary/after.ll"
 cmp "$temporary/before.ll" "$temporary/after.ll"
 ! grep -Eq 'contract:|remoteIncrement|serverAdd|serverRuntimeState' \
     "$temporary/before.ll" || exit 1
-perl -pi -e 's/\@rpc/\@changedContract/' "$temporary/backend.ab"
+sed 's/@rpc/@changedContract/' "$temporary/backend.ab" > "$temporary/backend.next"
+mv "$temporary/backend.next" "$temporary/backend.ab"
 "$compiler" --emit-llvm "$temporary/root.ab" > "$temporary/changed.ll"
 ! cmp -s "$temporary/before.ll" "$temporary/changed.ll" || exit 1
 

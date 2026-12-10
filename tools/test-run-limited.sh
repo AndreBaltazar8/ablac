@@ -57,7 +57,7 @@ fi
 set +e
 cpu_output=$(
     ABLA_MAX_MEMORY_MB=64 ABLA_MAX_SECONDS=60 ABLA_MAX_CPU_SECONDS=1 \
-        "$runner" perl -e '1 while 1' 2>&1
+        "$runner" bash -c 'while :; do :; done' 2>&1
 )
 status=$?
 set -e
