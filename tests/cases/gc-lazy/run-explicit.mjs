@@ -9,3 +9,6 @@ if (actual <= 0n || actual !== expected) {
     throw new Error(`explicit lazy sweep: ${actual} collecting, ${expected} never collecting`);
 }
 console.log(`explicit lazy sweep: ${actual} in both instances`);
+const pacing = collecting.pacing();
+if (pacing !== 1n) throw new Error(`lazy pacing: pinned payload accounting failed at ${pacing}`);
+console.log("lazy pacing: kept bytes match eager and freed uploads drop out");

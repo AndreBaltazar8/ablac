@@ -107,7 +107,7 @@ JS
         if result=$(tools/run-limited.sh "$variant/native"); then
             fail "$mutation survived natively: $result"
         fi
-        [[ $result == "$expected" ]] || fail "$mutation native hit $result, wanted $expected"
+        [[ $result == "$expected "* ]] || fail "$mutation native hit $result, wanted $expected"
 
         ABLA_STDLIB="$variant/stdlib" "$compiler" build tests/cases/gc-lazy/build-wasm.ab \
             -o "$variant/build-wasm" --no-cache > "$variant/wasm-build.log" 2>&1 ||

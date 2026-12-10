@@ -1,5 +1,6 @@
 import "abla/memory"
 import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
 
 class SweepNode(val value: int)
 
@@ -68,4 +69,42 @@ trusted fun runLazy(collecting: i32): int {
     }
     for (node in nodes) checksum = checksum + node.value
     checksum
+}
+
+@export("pacing")
+trusted fun pacing(): int {
+    memorySetManualCollection()
+    val untraced = ablaUnsafeAllocate(1048576)
+    val traced = ablaUnsafeAllocate(65536)
+    ablaUnsafeStoreU8(traced, 65)
+    val root = ablaUnsafeBorrowString(traced, 1)
+    val checkpoint = memoryCheckpoint()
+    val garbage = makeGarbage(400)
+
+    val kept = memoryCollectLazily()
+    val entries = memorySweepStep(0)
+    if (entries <= 0 || kept < 1048576 + 65536 + 8 || memoryHeapStat(138) != kept) return -21
+    if (memorySweepStep(entries) != 0 || memoryHeapStat(141) != kept) return -22
+
+    // Allocation traffic includes immediately freed buffers. Tracked live bytes do not.
+    val traffic = memoryHeapStat(142)
+    val upload = ablaUnsafeAllocate(262144)
+    ablaUnsafeFree(upload)
+    if (memoryHeapStat(142) - traffic != 262144 || memoryHeapStat(141) != kept) return -23
+
+    memoryCollect()
+    if (memoryHeapStat(138) != kept || memoryHeapStat(141) != kept) return -24
+    if (root != "A" || garbage <= 0) return -25
+    memoryReset(checkpoint)
+    ablaUnsafeFree(traced)
+    ablaUnsafeFree(untraced)
+
+    // Adoption detaches a layout-10 buffer while its old slot is still pending.
+    val buffer = nativeByteBuffer(65536)
+    buffer.store(0, 66)
+    memoryCollectLazily()
+    val pending = memorySweepStep(0)
+    val adopted = buffer.adoptString(1)
+    if (pending == 0 || memorySweepStep(pending) != 0) return -26
+    if (adopted == "B") 1 else -27
 }

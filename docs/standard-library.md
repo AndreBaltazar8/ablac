@@ -461,7 +461,8 @@ never does imports nothing for it and reads 0 for the times. tools/test-gc-phase
 ### Scheduling sweep in a frame loop
 
 `memoryCollectLazily()` marks immediately and returns the tracked bytes the mark
-reached. `memorySweepStep(entries)` then visits up to that many registry entries
+reached plus tracked payloads it keeps without a mark, such as pinned buffers.
+This is the live-byte count an eager sweep would leave. `memorySweepStep(entries)` then visits up to that many registry entries
 and returns the remaining count. The budget counts survivors, garbage and empty
 slots. A skipped run of 64 marked entries uses 64 units of budget. When the sweep
 finishes, it may also move the entries allocated since the mark. Passing zero
@@ -471,28 +472,26 @@ collection sweeps immediately, returns the marked bytes, and the step returns ze
 Call `memorySetManualCollection()` during setup for a frame-driven collector.
 Use the mark result to decide when to mark again and spend the sweep budget
 when the frame has spare time. Call it after any allocation region used by the
-frame has closed. This example starts a collection after at least 4 MiB of new tracked allocations, or half the size of the surviving heap when
-that is larger.
+frame has closed. Once the preceding sweep finishes, use selector 141 for the
+same trigger an eager collector would use. It drops explicitly freed uploads.
+Selector 142 includes the traffic from those uploads and can be sampled separately.
 
 ```abla
 import "abla/memory"
 
-var lastMarkAllocation = 0
 var keptBytes = 0
 
 fun setupFrameCollector(): void {
     memorySetManualCollection()
-    lastMarkAllocation = memoryHeapStat(142)
+    keptBytes = memoryHeapStat(141)
 }
 
 fun maintainHeapAtFrameEnd(idleEntries: int): void {
-    val totalAllocated = memoryHeapStat(142)
+    var sweepRemaining = memorySweepStep(0)
     val floor = 4 * 1024 * 1024
     val growth = if (keptBytes / 2 > floor) keptBytes / 2 else floor
-    var sweepRemaining = memorySweepStep(0)
-    if (sweepRemaining == 0 && totalAllocated - lastMarkAllocation >= growth) {
+    if (sweepRemaining == 0 && memoryHeapStat(141) - keptBytes >= growth) {
         keptBytes = memoryCollectLazily()
-        lastMarkAllocation = totalAllocated
         sweepRemaining = memorySweepStep(0)
     }
     if (sweepRemaining > 0 && idleEntries > 0) {
