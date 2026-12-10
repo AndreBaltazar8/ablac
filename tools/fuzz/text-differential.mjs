@@ -330,6 +330,24 @@ const stringTest = (kind, t, x, first) => kind === 0 ? BigInt(x.length) > t : ki
 const stringCase = (build) => () => { const xs = Array.from({ length: below(7) }, () => text(3)), kind = below(4), t = BigInt(below(4)); return [[xs.length === 0 ? "none" : xs.map(hex).join(","), `${kind}`, `${t}`], build(xs, kind, t, xs.length > 0 ? xs[0].slice(0, 1) : "")]; };
 // f64 elements as their signed bits: 0, small and large doubles, no NaN or infinity as an element (a sum may reach one: then "nan" or its bits)
 const doubles = () => Array.from({ length: below(8) }, () => pick([0, -0, 0.5, -0.5, 1e308, -1e308, 1.7976931348623157e308, 5e-324, 0.1, 0.2, 0.3, 2 ** 53, 1, -1]));
+function lookupIndex(size) {
+    return pick([BigInt(below(size + 1)), -1n, BigInt(size), BigInt(size) - 1n,
+        -9223372036854775808n, 9223372036854775807n]);
+}
+
+Object.assign(ops, {
+    arrGetOrNull: () => {
+        const values = ints(9);
+        const index = lookupIndex(values.length);
+        return [[intList(values), I(index)], orNull(values[Number(index)])];
+    },
+    textGetOrNull: () => {
+        const value = text(9, true);
+        const index = lookupIndex(value.length);
+        const byte = index >= 0n && index < BigInt(value.length) ? value.charCodeAt(Number(index)) : undefined;
+        return [[S(value), I(index)], orNull(byte)];
+    },
+});
 Object.assign(ops, {
     arrFilter: intCase((xs, kind, t) => listText(xs.filter((x) => test(kind, t, x)))),
     arrCount: intCase((xs, kind, t) => `${xs.filter((x) => test(kind, t, x)).length}`),
