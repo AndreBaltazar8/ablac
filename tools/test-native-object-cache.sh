@@ -20,7 +20,7 @@ mkdir -p "$output_directory" || exit 1
 host_os=$(uname -s)
 
 milliseconds() {
-    perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'
+    node -p 'Date.now()'
 }
 
 # Mach-O programs link the Darwin syscall adapter as their host object.

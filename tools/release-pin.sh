@@ -10,7 +10,7 @@
 #   README.md                     every mention of the version being replaced
 #   docs/bootstrap.md             every mention of the version being replaced
 # and prints the diff stat. Nothing is committed. Writes nothing when a check fails.
-# Needs bash, curl (or --dir), awk and perl (a minimal CI image may lack perl).
+# Needs bash, curl (or --dir), awk and Node.
 # Afterwards verify the pin the way the release process says: build master from the pinned
 # bootstrap (tools/bootstrap-compiler.sh build/bootstrap-ablac, then the stages) and cmp.
 #
@@ -170,12 +170,25 @@ awk -v tag="$tag" -v linux="$sum_linux" -v intel="$sum_intel" -v arm="$sum_arm" 
 cat "$pinned" > "$script"
 
 # README.md and docs/bootstrap.md: every mention of the version being replaced.
-# (A mention is the version followed by neither a letter, a digit nor `.digit`, so v0.2.49 leaves v0.2.490 alone.)
+# A mention must have the same token boundaries on both sides, so v0.2.49 leaves xv0.2.49, v0.2.490 and v0.2.49.1 alone.
 for file in README.md docs/bootstrap.md; do
     path=$root/$file
     [[ -f $path ]] || continue
-    count=$(OLD=$old perl -ne '$c++ while /(?<![0-9A-Za-z])\Q$ENV{OLD}\E(?![0-9A-Za-z]|\.[0-9])/g; END { print $c + 0 }' "$path")
-    OLD=$old NEW=$tag perl -pi -e 's/(?<![0-9A-Za-z])\Q$ENV{OLD}\E(?![0-9A-Za-z]|\.[0-9])/$ENV{NEW}/g' "$path"
+    count=$(node - "$path" "$old" "$tag" <<'JS'
+const fs = require('node:fs');
+const [path, oldVersion, newVersion] = process.argv.slice(2);
+const literal = oldVersion.replaceAll('.', '\\.');
+const version = new RegExp(`(?<![0-9A-Za-z])${literal}(?![0-9A-Za-z]|\\.[0-9])`, 'g');
+const original = fs.readFileSync(path, 'latin1');
+let count = 0;
+const updated = original.replace(version, () => {
+    count++;
+    return newVersion;
+});
+fs.writeFileSync(path, updated, 'latin1');
+console.log(count);
+JS
+    ) || exit 1
     echo "  $file: $count mention(s) of $old now $tag"
 done
 # The setup-abla version in README.md (`version: '0.2.51'`, no `v`) is the Prepare commit's, not the pin's.
