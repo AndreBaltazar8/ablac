@@ -4,10 +4,8 @@ This path is for someone who has programmed before and wants to write their
 first Abla program. Read the chapters in order; each introduces one small idea
 and points to the reference when you need more detail.
 
-This tour follows the development compiler. The released v0.2.85 runs every
-example except the array helpers (`abla/array/query`) and the text helpers
-`removePrefix` and `splitOnce`, which need a build of this repository until the
-next release.
+Start with Abla v0.2.89. Examples for the next release are marked
+**Available from v0.2.90** and can be run with a current repository build.
 
 1. [Install and choose your compiler](00-install.md)
 2. [Hello, Abla](01-hello.md)

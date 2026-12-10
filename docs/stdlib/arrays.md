@@ -58,6 +58,14 @@ For a resource that means it can't be moved out through the result (use
 change while the result is used. For an object (a class) the result is read-only;
 change the element through its index. Strings, numbers and arrays are read as they are.
 
+## Read a possibly missing index
+
+Available from v0.2.90. Import `abla/array` for `values.getOrNull(index)`.
+It borrows the element when the index is in range. A missing position
+and a stored null both return `null`. The
+[checked indexing example](../tour/07-collections.md#look-up-an-index-that-may-be-missing)
+shows how to choose a fallback.
+
 ## Looking for an element
 
 `values.any { value -> ... }` is `true` when the test is true of some element
@@ -193,10 +201,11 @@ val words = ["pear", "fig", "apple"]
 val byLength = words.sortedBy { a, b -> a.size < b.size } // ["fig", "pear", "apple"]
 ```
 
-### Upgrading from v0.2.89
+### Ordered queries
 
-Import `abla/array/query` to sort an array of any element type that meets
-`Ordered` or to find its minimum or maximum. Existing `array<int>.sorted()`
+Available from v0.2.90. Import `abla/array/query` to sort an array of any
+element type that meets `Ordered` or to find its minimum or maximum. Existing `array<int>.sorted()`
 and `array<string>.sorted()` calls keep working with their usual imports or
 the prelude. The existing `minOf` and `maxOf` still return a key selected by
-the caller.
+the caller. The [ordered query example](../tour/07-collections.md#choose-an-extreme-or-sort)
+uses these methods on an array of `i32`.

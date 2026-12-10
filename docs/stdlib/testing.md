@@ -20,25 +20,42 @@ fun main: int {
 
 | Function | Effect |
 |---|---|
-| `expect(condition, label = "")` | records a Boolean check and can include a label explaining the check |
-| `expectEqual(actual, expected, label = "")` | compares `int`, `string`, `bool` or `f64` values and reports both values on failure |
-| `testsPassed()` | prints `<n> checks, <m> failed` and returns `0` when every check held, else `1` |
+| `expect(condition, label)` | records a Boolean check and returns whether it held |
+| `expectEqual(actual, expected, label)` | compares `int`, `string`, `bool` or `f64` values and shows both values on failure |
+| `testsPassed()` | prints the check totals and returns `0` when every check held, or `1` otherwise |
 
-Each check returns whether it held, and a failing check doesn't stop the
-program, so one run reports every failure. A direct call reports its source
-file and one-based line number. A call through a function value still
-records the check and reports its label or values.
+Each check returns whether it held. A failing check lets the program
+continue so one run reports every failure.
 
-Run test programs with `ablac test`:
+## Read a failure location
+
+Available from v0.2.90. Direct calls include the caller's file and the
+one-based line number. The label is optional. Calls through function values
+still record the check and report its label or values.
+
+Save this as `checks.ab` and run `ablac test checks.ab`. The second check
+still runs, and the program exits with status 1.
+
+```abla
+import "abla/test"
+
+fun main: int {
+    expectEqual(2 + 2, 5, "arithmetic")
+    expect(true)
+    testsPassed()
+}
+// exit: 1
+```
+
+The first line below shows the failure. The path may include the
+directory from which you ran the test.
 
 ```text
-$ ablac test tests/math.ab tests/text.ab
-3 checks, 0 failed
-PASS tests/math.ab
-FAIL tests/text.ab:5: addition: expected 3, got 2
-3 checks, 1 failed
-FAIL tests/text.ab (exit 1)
-1 passed, 1 failed
+$ ablac test checks.ab
+FAIL checks.ab:4: arithmetic: expected 5, got 4
+2 checks, 1 failed
+FAIL checks.ab (exit 1)
+0 passed, 1 failed
 ```
 
 `ablac test` builds each file (into `build/abla-test/`), runs it, prints

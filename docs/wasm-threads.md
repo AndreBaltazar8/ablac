@@ -165,6 +165,8 @@ if (isMainThread) {
 
 ## Embed a freestanding module on the page
 
+Available from v0.2.90. v0.2.89 provides the page-main bootstrap.
+
 The page-main embedding is for browser engines whose guest exports need
 page-owned APIs. Build the module with `#wasmBuildModule(..., threads = true)`
 from `abla/wasm/build`. Emit its JavaScript adapters with
@@ -200,6 +202,65 @@ mutexes and conditions, TVar `retry` and sleep. They resume through the same
 invocation Promise. Short waits can poll within a bounded per-entry budget.
 The host yields to the browser on longer waits. Workers keep native
 blocking waits.
+
+## Run a page-main example
+
+Available from v0.2.90. The page calls the guest's `answer` export, which
+starts a child job and awaits its result. Save these files in one directory.
+
+```abla file=page-guest.ab
+@export("answer")
+fun answer(): int {
+    val job = thread { 6 * 7 }
+    await job
+}
+```
+
+Save this as `abla.toml` so the build helper can write the launcher's files.
+
+```toml file=abla.toml
+compileCapabilities = ["filesystem.write"]
+```
+
+Save this as `page-build.ab`. The module and its generated launcher
+go beside the build helper.
+
+```abla build
+import "abla/compiler"
+import "abla/wasm/build"
+import "abla/wasm/threads/build"
+
+#compilerGrant("filesystem.write")
+
+val module = #wasmBuildModule("page-example", "page-guest.ab", "page-guest.wasm",
+    fast = true, cache = false, threads = true)
+val launcher = #wasmEmitPageMainLauncher(".")
+
+fun main: int = if (module && launcher) 0 else 1
+```
+
+Run `ablac build page-build.ab --fast -o page-build` and then
+`./page-build`. Save the page below as `index.html`. Serve the directory
+with the [same isolation headers and Wasm content type](#load-it-in-a-browser)
+in a browser with JSPI and `Atomics.waitAsync`. The page displays `42`.
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<title>Abla page-main example</title>
+<output id="answer"></output>
+<script type="module">
+import { prepareAblaPageMain } from "./abla-thread-page-main.mjs";
+
+const module = await WebAssembly.compileStreaming(fetch("./page-guest.wasm"));
+const page = await prepareAblaPageMain({ module, childCount: 1, imports: {} });
+try {
+    document.querySelector("#answer").textContent = String(await page.invoke("answer"));
+} finally {
+    await page.close();
+}
+</script>
+```
 
 ## Size memory and the worker pool
 

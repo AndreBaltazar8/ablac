@@ -2,8 +2,8 @@
 
 `task { ... }` creates a cooperative coroutine; `await` drives it to completion
 and obtains its result. It does not imply another processor is running it.
-`thread { ... }` starts an operating-system thread; awaiting it joins the
-thread and obtains its result. Both require a hosted target.
+`thread { ... }` starts a concurrent job. On native targets it runs on an
+operating-system thread. Awaiting it joins the thread and gives its result.
 
 The example shares no mutable state. To share state between threads, use
 `Shared`, `Mutex` and `Weak` according to the ownership rules; an ordinary
@@ -28,5 +28,15 @@ fun main {
 // task 42
 // thread 42
 ```
+
+## Threads in a browser
+
+In a `wasm32-wasi-threads` build, a dedicated worker runs guest main and
+a shared-memory pool runs the children. The [Wasm threads guide](../wasm-threads.md)
+builds and runs a real `Mutex` and `await` example.
+
+Games controlling collection from a frame loop can
+[mark and budget sweep work](../standard-library.md#scheduling-sweep-in-a-frame-loop)
+on targets that support incremental sweeping. Threaded Wasm sweeps eagerly.
 
 [Previous](10-modules.md) · [Tour](README.md) · [Next](12-targets.md)

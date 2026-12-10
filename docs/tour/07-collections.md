@@ -18,6 +18,27 @@ position, write `for (i, n in numbers)`: `i` counts from 0, so the last index is
 one less than the size. To read every entry of a map, `import "abla/map"` and
 write `for ((key, value) in counts.entries())`.
 
+## Start an empty local array
+
+An untyped local `[]` takes its element type from its first `append`.
+Read its elements after that append. If the first value is `null` or
+another empty array, write the intended type on the declaration.
+
+[Runnable source](../../tests/cases/tour/07-first-append.ab):
+
+```abla run source=../../tests/cases/tour/07-first-append.ab
+import "abla/io"
+
+fun main {
+    val labels = []
+    labels.append("draft")
+    labels.append("sent")
+    println("${labels[0]} has ${labels[0].size} bytes")
+}
+// output:
+// draft has 5 bytes
+```
+
 ## Filtering and totals
 
 `import "abla/array/query"` adds `filter`, `count`, `firstOrNull`, `sum`, `maxOf` and their relatives (without the import
@@ -82,6 +103,56 @@ fun main {
 // [0] 2
 // [1] 3
 // [2] 5
+```
+
+## Choose an extreme or sort
+
+Available from v0.2.90. Import `abla/array/query` for `min()` and `max()`,
+and to sort other ordered element types with `sorted()`. Use
+`minOrNull()` or `maxOrNull()` when the array can be empty. `maxOf` does
+something different: it returns a key chosen by your function.
+
+[Runnable source](../../tests/cases/tour/07-ordered-query.ab):
+
+```abla run source=../../tests/cases/tour/07-ordered-query.ab
+import "abla/array/query"
+import "abla/io"
+
+fun main {
+    val weights: array<i32> = [i32(8), i32(3), i32(5)]
+    val ordered = weights.sorted()
+    println("min ${weights.min()}, max ${weights.max()}")
+    println("${ordered[0]} ${ordered[1]} ${ordered[2]}")
+}
+// output:
+// min 3, max 8
+// 3 5 8
+```
+
+## Look up an index that may be missing
+
+Available from v0.2.90. Import `abla/array` or `abla/text` for `getOrNull`.
+A negative index or one at or beyond the size returns `null`. A string
+index counts bytes, so it can select one byte of a multibyte character.
+
+[Runnable source](../../tests/cases/tour/07-checked-index.ab):
+
+```abla run source=../../tests/cases/tour/07-checked-index.ab
+import "abla/array"
+import "abla/io"
+import "abla/text"
+
+fun main {
+    val names = ["pear", "fig"]
+    val text = "é"
+    println(names.getOrNull(1) ?? "missing")
+    println(names.getOrNull(2) ?? "missing")
+    println("${text.getOrNull(1) ?? -1}")
+}
+// output:
+// fig
+// missing
+// 169
 ```
 
 [Previous](06-errors.md) · [Tour](README.md) · [Next](08-compile-time.md)

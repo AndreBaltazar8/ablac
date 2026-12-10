@@ -36,6 +36,64 @@ fun main {
 // area 12
 ```
 
+## Print your own values
+
+Implement `Text` from `abla/text/render` to choose what an instance displays.
+Its `text()` method supplies both the string template and `println(point)`.
+Import `abla/io` for ordinary strings and `println()` without arguments.
+Run this example with `ablac run`. The [text reference](../stdlib/text.md#display-a-class-as-text)
+shows a direct call to the console overload.
+
+[Runnable source](../../tests/cases/tour/04-text.ab):
+
+```abla run source=../../tests/cases/tour/04-text.ab
+import "abla/io"
+import "abla/text/render"
+
+class Point(val x: int, val y: int) : Text {
+    fun text(): string = "(${x}, ${y})"
+}
+
+fun main {
+    val point = Point(3, 4)
+    println("start at $point")
+}
+// output:
+// start at (3, 4)
+```
+
+## Give a class an order
+
+`<T: Ordered>` lets a generic function use the comparison operators.
+Integers and strings already satisfy the bound. A class can implement
+`Comparable<Self>` from `abla/order`, replacing `Self` with its own type.
+Return a negative number, zero, or a positive number from `compareTo`.
+Zero ties the order; equality still follows its own rules.
+
+[Runnable source](../../tests/cases/tour/04-order.ab):
+
+```abla run source=../../tests/cases/tour/04-order.ab
+import "abla/io"
+import "abla/order"
+
+class Job(val priority: int, val name: string) : Comparable<Job> {
+    fun compareTo(other: Job): int =
+        if (priority < other.priority) -1
+        else if (priority > other.priority) 1
+        else 0
+}
+
+fun <T: Ordered> higher(a: T, b: T): T = if (a > b) a else b
+
+fun main {
+    println("${higher(2, 5)}")
+    println(higher(Job(2, "read"), Job(5, "write")).name)
+}
+// output:
+// 5
+// write
+```
+
 ## Sealed interfaces and `when`
 
 A `sealed interface` lists all its classes in its own module, so a `when` with

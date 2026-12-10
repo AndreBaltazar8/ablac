@@ -44,4 +44,33 @@ fun main {
 // done
 ```
 
+## Keep native trust local
+
+Use `trusted("reason") { ... }` to give just a block access to trusted-only
+operations. Explain the invariant in the literal reason. The surrounding
+function still follows the ordinary rules, and the block still checks
+types, ownership and bounds. Here the literal has static storage and the
+block reads its first byte. Run this native example with `ablac run`.
+
+[Runnable source](../../tests/cases/tour/05-trusted-block.ab):
+
+```abla run source=../../tests/cases/tour/05-trusted-block.ab
+import "abla/io"
+import "abla/unsafe/memory/raw"
+
+fun firstByte(): int = trusted("the static literal contains at least one byte") {
+    val address = nativeStaticBytes("Abla")
+    int(ablaUnsafeLoadU8(nativePointerFromAddress(address)))
+}
+
+fun main {
+    println("${firstByte()}")
+}
+// output:
+// 65
+```
+
+See [trusted blocks](../language.md#trusted-blocks) for the rules on
+callbacks and package permissions.
+
 [Previous](04-classes.md) · [Tour](README.md) · [Next](06-errors.md)

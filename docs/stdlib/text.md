@@ -12,6 +12,38 @@ these modules:
 
 All three are pure Abla, work on every target, and work at compile time.
 
+## Display a class as text
+
+Give a class a `text(): string` method and declare that it implements
+`Text` from `abla/text/render`. String templates and `println(value)`
+both call that method. Import `abla/io` for printing ordinary strings
+or a blank line. The [classes tour](../tour/04-classes.md#print-your-own-values)
+shows both ways to print a point.
+
+Run this example with `ablac run` to try the console overload directly.
+
+```abla
+import "abla/text/render"
+
+class Tag(val name: string) : Text {
+    fun text(): string = "[$name]"
+}
+
+fun main {
+    println(Tag("draft"))
+}
+// output:
+// [draft]
+```
+
+## Look up a byte by index
+
+Available from v0.2.90. `text.getOrNull(i)` from `abla/text` returns the
+same byte as `text[i]`, or `null` when the index is negative or at or
+beyond the length. The
+[checked indexing example](../tour/07-collections.md#look-up-an-index-that-may-be-missing)
+looks inside a multibyte character.
+
 ## `abla/text`: string helpers
 
 ```abla

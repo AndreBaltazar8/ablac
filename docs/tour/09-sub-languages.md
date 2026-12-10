@@ -116,6 +116,10 @@ fun main {
 // {"label":"A & B","inStock":true}
 ```
 
+When you read an object, the [checked JSON field readers](../json.md#read-a-field-by-kind)
+keep a present zero or false separate from a missing field.
+Available from v0.2.90.
+
 ## Build an XML element
 
 The `$xml` parser checks tag names, nesting and namespace declarations. A

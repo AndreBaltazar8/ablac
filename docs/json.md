@@ -87,8 +87,7 @@ than an invalid tree. Arrays passed to array and object constructors become the
 stored ordered children; normal Abla ownership rules apply to those values.
 
 The kind predicates are `isNull`, `isString`, `isNumber`, `isBoolean`,
-`isArray`, and `isObject`. Accessors deliberately have simple sentinel
-behavior until the standard library has a generic result type:
+`isArray`, and `isObject`. The basic accessors use sentinel values:
 
 - `asString()` returns `""` for a non-string;
 - `asBoolean()` returns `false` for a non-Boolean;
@@ -98,7 +97,9 @@ behavior until the standard library has a generic result type:
 - `size()` returns zero for scalar values; and
 - `at(index)` uses the ordinary checked array-index behavior.
 
-On a `Json` object, `stringOrNull(key)`, `intOrNull(key)`, `boolOrNull(key)`,
+### Read a field by kind
+
+Available from v0.2.90. On a `Json` object, `stringOrNull(key)`, `intOrNull(key)`, `boolOrNull(key)`,
 `objectOrNull(key)` and `arrayOrNull(key)` look up the key once and return the
 typed value or Abla `null`. They return Abla `null` for a missing key, JSON
 null, or a value of another kind. `intOrNull` also returns null for fractions,
@@ -107,6 +108,28 @@ strings, zero, false, empty objects, and empty arrays are successful reads.
 Use `has(key)` and `get(key)` when validation needs to distinguish explicit
 JSON null from a missing member. Duplicate keys follow `get`'s last-value rule.
 The same methods on `JsonNode` return nested objects and arrays as tape nodes.
+
+This example keeps the explicit zero, but uses 8080 for a string in a
+numeric field or for a missing field.
+
+```abla
+import "abla/io"
+import "abla/json"
+
+fun main {
+    val value = jsonParse("{\"server\":{\"host\":\"localhost\",\"port\":0,\"other\":\"80\"}}").value
+    val server = value.objectOrNull("server") ?? return
+    println(server.stringOrNull("host") ?? "unknown")
+    println("${server.intOrNull("port") ?? 8080}")
+    println("${server.intOrNull("other") ?? 8080}")
+    println("${server.intOrNull("missing") ?? 8080}")
+}
+// output:
+// localhost
+// 0
+// 8080
+// 8080
+```
 
 Use a kind predicate, `has`, or `intAvailable` when a sentinel could be
 ambiguous.

@@ -468,6 +468,29 @@ slots. A skipped run of 64 marked entries uses 64 units of budget. When the swee
 finishes, it may also move the entries allocated since the mark. Passing zero
 queries the backlog. The budget must be nonnegative. On `wasm32-wasi-threads`,
 collection sweeps immediately, returns the marked bytes, and the step returns zero.
+Page-main also collects eagerly, on its maintenance worker.
+
+Run this example as a normal native program. Each step represents a small
+sweep budget at the end of one frame. The live sprite stays rooted until the
+last step.
+
+```abla
+import "abla/io"
+import "abla/memory"
+
+class Sprite(val x: int)
+
+fun main {
+    memorySetManualCollection()
+    val sprite = Sprite(42)
+    memoryCollectLazily()
+    var pending = memorySweepStep(0)
+    while (pending > 0) pending = memorySweepStep(8)
+    println("sprite ${sprite.x}, pending $pending")
+}
+// output:
+// sprite 42, pending 0
+```
 
 Call `memorySetManualCollection()` during setup for a frame-driven collector.
 Use the mark result to decide when to mark again and spend the sweep budget

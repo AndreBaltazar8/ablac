@@ -38,9 +38,8 @@ for manifests, resolving the initial lock, vendoring and offline builds.
 
 [Runnable source](../../tests/cases/tour/10-modules.ab):
 
-Save this helper beside the main file as `pricing.ab`. To run this example,
-save both files and use `ablac run main.ab` from their directory. The
-one-file playground editor only sends the entry file.
+Save this helper beside the main file as `pricing.ab`. Use the playground's project link where shown, or use `ablac run main.ab`
+from the directory containing both files.
 
 ```abla file=pricing.ab source=../../tests/cases/tour/pricing.ab
 fun withTax(price: int, percent: int): int = price + price * percent / 100
@@ -57,6 +56,57 @@ fun main {
 }
 // output:
 // 240
+```
+
+## When imports share a name
+
+Two imports may expose the same name. The call checks which overload
+fits its arguments. Here `describe(7)` selects the first module and
+`describe("seven")` selects the second. Both modules also define `label`,
+which causes no error until a call needs to choose between them.
+
+Save these two modules beside the next example.
+
+```abla file=describe-number.ab source=../../tests/cases/tour/describe-number.ab
+fun describe(value: int): string = "number $value"
+fun label(): string = "numbers"
+```
+
+```abla file=describe-text.ab source=../../tests/cases/tour/describe-text.ab
+fun describe(value: string): string = "text $value"
+fun label(): string = "words"
+```
+
+[Runnable source](../../tests/cases/tour/10-overloads.ab):
+
+```abla run source=../../tests/cases/tour/10-overloads.ab
+import "abla/io"
+import "describe-number.ab"
+import "describe-text.ab"
+
+fun main {
+    println(describe(7))
+    println(describe("seven"))
+}
+// output:
+// number 7
+// text seven
+```
+
+A tie is diagnosed at the call. To select a module explicitly, give that
+import an alias, such as `import "describe-number.ab" as numbers`, and
+call `numbers.label()`. Use `--strict-imports=error` if you also want
+unused collisions reported at the imports.
+
+```abla error source=../../tests/cases/tour/10-ambiguous.ab
+import "abla/io"
+import "describe-number.ab"
+import "describe-text.ab"
+
+fun main {
+    println(label())
+}
+// error: E_IMPORT_UNQUALIFIED_AMBIGUOUS
 ```
 
 [Previous](09-sub-languages.md) · [Tour](README.md) · [Next](11-concurrency.md)

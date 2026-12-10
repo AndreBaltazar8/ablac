@@ -200,6 +200,10 @@ types are inserted as above, and a primitive is not a `Text`. With
 `import "abla/text/render"`, `println(value)` and `print(value)` take a `Text` too
 (they write what the template would; a string and a call with no argument
 still go to `abla/io`'s, which the program imports as well).
+See [print your own values](tour/04-classes.md#print-your-own-values)
+for a runnable template example, and the [text reference](stdlib/text.md#display-a-class-as-text)
+for a native console example.
+
 A nullable value must be checked for `null` first
 (`string.interpolation:nullable:...`). A template made only of literal text
 and top-level `val`s holding such strings is folded into one constant at
@@ -528,9 +532,9 @@ A `string` is immutable UTF-8. `size` is its length in bytes; `text[i]` is
 the byte at `i` as an `int`; `slice(begin, end)` copies a byte range; `+`
 concatenates two strings. `for (b in text)` iterates over the bytes. An
 index or a range outside the string panics, like an array index
-(`slice 3..10 out of bounds for string of size 5`). Use `text.getOrNull(i)` from `abla/text` for
-a byte lookup that returns `null` on an invalid index. `<`, `<=`, `>` and `>=`
-compare strings byte by byte (lexicographically, so a prefix comes first and
+(`slice 3..10 out of bounds for string of size 5`). Available from v0.2.90,
+`text.getOrNull(i)` from `abla/text` returns `null` on an invalid byte index.
+`<`, `<=`, `>` and `>=` compare strings byte by byte (lexicographically, so a prefix comes first and
 `"Z" < "a"`), the same at run time and at compile time:
 
 ```abla
@@ -661,10 +665,9 @@ fun main {
 The reason goes to standard error: `panic: index 5 out of bounds for array
 of size 3`.
 
-`array.getOrNull(i)` from `abla/array` borrows the element like ordinary
-indexing and returns `null` for a negative index or one at or beyond the
-array size. On an array of nullable elements, a stored `null` gives the
-same result as an invalid index.
+Available from v0.2.90, `array.getOrNull(i)` from `abla/array` borrows the
+element like ordinary indexing. It returns `null` for a negative index or
+one at or beyond the array size. A stored `null` gives the same result.
 
 ### Maps
 
@@ -3299,7 +3302,8 @@ fun main {
   the use through an import alias to select a module. Local bindings and the
   importing module's own declarations still hide imported declarations.
   Use `--strict-imports=error` to check for collisions at the import itself,
-  including names the module never uses.
+  including names the module never uses. See the
+  [overlapping import examples](tour/10-modules.md#when-imports-share-a-name).
 - Visibility is program-wide by default. A declaration that isn't `private`
   is visible by its short name in every module of the program, including
   modules that don't import its module, directly or at all. Importing still
@@ -4158,20 +4162,10 @@ project and the standard library define trusted code freely.
 
 When only a few lines of a function need the raw operation, mark those lines
 and nothing else. `trusted("reason") { … }` is a block expression whose value
-is its last expression:
+is its last expression.
 
-```abla fragment
-fun checksum(buffer: NativeByteBuffer, count: int): int {
-    if (count < 0 || count > buffer.size) return -1
-    var sum = 0
-    for (i in 0 until count) {
-        sum = sum + trusted("i is below count, which is at most the buffer's size") {
-            platformRead(buffer.pointerAt(i))
-        }
-    }
-    sum
-}
-```
+The [ownership tour](tour/05-ownership.md#keep-native-trust-local)
+shows how to read one byte from a static literal inside the block.
 
 - The reason is required: a string literal, not empty and without `${}`. It is
   the safety argument, next to the code that relies on it, and the review tools
