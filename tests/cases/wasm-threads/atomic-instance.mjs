@@ -16,14 +16,14 @@ export function setStack(guest, slot = 0, bytes = 65_536) {
     if (tlsSize > 0) guest.__wasm_init_tls(tlsBase);
 }
 
-export function instantiate(module, memory, slot, stackBytes) {
+export function instantiate(module, memory, slot, stackBytes, extraEnv = {}) {
     const wasi = {};
     for (const { module: namespace, name, kind } of WebAssembly.Module.imports(module)) {
         if (namespace === "wasi_snapshot_preview1" && kind === "function") {
             wasi[name] = () => { throw new Error(`unexpected WASI call ${name}`); };
         }
     }
-    const guest = new WebAssembly.Instance(module, { env: { memory }, wasi_snapshot_preview1: wasi }).exports;
+    const guest = new WebAssembly.Instance(module, { env: { ...extraEnv, memory }, wasi_snapshot_preview1: wasi }).exports;
     setStack(guest, slot, stackBytes);
     return guest;
 }

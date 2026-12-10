@@ -55,6 +55,8 @@ for profile in fast release; do
         --no-debug "${flags[@]}" -o "$output_directory/shared-tls-$profile.wasm"
     "$compiler" build "$cases/atomics.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$output_directory/atomics-$profile.wasm"
+    "$compiler" build "$cases/page-main-wait.ab" --target wasm32-wasi-threads --stdlib-internals \
+        --no-debug "${flags[@]}" -o "$output_directory/page-main-wait-$profile.wasm"
     "$compiler" build "$cases/futex.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$output_directory/futex-$profile.wasm"
     ABLA_WASM_STACK_BYTES=4194304 \
@@ -253,6 +255,13 @@ node tools/wasm-threads/node.mjs "$scheduler_output/shared-weak.mjs"
 # Node exposes asynchronous worker exit even when the owner dies holding a Wasm lock.
 node tools/wasm-threads/node.mjs "$scheduler_output/heap-loss.mjs"
 
+cases=tests/cases/wasm-page-main
+page_main_output=build/wasm-page-main
+mkdir -p "$page_main_output"
+"$compiler" build "$cases/build.ab" -o "$page_main_output/build-driver"
+"$page_main_output/build-driver"
+cp "$cases/"*.mjs "$page_main_output/"
+
 for name in google-chrome google-chrome-stable chromium chromium-browser; do
     if chrome=$(command -v "$name"); then
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" scenario.mjs
@@ -260,6 +269,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" stm-eh.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$worker_output" scenario.mjs --no-isolation
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" atomics.mjs
+        node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" page-main-wait.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" heap.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" collector-registry.mjs
         node tools/wasm-threads/browser.mjs "$chrome" "$output_directory" futex.mjs
@@ -279,6 +289,8 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" stm-threaded.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" wasi-imports.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" shared-weak.mjs --page-host
+        node tools/wasm-threads/browser.mjs "$chrome" "$page_main_output" scenario.mjs --page-host
+        node tools/wasm-threads/browser.mjs "$chrome" "$page_main_output" scenario.mjs --page-host --no-isolation
         exit
     fi
 done

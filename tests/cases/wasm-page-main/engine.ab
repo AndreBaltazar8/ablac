@@ -1,0 +1,43 @@
+import "abla/memory"
+import "abla/unsafe/memory/raw"
+
+private @wasmImport(["env", "fixture_page_init"])
+trusted noescape extern:"c" fun pageInitialize(): int
+
+private @wasmImport(["env", "fixture_page_step"])
+trusted noescape extern:"c" fun pageStep(value: int): int
+
+private @wasmImport(["env", "fixture_child"])
+trusted noescape extern:"c" fun childRun(address: int, index: int, stack: int, tls: int): int
+
+private trusted fun initialState(): array<int> = [pageInitialize(), 17, 29]
+private val state = initialState()
+private var jobs: array<Thread<int>> = []
+
+private trusted fun fixtureAddress(): int = nativeStaticAllocate(64)
+private trusted fun fixtureTls(): int = nativeThreadLocalBytes("\x00\x00\x00\x00")
+
+private trusted fun runChild(index: int): int =
+    childRun(fixtureAddress(), index, nativeStackAllocate(16), fixtureTls())
+
+@export("engine_init")
+trusted fun engineInit(): int = fixtureAddress()
+
+@export("engine_frame")
+trusted fun engineFrame(): int = pageStep(state[0] + state[1] + state[2])
+
+@export("engine_stack")
+trusted fun engineStack(): int = nativeStackAllocate(16)
+
+@export("engine_tls")
+trusted fun engineTls(): int = fixtureTls()
+
+@export("engine_collect")
+fun engineCollect(): int = memoryCollect()
+
+@export("engine_launch")
+trusted fun engineLaunch(index: int): int {
+    // Keep the thread controls rooted. Page-side waiting and disposal are stage 2.
+    jobs.append(thread { runChild(index) })
+    jobs.size
+}
