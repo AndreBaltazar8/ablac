@@ -758,6 +758,20 @@ private @inline @runtimeImplementation trusted fun wasmReclaimOnMiss(): void {
     else __ablaRuntimeWasmReclaim()
 }
 
+// The tail of a run a lazy sweep is still extending. It may be
+// carved on a miss before the sweep settles it into the ordinary lists.
+private var wasmLazyFreeStart: int = 0
+private var wasmLazyFreeEnd: int = 0
+private var wasmLazyFreeCarved: bool = false
+
+private @inline @runtimeImplementation trusted fun wasmLazyTakeRun(bytes: int): int {
+    val begin = wasmLazyFreeStart
+    if (wasmLazyFreeEnd - begin < bytes) return 0
+    wasmLazyFreeStart = begin + bytes
+    wasmLazyFreeCarved = true
+    begin
+}
+
 // Reuse a suitable block without starting a bounded pass. Both the active
 // span and the small free lists retain their ordinary header representation.
 private @runtimeImplementation trusted fun wasmLazyTrySmall(sizeClass: int, bytes: int): int {
@@ -783,7 +797,10 @@ private @runtimeImplementation trusted fun wasmLazyTrySmall(sizeClass: int, byte
         }
         larger = larger + 1
     }
-    0
+    val sweep = wasmLazyTakeRun(bytes)
+    if (sweep == 0) return 0
+    ablaRuntimeStoreI64(sweep, sizeClass)
+    sweep + 16
 }
 
 private @runtimeImplementation trusted fun wasmLazyTryLarge(capacity: int): int {
@@ -793,7 +810,10 @@ private @runtimeImplementation trusted fun wasmLazyTryLarge(capacity: int): int 
         ablaRuntimeStoreI64(span, capacity)
         return span + 16
     }
-    0
+    val sweep = wasmLazyTakeRun(16 + capacity)
+    if (sweep == 0) return 0
+    ablaRuntimeStoreI64(sweep, capacity)
+    sweep + 16
 }
 
 /// Returns an aligned reusable guest block address or traps if the request cannot fit.
@@ -1069,13 +1089,68 @@ trusted fun __ablaRuntimeWasmSweepRange(bits: int, from: int, kept: int, to: int
     freed
 }
 
+// Publish the unfinished tail. Fresh runs retain physical block headers
+// until settled. A carve can cut through one, so rebuild a short carved
+// remainder instead of reading headers from inside it.
+private @runtimeImplementation trusted fun wasmLazySettleRun(): void {
+    val begin = wasmLazyFreeStart
+    val end = wasmLazyFreeEnd
+    if (begin < end) {
+        if (wasmLazyFreeCarved && end - begin < __ablaRuntimeWasmSpanMinimum) {
+            __ablaRuntimeWasmShatter(begin, end)
+        } else __ablaRuntimeWasmReclaimRun(begin, end)
+    }
+    wasmLazyFreeStart = 0
+    wasmLazyFreeEnd = 0
+    wasmLazyFreeCarved = false
+}
+
+// Retire adjacent dead physical blocks together as the allocation-order
+// table is visited. The eager sweep keeps its existing per-block free path.
+private @runtimeImplementation trusted fun wasmLazySweepRange(from: int, to: int, end: int): int {
+    val bits = __ablaRuntimeWasmLazyBits
+    var slot = from
+    var survivors = __ablaRuntimeWasmLazyKept
+    var freed = 0
+    while (slot < to) {
+        if (survivors == slot && slot + 64 <= to && __ablaRuntimeWasmMarkedRun(bits, slot, end)) {
+            slot = slot + 64
+            survivors = slot
+        } else {
+            val header = __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slot)
+            if (header != 0) {
+                val state = ablaRuntimeLoadI64(header + 24)
+                if (state >= 0 && state < 16 && !wasmLayoutPinned(state) && !__ablaRuntimeWasmMarked(bits, slot)) {
+                    freed = freed + ablaRuntimeLoadI64(header + 16)
+                    __ablaRuntimeWasmAllocationCount = __ablaRuntimeWasmAllocationCount - 1
+                    val begin = header - 16
+                    val capacity = __ablaRuntimeWasmBlockBytes(ablaRuntimeLoadI64(begin))
+                    if (wasmLazyFreeEnd != begin) {
+                        wasmLazySettleRun()
+                        wasmLazyFreeStart = begin
+                    }
+                    wasmLazyFreeEnd = header + capacity
+                } else {
+                    if (survivors != slot) __ablaRuntimeWasmObjectsPlace(header, survivors)
+                    survivors = survivors + 1
+                }
+            }
+            slot = slot + 1
+        }
+    }
+    __ablaRuntimeWasmLiveBytes = __ablaRuntimeWasmLiveBytes - freed
+    __ablaRuntimeWasmLazyCursor = slot
+    __ablaRuntimeWasmLazyKept = survivors
+    freed
+}
+
 /// A step of the lazy sweep, counting skipped marked entries toward the limit.
 trusted fun __ablaRuntimeWasmLazyStep(count: int): void {
     val end = __ablaRuntimeWasmLazyEnd
     if (end == 0) return
     val from = __ablaRuntimeWasmLazyCursor
     val to = if (end - from > count) from + count else end
-    val freed = __ablaRuntimeWasmSweepRange(__ablaRuntimeWasmLazyBits, from, __ablaRuntimeWasmLazyKept, to, end)
+    val freed = wasmLazySweepRange(from, to, end)
     if (!__ablaRuntimeWasmLazyExplicit) __ablaRuntimeWasmLazyThreshold = __ablaRuntimeWasmLazyThreshold - freed
     if (__ablaRuntimeWasmLazyCursor >= end) __ablaRuntimeWasmLazyComplete()
 }
@@ -1083,6 +1158,7 @@ trusted fun __ablaRuntimeWasmLazyStep(count: int): void {
 /// The end of the lazy sweep: the entries allocated since the collection move down after the survivors, the marks go, and
 /// the threshold is the one the collection set, less what the sweep freed.
 trusted fun __ablaRuntimeWasmLazyComplete(): void {
+    wasmLazySettleRun()
     val end = __ablaRuntimeWasmLazyEnd
     var kept = __ablaRuntimeWasmLazyKept
     val slots = __ablaRuntimeWasmObjectSlots

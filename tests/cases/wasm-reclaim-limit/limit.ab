@@ -42,10 +42,12 @@ fun phase(size: int, bytes: int): int {
 @export("seed_reclaim")
 trusted fun seedReclaim(lazy: bool): int {
     val addresses = filledArray(4096, 0)
+    val separators = filledArray(4096, 0)
     for (index in 0 until addresses.size) {
         val block = ablaUnsafeAllocate(16001)
         ablaUnsafeStoreU8(block, 65)
         addresses[index] = ablaUnsafePointerAddress(block)
+        separators[index] = ablaUnsafePointerAddress(ablaUnsafeAllocate(16))
     }
     var total = 0
     for (address in addresses) {
@@ -58,6 +60,7 @@ trusted fun seedReclaim(lazy: bool): int {
         if (live - kept < total || memorySweepStep(0) < addresses.size) return -1
         while (memorySweepStep(128) != 0) {}
     } else memoryCollect()
+    for (separator in separators) ablaUnsafeFree(nativePointerFromAddress(separator))
     total
 }
 
@@ -101,5 +104,30 @@ trusted fun reuseLargeFit(): bool {
         ablaUnsafePointerAddress(largeAgain) == ablaUnsafePointerAddress(large)
     ablaUnsafeFree(smallAgain)
     ablaUnsafeFree(largeAgain)
+    same
+}
+
+// Use the unfinished tail, then resume past a physically adjacent pin.
+// The eventual free remainder starts inside a former block's payload.
+@export("reuse_sweep_run")
+trusted fun reuseSweepRun(): bool {
+    val first = ablaUnsafePointerAddress(ablaUnsafeAllocate(32001))
+    val second = ablaUnsafePointerAddress(ablaUnsafeAllocate(32001))
+    val third = ablaUnsafePointerAddress(ablaUnsafeAllocate(32001))
+    val guard = nativeByteBuffer(128)
+    guard.store(0, 77)
+    val later = ablaUnsafePointerAddress(ablaUnsafeAllocate(32001))
+    val total = adoptNativeString(first, 32000).size + adoptNativeString(second, 32000).size +
+        adoptNativeString(third, 32000).size + adoptNativeString(later, 32000).size
+    memoryCollectLazily()
+    val tracked = memoryHeapStat(141)
+    while (tracked - memoryHeapStat(141) < 96003 && memorySweepStep(1) != 0) {}
+    val block = ablaUnsafeAllocate(80001)
+    ablaUnsafeStoreU8(block, 91)
+    while (memorySweepStep(1) != 0) {}
+    val same = total == 128000 && ablaUnsafePointerAddress(block) == first &&
+        ablaUnsafeLoadU8(block) == 91 && guard.load(0) == 77
+    ablaUnsafeFree(block)
+    guard.close()
     same
 }

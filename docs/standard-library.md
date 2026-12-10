@@ -480,8 +480,9 @@ After a Wasm guest first starts a lazy sweep, an allocation miss can merge
 a batch of up to 2,048 free blocks before growing linear memory. Selector
 13 reports the largest batch examined. On an oversized fit, the lazy
 allocator also checks up to 128 subsequent large free blocks for a closer
-fit. A guest that only collects eagerly keeps its allocation and reclaim
-policy.
+fit. Lazy sweep steps also join adjacent dead blocks as they visit them.
+An allocation miss can use an unfinished run between steps. Eager sweeps
+continue to return blocks individually.
 
 ```abla
 import "abla/memory"
