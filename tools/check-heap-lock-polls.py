@@ -8,15 +8,18 @@ from pathlib import Path
 ROOTS = {
     "native": (
         "__ablaRuntimeHostAllocateGeneral",
+        "__ablaRuntimeHostCollectionSweep",
         "__ablaRuntimeHostFreeUnlocked",
         "__ablaRuntimeHostHeapAllocate",
         "__ablaRuntimeHostHeapFreeLocked",
+        "__ablaRuntimeHostLazyStep",
     ),
     "wasm": (
         "__ablaRuntimePlatformAllocateLayoutWithHeapLockHeld",
         "__ablaRuntimePlatformFreeWithHeapLockHeld",
         "__ablaRuntimeWasmMallocWithHeapLockHeld",
         "__ablaRuntimeWasmMallocFreeWithHeapLockHeld",
+        "__ablaRuntimeWasmMemoryCollectMode",
     ),
 }
 POLLS = {"abla_runtime_memory_pressure", "abla_runtime_memory_pressure_loop"}
