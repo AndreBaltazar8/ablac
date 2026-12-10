@@ -177,6 +177,7 @@ export default async function check(host) {
         return { isolationRejected: true };
     }
     await withoutFeature(WebAssembly, "Suspending", () => expectBootstrapFailure(options, /JSPI/i));
+    await withoutFeature(WebAssembly, "promising", () => expectBootstrapFailure(options, /JSPI/i));
     await withoutFeature(Atomics, "waitAsync", () => expectBootstrapFailure(options, /waitAsync/i));
     if (typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function" ||
         typeof Atomics.waitAsync !== "function") {
