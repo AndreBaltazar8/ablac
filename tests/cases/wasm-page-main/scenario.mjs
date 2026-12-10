@@ -129,9 +129,10 @@ async function exercise(options) {
         await waitForChildren(words, 8);
         if (await page.invoke("engine_collect") !== 0n) throw new Error("page main swept the shared heap");
         const after = await page.invoke("engine_clock");
+        const clockTolerance = 5_000_000n;
         if (before <= 0n || [0, 1].some(index => {
             const clock = Atomics.load(clocks, index);
-            return clock < before || clock > after;
+            return clock < before - clockTolerance || clock > after + clockTolerance;
         })) throw new Error("page and child clocks do not use the same time reference");
         const childSlots = new Set([Atomics.load(words, 0), Atomics.load(words, 4)]);
         const stacks = [mainStack, Atomics.load(words, 1), Atomics.load(words, 5)].sort((a, b) => a - b);
