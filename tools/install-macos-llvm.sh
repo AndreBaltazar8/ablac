@@ -48,15 +48,15 @@ done
 # by the native test drivers, then give later CI steps that SDK by default.
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 printf '#include <dlfcn.h>\n' | SDKROOT="$sdk" "$prefix/bin/clang" -x c -fsyntax-only -
-# Install the OpenSSL test CLI and Binaryen through Homebrew. Both Mac hosts
-# use the pinned LLVM archive above.
+# Use Homebrew for OpenSSL and the Apple Silicon Binaryen bottle.
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
 export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-for formula in openssl@3 binaryen; do
-    if ! brew list --versions "$formula" >/dev/null 2>&1; then
-        brew install --force-bottle "$formula"
-    fi
-done
+if ! brew list --versions openssl@3 >/dev/null 2>&1; then
+    brew install --force-bottle openssl@3
+fi
+if [[ $architecture == arm64 ]] && ! brew list --versions binaryen >/dev/null 2>&1; then
+    brew install --force-bottle binaryen
+fi
 {
     echo "ABLA_LLVM=$prefix"
     echo "ABLA_LLD=$prefix"
@@ -67,7 +67,11 @@ done
 {
     echo "$prefix/bin"
     echo "$(brew --prefix openssl@3)/bin"
-    echo "$(brew --prefix binaryen)/bin"
 } >> "$GITHUB_PATH"
+if [[ $architecture == x86_64 ]]; then
+    "$root/tools/install-macos-intel-binaryen.sh"
+else
+    echo "$(brew --prefix binaryen)/bin" >> "$GITHUB_PATH"
+fi
 # Checking opt here also catches an accidental substitution after publication.
 OPT="$prefix/bin/opt" "$root/tools/test-llvm-miscompiles.sh"
