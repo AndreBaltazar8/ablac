@@ -98,6 +98,16 @@ behavior until the standard library has a generic result type:
 - `size()` returns zero for scalar values; and
 - `at(index)` uses the ordinary checked array-index behavior.
 
+On a `Json` object, `stringOrNull(key)`, `intOrNull(key)`, `boolOrNull(key)`,
+`objectOrNull(key)` and `arrayOrNull(key)` look up the key once and return the
+typed value or Abla `null`. They return Abla `null` for a missing key, JSON
+null, or a value of another kind. `intOrNull` also returns null for fractions,
+exponent spellings, and integers outside the signed `int` range. Empty
+strings, zero, false, empty objects, and empty arrays are successful reads.
+Use `has(key)` and `get(key)` when validation needs to distinguish explicit
+JSON null from a missing member. Duplicate keys follow `get`'s last-value rule.
+The same methods on `JsonNode` return nested objects and arrays as tape nodes.
+
 Use a kind predicate, `has`, or `intAvailable` when a sentinel could be
 ambiguous.
 
