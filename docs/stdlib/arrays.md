@@ -174,13 +174,29 @@ unchanged:
 | Function | Result |
 |---|---|
 | `values.sortedBy { a, b -> a.key < b.key }` | A copy ordered by `less`, a strict "comes before" test. Elements neither of which comes before the other keep their order. |
-| `ints.sorted()` | A copy of an `array<int>` in ascending order. |
+| `values.sorted()` | A copy in ascending order. Import `abla/array/query` for element types other than `int` and `string`. The element type must satisfy [`Ordered`](../language.md#generic-ordering). |
 
-`import "abla/text"` gives `strings.sorted()` and `sortedStrings(strings)`: a copy of an `array<string>` in byte
-order. The elements are copied, so use these with copyable element types.
+String values sort in byte order. Floating-point NaNs sort last and retain
+their input order. The elements are copied, so use these with copyable
+element types. The `sortedStrings(strings)` function in `abla/text` gives
+the same string order.
+
+Import `abla/array/query` for `values.min()` and `values.max()` on arrays whose
+elements satisfy `Ordered`. Each returns the first element tied for the
+extreme. A floating-point NaN anywhere makes the result NaN. Use
+`minOrNull()` and `maxOrNull()` for an empty array, where `min()` and `max()`
+panic.
 
 ```abla
 import "abla/array"
 val words = ["pear", "fig", "apple"]
 val byLength = words.sortedBy { a, b -> a.size < b.size } // ["fig", "pear", "apple"]
 ```
+
+### Upgrading from v0.2.89
+
+Import `abla/array/query` to sort an array of any element type that meets
+`Ordered` or to find its minimum or maximum. Existing `array<int>.sorted()`
+and `array<string>.sorted()` calls keep working with their usual imports or
+the prelude. The existing `minOf` and `maxOf` still return a key selected by
+the caller.
