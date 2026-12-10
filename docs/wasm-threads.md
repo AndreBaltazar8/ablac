@@ -192,9 +192,11 @@ Page-main requires cross-origin isolation, WebAssembly JSPI
 dedicated-worker main launcher for a worker-safe workload on hosts without
 those capabilities.
 
-This embedding supports bootstrap and page exports with engine-provided
-suspending imports. Keep current page guest calls free of contended runtime
-waits. Shared collection is disabled in page-main mode.
+Page guest calls can suspend on contended heap and scheduler locks, joins,
+mutexes and conditions, TVar `retry` and sleep. They resume through the same
+invocation Promise. Short waits can poll within a bounded per-entry budget.
+The host yields to the browser on longer waits. Workers keep native
+blocking waits. Shared collection is disabled in page-main mode.
 
 ## Size memory and the worker pool
 
