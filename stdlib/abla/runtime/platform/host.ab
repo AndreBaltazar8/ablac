@@ -2782,7 +2782,18 @@ trusted fun __ablaRuntimeHostUnregister(slot: int): int {
     val at = __ablaRuntimeHostRegistry + slot * 8
     val entry = ablaRuntimeLoadI64(at)
     ablaRuntimeStoreI64(at, 0)
-    while (__ablaRuntimeHostRegistrySlots > 0 && __ablaRuntimeHostRegistryLast() == 0) {
+    if (slot < __ablaRuntimeHostLazyEnd) {
+        if (slot >= __ablaRuntimeHostLazyCursor) {
+            // A marked run can be skipped only while every one of its entries is still occupied.
+            val word = __ablaRuntimeHostLazyBits + (slot >>> 6) * 8
+            ablaRuntimeStoreI64(word, ablaRuntimeLoadI64(word) & ~(1 << (slot & 63)))
+        } else if (slot == __ablaRuntimeHostLazyKept - 1) {
+            var kept = slot
+            while (kept > 0 && ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + (kept - 1) * 8) == 0) kept = kept - 1
+            __ablaRuntimeHostLazyKept = kept
+        }
+    }
+    while (__ablaRuntimeHostRegistrySlots > __ablaRuntimeHostLazyEnd && __ablaRuntimeHostRegistryLast() == 0) {
         __ablaRuntimeHostRegistrySlots = __ablaRuntimeHostRegistrySlots - 1
     }
     entry
@@ -3075,6 +3086,7 @@ trusted fun __ablaRuntimeHostAllocateBody(
     val limit: int = if (__ablaRuntimeHostLimit == 0) {
         4611686018427387903
     } else __ablaRuntimeHostLimit
+    if (size > limit - __ablaRuntimeHostLiveBytes) __ablaRuntimeHostLazyFinish()
     if (size > limit - __ablaRuntimeHostLiveBytes) {
         // Unlocked first: a checked export recovers from this panic.
         __ablaRuntimeHostHeapUnlock(mutex)
@@ -3148,7 +3160,6 @@ trusted fun __ablaRuntimePlatformAllocate(requested: int): int =
 /// Releases a tracked allocation while the caller holds the heap lock.
 trusted fun __ablaRuntimeHostFreeUnlocked(address: int): void {
     if (address != 0) {
-        __ablaRuntimeHostLazyFinish()
         val size = ablaRuntimeLoadI64(address - 16)
         if (size != 0) {
             val packed = ablaRuntimeLoadI64(address - 8)
@@ -3299,6 +3310,7 @@ trusted fun __ablaRuntimeHostSetSlot(entry: int, slot: int): void {
 
 /// Releases tracked allocations made after the checkpoint.
 trusted fun __ablaRuntimePlatformMemoryReset(checkpoint: int): void {
+    __ablaRuntimeHostLazyFinishLocking()
     while (__ablaRuntimeHostRegistryLast() != checkpoint) {
         if (__ablaRuntimeHostRegistrySlots == 0) ablaRuntimeTrap()
         if (__ablaRuntimeHostResetPoison) __ablaRuntimeHostQuarantine(__ablaRuntimeHostRegistryLast())
@@ -3322,7 +3334,6 @@ trusted fun __ablaRuntimeHostResetPoisonConfigured(): bool {
 /// Takes a tracked allocation out of the registry and the live bytes as a free does, but poisons it and keeps its block.
 trusted fun __ablaRuntimeHostQuarantine(address: int): void {
     val mutex = __ablaRuntimeHostHeapLock()
-    __ablaRuntimeHostLazyFinish()
     val size = ablaRuntimeLoadI64(address - 16)
     val slot = ablaRuntimeLoadI64(address - 8) >>> 6
     if (slot >= __ablaRuntimeHostRegistrySlots ||
@@ -3342,7 +3353,16 @@ trusted fun __ablaRuntimePlatformMemoryLiveBytes(): int {
 // Allocator numbers for diagnostics (see the wasm platform); the host's
 // system allocator reports only 4, tracked live bytes.
 trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
-    __ablaRuntimeHostLazyFinishLocking()
+    if (which == 4) __ablaRuntimeHostLazyFinishLocking()
+    if (which >= 141 && which <= 144) {
+        val mutex = __ablaRuntimeHostHeapLock()
+        val result = if (which == 141) __ablaRuntimeHostLiveBytes
+            else if (which == 142) ablaRuntimeAtomicLoadI64(__ablaRuntimeHostPollBlock + 40)
+            else if (which == 143) __ablaRuntimeHostLazyDrains
+            else __ablaRuntimeHostLazyDrainedEntries
+        __ablaRuntimeHostHeapUnlock(mutex)
+        return result
+    }
     return if (which == 4) __ablaRuntimeHostLiveBytes
     else if (which == 5) __ablaRuntimeHostCollectionLazyCount
     else if (which == 6) __ablaRuntimeHostCollectionDirectoryCount
@@ -5174,8 +5194,14 @@ trusted fun __ablaRuntimeHostForkChildFirstCollect(): bool {
 }
 
 /// Collects the tracked heap and returns reclaimed payload bytes.
+trusted fun __ablaRuntimePlatformMemoryCollect(): int = __ablaRuntimePlatformMemoryCollectMode(0)
+
+/// Marks the tracked heap now and leaves sweeping to explicit steps.
+trusted fun __ablaRuntimePlatformMemoryCollectLazily(): int = __ablaRuntimePlatformMemoryCollectMode(2)
+
+/// Collects in eager (0), pressure (1), or explicit lazy (2) mode.
 @noinline
-trusted fun __ablaRuntimePlatformMemoryCollect(): int {
+trusted fun __ablaRuntimePlatformMemoryCollectMode(mode: int): int {
     // Region pages are reclaimed as a unit and may contain references into
     // the persistent heap. Defer collection until the outermost region ends,
     // when compiler-published stack/global roots are sufficient.
@@ -5256,7 +5282,8 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
     __ablaRuntimeHostCollectionMappedCount = 0
     __ablaRuntimeHostSmallListsSettle()
     val gcMarked = __ablaRuntimeHostGcNanoseconds()
-    __ablaRuntimeHostCollectionSweep()
+    val lazy = mode == 2
+    if (lazy) __ablaRuntimeHostLazyBegin(true) else __ablaRuntimeHostCollectionSweep()
     __ablaRuntimeHostMarkBitsEnd()
     __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(
         __ablaRuntimeHostCollectionWorklist
@@ -5282,7 +5309,10 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
     __ablaRuntimeHostCollectionKept = __ablaRuntimeHostLiveBytes
     __ablaRuntimeHostCollections = __ablaRuntimeHostCollections + 1
     if (__ablaRuntimeHostCollectionGrowth == 0) {
-        __ablaRuntimeHostTrimAfterAdaptiveGc(__ablaRuntimeHostFinishAdaptiveGc(stopped))
+        __ablaRuntimeHostLazyPending = if (lazy) __ablaRuntimeHostLazyFootprint() else 0
+        val working = __ablaRuntimeHostFinishAdaptiveGc(stopped)
+        __ablaRuntimeHostLazyPending = 0
+        if (!lazy) __ablaRuntimeHostTrimAfterAdaptiveGc(working)
     }
     if (__ablaRuntimeHostGcTrace) {
         __ablaRuntimeHostStwTrace("gc: directory reason ", 21,
@@ -5293,9 +5323,10 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
         __ablaRuntimeHostStwTrace("", 0, __ablaRuntimeHostHeapMapped, " parked ", 8)
         __ablaRuntimeHostStwTrace("", 0, __ablaRuntimeHostHeapParked, "\n", 1)
     }
+    val result = if (mode == 2) __ablaRuntimeHostMarkedBytes else freed
     __ablaRuntimeHostHeapUnlock(mutex)
     __ablaRuntimeHostStwDone(stopped)
-    freed
+    result
 }
 
 /// How the mark of a collection with background freeing finds the allocation a pointer names: serially, as the plain collection does (from the registry
@@ -5349,7 +5380,10 @@ trusted fun __ablaRuntimeHostCollectionLookupEnd(): void {
 // it on (memorySetBackgroundFree, anywhere in its own code) has as its collection in
 // place of the one above (bootstrapBackgroundFreeParse); a program that doesn't never
 // reaches it, nor the helper.
-trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
+trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int = __ablaRuntimeHostBackgroundMemoryCollectMode(0)
+
+/// Collects in the requested mode with the optional native background collector.
+trusted fun __ablaRuntimeHostBackgroundMemoryCollectMode(mode: int): int {
     // Region pages are reclaimed as a unit and may contain references into
     // the persistent heap. Defer collection until the outermost region ends,
     // when compiler-published stack/global roots are sufficient.
@@ -5422,13 +5456,13 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
     }
     // A collection the allocation pressure started sweeps lazily when its pacing is adaptive and no limit or stress applies
     // (__ablaRuntimeHostLazyStep), after a serial or a parallel mark.
-    val lazy = background && __ablaRuntimeHostLazyRequest && !stress &&
-        __ablaRuntimeHostCollectionGrowth == 0 && __ablaRuntimeHostLimit == 4611686018427387903
+    val lazy = mode == 2 || (background && mode == 1 && !stress &&
+        __ablaRuntimeHostCollectionGrowth == 0 && __ablaRuntimeHostLimit == 4611686018427387903)
     if (background) {
         if (useParallel && (!stress || forced) &&
             __ablaRuntimeHostRegistrySlots >= (if (stress) 256 else 32768)) {
-            if (lazy) __ablaRuntimeHostLazyBegin() else __ablaRuntimeHostSweepParallel(__ablaRuntimeHostSweepThreads())
-        } else if (lazy) __ablaRuntimeHostLazyBegin()
+            if (lazy) __ablaRuntimeHostLazyBegin(mode == 2) else __ablaRuntimeHostSweepParallel(__ablaRuntimeHostSweepThreads())
+        } else if (lazy) __ablaRuntimeHostLazyBegin(mode == 2)
         else __ablaRuntimeHostBackgroundSweep()
         val phaseSwept = __ablaRuntimeHostGcNanoseconds()
         if (timed) {
@@ -5446,7 +5480,7 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
             __ablaRuntimeHostStwTrace("gc: phases us, sweep ", 21, (phaseSwept - phaseSettle) / 1000, " free start ", 12)
             __ablaRuntimeHostStwTrace("", 0, (__ablaRuntimeHostGcNanoseconds() - phaseSwept) / 1000, "\n", 1)
         }
-    } else __ablaRuntimeHostCollectionSweep()
+    } else if (lazy) __ablaRuntimeHostLazyBegin(true) else __ablaRuntimeHostCollectionSweep()
     __ablaRuntimeHostMarkBitsEnd()
     __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(
         __ablaRuntimeHostCollectionWorklist
@@ -5474,11 +5508,7 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
     __ablaRuntimeHostCollections = __ablaRuntimeHostCollections + 1
     if (__ablaRuntimeHostCollectionGrowth == 0) {
         // Unswept garbage: the tracked footprint less what the mark reached (live bytes and a registry slot each).
-        val pending = if (lazy) {
-            val unreached = __ablaRuntimeHostTrackedPressure() - __ablaRuntimeHostMarkedBytes - __ablaRuntimeHostMarkedCount * 48
-            if (unreached > 0) unreached else 0
-        } else 0
-        __ablaRuntimeHostLazyPending = pending
+        __ablaRuntimeHostLazyPending = if (lazy) __ablaRuntimeHostLazyFootprint() else 0
         val working = __ablaRuntimeHostFinishAdaptiveGc(stopped)
         __ablaRuntimeHostLazyPending = 0
         if (__ablaRuntimeHostHeapNative() && !__ablaRuntimeHostGcStress && !lazy &&
@@ -5498,9 +5528,10 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int {
         __ablaRuntimeHostStwTrace("", 0, __ablaRuntimeHostHeapMapped, " parked ", 8)
         __ablaRuntimeHostStwTrace("", 0, __ablaRuntimeHostHeapParked, "\n", 1)
     }
+    val result = if (mode == 2) __ablaRuntimeHostMarkedBytes else freed
     __ablaRuntimeHostHeapUnlock(mutex)
     __ablaRuntimeHostStwDone(stopped)
-    freed
+    result
 }
 
 // __ablaRuntimeHostCollectionSweep, handing what it frees to the helper.
@@ -5969,8 +6000,8 @@ trusted fun __ablaRuntimeHostBackgroundSweep(): void {
 // safe point poll (__ablaRuntimeHostPoll, whose windows stay short meanwhile), so the pause holds the mark alone. The collection's mark
 // bitmap stays until the walk is done. Allocations meanwhile take slots from LazyEnd on, outside it. The walk compacts the
 // survivors down as the sweep does, and at its end the slots allocated meanwhile move down after them.
-// Anything else that reads or changes the registry, the live bytes or the threshold finishes the walk first
-// (__ablaRuntimeHostLazyFinish): a collection, a free, a reset, the markers, the census, the statistics, the limits.
+// A collection, reset, marker move, census, live-byte query or limit change drains pending work first.
+// Explicit frees leave empty entries in the range and do not drain it.
 // The threshold the collection sets counts the garbage not yet swept as live (the footprint before the sweep, plus the growth
 // budget from the bytes the mark reached); each step lowers it by the bytes it frees, and the end sets it from the swept
 // footprint, so the allocation the program may do before the next collection is what an eager sweep would leave it.
@@ -5987,8 +6018,12 @@ var __ablaRuntimeHostLazyKept: int = 0
 var __ablaRuntimeHostLazyBits: int = 0
 /// Bytes the lazy sweep freed that the threshold has not given back yet (__ablaRuntimeHostLazyPace).
 var __ablaRuntimeHostLazyFreed: int = 0
-/// Set by the pressure collection around its collection: only those sweep lazily (memoryCollect() sweeps at once).
-var __ablaRuntimeHostLazyRequest: bool = false
+/// An explicit sweep leaves the pending range to caller-budgeted steps.
+var __ablaRuntimeHostLazyExplicit: bool = false
+/// Pending sweeps finished by a drain (memoryHeapStat 143).
+var __ablaRuntimeHostLazyDrains: int = 0
+/// Entries visited by drains (memoryHeapStat 144).
+var __ablaRuntimeHostLazyDrainedEntries: int = 0
 /// The bytes and objects the serial mark reached, for the growth budget of a lazy collection.
 var __ablaRuntimeHostMarkedBytes: int = 0
 /// Number of tracked objects the serial mark reached.
@@ -6007,7 +6042,7 @@ val __ablaRuntimeHostLazyWindow: int = 16777216
 /// ends first. The caller holds the heap lock.
 @noinline
 trusted fun __ablaRuntimeHostLazyRefill(list: int, total: int): int {
-    while (__ablaRuntimeHostLazyEnd != 0 && ablaRuntimeLoadI64(list) == 0) __ablaRuntimeHostLazyStep(16384)
+    while (__ablaRuntimeHostLazyEnd != 0 && !__ablaRuntimeHostLazyExplicit && ablaRuntimeLoadI64(list) == 0) __ablaRuntimeHostLazyStep(16384)
     val free = ablaRuntimeLoadI64(list)
     if (free == 0) return 0
     ablaRuntimeStoreI64(list, ablaRuntimeLoadI64(free))
@@ -6019,13 +6054,16 @@ trusted fun __ablaRuntimeHostLazyRefill(list: int, total: int): int {
 @noinline
 trusted fun __ablaRuntimeHostLazyPollStep(): void {
     val mutex = __ablaRuntimeHostHeapLock()
-    __ablaRuntimeHostLazyStep(__ablaRuntimeHostLazyStepSlots)
-    __ablaRuntimeHostLazyPace(0)
+    if (!__ablaRuntimeHostLazyExplicit) {
+        __ablaRuntimeHostLazyStep(__ablaRuntimeHostLazyStepSlots)
+        __ablaRuntimeHostLazyPace(0)
+    }
     __ablaRuntimeHostHeapUnlock(mutex)
 }
 
 /// Starts the lazy sweep of the registry with the collection's mark bitmap (which it takes over).
-trusted fun __ablaRuntimeHostLazyBegin(): void {
+trusted fun __ablaRuntimeHostLazyBegin(explicit: bool): void {
+    __ablaRuntimeHostLazyExplicit = explicit
     __ablaRuntimeHostLazyBits = __ablaRuntimeHostMarkBits
     __ablaRuntimeHostMarkBits = 0
     __ablaRuntimeHostLazyCursor = 0
@@ -6035,7 +6073,7 @@ trusted fun __ablaRuntimeHostLazyBegin(): void {
     __ablaRuntimeHostStwTrace("gc: lazy sweep, slots ", 22, __ablaRuntimeHostLazyEnd, "\n", 1)
 }
 
-/// Sweeps up to `count` slots of the lazy range (more when it skips a run of 64 marked ones), and ends the sweep at the
+/// Sweeps up to `count` slots of the lazy range, including skipped marked slots, and ends the sweep at the
 /// range's end. The caller holds the heap lock, or no other thread exists.
 @noinline
 trusted fun __ablaRuntimeHostLazyStep(count: int): void {
@@ -6100,7 +6138,7 @@ trusted fun __ablaRuntimeHostLazyStep(count: int): void {
 trusted fun __ablaRuntimeHostLazyPace(extra: int): void {
     val freed = __ablaRuntimeHostLazyFreed + extra
     __ablaRuntimeHostLazyFreed = 0
-    if (freed != 0 && !__ablaRuntimeHostForkNoCollect) {
+    if (freed != 0 && __ablaRuntimeHostCollectionGrowth == 0 && !__ablaRuntimeHostForkNoCollect) {
         val gate = __ablaRuntimeHostStwAddress() + 72
         __ablaRuntimeFutexLock(gate)
         val threshold = __ablaRuntimeHostCollectionThreshold
@@ -6138,10 +6176,37 @@ trusted fun __ablaRuntimeHostLazyComplete(): void {
     __ablaRuntimeHostLazyPace((slots - kept) * 48)
 }
 
+/// Returns the footprint still to be removed by a pending sweep.
+trusted fun __ablaRuntimeHostLazyFootprint(): int {
+    val unreached = __ablaRuntimeHostTrackedPressure() - __ablaRuntimeHostMarkedBytes - __ablaRuntimeHostMarkedCount * 48
+    if (unreached > 0) unreached else 0
+}
+
+/// Sweeps up to the requested entries and returns the pending backlog.
+trusted fun __ablaRuntimePlatformMemorySweepStep(entries: int): int {
+    if (entries < 0) ablaRuntimeTrap()
+    val mutex = __ablaRuntimeHostHeapLock()
+    if (entries > 0 && __ablaRuntimeHostLazyEnd != 0) {
+        __ablaRuntimeHostLazyStep(entries)
+        __ablaRuntimeHostLazyPace(0)
+    }
+    val left = if (__ablaRuntimeHostLazyEnd == 0) 0 else
+        __ablaRuntimeHostLazyEnd - __ablaRuntimeHostLazyCursor
+    __ablaRuntimeHostHeapUnlock(mutex)
+    left
+}
+
 /// Finishes a lazy sweep under way; the caller holds the heap lock (or no other thread exists).
 @inline
 trusted fun __ablaRuntimeHostLazyFinish(): void {
-    if (__ablaRuntimeHostLazyEnd != 0) __ablaRuntimeHostLazyStep(4611686018427387903)
+    val entries = __ablaRuntimeHostLazyEnd - __ablaRuntimeHostLazyCursor
+    if (__ablaRuntimeHostLazyEnd != 0) {
+        if (!__ablaRuntimeHostForkNoCollect) {
+            __ablaRuntimeHostLazyDrains = __ablaRuntimeHostLazyDrains + 1
+            __ablaRuntimeHostLazyDrainedEntries = __ablaRuntimeHostLazyDrainedEntries + entries
+        }
+        __ablaRuntimeHostLazyStep(entries)
+    }
 }
 
 /// Finishes a lazy sweep under way, taking the heap lock for it.
@@ -6154,7 +6219,7 @@ trusted fun __ablaRuntimeHostLazyFinishLocking(): void {
 @noinline
 trusted fun __ablaRuntimeHostLazyFinishLocked(): void {
     val mutex = __ablaRuntimeHostHeapLock()
-    __ablaRuntimeHostLazyStep(4611686018427387903)
+    __ablaRuntimeHostLazyFinish()
     __ablaRuntimeHostHeapUnlock(mutex)
 }
 
@@ -6314,9 +6379,7 @@ trusted fun __ablaRuntimeHostScrubCollectorStack(): void {
 @noinline
 trusted fun __ablaRuntimeHostPressureCollect(): int {
     __ablaRuntimeHostStwPressureBegin()
-    __ablaRuntimeHostLazyRequest = true
-    __ablaRuntimePlatformMemoryCollect()
-    __ablaRuntimeHostLazyRequest = false
+    __ablaRuntimePlatformMemoryCollectMode(1)
     // Parked for another thread's collection: that one sets the threshold, and this thread's safe point goes on.
     if (__ablaRuntimeHostStwPressureEnd()) {
         __ablaRuntimeHostScrubCollectorStack()

@@ -751,9 +751,9 @@ trusted fun __ablaRuntimeWasmMallocFree(address: int): void {
 //
 // The allocation table holds the tracked headers in allocation order (wasm32
 // addresses, 4 bytes each), and each header its index there. A free empties its
-// entry, and trailing empty entries go at once, so the last entry is always the
-// latest allocation still held (checkpoints, resets). A collection reads the
-// table in order, finds the header of a pointer to a payload's start through the
+// entry and trims trailing empty entries beyond the pending sweep range.
+// Once that range is swept, the last entry is the latest held allocation.
+// A collection reads the table in order and finds the header of a pointer to a payload's start through the
 // index the header holds, and compacts the table, as the host's registry does.
 var __ablaRuntimeWasmObjects: int = 0
 /// The table's entries in use (empty ones among them), and its room.
@@ -798,7 +798,7 @@ var __ablaRuntimeWasmMarkedBytes: int = 0
 // after its mark, and the sweep of table entries [0, LazyEnd) runs afterwards, LazyStepEntries at a time at the safe points
 // (whose threshold stays within LazyWindow bytes of the live ones meanwhile, so that they come back for the next step). The
 // survivors move down as the eager sweep's do, and at the end the entries allocated meanwhile move down after them.
-// Anything else that reads or changes the table or the live bytes finishes it first (__ablaRuntimeWasmLazyFinish). The
+// A collection, reset, marker move, census, live-byte query or limit change drains pending work first. The
 // threshold the collection sets counts the garbage not yet swept as live, and each step gives back what it freed
 // (LazyThreshold), so the module allocates as much before the next collection as with the eager sweep.
 var __ablaRuntimeWasmLazyEnd: int = 0
@@ -810,8 +810,14 @@ var __ablaRuntimeWasmLazyKept: int = 0
 var __ablaRuntimeWasmLazyBits: int = 0
 /// Collection threshold to restore when the pending sweep finishes.
 var __ablaRuntimeWasmLazyThreshold: int = 0
-/// Set by the pressure safe point around its collection: only those sweep lazily (memoryCollect() sweeps at once).
-var __ablaRuntimeWasmLazyRequest: bool = false
+/// An explicit sweep leaves the pending range to caller-budgeted steps.
+var __ablaRuntimeWasmLazyExplicit: bool = false
+/// Pending sweeps finished by a drain (memoryHeapStat 143).
+var __ablaRuntimeWasmLazyDrains: int = 0
+/// Entries visited by drains (memoryHeapStat 144).
+var __ablaRuntimeWasmLazyDrainedEntries: int = 0
+/// Tracked payload bytes allocated since startup (memoryHeapStat 142).
+var __ablaRuntimeWasmAllocatedBytes: int = 0
 /// Lazy sweeps begun (memoryHeapStat 140).
 var __ablaRuntimeWasmLazySweeps: int = 0
 /// Allocation-table slots visited per automatic sweep step.
@@ -876,14 +882,14 @@ trusted fun __ablaRuntimeWasmSweepRange(bits: int, from: int, kept: int, to: int
     freed
 }
 
-/// A step of the lazy sweep: up to `count` entries (more when it skips a run of marked ones), and its end at the range's.
+/// A step of the lazy sweep, counting skipped marked entries toward the limit.
 trusted fun __ablaRuntimeWasmLazyStep(count: int): void {
     val end = __ablaRuntimeWasmLazyEnd
     if (end == 0) return
     val from = __ablaRuntimeWasmLazyCursor
     val to = if (end - from > count) from + count else end
     val freed = __ablaRuntimeWasmSweepRange(__ablaRuntimeWasmLazyBits, from, __ablaRuntimeWasmLazyKept, to, end)
-    __ablaRuntimeWasmLazyThreshold = __ablaRuntimeWasmLazyThreshold - freed
+    if (!__ablaRuntimeWasmLazyExplicit) __ablaRuntimeWasmLazyThreshold = __ablaRuntimeWasmLazyThreshold - freed
     if (__ablaRuntimeWasmLazyCursor >= end) __ablaRuntimeWasmLazyComplete()
 }
 
@@ -914,7 +920,12 @@ trusted fun __ablaRuntimeWasmLazyComplete(): void {
 /// Finishes a lazy sweep under way.
 @inline
 trusted fun __ablaRuntimeWasmLazyFinish(): void {
-    if (__ablaRuntimeWasmLazyEnd != 0) __ablaRuntimeWasmLazyStep(4611686018427387903)
+    if (__ablaRuntimeWasmLazyEnd != 0) {
+        val entries = __ablaRuntimeWasmLazyEnd - __ablaRuntimeWasmLazyCursor
+        __ablaRuntimeWasmLazyDrains = __ablaRuntimeWasmLazyDrains + 1
+        __ablaRuntimeWasmLazyDrainedEntries = __ablaRuntimeWasmLazyDrainedEntries + entries
+        __ablaRuntimeWasmLazyStep(entries)
+    }
 }
 
 // For a pointer that is not to a payload's start (an unaligned string view, a pointer inside a payload), a bitmap of the
@@ -958,9 +969,21 @@ val __ablaRuntimeWasmRegionCachedPages: int = 4
 
 /// Takes a tracked header out of the allocation table: its entry is emptied, and trailing empty entries go.
 trusted fun __ablaRuntimeWasmObjectsRemove(header: int): void {
-    __ablaRuntimeWasmScratchPut(__ablaRuntimeWasmObjects, ablaRuntimeLoadI64(header), 0)
+    val slot = ablaRuntimeLoadI64(header)
+    __ablaRuntimeWasmScratchPut(__ablaRuntimeWasmObjects, slot, 0)
+    if (slot < __ablaRuntimeWasmLazyEnd) {
+        if (slot >= __ablaRuntimeWasmLazyCursor) {
+            // Empty entries break a run of marked survivors.
+            val word = __ablaRuntimeWasmLazyBits + (slot >>> 6) * 8
+            ablaRuntimeStoreI64(word, ablaRuntimeLoadI64(word) & ~(1 << (slot & 63)))
+        } else if (slot == __ablaRuntimeWasmLazyKept - 1) {
+            var kept = slot
+            while (kept > 0 && __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, kept - 1) == 0) kept = kept - 1
+            __ablaRuntimeWasmLazyKept = kept
+        }
+    }
     var slots = __ablaRuntimeWasmObjectSlots
-    while (slots > 0 && __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slots - 1) == 0) slots = slots - 1
+    while (slots > __ablaRuntimeWasmLazyEnd && __ablaRuntimeWasmScratchAt(__ablaRuntimeWasmObjects, slots - 1) == 0) slots = slots - 1
     __ablaRuntimeWasmObjectSlots = slots
 }
 
@@ -1218,6 +1241,7 @@ trusted fun __ablaRuntimeWasmTrackedAllocate(size: int, layout: int): int {
     if (end > __ablaRuntimeWasmCollectionMaximum) {
         __ablaRuntimeWasmCollectionMaximum = end
     }
+    __ablaRuntimeWasmAllocatedBytes = __ablaRuntimeWasmAllocatedBytes + size
     __ablaRuntimeWasmLiveBytes = __ablaRuntimeWasmLiveBytes + size
     if (__ablaRuntimeWasmLiveBytes > __ablaRuntimeWasmLivePeak) {
         __ablaRuntimeWasmLivePeak = __ablaRuntimeWasmLiveBytes
@@ -1231,6 +1255,7 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
     layout: int
 ): int {
     val size: int = if (requested <= 0) 1 else requested
+    if (size > __ablaRuntimeWasmLimit - __ablaRuntimeWasmLiveBytes) __ablaRuntimeWasmLazyFinish()
     if (size > __ablaRuntimeWasmLimit - __ablaRuntimeWasmLiveBytes) {
         __ablaRuntimePlatformPanic(
             __ablaRuntimeStringData("memory limit exceeded"), 21
@@ -1238,6 +1263,7 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
     }
     if (__ablaRuntimeWasmRegion != 0) {
         val result: int = __ablaRuntimeWasmRegionAllocate(size)
+        __ablaRuntimeWasmAllocatedBytes = __ablaRuntimeWasmAllocatedBytes + size
         __ablaRuntimeWasmLiveBytes = __ablaRuntimeWasmLiveBytes + size
         result
     } else __ablaRuntimeWasmTrackedAllocate(size, layout)
@@ -1256,7 +1282,6 @@ trusted fun __ablaRuntimePlatformFree(address: int): void {
         if (size != 0) {
             val owner = ablaRuntimeLoadI64(header + 24)
             if (owner >= 0 && owner < 48) {
-                __ablaRuntimeWasmLazyFinish()
                 if (owner == 12) __ablaRuntimeWasmMarkerCount = __ablaRuntimeWasmMarkerCount - 1
                 __ablaRuntimeWasmObjectsRemove(header)
                 __ablaRuntimeWasmMallocFree(header)
@@ -1325,6 +1350,7 @@ trusted fun __ablaRuntimeWasmPlaceBeforeMarkers(payload: int, owner: int): void 
 
 /// Releases tracked allocations made after the checkpoint.
 trusted fun __ablaRuntimePlatformMemoryReset(checkpoint: int): void {
+    __ablaRuntimeWasmLazyFinish()
     while (__ablaRuntimeWasmObjectsLast() != checkpoint) {
         if (__ablaRuntimeWasmObjectsLast() == 0) ablaRuntimeTrap()
         __ablaRuntimePlatformFree(__ablaRuntimeWasmObjectsLast() + 32)
@@ -1384,6 +1410,10 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
     if (which == 11) return __ablaRuntimeWasmReclaimsByBitmap
     if (which >= 128 && which < 140) return __ablaRuntimeWasmGcPhaseAt(which - 128)
     if (which == 140) return __ablaRuntimeWasmLazySweeps
+    if (which == 141) return __ablaRuntimeWasmLiveBytes
+    if (which == 142) return __ablaRuntimeWasmAllocatedBytes
+    if (which == 143) return __ablaRuntimeWasmLazyDrains
+    if (which == 144) return __ablaRuntimeWasmLazyDrainedEntries
     // 16 + k: bytes parked on size class k's free list.
     if (which >= 16 && which < 16 + __ablaRuntimeWasmClassCount && __ablaRuntimeWasmFreeLists !=
         0) {
@@ -1682,8 +1712,28 @@ trusted fun __ablaRuntimeWasmTraceMarkedAllocations(): void {
     }
 }
 
+/// Whether this target can leave work for a later sweep step.
+@inline
+trusted fun __ablaRuntimeWasmLazySweepSupported(): bool = true
+
 /// Marks guest roots, sweeps unreachable allocations and returns the reclaimed tracked byte count.
-trusted fun __ablaRuntimePlatformMemoryCollect(): int {
+trusted fun __ablaRuntimePlatformMemoryCollect(): int = __ablaRuntimeWasmMemoryCollectMode(0)
+
+/// Marks the tracked heap now and leaves sweeping to explicit steps.
+trusted fun __ablaRuntimePlatformMemoryCollectLazily(): int = __ablaRuntimeWasmMemoryCollectMode(2)
+
+/// Sweeps up to the requested entries and returns the pending backlog.
+trusted fun __ablaRuntimePlatformMemorySweepStep(entries: int): int {
+    if (entries < 0) ablaRuntimeTrap()
+    if (entries > 0) {
+        __ablaRuntimeWasmLazyStep(entries)
+        if (!__ablaRuntimeWasmLazyExplicit) __ablaRuntimeWasmLazyPace()
+    }
+    if (__ablaRuntimeWasmLazyEnd == 0) 0 else __ablaRuntimeWasmLazyEnd - __ablaRuntimeWasmLazyCursor
+}
+
+/// Collects in eager (0), pressure (1), explicit lazy (2), or eager kept-byte (3) mode.
+trusted fun __ablaRuntimeWasmMemoryCollectMode(mode: int): int {
     // Region pages are reclaimed as a unit and may hold references into the
     // tracked heap, so collection waits for the outermost region to end.
     if (__ablaRuntimeWasmRegion != 0) return 0
@@ -1728,8 +1778,10 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
     // A collection the allocation pressure started, in a module without
     // threads or a memory limit (which the unswept garbage would count
     // against), leaves this to the lazy sweep.
-    if (__ablaRuntimeWasmLazyRequest && !__ablaRuntimePlatformThreadsEnabled() &&
-        __ablaRuntimeWasmLimit == 4294967295) {
+    if (__ablaRuntimeWasmLazySweepSupported() &&
+        (mode == 2 || (mode == 1 && __ablaRuntimeWasmLimit == 4294967295))) {
+        __ablaRuntimeWasmLazyExplicit = mode == 2
+        __ablaRuntimeWasmLazyThreshold = __ablaRuntimeWasmCollectionThreshold
         __ablaRuntimeWasmLazyBits = __ablaRuntimeWasmMarkBits
         __ablaRuntimeWasmLazySweeps = __ablaRuntimeWasmLazySweeps + 1
         __ablaRuntimeWasmLazyCursor = 0
@@ -1761,7 +1813,7 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int {
     __ablaRuntimeWasmCollectionWorklist = 0
     __ablaRuntimeWasmCollectionWorklistCount = 0
     __ablaRuntimeWasmStartsBuilt = false
-    before - __ablaRuntimeWasmLiveBytes
+    if (mode >= 2) __ablaRuntimeWasmMarkedBytes else before - __ablaRuntimeWasmLiveBytes
 }
 
 /// Links the frame and its roots for guest collection and returns zero.
@@ -1810,14 +1862,13 @@ trusted fun __ablaRuntimeMemoryPressure(): int {
         __ablaRuntimeWasmLiveBytes <
             __ablaRuntimeWasmCollectionThreshold) return 0
     // A lazy sweep under way: a step, and the next one within the window, until the collection's own threshold.
-    if (__ablaRuntimeWasmLazyEnd != 0 && __ablaRuntimeWasmLiveBytes < __ablaRuntimeWasmLazyThreshold) {
+    if (__ablaRuntimeWasmLazyEnd != 0 && !__ablaRuntimeWasmLazyExplicit &&
+        __ablaRuntimeWasmLiveBytes < __ablaRuntimeWasmLazyThreshold) {
         __ablaRuntimeWasmLazyStep(__ablaRuntimeWasmLazyStepEntries)
         __ablaRuntimeWasmLazyPace()
         return 0
     }
-    __ablaRuntimeWasmLazyRequest = true
-    __ablaRuntimePlatformMemoryCollect()
-    __ablaRuntimeWasmLazyRequest = false
+    __ablaRuntimeWasmMemoryCollectMode(1)
     // What the collection kept: after a lazy one, the garbage not yet swept is still counted live.
     val pending = if (__ablaRuntimeWasmLazyEnd == 0) 0
         else if (__ablaRuntimeWasmLiveBytes > __ablaRuntimeWasmMarkedBytes) __ablaRuntimeWasmLiveBytes - __ablaRuntimeWasmMarkedBytes

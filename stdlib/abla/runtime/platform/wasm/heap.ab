@@ -413,50 +413,66 @@ trusted fun __ablaRuntimeWasmHeapReplace_WasmMarkRootValues(): void {
     }
 }
 
-private trusted fun wasmCollectStopped(registry: int, globalRoots: int, jobRoots: int, pressure: bool): int {
+private trusted fun wasmCollectStopped(registry: int, globalRoots: int, jobRoots: int, mode: int): int {
     __ablaRuntimeWasmHeapLock()
     __ablaRuntimeWasmCollectRegistry = registry
     __ablaRuntimeWasmCollectGlobalRoots = globalRoots
     __ablaRuntimeWasmCollectJobRoots = jobRoots
-    val reclaimed = if (pressure) __ablaRuntimeMemoryPressureWithHeapLockHeld()
-        else __ablaRuntimePlatformMemoryCollectWithHeapLockHeld()
+    val result = if (mode == 1) __ablaRuntimeMemoryPressureWithHeapLockHeld()
+        else __ablaRuntimeWasmMemoryCollectMode(mode)
     __ablaRuntimeWasmCollectRegistry = 0
     __ablaRuntimeWasmCollectGlobalRoots = 0
     __ablaRuntimeWasmCollectJobRoots = 0
     wasmPublishPressureWithHeapLockHeld()
     __ablaRuntimeWasmHeapUnlock()
-    reclaimed
+    result
 }
 
 /// Sweeps the heap while the caller owns a successful stop and supplies stable global and job frame chains.
 trusted fun __ablaRuntimeWasmCollectStopped(registry: int, globalRoots: int, jobRoots: int): int =
-    wasmCollectStopped(registry, globalRoots, jobRoots, false)
+    wasmCollectStopped(registry, globalRoots, jobRoots, 0)
 
-private trusted fun wasmCollectShared(pressure: bool): int {
+private trusted fun wasmCollectShared(mode: int): int {
     if (!__ablaRuntimeWasmCollectorCohort) return 0
     val registry = __ablaRuntimeWasmThreadRegistryAddress()
     if (registry == 0) return 0
     val index = __ablaRuntimeWasmThreadRegistryIndex()
     val epoch = __ablaRuntimeWasmRegistryTryStop(registry, index, 100000000)
     if (epoch == i32(0)) return 0
-    val reclaimed = wasmCollectStopped(registry, 0, __ablaRuntimeWasmJobRoots(), pressure)
+    val result = wasmCollectStopped(registry, 0, __ablaRuntimeWasmJobRoots(), mode)
     __ablaRuntimeWasmRegistryResume(registry, epoch)
-    reclaimed
+    result
 }
 
-/// Collects the guest heap, stopping registered workers before a shared sweep.
-trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCollect(): int {
-    if (__ablaRuntimeWasmHeapShared()) return wasmCollectShared(false)
+private trusted fun wasmCollect(mode: int): int {
+    if (__ablaRuntimeWasmHeapShared()) return wasmCollectShared(mode)
     __ablaRuntimeWasmHeapLock()
     if (__ablaRuntimeWasmHeapShared()) {
         __ablaRuntimeWasmHeapUnlock()
-        return wasmCollectShared(false)
+        return wasmCollectShared(mode)
     }
-    val result = __ablaRuntimePlatformMemoryCollectWithHeapLockHeld()
+    val result = __ablaRuntimeWasmMemoryCollectMode(mode)
     __ablaRuntimeWasmHeapUnlock()
     result
 }
 
+/// Collects the guest heap, stopping registered workers before a shared sweep.
+trusted fun __ablaRuntimeWasmHeapWrap_PlatformMemoryCollect(): int = wasmCollect(0)
+
+/// Disables pending sweeps for the threaded target, even before its first job.
+@inline
+trusted fun __ablaRuntimeWasmHeapReplace_WasmLazySweepSupported(): bool = false
+
+/// A threaded guest collects eagerly and returns the bytes reached by the mark.
+trusted fun __ablaRuntimeWasmHeapReplace_PlatformMemoryCollectLazily(): int = wasmCollect(3)
+
+/// Threaded guests collect eagerly and have no pending sweep entries.
+trusted fun __ablaRuntimeWasmHeapReplace_PlatformMemorySweepStep(entries: int): int {
+    if (entries < 0) ablaRuntimeTrap()
+    0
+}
+
+/// Cooperates with another worker's stop or starts a collection when pressure is due.
 private @inline trusted fun wasmSharedSafepoint(): int {
     __ablaRuntimeWasmThreadRendezvous()
     if (ablaRuntimeAtomicLoadI32(__ablaRuntimeWasmHeapLockAddress() + 12) != i32(0)) {
@@ -464,7 +480,7 @@ private @inline trusted fun wasmSharedSafepoint(): int {
         val due = wasmPressureDueWithHeapLockHeld()
         if (!due) wasmPublishPressureWithHeapLockHeld()
         __ablaRuntimeWasmHeapUnlock()
-        if (due) return wasmCollectShared(true)
+        if (due) return wasmCollectShared(1)
     }
     0
 }

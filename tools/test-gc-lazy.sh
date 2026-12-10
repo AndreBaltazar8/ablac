@@ -34,6 +34,13 @@ for setting in ABLA_GC_WORKERS=4 ABLA_GC_POISON=1; do
     result=$(env "$setting" tools/run-limited.sh "$out/churn") || fail "$setting: the run failed"
     [[ $result == "$expected" ]] || fail "$setting: $result, eagerly: $expected"
 done
+for profile in fast release; do
+    flags=()
+    if [[ $profile == fast ]]; then flags+=(--fast); fi
+    "$compiler" build tests/cases/gc-lazy/explicit-native.ab -o "$out/explicit-$profile" --no-cache "${flags[@]}" \
+        > "$out/explicit-$profile.log" 2>&1 || { cat "$out/explicit-$profile.log" >&2; fail "explicit $profile build"; }
+    result=$(ABLA_GC_POISON=1 tools/run-limited.sh "$out/explicit-$profile") || fail "explicit $profile: $result"
+done
 # Hold a worker outside generated polls until it sees another thread's stop signal, then make it pace freed bytes.
 stop_stdlib="$root/$out/stop-stdlib"
 cp -a --reflink=auto "$root/stdlib" "$stop_stdlib"
@@ -55,3 +62,64 @@ observed=$(env -u ABLA_GC_GROWTH -u ABLA_GC_STRESS tools/run-limited.sh "$out/st
 # (A mark that met an object again and traced it again would go round the ring for ever: the timeout fails it.)
 wasm=$(timeout 120 node tests/cases/gc-lazy/run-wasm.mjs "$out/lazy.wasm" 400) || fail "WebAssembly: $wasm"
 echo "gc lazy: $lazy lazy sweeps ($unfinished left to the next collection), the eager, threaded and poisoned runs agree; ${wasm#gc lazy wasm: }"
+for variant in explicit explicit-fast; do
+    timeout 120 node tests/cases/gc-lazy/run-explicit.mjs "$out/$variant.wasm"
+done
+
+# Run with ABLA_TEST_GC_LAZY_MUTANTS=1 to check that each invariant is observable.
+if [[ ${ABLA_TEST_GC_LAZY_MUTANTS:-0} == 1 ]]; then
+    mv "$out/explicit.wasm" "$out/explicit-control.wasm"
+    for mutation in drain-on-free reuse-unswept-slot; do
+        variant="$root/$out/$mutation"
+        mkdir -p "$variant"
+        cp -a --reflink=auto "$root/stdlib" "$variant/stdlib"
+        node - "$variant/stdlib" "$mutation" <<'JS'
+const fs = require("fs");
+const path = require("path");
+const [stdlib, mutation] = process.argv.slice(2);
+const platform = path.join(stdlib, "abla/runtime/platform");
+const edits = {
+    "drain-on-free": [
+        ["host.ab", "trusted fun __ablaRuntimeHostFreeUnlocked(address: int): void {",
+         "trusted fun __ablaRuntimeHostFreeUnlocked(address: int): void {\n    __ablaRuntimeHostLazyFinish()"],
+        ["wasm.ab", "trusted fun __ablaRuntimePlatformFree(address: int): void {",
+         "trusted fun __ablaRuntimePlatformFree(address: int): void {\n    __ablaRuntimeWasmLazyFinish()"],
+    ],
+    "reuse-unswept-slot": [
+        ["host.ab", "__ablaRuntimeHostRegistrySlots > __ablaRuntimeHostLazyEnd &&",
+         "__ablaRuntimeHostRegistrySlots > 0 &&"],
+        ["wasm.ab", "slots > __ablaRuntimeWasmLazyEnd &&", "slots > 0 &&"],
+    ],
+};
+for (const [filename, original, mutated] of edits[mutation]) {
+    const file = path.join(platform, filename);
+    const text = fs.readFileSync(file, "utf8");
+    const parts = text.split(original);
+    if (parts.length !== 2) { console.error(file + ": expected one occurrence of " + JSON.stringify(original)); process.exit(1); }
+    fs.writeFileSync(file, parts.join(mutated));
+}
+JS
+        expected=-3
+        if [[ $mutation == reuse-unswept-slot ]]; then expected=-11; fi
+        ABLA_STDLIB="$variant/stdlib" "$compiler" build tests/cases/gc-lazy/explicit-native.ab \
+            -o "$variant/native" --no-cache --fast > "$variant/native-build.log" 2>&1 ||
+            { cat "$variant/native-build.log" >&2; fail "$mutation native build"; }
+        if result=$(tools/run-limited.sh "$variant/native"); then
+            fail "$mutation survived natively: $result"
+        fi
+        [[ $result == "$expected" ]] || fail "$mutation native hit $result, wanted $expected"
+
+        ABLA_STDLIB="$variant/stdlib" "$compiler" build tests/cases/gc-lazy/build-wasm.ab \
+            -o "$variant/build-wasm" --no-cache > "$variant/wasm-build.log" 2>&1 ||
+            { cat "$variant/wasm-build.log" >&2; fail "$mutation Wasm build"; }
+        [[ -s "$out/explicit.wasm" ]] || fail "$mutation produced no Wasm module"
+        mv "$out/explicit.wasm" "$variant/explicit.wasm"
+        if timeout 120 node tests/cases/gc-lazy/run-explicit.mjs "$variant/explicit.wasm" > "$variant/wasm.log" 2>&1; then
+            fail "$mutation survived in Wasm"
+        fi
+        rg -Fq ": $expected collecting," "$variant/wasm.log" ||
+            { cat "$variant/wasm.log" >&2; fail "$mutation Wasm missed the expected assertion"; }
+        echo "gc lazy: $mutation rejected on native and Wasm"
+    done
+    mv "$out/explicit-control.wasm" "$out/explicit.wasm"
+fi

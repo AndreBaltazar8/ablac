@@ -443,8 +443,8 @@ thread once a collection has garbage to free; a `--fast` build is unchanged. too
 With background freeing and adaptive pacing (no `memorySetCollectionGrowth`, no memory limit, no stress), a
 collection the allocation started **sweeps lazily**: its pause ends after the mark, and the sweep runs afterwards, a
 million registry slots at a time at the safe points (whose skip windows stay short meanwhile) and whenever an
-allocation finds its size's free list empty. A collection, a free, a reset, the census and the statistics
-(`memoryLiveBytes`, `memoryHeapStat`) finish what is left first, so they see the swept heap. The threshold counts the
+allocation finds its size's free list empty. A collection, a reset, the census, and live-byte reads
+finish what is left first, so they see the swept heap. The threshold counts the
 garbage not yet swept as live until it is, so the program allocates as much before the next collection as with the
 eager sweep. On binary-trees at depth 18 the collections' pauses fell from 22 ms (median) to 8 ms, and on a game-like
 loop with a 200,000-entity world (parallel mark) from 41 to 17 ms, its frame p99 from 25 to 16 ms, its peak RSS 10%
@@ -457,6 +457,64 @@ roots, the trace, the sweep and its whole pause (nanoseconds), then the allocati
 kept, and the longest pause so far. A native program has them always. A WebAssembly module times its collections only
 when its program calls `memorySetGcPhaseTiming(true)`, which is what makes it import the host's `clock_ns`; one that
 never does imports nothing for it and reads 0 for the times. tools/test-gc-phases.sh covers both.
+
+### Scheduling sweep in a frame loop
+
+`memoryCollectLazily()` marks immediately and returns the tracked bytes the mark
+reached. `memorySweepStep(entries)` then visits up to that many registry entries
+and returns the remaining count. The budget counts survivors, garbage and empty
+slots. A skipped run of 64 marked entries uses 64 units of budget. When the sweep
+finishes, it may also move the entries allocated since the mark. Passing zero
+queries the backlog. The budget must be nonnegative. On `wasm32-wasi-threads`,
+collection sweeps immediately, returns the marked bytes, and the step returns zero.
+
+Call `memorySetManualCollection()` during setup for a frame-driven collector.
+Use the mark result to decide when to mark again and spend the sweep budget
+when the frame has spare time. Call it after any allocation region used by the
+frame has closed. This example starts a collection after at least 4 MiB of new tracked allocations, or half the size of the surviving heap when
+that is larger.
+
+```abla
+import "abla/memory"
+
+var lastMarkAllocation = 0
+var keptBytes = 0
+
+fun setupFrameCollector(): void {
+    memorySetManualCollection()
+    lastMarkAllocation = memoryHeapStat(142)
+}
+
+fun maintainHeapAtFrameEnd(idleEntries: int): void {
+    val totalAllocated = memoryHeapStat(142)
+    val floor = 4 * 1024 * 1024
+    val growth = if (keptBytes / 2 > floor) keptBytes / 2 else floor
+    var sweepRemaining = memorySweepStep(0)
+    if (sweepRemaining == 0 && totalAllocated - lastMarkAllocation >= growth) {
+        keptBytes = memoryCollectLazily()
+        lastMarkAllocation = totalAllocated
+        sweepRemaining = memorySweepStep(0)
+    }
+    if (sweepRemaining > 0 && idleEntries > 0) {
+        memorySweepStep(idleEntries)
+    }
+}
+```
+
+Selectors 141 to 144 can be sampled while a sweep is pending:
+
+| Selector | Value |
+|---|---|
+| 141 | Tracked bytes, including unswept garbage |
+| 142 | Cumulative tracked bytes allocated |
+| 143 | Pending sweeps finished synchronously |
+| 144 | Registry entries visited by those synchronous drains |
+
+An explicit free can run during a pending sweep. `memoryLiveBytes()`,
+`memoryHeapStat(4)`, a census, another collection, a reset, and changes to the
+limit or collection pacing can finish the pending sweep synchronously. In
+WebAssembly, selectors 1–3 and 16–127 also drain it. Under a tight heap limit,
+allocation may finish the sweep before refusing a request.
 
 `memorySetLimit(bytes)` and `memorySetCollectionGrowth(bytes)` select pressure
 collection in either mode: a program that can reach either is compiled with

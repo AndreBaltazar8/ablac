@@ -1,0 +1,71 @@
+import "abla/memory"
+import "abla/unsafe/memory"
+
+class SweepNode(val value: int)
+
+private fun appendNodes(var nodes: array<SweepNode>, start: int, count: int): void {
+    for (index in start until start + count) nodes.append(SweepNode(index * 17 + 3))
+}
+
+private fun makeGarbage(start: int): int {
+    val nodes: array<SweepNode> = []
+    appendNodes(nodes, start, 160)
+    nodes[159].value
+}
+
+@export("runLazy")
+trusted fun runLazy(collecting: i32): int {
+    memorySetManualCollection()
+    val nodes: array<SweepNode> = []
+    appendNodes(nodes, 0, 192)
+    var checksum = makeGarbage(400)
+    // Layout-10 storage is explicitly owned and the newest registry entry here.
+    val tail = ablaUnsafeAllocate(8)
+    val allocated = memoryHeapStat(142)
+    val drains = memoryHeapStat(143)
+    val drainedEntries = memoryHeapStat(144)
+    if (collecting != i32(0)) {
+        val kept = memoryCollectLazily()
+        val backlog = memorySweepStep(0)
+        if (kept <= 0 || backlog < 192 || memoryHeapStat(141) <= kept) return -1
+        if (memoryHeapStat(142) != allocated || memorySweepStep(0) != backlog) return -2
+        ablaUnsafeFree(tail)
+        if (memorySweepStep(0) != backlog || memoryHeapStat(143) != drains) return -3
+        val replacementNode = SweepNode(120907)
+        val replacement = ablaUnsafeAllocate(8)
+        appendNodes(nodes, 192, 96)
+        if (memoryHeapStat(142) <= allocated || memorySweepStep(0) != backlog) return -4
+        if (memorySweepStep(1) != backlog - 1) return -5
+        var left = backlog - 1
+        while (left > 1) {
+            val budget = if (left > 7) 7 else left - 1
+            val next = memorySweepStep(budget)
+            if (next != left - budget) return -6
+            left = next
+            checksum = checksum + makeGarbage(left)
+        }
+        // The last old slot was explicitly freed. A new allocation there would
+        // be treated as garbage when the mark bitmap from the old range is read.
+        val beforeFinalStep = memoryHeapStat(141)
+        if (memorySweepStep(1) != 0 || memoryHeapStat(141) != beforeFinalStep ||
+            replacementNode.value != 120907) return -11
+        // Freeing the replacement must remove its own entry, outside the old range.
+        val beforeFree = memoryHeapStat(141)
+        ablaUnsafeFree(replacement)
+        if (memoryHeapStat(141) != beforeFree - 8) return -7
+        if (memoryHeapStat(143) != drains || memoryHeapStat(144) != drainedEntries) return -8
+        memoryCollectLazily()
+        val pending = memorySweepStep(0)
+        if (pending == 0) return -9
+        memoryLiveBytes()
+        if (memorySweepStep(0) != 0 || memoryHeapStat(143) != drains + 1 ||
+            memoryHeapStat(144) != drainedEntries + pending) return -10
+        // Keep the program result independent of the platform's registry length.
+        checksum = makeGarbage(400)
+    } else {
+        ablaUnsafeFree(tail)
+        appendNodes(nodes, 192, 96)
+    }
+    for (node in nodes) checksum = checksum + node.value
+    checksum
+}
