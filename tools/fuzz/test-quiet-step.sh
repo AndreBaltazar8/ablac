@@ -196,9 +196,9 @@ folder_run() { # NAME EXPECTED-STATUS HOW [SIGNAL]
     local status=0 tree folders started=''
     trap '[[ -z $started ]] || kill -KILL "$started" 2>/dev/null' EXIT
     new_tree "$1"
-    # (INT can be ignored here, as in a test that run-tests.sh starts, and a shell cannot undo that: perl does)
+    # This Linux-only check can inherit ignored INT from the suite. Reset it before exec.
     set -m
-    CI=true perl -e '$SIG{INT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or exit 127' "$shell" "$folders" "$shell" "$work/command" "$3" "$shell" "$work/writer" "$tree" > "$tree/out" 2> "$tree/err" &
+    CI=true env --default-signal=INT "$shell" "$folders" "$shell" "$work/command" "$3" "$shell" "$work/writer" "$tree" > "$tree/out" 2> "$tree/err" &
     started=$!
     set +m
     if [[ -n ${4:-} ]]; then
