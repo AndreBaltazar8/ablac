@@ -174,7 +174,10 @@ Grant the build helper `filesystem.write` to stage the adapters.
 Import `prepareAblaPageMain` from `abla-thread-page-main.mjs` and pass the
 compiled `WebAssembly.Module` and the engine's `imports` object. The helper
 uses the linked memory limits and supplies `env.memory`, scheduler imports,
-and clock imports. The engine provides its remaining host functions. Set
+and clock imports. The engine provides its remaining host functions. Use the
+optional synchronous `onMemory(memory)` callback to initialize their memory
+views before guest globals initialize. Refresh your views when the memory
+buffer changes. Set
 `childImportsUrl` to a module with a default import factory to provide
 worker-specific functions. A child calling a page-only function fails with
 the qualified import name.

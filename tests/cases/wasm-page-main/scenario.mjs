@@ -78,15 +78,20 @@ async function checkStartupFailure(options) {
 
 async function exercise(options) {
     let initializations = 0;
+    let memory;
     let started;
     const frameStarted = new Promise(resolve => { started = resolve; });
     const shim = document.createElement("canvas");
     const page = await prepareAblaPageMain({
         ...options,
+        onMemory(sharedMemory) { memory = sharedMemory; },
         imports: {
             env: {
                 fixture_child() { throw new Error("child work ran on page"); },
                 fixture_page_init() {
+                    if (!(memory?.buffer instanceof SharedArrayBuffer)) {
+                        throw new Error("the page import could not see shared memory during global initialization");
+                    }
                     initializations++;
                     shim.dataset.initialized = "yes";
                     return 11n;
@@ -106,6 +111,7 @@ async function exercise(options) {
         },
     });
     try {
+        if (page.memory !== memory) throw new Error("the loader replaced the import memory");
         const address = Number(await page.invoke("engine_init"));
         const firstFrame = page.invoke("engine_frame");
         await Promise.race([frameStarted, firstFrame]);
