@@ -101,6 +101,11 @@ grep -qF 'applied 0 fix(es)' ladder-unhandled.log &&
     cmp -s ladder-unhandled.ab "$cases/ladder-unhandled.ab" ||
     fail "W_WHEN_LADDER rewrote a mixed, duplicate, or inline-comment ladder" ladder-unhandled.log
 
+cp "$cases/annotation.ab" annotation-default.ab
+"$compiler" fix annotation-default.ab > annotation-default.log 2>&1 ||
+    fail "W_REDUNDANT_ANNOTATION default run failed" annotation-default.log
+! grep -qF 'W_REDUNDANT_ANNOTATION' annotation-default.log ||
+    fail "W_REDUNDANT_ANNOTATION appeared in the default fixes" annotation-default.log
 cp "$cases/annotation.ab" annotation.ab
 "$compiler" fix annotation.ab --only W_REDUNDANT_ANNOTATION --write > annotation.log 2>&1 ||
     fail "W_REDUNDANT_ANNOTATION failed" annotation.log

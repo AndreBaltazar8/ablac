@@ -43,12 +43,13 @@ function sameReply(actual, expected, message = 'replies differ') {
 }
 
 class Session {
-    constructor(project, { mode = 'graph-v1', initialize = true, env = process.env, log = 'service.stderr', unusedImports = false } = {}) {
+    constructor(project, { mode = 'graph-v1', initialize = true, env = process.env, log = 'service.stderr', unusedImports = false, redundantAnnotations = false } = {}) {
         this.id = 0;
         this.project = project;
         this.mode = mode;
         this.initialize = initialize;
         this.unusedImports = unusedImports;
+        this.redundantAnnotations = redundantAnnotations;
         this.env = env;
         this.log = path.join(project, log);
     }
@@ -60,6 +61,7 @@ class Session {
         this.lines = readline.createInterface({ input: this.process.stdout })[Symbol.asyncIterator]();
         if (!this.initialize) return this;
         const params = { workspaceRoots: [this.project], clientName: 'graph-fixture', clientVersion: '1', analysisMode: this.mode, unusedImports: this.unusedImports };
+        if (this.redundantAnnotations) params.redundantAnnotations = true;
         const init = (await this.rpc('initialize', params)).result;
         assert.equal(init.protocolVersion, 1);
         assert.ok(init.capabilities.includes('module-graph-analysis-v1'));
@@ -826,6 +828,32 @@ async function builtins(mode) {
     const references = (await s.rpc('query/references', { uri: stubUri, offset: stubSymbol('append').selectionRange.start })).result.value;
     assert.ok(references.some((r) => r.uri === d.uri), 'the call of append is a reference of the built-in append');
     await s.close();
+
+    const enabled = await start(p, { mode, redundantAnnotations: true, log: 'annotations.stderr' });
+    try {
+        const snapshot = await enabled.analyze();
+        const entry = path.join(p, 'main.ab');
+        const annotated = doc(snapshot, entry);
+        const hints = annotated.diagnostics.filter((v) => v.code === 'W_REDUNDANT_ANNOTATION');
+        assert.equal(hints.length, 2);
+        assert.ok(hints.every((v) => v.severity === 'hint'));
+        const edits = hints.flatMap((v) => v.fixes[0].edits.map(({ range, newText }) => ({
+            uri: annotated.uri, start: range.start, end: range.end, newText,
+        })));
+        const result = (await enabled.rpc('refactor/validate', {
+            baseRevision: snapshot.revision, edits, invariants: ['no-new-errors'],
+        })).result;
+        assert.equal(result.valid, true, result.reason);
+        const inferred = doc(result.snapshot, entry);
+        assert.equal(inferred.text, main.replace('xs: array<int>', 'xs').replace('m: Map<string, int>', 'm'));
+        for (const name of ['xs', 'm']) {
+            const type = occurrence(annotated, name).at(-1).type;
+            assert.ok(type, `the typed collection ${name} has a resolved type`);
+            assert.equal(occurrence(inferred, name).at(-1).type, type);
+        }
+    } finally {
+        await enabled.close();
+    }
 }
 
 // A field assigned inside its class (`count = count + 1`, `this.total = 2`) and through another object (`other.count = 3`) names the field, as a read of it does.
