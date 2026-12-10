@@ -131,11 +131,12 @@ private fun bootstrapFixFirstError(document: Json): string {
 // A clean result covers a requested file. An error in another entry's graph
 // leaves the file eligible for its own analysis.
 private fun bootstrapFixRecordDocuments(result: Json, known: Map<string, bool>,
-    var covered: Map<string, bool>, var incomplete: Map<string, string>): void {
+    var covered: Map<string, bool>, var incomplete: Map<string, string>, graphError: string = ""): void {
     for (document in result.get("documents").values) {
         val path = bootstrapAnalysisGraphPath(document.getString("uri"))
         if (!known.has(path)) continue
-        val failure = bootstrapFixFirstError(document)
+        val localError = bootstrapFixFirstError(document)
+        val failure = if (localError != "") localError else graphError
         if (failure == "") {
             covered.set(path, true)
             incomplete.set(path, "")
@@ -143,6 +144,18 @@ private fun bootstrapFixRecordDocuments(result: Json, known: Map<string, bool>,
             incomplete.set(path, failure)
         }
     }
+}
+
+// A parse/import error can stop graph typing before any of the otherwise
+// clean documents acquire occurrences. Pending compile-time sites can still
+// leave a typed graph, so its overall "complete" flag is not enough.
+private fun bootstrapFixUntypedGraphReason(result: Json, index: BootstrapAnalysisGraphQueryIndex?): string {
+    if (index == null || index.occurrences.size != 0) return ""
+    for (document in result.get("documents").values) {
+        val failure = bootstrapFixFirstError(document)
+        if (failure != "") return "$failure (in ${bootstrapAnalysisGraphPath(document.getString("uri"))})"
+    }
+    "project analysis stopped before checking types"
 }
 
 /** Runs the editor service with `requests` (JSON lines) and answers by request id. */
@@ -702,7 +715,8 @@ fun bootstrapFixCommand(arguments: array<string>): int {
                 }
                 break
             }
-            bootstrapFixRecordDocuments(result, known, covered, incomplete)
+            val graphError = bootstrapFixUntypedGraphReason(result, session.service.graphQueryIndex)
+            bootstrapFixRecordDocuments(result, known, covered, incomplete, graphError)
             val revision = result.getString("revision")
             // (Code a subparser or a `#` site runs: the analysis does not run it, so a fix there is left.)
             val compileTime = bootstrapFixCompileTimeSpans(result)

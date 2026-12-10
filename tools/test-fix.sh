@@ -141,6 +141,20 @@ grep -q '^no hints: analysis incomplete (E_SEMANTIC: call.target:Wide.*) in inco
 ! grep -q '^fix: would apply 0' incomplete.log ||
     fail "incomplete analysis: printed a zero-fix summary" incomplete.log
 
+# A dependency's parse error can prevent all typing while the named files
+# have no diagnostics of their own. Retrying an independent file works.
+mkdir -p partial/src
+printf 'name = "hint-partial"\n' > partial/abla.toml
+printf 'import "./independent.ab"\nimport "./blocked.ab"\nfun main: int = answer()\n' > partial/src/main.ab
+printf 'fun answer(): int {\n    var result = 41\n    result = result + 1\n    result\n}\n' > partial/src/independent.ab
+printf 'import "./broken.ab"\nfun blocked(): int = 0\n' > partial/src/blocked.ab
+printf 'fun broken(: int = 0\n' > partial/src/broken.ab
+"$compiler" fix partial/src/independent.ab partial/src/blocked.ab --only W_COMPOUND_ASSIGNMENT > partial.log 2>&1 ||
+    fail "partial project: fix failed" partial.log
+grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
+    grep -q '^no hints: analysis incomplete (E_PARSE_.*broken.ab).* in partial/src/blocked.ab$' partial.log ||
+    fail "partial project: an untyped file was treated as covered" partial.log
+
 # A program with compile-time code (compile-time.ab): the fix away from its `#` sites is applied, the one inside a site is left.
 cp "$cases/compile-time.ab" ct.ab
 "$compiler" fix ct.ab --write > ct.log 2>&1 || fail "compile-time code failed" ct.log
