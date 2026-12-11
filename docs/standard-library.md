@@ -84,7 +84,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/integer` | exact integer intrinsics (`u32.countLeadingZeros()`) |
 | `abla/bits` | named functions for 64-bit bit operations |
 | `abla/bytes` | byte buffers, byte encoding, borrowed slices, stable hashing |
-| `abla/array` | `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays |
+| `abla/array` | `removeLast`, `removeLastOrNull`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays |
 | `abla/collections` | ring-buffer double-ended queues |
 | `abla/map` | `getOrDefault` on maps (`isEmpty`, `size`, `get`, `set` and the rest are built in); `entries()`, the keys with their values as `array<MapEntry<K, V>>` (`key`, `value`) |
 | `abla/tuple` | `Pair<A, B>` (`first`, `second`) and `Triple<A, B, C>` (`first`, `second`, `third`): classes for two or three results, taken apart by `val (a, b) = pair` |

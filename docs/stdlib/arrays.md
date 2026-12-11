@@ -2,7 +2,7 @@
 
 The `array<T>` type, indexing, `append`, `truncate`, `clear` and `takeAt` are built into
 the language ([arrays](../language.md#arrays)), as are `isEmpty()`, `isNotEmpty()`, `first()` and `last()`, which need no import.
-Import `abla/array` for `removeLast`, `removeAt`, `any`, `all` and `contains`.
+Import `abla/array` for `removeLast`, `removeLastOrNull`, `removeAt`, `any`, `all` and `contains`.
 
 The built-in `filledArray(count, value)` creates a fresh mutable array with
 `count` copies of one value. It works with numbers, booleans, characters
@@ -26,6 +26,7 @@ fun main {
 | `values.takeAt(index)` | The move-out primitive: removes and returns the owned element at `index`, preserving the remaining order and capacity. |
 | `values.removeAt(index)` | A helper for `takeAt(index)`. |
 | `values.removeLast()` | Removes and returns the last element in O(1). |
+| `values.removeLastOrNull()` | Removes and returns the last element in O(1), or returns `null` when the array is empty. A stored `null` is removed and also returns `null`. |
 
 These operations work for ordinary and resource elements, at runtime and compile
 time. They remove the slot before returning the value, without dropping or closing
@@ -230,13 +231,14 @@ uses these methods on an array of `i32`.
 ## Double-ended queues
 
 `abla/collections` provides `Deque<T>` for copyable values. Start with
-`deque<T>()`. Pushing at either end takes amortized O(1) time. Popping,
-reading either end, and `size()` take O(1) time. The end operations return
-`null` on an empty deque. `values()` returns an array snapshot in
-front-to-back order, so iterating the snapshot is independent of later
-pushes and pops. Making the snapshot takes O(n) time and space.
-For a deque of nullable values, the end operations also return `null`
-for a stored null. Use `size()` to distinguish an empty deque.
+`deque<T>()`. `append(value)` adds at the back and `prepend(value)` adds at the
+front, both in amortized O(1) time. `first()` and `last()` read either end.
+`removeFirstOrNull()` and `removeLastOrNull()` remove and return the value.
+All four take O(1) time and return `null` on an empty deque. For nullable
+elements, they also return `null` for a stored null. Use `isEmpty()` or
+`size()` to check for elements before removing one.
+`values()` takes O(n) time and space to make a front-to-back array snapshot
+that remains independent of later inserts and removals.
 
 For a steady integer FIFO, a plain array can be faster below about 40
 elements. The native release benchmark crosses over between 32 and 48
@@ -248,11 +250,11 @@ import "abla/io"
 
 fun main {
     val pending = deque<string>()
-    pending.pushBack("regular")
-    pending.pushFront("urgent")
-    println(pending.front() ?? "none")
+    pending.append("regular")
+    pending.prepend("urgent")
+    println(pending.first() ?? "none")
     for (name in pending.values()) println("queued $name")
-    println("sent ${pending.popFront() ?? "none"}")
+    println("sent ${pending.removeFirstOrNull() ?? "none"}")
     println("remaining ${pending.size()}")
 }
 // output:

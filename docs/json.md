@@ -116,6 +116,12 @@ The kind predicates are `isNull`, `isString`, `isNumber`, `isBoolean`,
 - `size()` returns zero for scalar values; and
 - `at(index)` uses the ordinary checked array-index behavior.
 
+`getOrNull(key)` and `getOrNull(index)` return Abla `null` for a missing
+key or out-of-range index. A present value of JSON kind null still returns
+a `Json` node with `isNull() == true`. Key lookup returns the last member
+with the given key. Index lookup follows `at(index)` for array elements and
+object member values in stored order.
+
 ### Read a field by kind
 
 On a `Json` object, `stringOrNull(key)`, `intOrNull(key)`, `boolOrNull(key)`,
