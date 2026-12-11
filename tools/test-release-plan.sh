@@ -2,7 +2,9 @@
 # Exercise the exact pair available on this runner. The driver must refuse a
 # differing opt, a differing LLVM DSO, and a missing plugin before opt can run.
 set -euo pipefail
-compiler=$(realpath "$1")
+# The build/ablac launcher finds its payload beside the path used to invoke it.
+compiler=$1
+[[ $compiler == /* ]] || compiler="$PWD/$compiler"
 opt=$ABLA_RELEASE_PLAN_DEFAULT_OPT
 plugin=$ABLA_RELEASE_PLAN_DEFAULT_PLUGIN
 driver=${plugin%/*}/abla-release-plan-driver
