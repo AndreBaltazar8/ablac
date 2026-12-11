@@ -221,6 +221,10 @@ pushes and pops. Making the snapshot takes O(n) time and space.
 For a deque of nullable values, the end operations also return `null`
 for a stored null. Use `size()` to distinguish an empty deque.
 
+For a steady integer FIFO, a plain array can be faster below about 40
+elements. The native release benchmark crosses over between 32 and 48
+elements. The exact point depends on the element type and target.
+
 ```abla
 import "abla/collections"
 import "abla/io"

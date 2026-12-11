@@ -1,6 +1,9 @@
+import "abla/compiler"
 import "abla/process/exit"
 
-/** A double-ended queue of copyable values, constructed by `deque<T>()`. */
+/** A double-ended queue of copyable values, constructed by `deque<T>()`.
+ * For a steady integer FIFO, a plain array can be faster below about 40 items.
+ * The native release benchmark crosses over between 32 and 48 items. */
 sealed interface Deque<T> {
     /// The number of elements currently in the queue.
     fun size(): int
@@ -26,60 +29,64 @@ fun <T> deque(): Deque<T> = RingDeque<T>()
 // A slot must distinguish a stored null from an unused position, even when T is nullable.
 private class DequeEntry<T>(val value: T)
 
+// Only scalar slots can keep old bits after a pop without keeping a heap object alive.
+private compile fun dequeUsesPackedSlots(element: int): bool = when (compiler.typeName(element)) {
+    "int", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8", "bool", "f64", "f32" -> true
+    else -> false
+}
+
 private class RingDeque<T>(
     var slots: array<DequeEntry<T>?> = [],
+    var packed: array<T> = [],
+    var mask: int = -1,
     var head: int = 0,
     var count: int = 0
 ) : Deque<T> {
     fun size(): int = count
 
-    fun slot(index: int): int {
-        val offset = head + index
-        if (offset >= slots.size) offset - slots.size else offset
-    }
+    fun slot(index: int): int = (head + index) & mask
 
-    fun reserve(): void {
-        if (count < slots.size) return
-        val capacity = if (slots.size == 0) 8 else slots.size * 2
-        val grown: array<DequeEntry<T>?> = []
-        for (index in 0 until count) grown.append(slots[slot(index)])
-        for (index in count until capacity) grown.append(null)
-        slots = grown
-        head = 0
+    fun writeSlot(index: int, value: T): void {
+        if (#dequeUsesPackedSlots(T)) {
+            packed[index] = value
+        } else {
+            slots[index] = DequeEntry(value)
+        }
     }
 
     fun pushBack(value: T): void {
-        reserve()
-        slots[slot(count)] = DequeEntry(value)
+        if (count > mask) this.grow(value)
+        writeSlot(slot(count), value)
         count += 1
     }
 
     fun pushFront(value: T): void {
-        reserve()
-        head = if (head == 0) slots.size - 1 else head - 1
-        slots[head] = DequeEntry(value)
+        if (count > mask) this.grow(value)
+        head = (head + mask) & mask
+        writeSlot(head, value)
         count += 1
     }
 
-    fun front(): T? = if (count == 0) null else occupied(head).value
-    fun back(): T? = if (count == 0) null else occupied(slot(count - 1)).value
+    fun front(): T? = if (count == 0) null else readSlot(head)
+    fun back(): T? = if (count == 0) null else readSlot(slot(count - 1))
 
-    fun occupied(index: int): DequeEntry<T> =
-        slots[index] ?? panic("deque: unoccupied slot within the queue")
+    fun readSlot(index: int): T =
+        if (#dequeUsesPackedSlots(T)) packed[index]
+        else (slots[index] ?? panic("deque: unoccupied slot within the queue")).value
 
-    fun removeAtSlot(index: int): T? {
-        val removed = occupied(index)
-        slots[index] = null
+    fun removeAtSlot(index: int): T {
         count -= 1
-        removed.value
+        if (#dequeUsesPackedSlots(T)) return packed[index]
+        val removed = readSlot(index)
+        slots[index] = null
+        removed
     }
 
     fun popFront(): T? {
         if (count == 0) return null
-        val next = slot(1)
-        val removed = removeAtSlot(head)
-        head = next
-        removed
+        val index = head
+        head = slot(1)
+        removeAtSlot(index)
     }
 
     fun popBack(): T? {
@@ -90,8 +97,28 @@ private class RingDeque<T>(
     fun values(): array<T> {
         val result: array<T> = []
         for (index in 0 until count) {
-            result.append(occupied(slot(index)).value)
+            result.append(readSlot(slot(index)))
         }
         result
     }
+}
+
+private @noinline fun <E> growDequeSlots(
+    source: array<E>, head: int, mask: int, count: int, capacity: int, fill: E
+): array<E> {
+    val result: array<E> = []
+    for (index in 0 until count) result.append(source[(head + index) & mask])
+    for (index in count until capacity) result.append(fill)
+    result
+}
+
+private fun <T> RingDeque<T>.grow(value: T): void {
+    val capacity = if (this.mask < 0) 8 else (this.mask + 1) * 2
+    if (#dequeUsesPackedSlots(T)) {
+        this.packed = growDequeSlots(this.packed, this.head, this.mask, this.count, capacity, value)
+    } else {
+        this.slots = growDequeSlots(this.slots, this.head, this.mask, this.count, capacity, null)
+    }
+    this.mask = capacity - 1
+    this.head = 0
 }
