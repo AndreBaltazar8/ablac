@@ -272,6 +272,9 @@ async function session(workspace, dir, env, timeoutMs, edit, extra = {}, killSer
     const stderr = fs.openSync(stderrPath, 'w');
     const child = spawn('/bin/sh', ['-c', 'ulimit -v 8388608; exec "$0" analyze --stdio', compiler], { stdio: ['pipe', 'pipe', stderr], env, cwd: dir });
     fs.closeSync(stderr);
+    // A case that kills the service then writes to it races the pipe's close: the write may fail with EPIPE. The request's
+    // outcome is still read from stdout (it ends), which is what such a case checks, so a failed write is not an error here.
+    child.stdin.on('error', () => {});
     const exit = new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal })));
     const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     let id = 0;
