@@ -82,6 +82,7 @@ fun main {
 | `textJoin(parts, separator = "")` | the parts with the separator between them |
 | `parts.join(separator = "")` | the same operation as an `array<string>` method |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | without ASCII whitespace at the ends |
+| `s.ifEmpty("default")` | the fallback for a zero-byte string, otherwise `s`. The fallback argument is evaluated eagerly. |
 | `s.removePrefix(p)`, `s.removeSuffix(p)` | without `p` at the start (end), or `s` itself when it is not there |
 | `s.removePrefixOrNull(p)`, `s.removeSuffixOrNull(p)` | the same, or `null` when `p` is not there: `val rest = s.removePrefixOrNull("max") ?? return` |
 | `s.substringBefore(sep, missing = s)`, `s.substringAfter(sep, missing = s)` | the text before (after) the first `sep`; `missing` when `sep` does not occur |
