@@ -16,6 +16,7 @@ export const compilerMemoryPages = 16384;
 // a local-heavy, an object-building and a `when` recursion as E_EVAL_STACK_DEPTH, and runs a recursion 250 calls deep. A deeper one
 // past an engine's stack is still reported (compile's stackOverflow).
 export const evalDepthLimit = 800;
+const compilerStackError = "error[E_PLAYGROUND_COMPILER_STACK]: The browser compiler ran out of stack before it could finish compiling.";
 
 // The compiler module with its linear memory bounded: `bytes` are the module's Wasm bytes. Returns what `compile` takes in place of a
 // WebAssembly.Module; each compilation then gets its own memory capped at `pages`.
@@ -112,7 +113,10 @@ export async function compile(module, base, files, options = {}) {
             (error?.name === "InternalError" && /too much recursion/i.test(error.message))) { status = 1; stackOverflow = true; }
         else throw error;
     }
-    return { status, stdout: output[1], stderr: output[2], stdoutBytes: outputBytes[1], vfs, unknown, memoryBytes: memory.buffer.byteLength, outputTruncated, memoryLimit, stackOverflow };
+    const stderr = stackOverflow && !options.evaluation
+        ? [output[2].trimEnd(), compilerStackError].filter(Boolean).join("\n")
+        : output[2];
+    return { status, stdout: output[1], stderr, stdoutBytes: outputBytes[1], vfs, unknown, memoryBytes: memory.buffer.byteLength, outputTruncated, memoryLimit, stackOverflow };
 }
 
 // The compiler's diagnostics as the page shows them, and where each one is. The compiler names a place as `source[kind]:path:begin:end`
@@ -235,7 +239,7 @@ export async function run(module, base, files, { stdin = "", onStdout, depthLimi
     all.set("eval.ab", wrapper);
     all.set("abla.toml", 'compileCapabilities = ["clock", "random", "process.io"]\n');
     const result = await compile(module, base, all, { entry: "eval.ab", stdin: typeof stdin === "string" ? new TextEncoder().encode(stdin) : stdin,
-        onStdout, evalDepthLimit: depthLimit });
+        onStdout, evaluation: true, evalDepthLimit: depthLimit });
     // The compiler can print timing notes between the wrapper's result and its
     // final reports. Keep those notes and ordinary program stderr.
     const lines = result.stderr.split("\n");
@@ -291,8 +295,7 @@ export async function compileGuest(module, base, files) {
     const ok = result.status === 0 && !result.outputTruncated && hasModule;
     const diagnostics = result.stderr.split("\n").filter(line => !/^errors=/.test(line)).join("\n");
     let reason = "";
-    if (result.stackOverflow) reason = "error[E_PLAYGROUND_COMPILER_STACK]: The browser compiler ran out of stack before it could finish compiling.";
-    else if (result.memoryLimit) reason = "The compiler reached its linear memory limit.";
+    if (result.memoryLimit) reason = "The compiler reached its linear memory limit.";
     else if (result.outputTruncated) reason = "The compiler reached its output limit.";
     else if (result.status === 0 && !hasModule) {
         reason = bytes instanceof Uint8Array

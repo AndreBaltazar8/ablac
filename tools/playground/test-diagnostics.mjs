@@ -4,7 +4,7 @@
 // place, a diagnostic with no place, and only plain data in the locations.
 //   node tools/playground/test-diagnostics.mjs
 import assert from "node:assert/strict";
-import { boundedCompiler, compileGuest, locateDiagnostics } from "./host.mjs";
+import { boundedCompiler, compile, compileGuest, locateDiagnostics, run } from "./host.mjs";
 
 const main = 'import "abla/io"\n\nfun pick(values: array<int>, at: int): int = values[at]\n\nfun main {\n    println("é ☃ $x")\n}\n';
 const bytes = new TextEncoder().encode(main);
@@ -127,7 +127,14 @@ const failedGuest = async (instructions, base, status, code, message) => {
     assert.match(result.stderr, message);
     assert.deepEqual(result.locations.map(location => [location.code, location.file]), [[code, null]]);
 };
-await failedGuest([16, 0], new Map(), 1, "E_PLAYGROUND_COMPILER_STACK", /compiler ran out of stack/); // call main recursively
+const recursive = [16, 0]; // call main recursively
+const lowering = await compile(await compilerStub(recursive), base, files);
+assert.equal(lowering.status, 1);
+assert.match(lowering.stderr, /^error\[E_PLAYGROUND_COMPILER_STACK\]:.*ran out of stack/m);
+const evaluation = await run(await compilerStub(recursive), base, files);
+assert.equal(evaluation.ok, false);
+assert.deepEqual(evaluation.locations.map(location => location.code), ["E_EVAL_STACK_DEPTH"]);
+await failedGuest(recursive, new Map(), 1, "E_PLAYGROUND_COMPILER_STACK", /compiler ran out of stack/);
 await failedGuest([65, 7], new Map(), 7, "E_PLAYGROUND_COMPILER_EXIT", /exited with status 7/);
 await failedGuest([65, 0], new Map(), 1, "E_PLAYGROUND_WASM_MISSING", /reported success.*WebAssembly module/);
 await failedGuest([65, 0], new Map([["/.abla-browser-guest.wasm", new Uint8Array(0)]]), 1,
