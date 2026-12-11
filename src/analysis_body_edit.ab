@@ -783,6 +783,72 @@ fun bootstrapAnalysisPreparedScalarChange(before: string, after: string, change:
         before.slice(at + change.removed, before.size) == after.slice(at + change.size, after.size)
 }
 
+// Mutable locals are runtime values. A closed integer initializer neither adds name
+// dependencies nor changes the local's type. The depth and decimal limits keep even
+// the sum of all operands inside the default integer width.
+private fun bootstrapAnalysisClosedInteger(expression: BootstrapExpression, depth: int = 0): bool {
+    if (depth > 8) return false
+    val kind = expression.kind
+    val children = expression.children
+    if (kind == "integer") return children.size == 0 && bootstrapAnalysisBodyDecimal(expression.text)
+    if (kind == "unary-") return children.size == 1 && bootstrapAnalysisClosedInteger(children[0], depth + 1)
+    (kind == "+" || kind == "-") && children.size == 2 &&
+        bootstrapAnalysisClosedInteger(children[0], depth + 1) && bootstrapAnalysisClosedInteger(children[1], depth + 1)
+}
+
+private fun bootstrapAnalysisIntegerInitializer(statement: BootstrapExpression): bool {
+    statement.kind == "local.var" && statement.children.size == 2 &&
+        (statement.children[1].text == "inferred" || statement.children[1].text == "int" ||
+            statement.children[1].text == "i64") &&
+        bootstrapAnalysisClosedInteger(statement.children[0])
+}
+
+fun bootstrapAnalysisMutableIntegerEdit(before: string, after: string, parsed: BootstrapParseResult,
+    project: BootstrapParseResult): BootstrapAnalysisBodyInsert? {
+    if (parsed.errors != 0 || parsed.extensionErrors != 0) return null
+    val first = bootstrapAnalysisCommonPrefix(before, after)
+    val shift = after.size - before.size
+    for (declaration in parsed.declarations) {
+        val body = declaration.expression
+        if (first <= body.begin || first >= body.end || body.kind != "block" || declaration.kind != "fun" ||
+            declaration.resultType == "inferred" || declaration.typeParameters.size != 0 || declaration.extensionOwner != "" ||
+            declaration.generatedNamespace != "" || !bootstrapAnalysisScalarAnnotations(declaration)) continue
+        for (index in 0 until body.children.size) {
+            val statement = body.children[index]
+            if (first < statement.begin || first > statement.end || !bootstrapAnalysisIntegerInitializer(statement)) continue
+            val value = statement.children[0]
+            val start = bootstrapAnalysisBodyStart(after, value.begin)
+            val end = bootstrapAnalysisBodyEnd(after, start, value.end)
+            val oldEnd = end - shift
+            if (first < start || first > end || oldEnd <= start || oldEnd > before.size ||
+                before.slice(oldEnd, before.size) != after.slice(end, after.size)) return null
+            val oldBodyEnd = body.end - shift
+            if (oldBodyEnd <= declaration.begin || oldBodyEnd > before.size) return null
+            val oldText = before.slice(declaration.begin, oldBodyEnd)
+            val oldParsed = bootstrapParseWithIdentity(oldText, declaration.sourceIdentity)
+            if (oldParsed.errors != 0 || oldParsed.extensionErrors != 0 || oldParsed.declarations.size != 1) return null
+            val oldBody = oldParsed.declarations[0].expression
+            if (oldBody.kind != "block" || oldBody.children.size != body.children.size) return null
+            val old = oldBody.children[index]
+            if (old.text != statement.text || !bootstrapAnalysisIntegerInitializer(old)) return null
+            val oldValue = old.children[0]
+            val oldStart = bootstrapAnalysisBodyStart(oldText, oldValue.begin)
+            if (oldStart + declaration.begin != start ||
+                bootstrapAnalysisBodyEnd(oldText, oldStart, oldValue.end) + declaration.begin != oldEnd) return null
+            // Without a declared operator, these expressions use the built-in integer operations.
+            if (oldValue.kind != "integer" || value.kind != "integer") {
+                for (other in project.declarations) {
+                    if (bootstrapIsOperatorDeclaration(other)) return null
+                    for (method in other.methods) if (bootstrapIsOperatorDeclaration(method)) return null
+                }
+            }
+            return BootstrapAnalysisBodyInsert(start, end - start, declaration.begin, "", 0, 0,
+                after.slice(start, end), oldEnd - start, before.slice(start, oldEnd))
+        }
+    }
+    null
+}
+
 class BootstrapAnalysisReplayInputs(
     val syntax: BootstrapModuleSyntaxInputs,
     val metadata: array<string>,

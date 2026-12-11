@@ -4165,6 +4165,63 @@ tests.long_void_body = async () => {
     } finally { await Promise.all(sessions.map(session => session.close())); }
 };
 
+tests.local_integer_initializer = async () => {
+    const original = [
+        'import "./model.ab"',
+        'fun read(): int {',
+        '    var count = 10',
+        '    val wrapped = wrap(count)',
+        '    count = count + wrapped.value',
+        '    return count',
+        '}',
+        '',
+    ].join('\n');
+    const p = fixture('local-integer-initializer', {
+        'main.ab': 'fun main: int = 0\n',
+        'work.ab': original,
+        'model.ab': 'class Box<T>(val value: T)\nfun <T> wrap(value: T): Box<T> = Box(value)\n',
+    });
+    const outside = path.join(p, 'work.ab');
+    const env = { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1' };
+    const mode = 'graph-v2';
+    const incremental = await start(p, { mode, log: 'incremental.stderr', env: { ...env, ABLA_ANALYSIS_INCREMENTAL_TYPING: '2' } });
+    const full = await start(p, { mode, log: 'full.stderr', env: { ...env, ABLA_ANALYSIS_INCREMENTAL_TYPING: '0' } });
+    const sessions = [incremental, full];
+    const hit = 'abla-analysis-typing replayed a primitive local initializer';
+    const edit = async (version, text, expectedHits) => {
+        for (const session of sessions) {
+            assert.ok(!('error' in await session.rpc(version === 1 ? 'document/open' : 'document/change',
+                { uri: uri(outside), version, text })));
+            assert.deepEqual((await session.analyze()).deferred, ['outside-types']);
+        }
+        const [actual, expected] = await Promise.all(sessions.map(session => session.analyze()));
+        sameReply(actual, expected);
+        const snapshot = doc(actual, outside);
+        assert.equal(snapshot.text, text);
+        assert.equal(snapshot.version, version);
+        const params = { uri: uri(outside), offset: bytes(text.slice(0, text.lastIndexOf('count'))), revision: actual.revision };
+        const [found, reference] = await Promise.all(sessions.map(session => session.rpc('query/hover', params)));
+        sameReply(found, reference);
+        assert.equal(traced(incremental, hit), expectedHits, fs.readFileSync(incremental.log, 'utf8'));
+        return snapshot;
+    };
+    try {
+        await Promise.all(sessions.map(session => session.analyze()));
+        assert.ok((await edit(1, original, 0)).diagnostics.every(d => d.severity !== 'error'));
+        assert.ok((await edit(2, original.replace('= 10', '= (12 + 19)'), 1)).diagnostics.every(d => d.severity !== 'error'));
+        assert.ok((await edit(3, original.replace('= 10', '= 112 - 7'), 2)).diagnostics.every(d => d.severity !== 'error'));
+        // Altering the variable's type affects the specialization of wrap and must be checked normally.
+        const bad = await edit(4, original.replace('= 10', '= "wrong width"'), 2);
+        assert.ok(bad.diagnostics.some(d => d.code === 'E_SEMANTIC'));
+        // A correction can use the last clean snapshot, with the same proof as a direct edit.
+        assert.ok((await edit(5, original.replace('= 10', '= -25'), 3)).diagnostics.every(d => d.severity !== 'error'));
+        const model = path.join(p, 'model.ab');
+        fs.writeFileSync(model, fs.readFileSync(model, 'utf8').replace('val value: T', 'val item: T'));
+        const dependency = await edit(6, original.replace('= 10', '= 73'), 3);
+        assert.ok(dependency.diagnostics.some(d => d.code === 'E_SEMANTIC'));
+    } finally { await Promise.all(sessions.map(session => session.close())); }
+};
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

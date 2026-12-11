@@ -242,6 +242,7 @@ fun bootstrapAnalysisGraphIncomplete(revision: int, message: string, mode: strin
 
 fun BootstrapAnalysisService.graphBudgetIncomplete(): Json {
     bootstrapAnalysisReleaseHeld()
+    if (this.graphEntryOverride != "") this.graphClearSideReplay()
     // A request may have populated only part of a cache. Nothing from that
     // candidate generation can be used for a query or an incremental replay.
     if (bootstrapAnalysisGraphActiveEntry != "") {
@@ -1053,6 +1054,11 @@ fun BootstrapAnalysisService.graphSwapSide(): void {
     this.graphSideLoadKey = loadKey
 }
 
+private fun BootstrapAnalysisService.graphClearSideReplay(): void {
+    this.graphSideCleanIndex = null
+    this.graphSideCleanInputs = null
+}
+
 /** Drops the side entry (its document closed, joined the graph or gave its place to another): what it held goes. */
 fun BootstrapAnalysisService.graphDropSide(): void {
     this.graphSideEntry = ""
@@ -1069,6 +1075,7 @@ fun BootstrapAnalysisService.graphDropSide(): void {
     this.graphSideReferencesRevision = -1
     this.graphSideParsed = Map()
     this.graphSideReplayInputs = null
+    this.graphClearSideReplay()
     this.graphSideLoadKey = null
     this.graphSidePath = ""
     this.graphSideText = ""
@@ -1105,6 +1112,7 @@ fun BootstrapAnalysisService.graphTypeOutside(): void {
     this.graphSideDocument = null
     val before = memoryLiveBytes()
     if (before > bootstrapAnalysisSideBudget()) {
+        this.graphClearSideReplay()
         if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
             linuxPrintStandardError("abla-analysis-side skipped: live ${before / 1048576} MB is over the budget\n")
         }
@@ -1506,7 +1514,8 @@ class BootstrapAnalysisReplaySnapshot(
     val fingerprints: Map<string, string>,
     val uris: array<string>,
     val checkedScalar: bool = false,
-    val checkedInterface: bool = false
+    val checkedInterface: bool = false,
+    val localInitializer: bool = false
 )
 
 fun bootstrapAnalysisRejectReplay(reason: string): BootstrapAnalysisReplaySnapshot? {
@@ -1936,14 +1945,18 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     val editSpan = bootstrapAnalysisGraphEditSpan(oldText, doc.document.text)
     if (bootstrapAnalysisGraphHasInferredResult(doc.symbols, editSpan[0], editSpan[1])) return bootstrapAnalysisRejectReplay("inferred result")
     val plain = bootstrapAnalysisBodyChange(oldText, doc.document.text)
-    val inert = plain != null && bootstrapAnalysisPlainBodyChange(doc.parsed, plain)
+    val plainInert = plain != null && bootstrapAnalysisPlainBodyChange(doc.parsed, plain)
+    val initializer = if (!plainInert && checkScalar)
+        bootstrapAnalysisMutableIntegerEdit(oldText, doc.document.text, doc.parsed, project.written) else null
+    val inert = plainInert || initializer != null
     val scalar = if (!inert && checkScalar) bootstrapAnalysisScalarChange(oldText, doc.document.text,
         doc.parsed, project.written) else null
     val interfaceEdit = if (!inert && scalar == null && checkScalar)
         bootstrapAnalysisScalarResultChange(oldText, doc.document.text, doc.parsed) else null
-    val splice = if (scalar != null) scalar.splice else if (interfaceEdit != null) interfaceEdit else plain
+    val splice = if (scalar != null) scalar.splice else if (interfaceEdit != null) interfaceEdit
+        else if (initializer != null) initializer else plain
     if (splice == null || (!inert && scalar == null && interfaceEdit == null) ||
-        !bootstrapAnalysisReplayInputsAgree(before, after, changedPath, splice, scalar != null || interfaceEdit != null)) {
+        !bootstrapAnalysisReplayInputsAgree(before, after, changedPath, splice, scalar != null || interfaceEdit != null || initializer != null)) {
         return bootstrapAnalysisRejectReplay("body edit or parser inputs")
     }
     val oldSymbols = original.get("symbols").values
@@ -2071,7 +2084,7 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     bootstrapAnalysisSampleAllocation("replay documents")
     val snapshot = bootstrapAnalysisGraphSnapshotJson(this.revision, values, this.graphModeName(), previous.snapshot.get("complete").asBoolean(),
         previous.snapshot.get("pending").values, entry)
-    BootstrapAnalysisReplaySnapshot(snapshot, sets, generated, fingerprints, uris, scalar != null, interfaceEdit != null)
+    BootstrapAnalysisReplaySnapshot(snapshot, sets, generated, fingerprints, uris, scalar != null, interfaceEdit != null, initializer != null)
 }
 
 fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
@@ -2261,15 +2274,22 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         linuxPrintStandardError("abla-analysis-typing capture ready=${replayInputs != null} valid=${syntax.replayable} bytes=${syntax.expansionBytes} errors=${project.written.errors} diagnostics=${project.written.diagnostics.size} pending=${pending.size}\n")
     }
     bootstrapAnalysisSampleAllocation("replay inputs")
+    val retainClean = replay && setting.value == "2" && this.graphEntryOverride != ""
+    if (retainClean) {
+        val retained = this.graphSideCleanIndex
+        if (retained != null && !this.graphHoldsGeneration("${retained.revision}")) this.graphClearSideReplay()
+    }
     if (replay && replayInputs != null) {
-        val prior = this.graphQueryIndex
-        val before = this.graphReplayInputs
+        val active = this.graphReplayInputs
+        val prior = if (active != null) this.graphQueryIndex else if (retainClean) this.graphSideCleanIndex else null
+        val before = active ?? (if (retainClean) this.graphSideCleanInputs else null)
         if (prior != null && before != null) {
             val reused = this.graphReplayBody(prior, documents, entry, project, before, replayInputs,
                 setting.value == "2", nameDocuments, builtinIds)
             if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
             bootstrapAnalysisSampleAllocation("replayed")
             if (reused != null) {
+                if (retainClean) this.graphClearSideReplay()
                 this.graphReplayInputs = BootstrapAnalysisReplayInputs(replayInputs.syntax.copy(),
                     bootstrapModuleCopyStrings(replayInputs.metadata),
                     replayInputs.syntaxImportUses, bootstrapModuleCopyStrings(before.checkedImportUses),
@@ -2283,11 +2303,20 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
                 if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
                     linuxPrintStandardError(if (reused.checkedInterface) "abla-analysis-typing rechecked scalar interface and dependents\n"
                         else if (reused.checkedScalar) "abla-analysis-typing rechecked one scalar body\n"
+                        else if (reused.localInitializer) "abla-analysis-typing replayed a primitive local initializer\n"
                         else "abla-analysis-typing replayed a type-inert body edit\n")
                 }
                 bootstrapAnalysisSampleMemory("answer built")
                 return reused.snapshot
             }
+        }
+    }
+    if (retainClean) {
+        val active = this.graphQueryIndex
+        val inputs = this.graphReplayInputs
+        if (active != null && inputs != null) {
+            this.graphSideCleanIndex = active
+            this.graphSideCleanInputs = bootstrapAnalysisReplayInputsCopy(inputs)
         }
     }
     this.graphQueryIndex = null
@@ -2317,6 +2346,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     val analyzed = bootstrapAnalysisTypeProject(typedWritten, begins, ends, kinds, sources)
     val typedDeclarations = analyzed.declarations
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+    if (retainClean && analyzed.clean) this.graphClearSideReplay()
     if (replay) {
         this.graphReplayInputs = if (replayInputs != null && analyzed.clean) {
             BootstrapAnalysisReplayInputs(replayInputs.syntax.copy(), bootstrapModuleCopyStrings(replayInputs.metadata),
