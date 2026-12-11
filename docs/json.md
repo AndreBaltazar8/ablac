@@ -59,6 +59,25 @@ The two failure cases carry the `JsonError` that `jsonParse` reports for the sam
 can answer 400 for malformed input and 413 for a limit. `jsonDecodeDocument` is the same for the tape document of `jsonDocument`
 (`JsonParsedDocument`, `JsonMalformed`, `JsonLimitExceeded`). `jsonParse` and `jsonDocument` stay.
 
+`jsonDecodeOrNull(source, limits)` returns a `Json?` with the same parsing
+rules, limits and defaults as `jsonDecode`. It returns Abla `null` on
+failure. The text `"null"` decodes successfully to a JSON null node.
+
+```abla
+import "abla/io"
+import "abla/json"
+
+fun main {
+    val parsed = jsonDecodeOrNull("null")
+    val fallback = jsonDecodeOrNull("plain text") ?? jsonString("plain text")
+    println("${parsed?.isNull() == true}")
+    println(jsonStringify(fallback))
+}
+// output:
+// true
+// "plain text"
+```
+
 ## Values and numbers
 
 `Json.kind` has these stable values:
