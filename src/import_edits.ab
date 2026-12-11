@@ -1,4 +1,5 @@
 import "abla/text"
+import "lexer.ab"
 
 class BootstrapImportInsertion(val at: int, val newText: string, val added: array<string>)
 
@@ -41,4 +42,91 @@ fun bootstrapFixImportsInsertion(text: string, wanted: array<string>): Bootstrap
     for (index in 0 until at) offset = offset + lines[index].size + 1
     val imports = added.join("\n")
     BootstrapImportInsertion(offset, if (last < 0) "$imports\n\n" else "$imports\n", added)
+}
+
+/** Insert exact import lines into the leading import block. Follow an established ascending or descending path order in a
+ *  contiguous block. Append in diagnostic order when the block has groups, comments between imports, or no established order. */
+fun bootstrapCheckedImportInsertions(text: string, wanted: array<string>): array<BootstrapImportInsertion> {
+    val result: array<BootstrapImportInsertion> = []
+    val starts: array<int> = []
+    val paths: array<string> = []
+    val tokens = bootstrapLexShared(text)
+    var index = 0
+    var after = 0
+    var contiguous = true
+    while (index < tokens.size && tokens[index].kind() != BOOTSTRAP_TOKEN_END) {
+        val token = tokens[index]
+        if (token.kind() == BOOTSTRAP_TOKEN_NEWLINE) {
+            index = index + 1
+            continue
+        }
+        var begin = token.begin()
+        while (begin > 0 && text[begin - 1] != 10) begin = begin - 1
+        if (bootstrapTokenText(text, token) == "export" && index + 1 < tokens.size &&
+            tokens[index + 1].kind() == BOOTSTRAP_TOKEN_IMPORT) index = index + 1
+        if (tokens[index].kind() != BOOTSTRAP_TOKEN_IMPORT) {
+            if (starts.isEmpty()) after = begin
+            break
+        }
+        if (index + 3 >= tokens.size || tokens[index + 1].kind() != BOOTSTRAP_TOKEN_STRING_START ||
+            tokens[index + 2].kind() != BOOTSTRAP_TOKEN_STRING_TEXT || tokens[index + 3].kind() != BOOTSTRAP_TOKEN_STRING_END) return result
+        if (starts.isNotEmpty() && begin != after) contiguous = false
+        starts.append(begin)
+        paths.append(text.slice(tokens[index + 1].begin(), tokens[index + 3].end()))
+        var end = tokens[index + 3].end()
+        while (end < text.size && text[end] != 10) end = end + 1
+        index = index + 4
+        while (index < tokens.size && tokens[index].begin() < end) {
+            if (tokens[index].kind() == BOOTSTRAP_TOKEN_SEMICOLON) return result
+            index = index + 1
+        }
+        after = if (end < text.size) end + 1 else end
+    }
+    val set: Map<string, string> = Map()
+    val additions: array<string> = []
+    for (line in wanted) {
+        val spec = bootstrapFixImportSpec(line)
+        if (!paths.contains(spec) && !set.has(spec)) {
+            set.set(spec, line)
+            additions.append(spec)
+        }
+    }
+    if (additions.isEmpty()) return result
+    val newline = if (text.contains("\r\n")) "\r\n" else "\n"
+    val sorted = paths.sorted()
+    var ascending = contiguous && paths.size > 1
+    var descending = ascending
+    for (slot in 0 until paths.size) {
+        if (paths[slot] != sorted[slot]) ascending = false
+        if (paths[slot] != sorted[paths.size - slot - 1]) descending = false
+    }
+    val grouped: Map<int, array<string>> = Map()
+    if (ascending || descending) {
+        val all: array<string> = []
+        for (spec in paths) all.append(spec)
+        for (spec in additions) all.append(spec)
+        val ordered = all.sorted()
+        var existing = 0
+        for (slot in 0 until ordered.size) {
+            val spec = ordered[if (ascending) slot else ordered.size - slot - 1]
+            val line = set.get(spec)
+            if (line == null) existing = existing + 1
+            else {
+                val at = if (existing < starts.size) starts[existing] else after
+                val group = grouped.get(at)
+                if (group == null) grouped.set(at, [line]) else group.append(line)
+            }
+        }
+    } else {
+        val lines: array<string> = []
+        for (spec in additions) lines.append(set.get(spec) ?? "")
+        grouped.set(after, lines)
+    }
+    for (at in grouped.keys()) {
+        val group = grouped.get(at) ?? []
+        val prefix = if (at > 0 && text[at - 1] != 10) newline else ""
+        val suffix = if (starts.isEmpty()) newline else ""
+        result.append(BootstrapImportInsertion(at, prefix + group.join(newline) + newline + suffix, group))
+    }
+    result
 }

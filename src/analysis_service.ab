@@ -1690,7 +1690,7 @@ fun bootstrapAnalysisEditsTouchPending(snapshot: Json, edits: Json): bool {
     false
 }
 
-fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = false): Json {
+fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = false, importSnapshot: bool = false): Json {
     val graphBaseline = this.graphSnapshot()
     if (bootstrapAnalysisBudgetExpired())
         return $json {"valid": false, "reason": "analysis incomplete: request time budget exceeded"}
@@ -1854,7 +1854,7 @@ fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = f
     }
     // The snapshot a graph service holds has its occurrences null (see graphSnapshotRun): the answer carries them, made by the service
     // that analysed the edited project (the candidate), as an analyze answer does.
-    if (valid && missingImports) $json {"valid": true}
+    if (valid && missingImports && !importSnapshot) $json {"valid": true}
     else if (valid) $json {"valid": true, "snapshot": candidate.graphMaterialize(
         if (params.get("documents").isArray()) bootstrapAnalysisSnapshotOnly(prospective, params.get("documents")) else prospective)}
     else if (!introduced.isNull()) $json {"valid": false, "reason": reason, "introduced": introduced}
@@ -2293,7 +2293,8 @@ fun bootstrapAnalysisConfigureEvalMemory(): void {
 
 /** `request` (method `method`) handled by `service` as the stdio loop handles one, its time bounded by `budget` milliseconds; the
  *  response. `analyses` is the analyze requests handled before it (ABLA_COMPILER_GC_STRESS=analysis-edit starts after the first). */
-fun bootstrapAnalysisAnswer(var service: BootstrapAnalysisService, request: Json, method: string, budget: int, analyses: int): string {
+fun bootstrapAnalysisAnswer(var service: BootstrapAnalysisService, request: Json, method: string, budget: int, analyses: int,
+    missingImports: bool = false): string {
     // The tokens of a source are lexed once for the request, not once for each phase that reads them.
     bootstrapLexRequestBegin()
     if (method == "analyze" || method.startsWith("query/") || method == "refactor/validate") {
@@ -2303,7 +2304,9 @@ fun bootstrapAnalysisAnswer(var service: BootstrapAnalysisService, request: Json
     // first analysis is done, for the edits and reanalyses that follow it. The window's report names the request's method
     // (src/gc_stress_scope.ab).
     val stress = bootstrapCompilerGcStressBegin("analysis") || analyses > 0 && bootstrapCompilerGcStressBegin("analysis-edit")
-    val response = service.handle(request)
+    val response = if (missingImports && method == "refactor/validate")
+        bootstrapAnalysisResponse(request.getInt("id"), service.validateEdit(request.get("params"), true, true))
+        else service.handle(request)
     bootstrapAnalysisSampleAllocation("handled")
     bootstrapAnalysisDeadline = 0
     bootstrapCompilerGcStressEnd("analysis $method", stress)

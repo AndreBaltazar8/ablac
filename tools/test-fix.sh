@@ -174,6 +174,67 @@ grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
     grep -q '^no hints: analysis incomplete (E_PARSE_.*broken.ab).* in partial/src/blocked.ab$' partial.log ||
     fail "partial project: an untyped file was treated as covered" partial.log
 
+# Strict import checking stops before typing. The CLI must validate the
+# entire import repair together and preserve the existing path order.
+mkdir missing-imports
+cat > missing-imports/main.ab <<'ABLA'
+// Sorted imports.
+import "./alpha.ab"
+import "./roof.ab"
+
+fun main: int = next() + middle() + alpha() + roof()
+ABLA
+printf 'fun alpha(): int = 2\n' > missing-imports/alpha.ab
+printf 'fun middle(): int = 10\n' > missing-imports/middle.ab
+printf 'fun next(): int = 20\n' > missing-imports/next.ab
+printf 'import "./middle.ab"\nimport "./next.ab"\nfun roof(): int = middle()\n' > missing-imports/roof.ab
+cp missing-imports/main.ab missing-imports.original
+cat > missing-imports.expected <<'ABLA'
+// Sorted imports.
+import "./alpha.ab"
+import "./middle.ab"
+import "./next.ab"
+import "./roof.ab"
+
+fun main: int = next() + middle() + alpha() + roof()
+ABLA
+"$compiler" fix missing-imports/main.ab --only E_NAME_NOT_IMPORTED > missing-imports.preview 2>&1 ||
+    fail "missing import preview failed" missing-imports.preview
+grep -qF '+import "./middle.ab"' missing-imports.preview &&
+    grep -qF '+import "./next.ab"' missing-imports.preview &&
+    cmp -s missing-imports/main.ab missing-imports.original || fail "incorrect missing import preview" missing-imports.preview
+ABLA_FIX_CONTROL=parse "$compiler" fix missing-imports/main.ab --only E_NAME_NOT_IMPORTED --write > missing-imports.control 2>&1 ||
+    fail "missing import parse control failed" missing-imports.control
+grep -q 'the edited text does not parse to the same program' missing-imports.control &&
+    cmp -s missing-imports/main.ab missing-imports.original || fail "invalid import edit accepted" missing-imports.control
+"$compiler" fix missing-imports/main.ab --write > missing-imports.log 2>&1 || fail "missing import repair failed" missing-imports.log
+cmp -s missing-imports/main.ab missing-imports.expected || fail "did not write both imports in order" missing-imports.log
+"$compiler" fix missing-imports/main.ab --only E_NAME_NOT_IMPORTED --check > missing-imports.again 2>&1 || fail "import repair is not idempotent" missing-imports.again
+printf 'import "./roof.ab"\nimport "./alpha.ab"\n\nfun main: int = next() + middle() + alpha() + roof()\n' > missing-imports/descending.ab
+printf 'import "./roof.ab"\nimport "./next.ab"\nimport "./middle.ab"\nimport "./alpha.ab"\n\nfun main: int = next() + middle() + alpha() + roof()\n' > missing-imports/descending.expected
+"$compiler" fix missing-imports/descending.ab --only E_NAME_NOT_IMPORTED --write > missing-imports/descending.log 2>&1 ||
+    fail "descending import repair failed" missing-imports/descending.log
+cmp -s missing-imports/descending.ab missing-imports/descending.expected ||
+    fail "did not preserve descending imports" missing-imports/descending.log
+
+# A repair cannot pick between two modules or reveal a new type error.
+printf 'val sharedValue = 1\n' > missing-imports/left.ab
+printf 'val sharedValue = 2\n' > missing-imports/right.ab
+printf 'import "./left.ab"\nimport "./right.ab"\nfun facade(): int = 1\n' > missing-imports/facade.ab
+printf 'import "./facade.ab"\nfun main: int = sharedValue + facade()\n' > missing-imports/ambiguous.ab
+printf 'import "./roof.ab"\nfun main: int = middle() + notDeclared()\n' > missing-imports/unrelated.ab
+if "$compiler" build missing-imports/ambiguous.ab --fast -o missing-imports/program > missing-imports/ambiguous-build.log 2>&1; then
+    fail "a use without a unique provider compiled" missing-imports/ambiguous-build.log
+fi
+grep -qF 'more than one module declares this name' missing-imports/ambiguous-build.log ||
+    fail "missing diagnostic for competing import providers" missing-imports/ambiguous-build.log
+for file in ambiguous unrelated; do
+    cp "missing-imports/$file.ab" "missing-imports/$file.before"
+    "$compiler" fix "missing-imports/$file.ab" --only E_NAME_NOT_IMPORTED --write > "missing-imports/$file.log" 2>&1 ||
+        fail "missing import refusal failed" "missing-imports/$file.log"
+    cmp -s "missing-imports/$file.ab" "missing-imports/$file.before" || fail "unsafe import was applied" "missing-imports/$file.log"
+done
+
 # A program with compile-time code (compile-time.ab): the fix away from its `#` sites is applied, the one inside a site is left.
 cp "$cases/compile-time.ab" ct.ab
 "$compiler" fix ct.ab --write > ct.log 2>&1 || fail "compile-time code failed" ct.log

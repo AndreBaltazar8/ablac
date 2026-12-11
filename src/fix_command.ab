@@ -25,6 +25,7 @@ import "abla/array"
 import "abla/text"
 import "parser.ab"
 import "fix_imports.ab"
+import "import_edits.ab"
 import "analysis_graph.ab"
 import "analysis_service.ab"
 import "eval.ab"
@@ -40,7 +41,7 @@ val BOOTSTRAP_FIX_DEFAULT_CODES: array<string> = ["W_UNUSED_IMPORT", "E_NAME_NOT
     "W_COPY_CALL", "W_POSITIONAL_CONSTRUCTOR", "W_WHEN_LADDER", "W_GUARDED_LAST", "W_REDUNDANT_INTERFACE_OVERRIDE",
     "W_ARRAY_REMOVE_LAST", "W_FILLED_ARRAY", "W_INTEGER_CLAMP", "W_HEX_ENCODE"]
 
-val BOOTSTRAP_FIX_DESCRIPTIONS: array<string> = ["removes an import nothing uses", "adds the import a name needs",
+val BOOTSTRAP_FIX_DESCRIPTIONS: array<string> = ["removes an import nothing uses", "adds a missing import with one provider",
     "removes a conversion that converts nothing", "builds hand-made JSON with \$json", "builds a hand-made regex with \$regex",
     "drops a `return` that ends a void body", "iterates over the values instead of their indexes", "turns an append loop into mapped",
     "writes `x = x + y` as `x += y`", "writes `b = b && c` as `b &&= c`", "joins a binding and its null check into `?? return`",
@@ -165,9 +166,10 @@ private fun bootstrapFixUntypedGraphReason(result: Json, index: BootstrapAnalysi
 /** Runs the editor service with `requests` (JSON lines) and answers by request id. */
 /** The answers of `session`'s service to `requests`, by id. The service is initialized once, and a document is opened only when its
  *  text is not the one it has: what is unchanged stays typed from the analyses before. */
-fun bootstrapFixService(var session: BootstrapFixSession, requests: array<string>): Map<int, Json> {
+fun bootstrapFixService(var session: BootstrapFixSession, requests: array<string>, importRepairs: array<bool> = []): Map<int, Json> {
     val answers: Map<int, Json> = Map()
-    for (line in requests) {
+    for (index in 0 until requests.size) {
+        val line = requests[index]
         val parsed = jsonParse(line, bootstrapAnalysisRequestLimits())
         if (!parsed.succeeded) continue
         var request = parsed.value
@@ -188,7 +190,8 @@ fun bootstrapFixService(var session: BootstrapFixSession, requests: array<string
         // for this process as it is, not encoded.)
         bootstrapAnalysisHoldAnswers = true
         bootstrapAnalysisHeldAnswer = jsonNull()
-        val response = bootstrapAnalysisAnswer(session.service, request, method, 600000, session.analyses)
+        val response = bootstrapAnalysisAnswer(session.service, request, method, 600000, session.analyses,
+            index < importRepairs.size && importRepairs[index])
         bootstrapAnalysisHoldAnswers = false
         if (method == "analyze") session.analyses = session.analyses + 1
         if (!bootstrapAnalysisHeldAnswer.isNull()) {
@@ -229,11 +232,38 @@ fun bootstrapFixPrelude(roots: array<string>, files: array<string>, unsaved: Map
 }
 
 /** The fixes the analysis offers for `path`, of the codes taken (by default, or `only`), in order of place. */
-fun bootstrapFixCandidates(document: Json, only: array<string>): array<BootstrapFixCandidate> {
+fun bootstrapFixCandidates(document: Json, only: array<string>, compileTime: array<int> = []): array<BootstrapFixCandidate> {
     val found: array<BootstrapFixCandidate> = []
     val text = document.getString("text")
+    val imports: array<string> = []
+    var importAt = -1
+    var importChoice = false
+    val allowImports = only.isEmpty() || bootstrapFixIsCode(only, "E_NAME_NOT_IMPORTED")
+    val control = linuxEnvironment("ABLA_FIX_CONTROL")
     for (diagnostic in document.get("diagnostics").values) {
         val code = diagnostic.getString("code")
+        if (code == "E_NAME_NOT_IMPORTED") {
+            if (!allowImports) continue
+            val at = diagnostic.get("range").getInt("start")
+            var line = ""
+            var choose = false
+            for (item in diagnostic.get("help").values) {
+                val help = item.asString()
+                if (help == BOOTSTRAP_STRICT_IMPORT_CHOICE_HELP) choose = true
+                if (help.startsWith("add: import \"")) {
+                    val offered = help.slice(5, help.size)
+                    if (line != "" && line != offered) choose = true
+                    line = offered
+                }
+            }
+            if (choose) importChoice = true
+            if (choose || !line.endsWith("\"") || line.contains("\n") || line.contains("\r") || line.contains(".abla/packages/") ||
+                bootstrapFixImportSpec(line) != line.slice(7, line.size)) continue
+            if (bootstrapFixInSpans(BootstrapFixCandidate(code, at, [at], [at], []), compileTime)) continue
+            if (importAt < 0) importAt = at
+            imports.append(line)
+            continue
+        }
         val fixes = diagnostic.get("fixes")
         if (!fixes.isArray() || fixes.size() == 0) continue
         val fix = fixes.at(0)
@@ -248,7 +278,6 @@ fun bootstrapFixCandidates(document: Json, only: array<string>): array<Bootstrap
         // The checks' own test (tools/test-fix.sh): ABLA_FIX_CONTROL=parse makes every new text one that does not parse to the same
         // program, =type a redundant conversion's a string, which parses but is the wrong type, =retype (below) one that changes a type
         // with no error.
-        val control = linuxEnvironment("ABLA_FIX_CONTROL")
         for (edit in fix.get("edits").values) {
             begins.append(edit.get("range").getInt("start"))
             ends.append(edit.get("range").getInt("end"))
@@ -265,6 +294,16 @@ fun bootstrapFixCandidates(document: Json, only: array<string>): array<Bootstrap
             continue
         }
         if (begins.size > 0) found.append(BootstrapFixCandidate(code, diagnostic.get("range").getInt("start"), begins, ends, texts))
+    }
+    // Validate the imports of a file as one edit. Checking each separately can leave a strict graph stopped at the next missing name.
+    if (!importChoice && imports.isNotEmpty()) {
+        val begins: array<int> = []
+        val texts: array<string> = []
+        for (insertion in bootstrapCheckedImportInsertions(text, imports)) {
+            begins.append(insertion.at)
+            texts.append(if (control.found && control.value == "parse") "${insertion.newText} + (" else insertion.newText)
+        }
+        if (begins.isNotEmpty()) found.append(BootstrapFixCandidate("E_NAME_NOT_IMPORTED", importAt, begins, begins, texts))
     }
     found
 }
@@ -774,7 +813,7 @@ fun bootstrapFixCommand(arguments: array<string>): int {
                 val document = jsonParse(jsonStringify(held), JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true)).value
                 val text = document.getString("text")
                 val tried: array<BootstrapFixCandidate> = []
-                for (fix in bootstrapFixCandidates(document, only)) {
+                for (fix in bootstrapFixCandidates(document, only, compileTime.get(path) ?? [])) {
                     // (A fix left in an earlier round is not tried again: it is listed already.)
                     val key = bootstrapFixKey(path, text, fix)
                     if (session.refused.has(key)) continue
@@ -1073,12 +1112,18 @@ fun bootstrapFixKey(path: string, text: string, fix: BootstrapFixCandidate): str
 fun bootstrapFixRunValidations(var session: BootstrapFixSession, revision: string,
     sets: array<Map<string, array<BootstrapFixCandidate>>>): Map<int, Json> {
     val requests: array<string> = []
+    val importRepairs: array<bool> = []
     for (index in 0 until sets.size) {
+        var importsOnly = true
+        for (file in sets[index].keys()) {
+            for (fix in sets[index].get(file) ?? []) if (fix.code != "E_NAME_NOT_IMPORTED") importsOnly = false
+        }
+        importRepairs.append(importsOnly)
         requests.append($jsons {"schema": 1, "id": 2000 + index, "method": "refactor/validate", "params": {
             "baseRevision": revision, "edits": bootstrapFixEdits(sets[index]), "diagnostics": "errors",
             "unreachedDocuments": true, "pendingAllowed": true, "documents": session.files}})
     }
-    bootstrapFixService(session, requests)
+    bootstrapFixService(session, requests, importRepairs)
 }
 
 /** "" when the program takes the edits of `set` (validation `index` of `answers`): refactor/validate finds it valid, and in each

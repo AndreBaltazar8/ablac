@@ -538,6 +538,13 @@ is analysed as a program from itself, together with the named files it imports, 
 is fixed with that one. The analysis does not run compile-time code (`#` sites): a fix inside one is left, the others are
 applied. With no file or directory named it prints its usage and changes nothing.
 
+`ablac fix --only E_NAME_NOT_IMPORTED <file.ab>` previews the exact import from
+the diagnostic when its name has one provider in the project's dependency graph.
+Add `--write` to apply the repair. The command keeps alphabetized import blocks
+in their existing order and appends to blocks without an established order.
+It checks the edited graph before writing, even if the missing imports stopped
+the original graph before type checking.
+
 Unused locals, parameters and declarations are separate opt-in checks:
 `--warn-unused-locals` (`W_UNUSED_LOCAL`), `--warn-unused-parameters`
 (`W_UNUSED_PARAMETER`) and `--warn-unused-declarations`
