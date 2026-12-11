@@ -1113,11 +1113,19 @@ fun BootstrapAnalysisService.graphTypeOutside(): void {
     val started = linuxMonotonicMilliseconds()
     // The modules it shares with the main entry get the names the main analysis gave them (the identity root is the main entry's project).
     val mainEntry = this.graphEntry()
+    val mainRevision = this.revision
     this.graphSwapSide()
     this.graphEntryOverride = path
     bootstrapModuleIdentityRootOverride = if (mainEntry == "" || mainEntry.startsWith("<")) "" else bootstrapModuleIdentityProjectRoot(mainEntry)
     val answer = this.graphSnapshotSideRun()
     this.graphSwapSide()
+    // The side load can advance the workspace revision when it observes changed source. Keep the main
+    // answer if it covered all overlay edits and its own disk and configuration inputs still agree.
+    val mainIndex = this.graphQueryIndex
+    if (this.revision != mainRevision && mainIndex != null && mainIndex.revision == mainRevision &&
+        this.graphUnchangedSinceLoad(mainEntry)) {
+        this.graphRestampHeld(mainIndex)
+    }
     val uri = bootstrapAnalysisGraphUri(path)
     val documents = answer.get("documents")
     if (answer.has("entry") && documents.isArray()) {
@@ -3217,6 +3225,14 @@ fun BootstrapAnalysisService.graphHeldOutsideEdits(entry: string): Json? {
         if (modules.has(bootstrapAnalysisGraphPath(path))) return null
     }
     if (!this.graphUnchangedSinceLoad(entry)) return null
+    val restamped = this.graphRestampHeld(held)
+    if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
+        linuxPrintStandardError("abla-analysis-typing edits outside the graph: held answer\n")
+    }
+    restamped
+}
+
+fun BootstrapAnalysisService.graphRestampHeld(held: BootstrapAnalysisGraphQueryIndex): Json {
     val restamped = bootstrapAnalysisGraphRestamped(held.snapshot, this.revision)
     val previous = "${held.revision}"
     this.graphQueryIndex = BootstrapAnalysisGraphQueryIndex(this.revision, restamped, held.documents, held.symbols,
@@ -3230,9 +3246,6 @@ fun BootstrapAnalysisService.graphHeldOutsideEdits(entry: string): Json? {
                 break
             }
         }
-    }
-    if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
-        linuxPrintStandardError("abla-analysis-typing edits outside the graph: held answer\n")
     }
     restamped
 }

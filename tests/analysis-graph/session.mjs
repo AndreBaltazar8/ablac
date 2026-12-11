@@ -3307,8 +3307,23 @@ async function outsideTypes(mode) {
         const c = await s.analyze();
         assert.deepEqual(c.deferred, ['outside-types']);
         assert.deepEqual(codes(c), []);
+        const beforeTyping = fs.readFileSync(path.join(p, 'outside-types-new.stderr'), 'utf8');
         assert.deepEqual(codes(await s.analyze()), []);
         assert.equal(typings(), 2);
+        const settled = fs.readFileSync(path.join(p, 'outside-types-new.stderr'), 'utf8').slice(beforeTyping.length);
+        assert.equal((settled.match(/^abla-analysis-parse /gm) ?? []).length, 1,
+            'only the outside entry loads when its typing advances the revision');
+
+        // A shared dependency changing after the parse-only reply must still invalidate the main entry.
+        await s.rpc('document/change', { uri: other, version: 3, text: right.replace('+ 1', '+ 2') });
+        await s.analyze();
+        const dep = path.join(p, 'dep.ab');
+        fs.writeFileSync(dep, 'fun answer: string = "changed"\n');
+        const afterDiskEdit = await s.analyze();
+        assert.ok(doc(afterDiskEdit, path.join(p, 'main.ab')).diagnostics.some(d => d.code === 'E_SEMANTIC'));
+        assert.ok(codes(afterDiskEdit).includes('E_SEMANTIC'));
+        fs.writeFileSync(dep, 'fun answer: int = 42\n');
+
         await s.rpc('document/close', { uri: other });
         const d = await s.analyze();
         assert.equal(d.deferred, undefined);
