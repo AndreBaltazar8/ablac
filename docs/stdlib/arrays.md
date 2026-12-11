@@ -264,3 +264,39 @@ fun main {
 // sent urgent
 // remaining 1
 ```
+
+## Hash sets
+
+Import `abla/collections` for `Set<K>`. `set<K>()` creates an empty set and
+`setOf(values)` keeps the first occurrence of each array element in order.
+Keys are `int` or `string`, with the same integer and byte equality as `Map`.
+
+- `add(key)` returns `true` for a new key. A duplicate keeps its position.
+- `has(key)` tests membership. `remove(key)` returns `true` for a key it removes.
+  Removing and reinserting a key moves it to the end.
+- `size()` counts keys, `isEmpty()` checks for zero keys, and `clear()` removes every key.
+- `values()` returns an insertion-order array snapshot. Use `for (key in keys.values())`
+  to iterate. Later edits to either collection leave the other's membership intact.
+
+Import `abla/collections/render` for `asText()`. The adapter reads the set's
+current keys when it is rendered. Integers appear in decimal and strings in
+quotes. Quotes and backslashes are escaped, and other bytes outside printable
+ASCII appear as `\xHH`. Import `abla/text/render` to pass the adapter to `println`.
+
+```abla
+import "abla/collections"
+import "abla/collections/render"
+import "abla/io"
+import "abla/text/render"
+
+fun main {
+    val labels = setOf(["draft", "sent", "draft"])
+    println(labels.asText())
+    labels.remove("draft")
+    labels.add("draft")
+    println("${labels.asText()}")
+}
+// output:
+// set{"draft", "sent"}
+// set{"sent", "draft"}
+```
