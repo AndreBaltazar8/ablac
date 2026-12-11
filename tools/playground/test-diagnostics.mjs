@@ -4,7 +4,7 @@
 // place, a diagnostic with no place, and only plain data in the locations.
 //   node tools/playground/test-diagnostics.mjs
 import assert from "node:assert/strict";
-import { locateDiagnostics } from "./host.mjs";
+import { boundedCompiler, compileGuest, locateDiagnostics } from "./host.mjs";
 
 const main = 'import "abla/io"\n\nfun pick(values: array<int>, at: int): int = values[at]\n\nfun main {\n    println("é ☃ $x")\n}\n';
 const bytes = new TextEncoder().encode(main);
@@ -109,3 +109,27 @@ console.log("playground diagnostics: places, frames, the wrapper's lines, librar
     assert.equal(playgroundBounds("error[E_EVAL_STACK_DEPTH]: compile-time evaluation used up the compiler's stack", true).match(/E_EVAL_STACK_DEPTH/g).length, 1);
     console.log("playground diagnostics: the step and depth bounds in the playground's words");
 }
+
+// A compiler-shaped Wasm module whose main does exactly what the supplied instructions say.
+// This takes the actual host's instantiation and main-call paths without relying on an engine's
+// stack threshold for a particular Abla program.
+const compilerStub = (instructions) => boundedCompiler(Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 5, 1, 96, 0, 1, 127, // one function type: () -> i32
+    3, 2, 1, 0, // main uses type 0
+    5, 3, 1, 0, 1, // one page of memory, capped by boundedCompiler
+    7, 17, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0, 4, 109, 97, 105, 110, 0, 0, // memory and main exports
+    10, instructions.length + 4, 1, instructions.length + 2, 0, ...instructions, 11,
+), 4);
+const failedGuest = async (instructions, base, status, code, message) => {
+    const result = await compileGuest(await compilerStub(instructions), base, files);
+    assert.deepEqual({ ok: result.ok, status: result.status, wasm: result.wasm }, { ok: false, status, wasm: null });
+    assert.match(result.stderr, message);
+    assert.deepEqual(result.locations.map(location => [location.code, location.file]), [[code, null]]);
+};
+await failedGuest([16, 0], new Map(), 1, "E_PLAYGROUND_COMPILER_STACK", /compiler ran out of stack/); // call main recursively
+await failedGuest([65, 7], new Map(), 7, "E_PLAYGROUND_COMPILER_EXIT", /exited with status 7/);
+await failedGuest([65, 0], new Map(), 1, "E_PLAYGROUND_WASM_MISSING", /reported success.*WebAssembly module/);
+await failedGuest([65, 0], new Map([["/.abla-browser-guest.wasm", new Uint8Array(0)]]), 1,
+    "E_PLAYGROUND_WASM_MISSING", /wrote an empty WebAssembly module/);
+console.log("playground compiler diagnostics: stack exhaustion, a silent exit, and missing or empty Wasm");

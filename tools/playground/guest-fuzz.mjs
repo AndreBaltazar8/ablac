@@ -170,7 +170,12 @@ for (let index = 0; index < count; index++) {
     } else {
         refused++;
         if (compiled.wasm !== null) fail(name, "bytes with a failed compile", program.text);
-        if (insideSubset) { fail(name, `a program inside the subset was refused: ${compiled.stderr.trim().split("\n")[0]}`, program.text); continue; }
+        if (insideSubset) {
+            const lines = compiled.stderr.trim().split("\n");
+            const reason = lines.find(line => line.startsWith("error[")) ?? lines[0];
+            fail(name, `a program inside the subset was refused (status ${compiled.status}): ${reason}`, program.text);
+            continue;
+        }
         if (!/E_PLAYGROUND_WASM_UNSUPPORTED|error\[/.test(compiled.stderr)) fail(name, `refused without a diagnostic: ${compiled.stderr.slice(0, 100)}`, program.text);
     }
     if (insideSubset && guest) {

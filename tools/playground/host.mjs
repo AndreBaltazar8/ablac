@@ -287,17 +287,26 @@ export async function compileGuest(module, base, files) {
     project.set("abla.toml", 'compileCapabilities = ["clock", "random", "process.io"]\n');
     const result = await compile(module, base, project, { entry: "main.ab", emitGuest: true });
     const bytes = result.vfs.read("/.abla-browser-guest.wasm");
-    const ok = result.status === 0 && !result.outputTruncated && bytes instanceof Uint8Array;
-    const located = locateDiagnostics(result.stderr.split("\n").filter(line => !/^errors=/.test(line)).join("\n"), project, base);
-    let stderr = located.text;
-    if (result.memoryLimit) stderr += "\nThe compiler reached its linear memory limit.";
-    if (result.outputTruncated) stderr += "\nThe compiler reached its output limit.";
-    if (!ok && !stderr.trim()) stderr = "No playground Wasm module was produced.";
+    const hasModule = bytes instanceof Uint8Array && bytes.byteLength > 0;
+    const ok = result.status === 0 && !result.outputTruncated && hasModule;
+    const diagnostics = result.stderr.split("\n").filter(line => !/^errors=/.test(line)).join("\n");
+    let reason = "";
+    if (result.stackOverflow) reason = "error[E_PLAYGROUND_COMPILER_STACK]: The browser compiler ran out of stack before it could finish compiling.";
+    else if (result.memoryLimit) reason = "The compiler reached its linear memory limit.";
+    else if (result.outputTruncated) reason = "The compiler reached its output limit.";
+    else if (result.status === 0 && !hasModule) {
+        reason = bytes instanceof Uint8Array
+            ? "error[E_PLAYGROUND_WASM_MISSING]: The browser compiler wrote an empty WebAssembly module file."
+            : "error[E_PLAYGROUND_WASM_MISSING]: The browser compiler reported success but did not write a WebAssembly module.";
+    } else if (result.status !== 0 && !/^error\[/m.test(diagnostics)) {
+        reason = `error[E_PLAYGROUND_COMPILER_EXIT]: The browser compiler exited with status ${result.status} without reporting a compiler error.`;
+    }
+    const located = locateDiagnostics([diagnostics, reason].filter(Boolean).join("\n"), project, base);
     return {
         ok,
         status: ok ? 0 : result.status || 1,
         stdout: result.stdout,
-        stderr,
+        stderr: located.text,
         locations: located.locations,
         stdoutBudget: outputLimitBytes - result.stdoutBytes,
         wasm: ok ? bytes.slice().buffer : null,
