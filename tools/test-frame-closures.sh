@@ -29,13 +29,20 @@ run() { # program [environment...]
 
 trace=$(ABLA_CLOSURE_TRACE=1 "$compiler" build "$cases/main.ab" \
     -o "$output_directory/closures" --no-cache 2>&1 | grep -E '^(closures|cells):' || true)
-[[ $trace == $'closures: 6 of 12 with captures keep them in the frame\ncells: 5 of 14 in the frame' ]] ||
+[[ $trace == $'closures: 6 of 12 with captures keep them in the frame\ncells: 6 of 14 in the frame' ]] ||
     { echo "frame closures: the analysis kept the wrong closures: $trace" >&2; exit 1; }
 for stress in 0 1; do
     output=$(run "$output_directory/closures" ABLA_GC_STRESS=$stress)
     [[ $output == $'frame closures: 0 failed\nstatus 42' ]] ||
         { echo "frame closures (ABLA_GC_STRESS=$stress): $output" >&2; exit 1; }
 done
+
+trace=$(ABLA_CLOSURE_TRACE=1 "$compiler" build "$project_root/tests/cases/modules/loop-frame-cells.ab" \
+    -o "$output_directory/loop-frame-cells" --no-cache 2>&1 | grep -E '^(closures|cells):' || true)
+[[ $trace == $'closures: 1 of 2 with captures keep them in the frame\ncells: 1 of 2 in the frame' ]] ||
+    { echo "loop frame cells: the analysis kept the wrong cells: $trace" >&2; exit 1; }
+output=$(run "$output_directory/loop-frame-cells" ABLA_GC_STRESS=1)
+[[ $output == 'status 0' ]] || { echo "loop frame cells: $output" >&2; exit 1; }
 
 if command -v node >/dev/null 2>&1; then wasm_runner=node; else wasm_runner=bun; fi
 (cd "$project_root" && "$compiler" build tests/cases/frame-closures/build.ab \
@@ -60,7 +67,7 @@ incremental() { # expected trace, expected output
     [[ $output == "$2"$'\nstatus 0' ]] ||
         { echo "frame closures, incremental: $output" >&2; exit 1; }
 }
-incremental $'closures: 1 of 1 with captures keep them in the frame\ncells: 1 of 2 in the frame' \
+incremental $'closures: 1 of 1 with captures keep them in the frame\ncells: 2 of 2 in the frame' \
     'total 21790 later 0'
 cp "$cases/incremental/callee-keeps.ab" "$work/callee.ab"
 incremental $'closures: 0 of 1 with captures keep them in the frame\ncells: 0 of 2 in the frame' \

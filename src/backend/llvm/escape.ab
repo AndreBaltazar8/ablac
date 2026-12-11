@@ -1,4 +1,6 @@
+import "abla/array"
 import "analysis.ab"
+import "core.ab"
 import "../../ir.ab"
 import "../../sema.ab"
 
@@ -35,9 +37,9 @@ import "../../sema.ab"
 // Loop rules. A closure's block belongs to its instruction and is reused on each
 // execution, so its value may reach a local only through a store right after it,
 // into a local nothing else stores; then whatever reads the closure pairs with the
-// latest execution's captures, and any other copy escapes. A cell must be made in
-// no loop at all (a closure from an earlier iteration could see its slot reused);
-// its variable's local may hold the variable's value before it.
+// latest execution's captures, and any other copy escapes. A loop cell needs a
+// stronger check: its only capture must be invoked synchronously in the same
+// block, and accesses through its local must stay in that block as well.
 //
 // Unwinding (an abandoned transaction, a panic a checked export contains) leaves
 // these frames with their root frames; no runtime structure holds a frame closure
@@ -196,6 +198,77 @@ fun bootstrapLlvmEscapeUseStays(
     false
 }
 
+// A loop can reuse the cell slot only after its closure is dead. Follow the cell's
+// single capture and the closure's single call in one basic block. The ordinary
+// escape check still verifies the resolved callee and every other use of the cell.
+@noinline
+fun bootstrapLlvmLoopCellConsumed(
+    function: BootstrapIrFunction, create: int, frame: array<bool>
+): bool {
+    val instructions = function.instructions
+    val cell = instructions[create]
+    var local = ""
+    var aliasStore = -1
+    if (create >= 2 && create + 1 < instructions.size) {
+        val store = instructions[create + 1]
+        val load = instructions[create - 1]
+        val declaration = instructions[create - 2]
+        // A captured loop local must be reinitialized before the cell is made.
+        if (store.opcode == "local.assign" && store.left == cell.result &&
+            load.opcode == "local.load" && load.result == cell.left &&
+            declaration.opcode == "local.declare" &&
+            declaration.text == store.text && load.text == store.text) {
+            local = store.text
+            aliasStore = create + 1
+        }
+    }
+    var blockEnd = create + 1
+    while (blockEnd < instructions.size) {
+        val opcode = instructions[blockEnd].opcode
+        if (opcode == "label" || opcode == "jump" || opcode == "branch" ||
+            opcode == "return" || opcode == "unreachable") break
+        blockEnd += 1
+    }
+    var captureLoads: array<int> = []
+    if (aliasStore >= 0) {
+        for (at in 0 until instructions.size) {
+            val instruction = instructions[at]
+            if (instruction.text != local || at == create - 2 || at == create - 1 ||
+                at == aliasStore) continue
+            if (at <= create || at >= blockEnd || instruction.opcode != "local.load") return false
+            captureLoads.append(instruction.result)
+        }
+    }
+    var closure = -1
+    var invoked = false
+    for (at in create + 1 until instructions.size) {
+        val instruction = instructions[at]
+        val opcode = instruction.opcode
+        if (at == aliasStore) continue
+        val count = if (instruction.operands.size > 0) instruction.operands.size else 2
+        for (position in 0 until count) {
+            val input = if (instruction.operands.size > 0) instruction.operands[position]
+                else if (position == 0) instruction.left else instruction.right
+            if (input < 0) continue
+            if (input == cell.result || captureLoads.contains(input)) {
+                if (position == 0 && (opcode == "cell.get" || opcode == "cell.set") &&
+                    at < blockEnd) continue
+                if (closure >= 0 || !frame[at] || opcode != "closure.create" ||
+                    instruction.result < 0 || at >= blockEnd) return false
+                closure = instruction.result
+            } else if (input == closure) {
+                if (invoked || at >= blockEnd ||
+                    (opcode != "call" &&
+                        !((opcode == "call.indirect" || opcode == "call.indirect.once") &&
+                          position == 0)) ||
+                    bootstrapLlvmEscapeInvokesOnly(instruction.text, position)) return false
+                invoked = true
+            }
+        }
+    }
+    invoked
+}
+
 // For each function, the closure.create instructions whose captures can live in its
 // frame (those with captures that do not escape).
 fun bootstrapLlvmStackClosureSites(
@@ -250,16 +323,15 @@ fun bootstrapLlvmStackClosureSites(
             }
             stack.append(onStack)
         }
-        // Cells (a captured variable's, or a Cell): made once in the frame (in no
-        // loop: a closure from an earlier iteration could see the slot reused), and
-        // reaching only frame closures that keep them, reads and writes through
-        // them, and locals.
+        // A cell may reach only frame closures that keep it, reads and writes
+        // through it, and locals. In a loop, also prove the slot can be reused.
         if (index < emitted.size && emitted[index]) {
             val inLoop = bootstrapLlvmEscapeInLoop(function)
             for (at in 0 until function.instructions.size) {
                 val instruction = function.instructions[at]
                 if (instruction.opcode == "cell.create" && instruction.result >= 0 &&
-                    !inLoop[at]) {
+                    (!inLoop[at] || (!bootstrapLlvmLiveRun &&
+                        bootstrapLlvmLoopCellConsumed(function, at, stack)))) {
                     var tracked = bootstrapLlvmEscapeValues(function)
                     tracked[instruction.result] = true
                     var locals: array<string> = []
