@@ -1,6 +1,10 @@
 import "analysis_service.ab"
 import "frontend_diagnostics.ab"
 import "parser.ab"
+import "lexer.ab"
+import "module.ab"
+import "named_arguments.ab"
+import "abla/integer"
 import "sema.ab"
 import "abla/text"
 
@@ -261,9 +265,9 @@ private fun checkedIdiomDefault(source: string, path: string, owner: BootstrapDe
     }
 }
 
-private fun checkedIdiomHasLastOverride(declarations: array<BootstrapDeclaration>): bool {
+private fun checkedIdiomHasUserExtension(declarations: array<BootstrapDeclaration>, name: string): bool {
     for (declaration in declarations) {
-        if (declaration.extensionOwner != "" && bootstrapCanonicalDeclarationHasSourceName(declaration.name, "last") &&
+        if (declaration.extensionOwner != "" && bootstrapCanonicalDeclarationHasSourceName(declaration.name, name) &&
             !bootstrapStandardLibraryModuleSource(declaration.sourceIdentity)) return true
     }
     false
@@ -273,7 +277,7 @@ private fun checkedIdiomHasLastOverride(declarations: array<BootstrapDeclaration
 fun bootstrapAnalysisCheckedIdioms(source: string, path: string, parsed: BootstrapParseResult,
     occurrences: BootstrapAnalysisOccurrenceSet, declarations: array<BootstrapDeclaration>, locals: Map<string, bool>,
     var diagnostics: array<BootstrapFrontendDiagnostic>): void {
-    val tail = source.contains("if") && source.contains(".size") && source.contains("[") && !checkedIdiomHasLastOverride(declarations)
+    val tail = source.contains("if") && source.contains(".size") && source.contains("[") && !checkedIdiomHasUserExtension(declarations, "last")
     val entries = source.contains(".keys(") && source.contains(".get(")
     val overrides = source.contains("interface ")
     if (!tail && !entries && !overrides) return
@@ -291,6 +295,293 @@ fun bootstrapAnalysisCheckedIdioms(source: string, path: string, parsed: Bootstr
             if (owner.kind != "class" || owner.sourceIdentity != path || owner.begin != declaration.begin ||
                 owner.typeParameters.isNotEmpty()) continue
             for (method in declaration.methods) checkedIdiomDefault(source, path, owner, method, declarations, diagnostics)
+        }
+    }
+}
+
+private fun checkedCollectionHelper(declarations: array<BootstrapDeclaration>, name: string, modulePath: string): bool {
+    var found = modulePath == ""
+    for (declaration in declarations) {
+        if (!bootstrapCanonicalDeclarationHasSourceName(declaration.name, name)) continue
+        if (modulePath == "" || !bootstrapStandardLibraryModuleSource(declaration.sourceIdentity) ||
+            !declaration.sourceIdentity.endsWith("/abla/$modulePath/entry.ab")) return false
+        found = true
+    }
+    found
+}
+
+private fun checkedCollectionImport(imports: BootstrapImportScan, name: string): bool {
+    for (edge in imports.edges) {
+        if (edge.source == "abla/$name" && edge.alias == "" && !edge.provider && !edge.contractOnly) return true
+    }
+    false
+}
+
+private fun checkedCollectionBinds(expression: BootstrapExpression, name: string): bool {
+    if ((expression.kind == "local.val" || expression.kind == "local.var" || expression.kind == "lambda.parameter" ||
+        expression.kind == "for") && bootstrapForName(expression) == name) return true
+    for (child in expression.children) if (checkedCollectionBinds(child, name)) return true
+    false
+}
+
+private fun checkedCollectionBound(declaration: BootstrapDeclaration, name: string): bool {
+    for (parameter in declaration.parameters) if (parameter == name) return true
+    checkedCollectionBinds(declaration.expression, name)
+}
+
+private fun checkedCollectionLiteral(expression: BootstrapExpression): BootstrapExpression =
+    if (expression.kind == "unary-" && expression.children.size == 1) expression.children[0] else expression
+
+private fun checkedCollectionLiteralType(expression: BootstrapExpression): string {
+    val literal = checkedCollectionLiteral(expression)
+    if (literal.children.isNotEmpty()) return ""
+    if (literal.kind == "integer") return "i64"
+    if (literal.kind == "float") return "f64"
+    if (literal.kind == "true" || literal.kind == "false") return "bool"
+    if (literal.kind == "string") return "string"
+    ""
+}
+
+private fun checkedCollectionAdd(source: string, path: string, code: string, title: string,
+    begin: int, end: int, replacement: string, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (begin < 0 || begin >= end || end > source.size) return
+    val written = source.slice(begin, end)
+    if (written.contains("//") || written.contains("/*")) return
+    diagnostics.append(BootstrapFrontendDiagnostic(code, title, path, begin, end,
+        fixes = [BootstrapFrontendFix(title, "rewrite", begin, end, replacement)], severity = "warning"))
+}
+
+private fun checkedCollectionFill(source: string, path: string, array: BootstrapExpression,
+    writtenType: string, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (array.kind != "array" || array.children.size < 4) return
+    val arrayType = bootstrapNormalizeType(writtenType)
+    if (!bootstrapIsArrayType(arrayType)) return
+    val first = array.children[0]
+    val type = checkedCollectionLiteralType(first)
+    // An annotated fixed-width array can give its literals a narrower type
+    // than filledArray would infer for the same spelling.
+    if (type == "" || bootstrapNormalizeType(bootstrapArrayElementType(arrayType)) != type) return
+    for (value in array.children) if (!bootstrapSameExpression(first, value)) return
+    val value = source.slice(first.begin, first.end)
+    checkedCollectionAdd(source, path, "W_FILLED_ARRAY", "Use filledArray for the repeated scalar literal",
+        array.begin, array.end, "filledArray(${array.children.size}, $value)", diagnostics)
+}
+
+private fun checkedCollectionLocalFill(source: string, path: string, binding: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if ((binding.kind != "local.val" && binding.kind != "local.var") || binding.children.size != 2 ||
+        binding.children[0].kind != "array" || binding.children[0].children.size < 4) return
+    val at = binding.children[1].begin
+    val name = BootstrapExpression("identifier", binding.text, at, at + binding.text.size, [])
+    val site = checkedIdiomSite(occurrences, name)
+    if (site >= 0) checkedCollectionFill(source, path, binding.children[0], occurrences.types[site], diagnostics)
+}
+
+private fun checkedCollectionSignedInt(source: string, expression: BootstrapExpression): int? {
+    val literal = checkedCollectionLiteral(expression)
+    if (literal.kind != "integer") return null
+    // At the signed minimum the unsigned magnitude in the AST has wrapped.
+    // Parse the written signed decimal, keeping nondecimal or out-of-range
+    // spellings outside this rule.
+    source.slice(expression.begin, expression.end).parseInt()
+}
+
+private fun checkedCollectionValAt(expression: BootstrapExpression, name: string): int {
+    if (expression.kind == "local.val" && expression.text == name &&
+        expression.children[0].kind != "delegate.initializer") return expression.children[1].begin
+    for (child in expression.children) {
+        val at = checkedCollectionValAt(child, name)
+        if (at >= 0) return at
+    }
+    -1
+}
+
+private fun checkedCollectionImmutable(source: string, declaration: BootstrapDeclaration, expression: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet): bool {
+    if (expression.kind != "identifier") return false
+    val name = expression.text
+    for (index in 0 until declaration.parameters.size) {
+        if (declaration.parameters[index] != name || declaration.parameterKinds[index] != "parameter") continue
+        val range = bootstrapAnalysisParameterRange(bootstrapLexShared(source), source, declaration, index)
+        val parameter = BootstrapExpression("identifier", name, range[0], range[1], [])
+        if (checkedIdiomSameName(occurrences, parameter, expression)) return true
+    }
+    val start = checkedCollectionValAt(declaration.expression, name)
+    if (start < 0) return false
+    val binding = BootstrapExpression("identifier", name, start, start + name.size, [])
+    checkedIdiomSameName(occurrences, binding, expression)
+}
+
+private fun checkedCollectionClamp(source: string, path: string, declaration: BootstrapDeclaration, expression: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (expression.kind != "if" || expression.text != "" || expression.children.size != 3) return
+    val lower = expression.children[0]
+    val higher = expression.children[2]
+    if (lower.kind != "<" || lower.children.size != 2 || higher.kind != "if" ||
+        higher.text != "" || higher.children.size != 3) return
+    val upper = higher.children[0]
+    val value = lower.children[0]
+    if (upper.kind != ">" || upper.children.size != 2 ||
+        !checkedIdiomSameName(occurrences, value, upper.children[0]) ||
+        !checkedIdiomSameName(occurrences, value, higher.children[2])) return
+    val site = checkedIdiomSite(occurrences, value)
+    if (site < 0 || bootstrapNormalizeType(occurrences.types[site]) != "i64" ||
+        !checkedCollectionImmutable(source, declaration, value, occurrences)) return
+    val low = lower.children[1]
+    val high = upper.children[1]
+    if (!bootstrapSameExpression(low, expression.children[1]) || !bootstrapSameExpression(high, higher.children[1])) return
+    val minimum = checkedCollectionSignedInt(source, low) ?? return
+    val maximum = checkedCollectionSignedInt(source, high) ?? return
+    if (minimum > maximum) return
+    val minimumText = source.slice(low.begin, low.end)
+    val maximumText = source.slice(high.begin, high.end)
+    checkedCollectionAdd(source, path, "W_INTEGER_CLAMP", "Use clamp for the ordered integer bounds",
+        expression.begin, expression.end, "clamp(${value.text}, $minimumText, $maximumText)", diagnostics)
+}
+
+private fun checkedCollectionPop(source: string, path: string, expression: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, locals: Map<string, bool>, delegated: Map<string, bool>,
+    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (expression.kind != "if" || expression.text != "" || expression.children.size != 3) return
+    val body = expression.children[1]
+    if (body.kind != "block" || body.children.size < 2) return
+    val binding = body.children[0]
+    val truncate = body.children[1]
+    if ((binding.kind != "local.val" && binding.kind != "assign") || binding.children.isEmpty() ||
+        truncate.kind != "member.call" || truncate.text != "truncate" || truncate.children.size != 2) return
+    if (binding.kind == "assign") {
+        val target = BootstrapExpression("identifier", binding.text, binding.begin, binding.begin + binding.text.size, [])
+        val site = checkedIdiomSite(occurrences, target)
+        if (site < 0 || locals.get(occurrences.ids[site]) != true) return
+    }
+    val read = binding.children[0]
+    val items = checkedIdiomGuardedReceiver(occurrences, expression.children[0], read) ?? return
+    if (!checkedIdiomSameReceiver(occurrences, items, truncate.children[0]) ||
+        !bootstrapSameExpression(read.children[1], truncate.children[1]) ||
+        checkedIdiomHasDelegatedRead(items, delegated)) return
+    val element = bootstrapNormalizeType(bootstrapArrayElementType(occurrences.types[checkedIdiomReceiverSite(occurrences, items)]))
+    if (element != "i64" && element != "int" && element != "i32" && element != "u32" &&
+        element != "i16" && element != "u16" && element != "i8" && element != "u8" &&
+        element != "u64" && element != "f32" && element != "f64" && element != "bool" && element != "string") return
+    // The entire gap consists of statement separators. This also excludes
+    // parentheses the initializer's AST leaves out and comments on the read.
+    val gap = source.slice(read.end, truncate.begin).trim()
+    if (gap != "" && gap != ";") return
+    val head = source.slice(binding.begin, read.begin)
+    val receiver = source.slice(items.begin, items.end)
+    checkedCollectionAdd(source, path, "W_ARRAY_REMOVE_LAST", "Read and remove the guarded tail with removeLast",
+        binding.begin, truncate.end, "${head}${receiver}.removeLast()", diagnostics)
+}
+
+private fun checkedCollectionHex(source: string, path: string, declaration: BootstrapDeclaration,
+    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    val block = declaration.expression
+    if (declaration.parameters.size != 1 || declaration.parameterKinds[0] != "parameter" ||
+        declaration.parameterTypes[0] != "string" ||
+        (declaration.resultType != "string" && declaration.resultType != "inferred") ||
+        block.kind != "block" || block.children.size != 4) return
+    val digits = block.children[0]
+    val accumulator = block.children[1]
+    val loop = block.children[2]
+    if (digits.kind != "local.val" || digits.children[0].kind != "string" ||
+        digits.children[0].text != "0123456789abcdef" || accumulator.kind != "local.var" ||
+        loop.kind != "for" || loop.children.size != 2) return
+    val body = loop.children[1]
+    if (body.kind != "block" || body.children.size != 2 || body.children[0].kind != "local.val") return
+    val input = declaration.parameters[0]
+    val table = digits.text
+    val out = accumulator.text
+    val index = bootstrapForName(loop)
+    val byte = body.children[0].text
+    // Compare the entire body, excluding only source positions. This holds
+    // the byte order, both slices, accumulator uses and absence of effects
+    // to the same shape as the lowercase byte encoder in the survey.
+    val quote = "\""
+    val dollar = "$"
+    val template = bootstrapParse("fun sample($input: string): string {\n" +
+        "    val $table = ${quote}0123456789abcdef$quote\n" +
+        "    var $out = $quote$quote\n" +
+        "    for ($index in 0 until $input.size) {\n" +
+        "        val $byte = $input[$index] & 255\n" +
+        "        $out = $quote$dollar$out${dollar}{${table}.slice($byte >> 4, ($byte >> 4) + 1)}" +
+        "${dollar}{${table}.slice($byte & 15, ($byte & 15) + 1)}$quote\n" +
+        "    }\n    $out\n}\n")
+    if (template.errors != 0 || template.declarations.size != 1 ||
+        !bootstrapSameExpression(block, template.declarations[0].expression)) return
+    checkedCollectionAdd(source, path, "W_HEX_ENCODE", "Encode the complete byte string with hexEncode",
+        block.begin, block.end, "{ hexEncode($input) }", diagnostics)
+}
+
+private class CheckedCollectionRules(val fill: bool, val clamp: bool, val pop: bool, val hex: bool)
+
+private fun checkedCollectionWalk(source: string, path: string, declaration: BootstrapDeclaration,
+    expression: BootstrapExpression, occurrences: BootstrapAnalysisOccurrenceSet, locals: Map<string, bool>,
+    delegated: Map<string, bool>, rules: CheckedCollectionRules, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (rules.fill) checkedCollectionLocalFill(source, path, expression, occurrences, diagnostics)
+    if (rules.pop) checkedCollectionPop(source, path, expression, occurrences, locals, delegated, diagnostics)
+    if (rules.clamp) checkedCollectionClamp(source, path, declaration, expression, occurrences, diagnostics)
+    for (child in expression.children) {
+        checkedCollectionWalk(source, path, declaration, child, occurrences, locals, delegated, rules, diagnostics)
+    }
+}
+
+private fun checkedCollectionDeclaration(source: string, path: string, declaration: BootstrapDeclaration,
+    occurrences: BootstrapAnalysisOccurrenceSet, locals: Map<string, bool>, delegated: Map<string, bool>,
+    available: CheckedCollectionRules, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (declaration.kind != "fun" || declaration.typeParameters.isNotEmpty() || declaration.isTrusted ||
+        declaration.annotations.isNotEmpty() || declaration.sourceIdentity != path) return
+    val rules = CheckedCollectionRules(available.fill && !checkedCollectionBound(declaration, "filledArray"),
+        available.clamp && !checkedCollectionBound(declaration, "clamp"),
+        available.pop, available.hex && !checkedCollectionBound(declaration, "hexEncode"))
+    if (rules.fill || rules.clamp || rules.pop) {
+        checkedCollectionWalk(source, path, declaration, declaration.expression, occurrences, locals, delegated, rules, diagnostics)
+    }
+    if (rules.hex) checkedCollectionHex(source, path, declaration, diagnostics)
+}
+
+private fun checkedCollectionHasKernel(declarations: array<BootstrapDeclaration>): bool {
+    for (declaration in declarations) {
+        for (annotation in declaration.annotations) if (annotation == "kernel") return true
+    }
+    false
+}
+
+/** Offer collection rewrites only in checked host code with the standard helpers in scope. */
+fun bootstrapAnalysisCollectionFixes(source: string, path: string, parsed: BootstrapParseResult,
+    occurrences: BootstrapAnalysisOccurrenceSet, declarations: array<BootstrapDeclaration>, locals: Map<string, bool>,
+    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    val fill = source.contains("[") && source.contains(",") &&
+        checkedCollectionHelper(declarations, "filledArray", "")
+    val pop = source.contains(".truncate") && source.contains("\"abla/array\"")
+    val clamp = source.contains("else if") && source.contains("\"abla/math\"") &&
+        !source.contains("@kernel")
+    val hex = source.contains("0123456789abcdef") && source.contains("\"abla/crypto\"")
+    if (!fill && !pop && !clamp && !hex) return
+    val imports = if (pop || clamp || hex) bootstrapScanImports(source) else BootstrapImportScan([], 0, "")
+    val rules = CheckedCollectionRules(fill,
+        clamp && !checkedCollectionHasKernel(declarations) && checkedCollectionImport(imports, "math") &&
+            checkedCollectionHelper(declarations, "clamp", "math"),
+        pop && checkedCollectionImport(imports, "array") && checkedCollectionHelper(declarations, "removeLast", "array") &&
+            !checkedIdiomHasUserExtension(declarations, "truncate"),
+        hex && checkedCollectionImport(imports, "crypto") && checkedCollectionHelper(declarations, "hexEncode", "crypto") &&
+            !checkedIdiomHasUserExtension(declarations, "slice"))
+    val delegated: Map<string, bool> = if (rules.pop) checkedIdiomDelegates(source, parsed, declarations) else Map<string, bool>()
+    for (declaration in parsed.declarations) {
+        if (declaration.typeParameters.isNotEmpty() || declaration.sourceIdentity != path) continue
+        if (rules.fill && !declaration.isTrusted && declaration.annotations.isEmpty()) {
+            if (declaration.kind == "val" || declaration.kind == "var") {
+                checkedCollectionFill(source, path, declaration.expression, declaration.resultType, diagnostics)
+            } else if (declaration.kind == "class" && !checkedCollectionBound(declaration, "filledArray")) {
+                for (index in 0 until declaration.parameterDefaults.size) {
+                    if (declaration.parameterKinds[index] == "val" || declaration.parameterKinds[index] == "var") {
+                        checkedCollectionFill(source, path, declaration.parameterDefaults[index], declaration.parameterTypes[index], diagnostics)
+                    }
+                }
+            }
+        }
+        checkedCollectionDeclaration(source, path, declaration, occurrences, locals, delegated, rules, diagnostics)
+        for (method in declaration.methods) {
+            checkedCollectionDeclaration(source, path, method, occurrences, locals, delegated, rules, diagnostics)
         }
     }
 }

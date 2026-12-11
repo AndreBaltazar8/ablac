@@ -225,4 +225,58 @@ for program in original-idioms checked-idioms; do
         fail "$program: runtime behavior differs" "$program.run.log"
 done
 
-echo "fix: usage with no path, a dry run's diff, --write, a second run with nothing to do, --check, --only, and both checks refuse a planted fix; the program is the same"
+# The new collection and numeric rewrites are available on an unfiltered
+# run, even if a rewrite is what makes a standard import used.
+mkdir collection
+cp "$cases/collection-rewrites.ab" collection/main.ab
+collection_codes=W_ARRAY_REMOVE_LAST,W_FILLED_ARRAY,W_INTEGER_CLAMP,W_HEX_ENCODE
+"$compiler" fix collection/main.ab --write > collection/default.log 2>&1 ||
+    fail "default collection fixes failed" collection/default.log
+for row in W_ARRAY_REMOVE_LAST:2 W_FILLED_ARRAY:7 W_INTEGER_CLAMP:4 W_HEX_ENCODE:1; do
+    code=${row%:*}
+    count=${row#*:}
+    grep -qF "$code $count" collection/default.log || fail "$code: wrong default fix count" collection/default.log
+    cp "$cases/collection-rewrites.ab" collection/main.ab
+    ABLA_FIX_CONTROL=parse "$compiler" fix collection/main.ab --only "$code" --write > "collection/$code.log" 2>&1 ||
+        fail "$code: parse control failed" "collection/$code.log"
+    grep -q "^skipped $code .*the edited text does not parse to the same program" "collection/$code.log" &&
+        cmp -s collection/main.ab "$cases/collection-rewrites.ab" ||
+        fail "$code: malformed edit accepted" "collection/$code.log"
+done
+cp "$cases/collection-rewrites.ab" collection/main.ab
+"$compiler" fix collection/main.ab --only "$collection_codes" --write > collection/selected.log 2>&1 ||
+    fail "selected collection fixes failed" collection/selected.log
+cmp -s collection/main.ab "$cases/collection-rewrites.expected.ab" ||
+    { diff -u "$cases/collection-rewrites.expected.ab" collection/main.ab || true; fail "wrong collection edits" collection/selected.log; }
+for program in "$cases/collection-rewrites.ab" collection/main.ab; do
+    "$compiler" run "$program" > collection/run.log 2>&1 || fail "$program: collection semantics differ" collection/run.log
+done
+
+# An alias is not permission to insert an unqualified call. The same
+# shape in a kernel must remain in the kernel's supported subset.
+cat > collection/unavailable.ab <<'PROGRAM'
+import "abla/math" as math
+fun main: int {
+    val v = math.min(42, 3)
+    if (v < 0) 0 else if (v > 10) 10 else v
+}
+PROGRAM
+cat > collection/kernel.ab <<'PROGRAM'
+import "abla/math"
+import "abla/kernel"
+
+@kernel
+fun clampLane(out: KernelU32Buffer, v: int) {
+    val bounded = if (v < 0) 0 else if (v > 10) 10 else v
+    out.store(0, bounded)
+}
+
+fun main {}
+PROGRAM
+for name in unavailable kernel; do
+    "$compiler" fix "collection/$name.ab" --only W_INTEGER_CLAMP > "collection/$name.log" 2>&1 &&
+        grep -qF 'would apply 0 fix(es)' "collection/$name.log" ||
+        fail "$name: offered a clamp rewrite or could not analyze" "collection/$name.log"
+done
+
+echo "fix: checked rewrites preserve the tested programs and reject planted invalid edits"
