@@ -85,7 +85,8 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/bits` | named functions for 64-bit bit operations |
 | `abla/bytes` | byte buffers, byte encoding, borrowed slices, stable hashing |
 | `abla/array` | `removeLast`, `removeLastOrNull`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays |
-| `abla/collections` | ring-buffer double-ended queues and insertion-ordered hash sets (`set<K>()`, `setOf(values)`) |
+| `abla/collections` | ring-buffer double-ended queues |
+| `abla/collections/set` | insertion-ordered hash sets (`set<K>()`, `setOf(values)`) |
 | `abla/collections/render` | `Set.asText()` for interpolation and printing |
 | `abla/map` | `getOrDefault` on maps (`isEmpty`, `size`, `get`, `set` and the rest are built in); `entries()`, the keys with their values as `array<MapEntry<K, V>>` (`key`, `value`) |
 | `abla/tuple` | `Pair<A, B>` (`first`, `second`) and `Triple<A, B, C>` (`first`, `second`, `third`): classes for two or three results, taken apart by `val (a, b) = pair` |

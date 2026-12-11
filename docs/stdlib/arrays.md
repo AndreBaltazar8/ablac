@@ -267,7 +267,7 @@ fun main {
 
 ## Hash sets
 
-Import `abla/collections` for `Set<K>`. `set<K>()` creates an empty set and
+Import `abla/collections/set` for `Set<K>`. `set<K>()` creates an empty set and
 `setOf(values)` keeps the first occurrence of each array element in order.
 Keys are `int` or `string`, with the same integer and byte equality as `Map`.
 
@@ -284,7 +284,7 @@ quotes. Quotes and backslashes are escaped, and other bytes outside printable
 ASCII appear as `\xHH`. Import `abla/text/render` to pass the adapter to `println`.
 
 ```abla
-import "abla/collections"
+import "abla/collections/set"
 import "abla/collections/render"
 import "abla/io"
 import "abla/text/render"
