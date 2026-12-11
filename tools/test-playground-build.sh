@@ -52,6 +52,8 @@ else
 fi
 mkdir -p "$out/unpacked"
 tar -xzf "$(cat "$out/one.path")" -C "$out/unpacked"
+node --liftoff-only --stack-size=492 "$root/tools/playground/frontend-check.mjs" --cold-hello \
+    "$out/one/stage/browser-compiler.wasm" "$root"
 node "$root/tools/playground/package-check.mjs" "$out/unpacked"/abla-playground-*
 if [[ -n $twice ]]; then
     echo "playground build: two builds gave the same archive, $(stat -c %s "$(cat "$out/one.path")") bytes"

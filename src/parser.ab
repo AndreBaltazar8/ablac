@@ -171,6 +171,32 @@ fun BootstrapParser.expectTypeClose(): void {
     this.expect(BOOTSTRAP_TOKEN_GREATER)
 }
 
+// The tighter an infix operator binds, the higher its precedence. Casts,
+// prefix operators and postfix chains are parsed before this table.
+val BOOTSTRAP_INFIX_COMPARISON = 7
+val BOOTSTRAP_INFIX_DEFAULT = 8
+val BOOTSTRAP_INFIX_RANGE = 9
+val BOOTSTRAP_INFIX_ADD = 11
+val BOOTSTRAP_INFIX_MAX = 12
+
+fun bootstrapInfixPrecedence(kind: int): int = when (kind) {
+    BOOTSTRAP_TOKEN_OR_OR -> 1
+    BOOTSTRAP_TOKEN_AND_AND -> 2
+    BOOTSTRAP_TOKEN_PIPE -> 3
+    BOOTSTRAP_TOKEN_XOR -> 4
+    BOOTSTRAP_TOKEN_AMP -> 5
+    BOOTSTRAP_TOKEN_EQUAL_EQUAL, BOOTSTRAP_TOKEN_NOT_EQUAL -> 6
+    BOOTSTRAP_TOKEN_LESS, BOOTSTRAP_TOKEN_LESS_EQUAL, BOOTSTRAP_TOKEN_GREATER,
+        BOOTSTRAP_TOKEN_GREATER_EQUAL -> BOOTSTRAP_INFIX_COMPARISON
+    BOOTSTRAP_TOKEN_RANGE, BOOTSTRAP_TOKEN_UNTIL -> BOOTSTRAP_INFIX_RANGE
+    BOOTSTRAP_TOKEN_SHIFT_LEFT, BOOTSTRAP_TOKEN_SHIFT_RIGHT, BOOTSTRAP_TOKEN_SHIFT_UNSIGNED -> 10
+    BOOTSTRAP_TOKEN_PLUS, BOOTSTRAP_TOKEN_MINUS -> BOOTSTRAP_INFIX_ADD
+    BOOTSTRAP_TOKEN_STAR, BOOTSTRAP_TOKEN_SLASH, BOOTSTRAP_TOKEN_PERCENT -> BOOTSTRAP_INFIX_MAX
+    else -> 0
+}
+
+class BootstrapIfLink(val begin: int, val condition: BootstrapExpression, val thenBranch: BootstrapExpression, val operators: int)
+
 class BootstrapExpression(
     val kind: string,
     val text: string,
@@ -2348,53 +2374,51 @@ class BootstrapParser(
     }
 
     fun parseIf(): BootstrapExpression {
-        val start = this.tokens[this.position]
-        this.expect(BOOTSTRAP_TOKEN_IF)
-        this.expect(BOOTSTRAP_TOKEN_LPAREN)
-        this.skipSeparators()
-        val condition = this.parseExpression()
-        this.skipSeparators()
-        this.expect(BOOTSTRAP_TOKEN_RPAREN)
-        this.skipSeparators()
-        val thenBranch = this.parseControlBody()
-        val beforeElseSeparators = this.position
-        this.skipSeparators()
-        var elseBranch = BootstrapExpression(
-            "missing",
-            "",
-            thenBranch.end,
-            thenBranch.end,
-            []
-        )
-        if (this.consume(BOOTSTRAP_TOKEN_ELSE)) {
+        val links: array<BootstrapIfLink> = []
+        while (true) {
+            val start = this.tokens[this.position]
+            this.expect(BOOTSTRAP_TOKEN_IF)
+            this.expect(BOOTSTRAP_TOKEN_LPAREN)
             this.skipSeparators()
-            // A chain of `else if` is a loop in the source and not nesting: its links do not count (generated code has thousands).
-            val chained = this.at(BOOTSTRAP_TOKEN_IF)
-            if (chained) {
-                bootstrapParserNesting = bootstrapParserNesting - 1
+            val condition = this.parseExpression()
+            this.skipSeparators()
+            this.expect(BOOTSTRAP_TOKEN_RPAREN)
+            this.skipSeparators()
+            val thenBranch = this.parseControlBody()
+            val beforeElseSeparators = this.position
+            this.skipSeparators()
+
+            val hasElse = this.consume(BOOTSTRAP_TOKEN_ELSE)
+            if (hasElse) this.skipSeparators()
+            else this.position = beforeElseSeparators
+            if (hasElse && this.at(BOOTSTRAP_TOKEN_IF) && bootstrapParserChain < BOOTSTRAP_PARSER_CHAIN_LIMIT) {
+                links.append(BootstrapIfLink(start.begin(), condition, thenBranch, bootstrapParserOperators))
                 bootstrapParserChain = bootstrapParserChain + 1
+                // Each else-if used to enter a new expression, without
+                // charging the nesting limit for the link itself.
+                bootstrapParserOperators = 0
+                continue
             }
-            if (bootstrapParserChain > BOOTSTRAP_PARSER_CHAIN_LIMIT) {
-                // The links recurse like nesting does, and a hostile chain of thousands overflowed the stack: it is refused where the depth is still safe.
-                // (`??` links count on the same counter: both lower as an `if` in the `else` of the one before, and together they add up.)
+
+            val elseBranch = if (hasElse && this.at(BOOTSTRAP_TOKEN_IF)) {
                 this.fail("NESTING", BOOTSTRAP_PARSER_CHAIN_MESSAGE, "use `when`")
                 this.position = this.tokens.size - 1
-            } else {
-                elseBranch = this.parseControlBody()
-            }
-            if (chained) {
-                bootstrapParserNesting = bootstrapParserNesting + 1
+                BootstrapExpression("missing", "", thenBranch.end, thenBranch.end, [])
+            } else if (hasElse) this.parseControlBody()
+            else BootstrapExpression("missing", "", thenBranch.end, thenBranch.end, [])
+            var expression = BootstrapExpression("if", "", start.begin(), elseBranch.end, [condition, thenBranch, elseBranch])
+            while (links.size > 0) {
+                // An else-if is an expression: a suffix after its last block
+                // still binds to that link, before it becomes the parent's else.
+                expression = this.parseAssignmentTail(this.parseInfix(1, this.parseCastOn(this.parsePostfixOn(expression))))
+                val link = links.takeAt(links.size - 1)
                 bootstrapParserChain = bootstrapParserChain - 1
+                bootstrapParserOperators = link.operators
+                expression = BootstrapExpression("if", "", link.begin, expression.end, [link.condition, link.thenBranch, expression])
             }
-            this.position = this.position
-        } else this.position = beforeElseSeparators
-        BootstrapExpression(
-            "if",
-            "",
-            start.begin(),
-            elseBranch.end,
-            [condition, thenBranch, elseBranch]
-        )
+            return expression
+        }
+        this.nestingTooDeep()
     }
 
     fun parseWhile(): BootstrapExpression {
@@ -3319,33 +3343,12 @@ class BootstrapParser(
         expression
     }
 
-    fun parseFactor(): BootstrapExpression {
-        var expression = this.parseCast()
-        var more = this.at(BOOTSTRAP_TOKEN_STAR) || this.at(BOOTSTRAP_TOKEN_SLASH) ||
-            this.at(BOOTSTRAP_TOKEN_PERCENT)
-        while (more) {
-            val operation = this.tokens[this.position]
-            this.position = this.position + 1
-            this.skipSeparators()
-            val right = this.parseCast()
-            expression = BootstrapExpression(
-                bootstrapTokenKindName(operation.kind()),
-                bootstrapTokenKindName(operation.kind()),
-                expression.begin,
-                right.end,
-                [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-            more = this.at(BOOTSTRAP_TOKEN_STAR) || this.at(BOOTSTRAP_TOKEN_SLASH) ||
-                this.at(BOOTSTRAP_TOKEN_PERCENT)
-        }
-        expression
-    }
-
     /** `shape as? Square`: the value as the class, or null when it is an
      *  instance of another (binds tighter than `*`, as in Kotlin). */
-    fun parseCast(): BootstrapExpression {
-        var expression = this.parseUnary()
+    fun parseCast(): BootstrapExpression = this.parseCastOn(this.parseUnary())
+
+    fun parseCastOn(operand: BootstrapExpression): BootstrapExpression {
+        var expression = operand
         while (this.atContextualKeyword("as", BOOTSTRAP_TOKEN_QUESTION)) {
             this.position = this.position + 2
             val type = this.parseCastType()
@@ -3397,7 +3400,7 @@ class BootstrapParser(
         val kind = this.tokens[this.position].kind()
         if (kind != BOOTSTRAP_TOKEN_MINUS && kind != BOOTSTRAP_TOKEN_PLUS && kind != BOOTSTRAP_TOKEN_BANG && kind != BOOTSTRAP_TOKEN_TILDE &&
             kind != BOOTSTRAP_TOKEN_AWAIT && kind != BOOTSTRAP_TOKEN_YIELD && kind != BOOTSTRAP_TOKEN_HASH && kind != BOOTSTRAP_TOKEN_XOR) {
-            return this.parseUnaryBody()
+            return this.parsePostfix()
         }
         if (bootstrapParserNesting >= bootstrapParserNestingLimit) return this.nestingTooDeep()
         bootstrapParserNesting = bootstrapParserNesting + 1
@@ -3473,77 +3476,10 @@ class BootstrapParser(
         } else this.parsePostfix()
     }
 
-    fun parseTerm(): BootstrapExpression {
-        var expression = this.parseFactor()
-        var more = this.continueAdditiveExpression()
-        while (more) {
-            val operation = this.tokens[this.position]
-            this.position = this.position + 1
-            this.skipSeparators()
-            val right = this.parseFactor()
-            expression = BootstrapExpression(
-                bootstrapTokenKindName(operation.kind()),
-                bootstrapTokenKindName(operation.kind()),
-                expression.begin,
-                right.end,
-                [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-            more = this.continueAdditiveExpression()
-        }
-        expression
-    }
-
-    fun parseShift(): BootstrapExpression {
-        var expression = this.parseTerm()
-        var more = this.at(BOOTSTRAP_TOKEN_SHIFT_LEFT) || this.at(BOOTSTRAP_TOKEN_SHIFT_RIGHT) ||
-            this.at(BOOTSTRAP_TOKEN_SHIFT_UNSIGNED)
-        while (more) {
-            val operation = this.tokens[this.position]
-            this.position = this.position + 1
-            this.skipSeparators()
-            val right = this.parseTerm()
-            expression = BootstrapExpression(
-                bootstrapTokenKindName(operation.kind()),
-                bootstrapTokenKindName(operation.kind()),
-                expression.begin,
-                right.end,
-                [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-            more = this.at(BOOTSTRAP_TOKEN_SHIFT_LEFT) || this.at(BOOTSTRAP_TOKEN_SHIFT_RIGHT) ||
-                this.at(BOOTSTRAP_TOKEN_SHIFT_UNSIGNED)
-        }
-        expression
-    }
-
-    fun parseRange(): BootstrapExpression {
-        var expression = this.parseShift()
-        if (this.at(BOOTSTRAP_TOKEN_RANGE) || this.at(BOOTSTRAP_TOKEN_UNTIL)) {
-            val operation = this.tokens[this.position]
-            this.position = this.position + 1
-            this.skipSeparators()
-            val right = this.parseShift()
-            val kind = if (operation.kind() == BOOTSTRAP_TOKEN_RANGE) {
-                "range.closed"
-            } else "range.until"
-            expression = BootstrapExpression(
-                kind,
-                bootstrapTokenKindName(operation.kind()),
-                expression.begin,
-                right.end,
-                [expression, right]
-            )
-        }
-        expression
-    }
-
     // `a ?? b` binds tighter than comparisons and looser than ranges, and
     // groups to the right: `a ?? b ?? c` is `a ?? (b ?? c)`. The right side
     // may also be `return`, `break` or `continue`, as an `if` branch may.
-    fun parseNullDefault(): BootstrapExpression {
-        val left = this.parseRange()
-        if (!this.continueNullDefault()) return left
+    fun parseNullDefault(left: BootstrapExpression): BootstrapExpression {
         val mark = this.tokens[this.position]
         val next = this.tokens[this.position + 1]
         if (next.kind() == BOOTSTRAP_TOKEN_COLON) this.failAt(
@@ -3571,7 +3507,7 @@ class BootstrapParser(
             if (this.at(BOOTSTRAP_TOKEN_RETURN)) this.parseReturn()
             else if (this.at(BOOTSTRAP_TOKEN_BREAK) ||
                 this.at(BOOTSTRAP_TOKEN_CONTINUE)) this.parseLoopControl()
-            else this.parseNullDefault()
+            else this.parseInfix(BOOTSTRAP_INFIX_DEFAULT)
         bootstrapParserChain = bootstrapParserChain - 1
         // Always through a local: `present` hands its value on (a resource
         // is moved out of it, ir.ab bootstrapIsNullDefaultResult).
@@ -3651,135 +3587,55 @@ class BootstrapParser(
         BootstrapExpression("block", operator, subject.begin, end, [local, choice])
     }
 
-    fun parseComparison(): BootstrapExpression {
-        var expression = this.parseNullDefault()
-        var more =
-            this.at(BOOTSTRAP_TOKEN_LESS) || this.at(BOOTSTRAP_TOKEN_LESS_EQUAL) ||
-            this.at(BOOTSTRAP_TOKEN_GREATER) || this.at(BOOTSTRAP_TOKEN_GREATER_EQUAL)
-        while (more) {
-            val operation = this.tokens[this.position]
-            this.position = this.position + 1
-            this.skipSeparators()
-            val right = this.parseNullDefault()
-            expression = BootstrapExpression(
-                bootstrapTokenKindName(operation.kind()),
-                bootstrapTokenKindName(operation.kind()),
-                expression.begin,
-                right.end,
-                [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-            more =
-                this.at(BOOTSTRAP_TOKEN_LESS) || this.at(BOOTSTRAP_TOKEN_LESS_EQUAL) ||
-                this.at(BOOTSTRAP_TOKEN_GREATER) || this.at(BOOTSTRAP_TOKEN_GREATER_EQUAL)
-        }
-        // `value is Type`: whether the value is an instance of the class (or of one conforming to the interface),
-        // written as `(value as? Type) != null`, which every tier already runs; the true branch of a test on it sees the type.
-        if (this.atContextualKeyword("is", BOOTSTRAP_TOKEN_IDENTIFIER)) {
-            this.position = this.position + 1
-            val type = this.parseCastType()
-            val end = this.tokens[this.position - 1].end()
-            val cast = BootstrapExpression("as?", type, expression.begin, end, [expression])
-            expression = BootstrapExpression("!=", "!=", expression.begin, end, [
-                cast,
-                BootstrapExpression("null", "", end, end, [])
-            ])
-        }
-        expression
-    }
-
-    fun parseEquality(): BootstrapExpression {
-        var expression = this.parseComparison()
-        var more = this.at(BOOTSTRAP_TOKEN_EQUAL_EQUAL) || this.at(BOOTSTRAP_TOKEN_NOT_EQUAL)
-        while (more) {
-            val operation = this.tokens[this.position]
-            this.position = this.position + 1
-            this.skipSeparators()
-            val right = this.parseComparison()
-            expression = BootstrapExpression(
-                bootstrapTokenKindName(operation.kind()),
-                bootstrapTokenKindName(operation.kind()),
-                expression.begin,
-                right.end,
-                [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-            more = this.at(BOOTSTRAP_TOKEN_EQUAL_EQUAL) || this.at(BOOTSTRAP_TOKEN_NOT_EQUAL)
+    // Descend only when there is a right operand, not once for every level of
+    // precedence. Flat left-associative chains stay in this loop.
+    fun parseInfix(minimum: int, operand: BootstrapExpression? = null): BootstrapExpression {
+        var expression = operand ?? this.parseCast()
+        var maximum = BOOTSTRAP_INFIX_MAX
+        while (true) {
+            var kind = this.tokens[this.position].kind()
+            var precedence = bootstrapInfixPrecedence(kind)
+            if (kind == BOOTSTRAP_TOKEN_NEWLINE && minimum <= BOOTSTRAP_INFIX_ADD &&
+                maximum >= BOOTSTRAP_INFIX_ADD && this.continueAdditiveExpression()) {
+                kind = this.tokens[this.position].kind()
+                precedence = BOOTSTRAP_INFIX_ADD
+            }
+            if ((kind == BOOTSTRAP_TOKEN_QUESTION || kind == BOOTSTRAP_TOKEN_NEWLINE) &&
+                minimum <= BOOTSTRAP_INFIX_DEFAULT && maximum >= BOOTSTRAP_INFIX_DEFAULT &&
+                this.continueNullDefault()) {
+                expression = this.parseNullDefault(expression)
+                maximum = BOOTSTRAP_INFIX_DEFAULT - 1
+            } else if (kind == BOOTSTRAP_TOKEN_IDENTIFIER && minimum <= BOOTSTRAP_INFIX_COMPARISON &&
+                maximum >= BOOTSTRAP_INFIX_COMPARISON && this.atContextualKeyword("is", BOOTSTRAP_TOKEN_IDENTIFIER)) {
+                expression = this.parseTypeTest(expression)
+                maximum = BOOTSTRAP_INFIX_COMPARISON - 1
+            } else {
+                if (precedence < minimum || precedence > maximum) return expression
+                this.position = this.position + 1
+                this.skipSeparators()
+                val right = this.parseInfix(precedence + 1)
+                val spelling = bootstrapTokenKindName(kind)
+                val range = precedence == BOOTSTRAP_INFIX_RANGE
+                val form = if (!range) spelling else if (kind == BOOTSTRAP_TOKEN_RANGE) "range.closed" else "range.until"
+                expression = BootstrapExpression(form, spelling, expression.begin, right.end, [expression, right])
+                if (!range && this.operatorChainTooLong()) return expression
+                // A higher-precedence token left by the RHS belongs to an
+                // invalid chain (for example a second range), not to this LHS.
+                maximum = if (range) precedence - 1 else precedence
+            }
         }
         expression
     }
 
-    fun parseLogicalAnd(): BootstrapExpression {
-        var expression = this.parseBitwiseOr()
-        while (this.consume(BOOTSTRAP_TOKEN_AND_AND)) {
-            this.skipSeparators()
-            val right = this.parseBitwiseOr()
-            expression = BootstrapExpression(
-                "&&",
-                "&&",
-                expression.begin,
-                right.end,
-                [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-        }
-        expression
-    }
-
-    fun parseBitwiseAnd(): BootstrapExpression {
-        var expression = this.parseEquality()
-        while (this.consume(BOOTSTRAP_TOKEN_AMP)) {
-            this.skipSeparators()
-            val right = this.parseEquality()
-            expression = BootstrapExpression(
-                "&", "&", expression.begin, right.end, [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-        }
-        expression
-    }
-
-    fun parseBitwiseXor(): BootstrapExpression {
-        var expression = this.parseBitwiseAnd()
-        while (this.consume(BOOTSTRAP_TOKEN_XOR)) {
-            this.skipSeparators()
-            val right = this.parseBitwiseAnd()
-            expression = BootstrapExpression(
-                "^", "^", expression.begin, right.end, [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-        }
-        expression
-    }
-
-    fun parseBitwiseOr(): BootstrapExpression {
-        var expression = this.parseBitwiseXor()
-        while (this.consume(BOOTSTRAP_TOKEN_PIPE)) {
-            this.skipSeparators()
-            val right = this.parseBitwiseXor()
-            expression = BootstrapExpression(
-                "|", "|", expression.begin, right.end, [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-        }
-        expression
-    }
-
-    fun parseLogicalOr(): BootstrapExpression {
-        var expression = this.parseLogicalAnd()
-        while (this.consume(BOOTSTRAP_TOKEN_OR_OR)) {
-            this.skipSeparators()
-            val right = this.parseLogicalAnd()
-            expression = BootstrapExpression(
-                "||",
-                "||",
-                expression.begin,
-                right.end,
-                [expression, right]
-            )
-            if (this.operatorChainTooLong()) return expression
-        }
-        expression
+    // A type test follows the comparison chain, and is itself a comparison.
+    fun parseTypeTest(expression: BootstrapExpression): BootstrapExpression {
+        this.position = this.position + 1
+        val type = this.parseCastType()
+        val end = this.tokens[this.position - 1].end()
+        val cast = BootstrapExpression("as?", type, expression.begin, end, [expression])
+        BootstrapExpression("!=", "!=", expression.begin, end, [
+            cast, BootstrapExpression("null", "", end, end, [])
+        ])
     }
 
     fun parseExpression(): BootstrapExpression {
@@ -3811,8 +3667,9 @@ class BootstrapParser(
         BootstrapExpression("invalid", "", token.begin(), token.end(), [])
     }
 
-    fun parseExpressionBody(): BootstrapExpression {
-        val expression = this.parseLogicalOr()
+    fun parseExpressionBody(): BootstrapExpression = this.parseAssignmentTail(this.parseInfix(1))
+
+    fun parseAssignmentTail(expression: BootstrapExpression): BootstrapExpression {
         if (this.consume(BOOTSTRAP_TOKEN_EQUAL)) {
             this.skipSeparators()
             return this.assignment(expression, this.parseExpression())

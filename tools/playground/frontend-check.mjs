@@ -10,7 +10,8 @@ import { runGuest } from "./guest.mjs";
 import { runGuestWithDeadline } from "./guest-host.mjs";
 import { nodeGuestWorker } from "./node-guest-worker.mjs";
 
-const [wasmPath, root, wasiDirectory] = process.argv.slice(2);
+const coldHello = process.argv[2] === "--cold-hello";
+const [wasmPath, root, wasiDirectory] = process.argv.slice(coldHello ? 3 : 2);
 const module = await WebAssembly.compile(readFileSync(wasmPath));
 const stdlib = new Map();
 const walk = (directory) => {
@@ -31,11 +32,13 @@ const check = (name, ok, detail = "") => {
 
 const hello = 'import "abla/io"\n\nfun main: int {\n    println("hello")\n    0\n}\n';
 const staged = 'import "abla/io"\n\nfun inc(n: int): int = n + 1\n\nval v = #inc(1)\n\nfun main: int {\n    println("$v")\n    0\n}\n';
-for (const [name, source] of [["hello", hello], ["compile-time site", staged]]) {
+for (const [name, source] of (coldHello ? [["hello", hello]] : [["hello", hello], ["compile-time site", staged]])) {
     const result = await compile(module, base, new Map([["main.ab", source]]));
     const lowered = /lowered: (\d+) functions/.exec(result.stderr);
-    check(`lower ${name}`, result.status === 0 && lowered !== null, lowered ? `${lowered[1]} functions` : result.stderr.slice(0, 200));
+    const ok = result.status === 0 && lowered !== null;
+    check(`lower ${name}`, ok, ok ? `${lowered[1]} functions` : result.stderr.slice(-400) || `compiler exit ${result.status} without a lowering report`);
 }
+if (coldHello) process.exit(failed ? 1 : 0);
 const wrong = await compile(module, base, new Map([["main.ab", 'fun main: int = "wrong"\n']]));
 check("a wrong return type is an error", wrong.status === 1 && /E_SEMANTIC|error\[/.test(wrong.stderr), wrong.stderr.split("\n").find((line) => line.startsWith("error")) ?? "");
 

@@ -26,18 +26,24 @@ mkdir -p "$output_directory"
         -o "$output_directory/program-reexec" --no-cache
 )
 "$output_directory/program-reexec" || [[ $? -eq 42 ]] || { echo "compiler stack: the re-executed build's program failed" >&2; exit 1; }
-# deep-nesting.ab's 300 levels now fit in 8 MB. A program 2000 levels deep does not: the front end overflows a stack
-# held to 8 MB (a hard limit it cannot raise), so building it from an 8 MB soft limit shows the raised limit is the
-# one the stack grows to, in place and after a re-exec. (Deeper, the parser's nesting limit comes first.)
-deep="$output_directory/deep-2000.ab"
-{ printf 'fun main: int {\n    val value = '; printf '(%.0s' $(seq 2000); printf '42'; printf ')%.0s' $(seq 2000); printf '\n    value\n}\n'; } > "$deep"
+# The 2200 nested call arguments fit under the 2400-level parser limit and overflow a hard 8 MiB stack in
+# type inference. Compiling the same program from an 8 MiB soft limit checks that both paths let the stack grow.
+depth=2200
+deep="$output_directory/deep-calls-$depth.ab"
+{
+    printf 'fun identity(value: int): int = value\nfun main: int = '
+    for ((level = 0; level < depth; level++)); do printf 'identity('; done
+    printf '42'
+    for ((level = 0; level < depth; level++)); do printf ')'; done
+    printf '\n'
+} > "$deep"
 if (ulimit -s 8192; "$payload" --emit-llvm "$deep" > /dev/null 2> "$output_directory/deep-held.err"); then
-    echo "compiler stack: 2000 levels compiled on a stack held to 8 MB: the case no longer needs the raised limit" >&2; exit 1
+    echo "compiler stack: $depth nested calls compiled on a stack held to 8 MiB: the case no longer needs the raised limit" >&2; exit 1
 fi
 for path in in-place reexec; do
     switch=(); [[ $path == reexec ]] && switch=(ABLA_COMPILER_STACK_REEXEC=1)
     (ulimit -S -s 8192; env ${switch[@]+"${switch[@]}"} "$payload" --emit-llvm "$deep" > /dev/null 2> "$output_directory/deep-$path.err") ||
-        { cat "$output_directory/deep-$path.err" >&2; echo "compiler stack: 2000 levels did not compile from an 8 MB soft limit ($path)" >&2; exit 1; }
+        { cat "$output_directory/deep-$path.err" >&2; echo "compiler stack: $depth nested calls did not compile from an 8 MiB soft limit ($path)" >&2; exit 1; }
 done
 # On Linux the limit is raised in place: the dynamic loader starts once (LD_DEBUG=statistics prints its startup time
 # once a start), against twice down the re-exec path. (A statically linked compiler has no loader to count. ldd
