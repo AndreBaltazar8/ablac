@@ -23,6 +23,8 @@ TXT
 diff "$work/expected.txt" "$work/warnings.txt" > "$work/warn.diff" || fail "the warnings differ" "$work/warn.diff"
 # Their places are the file's own offsets (the named arguments above them are rewritten before sema numbers the text).
 for name in dead stale; do
+    grep -qxF "help: remove the binding if its initializer is unnecessary. To keep evaluating it, rename \`$name\` to \`_$name\`" "$work/warn.log" ||
+        fail "missing initializer-preserving help for $name" "$work/warn.log"
     place=$(grep -A1 "\`$name\` is never used" "$work/warn.log" | sed -n "s/^source\[local\]:main.ab:\([0-9]*\):.*/\1/p")
     [[ $(tail -c +$((place + 1)) "$work/main.ab" | head -c 3) == va? ]] || fail "$name points at offset $place" "$work/main.ab"
 done

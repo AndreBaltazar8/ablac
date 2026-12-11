@@ -151,6 +151,8 @@ helps() { awk '/^error\[/ { name = $0; sub(/^error\[[A-Z_]+\]: native\.trust:/, 
         <(awk -F'\t' 'NR > 1 { print $3 "\t" $4 }' tools/descriptor-trusted-only.tsv | sort) | head -6)"
 grep -F '`TcpConnection`'"'"'s own functions change its fields' "$out/descriptor-forge.log" > /dev/null ||
     fail "descriptor-forge: no help for a field write"
+grep -qxF "help: \`TcpConnection\`'s own functions change its fields (they rely on them); write \`descriptor\` only in a trusted function or a small trusted block that preserves the type's invariants" \
+    "$out/descriptor-forge.log" || fail "descriptor-forge: no help for a bounded field write"
 # The same uses in trusted functions are accepted (descriptor-release, below: the opening functions, release() and a placeholder).
 # The case uses each of the listed ones, outside comments, and commenting out any one of them is caught.
 unused() { # <source>: the listed names it doesn't use, one per line. A method `Owner.name` is used as `owner.name(`, on a receiver named

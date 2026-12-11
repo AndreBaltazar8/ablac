@@ -43,7 +43,8 @@ rejected() { # $1 = source, $2 = extra build flag or "", then the texts its diag
 "$compiler" build "$cases/pkg/main.ab" -o "$output_directory/pkg"
 runs "$output_directory/pkg" "4 18 8 5"
 rejected "$cases/pkg/bad.ab" "" \
-    'error[E_NAME_NOT_IMPORTED]: `utilHelp` is declared in' 'help: add: import "./util.ab"'
+    'error[E_NAME_NOT_IMPORTED]: `utilHelp` is declared in' 'help: add: import "./util.ab"' \
+    'help: put this import in the file containing the highlighted use'
 
 # In a strict package, an extension call of a module it doesn't import is an error and a report line too, so the
 # fixer adds the import (abla-soap's string.trim needed abla/text, and the report didn't say).

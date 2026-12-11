@@ -37,6 +37,8 @@ warning[W_UNUSED_IMPORT]: main.ab: nothing `import "abla/json"` declares is used
 warning[W_UNUSED_IMPORT]: main.ab: nothing `import "./helper.ab"` declares is used here
 TXT
 diff "$work/expected.txt" "$work/warnings.txt" > "$work/warn.diff" || fail "main.ab's warnings differ" "$work/warn.diff"
+grep -qxF 'help: remove this import if no other entry point uses it' "$work/warn.log" ||
+    fail "missing removal help" "$work/warn.log"
 # On by default (decision #86); off with --no-warn-unused-imports or ABLA_WARN_UNUSED_IMPORTS=0.
 (cd "$work" && "$compiler" build main.ab -o program --fast --no-cache) > "$work/plain.log" 2>&1 ||
     fail "plain build failed" "$work/plain.log"
@@ -60,6 +62,8 @@ sleep 1
 [ "$(stat -c %Y "$marker")" = "$before" ] || fail "the second build was not a cache hit" "$work/warm.log"
 grep '^warning\[W_UNUSED_IMPORT\]' "$work/warm.log" > "$work/warm-warnings.txt" || true
 diff "$work/expected.txt" "$work/warm-warnings.txt" > "$work/warm.diff" || fail "a cache hit's warnings differ" "$work/warm.diff"
+grep -qxF 'help: remove this import if no other entry point uses it' "$work/warm.log" ||
+    fail "a cache hit lost import help" "$work/warm.log"
 (cd "$work" && ABLA_CACHE_DIR="$cache" "$compiler" build main.ab -o program --fast --no-warn-unused-imports) > "$work/warm-off.log" 2>&1 ||
     fail "warm build without warnings failed" "$work/warm-off.log"
 ! grep -q W_UNUSED_IMPORT "$work/warm-off.log" || fail "a cache hit warned with --no-warn-unused-imports" "$work/warm-off.log"

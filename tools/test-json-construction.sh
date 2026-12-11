@@ -15,6 +15,8 @@ cp "$work/program" "$work/baseline"
 (cd "$work" && "$compiler" build main.ab -o program --fast --warn-json-construction) > "$work/on.log" 2>&1 || fail 'opt-in did not build' "$work/on.log"
 grep -F 'consider jsonStringify($json {…})' "$work/on.log" >/dev/null || fail 'missing string construction guidance' "$work/on.log"
 grep -F 'consider $jsonw(buffer)' "$work/on.log" >/dev/null || fail 'missing buffer construction guidance' "$work/on.log"
+grep -qxF 'help: let the JSON literal escape strings and serialize values according to their types' "$work/on.log" ||
+    fail 'missing explanation of escaping and serialization' "$work/on.log"
 cmp "$work/baseline" "$work/program" || fail 'lint changed emitted program bytes'
 "$work/program" > "$work/after.out"
 cmp "$work/before.out" "$work/after.out" || fail 'lint changed program behavior'
@@ -45,7 +47,11 @@ const owner=d=>{const prefix=bytes.subarray(0,d.range.start).toString();return [
 const warnings=doc.diagnostics.filter(d=>d.code==='W_JSON_CONSTRUCTION');
 const names=warnings.map(owner).sort();
 assert.deepEqual(names,['safe','concatenated','arrayValue','branchString','escaped','quoted','pretty','floating','shared','shadow','effect','writer','alias','terminal','branch'].sort(),JSON.stringify(doc.diagnostics));
-for(const d of warnings){assert.equal(d.severity,'warning');assert.ok(!d.tags?.includes('unnecessary'));}
+for(const d of warnings){
+  assert.equal(d.severity,'warning');
+  assert.ok(!d.tags?.includes('unnecessary'));
+  assert.ok(d.help?.includes('let the JSON literal escape strings and serialize values according to their types'),JSON.stringify(d));
+}
 const fixed=warnings.filter(d=>d.fixes?.length);
 assert.ok(fixed.some(d=>owner(d)==='safe'),'simple scalar template needs a fix');
 assert.ok(fixed.some(d=>owner(d)==='escaped'),'already-standard-escaped string needs a fix');
