@@ -4,6 +4,23 @@ The `array<T>` type, indexing, `append`, `truncate`, `clear` and `takeAt` are bu
 the language ([arrays](../language.md#arrays)), as are `isEmpty()`, `isNotEmpty()`, `first()` and `last()`, which need no import.
 Import `abla/array` for `removeLast`, `removeAt`, `any`, `all` and `contains`.
 
+The built-in `filledArray(count, value)` creates a fresh mutable array with
+`count` copies of one value. It works with numbers, booleans, characters
+and strings. A zero count gives an empty array, and a negative count
+panics. It requires no import.
+
+```abla
+import "abla/io"
+
+fun main {
+    val columns = filledArray(6, 0)
+    columns[0] = 9
+    println("${columns.size} ${columns[0]} ${columns[1]}")
+}
+// output:
+// 6 9 0
+```
+
 | Function | Result |
 |---|---|
 | `values.takeAt(index)` | The move-out primitive: removes and returns the owned element at `index`, preserving the remaining order and capacity. |
