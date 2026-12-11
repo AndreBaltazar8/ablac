@@ -51,8 +51,15 @@ for tool in "${tools_to_copy[@]}"; do
     cp "$(realpath "$(command -v "$tool")")" "$bundle/libexec/$tool"
     ln -s "../libexec/$tool" "$bundle/bin/$tool"
 done
-if [[ -n ${ABLA_PORTABLE_LLVM_ROOT:-} && -f $ABLA_PORTABLE_LLVM_ROOT/bin/abla-release-plan.so ]]; then
-    cp "$ABLA_PORTABLE_LLVM_ROOT/bin/abla-release-plan.so" "$bundle/bin/"
+# Admit the plugin against the original portable cohort before any ELF edits.
+plan_source=${ABLA_PORTABLE_LLVM_ROOT:+$ABLA_PORTABLE_LLVM_ROOT/bin}
+if [[ -n $plan_source && ( -e $plan_source/abla-release-plan.so || -e $plan_source/abla-release-plan.so.llvm ) ]]; then
+    "$abla_root/tools/abla-release-plan-driver" check \
+        "$(realpath "$(command -v opt)")" "$plan_source/abla-release-plan.so"
+    cp "$plan_source/abla-release-plan.so" "$bundle/bin/"
+    cp "$abla_root/tools/abla-release-plan-driver" "$bundle/bin/"
+else
+    echo 'release planner: skipped (the pinned portable LLVM has no companion)'
 fi
 cp -R "$abla_root/runtime" "$abla_root/stdlib" "$bundle/share/abla/"
 cp "$abla_root/LICENSE" "$bundle/share/licenses/abla.txt"
@@ -130,6 +137,12 @@ for library in "$bundle"/lib/*.so*; do
     # shellcheck disable=SC2016
     patchelf --set-rpath '$ORIGIN' "$library"
 done
+
+if [[ -f $bundle/bin/abla-release-plan.so ]]; then
+    # Packaging rewrites the interpreter and RPATH. Attest the final binaries.
+    "$bundle/bin/abla-release-plan-driver" bind "$bundle/bin/opt" "$bundle/bin/abla-release-plan.so" \
+        > "$bundle/bin/abla-release-plan.so.llvm"
+fi
 
 # clang's resource directory, beside its executable's ../lib: its compiler-rt builtins are
 # the only runtime a program that brings no C library links (#806), so a machine without C

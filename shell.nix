@@ -25,12 +25,17 @@ let
   # The clang of a Wasm or ELF LTO build's pre-link step optimizes with the LLVM inside it: the patched one (the fdiv fix) with the prebuilt LLVM.
   clang = if xtensa && prebuiltUsable then llvm.clang.override { cc = prebuilt.clangUnwrapped; } else llvm.clang;
   releasePlanPlugin = pkgs.runCommand "abla-release-plan-plugin" {
-    nativeBuildInputs = [ pkgs.stdenv.cc ];
+    nativeBuildInputs = [ pkgs.stdenv.cc pkgs.glibc.bin ];
   } ''
     mkdir -p "$out/lib"
     "$CXX" -std=c++17 -O2 -fno-exceptions -fno-rtti -fPIC -shared \
-      -I${llvm.libllvm.dev}/include ${./runtime/abla_release_plan.cpp} \
+      -I${if xtensa then toolchain.llvm.dev else llvm.libllvm.dev}/include ${./runtime/abla_release_plan.cpp} \
       -o "$out/lib/abla-release-plan.so"
+    cp ${./tools/abla-release-plan-driver} "$out/lib/abla-release-plan-driver"
+    chmod +x "$out/lib/abla-release-plan-driver"
+    patchShebangs "$out/lib/abla-release-plan-driver"
+    "$out/lib/abla-release-plan-driver" bind ${llvmTools}/bin/opt "$out/lib/abla-release-plan.so" \
+      > "$out/lib/abla-release-plan.so.llvm"
   '';
   xtensaCohort = import ./nix/xtensa-cohort.nix { inherit pkgs llvmTools; };
   androidInputs = import ./nix/android-tests.nix { inherit pkgs; };
@@ -90,7 +95,7 @@ pkgs.mkShell {
     ''}
     # A host build's opt and llc (src/toolchain.ab), whatever else is first on PATH.
     export ABLA_LLVM_TOOLS="${llvmTools}/bin"
-    ${pkgs.lib.optionalString (pkgs.stdenv.hostPlatform.system == "x86_64-linux") ''
+    ${pkgs.lib.optionalString (pkgs.stdenv.hostPlatform.system == "x86_64-linux" && !(xtensa && prebuiltUsable)) ''
       export ABLA_RELEASE_PLAN_DEFAULT_PLUGIN="${releasePlanPlugin}/lib/abla-release-plan.so"
       export ABLA_RELEASE_PLAN_DEFAULT_OPT="${llvmTools}/bin/opt"
     ''}

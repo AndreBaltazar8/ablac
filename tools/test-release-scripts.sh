@@ -682,7 +682,7 @@ signed_root=$work/signed-root
 mkdir -p "$signed_root/tools" "$signed_root/docs"
 cp "$root/tools/bootstrap-compiler.sh" "$signed_root/tools/bootstrap-compiler.sh"
 sed -i "s/^version=v9.9.9$/version=v9.9.8/" "$signed_root/tools/bootstrap-compiler.sh"
-cp "$project_root/tools/verify-release.sh" "$signed_root/tools/verify-release.sh"
+cp "$project_root/tools/verify-release.sh" "$project_root/tools/release-plan-archive.sh" "$signed_root/tools/"
 printf 'v9.9.9\n' >"$signed_root/tools/first-signed-release"
 printf 'compiler from `v9.9.8`\n' >"$signed_root/README.md"
 printf 'native `v9.9.8` artifact\n' >"$signed_root/docs/bootstrap.md"

@@ -89,10 +89,17 @@ check() {
     [[ $have == "$want" ]] || fail "$name does not match the signed checksum (got $have, signed $want)"
 }
 
+# The archive's signed checksum protects every member. With the signed SBOM
+# present, also verify its explicit planner file inventory against the archive.
+verify_planner=0
 count=0
 if (($#)); then
+    for name in "$@"; do
+        if [[ $name == abla-toolchain-dynamic-x86_64-linux.tar.gz ]]; then verify_planner=1; fi
+    done
     for name in "$@"; do check "$name"; count=$((count + 1)); done
 else
+    verify_planner=1
     # The whole directory: every entry a regular file (a link, directory, FIFO or device is no asset, whatever made DIR).
     odd=$(find "$dir/" -mindepth 1 ! -type f -print -quit)
     [[ -z $odd ]] || fail "${odd#"$dir/"} in $dir is not a regular file (a link, directory or other); only regular files are assets"
@@ -113,5 +120,16 @@ else
         [[ $name == .release-check && $want == "$empty" ]] && continue
         fail "$name is listed in the signed SHA256SUMS but missing from $dir"
     done < "$listed"
+fi
+if ((verify_planner)) && [[ -f $dir/abla-toolchain-dynamic-x86_64-linux.tar.gz ]]; then
+    source "$here/release-plan-archive.sh"
+    plan_files=$(release_plan_archive_hashes "$dir") || fail 'dynamic archive has invalid planner files'
+    boms=$(awk '$2 ~ /^ablac-.*\.spdx\.json$/ { print $2 }' "$listed")
+    if [[ -n $boms && -f $dir/$boms ]]; then
+        check "$boms"
+        recorded=$(release_plan_sbom_hashes "$dir/$boms" | LC_ALL=C sort)
+        actual=$(printf '%s' "$plan_files" | LC_ALL=C sort)
+        [[ $actual == "$recorded" ]] || fail 'planner files differ from the signed SBOM'
+    fi
 fi
 printf 'verify-release: signature good; %d file(s) match the signed checksums\n' "$count"

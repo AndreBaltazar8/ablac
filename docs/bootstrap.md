@@ -156,6 +156,12 @@ since the prepare and sign jobs make and sign them). Releases before the first s
 bootstrap seed's pinned sha256 in the repository covers them. `tools/test-release-signing.sh` runs the accept and
 refuse cases with throwaway keys.
 
+The optional release planner is built with its LLVM headers and tools. Linux x86-64 dynamic toolchains carry it only
+when their pinned portable LLVM has a matching companion. The driver checks the SHA-256 of the selected `opt`,
+its resolved LLVM library and the plugin before loading. Builds without the companion use the compiler’s separate
+planner. The archive’s signed checksum covers the companion, and the SBOM lists the plugin, its LLVM manifest and
+its driver by member checksum. `verify-release.sh` checks those member records when the signed SBOM is available.
+
 ## Historical-seed convergence
 
 The manual **Historical bootstrap convergence** workflow

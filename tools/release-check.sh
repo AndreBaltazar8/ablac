@@ -277,6 +277,18 @@ else
     report SKIP signature "unsigned before publish (the sign job signs SHA256SUMS)"
 fi
 
+source "$(dirname -- "${BASH_SOURCE[0]}")/release-plan-archive.sh"
+plan_files=
+if plan_files=$(release_plan_archive_hashes "$out"); then
+    if [[ -n $plan_files ]]; then
+        report PASS release-planner 'dynamic archive contains the plugin, LLVM manifest and driver'
+    else
+        report SKIP release-planner 'dynamic archive has no companion for its pinned LLVM'
+    fi
+else
+    report FAIL release-planner 'dynamic archive has incomplete or unreadable companion files'
+fi
+
 # 2c. sbom: the bill of materials (made by the prepare job, so SKIP before it) names this version and lists exactly the
 # release's assets, each with its sha256: a file it does not list, one it lists that is not there, or another hash is a FAIL.
 sbom=$out/ablac-$version.spdx.json
@@ -291,6 +303,7 @@ if [[ -f $sbom ]]; then
         case $name in SHA256SUMS | SHA256SUMS.sig | .release-check | "ablac-$version.spdx.json") continue ;; esac
         printf '%s  %s\n' "$(sha256 "$path")" "$name" >> "$out.sbom-assets"
     done < <(find "$out" -type f | LC_ALL=C sort)
+    if [[ -n $plan_files ]]; then printf '%s\n' "$plan_files" >> "$out.sbom-assets"; fi
     LC_ALL=C sort -o "$out.sbom-assets" "$out.sbom-assets"
     if [[ -z $sbom_problem ]] && ! cmp -s "$out.sbom-files" "$out.sbom-assets"; then
         sbom_problem="its files differ from the release's: $(diff "$out.sbom-files" "$out.sbom-assets" | grep '^[<>]' | head -n 3 | tr '\n' ' ')"

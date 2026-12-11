@@ -154,7 +154,7 @@ grep -q REFUSED "$work/out" || fail "sign-release.sh: no refusal for a foreign k
 # wrong-key guard), and a directory with the static-suite marker is refused. The positive local case uses a copy of the
 # tooling whose release-signing.pub is the test key.
 local_root="$work/local-root"; mkdir -p "$local_root/tools" "$local_root/nix"
-cp "$root/tools/sign-release.sh" "$root/tools/verify-release.sh" "$root/tools/release-sbom.sh" "$local_root/tools/"
+cp "$root/tools/sign-release.sh" "$root/tools/verify-release.sh" "$root/tools/release-sbom.sh" "$root/tools/release-plan-archive.sh" "$local_root/tools/"
 cp "$work/good.pub" "$local_root/release-signing.pub"
 printf '0.0.1 - %s\n' "$(cat "$work/good.pub")" > "$local_root/tools/release-signing-keys"
 if command -v git >/dev/null 2>&1; then
@@ -177,6 +177,29 @@ if command -v git >/dev/null 2>&1; then
     ! grep -q '\.tmp' "$work/rel/SHA256SUMS" || fail 'SHA256SUMS lists a temporary file'
     ! grep -q '\.tmp' "$work/rel/ablac-9.9.9.spdx.json" || fail 'the SBOM lists a temporary file'
     accepts "$work/rel"
+    # The dynamic archive is signed as one asset. The signed SBOM separately
+    # attests the exact members, so re-signing a changed archive alone fails.
+    fresh; rm "$work/rel/SHA256SUMS" "$work/rel/SHA256SUMS.sig"
+    archive=abla-toolchain-dynamic-x86_64-linux.tar.gz
+    stage=abla-toolchain-x86_64-linux
+    mkdir -p "$work/$stage/bin"
+    for member in abla-release-plan.so abla-release-plan.so.llvm abla-release-plan-driver; do
+        printf '%s\n' "$member" > "$work/$stage/bin/$member"
+    done
+    tar -C "$work" -czf "$work/rel/$archive" "$stage"
+    "$local_root/tools/sign-release.sh" "$work/rel" "$work/good" --tag v9.9.9 > "$work/out" 2>&1 ||
+        { cat "$work/out" >&2; fail 'signer refused a planner archive'; }
+    grep -Fq "  $archive" "$work/rel/SHA256SUMS" || fail 'dynamic archive missing from signed sums'
+    test "$(grep -Fc "$archive!/$stage/bin/abla-release-plan" "$work/rel/ablac-9.9.9.spdx.json")" = 3
+    accepts "$work/rel" "$archive"
+    printf 'changed plugin bytes\n' > "$work/$stage/bin/abla-release-plan.so"
+    tar -C "$work" -czf "$work/rel/$archive" "$stage"
+    rm "$work/rel/SHA256SUMS.sig"
+    (cd "$work/rel" && sha256sum ablac-* abla-* > SHA256SUMS)
+    ssh-keygen -Y sign -f "$work/good" -n abla-release "$work/rel/SHA256SUMS" >/dev/null 2>&1
+    refuses 'a repacked signed archive with a stale planner SBOM' "$work/rel" "$archive"
+    grep -q 'planner files differ from the signed SBOM' "$work/out"
+    echo 'dynamic archive signed, planner members listed in the SBOM, stale member checksum refused'
     # The Windows toolchain zip is an ordinary asset: signed in SHA256SUMS, listed in the SBOM, whose Windows LLVM entry comes from the pin.
     fresh; rm -f "$work/rel/SHA256SUMS" "$work/rel/SHA256SUMS.sig"
     printf 'zip bytes\n' > "$work/rel/abla-toolchain-x86_64-windows.zip"

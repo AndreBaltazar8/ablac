@@ -3414,6 +3414,11 @@ fun bootstrapKeepCompilerBitcode(bitcodePath: string, scratch: BootstrapBuildScr
 
 fun bootstrapSplitLlvmCommand(llvmPath: string, preparedPath: string, passes: string): LinuxCommand {
     val prepare = bootstrapLlvmToolCommand("opt")
+    bootstrapSplitLlvmArguments(prepare, llvmPath, preparedPath, passes)
+    prepare
+}
+
+fun bootstrapSplitLlvmArguments(var prepare: LinuxCommand, llvmPath: string, preparedPath: string, passes: string): void {
     prepare.argument("-passes=$passes")
     // No consumer of the release bitcode needs temporary value names. The
     // explicit text/debug path keeps them for inspection.
@@ -3421,7 +3426,6 @@ fun bootstrapSplitLlvmCommand(llvmPath: string, preparedPath: string, passes: st
     prepare.argument(llvmPath)
     prepare.argument("-o")
     prepare.argument(preparedPath)
-    prepare
 }
 
 fun bootstrapPrepareSplitLlvm(llvmPath: string, preparedPath: string): int {
@@ -3438,7 +3442,7 @@ fun bootstrapPrepareSplitLlvm(llvmPath: string, preparedPath: string): int {
 // Keep the eager planner for other toolchains and for the backtrace rewrite.
 fun bootstrapTryPreparedReleasePlan(llvmPath: string, preparedPath: string): bool {
     if (!llvmPath.endsWith(".bc") || bootstrapLlvmBacktrace ||
-        (bootstrapInProcessToolInstalled && bootstrapInProcessEmitterOn())) return false
+        bootstrapInProcessToolInstalled) return false
     if (bootstrapHostTargetName() != "x86_64-linux") return false
     val opt = bootstrapHostLlvmTool("opt")
     val configured = linuxEnvironment("ABLA_RELEASE_PLAN_PLUGIN")
@@ -3447,11 +3451,14 @@ fun bootstrapTryPreparedReleasePlan(llvmPath: string, preparedPath: string): boo
             linuxEnvironment("ABLA_RELEASE_PLAN_DEFAULT_PLUGIN").value
         else if (opt.startsWith("/")) Path(opt).parent().child("abla-release-plan.so").text
         else ""
-    if (plugin == "" || !Path(plugin).info().isFile()) return false
-    val prepare = bootstrapSplitLlvmCommand(
-        llvmPath, preparedPath, "${BOOTSTRAP_COMPILER_RELEASE_PASSES},abla-release-plan"
+    if (!opt.startsWith("/") || !plugin.startsWith("/") || !Path("$plugin.llvm").info().isFile()) return false
+    val driver = Path(plugin).parent().child("abla-release-plan-driver").text
+    if (!Path(driver).info().isFile()) return false
+    val prepare = linuxCommand(driver)
+    prepare.argument("run").argument(opt).argument(plugin)
+    bootstrapSplitLlvmArguments(
+        prepare, llvmPath, preparedPath, "${BOOTSTRAP_COMPILER_RELEASE_PASSES},abla-release-plan"
     )
-    prepare.argument("-load-pass-plugin=$plugin")
     prepare.environment("ABLA_RELEASE_PLAN_FILE", "$preparedPath.plan")
     prepare.environment("ABLA_RELEASE_PLAN_PARTS", "$BOOTSTRAP_NATIVE_PARTS")
     bootstrapRunTool(prepare) == 0 && Path("$preparedPath.plan").info().isFile()

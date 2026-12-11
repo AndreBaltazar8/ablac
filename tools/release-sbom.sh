@@ -14,6 +14,8 @@ root=$(cd -- "$here/.." && pwd)
 tag=${1:?usage: release-sbom.sh TAG ASSETS_DIR OUTPUT}
 assets=${2:?usage: release-sbom.sh TAG ASSETS_DIR OUTPUT}
 output=${3:?usage: release-sbom.sh TAG ASSETS_DIR OUTPUT}
+source "$here/release-plan-archive.sh"
+plan_files=$(release_plan_archive_hashes "$assets")
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "release-sbom: tag must look like v0.2.51" >&2; exit 2; }
 version=${tag#v}
 commit=$(git -C "$root" rev-parse HEAD)
@@ -94,6 +96,12 @@ created=$(TZ=UTC0 git -C "$root" show -s --no-show-signature --format=%cd --date
         first=0
         printf '    {"SPDXID": "SPDXRef-file-%s", "fileName": "%s", "checksums": [{"algorithm": "SHA256", "checksumValue": "%s"}], "licenseConcluded": "NOASSERTION", "copyrightText": "NOASSERTION"}' "$id" "$name" "$(sha256 "$path")"
     done < <(find "$assets" -type f | LC_ALL=C sort)
+    while read -r hash name; do
+        [[ -n $name ]] || continue
+        ((first)) || printf ',\n'
+        first=0
+        printf '    {"SPDXID": "SPDXRef-file-%s", "fileName": "%s", "checksums": [{"algorithm": "SHA256", "checksumValue": "%s"}], "licenseConcluded": "MPL-2.0", "copyrightText": "NOASSERTION"}' "${name##*/}" "$name" "$hash"
+    done <<< "$plan_files"
     printf '\n  ],\n  "relationships": [\n'
     printf '    {"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElement": "SPDXRef-ablac"},\n'
     if [[ -n $windows_arm64_url ]]; then
@@ -111,6 +119,12 @@ created=$(TZ=UTC0 git -C "$root" show -s --no-show-signature --format=%cd --date
         first=0
         printf '    {"spdxElementId": "SPDXRef-ablac", "relationshipType": "CONTAINS", "relatedSpdxElement": "SPDXRef-file-%s"}' "$id"
     done < <(find "$assets" -type f | LC_ALL=C sort)
+    while read -r _ name; do
+        [[ -n $name ]] || continue
+        ((first)) || printf ',\n'
+        first=0
+        printf '    {"spdxElementId": "SPDXRef-ablac", "relationshipType": "CONTAINS", "relatedSpdxElement": "SPDXRef-file-%s"}' "${name##*/}"
+    done <<< "$plan_files"
     printf '\n  ]\n}\n'
 } > "$output"
 echo "release-sbom: wrote $output ($(grep -c '"fileName"' "$output") assets)"
