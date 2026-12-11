@@ -93,6 +93,9 @@ case $step in
     compile-time-tiers)
         fuzz --compile-time-tiers --seeds 100000 --checks 8
         ;;
+    compile-widths)
+        fuzz --compile-widths --seeds 102000-102001 --checks 3
+        ;;
     strict-flat)
         fuzz --strict-flat --seeds 100000-100001
         ;;

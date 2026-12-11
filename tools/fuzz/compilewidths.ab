@@ -1,0 +1,121 @@
+// Each check shares one generic body between plain int and just one sized
+// integer. Two different sized destinations could mask a source-span collision
+// by making the old cache mark the store ambiguous.
+import "abla/fs"
+import "abla/text"
+import "./modes.ab"
+import "./prng.ab"
+import "./verdict.ab"
+
+val FUZZ_COMPILE_WIDTHS: array<string> = ["u8", "i32", "u64"]
+
+fun fuzzCompileWidthValue(var rng: Prng, type: string, next: bool): string {
+    if (type == "bool") return rng.pick(["true", "false"])
+    if (type == "f64") return "${rng.range(-4096, 4096)}.${rng.pick(["25", "5", "75"])}"
+    val gap = rng.below(32)
+    if (type == "int") return if (next) rng.pick(["${1000 + gap}", "9223372036854775807 - $gap",
+        "${-1000 - gap}"]) else "${rng.range(-7, 7)}"
+    if (type == "u8") return if (next) "u8(${255 - gap})" else "u8($gap)"
+    if (type == "i32") return if (next) "i32(2147483647 - $gap)" else "i32($gap)"
+    if (next) "u64(18446744073709551615) - u64($gap)" else "u64($gap)"
+}
+
+fun fuzzCompileWidthArithmetic(var rng: Prng, type: string, name: string): string {
+    if (type == "bool") return "!$name"
+    if (type == "f64") return "f64ToInt($name ${rng.pick(["+", "-", "*"])} 1.5)"
+    // A positive addend larger than the gaps above forces wrapping on at
+    // least the sized lanes, while casts also expose signed and unsigned bits.
+    val addend = rng.range(32, 127)
+    val op = rng.pick(["+", "+", "*"])
+    if (type == "int") return "i32($name $op $addend)"
+    "int($name $op $type($addend))"
+}
+
+fun fuzzCompileWidthLane(var rng: Prng, check: int, lane: int, type: string): string {
+    val first = fuzzCompileWidthValue(rng, type, false)
+    val second = fuzzCompileWidthValue(rng, type, false)
+    val update = if (type == "bool") {
+        if (first == "true") "false" else "true"
+    } else fuzzCompileWidthValue(rng, type, true)
+    val index = rng.below(2)
+    val name = "lane$lane"
+    val saved = "saved$lane"
+    val returned = "result$lane"
+    val math = fuzzCompileWidthArithmetic(rng, type, returned)
+    val show = if (type == "f64") "f64ToBits" else ""
+    "    val $name = WidthSlot$check([$first, $second], $first)\n" +
+        "    val $saved = $name.capture($update)\n" +
+        "    val $returned = $name.put($index, $saved())\n" +
+        "    text = \"\$text $type:\${$show($returned)}/\${$show($name.field)}/\${$show($name.values[$index])}/\${$show($name.values[${1 - index}])}/\${$math}\"\n"
+}
+
+fun fuzzCompileWidthCheck(var rng: Prng, check: int, narrow: string): string {
+    val indexStore = "this.values[index] = value"
+    val fieldStore = "this.field = value"
+    val statements = if (rng.below(2) == 0) [indexStore, fieldStore] else [fieldStore, indexStore]
+    val result = rng.pick(["this.field", "this.values[index]"])
+    var text = "class WidthSlot$check<T>(val values: array<T>, var field: T) {\n" +
+        "    fun put(index: int, value: T): T {\n        ${statements[0]}\n        ${statements[1]}\n        return $result\n    }\n" +
+        "    fun capture(value: T): Fn() -> T = { -> value }\n}\n\n" +
+        "fun widths$check: string {\n    var text = \"c$check=\"\n"
+    val types = ["int", narrow, "f64", "bool"]
+    val order = rng.permutation(types.size, types.size)
+    for (lane in 0 until order.size) text = text + fuzzCompileWidthLane(rng, check, lane,
+        types[order[lane]])
+    text + "    text\n}\n\n"
+}
+
+fun fuzzCompileWidthProgram(seed: int, checks: int): string {
+    val rng = prngSeeded(seed)
+    var source = "// Compile-time widths, seed $seed\nimport \"abla/io\"\nimport \"abla/float\"\n\n"
+    var report = "fun report: string {\n    var text = \"\"\n"
+    val order = rng.permutation(FUZZ_COMPILE_WIDTHS.size, FUZZ_COMPILE_WIDTHS.size)
+    for (index in 0 until checks) {
+        source = source + fuzzCompileWidthCheck(rng, index,
+            FUZZ_COMPILE_WIDTHS[order[index % order.size]])
+        report = report + "    text = text + widths$index() + \"\\n\"\n"
+    }
+    source + report + "    text\n}\n\n"
+}
+
+fun fuzzRunCompileWidths(runner: FuzzRunner, seed: int, checks: int, keep: bool): string {
+    val directory = "${runner.root}/build/fuzz-abla/compile-widths-$seed"
+    Path(directory).createDirectories()
+    val common = fuzzCompileWidthProgram(seed, checks)
+    val main = "fun main: int {\n    print(answer)\n    answer.size % 97\n}\n"
+    Path("$directory/native.ab").writeText(common + "val answer = report()\n\n" + main)
+    Path("$directory/staged.ab").writeText(common + "val answer = #report()\n\n" + main)
+    val modes = ["native", "interp", "jit"]
+    val jobs = [
+        fuzzNativeJob(runner, "$directory/native.ab", "$directory/native", true, ""),
+        fuzzNativeJob(runner, "$directory/staged.ab", "$directory/interp", true, "interp"),
+        fuzzAxisJob(runner, runner.compiler, "$directory/staged.ab", "$directory/jit", true,
+            ["ABLA_COMPILE_EVAL", "ABLA_COMPILE_EVAL_TRACE", "ABLA_COMPILE_EVAL_TRIAL_STEPS"],
+            ["jit", "1", "0"])
+    ]
+    runner.runJobs(jobs)
+    val results: array<FuzzResult> = []
+    for (index in 0 until modes.size) {
+        val mode = modes[index]
+        results.append(fuzzNativeResult(mode, jobs[index], "$directory/$mode"))
+    }
+    var fault = fuzzVerdict(results, true)
+    if (fault == "" && (results[0].output == "" || results[0].status != results[0].output.size %
+        97)) {
+        fault =
+            "missing transcript or unexpected exit ${results[0].status} for ${results[0].output.size} bytes"
+    }
+    val trace = fuzzReadText("$directory/jit.build.err")
+    if (fault == "" &&
+        !trace.split("\n").any { line -> line.startsWith("note[ct-jit]: native at ") &&
+            line.contains("/staged.ab:") }) {
+        fault = "the staged expression did not run in the JIT"
+    }
+    if (fault != "") {
+        val lines = fuzzDifferingLines(results)
+        val changed = if (lines.size == 0) "" else " (differing checks: ${textJoin(lines, ", ")})"
+        return "compile widths seed $seed: $fault$changed\n  sources and logs: $directory"
+    }
+    if (!keep) Path(directory).removeTree()
+    ""
+}

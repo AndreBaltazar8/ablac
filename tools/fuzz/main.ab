@@ -20,6 +20,8 @@
 //   tools/fuzz/run --seeds ... --subparser-graphs   subparser-built calls: no cache, cached phases, a provider edit
 //   tools/fuzz/run --seeds ... --cross-target-tiers one Wasm child built at compile time under interp, jit and auto
 //   tools/fuzz/run --seeds ... --integer-stores     an int stored into a narrower integer: refused or exact, in every site
+//   tools/fuzz/run --compile-widths --seeds 102000-102039 --checks 6
+//                                                  generic scalar widths in native, interpreter and verified JIT builds
 //   tools/fuzz/run --seeds ... --region-stores      an outer value linked into a fresh region object, then a store through it: refused
 //   tools/fuzz/run --seeds ... --region-poison [--baseline C]  random region programs: a run (plain, or with
 //                                                ABLA_MEMORY_RESET_POISON=1, which covers memoryReset) that differs from
@@ -55,6 +57,7 @@ import "./graphs.ab"
 import "./aliases.ab"
 import "./gen_regex.ab"
 import "./stores.ab"
+import "./compilewidths.ab"
 import "./regionstores.ab"
 import "./regionpoison.ab"
 import "./seals.ab"
@@ -107,7 +110,8 @@ class FuzzOptions(
     var recordCompiler: string,
     var regionPoison: bool = false,
     var baseline: string = "",
-    var aliasGraphs: bool = false
+    var aliasGraphs: bool = false,
+    var compileWidths: bool = false
 )
 
 val FUZZ_WORK = "build/fuzz-abla"
@@ -214,6 +218,8 @@ fun fuzzOptions(root: string): FuzzOptions {
                 options.crossTargetTiers = true
             } else if (argument == "--integer-stores") {
                 options.integerStores = true
+            } else if (argument == "--compile-widths") {
+                options.compileWidths = true
             } else if (argument == "--formatter") {
                 options.formatter = true
             } else if (argument == "--runtime-seals") {
@@ -260,11 +266,12 @@ fun fuzzOptions(root: string): FuzzOptions {
     var campaigns = 0
     for (on in [options.sharedGlobals, options.moduleGraphs, options.aliasGraphs, options.subparserGraphs, options.crossTargetTiers,
         options.hostedTasks, options.checkRefusals, options.checkHostless, options.integerStores, options.regionStores, options.regionPoison, options.runtimeSeals, options.formatter, options.compileTimeTiers,
-        options.strictFlat, options.libc]) {
+        options.strictFlat, options.libc, options.compileWidths]) {
         if (on) campaigns = campaigns + 1
     }
     if (campaigns > 1) fuzzUsageError = "choose one campaign at a time"
-    if ((options.moduleGraphs || options.aliasGraphs || options.subparserGraphs || options.crossTargetTiers) &&
+    if (options.compileWidths && options.checks == 0) fuzzUsageError = "--compile-widths needs at least one check per seed"
+    if ((options.moduleGraphs || options.aliasGraphs || options.subparserGraphs || options.crossTargetTiers || options.compileWidths) &&
         (options.focus != "" || options.panics || options.program != "")) {
         fuzzUsageError = "graph and tier campaigns cannot be combined with --focus, --panics or --program"
     }
@@ -588,6 +595,7 @@ fun fuzzCampaignName(options: FuzzOptions): string =
     else if (options.runtimeSeals) "runtime-seals"
     else if (options.formatter) "formatter"
     else if (options.compileTimeTiers) "compile-time-tiers" else if (options.strictFlat) "strict-flat"
+    else if (options.compileWidths) "compile-widths"
     else if (options.sharedGlobals) "shared-globals" else if (options.regex) "regex"
     else if (options.hostedTasks) "hosted-tasks" else if (options.libc) "libc"
     else if (options.panics) "default+panics" else "default"
@@ -732,12 +740,13 @@ fun main: int {
         }
         return fuzzRecordEnd(record, if (failed == 0) 0 else 1)
     }
-    if (options.integerStores || options.regionStores || options.runtimeSeals || options.formatter || options.compileTimeTiers ||
+    if (options.integerStores || options.regionStores || options.runtimeSeals || options.formatter || options.compileTimeTiers || options.compileWidths ||
         options.strictFlat) {
         var failed = 0
         for (seed in options.seeds) {
             var found = ""
             if (options.integerStores) found = fuzzRunStores(runner, seed, options.keep)
+            else if (options.compileWidths) found = fuzzRunCompileWidths(runner, seed, options.checks, options.keep)
             else if (options.regionStores) found = fuzzRunRegionStores(runner, seed, options.checks, options.keep)
             else if (options.runtimeSeals) found = fuzzRunRuntimeSeals(runner, seed, options.checks, options.keep)
             else if (options.formatter) found = fuzzRunFormatter(runner, seed, fuzzPrelude(root), options.keep)
@@ -757,6 +766,8 @@ fun main: int {
                 println("integer stores seed $seed: every site of every class is refused or keeps the exact value, in all four modes")
             } else if (options.compileTimeTiers) {
                 println("tiers seed $seed: ${options.checks} compile-time checks agree in interp, jit and the default tier")
+            } else if (options.compileWidths) {
+                println("compile widths seed $seed: ${options.checks} checks agree in native, interp and jit")
             } else {
                 println("strict-flat seed $seed: the graph builds and runs the same flat and with --strict-imports after fix-imports")
             }

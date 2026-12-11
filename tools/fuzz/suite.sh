@@ -22,6 +22,7 @@ step hostless-capabilities -
 step shared-globals 100000
 step module-graphs 100002
 step compile-time-tiers 100000
+step compile-widths 102000-102001
 step strict-flat 100000-100001
 step integer-stores 100000-100005
 step subparser-graphs 100001
