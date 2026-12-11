@@ -53,6 +53,7 @@ import "abla/sys/linux"
 import "ir.ab"
 import "diagnostic_positions.ab"
 import "ct_reproducible.ab"
+import "ct_tier.ab"
 import "package.ab"
 import "native_argv.ab"
 
@@ -4173,6 +4174,63 @@ fun bootstrapMacDebugBundle(linkedPath: string, outputPath: string, ltoObjectPat
 // by tools/test-reproducible-elsewhere.sh.
 val BOOTSTRAP_NATIVE_PARTS = 20
 
+// Include resolved libraries as well as the tool file: the same opt can load
+// a different LLVM after a system update or a change to the library search path.
+// Wrappers and loaders whose dependency list we cannot read take the normal path.
+private fun bootstrapReleaseObjectToolIdentity(program: string): string {
+    val executable = linuxExecutablePath(program)
+    if (!Path(executable).info().isFile()) return ""
+    val dependencies = linuxCommand("ldd").argument(executable)
+        .environment("LC_ALL", "C").errors("/dev/null").capture(2000)
+    if (dependencies.status != 0) return ""
+    var identity = bootstrapFileIdentity(executable)
+    for (line in dependencies.output.split("\n")) {
+        val entry = line.trim()
+        if (entry == "" || entry.startsWith("linux-vdso.") || entry == "statically linked") continue
+        val arrow = entry.indexOf(" => ")
+        val address = entry.lastIndexOf(" (0x")
+        val start = if (arrow < 0) 0 else arrow + 4
+        if (address <= start) return ""
+        val library = entry.slice(start, address)
+        if (!library.startsWith("/") || !Path(library).info().isFile()) return ""
+        identity = "$identity\n${bootstrapFileIdentity(library)}"
+    }
+    identity
+}
+
+private fun bootstrapReleaseObjectDigest(inputPath: string): string {
+    // Hash stdin so the filename never enters the digest output. Prefer the
+    // hardware-accelerated implementation when available.
+    var result = linuxCommand("openssl").argument("dgst").argument("-sha256").argument("-r")
+        .input(inputPath).errors("/dev/null").capture(5000)
+    if (result.status != 0) {
+        result = linuxCommand("sha256sum").input(inputPath).errors("/dev/null").capture(5000)
+    }
+    if (result.status != 0 || result.output.size < 65 || result.output[64] != 32) return ""
+    val digest = result.output.slice(0, 64)
+    for (byte in digest) {
+        if (!(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102)) return ""
+    }
+    digest
+}
+
+private fun bootstrapReleaseObjectCacheEntry(cache: string, inputPath: string, imageIdentity: string): string {
+    if (cache == "" || !bootstrapHostTargetName().endsWith("-linux")) return ""
+    // Interposition can change backend behavior even with the same mapped files.
+    if (linuxEnvironment("LD_PRELOAD").value != "" || linuxEnvironment("LD_AUDIT").value != "" ||
+        linuxEnvironment("LD_TRACE_LOADED_OBJECTS").value != "" ||
+        Path("/etc/ld.so.preload").info().size > 0) return ""
+    val compiler = bootstrapReleaseObjectToolIdentity(Path("/proc/self/exe").linkTarget())
+    val opt = bootstrapLlvmToolCommand("opt").arguments[0]
+    val optimizer = if (opt == "/proc/self/exe") compiler else bootstrapReleaseObjectToolIdentity(opt)
+    val linker = bootstrapReleaseObjectToolIdentity("ld.lld")
+    if (compiler == "" || optimizer == "" || linker == "") return ""
+    val identity = "$imageIdentity\n$compiler\n$optimizer\n$linker\n${linuxEnvironment("ABLA_LINK_INPROCESS").value}"
+    val digest = bootstrapReleaseObjectDigest(inputPath)
+    if (digest == "") return ""
+    "$cache/release-object-v1-${ctContentKey(identity)}-$digest.o"
+}
+
 // Writes `outputPath`; its parts are named after `objectPath`.
 fun bootstrapEmitParallelObject(
     llvmPath: string,
@@ -6413,10 +6471,29 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 if (compilerBitcode || (target.objectFormat == "elf" && target.name != "riscv64-linux" && !ablaHostIsMacOS() &&
                     cacheProfile == "inprocess-o2" && target.hosted &&
                     llvmInfo.isFile() && llvmInfo.size > 8388608)) {
-                    status = bootstrapEmitParallelObject(
-                        if (compilerBitcode) compilerBitcodePath else llvmPath,
-                        objectPath, emittedObjectPath
-                    )
+                    val input = if (compilerBitcode) compilerBitcodePath else llvmPath
+                    val cache = if (cacheEnabled && compileInputsCacheable)
+                        bootstrapCodegenCacheDirectory(cacheDirectory) else ""
+                    val entry = bootstrapReleaseObjectCacheEntry(cache, input,
+                        "${target.name}\n${target.llvmTriple}\n$cacheProfile\n$artifact\n$compilerImageSize:$compilerFirstHash:$compilerSecondHash\n$compilerBitcode:${bootstrapLlvmDebugInfo}:${bootstrapLlvmBacktrace}")
+                    if (entry != "" && Path(entry).info().isFile() &&
+                        (bootstrapCopyFileInProcess(entry, emittedObjectPath) ||
+                            bootstrapCodegenCopy(entry, emittedObjectPath, true) == 0)) {
+                        bootstrapCodegenTouch(entry)
+                        bootstrapLlvmTraceMemory("release-object-cache.hit")
+                    } else {
+                        if (entry != "") {
+                            Path(emittedObjectPath).remove()
+                            bootstrapLlvmTraceMemory("release-object-cache.miss")
+                        }
+                        status = bootstrapEmitParallelObject(input, objectPath, emittedObjectPath)
+                        if (entry != "" && status == 0 && Path(cache).createDirectories()) {
+                            // Copy before publishing: the output object can be edited by
+                            // the caller after the build.
+                            bootstrapPublishCacheFile(emittedObjectPath, entry)
+                            bootstrapCodegenSweepCache(cache, [])
+                        }
+                    }
                 } else if (inProcessCodegen || nativeHeld) {
                     // Code generation units (codegen_units.ab) and their cache, on for
                     // every build: a key names the whole input of the code generator,

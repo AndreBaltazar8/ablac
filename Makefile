@@ -961,6 +961,7 @@ test-serial: ablac
 	tools/test-codegen-units.sh $(COMPILER)
 	tools/test-codegen-cache.sh $(COMPILER)
 	tools/test-codegen-cache-race.sh $(COMPILER)
+	tools/test-release-object-cache.sh $(COMPILER)
 	tools/test-compiler-bitcode.sh $(COMPILER)
 	tools/test-native-cache-failures.sh $(COMPILER)
 

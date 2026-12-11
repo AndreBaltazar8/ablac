@@ -344,6 +344,16 @@ build: nothing there can be stale, so `--no-cache` leaves it on;
 (default 2048: past it the oldest objects go). See
 [llvm-backend.md](llvm-backend.md#code-generation-units).
 
+On Linux, large native release builds that split the optimized module into
+parts also cache the combined object. After a source-cache miss, the compiler
+checks the unoptimized bitcode (or LLVM text for a debug build) and backend
+identity before starting optimization. A comment edit can reuse the object
+if it leaves that input identical. With `-g`, a line shift changes the debug
+locations and requires a new object. These entries share the code generation
+cache size limit and respect both `--no-cache` and `ABLA_CODEGEN_CACHE=0`.
+The compiler builds normally if it cannot identify the backend or hash the
+input.
+
 A release WebAssembly module uses Clang `-O1` before LTO, then
 Binaryen's `wasm-opt -O3`. Use `--wasm-opt-level 1`, `2`, or `3` to select
 Clang's prelink level and `--wasm-simd128` to enable automatic SIMD128 code
