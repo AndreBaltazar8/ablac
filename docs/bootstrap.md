@@ -158,8 +158,9 @@ refuse cases with throwaway keys.
 
 The optional release planner is built with its LLVM headers and tools. Linux x86-64 dynamic toolchains carry it only
 when their pinned portable LLVM has a matching companion. The driver checks the SHA-256 of the selected `opt`,
-its resolved LLVM library and the plugin before loading. Builds without the companion use the compiler’s separate
-planner. The archive’s signed checksum covers the companion, and the SBOM lists the plugin, its LLVM manifest and
+its resolved LLVM library and the plugin before loading. The build cache remembers a successful check until the
+device, inode, size, modification time or change time of one of those files changes. Builds without the companion
+use the compiler’s separate planner. The archive’s signed checksum covers the companion, and the SBOM lists the plugin, its LLVM manifest and
 its driver by member checksum. `verify-release.sh` checks those member records when the signed SBOM is available.
 
 ## Historical-seed convergence

@@ -34,6 +34,7 @@ DRIVER
 chmod +x "$bin/abla-release-plan-driver"
 "$bin/ablac" build "$source" --no-cache -o "$work/with"
 grep -Fxq run "$ABLA_TEST_PLAN_USE"
+test -s "$ABLA_CACHE_DIR/release-plan-verified-v1"
 mv "$plugin" "$work/abla-release-plan.so"
 "$bin/ablac" build "$source" --no-cache -o "$work/without"
 cmp "$work/with.o" "$work/without.o"

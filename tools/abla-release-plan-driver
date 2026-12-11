@@ -35,9 +35,44 @@ case $mode in
     bind) identity ;;
     check|run)
         [ -f "$plugin.llvm" ] || exit 1
-        actual=$(identity) || exit 1
         expected=$(cat "$plugin.llvm") || exit 1
-        [ "$actual" = "$expected" ] || exit 1
+        stamp() {
+            # GNU stat's %y and %z include nanoseconds. Follow symlinks to stamp
+            # the loaded images, and use UTC so shell timezone changes do not
+            # invalidate the record.
+            LC_ALL=C TZ=UTC0 stat -Lc '%d %i %s %y %z' -- "$opt" "$llvm" "$plugin" 2>/dev/null
+        }
+        verdict=
+        if [ "$mode" = run ] && [ -n "${ABLA_RELEASE_PLAN_CACHE:-}" ]; then
+            verdict="$ABLA_RELEASE_PLAN_CACHE/release-plan-verified-v1"
+        fi
+        files=$(stamp) || files=
+        record="$expected
+$files"
+        previous=
+        if [ -n "$verdict" ] && [ -n "$files" ] && [ -f "$verdict" ]; then
+            previous=$(cat "$verdict") || previous=
+        fi
+        if [ "$previous" != "$record" ]; then
+            actual=$(identity) || exit 1
+            [ "$actual" = "$expected" ] || exit 1
+        fi
+        if [ -n "$files" ]; then
+            current=$(stamp) || exit 1
+            [ "$current" = "$files" ] || exit 1
+        fi
+        if [ -n "$verdict" ] && [ -n "$files" ] && [ "$previous" != "$record" ]; then
+            # A single bounded record. Concurrent builds can replace it
+            # atomically or hash again, and failed checks never publish.
+            (
+                umask 077
+                mkdir -p -- "$ABLA_RELEASE_PLAN_CACHE" &&
+                    temporary=$(mktemp "$verdict.XXXXXX") || exit 1
+                trap 'rm -f -- "$temporary"' EXIT
+                printf '%s\n' "$record" > "$temporary" &&
+                    mv -fT -- "$temporary" "$verdict"
+            ) 2>/dev/null || :
+        fi
         if [ "$mode" = run ]; then
             exec "$opt" "-load-pass-plugin=$plugin" "$@"
         fi
