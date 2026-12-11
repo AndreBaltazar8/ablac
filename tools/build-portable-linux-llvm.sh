@@ -47,6 +47,9 @@ mv "$prefix" "$bundle"
 test "$("$bundle/bin/llvm-config" --version)" = 23.1.3
 test -f "$bundle/lib/libLLVM.so.23.1"
 test -f "$bundle/lib/libclang-cpp.so.23.1"
+g++-12 -std=c++17 -O2 -fno-exceptions -fno-rtti -fPIC -shared \
+    -I"$work/build/include" -I"$work/source/llvm/include" \
+    "$root/runtime/abla_release_plan.cpp" -o "$bundle/bin/abla-release-plan.so"
 "$bundle/bin/clang" --version
 builtins=$("$bundle/bin/clang" --rtlib=compiler-rt -print-libgcc-file-name)
 test -f "$builtins"

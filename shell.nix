@@ -24,6 +24,14 @@ let
     else toolchain.llvm;
   # The clang of a Wasm or ELF LTO build's pre-link step optimizes with the LLVM inside it: the patched one (the fdiv fix) with the prebuilt LLVM.
   clang = if xtensa && prebuiltUsable then llvm.clang.override { cc = prebuilt.clangUnwrapped; } else llvm.clang;
+  releasePlanPlugin = pkgs.runCommand "abla-release-plan-plugin" {
+    nativeBuildInputs = [ pkgs.stdenv.cc ];
+  } ''
+    mkdir -p "$out/lib"
+    "$CXX" -std=c++17 -O2 -fno-exceptions -fno-rtti -fPIC -shared \
+      -I${llvm.libllvm.dev}/include ${./runtime/abla_release_plan.cpp} \
+      -o "$out/lib/abla-release-plan.so"
+  '';
   xtensaCohort = import ./nix/xtensa-cohort.nix { inherit pkgs llvmTools; };
   androidInputs = import ./nix/android-tests.nix { inherit pkgs; };
   # tools/test-aarch64-linux-library.sh: a glibc process for AArch64 (its runtime files only, from the binary cache) that
@@ -82,6 +90,10 @@ pkgs.mkShell {
     ''}
     # A host build's opt and llc (src/toolchain.ab), whatever else is first on PATH.
     export ABLA_LLVM_TOOLS="${llvmTools}/bin"
+    ${pkgs.lib.optionalString (pkgs.stdenv.hostPlatform.system == "x86_64-linux") ''
+      export ABLA_RELEASE_PLAN_DEFAULT_PLUGIN="${releasePlanPlugin}/lib/abla-release-plan.so"
+      export ABLA_RELEASE_PLAN_DEFAULT_OPT="${llvmTools}/bin/opt"
+    ''}
     ${pkgs.lib.optionalString xtensa ''
       # Target-local metadata, not another opt/llc directory on global PATH.
       export ABLA_XTENSA_LLVM_ROOT="''${ABLA_XTENSA_LLVM_ROOT:-${xtensaCohort}}"

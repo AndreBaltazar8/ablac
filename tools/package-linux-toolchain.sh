@@ -51,6 +51,9 @@ for tool in "${tools_to_copy[@]}"; do
     cp "$(realpath "$(command -v "$tool")")" "$bundle/libexec/$tool"
     ln -s "../libexec/$tool" "$bundle/bin/$tool"
 done
+if [[ -n ${ABLA_PORTABLE_LLVM_ROOT:-} && -f $ABLA_PORTABLE_LLVM_ROOT/bin/abla-release-plan.so ]]; then
+    cp "$ABLA_PORTABLE_LLVM_ROOT/bin/abla-release-plan.so" "$bundle/bin/"
+fi
 cp -R "$abla_root/runtime" "$abla_root/stdlib" "$bundle/share/abla/"
 cp "$abla_root/LICENSE" "$bundle/share/licenses/abla.txt"
 if [[ -n ${ABLA_PORTABLE_LLVM_ROOT:-} ]]; then

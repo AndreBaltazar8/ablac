@@ -3412,26 +3412,49 @@ fun bootstrapKeepCompilerBitcode(bitcodePath: string, scratch: BootstrapBuildScr
     exit(if (status == 0) 0 else 1)
 }
 
-fun bootstrapPrepareSplitLlvm(llvmPath: string, preparedPath: string): int {
+fun bootstrapSplitLlvmCommand(llvmPath: string, preparedPath: string, passes: string): LinuxCommand {
     val prepare = bootstrapLlvmToolCommand("opt")
-    prepare.argument("-passes=$BOOTSTRAP_COMPILER_RELEASE_PASSES")
+    prepare.argument("-passes=$passes")
     // No consumer of the release bitcode needs temporary value names. The
     // explicit text/debug path keeps them for inspection.
     if (llvmPath.endsWith(".bc")) prepare.argument("--discard-value-names")
     prepare.argument(llvmPath)
     prepare.argument("-o")
     prepare.argument(preparedPath)
-    val status = bootstrapRunTool(prepare)
+    prepare
+}
+
+fun bootstrapPrepareSplitLlvm(llvmPath: string, preparedPath: string): int {
+    val status = bootstrapRunTool(bootstrapSplitLlvmCommand(
+        llvmPath, preparedPath, BOOTSTRAP_COMPILER_RELEASE_PASSES
+    ))
     // As with the custom O2 profile, an older LLVM may not recognize an option.
-    if (status == 0) 0 else {
-        val fallback = bootstrapLlvmToolCommand("opt")
-        fallback.argument("-passes=default<O1>,globaldce")
-        if (llvmPath.endsWith(".bc")) fallback.argument("--discard-value-names")
-        fallback.argument(llvmPath)
-        fallback.argument("-o")
-        fallback.argument(preparedPath)
-        bootstrapRunTool(fallback)
-    }
+    if (status == 0) 0 else bootstrapRunTool(bootstrapSplitLlvmCommand(
+        llvmPath, preparedPath, "default<O1>,globaldce"
+    ))
+}
+
+// The planner can read opt's live module through a plugin built for that opt.
+// Keep the eager planner for other toolchains and for the backtrace rewrite.
+fun bootstrapTryPreparedReleasePlan(llvmPath: string, preparedPath: string): bool {
+    if (!llvmPath.endsWith(".bc") || bootstrapLlvmBacktrace ||
+        (bootstrapInProcessToolInstalled && bootstrapInProcessEmitterOn())) return false
+    if (bootstrapHostTargetName() != "x86_64-linux") return false
+    val opt = bootstrapHostLlvmTool("opt")
+    val configured = linuxEnvironment("ABLA_RELEASE_PLAN_PLUGIN")
+    val plugin = if (configured.found) configured.value
+        else if (opt == linuxEnvironment("ABLA_RELEASE_PLAN_DEFAULT_OPT").value)
+            linuxEnvironment("ABLA_RELEASE_PLAN_DEFAULT_PLUGIN").value
+        else if (opt.startsWith("/")) Path(opt).parent().child("abla-release-plan.so").text
+        else ""
+    if (plugin == "" || !Path(plugin).info().isFile()) return false
+    val prepare = bootstrapSplitLlvmCommand(
+        llvmPath, preparedPath, "${BOOTSTRAP_COMPILER_RELEASE_PASSES},abla-release-plan"
+    )
+    prepare.argument("-load-pass-plugin=$plugin")
+    prepare.environment("ABLA_RELEASE_PLAN_FILE", "$preparedPath.plan")
+    prepare.environment("ABLA_RELEASE_PLAN_PARTS", "$BOOTSTRAP_NATIVE_PARTS")
+    bootstrapRunTool(prepare) == 0 && Path("$preparedPath.plan").info().isFile()
 }
 
 // The LTO input's first step: clang and the LTO link optimize again after it, so it
@@ -4149,14 +4172,17 @@ fun bootstrapEmitParallelObject(
     outputPath: string
 ): int {
     val preparedPath = "$objectPath.prepartition.bc"
-    var status = bootstrapPrepareSplitLlvm(llvmPath, preparedPath)
-    if (status == 0) status = bootstrapDefineBacktraceTableInBitcode(preparedPath)
-    if (status == 0) {
-        val plan = linuxCommand("/proc/self/exe")
-        plan.argument("--aot-plan")
-        plan.argument(preparedPath)
-        plan.argument("$BOOTSTRAP_NATIVE_PARTS")
-        status = bootstrapRunTool(plan)
+    var status = 0
+    if (!bootstrapTryPreparedReleasePlan(llvmPath, preparedPath)) {
+        status = bootstrapPrepareSplitLlvm(llvmPath, preparedPath)
+        if (status == 0) status = bootstrapDefineBacktraceTableInBitcode(preparedPath)
+        if (status == 0) {
+            val plan = linuxCommand("/proc/self/exe")
+            plan.argument("--aot-plan")
+            plan.argument(preparedPath)
+            plan.argument("$BOOTSTRAP_NATIVE_PARTS")
+            status = bootstrapRunTool(plan)
+        }
     }
     if (status == 0) status = bootstrapEmitReleaseParts(
         preparedPath, BOOTSTRAP_NATIVE_PARTS, outputPath, true
