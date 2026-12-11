@@ -235,6 +235,31 @@ for file in ambiguous unrelated; do
     cmp -s "missing-imports/$file.ab" "missing-imports/$file.before" || fail "unsafe import was applied" "missing-imports/$file.log"
 done
 
+# The extension import is only diagnosed after the type from the first
+# missing import becomes visible. Neither round writes a partial repair.
+mkdir missing-imports/chain
+printf 'class Box(val number: int)\n' > missing-imports/chain/box.ab
+printf 'import "./box.ab"\nfun Box.double(): int = this.number * 2\n' > missing-imports/chain/double.ab
+printf 'import "./box.ab"\nimport "./double.ab"\nfun bridge() = 0\n' > missing-imports/chain/bridge.ab
+printf 'import "./bridge.ab"\nfun main: int = Box(21).double() + bridge()\n' > missing-imports/chain/main.ab
+printf 'import "./bridge.ab"\nimport "./box.ab"\nimport "./double.ab"\nfun main: int = Box(21).double() + bridge()\n' > missing-imports/chain/main.expected
+cp missing-imports/chain/bridge.ab missing-imports/chain/bridge.before
+"$compiler" fix missing-imports/chain/main.ab --only E_NAME_NOT_IMPORTED --write > missing-imports/chain/main.log 2>&1 ||
+    fail "fixed-point import repair failed" missing-imports/chain/main.log
+cmp -s missing-imports/chain/main.ab missing-imports/chain/main.expected ||
+    { diff -u missing-imports/chain/main.expected missing-imports/chain/main.ab || true; fail "did not repair both layers" missing-imports/chain/main.log; }
+cmp -s missing-imports/chain/bridge.ab missing-imports/chain/bridge.before || fail "the repair edited an unselected dependency"
+printf 'import "./bridge.ab"\nfun blocked(): int = Box(0).number + bridge()\n' > missing-imports/chain/blocked.ab
+printf 'import "./bridge.ab"\nimport "./blocked.ab"\nfun main: int = Box(21).double() + blocked()\n' > missing-imports/chain/scoped.ab
+cp missing-imports/chain/scoped.ab missing-imports/chain/scoped.before
+cp missing-imports/chain/blocked.ab missing-imports/chain/blocked.before
+"$compiler" fix missing-imports/chain/scoped.ab --only E_NAME_NOT_IMPORTED --write > missing-imports/chain/scoped.log 2>&1 ||
+    fail "fixed-point scope refusal failed" missing-imports/chain/scoped.log
+grep -qF 'no further unique-provider imports in the selected files' missing-imports/chain/scoped.log &&
+    cmp -s missing-imports/chain/scoped.ab missing-imports/chain/scoped.before &&
+    cmp -s missing-imports/chain/blocked.ab missing-imports/chain/blocked.before ||
+    fail "a stalled repair wrote a partial fix" missing-imports/chain/scoped.log
+
 # A program with compile-time code (compile-time.ab): the fix away from its `#` sites is applied, the one inside a site is left.
 cp "$cases/compile-time.ab" ct.ab
 "$compiler" fix ct.ab --write > ct.log 2>&1 || fail "compile-time code failed" ct.log

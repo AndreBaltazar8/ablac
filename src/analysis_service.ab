@@ -1642,7 +1642,8 @@ fun bootstrapAnalysisSnapshotPreservesUneditedSymbols(
     edits: Json,
     // (`refactor/validate` with `"unreachedDocuments": true`, as `ablac fix` asks: a document the edited program no longer reaches,
     // a module only an unused import named, is no change to it.)
-    unreachedAllowed: bool = false
+    unreachedAllowed: bool = false,
+    inferUntyped: bool = false
 ): bool {
     var preserved = true
     val baselineDocuments = baseline.get("documents")
@@ -1661,8 +1662,14 @@ fun bootstrapAnalysisSnapshotPreservesUneditedSymbols(
                 val after = prospectiveDocuments.at(afterIndex)
                 if (after.getString("uri") == uri) {
                     found = true
-                    matched = jsonStringify(before.get("symbols")) ==
-                        jsonStringify(after.get("symbols"))
+                    val oldSymbols = before.get("symbols")
+                    val newSymbols = after.get("symbols")
+                    // A strict-import failure can leave only the outline of this source. Accept newly inferred function
+                    // result details for the same declarations, while still comparing the rest of the outline exactly.
+                    val occurrences = before.get("occurrences")
+                    val comparable = if (inferUntyped && occurrences.isArray() && occurrences.size() == 0)
+                        bootstrapAnalysisGraphKeepInferred(oldSymbols, newSymbols) else oldSymbols
+                    matched = jsonStringify(comparable) == jsonStringify(newSymbols)
                 }
                 afterIndex = afterIndex + 1
             }
@@ -1835,6 +1842,7 @@ fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = f
     val prospective = if (valid) candidate.snapshot() else jsonNull()
     if (bootstrapAnalysisBudgetExpired())
         return $json {"valid": false, "reason": "analysis incomplete: request time budget exceeded"}
+    val canExtendImports = valid && importSnapshot
     if (valid && !prospective.get("complete").asBoolean() && !(pendingAllowed && bootstrapAnalysisOnlyPending(prospective) &&
         prospective.get("pending").size() == baseline.get("pending").size())) {
         valid = false
@@ -1850,7 +1858,8 @@ fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = f
         introduced = bootstrapAnalysisSnapshotIntroducedDiagnostics(baseline, prospective, params.getString("diagnostics") == "errors")
     }
     if (valid && !bootstrapAnalysisSnapshotPreservesUneditedSymbols(
-        baseline, prospective, edits, params.get("unreachedDocuments").isBoolean() && params.get("unreachedDocuments").asBoolean()
+        baseline, prospective, edits, params.get("unreachedDocuments").isBoolean() && params.get("unreachedDocuments").asBoolean(),
+        importSnapshot
     )) {
         valid = false
         reason = "prospective edit changes symbols outside edited documents"
@@ -1860,8 +1869,22 @@ fun BootstrapAnalysisService.validateEdit(params: Json, missingImports: bool = f
     if (valid && missingImports && !importSnapshot) $json {"valid": true}
     else if (valid) $json {"valid": true, "snapshot": candidate.graphMaterialize(
         if (params.get("documents").isArray()) bootstrapAnalysisSnapshotOnly(prospective, params.get("documents")) else prospective)}
+    // The CLI can extend an unvalidated plan from the next layer of diagnostics. Regular editor requests cannot use that path.
+    else if (canExtendImports && bootstrapAnalysisHasMissingImport(prospective))
+        $json {"valid": false, "reason": reason, "importProgress": bootstrapAnalysisSnapshotOnly(prospective, params.get("documents"))}
     else if (!introduced.isNull()) $json {"valid": false, "reason": reason, "introduced": introduced}
     else $json {"valid": false, "reason": reason}
+}
+
+/** Whether the prospective graph reports another missing import that may extend a speculative repair. */
+fun bootstrapAnalysisHasMissingImport(snapshot: Json): bool {
+    if (snapshot.has("issues")) return false
+    for (document in snapshot.get("documents").values) {
+        for (diagnostic in document.get("diagnostics").values) {
+            if (!diagnostic.has("severity") && diagnostic.getString("code") == "E_NAME_NOT_IMPORTED") return true
+        }
+    }
+    false
 }
 
 /** The diagnostics `prospective` has more of than `baseline` (by document, code and message; each of such a kind, the first 32), as

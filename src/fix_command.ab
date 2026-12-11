@@ -33,6 +33,7 @@ import "module.ab"
 import "module_paths.ab"
 
 val BOOTSTRAP_FIX_ROUNDS = 5
+val BOOTSTRAP_FIX_IMPORT_ROUNDS = 8
 
 /** The codes applied by default: fixes that keep what the program means. */
 val BOOTSTRAP_FIX_DEFAULT_CODES: array<string> = ["W_UNUSED_IMPORT", "E_NAME_NOT_IMPORTED", "W_REDUNDANT_CONVERSION",
@@ -58,7 +59,8 @@ val BOOTSTRAP_FIX_USAGE = "usage: ablac fix <file.ab | directory>... [--write] [
     "  --only takes these codes only (also a fix that is a choice), --list shows the codes applied by default\n"
 
 /** One fix of one document: its code, where its diagnostic is, and its edits (offsets in the text it was made for). */
-class BootstrapFixCandidate(val code: string, val at: int, val begins: array<int>, val ends: array<int>, val texts: array<string>)
+class BootstrapFixCandidate(val code: string, val at: int, val begins: array<int>, val ends: array<int>, val texts: array<string>,
+    val imports: array<string> = [])
 
 /** The analysis service of one `ablac fix`: the requests it handled, the analyses among them, the text of each document it was
  *  given (with `document/open`, at the version `version`), the fixes left so far with their reasons (by bootstrapFixKey), the uris
@@ -297,15 +299,21 @@ fun bootstrapFixCandidates(document: Json, only: array<string>, compileTime: arr
     }
     // Validate the imports of a file as one edit. Checking each separately can leave a strict graph stopped at the next missing name.
     if (!importChoice && imports.isNotEmpty()) {
-        val begins: array<int> = []
-        val texts: array<string> = []
-        for (insertion in bootstrapCheckedImportInsertions(text, imports)) {
-            begins.append(insertion.at)
-            texts.append(if (control.found && control.value == "parse") "${insertion.newText} + (" else insertion.newText)
-        }
-        if (begins.isNotEmpty()) found.append(BootstrapFixCandidate("E_NAME_NOT_IMPORTED", importAt, begins, begins, texts))
+        val candidate = bootstrapFixImportCandidate(text, importAt, imports, control.found && control.value == "parse")
+        if (candidate.begins.isNotEmpty()) found.append(candidate)
     }
     found
+}
+
+/** Position all planned import lines in the original import block, keeping each source offset relative to the original. */
+fun bootstrapFixImportCandidate(text: string, at: int, imports: array<string>, malformed: bool = false): BootstrapFixCandidate {
+    val begins: array<int> = []
+    val texts: array<string> = []
+    for (insertion in bootstrapCheckedImportInsertions(text, imports)) {
+        begins.append(insertion.at)
+        texts.append(if (malformed) "${insertion.newText} + (" else insertion.newText)
+    }
+    BootstrapFixCandidate("E_NAME_NOT_IMPORTED", at, begins, begins, texts, imports)
 }
 
 // An import can be unused in the old code and required by a selected
@@ -812,6 +820,8 @@ fun bootstrapFixCommand(arguments: array<string>): int {
                 // would read them.)
                 val document = jsonParse(jsonStringify(held), JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true)).value
                 val text = document.getString("text")
+                texts.set(path, text)
+                baselines.set(path, document)
                 val tried: array<BootstrapFixCandidate> = []
                 for (fix in bootstrapFixCandidates(document, only, compileTime.get(path) ?? [])) {
                     // (A fix left in an earlier round is not tried again: it is listed already.)
@@ -835,8 +845,6 @@ fun bootstrapFixCommand(arguments: array<string>): int {
                 }
                 if (taken.isNotEmpty()) {
                     planned.set(path, taken)
-                    texts.set(path, text)
-                    baselines.set(path, document)
                 }
             }
             if (planned.keys().isEmpty()) break
@@ -930,6 +938,52 @@ fun bootstrapFixEdits(fixes: Map<string, array<BootstrapFixCandidate>>): Json {
     jsonArray(edits)
 }
 
+class BootstrapFixImportSearch(val planned: Map<string, array<BootstrapFixCandidate>>, val snapshot: Json, val reason: string)
+
+/** Extend a provisional import plan with each layer of newly visible diagnostics. Every validation starts from the original
+ *  snapshot with the cumulative edits. A plan is returned for writing only after the normal graph and type checks pass. */
+fun bootstrapFixImportRounds(var session: BootstrapFixSession, revision: string, initial: Map<string, array<BootstrapFixCandidate>>,
+    firstProgress: Json, texts: Map<string, string>, baselines: Map<string, Json>): BootstrapFixImportSearch {
+    var prospective = firstProgress
+    var planned = initial
+    // The validation that exposed firstProgress was round one.
+    for (round in 1 until BOOTSTRAP_FIX_IMPORT_ROUNDS) {
+        val next: Map<string, array<BootstrapFixCandidate>> = Map()
+        for (path in planned.keys()) next.set(path, planned.get(path) ?? [])
+        val spans = bootstrapFixCompileTimeSpans(prospective)
+        var added = false
+        for (held in prospective.get("documents").values) {
+            val path = bootstrapAnalysisGraphPath(held.getString("uri"))
+            val original = texts.get(path) ?? continue
+            val document = jsonParse(jsonStringify(held), JsonLimits(1073741824, 256, 100000000, 1073741824, 1000000, true)).value
+            val hints = bootstrapFixCandidates(document, ["E_NAME_NOT_IMPORTED"], spans.get(path) ?? [])
+            if (hints.isEmpty()) continue
+            val prior = planned.get(path) ?? []
+            val imports: array<string> = []
+            for (fix in prior) for (line in fix.imports) imports.append(line)
+            val previousCount = imports.size
+            for (line in hints[0].imports) if (!imports.contains(line)) imports.append(line)
+            if (imports.size == previousCount) continue
+            val at = if (prior.isEmpty()) hints[0].at else prior[0].at
+            val fix = bootstrapFixImportCandidate(original, at, imports)
+            if (fix.begins.isEmpty() || !bootstrapFixParses(bootstrapParse(original), bootstrapFixApply(original, [fix]))) continue
+            next.set(path, [fix])
+            added = true
+        }
+        if (!added) return BootstrapFixImportSearch(initial, jsonNull(), "no further unique-provider imports in the selected files")
+        val answers = bootstrapFixRunValidations(session, revision, [next])
+        val result = (answers.get(2000) ?? jsonNull()).get("result")
+        prospective = result.get("importProgress")
+        if (prospective.isNull()) {
+            val verdict = bootstrapFixVerdict(answers, 0, next, texts, baselines)
+            if (verdict == "") return BootstrapFixImportSearch(next, result.get("snapshot"), "")
+            return BootstrapFixImportSearch(initial, jsonNull(), verdict)
+        }
+        planned = next
+    }
+    BootstrapFixImportSearch(initial, jsonNull(), "missing imports remain after $BOOTSTRAP_FIX_IMPORT_ROUNDS rounds")
+}
+
 /** The fixes of `planned` the program takes: all of them when the service finds no new error with them all; else the set is halved
  *  (in the order of the files and their fixes), a half that passes is taken and one that does not is halved again, down to the fix
  *  that does not pass alone, which is left with its reason (listed in `skipped`, and remembered so that a later round does not try it
@@ -938,10 +992,19 @@ fun bootstrapFixValidate(var session: BootstrapFixSession, revision: string,
     planned: Map<string, array<BootstrapFixCandidate>>, var skipped: array<string>, texts: Map<string, string>,
     baselines: Map<string, Json>): Map<string, array<BootstrapFixCandidate>> {
     val all = bootstrapFixRunValidations(session, revision, [planned])
-    val verdict = bootstrapFixVerdict(all, 0, planned, texts, baselines)
+    var verdict = bootstrapFixVerdict(all, 0, planned, texts, baselines)
+    val result = (all.get(2000) ?? jsonNull()).get("result")
     if (verdict == "") {
-        session.passed = (all.get(2000) ?? jsonNull()).get("result").get("snapshot")
+        session.passed = result.get("snapshot")
         return planned
+    }
+    if (!result.get("importProgress").isNull()) {
+        val search = bootstrapFixImportRounds(session, revision, planned, result.get("importProgress"), texts, baselines)
+        if (search.reason == "") {
+            session.passed = search.snapshot
+            return search.planned
+        }
+        verdict = search.reason
     }
     val owners: array<string> = []
     val fixes: array<BootstrapFixCandidate> = []

@@ -543,7 +543,10 @@ the diagnostic when its name has one provider in the project's dependency graph.
 Add `--write` to apply the repair. The command keeps alphabetized import blocks
 in their existing order and appends to blocks without an established order.
 It checks the edited graph before writing, even if the missing imports stopped
-the original graph before type checking.
+the original graph before type checking. If a repair exposes more missing
+imports, it checks the combined additions for up to eight rounds. A round
+that finds no further repair in the requested files leaves the proposed edits
+unwritten.
 
 Unused locals, parameters and declarations are separate opt-in checks:
 `--warn-unused-locals` (`W_UNUSED_LOCAL`), `--warn-unused-parameters`
