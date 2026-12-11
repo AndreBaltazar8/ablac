@@ -198,4 +198,31 @@ for program in "$cases/existing.ab" main.ab "$cases/size.ab" size.ab "$cases/log
     set -e
     [[ $status -eq 42 ]] || fail "$program exited $status, not 42"
 done
+# A tail fallback, a nullable member guard, and a literal interface override
+# apply together and keep the negative cases in the same fixture.
+"$compiler" fix --list > checked-list.log 2>&1 || fail "checked fix registry failed" checked-list.log
+grep -q '^W_GUARDED_LAST ' checked-list.log && grep -q '^W_REDUNDANT_INTERFACE_OVERRIDE ' checked-list.log &&
+    ! grep -q '^W_MAP_ENTRIES ' checked-list.log || fail "wrong checked fixes in default registry" checked-list.log
+cp "$cases/checked-idioms.ab" checked-idioms.ab
+checked_codes=(--only W_NULLABLE_EARLY_EXIT,W_GUARDED_LAST,W_REDUNDANT_INTERFACE_OVERRIDE)
+"$compiler" fix checked-idioms.ab "${checked_codes[@]}" --write > checked-idioms.log 2>&1 ||
+    fail "checked idioms failed" checked-idioms.log
+cmp -s checked-idioms.ab "$cases/checked-idioms.expected.ab" ||
+    { diff -u "$cases/checked-idioms.expected.ab" checked-idioms.ab || true; fail "wrong checked idiom edits" checked-idioms.log; }
+for code in W_NULLABLE_EARLY_EXIT W_GUARDED_LAST W_REDUNDANT_INTERFACE_OVERRIDE; do
+    count=1
+    if [[ $code == W_GUARDED_LAST ]]; then count=3; fi
+    grep -qF "$code $count" checked-idioms.log || fail "$code: expected $count rewrite(s)" checked-idioms.log
+    cp "$cases/checked-idioms.ab" "control-$code.ab"
+    ABLA_FIX_CONTROL=parse "$compiler" fix "control-$code.ab" --only "$code" --write > "control-$code.log" 2>&1 ||
+        fail "$code: parse control failed" "control-$code.log"
+    grep -q "^skipped $code .*the edited text does not parse to the same program" "control-$code.log" &&
+        cmp -s "control-$code.ab" "$cases/checked-idioms.ab" || fail "$code: malformed edit accepted" "control-$code.log"
+done
+cp "$cases/checked-idioms.ab" original-idioms.ab
+for program in original-idioms checked-idioms; do
+    "$compiler" run "$program.ab" > "$program.run.log" 2>&1 ||
+        fail "$program: runtime behavior differs" "$program.run.log"
+done
+
 echo "fix: usage with no path, a dry run's diff, --write, a second run with nothing to do, --check, --only, and both checks refuse a planted fix; the program is the same"

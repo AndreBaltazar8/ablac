@@ -1,0 +1,296 @@
+import "analysis_service.ab"
+import "frontend_diagnostics.ab"
+import "parser.ab"
+import "sema.ab"
+import "abla/text"
+
+private fun checkedIdiomSite(occurrences: BootstrapAnalysisOccurrenceSet, expression: BootstrapExpression): int {
+    var low = 0
+    var high = occurrences.begins.size
+    while (low < high) {
+        val middle = low + (high - low) / 2
+        if (occurrences.begins[middle] < expression.begin) low = middle + 1
+        else high = middle
+    }
+    if (low < occurrences.begins.size && occurrences.begins[low] == expression.begin &&
+        occurrences.ends[low] == expression.end && occurrences.ids[low] != "") low else -1
+}
+
+private fun checkedIdiomSameName(occurrences: BootstrapAnalysisOccurrenceSet,
+    left: BootstrapExpression, right: BootstrapExpression): bool {
+    if (left.kind != "identifier" || right.kind != "identifier" || left.text != right.text) return false
+    val a = checkedIdiomSite(occurrences, left)
+    val b = checkedIdiomSite(occurrences, right)
+    a >= 0 && b >= 0 && occurrences.ids[a] == occurrences.ids[b]
+}
+
+private fun checkedIdiomScalar(expression: BootstrapExpression): bool {
+    expression.kind == "integer" || expression.kind == "float" || expression.kind == "string" ||
+        expression.kind == "true" || expression.kind == "false" || expression.kind == "null"
+}
+
+private fun checkedIdiomToken(expression: BootstrapExpression, kind: string, value: string): bool =
+    expression.kind == kind && expression.text == value
+
+private fun checkedIdiomReceiverSite(occurrences: BootstrapAnalysisOccurrenceSet,
+    expression: BootstrapExpression): int {
+    if (expression.kind == "identifier") return checkedIdiomSite(occurrences, expression)
+    if (expression.kind != "member" || expression.children.size != 1 ||
+        checkedIdiomReceiverSite(occurrences, expression.children[0]) < 0) return -1
+    val token = BootstrapExpression("identifier", expression.text, expression.end - expression.text.size, expression.end, [])
+    checkedIdiomSite(occurrences, token)
+}
+
+private fun checkedIdiomSameReceiver(occurrences: BootstrapAnalysisOccurrenceSet,
+    left: BootstrapExpression, right: BootstrapExpression): bool {
+    if (left.kind != right.kind || left.text != right.text) return false
+    if (left.kind == "identifier") return checkedIdiomSameName(occurrences, left, right)
+    if (left.kind != "member" || left.children.size != 1 || right.children.size != 1) return false
+    val a = checkedIdiomReceiverSite(occurrences, left)
+    val b = checkedIdiomReceiverSite(occurrences, right)
+    a >= 0 && b >= 0 && occurrences.ids[a] == occurrences.ids[b] &&
+        checkedIdiomSameReceiver(occurrences, left.children[0], right.children[0])
+}
+
+private fun checkedIdiomGuardedReceiver(occurrences: BootstrapAnalysisOccurrenceSet,
+    test: BootstrapExpression, tail: BootstrapExpression): BootstrapExpression? {
+    if (test.kind != ">" || test.children.size != 2 || !checkedIdiomToken(test.children[1], "integer", "0") ||
+        tail.kind != "index" || tail.children.size != 2) return null
+    val length = test.children[0]
+    val offset = tail.children[1]
+    val items = tail.children[0]
+    if (length.kind != "member" || length.text != "size" || length.children.size != 1 ||
+        offset.kind != "-" || offset.children.size != 2 || !checkedIdiomToken(offset.children[1], "integer", "1")) return null
+    val tailLength = offset.children[0]
+    if (tailLength.kind != "member" || tailLength.text != "size" || tailLength.children.size != 1 ||
+        !checkedIdiomSameReceiver(occurrences, items, length.children[0]) ||
+        !checkedIdiomSameReceiver(occurrences, items, tailLength.children[0])) return null
+    val site = checkedIdiomReceiverSite(occurrences, items)
+    if (site < 0 || !bootstrapIsArrayType(occurrences.types[site]) ||
+        bootstrapIsNullableType(bootstrapArrayElementType(occurrences.types[site]))) return null
+    items
+}
+
+private fun checkedIdiomHasDelegatedRead(expression: BootstrapExpression, delegated: Map<string, bool>): bool {
+    if (delegated.has(expression.text)) return true
+    expression.kind == "member" && checkedIdiomHasDelegatedRead(expression.children[0], delegated)
+}
+
+private fun checkedIdiomLocalDelegates(expression: BootstrapExpression, var delegated: Map<string, bool>): void {
+    if ((expression.kind == "local.val" || expression.kind == "local.var") &&
+        expression.children[0].kind == "delegate.initializer") delegated.set(expression.text, true)
+    for (child in expression.children) checkedIdiomLocalDelegates(child, delegated)
+}
+
+private fun checkedIdiomDelegates(source: string, parsed: BootstrapParseResult,
+    declarations: array<BootstrapDeclaration>): Map<string, bool> {
+    val delegated: Map<string, bool> = Map()
+    // A name collision is enough to withhold this hint. The edit can read an
+    // ordinary receiver fewer times, but it must not skip a delegated get.
+    for (declaration in declarations) {
+        if (declaration.expression.kind == "delegate.initializer") {
+            delegated.set(bootstrapCanonicalDeclarationSourceName(declaration.name), true)
+        }
+        for (index in 0 until declaration.parameterDefaults.size) {
+            if (declaration.parameterDefaults[index].kind == "delegate.initializer") {
+                delegated.set(declaration.parameters[index], true)
+            }
+        }
+    }
+    if (source.contains("by")) {
+        for (declaration in parsed.declarations) {
+            checkedIdiomLocalDelegates(declaration.expression, delegated)
+            for (method in declaration.methods) checkedIdiomLocalDelegates(method.expression, delegated)
+        }
+    }
+    delegated
+}
+
+private fun checkedIdiomTailName(source: string, diagnostics: array<BootstrapFrontendDiagnostic>): string {
+    var suffix = 1
+    while (true) {
+        val name = if (suffix == 1) "guardedLast" else "guardedLast$suffix"
+        var used = source.contains(name)
+        for (diagnostic in diagnostics) {
+            if (diagnostic.code == "W_GUARDED_LAST" && diagnostic.fixes[0].newText.startsWith("val $name =")) used = true
+        }
+        if (!used) return name
+        suffix = suffix + 1
+    }
+    ""
+}
+
+// A guarded expression keeps its literal fallback lazy. The update idiom
+// tests the same tail it assigns. Deduplicating that read preserves < even
+// for floating-point NaNs, unlike replacing the condition with max().
+private fun checkedIdiomTail(source: string, path: string, expression: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, locals: Map<string, bool>, delegated: Map<string, bool>,
+    statement: bool, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (expression.kind != "if" || expression.text != "" || expression.children.size != 3 ||
+        expression.begin < 0 || expression.end > source.size) return
+    val test = expression.children[0]
+    val yes = expression.children[1]
+    val fallback = expression.children[2]
+    val end = if (fallback.kind == "missing") yes.end else fallback.end
+    val written = source.slice(expression.begin, end)
+    if (written.contains("//") || written.contains("/*")) return
+    var replacement = ""
+    if (checkedIdiomScalar(fallback) && source.slice(yes.end, fallback.begin).trim() == "else") {
+        val items = checkedIdiomGuardedReceiver(occurrences, test, yes) ?? return
+        if (checkedIdiomHasDelegatedRead(items, delegated)) return
+        val read = source.slice(items.begin, items.end)
+        replacement = "(${read}.last() ?? ${source.slice(fallback.begin, fallback.end)})"
+    } else if (statement && fallback.kind == "missing" && test.kind == "&&" && test.children.size == 2 &&
+        yes.kind == "assign" && yes.children.size == 1) {
+        val comparison = test.children[1]
+        if (comparison.kind != "<" || comparison.children.size != 2 ||
+            !checkedIdiomToken(comparison.children[0], "identifier", yes.text)) return
+        val local = checkedIdiomSite(occurrences, comparison.children[0])
+        val target = BootstrapExpression("identifier", yes.text, yes.begin, yes.begin + yes.text.size, [])
+        if (local < 0 || locals.get(occurrences.ids[local]) != true ||
+            !checkedIdiomSameName(occurrences, comparison.children[0], target)) return
+        val items = checkedIdiomGuardedReceiver(occurrences, test.children[0], comparison.children[1]) ?? return
+        val other = checkedIdiomGuardedReceiver(occurrences, test.children[0], yes.children[0]) ?? return
+        val element = bootstrapArrayElementType(occurrences.types[checkedIdiomReceiverSite(occurrences, items)])
+        if ((element != "f64" && element != "int" && element != "i64" && element != "f32") ||
+            occurrences.types[local] != element || checkedIdiomHasDelegatedRead(items, delegated) ||
+            !checkedIdiomSameReceiver(occurrences, items, other)) return
+        var begin = expression.begin
+        while (begin > 0 && (source[begin - 1] == 32 || source[begin - 1] == 9)) begin = begin - 1
+        if (begin == 0 || source[begin - 1] != 10) return
+        val indent = source.slice(begin, expression.begin)
+        val read = source.slice(items.begin, items.end)
+        val name = checkedIdiomTailName(source, diagnostics)
+        // The current local is the fallback. The comparison with itself
+        // cannot succeed for these numeric types, including NaN.
+        replacement = "val $name = ${read}.last() ?? ${yes.text}\n${indent}if (${yes.text} < $name) ${yes.text} = $name"
+    }
+    if (replacement == "") return
+    val title = "Use last() for the guarded tail read"
+    diagnostics.append(BootstrapFrontendDiagnostic("W_GUARDED_LAST", title, path, expression.begin, end,
+        fixes = [BootstrapFrontendFix(title, "rewrite", expression.begin, end, replacement)], severity = "warning"))
+}
+
+private fun checkedIdiomEntries(path: string, expression: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (expression.kind != "for" || expression.children.size != 2 || bootstrapLoopLabel(expression) != "") return
+    val keys = expression.children[0]
+    val body = expression.children[1]
+    if (keys.kind != "member.call" || keys.text != "keys" || keys.children.size != 1 ||
+        body.kind != "block" || body.children.isEmpty()) return
+    val binding = body.children[0]
+    if (binding.kind != "local.val" || binding.children.size != 2) return
+    val lookup = binding.children[0]
+    if (lookup.kind != "member.call" || lookup.text != "get" || lookup.children.size != 2 ||
+        !checkedIdiomSameName(occurrences, keys.children[0], lookup.children[0])) return
+    val map = checkedIdiomSite(occurrences, keys.children[0])
+    val key = lookup.children[1]
+    if (map < 0 || !bootstrapIsMapType(occurrences.types[map]) ||
+        key.kind != "identifier" || key.text != expression.text || checkedIdiomSite(occurrences, key) < 0) return
+    diagnostics.append(BootstrapFrontendDiagnostic("W_MAP_ENTRIES",
+        "Consider iterating over entries() from abla/map. It allocates a snapshot of the map.",
+        path, keys.begin, keys.end, severity = "warning"))
+}
+
+private fun checkedIdiomWalk(source: string, path: string, expression: BootstrapExpression,
+    occurrences: BootstrapAnalysisOccurrenceSet, locals: Map<string, bool>, delegated: Map<string, bool>,
+    tail: bool, entries: bool, statement: bool,
+    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (tail && expression.kind == "if") checkedIdiomTail(source, path, expression, occurrences, locals, delegated, statement, diagnostics)
+    if (entries && expression.kind == "for") checkedIdiomEntries(path, expression, occurrences, diagnostics)
+    for (index in 0 until expression.children.size) {
+        checkedIdiomWalk(source, path, expression.children[index], occurrences, locals, delegated, tail, entries,
+            expression.kind == "block" && index + 1 < expression.children.size, diagnostics)
+    }
+}
+
+private fun checkedIdiomLiteralBody(expression: BootstrapExpression): bool {
+    if (checkedIdiomScalar(expression)) return true
+    if (expression.kind == "return" && expression.children.size == 1) {
+        return expression.children[0].kind == "missing" || checkedIdiomScalar(expression.children[0])
+    }
+    if (expression.kind != "block") return false
+    if (expression.children.isEmpty()) return true
+    expression.children.size == 1 && checkedIdiomLiteralBody(expression.children[0])
+}
+
+private fun checkedIdiomPlainMethod(method: BootstrapDeclaration): bool {
+    if (method.kind != "fun" || method.isPrivate || method.isTrusted || method.isNoEscape ||
+        method.annotations.isNotEmpty() || method.typeParameters.isNotEmpty() ||
+        method.resultType == "inferred" || !checkedIdiomLiteralBody(method.expression)) return false
+    for (value in method.parameterDefaults) if (value.kind != "missing") return false
+    true
+}
+
+private fun checkedIdiomDefault(source: string, path: string, owner: BootstrapDeclaration,
+    method: BootstrapDeclaration, declarations: array<BootstrapDeclaration>,
+    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    if (!checkedIdiomPlainMethod(method) || method.begin < 0 || method.end > source.size) return
+    val provider = bootstrapDefaultInterface(declarations, owner.name, method.name)
+    val iface = bootstrapInterfaceIndexIn(declarations, provider)
+    // Keep this first rule within one file: the exact spelling and comments
+    // of both bodies are available, even with unsaved edits.
+    if (iface < 0 || declarations[iface].sourceIdentity != path) return
+    for (candidate in declarations) {
+        if (candidate.kind == "fun" && candidate.extensionOwner == owner.name &&
+            bootstrapCanonicalDeclarationHasSourceName(candidate.name, method.name)) return
+    }
+    for (default in bootstrapInterfaceMembers(declarations[iface])) {
+        if (default.name != method.name || !checkedIdiomPlainMethod(default) ||
+            !bootstrapConformanceSignatureMatches(default, method) ||
+            default.parameters.size != method.parameters.size ||
+            default.begin < 0 || default.end > source.size) continue
+        for (index in 0 until method.parameters.size) {
+            if (method.parameters[index] != default.parameters[index]) return
+        }
+        val written = source.slice(method.begin, method.end).trim()
+        if (!written.startsWith("fun ") || written.contains("//") || written.contains("/*") ||
+            written != source.slice(default.begin, default.end).trim()) return
+        var begin = method.begin
+        while (begin > 0 && (source[begin - 1] == 32 || source[begin - 1] == 9)) begin = begin - 1
+        var end = method.end
+        // Only remove a standalone method line, so a preceding annotation
+        // or trailing comment cannot become attached to the next member.
+        if (begin == 0 || source[begin - 1] != 10) return
+        while (end < source.size && (source[end] == 32 || source[end] == 9 || source[end] == 13)) end = end + 1
+        if (end == source.size || source[end] != 10) return
+        val title = "Remove the method identical to its interface default"
+        diagnostics.append(BootstrapFrontendDiagnostic("W_REDUNDANT_INTERFACE_OVERRIDE", title, path, method.begin, method.end,
+            fixes = [BootstrapFrontendFix(title, "remove", begin, end + 1, "")], severity = "warning"))
+        return
+    }
+}
+
+private fun checkedIdiomHasLastOverride(declarations: array<BootstrapDeclaration>): bool {
+    for (declaration in declarations) {
+        if (declaration.extensionOwner != "" && bootstrapCanonicalDeclarationHasSourceName(declaration.name, "last") &&
+            !bootstrapStandardLibraryModuleSource(declaration.sourceIdentity)) return true
+    }
+    false
+}
+
+/** Append the checked tail and default edits and the snapshot-only map suggestion. */
+fun bootstrapAnalysisCheckedIdioms(source: string, path: string, parsed: BootstrapParseResult,
+    occurrences: BootstrapAnalysisOccurrenceSet, declarations: array<BootstrapDeclaration>, locals: Map<string, bool>,
+    var diagnostics: array<BootstrapFrontendDiagnostic>): void {
+    val tail = source.contains("if") && source.contains(".size") && source.contains("[") && !checkedIdiomHasLastOverride(declarations)
+    val entries = source.contains(".keys(") && source.contains(".get(")
+    val overrides = source.contains("interface ")
+    if (!tail && !entries && !overrides) return
+    val delegated: Map<string, bool> = if (tail) checkedIdiomDelegates(source, parsed, declarations) else Map<string, bool>()
+    for (declaration in parsed.declarations) {
+        if (declaration.sourceIdentity != path || declaration.typeParameters.isNotEmpty()) continue
+        if (tail || entries) {
+            checkedIdiomWalk(source, path, declaration.expression, occurrences, locals, delegated, tail, entries, false, diagnostics)
+            for (method in declaration.methods) {
+                if (method.typeParameters.isEmpty()) checkedIdiomWalk(source, path, method.expression, occurrences, locals, delegated, tail, entries, false, diagnostics)
+            }
+        }
+        if (!overrides || declaration.kind != "class" || declaration.conformances.isEmpty()) continue
+        for (owner in declarations) {
+            if (owner.kind != "class" || owner.sourceIdentity != path || owner.begin != declaration.begin ||
+                owner.typeParameters.isNotEmpty()) continue
+            for (method in declaration.methods) checkedIdiomDefault(source, path, owner, method, declarations, diagnostics)
+        }
+    }
+}

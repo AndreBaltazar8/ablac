@@ -607,12 +607,15 @@ or use `export import` when a package entry is meant to pass that module on.
 
 ## Editor idiom hints
 
-These hints appear in checked workspace files in graph analysis and carry a
-quick fix. They leave comments and code with uncertain types or effects alone.
+These hints appear in checked workspace files in graph analysis. Hints with
+edits leave comments and code with uncertain types or effects alone.
 
 | Code | Meaning |
 |---|---|
-| `W_NULLABLE_EARLY_EXIT` | Combine an inferred nullable scalar binding and the immediately following null guard with `?? return` or `?? continue`. The null branch must only exit, with at most a literal return value. The initializer still runs once. |
+| `W_NULLABLE_EARLY_EXIT` | Combine an inferred nullable scalar binding and the immediately following null guard with `?? return` or `?? continue`. A nullable object binding also qualifies when its only later use is the block’s final field read. The null branch must only exit, with at most a literal return value. The initializer still runs once. |
+| `W_GUARDED_LAST` | Use `last() ?? fallback` for `if (xs.size > 0) xs[xs.size - 1] else fallback` when `xs` resolves to the same array of non-null elements throughout and the fallback is a literal. Also combine a nonempty check and a guarded local update that compares with the tail and assigns that same tail. |
+| `W_REDUNDANT_INTERFACE_OVERRIDE` | Remove a standalone method identical to its resolved interface default in the same file. The methods must have matching parameter types and modes, names and written result types, with a constant or empty body. Ambiguous defaults, competing extensions, comments and annotations keep the override. |
+| `W_MAP_ENTRIES` | Suggest iterating over `entries()` from `abla/map` when a loop over `keys()` begins by looking up the current key in the same map. It allocates a snapshot, so the suggestion carries no edit. |
 | `W_ARRAY_MAPPED` | Replace a fresh array and the immediately following single-append loop with [`array.mapped`](stdlib/arrays.md). The hint covers simple scalar transforms with no calls or captures when the standard extension is already imported and resolves unambiguously. |
 | `W_LOGICAL_ASSIGNMENT` | Replace `x = x && expr` or `x = x \|\| expr` with the corresponding Boolean assignment for an ordinary mutable local. |
 | `W_COMPOUND_ASSIGNMENT` | Replace `x = x + expr` (or `-`, `*`, `/`, `%`) with `x += expr` for an ordinary mutable local. The two spellings parse to the same tree. A left operand that is itself an operation (`x = x - a - b`), a parenthesized read and a comment inside the update are left alone. |

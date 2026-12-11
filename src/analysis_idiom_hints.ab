@@ -1,6 +1,7 @@
 // Editor-only suggestions. Match the written AST using the resolved types
 // already exported by graph analysis. There is no second parse or type pass.
 import "analysis_service.ab"
+import "analysis_checked_idioms.ab"
 import "frontend_diagnostics.ab"
 import "module.ab"
 import "parser.ab"
@@ -34,7 +35,7 @@ private fun idiomHasComment(source: string): bool = source.contains("//") || sou
 private fun idiomScalar(type: string): bool =
     type == "i64" || type == "int" || type == "string" || type == "bool"
 
-private fun idiomNullableEdit(source: string, local: BootstrapExpression, guard: BootstrapExpression,
+private fun idiomNullableEdit(source: string, local: BootstrapExpression, guard: BootstrapExpression, result: BootstrapExpression?,
     occurrences: BootstrapAnalysisOccurrenceSet): string {
     val initializer = local.children[0]
     if (local.children[1].text != "inferred" || guard.text != "" || guard.children.size != 3 ||
@@ -51,8 +52,21 @@ private fun idiomNullableEdit(source: string, local: BootstrapExpression, guard:
     val name = if (left.kind == "null") right else left
     if (name.kind != "identifier" || name.text != local.text ||
         (left.kind != "null" && right.kind != "null")) return ""
-    val type = idiomTypeAt(occurrences, name)
-    if (!bootstrapIsNullableType(type) || !idiomScalar(bootstrapNullableElementType(type))) return ""
+    val declaration = idiomOccurrenceAt(occurrences, local.children[1].begin, local.children[1].begin + local.text.size)
+    val use = idiomOccurrenceAt(occurrences, name.begin, name.end)
+    if (declaration < 0 || use < 0 || occurrences.ids[declaration] != occurrences.ids[use]) return ""
+    val type = occurrences.types[use]
+    if (!bootstrapIsNullableType(type)) return ""
+    if (!idiomScalar(bootstrapNullableElementType(type))) {
+        // For other types, only the final member read uses this local.
+        // Overload selection and capture cannot observe the narrowed binding.
+        if (result == null || result.kind != "member" || result.children.size != 1) return ""
+        val receiver = result.children[0]
+        if (receiver.kind != "identifier" || receiver.text != local.text) return ""
+        val at = idiomOccurrenceAt(occurrences, receiver.begin, receiver.end)
+        if (at < 0 || occurrences.ids[at] != occurrences.ids[declaration] ||
+            occurrences.types[at] != bootstrapNullableElementType(type)) return ""
+    }
     val exit = idiomOneStatement(guard.children[1])
     if (exit.kind != "return" && exit.kind != "continue") return ""
     val exitText = source.slice(exit.begin, exit.end)
@@ -195,7 +209,8 @@ private fun idiomAppend(source: string, expression: BootstrapExpression,
             while (after < source.size && (source[after] == 32 || source[after] == 9)) after = after + 1
             if (after < source.size && source[after] != 10 && source[after] != 13 &&
                 source[after] != 59 && source[after] != 125) continue
-            val replacement = if (early) idiomNullableEdit(source, local, next, occurrences)
+            val result = if (index + 3 == expression.children.size) expression.children[index + 2] else null
+            val replacement = if (early) idiomNullableEdit(source, local, next, result, occurrences)
                 else idiomMappedEdit(source, local, next, occurrences)
             if (replacement != "") {
                 val code = if (early) "W_NULLABLE_EARLY_EXIT" else "W_ARRAY_MAPPED"
@@ -1070,6 +1085,7 @@ fun bootstrapAnalysisIdiomHints(source: string, path: string, parsed: BootstrapP
     for (declaration in parsed.declarations) {
         idiomDeclaration(source, declaration, occurrences, nullable, mapped, diagnostics, path, updates, locals, sizes, collectionUses)
     }
+    bootstrapAnalysisCheckedIdioms(source, path, parsed, occurrences, declarations, locals, diagnostics)
     if (declarations.size > 0) idiomPositionalCalls(source, path, parsed, occurrences, declarations, diagnostics)
     if (declarations.size > 0) idiomCopyHints(source, path, parsed, occurrences, declarations, diagnostics)
     if (redundantThis && source.contains("this.")) idiomRedundantThis(source, path, parsed, occurrences, diagnostics)
