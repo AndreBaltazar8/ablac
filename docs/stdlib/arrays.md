@@ -209,3 +209,35 @@ and `array<string>.sorted()` calls keep working with their usual imports or
 the prelude. The existing `minOf` and `maxOf` still return a key selected by
 the caller. The [ordered query example](../tour/07-collections.md#choose-an-extreme-or-sort)
 uses these methods on an array of `i32`.
+
+## Double-ended queues
+
+`abla/collections` provides `Deque<T>` for copyable values. Start with
+`deque<T>()`. Pushing at either end takes amortized O(1) time. Popping,
+reading either end, and `size()` take O(1) time. The end operations return
+`null` on an empty deque. `values()` returns an array snapshot in
+front-to-back order, so iterating the snapshot is independent of later
+pushes and pops. Making the snapshot takes O(n) time and space.
+For a deque of nullable values, the end operations also return `null`
+for a stored null. Use `size()` to distinguish an empty deque.
+
+```abla
+import "abla/collections"
+import "abla/io"
+
+fun main {
+    val pending = deque<string>()
+    pending.pushBack("regular")
+    pending.pushFront("urgent")
+    println(pending.front() ?? "none")
+    for (name in pending.values()) println("queued $name")
+    println("sent ${pending.popFront() ?? "none"}")
+    println("remaining ${pending.size()}")
+}
+// output:
+// urgent
+// queued urgent
+// queued regular
+// sent urgent
+// remaining 1
+```

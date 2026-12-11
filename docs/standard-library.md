@@ -48,6 +48,7 @@ adjacent comments, not `@param` tags in a function's comment.
 |---|---|
 | [Text, bytes and number formatting](stdlib/text.md) | `abla/text`, `abla/bytes`, `abla/float/text` |
 | [Arrays](stdlib/arrays.md) | `abla/array` |
+| [Double-ended queues](stdlib/arrays.md#double-ended-queues) | `abla/collections` |
 | [Console, files, processes and time](stdlib/system.md) | `abla/io`, `abla/fs`, `abla/process/*` |
 | [Numbers, bits and randomness](stdlib/numbers.md) | `abla/core`, `abla/math`, `abla/math/v8`, `abla/math/fast`, `abla/float`, `abla/bits`, `abla/integer`, `abla/random` |
 | [Vectors](stdlib/simd.md) | `abla/simd`, `abla/simd/target` |
@@ -84,6 +85,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/bits` | named functions for 64-bit bit operations |
 | `abla/bytes` | byte buffers, byte encoding, borrowed slices, stable hashing |
 | `abla/array` | `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays |
+| `abla/collections` | ring-buffer double-ended queues |
 | `abla/map` | `getOrDefault` on maps (`isEmpty`, `size`, `get`, `set` and the rest are built in); `entries()`, the keys with their values as `array<MapEntry<K, V>>` (`key`, `value`) |
 | `abla/tuple` | `Pair<A, B>` (`first`, `second`) and `Triple<A, B, C>` (`first`, `second`, `third`): classes for two or three results, taken apart by `val (a, b) = pair` |
 | `abla/result` | `Result<T>` (`Ok<T>`, `Err<T>`), `Failure(code, message, detail)`, `valueOrNull`, `unwrap`, `orFail`, `failed`; `ResourceResult<T>` for a resource value ([results](stdlib/result.md)) |
