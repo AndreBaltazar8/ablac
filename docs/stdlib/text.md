@@ -78,6 +78,7 @@ fun main {
 | `s.startsWith(prefix)`, `s.endsWith(suffix)`, `s.contains(needle)` | `bool` |
 | `s.indexOf(needle, from = 0)`, `s.lastIndexOf(needle)` | byte position, or `-1` |
 | `s.split(separator)` | the pieces between separators: `n` separators give `n + 1` pieces, empty ones included; an empty separator gives the whole string |
+| `s.splitExact(separator, count)` | the same pieces, or `null` if there are too many or too few. A count below one returns `null`. |
 | `s.splitWhitespace()` | the pieces between runs of ASCII whitespace (space, bytes 9–13): a run is one separator and there are no empty pieces, so `"  a \t b\n".splitWhitespace()` is `["a", "b"]` and a blank string gives `[]`. Unicode spaces (U+00A0, U+2003 and so on) are not separators, as for `trim` |
 | `textJoin(parts, separator = "")` | the parts with the separator between them |
 | `parts.join(separator = "")` | the same operation as an `array<string>` method |
