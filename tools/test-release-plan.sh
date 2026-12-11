@@ -66,6 +66,11 @@ if "$driver" run "$opt" "$plugin" '-passes=abla-release-plan' "$work/module.ll" 
     exit 1
 fi
 test ! -e "$work/planned.bc" && test ! -e "$work/planned.bc.plan"
+if PATH="$work/probe:$PATH" "$driver" run "$opt" "$plugin" '-passes=abla-release-plan' "$work/module.ll" -o "$work/planned.bc"; then
+    echo 'release planner loaded a previously refused LLVM image' >&2
+    exit 1
+fi
+test ! -e "$ABLA_TEST_HASH_ATTEMPT" && test ! -e "$work/planned.bc"
 if "$driver" run "$opt" "$work/missing.so" '-passes=abla-release-plan' "$work/module.ll" -o "$work/planned.bc"; then
     echo 'release planner accepted a missing plugin' >&2
     exit 1
