@@ -4126,6 +4126,45 @@ tests.checked_interface = async () => {
     }
 };
 
+tests.long_void_body = async () => {
+    const original = 'fun calculation(n: int): void {\n    var result = n\n' +
+        Array.from({ length: 64 }, (_, step) => `    result = (result + ${100 + step}) * (result - ${200 + step})\n`).join('') +
+        '    return\n}\n';
+    assert.ok(bytes(original) > 1024);
+    const p = fixture('long-void-body', { 'main.ab': 'fun main: int = 0\n', 'work.ab': original });
+    const outside = path.join(p, 'work.ab');
+    const trace = { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1' };
+    const mode = 'graph-v2';
+    const incremental = await start(p, { mode, log: 'incremental.stderr', env: { ...trace, ABLA_ANALYSIS_INCREMENTAL_TYPING: '2' } });
+    const full = await start(p, { mode, log: 'full.stderr', env: { ...trace, ABLA_ANALYSIS_INCREMENTAL_TYPING: '0' } });
+    const sessions = [incremental, full];
+    const edit = async (version, text, expectedHits) => {
+        for (const session of sessions) {
+            assert.ok(!('error' in await session.rpc(version === 1 ? 'document/open' : 'document/change',
+                { uri: uri(outside), version, text })));
+            assert.deepEqual((await session.analyze()).deferred, ['outside-types']);
+        }
+        const [actual, expected] = await Promise.all(sessions.map(session => session.analyze()));
+        sameReply(actual, expected);
+        const snapshot = doc(actual, outside);
+        assert.equal(snapshot.text, text);
+        assert.equal(snapshot.version, version);
+        const params = { uri: uri(outside), offset: bytes(text.slice(0, text.lastIndexOf('result -'))), revision: actual.revision };
+        const [found, reference] = await Promise.all(sessions.map(session => session.rpc('query/hover', params)));
+        sameReply(found, reference);
+        assert.ok(found.result.value);
+        assert.equal(traced(incremental, SCALAR_RECHECK), expectedHits, fs.readFileSync(incremental.log, 'utf8'));
+    };
+    try {
+        await Promise.all(sessions.map(session => session.analyze()));
+        await edit(1, original, 0);
+        await edit(2, original.replace('result + 131', 'result + 1301'), 1);
+        await edit(3, original.replace('result - 250', 'result - 25'), 2);
+        // An edited result signature is outside the procedure's body.
+        await edit(4, original.replace(': void', ': int').replace('return\n', 'return result\n'), 2);
+    } finally { await Promise.all(sessions.map(session => session.close())); }
+};
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

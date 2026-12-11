@@ -6,6 +6,8 @@ import "module.ab"
 import "parser.ab"
 import "lexer.ab"
 import "abla/text"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
 import "overload.ab"
 
 class BootstrapAnalysisBodyInsert(
@@ -255,8 +257,10 @@ fun bootstrapAnalysisScalarAnnotations(declaration: BootstrapDeclaration): bool 
 }
 
 fun bootstrapAnalysisScalarFunction(declaration: BootstrapDeclaration, calls: bool = false,
-    classes: Map<string, BootstrapDeclaration> = Map(), globals: Map<string, BootstrapDeclaration> = Map()): bool {
-    if (declaration.kind != "fun" || !bootstrapAnalysisScalarType(declaration.resultType) ||
+    classes: Map<string, BootstrapDeclaration> = Map(), globals: Map<string, BootstrapDeclaration> = Map(),
+    allowVoid: bool = false): bool {
+    val result = declaration.resultType
+    if (declaration.kind != "fun" || (!bootstrapAnalysisScalarType(result) && !(allowVoid && result == "void")) ||
         declaration.isTrusted || declaration.isResource || declaration.isNoEscape ||
         !bootstrapAnalysisScalarAnnotations(declaration) || declaration.typeParameters.size != 0 ||
         declaration.extensionOwner != "" || declaration.externalLibrary != "" ||
@@ -317,7 +321,20 @@ fun bootstrapAnalysisScalarFunction(declaration: BootstrapDeclaration, calls: bo
     }
     for (kind in declaration.parameterKinds) if (kind != "parameter") return false
     for (defaultValue in declaration.parameterDefaults) if (defaultValue.kind != "missing") return false
-    bootstrapAnalysisScalarExpression(declaration.expression, scalars, 0, calls, strings, members)
+    val body = declaration.expression
+    if (result != "void") return bootstrapAnalysisScalarExpression(body, scalars, 0, calls, strings, members)
+    // A void procedure of scalar parameters and local statements has no inferred result,
+    // borrow result, global reads or callees whose effects could change.
+    if (body.kind != "block" || body.text != "" || scalars.size != declaration.parameters.size || members.size != 0) return false
+    for (statement in body.children) {
+        if (statement.kind == "return" && statement.children.size == 1 && statement.children[0].kind == "missing") continue
+        if (!bootstrapAnalysisScalarStatement(statement, scalars, 0, false)) {
+            val first = if (statement.children.size == 0) "" else " / ${statement.children[0].kind}"
+            bootstrapAnalysisBodyTrace("unsupported void statement ${statement.kind}$first at ${statement.begin}")
+            return false
+        }
+    }
+    true
 }
 
 /** Whether `method` of `record` is one a checked body may call: a function of written scalar or string parameter and scalar result types (or a `string`
@@ -477,8 +494,9 @@ fun bootstrapAnalysisScalarCallNames(expression: BootstrapExpression, var names:
 }
 
 fun bootstrapAnalysisScalarInterfaceMatches(surface: BootstrapDeclaration, prepared: BootstrapDeclaration, calls: bool,
-    classes: Map<string, BootstrapDeclaration> = Map(), globals: Map<string, BootstrapDeclaration> = Map()): bool =
-    bootstrapAnalysisScalarFunction(prepared, calls, classes, globals) && surface.sourceIdentity == prepared.sourceIdentity &&
+    classes: Map<string, BootstrapDeclaration> = Map(), globals: Map<string, BootstrapDeclaration> = Map(),
+    allowVoid: bool = false): bool =
+    bootstrapAnalysisScalarFunction(prepared, calls, classes, globals, allowVoid) && surface.sourceIdentity == prepared.sourceIdentity &&
     surface.resultType == prepared.resultType &&
     bootstrapAnalysisReplayStrings(surface.parameters, prepared.parameters) &&
     bootstrapAnalysisReplayStrings(surface.parameterTypes, prepared.parameterTypes) &&
@@ -534,6 +552,12 @@ fun bootstrapAnalysisScalarResultChange(before: string, after: string,
     null
 }
 
+private fun bootstrapAnalysisBodyTrace(reason: string): void {
+    if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
+        linuxWriteStandardError("abla-analysis-typing body fallback: $reason\n")
+    }
+}
+
 fun bootstrapAnalysisScalarChange(before: string, after: string,
     parsed: BootstrapParseResult, project: BootstrapParseResult): BootstrapAnalysisScalarEdit? {
     if (parsed.errors != 0 || parsed.extensionErrors != 0) return null
@@ -577,13 +601,24 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
         val start = bootstrapAnalysisBodyStart(after, body.begin)
         val end = bootstrapAnalysisBodyEnd(after, start, body.end)
         val oldEnd = end - shift
-        if (changed < start || changed >= end || end - start > 1024 ||
-            oldEnd <= start || oldEnd > before.size || oldEnd - start > 1024 ||
-            before.slice(oldEnd, before.size) != after.slice(end, after.size) ||
-            !bootstrapAnalysisScalarFunction(declaration, true, classes, globals)) continue
+        if (changed < start || changed >= end) continue
+        if (end - start > 8192 || oldEnd - start > 8192) {
+            bootstrapAnalysisBodyTrace("body byte limit")
+            continue
+        }
+        if (oldEnd <= start || oldEnd > before.size ||
+            before.slice(oldEnd, before.size) != after.slice(end, after.size)) {
+            bootstrapAnalysisBodyTrace("edit extends outside the body")
+            continue
+        }
+        if (!bootstrapAnalysisScalarFunction(declaration, true, classes, globals, allowVoid = true)) {
+            bootstrapAnalysisBodyTrace("current body outside the checked grammar")
+            continue
+        }
         val old = bootstrapParseWithIdentity(before.slice(declaration.begin, oldEnd), declaration.sourceIdentity)
         if (old.errors != 0 || old.extensionErrors != 0 || old.declarations.size != 1 ||
-            !bootstrapAnalysisScalarFunction(old.declarations[0], true, classes, globals) ||
+            old.declarations[0].resultType != declaration.resultType ||
+            !bootstrapAnalysisScalarFunction(old.declarations[0], true, classes, globals, allowVoid = true) ||
             bootstrapAnalysisBodyStart(before.slice(declaration.begin, oldEnd), old.declarations[0].expression.begin) != start - declaration.begin ||
             bootstrapAnalysisBodyEnd(before.slice(declaration.begin, oldEnd), start - declaration.begin,
                 old.declarations[0].expression.end) != oldEnd - declaration.begin) return null
@@ -655,7 +690,7 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
             }
         }
         val own = candidates.get(declaration.name) ?? 0
-        if (own == 0 || !bootstrapAnalysisScalarInterfaceMatches(declaration, project.declarations[own - 1], true, classes, globals)) return null
+        if (own == 0 || !bootstrapAnalysisScalarInterfaceMatches(declaration, project.declarations[own - 1], true, classes, globals, allowVoid = true)) return null
         // A function of the module, by its interface: it is unchanged by the edit, and its body is given to the checker as a
         // placeholder.
         val callees: array<int> = []
