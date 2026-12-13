@@ -16,6 +16,7 @@ import "simd.ab"
 import "../../simd_types.ab"
 import "../../fast_runtime.ab"
 import "abla/text"
+import "../../diagnostic_positions.ab"
 
 // The module initializer, or one of the pieces it calls in order (a large one's
 // globals are cut into pieces: BOOTSTRAP_IR_GLOBALS_CHUNK).
@@ -9836,7 +9837,7 @@ fun bootstrapLlvmEmitFunction(
             // A function that failed typed IR verification is already
             // reported (E_IR_FUNCTION_VERIFICATION); its unlowerable
             // instructions are a consequence, counted by the emission error.
-            if (function.verificationErrors == 0) linuxPrintStandardError(
+            if (function.verificationErrors == 0) linuxPrintStandardError((
                 if ((opcodeHead == 101 && opcode == "extern.intrinsic") &&
                     instruction.text.startsWith("nativeXtensa") &&
                     !bootstrapTextContains(backend.targetTriple, "xtensa"))
@@ -9845,7 +9846,7 @@ fun bootstrapLlvmEmitFunction(
                     bootstrapLlvmWasmAtomicIntrinsic(instruction.text))
                     "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: ${instruction.text} requires --target wasm32-wasi-threads\n"
                 else "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: function `${function.name}` cannot lower result `${instruction.result}` `${opcode}` target `${instruction.text}`\n"
-            )
+            ) + bootstrapLlvmUnsupportedPlace(instruction.position, function.position))
             errors = errors + 1
             // The instruction has no value, and the ones after it may use it:
             // lowering them would hand LLVM a null value. The function stops
@@ -10034,4 +10035,18 @@ fun bootstrapLlvmNativeBracket(
         backend, if (entering) "abla_runtime_native_enter" else "abla_runtime_native_leave", [], "", false, []
     )
     return
+}
+
+// Where an instruction the back end cannot lower came from: its own position, else its function's, as a `-->` line ("" for
+// generated code or a source that can't be read).
+fun bootstrapLlvmUnsupportedPlace(instructionPosition: int, functionPosition: int): string {
+    val position = if (instructionPosition >= 0) instructionPosition else functionPosition
+    val file = bootstrapIrSourcePositionFile(position)
+    if (file < 0 || file >= bootstrapIrSourceFiles.size) return ""
+    val path = bootstrapIrSourceFiles[file]
+    val offset = bootstrapIrSourcePositionOffset(position)
+    var sources = BootstrapDiagnosticSources([], [], [])
+    val index = bootstrapDiagnosticSource(sources, path)
+    if (!sources.readable[index] || offset > sources.contents[index].size) return ""
+    "  --> ${bootstrapDiagnosticLineColumn(path, sources.contents[index], offset)}\n"
 }

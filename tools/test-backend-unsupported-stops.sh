@@ -22,5 +22,11 @@ for mode in "" "--fast"; do
         cat "$output_directory/err" >&2
         exit 1
     fi
+    # It names where the instruction came from: the nativeStaticAllocate call on line 7.
+    if ! grep -E '^  --> .*backend-unsupported-stops/main\.ab:7:[0-9]+$' "$output_directory/err" > /dev/null; then
+        echo "backend unsupported stops ($mode): the diagnostic has no position line" >&2
+        cat "$output_directory/err" >&2
+        exit 1
+    fi
 done
 echo "backend unsupported stops: ok"
