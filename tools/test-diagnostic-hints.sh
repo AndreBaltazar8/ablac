@@ -33,6 +33,7 @@ check invalid-declaration-trailing 1 "E_PARSE_STATEMENT_SEPARATOR"
 check invalid-type-stray-paren 1 "E_PARSE_TOP_LEVEL_DECLARATION" "source[parser]:"
 check invalid-import-comment-path 1 "E_IMPORT_PATH_UNQUOTED" "source[import]:"
 check invalid-compiler-builtin-arity 2 "E_EVAL_INTRINSIC_ARITY" "compilerGeneratedLiftedFunction expects 8 arguments, got 7" "source[evaluator]:"
+check invalid-finalizer-parser-call 2 "E_EVAL_PARSER_CURSOR" "parserExpect needs the cursor of a running subparser" "source[evaluator]:"
 check invalid-compile-function-value 1 "E_COMPILE_RESULT_NOT_LIFTABLE" "is a compile function" "source[site]:"
 check invalid-array-query-missing-import 2 "method.unknown:array:i64.filter" 'help: `filter` is declared in abla/array/query; add `import "abla/array/query"`'
 check invalid-method-missing-import 1 "method.unknown:string.trim" 'help: `trim` is declared in abla/text; add `import "abla/text"`'
