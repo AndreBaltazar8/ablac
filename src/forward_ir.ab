@@ -1,0 +1,255 @@
+import "ir.ab"
+import "sema.ab"
+import "interfaces.ab"
+
+// A small method or @inline extension on a sealed interface can forward operations to
+// its implementer's immutable field. Do this before planning GC frames. Inlining later
+// in LLVM leaves the callee's frame and allocation poll in every iteration.
+// The recipe uses 0 for the field, then arguments and instruction results.
+class BootstrapFieldForward(val owner: string, val arity: int, val field: BootstrapInstruction,
+    val operations: array<BootstrapInstruction>)
+
+fun bootstrapForwardInstruction(i: BootstrapInstruction, result: int, values: array<int>,
+    position: int): BootstrapInstruction {
+    val operands: array<int> = []
+    for (v in i.operands) operands.append(values[v])
+    BootstrapInstruction(i.opcode, result, if (i.left < 0) -1 else values[i.left],
+        if (i.right < 0) -1 else values[i.right], i.text, i.target, i.alternate, operands, i.texts, position)
+}
+
+fun bootstrapForwardScalar(type: string): bool =
+    type == "i64" || type == "bool" || type == "string" || type == "f64" || type == "f32"
+
+// Only scalar inputs and results, apart from the field itself. Even when
+// the stored value comes from an earlier read it cannot publish the receiver.
+// Keep the original calls for operations with callbacks, drops or unbounded
+// allocation. A finite sequence of builtins gets the caller's normal polls.
+fun bootstrapForwardOperation(op: string): bool = when (op) {
+    "map.size", "map.has", "map.set", "map.remove",
+    "array.length", "array.append", "array.truncate", "array.get.i64",
+    "array.get.bool", "array.get.f32", "array.get.f64",
+    "field.get.indexed.i64", "field.get.indexed.bool", "field.get.indexed.f32", "field.get.indexed.f64",
+    "field.set.indexed.i64", "field.set.indexed.bool", "field.set.indexed.f32", "field.set.indexed.f64",
+    "cell.set", "const.bool", "const.i64", "const.void", "!=", "==" -> true
+    else -> false
+}
+
+// The same interface may have several forwarding operations. Search its
+// conformances (including extend declarations and inherited interfaces)
+// only once for this lowering, after generic specialization.
+class BootstrapForwardIndex(
+    val implementations: Map<string, int> = Map(),
+    val recipes: Map<string, BootstrapFieldForward> = Map()
+) {
+    fun sole(lowerer: BootstrapLowerer, owner: string): int {
+        val known = this.implementations.get(owner)
+        if (known != null) return known
+        val classes = bootstrapInterfaceImplementers(lowerer.declarations, owner)
+        val index = if (classes.size == 1) classes[0] else -1
+        this.implementations.set(owner, index)
+        index
+    }
+}
+
+// The dispatcher for a sealed interface with one implementer calls that
+// class's witness with the original arguments in order. Only use such a
+// witness when it is a method of the class (no default or extension).
+fun bootstrapForwardWitnesses(lowerer: BootstrapLowerer, var index: BootstrapForwardIndex) {
+    val witnesses: Map<string, string> = Map()
+    for (owner in lowerer.declarations) {
+        if (!owner.isSealed || owner.kind != "interface") continue
+        for (method in owner.methods) {
+            val dispatch = method.expression
+            if (dispatch.kind != "interface.dispatch" || dispatch.children.size != 1) continue
+            val arm = dispatch.children[0]
+            val target = lowerer.typeDeclarations.find(arm.text)
+            if (target < 0 || lowerer.declarations[target].parameters.size != 1) continue
+            if (arm.children[0].text != method.name) continue
+            witnesses.set("${arm.text}_${method.name}", owner.name)
+        }
+    }
+    if (witnesses.size == 0) return
+    for (f in lowerer.functions) {
+        val owner = witnesses.get(f.name) ?? continue
+        if (f.parameterTypes.size == 0 || f.instructions.size > 12) continue
+        val implementation = f.parameterTypes[0]
+        if (!f.name.startsWith("${implementation}_")) continue
+        val recipe = bootstrapFieldForward(lowerer, f, owner, index) ?? continue
+        index.recipes.set("${owner}${f.name.slice(implementation.size, f.name.size)}", recipe)
+    }
+}
+
+// Follow only branches proved true by the non-null receiver's one possible
+// class. Following only forward jumps also bounds the work at each call.
+fun bootstrapFieldForward(lowerer: BootstrapLowerer, f: BootstrapIrFunction, owner: string,
+    var index: BootstrapForwardIndex): BootstrapFieldForward? {
+    if (f.parameters.size == 0 || f.parameterTypes.size != f.parameters.size || f.parameters[0] != "this" ||
+        f.instructions.size > 64 || f.verificationErrors != 0 ||
+        f.targetFeatures != "" || f.noinlineHint || f.runtimeImplementation) return null
+    val at = lowerer.typeDeclarations.find(owner)
+    if (at < 0 || lowerer.declarations[at].kind != "interface" || !lowerer.declarations[at].isSealed) return null
+    val implementation = index.sole(lowerer, owner)
+    if (implementation < 0) return null
+    val wrapper = lowerer.declarations[implementation]
+    if (f.parameterTypes[0] != owner && f.parameterTypes[0] != wrapper.name) return null
+    if (wrapper.parameters.size != 1 || wrapper.parameterKinds.size != 1 || wrapper.parameterTypes.size != 1 ||
+        wrapper.parameterKinds[0] != "val") return null
+    val type = bootstrapNormalizeType(wrapper.parameterTypes[0])
+    if (bootstrapIrReferenceTag(lowerer.declarations, lowerer.typeDeclarations, type) == 0 &&
+        !bootstrapIsCellType(type)) return null
+    if (!bootstrapForwardScalar(f.resultType) && f.resultType != "void") return null
+    val parameters: Map<string, int> = Map()
+    for (p in 1 until f.parameters.size) {
+        if (!bootstrapForwardScalar(f.parameterTypes[p])) return null
+        parameters.set(f.parameters[p], p)
+    }
+
+    // Negative symbols distinguish the receiver and a proved test from
+    // values that may be used in the forwarded computation.
+    val receiver = -2
+    val proved = -3
+    var count = 0
+    for (i in f.instructions) if (i.result >= count) count = i.result + 1
+    val values = filledArray(count, -1)
+    val locals: Map<string, int> = Map()
+    val ops: array<BootstrapInstruction> = []
+    var field: BootstrapInstruction? = null
+    val base = f.parameters.size
+    var pc = 0
+    while (pc < f.instructions.size) {
+        val i = f.instructions[pc]
+        pc += 1
+        val op = i.opcode
+        val left = if (i.left < 0) -1 else values[i.left]
+        if (op == "parameter.load") {
+            values[i.result] = if (i.text == "this") receiver else parameters.get(i.text) ?? return null
+        } else if (op == "local.load" || op == "place.root") {
+            values[i.result] = if (i.text == "this") receiver else locals.get(i.text) ?? return null
+        } else if (op == "local.declare" || op == "local.set") {
+            locals.set(i.text, left)
+            if (i.result >= 0) values[i.result] = left
+        } else if (op == "local.zero" || op == "place.load" || op == "borrow.mutate" || op == "label") {
+            continue
+        } else if (op == "object.is" || op == "value.is.not.null") {
+            if (left != receiver || (op == "object.is" && i.text != wrapper.name)) return null
+            values[i.result] = proved
+        } else if (op == "branch" || op == "jump") {
+            if (op == "branch" && left != proved) return null
+            while (pc < f.instructions.size && (f.instructions[pc].opcode != "label" ||
+                f.instructions[pc].target != i.target)) pc += 1
+        } else if (op == "field.get.indexed") {
+            if (left != receiver || i.text != wrapper.parameters[0]) return null
+            field = i
+            values[i.result] = 0
+        } else if (bootstrapForwardOperation(op)) {
+            if (i.result < 0) return null
+            // Only the projected field can be an object operand, and only
+            // as the target of an operation. Never store it or the wrapper.
+            if ((i.left >= 0 && left < 0) || (i.right >= 0 && values[i.right] <= 0)) return null
+            for (p in 0 until i.operands.size) {
+                val value = values[i.operands[p]]
+                if (value < 0 || (value == 0 && p != 0)) return null
+            }
+            val result = ops.size + base
+            ops.append(bootstrapForwardInstruction(i, result, values, i.position))
+            values[i.result] = result
+        } else if (op == "return") {
+            if (ops.size == 0 || left != ops.size + base - 1) return null
+            val projection = field ?? return null
+            return BootstrapFieldForward(owner, base, projection, ops)
+        } else return null
+    }
+    null
+}
+
+// A normal local, initialized once and never replaced. Require a later
+// read to keep the wrapper live across the entire span. The projection is
+// an ordinary SSA value, so the caller's root plan also sees every use of
+// the field, including the loop back edge and any intervening collecting call.
+fun bootstrapForwardFieldCalls(f: BootstrapIrFunction, recipes: Map<string, BootstrapFieldForward>): BootstrapIrFunction {
+    if (f.verificationErrors != 0 || f.runtimeImplementation || f.naked) return f
+    var next = 0
+    var found = false
+    for (i in f.instructions) {
+        if (i.result >= next) next = i.result + 1
+        if (i.opcode == "call" && recipes.has(i.text)) found = true
+    }
+    if (!found) return f
+    // Forward only inside a loop. Allocating operations still make the back
+    // edge a safe point. Count overlapping loop ranges.
+    val depth = filledArray(f.instructions.size + 1, 0)
+    val successors = bootstrapIrSuccessorBlocks(f.blocks)
+    for (b in 0 until f.blocks.size) {
+        for (target in successors[b]) if (target >= 0 && target <= b) {
+            depth[f.blocks[target].begin] += 1
+            depth[f.blocks[b].end] -= 1
+        }
+    }
+    val indices = bootstrapIrNameTable(f.locals.size)
+    for (n in 0 until f.locals.size) indices.put(f.locals[n].name, n)
+    val loads: Map<int, string> = Map()
+    val last: Map<string, int> = Map()
+    val replaced: Map<string, bool> = Map()
+    val calls: Map<int, BootstrapFieldForward> = Map()
+    val projections: Map<string, BootstrapInstruction> = Map()
+    for (pc in 0 until f.instructions.size) {
+        val i = f.instructions[pc]
+        if (pc > 0) depth[pc] += depth[pc - 1]
+        if (i.opcode == "local.load") {
+            loads.set(i.result, i.text)
+            last.set(i.text, pc)
+        } else if (i.opcode == "local.assign" || i.opcode == "local.set" || i.opcode == "local.move") {
+            replaced.set(i.text, true)
+        }
+    }
+    for (pc in 0 until f.instructions.size) {
+        val i = f.instructions[pc]
+        if (depth[pc] == 0 || i.opcode != "call" || i.operands.size == 0) continue
+        val recipe = recipes.get(i.text) ?? continue
+        if (i.operands.size != recipe.arity) continue
+        val name = loads.get(i.left) ?? continue
+        if (replaced.has(name) || (last.get(name) ?? -1) <= pc) continue
+        val local = indices.find(name, -1)
+        if (local < 0 || f.localTypes[local] != recipe.owner) continue
+        val declaration = f.locals[local].declaration
+        if (declaration < 0 || depth[declaration] != 0 || f.instructions[declaration].opcode != "local.declare") continue
+        if (!projections.has(name)) {
+            val field = recipe.field
+            val object = f.instructions[declaration].left
+            projections.set(name, BootstrapInstruction(field.opcode, next, object, -1,
+                field.text, field.target, -1, [object], field.texts, i.position))
+            next += 1
+        }
+        calls.set(pc, recipe)
+    }
+    if (calls.size == 0) return f
+    val code: array<BootstrapInstruction> = []
+    for (pc in 0 until f.instructions.size) {
+        val i = f.instructions[pc]
+        val recipe = calls.get(pc)
+        if (recipe == null) {
+            code.append(i)
+            if (i.opcode == "local.declare") {
+                val field = projections.get(i.text)
+                if (field != null) code.append(field)
+            }
+        } else {
+            val name = loads.get(i.left) ?? return f
+            val field = projections.get(name) ?? return f
+            val values = [field.result]
+            for (p in 1 until i.operands.size) values.append(i.operands[p])
+            for (operation in recipe.operations) {
+                val result = if (operation.result == recipe.operations.size + i.operands.size - 1) i.result else next
+                if (result == next) next += 1
+                code.append(bootstrapForwardInstruction(operation, result, values, i.position))
+                values.append(result)
+            }
+        }
+    }
+    val names: array<string> = []
+    for (local in f.locals) names.append(local.name)
+    val forwarded = bootstrapFinalizeIrFunction(f.name, f.parameters, code, f.result,
+        f.parameterTypes, f.resultType, names, f.localTypes, f.inlineHint, f.noinlineHint,
+        f.naked, f.section, f.label, f.position, f.targetFeatures, f.runtimeImplementation)
+    if (forwarded.verificationErrors == 0) forwarded else f
+}

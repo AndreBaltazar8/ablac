@@ -43,6 +43,25 @@ build "$project_root/tests/cases/gc-stress/global-initializer.ab" global-initial
 expect global-initializer 42 ""
 expect global-initializer 42 "" ABLA_GC_STRESS=1
 
+# Each immutable field is read once before its loop. All three map operations
+# and both appends run in the caller with a poll on each back edge. A mutable
+# field in the last loop must be read again after reset.
+forward="$project_root/tests/cases/gc-stress/forward-field.ab"
+build "$forward" forward-field
+expect forward-field 42 "" ABLA_GC_STRESS=1
+"$compiler" --emit-llvm "$forward" > "$output_directory/forward-field.ll"
+awk '
+    /^define / { fields = reads = inserts = removes = appends = polls = 0 }
+    /call .*@abla_field_get_reference\(/ { fields++ }
+    /call .*@abla_array_append\(/ { appends++ }
+    /call .*@abla_map_has\(/ { reads++ }
+    /call .*@abla_map_set\(/ { inserts++ }
+    /call .*@abla_map_remove\(/ { removes++ }
+    /call .*@abla_runtime_memory_pressure_loop\(/ { polls++ }
+    /^}/ && fields == 2 && reads == 1 && inserts == 1 && removes == 1 && appends == 2 && polls >= 2 { found = 1 }
+    END { exit !found }
+' "$output_directory/forward-field.ll" || { echo "gc stress: expected hoisted map and array fields and polled mutation loops" >&2; exit 1; }
+
 modules="$project_root/tests/cases/modules"
 for name in generator-nested generator-lazy generator-affine task-array-move \
     generator-task-capture string-retention bytes; do
