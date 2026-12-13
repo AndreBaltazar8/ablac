@@ -299,6 +299,12 @@ set -e
 expect_failure invalid-dynamic-grant.ab 'error\[E_COMPILE_GRANT_PHASE\]'
 expect_failure invalid-dynamic-subparser.ab \
     'error\[E_EXT_SUBPARSER_REGISTRATION\]: compilerRegisterSubparser registers'
+# A registration the registry refuses is reported at that registration.
+registration_status=0
+"$compiler" --emit-llvm tests/cases/modules/subparser-registration-duplicate.ab \
+    > /dev/null 2> "$output_directory/registration-duplicate.err" || registration_status=$?
+[[ $registration_status -ne 0 ]]
+grep -q -- '--> .*subparser-registration-duplicate\.ab:8:' "$output_directory/registration-duplicate.err"
 expect_failure invalid-generate-after-analysis.ab \
     'error\[E_EXT_GENERATED_MODULE_PHASE\]'
 
