@@ -31,4 +31,6 @@ expect invalid-escape-unknown "E_PARSE_INVALID_ESCAPE" 'unknown escape `\q`' "in
 expect invalid-escape-surrogate "E_PARSE_INVALID_ESCAPE" "invalid Unicode escape"
 expect invalid-escape-short "invalid Unicode escape"
 expect invalid-escape-range "invalid Unicode escape"
+# A backslash that ends the file has nothing to escape: a diagnostic, not a panic.
+expect invalid-escape-trailing 'a `\` with nothing after it to escape'
 echo "string escapes: \\0, \\x, \\u, \\u{…} decode; unknown/short/surrogate/out-of-range rejected"
