@@ -299,6 +299,8 @@ set -e
 expect_failure invalid-dynamic-grant.ab 'error\[E_COMPILE_GRANT_PHASE\]'
 expect_failure invalid-dynamic-subparser.ab \
     'error\[E_EXT_SUBPARSER_REGISTRATION\]: compilerRegisterSubparser registers'
+# A top-level action that fails is reported at that action, in its file.
+expect_failure invalid-bare-action.ab '--> .*invalid-bare-action\.ab:4:2'
 # A registration the registry refuses is reported at that registration.
 registration_status=0
 "$compiler" --emit-llvm tests/cases/modules/subparser-registration-duplicate.ab \
