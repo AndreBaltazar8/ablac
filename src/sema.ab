@@ -7718,6 +7718,23 @@ fun bootstrapRegionCollectLocalValues(expression: BootstrapExpression, parameter
     for (child in expression.children) bootstrapRegionCollectLocalValues(child, parameters, names, values, summary)
 }
 
+/** A store into a fresh result does not reach the objects used to compute its
+ *  scalar arguments. Calls through a local, a parameter or a field have no
+ *  such guarantee even if a top-level function has the same name. */
+fun bootstrapRegionFreshScalarCall(value: BootstrapExpression, parameters: array<string>,
+    summary: BootstrapRegionCallSummary): bool {
+    if (value.kind != "call" || bootstrapRegionParameterIndex(parameters, value.text) >= 0) return false
+    val entry = summary.topLevelNames.find(value.text)
+    if (entry < 0 || summary.topLevelNames.counts[entry] != 1) return false
+    val fn = summary.declarations[summary.topLevelNames.firsts[entry]]
+    if (fn.kind != "fun" || fn.extensionOwner != "" || fn.parameterTypes.size != value.children.size) return false
+    for (type in fn.parameterTypes) if (!bootstrapRegionTypeIsValue(type)) return false
+    if (!bootstrapRegionFunctionResultIsFresh(value.text, summary) || bootstrapRegionIsFunctionField(value.text, summary)) return false
+    val bound: array<string> = []
+    bootstrapRegionBinderNames(bootstrapRegionLocalsBody, bound)
+    !bootstrapAffineNamesContain(bound, value.text)
+}
+
 fun bootstrapRegionExpressionRetainsParametersWalk(
     expression: BootstrapExpression,
     declarationName: string,
@@ -7800,7 +7817,7 @@ fun bootstrapRegionExpressionRetainsParametersWalk(
                     ) || changed
                     changed = bootstrapRegionMarkCalledSources(summary, declarationName, parameter, expression.text,
                         argument, expression.children, parameters, declarations) || changed
-                } else if (root == "") {
+                } else if (root == "" && !bootstrapRegionFreshScalarCall(expression.children[argument], parameters, summary)) {
                     // An argument that is no place (`use(Wrap(s), w)`, `use([s], w)`) holds every parameter it names.
                     val named: array<int> = []
                     bootstrapRegionMentionedParameters(expression.children[argument], parameters, parameterTypes, summary, 0, named)
