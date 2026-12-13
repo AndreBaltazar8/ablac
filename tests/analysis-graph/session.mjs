@@ -2051,6 +2051,16 @@ async function subparsers() {
     assert.equal(own_result.complete, true, 'a registration of the program is not a pending evaluation: ' + JSON.stringify(own_result.pending));
     assert.equal(notes.length, 1, JSON.stringify(notes));
     assert.equal(notes[0][1], 'W_SUBPARSER_NOT_EXPANDED');
+
+    // The editor never runs user subparsers, but must still diagnose the second registration at its call.
+    const duplicate = fs.readFileSync('tests/cases/modules/subparser-registration-duplicate.ab', 'utf8');
+    const main = uri(path.join(own, 'main.ab'));
+    await s.rpc('document/open', { uri: main, version: 1, text: duplicate });
+    const refused = await s.analyze();
+    const diagnostics = refused.documents.find(d => d.uri === main).diagnostics;
+    assert.equal(diagnostics.length, 1, JSON.stringify(errors(refused)));
+    assert.match(diagnostics[0].message, /subparser\.registration/);
+    assert.equal(diagnostics[0].range.start, duplicate.lastIndexOf('compilerRegisterSubparser'));
     await s.close();
 }
 

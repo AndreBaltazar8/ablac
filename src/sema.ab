@@ -3327,6 +3327,8 @@ fun bootstrapSemanticHelp(code: string): string {
             "a thread reaches this global (in its body or through what it calls) while other threads may use it: wrap it in Shared<T> or Mutex<T>, or give the thread its own copy"
         "native.runtime-internal" ->
             "this intrinsic exposes the runtime's own memory layout, so only the runtime (abla/runtime) calls it, even from trusted code: use the typed operation it backs (a field, an index, a function value's `ablaRuntimeFunctionId`), or `abla/unsafe` for raw memory you allocate"
+        "compile.function-not-called" ->
+            "this top-level action names a compile function without calling it. Write `#f()` to run `f`, placing any required arguments inside the parentheses"
         "subparser.unknown" ->
             "no imported module registers this `\$name` subparser: import the module that does (for example `import \"abla/json\"` for `\$json` and `\$jsons`)"
         "generator.yield-position" ->
@@ -11941,7 +11943,8 @@ class BootstrapAnalyzer(
     var lastFunctionIndex: int = -2,
     // The field names any `@__abla_trusted_fields` lists (checkTrustedField), gathered on first use.
     val trustedFieldNames: array<string> = [],
-    var trustedFieldNamesReady: bool = false
+    var trustedFieldNamesReady: bool = false,
+    val refusedSubparsers: array<string> = []
 ) {
     /** functionDeclarations.find, remembering the last name: a call asks for its function's parameter count, then each
      *  parameter's type, then its library, of the same name (hashing it each time was 4% of the analysis of a JSON build). */
@@ -18898,7 +18901,10 @@ class BootstrapAnalyzer(
         }
         // A `$name` no registered subparser expanded: nothing imported registers it.
         else if ((kindHead == 115 && kind == "subparser.placeholder")) {
-            if (bootstrapOpaqueSubparsers) {
+            if (bootstrapAffineNamesContain(this.refusedSubparsers, expression.text)) {
+                // The registration already explains why this site could not expand.
+                result = if (bootstrapOpaqueSubparsers) "opaque" else "unknown"
+            } else if (bootstrapOpaqueSubparsers) {
                 // The editor does not run a package's or the user's subparser: one soft note at the site, and the value is opaque
                 // (every use of it is accepted, nothing after it cascades).
                 if (bootstrapUnusedTrustedRequested && this.trustedDepth > 0) this.trustNeeded = true
@@ -19429,11 +19435,7 @@ class BootstrapAnalyzer(
             index = index + 1
         }
         val registry = bootstrapBuildSubparserRegistry(parsed)
-        var registryError = 0
-        while (registryError < registry.errors) {
-            this.fail("subparser.registration")
-            registryError = registryError + 1
-        }
+        var refusal = 0
         this.initEdges.owner = -1
         this.initEdges.declaration = -1
         this.locals = []
@@ -19474,6 +19476,17 @@ class BootstrapAnalyzer(
             this.overloadBodyEnd = -1
             if (parsed.actions[actionIndex].kind == "compile") {
                 bootstrapLiftDiscardedAction = 1
+            }
+            // The parser reports refused registrations in builds. The editor leaves user subparsers unexpanded,
+            // so its only check is here, with the source of the action rather than the last declaration visited.
+            if (refusal < registry.refusedActions.size && registry.refusedActions[refusal] == actionIndex) {
+                val action = parsed.actions[actionIndex]
+                val call = if (action.kind == "compile") action.children[0] else action
+                if (call.children.size > 0 && call.children[0].kind == "string")
+                    this.refusedSubparsers.append(call.children[0].text)
+                if (bootstrapOpaqueSubparsers || parsed.extensionErrors == 0)
+                    this.failAtOffset("subparser.registration", call.begin)
+                refusal = refusal + 1
             }
             this.infer(parsed.actions[actionIndex])
             bootstrapLiftDiscardedAction = 0
@@ -20218,6 +20231,14 @@ fun bootstrapInferCompile(
     // becomes a program value (ct_lift.ab).
     val lifted = bootstrapLiftDiscardedAction == 0
     bootstrapLiftDiscardedAction = 0
+    val action = expression.children[0]
+    if (!lifted && action.kind == "identifier") {
+        val kind = analyzer.findKind(action.text)
+        if (kind == "compile.fun" || kind == "extern" && analyzer.functionIsCompilerApi(action.text)) {
+            analyzer.fail("compile.function-not-called:${action.text}@${action.begin}")
+            return "unknown"
+        }
+    }
     val previousBarrier = analyzer.compileLocalBarrier
     if (analyzer.compileDepth == 0) analyzer.compileLocalBarrier = analyzer.locals.size
     analyzer.compileDepth = analyzer.compileDepth + 1

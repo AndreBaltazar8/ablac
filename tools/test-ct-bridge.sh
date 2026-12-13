@@ -301,12 +301,17 @@ expect_failure invalid-dynamic-subparser.ab \
     'error\[E_EXT_SUBPARSER_REGISTRATION\]: compilerRegisterSubparser registers'
 # A top-level action that fails is reported at that action, in its file.
 expect_failure invalid-bare-action.ab '--> .*invalid-bare-action\.ab:4:2'
+grep -Fq 'error[E_SEMANTIC]: compile.function-not-called:compilerRegisterSubparser' "$output_directory/invalid-bare-action.ab.err"
+grep -Fq 'names a compile function without calling it. Write `#f()` to run `f`' "$output_directory/invalid-bare-action.ab.err"
 # A registration the registry refuses is reported at that registration.
 registration_status=0
 "$compiler" --emit-llvm tests/cases/modules/subparser-registration-duplicate.ab \
     > /dev/null 2> "$output_directory/registration-duplicate.err" || registration_status=$?
 [[ $registration_status -ne 0 ]]
 grep -q -- '--> .*subparser-registration-duplicate\.ab:8:' "$output_directory/registration-duplicate.err"
+grep -Fq 'error[E_EXT_SUBPARSER_REGISTRATION]' "$output_directory/registration-duplicate.err"
+[[ $(grep -c '^error\[' "$output_directory/registration-duplicate.err") == 1 ]]
+
 expect_failure invalid-generate-after-analysis.ab \
     'error\[E_EXT_GENERATED_MODULE_PHASE\]'
 
