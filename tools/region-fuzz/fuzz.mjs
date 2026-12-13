@@ -337,14 +337,15 @@ fun main {
 }
 
 const known = process.env.FUZZ_KNOWN ? fs.readFileSync(process.env.FUZZ_KNOWN, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")) : [];
-const tally = { programs: 0, built: 0, refused: 0, refusedSafe: 0, invalid: 0, holes: 0, knownHoles: 0, mismatches: 0 };
+const tally = { programs: 0, built: 0, refused: 0, refusedSafe: 0, invalid: 0, buildFailures: 0, holes: 0, knownHoles: 0, mismatches: 0 };
 const refusedLog = path.join(outDir, "refused.tsv");
 fs.writeFileSync(refusedLog, "index\tleak\tcode\tfeatures\n");
 const findings = [];
-const run = (cmd, args, env, extra = {}) => spawnSync(cmd, args, { timeout: seconds * 1000, killSignal: "SIGKILL", encoding: "latin1", maxBuffer: 1 << 26, env: { PATH: process.env.PATH, HOME: path.join(outDir, "home"), ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? root, ABLA_DEBUG: "0", ...env }, ...extra });
+// No input. With a pipe as stdin the native link can fail to find clang under Nix.
+const run = (cmd, args, env, extra = {}) => spawnSync(cmd, args, { stdio: ["ignore", "pipe", "pipe"], timeout: seconds * 1000, killSignal: "SIGKILL", encoding: "latin1", maxBuffer: 1 << 26, env: { PATH: process.env.PATH, HOME: path.join(outDir, "home"), ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? root, ABLA_DEBUG: "0", ...env }, ...extra });
 fs.mkdirSync(path.join(outDir, "home"), { recursive: true });
 const first = Number(process.env.FUZZ_FIRST ?? 0);
-for (let index = first; index < first + count; index++) {
+programs: for (let index = first; index < first + count; index++) {
   const { region, plain, leak, features } = build(index);
   tally.programs++;
   const sourceRegion = path.join(outDir, "prog-r.ab"), sourcePlain = path.join(outDir, "prog-p.ab");
@@ -358,11 +359,16 @@ for (let index = first; index < first + count; index++) {
     else { tally.invalid++; fs.appendFileSync(path.join(outDir, "invalid.txt"), `${index}: ${(/error\[[^\n]*/.exec(text) ?? ["(no error line)"])[0].slice(0, 200)}\n`); }
     continue;
   }
+  for (const [variant, source] of [["region", sourceRegion], ["plain", sourcePlain]]) {
+    const build = run(compiler, ["build", source, "-o", path.join(outDir, variant + ".bin"), "--fast", "--no-cache"], {});
+    if (build.status !== 0) {
+      tally.buildFailures++;
+      const reason = build.error?.message ?? build.signal ?? "exit " + build.status;
+      findings.push(`build failed for ${variant}, seed ${seed} index ${index} (${reason}): ${(build.stderr ?? "").trim().slice(-800)}`);
+      continue programs;
+    }
+  }
   tally.built++;
-  const builtRegion = run(compiler, ["build", sourceRegion, "-o", path.join(outDir, "region.bin"), "--fast", "--no-cache"], {});
-  if (builtRegion.status !== 0) { tally.invalid++; fs.appendFileSync(path.join(outDir, "invalid.txt"), `${index}: accepted by the front end, the build failed: ${(/error\[[^\n]*/.exec(builtRegion.stderr ?? "") ?? ["?"])[0].slice(0, 160)}\n`); continue; }
-  const compiledPlain = run(compiler, ["build", sourcePlain, "-o", path.join(outDir, "plain.bin"), "--fast", "--no-cache"], {});
-  if (compiledPlain.status !== 0) { tally.invalid++; fs.appendFileSync(path.join(outDir, "invalid.txt"), `${index}: the plain variant did not build\n`); continue; }
   const expected = run(path.join(outDir, "plain.bin"), [], {});
   const note = (kind, detail) => {
     if (known.some((k) => features.includes(k))) { tally.knownHoles++; return; }

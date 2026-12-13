@@ -18,7 +18,7 @@ export ABLA_SYSROOT=$root FUZZ_KNOWN="$root/tools/region-fuzz/known-holes.txt"
 status=0
 node tools/region-fuzz/fuzz.mjs "$compiler" 7 80 "$output_directory" 60 > "$output_directory/run.log" 2>&1 || status=$?
 if ((status != 0)); then
-    echo "region fuzz: the checker accepted a program that is unsound:" >&2
+    echo "region fuzz: the run failed:" >&2
     cat "$output_directory/run.log" >&2
     exit 1
 fi
@@ -27,3 +27,25 @@ built=$(sed -n 's/.*"built":\([0-9]*\).*/\1/p' <<< "$summary")
 refused=$(sed -n 's/.*"refused":\([0-9]*\).*/\1/p' <<< "$summary")
 ((built >= 1 && refused >= 1)) || { echo "region fuzz: the programs were not a mix of built and refused: $summary" >&2; exit 1; }
 echo "region fuzz: $summary (built programs run with the region and without, with and without ABLA_GC_STRESS)"
+
+# A successful front end followed by either failed link must fail the run,
+# even if the other variant built. No generated program should run here.
+for variant in r p; do
+    probe="$output_directory/fail-$variant"
+    cat >"$probe" <<EOF_STUB
+#!/usr/bin/env bash
+if [[ \$1 == build && \$2 == */prog-$variant.ab ]]; then
+    echo 'simulated link failure' >&2
+    exit 1
+fi
+exit 0
+EOF_STUB
+    chmod +x "$probe"
+    if node tools/region-fuzz/fuzz.mjs "$probe" 7 1 "$probe.out" 60 >"$probe.log" 2>&1 ||
+        ! grep -q 'simulated link failure' "$probe.log" ||
+        ! grep -q '"built":0,.*"buildFailures":1' "$probe.out/summary.json"; then
+        echo "region fuzz: missed a failed link ($variant)" >&2
+        cat "$probe.log" >&2
+        exit 1
+    fi
+done
