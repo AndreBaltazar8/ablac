@@ -66,6 +66,7 @@ rejected element-refused 1 "ownership.mutable-borrow:receiver.Geometry.clearFirs
 runs never "4 7"
 rejected never-refused 3 "method.unknown:nullable:Mesh.add"
 runs fresh "2321 2321"
+runs map-keys "8 9 7"
 rejected fresh-refused 2 "ownership.borrow-escape:function.viewAsTail" \
     "ownership.borrow-escape:return"
 runs rooted "1 2 3"
