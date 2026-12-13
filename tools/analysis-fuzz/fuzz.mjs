@@ -4,8 +4,8 @@
 // non-zero exit before the script ended), a hang (the time limit), a resident size past the limit, a reply line that is not a JSON object
 // of the protocol (`schema`, a numeric `id`, a `result` or an `error` with a `code`), more replies than request lines, and, for a script of
 // only well-formed requests, a reply count other than the protocol's (one for each line, none for `cancel`, none after `shutdown`).
-// The scripted sessions never send `since` (a reply then carries the text of every open document, which is the protocol). FUZZ_SINCE_EVERY=n makes
-// every n-th session an interactive one that does: it reads each reply before it sends the next, takes the revision from the last analyze, sends
+// Scripted sessions can request full snapshots repeatedly (no since or an unknown revision). Each must carry the documents again.
+// FUZZ_SINCE_EVERY=n makes every n-th session interactive. It reads each reply before sending the next request, takes the last revision, sends
 // `since` and `fields`, edits one small document or none, and checks that the reply stays small for the documents that did not change (the
 // 1 MB document is not in it) and that `unchanged`, `removed` and `full` are what the edit says.
 // Usage: node tools/analysis-fuzz/fuzz.mjs COMPILER SEED COUNT OUTDIR [SECONDS] [GIGABYTES]
@@ -125,6 +125,36 @@ const note = (kind, key, detail, index, bytes) => {
   findings.push(line); fs.appendFileSync(path.join(outDir, "findings.txt"), line + "\n");
 };
 
+// The largest full snapshot in the nightly replays (20799071 and 20799196) was 74 MB. Leave room for graph growth.
+const MAX_REPLY_BYTES = 128 * 1024 * 1024;
+
+// Split on LF before decoding so a UTF-8 character may straddle reads. Drop an oversized line's chunks and drain to its
+// delimiter, still counting it and checking subsequent replies and the service's exit. Accept a final line without LF.
+function readReplies(stream, receive) {
+  let chunks = [], size = 0;
+  function finish() {
+    const line = size > MAX_REPLY_BYTES ? null : Buffer.concat(chunks, size).toString("utf8");
+    chunks = [];
+    const bytes = size;
+    size = 0;
+    receive(line, bytes);
+  }
+  stream.on("data", (chunk) => {
+    let start = 0;
+    while (start < chunk.length) {
+      const lf = chunk.indexOf(10, start);
+      const end = lf < 0 ? chunk.length : lf;
+      size += end - start;
+      if (size > MAX_REPLY_BYTES) chunks.length = 0;
+      else if (end > start) chunks.push(chunk.subarray(start, end));
+      if (lf < 0) break;
+      finish();
+      start = lf + 1;
+    }
+  });
+  stream.on("end", () => { if (size) finish(); });
+}
+
 function session(index) {
   const { lines, exact, ws } = build(index);
   prepareWorkspace(ws);
@@ -134,39 +164,46 @@ function session(index) {
     const env = { PATH: process.env.PATH, HOME: home, TMPDIR: home, ABLA_DEBUG: "0", ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? root, ABLA_ANALYSIS_BUDGET_MS: process.env.ABLA_ANALYSIS_BUDGET_MS ?? "8000", ABLA_CACHE_DIR: path.join(home, "cache") };
     const started = Date.now();
     const child = spawn("prlimit", [`--as=${gigabytes * 1073741824}`, "--", compiler, "analyze", "--stdio"], { cwd: ws, env, stdio: ["pipe", "pipe", "pipe"] });
-    const out = []; let stderr = ""; let peak = 0; let timedOut = false; let done = false;
-    child.stdout.on("data", (d) => out.push(d)); child.stderr.on("data", (d) => { if (stderr.length < 4000) stderr += d.toString("latin1"); });
+    let stderr = ""; let peak = 0; let timedOut = false; let done = false;
+    const label = `${lines.length} lines, ${bytes.length} bytes, ${exact ? "well-formed" : "mixed"}`;
+    let bad = false, replies = 0, otherBytes = 0;
+    const fail = (kind, key, detail) => { bad = true; note(kind, key, `${detail} (${label}; peak ${peak} KB)`, index, bytes); };
+    readReplies(child.stdout, (line, size) => {
+      replies++;
+      if (line === null) return fail("output", "huge", `reply ${replies} is ${size} bytes (limit ${MAX_REPLY_BYTES})`);
+      let v;
+      try { v = JSON.parse(line); } catch { return fail("protocol", "not-json", `reply ${replies} is not JSON: ${line.slice(0, 80)}`); }
+      const okShape = v && typeof v === "object" && !Array.isArray(v) && v.schema === 1 && Number.isFinite(v.id) &&
+        (("error" in v && v.error && typeof v.error.code === "string" && typeof v.error.message === "string") || "result" in v);
+      if (!okShape) return fail("protocol", "shape", `reply ${replies} is not a protocol reply: ${line.slice(0, 100)}`);
+      // Full snapshots repeat the graph by design. Keep the cumulative guard for deltas and other replies.
+      if (Array.isArray(v.result?.documents) && typeof v.result.revision === "string" && v.result.full !== false) {
+        const uris = new Set();
+        for (const doc of v.result.documents) {
+          if (typeof doc?.uri !== "string") return fail("protocol", "uri", `reply ${replies} has a document without a URI`);
+          if (uris.has(doc.uri)) return fail("protocol", "duplicate", `reply ${replies} repeats a document`);
+          uris.add(doc.uri);
+        }
+      } else otherBytes += size + 1;
+    });
+    child.stderr.on("data", (d) => { if (stderr.length < 4000) stderr += d.toString("latin1"); });
     child.stdin.on("error", () => {}); child.stdin.end(bytes);
     const poll = setInterval(() => { try { const s = fs.readFileSync(`/proc/${child.pid}/status`, "latin1"); const m = /VmHWM:\s+(\d+)/.exec(s); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 200);
     const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, seconds * 1000);
     child.on("close", (code, signal) => {
       if (done) return; done = true; clearInterval(poll); clearTimeout(timer); tally.sessions++;
-      const outputBytes = out.reduce((n, b) => n + b.length, 0);
-      // A document snapshot carries the document's text (and each declaration its place), so the replies grow with what was sent: the limit is 300 MB or four times the input.
-      const inputBytes = lines.reduce((n, l) => n + Buffer.byteLength(l.text) + 1, 0);
-      if (outputBytes > Math.max(300 * 1048576, 4 * inputBytes)) { note("output", "huge", `${outputBytes} bytes of replies, peak ${peak} KB, ${Math.round((Date.now() - started) / 1000)} s (${lines.length} request lines, ${Buffer.byteLength(lines.map((l) => l.text).join("\n"))} bytes in)`, index, bytes); tally.sessions++; resolve(); return; }
-      const replies = Buffer.concat(out).toString("utf8").split("\n"); if (replies[replies.length - 1] === "") replies.pop();
-      const label = `${lines.length} lines, ${bytes.length} bytes, ${exact ? "well-formed" : "mixed"}`;
-      let bad = false;
-      const fail = (kind, key, detail) => { bad = true; note(kind, key, `${detail} (${label}; peak ${peak} KB)`, index, bytes); };
+      if (otherBytes > Math.max(300 * 1048576, 4 * bytes.length)) fail("output", "aggregate", `${otherBytes} reply bytes outside full snapshots`);
       if (timedOut) fail("hang", "timeout", `no end in ${seconds} s`);
       else if (signal) fail("crash", signal, `signal ${signal}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)}`);
       else if (code !== 0) fail("exit", `${code}`, `exit ${code}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)}`);
       if (peak > residentLimitKb) fail("memory", "rss", `resident ${peak} KB`);
       if (!timedOut) {
-        let index2 = 0;
-        for (const r of replies) {
-          index2++;
-          let v; try { v = JSON.parse(r); } catch { fail("protocol", "not-json", `reply ${index2} is not JSON: ${r.slice(0, 80)}`); break; }
-          const okShape = v && typeof v === "object" && !Array.isArray(v) && v.schema === 1 && Number.isFinite(v.id) && (("error" in v && v.error && typeof v.error.code === "string" && typeof v.error.message === "string") || "result" in v);
-          if (!okShape) { fail("protocol", "shape", `reply ${index2} is not a protocol reply: ${r.slice(0, 100)}`); break; }
-        }
         const nonEmpty = lines.filter((l) => l.text !== "").length;
-        if (replies.length > nonEmpty) fail("protocol", "too-many", `${replies.length} replies for ${nonEmpty} request lines`);
+        if (replies > nonEmpty) fail("protocol", "too-many", `${replies} replies for ${nonEmpty} request lines`);
         if (exact && !signal && code === 0) {
           let expected = 0; let initialized = false; let stopped = false;
           for (const l of lines) { if (stopped) break; if (l.method === "initialize" && !initialized) { initialized = true; expected++; continue; } if (l.method === "cancel" && initialized) continue; expected++; if (l.method === "shutdown" && initialized) stopped = true; }
-          if (replies.length !== expected) fail("protocol", "count", `${replies.length} replies, the protocol gives ${expected}`);
+          if (replies !== expected) fail("protocol", "count", `${replies} replies, the protocol gives ${expected}`);
         }
       }
       if (!bad) tally.ok++;
@@ -187,8 +224,15 @@ function sinceSession(index) {
   const env = { PATH: process.env.PATH, HOME: home, TMPDIR: home, ABLA_DEBUG: "0", ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? root, ABLA_ANALYSIS_BUDGET_MS: "20000", ABLA_CACHE_DIR: path.join(home, "cache") };
   return new Promise((resolve) => {
     const child = spawn("prlimit", [`--as=${gigabytes * 1073741824}`, "--", compiler, "analyze", "--stdio"], { cwd: ws, env, stdio: ["pipe", "pipe", "pipe"] });
-    let buffer = ""; const waiting = []; let peak = 0; let stderr = ""; let ended = false; const sent = [];
-    child.stdout.on("data", (d) => { buffer += d.toString("utf8"); let at; while ((at = buffer.indexOf("\n")) >= 0) { const line = buffer.slice(0, at); buffer = buffer.slice(at + 1); const w = waiting.shift(); if (w) w(line); } });
+    const problems = [];
+    const oversizedReply = new Error("oversized reply");
+    let oversized = 0; const waiting = []; let peak = 0; let stderr = ""; let forced = false; const sent = [];
+    readReplies(child.stdout, (line, size) => {
+      if (line === null) oversized = size;
+      const w = waiting.shift();
+      if (w) w(line);
+      else if (!problems.length) problems.push("unexpected extra reply");
+    });
     child.stderr.on("data", (d) => { if (stderr.length < 4000) stderr += d.toString("latin1"); });
     child.stdin.on("error", () => {});
     const poll = setInterval(() => { try { const m = /VmHWM:\s+(\d+)/.exec(fs.readFileSync(`/proc/${child.pid}/status`, "latin1")); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 200);
@@ -196,9 +240,13 @@ function sinceSession(index) {
     const exchange = (method, params) => new Promise((ok, no) => {
       const line = JSON.stringify({ schema: 1, id: idCounter++, method, params }); sent.push(line);
       const timer = setTimeout(() => no(new Error(`no reply to ${method} in ${seconds} s`)), seconds * 1000);
-      waiting.push((reply) => { clearTimeout(timer); ok(reply); }); child.stdin.write(line + "\n");
+      waiting.push((reply) => {
+        clearTimeout(timer);
+        if (reply === null) no(oversizedReply);
+        else ok(reply);
+      });
+      child.stdin.write(line + "\n");
     });
-    const problems = [];
     const check = (condition, text) => { if (!condition) problems.push(text); };
     (async () => {
       try {
@@ -237,18 +285,20 @@ function sinceSession(index) {
           void changedSmall;
         }
         await exchange("shutdown", {});
-      } catch (e) { problems.push(String(e.message ?? e)); }
-      ended = true; clearInterval(poll); child.stdin.end(); setTimeout(() => child.kill("SIGKILL"), 2000);
+      } catch (e) { if (e !== oversizedReply) problems.push(String(e.message ?? e)); }
+      clearInterval(poll); child.stdin.end();
+      setTimeout(() => { forced = child.kill("SIGKILL"); }, 2000).unref();
     })();
     child.on("close", (code, signal) => {
       clearInterval(poll); tally.sessions++;
       const bytes = Buffer.from(sent.join("\n") + "\n");
       const detail = `since session, ${sent.length} requests (peak ${peak} KB)`;
-      if (signal && !ended) note("crash", `since:${signal}`, `signal ${signal}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)} (${detail})`, index, bytes);
-      else if (code !== 0 && !ended) note("exit", `since:${code}`, `exit ${code} (${detail})`, index, bytes);
-      else if (problems.length) note("since", problems[0].slice(0, 60), `${problems[0]} (${detail})`, index, bytes);
-      else if (peak > residentLimitKb) note("memory", "since-rss", `resident ${peak} KB (${detail})`, index, bytes);
-      else tally.ok++;
+      if (oversized) note("output", "since-huge", `reply is ${oversized} bytes (limit ${MAX_REPLY_BYTES}; ${detail})`, index, bytes);
+      if (signal && !forced) note("crash", `since:${signal}`, `signal ${signal}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)} (${detail})`, index, bytes);
+      else if (code !== 0 && !forced) note("exit", `since:${code}`, `exit ${code} (${detail})`, index, bytes);
+      if (problems.length) note("since", problems[0].slice(0, 60), `${problems[0]} (${detail})`, index, bytes);
+      if (peak > residentLimitKb) note("memory", "since-rss", `resident ${peak} KB (${detail})`, index, bytes);
+      if (!oversized && !problems.length && (forced || code === 0) && peak <= residentLimitKb) tally.ok++;
       resolve();
     });
   });
