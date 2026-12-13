@@ -53,6 +53,16 @@ sends that analyze once its edits stop (500 ms); a client that ignores the field
 held, swapped in and out with the main one, and dropped when its document closes, joins the graph or another outside document
 is edited; it is skipped, and nothing deferred, when the live heap is over `ABLA_ANALYSIS_SIDE_BUDGET_MB` (default 1536).
 
+The graph-v2 service reads `ABLA_ANALYSIS_INCREMENTAL_TYPING` from its environment. With the variable unset it uses mode 2.
+
+- `2` reuses checked results for edits that leave types unchanged and can recheck eligible scalar bodies, local integer
+  initializers and scalar interface changes with their dependents. For an outside document it can keep one clean analysis
+  across an error and reuse it when the correction passes the same checks as a direct edit.
+- `1` keeps the earlier replay for edits known to leave types unchanged. Use it to isolate the effect of the extra checks in mode 2.
+- `0` disables typing replay across edits. Use it to compare an incremental result with full typing.
+
+When the service cannot verify that an edit is eligible, it falls back to full typing.
+
 An occurrence names the declaration it means (`declarationId`) in three ways: sema records the names it looks a value up by (functions, methods,
 fields, locals, variables); a type written as text (`s: Square`, `Square(2)`, `: Shape`, `Box<Item>`) names the one class, interface, enum or
 type of that name in the program (two declarations of one name, such as two modules' private classes, are told apart by neither, so both stay

@@ -4194,9 +4194,12 @@ tests.local_integer_initializer = async () => {
     const outside = path.join(p, 'work.ab');
     const env = { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1' };
     const mode = 'graph-v2';
-    const incremental = await start(p, { mode, log: 'incremental.stderr', env: { ...env, ABLA_ANALYSIS_INCREMENTAL_TYPING: '2' } });
+    // The unset default rechecks eligible initializers. Explicit mode 1 retains only the original type-inert replay.
+    delete env.ABLA_ANALYSIS_INCREMENTAL_TYPING;
+    const incremental = await start(p, { mode, log: 'incremental.stderr', env });
+    const basic = await start(p, { mode, log: 'basic.stderr', env: { ...env, ABLA_ANALYSIS_INCREMENTAL_TYPING: '1' } });
     const full = await start(p, { mode, log: 'full.stderr', env: { ...env, ABLA_ANALYSIS_INCREMENTAL_TYPING: '0' } });
-    const sessions = [incremental, full];
+    const sessions = [incremental, full, basic];
     const hit = 'abla-analysis-typing replayed a primitive local initializer';
     const edit = async (version, text, expectedHits) => {
         for (const session of sessions) {
@@ -4204,14 +4207,17 @@ tests.local_integer_initializer = async () => {
                 { uri: uri(outside), version, text })));
             assert.deepEqual((await session.analyze()).deferred, ['outside-types']);
         }
-        const [actual, expected] = await Promise.all(sessions.map(session => session.analyze()));
+        const [actual, expected, basicAnswer] = await Promise.all(sessions.map(session => session.analyze()));
         sameReply(actual, expected);
+        sameReply(basicAnswer, expected);
         const snapshot = doc(actual, outside);
         assert.equal(snapshot.text, text);
         assert.equal(snapshot.version, version);
         const params = { uri: uri(outside), offset: bytes(text.slice(0, text.lastIndexOf('count'))), revision: actual.revision };
-        const [found, reference] = await Promise.all(sessions.map(session => session.rpc('query/hover', params)));
+        const [found, reference, basicHover] = await Promise.all(sessions.map(session => session.rpc('query/hover', params)));
         sameReply(found, reference);
+        sameReply(basicHover, reference);
+        assert.equal(traced(basic, hit), 0);
         assert.equal(traced(incremental, hit), expectedHits, fs.readFileSync(incremental.log, 'utf8'));
         return snapshot;
     };

@@ -223,6 +223,10 @@ budget checked during graph loading, front-end passes, and answer assembly.
 It does not time out a blocked filesystem read or a client that stops reading
 the reply.
 
+For graph-v2, `ABLA_ANALYSIS_INCREMENTAL_TYPING` defaults to `2` (checked incremental edits).
+Set it to `1` for the earlier type-inert replay or `0` to compare against full typing.
+See [analysis graph](analysis-graph.md) for what each mode reuses.
+
 Report parser/import/sema findings as such. Until the frontend entry also invokes
 all relevant IR ownership/region verification without emission, say explicitly
 that analysis is not a full build check. Never show a successful full-build status
