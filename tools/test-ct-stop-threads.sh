@@ -25,6 +25,9 @@ for run in $(seq 1 "$runs"); do
     [[ $status == 1 ]] || fail "orphan run $run: the compiler exited $status, not 1" "$log"
     grep -q '^error\[E_CT_STOPPED\]: compile-time evaluation at .* panicked: stopped while a thread runs, while [0-9]* thread(s) it started still run' "$log" ||
         fail "orphan run $run: no E_CT_STOPPED naming the panic and the running thread" "$log"
+    stopped=$(grep -A1 '^error\[E_CT_STOPPED\]' "$log")
+    [[ $stopped == *$'\n  --> '*orphan.ab:[0-9]*:[0-9]* ]] ||
+        fail "orphan run $run: E_CT_STOPPED is not followed by the site's file:line:column" "$log"
 done
 
 for run in $(seq 1 "$runs"); do
