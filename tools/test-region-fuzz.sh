@@ -49,3 +49,8 @@ EOF_STUB
         exit 1
     fi
 done
+
+# Keep the original stream reproducible. Here we know every chain either reads the
+# capture or stores the argument there, so invalid programs cannot count as coverage.
+FUZZ_CAPTURES=1 node tools/region-fuzz/fuzz.mjs "$compiler" 7 8 "$output_directory/captures" 60
+node -e 'const s = JSON.parse(require("fs").readFileSync(process.argv[1])); if (s.built !== 2 || s.refused !== 6 || s.refusedSafe || s.invalid) process.exit(1)' "$output_directory/captures/summary.json"

@@ -2546,16 +2546,15 @@ fun bootstrapIntegerLiteralFits(
 }
 
 fun bootstrapTypesCompatibleWithInferredNoEscape(
+    var analyzer: BootstrapAnalyzer,
     expected: string,
     actual: string,
-    expression: BootstrapExpression,
-    regionCalls: BootstrapRegionCallSummary,
-    declarations: array<BootstrapDeclaration>
+    expression: BootstrapExpression
 ): bool {
     var compatible = bootstrapTypesCompatible(expected, actual)
     if (!compatible) {
         val scalarUnderlying = bootstrapScalarTypeUnderlying(
-            declarations, actual
+            analyzer.declarations, actual
         )
         if (scalarUnderlying != "") {
             compatible = bootstrapTypesCompatible(expected, scalarUnderlying)
@@ -2567,7 +2566,7 @@ fun bootstrapTypesCompatibleWithInferredNoEscape(
             bootstrapFunctionCoreType(actual)) {
         val reference = bootstrapExpressionFunctionReferenceName(expression)
         if (reference != "" && bootstrapGlobalFunctionCanInferNoEscape(
-            reference, declarations, regionCalls
+            reference, analyzer.declarations, analyzer.regionCalls
         )) compatible = true
         if (!compatible && expression.kind == "lambda" &&
             expression.children.size > 0) {
@@ -2586,12 +2585,36 @@ fun bootstrapTypesCompatibleWithInferredNoEscape(
                 parameterTypes.append(parameterType)
                 parameter = parameter + 1
             }
-            compatible = bootstrapLambdaInferredNoEscape(
+            // A capture lives outside the call. Model it as an additional parameter
+            // so stores through it use the same transitive effects as other calls.
+            // Keep the receiver's type: unrelated methods can share a name.
+            val used: array<string> = []
+            val body = expression.children[expression.children.size - 1]
+            bootstrapRegionLambdaNames(body, parameterNames, used)
+            for (name in used) {
+                val local = analyzer.visibleLocalIndex(name)
+                if (local >= 0) {
+                    parameterNames.append(name)
+                    parameterTypes.append(analyzer.locals[local].type)
+                }
+            }
+            // An alias can be passed to a retaining helper or called as a stored closure.
+            val localNames: array<string> = []
+            bootstrapCollectExpressionLocalNames(body, localNames)
+            var round = 0
+            while (round <= localNames.size) {
+                val before = parameterNames.size
+                bootstrapCollectParameterAliases(body, localNames, parameterNames, parameterTypes, analyzer.regionCalls)
+                if (parameterNames.size == before) break
+                round = round + 1
+            }
+            compatible = !bootstrapLambdaParameterStoredOutside(body, parameterNames, localNames) &&
+                bootstrapLambdaInferredNoEscape(
                 expression,
                 parameterNames,
                 parameterTypes,
-                declarations,
-                regionCalls
+                analyzer.declarations,
+                analyzer.regionCalls
             )
         }
     }
@@ -2659,37 +2682,28 @@ fun bootstrapCollectExpressionLocalNames(
 fun bootstrapCollectParameterAliases(
     expression: BootstrapExpression,
     localNames: array<string>,
-    var aliases: array<string>
+    var aliases: array<string>,
+    var types: array<string>,
+    summary: BootstrapRegionCallSummary
 ): void {
-    if ((expression.kind == "local.val" ||
-         expression.kind == "local.var") &&
-        expression.children.size > 0 &&
-        (expression.children[0].kind == "identifier" ||
-         expression.children[0].kind == "member" ||
-         expression.children[0].kind == "index") &&
-        bootstrapAffineNamesContain(
-            aliases,
-            bootstrapPlaceRootName(expression.children[0])
-        ) && !bootstrapAffineNamesContain(aliases, expression.text)) {
-        aliases.append(expression.text)
-    }
-    if (expression.kind == "assign" &&
-        bootstrapAffineNamesContain(localNames, expression.text) &&
-        expression.children.size > 0 &&
-        (expression.children[0].kind == "identifier" ||
-         expression.children[0].kind == "member" ||
-         expression.children[0].kind == "index") &&
-        bootstrapAffineNamesContain(
-            aliases,
-            bootstrapPlaceRootName(expression.children[0])
-        ) && !bootstrapAffineNamesContain(aliases, expression.text)) {
-        aliases.append(expression.text)
+    if ((expression.kind == "local.val" || expression.kind == "local.var" ||
+         (expression.kind == "assign" && bootstrapAffineNamesContain(localNames, expression.text))) &&
+        expression.children.size > 0 && !bootstrapAffineNamesContain(aliases, expression.text)) {
+        val value = expression.children[0]
+        if (bootstrapRegionIsNamedPlace(value)) {
+            val source = bootstrapRegionParameterIndex(aliases, bootstrapPlaceRootName(value))
+            if (source >= 0) {
+                val type = bootstrapRegionParameterPlaceStep(value, bootstrapNormalizeType(types[source]), summary)
+                aliases.append(expression.text)
+                types.append(if (type == "") "unknown" else type)
+            }
+        }
     }
     if (expression.kind != "lambda") {
         var child = 0
         while (child < expression.children.size) {
             bootstrapCollectParameterAliases(
-                expression.children[child], localNames, aliases
+                expression.children[child], localNames, aliases, types, summary
             )
             child = child + 1
         }
@@ -2744,30 +2758,6 @@ fun bootstrapLambdaParameterStoredOutside(
     stored
 }
 
-fun bootstrapExpressionParameterStoredOutside(
-    expression: BootstrapExpression,
-    parameters: array<string>
-): bool {
-    val localNames: array<string> = []
-    bootstrapCollectExpressionLocalNames(expression, localNames)
-    val aliases: array<string> = []
-    var parameter = 0
-    while (parameter < parameters.size) {
-        aliases.append(parameters[parameter])
-        parameter = parameter + 1
-    }
-    // Alias discovery is monotonic. Repeating at most once per local handles
-    // declarations and assignments encountered before their source alias.
-    var round = 0
-    while (round <= localNames.size) {
-        bootstrapCollectParameterAliases(expression, localNames, aliases)
-        round = round + 1
-    }
-    bootstrapLambdaParameterStoredOutside(
-        expression, aliases, localNames
-    )
-}
-
 fun bootstrapGlobalFunctionCanInferNoEscape(
     name: string,
     declarations: array<BootstrapDeclaration>,
@@ -2815,7 +2805,6 @@ fun bootstrapLambdaInferredNoEscape(
         val bindings = BootstrapRegionBindings([], [])
         bootstrapRegionBindParameters(bindings, parameters, parameterTypes)
         inferred = !bootstrapRegionExpressionCallsUnsafe(body, summary, "", bindings) &&
-            !bootstrapExpressionParameterStoredOutside(body, parameters) &&
             !bootstrapRegionExpressionCallsFunctionParameter(
                 body, parameters, parameterTypes
             ) && !bootstrapRegionFunctionRetainsAnyParameter(
@@ -21296,11 +21285,10 @@ fun bootstrapInferCall(
                 analyzer
                     .fail("integer.narrowing:${expression.text}@${expression.children[argument].begin}:$expected:$actual")
             } else if (!bootstrapTypesCompatibleWithInferredNoEscape(
+                analyzer,
                 expected,
                 actual,
-                expression.children[argument],
-                analyzer.regionCalls,
-                analyzer.declarations
+                expression.children[argument]
             ) &&
                 !analyzer.upcastsToInterface(expected, actual)) {
                 bootstrapPendingTypedHelp = bootstrapArgumentHelp(expression.text, expected, actual)
@@ -22177,11 +22165,10 @@ fun bootstrapInferMemberCall(
                 analyzer
                     .fail("integer.narrowing:${receiver}.${expression.text}@${expression.children[argument].begin}:$expected:$actual")
             } else if (!bootstrapTypesCompatibleWithInferredNoEscape(
+                analyzer,
                 expected,
                 actual,
-                expression.children[argument],
-                analyzer.regionCalls,
-                analyzer.declarations
+                expression.children[argument]
             ) &&
                 !analyzer.upcastsToInterface(expected, actual)) {
                 analyzer

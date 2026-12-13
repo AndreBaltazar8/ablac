@@ -10,6 +10,7 @@
 // A shape statement (shape:holder-setter, shape:map, shape:lambda-param, shape:field-helper, shape:generic-helper, shape:setter-helper,
 // shape:stored-lambda, shape:ext-setter; via:param or via:inline) is added to about
 // 60% of programs from a stream of its own; FUZZ_SHAPES=0 leaves it out, FUZZ_ONLY_SHAPES=1 makes each program that statement alone.
+// FUZZ_CAPTURES=1 selects chains of calls that read or write a captured object from a noescape callback.
 // FUZZ_KNOWN=file: lines of feature names (`sink:sink-array`) of holes already reported: a finding whose features include one is counted as `known`
 // and does not fail the run (tools/region-fuzz/known-holes.txt, which the suite uses). FUZZ_AVOID=feature leaves a route out of the generator (the
 // `sink:sink-array` route replaced by `sks.append`) so a run can look past a known hole.
@@ -131,7 +132,46 @@ fun Holder.adopt3(s: Sink, w: string): void { this.inner = s
 fun mkPusher(w: string): (Sink) -> void = { x: Sink -> x.push(w) }
 `;
 
+// A separate stream so existing seeds still replay. The callback closes over a receiver
+// outside the region, and a chain of helpers either reads it or stores the argument there.
+function captureCase(index) {
+  const rand = stream(seed ^ Math.imul(index + 1, 0x9e3779b1));
+  const depth = 1 + Math.floor(rand() * 3);
+  const method = rand() < 0.5;
+  const stored = index % 4 === 2;
+  const leak = index % 4 !== 3;
+  const target = leak ? "var box" : "box";
+  const action = (receiver) => leak ? `${receiver}.items.append(x); x.text.size` : `${receiver}.items.size + x.text.size`;
+  const helpers = [];
+  for (let i = 0; i < depth; i++) {
+    const invoke = i ? `step${i - 1}(box, x)` : method ? "box.put(x)" : action("box");
+    helpers.push(`fun step${i}(${target}: Box, x: Item): int { ${invoke} }`);
+  }
+  const callback = `{ x: Item -> step${depth - 1}(box, x) }`;
+  const common = (block) => `import "abla/io"
+fun <T> plain(f: () -> T): T = f()
+class Item(val text: string)
+class Box(val items: array<Item>) {
+    fun put(x: Item): int { ${action("this")} }
+}
+${helpers.join("\n")}
+fun invoke(f: FnNoEscape(Item) -> int): int = ${block} { f(Item("request-${index}-padding-to-leave-any-inline-string-form")) }
+fun bench(${target}: Box): int {
+    ${stored ? `val save = ${callback}\n    invoke({ x: Item -> save(x) })` : `invoke(${callback})`}
+}
+fun main {
+    val box = Box([])
+    val n = bench(box)
+    println("$n")
+    for (item in box.items) println(item.text)
+}
+`;
+  return { region: common("region"), plain: common("plain"), leak,
+    features: ["shape:captured-receiver", method ? "method" : "function", `depth:${depth}`, stored ? "stored" : "inline"] };
+}
+
 function build(index) {
+  if (process.env.FUZZ_CAPTURES === "1") return captureCase(index);
   const rand = stream((seed * 1000003 + index) | 0);
   const pick = (n) => Math.floor(rand() * n), one = (a) => a[pick(a.length)];
   const features = new Set();
@@ -354,9 +394,16 @@ programs: for (let index = first; index < first + count; index++) {
   const compiled = run(compiler, ["--emit-llvm", sourceRegion], {}, { stdio: ["ignore", "ignore", "pipe"] });
   if (compiled.status !== 0) {
     const text = (compiled.stderr ?? "") + (compiled.stdout ?? "");
-    const code = /^error\[[A-Z_]+\]: (region\.[a-z-]+)/m.exec(text);
+    const code = (features.includes("shape:captured-receiver") &&
+      /^error\[E_SEMANTIC\]: (function\.argument:invoke)@\d+:noescape:/m.exec(text)) || /^error\[[A-Z_]+\]: (region\.[a-z-]+)/m.exec(text);
     if (code) { tally.refused++; if (!leak) tally.refusedSafe++; fs.appendFileSync(refusedLog, `${index}\t${leak}\t${code[1]}\t${features.join(",")}\n`); }
     else { tally.invalid++; fs.appendFileSync(path.join(outDir, "invalid.txt"), `${index}: ${(/error\[[^\n]*/.exec(text) ?? ["(no error line)"])[0].slice(0, 200)}\n`); }
+    continue;
+  }
+  if (features.includes("shape:captured-receiver") && leak) {
+    fs.copyFileSync(sourceRegion, path.join(outDir, "hole-" + index + ".ab"));
+    tally.holes++;
+    findings.push("captured receiver kept a region argument at seed " + seed + " index " + index);
     continue;
   }
   for (const [variant, source] of [["region", sourceRegion], ["plain", sourcePlain]]) {
