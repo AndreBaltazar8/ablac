@@ -12099,6 +12099,23 @@ class BootstrapAnalyzer(
         this.conformsTo(source, target)
     }
 
+    // Every occurrence of a name in this list has the same diagnostic
+    // site. Remember whether we already reported it. Scanning every earlier
+    // name for each comma took quadratic time on a misplaced array literal.
+    fun checkInterfaceName(declaration: BootstrapDeclaration, name: string, var seen: Map<string, bool>): int {
+        val reported = seen.get(name)
+        if (reported == true) return -1
+        val found = this.interfaceDeclaration(name)
+        if (found < 0 || reported != null) {
+            val reason = if (found < 0) "unknown" else "duplicate"
+            this.failAtOffset("interface.$reason:${declaration.name}:$name", declaration.begin)
+            seen.set(name, true)
+            return -1
+        }
+        seen.set(name, false)
+        found
+    }
+
     /** A class's `: I, J` (or `extend C : I, J`): each names an interface,
      *  once, which the class implements: each member by a method or an
      *  extension function of the same name and signature, or by the
@@ -12116,41 +12133,31 @@ class BootstrapAnalyzer(
             this.failAtOffset("interface.extend-unknown:${declaration.name}", declaration.begin)
             return
         }
+        if (declaration.conformances.size == 0) return
         val owner = this.declarations[ownerIndex]
-        if (declaration.kind == "extend" && declaration.conformances.size > 0) {
+        if (declaration.kind == "extend") {
             bootstrapImportUnnamedProviderRecord(declaration.sourceIdentity)
         }
         // What earlier declarations already made the class conform to.
-        val seen: array<string> = []
+        val seen: Map<string, bool> = Map()
         if (declaration.kind == "extend") {
             for (conformance in owner.conformances) {
-                seen.append(bootstrapNormalizeType(conformance))
+                seen.set(bootstrapNormalizeType(conformance), false)
             }
             for (other in this.declarations) {
                 if (other.kind == "extend" && other.name == declaration.name &&
                     (other.sourceIdentity != declaration.sourceIdentity ||
                      other.begin < declaration.begin)) {
                     for (conformance in other.conformances) {
-                        seen.append(bootstrapNormalizeType(conformance))
+                        seen.set(bootstrapNormalizeType(conformance), false)
                     }
                 }
             }
         }
         for (written in declaration.conformances) {
             val interfaceName = bootstrapNormalizeType(written)
-            val found = this.interfaceDeclaration(interfaceName)
-            var duplicate = false
-            for (previous in seen) {
-                if (previous == interfaceName) duplicate = true
-            }
-            seen.append(interfaceName)
-            if (found < 0) {
-                this.failAtOffset("interface.unknown:${declaration.name}:$interfaceName",
-                    declaration.begin)
-            } else if (duplicate) {
-                this.failAtOffset("interface.duplicate:${declaration.name}:$interfaceName",
-                    declaration.begin)
-            } else {
+            val found = this.checkInterfaceName(declaration, interfaceName, seen)
+            if (found >= 0) {
                 // A plain interface's values copy freely: no resource behind
                 // one. A resource interface's are resources: only resources.
                 if (owner.isResource && !this.declarations[found].isResource) {
@@ -12329,22 +12336,12 @@ class BootstrapAnalyzer(
      *  parent's signature; each member without a body names its result; and
      *  `drop` is a class's own. */
     fun validateInterface(declaration: BootstrapDeclaration): void {
-        val seen: array<string> = []
+        val seen: Map<string, bool> = Map()
         for (written in declaration.conformances) {
             val parentName = bootstrapNormalizeType(written)
-            val found = this.interfaceDeclaration(parentName)
-            var duplicate = false
-            for (previous in seen) {
-                if (previous == parentName) duplicate = true
-            }
-            seen.append(parentName)
-            if (found < 0) {
-                this.failAtOffset("interface.unknown:${declaration.name}:$parentName",
-                    declaration.begin)
-            } else if (duplicate) {
-                this.failAtOffset("interface.duplicate:${declaration.name}:$parentName",
-                    declaration.begin)
-            } else if (this.declarations[found].isResource != declaration.isResource) {
+            val found = this.checkInterfaceName(declaration, parentName, seen)
+            if (found < 0) continue
+            if (this.declarations[found].isResource != declaration.isResource) {
                 this.failAtOffset("interface.inheritance-resource:${declaration.name}:$parentName",
                     declaration.begin)
             } else {

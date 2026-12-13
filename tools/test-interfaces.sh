@@ -70,6 +70,14 @@ rejected inferred-result 'interface.member-signature:Counter.count:Words'
 rejected member-untyped 'interface.member-untyped:Closer.close' 'member-untyped.ab:2:5'
 rejected unknown 'interface.unknown:Square:Point' 'interface.unknown:Square:Drawable'
 rejected duplicate 'interface.duplicate:Square:Shape'
+# Each repeated name has one site per declaration. A misplaced array in
+# this list used to compare each element with every earlier element.
+rejected repeated 'interface.duplicate:Child:Named' 'interface.unknown:Child:Missing' \
+    'interface.duplicate:Box:Named' 'interface.unknown:Box:Missing'
+for line in 2 3 4; do
+    [[ $(grep -cF "repeated.ab:$line:1" "$output_directory/repeated.err") == 2 ]] ||
+        { echo "interfaces: expected one duplicate and one unknown on line $line"; cat "$output_directory/repeated.err"; exit 1; }
+done
 rejected resource-into-plain 'interface.resource-into-plain:Closer:Ticket'
 # A class a resource field makes affine: directly, through a generic's type
 # argument, and through an array or a map of resources.
