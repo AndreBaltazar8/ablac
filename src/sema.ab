@@ -2653,7 +2653,7 @@ fun bootstrapCopyRegionCallSummary(
         source.fieldTypes,
         source.declarations,
         source.topLevelNames,
-        bootstrapStringSetCopy(source.retainingCallees)
+        bootstrapStringSetCopy(source.retainingCallees), bootstrapStringSetCopy(source.scalarRecords)
     )
 }
 
@@ -6521,7 +6521,8 @@ class BootstrapRegionCallSummary(
     val topLevelNames: BootstrapTopLevelNameIndex,
     // The names (of functions and methods) with a retaining parameter, so that a call is asked about its parameters only when it
     // has one.
-    val retainingCallees: BootstrapStringSet
+    val retainingCallees: BootstrapStringSet,
+    val scalarRecords: BootstrapStringSet
 )
 
 // A top-level body's name in the summary: an extension function's is
@@ -9079,12 +9080,34 @@ fun bootstrapRegionTypeIsValue(type: string): bool {
     bootstrapRegionResultIsIndependent(normalized) || normalized == "string" || normalized == "nullable:string"
 }
 
+/** An immutable record of machine scalars cannot be a target of a reference
+ *  store. The record itself is still managed and must not escape its region. */
+fun bootstrapRegionScalarRecords(declarations: array<BootstrapDeclaration>,
+    names: BootstrapTopLevelNameIndex): BootstrapStringSet {
+    val records = bootstrapStringSet()
+    for (item in declarations) {
+        if (item.kind != "class" || item.isResource || item.typeParameters.size != 0 ||
+            item.parameters.size != item.parameterKinds.size || item.parameters.size != item.parameterTypes.size) continue
+        var field = 0
+        while (field < item.parameters.size && item.parameterKinds[field] == "val" &&
+            bootstrapRegionResultIsIndependent(bootstrapNormalizeType(item.parameterTypes[field]))) field += 1
+        if (field == item.parameters.size) {
+            val entry = names.find(item.name)
+            if (entry >= 0 && names.counts[entry] == 1) records.add(item.name)
+        }
+    }
+    records
+}
+
+fun bootstrapRegionCannotHoldReferences(type: string, summary: BootstrapRegionCallSummary): bool =
+    bootstrapRegionTypeIsValue(type) || summary.scalarRecords.contains(type)
+
 /** The parameters of `declaration` whose type is a value (bootstrapRegionTypeIsValue). */
-fun bootstrapRegionValueParameters(declaration: BootstrapDeclaration): array<string> {
+fun bootstrapRegionValueParameters(declaration: BootstrapDeclaration, summary: BootstrapRegionCallSummary): array<string> {
     val names: array<string> = []
     var index = 0
     while (index < declaration.parameters.size && index < declaration.parameterTypes.size) {
-        if (bootstrapRegionTypeIsValue(declaration.parameterTypes[index])) names.append(declaration.parameters[index])
+        if (bootstrapRegionCannotHoldReferences(declaration.parameterTypes[index], summary)) names.append(declaration.parameters[index])
         index = index + 1
     }
     names
@@ -9109,12 +9132,12 @@ fun bootstrapRegionBinderNames(expression: BootstrapExpression, var out: array<s
  *  argument is no object that leads to a module value (bootstrapRegionMadeHere). Set before each walk of a body. */
 var bootstrapRegionValueNames: array<string> = []
 
-fun bootstrapRegionSetValueNames(declaration: BootstrapDeclaration): bool {
+fun bootstrapRegionSetValueNames(declaration: BootstrapDeclaration, summary: BootstrapRegionCallSummary): bool {
     val names: array<string> = []
     // (A name that a `for`, a lambda or a declaration binds again in the body may be an object there.)
     val bound: array<string> = []
     bootstrapRegionBinderNames(declaration.expression, bound)
-    for (name in bootstrapRegionValueParameters(declaration)) {
+    for (name in bootstrapRegionValueParameters(declaration, summary)) {
         if (!bootstrapAffineNamesContain(bound, name)) names.append(name)
     }
     bootstrapRegionValueNames = names
@@ -9144,7 +9167,7 @@ fun bootstrapRegionDefaultsFresh(var analyzer: BootstrapAnalyzer, expression: Bo
             }
             val scalar = fallback.kind == "missing" || fallback.kind == "integer" || fallback.kind == "float" ||
                 fallback.kind == "true" || fallback.kind == "false" || fallback.kind == "null" ||
-                (parameter < declaration.parameterTypes.size && bootstrapRegionTypeIsValue(declaration.parameterTypes[parameter]))
+                (parameter < declaration.parameterTypes.size && bootstrapRegionCannotHoldReferences(declaration.parameterTypes[parameter], analyzer.regionCalls))
             if (!scalar && !bootstrapRegionValueFresh(analyzer, fallback, [], [], [])) return false
         }
         parameter = parameter + 1
@@ -9228,7 +9251,7 @@ fun bootstrapRegionBranchIsOuter(branch: BootstrapExpression, values: Map<string
     summary: BootstrapRegionCallSummary): bool {
     val kind = branch.kind
     if (kind != "call" && kind != "member.call" && kind != "call.value" && kind != "if" && kind != "when" && kind != "block") return false
-    bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(branch, values, shadowed, summary))
+    bootstrapRegionOuterType(summary, bootstrapRegionModuleAliasOf(branch, values, shadowed, summary))
 }
 
 /** The class a local made from `init` has as an alias of module values: that of the place it names, "unknown" when it is picked from
@@ -9279,7 +9302,7 @@ fun bootstrapRegionModuleAliasOf(
     if (init.kind == "array") {
         // An array of objects that lead to a module value leads to it.
         for (element in init.children) {
-            if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(element), values, shadowed, summary))) return "unknown"
+            if (bootstrapRegionOuterType(summary, bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(element), values, shadowed, summary))) return "unknown"
         }
     }
     ""
@@ -9356,7 +9379,7 @@ fun bootstrapRegionMadeValue(value: BootstrapExpression, declaration: BootstrapD
     if (kind == "identifier") {
         val parameter = bootstrapRegionParameterIndex(declaration.parameters, value.text)
         if (parameter >= 0) {
-            if (parameter < declaration.parameterTypes.size && bootstrapRegionTypeIsValue(declaration.parameterTypes[parameter])) return true
+            if (parameter < declaration.parameterTypes.size && bootstrapRegionCannotHoldReferences(declaration.parameterTypes[parameter], summary)) return true
             // (A result that is a parameter, or made of one, is made if the argument is: the call site asks.)
             if (bootstrapRegionMaskName != "" && declaration.name == bootstrapRegionMaskName && parameter < 30) {
                 bootstrapRegionMaskBits = bootstrapRegionMaskBits | (1 << parameter)
@@ -9390,7 +9413,7 @@ fun bootstrapRegionMadeValue(value: BootstrapExpression, declaration: BootstrapD
             }
         } else if (called.kind == "fun" || called.kind == "compile.fun") {
             // (A function whose result is a number, text or truth value, or an object it made.)
-            if (called.resultType != "" && called.resultType != "inferred" && bootstrapRegionTypeIsValue(called.resultType)) return true
+            if (called.resultType != "" && called.resultType != "inferred" && bootstrapRegionCannotHoldReferences(called.resultType, summary)) return true
             return bootstrapRegionCallResultIsMade(value, name, declaration, summary, depth)
         }
     }
@@ -9410,10 +9433,10 @@ fun bootstrapRegionLocalKeepsMade(expression: BootstrapExpression, name: string,
     if ((kind == "member.assign" || kind == "index.assign") && expression.children.size > 0 &&
         bootstrapPlaceRootName(expression.children[0]) == name) {
         if (!bootstrapRegionMadeValue(expression.children[expression.children.size - 1], declaration, summary, depth) &&
-            !bootstrapRegionLocalHoldsValues(declaration.expression, name)) return false
+            !bootstrapRegionLocalHoldsValues(declaration.expression, name, summary)) return false
     }
     if (kind == "member.call" && expression.children.size > 0 && bootstrapPlaceRootName(expression.children[0]) == name &&
-        !bootstrapRegionLocalHoldsValues(declaration.expression, name)) {
+        !bootstrapRegionLocalHoldsValues(declaration.expression, name, summary)) {
         var argument = 1
         while (argument < expression.children.size) {
             if (!bootstrapRegionMadeValue(bootstrapRegionArgumentValue(expression.children[argument]), declaration, summary, depth)) return false
@@ -9457,13 +9480,13 @@ fun bootstrapRegionIsConstructor(name: string, summary: BootstrapRegionCallSumma
 
 /** Whether the local `name` of `body` is declared as an array or map of numbers, text or truth values: what is put in it is
  *  such a value, no object. */
-fun bootstrapRegionLocalHoldsValues(body: BootstrapExpression, name: string): bool {
+fun bootstrapRegionLocalHoldsValues(body: BootstrapExpression, name: string, summary: BootstrapRegionCallSummary): bool {
     val locals: array<BootstrapExpression> = []
     bootstrapRegionDeclaredLocals(body, name, locals)
     if (locals.size != 1 || locals[0].children.size < 2 || locals[0].children[1].kind != "type" || locals[0].children[1].text == "inferred") return false
     val type = bootstrapNormalizeType(locals[0].children[1].text)
-    if (bootstrapIsArrayType(type)) return bootstrapRegionTypeIsValue(bootstrapArrayElementType(type))
-    if (bootstrapIsMapType(type)) return bootstrapRegionTypeIsValue(bootstrapMapKeyType(type)) && bootstrapRegionTypeIsValue(bootstrapMapValueType(type))
+    if (bootstrapIsArrayType(type)) return bootstrapRegionCannotHoldReferences(bootstrapArrayElementType(type), summary)
+    if (bootstrapIsMapType(type)) return bootstrapRegionCannotHoldReferences(bootstrapMapKeyType(type), summary) && bootstrapRegionCannotHoldReferences(bootstrapMapValueType(type), summary)
     false
 }
 
@@ -9649,7 +9672,7 @@ fun bootstrapRegionModuleResultOf(
             // A method of a made object may hand back, or hold, an argument that leads to a module value.
             var parameter = 1
             while (parameter < call.children.size) {
-                if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(call.children[parameter]), values, shadowed, summary))) return "unknown"
+                if (bootstrapRegionOuterType(summary, bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(call.children[parameter]), values, shadowed, summary))) return "unknown"
                 parameter = parameter + 1
             }
             // ... or what its own body returns (a global, a call of a function value or of a function that returns one).
@@ -9671,13 +9694,13 @@ fun bootstrapRegionModuleResultOf(
     if (declaration.kind == "class") {
         // A made object that holds a module value (`Svc(ghub)`) leads to it.
         for (argument in call.children) {
-            if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(argument), values, shadowed, summary))) return "unknown"
+            if (bootstrapRegionOuterType(summary, bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(argument), values, shadowed, summary))) return "unknown"
         }
         return ""
     }
     if (declaration.kind != "fun" && declaration.kind != "compile.fun") return ""
     if (declaration.resultType != "" && declaration.resultType != "inferred" &&
-        bootstrapRegionTypeIsValue(declaration.resultType)) return ""
+        bootstrapRegionCannotHoldReferences(declaration.resultType, summary)) return ""
     val mask = bootstrapRegionFunctionResultMask(call.text, summary)
     if (mask == 0) return ""
     if (mask > 0 && bootstrapRegionArgumentsMadeHere(call, mask, summary, 0)) return ""
@@ -9701,7 +9724,7 @@ fun bootstrapRegionCallStoresIntoModuleArgument(
     while (!stores && index < call.children.size) {
         val argument = bootstrapRegionArgumentValue(call.children[index])
         val type = bootstrapRegionModuleAliasOf(argument, values, shadowed, summary)
-        if (bootstrapRegionOuterType(type)) {
+        if (bootstrapRegionOuterType(summary, type)) {
             // (A call of a function value, or of a name that is no one function, is judged elsewhere.)
             if (!checked) {
                 checked = true
@@ -9717,7 +9740,7 @@ fun bootstrapRegionCallStoresIntoModuleArgument(
             }
             // (A parameter of a number, text or truth value keeps nothing: it is no destination.)
             val declaration = summary.declarations[summary.topLevelNames.firsts[summary.topLevelNames.find(call.text)]]
-            if (index < declaration.parameterTypes.size && bootstrapRegionTypeIsValue(declaration.parameterTypes[index])) {
+            if (index < declaration.parameterTypes.size && bootstrapRegionCannotHoldReferences(declaration.parameterTypes[index], summary)) {
                 index = index + 1
                 continue
             }
@@ -9907,8 +9930,8 @@ fun bootstrapRegionFlowRoots(
             return
         }
         if (flow.thisMode) {
-            if (bootstrapRegionRootIsThis(root) && !bootstrapRegionTypeIsValue(bootstrapRegionThisPlaceType(value, flow.owner, summary))) out.append(0)
-        } else if (root != "this" && bootstrapRegionOuterType(bootstrapRegionModulePlaceType(value, values, flow.local, summary))) out.append(0)
+            if (bootstrapRegionRootIsThis(root) && !bootstrapRegionCannotHoldReferences(bootstrapRegionThisPlaceType(value, flow.owner, summary), summary)) out.append(0)
+        } else if (root != "this" && bootstrapRegionOuterType(summary, bootstrapRegionModulePlaceType(value, values, flow.local, summary))) out.append(0)
         return
     }
     if (kind == "array") {
@@ -9950,7 +9973,7 @@ fun bootstrapRegionFlowRoots(
         if (entry >= 0 && summary.topLevelNames.counts[entry] == 1 && !bootstrapAffineNamesContain(flow.local, value.text)) {
             val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
             if ((declaration.kind == "fun" || declaration.kind == "compile.fun") &&
-                !(declaration.resultType != "" && declaration.resultType != "inferred" && bootstrapRegionTypeIsValue(declaration.resultType)) &&
+                !(declaration.resultType != "" && declaration.resultType != "inferred" && bootstrapRegionCannotHoldReferences(declaration.resultType, summary)) &&
                 bootstrapRegionFunctionResultMask(value.text, summary) != 0) {
                 // (Outer in a module walk; in a method, what it is given may be what it returns.)
                 val mask = bootstrapRegionFunctionResultMask(value.text, summary)
@@ -10118,7 +10141,7 @@ fun bootstrapRegionFlowOuter(
 }
 
 /** Whether a value of the module-alias class `type` is an object that may be outer: not a number, text or truth value. */
-fun bootstrapRegionOuterType(type: string): bool = type != "" && !bootstrapRegionTypeIsValue(type)
+fun bootstrapRegionOuterType(summary: BootstrapRegionCallSummary, type: string): bool = type != "" && !bootstrapRegionCannotHoldReferences(type, summary)
 
 /** Walks a body for stores into module values (bootstrapRegionExpressionStoresModuleValue), again while the walk finds a local that an
  *  outer value is stored into: what it holds counts from its declaration, so a use before the store (in a loop) or an alias of it is
@@ -10133,7 +10156,7 @@ fun bootstrapRegionMayReturnOuter(expression: BootstrapExpression, values: Map<s
         if (entry >= 0 && summary.topLevelNames.counts[entry] == 1) {
             val called = summary.declarations[summary.topLevelNames.firsts[entry]]
             if ((called.kind == "fun" || called.kind == "compile.fun") &&
-                !(called.resultType != "" && called.resultType != "inferred" && bootstrapRegionTypeIsValue(called.resultType)) &&
+                !(called.resultType != "" && called.resultType != "inferred" && bootstrapRegionCannotHoldReferences(called.resultType, summary)) &&
                 bootstrapRegionResultMasks.get(expression.text) != 0) return true
         } else if (bootstrapRegionIsFunctionValueCall(expression.text)) return true
     }
@@ -10161,7 +10184,7 @@ fun bootstrapRegionMethodMayReturnOuter(name: string, values: Map<string, string
         for (declaration in summary.declarations) {
             if (declaration.kind == "class") {
                 for (method in declaration.methods) {
-                    if (method.resultType != "" && method.resultType != "inferred" && bootstrapRegionTypeIsValue(method.resultType)) continue
+                    if (method.resultType != "" && method.resultType != "inferred" && bootstrapRegionCannotHoldReferences(method.resultType, summary)) continue
                     val bodies = bootstrapRegionMethodBodies.get(method.name) ?? []
                     bodies.append(method.expression)
                     bootstrapRegionMethodBodies.set(method.name, bodies)
@@ -10318,7 +10341,7 @@ fun bootstrapRegionExpressionStoresModuleValue(
             bootstrapRegionIsFunctionField(expression.text, summary)))) {
         var argument = 1
         while (argument < expression.children.size && !stores) {
-            if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) stores = true
+            if (bootstrapRegionOuterType(summary, bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) stores = true
             argument = argument + 1
         }
     }
@@ -10326,14 +10349,14 @@ fun bootstrapRegionExpressionStoresModuleValue(
         bootstrapRegionCallStoresIntoModuleArgument(expression, values, shadowed, summary, methodCalls)) stores = true
     // A variable given a value that may be outer (`h = h2`): what the names of the body hold of one another is joined.
     if (expression.kind == "assign" && expression.children.size > 0 && !bootstrapRegionBodyIsLibrary &&
-        bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(expression.children[0], values, shadowed, summary))) bootstrapRegionOuterSeen = true
+        bootstrapRegionOuterType(summary, bootstrapRegionModuleAliasOf(expression.children[0], values, shadowed, summary))) bootstrapRegionOuterSeen = true
     // A value that may be outer stored into a local object (`a.inner = st`, `a.append(st)`, `a.set(st)`) makes the local outer.
     if (!bootstrapRegionBodyIsLibrary && expression.children.size > 1 &&
         (expression.kind == "member.assign" || expression.kind == "index.assign" || expression.kind == "member.call")) {
         val root = bootstrapPlaceRootName(expression.children[0])
         var argument = if (expression.kind == "member.call") 1 else expression.children.size - 1
         while (argument < expression.children.size) {
-            if (bootstrapRegionOuterType(bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) {
+            if (bootstrapRegionOuterType(summary, bootstrapRegionModuleAliasOf(bootstrapRegionArgumentValue(expression.children[argument]), values, shadowed, summary))) {
                 // (A receiver that is no name, a made object or a call's result: what it takes is joined with its arguments' names.)
                 if (root != "" && bootstrapRegionIsNamedPlace(expression.children[0])) bootstrapRegionNoteOuterStore(root, values, shadowed, expression.begin) else {
                     bootstrapRegionOuterSeen = true
@@ -10570,7 +10593,7 @@ fun bootstrapBuildRegionCallSummary(
         bootstrapRegionFieldTypes(declarations),
         declarations,
         topLevelNames,
-        bootstrapStringSet()
+        bootstrapStringSet(), bootstrapRegionScalarRecords(declarations, topLevelNames)
     )
     // Whether any class holds a function in a field: only then is a call through one of them looked for.
     bootstrapRegionFieldContexts = Map()
@@ -10639,7 +10662,7 @@ fun bootstrapBuildRegionCallSummary(
         val bodyName = bootstrapRegionBodyName(declaration)
         if (declaration.kind == "fun" || declaration.kind == "compile.fun") {
             bootstrapRegionSetLibraryBody(declaration)
-            bootstrapRegionSetValueNames(declaration)
+            bootstrapRegionSetValueNames(declaration, summary)
             bootstrapRegionCheckModuleStores(
                 bodyName, declaration.expression, moduleValues,
                 bootstrapNamesWith(declaration.parameters, []),
@@ -10648,7 +10671,7 @@ fun bootstrapBuildRegionCallSummary(
         }
         bootstrapRegionSetLibraryBody(declaration)
         for (method in declaration.methods) {
-            bootstrapRegionSetValueNames(method)
+            bootstrapRegionSetValueNames(method, summary)
             bootstrapRegionCheckModuleStores(
                 "${declaration.name}.${method.name}", method.expression,
                 moduleValues,
@@ -10691,7 +10714,7 @@ fun bootstrapBuildRegionCallSummary(
                 if ((declaration.kind == "fun" ||
                      declaration.kind == "compile.fun") &&
                     !bootstrapRegionCallIsUnsafe(summary, bodyName) &&
-                    moduleRecheck.contains(bodyName) && bootstrapRegionSetLibraryBody(declaration) && bootstrapRegionSetValueNames(declaration) &&
+                    moduleRecheck.contains(bodyName) && bootstrapRegionSetLibraryBody(declaration) && bootstrapRegionSetValueNames(declaration, summary) &&
                     bootstrapRegionBodyStoresModuleValue(
                         declaration.expression,
                         moduleValues,
@@ -10787,7 +10810,7 @@ fun bootstrapBuildRegionCallSummary(
                         declaration.name,
                         summary,
                         bindings
-                    ) || (moduleRecheck.contains(name) && bootstrapRegionSetLibraryBody(declaration) && bootstrapRegionSetValueNames(method) &&
+                    ) || (moduleRecheck.contains(name) && bootstrapRegionSetLibraryBody(declaration) && bootstrapRegionSetValueNames(method, summary) &&
                         bootstrapRegionBodyStoresModuleValue(
                             method.expression,
                             moduleValues,
@@ -13969,7 +13992,7 @@ class BootstrapAnalyzer(
         for (argument in expression.children) {
             val value = bootstrapRegionArgumentValue(argument)
             if (!this.regionFreshAs(value, deep) &&
-                !bootstrapRegionTypeIsValue(this.infer(value))) return false
+                !bootstrapRegionCannotHoldReferences(this.infer(value), this.regionCalls)) return false
         }
         true
     }
@@ -13994,7 +14017,7 @@ class BootstrapAnalyzer(
             val declaredBase = if (declaredAngle > 0) declaration.extensionOwner.slice(0, declaredAngle) else declaration.extensionOwner
             if (declaration.name == name && declaredBase == base && declaration.kind == "fun") {
                 found = true
-                if (!bootstrapRegionBodyResultsFresh(this, declaration.expression, bootstrapRegionValueParameters(declaration))) {
+                if (!bootstrapRegionBodyResultsFresh(this, declaration.expression, bootstrapRegionValueParameters(declaration, this.regionCalls))) {
                     fresh = false
                 }
             }
@@ -14066,7 +14089,7 @@ class BootstrapAnalyzer(
                 (declaration.kind == "fun" || declaration.kind == "extern" || declaration.kind == "compile.fun")) {
                 found = true
                 if (declaration.kind == "extern" ||
-                    !bootstrapRegionBodyResultsFresh(this, declaration.expression, bootstrapRegionValueParameters(declaration))) {
+                    !bootstrapRegionBodyResultsFresh(this, declaration.expression, bootstrapRegionValueParameters(declaration, this.regionCalls))) {
                     fresh = false
                 }
             }
@@ -14266,7 +14289,7 @@ class BootstrapAnalyzer(
             // Made in the region, but what it holds may be anyone's: the local stays fresh, its interior no longer is.
             this.regionDeriveFrom(key)
             if (!bootstrapRegionKeyShallowed(key)) bootstrapRegionShallowed.append(key)
-        } else if (!bootstrapRegionTypeIsValue(this.infer(value)) && !bootstrapRegionKeyTainted(key)) {
+        } else if (!bootstrapRegionCannotHoldReferences(this.infer(value), this.regionCalls) && !bootstrapRegionKeyTainted(key)) {
             bootstrapRegionTaints.append(key)
         }
     }
@@ -14384,7 +14407,7 @@ class BootstrapAnalyzer(
             // A region `var` rebound to what may be outer memory holds it from then on: no longer the region's own object.
             if (key != "") {
                 bootstrapRegionFreshRoots = []
-                if (!this.regionExpressionIsFresh(value) && !bootstrapRegionTypeIsValue(this.infer(value)) &&
+                if (!this.regionExpressionIsFresh(value) && !bootstrapRegionCannotHoldReferences(this.infer(value), this.regionCalls) &&
                     !bootstrapRegionNameListHas(bootstrapRegionRebound, key)) bootstrapRegionRebound.append(key)
                 this.regionTaintStore(target, value)
             }
