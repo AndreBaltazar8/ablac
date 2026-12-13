@@ -87,6 +87,12 @@ if [[ $status -ne 1 ]] ||
     sed -n '1,20p' "$output_directory/element.out" >&2
     exit 1
 fi
+# The failed index is the one error: the value it left a hole in (a global's) is not counted again.
+if ! grep -Fxq "compile-time evaluation failed: 1 error(s)" "$output_directory/element.out"; then
+    echo "eval-steps: element.ab counted the failed index more than once" >&2
+    sed -n '1,20p' "$output_directory/element.out" >&2
+    exit 1
+fi
 
 # A stopped evaluation is control flow, not an integer zero or a partially
 # initialized value. Exercise both operands and bounds, and stop at several
