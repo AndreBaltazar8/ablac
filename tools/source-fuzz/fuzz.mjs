@@ -98,8 +98,9 @@ for (let index = first; index < first + count; index++) {
   if (errors.length === 0) { noteFinding("silent", `${r.status}`, `exit ${r.status} with no error line: ${lines.filter(Boolean).slice(0, 2).join(" | ").slice(0, 200)}`, file, source, labels, index); continue; }
   // A build node --emit-llvm cannot run (E_BUILD_COMMAND_UNSUPPORTED) leaves what depends on its result unevaluated: the errors after it are no findings.
   const buildRefused = /^error\[E_BUILD_COMMAND_UNSUPPORTED\]/m.test(stderr);
-  for (const i of buildRefused ? [] : errors) {
-    const near = lines.slice(i + 1, i + 4).join("\n");
+  // A diagnostic's position may follow any number of help lines, so it is looked for up to the next error.
+  for (const [n, i] of (buildRefused ? [] : errors).entries()) {
+    const near = lines.slice(i + 1, errors[n + 1] ?? lines.length).join("\n");
     if (!/^\s*--> |^source\[/m.test(near)) { const code = /^error\[(\w+)\]/.exec(lines[i])[1]; if (!knownNopos.has(code)) noteFinding("nopos", code, `${lines[i].slice(0, 160)}`, file, source, labels, index); }
   }
   // An error of the back end for source the front end accepted, or the runtime giving up: the front end should have said it, with a position.
