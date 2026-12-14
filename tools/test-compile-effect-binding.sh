@@ -36,3 +36,31 @@ built typed-parameter aa
 refused calls-top-level
 refused other-arity
 echo "compile effect binding: a lambda's untyped parameter is called as its inferred type; a top-level function it may reach is still counted"
+
+# Recovery reads the repeated fragments as parameters. Typing the extension request
+# binds them all together. Rebuilding each name's bindings per occurrence exhausted 2 GiB.
+{
+    cat <<'SOURCE'
+compile fun finalizeImmutableCapture(
+    )
+compile fun parseImmutableCapture(cursor:>> ParserCursor): SyntaxExpression {
+    val expression = parserParseAblaExpression(cursor)
+    compilerRecordGeneratedExtensionRequest(
+        "reactive.invalid.immutable",
+        "invalidImmutable",
+        expression,
+        finalizeImmutableCapture
+    )
+}
+#compilerRegisterSubparser("immutableCapture", parseImmutableCapture)
+SOURCE
+    printf 'fun inspect(var state'
+    for ((i=0; i<2048; i++)); do printf '{ x -> '; done
+    printf '%s\n' ': MutableLiftState): void {' '    $immutableCapture(mutateLiftState(state))'
+} >"$out/recovery.ab"
+status=0
+ABLA_MAX_MEMORY_MB=2048 ABLA_MAX_SECONDS=30 "$project_root/tools/run-limited.sh" \
+    "$compiler" --emit-llvm "$out/recovery.ab" >"$out/recovery.log" 2>&1 || status=$?
+[[ $status == 1 ]] || fail "recovery: expected a diagnostic (status $status)" "$out/recovery.log"
+grep -q 'E_PARSE_PARAMETER_SEPARATOR' "$out/recovery.log" || fail "recovery: missing parameter error" "$out/recovery.log"
+grep -q 'context\[generated-extension-finalizer\]' "$out/recovery.log" || fail "recovery: missed finalizer" "$out/recovery.log"
