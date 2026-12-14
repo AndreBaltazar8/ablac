@@ -5,6 +5,7 @@
 #   region          tools/region-fuzz/fuzz.mjs, 20 programs a seed, with tools/region-fuzz/known-holes.txt
 #   region-shapes   the same with FUZZ_ONLY_SHAPES=1 (each program one shape statement)
 #   drop            tools/fuzz/drop-differential (resource drops, six modes; a disagreement is minimised to one check)
+#                   after one seed each of sealed wrapper loops and noescape callbacks in the same six modes
 #   source          tools/source-fuzz/fuzz.mjs (mutated repository sources), 40 mutants a seed; an odd seed mutates the tests of the newer
 #                   syntax (character literals, enums, destructuring, the indexed for, downTo and step, Result, sealed `when`) with the
 #                   tokens of that syntax added to the pool (FUZZ_SYNTAX=1), an even one the whole of tests/cases as before
@@ -82,12 +83,17 @@ while :; do
             (cd "$root" && timeout -k 10 "$limit" node tools/analysis-fuzz/fuzz.mjs "$compiler" "$seed" 10 "$work" 60 8) > "$work/log.txt" 2>&1 || status=$?
             ;;
         drop)
-            # Five seeds of the drop campaign a batch (about 12 s a seed, and the fuzzer's build of itself).
-            seeds="$((seed * 5))-$((seed * 5 + 4))"
-            reproduce="tools/fuzz/drop-differential --compiler COMPILER --seeds $seeds"
+            # Run both families within this lane's budget, sharing the minimiser and finding handling.
+            # Then continue with five seeds of the drop campaign per batch.
+            case $((seed - first)) in
+                0) campaign=(tools/fuzz/run --focus forward_loop_check --seeds "$seed") ;;
+                1) campaign=(tools/fuzz/run --focus capture_read_check --seeds "$seed") ;;
+                *) campaign=(tools/fuzz/drop-differential --seeds "$((seed * 5))-$((seed * 5 + 4))") ;;
+            esac
+            reproduce="${campaign[*]} --compiler COMPILER"
             mkdir -p "$drop_work"
             before=$(find "$drop_work" -maxdepth 1 -name 'min*' -type d | sort)
-            (cd "$root" && timeout -k 10 "$limit" tools/fuzz/drop-differential --compiler "$compiler" --seeds "$seeds") > "$work/log.txt" 2>&1 || status=$?
+            (cd "$root" && timeout -k 10 "$limit" "${campaign[@]}" --compiler "$compiler") > "$work/log.txt" 2>&1 || status=$?
             # The minimised programs this batch kept.
             while IFS= read -r kept; do
                 if [[ -n $kept && -f $kept/program.ab ]]; then
