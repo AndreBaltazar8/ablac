@@ -258,6 +258,20 @@ grep -q 'error\[E_EXPORT_SIGNATURE_UNSUPPORTED\]' \
     "$output_directory/invalid-callback-export.err"
 # The refusal names the refused function's declaration, and the failed site has a file and line, not byte offsets.
 grep -q -- '--> .*invalid-callback-export\.ab:8:1$' "$output_directory/invalid-callback-export.err"
+# A name nothing declares has no declaration to name: the refusal is placed at the #exportFunction call.
+set +e
+"$compiler" build "$project_root/tests/cases/program-build/unknown-export.ab" \
+    --emit shared-library -o "$output_directory/unknown-export.so" --fast --no-cache \
+    >"$output_directory/unknown-export.out" 2>"$output_directory/unknown-export.err"
+unknown_export_status=$?
+set -e
+[[ $unknown_export_status -ne 0 ]] || exit 1
+grep -A2 'error\[E_EXPORT_SIGNATURE_UNSUPPORTED\]' "$output_directory/unknown-export.err" |
+    grep -- '--> .*unknown-export\.ab:6:' > /dev/null || {
+    echo "programmable build: the refused export of an undeclared function has no position" >&2
+    head -4 "$output_directory/unknown-export.err" >&2
+    exit 1
+}
 if grep -q 'compilerExportFunction` at [0-9]*:[0-9]*$' "$output_directory/invalid-callback-export.err"; then
     echo "programmable build: the export refusal reports raw byte offsets" >&2
     exit 1

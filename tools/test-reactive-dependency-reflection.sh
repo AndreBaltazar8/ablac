@@ -57,6 +57,13 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
         exit 1
     fi
     [[ ! -e $output ]] || exit 1
+    # The refusal is placed in the fixture, not only named.
+    grep -A2 "$expected" "$output.err" | grep -- "--> .*$fixture\.ab:" > /dev/null || {
+        printf 'reactive dependency reflection: %s reported %s without a position\n' \
+            "$fixture" "$expected" >&2
+        sed -n '1,20p' "$output.err" >&2
+        exit 1
+    }
     index=$((index + 1))
 done
 

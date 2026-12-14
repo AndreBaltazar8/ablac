@@ -136,6 +136,23 @@ set -e
 [[ $subparser_denied_status -ne 0 ]] || exit 1
 grep -Eq '(LLVM compilation|compile-time evaluation) failed:' \
     "$output_directory/subparser-denied.err"
+# Granted in the source but not authorized (no abla.toml beside the copy): the subparser's read is refused once at the
+# call and again where the standard library's wrapper reads the path, and each refusal has a place.
+mkdir -p "$output_directory/unauthorized"
+cp "$capabilities/subparser-input.ab" "$output_directory/unauthorized/"
+set +e
+ABLA_MAX_MEMORY_MB=${ABLA_MAX_MEMORY_MB:-1024} ABLA_MAX_SECONDS=30 \
+    "$project_root/tools/run-limited.sh" "$compiler" --emit-llvm \
+    "$output_directory/unauthorized/subparser-input.ab" \
+    > /dev/null 2> "$output_directory/unauthorized.err"
+set -e
+denied=$(grep -c 'error\[E_COMPILE_NATIVE_DENIED\]' "$output_directory/unauthorized.err" || true)
+placed=$(grep -A1 'error\[E_COMPILE_NATIVE_DENIED\]' "$output_directory/unauthorized.err" | grep -c '^source\[' || true)
+[[ $denied -gt 0 && $placed == "$denied" ]] || {
+    echo "compile effects: $denied refused compile-time read(s), $placed with a place" >&2
+    head -12 "$output_directory/unauthorized.err" >&2
+    exit 1
+}
 
 # The cache-hit checks build with --fast: an LTO build copies its cached .ll back
 # over the output on a hit, which would hide the marker each check writes.
