@@ -46,3 +46,21 @@ test "$status" = 1
 grep -E '^output .*reply is .* bytes' "$work/log"
 grep -E '^crash .*signal SIGTERM' "$work/log"
 grep -E '^since .*unexpected extra reply' "$work/log"
+
+# Both scripts request unsupported analysis modes. Every line gets a reply,
+# including the cancel before initialization and the malformed URI in the first.
+cat >"$work/service" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+while IFS= read -r line; do
+    if [[ ${DROP_CANCEL:-} == 1 && $line == *'"method":"cancel"'* ]]; then continue; fi
+    printf '%s\n' '{"schema":1,"id":0,"error":{"code":"not_initialized","message":"initialize first"}}'
+done
+STUB
+FUZZ_FIRST=2 node "$fuzzer" "$work/service" 20800052 1 "$work/mode-string" >"$work/log"
+FUZZ_FIRST=8 node "$fuzzer" "$work/service" 20800238 1 "$work/mode-object" >"$work/log"
+status=0
+sed -i '2i DROP_CANCEL=1' "$work/service"
+FUZZ_FIRST=2 node "$fuzzer" "$work/service" 20800052 1 "$work/missing" >"$work/log" || status=$?
+test "$status" = 1
+grep -F '24 replies, the protocol gives 25' "$work/log"

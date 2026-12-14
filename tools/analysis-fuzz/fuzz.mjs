@@ -3,7 +3,7 @@
 // service process fed a whole script on standard input; the script is a function of (seed, index) alone. A finding is a crash (a signal or a
 // non-zero exit before the script ended), a hang (the time limit), a resident size past the limit, a reply line that is not a JSON object
 // of the protocol (`schema`, a numeric `id`, a `result` or an `error` with a `code`), more replies than request lines, and, for a script of
-// only well-formed requests, a reply count other than the protocol's (one for each line, none for `cancel`, none after `shutdown`).
+// only generated requests, a reply count other than the protocol's (after successful initialization, cancel is silent and shutdown ends the session).
 // Scripted sessions can request full snapshots repeatedly (no since or an unknown revision). Each must carry the documents again.
 // FUZZ_SINCE_EVERY=n makes every n-th session interactive. It reads each reply before sending the next request, takes the last revision, sends
 // `since` and `fields`, edits one small document or none, and checks that the reply stays small for the documents that did not change (the
@@ -155,6 +155,12 @@ function readReplies(stream, receive) {
   stream.on("end", () => { if (size) finish(); });
 }
 
+// JSON.parse accepts unpaired UTF-16 code units. Abla's JSON reader requires Unicode scalars.
+function hasLoneSurrogate(value) {
+  if (typeof value === "string") return /[\ud800-\udfff]/u.test(value);
+  return value !== null && typeof value === "object" && Object.values(value).some(hasLoneSurrogate);
+}
+
 function session(index) {
   const { lines, exact, ws } = build(index);
   prepareWorkspace(ws);
@@ -201,8 +207,19 @@ function session(index) {
         const nonEmpty = lines.filter((l) => l.text !== "").length;
         if (replies > nonEmpty) fail("protocol", "too-many", `${replies} replies for ${nonEmpty} request lines`);
         if (exact && !signal && code === 0) {
-          let expected = 0; let initialized = false; let stopped = false;
-          for (const l of lines) { if (stopped) break; if (l.method === "initialize" && !initialized) { initialized = true; expected++; continue; } if (l.method === "cancel" && initialized) continue; expected++; if (l.method === "shutdown" && initialized) stopped = true; }
+          let expected = 0, initialized = false;
+          for (const { method, text } of lines) {
+            // Only a successful initialize makes cancel silent and shutdown terminal.
+            // A lone surrogate is a parse_error (one reply with id 0), even for cancel.
+            if (method === "initialize" || method === "cancel") {
+              const { params } = JSON.parse(text);
+              if (hasLoneSurrogate(params)) { expected++; continue; }
+              if (method === "initialize" && ["graph-v1", "graph-v2"].includes(params.analysisMode)) initialized = true;
+              if (method === "cancel" && initialized) continue;
+            }
+            expected++;
+            if (method === "shutdown" && initialized) break;
+          }
           if (replies !== expected) fail("protocol", "count", `${replies} replies, the protocol gives ${expected}`);
         }
       }
