@@ -4238,6 +4238,78 @@ tests.local_integer_initializer = async () => {
     } finally { await Promise.all(sessions.map(session => session.close())); }
 };
 
+tests.undo_side = async () => {
+    const original = 'import "./dep.ab"\nfun read(): int = amount() + 1\n';
+    const p = fixture('undo-side', {
+        'main.ab': 'fun main: int = 0\n', 'work.ab': original, 'dep.ab': 'fun amount(): int = 1\n',
+    });
+    const outside = path.join(p, 'work.ab');
+    const startMode = (mode, check) => start(p, {
+        mode: 'graph-v2', unusedImports: true, log: mode + '.stderr',
+        env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1', ABLA_ANALYSIS_INCREMENTAL_TYPING: mode, ABLA_ANALYSIS_CHECK: check },
+    });
+    const sessions = [await startMode('2', '1'), await startMode('0', '0')];
+    const hit = 'abla-analysis-typing restored clean side entry';
+    let version = 0, hits = 0, since;
+    const compare = async (call) => {
+        const [actual, full] = await Promise.all(sessions.map(call));
+        if (JSON.stringify(actual) !== JSON.stringify(full)) sameReply(actual, full, 'side edit ' + version);
+        return actual;
+    };
+    const edit = async (text, undo = false) => {
+        version++;
+        const params = { uri: uri(outside), version, text };
+        await compare(s => s.rpc(version === 1 ? 'document/open' : 'document/change', params));
+        const first = await compare(s => s.analyze());
+        assert.deepEqual(first.deferred, ['outside-types']);
+        const answer = await compare(s => s.analyze());
+        const revision = answer.revision;
+        if (since) await compare(s => s.rpc('analyze', { since }));
+        since = revision;
+        const query = { uri: uri(outside), revision };
+        // analyze uses the overlay version even if the underlying side index is stale.
+        const found = await compare(s => s.rpc('query/document', query));
+        assert.equal(found.result.document.version, version);
+        assert.equal(found.result.document.text, text);
+        for (const kind of ['hover', 'definition', 'references']) {
+            await compare(s => s.rpc('query/' + kind, { ...query, offset: text.indexOf('= ') + 2 }));
+        }
+        if (undo) hits++;
+        assert.equal(traced(sessions[0], hit), hits, 'unexpected reuse at edit ' + version);
+        assert.equal(traced(sessions[1], hit), 0);
+        return doc(answer, outside);
+    };
+    try {
+        await compare(s => s.analyze());
+        await edit(original);
+        let seed = 1132;
+        const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+        const invalid = () => edit(original.replace('amount()', 'missing' + random()));
+        for (let round = 0; round < 6; round++) {
+            const count = 1 + random() % 3;
+            for (let i = 0; i < count; i++) assert.ok((await invalid()).diagnostics.some(d => d.code === 'E_SEMANTIC'));
+            assert.ok(!(await edit(original, true)).diagnostics.some(d => d.code === 'E_SEMANTIC'));
+        }
+        await invalid();
+        await edit(original.replace('+ 1', '+ 2'));
+        await invalid();
+        await edit(original);
+        await invalid();
+        fs.appendFileSync(path.join(p, 'abla.toml'), '\n');
+        await edit(original);
+        await invalid();
+        fs.writeFileSync(path.join(p, 'dep.ab'), 'fun amount(): string = "changed"\n');
+        assert.ok((await edit(original)).diagnostics.some(d => d.code === 'E_SEMANTIC'));
+        fs.writeFileSync(path.join(p, 'dep.ab'), 'fun amount(): int = 1\n');
+        await edit(original.replace('+ 1', '+ 3'));
+        // Eight intervening analyses retire the clean generation.
+        for (let i = 0; i < 9; i++) await invalid();
+        await edit(original.replace('+ 1', '+ 3'));
+        assert.ok(traced(sessions[0], 'abla-analysis-check ok revision') > 0);
+        assert.equal(traced(sessions[0], 'abla-analysis-check FAILED'), 0);
+    } finally { await Promise.all(sessions.map(s => s.close())); }
+};
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

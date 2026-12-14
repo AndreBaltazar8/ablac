@@ -1888,6 +1888,74 @@ fun bootstrapAnalysisCheckInterface(previous: BootstrapAnalysisGraphQueryIndex,
     null
 }
 
+// A side entry can keep its last clean answer through a failed check. Undoing
+// the edit changes the overlay version even when every checking input returns
+// to its old value. The outer answer supplies its own version, but query/document
+// reads the side index directly. Publish both under the new generation.
+private fun BootstrapAnalysisService.graphUndoSide(previous: BootstrapAnalysisGraphQueryIndex,
+    documents: array<BootstrapAnalysisGraphDocument>, entry: string, project: BootstrapFrontendHostProject,
+    before: BootstrapAnalysisReplayInputs, after: BootstrapAnalysisReplayInputs): Json? {
+    val old = previous.snapshot
+    val values = old.get("documents").values
+    if (!old.get("complete").asBoolean() || old.getString("entry") != entry ||
+        values.size != documents.size || previous.importSource != null ||
+        before.pendingSites.size != 0 || after.pendingSites.size != 0 ||
+        project.written.compileInputPaths.size != 0) return null
+    var changed = -1
+    for (index in 0 until documents.size) {
+        val document = documents[index].document
+        val held = values[index]
+        if (held.getString("uri") != document.uri || held.getString("text") != document.text) return null
+        if (held.getInt("version") != document.version) {
+            if (changed >= 0 || document.path != entry) return null
+            changed = index
+        }
+    }
+    val left = before.syntax
+    val right = after.syntax
+    if (changed < 0 || !bootstrapAnalysisReplayStrings(before.metadata, after.metadata) ||
+        !bootstrapAnalysisReplayStrings(before.syntaxImportUses, after.syntaxImportUses) ||
+        !bootstrapAnalysisReplayStrings(left.paths, right.paths) ||
+        !bootstrapAnalysisReplayStrings(left.sources, right.sources) ||
+        !bootstrapAnalysisReplayStrings(left.hosts, right.hosts) ||
+        !bootstrapAnalysisReplayStrings(left.aliases, right.aliases) ||
+        !bootstrapAnalysisReplayStrings(left.expansions, right.expansions)) return null
+    val record = bootstrapSubparserRecordFile(entry)
+    if (record != "" && Path(record).info().isFile()) return null
+    val updated: array<Json> = []
+    val byPath: Map<string, Json> = Map()
+    val fingerprints: Map<string, string> = Map()
+    val uris: array<string> = []
+    for (index in 0 until values.size) {
+        val document = documents[index].document
+        val held = values[index]
+        val uri = document.uri
+        val fingerprint = this.graphFingerprint("${previous.revision}", uri)
+        val prefix = "${held.getInt("version")}|"
+        if (!fingerprint.startsWith(prefix)) return null
+        // Only the version prefix of a typed fingerprint changes. Keep the
+        // old generation intact for clients still asking since that revision.
+        fingerprints.set(uri, if (index == changed) "${document.version}|${fingerprint.slice(prefix.size, fingerprint.size)}" else fingerprint)
+        uris.append(uri)
+        val value = if (index == changed) bootstrapAnalysisGraphDocumentJson(uri, document.version, document.text,
+            held.get("symbols"), held.get("occurrences"), held.get("diagnostics"), held.get("imports")) else held
+        updated.append(value)
+        byPath.set(bootstrapAnalysisGraphPath(uri), value)
+    }
+    if (bootstrapAnalysisBudgetExpired()) return null
+    val result = bootstrapAnalysisGraphSnapshotJson(this.revision, updated, this.graphModeName(), true, [], entry)
+    this.graphQueryIndex = BootstrapAnalysisGraphQueryIndex(this.revision, result, byPath, previous.symbols,
+        previous.occurrences, previous.hierarchy, null)
+    this.graphIndexRevision = this.revision
+    this.graphReplayInputs = before
+    this.graphRememberGeneration(BootstrapAnalysisGraphGeneration("${this.revision}", fingerprints, uris))
+    this.graphClearSideReplay()
+    if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
+        linuxPrintStandardError("abla-analysis-typing restored clean side entry\n")
+    }
+    result
+}
+
 // Reuse the previous checked graph for one proved splice or checked body.
 fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQueryIndex,
     documents: array<BootstrapAnalysisGraphDocument>, entry: string, project: BootstrapFrontendHostProject,
@@ -2289,6 +2357,13 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         val prior = if (active != null) this.graphQueryIndex else if (retainClean) this.graphSideCleanIndex else null
         val before = active ?? (if (retainClean) this.graphSideCleanInputs else null)
         if (prior != null && before != null) {
+            if (active == null) {
+                val restored = this.graphUndoSide(prior, documents, entry, project, before, replayInputs)
+                if (restored != null) {
+                    this.graphLoadKey = loadKey
+                    return restored
+                }
+            }
             val reused = this.graphReplayBody(prior, documents, entry, project, before, replayInputs,
                 checkScalar, nameDocuments, builtinIds)
             if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
@@ -2353,7 +2428,9 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     if (retainClean && analyzed.clean) this.graphClearSideReplay()
     if (replay) {
-        this.graphReplayInputs = if (replayInputs != null && analyzed.clean) {
+        // A recorded expansion or compile input is not part of the retained side answer.
+        val retainable = !retainClean || (project.written.compileInputPaths.size == 0 && bootstrapSubparserAppliedSources.size == 0)
+        this.graphReplayInputs = if (replayInputs != null && analyzed.clean && retainable) {
             BootstrapAnalysisReplayInputs(replayInputs.syntax.copy(), bootstrapModuleCopyStrings(replayInputs.metadata),
                 replayInputs.syntaxImportUses, if (this.graphUnusedImports) bootstrapImportUses.keys() else [],
                 bootstrapModuleCopyStrings(replayInputs.pendingSites))
