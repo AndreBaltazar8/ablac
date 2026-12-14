@@ -57,6 +57,39 @@
 # The resident size is only a loose sanity ceiling now (2,600,000 kB). Mutation check: one 450-character string per occurrence in resolvedNames
 # (analysis_graph.ab) adds about 140 MB of reachable heap and fails the ratio.
 set -euo pipefail
+
+# The four snapshots together exceeded Node's string limit at 538,019,209 bytes.
+# Parse every reply, retaining just the one whose document and names we check.
+check_edit_replies() {
+    node --input-type=module -e '
+import { createReadStream, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { throws } from "node:assert/strict";
+const [, path, control] = process.argv;
+if (control === "--control") {
+    throws(() => readFileSync(path, "utf8"), { code: "ERR_STRING_TOO_LONG" });
+}
+let last;
+for await (const line of createInterface({ input: createReadStream(path), crlfDelay: Infinity })) {
+    const reply = JSON.parse(line);
+    if (reply.id === 7) last = reply.result;
+}
+if (!last) throw new Error("missing final analysis reply");
+const edited = last.documents.find((document) => document.uri.endsWith("/src/module_paths.ab"));
+if (!edited || edited.version !== 2 || !edited.text.includes("unusedEdit = 2")) throw new Error("the last analysis does not carry the edited module at its last version");
+let named = 0;
+for (const document of last.documents) for (const occurrence of document.occurrences) if (occurrence.declarationId) named += 1;
+if (named < 100000) throw new Error(`only ${named} occurrences name a declaration after the edits`);
+' "$1" "${2:-}"
+}
+
+# Replay a captured oversized edit-output.jsonl against both readers without
+# repeating the measurements or allocating a half-gigabyte fixture in CI.
+if [[ ${1:-} == --control ]]; then
+    check_edit_replies "${2:?expected an oversized edit-output.jsonl}" --control
+    exit 0
+fi
+
 # The editor service answers a request that outruns ABLA_ANALYSIS_BUDGET_MS (60 s by default) with an incomplete result. These analyse the compiler's own source and run
 # beside other tests, so they give it the longest budget: a loaded run would otherwise compare an incomplete answer with a complete one (#1206).
 export ABLA_ANALYSIS_BUDGET_MS=${ABLA_ANALYSIS_BUDGET_MS:-600000}
@@ -175,15 +208,7 @@ if (( first_live == 0 || loop_live == 0 )); then
     echo "analysis-memory: the service did not report the live heap at its phases (abla-analysis-memory)" >&2
     exit 1
 fi
-node -e '
-const lines = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map((line) => JSON.parse(line));
-const last = lines.find((line) => line.id === 7).result;
-const edited = last.documents.find((document) => document.uri.endsWith("/src/module_paths.ab"));
-if (!edited || edited.version !== 2 || !edited.text.includes("unusedEdit = 2")) throw new Error("the last analysis does not carry the edited module at its last version");
-let named = 0;
-for (const document of last.documents) for (const occurrence of document.occurrences) if (occurrence.declarationId) named += 1;
-if (named < 100000) throw new Error(`only ${named} occurrences name a declaration after the edits`);
-' "$output_directory/edit-output.jsonl"
+check_edit_replies "$output_directory/edit-output.jsonl"
 
 if (( cold_answer * 100 > source_bytes * reachable_per_source_byte_hundredths )); then
     echo "analysis-memory: the cold analysis holds $cold_answer reachable bytes at its answer for $source_bytes bytes of source ($((cold_answer / source_bytes)) per byte, over $((reachable_per_source_byte_hundredths / 100))): what keeps a string per occurrence (resolvedNames, the occurrence index, the path)?" >&2
