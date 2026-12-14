@@ -37,6 +37,30 @@ assert_compiler_diagnostic_accounting() {
     ! grep -q 'error\[E_NATIVE_TOOLCHAIN\]' "$diagnostic_file"
 }
 
+# The missing body fails once. Its invalid return to the evaluator is the
+# same failure, so the finalizer contributes one extension diagnostic.
+cat > "$output_directory/missing-body.ab" <<'ABLA'
+compile fun finish(payload: string, expression: SyntaxExpression)
+compile fun parseExample(cursor: ParserCursor): SyntaxExpression {
+    parserExpect(cursor, "(")
+    val expression = parserParseAblaExpression(cursor)
+    parserExpect(cursor, ")")
+    compilerRecordGeneratedExtensionRequest("example", "example", expression, finish)
+    expression
+}
+#compilerRegisterSubparser("example", parseExample)
+fun main: int = $example(42)
+ABLA
+failure="$output_directory/missing-body.err"
+status=0
+"$compiler" --emit-llvm "$output_directory/missing-body.ab" > /dev/null 2> "$failure" || status=$?
+[[ $status == 1 ]]
+grep -Fq 'error[E_PARSE_MISSING_BODY]' "$failure"
+grep -Fq 'error[E_EVAL_EXPRESSION]' "$failure"
+grep -Fq 'context[generated-extension-finalizer]: `finish`' "$failure"
+grep -Fq '1 parser, 1 extension, 0 semantic, 0 IR, 2 total error' "$failure"
+assert_compiler_diagnostic_accounting "$failure"
+
 "$compiler" --emit-llvm "$source_file" > "$output_directory/first.ll"
 "$compiler" --emit-llvm "$source_file" > "$output_directory/second.ll"
 cmp "$output_directory/first.ll" "$output_directory/second.ll"

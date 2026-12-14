@@ -92,7 +92,10 @@ same_output=$("$compiler" build "$cases/../grant-positions-same/main.ab" -o "$ou
     { echo "grant-positions-same: wrong place"; echo "$same_output"; exit 1; }
 
 # A typed query that fails before its expression resolved names the call.
-check invalid-typed-query-position 6 "E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" "E_EVAL_EXPRESSION"
+# Both reported finalizer errors count, without an unclassified third.
+check invalid-typed-query-position 5 "E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" "E_EVAL_EXPRESSION" \
+    "0 parser, 2 extension, 3 semantic, 0 IR, 5 total error"
+[[ $diagnostics != *E_COMPILER_UNCLASSIFIED* ]] || { echo "$diagnostics"; exit 1; }
 [[ $(grep -A1 "^error\\[E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" <<<"$diagnostics" | grep -c "^source\\[eval\\]:") -eq 1 ]] ||
     { echo "invalid-typed-query-position: an error without a place"; echo "$diagnostics"; exit 1; }
 # The errors of actions in a file that only has actions are in that file (they were put in the file that declares).
