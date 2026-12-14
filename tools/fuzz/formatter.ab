@@ -4,7 +4,7 @@
 // comments, CRLF line ends), and with one breaking mutation (a character deleted, a brace, parenthesis, quote or `/*`
 // added). Each is formatted from stdin at a random width, and the result formatted again. Checked, outside the
 // formatter's own validation:
-//   - a file that parses is formatted (a refusal of one, with any message, is a fault: format-on-save would fail);
+//   - a file that parses is formatted, except for a syntax refusal inside a body bounded by a raw provider;
 //   - a file with a syntax error is refused, and nothing is printed (never a half-formatted file);
 //   - idempotence: fmt(fmt(x)) == fmt(x);
 //   - only whitespace changes: x and fmt(x) are the same with every space, tab, CR and LF taken out;
@@ -15,6 +15,8 @@ import "abla/io"
 import "abla/text"
 import "abla/fs"
 import "abla/bytes"
+import "abla/integer"
+import "./graphs.ab"
 import "./prng.ab"
 import "./gen.ab"
 import "./families.ab"
@@ -205,8 +207,22 @@ fun fuzzFmtErrors(text: string): string {
     out.toText()
 }
 
-/** Whether `text` invokes a subparser whose body the compiler bounds by running its provider (the formatter refuses such a file when it cannot bound it itself). */
-fun fuzzFmtRawSubparser(text: string): bool = text.contains("\$rawTest") || text.contains("\$sql {") || text.contains("\$sql(")
+/** The formatter never runs a provider. ABLA_FUZZ_RAW_SPANS asks --emit-llvm to write the raw invocations it
+ *  expanded in the entry file, one begin:end byte range per line. Only the first syntax error can justify a
+ *  refusal here: later ones may be recovery errors, including errors inside an unrelated provider. */
+fun fuzzFmtRawRefusal(refusal: string, trace: string): bool {
+    if (!refusal.startsWith("error[E_FORMAT]: stdin: input has syntax errors: error[E_PARSE_")) return false
+    val span = fuzzSourceSpan(refusal, "parser")
+    if (span[0] < 0 || span[1] < span[0]) return false
+    for (line in fuzzReadText(trace).split("\n")) {
+        val bounds = line.split(":")
+        if (bounds.size != 2) continue
+        val begin = bounds[0].parseInt() ?? -1
+        val end = bounds[1].parseInt() ?? -1
+        if (begin >= 0 && begin <= span[0] && span[0] < end && span[1] <= end) return true
+    }
+    false
+}
 
 fun fuzzFmtSyntaxError(errors: string): bool = errors.contains("error[E_PARSE")
 
@@ -232,8 +248,11 @@ fun fuzzFmtFormatJob(runner: FuzzRunner, width: int, input: string, out: string)
         0, 0, [])
 }
 
-fun fuzzFmtEmitJob(runner: FuzzRunner, source: string, out: string): FuzzJob =
-    FuzzJob([runner.step([runner.compiler, "--emit-llvm", source], [], [], "$out.ll", "$out.err", false)], 0, 0, [])
+fun fuzzFmtEmitJob(runner: FuzzRunner, source: string, out: string): FuzzJob {
+    Path("$out.spans").remove()
+    FuzzJob([runner.step([runner.compiler, "--emit-llvm", source], ["ABLA_FUZZ_RAW_SPANS"], ["$out.spans"],
+        "$out.ll", "$out.err", false)], 0, 0, [])
+}
 
 /** The inputs of a seed: a generated program, a region-store controls program and `files` corpus files. */
 fun fuzzFmtInputs(runner: FuzzRunner, var r: Prng, seed: int, prelude: string, files: int): array<FuzzFmtInput> {
@@ -318,8 +337,8 @@ fun fuzzRunFormatter(runner: FuzzRunner, seed: int, prelude: string, keep: bool)
             val said = textJoin(fuzzFirstLines(refusal, 1), "")
             if (status != 2) {
                 faults.append("$label: fmt exited $status: $said, $place")
-            } else if (!syntax && fuzzFmtRawSubparser(texts[index]) && refusal.contains("input has syntax errors")) {
-                // A subparser with a raw body of its own quoting (`$rawTest {`...`}`, `$sql {...}`) is bounded by its provider, which the formatter does not run: a documented refusal.
+            } else if (!syntax && formatted == "" && fuzzFmtRawRefusal(refusal, "$place/x.spans")) {
+                // The provider, absent from fmt, determined the bounds here (docs/formatter.md).
             } else if (!syntax && errors.contains("error[E_NO_MAIN]") && refusal.contains("input has syntax errors")) {
                 // A file with no `fun main` is refused for that before it is parsed, so its build says nothing of its syntax.
             } else if (!syntax) {

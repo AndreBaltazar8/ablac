@@ -124,6 +124,26 @@ case $step in
         ;;
     formatter)
         fuzz --formatter --seeds 100000
+        # c16 and its two mutations use a raw provider. Plant a syntax
+        # refusal at the import in c16 only. The real refusals inside the
+        # provider in c17 and c18 must not be reported.
+        mkdir -p "$controls"
+        cat > "$controls/fmt-refusal" <<'SH'
+#!/usr/bin/env bash
+if [[ $1 == fmt && /dev/stdin -ef build/fuzz-abla/formatter-20800288/c16/x/provider.ab ]]; then
+    echo 'error[E_FORMAT]: stdin: input has syntax errors: error[E_PARSE_EXPRESSION]: planted refusal' >&2
+    echo 'source[parser]:<memory>:0:6' >&2
+    exit 2
+fi
+exec "$FUZZ_REAL_COMPILER" "$@"
+SH
+        chmod +x "$controls/fmt-refusal"
+        status=0
+        output=$(FUZZ_REAL_COMPILER="$compiler" tools/fuzz/run --compiler "$PWD/$controls/fmt-refusal" \
+            --formatter --seeds 20800288 2>&1) || status=$?
+        [[ $status == 1 && $output == *"(1 faults of 20 cases): c16 tests/cases/chars/provider.ab"*"planted refusal"* ]] ||
+            { echo "formatter refusal control: $output" >&2; exit 1; }
+        echo "formatter: only the planted refusal outside the raw provider was reported"
         ;;
     drop-differential)
         # #838: random nestings of forms around resource temporaries, each resource dropped exactly once, the log the same in all modes.
