@@ -79,19 +79,29 @@ add("rcode,nxdomain-wrong-id", "timeout", (q) => [{ data: reply(q, { id: q.id ^ 
 const parseQuery = (b) => { let o = 12; const ls = []; while (b[o]) { ls.push(b.slice(o + 1, o + 1 + b[o]).toString("latin1")); o += 1 + b[o]; } return { id: b.readUInt16BE(0), name: ls.join("."), nameBytes: b.slice(12, o + 1), type: b.readUInt16BE(o + 1) }; };
 const caseOf = (q) => cases[Number(q.name.split(".")[0].slice(1))];
 writeFileSync(`${dir}/expected.tsv`, cases.map((c, i) => `${i}\t${c.tag}\t${c.expect}`).join("\n") + "\n");
-const main = dgram.createSocket("udp4"), other = dgram.createSocket("udp4");
+const other = dgram.createSocket("udp4");
 other.bind(0, "127.0.0.1");
-main.on("message", (msg, rinfo) => {
-  const q = parseQuery(msg); const c = caseOf(q); if (!c) return;
-  for (const p of c.udp(q)) (p.from === "other" ? other : main).send(p.data, rinfo.port, rinfo.address);
-});
-main.bind(0, "127.0.0.1", () => {
-  const port = main.address().port;
-  const tcp = net.createServer((s) => {
-    let buf = Buffer.alloc(0);
-    s.on("data", (d) => { buf = Buffer.concat([buf, d]); if (buf.length >= 2 && buf.length >= 2 + buf.readUInt16BE(0)) { const q = parseQuery(buf.slice(2, 2 + buf.readUInt16BE(0))); const c = caseOf(q); if (c && c.tcp) { const r = c.tcp(q); s.end(Buffer.concat([u16(r.length), r])); } else s.end(); } });
-    s.on("error", () => {});
+// UDP takes a free port from the system, and TCP must use the same number. Another process can already hold that number for TCP, so
+// a port whose TCP listen fails with EADDRINUSE is given back and the pair is tried again on a new one.
+const start = (attempt) => {
+  const main = dgram.createSocket("udp4");
+  main.on("message", (msg, rinfo) => {
+    const q = parseQuery(msg); const c = caseOf(q); if (!c) return;
+    for (const p of c.udp(q)) (p.from === "other" ? other : main).send(p.data, rinfo.port, rinfo.address);
   });
-  tcp.listen(port, "127.0.0.1", () => writeFileSync(`${dir}/port`, String(port)));
-});
+  main.bind(0, "127.0.0.1", () => {
+    const port = main.address().port;
+    const tcp = net.createServer((s) => {
+      let buf = Buffer.alloc(0);
+      s.on("data", (d) => { buf = Buffer.concat([buf, d]); if (buf.length >= 2 && buf.length >= 2 + buf.readUInt16BE(0)) { const q = parseQuery(buf.slice(2, 2 + buf.readUInt16BE(0))); const c = caseOf(q); if (c && c.tcp) { const r = c.tcp(q); s.end(Buffer.concat([u16(r.length), r])); } else s.end(); } });
+      s.on("error", () => {});
+    });
+    tcp.on("error", (e) => {
+      if (e.code !== "EADDRINUSE" || attempt >= 50) throw e;
+      main.close(() => start(attempt + 1));
+    });
+    tcp.listen(port, "127.0.0.1", () => writeFileSync(`${dir}/port`, String(port)));
+  });
+};
+start(1);
 const timer = setInterval(() => { if (existsSync(`${dir}/stop`)) { clearInterval(timer); process.exit(0); } }, 100);
