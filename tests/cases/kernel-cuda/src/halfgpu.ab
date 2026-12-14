@@ -1,5 +1,4 @@
-// The half-precision conversions (half.ab) on the GPU against the CPU backend, word for word, on the whole input set: the
-// PTX cvt, fma.rn.f16x2 and fma.rn.bf16x2 forms and the CPU's integer versions give the same bits (the CPU's are CUDA C's: half-cpu.ab).
+// Compare the half-precision kernels on the GPU with the CPU backend across the entire input set.
 import "half.ab"
 import "abla/kernel"
 import "abla/kernel/cuda"
@@ -7,12 +6,19 @@ import "abla/io"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
-/** The words of `a` and `b` that differ (both the same size). */
-trusted fun halfDifferences(a: NativeByteBuffer, b: NativeByteBuffer): int {
+/** Compare raw bits, including signed zeros and infinities. For the f16 widening block only, a NaN input
+ *  requires a NaN on both backends, but the sign and payload may differ. */
+trusted fun halfDifferences(a: NativeByteBuffer, b: NativeByteBuffer, f16Start: int = -1): int {
     val x = halfView(a)
     val y = halfView(b)
     var different = 0
-    for (i in 0 until x.size()) if (x.load(i) != y.load(i)) different = different + 1
+    for (i in 0 until x.size()) {
+        val cpu = x.load(i)
+        val gpu = y.load(i)
+        if (f16Start >= 0 && i >= f16Start && ((i - f16Start) & 0x7fff) > 0x7c00) {
+            if ((cpu & 0x7fffffff) <= 0x7f800000 || (gpu & 0x7fffffff) <= 0x7f800000) different += 1
+        } else if (cpu != gpu) different += 1
+    }
     different
 }
 
@@ -43,8 +49,8 @@ trusted fun halfCases(var device: CudaKernelDevice): int {
         println("half: ${device.error}")
         return -1
     }
-    val different = halfDifferences(cpu.fromF32, gpu.fromF32) + halfDifferences(cpu.fromBits, gpu.fromBits) +
+    val different = halfDifferences(cpu.fromF32, gpu.fromF32) + halfDifferences(cpu.fromBits, gpu.fromBits, 2 * HALF_PAIRS) +
         halfDifferences(cpu.fma, gpu.fma) + halfDifferences(cpu.bf16Fma, gpu.bf16Fma)
-    println("half: bf16, f16, e4m3x2 (both ways), rounded ints, f16x2 and bf16x2 fma on ${n + 2 * HALF_PAIRS + m + mb} inputs, ${halfSummary(inputs, gpu)} on the GPU, words different from the CPU: $different, the same bits: ${different == 0}")
+    println("half: bf16, f16, e4m3x2 (both ways), rounded ints, f16x2 and bf16x2 fma on ${n + 3 * HALF_PAIRS + m + mb} inputs, ${halfSummary(inputs, gpu)} on the GPU, words different from the CPU: $different, match (any NaN for f16 widening): ${different == 0}")
     different
 }

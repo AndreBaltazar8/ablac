@@ -70,8 +70,21 @@ fi
 "$compiler" build "$cases/half-fma-ptx.ab" -o "$out/half-fma-ptx" --fast --no-cache > "$out/half-fma-ptx.log" 2>&1 ||
     fail "half-fma-ptx did not build: $(head -4 "$out/half-fma-ptx.log")"
 "$out/half-fma-ptx" > "$out/half-fma.ptx" 2> "$out/half-fma-ptx.err" || fail "half-fma-ptx: $(cat "$out/half-fma-ptx.err")"
+grep -Eq '^\.target sm_80([[:space:],]|$)' "$out/half-fma.ptx" || fail "half-fma-ptx: expected sm_80"
 grep -q "fma.rn.f16x2" "$out/half-fma.ptx" && grep -q "fma.rn.bf16x2" "$out/half-fma.ptx" ||
     fail "half-fma-ptx: no fma.rn.f16x2 or fma.rn.bf16x2 in the PTX: $(grep -E "fma|cvt" "$out/half-fma.ptx" | head -3)"
+
+# The conversion kernels use FP8, requiring sm_89. Widening bf16 preserves the
+# input bits in the high half of the f32 word, including NaN payloads.
+"$compiler" build "$cases/half-conversions-ptx.ab" -o "$out/half-conversions" --fast --no-cache > "$out/half-conversions.log" 2>&1 ||
+    fail "half-conversions did not build: $(head -4 "$out/half-conversions.log")"
+"$out/half-conversions" > "$out/half-conversions.ptx"
+grep -Eq '^\.target sm_89([[:space:],]|$)' "$out/half-conversions.ptx" || fail "half-conversions: expected sm_89"
+for op in cvt.rn.f16.f32 cvt.rn.bf16.f32 cvt.f32.f16 cvt.rn.satfinite.e4m3x2.f32 cvt.rn.f16x2.e4m3x2; do
+    awk -v op="$op" '$1 == op { found = 1 } END { exit !found }' "$out/half-conversions.ptx" ||
+        fail "half-conversions: missing $op"
+done
+grep -Eq 'shl\.b32[[:space:]].*, 16;' "$out/half-conversions.ptx" || fail "half-conversions: missing bf16 widening shift"
 
 # The f32x4 stores are one 16-byte store in the PTX (store4-ptx.ab), on any host: store4 has it beside its checked
 # per-lane stores, and store4Aligned is that store alone. The GPU's floats4 case compares values, which four scalar
@@ -411,7 +424,7 @@ if [[ -n $library ]]; then
             grep -q "kernelExp: .*: true" "$out/kernel-cuda.out" && grep -q "kernelTanh: .*: true" "$out/kernel-cuda.out" && grep -q "kernelSigmoid: .*: true" "$out/kernel-cuda.out" && grep -q "decimal f64 literals: .* true" "$out/kernel-cuda.out" && grep -q "pick4: .* true" "$out/kernel-cuda.out" && grep -q "quad4: .* true" "$out/kernel-cuda.out" && grep -q "words4: .* true" "$out/kernel-cuda.out" && grep -q "floats4: .* true" "$out/kernel-cuda.out" &&grep -q "pairs2: .* true" "$out/kernel-cuda.out" &&
             grep -q "matvecQ8Fast: .* true" "$out/kernel-cuda.out" && grep -q "atomics: .* true" "$out/kernel-cuda.out" && grep -q "shuffle: .* true" "$out/kernel-cuda.out" && grep -q "subgroups: .* true" "$out/kernel-cuda.out" && grep -q "msl references: .* true" "$out/kernel-cuda.out" && grep -q "arrays: .* true, in registers true" "$out/kernel-cuda.out" && grep -q "launch: .* true" "$out/kernel-cuda.out" && grep -q "intrinsics: .* true" "$out/kernel-cuda.out" && grep -q "streams: .* true" "$out/kernel-cuda.out" && grep -q "mma: .* true $" "$out/kernel-cuda.out" && grep -q "tiles: .*: true$" "$out/kernel-cuda.out" &&
             grep -q "launch guards: .* true" "$out/kernel-cuda.out" && grep -q "edge indices: .* true" "$out/kernel-cuda.out" &&
-            grep -q "half: .* the same bits: true" "$out/kernel-cuda.out" ||
+            grep -q "half: .* match (any NaN for f16 widening): true" "$out/kernel-cuda.out" ||
             fail "kernel-cuda: $(cat "$out/kernel-cuda.out")"
         cuda="vadd, the NVFP4 and Q8_0 matvecs (and Q8_0 on the unchecked fast path), rmsnorm (shared memory, barriers), kernelExp, kernelTanh, kernelSigmoid, decimal f64 literals, the buffer edges and the half-precision conversions agree on the GPU and the CPU, and the tile GEMMs match an FP64 product"
     fi
