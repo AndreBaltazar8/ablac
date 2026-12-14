@@ -123,7 +123,48 @@ fun bootstrapAnalysisBodyChange(before: string, after: string): BootstrapAnalysi
     BootstrapAnalysisBodyInsert(removed.at, 0, removed.at, "", 0, 0, "", removed.size, removed.line, true)
 }
 
-fun bootstrapAnalysisPlainBodyChange(parsed: BootstrapParseResult, change: BootstrapAnalysisBodyInsert): bool {
+private fun bootstrapAnalysisInsertedInteger(added: BootstrapExpression, change: BootstrapAnalysisBodyInsert): bool =
+    added.kind == "local.val" && added.text == change.name && added.begin == change.declarationBegin &&
+    added.end <= change.at + change.size && added.children.size == 2 &&
+    added.children[0].kind == "integer" && added.children[1].text == "inferred"
+
+// The insertion must lie in separators between two direct block statements.
+// Check both parses: an apparent blank line can be inside a multiline token,
+// a continuation or a nested block. Neither neighboring statement may grow.
+private fun bootstrapAnalysisBetweenStatements(before: string, after: string,
+    declaration: BootstrapDeclaration, change: BootstrapAnalysisBodyInsert): bool {
+    val body = declaration.expression
+    val start = declaration.begin
+    val oldEnd = body.end - change.size
+    if (change.removed != 0 || oldEnd <= start || oldEnd > before.size ||
+        body.end - start > 8192 || change.at <= start || after[change.at - 1] != 10) return false
+    val growth = if (change.comment) 0 else 1
+    for (index in 1 until body.children.size - growth) {
+        val left = body.children[index - 1]
+        val right = body.children[index + growth]
+        if (left.end >= change.at || right.begin < change.at + change.size) continue
+        if (growth == 1 && !bootstrapAnalysisInsertedInteger(body.children[index], change)) return false
+        for (i in left.end until right.begin) {
+            if (i >= change.at && i < change.at + change.size) continue
+            val byte = after[i]
+            if (byte != 32 && byte != 9 && byte != 10 && byte != 13) return false
+        }
+        val parsed = bootstrapParseWithIdentity(before.slice(start, oldEnd), declaration.sourceIdentity)
+        if (parsed.errors != 0 || parsed.extensionErrors != 0 || parsed.declarations.size != 1) return false
+        val old = parsed.declarations[0].expression
+        if (old.kind != "block" || old.begin + start != body.begin || old.end + start != oldEnd ||
+            old.children.size + growth != body.children.size) return false
+        val prior = old.children[index - 1]
+        val next = old.children[index]
+        return prior.kind == left.kind && prior.begin + start == left.begin && prior.end + start == left.end &&
+            next.kind == right.kind && next.begin + start + change.size == right.begin &&
+            next.end + start + change.size == right.end
+    }
+    false
+}
+
+fun bootstrapAnalysisPlainBodyChange(parsed: BootstrapParseResult, change: BootstrapAnalysisBodyInsert,
+    before: string, after: string): bool {
     if (parsed.errors != 0 || parsed.extensionErrors != 0) return false
     for (declaration in parsed.declarations) {
         val body = declaration.expression
@@ -137,6 +178,7 @@ fun bootstrapAnalysisPlainBodyChange(parsed: BootstrapParseResult, change: Boots
         // This excludes raw strings, continuations and subparser bodies.
         if (change.comment) {
             if (body.begin + 2 == change.at && body.children[0].begin >= change.at + change.size) return true
+            if (bootstrapAnalysisBetweenStatements(before, after, declaration, change)) return true
             continue
         }
         if (change.name == "") {
@@ -146,10 +188,8 @@ fun bootstrapAnalysisPlainBodyChange(parsed: BootstrapParseResult, change: Boots
             continue
         }
         if (body.children.size < 2) continue
-        val added = body.children[0]
-        if (added.kind == "local.val" && added.text == change.name && added.begin == change.declarationBegin &&
-            added.end <= change.at + change.size && added.children.size == 2 &&
-            added.children[0].kind == "integer" && added.children[1].text == "inferred") return true
+        if (bootstrapAnalysisInsertedInteger(body.children[0], change) ||
+            bootstrapAnalysisBetweenStatements(before, after, declaration, change)) return true
     }
     false
 }

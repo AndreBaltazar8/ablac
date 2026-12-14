@@ -2295,6 +2295,52 @@ async function incrementalBodyReplay() {
                 assert.equal(await check('restore ' + i), count);
             }
         }
+        // A non-scalar body rules out accidentally passing via the one-body checker.
+        const block = [
+            'fun answer: int {',
+            '    val text = """',
+            '        first',
+            '        second',
+            '        """',
+            '    var total = text.size',
+            '    total = total + 1',
+            '    if (total > 0) {',
+            '        total = total + 2',
+            '        total = total + 3',
+            '    }',
+            '    total',
+            '}',
+            'fun afterAnswer: int = 7',
+            '',
+        ].join('\n');
+        await edit(block);
+        assert.equal(await check('multiple statements'), count);
+        const insert = async (before, line, hit) => {
+            const at = block.indexOf(before);
+            assert.ok(at > 0);
+            const next = block.slice(0, at) + line + '\n' + block.slice(at);
+            await edit(next);
+            if (hit) count++;
+            assert.equal(await check(line), count, line);
+            const position = { uri: uri(path.join(p, 'dep.ab')), offset: bytes(next.slice(0, next.lastIndexOf('total'))), revision };
+            for (const method of ['query/definition', 'query/hover', 'query/references']) {
+                const [actual, expected] = await Promise.all(sessions.map(s => s.rpc(method, position)));
+                sameReply(actual, expected, method + line);
+            }
+            await edit(block);
+            assert.equal(await check('reset ' + line), count);
+        };
+        for (const before of ['    total = total + 1', '    if (total', '    total\n']) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            await insert(before, '    // café 😀 ' + seed, true);
+            await insert(before, '    val scratch' + seed + ' = ' + seed % 1000, true);
+        }
+        await insert('        second', '        // part of the text', false);
+        await insert('        second', '        val quoted = 1', false);
+        await insert('    total = total + 1', '    val first = 7', false); // already present in the text
+        await insert('    total = total + 1', '    val calculated = total + 7', false);
+        await insert('        total = total + 3', '        val nested = 1', false);
+        await insert('        total = total + 3', '        // nested', false);
         const log = fs.readFileSync(replay.log, 'utf8');
         assert.ok(!/abla-analysis-check.*(?:DIFFERENT|FAILED)/.test(log), log);
     } finally {
