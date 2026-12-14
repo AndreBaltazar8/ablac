@@ -3,7 +3,7 @@
 #   tools/fuzz/nightly.sh FUZZER COMPILER SECONDS OUTDIR [FIRST-SEED]
 # FUZZER is one of:
 #   region          tools/region-fuzz/fuzz.mjs, 20 programs a seed, with tools/region-fuzz/known-holes.txt
-#   region-shapes   the same with FUZZ_ONLY_SHAPES=1 (each program one shape statement)
+#   region-shapes   one shape per program, every fourth seed 32 paired read/store transformations
 #   drop            tools/fuzz/drop-differential (resource drops, six modes; a disagreement is minimised to one check)
 #                   after one seed each of sealed wrapper loops and noescape callbacks in the same six modes
 #   source          tools/source-fuzz/fuzz.mjs (mutated repository sources), 40 mutants a seed; an odd seed mutates the tests of the newer
@@ -66,9 +66,13 @@ while :; do
     case $fuzzer in
         region|region-shapes)
             shapes=0; [[ $fuzzer == region-shapes ]] && shapes=1
-            reproduce="FUZZ_ONLY_SHAPES=$shapes FUZZ_KNOWN=tools/region-fuzz/known-holes.txt node tools/region-fuzz/fuzz.mjs COMPILER $seed 20 OUT 60"
-            (cd "$root" && FUZZ_ONLY_SHAPES=$shapes FUZZ_KNOWN=$root/tools/region-fuzz/known-holes.txt \
-                timeout -k 10 "$limit" node tools/region-fuzz/fuzz.mjs "$compiler" "$seed" 20 "$work" 60) > "$work/log.txt" 2>&1 || status=$?
+            pairs=0; count=20
+            if ((shapes && seed % 4 == 0)); then
+                pairs=1; shapes=0; count=32
+            fi
+            reproduce="FUZZ_PAIRS=$pairs FUZZ_ONLY_SHAPES=$shapes FUZZ_KNOWN=tools/region-fuzz/known-holes.txt node tools/region-fuzz/fuzz.mjs COMPILER $seed $count OUT 60"
+            (cd "$root" && FUZZ_PAIRS=$pairs FUZZ_ONLY_SHAPES=$shapes FUZZ_KNOWN=$root/tools/region-fuzz/known-holes.txt \
+                timeout -k 10 "$limit" node tools/region-fuzz/fuzz.mjs "$compiler" "$seed" "$count" "$work" 60) > "$work/log.txt" 2>&1 || status=$?
             ;;
         source)
             # FUZZ_ADD_MAIN: a mutant that lost its `fun main` gets one, so it is checked whole. FUZZ_KNOWN_NOPOS: E_NO_MAIN (a mutant that

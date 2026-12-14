@@ -11,6 +11,8 @@
 // shape:stored-lambda, shape:ext-setter; via:param or via:inline) is added to about
 // 60% of programs from a stream of its own; FUZZ_SHAPES=0 leaves it out, FUZZ_ONLY_SHAPES=1 makes each program that statement alone.
 // FUZZ_CAPTURES=1 selects chains of calls that read or write a captured object from a noescape callback.
+// FUZZ_PAIRS=1 compares a direct access and its transformation, each as a read and a retaining store.
+// COUNT counts quartets. Replay either disagreement with FUZZ_PAIRS=1 FUZZ_FIRST=index and COUNT 1.
 // FUZZ_KNOWN=file: lines of feature names (`sink:sink-array`) of holes already reported: a finding whose features include one is counted as `known`
 // and does not fail the run (tools/region-fuzz/known-holes.txt, which the suite uses). FUZZ_AVOID=feature leaves a route out of the generator (the
 // `sink:sink-array` route replaced by `sks.append`) so a run can look past a known hole.
@@ -134,12 +136,12 @@ fun mkPusher(w: string): (Sink) -> void = { x: Sink -> x.push(w) }
 
 // A separate stream so existing seeds still replay. The callback closes over a receiver
 // outside the region, and a chain of helpers either reads it or stores the argument there.
-function captureCase(index) {
+function captureCase(index, route) {
   const rand = stream(seed ^ Math.imul(index + 1, 0x9e3779b1));
-  const depth = 1 + Math.floor(rand() * 3);
-  const method = rand() < 0.5;
-  const stored = index % 4 === 2;
-  const leak = index % 4 !== 3;
+  const depth = route?.depth ?? 1 + Math.floor(rand() * 3);
+  const method = route?.method ?? rand() < 0.5;
+  const stored = route?.stored ?? (index % 4 === 2);
+  const leak = route?.leak ?? (index % 4 !== 3);
   const target = leak ? "var box" : "box";
   const action = (receiver) => leak ? `${receiver}.items.append(x); x.text.size` : `${receiver}.items.size + x.text.size`;
   const helpers = [];
@@ -147,7 +149,16 @@ function captureCase(index) {
     const invoke = i ? `step${i - 1}(box, x)` : method ? "box.put(x)" : action("box");
     helpers.push(`fun step${i}(${target}: Box, x: Item): int { ${invoke} }`);
   }
-  const callback = `{ x: Item -> step${depth - 1}(box, x) }`;
+  const receiver = route?.alias ? "local" : "box";
+  const call = depth ? `step${depth - 1}(${receiver}, x)` : method ? `${receiver}.put(x)` : action(receiver);
+  const callback = `{ x: Item -> ${route?.alias ? "val local = box; " : ""}${call} }`;
+  // A local inferred from a plain lambda has no noescape guarantee. Carry
+  // the checked contract into the local before calling it indirectly.
+  const entry = route && stored ? "via" : "invoke";
+  if (entry === "via") helpers.push(`fun via(f: FnNoEscape(Item) -> int): int {
+    val save = f
+    invoke({ x: Item -> save(x) })
+}`);
   const common = (block) => `import "abla/io"
 fun <T> plain(f: () -> T): T = f()
 class Item(val text: string)
@@ -155,9 +166,9 @@ class Box(val items: array<Item>) {
     fun put(x: Item): int { ${action("this")} }
 }
 ${helpers.join("\n")}
-fun invoke(f: FnNoEscape(Item) -> int): int = ${block} { f(Item("request-${index}-padding-to-leave-any-inline-string-form")) }
+fun invoke(f: FnNoEscape(Item) -> int): int = ${block} { f(Item("request-${route?.word ?? index}-padding-to-leave-any-inline-string-form")) }
 fun bench(${target}: Box): int {
-    ${stored ? `val save = ${callback}\n    invoke({ x: Item -> save(x) })` : `invoke(${callback})`}
+    ${stored && !route ? `val save = ${callback}\n    invoke({ x: Item -> save(x) })` : `${entry}(${callback})`}
 }
 fun main {
     val box = Box([])
@@ -166,8 +177,26 @@ fun main {
     for (item in box.items) println(item.text)
 }
 `;
-  return { region: common("region"), plain: common("plain"), leak,
-    features: ["shape:captured-receiver", method ? "method" : "function", `depth:${depth}`, stored ? "stored" : "inline"] };
+  return { region: common("region"), plain: common("plain"), leak, entry,
+    features: ["shape:captured-receiver", ...(route ? [route.form, leak ? "store" : "read", route.alias ? "alias" : "receiver"] : []),
+      method ? "method" : "function", `depth:${depth}`, stored ? "stored" : "inline"] };
+}
+
+// Only the route changes. Both boxes outlive invoke, both Items are made in its
+// region. Check the direct form too, even when replay starts at a single index.
+function* pairedCases(index) {
+  const rand = stream(seed ^ Math.imul(index + 1, 0x9e3779b1));
+  const word = "x".repeat(1 + Math.floor(rand() * 64));
+  const transformed = {
+    form: "transformed", method: !!(index & 1), stored: !!(index & 2), alias: !!(index & 4),
+    depth: index % 8 === 1 ? 0 : 1 + Math.floor(rand() * 3),
+  };
+  for (const leak of [true, false]) {
+    const direct = captureCase(index, { form: "direct", word, leak, depth: 0, method: false, stored: false });
+    yield direct;
+    // A shared reference catches a transformation that changes both executions alike.
+    yield { ...captureCase(index, { ...transformed, word, leak }), plain: direct.plain };
+  }
 }
 
 function build(index) {
@@ -385,9 +414,21 @@ const findings = [];
 const run = (cmd, args, env, extra = {}) => spawnSync(cmd, args, { stdio: ["ignore", "pipe", "pipe"], timeout: seconds * 1000, killSignal: "SIGKILL", encoding: "latin1", maxBuffer: 1 << 26, env: { PATH: process.env.PATH, HOME: path.join(outDir, "home"), ABLA_SYSROOT: process.env.ABLA_SYSROOT ?? root, ABLA_DEBUG: "0", ...env }, ...extra });
 fs.mkdirSync(path.join(outDir, "home"), { recursive: true });
 const first = Number(process.env.FUZZ_FIRST ?? 0);
-programs: for (let index = first; index < first + count; index++) {
-  const { region, plain, leak, features } = build(index);
+const paired = process.env.FUZZ_PAIRS === "1";
+function* cases() {
+  for (let index = first; index < first + count; index++) {
+    for (const test of paired ? pairedCases(index) : [build(index)]) yield { index, ...test };
+  }
+}
+programs: for (const { index, region, plain, leak, features, entry } of cases()) {
   tally.programs++;
+  const note = (kind, detail) => {
+    const n = findings.length; const out = path.join(outDir, `hole-${n}.ab`); fs.writeFileSync(out, region);
+    const replay = paired ? `\n  FUZZ_PAIRS=1 FUZZ_FIRST=${index} node tools/region-fuzz/fuzz.mjs build/ablac ${seed} 1 "$(mktemp -d)" ${seconds}` : "";
+    const line = `${kind} seed ${seed} index ${index} leak=${leak} features=${features.join(",")}: ${detail}\n  kept ${out}${replay}`;
+    findings.push(line); fs.appendFileSync(path.join(outDir, "findings.txt"), line + "\n");
+  };
+
   const sourceRegion = path.join(outDir, "prog-r.ab"), sourcePlain = path.join(outDir, "prog-p.ab");
   fs.writeFileSync(sourceRegion, region); fs.writeFileSync(sourcePlain, plain);
   // The front end alone decides: --emit-llvm is a fraction of a build.
@@ -395,15 +436,18 @@ programs: for (let index = first; index < first + count; index++) {
   if (compiled.status !== 0) {
     const text = (compiled.stderr ?? "") + (compiled.stdout ?? "");
     const code = (features.includes("shape:captured-receiver") &&
-      /^error\[E_SEMANTIC\]: (function\.argument:invoke)@\d+:noescape:/m.exec(text)) || /^error\[[A-Z_]+\]: (region\.[a-z-]+)/m.exec(text);
+      /^error\[E_SEMANTIC\]: (function\.argument:(?:invoke|via))@\d+:noescape:/m.exec(text)) || /^error\[[A-Z_]+\]: (region\.[a-z-]+)/m.exec(text);
+    if (paired && (!leak || compiled.status !== 1 || code?.[1] !== "function.argument:" + entry ||
+        (text.match(/^error\[/gm) ?? []).length !== 1)) {
+      note(leak ? "wrong refusal" : "safe read refused", (text || compiled.error?.message || compiled.signal || "no diagnostic").slice(0, 400));
+    }
     if (code) { tally.refused++; if (!leak) tally.refusedSafe++; fs.appendFileSync(refusedLog, `${index}\t${leak}\t${code[1]}\t${features.join(",")}\n`); }
     else { tally.invalid++; fs.appendFileSync(path.join(outDir, "invalid.txt"), `${index}: ${(/error\[[^\n]*/.exec(text) ?? ["(no error line)"])[0].slice(0, 200)}\n`); }
     continue;
   }
   if (features.includes("shape:captured-receiver") && leak) {
-    fs.copyFileSync(sourceRegion, path.join(outDir, "hole-" + index + ".ab"));
     tally.holes++;
-    findings.push("captured receiver kept a region argument at seed " + seed + " index " + index);
+    note("captured receiver kept a region argument", "expected a noescape refusal");
     continue;
   }
   for (const [variant, source] of [["region", sourceRegion], ["plain", sourcePlain]]) {
@@ -411,25 +455,25 @@ programs: for (let index = first; index < first + count; index++) {
     if (build.status !== 0) {
       tally.buildFailures++;
       const reason = build.error?.message ?? build.signal ?? "exit " + build.status;
-      findings.push(`build failed for ${variant}, seed ${seed} index ${index} (${reason}): ${(build.stderr ?? "").trim().slice(-800)}`);
+      note("build failed", `${variant} (${reason}): ${(build.stderr ?? "").trim().slice(-800)}`);
       continue programs;
     }
   }
   tally.built++;
   const expected = run(path.join(outDir, "plain.bin"), [], {});
-  const note = (kind, detail) => {
-    if (known.some((k) => features.includes(k))) { tally.knownHoles++; return; }
-    tally.holes++; const n = findings.length; const out = path.join(outDir, `hole-${n}.ab`); fs.writeFileSync(out, region);
-    const line = `${kind} seed ${seed} index ${index} leak=${leak} features=${features.join(",")}: ${detail}\n  kept ${out}`;
-    findings.push(line); fs.appendFileSync(path.join(outDir, "findings.txt"), line + "\n");
+  if (paired && expected.status !== 0) { note("reference failed", expected.error?.message ?? expected.signal ?? expected.status); continue; }
+  const runtimeFailure = (kind, detail) => {
+    if (!paired && known.some((k) => features.includes(k))) { tally.knownHoles++; return; }
+    tally.holes++;
+    note(kind, detail);
   };
   for (const env of [{}, { ABLA_GC_STRESS: "1" }]) {
     const label = env.ABLA_GC_STRESS ? "with ABLA_GC_STRESS" : "plain run";
     const got = run(path.join(outDir, "region.bin"), [], env);
-    if (got.signal || got.error) { note("crash", `${label}: ${got.signal ?? got.error?.code}`); break; }
+    if (got.signal || got.error) { runtimeFailure("crash", `${label}: ${got.signal ?? got.error?.code}`); break; }
     if (got.status !== expected.status || got.stdout !== expected.stdout) {
       tally.mismatches++;
-      note("garbage", `${label}: exit ${got.status} vs ${expected.status}; output differs: ${JSON.stringify((got.stdout ?? "").slice(0, 160))} vs ${JSON.stringify((expected.stdout ?? "").slice(0, 160))}`);
+      runtimeFailure("garbage", `${label}: exit ${got.status} vs ${expected.status}; output differs: ${JSON.stringify((got.stdout ?? "").slice(0, 160))} vs ${JSON.stringify((expected.stdout ?? "").slice(0, 160))}`);
       break;
     }
   }
