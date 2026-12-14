@@ -256,6 +256,12 @@ grep -q 'error\[E_EXPORT_SIGNATURE_UNSUPPORTED\]' \
 [[ $invalid_callback_export_status -ne 0 ]] || exit 1
 grep -q 'error\[E_EXPORT_SIGNATURE_UNSUPPORTED\]' \
     "$output_directory/invalid-callback-export.err"
+# The refusal names the refused function's declaration, and the failed site has a file and line, not byte offsets.
+grep -q -- '--> .*invalid-callback-export\.ab:8:1$' "$output_directory/invalid-callback-export.err"
+if grep -q 'compilerExportFunction` at [0-9]*:[0-9]*$' "$output_directory/invalid-callback-export.err"; then
+    echo "programmable build: the export refusal reports raw byte offsets" >&2
+    exit 1
+fi
 
 set +e
 "$compiler" --emit-llvm \
