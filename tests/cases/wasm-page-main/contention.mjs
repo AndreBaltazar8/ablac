@@ -137,6 +137,11 @@ async function contention(host, module, mode, entry, expected, fail = false) {
             if (await page.invoke("launch_after_busy_children") !== 3n) throw new Error("missing queued child");
         } else {
             if (await page.invoke("launch_contender", mode) !== 1n) throw new Error("missing contender");
+            if (mode === 2n) {
+                // Allow holdHeap to lock only after the page has stored the job.
+                Atomics.store(words, 11, 1);
+                Atomics.notify(words, 11);
+            }
             await observeChildren(words, 1);
         }
         const { value, error } = await (mode === 2n && !fail
