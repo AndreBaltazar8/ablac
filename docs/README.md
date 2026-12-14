@@ -30,6 +30,7 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | [migrating-to-v0.2.89.md](migrating-to-v0.2.89.md) | Changes in v0.2.89 that can stop a build or change behaviour (import ambiguity, generic ordering, `Text`, arrays typed by their first append); also covers v0.2.87 (never released) and v0.2.88 |
 | [migrating-to-v0.2.90.md](migrating-to-v0.2.90.md) | Assertion failure output and the page-main stack reservation |
 | [migrating-to-v0.2.91.md](migrating-to-v0.2.91.md) | Compile-time generic integer stores and updated diagnostic help |
+| [migrating-to-v0.2.92.md](migrating-to-v0.2.92.md) | Region values escaping through captured variables, bare top-level compile calls, and the incremental typing default |
 | [diagnostics.md](diagnostics.md) | How to read compiler errors, and what each code means |
 | [debugging.md](debugging.md) | Debug builds, stack traces, panics |
 
