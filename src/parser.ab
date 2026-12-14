@@ -504,6 +504,10 @@ fun bootstrapForName(loop: BootstrapExpression): string {
     if (at < 0) text else text.slice(0, at)
 }
 
+val BOOTSTRAP_PARAMETER_ERROR_LIMIT = 3
+
+private fun bootstrapParameterNameCounts(): Map<int, int> = Map()
+
 class BootstrapParameters(
     val names: array<string>,
     val types: array<string>,
@@ -1640,11 +1644,24 @@ class BootstrapParser(
         spelled
     }
 
+    // One missing ')' can make the rest of a body look like parameters. Count
+    // only the errors we print, so bootstrapEnsurePrimaryDiagnostics doesn't
+    // replace the omitted repetitions with unclassified errors.
+    fun parameterRecoveryNote(count: int, problem: string) {
+        if (count > BOOTSTRAP_PARAMETER_ERROR_LIMIT) {
+            val more = count - BOOTSTRAP_PARAMETER_ERROR_LIMIT
+            val noun = if (more == 1) "error" else "errors"
+            this.diagnostics = "${this.diagnostics}note: $more more $noun like this in this parameter list ($problem)\n"
+        }
+    }
+
     fun parseParameters(): BootstrapParameters {
         val parameters: array<string> = []
         val types: array<string> = []
         val defaults: array<BootstrapExpression> = []
         val kinds: array<string> = []
+        var separators = 0
+        var badNames: Map<int, int>? = null
         this.expect(BOOTSTRAP_TOKEN_LPAREN)
         this.skipSeparators()
         while (!this.at(BOOTSTRAP_TOKEN_RPAREN) && !this.at(BOOTSTRAP_TOKEN_END)) {
@@ -1664,7 +1681,17 @@ class BootstrapParser(
             }
             kinds.append(parameterKind)
             val name = this.tokens[this.position]
-            this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+            if (!this.consume(BOOTSTRAP_TOKEN_IDENTIFIER)) {
+                // Keep the first examples of each unexpected token, including
+                // a new one late in the list. Advance exactly as expect does.
+                val counts = badNames ?? bootstrapParameterNameCounts()
+                badNames = counts
+                val found = name.kind()
+                val count = (counts.get(found) ?? 0) + 1
+                counts.set(found, count)
+                if (count <= BOOTSTRAP_PARAMETER_ERROR_LIMIT) bootstrapParserFailExpected(this, BOOTSTRAP_TOKEN_IDENTIFIER, found)
+                if (found != BOOTSTRAP_TOKEN_END) this.position = this.position + 1
+            }
             parameters.append(bootstrapTokenText(this.source, name))
             var declaredType = "inferred"
             if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
@@ -1713,11 +1740,22 @@ class BootstrapParser(
             val separated = this.consume(BOOTSTRAP_TOKEN_COMMA)
             if (separated && this.layoutTrace != "") this.layoutTrace =
                 "${this.layoutTrace}${this.tokens[this.position - 1].end()}:1;"
-            if (!separated && !this.at(BOOTSTRAP_TOKEN_RPAREN)) this.fail(
-                "PARAMETER_SEPARATOR",
-                "expected `,` or `)` after parameter"
-            )
+            if (!separated && !this.at(BOOTSTRAP_TOKEN_RPAREN)) {
+                separators = separators + 1
+                if (separators <= BOOTSTRAP_PARAMETER_ERROR_LIMIT) this.fail(
+                    "PARAMETER_SEPARATOR",
+                    "expected `,` or `)` after parameter"
+                )
+            }
             this.skipSeparators()
+        }
+        if (separators > BOOTSTRAP_PARAMETER_ERROR_LIMIT) this.parameterRecoveryNote(separators, "missing separator")
+        val counts = badNames
+        if (counts != null) {
+            for (found in counts.keys()) {
+                this.parameterRecoveryNote(counts.get(found) ?? 0,
+                    "expected a name, found `${bootstrapTokenKindName(found)}`")
+            }
         }
         this.expect(BOOTSTRAP_TOKEN_RPAREN)
         BootstrapParameters(parameters, types, defaults, kinds)

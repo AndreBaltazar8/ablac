@@ -8,6 +8,33 @@ compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output_directory="$project_root/build/parse-error-flood"
 mkdir -p "$output_directory"
+# A broken parameter list reads each "{ x ->" as three parameters, two with
+# invalid names. Keep three examples per problem, a new token late in the
+# list, and a fresh allowance in the next declaration.
+{
+    printf 'fun first(state'
+    for ((i = 0; i < 4865; i++)); do printf '{ x -> '; done
+    echo '+): void {}'
+    echo 'fun second(state{ x -> { x -> { x -> { x -> ): void {}'
+} > "$output_directory/parameters.ab"
+log="$output_directory/parameters.txt"
+status=0
+timeout 20 "$compiler" --emit-llvm "$output_directory/parameters.ab" > "$log" 2>&1 || status=$?
+[[ $status == 1 && $(wc -l < "$log") -lt 100 ]] || { echo "parameter recovery: status $status, $(wc -l < "$log") lines"; exit 1; }
+[[ $(grep -c '^error\[' "$log") == 19 ]]
+[[ $(grep -c ' --> .*parameters.ab:1:' "$log") == 10 ]]
+[[ $(grep -c ' --> .*parameters.ab:2:' "$log") == 9 ]]
+[[ $(grep -c '^error\[E_PARSE_PARAMETER_SEPARATOR\]' "$log") == 6 ]]
+[[ $(grep -Fc 'expected token `identifier`, found `{`' "$log") == 6 ]]
+[[ $(grep -Fc 'expected token `identifier`, found `->`' "$log") == 6 ]]
+grep -Fq 'expected token `identifier`, found `+`' "$log"
+grep -Fq '14593 more errors like this in this parameter list (missing separator)' "$log"
+[[ $(grep -c '4862 more errors like this' "$log") == 2 ]]
+grep -Fq '9 more errors like this in this parameter list (missing separator)' "$log"
+[[ $(grep -c '1 more error like this' "$log") == 2 ]]
+grep -Fq 'LLVM compilation failed: 19 parser, 0 extension, 0 semantic, 0 IR, 19 total error(s)' "$log"
+echo "parameter recovery: 19 positioned errors across two lists, repetitions summarized"
+
 source_file="$output_directory/flood.ab"
 { for ((i = 0; i < 16000; i++)); do echo 'val = 1'; done; echo 'fun main: int = 0'; } > "$source_file"
 set +e
