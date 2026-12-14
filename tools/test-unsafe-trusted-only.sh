@@ -301,6 +301,9 @@ for refused in member-call:native.trust:NativeByteBuffer.trustedOnlyProbe member
     [[ $status != 0 ]] || fail "$name built"
     grep -q "error\[E_SEMANTIC\]: $rule:$what" "$out/$name.log" || fail "$name: no $rule:$what: $(head -4 "$out/$name.log")"
 done
+# The refused operator declaration is placed at its line, not only named.
+grep -A2 'operator.declaration:Box.get' "$out/indexer.log" | grep -- '--> .*indexer.ab:6:' > /dev/null ||
+    fail "indexer: operator.declaration has no position: $(head -4 "$out/indexer.log")"
 grep -q "help: call the probe's checked form" "$out/member-call.log" || fail "member-call: no help: $(head -5 "$out/member-call.log")"
 build "$out/probe-stdlib" trusted-member
 [[ $status == 0 ]] || fail "trusted-member was refused: $(head -4 "$out/trusted-member.log")"
