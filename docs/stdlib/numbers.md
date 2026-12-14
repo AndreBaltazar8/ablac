@@ -35,6 +35,10 @@ val count: int? = "-42".parseInt()
 
 ## `abla/math`
 
+For `int` values use `min(length, capacity)` to cap a length,
+`max(count, 0)` to keep a count nonnegative, or `clamp(value, low, high)`
+to apply both bounds.
+
 ```abla
 import "abla/io"
 import "abla/math"

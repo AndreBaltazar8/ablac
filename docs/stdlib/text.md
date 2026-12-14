@@ -44,6 +44,44 @@ beyond the length. The
 [checked indexing example](../tour/07-collections.md#look-up-an-index-that-may-be-missing)
 looks inside a multibyte character.
 
+## Classify ASCII bytes
+
+The ASCII helpers in `abla/text` accept an `int` from string indexing,
+a character literal such as `'F'`, or a `char`. For example, decode a
+pair of hexadecimal digits without allocating a substring.
+
+```abla
+import "abla/io"
+import "abla/text"
+
+fun hexPair(text: string): int {
+    if (text.size != 2) return -1
+    val high = asciiHexValue(text[0])
+    val low = asciiHexValue(text[1])
+    if (high < 0 || low < 0) return -1
+    high * 16 + low
+}
+
+fun main {
+    println("${hexPair("aF")} ${hexPair("G0")}")
+}
+// output:
+// 175 -1
+```
+
+| Function | Matches |
+|---|---|
+| `asciiIsDigit` | `0` through `9` |
+| `asciiIsHexDigit` | A digit, `A` through `F` or `a` through `f` |
+| `asciiIsUpper`, `asciiIsLower` | `A` through `Z`, or `a` through `z`, respectively |
+| `asciiIsLetter`, `asciiIsAlphanumeric` | Either case of letter, or a letter or digit, respectively |
+| `asciiIsWhitespace` | Space and bytes 9 through 13, as in `trim()` |
+
+`asciiHexValue` returns 0 through 15 for a hex digit and −1 otherwise.
+`asciiToUpper` and `asciiToLower` return an `int` and change only ASCII
+letters. Outside ASCII all predicates return false and case conversion
+preserves the input, including every byte of a multibyte UTF-8 character.
+
 ## `abla/text`: string helpers
 
 ```abla
