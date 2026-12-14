@@ -23,6 +23,7 @@ import "q8fast.ab"
 import "guards.ab"
 import "probe.ab"
 import "halfgpu.ab"
+import "half.ab"
 import "tanh.ab"
 import "tiles.ab"
 import "mslgpu.ab"
@@ -414,6 +415,9 @@ trusted fun main: int {
     }
     val outFloats = KernelF32Buffer(nativePointerAddress(opsOut.address), opsThreads * 4)
     val outWords = KernelU32Buffer(nativePointerAddress(opsWords.address), opsThreads * 8)
+    // CUDA C reference from tools/probe-kernel-shuffle.cu, over the raw output bits.
+    val shuffleBits = KernelU32Buffer(nativePointerAddress(opsOut.address), opsThreads * 4)
+    var shuffleHash = 2166136261
     var opsRight = kernelCountTrailingZeros(0) == 64 && kernelCountTrailingZeros(8) == 3 &&
         kernelCountTrailingZeros(1 << 40) == 40 && kernelCountTrailingZeros(-4) == 2
     var anyFalse = 0
@@ -421,6 +425,9 @@ trusted fun main: int {
     for (i in 0 until opsThreads) {
         val lane = i % 32
         val base = i - lane
+        shuffleHash = halfHash(shuffleHash, shuffleBits.load(i * 4))
+        shuffleHash = halfHash(shuffleHash, shuffleBits.load(i * 4 + 1))
+        shuffleHash = halfHash(shuffleHash, outWords.load(i * 8 + 2))
         val upFrom = if (lane >= 3) i - 3 else i
         val downFrom = if (lane + 2 < 32) i + 2 else i
         if (outFloats.load(i * 4) != subgroupInput(base) || outFloats.load(i * 4 + 1) != subgroupInput(base + (lane + 5) % 32) ||
@@ -451,6 +458,10 @@ trusted fun main: int {
     }
     // Both answers of each vote occur.
     if (anyFalse == 0 || anyFalse == opsThreads || allFalse == 0 || allFalse == opsThreads) opsRight = false
+    if (shuffleHash != 3053929509) {
+        println("subgroups: CUDA C shuffle hash 3053929509, got $shuffleHash")
+        return 1
+    }
     println("subgroups: $opsThreads lanes, shuffles by lane, up and down, ballot, any, all, the barrier and the ballot argmax on the GPU $opsRight")
 
     // The MSL differential's 32-lane kernels (mslgpu.ab): their inputs and the GPU's results, as lines for
