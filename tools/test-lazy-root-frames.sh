@@ -66,4 +66,17 @@ grep -q 'call void @abla_runtime_roots_push' <<<"$entry" || {
     echo 'lazy root frames: labels does not push its frame at entry' >&2
     exit 1
 }
+# A thread blocked in a raw syscall is bracketed as stopped while another may collect: the array reader holds
+# across ablaLinuxSyscall is rooted. (The intrinsic was bracketed without its live values rooted.)
+program="$output_directory/blocking"
+"$compiler" build "$project_root/tests/cases/lazy-root-frames/blocking-syscall.ab" -o "$program" --no-cache
+# (reader is private, so its source name carries its module's; every bracketed function is checked instead.)
+bracketed=$(awk '/^define /{ e = 0; r = 0 } /call .*@abla_runtime_native_enter/{ e++ } /call void @abla_runtime_roots_push/{ r++ }
+    /^}/{ if (e > 0) { n++; if (r == 0) bare++ } } END { print n + 0, bare + 0 }' "$program.ll")
+[[ ${bracketed% *} -ge 1 ]] || { echo 'lazy root frames: no function is bracketed around the syscall' >&2; exit 1; }
+[[ ${bracketed#* } == 0 ]] || {
+    echo 'lazy root frames: a function blocks in a syscall without rooting what it holds' >&2
+    exit 1
+}
+"$program" < /dev/null > /dev/null || [[ $? == 41 ]] || { echo 'lazy root frames: the blocking reader failed' >&2; exit 1; }
 echo 'lazy root frames: fast paths push no frame; collections at every safe point keep the slow paths rooted'
