@@ -390,6 +390,11 @@ fun bootstrapLlvmNativeNoEscape(
     native >= 0 && program.natives[native].isNoEscape
 }
 
+fun bootstrapLlvmWasiReadImport(native: BootstrapIrNative): bool =
+    native.wasmImportModule == "wasi_snapshot_preview1" &&
+    (native.wasmImportName == "fd_read" ||
+        (native.wasmImportName == "" && native.name == "fd_read"))
+
 // [module, name] from `@wasmImport` on the native declaration, or empty.
 fun bootstrapLlvmNativeWasmImport(
     program: BootstrapIrProgram,
@@ -738,7 +743,9 @@ fun bootstrapLlvmCollectingFunctions(
     addressTaken: array<bool>,
     automaticPressure: bool,
     rawAllocation: bool,
-    wasmEntryPolls: array<bool>
+    wasmEntryPolls: array<bool>,
+    threadedWasi: bool,
+    nativeIndex: BootstrapLlvmNameIndex
 ): array<bool> {
     val result: array<bool> = []
     var function = 0
@@ -775,6 +782,15 @@ fun bootstrapLlvmCollectingFunctions(
                 bootstrapLlvmInstructionMayAllocate(candidate)) direct = true
             if (automaticPressure && !runtimeImplementation &&
                 bootstrapLlvmBlockingNative(candidate)) direct = true
+            // A peer may collect during the launcher's stdin wait even in manual mode.
+            // Syscall numbers can be dynamic and the WASI import can have a local alias.
+            if (threadedWasi && !direct) {
+                if (candidate.opcode == "extern.intrinsic" && candidate.text == "ablaLinuxSyscall") direct = true
+                if (candidate.opcode == "extern.c") {
+                    val native = nativeIndex.find(candidate.text)
+                    if (native >= 0 && bootstrapLlvmWasiReadImport(program.natives[native])) direct = true
+                }
+            }
             // The dispatchers enter generated code: the closure, generator step or drop
             // they run may reach any safe point, also from a runtime implementation.
             if (automaticPressure && candidate.opcode == "extern.c" &&

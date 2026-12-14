@@ -456,14 +456,14 @@ compile fun wasmThreadSchedulerJavaScript(): string =
         return 0;
     }
 
-    function threadWasiImports(config, overrides) {
+    function threadWasiImports(config, overrides, readWait) {
         const namespace = "wasi_snapshot_preview1";
         const emptyVector = (count, size) => emptyWasiVector(config.memory, count, size);
         const wasi = {
             __proto__: null,
             args_sizes_get: emptyVector, args_get: () => 0,
             environ_sizes_get: emptyVector, environ_get: () => 0,
-            ...createAblaPageWasiIO(config),
+            ...createAblaPageWasiIO(config, readWait),
             ...overrides,
             proc_exit(code) { throw new ProcessExit(code); },
         };
@@ -530,16 +530,24 @@ compile fun wasmThreadSchedulerJavaScript(): string =
 
     export function serveAblaThread({ createImports = () => ({}), bare = false } = {}) {
         let active;
+        let readHooks;
         serveAblaWorker({
             async createImports(config) {
                 const extra = await createImports(config);
                 const imports = threadHostImports(extra, config, () => active, bare);
-                if (!bare) imports.wasi_snapshot_preview1 = threadWasiImports(config, extra.wasi_snapshot_preview1);
+                if (!bare) {
+                    imports.wasi_snapshot_preview1 = threadWasiImports(config, extra.wasi_snapshot_preview1, {
+                        enterHostWait: () => readHooks?.__ablaWasiReadEnter(),
+                        leaveHostWait: () => readHooks?.__ablaWasiReadLeave(),
+                    });
+                }
                 return imports;
             },
             prepare(instance, config) {
                 const guest = instance.exports;
                 const layout = prepareThread(guest, config);
+                if (!bare && typeof guest.__ablaWasiReadEnter === "function" &&
+                    typeof guest.__ablaWasiReadLeave === "function") readHooks = guest;
                 if (bare) {
                     config.stackLow = layout.stackLow;
                     config.stackHigh = layout.stackHigh;

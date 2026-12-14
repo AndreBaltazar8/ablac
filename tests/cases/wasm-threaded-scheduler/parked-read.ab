@@ -1,0 +1,72 @@
+import "abla/memory"
+import "abla/runtime/platform/wasm/threads.ab"
+import "abla/runtime/scalar"
+import "abla/sys/linux"
+import "abla/unsafe/memory/raw"
+
+private @wasmImport(["abla_host", "gc_monotonic_ns"])
+trusted noescape extern:"c" fun readClock(): i64
+
+private @wasmImport(["wasi_snapshot_preview1", "fd_read"])
+trusted noescape extern:"c" fun aliasedRead(fd: i32, iov: i32, count: i32, actual: i32): i32
+
+private trusted fun rawRead(number: int, buffer: int): int =
+    ablaLinuxSyscall(number, 0, buffer, 1, 0, 0, 0)
+
+private trusted fun directRead(iov: int): int {
+    val error = aliasedRead(i32(0), i32(iov), i32(1), i32(iov + 8))
+    if (error == i32(0)) ablaRuntimeLoadI32(iov + 8) else -1
+}
+
+// Each caller must publish its own array across the potentially blocking helper.
+private trusted fun rawReader(buffer: int): int {
+    val retained = [41, 42]
+    val count = rawRead(0, buffer)
+    if (count != 1) return 0
+    retained[ablaRuntimeLoadI32(buffer)]
+}
+
+private trusted fun directReader(iov: int): int {
+    val retained = [41, 42]
+    val count = directRead(iov)
+    if (count != 1) return 0
+    retained[ablaRuntimeLoadI32(iov + 12)]
+}
+
+private trusted fun reader(direct: bool): int {
+    val iov = nativeStaticAllocate(16)
+    ablaRuntimeStoreI32(iov, iov + 12)
+    ablaRuntimeStoreI32(iov + 4, 1)
+    ablaRuntimeStoreI32(iov + 12, 0)
+    val result = if (direct) directReader(iov) else rawReader(iov + 12)
+    if (__ablaRuntimeWasmThreadRegistryBlocked(1)) 0 else result
+}
+
+private fun churn(): int {
+    val items: array<int> = []
+    for (index in 0 until 8192) items.append(index)
+    items[8191]
+}
+
+private trusted fun collectDuringRead(direct: bool): int {
+    val peer = if (direct) thread { reader(true) } else thread { reader(false) }
+    val start = int(readClock())
+    while (!__ablaRuntimeWasmThreadRegistryBlocked(1) && int(readClock()) - start < 2000000000) {}
+    val parked = __ablaRuntimeWasmThreadRegistryBlocked(1)
+    val discarded = churn()
+    val before = memoryHeapStat(5)
+    val collected = memoryCollect() > 0 && memoryHeapStat(5) > before
+    // Release the host reply even on an older launcher without parking.
+    val sent = ablaLinuxSyscall(1, 1, nativeStaticAllocate(1), 1, 0, 0, 0)
+    val result = await peer
+    if (sent != 1 || result != 42 || discarded != 8191) return 1
+    if (!parked) return if (collected) 4 else 41
+    if (collected) 42 else 2
+}
+
+trusted fun main: int {
+    memorySetManualCollection()
+    val raw = collectDuringRead(false)
+    val direct = collectDuringRead(true)
+    if (raw == direct) raw else 3
+}

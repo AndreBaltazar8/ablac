@@ -221,6 +221,21 @@ for profile in fast release; do
     [[ $profile == release ]] || flags+=(--fast)
     "$compiler" build "$cases/rendezvous.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$scheduler_output/rendezvous-$profile.wasm"
+    ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$cases/parked-read.ab" --target wasm32-wasi-threads --stdlib-internals \
+        --no-debug "${flags[@]}" -o "$scheduler_output/parked-read-$profile.wasm"
+    # Reclaimed bytes can still have their old contents. Check each caller's
+    # published frame independently of the values it reads after waking.
+    for reader in rawReader directReader; do
+        awk -v reader="$reader" '
+            /^define / { attr = $(NF - 1) }
+            /call void @abla_runtime_roots_push/ { rooted[attr] = 1 }
+            /^attributes / && index($0, "__" reader "\"") { found = rooted[$2] }
+            END { exit !found }
+        ' "$scheduler_output/parked-read-$profile.wasm.ll" || {
+            echo "wasm threads: $reader lacks a root frame in $profile" >&2
+            exit 1
+        }
+    done
     "$compiler" build "$cases/shared-gc.ab" --target wasm32-wasi-threads --stdlib-internals \
         --no-debug "${flags[@]}" -o "$scheduler_output/shared-gc-$profile.wasm"
     ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$cases/shared-array-cache.ab" --target wasm32-wasi-threads --stdlib-internals \
@@ -246,6 +261,7 @@ cp "$cases/"*.mjs "$scheduler_output/"
 node tools/wasm-threads/node.mjs "$scheduler_output/scenario.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/thread.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/rendezvous.mjs"
+node tools/wasm-threads/node.mjs "$scheduler_output/parked-read.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/shared-gc.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/shared-array-cache.mjs"
 node tools/wasm-threads/node.mjs "$scheduler_output/stm-retry-parking.mjs"
@@ -289,6 +305,7 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" scenario.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" thread.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" rendezvous.mjs --page-host
+        node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" parked-read.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" shared-gc.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" shared-array-cache.mjs --page-host
         node tools/wasm-threads/browser.mjs "$chrome" "$scheduler_output" stm-retry-parking.mjs --page-host

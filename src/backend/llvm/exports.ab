@@ -2248,7 +2248,9 @@ fun bootstrapLlvmEmitWasiStart(backend: BootstrapLlvmBackend, arguments: i64*, m
 
 // A child already has its stack and TLS and shares main's initialized memory.
 // Call its runtime entry directly, without the ordinary export startup wrapper.
-fun bootstrapLlvmEmitWasmThreadStart(backend: BootstrapLlvmBackend): void {
+fun bootstrapLlvmEmitWasmThreadStart(
+    backend: BootstrapLlvmBackend, program: BootstrapIrProgram
+): void {
     val threadEntry = LLVMGetNamedFunction(backend.module, "abla_runtime_thread_entry")
     if (pointerIsNull(threadEntry) || LLVMIsDeclaration(threadEntry) != 0) return
     val start = bootstrapLlvmDeclare(
@@ -2263,6 +2265,35 @@ fun bootstrapLlvmEmitWasmThreadStart(backend: BootstrapLlvmBackend): void {
         backend.builder, LLVMGetParam(start, 0), backend.pointerType, "control"
     )
     bootstrapLlvmCall(backend, threadEntry, [control], "", false, [false])
+    LLVMBuildRetVoid(backend.builder)
+
+    if (!bootstrapLlvmTargetIsWasi(backend.targetTriple)) return
+    // Do not keep the blocking hooks alive in modules without an emitted read import.
+    var reads = false
+    for (native in program.natives) {
+        if (bootstrapLlvmWasiReadImport(native) &&
+            !pointerIsNull(LLVMGetNamedFunction(backend.module, native.name))) {
+            reads = true
+            break
+        }
+    }
+    if (!reads) return
+    val enter = LLVMGetNamedFunction(backend.module, "abla_runtime_native_enter")
+    val leave = LLVMGetNamedFunction(backend.module, "abla_runtime_native_leave")
+    if (pointerIsNull(enter) || pointerIsNull(leave) ||
+        LLVMIsDeclaration(enter) != 0 || LLVMIsDeclaration(leave) != 0) return
+    bootstrapLlvmEmitWasmRuntimeHook(backend, "__ablaWasiReadEnter", enter)
+    bootstrapLlvmEmitWasmRuntimeHook(backend, "__ablaWasiReadLeave", leave)
+}
+
+private fun bootstrapLlvmEmitWasmRuntimeHook(
+    backend: BootstrapLlvmBackend, name: string, hook: i64*
+): void {
+    val wrapper = bootstrapLlvmDeclare(backend, name, backend.voidType, [], false, [])
+    bootstrapLlvmAddStringFunctionAttribute(backend, wrapper, "wasm-export-name", name)
+    val entry = LLVMAppendBasicBlockInContext(backend.context, wrapper, "entry")
+    LLVMPositionBuilderAtEnd(backend.builder, entry)
+    bootstrapLlvmCall(backend, hook, [], "", false, [])
     LLVMBuildRetVoid(backend.builder)
 }
 
@@ -2310,13 +2341,7 @@ private fun bootstrapLlvmEmitWasmPageRuntimeExports(
             backend.module, bootstrapLlvmDirectFunctionSymbol(identities.symbols[index])
         )
         if (pointerIsNull(hook)) continue
-        val name = "__abla$exported"
-        val wrapper = bootstrapLlvmDeclare(backend, name, backend.voidType, [], false, [])
-        bootstrapLlvmAddStringFunctionAttribute(backend, wrapper, "wasm-export-name", name)
-        val entry = LLVMAppendBasicBlockInContext(backend.context, wrapper, "entry")
-        LLVMPositionBuilderAtEnd(backend.builder, entry)
-        bootstrapLlvmCall(backend, hook, [], "", false, [])
-        LLVMBuildRetVoid(backend.builder)
+        bootstrapLlvmEmitWasmRuntimeHook(backend, "__abla$exported", hook)
     }
 }
 
@@ -2542,7 +2567,7 @@ fun bootstrapLlvmEmitMain(
         }
     }
     if (bootstrapLlvmWasmThreads) {
-        bootstrapLlvmEmitWasmThreadStart(backend)
+        bootstrapLlvmEmitWasmThreadStart(backend, program)
         if (bootstrapLlvmTargetIsBareWasm(backend.targetTriple)) {
             bootstrapLlvmEmitWasmPageMainInit(backend, functionIndex, identities)
             bootstrapLlvmEmitWasmPageRuntimeExports(backend, functionIndex, identities)

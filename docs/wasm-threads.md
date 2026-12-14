@@ -313,6 +313,9 @@ The collector can see the worker's roots while it waits. See
 
 ## Current limits
 
+- When the module exports both `__ablaWasiReadEnter` and `__ablaWasiReadLeave`,
+  the launcher brackets the stdin wait so other workers can collect. It resumes
+  the reader before copying input into guest memory.
 - The default launcher provides console I/O and process exit, with empty
   arguments and environment. Unsupported WASI Preview 1 imports can link,
   including unused imports retained by fast builds. Calling one fails with
