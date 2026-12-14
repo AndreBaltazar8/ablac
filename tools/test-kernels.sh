@@ -90,6 +90,26 @@ if grep -E 'st(\.global)?\.(f32|b32)' "$out/store4-aligned.ptx" > /dev/null; the
     fail "store4-ptx: store4Aligned stores lane by lane: $(grep -E 'st(\.global)?\.(f32|b32)' "$out/store4-aligned.ptx" | head -3)"
 fi
 
+# The checked word load has a vector path and a scalar fallback. The checked
+# byte load handles arbitrary alignment. The trusted variants each promise
+# one vector load, so their two inputs must give two loads of the same width.
+"$compiler" build "$cases/words-ptx.ab" -o "$out/words-ptx" --fast --no-cache > "$out/words-ptx.log" 2>&1 ||
+    fail "words-ptx did not build: $(head -4 "$out/words-ptx.log")"
+"$out/words-ptx" > "$out/words.ptx"
+for kernel in pairs2 words4; do
+    if [[ $kernel == pairs2 ]]; then lanes=2; else lanes=4; fi
+    for entry in "$kernel" "$kernel"Aligned; do
+        awk -v name="$entry" '/\.entry / {on = index($0, ".entry " name "(") != 0} on' "$out/words.ptx" > "$out/$entry.ptx"
+        loads=$(grep -Ec "ld\.global\.v$lanes\.(b|u)32[[:space:]]" "$out/$entry.ptx" || true)
+        if [[ $entry == *Aligned ]]; then
+            [[ $loads == 2 ]] || fail "$entry: expected two v$lanes loads, got $loads"
+        else
+            (( loads >= 1 )) || fail "$entry: missing checked v$lanes load"
+        fi
+    done
+done
+grep -q 'ld\.global\.s8[[:space:]]' "$out/words4.ptx" || fail "words4: missing signed byte load"
+
 # SIMD-group tiles (#1233) on the CPU backend, a subgroup of one thread holding each whole tile: tilegemm.ab's GEMMs
 # match an FP64 product, and tiles partly outside a buffer, or with rows less than 8 elements apart, load zeros and store
 # nothing.
