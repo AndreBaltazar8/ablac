@@ -1008,6 +1008,40 @@ async function projectHeaders(mode) {
     await s.close();
 }
 
+async function outsideProjectHeaders(mode) {
+    const header = (name, arg) => `fun ${name}(\n    ${arg}: int = 1\n): int`;
+    const source = (name, arg) => `${header(name, arg)} = ${arg}\nfun ${name}(s: string): int = s.size\n`;
+    const p = fixture(`outside-headers-${mode}`, {
+        'main.ab': 'fun main {}\n',
+        'other.ab': source('probeDisk', 'initial'),
+    });
+    const s = await start(p, { mode });
+    const file = path.join(p, 'other.ab');
+    const open = async (name, arg) => succeeded(s, 'document/open', { uri: uri(file), version: 9, text: source(name, arg) });
+    const close = async () => succeeded(s, 'document/close', { uri: uri(file) });
+    async function query() {
+        const { revision } = await s.analyze();
+        const result = await succeeded(s, 'query/importable', { uri: uri(path.join(p, 'main.ab')), revision, prefix: 'probe' });
+        return result.items.filter(i => i.module === uri(file));
+    }
+    // No query between close and reopen. A key of just the version would
+    // suggest probeOne after the new overlay has replaced it with probeTwo.
+    await open('probeOne', 'first');
+    assert.deepEqual((await query()).map(i => i.name), ['probeOne']);
+    await close();
+    await open('probeTwo', 'second');
+    assert.deepEqual((await query()).map(i => i.name), ['probeTwo']);
+    assert.deepEqual((await query()).map(i => i.signature), [header('probeTwo', 'second')]);
+    await close();
+    for (const arg of ['initial', 'changedOnDisk']) {
+        if (arg !== 'initial') fs.writeFileSync(file, source('probeDisk', arg));
+        for (let hit = 0; hit < 2; hit++) {
+            assert.deepEqual((await query()).map(i => i.signature), [header('probeDisk', arg)]);
+        }
+    }
+    await s.close();
+}
+
 // query/members (analysis-members-v1): after a `.`, the extension functions of the receiver's type. `xs.fil` on an array lists `filter` of
 // abla/array/query with the import line that module needs (its offset and text) while main.ab does not import it, and the same name without
 // an import once it does; a project module's extension is listed as imported when main.ab imports that module; a string lists the standard
@@ -1015,6 +1049,7 @@ async function projectHeaders(mode) {
 // nothing analyze needs: the answer is the same with or without a first query.
 async function importableNames(mode) {
     await projectHeaders(mode);
+    await outsideProjectHeaders(mode);
     const files = {
         'main.ab': 'import "seen.ab"\nfun main: int {\n    val a = helperSeen()\n    val b = help\n    val c = Js\n    return 0\n}\n',
         'seen.ab': 'fun helperSeen(): int = 1\n',

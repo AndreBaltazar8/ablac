@@ -150,6 +150,18 @@ fun bootstrapMemberReceiverType(set: BootstrapAnalysisOccurrenceSet, text: strin
     bootstrapMemberTypeEndingAt(set, end)
 }
 
+fun bootstrapAddProjectHeader(var headers: Map<string, string>, header: string) {
+    var at = 0
+    for (line in header.split("\n")) {
+        val key = bootstrapDeclaredTopLevelName(line)
+        if (key != "") {
+            if (!headers.has(key)) headers.set(key, header.slice(at, header.size))
+            break
+        }
+        at = at + line.size + 1
+    }
+}
+
 // Use the header already computed from the tokens of this exact source.
 // Project completion keeps the first overload in source order. The name
 // scanner includes the receiver and skips lines preceding the declaration.
@@ -159,15 +171,7 @@ fun bootstrapProjectHeaders(doc: Json?, source: string): Map<string, string> {
     for (symbol in doc.get("symbols").values) {
         if (!symbol.get("topLevel").asBoolean()) continue
         val header = symbol.getString("signature")
-        var at = 0
-        for (line in header.split("\n")) {
-            val key = bootstrapDeclaredTopLevelName(line)
-            if (key != "") {
-                if (!headers.has(key)) headers.set(key, header.slice(at, header.size))
-                break
-            }
-            at = at + line.size + 1
-        }
+        bootstrapAddProjectHeader(headers, header)
     }
     headers
 }
@@ -441,10 +445,22 @@ fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: 
     items
 }
 
-// The names of the project's other modules, by file: what a file declares at its top level (a name and its declaration line), kept while the
-// file stays as it was (its size and revision, or the open document's version).
+// Each entry starts as [name, first line]. For a disk file outside the graph,
+// the first completion adds a third field with the header or first-line fallback.
+// Both expire together when the file size or revision changes.
 var bootstrapImportableSignatures: Map<string, string> = Map()
 var bootstrapImportableNames: Map<string, array<array<string>>> = Map()
+
+fun bootstrapImportableFileHeaders(source: string, file: string): Map<string, string> {
+    val headers: Map<string, string> = Map()
+    val tokens = bootstrapLexShared(source)
+    val parsed = bootstrapParseWithTokens(source, file, tokens)
+    if (parsed.errors != 0) return headers
+    for (decl in parsed.declarations) {
+        if (!decl.isPrivate) bootstrapAddProjectHeader(headers, bootstrapAnalysisSignature(source, tokens, decl))
+    }
+    headers
+}
 
 /** What kind of declaration a top-level line is (`fun`, `class`, `interface`, `enum`, `val`, `var`, or `type`). */
 fun bootstrapImportableKind(line: string): string {
@@ -528,7 +544,6 @@ fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
         var open = false
         for (overlay in this.overlays) {
             if (overlay.active && overlay.path == file) {
-                signature = "o${overlay.version}"
                 source = overlay.text
                 open = true
             }
@@ -537,8 +552,13 @@ fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
             val info = Path(file).info()
             signature = "${info.size}:${info.revision}"
         }
-        if (bootstrapImportableSignatures.get(file) != signature) {
-            if (!open) source = Path(file).readText()
+        // A closed file can reopen with different text at the same version.
+        if (open || bootstrapImportableSignatures.get(file) != signature) {
+            if (!open) {
+                val read = Path(file).readTextResult()
+                if (!read.succeeded) continue
+                source = read.text
+            }
             val names: array<array<string>> = []
             for (line in source.split("\n")) {
                 val name = bootstrapDeclaredTopLevelName(line)
@@ -553,7 +573,8 @@ fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
         val spelling = bootstrapImportableSpelling(path, file)
         var project: Map<string, string> = Map()
         var loaded = false
-        for (declared in bootstrapImportableNames.get(file) ?? []) {
+        val indexed = bootstrapImportableNames.get(file) ?? []
+        for (declared in indexed) {
             if (!declared[0].lowercase().startsWith(wanted)) continue
             val key = "${declared[0]}\n$file"
             if (seen.has(key)) continue
@@ -563,10 +584,23 @@ fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
             if (!loaded) {
                 loaded = true
                 val doc = index.documents.get(file)
-                if (doc != null && !open && source == "") source = Path(file).readTextResult().text
-                project = bootstrapProjectHeaders(doc, source)
+                // Only parse a supplier on a hit, once per query for open overlays.
+                if (doc != null || declared.size == 2) {
+                    if (!open && source == "") source = Path(file).readTextResult().text
+                    if (doc != null) project = bootstrapProjectHeaders(doc, source)
+                    else if (source != "") {
+                        project = bootstrapImportableFileHeaders(source, file)
+                        if (!open) {
+                            val filled: array<array<string>> = []
+                            for (entry in indexed) filled.append([entry[0], entry[1], project.get(entry[0]) ?? entry[1]])
+                            bootstrapImportableNames.set(file, filled)
+                        }
+                    }
+                }
             }
-            items.append($json {"name": declared[0], "kind": bootstrapImportableKind(declared[1]), "signature": project.get(declared[0]) ?? declared[1], "module": bootstrapAnalysisGraphUri(file),
+            val fallback = if (declared.size == 3) declared[2] else declared[1]
+            items.append($json {"name": declared[0], "kind": bootstrapImportableKind(declared[1]),
+                "signature": project.get(declared[0]) ?? fallback, "module": bootstrapAnalysisGraphUri(file),
                 "import": {"offset": fixes[0].begin, "newText": fixes[0].newText}})
             if (items.size >= 60) break
         }
