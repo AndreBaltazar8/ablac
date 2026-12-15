@@ -41,7 +41,7 @@ check_rejected invalid-non-exhaustive 'when.non-exhaustive:Result<i64>'
 check_rejected invalid-resource-payload 'interface.affine-into-plain:Result<Ticket>:Ok<Ticket>'
 check_rejected invalid-propagate-not-result 'result.propagate-type:Result<i64>' one
 check_rejected invalid-propagate-default 'result.propagate-type:Result<i64>' one
-check_rejected invalid-propagate-resource 'result.propagate-type:ResourceResult<Ticket>' one
+check_rejected invalid-propagate-resource 'result.propagate-type:ResourceResult<Ticket>' strict
 check_rejected invalid-propagate-nullable 'result.propagate-subject:nullable:i64' strict
 check_rejected invalid-propagate-fake 'result.propagate-subject:Fake' one
 check_rejected invalid-propagate-lambda 'a lambda doesn'\''t count' one

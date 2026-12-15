@@ -38,7 +38,26 @@ const target = 'call.target:httpJsonValue';
 const httpErrors = ['method.unknown:HttpRequest.parseJson', target, target, target];
 const csvErrors = ['method.unknown:string.missingLines'];
 const extra = 'local.initializer:independent';
+// The generated Ok cast for "?? return" must report the owned result once.
+// Both later calls still type-check against the recovered reader.
+const owned = `import "abla/csv/file"
+import "abla/fs"
+import "abla/result"
+
+fun rows(path: Path): Result<int> {
+    var reader = csvFile(path) ?? return
+    val header = reader.readHeader() ?? return
+    val next = reader.nextRow() ?? return
+    Ok(header.size)
+}
+fun main: int = 0
+`;
+const ownedError = 'result.propagate-type:ResourceResult<CsvFileReader>';
 const cases = [
+    ['owned', owned, [ownedError]],
+    ['owned-extra', owned.replace('    Ok(header', '    val independent: int = "wrong"\n    Ok(header'), [ownedError, extra]],
+    ['owned-place', owned.replace('fun rows', 'resource class Ticket(val id: int)\nclass Holder(val ticket: Ticket)\nfun rows')
+        .replace('    Ok(header', '    val holder = Holder(Ticket(1))\n    val other = holder.ticket\n    Ok(header'), [ownedError, 'ownership.place-move-required:local.other']],
     ['http', http, httpErrors],
     ['shadow', http.replace('fun greet', 'val parsed = 7\nfun greet'), httpErrors],
     ['csv', csv, csvErrors],
@@ -71,6 +90,9 @@ try {
         assert.deepEqual(errors.map(line => line.replace(/^error\[E_SEMANTIC\]: /, '').replace(/@\d+$/, '')).sort(),
             [...expected].sort(), name + '\n' + cli.stderr);
         assert(!cli.stderr.includes('did you mean `lines`'));
+        if (expected.includes(ownedError)) {
+            assert.match(cli.stderr, /help: .*when \(r\).*move\(r\.value\).*ResourceErr.*else/);
+        }
         const { documents } = await request('analyze', { roots: [file] });
         const doc = documents.find(d => d.uri === pathToFileURL(file).href);
         const messages = doc.diagnostics.filter(d => d.code.startsWith('E_')).map(d => d.message);
