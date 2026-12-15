@@ -4983,7 +4983,7 @@ async function genericMethodLabels(mode) {
             const main = 'import "dep.ab"\nfun main: int {\n    ' + init + '\n    int(' + call + ')\n}\n';
             const p = fixture('method-labels-' + mode + '-' + count++, { 'dep.ab': dep, 'main.ab': main });
             const file = path.join(p, 'main.ab');
-            const invalid = variant === 'overload' ? args.startsWith('n =') : args.startsWith('b =');
+            const invalid = args.startsWith('b =') || (variant === 'overload' && args.startsWith('n ='));
             const s = await start(p, { mode });
             try {
                 let snapshot = await s.analyze();
@@ -5008,6 +5008,49 @@ async function genericMethodLabels(mode) {
 }
 tests.generic_method_labels = () => genericMethodLabels('graph-v1');
 tests.generic_method_labels_v2 = () => genericMethodLabels('graph-v2');
+
+// The overload accepting the value by position may not own its label.
+// Check both argument orders, including a T argument before the conflict.
+async function overloadLabels(mode) {
+    const calls = [
+        ['b = true, n = 255'], ['n = 255, b = true'], ['flag = 0, n = 255'], ['n = 255, flag = 0'],
+        ['b = true, n = u8(255)'], ['n = u8(255), b = true'], ['n = 255'],
+        ['n = 255, b = 0', 22], ['flag = true, n = 255', 11], ['255, true', 11], ['255, 0', 22],
+    ];
+    const p = fixture('overload-labels-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const main = path.join(p, 'main.ab');
+    const file = path.join(p, 'cli.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    try {
+        for (const [owner, instance, type] of [
+            ['Box<T>', 'Box<u8>', 'T'], ['Box<T>', 'Box<int>', 'T'],
+            ['Box<T>', 'Box<u8>', 'u8'], ['Box', 'Box', 'u8'],
+        ]) {
+            const flag = `fun get(n: ${type}, flag: bool = true): int = 11`;
+            const b = `fun get(n: ${type}, b: int = 0): int = 22`;
+            for (const methods of [[flag, b], [b, flag]]) for (const [args, expected] of calls) {
+                const text = `class ${owner} {\n ${methods.join('\n ')}\n}\nfun main: int = ${instance}().get(${args})\n`;
+                await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(main), version: ++version, text });
+                const snapshot = await s.analyze();
+                assert.ok(snapshot.complete && !snapshot.deferred);
+                const diagnostics = doc(snapshot, main).diagnostics;
+                if (expected === undefined) assert.equal(diagnostics[0]?.code, 'E_NAMED_ARGUMENT_TARGET', text);
+                else assert.deepEqual(diagnostics, [], text);
+                if (mode === 'graph-v1') {
+                    fs.writeFileSync(file, text);
+                    const cli = spawnSync(compiler, [expected === undefined ? '--emit-llvm' : 'run', file],
+                        { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+                    assert.equal(cli.status, expected ?? 1, text + cli.stderr);
+                    if (expected === undefined) assert.ok(cli.stderr.includes(diagnostics[0].message), text + cli.stderr);
+                }
+            }
+        }
+        assert.equal(version, 88);
+    } finally { await s.close(); }
+}
+tests.overload_labels = () => overloadLabels('graph-v1');
+tests.overload_labels_v2 = () => overloadLabels('graph-v2');
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
