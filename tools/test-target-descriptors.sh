@@ -25,6 +25,16 @@ set -e
 grep -q "unsupported target 'imaginary-none'" "$directory/invalid.err"
 [[ ! -e "$directory/invalid" ]] || exit 1
 
+# This name belongs to the build library. A list of built-in targets cannot help here.
+status=0
+"$compiler" build "$project_root/tests/cases/bootstrap/block.ab" --target wasm32-module \
+    -o "$directory/browser.wasm" >"$directory/browser.out" 2>"$directory/browser.err" || status=$?
+[[ $status == 2 && ! -s "$directory/browser.out" && ! -e "$directory/browser.wasm" ]]
+grep -Fq '#wasmBuildModule' "$directory/browser.err" &&
+    grep -Fq 'https://abla.dev/tour/12-targets' "$directory/browser.err" &&
+    ! grep -Fq 'usage:' "$directory/browser.err" ||
+    { cat "$directory/browser.err" >&2; exit 1; }
+
 # The standard library on x86_64-windows-freestanding, which has no runtime: the runtime's names are missing, and
 # the build says why once and names the hosted target, instead of only listing them.
 set +e

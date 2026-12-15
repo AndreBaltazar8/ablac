@@ -29,6 +29,73 @@ fun main {
 // Built for the selected host target
 ```
 
+## Call Abla from a browser button
+
+Split a bill in cents, rounding each share up. The page handles input and
+calls a single Wasm function. This needs no threads or isolation headers.
+
+In an empty directory, save [share.ab](../../tests/cases/tour/share.ab).
+`@export` gives JavaScript a stable function name. Abla `int` is a Wasm
+`i64`, so JavaScript calls `share(1000n, 3n)` and gets `334n`. For a form
+field, use `BigInt(input.value)`.
+
+```abla file=share.ab source=../../tests/cases/tour/share.ab
+@export("share")
+fun share(cents: int, people: int): int = (cents + people - 1) / people
+```
+
+Save [share-build.ab](../../tests/cases/tour/share-build.ab) beside it.
+The build library registers `wasm32-module` inside the build program.
+Use `#wasmBuildModule` here instead of passing that name to `--target`.
+
+```abla run source=../../tests/cases/tour/share-build.ab
+import "abla/wasm/build"
+
+val built = #wasmBuildModule("split", "share.ab", "split.wasm", fast = true, cache = false)
+
+fun main: int = if (built) 0 else 1
+```
+
+Run `ablac build share-build.ab --fast -o split-build` to produce
+`split.wasm`. Save this page as `index.html` in the same directory.
+
+```html file=index.html
+<!doctype html>
+<meta charset="utf-8">
+<title>Split a bill</title>
+<form>
+  <label>Bill in cents <input type="number" value="1000" min="0" max="99999999" required></label>
+  <label>People <input type="number" value="3" min="1" max="999" required></label>
+  <button disabled>Split</button>
+  <output></output>
+</form>
+<script type="module">
+const { instance } = await WebAssembly.instantiateStreaming(fetch("split.wasm"));
+const form = document.querySelector("form");
+form.onsubmit = event => {
+  event.preventDefault();
+  const [bill, people] = Array.from(form.querySelectorAll("input"), input => BigInt(input.value));
+  const amount = instance.exports.share(bill, people);
+  form.querySelector("output").value = amount + " cents per person";
+};
+form.querySelector("button").disabled = false;
+</script>
+```
+
+Serve the directory over HTTP with `application/wasm` for `.wasm` files.
+For example, with Node.js and npm, run `npx http-server . -a 127.0.0.1 -p 8080`
+and open [the page](http://127.0.0.1:8080/). Click **Split** to see
+`334 cents per person`. Change the party size to four and click again for
+`250 cents per person`.
+
+### Standard input in the browser
+
+The [playground](https://abla.dev/playground) evaluator feeds the **Standard
+input** box to `readLine()`. Its experimental direct Wasm mode has no stdin.
+A [WASI command](../targets.md#wasi-preview-1-commands) gets stdin from a
+WASI host. A bare browser module has no stdin, so pass form values to an
+export as above.
+
 ## Put guest code on the browser page
 
 Use the [page-main example](../wasm-threads.md#run-a-page-main-example)

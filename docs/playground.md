@@ -76,8 +76,8 @@ and bundle hashes; each compilation uses a fresh instance, because the compiler 
 
 ## Limits
 
-- Programs run at the interpreter's speed. The direct Wasm backend (lowered IR to a WASI command) was left out: about 150 IR opcodes and the whole
-  value runtime. `bootstrapEmitProgram` (`src/backend/llvm/backend.ab`) is where it would plug in.
+- The evaluator runs general programs at interpreter speed. Experimental direct Wasm compiles a subset with a parameterless
+  `int` main, integer arithmetic, loops and literal output. Use the evaluator for standard input or unsupported programs.
 - A module built unoptimised (`--fast`, a development build) overflows a Chrome worker's stack in deep lowering; ship the release build.
 - The module is built by the release compiler from the same tree as the standard library it reads: a standard library from another version has other
   object layouts.

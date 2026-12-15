@@ -33,7 +33,7 @@ for doc in docs/tour/*.md; do
         count=$((count + 1))
     done < "$blocks/index"
 done
-[[ $count == 38 ]] || { echo "tour: expected 38 source blocks, got $count" >&2; exit 1; }
+[[ $count == 40 ]] || { echo "tour: expected 40 source blocks, got $count" >&2; exit 1; }
 # Keep the visible transcript tied to the actual REPL input as well.
 awk '/^```text$/ {inside=1; next} inside && /^```$/ {inside=0; next} inside {print}' docs/tour/13-repl.md > "$out/repl.input"
 cmp "$out/repl.input" tests/cases/tour/repl.in
@@ -56,3 +56,19 @@ case "$(uname -s)-$(uname -m)" in
         echo 'tour: live REPL load and output checked'
         ;;
 esac
+
+# Serve the exact HTML in the tour with the module its build file produces.
+for name in google-chrome google-chrome-stable chromium chromium-browser; do
+    if chrome=$(command -v "$name"); then
+        page="$out/browser"
+        mkdir -p "$page"
+        rm -f "$page/split.wasm"
+        cp tests/cases/tour/share{,-build}.ab "$page/"
+        awk '/^```html file=index.html$/ {inside=1; next} inside && /^```$/ {exit} inside' \
+            docs/tour/12-targets.md > "$page/index.html"
+        (cd "$page" && "$compiler" build share-build.ab --fast -o split-build)
+        cp tests/cases/tour/share.mjs "$page/"
+        node tools/wasm-threads/browser.mjs "$chrome" "$page" share.mjs --page-host --no-isolation
+        break
+    fi
+done

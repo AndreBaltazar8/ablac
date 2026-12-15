@@ -54,7 +54,8 @@ This target uses the `wasi_snapshot_preview1` ABI directly and needs no WASI
 libc or SDK. The command receives arguments and environment variables from
 the host. Standard input/output, standard error, exit status, wall and
 monotonic clocks, and random bytes work through WASI. Browser and hostless
-modules use `wasm32-module` and their existing export and host-import contracts.
+modules use `wasm32-module` through the build library. See the
+[browser button example](tour/12-targets.md#call-abla-from-a-browser-button).
 
 To grant file access, run `wasmtime run --dir ./data::. app.wasm`. Abla
 resolves relative paths through the preopen named `.` in the guest. The
