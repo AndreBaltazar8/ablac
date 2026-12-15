@@ -177,22 +177,24 @@ export function locateDiagnostics(diagnostics, files, base = new Map(), { harnes
     const out = [];
     const locations = [];
     let current = null;
-    let hint = "";
+    let details = "";
     for (const raw of lines) {
         const header = /^(error|warning)\[([A-Z0-9_]+)\]: ?(.*)$/.exec(raw);
         if (header) {
-            hint = harness && header[1] === "error" && header[2] === "E_SEMANTIC" ? fileHint(header[3], base) : "";
+            if (details) out.push(details);
+            const hint = harness && header[1] === "error" && header[2] === "E_SEMANTIC" ? fileHint(header[3], base) : "";
+            details = hint ? `\nDetails\n${header[3]}` : "";
             current = { severity: header[1], code: header[2], message: hint || demangle(header[3]), file: null, line: null, column: null,
                 endLine: null, endColumn: null, start: null, end: null, frames: [] };
             locations.push(current);
-            out.push(hint ? `error[E_SEMANTIC]: ${hint}\n\nDetails\n${header[3]}` : demangle(raw));
+            out.push(hint ? `error[E_SEMANTIC]: ${hint}` : demangle(raw));
             continue;
         }
         const source = /^source\[([^\]]*)\]:(.*):(\d+):(\d+)$/.exec(raw);
         if (!source) {
             // The wrapper's own notes (the time its `#` site took) are not the program's.
             if (harness && raw.includes(harness)) continue;
-            if (hint && raw.startsWith("help:")) continue;
+            if (details && raw.startsWith("help:")) continue;
             out.push(demangle(raw));
             continue;
         }
@@ -231,6 +233,7 @@ export function locateDiagnostics(diagnostics, files, base = new Map(), { harnes
             out.push(`  --> ${where}`);
         }
     }
+    if (details) out.push(details);
     return { text: out.join("\n"), locations };
 }
 

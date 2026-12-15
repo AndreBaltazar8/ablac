@@ -30,6 +30,18 @@ const mangled = "__abla_module_70726f6a6563742f6d61696e2e6162__";
         assert.doesNotMatch(explain("trusted.native:main->" + call), hint);
     }
     assert.doesNotMatch(explain("filesystem.readOther:main"), hint);
+
+    // Keep each chain after its own excerpt, even beside an unlocated denial.
+    const read = "compile.effect-denied:filesystem.read:" + mangled + "main->read";
+    const write = "compile.effect-denied:filesystem.write:main->save";
+    const diagnostics = [
+        "error[E_SEMANTIC]: " + read, "source[semantic]:/work/main.ab:0:6",
+        "warning[W_OTHER]: unrelated", "error[E_SEMANTIC]: " + write, "source[semantic]:/work/eval.ab:0:1",
+    ].join("\n");
+    const { text, locations } = locateDiagnostics(diagnostics, files, library, { harness: "/work/eval.ab" });
+    assert.ok(text.includes("^^^^^^\n\nDetails\n" + read + "\nwarning[W_OTHER]: unrelated\nerror[E_SEMANTIC]:"), text);
+    assert.ok(text.endsWith("\n\nDetails\n" + write));
+    assert.deepEqual(locations.map(place => [place.file, place.start, place.end]), [["main.ab", 0, 6], [null, null, null], [null, null, null]]);
 }
 
 // A semantic error after multi-byte characters on its line.
