@@ -53,7 +53,21 @@ fun rows(path: Path): Result<int> {
 fun main: int = 0
 `;
 const ownedError = 'result.propagate-type:ResourceResult<CsvFileReader>';
+// A valid plain Result propagation still needs ownership validation when
+// the receiving binding is incorrectly annotated with a resource type.
+const plain = `import "abla/result"
+resource class Ticket(val number: int)
+fun check(r: Result<int>): Result<int> {
+    val independent: int = "wrong"
+    val t: Ticket = r ?? return
+    Ok(t.number)
+}
+fun main: int = 0
+`;
 const cases = [
+    ['plain-after-error', plain, [extra, 'local.initializer:t', 'ownership.place-move-required:local.t']],
+    ['plain-after-refusal', owned.replace('fun rows(path: Path)', 'resource class Ticket(val number: int)\nfun rows(path: Path, r: Result<int>)')
+        .replace('    Ok(header', '    val t: Ticket = r ?? return\n    Ok(header'), [ownedError, 'local.initializer:t', 'ownership.place-move-required:local.t']],
     ['owned', owned, [ownedError]],
     ['owned-extra', owned.replace('    Ok(header', '    val independent: int = "wrong"\n    Ok(header'), [ownedError, extra]],
     ['owned-place', owned.replace('fun rows', 'resource class Ticket(val id: int)\nclass Holder(val ticket: Ticket)\nfun rows')
