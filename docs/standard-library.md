@@ -82,7 +82,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/float` | `f64`/`f32` conversions and bit patterns |
 | `abla/float/fixed` | `f64Fixed(value, decimals)`: a double with a fixed number of decimals, as `Number#toFixed` |
 | `abla/float/text` | shortest round-trip `f64` text and parsing; needed to interpolate floats |
-| `abla/integer` | Automatic `u32.countLeadingZeros()` and `string.parseInt()` |
+| `abla/integer` | Automatic `u32.countLeadingZeros()` and `string.parseInt()`. Import for `int.addChecked`, `int.subChecked`, `int.mulChecked` |
 | `abla/bits` | named functions for 64-bit bit operations |
 | `abla/bytes` | byte buffers, byte encoding, borrowed slices, stable hashing |
 | `abla/array` | Automatic `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays. Import for `getOrNull` and `removeLastOrNull` |

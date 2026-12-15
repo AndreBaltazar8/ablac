@@ -398,6 +398,7 @@ division rounds toward zero and `%` takes the sign of the dividend. To mix
 widths, convert explicitly with the type's name: `u32(value)`, `i16(value)`.
 Narrowing keeps the low bits; widening sign-extends a signed source and
 zero-extends an unsigned one. No conversion allocates.
+For `int`, import [`abla/integer`](stdlib/numbers.md#ablainteger) to use `addChecked`, `subChecked` and `mulChecked`, which return `null` on overflow.
 
 ```abla
 import "abla/io"

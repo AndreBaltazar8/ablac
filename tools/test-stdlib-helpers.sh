@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# The array helpers (filter, count, firstOrNull, indexOfFirst, sum, sumOf, maxOf, minOf) and the text helpers (removePrefix, removeSuffix,
-# substringBefore/After, splitOnce) print what they should, with no import (tests/cases/parity/array-helpers.ab and text-helpers.ab hold the
-# programs; the parity run checks `#` against run time, this the values),.
+# Check the values from the array, text and checked integer parity probes.
+# Only checked arithmetic needs an explicit import. Run it under WASI when available.
 # Usage: tools/test-stdlib-helpers.sh [compiler]
 set -euo pipefail
 compiler=${1:-build/ablac}
@@ -19,6 +18,12 @@ run() {
     got=$("$out/$name")
     [[ $got == "$expected" ]] || { echo "got: $got" >&2; echo "stdlib helpers: $name printed something else than: $expected" >&2; exit 1; }
 }
+run checked-int checked
+if command -v wasmtime >/dev/null; then
+    "$compiler" build "$out/checked-int.ab" --target wasm32-wasi --fast -o "$out/checked-int.wasm"
+    checked=$(wasmtime "$out/checked-int.wasm")
+    [[ $checked == checked ]] || { echo "checked int under WASI: $checked" >&2; exit 1; }
+fi
 run array-helpers '2 b 2 b 2 -1 18 4 6 8 4 -1 -1 0'
 run text-helpers 'int abc file k v=w k=v w none name ada=lovelace true'
-echo 'stdlib helpers: filter, count, firstOrNull, indexOfFirst, sum, sumOf, maxOf, minOf, removePrefix, substringBefore and splitOnce give the expected values'
+echo 'stdlib helpers: checked int arithmetic, filter, count, firstOrNull, indexOfFirst, sum, sumOf, maxOf, minOf, removePrefix, substringBefore and splitOnce give the expected values'

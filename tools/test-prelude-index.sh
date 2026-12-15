@@ -10,11 +10,14 @@ mkdir -p build/prelude-index
 sed -n '/^fun bootstrapPreludeRows/,/^]/p' src/prelude.ab | sed -n 's/^ *"\(.*\)",\{0,1\}$/\1/p' > build/prelude-index/table.txt
 sort -c build/prelude-index/table.txt
 cat >> build/prelude-index/table.txt <<'EOF'
+addChecked abla/integer
 getOrNull abla/array,abla/text
 ifEmpty abla/text
 lines abla/text
+mulChecked abla/integer
 removeLastOrNull abla/array
 splitExact abla/text
+subChecked abla/integer
 EOF
 sort -o build/prelude-index/table.txt build/prelude-index/table.txt
 tools/prelude-index.sh > build/prelude-index/modules.txt

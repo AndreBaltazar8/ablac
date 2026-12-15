@@ -7,6 +7,7 @@ the total stays correct when columns move or the file gains extra columns.
 
 ```abla
 import "abla/csv"
+import "abla/integer"
 import "abla/io"
 import "abla/result"
 
@@ -15,8 +16,8 @@ fun totalUnits(text: string): Result<int> {
     val column = csvColumnIndex(table.header, "units") ?? return
     var total = 0
     for (row in table.rows) {
-        val units = row[column].parseInt() ?? return failed<int>("sales.units", "Expected a number")
-        total = total + units
+        val units = row[column].parseInt() ?? return failed<int>("sales.units", "Expected a signed 64-bit integer")
+        total = total.addChecked(units) ?? return failed<int>("sales.overflow", "Unit total is out of range")
     }
     Ok(total)
 }
@@ -68,6 +69,7 @@ Coffee,3
 
 ```abla build
 import "abla/csv"
+import "abla/integer"
 import "abla/io"
 import "abla/io/stdin"
 import "abla/result"
@@ -80,8 +82,8 @@ fun sumUnits(): Result<int> {
     while (true) {
         val next = reader.nextRow() ?? return
         val row = next ?? break
-        val units = row[column].parseInt() ?? return failed<int>("sales.units", "Expected a number")
-        total += units
+        val units = row[column].parseInt() ?? return failed<int>("sales.units", "Expected a signed 64-bit integer")
+        total = total.addChecked(units) ?? return failed<int>("sales.overflow", "Unit total is out of range")
     }
     Ok(total)
 }

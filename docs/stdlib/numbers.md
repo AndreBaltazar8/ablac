@@ -8,7 +8,7 @@
 | `abla/float` | conversions between integers and floats, and float bit patterns |
 | `abla/float/text` | float formatting and parsing ([text.md](text.md#ablafloattext-floats-as-text)) |
 | `abla/bits` | named bit operations (`bitAnd`, `bitShiftLeft`, ...) |
-| `abla/integer` | `u32.countLeadingZeros()`, `string.parseInt()` (both [automatic](../language.md#methods-of-built-in-types-need-no-import)) |
+| `abla/integer` | `u32.countLeadingZeros()`, `string.parseInt()` (both [automatic](../language.md#methods-of-built-in-types-need-no-import)), plus checked `int` arithmetic with an explicit import |
 | [`abla/uint256`](uint256.md) | unsigned 256-bit integers |
 | [`abla/int256`](int256.md) | signed 256-bit integers |
 | [`abla/uint128`](uint128.md) | unsigned 128-bit integers |
@@ -21,6 +21,10 @@ Integer arithmetic, widths and conversions are part of the language
 same results at compile time.
 
 ## `abla/integer`
+Import `abla/integer` for `a.addChecked(b)`, `a.subChecked(b)` and `a.mulChecked(b)`.
+Each takes two `int` values and returns the exact result as `int?`, or `null`
+if the sum, difference or product falls outside the signed 64-bit range.
+See [the CSV total](csv.md#paste-csv-into-the-playground) for an example.
 
 `text.parseInt()` returns an `int?`. It accepts an optional ASCII `+` or `-`
 followed by one or more ASCII decimal digits, including leading zeros. It
