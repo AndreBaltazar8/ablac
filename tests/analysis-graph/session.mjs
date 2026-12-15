@@ -5113,6 +5113,31 @@ async function ownerParameterLabels(mode) {
 tests.owner_parameter_labels = () => ownerParameterLabels('graph-v1');
 tests.owner_parameter_labels_v2 = () => ownerParameterLabels('graph-v2');
 
+async function namedFloats(mode) {
+    for (const [decl, callee] of [
+        ['fun <T> pick(n: int, b: T): int = n', 'pick<f32>'],
+        ['class Box { fun <T> pick(n: int, b: T): int = n }', 'Box().pick<f32>'],
+    ]) {
+        const text = decl + '\nfun main: int {\n val v: f64 = 1.0\n' +
+            ` ${callee}(b = 1.0, n = 1) + ${callee}(b = 1.0 / 3.0, n = 1) + ${callee}(b = v, n = 1)\n}\n`;
+        const p = fixture('named-float-' + mode + (callee.includes('.') ? '-method' : '-free'), { 'main.ab': text });
+        const file = path.join(p, 'main.ab');
+        const s = await start(p, { mode });
+        try {
+            const errors = doc(await s.analyze(), file).diagnostics;
+            assert.equal(errors.length, 1, JSON.stringify(errors));
+            assert.match(errors[0].message, /:f32:f64/);
+            assert.equal(errors[0].range.start, text.lastIndexOf('v,'));
+            const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+            assert.equal(cli.status, 1, cli.stderr);
+            assert.equal(cli.stderr.match(/^error\[/gm)?.length, 1, cli.stderr);
+            assert.ok(cli.stderr.includes(errors[0].message), cli.stderr);
+        } finally { await s.close(); }
+    }
+}
+tests.named_floats = () => namedFloats('graph-v1');
+tests.named_floats_v2 = () => namedFloats('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
