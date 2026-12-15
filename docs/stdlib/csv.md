@@ -53,45 +53,85 @@ On failure, `error.detail` is the requested name.
 | `csv.missingColumn` | No field in the header matches the name. |
 | `csv.duplicateColumn` | More than one field matches the name. |
 
-## Read one row at a time
+## Stream rows from a file
 
-`csvReader(text: string, header: bool = false): Result<CsvReader>` holds the
-input string and reads only the optional header when opened. Its `header`
-works like the table's. Each `nextRow(): Result<array<string>?>` reads one
-complete data row. You can keep a row after advancing the reader.
+For a large local file, import `abla/csv/file`. The reader keeps a window
+of bytes and the unfinished record. Memory use depends on the largest
+record and the rows you keep. A quoted field can span many reads.
+
+Save this as `people.csv` beside `main.ab` and run `ablac run main.ab` from
+that directory. This example needs local file access. In the browser
+playground, use the [string reader](#read-one-row-at-a-time) instead.
+Ada's note spans two lines but belongs to one row.
+
+```csv file=people.csv
+name,note
+Ada,"first
+second"
+Bo,ok
+```
 
 ```abla
-import "abla/csv"
+import "abla/csv/file"
+import "abla/fs"
 import "abla/io"
 import "abla/result"
 
-fun countFields(text: string): Result<int> {
-    var reader = csvReader(text, header = true) ?? return
-    var count = 0
-    while (true) {
-        val next = reader.nextRow() ?? return
-        val row = next ?? break
-        count = count + row.size
+fun countRows(path: Path): Result<int> {
+    val opened = csvFile(path)
+    when (opened) {
+        is ResourceOk<CsvFileReader> -> {
+            var reader = move(opened.value)
+            val header = reader.readHeader() ?? return
+            var count = 0
+            while (true) {
+                val next = reader.nextRow() ?? return
+                val row = next ?? break
+                count += 1
+            }
+            Ok(count)
+        }
+        is ResourceErr<CsvFileReader> -> Err<int>(opened.error)
+        else -> failed<int>("unexpected", "Unknown file result")
     }
-    Ok(count)
 }
 
 fun main {
-    val count = countFields("name,note\nAda,\"first\nsecond\"\nBo,ok\n")
+    val count = countRows(Path("people.csv"))
     when (count) {
-        is Ok<int> -> println("fields: ${count.value}")
+        is Ok<int> -> println("rows: ${count.value}")
         is Err<int> -> println("${count.error.message} (${count.error.detail})")
     }
 }
 // output:
-// fields: 4
+// rows: 2
 ```
 
-The first `?? return` in the loop propagates a read error. The second
-step, `?? break`, stops on `Ok(null)` at end of input. Further calls after
-end or failure return the same outcome. A failed record yields no partial
-row. The reader needs space for the current record and header in addition
-to the input and any rows you keep.
+`csvFile(path)` returns a `ResourceResult<CsvFileReader>` because the reader
+owns an open file. `move` transfers it to the local reader, which closes it
+on scope exit, including an early return. The opener expects a regular
+file and refuses a symlink for the file or its immediate parent directory.
+If you already own a `SecureFile`, use `CsvFileReader(move(file))`.
+
+Call `readHeader()` once before reading rows to get the column names, or
+skip it to treat the first row as data. Each `nextRow()` returns a
+`Result<array<string>?>`. The first `?? return` in the loop propagates an
+error. The second step, `?? break`, stops on `Ok(null)` at end of input.
+End and failure persist across calls. No failed record yields a partial row.
+
+| Code | Meaning |
+|---|---|
+| `csv.open` | Could not open the file. The detail gives the path. |
+| `csv.read` | The file read failed. Complete buffered records are returned first. |
+| `csv.headerOrder` | A read already started. This call consumes no record. |
+
+## Read one row at a time
+
+For text already in memory, `csvReader(text: string, header: bool = false):
+Result<CsvReader>` retains the input string and reads only the optional
+header when opened. Its `header` works like the table's. Its `nextRow()`
+has the same result and error behavior as the file reader. Both readers
+let you keep a row after advancing.
 
 ## Records and fields
 

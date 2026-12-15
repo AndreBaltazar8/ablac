@@ -1,0 +1,50 @@
+// tools/test-csv.sh appends this to a copy of the file reader with a scan counter
+// and a way to close the descriptor partway through a multi-chunk refill.
+var scanned = 0
+var reads = 0
+var closeBefore = 0
+
+fun oversized(bytes: int): Result<int> {
+    val text = "x".repeat(bytes - 3)
+    if (!Path("build/csv/large.csv").writeText("\"" + text + "\"\n")) return Ok(1)
+    val dir = secureDirectory("build/csv")
+    val file = dir.openFile("large.csv")
+    var reader = CsvFileReader(move(file))
+    scanned = 0
+    val item = reader.nextRow() ?? return
+    val row = item ?? return Ok(2)
+    if (row.size != 1 || row[0] != text) return Ok(3)
+    println("CSV field: $scanned bytes scanned for $bytes input bytes")
+    if (scanned < bytes || scanned > 2 * bytes) return Ok(4)
+    Ok(0)
+}
+
+// Reads one and two leave an open quote. The third delivers the rest of the
+// record and part of the next. The fourth fails before the window doubles.
+fun interrupted(suffix: string, expected: string): Result<int> {
+    val prefix = "x".repeat(131072)
+    if (!Path("build/csv/broken.csv").writeText("\"" + prefix + suffix)) return Ok(5)
+    val dir = secureDirectory("build/csv")
+    val file = dir.openFile("broken.csv")
+    var reader = CsvFileReader(move(file))
+    reads = 0
+    closeBefore = 4
+    val item = reader.nextRow() ?? return
+    val row = item ?? return Ok(6)
+    if (reads != 4 || row[0] != prefix) return Ok(7)
+    val fault = reader.nextRow().failureOrNull() ?? return Ok(8)
+    val again = reader.nextRow().failureOrNull() ?? return Ok(9)
+    if (fault.code != expected || again.code != expected) return Ok(10)
+    Ok(0)
+}
+
+fun main: int {
+    for (size in [1048576, 4194304]) {
+        val status = oversized(size).valueOrNull() ?? return 11
+        if (status != 0) return status
+    }
+    if (interrupted("\"\npartial", "csv.read").valueOrNull() != 0) return 12
+    if (interrupted("\"\nbad\"", "csv.quote").valueOrNull() != 0) return 13
+    if (interrupted("\"\nx,", "csv.width").valueOrNull() != 0) return 14
+    0
+}

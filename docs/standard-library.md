@@ -62,7 +62,7 @@ adjacent comments, not `@param` tags in a function's comment.
 | [Hashing, encryption and encoding](stdlib/security-and-dates.md) | `abla/crypto` |
 | [Dates: calendar fields, ISO 8601 and HTTP dates, days between dates](stdlib/security-and-dates.md#dates-abladate) | `abla/date` |
 | [Testing](stdlib/testing.md) | `abla/test` and `ablac test` |
-| [CSV](stdlib/csv.md) | `abla/csv` |
+| [CSV](stdlib/csv.md) | `abla/csv`, `abla/csv/file` |
 | [JSON](json.md) | `abla/json`, `abla/http/json`, `$json` |
 | [Networking](networking.md) | `abla/net`, `abla/http/*`, `abla/websocket/*`, `abla/tls/pure`, `abla/dns`, `abla/dns/async`, `abla/jwt` |
 | [Compiler API](compiler-api.md), [subparsers](subparsers.md), [programmable builds](programmable-builds.md) | `abla/compiler`, `abla/compiler/parser`, `abla/build`, `abla/wasm/build`, `abla/android/build` |
@@ -120,6 +120,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/random/result` | `SecureRandomResult` |
 | `abla/memory` | heap limit, collection mode, `memoryCollect()`, live-byte statistics |
 | `abla/csv` | [Read a table or stream rows from a string](stdlib/csv.md) with `csvRows` or `csvReader` and find a named column with `csvColumnIndex` |
+| `abla/csv/file` | [Stream a local file](stdlib/csv.md#stream-rows-from-a-file) with `csvFile`, `readHeader` and `nextRow` |
 | `abla/json` | [bounded JSON parsing, deterministic serialization, and `$json` literals](json.md) |
 | `abla/html` | HTML data model and the `$html` subparser |
 | `abla/device` | [native character-device streams with deadline-bounded binary writes](stdlib/serial.md) |

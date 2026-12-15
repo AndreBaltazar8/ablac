@@ -24,3 +24,22 @@ for (const path of process.argv.slice(1)) {
 }
 ' "$out/csv.wasm" "$out/csv-dev.wasm"
 echo "CSV corpus passed under # (interp, jit, auto), native and Wasm (fast and release)"
+
+# Native files. Instrument only the test copy so normal reads pay no counting cost.
+"$compiler" build tests/cases/csv/file.ab -o "$out/file" --no-cache
+"$out/file"
+{
+    echo 'import "abla/io"'
+    echo 'import "abla/text"'
+    awk '
+        /val chunk = this.file.readChunk/ {
+            print "            reads += 1"
+            print "            if (reads == closeBefore) this.file.close()"
+        }
+        { print }
+        /val result = this.scan.nextRow/ { print "            scanned += this.scan.offset - begin" }
+    ' stdlib/abla/csv/file/entry.ab
+    cat tests/cases/csv/refill.ab
+} >"$out/refill.ab"
+"$compiler" build "$out/refill.ab" --fast -o "$out/refill" --no-cache
+"$out/refill"

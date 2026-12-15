@@ -26,7 +26,9 @@ class CsvReader(
     var line: int = 1,
     var row: int = 1,
     var width: int = 0,
-    var failure: Failure? = null
+    var failure: Failure? = null,
+    // File windows end before EOF. An incomplete record asks the caller to refill and retry it.
+    val partial: bool = false
 )
 
 private fun CsvReader.reject(code: string, reason: string, field: int, line: int, column: int): Result<array<string>?> {
@@ -71,6 +73,7 @@ fun CsvReader.nextRow(): Result<array<string>?> {
                 } else if (b == 13 || b == 10) this.newline()
                 else this.offset = this.offset + 1
             }
+            if (this.offset == text.size && this.partial) return Ok<array<string>?>(null)
             if (this.offset == text.size) return this.reject("csv.unclosed", "Unclosed quote", field, line, column)
             val contents = text.slice(start + 1, this.offset)
             fields.append(if (escaped) contents.replace("\"\"", "\"") else contents)
@@ -86,12 +89,14 @@ fun CsvReader.nextRow(): Result<array<string>?> {
         }
         val end = this.offset
         val delimiter = if (end < text.size) text[end] else -1
+        if (delimiter == -1 && this.partial) return Ok<array<string>?>(null)
         if (delimiter == 44) {
             this.offset = end + 1
             continue
         }
         val at = end - this.lineStart + 1
         if (delimiter == 13 && (end + 1 == text.size || text[end + 1] != 10)) {
+            if (end + 1 == text.size && this.partial) return Ok<array<string>?>(null)
             return this.reject("csv.cr", "Expected LF after CR", field, this.line, at)
         }
         if (delimiter != -1 && delimiter != 13 && delimiter != 10) {

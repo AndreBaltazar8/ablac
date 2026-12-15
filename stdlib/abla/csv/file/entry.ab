@@ -1,0 +1,80 @@
+import "abla/csv"
+import "abla/fs"
+import "abla/fs/secure"
+import "abla/result"
+
+/** Owns the file. Pass an open handle with CsvFileReader(move(file)) or open a path with csvFile. */
+resource class CsvFileReader(
+    val file: SecureFile,
+    var scan: CsvReader = CsvReader("", partial = true),
+    var started: bool = false,
+    var readError: string = "",
+    var failure: Failure? = null
+)
+
+/** Open a regular file. The parent directory and file must not themselves be symlinks. */
+fun csvFile(path: Path): ResourceResult<CsvFileReader> {
+    val directory = secureDirectory(path.parent().text)
+    val file = directory.openRegularFile(path.name())
+    if (file.descriptor < 0) {
+        return ResourceErr<CsvFileReader>(Failure("csv.open", "Cannot open CSV file", path.text, -file.descriptor))
+    }
+    ResourceOk<CsvFileReader>(CsvFileReader(move(file)))
+}
+
+/** Consume the first record as a header. Only valid before the first read. */
+fun CsvFileReader.readHeader(): Result<array<string>> {
+    if (this.started) return failed<array<string>>("csv.headerOrder", "Read the header before reading any rows")
+    val item = this.nextRow() ?? return
+    val names = item ?? return failed<array<string>>("csv.header", "Missing header at line 1, column 1", "row 1, field 1")
+    Ok(names)
+}
+
+/** One complete record, Ok(null) at EOF or the same failure on every subsequent call. */
+fun CsvFileReader.nextRow(): Result<array<string>?> {
+    this.started = true
+    val prior = this.failure
+    if (prior != null) return Err<array<string>?>(prior)
+    while (true) {
+        if (!this.scan.partial || this.scan.failure != null) return this.scan.nextRow()
+        val begin = this.scan.offset
+        val row = this.scan.row
+        val line = this.scan.line
+        val size = this.scan.text.size
+        if (begin < size) {
+            val result = this.scan.nextRow()
+            if (this.scan.row != row || result.isErr()) return result
+        }
+        // Only this record needs more bytes. A read error during a previous refill
+        // must not mask a complete record or a definite parse error in those bytes.
+        if (this.readError != "") {
+            val error = Failure("csv.read", "Read failed at row ${this.scan.row}", this.readError)
+            this.failure = error
+            return Err<array<string>?>(error)
+        }
+        // Keep only the unfinished record. At least double it before retrying,
+        // so even a single very long quoted field takes linear total work.
+        val tail = this.scan.text.slice(begin, size)
+        val parts: array<string> = [tail]
+        var added = 0
+        var eof = false
+        while (added == 0 || added < tail.size || (size == 0 && added < 3)) {
+            val chunk = this.file.readChunk(65536)
+            if (chunk.error != "") {
+                this.readError = chunk.error
+                break
+            }
+            if (chunk.eof) {
+                eof = true
+                break
+            }
+            parts.append(chunk.data)
+            added += chunk.data.size
+        }
+        val text = parts.join("")
+        // A window starts at a record boundary. Only the very first can have a BOM.
+        val start = if (size == 0 && text.startsWith("\xef\xbb\xbf")) 3 else 0
+        this.scan = CsvReader(text, null, start, start, line, row, this.scan.width, null, !eof)
+    }
+    Ok<array<string>?>(null)
+}

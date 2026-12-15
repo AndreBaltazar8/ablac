@@ -1,0 +1,87 @@
+import "abla/csv/file"
+import "abla/fs"
+import "abla/fs/secure"
+import "abla/result"
+import "abla/text"
+
+fun checkFile(): Result<int> {
+    val path = Path("build/csv/input.csv")
+    if (!path.writeText("\xef\xbb\xbfsku,note\r\nA,\"first\nsecond\"\r\nB,ok")) return Ok(1)
+    val opened = csvFile(path)
+    when (opened) {
+        is ResourceOk<CsvFileReader> -> {
+            var reader = move(opened.value)
+            val names = reader.readHeader() ?? return
+            if (names.join("|") != "sku|note") return Ok(2)
+            val twice = reader.readHeader().failureOrNull() ?? return Ok(3)
+            if (twice.code != "csv.headerOrder") return Ok(4)
+            val item = reader.nextRow() ?? return
+            val first = item ?? return Ok(5)
+            val other = reader.nextRow() ?? return
+            val second = other ?? return Ok(6)
+            val end = reader.nextRow() ?? return
+            val again = reader.nextRow() ?? return
+            if (end != null || again != null) return Ok(7)
+            if (first.join("|") != "A|first\nsecond" || second.join("|") != "B|ok") return Ok(8)
+        }
+        else -> return Ok(9)
+    }
+    val directory = secureDirectory("build/csv")
+    val file = directory.openFile("input.csv")
+    var rows = CsvFileReader(move(file))
+    val head = rows.nextRow() ?? return
+    if (head == null) return Ok(10)
+    val late = rows.readHeader().failureOrNull() ?? return Ok(11)
+    if (late.code != "csv.headerOrder") return Ok(12)
+    val data = rows.nextRow() ?? return
+    val row = data ?? return Ok(13)
+    if (row[0] != "A") return Ok(14)
+    val missing = csvFile(Path("build/csv/not-present.csv"))
+    when (missing) {
+        is ResourceErr<CsvFileReader> -> { if (missing.error.code != "csv.open") return Ok(15) }
+        else -> return Ok(16)
+    }
+    Ok(0)
+}
+
+// Place the split inside a multibyte character, doubled quote or CRLF.
+// Count the bytes in the decoded field and keep it across a refill.
+fun boundary(pad: int, inside: string, decoded: string): Result<int> {
+    val prefix = "x".repeat(pad)
+    if (!Path("build/csv/boundary.csv").writeText("\"" + prefix + inside + "\"\r\nend")) return Ok(20)
+    val directory = secureDirectory("build/csv")
+    val file = directory.openFile("boundary.csv")
+    var reader = CsvFileReader(move(file))
+    val item = reader.nextRow() ?? return
+    val row = item ?? return Ok(21)
+    val last = reader.nextRow() ?? return
+    val end = last ?? return Ok(22)
+    if (end[0] != "end" || row[0] != prefix + decoded) return Ok(23)
+    Ok(0)
+}
+
+// Split a record delimiter, then a quoted newline. The quote following the
+// multibyte character closes the field and the next byte is illegal.
+fun positions(): bool {
+    val path = Path("build/csv/positions.csv")
+    val text = "h".repeat(65535) + "\r\n\"a\r\n🍵\"!"
+    if (!path.writeText(text)) return false
+    val directory = secureDirectory("build/csv")
+    val file = directory.openFile("positions.csv")
+    var reader = CsvFileReader(move(file))
+    if (!reader.readHeader().isOk()) return false
+    val fault = reader.nextRow().failureOrNull() ?? return false
+    fault.code == "csv.afterQuote" && fault.message.endsWith("line 3, column 6") && fault.detail == "row 2, field 1"
+}
+
+fun main: int {
+    if (!positions()) return 27
+    val status = checkFile().valueOrNull() ?? return 17
+    if (status != 0) return status
+    for (pad in [65532, 65533, 65534]) {
+        if (boundary(pad, "🍵", "🍵").valueOrNull() != 0) return 24
+    }
+    if (boundary(65534, "\"\"", "\"").valueOrNull() != 0) return 25
+    if (boundary(65534, "\r\n", "\r\n").valueOrNull() != 0) return 26
+    0
+}
