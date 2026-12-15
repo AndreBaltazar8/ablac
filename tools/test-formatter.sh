@@ -141,7 +141,16 @@ fmt 2 /dev/null "$out/w1" "$out/symbolic.ab"
 [[ -L "$out/symbolic.ab" ]] || fail "a symbolic link was replaced"
 is "$valid" 'fun main:int=0\n' "a symbolic link target was rewritten"
 
+# A dangling dot is incomplete even when the editor can type its receiver.
+printf 'class Rate(val cents: int)\nfun main: int {\n val r = Rate(7)\n val b = r.\n return 0\n}\n' > "$out/dot.ab"
+fmt 2 "$out/dot.ab" "$out/dot.out" -
+[[ ! -s "$out/dot.out" ]] || fail 'formatted an unfinished member'
+if "$compiler" --emit-llvm "$out/dot.ab" >/dev/null 2>"$out/dot.err"; then fail 'accepted an unfinished member'; fi
+grep -Fq 'error[E_PARSE_EXPECTED_TOKEN]' "$out/dot.err" || { cat "$out/dot.err" >&2; fail "wrong dangling-dot diagnostic"; }
+grep -Fq '1 parser, 0 extension, 0 semantic, 0 IR, 1 total error(s)' "$out/dot.err" || { cat "$out/dot.err" >&2; fail "wrong dangling-dot diagnostic"; }
+
 # This guard fails when a new parser field has no explicit comparison policy.
+# isolatedMemberDot only occurs on a parse error, which fmt rejects before comparison.
 # check_fields PARSER FORMATTER: print every field with no comparison policy.
 check_fields() {
     local parser=$1 formatter=$2 cls function positions field
@@ -166,7 +175,7 @@ check_fields() {
     done <<'LIST'
 BootstrapExpression|bootstrapFormatExpressionEqual|begin end
 BootstrapDeclaration|bootstrapFormatDeclarationEqual|begin end generatedOriginBegin generatedOriginEnd annotationBegins annotationEnds
-BootstrapParseResult|bootstrapFormatAstEqual|stackDepthStoppedSources subparserSpans subparserUses
+BootstrapParseResult|bootstrapFormatAstEqual|stackDepthStoppedSources subparserSpans subparserUses isolatedMemberDot
 LIST
 }
 unguarded=$(check_fields "$root/src/parser.ab" "$root/src/formatter.ab")

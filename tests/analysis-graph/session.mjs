@@ -1060,19 +1060,49 @@ async function ownMembers(mode) {
     assert.ok(tag && tag.signature.includes('string'), JSON.stringify(tag));
     const first = own(await ask('make().'), 'first');
     assert.ok(first && first.signature.includes('first(): Page'), JSON.stringify(first));
-    // Text that does not parse (`b.` and nothing after it): the editor names the receiver's type from an earlier analysis.
+    // The current receiver wins over a stale hint even on a line ending in a dot.
     const broken = body.replace('val g = b.wr', 'val g = b.');
     await succeeded(s, 'document/open', { uri: uri(main), version: 1, text: broken });
     const after = await s.analyze();
-    const named = (await s.rpc('query/members', { uri: uri(main), offset: broken.indexOf('b.\n') + 2, revision: after.revision, type: 'Box__abla_generic_i64' })).result;
+    const atDot = { uri: uri(main), offset: broken.indexOf('b.\n') + 2, revision: after.revision };
+    for (const params of [atDot, { ...atDot, type: 'Dog' }]) {
+        const answer = (await s.rpc('query/members', params)).result;
+        assert.ok(answer && own(answer, 'first').signature.includes('first(): int'), JSON.stringify(answer));
+    }
+    // A second parse error still blocks typing. Only an explicit hint can answer.
+    await succeeded(s, 'document/change', { uri: uri(main), version: 2, text: broken.replace('val h = rex.ba', 'val h = rex.') });
+    const blocked = await s.analyze();
+    const untyped = { ...atDot, revision: blocked.revision };
+    assert.equal((await s.rpc('query/members', untyped)).result, null);
+    const named = (await s.rpc('query/members', { ...untyped, type: 'Box__abla_generic_i64' })).result;
     assert.ok(named !== null && own(named, 'first') && own(named, 'first').signature.includes('first(): int'), JSON.stringify(named));
-    // The analysis of text that does not parse stopped before typing and has no hierarchy: what a class takes from its interfaces is read from the headers.
-    const inheritedNamed = (await s.rpc('query/members', { uri: uri(main), offset: broken.indexOf('b.\n') + 2, revision: after.revision, type: 'Dog' })).result;
+    const inheritedNamed = (await s.rpc('query/members', { ...untyped, type: 'Dog' })).result;
     assert.ok(inheritedNamed !== null && own(inheritedNamed, 'shout') && own(inheritedNamed, 'yell'), JSON.stringify(inheritedNamed));
     assert.equal(own(inheritedNamed, 'yell').inheritedFrom, 'Loud');
-    const none = (await s.rpc('query/members', { uri: uri(main), offset: broken.indexOf('b.\n') + 2, revision: after.revision })).result;
-    assert.equal(none, null, 'no type of its own, none named');
     await s.close();
+
+    const source = 'class Rate(val cents: int)\nfun main: int {\n    val rate = Rate(7)\n    val b = rate.\n    return b.foo()\n}\n';
+    const cold = fixture(`cold-dot-${mode}`, { 'main.ab': source });
+    const file = path.join(cold, 'main.ab');
+    const t = await start(cold, { mode });
+    const check = async (text, expected) => {
+        const snapshot = await t.analyze();
+        const errors = doc(snapshot, file).diagnostics.filter(d => d.severity !== 'warning');
+        assert.deepEqual(errors.map(d => d.code), expected, JSON.stringify(errors));
+        const offset = text.indexOf('.\n') < 0 ? text.length : text.indexOf('.\n') + 1;
+        const answer = (await t.rpc('query/members', { uri: uri(file), offset, revision: snapshot.revision })).result;
+        assert.ok(answer && own(answer, 'cents'), JSON.stringify(answer));
+        return errors;
+    };
+    const parse = 'E_PARSE_EXPECTED_TOKEN';
+    await check(source, [parse]);
+    const unrelated = source.replace('b.foo()', 'missing()');
+    await succeeded(t, 'document/open', { uri: uri(file), version: 1, text: unrelated });
+    assert.match((await check(unrelated, [parse, 'E_SEMANTIC']))[1].message, /call.target:missing/);
+    const eof = 'class Rate(val cents: int)\nfun main: int = Rate(7).';
+    await succeeded(t, 'document/change', { uri: uri(file), version: 2, text: eof });
+    await check(eof, [parse]);
+    await t.close();
 }
 
 async function membersQuery(mode) {
