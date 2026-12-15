@@ -1,8 +1,9 @@
 # Text, bytes and number formatting
 
 The built-in `string` type has `size`, byte indexing, `slice` and `+`
-([language.md](../language.md#strings)). Everything else about text is in
-these modules:
+([language.md](../language.md#strings)). [Automatic methods](../language.md#methods-of-built-in-types-need-no-import)
+such as `trim()`, `split()` and `parseInt()` need no import. Import `abla/text`
+for `lines()`, `splitExact()`, `ifEmpty()`, `getOrNull()` and free functions.
 
 | Import | What it gives you |
 |---|---|
@@ -82,6 +83,21 @@ fun main {
 letters. Outside ASCII all predicates return false and case conversion
 preserves the input, including every byte of a multibyte UTF-8 character.
 
+## Read lines of text
+
+```abla
+import "abla/io"
+import "abla/text"
+
+fun main {
+    for (line in "one\r\n\ntwo\n".lines()) println("[$line]")
+}
+// output:
+// [one]
+// []
+// [two]
+```
+
 ## `abla/text`: string helpers
 
 ```abla
@@ -116,6 +132,7 @@ fun main {
 | `s.startsWith(prefix)`, `s.endsWith(suffix)`, `s.contains(needle)` | `bool` |
 | `s.indexOf(needle, from = 0)`, `s.lastIndexOf(needle)` | byte position, or `-1` |
 | `s.split(separator)` | the pieces between separators: `n` separators give `n + 1` pieces, empty ones included; an empty separator gives the whole string |
+| `s.lines()` | With `abla/text`, split at LF or CRLF and keep blank lines and lone CR bytes. `"a\r\n\nb\n"` gives `["a", "", "b"]`. A final terminator adds no extra line. Empty input gives `[]`. |
 | `s.splitExact(separator, count)` | the same pieces, or `null` if there are too many or too few. A count below one returns `null`. |
 | `s.splitWhitespace()` | the pieces between runs of ASCII whitespace (space, bytes 9–13): a run is one separator and there are no empty pieces, so `"  a \t b\n".splitWhitespace()` is `["a", "b"]` and a blank string gives `[]`. Unicode spaces (U+00A0, U+2003 and so on) are not separators, as for `trim` |
 | `textJoin(parts, separator = "")` | the parts with the separator between them |

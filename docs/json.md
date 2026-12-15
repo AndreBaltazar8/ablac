@@ -831,6 +831,8 @@ read runtime locals.
 
 ## HTTP adapter
 
+For a real request, [serve JSON on loopback](#serve-json-on-loopback) and try it with curl.
+
 JSON policy is separate from the base HTTP transport:
 
 ```abla
@@ -866,3 +868,47 @@ header. Other headers retain their order.
 The lower-level `abla/http` function `httpJson(string, status)` remains useful
 when the body is already encoded and validated. Importing `abla/http` alone
 does not import or retain `abla/json`.
+
+### Serve JSON on loopback
+
+Save this as `api.ab` and run `ablac run api.ab` locally. Port zero asks the
+system for a free port. Pass `greet` to the router so it can call the handler
+with each request.
+
+```abla build
+import "abla/net"
+import "abla/io"
+import "abla/http"
+import "abla/http/json"
+import "abla/json"
+
+fun greet(request: HttpRequest): HttpResponse {
+    val parsed = request.parseJson()
+    if (!parsed.succeeded) {
+        val status = if (parsed.error.code == "unsupported_media_type") 415 else 400
+        return httpJsonValue(jsonString(parsed.error.message), status)
+    }
+    val name = parsed.value.get("name")
+    if (!name.isString()) return httpJsonValue(jsonString("name required"), 422)
+    httpJsonValue(jsonObject(["hello"], [name]))
+}
+
+fun main: int {
+    val app = httpRouter().post("/greet", greet)
+    var listener = tcpListenAddress(ipv4Loopback(0))
+    if (listener.descriptor < 0) return 1
+    println("${listener.localPort()}")
+    serveHttpOnListener(app, listener)
+}
+```
+
+In another terminal, replace `8080` with the printed port.
+
+```sh
+PORT=8080
+curl -i -H 'Content-Type: application/json' --data '{"name":"Ada"}' "http://127.0.0.1:$PORT/greet"
+```
+
+Expect HTTP 200 and `{"hello":"Ada"}`. Try `{}` for 422, malformed JSON
+such as `{` for 400, or `Content-Type: text/plain` for 415. Stop the server
+with Ctrl+C.

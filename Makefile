@@ -456,6 +456,7 @@ test-serial: ablac
 	tools/test-destructuring.sh $(COMPILER)
 	tools/test-sealed-when.sh $(COMPILER)
 	tools/test-result.sh $(COMPILER)
+	tools/test-prelude-index.sh
 	tools/test-prelude.sh $(COMPILER)
 	tools/test-loop-control.sh $(COMPILER)
 	tools/test-labeled-loops.sh $(COMPILER)
@@ -914,6 +915,7 @@ test-serial: ablac
 	tools/test-gc-background-free.sh $(COMPILER)
 	tools/test-json-differential.sh $(COMPILER)
 	tools/test-fuzz-abla.sh $(COMPILER)
+	ROBUST_FUZZ_SEEDS=50 tools/test-robust-fuzz.sh $(COMPILER)
 	tools/test-fuzz-parsers.sh $(COMPILER)
 	tools/test-runtime-hooks.sh $(COMPILER)
 	tools/test-runtime-prune.sh $(COMPILER)

@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
-# The extension prelude's table (src/prelude.ab) is the one the standard library's modules make (tools/prelude-index.sh): a name added to
-# abla/text, abla/array, abla/integer or abla/map without a row there (or a row whose module no longer declares it) fails here, as the
-# builtin members' list does in tools/test-builtin-docs.sh.
+# Every extension in the four modules must be automatic (src/prelude.ab) or explicitly imported.
+# Keep the latter here as exact rows so a missing declaration also fails.
 # Usage: tools/test-prelude-index.sh
 set -euo pipefail
+export LC_ALL=C
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 mkdir -p build/prelude-index
 sed -n '/^fun bootstrapPreludeRows/,/^]/p' src/prelude.ab | sed -n 's/^ *"\(.*\)",\{0,1\}$/\1/p' > build/prelude-index/table.txt
+sort -c build/prelude-index/table.txt
+cat >> build/prelude-index/table.txt <<'EOF'
+getOrNull abla/array,abla/text
+ifEmpty abla/text
+lines abla/text
+removeLastOrNull abla/array
+splitExact abla/text
+EOF
+sort -o build/prelude-index/table.txt build/prelude-index/table.txt
 tools/prelude-index.sh > build/prelude-index/modules.txt
 if ! diff -u build/prelude-index/table.txt build/prelude-index/modules.txt; then
-    echo "prelude index: src/prelude.ab's table differs from the standard library's (the left is the table); fix the table (tools/prelude-index.sh prints it)" >&2
+    echo "prelude index: src/prelude.ab's table differs from the standard library's (the left is the table); check the automatic and explicit lists" >&2
     exit 1
 fi
 sed -n '/^fun bootstrapPreludeElsewhereRows/,/^]/p' src/prelude.ab | sed -n 's/^ *"\(.*\)",\{0,1\}$/\1/p' > build/prelude-index/elsewhere-table.txt

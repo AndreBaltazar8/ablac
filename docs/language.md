@@ -3407,14 +3407,17 @@ fun main: int = nextId()
 
 #### Methods of built-in types need no import
 
-The standard library's extension functions on built-in types (`string`, `array<T>`, `Map<K, V>`, the integer types) need no import: a call
+Selected standard library methods on built-in types (`string`, `array<T>`, `Map<K, V>`, the integer types) need no import: a call
 `"  x ".trim()` finds `trim` in `abla/text` without a line for it. There are 42 such names: `abla/text` has `trim`, `trimStart`, `trimEnd`, `startsWith`,
 `endsWith`, `contains`, `indexOf`, `lastIndexOf`, `split`, `splitWhitespace`, `join`, `replace`, `uppercase`, `lowercase`, `repeat`, `padStart`,
 `padEnd`, `sorted`, `isValidUtf8`, `codePointAt`, `codePointSlice`, `codePointCount`, `removePrefix`, `removePrefixOrNull`, `removeSuffix`, `removeSuffixOrNull`, `substringBefore`, `substringAfter`, `substringBeforeLast`,
 `substringAfterLast` and `splitOnce`; `abla/array` has `mapped`, `appendAll`, `removeLast`,
 `removeAt`, `sortedBy`, `any`, `all`, `sorted` and `contains`; `abla/integer` has `parseInt` and `countLeadingZeros`; `abla/map` has `getOrDefault`
-and `entries`. The list is `src/prelude.ab`'s table, which `tools/test-prelude-index.sh` keeps equal to the library's modules. Nothing else
-of those modules is available without its import (`textJoin` still is `E_NAME_NOT_IMPORTED`, and so is `println`, which stays in `abla/io`).
+and `entries`. The list is `src/prelude.ab`'s table, which `tools/test-prelude-index.sh` checks against the library.
+
+For `lines`, `ifEmpty` and `splitExact`, import `abla/text`. For `removeLastOrNull`, import `abla/array`.
+For `getOrNull`, import the receiver’s module (`abla/text` or `abla/array`).
+Free functions need imports too (`textJoin` still is `E_NAME_NOT_IMPORTED`, and so is `println`, which stays in `abla/io`).
 
 ```abla
 import "abla/io"

@@ -8,7 +8,7 @@
 | `abla/float` | conversions between integers and floats, and float bit patterns |
 | `abla/float/text` | float formatting and parsing ([text.md](text.md#ablafloattext-floats-as-text)) |
 | `abla/bits` | named bit operations (`bitAnd`, `bitShiftLeft`, ...) |
-| `abla/integer` | `u32.countLeadingZeros()`, `string.parseInt()` |
+| `abla/integer` | `u32.countLeadingZeros()`, `string.parseInt()` (both [automatic](../language.md#methods-of-built-in-types-need-no-import)) |
 | [`abla/uint256`](uint256.md) | unsigned 256-bit integers |
 | [`abla/int256`](int256.md) | signed 256-bit integers |
 | [`abla/uint128`](uint128.md) | unsigned 128-bit integers |
@@ -26,7 +26,7 @@ same results at compile time.
 followed by one or more ASCII decimal digits, including leading zeros. It
 returns `null` for empty text, whitespace, other characters, and values
 outside the signed 64-bit `int` range. Trim explicitly first when desired:
-`text.trim().parseInt()` (with `abla/text` imported for `trim`).
+`text.trim().parseInt()` without importing either module.
 
 ```abla
 import "abla/integer"

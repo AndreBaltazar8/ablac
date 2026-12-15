@@ -2,7 +2,9 @@
 
 The `array<T>` type, indexing, `append`, `truncate`, `clear` and `takeAt` are built into
 the language ([arrays](../language.md#arrays)), as are `isEmpty()`, `isNotEmpty()`, `first()` and `last()`, which need no import.
-Import `abla/array` for `removeLast`, `removeLastOrNull`, `removeAt`, `any`, `all` and `contains`.
+The [automatic methods](../language.md#methods-of-built-in-types-need-no-import)
+`removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all` and `contains` also need no import.
+Import `abla/array` for `removeLastOrNull` and `getOrNull`.
 
 The built-in `filledArray(count, value)` creates a fresh mutable array with
 `count` copies of one value. It works with numbers, booleans, characters
@@ -194,7 +196,7 @@ fun main {
 
 ## Sorting
 
-`import "abla/array"` also gives a stable merge sort, O(n log n), that returns a new array and leaves the receiver
+The automatic sorting methods use a stable merge sort, O(n log n), that returns a new array and leaves the receiver
 unchanged:
 
 | Function | Result |

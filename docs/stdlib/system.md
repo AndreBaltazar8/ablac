@@ -56,6 +56,10 @@ buffer fills.
 
 ## Files: `abla/fs`
 
+Use `readTextResult()` to distinguish a failed read from an empty file. Check
+`succeeded` before using `text`. Here `lines()` handles both LF and CRLF.
+Run this example locally in a scratch directory. It creates and removes `notes`.
+
 ```abla
 import "abla/io"
 import "abla/fs"
@@ -68,7 +72,12 @@ fun main {
     file.writeText("buy milk\n")
     file.appendText("write docs\n")
     println("${file.name()} ${file.extension()} exists=${file.exists()} size=${file.info().size}")
-    for (line in file.readText().trim().split("\n")) println("- $line")
+    val read = file.readTextResult()
+    if (!read.succeeded) {
+        println("read failed (code ${read.errorCode})")
+        return
+    }
+    for (line in read.text.lines()) println("- $line")
     for (entry in dir.entries()) println("entry ${entry.name()}")
     file.writeTextAtomic("done\n")
     print(file.readText())
@@ -90,8 +99,8 @@ fun main {
 | `p.child(name)`, `p.parent()`, `p.name()`, `p.extension()`, `p.text` | path arithmetic |
 | `p.exists()`, `p.info()`, `p.revision()`, `p.isSymbolicLink()` | metadata. `FileInfo` has `size`, `kind`, `revision`, `exists()`, `isFile()`, `isDirectory()`, `modifiedMilliseconds()` |
 | `p.linkInfo()` | `p.info()` without following a symbolic link: a link is `kind` 4, its `size` the length of its target |
-| `p.readText()` | the whole file as a string ("" when it can't be read) |
 | `p.readTextResult()` | a `FileReadResult`: `text`, `succeeded`, `errorCode` |
+| `p.readText()` | the whole file as a string ("" when it can't be read) |
 | `p.writeText(text, mode = 0o666)` | write; creation permissions filtered by umask; `bool` success |
 | `p.appendText(text)` | append; `bool` success |
 | `p.writeTextAtomic(text, mode = 0o666)` | write a temporary file and rename it over `p`, so readers never see a partial file |
@@ -134,9 +143,8 @@ does not have a fallback. On macOS it uses only `HOME`.
 Directory modes use integer literals too: for example, `0o700`, with a
 default of `0o777`. Existing directories keep their permissions.
 `readText()` returns `""` for a file that doesn't exist or can't be read, the
-same as for an empty file, so check `exists()` (or `info().isFile()`) first
-when the difference matters, or use `readTextResult()`. A missing file's
-`info().size` is `-1`.
+same as for an empty file. Use `readTextResult()` when the difference matters.
+A missing file’s `info().size` is `-1`.
 
 `p.readTextResult()` returns a `FileReadResult`: `text`, `succeeded`, and the
 system's `errorCode` when the read failed (2 for a file that doesn't exist, 13

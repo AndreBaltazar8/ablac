@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Prints the extension prelude's table (src/prelude.ab, bootstrapPreludeRows) as the standard library's modules say it: for each name, the
+# Prints the library extensions checked against the prelude and explicit lists. For each name, the
 # modules that declare a public extension function of it on a built-in receiver (string, array<T>, Map<K, V>, an integer type), one row
-# `name module[,module]` sorted by name. tools/test-prelude-index.sh compares it with the table.
+# `name module[,module]` sorted by name. The suite checks this against the automatic and explicit names.
 #   tools/prelude-index.sh               the table
 #   tools/prelude-index.sh --elsewhere   the names of it that another module of the library declares too (a class's method or an extension function), with those
 #                                        modules (`name module[,module]`): bootstrapPreludeElsewhereRows
 set -euo pipefail
+export LC_ALL=C
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 if [[ ${1:-} == --elsewhere ]]; then
-    for name in $("$0" | cut -d' ' -f1); do
+    for name in $(sed -n '/^fun bootstrapPreludeRows/,/^]/s/^ *"\([^ ]*\) .*/\1/p' src/prelude.ab); do
         files=$(grep -rlE "^[[:space:]]*((private|export|trusted|inline|override|open|abstract|@[A-Za-z_]+(\([^)]*\))?) +)*fun +(<[^>]*> *)?([A-Za-z0-9_<>?, ]+\.)?$name[(<]" stdlib/abla --include='*.ab' | grep -v -E '^stdlib/abla/(text|array|integer|map)/' || true)
         modules=""
         for file in $files; do

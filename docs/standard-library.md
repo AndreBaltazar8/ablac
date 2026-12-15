@@ -81,17 +81,17 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/float` | `f64`/`f32` conversions and bit patterns |
 | `abla/float/fixed` | `f64Fixed(value, decimals)`: a double with a fixed number of decimals, as `Number#toFixed` |
 | `abla/float/text` | shortest round-trip `f64` text and parsing; needed to interpolate floats |
-| `abla/integer` | exact integer intrinsics (`u32.countLeadingZeros()`) |
+| `abla/integer` | Automatic `u32.countLeadingZeros()` and `string.parseInt()` |
 | `abla/bits` | named functions for 64-bit bit operations |
 | `abla/bytes` | byte buffers, byte encoding, borrowed slices, stable hashing |
-| `abla/array` | `removeLast`, `removeLastOrNull`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays |
+| `abla/array` | Automatic `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays. Import for `getOrNull` and `removeLastOrNull` |
 | `abla/collections` | ring-buffer double-ended queues |
 | `abla/collections/set` | insertion-ordered hash sets (`set<K>()`, `setOf(values)`) |
 | `abla/collections/render` | `Set.asText()` for interpolation and printing |
-| `abla/map` | `getOrDefault` on maps (`isEmpty`, `size`, `get`, `set` and the rest are built in); `entries()`, the keys with their values as `array<MapEntry<K, V>>` (`key`, `value`) |
+| `abla/map` | Automatic `getOrDefault` on maps (`isEmpty`, `size`, `get`, `set` and the rest are built in); automatic `entries()`, the keys with their values as `array<MapEntry<K, V>>` (`key`, `value`) |
 | `abla/tuple` | `Pair<A, B>` (`first`, `second`) and `Triple<A, B, C>` (`first`, `second`, `third`): classes for two or three results, taken apart by `val (a, b) = pair` |
 | `abla/result` | `Result<T>` (`Ok<T>`, `Err<T>`), `Failure(code, message, detail)`, `valueOrNull`, `unwrap`, `orFail`, `failed`; `ResourceResult<T>` for a resource value ([results](stdlib/result.md)) |
-| `abla/text` | string helpers (split, trim, replace, ...) and UTF-8 validation, code points and slicing |
+| `abla/text` | [Automatic methods](language.md#methods-of-built-in-types-need-no-import) include `split` and `trim`. Import for `lines`, `splitExact`, `ifEmpty`, `getOrNull` and free functions |
 | `abla/simd` | fixed-width vectors; `targetHas`, `cpuHas`, AES rounds and carry-less multiply |
 | `abla/ct` | secret integers, masks and selects with no branch or index on the value |
 | `abla/uint256` | `uint256`'s arithmetic, comparisons, conversions, decimal and hex text, and big- and little-endian bytes; `abla/int256`, `abla/uint128` and `abla/int128` likewise for their types |

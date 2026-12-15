@@ -19,9 +19,20 @@ git ls-files 'tools/test-*.sh' 'tools/*/test-*.sh' 'tools/*/test-*.mjs' > "$work
 [[ -s $work/tests ]] || { echo "test reachability: no test scripts found" >&2; exit 1; }
 # The callers: the recipe, the workflows, the self-hosted test list and every tracked script (not the selection lists, not docs).
 # One pass: each caller file and every test-script name it mentions.
+cat > "$work/mentions.awk" <<'AWK'
+/^[[:space:]]*(#|\/\/|\/\*|\*)/ { next }
+{
+    while (match($0, /test-[A-Za-z0-9_.-]+\.(sh|mjs)/)) {
+        print FILENAME ":" substr($0, RSTART, RLENGTH)
+        $0 = substr($0, RSTART + RLENGTH)
+    }
+}
+AWK
+printf "%s\n" "# test-comment.sh" "  // test-comment.mjs" "tools/test-real.sh" > "$work/control"
+[[ $(awk -f "$work/mentions.awk" "$work/control") == "$work/control:test-real.sh" ]] || { echo "test reachability: comment control failed" >&2; exit 1; }
 git ls-files -z Makefile '.github/workflows/*.yml' tests/abla-tests.json 'tools/*.sh' 'tools/*.ps1' 'tools/*.mjs' 'tools/*.ab' \
     'tests/*.mjs' 'tests/*.sh' |
-    xargs -0 grep -o -H -E 'test-[A-Za-z0-9_.-]+\.(sh|mjs)' > "$work/mentions" || true
+    xargs -0 awk -f "$work/mentions.awk" > "$work/mentions"
 grep -v -E '^[[:space:]]*(#|$)' "$outside" | awk '{ print $1 }' > "$work/outside"
 
 failed=0
