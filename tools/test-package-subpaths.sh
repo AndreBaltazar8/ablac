@@ -117,6 +117,38 @@ grep -q leaf "$test_root/one/abla.lock" && fail "a subpath nobody imports was fo
 "$compiler" --emit-llvm "$test_root/one/src/main.ab" > "$test_root/one.ll" || fail 'emit failed'
 grep -q 'evmValue' "$test_root/one.ll" || fail 'the subpath is not in the program'
 grep -q 'scriptValue' "$test_root/one.ll" && fail 'another subpath was compiled'
+# The subpath uses shared.ab without re-exporting it. Its installation path
+# must never become an import suggestion or an editor edit.
+new_app hidden <<'AB'
+import github("owner/chain/evm")
+fun main: int = evmValue() + sharedBump()
+AB
+"$compiler" package update --project "$test_root/hidden"
+if "$compiler" --emit-llvm "$test_root/hidden/src/main.ab" > /dev/null 2> "$test_root/hidden.err"; then
+    fail 'an unexported package declaration was visible'
+fi
+grep -Fq 'E_NAME_NOT_IMPORTED' "$test_root/hidden.err" || fail 'missing strict import error'
+grep -Fq 'does not export this name' "$test_root/hidden.err" || fail 'missing package export advice'
+if grep -F 'help: add: import' "$test_root/hidden.err"; then fail 'suggested a checkout path'; fi
+
+node - "$compiler" "$test_root/hidden" <<'JS'
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
+const [compiler, root] = process.argv.slice(2);
+const file = root + "/src/main.ab";
+const input = [
+    ["initialize", {workspaceRoots: [root], analysisMode: "graph-v2", clientName: "subpaths", clientVersion: "1"}],
+    ["analyze", {roots: [file], fields: ["diagnostics"]}],
+    ["shutdown", {}],
+].map(([method, params], id) => JSON.stringify({schema: 1, id: id + 1, method, params}) + "\n").join("");
+const replies = execFileSync(compiler, ["analyze", "--stdio"], {input, encoding: "utf8", maxBuffer: 8 * 1024 * 1024}).trim().split("\n").map(JSON.parse);
+const doc = replies[1].result.documents.find(d => d.uri === pathToFileURL(file).href);
+const error = doc.diagnostics.find(d => d.code === "E_NAME_NOT_IMPORTED");
+assert.match(error.help.join(" "), /does not export this name/);
+assert.deepEqual(error.fixes ?? [], []);
+JS
+
 
 # A strict package's module sees what a subpath declares and passes on, built by its
 # path from the project's directory too (the subpath's import is then a relative path).
