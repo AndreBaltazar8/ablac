@@ -4725,6 +4725,47 @@ tests.open_version = async () => {
     } finally { await Promise.all(sessions.map(s => s.close())); }
 };
 
+// Named argument normalization runs between the written parse and sema. Its
+// diagnostics belong to the same revision, including when a typo is undone.
+async function namedArgumentDiagnostics(mode) {
+    const bad = 'import "abla/csv"\n// 🍵\nfun main { val table = csvRows("id", headers = true) }\n';
+    const p = fixture('named-arguments-' + mode, { 'main.ab': bad });
+    const main = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    async function check(text, expected) {
+        const method = version ? 'document/change' : 'document/open';
+        await succeeded(s, method, { uri: uri(main), version: ++version, text });
+        const diagnostics = doc(await s.analyze(), main).diagnostics;
+        assert.deepEqual(diagnostics.map(d => d.code), expected, text);
+        return diagnostics;
+    }
+    try {
+        const cli = spawnSync(compiler, ['--emit-llvm', main], { encoding: 'utf8' });
+        assert.equal(cli.status, 1, cli.stderr);
+        const unknown = 'E_NAMED_ARGUMENT_UNKNOWN';
+        const [typo] = await check(bad, [unknown]);
+        assert.ok(cli.stderr.includes(typo.message), cli.stderr);
+        const start = bytes(bad.slice(0, bad.indexOf('headers')));
+        assert.deepEqual(typo.range, { start, end: start + bytes('headers = true') });
+        await check(bad.replace('headers', 'header'), []);
+        assert.deepEqual(await check(bad, [unknown]), [typo]);
+        const fn = 'fun count(header: bool): int = 1\n';
+        await check(fn + 'fun main: int = count(headers = true)\n', [unknown, 'E_NAMED_ARGUMENT_REQUIRED']);
+        await check(fn + 'fun main: int = count(true, header = false)\n', ['E_NAMED_ARGUMENT_DUPLICATE']);
+        await check('class Options(val header: bool = false)\nfun main { val o = Options(headers = true) }\n', [unknown]);
+        const target = 'E_NAMED_ARGUMENT_TARGET';
+        await check('class Parser {\n' + fn + '}\nfun main: int = Parser().count(headers = true)\n', [target]);
+        await check(fn + 'fun count(heater: int): int = 2\nfun main: int = count(headers = true)\n', [target, 'E_SEMANTIC']);
+        await check('class Span(val a: int, val b: int)\nfun main { val (a, b, c) = Span(1, 2) }\n', ['E_DESTRUCTURE']);
+        // Other pre-semantic errors already have semantic locations. Keep exactly one.
+        const [generic] = await check('fun <T> first(xs: array<T>): T = xs[0]\nfun main: int = first<int, int>([1])\n', ['E_SEMANTIC']);
+        assert.match(generic.message, /generic\.arity/);
+    } finally { await s.close(); }
+}
+tests.named_arguments = () => namedArgumentDiagnostics('graph-v1');
+tests.named_arguments_v2 = () => namedArgumentDiagnostics('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
