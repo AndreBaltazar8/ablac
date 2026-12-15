@@ -254,6 +254,33 @@ fun fuzzFmtEmitJob(runner: FuzzRunner, source: string, out: string): FuzzJob {
         "$out.ll", "$out.err", false)], 0, 0, [])
 }
 
+private fun fuzzFmtFile(runner: FuzzRunner, file: string): FuzzFmtInput {
+    val siblings: array<string> = []
+    for (entry in Path(file).parent().entries()) {
+        if (entry.extension() == "ab" && siblings.size < 40 && entry.info().isFile()) siblings.append(entry.text)
+    }
+    val relative = if (file.startsWith(runner.root + "/")) file.slice(runner.root.size + 1, file.size) else file
+    FuzzFmtInput(Path(file).readText(), Path(file).name(), relative, siblings, false)
+}
+
+// Check one file at a time to bound scratch space even on a large refresh.
+fun fuzzFormatterAudit(runner: FuzzRunner, list: string): string {
+    val r = prngSeeded(1)
+    var count = 0
+    var slot = 0
+    for (source in Path(list).readText().split("\n")) {
+        if (source == "") continue
+        val input = fuzzFmtFile(runner, "${runner.root}/$source")
+        // A previous failure may have left siblings and diagnostics in its directory.
+        while (Path("${runner.root}/build/fuzz-abla/formatter-audit-$slot").exists()) slot = slot + 1
+        val fault = fuzzFmtCheck(runner, r, "audit-$slot", [input], false, true)
+        if (fault != "") return fault
+        count = count + 1
+    }
+    println("formatter audit: $count files at ${FUZZ_FMT_WIDTHS.size} widths")
+    ""
+}
+
 /** The inputs of a seed: a generated program, a region-store controls program and `files` corpus files. */
 fun fuzzFmtInputs(runner: FuzzRunner, var r: Prng, seed: int, prelude: string, files: int): array<FuzzFmtInput> {
     val inputs: array<FuzzFmtInput> = []
@@ -268,12 +295,7 @@ fun fuzzFmtInputs(runner: FuzzRunner, var r: Prng, seed: int, prelude: string, f
     for (index in 0 until files) {
         if (corpus.size > 0) {
             val file = corpus[r.below(corpus.size)]
-            val siblings: array<string> = []
-            for (entry in Path(file).parent().entries()) {
-                if (entry.extension() == "ab" && siblings.size < 40 && entry.info().isFile()) siblings.append(entry.text)
-            }
-            val relative = if (file.startsWith(runner.root + "/")) file.slice(runner.root.size + 1, file.size) else file
-            inputs.append(FuzzFmtInput(Path(file).readText(), Path(file).name(), relative, siblings, false))
+            inputs.append(fuzzFmtFile(runner, file))
         }
     }
     inputs
@@ -295,7 +317,7 @@ fun fuzzFormatterControl(runner: FuzzRunner): string {
     fuzzFmtCheck(runner, r, "control", [input], true)
 }
 
-private fun fuzzFmtCheck(runner: FuzzRunner, var r: Prng, tag: string, inputs: array<FuzzFmtInput>, keep: bool): string {
+private fun fuzzFmtCheck(runner: FuzzRunner, var r: Prng, tag: string, inputs: array<FuzzFmtInput>, keep: bool, audit: bool = false): string {
     val directory = "${runner.root}/build/fuzz-abla/formatter-$tag"
     Path(directory).createDirectories()
     val texts: array<string> = []
@@ -305,8 +327,10 @@ private fun fuzzFmtCheck(runner: FuzzRunner, var r: Prng, tag: string, inputs: a
     val widths: array<int> = []
     val jobs: array<FuzzJob> = []
     var number = 0
+    val variants = if (audit) FUZZ_FMT_WIDTHS.size else 4
     for (input in inputs) {
-        for (variant in 0 until 4) {
+        for (slot in 0 until variants) {
+            val variant = if (audit) 0 else slot
             var text = input.text
             var label = "as it is"
             if (variant == 1 || variant == 2) {
@@ -317,7 +341,7 @@ private fun fuzzFmtCheck(runner: FuzzRunner, var r: Prng, tag: string, inputs: a
                 text = fuzzFmtBreak(r, fuzzFmtMutate(r, text, 1, number))
                 label = "broken"
             }
-            val width = FUZZ_FMT_WIDTHS[r.below(FUZZ_FMT_WIDTHS.size)]
+            val width = FUZZ_FMT_WIDTHS[if (audit) slot else r.below(FUZZ_FMT_WIDTHS.size)]
             val place = "$directory/c$number"
             fuzzFmtPlace("$place/x", input.name, text, input.siblings)
             texts.append(text)
@@ -376,10 +400,10 @@ private fun fuzzFmtCheck(runner: FuzzRunner, var r: Prng, tag: string, inputs: a
                 faults.append("$label: a comment changed (${fuzzFmtFirstDifference(fuzzFmtComments(texts[index]), fuzzFmtComments(formatted))}), $place")
             }
             if (formatted != texts[index]) {
-                fuzzFmtPlace("$place/y", names[index], formatted, inputs[index / 4].siblings)
+                fuzzFmtPlace("$place/y", names[index], formatted, inputs[index / variants].siblings)
                 compare.append(index)
                 emits.append(fuzzFmtEmitJob(runner, "$place/y/${names[index]}", "$place/y"))
-                if (inputs[index / 4].runnable) {
+                if (inputs[index / variants].runnable) {
                     ran.append(index)
                     runs.append(fuzzNativeJob(runner, "$place/x/${names[index]}", "$place/xrun", true, ""))
                     runs.append(fuzzNativeJob(runner, "$place/y/${names[index]}", "$place/yrun", true, ""))
