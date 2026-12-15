@@ -47,6 +47,7 @@ foreach ($image in $images) {
     $start.FileName = $image.FullName
     $start.WorkingDirectory = $directory
     $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $name -eq "io-stdin"
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     $start.StandardOutputEncoding = [Text.Encoding]::UTF8
@@ -57,6 +58,11 @@ foreach ($image in $images) {
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
+        if ($start.RedirectStandardInput) {
+            $bytes = [Text.Encoding]::ASCII.GetBytes("abcde")
+            $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+            $process.StandardInput.BaseStream.Close()
+        }
         if (-not $process.WaitForExit(120000)) {
             $process.Kill($true)
             "${label}: timed out"

@@ -118,6 +118,11 @@ check("run: a runtime error names itself and retains program stderr",
 const echo = 'import "abla/io"\n\nfun main {\n    val line = readLine()\n    println("got ${line}")\n}\n';
 const input = await run(module, base, new Map([["main.ab", echo]]), { stdin: "ping\n" });
 check("run: standard input", input.ok && input.stdout === "got ping\n", JSON.stringify({ stdout: input.stdout, diagnostics: input.diagnostics.slice(0, 160) }));
+const whole = readFileSync(join(root, "tests/cases/io/stdin.ab"), "utf8");
+const bytes = "🍵\r\n\0x";
+const read = await run(module, base, new Map([["main.ab", whole]]), { stdin: "abcd" + bytes });
+check("run: bounded standard input", read.ok && read.stdout === "stdin.limit:-1stdin.tooLarge:3ok:8:" + bytes + "ok:0:",
+    JSON.stringify({ stdout: read.stdout, diagnostics: read.diagnostics.slice(0, 320) }));
 // An `orElse` that retries: the browser module checks and evaluates the program with the compiler's own runtime, which has no
 // unwinding versions of attempt and abandon (the WebAssembly platform has), and must not ask for them.
 const retried = 'import "abla/io"\n\nvar stock: int by TVar(10)\n\nfun take(wanted: int): int = atomic {\n    atomic {\n        stock -= wanted\n        if (stock < 0) retry\n        wanted\n    } orElse { 0 }\n}\n\nfun main {\n    println("${take(4)} ${take(4)} ${take(4)}")\n}\n';

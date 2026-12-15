@@ -254,11 +254,16 @@ fun Path.readTextResult(): FileReadResult {
     result
 }
 
+// Read stdin through EOF, using errorCode 0 on a failed result to signal
+// overflow (one lookahead byte), and positive errno for a system failure.
+fun linuxReadStandardInput(maxBytes: int): FileReadResult =
+    if (maxBytes < 0) FileReadResult("", false, 22) else linuxReadDescriptorText(0, 0, maxBytes)
+
 // Reads a descriptor to its end. The stat size `expected` fits the first
 // allocation with a byte to spare, so a regular file ends with one more read
 // and no copy; what has more than its stat size (a /proc file says 0, a file
 // can grow) is read on into a doubled allocation.
-private trusted fun linuxReadDescriptorText(descriptor: int, expected: int): FileReadResult {
+private trusted fun linuxReadDescriptorText(descriptor: int, expected: int, limit: int = -1): FileReadResult {
     var capacity = if (expected > 0) expected + 1 else 4096
     var address = ablaUnsafePointerAddress(ablaUnsafeAllocate(capacity + 1))
     var measured = 0
@@ -273,8 +278,15 @@ private trusted fun linuxReadDescriptorText(descriptor: int, expected: int): Fil
             address = replacement
             capacity = grown
         }
-        val amount = linuxSyscall3(0, descriptor, address + measured, capacity - measured)
-        linuxCheckCount(amount, capacity - measured)
+        // Only add one when the remaining limit is smaller than the buffer.
+        val room = capacity - measured
+        val count = if (limit >= 0 && limit - measured < room) limit - measured + 1 else room
+        val amount = linuxSyscall3(0, descriptor, address + measured, count)
+        linuxCheckCount(amount, count)
+        if (limit >= 0 && amount > limit - measured) {
+            ablaUnsafeFree(nativePointerFromAddress(address))
+            return FileReadResult("", false, 0)
+        }
         if (amount > 0) measured = measured + amount
         else if (amount == 0) reading = false
         else if (amount != -4) {

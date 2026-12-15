@@ -53,6 +53,53 @@ On failure, `error.detail` is the requested name.
 | `csv.missingColumn` | No field in the header matches the name. |
 | `csv.duplicateColumn` | More than one field matches the name. |
 
+## Paste CSV into the playground
+
+Paste the following into the playground’s **Standard input** pane, then
+run the program below. It prints `units: 5`. The first product name spans
+two lines, so reading one line per row would give the wrong answer.
+
+```csv
+name,units
+"Tea 🍵
+green",2
+Coffee,3
+```
+
+```abla build
+import "abla/csv"
+import "abla/io"
+import "abla/io/stdin"
+import "abla/result"
+
+fun sumUnits(): Result<int> {
+    val text = readStdin() ?? return
+    var reader = csvReader(text, header = true) ?? return
+    val column = csvColumnIndex(reader.header, "units") ?? return
+    var total = 0
+    while (true) {
+        val next = reader.nextRow() ?? return
+        val row = next ?? break
+        val units = row[column].parseInt() ?? return failed<int>("sales.units", "Expected a number")
+        total += units
+    }
+    Ok(total)
+}
+
+fun main {
+    val total = sumUnits()
+    when (total) {
+        is Ok<int> -> println("units: ${total.value}")
+        is Err<int> -> println(total.error.message)
+    }
+}
+```
+
+[readStdin](system.md#whole-standard-input) reads up to 1 MiB by default.
+The browser converts pasted line endings to LF, including those inside
+quoted fields. For the original bytes, save the program as `main.ab` and
+run `ablac run main.ab < sales.csv` locally.
+
 ## Stream rows from a file
 
 For a large local file, import `abla/csv/file`. The reader keeps a window
@@ -61,7 +108,7 @@ record and the rows you keep. A quoted field can span many reads.
 
 Save this as `people.csv` beside `main.ab` and run `ablac run main.ab` from
 that directory. This example needs local file access. In the browser
-playground, use the [string reader](#read-one-row-at-a-time) instead.
+playground, [paste the CSV into standard input](#paste-csv-into-the-playground).
 Ada's note spans two lines but belongs to one row.
 
 ```csv file=people.csv

@@ -4,6 +4,7 @@
 |---|---|
 | `abla/io` | `print`, `println`, `eprint`, `eprintln`, line input, buffered writers |
 | `abla/io/buffered` | a buffered file writer |
+| `abla/io/stdin` | [`readStdin`](#whole-standard-input) for bounded input through EOF |
 | `abla/fs` | `Path`: reading, writing, listing and watching files |
 | `abla/process` | everything below in one import |
 | `abla/process/arguments` | command-line arguments |
@@ -53,6 +54,23 @@ fun main {
 
 A `BufferedTextWriter` is flushed when you call `flush()`, and when its
 buffer fills.
+
+## Whole standard input
+
+Import `abla/io/stdin` and [`abla/result`](result.md).
+`readStdin(maxBytes: int = 1048576): Result<string>` reads from the current
+position to EOF and leaves standard input open. It preserves every byte
+it receives, including CRLF, blank lines and embedded zeros. At EOF it
+returns `Ok("")`, even on repeated calls. On a terminal it waits for EOF.
+See [the CSV example](csv.md#paste-csv-into-the-playground).
+
+Failures return no partial text. Interrupted reads retry automatically.
+
+| Code | Meaning | Detail |
+|---|---|---|
+| `stdin.limit` | Negative limit. No input consumed. | Supplied limit |
+| `stdin.tooLarge` | Input exceeded the limit. The read consumed exactly one byte beyond it. | Limit in bytes |
+| `stdin.read` | The system could not read standard input. | Positive system error number |
 
 ## Files: `abla/fs`
 

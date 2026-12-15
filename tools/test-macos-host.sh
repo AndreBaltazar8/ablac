@@ -54,6 +54,10 @@ printf 'Hello, world!\nportable io\n' > "$output_directory/portable-io.expected"
 cmp "$output_directory/portable-io.expected" \
     "$output_directory/portable-io.txt"
 
+"$compiler" build "$project_root/tests/cases/io/stdin.ab" --fast -o "$output_directory/stdin"
+printf abcde | "$output_directory/stdin" > "$output_directory/stdin.txt"
+printf 'stdin.limit:-1stdin.tooLarge:3ok:1:eok:0:' | cmp - "$output_directory/stdin.txt"
+
 "$compiler" build "$project_root/tests/cases/unix-stream/main.ab" \
     --fast -o "$output_directory/unix-stream"
 expect_status_42 "$output_directory/unix-stream"

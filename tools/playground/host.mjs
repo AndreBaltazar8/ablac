@@ -136,7 +136,7 @@ function fileHint(message, base) {
     }
     if (!file && !csv) return "";
     return "The playground runs in your browser and has no access to your computer’s file system. " +
-        (csv ? "For CSV, pass pasted data to csvReader(text). " : "") +
+        (csv ? "You can paste the CSV into standard input and use readStdin() with csvReader(text). " : "") +
         "Run this program locally with ablac run main.ab.";
 }
 

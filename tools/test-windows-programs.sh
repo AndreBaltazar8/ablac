@@ -51,11 +51,16 @@ while read -r source status where; do
     [[ -f $source ]] || fail "$source (tests/cases/windows/programs.txt) does not exist"
     count=$((count + 1))
     name=$(echo "${source#tests/cases/}" | sed 's|\.ab$||; s|[/.]|-|g')
+    input=/dev/null
+    if [[ $name == io-stdin ]]; then
+        input="$root/$out/$name.input"
+        printf abcde > "$input"  # also supplied by tools/windows/test-hosted.ps1
+    fi
     # The Linux run: in a directory of its own (a program may write files), with no arguments.
     "$compiler" build "$source" -o "$out/$name.native" --fast --no-cache > "$out/$name.native.log" 2>&1 ||
         { cat "$out/$name.native.log" >&2; fail "$name did not build for Linux"; }
     mkdir -p "$out/$name.dir"
-    native=$(cd "$out/$name.dir" && timeout 120 "../$name.native" > "../$name.expected" 2> /dev/null < /dev/null; echo $?)
+    native=$(cd "$out/$name.dir" && timeout 120 "../$name.native" > "../$name.expected" 2> /dev/null < "$input"; echo $?)
     [[ $native == "$status" ]] || fail "$name: the Linux program exits $native, tests/cases/windows/programs.txt says $status"
     echo "$status" > "$out/$name.status"
     exe=$out/$name.exe
@@ -105,7 +110,7 @@ while read -r source status where; do
     fi
     mkdir -p "$out/$name.wine"
     code=0
-    (cd "$out/$name.wine" && "$root/tools/windows/wine-run.sh" "$root/$exe" > "../$name.actual" 2> "../$name.err" < /dev/null) || code=$?
+    (cd "$out/$name.wine" && "$root/tools/windows/wine-run.sh" "$root/$exe" > "../$name.actual" 2> "../$name.err" < "$input") || code=$?
     if [[ $code == 125 ]]; then
         skipped=$((skipped + 1))
         wine_only_finish

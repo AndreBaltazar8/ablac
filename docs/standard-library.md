@@ -106,6 +106,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/test` | checks for test programs run by `ablac test` |
 | `abla/io` | console output, end-of-input-aware line input, buffered text writers |
 | `abla/io/buffered` | buffered file writer |
+| `abla/io/stdin` | [`readStdin`](stdlib/system.md#whole-standard-input) for bounded input through EOF |
 | `abla/fs` | `Path`, metadata, atomic text writes, directory entries, watches |
 | `abla/fs/path` | Lexical path syntax for POSIX and Windows paths (root, parent, name, extension, join, normalize, components, canonical `/` form), with no file system access |
 | `abla/process` | arguments, environment, commands, exit, time: everything below |

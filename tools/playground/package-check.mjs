@@ -89,6 +89,7 @@ try {
             !denied.diagnostics.includes("Details\n" + chain) || !denied.diagnostics.includes(fileMessage) ||
             !denied.diagnostics.includes("Run this program locally with ablac run main.ab") ||
             /authorize it|^help:.*#compilerGrant/m.test(denied.diagnostics) || denied.diagnostics.includes("csvReader(text)") !== csv ||
+            denied.diagnostics.includes("paste the CSV into standard input") !== csv ||
             (csv && (place.file !== "main.ab" || place.start !== source.indexOf("csvFile(") ||
                 source.slice(place.start, place.end) !== 'csvFile(Path("people.csv"))' || !place.message.startsWith(fileMessage)))) {
             fail(`missing file guidance for ${reason} in ${denied.diagnostics}`);
