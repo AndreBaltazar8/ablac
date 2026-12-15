@@ -79,21 +79,19 @@ import "abla/result"
 
 fun countRows(path: Path): Result<int> {
     val opened = csvFile(path)
-    when (opened) {
-        is ResourceOk<CsvFileReader> -> {
-            var reader = move(opened.value)
-            val header = reader.readHeader() ?? return
-            var count = 0
-            while (true) {
-                val next = reader.nextRow() ?? return
-                val row = next ?? break
-                count += 1
-            }
-            Ok(count)
-        }
-        is ResourceErr<CsvFileReader> -> Err<int>(opened.error)
-        else -> failed<int>("unexpected", "Unknown file result")
+    var reader = when (opened) {
+        is ResourceOk<CsvFileReader> -> move(opened.value)
+        is ResourceErr<CsvFileReader> -> return Err<int>(opened.error)
+        else -> return failed<int>("unexpected", "Unknown file result")
     }
+    val header = reader.readHeader() ?? return
+    var count = 0
+    while (true) {
+        val next = reader.nextRow() ?? return
+        val row = next ?? break
+        count += 1
+    }
+    Ok(count)
 }
 
 fun main {
@@ -107,11 +105,14 @@ fun main {
 // rows: 2
 ```
 
-`csvFile(path)` returns a `ResourceResult<CsvFileReader>` because the reader
-owns an open file. `move` transfers it to the local reader, which closes it
-on scope exit, including an early return. The opener follows symbolic
-links and accepts regular files only. A bare name like `people.csv` is
-relative to the working directory. To refuse a link at the file name,
+`csvFile(path)` returns a [`ResourceResult<CsvFileReader>`](result.md#a-resource-as-the-value).
+Bind the reader with `when`. The success arm moves ownership to `reader`,
+which closes the file when `countRows` exits, even on an early return.
+The other arms return a failure before the loop starts.
+
+The opener follows symbolic links and accepts regular files only.
+A bare name like `people.csv` is relative to the working directory.
+To refuse a link at the file name,
 use `SecureDirectory.openRegularFile` from `abla/fs/secure` and pass the
 handle to `CsvFileReader(move(file))`.
 

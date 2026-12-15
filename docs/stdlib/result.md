@@ -62,7 +62,10 @@ the type (`val r = failed<int>(...)`). A lambda whose expected function type ret
 
 ## A resource as the value
 
-A plain `Result` refuses a payload that is a `resource class`: the value would be let go unreleased (`interface.affine-into-plain:Result<Ticket>:Ok<Ticket>`). `ResourceResult<T>`, `ResourceOk<T>` and `ResourceErr<T>` are the same shape for a resource:
+Use `ResourceResult<T>` when the caller will own a resource. A plain
+`Result<T>` cannot hold a resource such as `Ticket`. Trying to return
+`Ok<Ticket>` as a `Result<Ticket>` gives `interface.affine-into-plain`. Bind the value of
+`when` to a local so the rest of the function can use it directly.
 
 ```abla
 import "abla/io"
@@ -77,23 +80,35 @@ fun issue(number: int): ResourceResult<Ticket> {
     ResourceOk<Ticket>(Ticket(number))
 }
 
-fun main {
-    val result = issue(7)
-    when (result) {
-        is ResourceOk<Ticket> -> {
-            val ticket = move(result.value)       // the arm owns the ticket now
-            println("got ${ticket.number}")
-        }
-        is ResourceErr<Ticket> -> println(result.error.message)
-        else -> println("not reached")
+fun showTicket(number: int): Result<void> {
+    val result = issue(number)
+    val ticket = when (result) {
+        is ResourceOk<Ticket> -> move(result.value)
+        is ResourceErr<Ticket> -> return Err<void>(result.error)
+        else -> return failed<void>("unexpected", "Unknown ticket result")
     }
+    println("got ${ticket.number}")
+    ok()
+}
+
+fun main {
+    val error = showTicket(7).failureOrNull()
+    if (error != null) println(error.message)
 }
 // output:
 // got 7
 // released 7
 ```
 
-A resource interface can't be `sealed`, so the `when` needs an `else` arm, and the compiler does not check that both classes are named. There is no `unwrap` or `valueOrNull` for it: a resource moves out of `ResourceOk` in the arm.
+The `ResourceOk` arm moves the ticket into the local binding. When
+`showTicket` returns, the ticket is released once. The `ResourceErr` arm
+returns the original failure. A resource interface cannot be `sealed`,
+so `when` needs an `else` arm for other implementations. The compiler
+does not require both named arms if you supply a fallback.
+
+Use this pattern for [opening a CSV file](csv.md#stream-rows-from-a-file),
+too. `ResourceResult` has no `unwrap` or `valueOrNull` and does not support
+`?? return`. The caller chooses how to handle each arm.
 
 ## Notes
 
@@ -153,7 +168,7 @@ One type test decides (`Ok` takes the arguments of `t`, as in `t is Ok`). The he
   a value of another type it is `result.propagate-type:<type>`.
 - `result ?? default` is not a default: a Result is never null, so it is `result.propagate-type` too. Take a default through the bridge: `result.valueOrNull() ?? default`. The
   operator does not mean two things.
-- A `ResourceResult` is not propagated (`result.propagate-type:ResourceResult<T>`): its value is a resource, moved out of the arm of a `when`.
+- For a `ResourceResult`, `?? return` gives `result.propagate-type:ResourceResult<T>`. [Bind the result of `when` and move the resource](#a-resource-as-the-value).
 - `x ?? return` on a nullable is unchanged in a function that returns `void`; in a function that returns a `Result<R>` a bare `x ?? return` takes a Result, so on a nullable it is `result.propagate-subject:<type>` (write `x ?? return failed<R>(code, message)`).
 - The compiler's own sources and the standard library do not use it before the next seed release.
 
