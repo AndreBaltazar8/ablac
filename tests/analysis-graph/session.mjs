@@ -1010,6 +1010,46 @@ async function importableNames(mode) {
     const during = (await s.rpc('query/importable', { uri: uri(main), revision: pending.revision, prefix: 'help' })).result;
     assert.ok(during !== null && during.items.some((x) => x.name === 'helperThing'), JSON.stringify(during));
     await s.close();
+    await completionHeaders(mode);
+}
+
+// Index the same shapes as both functions and extensions. The last overload
+// wins, even through a re-export. An unparseable module has no safe header.
+async function completionHeaders(mode) {
+    const cases = [
+        ['sigMulti(\n    n: int = 1,\n    label: string = "{=}"\n): int', ' { return n }'],
+        ['sigBody(): int', ' = 12345'],
+        ['sigEquals(): int', ' =\n    42'],
+        [`sigLong(\n${Array.from({ length: 20 }, (_, i) => `    param${i}: int`).join(',\n')}\n): int`, ' = param0'],
+    ];
+    const library = fixture(`signature-library-${mode}`, {
+        'abla/direct/entry.ab': ['', 'string.'].flatMap(owner => [
+            `fun ${owner}sigBody(v: int): int = v`,
+            ...cases.map(([header, body]) => `fun ${owner}${header}${body}`),
+        ]).join('\n') + '\n',
+        'abla/public/entry.ab': 'export import "abla/direct"\n',
+        'abla/broken/entry.ab': 'fun sigBroken(): int = 99\nfun (\n',
+    });
+    const text = 'fun test(s: string): int = s.sig()\nfun main: int = 0\n';
+    const project = fixture(`completion-headers-${mode}`, { 'main.ab': text });
+    const s = await start(project, { mode, env: { ...process.env, ABLA_STDLIB: library } });
+    const params = { uri: uri(path.join(project, 'main.ab')), revision: (await s.analyze()).revision };
+    const functions = await succeeded(s, 'query/importable', { ...params, prefix: 'sig' });
+    const members = await succeeded(s, 'query/members', { ...params, offset: text.indexOf('s.sig') + 5 });
+    const signatures = [];
+    const expected = [];
+    for (const [owner, result] of [['', functions], ['string.', members]]) {
+        for (const [header] of cases) {
+            const name = header.split('(')[0];
+            const item = result.items.find(i => i.name === name && i.module === 'abla/public');
+            assert.ok(item, name);
+            signatures.push(item.signature);
+            expected.push(`fun ${owner}${header}`);
+        }
+    }
+    await s.close();
+    assert.deepEqual(signatures, expected);
+    assert.equal(functions.items.find(i => i.name === 'sigBroken').signature, '');
 }
 
 async function ownMembers(mode) {

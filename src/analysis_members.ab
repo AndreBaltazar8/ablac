@@ -13,7 +13,47 @@ import "analysis_service.ab"
 import "frontend_diagnostics.ab"
 import "generic_types.ab"
 import "prelude.ab"
+import "lexer.ab"
+import "parser.ab"
 import "sema.ab"
+
+// The name index stores just the first line. It can stop in the parameter list
+// or include the body. Parse only modules supplying completions and retain
+// their headers, never the source, tokens or declarations.
+fun BootstrapAnalysisService.standardHeader(name: string, module: string): string {
+    val direct = if (bootstrapStandardLines.has("$name\n$module")) module else bootstrapStandardDirectModule(name, module)
+    if (direct == "") return ""
+    val held = this.standardHeaders.get(direct)
+    if (held != null) return held.get(name) ?? ""
+    val headers: Map<string, string> = Map()
+    this.standardHeaders.set(direct, headers)
+    val path = "${bootstrapHintStandardLibraryRoot()}/$direct/entry.ab"
+    val source = Path(path).readText()
+    val tokens = bootstrapLexShared(source)
+    val parsed = bootstrapParseWithTokens(source, path, tokens)
+    if (parsed.errors != 0) return ""
+    for (declaration in parsed.declarations) {
+        if (declaration.isPrivate) continue
+        val signature = bootstrapAnalysisSignature(source, tokens, declaration)
+        val begin = bootstrapAnalysisDeclarationBegin(source, tokens, declaration)
+        var at = begin
+        // Skip preceding annotations. Match the indexed line (up to 200 bytes)
+        // in source order so the last overload wins, just as in the index.
+        for (line in signature.split("\n")) {
+            val key = bootstrapDeclaredTopLevelName(line)
+            if (key != "") {
+                var end = at
+                while (end < source.size && source[end] != 10 && end < at + 200) end = end + 1
+                if ((bootstrapStandardLines.get("$key\n$direct") ?? "") == source.slice(at, end)) {
+                    headers.set(key, signature.slice(at - begin, signature.size))
+                }
+                break
+            }
+            at = at + line.size + 1
+        }
+    }
+    headers.get(name) ?? ""
+}
 
 /** The extension owner a type of the analysis names (`array:i64` is `array`, `map:string:i64` is `Map`, `i64` is `int`): "" for none. */
 fun bootstrapAnalysisMemberOwner(written: string): string {
@@ -169,8 +209,7 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
         val key = "${found[0]}\n${found[1]}"
         if (seen.has(key)) continue
         seen.set(key, true)
-        var line = found[2].trim()
-        if (line.endsWith("{")) line = line.slice(0, line.size - 1).trim()
+        val line = this.standardHeader("$owner.${found[0]}", found[1])
         if (memberImported(document, found[0], found[1])) {
             items.append($json {"name": found[0], "kind": "function", "signature": line, "module": found[1], "imported": true})
         } else {
@@ -507,9 +546,8 @@ fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
             val fixes = bootstrapFrontendImportFix(text, module)
             if (fixes.size == 0) continue
             seen.set(key, true)
-            var shown = line.trim()
-            if (shown.endsWith("{")) shown = shown.slice(0, shown.size - 1).trim()
-            items.append($json {"name": name, "kind": bootstrapImportableKind(shown), "signature": shown, "module": module,
+            val shown = this.standardHeader(name, module)
+            items.append($json {"name": name, "kind": bootstrapImportableKind(line), "signature": shown, "module": module,
                 "import": {"offset": fixes[0].begin, "newText": fixes[0].newText}})
         }
     }
