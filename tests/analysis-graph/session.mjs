@@ -4769,6 +4769,22 @@ async function namedArgumentDiagnostics(mode) {
             assert.deepEqual(rejected.help ?? [], [], call);
         }
         const target = 'E_NAMED_ARGUMENT_TARGET';
+        // A written Box<u8> from a factory or local must resolve like the
+        // constructor. Inserting Bag's false default here used to return 22.
+        const box = 'class Bag { fun get(value: u8, b: bool = false): int = int(value) }\n' +
+            'class Box<T> { fun get(n: T, flag: bool = true): int = if (flag) 11 else 22 }\n' +
+            'fun make(): Box<u8> = Box<u8>()\n';
+        for (const receiver of ['make()', 'Box<u8>()', 'typed', 'inferred']) {
+            const text = box + 'fun main: int {\n val typed: Box<u8> = make()\n val inferred = make()\n' +
+                ` ${receiver}.get(value = u8(255))\n}\n`;
+            const [wrong] = await check(text, [target]);
+            const file = path.join(p, 'generic-foreign.ab');
+            fs.writeFileSync(file, text);
+            const rejected = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+            assert.equal(rejected.status, 1, text + rejected.stderr);
+            assert.ok(rejected.stderr.includes(wrong.message), rejected.stderr);
+            await check(text.replace('value = u8(255)', '255'), []);
+        }
         await check('class Parser {\n' + fn + '}\nfun main: int = Parser().count(headers = true)\n', [target]);
         const owner = 'class Parser { fun count(header: bool = false): int = 1 }\n';
         for (const other of ['class Other { fun count(headers: bool = false): int = 2 }',
