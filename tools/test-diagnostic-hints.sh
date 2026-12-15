@@ -93,8 +93,10 @@ same_output=$("$compiler" build "$cases/../grant-positions-same/main.ab" -o "$ou
 
 # A typed query that fails before its expression resolved names the call.
 # Both reported finalizer errors count, without an unclassified third.
-check invalid-typed-query-position 5 "E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" "E_EVAL_EXPRESSION" \
-    "0 parser, 2 extension, 3 semantic, 0 IR, 5 total error"
+# The failed strlen initializer already explains why length has no type.
+check invalid-typed-query-position 4 "E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" "E_EVAL_EXPRESSION" \
+    "call.target:strlen" "call.target:generatedConversionMetadata" \
+    "0 parser, 2 extension, 2 semantic, 0 IR, 4 total error"
 [[ $diagnostics != *E_COMPILER_UNCLASSIFIED* ]] || { echo "$diagnostics"; exit 1; }
 [[ $(grep -A1 "^error\\[E_EXT_TYPED_QUERY_BEFORE_RESOLUTION" <<<"$diagnostics" | grep -c "^source\\[eval\\]:") -eq 1 ]] ||
     { echo "invalid-typed-query-position: an error without a place"; echo "$diagnostics"; exit 1; }
@@ -131,4 +133,5 @@ actual=$("$output_directory/trailing-lambda-member-call")
 "$compiler" build "$cases/lambda-block-values.ab" -o "$output_directory/lambda-block-values" >/dev/null
 actual=$("$output_directory/lambda-block-values")
 [[ $actual == "21 second inner 1" ]] || { echo "lambda-block-values: '$actual'"; exit 1; }
+node "$project_root/tests/analysis-graph/cascades.mjs" "$compiler" "$output_directory"
 echo "diagnostic hints: method.unknown (+ import), ?. and ?:, defer ending in an assignment, trailing lambda after a member call, a dropped { ... } statement"

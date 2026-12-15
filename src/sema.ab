@@ -11873,6 +11873,7 @@ class BootstrapAnalyzer(
     val untypedMapEnds: Map<string, int> = Map(),
     val untypedArrayBegins: Map<string, int> = Map(),
     val untypedArrayEnds: Map<string, int> = Map(),
+    var failedInferences: Map<string, bool> = Map(),
     // The typed-expression requests by their begin offset (typedRequestIndex), built as far as the request arrays reach, and the
     // recorded calls by theirs (typedCallRecorded): a request is looked up for every expression the analysis visits, and every call
     // recorded is checked against the ones already recorded, which were linear scans of both lists.
@@ -12919,12 +12920,27 @@ class BootstrapAnalyzer(
     fun leaveScope(previous: int) {
         this.currentScope = previous
     }
+    // Keep recovery local to the binding. An unknown type alone can also mean
+    // inference is still in progress, and a later scope can reuse the name.
+    fun failedLocal(index: int): bool = index >= 0 && this.locals[index].type == "unknown" &&
+        this.failedInferences.has(this.locals[index].identity)
+
+    // Called after inference, so arguments still get their own diagnostics.
+    fun failedReceiver(expression: BootstrapExpression): bool {
+        var base = expression
+        while ((base.kind == "member" || base.kind == "member.call") && base.children.size > 0) {
+            base = base.children[0]
+        }
+        base.kind == "identifier" && this.failedLocal(this.visibleLocalIndex(base.text))
+    }
+
     fun findType(name: string): string {
         var result = "unknown"
         var binding = ""
         val local = this.visibleLocalIndex(name)
         if (local >= 0) {
             result = this.locals[local].type
+            if (result == "unknown" && this.failedLocal(local)) return "unknown"
             binding = bootstrapRefinementBinding(this.locals[local])
         }
         // A refinement narrows the declaration it was made for, never a
@@ -19029,7 +19045,7 @@ class BootstrapAnalyzer(
         }
         else if ((kindHead == 117 && kind == "unary!")) {
             result = this.infer(expression.children[0])
-            if (result != "bool") this.fail("unary.boolean")
+            if (result != "bool" && !(result == "unknown" && this.failedReceiver(expression.children[0]))) this.fail("unary.boolean")
             result = "bool"
         }
         else if ((kindHead == 117 && kind == "unary~")) {
@@ -19500,6 +19516,7 @@ class BootstrapAnalyzer(
         this.initEdges.owner = -1
         this.initEdges.declaration = -1
         this.locals = []
+        if (this.failedInferences.size > 0) this.failedInferences = Map()
         this.resetLocalIndex()
         this.refinementNames = []
         this.refinementTypes = []
@@ -19775,6 +19792,7 @@ class BootstrapAnalyzer(
                     parameter = parameter + 1
                 }
                 this.locals = functionLocals
+                if (this.failedInferences.size > 0) this.failedInferences = Map()
                 this.resetLocalIndex()
                 this.refinementNames = []
                 this.refinementTypes = []
@@ -19985,6 +20003,7 @@ class BootstrapAnalyzer(
                     parameter = parameter + 1
                 }
                 this.locals = methodLocals
+                if (this.failedInferences.size > 0) this.failedInferences = Map()
                 this.resetLocalIndex()
                 this.refinementNames = []
                 this.refinementTypes = []
@@ -20555,6 +20574,7 @@ fun bootstrapInferIdentifier(
         return bootstrapInferRetry(analyzer, expression)
     }
     if (result == "unknown") {
+        if (analyzer.failedLocal(analyzer.visibleLocalIndex(expression.text))) return "unknown"
         val privateModule = analyzer.privateModuleOf(expression.text)
         analyzer.fail(
             if (privateModule != "")
@@ -23525,6 +23545,7 @@ fun bootstrapInferLocal(
     } else {
         val hasInitializer = expression.children[0].kind != "missing"
         var initializerType = "unknown"
+        var initializerFailed = false
         var borrowSource = ""
         if (hasInitializer) {
             // A lambda takes its parameter types from a declared
@@ -23559,7 +23580,9 @@ fun bootstrapInferLocal(
                 bootstrapRegionLambdaDeclaringScope = analyzer.currentScope
                 bootstrapRegionLambdaDeclaringParameters = parameters
             }
+            val beforeInitializer = analyzer.errors
             initializerType = analyzer.infer(expression.children[0])
+            initializerFailed = initializerType == "unknown" && analyzer.errors > beforeInitializer
             bootstrapRegionLambdaDeclaring = previousDeclaring
             bootstrapRegionLambdaDeclaringScope = previousDeclaringScope
             bootstrapRegionLambdaDeclaringParameters = previousDeclaringParameters
@@ -23719,6 +23742,11 @@ fun bootstrapInferLocal(
             val identity = "abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}"
             analyzer.untypedArrayBegins.set(identity, expression.children[0].begin)
             analyzer.untypedArrayEnds.set(identity, expression.children[0].end)
+        }
+        if (type == "unknown" && hasInitializer && (expression.children.size < 2 ||
+            expression.children[1].text == "inferred") && (initializerFailed ||
+            analyzer.failedReceiver(expression.children[0]))) {
+            analyzer.failedInferences.set("abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}", true)
         }
         analyzer.locals.append(BootstrapSymbol(
             expression.text,
@@ -24363,7 +24391,8 @@ fun bootstrapInferFor(
         elementType = bootstrapGeneratorElementType(sourceType)
     }
     if (sourceType == "string") elementType = "i64"
-    if (elementType == "unknown") analyzer.fail("for.source")
+    val failedSource = sourceType == "unknown" && analyzer.failedReceiver(expression.children[0])
+    if (elementType == "unknown" && !failedSource) analyzer.fail("for.source")
     // An element of a global's array is as lasting as the global; one
     // of a shared parameter's array is read-only like the parameter
     // (`for (row in rows) row.append(x)` mutates the caller's rows).
@@ -24396,6 +24425,7 @@ fun bootstrapInferFor(
             bootstrapInternIdentity(bootstrapNormalizeType(elementType)), "declaration"
         ))
     }
+    if (failedSource) analyzer.failedInferences.set("abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:for:$iteratorName", true)
     analyzer.locals.append(BootstrapSymbol(
         iteratorName,
         "val",
