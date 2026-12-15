@@ -21660,17 +21660,36 @@ fun bootstrapInferCall(
     result
 }
 
-// The name alone is not proof: require the normalizer's default marker on
-// the binding in the block whose final expression is this very call.
-fun bootstrapNamedDefaultBound(body: BootstrapExpression, call: BootstrapExpression, name: string): bool {
+// The name alone is not proof. Look for the normalizer's metadata on the
+// binding in the block whose final expression is this very call.
+fun bootstrapNamedBinding(body: BootstrapExpression, call: BootstrapExpression, name: string): BootstrapExpression? {
     if (body.kind == "block" && body.children.size > 1 && body.children[body.children.size - 1] == call) {
         for (binding in body.children) {
-            if (binding.text == name && bootstrapNamedDefaultKind(binding) != "") return true
+            if (binding.kind == "local.val" && binding.text == name && binding.children.size == 3 &&
+                binding.children[2].kind == "missing") return binding
         }
-        return false
+        return null
     }
-    for (child in body.children) if (bootstrapNamedDefaultBound(child, call, name)) return true
-    false
+    for (child in body.children) {
+        val found = bootstrapNamedBinding(child, call, name)
+        if (found != null) return found
+    }
+    null
+}
+
+fun bootstrapNamedDefaultBound(body: BootstrapExpression, call: BootstrapExpression, name: string): bool {
+    val binding = bootstrapNamedBinding(body, call, name) ?? return false
+    bootstrapNamedDefaultKind(binding) != ""
+}
+
+@noinline
+fun bootstrapNamedLiteralFits(body: BootstrapExpression, call: BootstrapExpression,
+    argument: BootstrapExpression, expected: string): bool {
+    if (argument.kind != "identifier" || !argument.text.startsWith("__abla_named_${call.begin}_")) return false
+    val binding = bootstrapNamedBinding(body, call, argument.text) ?? return false
+    val value = binding.children[0]
+    binding.children[2].text == "named.literal" && value.begin == argument.begin && value.end == argument.end &&
+        !bootstrapImplicitIntegerNarrowing(expected, "i64", value)
 }
 
 fun bootstrapArgumentValue(argument: BootstrapExpression): BootstrapExpression =
@@ -22400,7 +22419,7 @@ fun bootstrapInferMemberCall(
             if (bootstrapImplicitIntegerNarrowing(
                 expected, analyzer.scalarValueType(actual),
                 expression.children[argument]
-            )) {
+            ) && !bootstrapNamedLiteralFits(analyzer.currentBody, expression, expression.children[argument], expected)) {
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument - 1)
                 analyzer
                     .fail("integer.narrowing:${receiver}.${expression.text}@${expression.children[argument].begin}:$expected:$actual")

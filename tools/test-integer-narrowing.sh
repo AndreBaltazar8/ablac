@@ -118,4 +118,29 @@ for call in 'ByteBox(b = true)' 'readByte(b = true)' 'Reader().read(b = true)'; 
     start=$(LC_ALL=C grep -boF "$call" "$output_directory/caller.ab" | cut -d: -f1)
     grep -Fq "caller.ab:$start:$((start + ${#call}))" "$err"
 done
+# The spelling matches the normalizer's first temporary for the call at
+# byte 93. This is a user local, with no compiler literal marker.
+cat >"$output_directory/forged.ab" <<'EOF'
+class Box<T> { fun get(n: T): T = n }
+fun forged(): u8 {
+    val __abla_named_93_1 = 255
+    Box<u8>().get(__abla_named_93_1)
+}
+fun controls(): int {
+    val value: int = 255
+    val wide = Box<int>().get(n = 256)
+    val narrow = Box<u8>().get(n = 256)
+    val variable = Box<u8>().get(n = value)
+    wide + int(narrow) + int(variable)
+}
+fun main: int = int(forged())
+EOF
+[[ $(LC_ALL=C grep -boF 'Box<u8>().get(__abla_named_' "$output_directory/forged.ab" | cut -d: -f1) == 93 ]]
+err=$output_directory/forged.err
+if "$compiler" --emit-llvm "$output_directory/forged.ab" >/dev/null 2>"$err"; then
+    echo "treated a user local as a named literal" >&2
+    exit 1
+fi
+grep -Fq 'integer.narrowing:Box<u8>.get@107:u8:i64' "$err" || { cat "$err" >&2; exit 1; }
+[[ $(grep -Fc 'integer.narrowing:Box<u8>.get@' "$err") -eq 3 ]] || { cat "$err" >&2; exit 1; }
 echo "integer narrowing: implicit at a call only for literals that fit"
