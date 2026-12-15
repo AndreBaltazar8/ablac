@@ -1082,8 +1082,9 @@ fun main {
 - The last strong handle drops the payload, exactly once.
 
 `Mutex<T>` holds its lock for the whole callback passed to `with`. The
-callback is a named function with exactly one `var` parameter of the payload
-type and a scalar result, so the exclusive reference can't escape the lock:
+callback can be a named function or a lambda with exactly one `var` parameter of the payload
+type. Return a scalar or finish with `void` so the exclusive reference cannot escape the lock.
+For file jobs, [return an index](concurrency.md#two-workers-ordered-results) and do I/O after the lock is released.
 
 ```abla
 import "abla/io"
@@ -1242,5 +1243,6 @@ to `consume`, and the value is `ticket`.
 | `move.local-or-place` | `move(...)` of something that isn't a local or a field/element path | move a local |
 | `resource.drop-duplicate`, `resource.drop-signature` | A bad `drop` declaration | one `fun drop(): void` |
 | `shared.element-affine`, `mutex.element-affine`, `cell.element-copy` | A wrapper with a payload it doesn't accept | see [sharing](#sharing-cell-shared-weak-mutex) |
+| `mutex.with.result` | The callback returns a value that could retain a reference | Return a scalar such as an index, then do I/O outside the lock. |
 | `E_BORROW_CONFLICT` | An owner is moved, replaced or changed while a view or alias of it is used later | finish using the view first |
 | `E_DELEGATE_BORROW_CONFLICT` | A delegate is replaced while a `^name` view is used later | see [delegated bindings](language.md#delegated-bindings) |

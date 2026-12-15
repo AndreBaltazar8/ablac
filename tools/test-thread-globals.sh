@@ -28,7 +28,7 @@ for name in registry table hits seen; do
     grep -q "thread.shared-global:$name@" "$output_directory/shared.log" ||
         { echo "thread globals: $name not reported" >&2; cat "$output_directory/shared.log" >&2; exit 1; }
 done
-grep -q 'wrap it in Shared<T> or Mutex<T>' "$output_directory/shared.log" ||
+grep -Fq 'Put the data in a resource class and share an instance with `Shared` for reading or `Mutex` for changes' "$output_directory/shared.log" ||
     { echo "thread globals: no help line" >&2; exit 1; }
 if grep -q 'thread.shared-global:__abla' "$output_directory/shared.log"; then
     echo "thread globals: a runtime global reported" >&2; exit 1

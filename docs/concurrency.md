@@ -9,6 +9,7 @@ cleanup that runs when a scope ends (`defer`), sequences produced on demand
 - [Generators](#generators)
 - [Tasks](#tasks)
 - [Threads](#threads)
+- [Two workers, ordered results](#two-workers-ordered-results)
 - [At compile time](#at-compile-time)
 - [Diagnostics](#diagnostics)
 
@@ -267,7 +268,9 @@ A thread shares nothing by accident:
   delegated to a `TVar` (`var balance: int by TVar(100)`; replacing its
   delegate in a thread is `thread.mutable-global`), or a compile-time value. A class
   instance, an array, a map or a `var` is `thread.shared-global:<name>`:
-  wrap it in a `Mutex` (or `Shared`). The runtime's own globals are its
+  put the data in a resource class and use `Mutex` for changes or `Shared`
+  for reading, as in the [worker example](#two-workers-ordered-results).
+  The runtime's own globals are its
   business. A standard-library `val` marked `@threadShared` (abla/json's
   shared empty values, float text's tables) was reviewed as never changed
   once built, so threads share it; the annotation is accepted only in the
@@ -308,8 +311,81 @@ fun main {
 // error: thread.capture-mutation
 ```
 
-To share mutable state between threads, put it in a `Mutex`
+To share a mutable counter, define a resource class for it and wrap an instance in a `Mutex`
 ([ownership.md](ownership.md#sharing-cell-shared-weak-mutex)).
+
+## Two workers, ordered results
+
+Save these two files in the same directory as the program,
+including the final newline in each. Save the program as `jobs.ab` and run
+`ablac run jobs.ab` from that directory.
+
+```text file=tea.txt
+tea
+```
+
+```text file=coffee.txt
+coffee
+milk
+```
+
+A thread can read an immutable global string. Even a read-only **local**
+string, integer or array cannot be captured directly. Put the filenames
+in a resource class and use `Shared` for read access. Give each worker a
+handle by cloning before the first `thread` moves the original.
+
+```abla
+import "abla/fs"
+import "abla/io"
+
+resource class Files(val names: array<string>)
+resource class Cursor(var next: int)
+class Count(val index: int, val text: string)
+
+fun work(files: Shared<Files>, jobs: Mutex<Cursor>): array<Count> {
+    val results: array<Count> = []
+    while (true) {
+        val i = jobs.with { var cursor -> cursor.next += 1; cursor.next - 1 }
+        if (i >= files.get().names.size) break
+        val name = files.get().names[i]
+        val read = path(name).readTextResult()
+        if (!read.succeeded) {
+            results.append(Count(i, "$name: error ${read.errorCode}"))
+            continue
+        }
+        var lines = 0
+        for (byte in read.text) if (byte == 10) lines += 1
+        results.append(Count(i, "$name: lines=$lines bytes=${read.text.size}"))
+    }
+    results
+}
+
+fun main {
+    val files = Shared(Files(["tea.txt", "coffee.txt", "tea.txt"]))
+    val jobs = Mutex(Cursor(0))
+    val otherFiles = files.clone()
+    val otherJobs = jobs.clone()
+    val first = thread { work(files, jobs) }
+    val second = thread { work(otherFiles, otherJobs) }
+    val left = await first
+    val right = await second
+    val output = filledArray(left.size + right.size, "")
+    for (batch in [left, right]) {
+        for (item in batch) output[item.index] = item.text
+    }
+    for (line in output) println(line)
+}
+// output:
+// tea.txt: lines=1 bytes=4
+// coffee.txt: lines=2 bytes=12
+// tea.txt: lines=1 bytes=4
+```
+
+The lock protects only the next index. Each worker reads its file after
+`with` returns, so a slow read leaves the other worker free to take a job.
+The parent starts both workers before awaiting either one. It prints by
+index so even repeated filenames stay in input order. The counts are LF
+bytes and total bytes, as in `wc -lc`.
 
 ## At compile time
 
@@ -336,7 +412,7 @@ expression ([compile-time.md](compile-time.md#expression)).
 | `ownership.await-borrow` | `await` on a borrowed task, such as a loop element |
 | `task.affine-result`, `thread.affine-result` | a task or thread whose result is affine or borrowed |
 | `await.operation` | `await` without an operand |
-| `thread.capture-type` | a thread body captures something other than a `Shared`/`Mutex`/`Weak` handle |
+| `thread.capture-type` | a local capture must be a `Shared`, `Mutex` or `Weak` handle or a `TVar` |
 | `thread.capture-mutation` | a thread body assigns to a captured variable |
 | `thread.mutable-global` | a thread body names a mutable top-level `var` |
 | `thread.shared-global:<name>@<offset>` | a thread reaches a global another thread may change or alias |

@@ -41,4 +41,19 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
     index=$((index + 1))
 done
 
+cat > "$output_directory/filename.ab" <<'ABLA'
+resource class Jobs(val names: array<string>)
+fun take(var jobs: Jobs): string = jobs.names[0]
+fun main {
+    val jobs = Mutex(Jobs(["one"]))
+    val name = jobs.with(take)
+}
+ABLA
+if "$compiler" build "$output_directory/filename.ab" -o "$output_directory/filename" > "$output_directory/filename.log" 2>&1; then
+    echo "mutex: a callback returning a filename was accepted" >&2
+    exit 1
+fi
+grep -Fq 'error[E_SEMANTIC]: mutex.with.result:string' "$output_directory/filename.log"
+grep -Fq 'Return a scalar such as a job index and do I/O after `with` releases the lock' "$output_directory/filename.log"
+
 echo 'mutex: synchronized clone/with + staging + LLVM passed'
