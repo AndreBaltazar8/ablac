@@ -4930,6 +4930,22 @@ async function genericDefaultDiagnostics(mode) {
 tests.generic_defaults = () => genericDefaultDiagnostics('graph-v1');
 tests.generic_defaults_v2 = () => genericDefaultDiagnostics('graph-v2');
 
+async function explicitGenericWidths(mode) {
+    const text = 'fun <T> pick(n: T): T = n\nfun main: int {\n' +
+        '    val a = pick<u8>(n = 255)\n    int(a) + int(pick<u8>(n = 256))\n}\n';
+    const p = fixture('explicit-width-' + mode, { 'main.ab': text });
+    const s = await start(p, { mode });
+    try {
+        const snapshot = await s.analyze();
+        const errors = doc(snapshot, path.join(p, 'main.ab')).diagnostics;
+        assert.equal(errors.length, 1, JSON.stringify(errors));
+        assert.match(errors[0].message, /integer\.narrowing:pick<u8>@/);
+        assert.equal(errors[0].range.start, text.indexOf('256'));
+    } finally { await s.close(); }
+}
+tests.explicit_width = () => explicitGenericWidths('graph-v1');
+tests.explicit_width_v2 = () => explicitGenericWidths('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
