@@ -134,6 +134,8 @@ fun controls(): int {
     wide + int(narrow) + int(variable)
 }
 fun main: int = int(forged())
+// Force receiver selection before narrowing the two invalid arguments.
+class Bag { fun get(n: u8, b: bool = true): u8 = n }
 EOF
 [[ $(LC_ALL=C grep -boF 'Box<u8>().get(__abla_named_' "$output_directory/forged.ab" | cut -d: -f1) == 93 ]]
 err=$output_directory/forged.err

@@ -4962,6 +4962,52 @@ async function explicitGenericWidths(mode) {
 }
 tests.explicit_width = () => explicitGenericWidths('graph-v1');
 tests.explicit_width_v2 = () => explicitGenericWidths('graph-v2');
+// Named calls on a generic receiver must ignore an unrelated method even
+// when only the omitted parameter has a different name. A real overload
+// on Box still makes the shared label ambiguous.
+async function genericMethodLabels(mode) {
+    const receivers = [
+        ['Box<u8>()', ''], ['make()', ''],
+        ['box', 'val box: Box<u8> = make()'], ['box', 'val box = make()'],
+    ];
+    const bag = 'class Bag { fun get(n: u8, b: bool = true): int = int(n) }\n';
+    const calls = ['255, true', 'n = 255', 'flag = true, n = 255', 'b = true, n = 255', 'n = u8(255)'];
+    let count = 0;
+    for (const variant of ['solo', 'first', 'last', 'same', 'overload']) {
+        const second = variant === 'overload' ? '\n fun get(n: T, b: int = 0): T = n' : '';
+        const box = 'class Box<T> { fun get(n: T, flag: bool = true): T = n' + second + ' }\n';
+        const dep = (variant === 'first' ? bag : variant === 'same' ? bag.replace('b:', 'flag:') : '') +
+            box + (variant === 'last' ? bag : '') + 'fun make(): Box<u8> = Box<u8>()\n';
+        for (const [receiver, init] of receivers) for (const args of calls) {
+            const call = receiver + '.get(' + args + ')';
+            const main = 'import "dep.ab"\nfun main: int {\n    ' + init + '\n    int(' + call + ')\n}\n';
+            const p = fixture('method-labels-' + mode + '-' + count++, { 'dep.ab': dep, 'main.ab': main });
+            const file = path.join(p, 'main.ab');
+            const invalid = variant === 'overload' ? args.startsWith('n =') : args.startsWith('b =');
+            const s = await start(p, { mode });
+            try {
+                let snapshot = await s.analyze();
+                if (snapshot.deferred) snapshot = await s.analyze();
+                assert.ok(snapshot.complete && !snapshot.deferred);
+                const diagnostics = snapshot.documents.flatMap(d => d.diagnostics);
+                const context = dep + main;
+                if (invalid) {
+                    assert.equal(diagnostics[0]?.code, 'E_NAMED_ARGUMENT_TARGET', context);
+                    const start = bytes(main.slice(0, main.indexOf(call)));
+                    assert.deepEqual(diagnostics[0].range, { start, end: start + bytes(call) }, context);
+                } else assert.deepEqual(diagnostics, [], context);
+                if (mode === 'graph-v1') {
+                    const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+                    assert.equal(cli.status, invalid ? 1 : 0, context + cli.stderr);
+                    for (const d of diagnostics) assert.ok(cli.stderr.includes(d.message), context + cli.stderr);
+                }
+            } finally { await s.close(); }
+        }
+    }
+    assert.equal(count, 100);
+}
+tests.generic_method_labels = () => genericMethodLabels('graph-v1');
+tests.generic_method_labels_v2 = () => genericMethodLabels('graph-v2');
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
