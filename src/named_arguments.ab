@@ -540,30 +540,33 @@ class BootstrapNamedArgumentNormalizer(
     ): BootstrapNamedMethodTargets {
         val owners: array<int> = []
         val methods: array<int> = []
+        var pruned = false
         var index = 0
         while (index < this.declarations.size) {
             val declaration = this.declarations[index]
             if (declaration.kind == "class" && (owner == "" || declaration.name == owner)) {
                 var method = 0
                 while (method < declaration.methods.size) {
-                    if (declaration.methods[method].name == name &&
-                        this.acceptsNamed(declaration.methods[method], children)) {
-                        owners.append(index)
-                        methods.append(method)
+                    if (declaration.methods[method].name == name) {
+                        if (this.acceptsNamed(declaration.methods[method], children)) {
+                            owners.append(index)
+                            methods.append(method)
+                        } else pruned = true
                     }
                     method = method + 1
                 }
             } else if (declaration.name == name &&
                 declaration.extensionOwner != "" &&
                 (owner == "" || declaration.extensionOwner == owner) &&
-                (declaration.kind == "fun" || declaration.kind == "compile.fun") &&
-                this.acceptsNamed(declaration, children)) {
-                owners.append(index)
-                methods.append(-1)
+                (declaration.kind == "fun" || declaration.kind == "compile.fun")) {
+                if (this.acceptsNamed(declaration, children)) {
+                    owners.append(index)
+                    methods.append(-1)
+                } else pruned = true
             }
             index = index + 1
         }
-        BootstrapNamedMethodTargets(owners, methods)
+        BootstrapNamedMethodTargets(owners, methods, pruned)
     }
 
     fun acceptsNamed(
@@ -1090,7 +1093,7 @@ class BootstrapNamedArgumentNormalizer(
         }
         if (resolveImported || (hasNamed && (selectedTarget == -2 ||
             (result.kind == "member.call" && selectedTarget >= 0 &&
-             this.differentOmittedDefaults(memberTargets, result.children))))) {
+             (memberTargets.pruned || this.differentOmittedDefaults(memberTargets, result.children)))))) {
             if (this.typeProbe == null)
                 this.typeProbe = bootstrapBuildNamedProbe(this.declarations, this.actions, this.actionSources)
             val probe = this.typeProbe
@@ -1103,6 +1106,12 @@ class BootstrapNamedArgumentNormalizer(
                     "source[semantic]:${this.sourceIdentity}:${result.begin}:${result.begin + calledName.size}\n",
                     true
                 )
+                return BootstrapExpression("invalid", "", result.begin, result.end, [])
+            }
+            // Even a sole surviving signature may belong to another receiver.
+            // Check before inserting defaults or erasing the argument labels.
+            if (memberTargets.pruned && choice != null && choice.declaration == -1) {
+                this.fail("TARGET", "named call `${result.text}` has no method or extension with those parameters", result)
                 return BootstrapExpression("invalid", "", result.begin, result.end, [])
             }
             if (choice != null && choice.declaration >= 0) {
@@ -1640,7 +1649,7 @@ fun bootstrapNamedFunctionCopies(
 
 // The declarations a named member call may name: `methods[i]` indexes the
 // methods of class `owners[i]`, or is -1 for the extension function `owners[i]`.
-class BootstrapNamedMethodTargets(val owners: array<int>, val methods: array<int>)
+class BootstrapNamedMethodTargets(val owners: array<int>, val methods: array<int>, val pruned: bool = false)
 
 // Whether two parsed expressions are the same syntax (positions aside).
 fun bootstrapSameExpression(left: BootstrapExpression, right: BootstrapExpression): bool {

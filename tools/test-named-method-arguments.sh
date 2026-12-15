@@ -27,3 +27,4 @@ grep -q 'named call `weighed` has no method or extension with those parameters' 
 grep -q 'named call `mixed` matches methods whose default for `b` differs' "$err"
 [[ $(grep -c '^error\[E_NAMED_ARGUMENT_TARGET\]' "$err") -eq 3 ]] || { cat "$err" >&2; exit 1; }
 echo "named method arguments: receiver defaults, order, and ambiguity errors"
+node "$project_root/tools/named-method-labels.mjs" "$compiler" "$output_directory"

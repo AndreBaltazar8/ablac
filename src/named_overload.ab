@@ -109,10 +109,12 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
     var index = 0
     // A plain receiver method wins over a free function as in receiver_names.
     if (receiver != "" && !bootstrapNamedProbeUnknown(receiver)) {
+        val shape = if (members && named) bootstrapGenericParse(receiver) else null
         while (index < analyzer.declarations.size) {
             val owner = analyzer.declarations[index]
             if (owner.kind == "class" || owner.kind == "interface") {
-                if (owner.name == receiver) {
+                if (owner.name == receiver || (shape != null && shape.instance &&
+                    shape.head == owner.name && bootstrapGenericIsTemplate(owner))) {
                     var method = 0
                     while (method < owner.methods.size) {
                         if (owner.methods[method].name == name) {
@@ -230,6 +232,10 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
     var ties = false
     val candidates = if (imported == null) null else BootstrapImportCandidateNotes()
     var fitting = 0
+    // Reject only if every candidate on this receiver lacks a supplied
+    // label or has a concrete type conflict. Leave arity, order and
+    // duplicate labels to the normalizer's more specific diagnostics.
+    var impossible = member && declarations.size > 0
     var resultType = "unknown"
     var candidate = 0
     while (candidate < declarations.size) {
@@ -240,6 +246,7 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
         val mapping: array<int> = []
         var position = 0
         var fits = true
+        var excluded = false
         var sawNamed = false
         index = if (members) 1 else 0
         while (index < expression.children.size) {
@@ -252,6 +259,7 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
                     if (declaration.parameters[at] == argument.text) parameter = at
                     at = at + 1
                 }
+                if (parameter < 0) excluded = true
             } else {
                 if (sawNamed) fits = false
                 while (position < declaration.parameters.size &&
@@ -307,9 +315,14 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
             else if (expected == actual) score = score + 1
             else if (expected == "f32" && actual == "f64" &&
                 bootstrapIsFloatLiteralExpression(values[index])) {}
-            else if (!analyzer.typesOrUpcast(expected, actual)) fits = false
+            else if (!analyzer.typesOrUpcast(expected, actual)) {
+                if (!unknown && !bootstrapGenericIsTemplate(owner) && !bootstrapGenericIsTemplate(declaration))
+                    excluded = true
+                fits = false
+            }
             index = index + 1
         }
+        if (!excluded) impossible = false
         if (fits) {
             fitting = fitting + 1
             if (score > bestScore) {
@@ -334,7 +347,8 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
     val ambiguity = if (!unknown && ties && candidates != null && candidates.modules.size > 1)
         candidates else null
     if (ties || (unknown && fitting > 1)) best = -1
-    val selected = if (best >= 0) declarations[best] else -2
+    // Distinguish an impossible member call (-1) from an unresolved choice (-2).
+    val selected = if (best >= 0) declarations[best] else if (impossible) -1 else -2
     val method = if (best >= 0) methods[best] else -1
     if (best < 0) resultType = "unknown"
     else if (resultType == "inferred") {

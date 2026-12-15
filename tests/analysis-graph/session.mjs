@@ -4770,6 +4770,23 @@ async function namedArgumentDiagnostics(mode) {
         }
         const target = 'E_NAMED_ARGUMENT_TARGET';
         await check('class Parser {\n' + fn + '}\nfun main: int = Parser().count(headers = true)\n', [target]);
+        const owner = 'class Parser { fun count(header: bool = false): int = 1 }\n';
+        for (const other of ['class Other { fun count(headers: bool = false): int = 2 }',
+            'class Other\nfun Other.count(headers: bool = false): int = 2']) {
+            const text = owner + other + '\nfun main: int = Parser().count(headers = true)\n';
+            const [wrong] = await check(text, [target]);
+            const file = path.join(p, 'foreign.ab');
+            fs.writeFileSync(file, text);
+            const rejected = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+            assert.equal(rejected.status, 1, rejected.stderr);
+            assert.ok(rejected.stderr.includes(wrong.message), rejected.stderr);
+            await check(text.replace('count(headers =', 'count(header ='), []);
+            await check(text.replace('headers = true', 'header = true, header = false'),
+                ['E_NAMED_ARGUMENT_DUPLICATE']);
+        }
+        await check('class Parser {\n fun encode(left: int, right: int): int = 1\n' +
+            ' fun encode(rhs: bool, lhs: bool): int = 2\n}\n' +
+            'fun main: int = Parser().encode(lhs = 3, rhs = 4)\n', [target]);
         const [ambiguous] = await check(fn + 'fun count(heater: int): int = 2\nfun main: int = count(headers = true)\n', [target, 'E_SEMANTIC']);
         assert.deepEqual(ambiguous.help ?? [], []);
         await check('class Span(val a: int, val b: int)\nfun main { val (a, b, c) = Span(1, 2) }\n', ['E_DESTRUCTURE']);
