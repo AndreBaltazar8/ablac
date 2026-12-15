@@ -2,7 +2,8 @@
 
 Import `abla/csv` and [`abla/result`](result.md). For a small file, pass the
 text from a [successful read](system.md#files-ablafs) to `csvRows`. One call
-checks the entire input before the loop starts.
+checks the entire input before the loop starts. Look up `units` once so
+the total stays correct when columns move or the file gains extra columns.
 
 ```abla
 import "abla/csv"
@@ -11,17 +12,17 @@ import "abla/result"
 
 fun totalUnits(text: string): Result<int> {
     val table = csvRows(text, header = true) ?? return
+    val column = csvColumnIndex(table.header, "units") ?? return
     var total = 0
     for (row in table.rows) {
-        if (row.size != 2) return failed<int>("sales.columns", "Expected two columns")
-        val units = row[1].parseInt() ?? return failed<int>("sales.units", "Expected a number")
+        val units = row[column].parseInt() ?? return failed<int>("sales.units", "Expected a number")
         total = total + units
     }
     Ok(total)
 }
 
 fun main {
-    val total = totalUnits("name,units\r\n\"Tea, green\",2\r\nCoffee,3")
+    val total = totalUnits("units,sku,name\r\n2,1001,\"Tea, green\"\r\n3,1002,Coffee")
     when (total) {
         is Ok<int> -> println("units: ${total.value}")
         is Err<int> -> println(total.error.message)
@@ -36,6 +37,21 @@ table with `rows: array<array<string>>` and `header: array<string>?`. By
 default every record is data and the header is null. With `header = true`
 the first record goes into `header`, preserving order, empty names and
 duplicates. A header alone gives an empty data array.
+
+## Find a column by name
+
+`csvColumnIndex(header: array<string>?, name: string): Result<int>` takes
+`table.header` or `reader.header` and returns a zero-based index. Names
+match exactly, including case and spaces. Empty names work too. Only
+duplicates of the requested name make the lookup ambiguous.
+
+On failure, `error.detail` is the requested name.
+
+| Code | Meaning |
+|---|---|
+| `csv.noHeader` | The header is null. Open the CSV with `header = true`. |
+| `csv.missingColumn` | No field in the header matches the name. |
+| `csv.duplicateColumn` | More than one field matches the name. |
 
 ## Read one row at a time
 
@@ -93,7 +109,7 @@ line ending, which adds no extra row. The separator is always a comma.
 
 ## Failures
 
-Branch on `error.code`. The message includes the physical line and byte column,
+Branch on `error.code`. Parse errors give the physical line and byte column,
 counted from 1 after the optional BOM. CRLF counts as one line break, even
 inside a field. The detail gives the logical row and field, also from 1,
 including the header. For example, `a,b\n1` fails at line 2, column 2

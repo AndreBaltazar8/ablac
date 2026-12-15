@@ -119,7 +119,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/random/hosted` | the same function under its hosted name, `hostedSecureRandomBytes` |
 | `abla/random/result` | `SecureRandomResult` |
 | `abla/memory` | heap limit, collection mode, `memoryCollect()`, live-byte statistics |
-| `abla/csv` | [Read a table or stream rows from a string](stdlib/csv.md) with `csvRows` or `csvReader` |
+| `abla/csv` | [Read a table or stream rows from a string](stdlib/csv.md) with `csvRows` or `csvReader` and find a named column with `csvColumnIndex` |
 | `abla/json` | [bounded JSON parsing, deterministic serialization, and `$json` literals](json.md) |
 | `abla/html` | HTML data model and the `$html` subparser |
 | `abla/device` | [native character-device streams with deadline-bounded binary writes](stdlib/serial.md) |
