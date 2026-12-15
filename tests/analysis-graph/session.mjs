@@ -4437,6 +4437,55 @@ tests.checked_procedures = async () => {
     } finally { await Promise.all(sessions.map(s => s.close())); }
 };
 
+tests.open_version = async () => {
+    const original = 'import "./dep.ab"\nfun read(): int = amount() + 1\n';
+    const p = fixture('open-version', {
+        'main.ab': 'import "./work.ab"\nfun main: int = read()\n',
+        'work.ab': original, 'dep.ab': 'fun amount(): int = 1\n',
+    });
+    const file = path.join(p, 'work.ab');
+    const sessions = await Promise.all(['2', '0'].map(mode => start(p, {
+        mode: 'graph-v2', unusedImports: true, log: mode + '.stderr',
+        env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1', ABLA_ANALYSIS_INCREMENTAL_TYPING: mode },
+    })));
+    const hit = 'abla-analysis-typing replayed document version';
+    let version = 0, since;
+    const compare = async call => {
+        const [answer, full] = await Promise.all(sessions.map(call));
+        sameReply(answer, full, 'open version ' + version);
+        return answer;
+    };
+    const edit = async text => {
+        const params = { uri: uri(file), text, version: ++version };
+        if (version === 1) await compare(s => s.rpc('document/open', params));
+        await compare(s => s.rpc('document/change', params));
+        const answer = await compare(s => s.analyze());
+        const delta = await compare(s => s.rpc('analyze', { since }));
+        assert.equal(doc(delta.result, file).version, version);
+        since = answer.revision;
+        const query = { uri: uri(file), revision: since };
+        const found = await compare(s => s.rpc('query/document', query));
+        assert.equal(found.result.document.version, version);
+        assert.equal(found.result.document.text, text);
+        for (const kind of ['hover', 'definition', 'references']) {
+            await compare(s => s.rpc('query/' + kind, { ...query, offset: text.indexOf('= ') + 2 }));
+        }
+        return doc(answer, file);
+    };
+    try {
+        since = (await compare(s => s.analyze())).revision;
+        await edit(original);
+        assert.equal(traced(sessions[0], hit), 1, 'opening an imported document with identical text');
+        // Keep the import use and source length unchanged so neither can reject the edit for us.
+        assert.ok((await edit(original.replace('+ 1', '+ x'))).diagnostics.some(d => d.code === 'E_SEMANTIC'));
+        await edit(original);
+        fs.writeFileSync(path.join(p, 'dep.ab'), 'fun amount(): string = "one"\n');
+        assert.ok((await edit(original)).diagnostics.some(d => d.code === 'E_SEMANTIC'));
+        assert.equal(traced(sessions[0], hit), 1);
+        assert.equal(traced(sessions[1], hit), 0);
+    } finally { await Promise.all(sessions.map(s => s.close())); }
+};
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
