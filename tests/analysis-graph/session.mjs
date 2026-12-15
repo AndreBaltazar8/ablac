@@ -5084,8 +5084,7 @@ fun make(): ${type} = ${type}()
     yield [box + 'fun main: int = missing().get(b = true, n = 1)\n', 'call.target'];
     yield [box.replace('fun get(n: int, b:', 'fun <T> get(n: int, b:') +
         'fun main: int = Box<int>().get<bool>(b = true, n = 1)\n', 'generic.method-shadows'];
-    // The early check must leave the float literal to overload resolution.
-    yield [box + 'fun main: int = Box<f32>().get(b = 1.0, n = 1)\n', 'call.overload-no-match'];
+    yield [box + 'fun main: int = Box<f32>().get(b = 1.0, n = 1)\n'];
 }
 
 async function ownerParameterLabels(mode) {
@@ -5137,6 +5136,67 @@ async function namedFloats(mode) {
 }
 tests.named_floats = () => namedFloats('graph-v1');
 tests.named_floats_v2 = () => namedFloats('graph-v2');
+
+function* receiverFloatCases() {
+    const receivers = [['Box<f32>()', ''], ['make()', ''],
+        ['box', ' val box: Box<f32> = make()\n'], ['box', ' val box = make()\n']];
+    const box = 'class Box<T> {\n fun pick(n: int, b: T): int = 22\n';
+    const other = 'class Bag { fun pick(n: int, b: f64): int = 11 }\n';
+    for (const [variant, rival] of [
+        ['solo', ''], ['other', ''], ['bool', 'flag: bool'], ['same', 'b: f64'], ['different', 'flag: f64'],
+    ]) {
+        const decl = (variant === 'other' ? other : '') + box +
+            (rival ? ` fun pick(n: int, ${rival}): int = 11\n` : '') + '}\nfun make(): Box<f32> = Box<f32>()\n';
+        for (const [receiver, init] of receivers) {
+            // With flag: f64, positional 1.0 picks 11. Only the T method
+            // owns b, so both named literal forms must return 22 instead.
+            const named = variant === 'same' ? 11 : 22;
+            for (const [args, expected] of [
+                ['b = 1.0, n = 1', named], ['b = 1.0 / 3.0, n = 1', named],
+                ['b = f32(1.0), n = 1', 22], ['b = v, n = 1', variant === 'same' ? 11 : 1],
+                ['1, 1.0', rival.endsWith('f64') ? 11 : 22],
+            ]) {
+                const local = args.includes('= v') ? ' val v: f64 = 1.0\n' : '';
+                yield [decl + `fun main: int {\n${init}${local} ${receiver}.pick(${args})\n}\n`, expected];
+            }
+        }
+    }
+    const single = box + '}\n';
+    yield [single + 'class Box__abla_generic_f32 { fun pick(n: int, b: f64): int = 11 }\n' +
+        'fun main: int = Box__abla_generic_f32().pick(b = 1.0, n = 1)\n', 11];
+    yield [single + 'fun main: int = missing().pick(b = 1.0, n = 1)\n', 1, /call.target:missing/];
+    yield [single + 'fun <U> raw(x: Box<U>): int = x.pick(b = 1.0, n = 1)\n' +
+        'fun main: int = raw<f64>(Box<f64>())\n', 1, /:U:f64/];
+    yield [single + 'fun <U> raw(x: Box<U>, v: U): int = x.pick(b = v, n = 1)\n' +
+        'fun main: int = raw<f64>(Box<f64>(), 1.0)\n', 22];
+}
+
+async function receiverFloats(mode) {
+    const p = fixture('receiver-floats-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const main = path.join(p, 'main.ab');
+    const file = path.join(p, 'cli.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    try {
+        for (const [text, expected, error] of receiverFloatCases()) {
+            await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(main), version: ++version, text });
+            const snapshot = await s.analyze();
+            assert.ok(snapshot.complete && !snapshot.deferred);
+            const errors = doc(snapshot, main).diagnostics;
+            if (expected === 1) assert.match(errors[0]?.message ?? '', error ?? /E_NAMED_ARGUMENT_TARGET|:f32:f64/, text);
+            else assert.deepEqual(errors, [], text);
+            if (mode === 'graph-v1') {
+                fs.writeFileSync(file, text);
+                const cli = spawnSync(compiler, ['run', file], { encoding: 'utf8' });
+                assert.equal(cli.status, expected, text + cli.stderr);
+                if (expected === 1) assert.ok(cli.stderr.includes(errors[0].message), text + cli.stderr);
+            }
+        }
+        assert.equal(version, 104);
+    } finally { await s.close(); }
+}
+tests.receiver_floats = () => receiverFloats('graph-v1');
+tests.receiver_floats_v2 = () => receiverFloats('graph-v2');
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in

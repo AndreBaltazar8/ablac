@@ -13,11 +13,15 @@ import "abla/text"
 import "abla/sys/linux/io"
 import "abla/sys/linux/process"
 
+// Literal context is weaker than an overload choice. The receiver can
+// supply a width even when the probe cannot rank the method.
+class BootstrapNamedReceiver(val owner: int, val method: int, val shape: BootstrapGenericType)
 class BootstrapNamedChoice(
     val source: string, val begin: int, val end: int, val kind: string, val text: string,
     val declaration: int, val method: int, val member: bool, val result: string,
     val autoCopy: bool = false, val copyUnavailable: string = "",
-    val ambiguity: BootstrapImportCandidateNotes? = null
+    val ambiguity: BootstrapImportCandidateNotes? = null,
+    val literalReceiver: BootstrapNamedReceiver? = null
 )
 class BootstrapNamedProbe(val choices: array<BootstrapNamedChoice>) {
     fun find(source: string, expression: BootstrapExpression): BootstrapNamedChoice? {
@@ -236,6 +240,8 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
     var ties = false
     val candidates = if (imported == null) null else BootstrapImportCandidateNotes()
     var fitting = 0
+    var signatures = 0
+    var literalReceiver: BootstrapNamedReceiver? = null
     // Reject only if every candidate on this receiver lacks a supplied
     // label or has a concrete type conflict. Leave arity, order and
     // duplicate labels to the normalizer's more specific diagnostics.
@@ -289,6 +295,17 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
         for (parameterName in parameters) bindings.append("")
         val explicit = bootstrapGenericCalleeArguments(expression.text)
         if (explicit.size > 0 && explicit.size != parameters.size) fits = false
+        // Count before comparing types. A second signature accepting the
+        // same labels must still see the original f64 literal.
+        if (fits && shape != null && shape.instance) {
+            signatures = signatures + 1
+            if (signatures == 1 && methods[candidate] >= 0 && parameters.size == 0 &&
+                shape.head == owner.name && shape.arguments.size == owner.typeParameters.size &&
+                analyzer.typeDeclarations.find(receiver) < 0 &&
+                !bootstrapGenericMentions(shape, contextParameters)) {
+                literalReceiver = BootstrapNamedReceiver(declarations[candidate], methods[candidate], shape)
+            }
+        }
         index = 0
         while (index < explicit.size && index < bindings.size) {
             bindings[index] = bootstrapNormalizeType(explicit[index]); index = index + 1
@@ -405,7 +422,8 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
     }
     cache.choices.append(BootstrapNamedChoice(analyzer.currentSourceIdentity,
         expression.begin, expression.end, expression.kind, expression.text,
-        selected, method, member, resultType, ambiguity = ambiguity))
+        selected, method, member, resultType, ambiguity = ambiguity,
+        literalReceiver = if (signatures == 1) literalReceiver else null))
     resultType
 }
 

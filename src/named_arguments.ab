@@ -932,6 +932,27 @@ class BootstrapNamedArgumentNormalizer(
             [value, BootstrapExpression("type", type, value.begin, value.begin, [])]
         )
 
+    // Only the method identified on the actual receiver can lend a
+    // type to a literal. An unrelated class can have the same labels.
+    fun receiverFloatLiteral(expression: BootstrapExpression, targets: BootstrapNamedMethodTargets,
+        parameter: int): bool {
+        if (this.typeProbe == null)
+            this.typeProbe = bootstrapBuildNamedProbe(this.declarations, this.actions, this.actionSources)
+        val probe = this.typeProbe ?? return false
+        val choice = probe.find(this.sourceIdentity, expression) ?? return false
+        val context = choice.literalReceiver ?? return false
+        for (i in 0 until targets.owners.size) {
+            if (targets.owners[i] != context.owner || targets.methods[i] != context.method) continue
+            val owner = this.declarations[context.owner]
+            val type = owner.methods[context.method].parameterTypes[parameter]
+            for (p in 0 until owner.typeParameters.size) {
+                if (bootstrapGenericParameterName(owner.typeParameters[p]) == type)
+                    return bootstrapGenericTypeString(context.shape.arguments[p]) == "f32"
+            }
+        }
+        false
+    }
+
     // Once the call sees only an identifier, it can no longer prove the
     // initializer fits. Keep the parameter type on that temporary instead.
     fun argumentLocal(name: string, value: BootstrapExpression, type: string, knownWidth: bool): BootstrapExpression {
@@ -1271,9 +1292,11 @@ class BootstrapNamedArgumentNormalizer(
                                 "identifier", temporary,
                                 value.begin, value.end, []
                             )
-                            var initializer = bootstrapNamedTypedLiteral(
-                                value, parameterTypes[selected], generic
-                            )
+                            val literalType = if (method && hasNamed && (generic || memberTargets.owners.size > 1) &&
+                                bootstrapIsFloatLiteralExpression(value) &&
+                                this.receiverFloatLiteral(expression, memberTargets, selected)) "f32"
+                                else parameterTypes[selected]
+                            var initializer = bootstrapNamedTypedLiteral(value, literalType, generic)
                             // Borrow an affine place at its original evaluation
                             // point, rather than moving it into the temporary.
                             // Generic parameters are decided after inference.
