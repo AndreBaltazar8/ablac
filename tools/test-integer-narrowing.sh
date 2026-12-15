@@ -55,4 +55,47 @@ for pair in high:256 Bag.low:-1 read:number; do
     grep -Fq "integer.narrowing:${pair%:*}@$start:u8:i64" "$err"
     grep -Fq "defaults.ab:$start:$((start + 1))" "$err"
 done
+
+# Passing a fitting literal by name, or filling it from a default, must
+# give the same value as a positional argument, including at compile time.
+named=$project_root/tests/cases/integer-narrowing/named.ab
+ABLA_COMPILE_EVAL=interp "$compiler" build "$named" --fast --no-cache -o "$output_directory/named"
+[[ $("$output_directory/named") == "0 0" ]]
+if command -v wasmtime >/dev/null; then
+    "$compiler" build "$named" --target wasm32-wasi --no-cache -o "$output_directory/named.wasm"
+    [[ $(wasmtime "$output_directory/named.wasm") == "0 0" ]]
+fi
+
+# An invalid inserted default's offset belongs to the declaring file.
+# The constructor has no separate function body to check it in.
+cat >"$output_directory/dep.ab" <<'EOF'
+class ByteBox(val n: u8 = 256, val b: bool = true)
+fun readByte(n: u8 = -1, b: bool = true): int = int(n)
+class Reader {
+    fun read(n: u8 = 256, b: bool = true): int = int(n)
+}
+EOF
+cat >"$output_directory/caller.ab" <<'EOF'
+import "dep.ab"
+// Offsets in dep.ab should never point here.
+fun main: int {
+    val value: int = 255
+    val a = ByteBox(b = true)
+    val b = readByte(b = true)
+    val c = Reader().read(b = true)
+    val d = ByteBox(n = -1)
+    val e = readByte(n = value)
+    Reader().read(n = 256)
+}
+EOF
+err=$output_directory/caller.err
+if "$compiler" --emit-llvm "$output_directory/caller.ab" >/dev/null 2>"$err"; then
+    echo "accepted an implicitly narrowing named argument" >&2
+    exit 1
+fi
+[[ $(grep -c 'integer.narrowing:' "$err") -eq 8 ]] || { cat "$err" >&2; exit 1; }
+for call in 'ByteBox(b = true)' 'readByte(b = true)' 'Reader().read(b = true)'; do
+    start=$(LC_ALL=C grep -boF "$call" "$output_directory/caller.ab" | cut -d: -f1)
+    grep -Fq "caller.ab:$start:$((start + ${#call}))" "$err"
+done
 echo "integer narrowing: implicit at a call only for literals that fit"

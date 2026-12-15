@@ -609,6 +609,27 @@ class BootstrapNamedArgumentNormalizer(
         true
     }
 
+    // Equal labels suffice for reordering, but not for assigning a narrow
+    // type to a literal. Resolve the receiver before choosing between widths.
+    fun differentIntegerParameters(targets: BootstrapNamedMethodTargets): bool {
+        if (targets.owners.size < 2) return false
+        val first = this.methodDeclaration(targets, 0)
+        var target = 1
+        while (target < targets.owners.size) {
+            val other = this.methodDeclaration(targets, target)
+            var parameter = 0
+            while (parameter < first.parameters.size) {
+                val a = first.parameterTypes[parameter]
+                val b = other.parameterTypes[parameter]
+                if (a != b && (bootstrapIsNarrowIntegerType(a) || a == "u64" ||
+                    bootstrapIsNarrowIntegerType(b) || b == "u64")) return true
+                parameter = parameter + 1
+            }
+            target = target + 1
+        }
+        false
+    }
+
     fun differentOmittedDefaults(targets: BootstrapNamedMethodTargets,
         children: array<BootstrapExpression>): bool {
         if (targets.owners.size < 2) return false
@@ -901,6 +922,14 @@ class BootstrapNamedArgumentNormalizer(
             [value, BootstrapExpression("type", type, value.begin, value.begin, [])]
         )
 
+    // Once the call sees only an identifier, it can no longer prove the
+    // initializer fits. Keep the parameter type on that temporary instead.
+    fun argumentLocal(name: string, value: BootstrapExpression, type: string, knownWidth: bool): BootstrapExpression {
+        if (knownWidth && (bootstrapIsNarrowIntegerType(type) || type == "u64") &&
+            !bootstrapImplicitIntegerNarrowing(type, "i64", value)) return this.localTyped(name, value, type)
+        this.local(name, value)
+    }
+
     fun local(name: string, value: BootstrapExpression): BootstrapExpression =
         BootstrapExpression(
             "local.val", name, value.begin, value.end,
@@ -1091,7 +1120,9 @@ class BootstrapNamedArgumentNormalizer(
                 else if (this.sameParameters(memberTargets)) 0
                 else -2
         }
-        if (resolveImported || (hasNamed && (selectedTarget == -2 ||
+        val resolveWidth = hasNamed && result.kind == "member.call" && selectedTarget >= 0 &&
+            this.differentIntegerParameters(memberTargets)
+        if (resolveImported || resolveWidth || (hasNamed && (selectedTarget == -2 ||
             (result.kind == "member.call" && selectedTarget >= 0 &&
              (memberTargets.pruned || this.differentOmittedDefaults(memberTargets, result.children)))))) {
             if (this.typeProbe == null)
@@ -1159,6 +1190,7 @@ class BootstrapNamedArgumentNormalizer(
                     else this.declarations[target]
                 val generic = declaration.typeParameters.size > 0 ||
                     (method && this.declarations[memberTargets.owners[0]].typeParameters.size > 0)
+                val knownWidth = !resolveWidth || memberTargets.owners.size == 1
                 val values: array<BootstrapExpression> = []
                 val temporaryNames: array<string> = []
                 val generatedTemporaries: array<bool> = []
@@ -1244,7 +1276,7 @@ class BootstrapNamedArgumentNormalizer(
                                 bootstrapIsFunctionType(bootstrapNormalizeType(parameterType)) &&
                                 bootstrapFunctionResultType(bootstrapNormalizeType(parameterType)) == "void") {
                                 statements.append(this.localTyped(temporary, initializer, parameterType))
-                            } else statements.append(this.local(temporary, initializer))
+                            } else statements.append(this.argumentLocal(temporary, initializer, parameterType, knownWidth))
                         }
                     }
                     argument = argument + 1
@@ -1484,7 +1516,8 @@ class BootstrapNamedArgumentNormalizer(
                                     "identifier", temporary,
                                     defaultValue.begin, defaultValue.end, []
                                 )
-                                val binding = this.local(temporary, normalizedDefault)
+                                val binding = this.argumentLocal(temporary, normalizedDefault,
+                                    declaration.parameterTypes[parameter], knownWidth)
                                 statements.append(BootstrapExpression(
                                     binding.kind, binding.text, binding.begin, binding.end,
                                     [binding.children[0], binding.children[1], BootstrapExpression(
