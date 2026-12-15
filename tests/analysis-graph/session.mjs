@@ -1029,12 +1029,34 @@ async function completionHeaders(mode) {
         ]).join('\n') + '\n',
         'abla/public/entry.ab': 'export import "abla/direct"\n',
         'abla/broken/entry.ab': 'fun sigBroken(): int = 99\nfun (\n',
+        'abla/transient/entry.ab': 'fun transientHeader(): int = 7\n',
     });
     const text = 'fun test(s: string): int = s.sig()\nfun main: int = 0\n';
     const project = fixture(`completion-headers-${mode}`, { 'main.ab': text });
     const s = await start(project, { mode, env: { ...process.env, ABLA_STDLIB: library } });
     const params = { uri: uri(path.join(project, 'main.ab')), revision: (await s.analyze()).revision };
     const functions = await succeeded(s, 'query/importable', { ...params, prefix: 'sig' });
+    // The index knows the name, but the file can disappear or lose read
+    // permission before the first lazy read. Retry without restarting.
+    const entry = path.join(library, 'abla/transient/entry.ab');
+    const transient = async () => (await succeeded(s, 'query/importable', { ...params, prefix: 'transientHeader' }))
+        .items.find(item => item.name === 'transientHeader').signature;
+    fs.renameSync(entry, entry + '.saved');
+    try {
+        assert.equal(await transient(), '');
+    } finally {
+        fs.renameSync(entry + '.saved', entry);
+    }
+    if (process.getuid && process.getuid() !== 0) {
+        const mode = fs.statSync(entry).mode;
+        fs.chmodSync(entry, 0);
+        try {
+            assert.equal(await transient(), '');
+        } finally {
+            fs.chmodSync(entry, mode);
+        }
+    }
+    assert.equal(await transient(), 'fun transientHeader(): int');
     const members = await succeeded(s, 'query/members', { ...params, offset: text.indexOf('s.sig') + 5 });
     const signatures = [];
     const expected = [];
