@@ -76,16 +76,30 @@ try {
             fail(`${signature} should report status ${status}: ${JSON.stringify(output)}`);
         }
     }
-    for (const [source, reason] of [
-        ['import "abla/fs"\nfun main(): int = path("notes.txt").readText().size\n', "compile.effect-denied:"],
+    const fileMessage = "The playground runs in your browser and has no access to your computer’s file system.";
+    for (const [source, reason, csv = false] of [
+        ['import "abla/fs"\nfun main(): int = path("notes.txt").readText().size\n', "compile.effect-denied:filesystem.read"],
         ['import "abla/compiler"\n#compilerGrant("filesystem.read")\nfun main: int = 0\n', "compile.capability-not-authorized:filesystem.read"],
+        ['import "abla/csv/file"\nimport "abla/fs"\nfun main { val opened = csvFile(Path("people.csv")) }\n', "compile.effect-denied:trusted.native", true],
     ]) {
-        const denied = await run(source);
-        if (denied.ok || denied.status !== 1 || !denied.diagnostics.includes(reason) ||
-            !denied.diagnostics.includes("Run this program locally with ablac run main.ab")) {
-            fail(`missing local-run guidance for ${reason} in ${denied.diagnostics}`);
+        const denied = await run(source, [["people.csv", "name\nAda\n"]]);
+        const chain = /^error\[E_SEMANTIC\]: (.+)$/m.exec(denied.stderr)?.[1];
+        if (denied.ok || denied.status !== 1 || !chain?.startsWith(reason) ||
+            !denied.diagnostics.includes("Details\n" + chain) || !denied.diagnostics.includes(fileMessage) ||
+            !denied.diagnostics.includes("Run this program locally with ablac run main.ab") ||
+            /authorize it|^help:.*#compilerGrant/m.test(denied.diagnostics) || denied.diagnostics.includes("csvReader(text)") !== csv ||
+            (csv && (denied.locations[0].file !== null || !denied.locations[0].message.startsWith(fileMessage)))) {
+            fail(`missing file guidance for ${reason} in ${denied.diagnostics}`);
         }
     }
+    for (const body of ["fun main: int = linuxProcessId()", "fun csvFile(): int = linuxProcessId()\nfun main: int = csvFile()"]) {
+        const denied = await run('import "abla/sys/linux"\n' + body + "\n");
+        if (denied.ok || !denied.diagnostics.includes("compile.effect-denied:trusted.native") || denied.diagnostics.includes(fileMessage)) {
+            fail(`unexpected native diagnostic in ${denied.diagnostics}`);
+        }
+    }
+    const pure = await run("fun csvFile(): int = 0\nfun main: int = csvFile()\n");
+    if (!pure.ok || pure.status !== 0 || pure.diagnostics.includes(fileMessage)) fail("local csvFile should run normally");
     const importsPricing = 'import "pricing.ab" as pricing\nfun main(): int = pricing.price()\n';
     const pricing = ["pricing.ab", "fun price(): int = 7\n"];
     const hint = "This run received only the editor file";

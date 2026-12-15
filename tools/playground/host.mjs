@@ -119,6 +119,27 @@ export async function compile(module, base, files, options = {}) {
     return { status, stdout: output[1], stderr, stdoutBytes: outputBytes[1], vfs, unknown, memoryBytes: memory.buffer.byteLength, outputTruncated, memoryLimit, stackOverflow };
 }
 
+// The evaluator can report a native effect for a file operation. Check the
+// compiler's module identity before demangling, never the function's name.
+function fileHint(message, base) {
+    const denial = /^compile\.(?:effect-denied|capability-not-authorized):([^:@]+)(?::(.*)|@\d+)?$/.exec(message);
+    if (!denial) return "";
+    let file = denial[1] === "filesystem.read" || denial[1] === "filesystem.write";
+    let csv = false;
+    for (const frame of (denial[2] ?? "").split("->")) {
+        const id = /^__abla_module_((?:[0-9a-f]{2})+)__/.exec(frame)?.[1];
+        if (!id) continue;
+        const path = id.replace(/../g, byte => String.fromCharCode(parseInt(byte, 16)));
+        if (!base.has(path)) continue;
+        if (path.startsWith("/stdlib/abla/fs/")) file = true;
+        if (path.startsWith("/stdlib/abla/csv/file/")) csv = true;
+    }
+    if (!file && !csv) return "";
+    return "The playground runs in your browser and has no access to your computer’s file system. " +
+        (csv ? "For CSV, pass pasted data to csvReader(text). " : "") +
+        "Run this program locally with ablac run main.ab.";
+}
+
 // The compiler's diagnostics as the page shows them, and where each one is. The compiler names a place as `source[kind]:path:begin:end`
 // (byte offsets into the file); this gives it as the command line does (`--> main.ab:4:18`, with the line and a caret under the span),
 // the program's paths without /work/ (the standard library's without /stdlib/), the functions a run-time error was in by their own
@@ -156,19 +177,22 @@ export function locateDiagnostics(diagnostics, files, base = new Map(), { harnes
     const out = [];
     const locations = [];
     let current = null;
+    let hint = "";
     for (const raw of lines) {
         const header = /^(error|warning)\[([A-Z0-9_]+)\]: ?(.*)$/.exec(raw);
         if (header) {
-            current = { severity: header[1], code: header[2], message: demangle(header[3]), file: null, line: null, column: null,
+            hint = harness && header[1] === "error" && header[2] === "E_SEMANTIC" ? fileHint(header[3], base) : "";
+            current = { severity: header[1], code: header[2], message: hint || demangle(header[3]), file: null, line: null, column: null,
                 endLine: null, endColumn: null, start: null, end: null, frames: [] };
             locations.push(current);
-            out.push(demangle(raw));
+            out.push(hint ? `error[E_SEMANTIC]: ${hint}\n\nDetails\n${header[3]}` : demangle(raw));
             continue;
         }
         const source = /^source\[([^\]]*)\]:(.*):(\d+):(\d+)$/.exec(raw);
         if (!source) {
             // The wrapper's own notes (the time its `#` site took) are not the program's.
             if (harness && raw.includes(harness)) continue;
+            if (hint && raw.startsWith("help:")) continue;
             out.push(demangle(raw));
             continue;
         }

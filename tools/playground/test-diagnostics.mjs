@@ -13,6 +13,25 @@ const files = new Map([["main.ab", main]]);
 const base = new Map([["/stdlib/abla/io/entry.ab", "fun println(text: string) {\n    write(text)\n}\n"]]);
 const mangled = "__abla_module_70726f6a6563742f6d61696e2e6162__";
 
+// Only evaluator refusals with a known effect or a bundled file module get
+// the browser explanation. A name alone can belong to the user's program.
+{
+    const fs = "/stdlib/abla/fs/secure/entry.ab";
+    const similar = "/stdlib/abla/csv/files/entry.ab";
+    const library = new Map([[fs, ""], [similar, ""]]);
+    const frame = path => "__abla_module_" + Buffer.from(path).toString("hex") + "__csvFile";
+    const explain = (reason, harness = "/work/eval.ab") =>
+        locateDiagnostics("error[E_SEMANTIC]: compile.effect-denied:" + reason, files, library, { harness }).text;
+    const hint = /no access to your computer’s file system/;
+    assert.match(explain("filesystem.write:main->save"), hint);
+    assert.match(explain("trusted.native:main->" + frame(fs)), hint);
+    assert.doesNotMatch(explain("filesystem.read:main->read", ""), hint);
+    for (const call of ["csvFile->linuxOpen", frame("project/main.ab"), frame(similar), frame("/stdlib/abla/fs/absent.ab")]) {
+        assert.doesNotMatch(explain("trusted.native:main->" + call), hint);
+    }
+    assert.doesNotMatch(explain("filesystem.readOther:main"), hint);
+}
+
 // A semantic error after multi-byte characters on its line.
 const xAt = offset("$x") + 1;
 const semantic = locateDiagnostics(
