@@ -4854,6 +4854,50 @@ async function constructorArguments(mode) {
 tests.constructor_arguments = () => constructorArguments('graph-v1');
 tests.constructor_arguments_v2 = () => constructorArguments('graph-v2');
 
+async function defaultArgumentSites(mode) {
+    const fn = 'useIt(n: int = "wrong", b: bool = true): int = n';
+    for (const [kind, declaration, target] of [
+        ['free', 'fun ' + fn, 'useIt'],
+        ['method', 'class Bag { fun ' + fn + ' }', 'Bag().useIt'],
+        ['extension', 'class Bag\nfun Bag.' + fn, 'Bag().useIt'],
+    ]) for (const pad of ['', '// 123456\n']) {
+        const dep = pad + declaration + '\n';
+        const call = target + '(b = true)';
+        const main = 'import "dep.ab"\n// 🍋 ' + '.'.repeat(130) + '\nfun main: int = ' +
+            target + '(b = true, n = "bad") + ' + target + '("other", true) + ' + call + '\n';
+        const p = fixture('default-site-' + mode + '-' + kind + pad.length, { 'main.ab': main, 'dep.ab': dep });
+        const file = path.join(p, 'main.ab');
+        const other = path.join(p, 'dep.ab');
+        const offset = (text, token) => bytes(text.slice(0, text.indexOf(token)));
+        const original = offset(dep, '"wrong"');
+        // The unpadded free function's default would split 🍋 in main.ab.
+        if (kind === 'free' && !pad) assert.equal(original, offset(main, '🍋'));
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+        assert.equal(cli.status, 1, cli.stderr);
+        const s = await start(p, { mode });
+        try {
+            const snapshot = await s.analyze();
+            const errors = snapshot.documents.flatMap(d => d.diagnostics.map(v => ({ ...v, uri: d.uri })));
+            assert.equal(errors.length, 4, JSON.stringify(errors));
+            const arg = kind === 'free' ? 'function.argument:useIt' : 'method.argument:Bag.useIt';
+            for (const [source, start, length, message] of [
+                [other, original, 1, kind === 'method' ? 'method.default:Bag.useIt' : 'function.default:useIt'],
+                [file, offset(main, call), bytes(call), arg],
+                [file, offset(main, '"bad"'), 1, arg],
+                [file, offset(main, '"other"'), 1, arg],
+            ]) {
+                const end = start + length;
+                const error = errors.find(e => e.uri === uri(source) && e.range.start === start);
+                assert.ok(error?.message.includes(message), JSON.stringify(errors));
+                assert.deepEqual(error.range, { start, end });
+                assert.ok(cli.stderr.includes(error.message + '\nsource[semantic]:' + source + ':' + start + ':' + end + '\n'), cli.stderr);
+            }
+        } finally { await s.close(); }
+    }
+}
+tests.default_argument_sites = () => defaultArgumentSites('graph-v1');
+tests.default_argument_sites_v2 = () => defaultArgumentSites('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

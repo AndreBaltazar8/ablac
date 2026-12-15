@@ -21442,6 +21442,7 @@ fun bootstrapInferCall(
             ) &&
                 !analyzer.upcastsToInterface(expected, actual)) {
                 bootstrapPendingTypedHelp = bootstrapArgumentHelp(expression.text, expected, actual)
+                bootstrapDefaultArgumentSite(analyzer, expression, argument, argument)
                 analyzer
                     .fail("function.argument:${expression.text}@${expression.children[argument].begin}:$expected:$actual")
                 analyzer.explainClosureArgument("", if (parameterCount < 0) "" else expression.text,
@@ -21641,23 +21642,39 @@ fun bootstrapInferCall(
 
 // The name alone is not proof: require the normalizer's default marker on
 // the binding in the block whose final expression is this very call.
-fun bootstrapConstructorDefaultBound(body: BootstrapExpression, call: BootstrapExpression, name: string): bool {
+fun bootstrapNamedDefaultBound(body: BootstrapExpression, call: BootstrapExpression, name: string): bool {
     if (body.kind == "block" && body.children.size > 1 && body.children[body.children.size - 1] == call) {
         for (binding in body.children) {
             if (binding.text == name && bootstrapNamedDefaultKind(binding) != "") return true
         }
         return false
     }
-    for (child in body.children) if (bootstrapConstructorDefaultBound(child, call, name)) return true
+    for (child in body.children) if (bootstrapNamedDefaultBound(child, call, name)) return true
     false
+}
+
+fun bootstrapArgumentValue(argument: BootstrapExpression): BootstrapExpression =
+    if ((argument.kind == "named.transfer" || (argument.kind == "call" && argument.text == "move")) &&
+        argument.children.size == 1) argument.children[0] else argument
+
+// An inserted default carries declaration offsets. Its separate argument
+// mismatch belongs to the call, never those offsets in the caller's file.
+@noinline
+fun bootstrapDefaultArgumentSite(var analyzer: BootstrapAnalyzer, call: BootstrapExpression,
+    argument: int, parameter: int): void {
+    val value = bootstrapArgumentValue(call.children[argument])
+    if (value.kind == "identifier" && value.text == "__abla_named_${call.begin}_default_$parameter" &&
+        bootstrapNamedDefaultBound(analyzer.currentBody, call, value.text)) {
+        val site = bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
+        if (site != "") analyzer.pendingLocation = "source[semantic]:$site:${call.begin}:${call.end}\n"
+    }
 }
 
 @noinline
 fun bootstrapConstructorArgumentError(var analyzer: BootstrapAnalyzer, call: BootstrapExpression,
     declaration: BootstrapDeclaration, parameter: int, expected: string, actual: string): void {
     val argument = call.children[parameter]
-    val value = if ((argument.kind == "named.transfer" || (argument.kind == "call" && argument.text == "move")) &&
-        argument.children.size == 1) argument.children[0] else argument
+    val value = bootstrapArgumentValue(argument)
     val site = bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
     var location = if (site == "") "" else "source[semantic]:$site:${call.begin}:${call.end}\n"
     // Supplied temporaries keep the caller's span. Defaults keep offsets
@@ -21665,7 +21682,7 @@ fun bootstrapConstructorArgumentError(var analyzer: BootstrapAnalyzer, call: Boo
     if (value.kind == "identifier" && value.text == "__abla_named_${call.begin}_default_$parameter") {
         val source = bootstrapGenericSourceFile(declaration.sourceIdentity)
         if (source != "" && parameter < declaration.parameterDefaults.size &&
-            bootstrapConstructorDefaultBound(analyzer.currentBody, call, value.text)) {
+            bootstrapNamedDefaultBound(analyzer.currentBody, call, value.text)) {
             val original = declaration.parameterDefaults[parameter]
             if (original.kind != "missing" && original.begin == value.begin && original.end == value.end &&
                 original.end > original.begin) {
@@ -22373,6 +22390,7 @@ fun bootstrapInferMemberCall(
                 expression.children[argument]
             ) &&
                 !analyzer.upcastsToInterface(expected, actual)) {
+                bootstrapDefaultArgumentSite(analyzer, expression, argument, argument - 1)
                 analyzer
                     .fail("method.argument:${receiver}.${expression.text}@${expression.children[argument].begin}:$expected:$actual")
                 analyzer.explainClosureArgument(receiver, expression.text, argument - 1, expected,
