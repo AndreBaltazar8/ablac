@@ -81,7 +81,28 @@ if "$compiler" build "$cases/own-hides-overload.ab" -o "$output/rejected" --no-c
 fi
 grep -Fq 'E_SEMANTIC' "$output/error.log" || { cat "$output/error.log" >&2; exit 1; }
 
-node - "$compiler" "$cases" <<'JS'
+# Keep the real failures, including one in an argument and a user name with
+# the internal prefix. Only the missing target for the import choice is extra.
+cp "$cases/left.ab" "$cases/right.ab" "$output/"
+cat > "$output/user.ab" <<'ABLA'
+import "./left.ab"
+import "./right.ab"
+
+fun main: int {
+    tied(missing())
+    tied("wrong")
+    return __abla_import_choice_missing()
+}
+ABLA
+if "$compiler" --emit-llvm "$output/user.ab" > /dev/null 2> "$output/user.err"; then exit 1; fi
+grep -F 'E_IMPORT_UNQUALIFIED_AMBIGUOUS' "$output/user.err"
+grep -F 'call.target:missing' "$output/user.err"
+grep -F 'call.overload-no-match:tied(string)' "$output/user.err"
+grep -F 'call.target:__abla_import_choice_missing' "$output/user.err"
+[[ $(grep -c '^error\[' "$output/user.err") == 4 ]]
+grep -F '4 semantic, 0 IR, 4 total error(s)' "$output/user.err"
+
+node - "$compiler" "$cases" "$output" <<'JS'
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -90,7 +111,8 @@ const { once } = require("node:events");
 const { createInterface } = require("node:readline");
 const { pathToFileURL } = require("node:url");
 
-const [compiler, fixtures] = process.argv.slice(2);
+const [compiler, fixtures, output] = process.argv.slice(2);
+const mixed = path.join(output, "user.ab");
 const entry = path.join(fixtures, "editor.ab");
 const uri = pathToFileURL(entry).href;
 const source = fs.readFileSync(entry, "utf8");
@@ -98,7 +120,7 @@ const position = (needle) => Buffer.byteLength(source.slice(0, source.indexOf(ne
 const calls = [["pick(20)", "left.ab"], ['pick("abc', "right.ab"]];
 const changed = source.replace("pick(20)", "tied(20)");
 const requests = [
-  ["initialize", { workspaceRoots: [fixtures], clientName: "import-use-resolution", clientVersion: "1", analysisMode: "graph-v2" }],
+  ["initialize", { workspaceRoots: [fixtures, output], clientName: "import-use-resolution", clientVersion: "1", analysisMode: "graph-v2" }],
   ["analyze", { roots: [entry] }],
   ...calls.flatMap(([needle]) => ["query/definition", "query/hover"].map(method =>
     [method, { uri, offset: position(needle) }])),
@@ -108,6 +130,7 @@ const requests = [
   ["document/change", { uri, version: 2, text: source }],
   ["analyze", { roots: [entry] }],
   ["query/definition", { uri, offset: position("pick(20)") }],
+  ["analyze", { roots: [mixed] }],
   ["shutdown", {}],
 ];
 async function checkEditor() {
@@ -150,6 +173,12 @@ async function checkEditor() {
     diagnostic.code === "E_IMPORT_UNQUALIFIED_AMBIGUOUS"));
   assert.equal(result(9)?.value, null);
   assert.equal(result(12)?.value?.uri, pathToFileURL(path.join(fixtures, "left.ab")).href);
+  // Match each primary against the CLI, excluding declaration notes and help.
+  const cli = fs.readFileSync(path.join(output, "user.err"), "utf8").split("\n")
+    .filter(line => line.startsWith("error["));
+  const doc = result(13).documents.find(document => document.uri === pathToFileURL(mixed).href);
+  const editor = doc.diagnostics.filter(d => d.severity !== "warning").map(d => d.message);
+  assert.deepEqual(editor.sort(), cli.sort());
 }
 
 checkEditor().catch(error => {
@@ -157,23 +186,4 @@ checkEditor().catch(error => {
   process.exitCode = 1;
 });
 JS
-# Keep the real failures, including one in an argument and a user name with
-# the internal prefix. Only the missing target for the import choice is extra.
-cp "$cases/left.ab" "$cases/right.ab" "$output/"
-cat > "$output/user.ab" <<'ABLA'
-import "./left.ab"
-import "./right.ab"
-
-fun main: int {
-    tied(missing())
-    tied("wrong")
-    return __abla_import_choice_missing()
-}
-ABLA
-if "$compiler" --emit-llvm "$output/user.ab" > /dev/null 2> "$output/user.err"; then exit 1; fi
-grep -F 'E_IMPORT_UNQUALIFIED_AMBIGUOUS' "$output/user.err"
-grep -F 'call.target:missing' "$output/user.err"
-grep -F 'call.overload-no-match:tied(string)' "$output/user.err"
-grep -F 'call.target:__abla_import_choice_missing' "$output/user.err"
-[[ $(grep -c '^error\[' "$output/user.err") == 4 ]]
 echo 'import use resolution: overloads, shadowing, ambiguity and eager checking'
