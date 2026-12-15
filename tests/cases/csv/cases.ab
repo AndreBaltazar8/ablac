@@ -1,0 +1,58 @@
+import "abla/csv"
+import "abla/result"
+
+fun rejected(text: string, header: bool, code: string, position: string, detail: string): bool {
+    val error = csvRows(text, header).failureOrNull() ?? return false
+    error.code == code && error.message.endsWith("at line $position") && error.detail == detail
+}
+
+// Each nonzero return identifies the first broken case in every execution mode.
+fun csvCases(): int {
+    val bom = "\xef\xbb\xbf"
+    val table = csvRows(bom + "\"name\",units\r\n\"tea, \"\"hot\"\"\",2\n\"a\r\nb\nc\rd\",3", header = true).valueOrNull() ?? return 1
+    val names = table.header ?? return 1
+    if (names.size != 2 || names[0] != "name" || names[1] != "units") return 2
+    if (table.rows.size != 2 || table.rows[0][0] != "tea, \"hot\"" || table.rows[0][1] != "2") return 3
+    if (table.rows[1][0] != "a\r\nb\nc\rd" || table.rows[1][1] != "3") return 4
+    val blanks = csvRows("\r\n\n\"\"\r\n").valueOrNull() ?? return 5
+    if (blanks.header != null || blanks.rows.size != 3) return 5
+    for (row in blanks.rows) if (row.size != 1 || row[0] != "") return 6
+    val spaces = csvRows(", a ,\n,\"\"\"\",").valueOrNull() ?? return 7
+    if (spaces.rows[0].size != 3 || spaces.rows[0][0] != "" || spaces.rows[0][1] != " a " || spaces.rows[0][2] != "") return 7
+    if (spaces.rows[1][1] != "\"" || spaces.rows[1][2] != "") return 8
+    val empty = csvRows("").valueOrNull() ?? return 9
+    val emptyBom = csvRows(bom).valueOrNull() ?? return 9
+    if (empty.rows.size != 0 || emptyBom.rows.size != 0) return 9
+    val embedded = csvRows(bom + bom + "a," + bom).valueOrNull() ?? return 10
+    if (embedded.rows[0].join("|") != bom + "a|" + bom) return 10
+    val alone = csvRows("x,,x", true).valueOrNull() ?? return 11
+    val head = alone.header ?? return 11
+    if (alone.rows.size != 0 || head.join("|") != "x||x") return 12
+    if (!rejected("", true, "csv.header", "1, column 1", "row 1, field 1")) return 13
+    if (!rejected(bom + "é\"a", false, "csv.quote", "1, column 3", "row 1, field 1")) return 14
+    if (!rejected("a,b\r\nx,\"y\nz", true, "csv.unclosed", "2, column 3", "row 2, field 2")) return 15
+    if (!rejected("\"a\r\nb\" ", true, "csv.afterQuote", "2, column 3", "row 1, field 1")) return 16
+    if (!rejected("a,b\rc", false, "csv.cr", "1, column 4", "row 1, field 2")) return 17
+    if (!rejected("a\r", false, "csv.cr", "1, column 2", "row 1, field 1")) return 18
+    if (!rejected("a,b\n1", true, "csv.width", "2, column 2", "row 2, field 2")) return 19
+    if (!rejected("a\r\n\"b\nc\",", false, "csv.width", "3, column 4", "row 2, field 2")) return 20
+    if (!rejected("a,b\n1\n", false, "csv.width", "2, column 2", "row 2, field 2")) return 21
+    streamChecks().valueOrNull() ?? 29
+}
+
+fun streamChecks(): Result<int> {
+    var reader = csvReader("x\ny\nbad\"\nmore") ?? return
+    val one = reader.nextRow() ?? return
+    val two = reader.nextRow() ?? return
+    val first = one ?? return Ok(22)
+    val second = two ?? return Ok(23)
+    if (first[0] != "x" || second[0] != "y") return Ok(24)
+    val error = reader.nextRow().failureOrNull() ?? return Ok(25)
+    val again = reader.nextRow().failureOrNull() ?? return Ok(26)
+    if (error.code != "csv.quote" || again.code != error.code || again.message != error.message) return Ok(27)
+    var empty = csvReader("a\n", true) ?? return
+    val end = empty.nextRow() ?? return
+    val stillEnd = empty.nextRow() ?? return
+    if (end != null || stillEnd != null) return Ok(28)
+    Ok(0)
+}

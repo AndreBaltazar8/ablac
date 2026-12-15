@@ -1,0 +1,120 @@
+import "abla/result"
+import "abla/text"
+
+/** A CSV header (null unless requested) and the data records in input order. */
+class CsvTable(val header: array<string>?, val rows: array<array<string>>)
+
+/** A cursor over one string. Open with csvReader and advance with nextRow. */
+class CsvReader(
+    val text: string,
+    var header: array<string>? = null,
+    var offset: int = 0,
+    var lineStart: int = 0,
+    var line: int = 1,
+    var row: int = 1,
+    var width: int = 0,
+    var failure: Failure? = null
+)
+
+private fun CsvReader.reject(code: string, reason: string, field: int, line: int, column: int): Result<array<string>?> {
+    val error = Failure(code, "$reason at line $line, column $column", "row ${this.row}, field $field")
+    this.failure = error
+    Err<array<string>?>(error)
+}
+
+// Count a CRLF pair once, even inside quotes. Retain the original bytes in the field.
+private fun CsvReader.newline(): void {
+    val cr = this.text[this.offset] == 13
+    this.offset = this.offset + 1
+    if (cr && this.offset < this.text.size && this.text[this.offset] == 10) this.offset = this.offset + 1
+    this.line = this.line + 1
+    this.lineStart = this.offset
+}
+
+/** Read one complete data row, Ok(null) at end, or the first failure on this and every subsequent call. */
+fun CsvReader.nextRow(): Result<array<string>?> {
+    val prior = this.failure
+    if (prior != null) return Err<array<string>?>(prior)
+    val text = this.text
+    if (this.offset >= text.size) return Ok<array<string>?>(null)
+    val fields: array<string> = []
+    while (true) {
+        val field = fields.size + 1
+        val line = this.line
+        val column = this.offset - this.lineStart + 1
+        if (this.width > 0 && field > this.width) {
+            return this.reject("csv.width", "Expected ${this.width} fields", field, line, column)
+        }
+        val start = this.offset
+        if (start < text.size && text[start] == 34) {
+            this.offset = start + 1
+            var escaped = false
+            while (this.offset < text.size) {
+                val b = text[this.offset]
+                if (b == 34) {
+                    if (this.offset + 1 == text.size || text[this.offset + 1] != 34) break
+                    escaped = true
+                    this.offset = this.offset + 2
+                } else if (b == 13 || b == 10) this.newline()
+                else this.offset = this.offset + 1
+            }
+            if (this.offset == text.size) return this.reject("csv.unclosed", "Unclosed quote", field, line, column)
+            val contents = text.slice(start + 1, this.offset)
+            fields.append(if (escaped) contents.replace("\"\"", "\"") else contents)
+            this.offset = this.offset + 1
+        } else {
+            while (this.offset < text.size) {
+                val b = text[this.offset]
+                if (b == 44 || b == 13 || b == 10) break
+                if (b == 34) return this.reject("csv.quote", "Quote in unquoted field", field, this.line, this.offset - this.lineStart + 1)
+                this.offset = this.offset + 1
+            }
+            fields.append(text.slice(start, this.offset))
+        }
+        val end = this.offset
+        val delimiter = if (end < text.size) text[end] else -1
+        if (delimiter == 44) {
+            this.offset = end + 1
+            continue
+        }
+        val at = end - this.lineStart + 1
+        if (delimiter == 13 && (end + 1 == text.size || text[end + 1] != 10)) {
+            return this.reject("csv.cr", "Expected LF after CR", field, this.line, at)
+        }
+        if (delimiter != -1 && delimiter != 13 && delimiter != 10) {
+            return this.reject("csv.afterQuote", "Unexpected byte after closing quote", field, this.line, at)
+        }
+        if (fields.size < this.width) {
+            return this.reject("csv.width", "Expected ${this.width} fields", field + 1, this.line, at)
+        }
+        if (delimiter != -1) this.newline()
+        break
+    }
+    if (this.width == 0) this.width = fields.size
+    this.row = this.row + 1
+    Ok<array<string>?>(fields)
+}
+
+/** Skip one leading UTF-8 BOM. When header is true, read the first record into reader.header. */
+fun csvReader(text: string, header: bool = false): Result<CsvReader> {
+    val start = if (text.startsWith("\xef\xbb\xbf")) 3 else 0
+    val reader = CsvReader(text, null, start, start)
+    if (header) {
+        val first = reader.nextRow() ?? return
+        if (first == null) return failed<CsvReader>("csv.header", "Missing header at line 1, column 1", "row 1, field 1")
+        reader.header = first
+    }
+    Ok(reader)
+}
+
+/** Collect a small CSV in memory. The header, if requested, is separate from the data rows. */
+fun csvRows(text: string, header: bool = false): Result<CsvTable> {
+    var reader = csvReader(text, header) ?? return
+    val rows: array<array<string>> = []
+    while (true) {
+        val next = reader.nextRow() ?? return
+        val row = next ?? break
+        rows.append(row)
+    }
+    Ok(CsvTable(reader.header, rows))
+}
