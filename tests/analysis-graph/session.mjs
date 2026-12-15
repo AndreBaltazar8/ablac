@@ -1187,6 +1187,34 @@ async function membersQuery(mode) {
     // Not after a `.`: nothing to list.
     assert.equal((await s.rpc('query/members', { uri: uri(main), offset: 3, revision: (await s.analyze()).revision })).result, null);
     await s.close();
+    // The prelude admits individual names. Other methods in the same modules need an import.
+    for (const [module, name, prefix, call] of [
+        ['text', 'lines', '.lin', 'fun count(s: string): int = s.lin().size'],
+        ['integer', 'addChecked', '.addC', 'fun inc(n: int): int? = n.addC(1)'],
+    ]) {
+        const source = '// 💡\nimport "abla/http"\n' + call + '\nfun main: int = 0\n';
+        const project = fixture(`member-import-${mode}-${module}`, { 'main.ab': source },
+            'name = "analysis-fixture"\nentry = "main.ab"\nvisibility = "imports"\n');
+        const file = path.join(project, 'main.ab');
+        const service = await start(project, { mode });
+        const lookup = async (text) => {
+            const snapshot = await service.analyze();
+            const offset = bytes(text.slice(0, text.indexOf(prefix) + prefix.length));
+            const result = await succeeded(service, 'query/members', { uri: uri(file), offset, revision: snapshot.revision });
+            return result.items.find(item => item.name === name);
+        };
+        const item = await lookup(source);
+        assert.equal(item.imported, false, name);
+        assert.deepEqual(item.import, { offset: bytes(source.slice(0, source.indexOf('fun '))), newText: `import "abla/${module}"\n` });
+        const body = Buffer.from(source.replace(prefix, '.' + item.name));
+        const { offset, newText } = item.import;
+        const fixed = Buffer.concat([body.subarray(0, offset), Buffer.from(newText), body.subarray(offset)]).toString();
+        await succeeded(service, 'document/open', { uri: uri(file), version: 1, text: fixed });
+        const visible = await lookup(fixed);
+        assert.ok(visible.imported && !visible.import);
+        assert.deepEqual(doc(await service.analyze(), file).diagnostics.filter(d => d.code.startsWith('E_')), []);
+        await service.close();
+    }
 }
 
 // An open document the entry does not import answers queries from its own analysis (the one typed on its own, graphSideIndexFor): after an idle
