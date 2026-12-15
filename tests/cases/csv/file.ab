@@ -36,11 +36,6 @@ fun checkFile(): Result<int> {
     val data = rows.nextRow() ?? return
     val row = data ?? return Ok(13)
     if (row[0] != "A") return Ok(14)
-    val missing = csvFile(Path("build/csv/not-present.csv"))
-    when (missing) {
-        is ResourceErr<CsvFileReader> -> { if (missing.error.code != "csv.open") return Ok(15) }
-        else -> return Ok(16)
-    }
     Ok(0)
 }
 
@@ -74,7 +69,44 @@ fun positions(): bool {
     fault.code == "csv.afterQuote" && fault.message.endsWith("line 3, column 6") && fault.detail == "row 2, field 1"
 }
 
+fun opens(name: string): bool {
+    val opened = csvFile(Path(name))
+    when (opened) {
+        is ResourceOk<CsvFileReader> -> {
+            var reader = move(opened.value)
+            val names = reader.readHeader().valueOrNull() ?? return false
+            names.join("|") == "sku|note"
+        }
+        else -> false
+    }
+}
+
+fun refused(name: string, reason: string): bool {
+    val opened = csvFile(Path(name))
+    when (opened) {
+        is ResourceErr<CsvFileReader> -> opened.error.code == "csv.open" && opened.error.detail == name &&
+            opened.error.message.contains(reason)
+        else -> false
+    }
+}
+
+fun checkPaths(): int {
+    if (Path("rows.csv").parent().text != "." || !opens("rows.csv")) return 30
+    if (!opens("linked.csv")) return 31
+    if (!opens("alias/rows.csv")) return 32
+    if (!refused("missing.csv", "not found")) return 33
+    if (!refused("data", "not a regular file")) return 34
+    // A privileged account may still be able to read a mode-000 file.
+    if (!Path("denied.csv").readTextResult().succeeded && !refused("denied.csv", "permission denied")) return 35
+    val directory = secureDirectory(".")
+    val link = directory.openRegularFile("linked.csv")
+    if (link.descriptor >= 0) return 36
+    0
+}
+
 fun main: int {
+    val paths = checkPaths()
+    if (paths != 0) return paths
     if (!positions()) return 27
     val status = checkFile().valueOrNull() ?? return 17
     if (status != 0) return status

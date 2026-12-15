@@ -2,6 +2,7 @@ import "abla/csv"
 import "abla/fs"
 import "abla/fs/secure"
 import "abla/result"
+import "abla/sys/linux"
 
 /** Owns the file. Pass an open handle with CsvFileReader(move(file)) or open a path with csvFile. */
 resource class CsvFileReader(
@@ -12,12 +13,31 @@ resource class CsvFileReader(
     var failure: Failure? = null
 )
 
-/** Open a regular file. The parent directory and file must not themselves be symlinks. */
+// linuxOpen returns a descriptor with no automatic close. Transfer it directly
+// to the owning handle. O_CLOEXEC | O_NONBLOCK avoids waiting on a FIFO
+// before isRegular checks the opened file.
+private trusted fun csvOpen(path: string): SecureFile {
+    for (byte in path) if (byte == 0) return SecureFile(-22)
+    SecureFile(linuxOpen(path, 524288 | 2048).descriptor)
+}
+
+private fun csvOpenReason(status: int): string =
+    if (status == 2) "file not found"
+    else if (status == 13 || status == 1) "permission denied"
+    else if (status == 20) "path component is not a directory"
+    else if (status == 40) "too many symbolic links"
+    else if (status == 22) "invalid path"
+    else "system error $status"
+
+/** Open a regular file, following symbolic links. Relative paths start in the working directory. */
 fun csvFile(path: Path): ResourceResult<CsvFileReader> {
-    val directory = secureDirectory(path.parent().text)
-    val file = directory.openRegularFile(path.name())
+    val file = csvOpen(path.text)
     if (file.descriptor < 0) {
-        return ResourceErr<CsvFileReader>(Failure("csv.open", "Cannot open CSV file", path.text, -file.descriptor))
+        val status = -file.descriptor
+        return ResourceErr<CsvFileReader>(Failure("csv.open", "Cannot open CSV file: ${csvOpenReason(status)}", path.text, status))
+    }
+    if (!file.isRegular()) {
+        return ResourceErr<CsvFileReader>(Failure("csv.open", "Cannot open CSV file: not a regular file", path.text))
     }
     ResourceOk<CsvFileReader>(CsvFileReader(move(file)))
 }

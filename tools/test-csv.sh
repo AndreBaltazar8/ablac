@@ -27,7 +27,18 @@ echo "CSV corpus passed under # (interp, jit, auto), native and Wasm (fast and r
 
 # Native files. Instrument only the test copy so normal reads pay no counting cost.
 "$compiler" build tests/cases/csv/file.ab -o "$out/file" --no-cache
-"$out/file"
+(
+    fixture=$(mktemp -d "$out/paths.XXXXXXXX")
+    trap 'rm -rf "$fixture"' EXIT
+    mkdir -p "$fixture/data" "$fixture/build/csv"
+    printf 'sku,note\nA,ok\n' >"$fixture/rows.csv"
+    cp "$fixture/rows.csv" "$fixture/data/"
+    cp "$fixture/rows.csv" "$fixture/denied.csv"
+    chmod 000 "$fixture/denied.csv"
+    ln -s rows.csv "$fixture/linked.csv"
+    ln -s data "$fixture/alias"
+    (cd "$fixture" && ../file)
+)
 {
     echo 'import "abla/io"'
     echo 'import "abla/text"'

@@ -109,9 +109,11 @@ fun main {
 
 `csvFile(path)` returns a `ResourceResult<CsvFileReader>` because the reader
 owns an open file. `move` transfers it to the local reader, which closes it
-on scope exit, including an early return. The opener expects a regular
-file and refuses a symlink for the file or its immediate parent directory.
-If you already own a `SecureFile`, use `CsvFileReader(move(file))`.
+on scope exit, including an early return. The opener follows symbolic
+links and accepts regular files only. A bare name like `people.csv` is
+relative to the working directory. To refuse a link at the file name,
+use `SecureDirectory.openRegularFile` from `abla/fs/secure` and pass the
+handle to `CsvFileReader(move(file))`.
 
 Call `readHeader()` once before reading rows to get the column names, or
 skip it to treat the first row as data. Each `nextRow()` returns a
@@ -121,7 +123,7 @@ End and failure persist across calls. No failed record yields a partial row.
 
 | Code | Meaning |
 |---|---|
-| `csv.open` | Could not open the file. The detail gives the path. |
+| `csv.open` | The message gives the reason, such as a missing file or permission denied. The detail gives the path. |
 | `csv.read` | The file read failed. Complete buffered records are returned first. |
 | `csv.headerOrder` | A read already started. This call consumes no record. |
 
