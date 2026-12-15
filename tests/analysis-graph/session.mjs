@@ -4746,6 +4746,9 @@ async function namedArgumentDiagnostics(mode) {
         const unknown = 'E_NAMED_ARGUMENT_UNKNOWN';
         const [typo] = await check(bad, [unknown]);
         assert.ok(cli.stderr.includes(typo.message), cli.stderr);
+        const hint = 'did you mean `header`?';
+        assert.deepEqual(typo.help, [hint]);
+        assert.ok(cli.stderr.includes('help: ' + hint), cli.stderr);
         const start = bytes(bad.slice(0, bad.indexOf('headers')));
         assert.deepEqual(typo.range, { start, end: start + bytes('headers = true') });
         await check(bad.replace('headers', 'header'), []);
@@ -4753,10 +4756,22 @@ async function namedArgumentDiagnostics(mode) {
         const fn = 'fun count(header: bool): int = 1\n';
         await check(fn + 'fun main: int = count(headers = true)\n', [unknown, 'E_NAMED_ARGUMENT_REQUIRED']);
         await check(fn + 'fun main: int = count(true, header = false)\n', ['E_NAMED_ARGUMENT_DUPLICATE']);
-        await check('class Options(val header: bool = false)\nfun main { val o = Options(headers = true) }\n', [unknown]);
+        const [ctor] = await check('class Options(val header: bool = false)\nfun main { val o = Options(headers = true) }\n', [unknown]);
+        assert.deepEqual(ctor.help, [hint]);
+        for (const [declaration, call] of [
+            ['fun count(header: int = 0, heater: int = 0): int = 1', 'count(heaxer = 2)'],
+            ['fun count(header: bool = false): int = 1', 'count(true, headers = true)'],
+            ['fun count(header: bool = false): int = 1', 'count(headers = true, header = false)'],
+            ['fun count(header: bool = false): int = 1', 'count(missing = true)'],
+            ['class Store { fun getValue(): int = 0 }\nclass Options(val header: int by Store())', 'Options(headers = 1)'],
+        ]) {
+            const [rejected] = await check(`${declaration}\nfun main { val result = ${call} }\n`, [unknown]);
+            assert.deepEqual(rejected.help ?? [], [], call);
+        }
         const target = 'E_NAMED_ARGUMENT_TARGET';
         await check('class Parser {\n' + fn + '}\nfun main: int = Parser().count(headers = true)\n', [target]);
-        await check(fn + 'fun count(heater: int): int = 2\nfun main: int = count(headers = true)\n', [target, 'E_SEMANTIC']);
+        const [ambiguous] = await check(fn + 'fun count(heater: int): int = 2\nfun main: int = count(headers = true)\n', [target, 'E_SEMANTIC']);
+        assert.deepEqual(ambiguous.help ?? [], []);
         await check('class Span(val a: int, val b: int)\nfun main { val (a, b, c) = Span(1, 2) }\n', ['E_DESTRUCTURE']);
         // Other pre-semantic errors already have semantic locations. Keep exactly one.
         const [generic] = await check('fun <T> first(xs: array<T>): T = xs[0]\nfun main: int = first<int, int>([1])\n', ['E_SEMANTIC']);
