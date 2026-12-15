@@ -80,15 +80,17 @@ try {
     for (const [source, reason, csv = false] of [
         ['import "abla/fs"\nfun main(): int = path("notes.txt").readText().size\n', "compile.effect-denied:filesystem.read"],
         ['import "abla/compiler"\n#compilerGrant("filesystem.read")\nfun main: int = 0\n', "compile.capability-not-authorized:filesystem.read"],
-        ['import "abla/csv/file"\nimport "abla/fs"\nfun main { val opened = csvFile(Path("people.csv")) }\n', "compile.effect-denied:trusted.native", true],
+        ['import "abla/csv/file"\nimport "abla/fs"\nfun main {\n    // 🍵\n    val opened = csvFile(Path("people.csv"))\n    val other = csvFile(Path("people.csv"))\n}\n', "compile.effect-denied:trusted.native", true],
     ]) {
         const denied = await run(source, [["people.csv", "name\nAda\n"]]);
         const chain = /^error\[E_SEMANTIC\]: (.+)$/m.exec(denied.stderr)?.[1];
+        const place = denied.locations[0];
         if (denied.ok || denied.status !== 1 || !chain?.startsWith(reason) ||
             !denied.diagnostics.includes("Details\n" + chain) || !denied.diagnostics.includes(fileMessage) ||
             !denied.diagnostics.includes("Run this program locally with ablac run main.ab") ||
             /authorize it|^help:.*#compilerGrant/m.test(denied.diagnostics) || denied.diagnostics.includes("csvReader(text)") !== csv ||
-            (csv && (denied.locations[0].file !== null || !denied.locations[0].message.startsWith(fileMessage)))) {
+            (csv && (place.file !== "main.ab" || place.start !== source.indexOf("csvFile(") ||
+                source.slice(place.start, place.end) !== 'csvFile(Path("people.csv"))' || !place.message.startsWith(fileMessage)))) {
             fail(`missing file guidance for ${reason} in ${denied.diagnostics}`);
         }
     }

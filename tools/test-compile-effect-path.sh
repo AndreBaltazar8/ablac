@@ -5,6 +5,33 @@ project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
 output_directory="$project_root/build/compile-effect-path"
 mkdir -p "$output_directory"
+# The primary belongs to the first denied call in the companion file, even
+# after multibyte text. The grant still belongs to the entry's compile site.
+cat >"$output_directory/helper.ab" <<'SRC'
+import "abla/csv/file"
+import "abla/fs"
+fun count(): int {
+    // 🍵
+    val opened = csvFile(Path("people.csv"))
+    val second = csvFile(Path("people.csv"))
+    0
+}
+SRC
+cat >"$output_directory/main.ab" <<'SRC'
+import "helper.ab"
+fun wrap(): int = count()
+val total = #wrap()
+fun main: int = total
+SRC
+log="$output_directory/location.log"
+if "$compiler" --emit-llvm "$output_directory/main.ab" >/dev/null 2>"$log"; then
+    echo "expected CSV file denial" >&2
+    exit 1
+fi
+grep -Fxq "source[semantic]:$output_directory/helper.ab:88:115" "$log" &&
+    grep -Fq " --> $output_directory/helper.ab:5:18" "$log" &&
+    grep -Fxq "source[site]:$output_directory/main.ab:57:64" "$log" ||
+    { cat "$log" >&2; exit 1; }
 "$compiler" build "$project_root/tests/cases/compiler/compile-effect-path.ab" \
     -o "$output_directory/regression" --fast
 set +e

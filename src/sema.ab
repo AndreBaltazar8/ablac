@@ -5826,15 +5826,24 @@ fun bootstrapCompileEffectPathVisit(
     true
 }
 
+// Filled on the way back from the successful path only. The innermost
+// user call is the one that enters the library or calls the provider.
+class BootstrapEffectCall(var source: string = "", var begin: int = 0, var end: int = 0)
+
+fun bootstrapEffectBodySource(candidate: BootstrapDeclaration, fallback: string): string =
+    if (candidate.generatedNamespace != "") ""
+    else if (candidate.sourceIdentity != "") candidate.sourceIdentity else fallback
+
 fun bootstrapCompileEffectPath(
     expression: BootstrapExpression,
     declarations: array<BootstrapDeclaration>,
     summary: BootstrapCompileEffectSummary,
     effect: int,
     depth: int
-): string = bootstrapCompileEffectPathSearch(
-    expression, declarations, summary, effect, depth, [], []
-)
+): string {
+    var call = BootstrapEffectCall()
+    bootstrapCompileEffectPathSearch(expression, declarations, summary, effect, depth, [], [], "", call)
+}
 
 fun bootstrapCompileEffectPathSearch(
     expression: BootstrapExpression,
@@ -5843,7 +5852,9 @@ fun bootstrapCompileEffectPathSearch(
     effect: int,
     depth: int,
     var visitedKeys: array<string>,
-    var visitedDepths: array<int>
+    var visitedDepths: array<int>,
+    source: string,
+    var call: BootstrapEffectCall
 ): string {
     var path = ""
     if (depth < 32 && expression.kind == "call") {
@@ -5882,7 +5893,9 @@ fun bootstrapCompileEffectPathSearch(
                         effect,
                         depth + 1,
                         visitedKeys,
-                        visitedDepths
+                        visitedDepths,
+                        bootstrapEffectBodySource(candidate, ""),
+                        call
                     )
                     bootstrapCompileEffectsInLibrary = outerLibrary
                     if (nested != "") path = "${candidate.name}->$nested"
@@ -5917,7 +5930,9 @@ fun bootstrapCompileEffectPathSearch(
                         effect,
                         depth + 1,
                         visitedKeys,
-                        visitedDepths
+                        visitedDepths,
+                        bootstrapEffectBodySource(candidate, owner.sourceIdentity),
+                        call
                     )
                     if (nested != "") {
                         path = "${owner.name}.${candidate.name}->$nested"
@@ -5959,12 +5974,22 @@ fun bootstrapCompileEffectPathSearch(
                         effect,
                         depth + 1,
                         visitedKeys,
-                        visitedDepths
+                        visitedDepths,
+                        bootstrapEffectBodySource(candidate, ""),
+                        call
                     )
                     if (nested != "") path = "$name->$nested"
                 }
             }
             declaration = declaration + 1
+        }
+    }
+    if (path != "" && call.source == "" && expression.end > expression.begin) {
+        val file = bootstrapGenericSourceFile(source)
+        if (bootstrapEvalUserSource(file)) {
+            call.source = file
+            call.begin = expression.begin
+            call.end = expression.end
         }
     }
     var child = 0
@@ -5976,7 +6001,9 @@ fun bootstrapCompileEffectPathSearch(
             effect,
             depth,
             visitedKeys,
-            visitedDepths
+            visitedDepths,
+            source,
+            call
         )
         child = child + 1
     }
@@ -12674,6 +12701,10 @@ class BootstrapAnalyzer(
     }
 
     fun fail(code: string) {
+        this.failLocated(code, "")
+    }
+
+    fun failLocated(code: string, location: string) {
         if (code == "array.element-type") {
             for (stop in this.stackDepthStoppedSources) {
                 if (stop.source == this.currentSourceIdentity &&
@@ -12736,7 +12767,8 @@ class BootstrapAnalyzer(
                 "${this.diagnostics}source[generated-origin]:${this.currentGeneratedNamespace}:${this.currentGeneratedOriginBegin}:${this.currentGeneratedOriginEnd}\n"
         } else this.diagnostics =
             "${this.diagnostics}error[E_SEMANTIC]: ${bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(code))}\n"
-        if (this.currentSourceIdentity != "") {
+        if (location != "" && this.currentGeneratedNamespace == "") this.diagnostics = "${this.diagnostics}$location"
+        else if (this.currentSourceIdentity != "") {
             var begin = if (this.inferSource == this.currentSourceIdentity) {
                 this.inferBegin
             } else 0
@@ -20367,18 +20399,23 @@ fun bootstrapInferCompile(
             siteGrants
         )
         if (madeDenied != 0) {
-            val path = bootstrapCompileEffectPath(
+            var call = BootstrapEffectCall()
+            val path = bootstrapCompileEffectPathSearch(
                 expression.children[0],
                 made,
                 summary,
                 bootstrapFirstCompileEffect(madeDenied),
-                0
+                0, [], [], analyzer.currentSourceIdentity, call
             )
             // The help names the capability, the grant line and the manifest line, and the path up to the library.
             bootstrapPendingTypedHelp = bootstrapCompileGrantHelp(
                 bootstrapCompileEffectName(madeDenied), analyzer.currentSourceIdentity, analyzer.compileEffectPathShown(path)
             )
-            analyzer.fail("compile.effect-denied:${bootstrapCompileEffectName(madeDenied)}:$path")
+            val site = bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
+            val location = if (call.source == "") "" else
+                "source[semantic]:${call.source}:${call.begin}:${call.end}\n" +
+                (if (site == "") "" else "source[site]:$site:${expression.begin}:${expression.end}\n")
+            analyzer.failLocated("compile.effect-denied:${bootstrapCompileEffectName(madeDenied)}:$path", location)
         }
     }
     // A site that can reach a granted capability whose result may differ between builds is reported (decision
