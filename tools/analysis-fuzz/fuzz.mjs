@@ -155,6 +155,13 @@ function readReplies(stream, receive) {
   stream.on("end", () => { if (size) finish(); });
 }
 
+// A descendant can keep stdout or stderr open after the service exits. Killing the service alone then
+// leaves the session waiting for "close" forever. Drain normally up to the deadline, then drop the pipes.
+function expire(child) {
+  child.kill("SIGKILL");
+  for (const pipe of child.stdio) pipe.destroy();
+}
+
 // JSON.parse accepts unpaired UTF-16 code units. Abla's JSON reader requires Unicode scalars.
 function hasLoneSurrogate(value) {
   if (typeof value === "string") return /[\ud800-\udfff]/u.test(value);
@@ -195,11 +202,11 @@ function session(index) {
     child.stderr.on("data", (d) => { if (stderr.length < 4000) stderr += d.toString("latin1"); });
     child.stdin.on("error", () => {}); child.stdin.end(bytes);
     const poll = setInterval(() => { try { const s = fs.readFileSync(`/proc/${child.pid}/status`, "latin1"); const m = /VmHWM:\s+(\d+)/.exec(s); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 200);
-    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, seconds * 1000);
+    const timer = setTimeout(() => { timedOut = true; expire(child); }, seconds * 1000);
     child.on("close", (code, signal) => {
       if (done) return; done = true; clearInterval(poll); clearTimeout(timer); tally.sessions++;
       if (otherBytes > Math.max(300 * 1048576, 4 * bytes.length)) fail("output", "aggregate", `${otherBytes} reply bytes outside full snapshots`);
-      if (timedOut) fail("hang", "timeout", `no end in ${seconds} s`);
+      if (timedOut) fail("hang", "timeout", `service or reply pipes still open after ${seconds} s`);
       else if (signal) fail("crash", signal, `signal ${signal}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)}`);
       else if (code !== 0) fail("exit", `${code}`, `exit ${code}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)}`);
       if (peak > residentLimitKb) fail("memory", "rss", `resident ${peak} KB`);
@@ -243,29 +250,40 @@ function sinceSession(index) {
     const child = spawn("prlimit", [`--as=${gigabytes * 1073741824}`, "--", compiler, "analyze", "--stdio"], { cwd: ws, env, stdio: ["pipe", "pipe", "pipe"] });
     const problems = [];
     const oversizedReply = new Error("oversized reply");
-    let oversized = 0; const waiting = []; let peak = 0; let stderr = ""; let forced = false; const sent = [];
+    let oversized = 0; let peak = 0; let stderr = ""; const sent = [];
+    let waiting, shutdownTimer, forced = false, hang = "";
     readReplies(child.stdout, (line, size) => {
       if (line === null) oversized = size;
-      const w = waiting.shift();
-      if (w) w(line);
+      if (waiting) waiting(line);
       else if (!problems.length) problems.push("unexpected extra reply");
     });
+    // readReplies delivers a final unterminated line first. EOF with a request still pending is a failure.
+    child.stdout.on("end", () => waiting?.());
     child.stderr.on("data", (d) => { if (stderr.length < 4000) stderr += d.toString("latin1"); });
     child.stdin.on("error", () => {});
     const poll = setInterval(() => { try { const m = /VmHWM:\s+(\d+)/.exec(fs.readFileSync(`/proc/${child.pid}/status`, "latin1")); if (m) peak = Math.max(peak, Number(m[1])); } catch {} }, 200);
     let idCounter = 1;
     const exchange = (method, params) => new Promise((ok, no) => {
+      const eof = new Error(`EOF before reply to ${method}`);
+      if (child.stdout.readableEnded || child.stdout.destroyed) return no(eof);
       const line = JSON.stringify({ schema: 1, id: idCounter++, method, params }); sent.push(line);
-      const timer = setTimeout(() => no(new Error(`no reply to ${method} in ${seconds} s`)), seconds * 1000);
-      waiting.push((reply) => {
+      const timer = setTimeout(() => {
+        hang = `no reply to ${method} in ${seconds} s`;
+        waiting = undefined;
+        expire(child);
+        no(new Error(hang));
+      }, seconds * 1000);
+      waiting = (reply) => {
         clearTimeout(timer);
-        if (reply === null) no(oversizedReply);
+        waiting = undefined;
+        if (reply === undefined) no(eof);
+        else if (reply === null) no(oversizedReply);
         else ok(reply);
-      });
+      };
       child.stdin.write(line + "\n");
     });
     const check = (condition, text) => { if (!condition) problems.push(text); };
-    (async () => {
+    const finished = (async () => {
       try {
         const parsed = (r) => { try { return JSON.parse(r); } catch { problems.push(`not JSON: ${r.slice(0, 80)}`); return {}; } };
         parsed(await exchange("initialize", { workspaceRoots: [ws], analysisMode: "graph-v2", entryPoints: [path.join(ws, "main.ab")] }));
@@ -302,20 +320,34 @@ function sinceSession(index) {
           void changedSmall;
         }
         await exchange("shutdown", {});
-      } catch (e) { if (e !== oversizedReply) problems.push(String(e.message ?? e)); }
-      clearInterval(poll); child.stdin.end();
-      setTimeout(() => { forced = child.kill("SIGKILL"); }, 2000).unref();
+      } catch (e) { if (!hang && e !== oversizedReply) problems.push(String(e.message ?? e)); }
+      if (hang) return;
+      child.stdin.end();
+      shutdownTimer = setTimeout(() => {
+        // A slow exit after the final reply is normal cleanup. Give the pipes their own deadline
+        // even if the service already exited and a descendant is the only writer left.
+        forced = child.kill("SIGKILL");
+        shutdownTimer = setTimeout(() => {
+          hang = "reply pipes still open 3 s after the shutdown grace period";
+          expire(child);
+        }, 3000);
+      }, 2000);
     })();
-    child.on("close", (code, signal) => {
+    child.on("close", async (code, signal) => {
+      // Settle any pending exchange before counting results, even if a pipe closed without an end event.
+      waiting?.();
+      await finished;
+      clearTimeout(shutdownTimer);
       clearInterval(poll); tally.sessions++;
       const bytes = Buffer.from(sent.join("\n") + "\n");
       const detail = `since session, ${sent.length} requests (peak ${peak} KB)`;
       if (oversized) note("output", "since-huge", `reply is ${oversized} bytes (limit ${MAX_REPLY_BYTES}; ${detail})`, index, bytes);
-      if (signal && !forced) note("crash", `since:${signal}`, `signal ${signal}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)} (${detail})`, index, bytes);
+      if (hang) note("hang", "since-timeout", `${hang} (${detail})`, index, bytes);
+      else if (signal && !forced) note("crash", `since:${signal}`, `signal ${signal}; ${stderr.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 200)} (${detail})`, index, bytes);
       else if (code !== 0 && !forced) note("exit", `since:${code}`, `exit ${code} (${detail})`, index, bytes);
       if (problems.length) note("since", problems[0].slice(0, 60), `${problems[0]} (${detail})`, index, bytes);
       if (peak > residentLimitKb) note("memory", "since-rss", `resident ${peak} KB (${detail})`, index, bytes);
-      if (!oversized && !problems.length && (forced || code === 0) && peak <= residentLimitKb) tally.ok++;
+      if (!oversized && !problems.length && !hang && (forced || code === 0) && peak <= residentLimitKb) tally.ok++;
       resolve();
     });
   });
