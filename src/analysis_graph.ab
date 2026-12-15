@@ -725,6 +725,26 @@ fun bootstrapAnalysisGraphSemantic(
         semantic.managedAliasEnds, semantic.managedAliasSources, semantic.managedAliasFiles)
 }
 
+// Strict visibility can name a provider before a later help line says there are several.
+// Only offer the single import once the whole diagnostic is available.
+fun bootstrapAnalysisStrictImportFix(var value: BootstrapFrontendDiagnostic, text: string): void {
+    val prefix = "add: import \""
+    var path = ""
+    for (help in value.help) {
+        if (help == BOOTSTRAP_STRICT_IMPORT_CHOICE_HELP) return
+        if (!help.startsWith(prefix) || !help.endsWith("\"") || help.size <= prefix.size + 1) continue
+        val offered = help.slice(prefix.size, help.size - 1)
+        if (path != "" && path != offered) return
+        path = offered
+    }
+    if (path.contains(".abla/packages/") || path.contains("\r")) return
+    if (path.startsWith("./") || path.startsWith("../") ||
+        (path.startsWith("abla/") && !path.endsWith("/") && !path.contains("//") &&
+            !path.contains(".") && !path.contains("\\"))) {
+        for (fix in bootstrapFrontendImportFix(text, path)) value.fixes.append(fix)
+    }
+}
+
 fun bootstrapAnalysisGraphDiagnostics(
     document: BootstrapAnalysisGraphDocument, project: BootstrapFrontendHostProject,
     semanticDiagnostics: string,
@@ -739,6 +759,9 @@ fun bootstrapAnalysisGraphDiagnostics(
         bootstrapFrontendAppendLocatedDiagnostics(text,
             "source[$kind]:${document.document.path}:", document.document.path,
             document.document.text, values)
+    }
+    for (value in values) if (value.code == "E_NAME_NOT_IMPORTED") {
+        bootstrapAnalysisStrictImportFix(value, document.document.text)
     }
     // A `main` that takes the arguments as a parameter: the fix reads them with processArgument (the parse's offsets are the text's).
     if (document.hostSource == "" && document.parsed.errors == 0) {
@@ -2935,6 +2958,9 @@ fun BootstrapAnalysisService.graphMissingImports(id: int, params: Json): string 
         if (bootstrapAnalysisBudgetExpired()) return bootstrapAnalysisError(id, "analysis_incomplete", "request time budget exceeded")
         val code = diagnostic.getString("code")
         if (code != "E_NAME_NOT_IMPORTED" && code != "E_SEMANTIC") continue
+        if (code == "E_NAME_NOT_IMPORTED") for (help in diagnostic.get("help").values) {
+            if (help.asString() == BOOTSTRAP_STRICT_IMPORT_CHOICE_HELP) return bootstrapAnalysisResponse(id, jsonNull())
+        }
         var line = bootstrapAnalysisGraphCarriedImport(diagnostic)
         if (line == "" && code == "E_NAME_NOT_IMPORTED") {
             val declaring = bootstrapAnalysisGraphNotImportedFrom(diagnostic.getString("message"))

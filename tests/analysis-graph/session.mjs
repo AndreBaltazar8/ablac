@@ -557,6 +557,49 @@ async function relativeImportFix(mode) {
     const after = doc(await s.analyze(), path.join(p, 'main.ab'));
     assert.deepEqual(after.diagnostics.filter((d) => d.severity !== 'warning').map((d) => d.message), [], 'the import fixes the program');
     await s.close();
+    await strictExtensionFix(mode, false);
+    await strictExtensionFix(mode, true);
+}
+
+// A transitive stdlib import needs a direct import. Duplicate providers need a choice,
+// even though the first help line suggests one relative path before the warning.
+async function strictExtensionFix(mode, duplicate) {
+    const files = duplicate ? {
+        'main.ab': 'import "dep.ab"\nfun count(text: string): int = text.decorate()\nfun main: int = enabled()\n',
+        'dep.ab': 'import "a.ab"\nimport "b.ab"\nfun enabled(): int = 0\n',
+        'a.ab': 'fun string.decorate(): int = 1\n',
+        'b.ab': 'fun string.decorate(): int = 2\n',
+    } : {
+        'main.ab': 'import "abla/http"\nfun count(text: string): int = text.lines().size\nfun main: int = 0\n',
+    };
+    const p = fixture(`strict-extension-${mode}-${duplicate}`, files, 'name = "analysis-fixture"\nentry = "main.ab"\nvisibility = "imports"\n');
+    const file = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    for (const version of [1, 2]) {
+        const text = (version === 1 ? '' : '// 💡\n') + files['main.ab'];
+        await succeeded(s, version === 1 ? 'document/open' : 'document/change', { uri: uri(file), version, text });
+        const a = await s.analyze();
+        const d = doc(a, file).diagnostics.find(d => d.code === 'E_NAME_NOT_IMPORTED');
+        assert.ok(d);
+        if (duplicate) {
+            assert.ok(a.documents.some(m => m.diagnostics.some(e => e.message.includes('symbol.duplicate'))));
+            assert.match(d.help.join(' '), /more than one module/);
+            assert.deepEqual(d.fixes ?? [], []);
+            continue;
+        }
+        assert.deepEqual(d.fixes?.map(f => f.title), ['Add import "abla/text"']);
+        const offset = bytes(text.slice(0, text.indexOf('fun count')));
+        const line = 'import "abla/text"\n';
+        assert.deepEqual(d.fixes[0].edits, [{ range: { start: offset, end: offset }, newText: line }]);
+        if (version === 2) {
+            const [{ range, newText }] = d.fixes[0].edits;
+            const source = Buffer.from(text);
+            const fixed = Buffer.concat([source.subarray(0, range.start), Buffer.from(newText), source.subarray(range.end)]).toString();
+            await succeeded(s, 'document/change', { uri: uri(file), version: 3, text: fixed });
+            assert.deepEqual(doc(await s.analyze(), file).diagnostics.filter(e => e.code.startsWith('E_')), []);
+        }
+    }
+    await s.close();
 }
 
 // The standard library's extension functions on built-in types need no import (the extension prelude): a strict package's module that calls `trim`
