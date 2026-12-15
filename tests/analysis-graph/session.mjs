@@ -4917,6 +4917,7 @@ async function genericDefaultDiagnostics(mode) {
                 const snapshot = await s.analyze();
                 assert.ok(snapshot.complete && !snapshot.deferred);
                 const diagnostics = doc(snapshot, source).diagnostics;
+                if (kind === 'wrapper') assert.equal(diagnostics.length, 1, JSON.stringify(diagnostics));
                 const error = diagnostics.find(d => d.message.includes(expected));
                 assert.ok(error, JSON.stringify(diagnostics));
                 assert.deepEqual(error.range, { start: startByte, end: startByte + 1 });

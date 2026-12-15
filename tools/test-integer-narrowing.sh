@@ -66,8 +66,27 @@ if command -v wasmtime >/dev/null; then
     [[ $(wasmtime "$output_directory/named.wasm") == "0 0" ]]
 fi
 
+# A class's literal default must fit even when no call inserts it.
+cat >"$output_directory/classes.ab" <<'EOF'
+class Unused(val n: u8 = 256)
+class Negative(val n: u8 = -1)
+class Signed(val n: i8 = 128)
+class Good(val n: u8 = 255, val m: i8 = -128)
+class Converted(val n: u8 = u8(256))
+class Overridden(val n: u8 = 257)
+fun main: int = int(Overridden(1).n)
+EOF
+err=$output_directory/classes.err
+if "$compiler" --emit-llvm "$output_directory/classes.ab" >/dev/null 2>"$err"; then
+    echo "accepted an out-of-range class default" >&2
+    exit 1
+fi
+[[ $(grep -c '^error\[' "$err") -eq 4 ]] || { cat "$err" >&2; exit 1; }
+for name in Unused Negative Signed Overridden; do
+    grep -Fq "integer.narrowing:$name@" "$err"
+done
+
 # An invalid inserted default's offset belongs to the declaring file.
-# The constructor has no separate function body to check it in.
 cat >"$output_directory/dep.ab" <<'EOF'
 class ByteBox(val n: u8 = 256, val b: bool = true)
 fun readByte(n: u8 = -1, b: bool = true): int = int(n)
@@ -93,7 +112,8 @@ if "$compiler" --emit-llvm "$output_directory/caller.ab" >/dev/null 2>"$err"; th
     echo "accepted an implicitly narrowing named argument" >&2
     exit 1
 fi
-[[ $(grep -c 'integer.narrowing:' "$err") -eq 8 ]] || { cat "$err" >&2; exit 1; }
+[[ $(grep -c 'integer.narrowing:' "$err") -eq 9 ]] || { cat "$err" >&2; exit 1; }
+grep -Fq 'dep.ab:26:27' "$err"
 for call in 'ByteBox(b = true)' 'readByte(b = true)' 'Reader().read(b = true)'; do
     start=$(LC_ALL=C grep -boF "$call" "$output_directory/caller.ab" | cut -d: -f1)
     grep -Fq "caller.ab:$start:$((start + ${#call}))" "$err"
