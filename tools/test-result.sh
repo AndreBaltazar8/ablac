@@ -102,6 +102,19 @@ if [[ $status -ne 101 ]] || ! grep -Fq 'panic: unwrap of an Err: level.9: failed
     exit 1
 fi
 
+# unwrap of a reference value (array, nullable array, class): the Err arm's panic gives no value (tests/cases/result/unwrap-reference.ab).
+output="$output_directory/unwrap-reference"
+rm -f "$output"
+"$compiler" build "$project_root/tests/cases/result/unwrap-reference.ab" -o "$output"
+set +e
+"$output"
+status=$?
+set -e
+if [[ $status -ne 42 ]]; then
+    echo "result: unwrap of a reference value expected 42, got $status" >&2
+    exit 1
+fi
+
 output="$output_directory/unwrap-panic-detail"
 rm -f "$output"
 "$compiler" build "$project_root/tests/cases/result/unwrap-panic-detail.ab" -o "$output"
