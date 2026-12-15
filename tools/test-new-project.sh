@@ -17,12 +17,14 @@ for project in hello-app hello-lib; do
     grep -Fx "name = \"$project\"" "$project/abla.toml"
     test -s "$project/.gitignore"
     test -s "$project/README.md"
+    grep -F "/docs/library-author.md)" "$project/README.md"
 done
 grep -Fx 'entry = "src/main.ab"' hello-app/abla.toml
 grep -Fx 'entry = "src/lib.ab"' hello-lib/abla.toml
 # The library's entry is an index over its modules, and the library still builds and tests through it.
 grep -Fx 'export import "greeting.ab"' hello-lib/src/lib.ab
-grep -Fx 'fun greeting(): string = "Hello, Abla!"' hello-lib/src/greeting.ab
+grep -Fx 'import "../src/lib.ab"' hello-lib/tests/greeting.ab
+grep -Fx 'fun libraryGreeting(): string = "Hello, Abla!"' hello-lib/src/greeting.ab
 grep -F 'AndreBaltazar8/setup-abla@v1' hello-lib/.github/workflows/ci.yml
 compiler_version=$("$compiler" --version)
 grep -Fx "          version: '${compiler_version#ablac }'" hello-lib/.github/workflows/ci.yml
@@ -42,6 +44,35 @@ grep -Fx '      - run: ablac test tests/greeting.ab' hello-lib/.github/workflows
     test -s build/lib.o
     [[ $("$builder" run examples/hello.ab) == 'Hello, Abla!' ]]
     "$builder" test tests/greeting.ab
+)
+
+# A shell glob works for both scaffolds. Bare test points there without the full usage.
+(
+    cd hello-lib
+    status=0
+    "$compiler" test >out 2>err || status=$?
+    [[ $status == 2 ]]
+    grep -F 'ablac test tests/*.ab' err
+    if grep -F 'usage: ablac build' err; then exit 1; fi
+    "$builder" test tests/*.ab
+)
+
+# Follow the author checklist with a local tag. Both greetings must resolve.
+export ABLA_PACKAGE_CACHE="$work/cache" GIT_ALLOW_PROTOCOL=file
+git -C hello-lib init -q
+git -C hello-lib add abla.toml src
+git -C hello-lib -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
+git -C hello-lib tag v0.1.0
+(
+    cd hello-app
+    {
+        printf 'import gitImportSource("hello-lib", "file://%s/hello-lib", "tag", "v0.1.0")\n' "$work"
+        sed '/println(greeting())/a\    println(libraryGreeting())' src/main.ab
+    } > combined.ab
+    mv combined.ab src/main.ab
+    "$builder" package update
+    "$builder" build --project . --offline
+    [[ $(build/hello-app) == $'Hello, Abla!\nHello, Abla!' ]]
 )
 
 cp hello-app/abla.toml before

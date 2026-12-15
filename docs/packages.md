@@ -1,5 +1,7 @@
 # Package imports
 
+To publish your own library, follow the [library author checklist](library-author.md).
+
 Abla package imports are typed compile-time source expressions. The concise
 GitHub form is:
 

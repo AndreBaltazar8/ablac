@@ -1,0 +1,72 @@
+# Library author checklist
+
+## Test the public entry
+
+Start in an empty directory with Git and Abla installed.
+
+```sh
+ablac new hello-lib --lib
+cd hello-lib
+ablac test tests/*.ab
+ablac run examples/hello.ab
+```
+
+Check that `abla.toml` declares the package name, a quoted version such as
+`"0.1.0"` and `entry = "src/lib.ab"`. The entry is the library's public
+[index](language.md#an-index-for-a-directory). Add an `export import` there
+for each module you want to expose. Import `../src/lib.ab` in the tests so
+a missing export fails before you tag a release.
+
+## Tag a local revision
+
+```sh
+git init
+git add .gitignore README.md abla.toml src tests examples
+git commit -m "First greeting library"
+git tag v0.1.0
+cd ..
+ablac new hello-app
+cd hello-app
+```
+
+In `src/main.ab`, add this import above the existing imports. Replace
+`/absolute/path/hello-lib` with the absolute path to the Git repository.
+
+```abla fragment
+import gitImportSource("hello-lib", "file:///absolute/path/hello-lib", "tag", "v0.1.0")
+```
+
+Add `println(libraryGreeting())` below `println(greeting())` in `main`.
+
+```sh
+ablac package update
+ablac run --project . --offline
+```
+
+You should see two greetings. The tag selects a commit. Working tree edits
+stay local. To test a change, commit it in the library, create a new tag,
+edit the tag in the app's import and run `ablac package update` again.
+Keep machine-specific URLs out of shared projects.
+
+## Use the published tag
+
+Make the library repository and tag available on GitHub. From a fresh
+consumer project, replace `owner/hello-lib` with its GitHub owner and repository.
+
+```sh
+ablac package add owner/hello-lib --tag v0.1.0
+```
+
+This adds the import to the entry module and pins it in `abla.lock`. Commit
+both files together. For later releases, `ablac package outdated` lists newer
+tags. Edit the tag in the import before running `ablac package update`.
+An unchanged tag still selects the same release.
+
+## Check catalog discovery
+
+Anyone who knows the repository can use `owner/hello-lib` directly.
+`ablac package info owner/hello-lib` shows the manifest and Git tags.
+[Catalog search](packages.md#inspecting-a-package) uses a separate list at
+[abla.dev](https://abla.dev/packages.toml). A Git tag alone does not add
+a listing. Once listed, check `ablac package search hello-lib` and
+`ablac package info hello-lib` to see what readers find.
