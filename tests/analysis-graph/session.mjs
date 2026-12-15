@@ -4898,6 +4898,38 @@ async function defaultArgumentSites(mode) {
 tests.default_argument_sites = () => defaultArgumentSites('graph-v1');
 tests.default_argument_sites_v2 = () => defaultArgumentSites('graph-v2');
 
+async function genericDefaultDiagnostics(mode) {
+    for (const [kind, declaration, expression, expected] of [
+        ['wrapper', 'class Bag<T>(val n: T = 256)', 'int(Bag<u8>().n)', 'integer.narrowing:Bag<u8>'],
+        ['function', 'fun <T> pick(n: T = 256): T = n', 'int(pick<u8>())', 'function.default:pick<T>'],
+    ]) {
+        const dep = '// 🍋\n' + declaration + '\n';
+        const main = 'import "dep.ab"\n// ' + '.'.repeat(100) + '\nfun main: int = ' + expression + '\n';
+        const p = fixture('generic-default-' + mode + '-' + kind, { 'dep.ab': dep, 'main.ab': main });
+        const source = path.join(p, 'dep.ab');
+        const startByte = bytes(dep.slice(0, dep.indexOf('256')));
+        const cli = spawnSync(compiler, ['--emit-llvm', path.join(p, 'main.ab')], { encoding: 'utf8' });
+        assert.equal(cli.status, 1, cli.stderr);
+        const s = await start(p, { mode });
+        try {
+            for (const opened of [false, true]) {
+                if (opened) await s.rpc('document/open', { uri: uri(source), version: 1, text: dep });
+                const snapshot = await s.analyze();
+                assert.ok(snapshot.complete && !snapshot.deferred);
+                const diagnostics = doc(snapshot, source).diagnostics;
+                const error = diagnostics.find(d => d.message.includes(expected));
+                assert.ok(error, JSON.stringify(diagnostics));
+                assert.deepEqual(error.range, { start: startByte, end: startByte + 1 });
+                assert.ok(cli.stderr.includes(error.message + '\nsource[semantic]:' + source + ':' +
+                    startByte + ':' + (startByte + 1) + '\n'), cli.stderr);
+                assert.deepEqual(doc(snapshot, path.join(p, 'main.ab')).diagnostics, []);
+            }
+        } finally { await s.close(); }
+    }
+}
+tests.generic_defaults = () => genericDefaultDiagnostics('graph-v1');
+tests.generic_defaults_v2 = () => genericDefaultDiagnostics('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
