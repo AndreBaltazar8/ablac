@@ -150,6 +150,28 @@ fun bootstrapMemberReceiverType(set: BootstrapAnalysisOccurrenceSet, text: strin
     bootstrapMemberTypeEndingAt(set, end)
 }
 
+// Use the header already computed from the tokens of this exact source.
+// Project completion keeps the first overload in source order. The name
+// scanner includes the receiver and skips lines preceding the declaration.
+fun bootstrapProjectHeaders(doc: Json?, source: string): Map<string, string> {
+    val headers: Map<string, string> = Map()
+    if (doc == null || doc.getString("text") != source) return headers
+    for (symbol in doc.get("symbols").values) {
+        if (!symbol.get("topLevel").asBoolean()) continue
+        val header = symbol.getString("signature")
+        var at = 0
+        for (line in header.split("\n")) {
+            val key = bootstrapDeclaredTopLevelName(line)
+            if (key != "") {
+                if (!headers.has(key)) headers.set(key, header.slice(at, header.size))
+                break
+            }
+            at = at + line.size + 1
+        }
+    }
+    headers
+}
+
 fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     val uri = params.getString("uri")
     if (!bootstrapAnalysisGraphUriValid(uri)) return bootstrapAnalysisError(id, "invalid_params", "members requires a local absolute file URI")
@@ -196,6 +218,8 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
         val source = module[1]
         // The name scanner only rewrites array<T>.member to array.member. Other receiver names are literal.
         if (!source.contains(receiverPrefix) && !(owner == "array" && source.contains("array<"))) continue
+        var project: Map<string, string> = Map()
+        var loaded = false
         for (line in source.split("\n")) {
             val declared = bootstrapDeclaredTopLevelName(line)
             val dotAt = declared.indexOf(".")
@@ -205,7 +229,12 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
             val key = "$member\n${module[0]}"
             if (seen.has(key)) continue
             seen.set(key, true)
-            var signature = line.trim()
+            val file = bootstrapAnalysisGraphPath(module[0])
+            if (!loaded) {
+                project = bootstrapProjectHeaders(index.documents.get(file), source)
+                loaded = true
+            }
+            var signature = project.get(declared) ?? line.trim()
             if (signature.endsWith("{")) signature = signature.slice(0, signature.size - 1).trim()
             items.append($json {"name": member, "kind": "function", "signature": signature, "module": module[0], "imported": true})
         }
@@ -522,6 +551,8 @@ fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
             bootstrapImportableSignatures.set(file, signature)
         }
         val spelling = bootstrapImportableSpelling(path, file)
+        var project: Map<string, string> = Map()
+        var loaded = false
         for (declared in bootstrapImportableNames.get(file) ?? []) {
             if (!declared[0].lowercase().startsWith(wanted)) continue
             val key = "${declared[0]}\n$file"
@@ -529,7 +560,13 @@ fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
             val fixes = bootstrapFrontendImportFix(text, spelling)
             if (fixes.size == 0) continue
             seen.set(key, true)
-            items.append($json {"name": declared[0], "kind": bootstrapImportableKind(declared[1]), "signature": declared[1], "module": bootstrapAnalysisGraphUri(file),
+            if (!loaded) {
+                loaded = true
+                val doc = index.documents.get(file)
+                if (doc != null && !open && source == "") source = Path(file).readTextResult().text
+                project = bootstrapProjectHeaders(doc, source)
+            }
+            items.append($json {"name": declared[0], "kind": bootstrapImportableKind(declared[1]), "signature": project.get(declared[0]) ?? declared[1], "module": bootstrapAnalysisGraphUri(file),
                 "import": {"offset": fixes[0].begin, "newText": fixes[0].newText}})
             if (items.size >= 60) break
         }

@@ -968,12 +968,53 @@ async function destructuredNames(mode) {
     await s.close();
 }
 
+// The direct extension and the transitive import suggestions share the snapshot's
+// signatures. Check the first overload, including the default inside its header.
+async function projectHeaders(mode) {
+    const main = 'import "lib.ab"\nfun main { println(bridge()) }\n// x.pro\n';
+    const header = (name, arg) => `fun ${name}(\n    ${arg}: int = 1\n): int`;
+    const overloads = (name, arg) => `${header(name, arg)} = ${arg}\nfun ${name}(s: string): int = s.size\n`;
+    const sources = (arg) => ({
+        'lib.ab': 'import "via.ab"\nfun bridge(): int = probeVia()\n' + overloads('string.probe', arg),
+        'via.ab': overloads('probeVia', arg) + `fun probeBody(${arg}: int): int = ${arg} + 1\n`,
+    });
+    const p = fixture(`project-headers-${mode}`, { 'main.ab': main, ...sources('initial') });
+    const s = await start(p, { mode });
+    async function check(arg) {
+        const { revision } = await s.analyze();
+        const params = { uri: uri(path.join(p, 'main.ab')), revision };
+        const members = await succeeded(s, 'query/members', { ...params, type: 'string', offset: bytes(main) - 1 });
+        const imports = await succeeded(s, 'query/importable', { ...params, prefix: 'probe' });
+        const signatures = (result, name) => result.items.filter(i => i.name === name).map(i => i.signature);
+        assert.deepEqual(signatures(members, 'probe'), [header('string.probe', arg)]);
+        assert.deepEqual(signatures(imports, 'probeVia'), [header('probeVia', arg)]);
+        assert.deepEqual(signatures(imports, 'probeBody'), [`fun probeBody(${arg}: int): int`]);
+    }
+    await check('initial');
+    await check('initial');
+    for (const [action, arg, version] of [
+        ['open', 'unsaved', 1], ['change', 'modified', 2], ['close', 'initial'],
+        ['open', 'reopened', 2], ['close', 'initial'],
+    ]) {
+        for (const [file, text] of Object.entries(sources(arg))) {
+            const params = { uri: uri(path.join(p, file)) };
+            if (action !== 'close') Object.assign(params, { version, text });
+            await succeeded(s, 'document/' + action, params);
+        }
+        await check(arg);
+    }
+    for (const [file, text] of Object.entries(sources('diskChange'))) fs.writeFileSync(path.join(p, file), text);
+    await check('diskChange');
+    await s.close();
+}
+
 // query/members (analysis-members-v1): after a `.`, the extension functions of the receiver's type. `xs.fil` on an array lists `filter` of
 // abla/array/query with the import line that module needs (its offset and text) while main.ab does not import it, and the same name without
 // an import once it does; a project module's extension is listed as imported when main.ab imports that module; a string lists the standard
 // library's `trim`, which the extension prelude needs no import for. A cursor not after a `.` or after a receiver the compiler typed with no extension owner answers null. Asking builds
 // nothing analyze needs: the answer is the same with or without a first query.
 async function importableNames(mode) {
+    await projectHeaders(mode);
     const files = {
         'main.ab': 'import "seen.ab"\nfun main: int {\n    val a = helperSeen()\n    val b = help\n    val c = Js\n    return 0\n}\n',
         'seen.ab': 'fun helperSeen(): int = 1\n',
