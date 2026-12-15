@@ -4798,6 +4798,62 @@ async function namedArgumentDiagnostics(mode) {
 tests.named_arguments = () => namedArgumentDiagnostics('graph-v1');
 tests.named_arguments_v2 = () => namedArgumentDiagnostics('graph-v2');
 
+async function constructorArguments(mode) {
+    // Both files contain non-ASCII text. A default's byte range can also
+    // be a valid (but unrelated) range in the caller.
+    const dep = '// 🍋\nclass Bag(val n: int, val flag: bool = true)\n' +
+        'class Wrong(val count: int = "oops")\n' +
+        'class Global(val active: bool = 1)\n' +
+        'class Sink(val receive: (int) -> void, val limit: int = 0)\n';
+    const main = 'import "dep.ab"\n// 🍵 ' + '.'.repeat(100) + '\nfun main {\n' +
+        '    val a = Bag("first", true)\n' +
+        '    val b = Bag(n = "named")\n' +
+        '    val c = Bag(flag = 123, n = "second")\n' +
+        '    val d = Wrong()\n' +
+        '    val got: array<int> = []\n' +
+        '    val e = Sink({ x: int -> got.append(x) })\n}\n' +
+        // Global initializers have no enclosing function body to prove a default binding.
+        'val fallback = Global()\n';
+    const p = fixture('constructor-arguments-' + mode, { 'main.ab': main, 'dep.ab': dep });
+    const file = path.join(p, 'main.ab');
+    const other = path.join(p, 'dep.ab');
+    const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+    assert.equal(cli.status, 1, cli.stderr);
+    function span(text, token) {
+        const start = bytes(text.slice(0, text.indexOf(token)));
+        return { start, end: start + bytes(token) };
+    }
+    const s = await start(p, { mode });
+    try {
+        const snapshot = await s.analyze();
+        const diagnostics = snapshot.documents.flatMap(d => d.diagnostics.map(v => ({ ...v, uri: d.uri })))
+            .filter(v => v.code === 'E_SEMANTIC');
+        assert.equal(diagnostics.length, 7, JSON.stringify(diagnostics));
+        for (const [token, parameter, expected, actual] of [
+            ['"first"', 'n', 'int', 'string'], ['"named"', 'n', 'int', 'string'],
+            ['"second"', 'n', 'int', 'string'], ['123', 'flag', 'bool', 'int'],
+            ['"oops"', 'count', 'int', 'string'],
+            ['Global()', 'active', 'bool', 'int'],
+            ['{ x: int -> got.append(x) }', 'receive', '(int) -> void', 'FnMut(int) -> void'],
+        ]) {
+            const source = token === '"oops"' ? other : file;
+            const range = span(source === other ? dep : main, token);
+            const line = `source[semantic]:${source}:${range.start}:${range.end}`;
+            assert.ok(cli.stderr.includes(line), cli.stderr);
+            const error = diagnostics.find(d => d.uri === uri(source) && d.range.start === range.start);
+            assert.ok(error, JSON.stringify(diagnostics));
+            assert.deepEqual(error.range, range);
+            const help = error.help[0];
+            assert.ok(help.includes('`' + parameter + '`') && help.includes('expects `' + expected + '`, but got `' + actual + '`'), help);
+            assert.ok(cli.stderr.includes('help: ' + help), cli.stderr);
+        }
+        const site = span(main, 'Wrong()');
+        assert.ok(cli.stderr.includes(`source[site]:${file}:${site.start}:${site.end}`), cli.stderr);
+    } finally { await s.close(); }
+}
+tests.constructor_arguments = () => constructorArguments('graph-v1');
+tests.constructor_arguments_v2 = () => constructorArguments('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

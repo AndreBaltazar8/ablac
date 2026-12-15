@@ -1,5 +1,6 @@
 import "source_rewrite.ab"
 import "named_overload.ab"
+import "named_arguments.ab"
 import "analysis_budget.ab"
 import "call_targets.ab"
 import "abla/unsafe/memory/raw"
@@ -21517,7 +21518,7 @@ fun bootstrapInferCall(
                 analyzer
                     .fail("integer.narrowing:${expression.text}@${expression.children[parameter].begin}:$expected:$actual")
             } else if (!analyzer.typesOrUpcast(expected, actual)) {
-                analyzer.fail("constructor.argument:${expression.text}")
+                bootstrapConstructorArgumentError(analyzer, expression, declaration, parameter, expected, actual)
             }
             if (bootstrapRedundantConversionsRequested) analyzer.noteWidened(expression.children[parameter], expected)
             if (parameter < declaration.parameterKinds.size &&
@@ -21636,6 +21637,49 @@ fun bootstrapInferCall(
         )
     }
     result
+}
+
+// The name alone is not proof: require the normalizer's default marker on
+// the binding in the block whose final expression is this very call.
+fun bootstrapConstructorDefaultBound(body: BootstrapExpression, call: BootstrapExpression, name: string): bool {
+    if (body.kind == "block" && body.children.size > 1 && body.children[body.children.size - 1] == call) {
+        for (binding in body.children) {
+            if (binding.text == name && bootstrapNamedDefaultKind(binding) != "") return true
+        }
+        return false
+    }
+    for (child in body.children) if (bootstrapConstructorDefaultBound(child, call, name)) return true
+    false
+}
+
+@noinline
+fun bootstrapConstructorArgumentError(var analyzer: BootstrapAnalyzer, call: BootstrapExpression,
+    declaration: BootstrapDeclaration, parameter: int, expected: string, actual: string): void {
+    val argument = call.children[parameter]
+    val value = if ((argument.kind == "named.transfer" || (argument.kind == "call" && argument.text == "move")) &&
+        argument.children.size == 1) argument.children[0] else argument
+    val site = bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
+    var location = if (site == "") "" else "source[semantic]:$site:${call.begin}:${call.end}\n"
+    // Supplied temporaries keep the caller's span. Defaults keep offsets
+    // from the declaration, which need not even be in this file.
+    if (value.kind == "identifier" && value.text == "__abla_named_${call.begin}_default_$parameter") {
+        val source = bootstrapGenericSourceFile(declaration.sourceIdentity)
+        if (source != "" && parameter < declaration.parameterDefaults.size &&
+            bootstrapConstructorDefaultBound(analyzer.currentBody, call, value.text)) {
+            val original = declaration.parameterDefaults[parameter]
+            if (original.kind != "missing" && original.begin == value.begin && original.end == value.end &&
+                original.end > original.begin) {
+                location = "source[semantic]:$source:${original.begin}:${original.end}\n" +
+                    (if (site == "") "" else "source[site]:$site:${call.begin}:${call.end}\n")
+            }
+        }
+    } else if (site != "" && call.begin <= argument.begin && argument.begin < argument.end && argument.end <= call.end) {
+        location = "source[semantic]:$site:${argument.begin}:${argument.end}\n"
+    }
+    bootstrapPendingTypedHelp = "parameter `${declaration.parameters[parameter]}` of `${bootstrapSourceVisibleType(call.text)}` expects `${bootstrapShownCodeType(expected)}`, but got `${bootstrapShownCodeType(actual)}`${bootstrapConversionHint(expected, actual)}"
+    analyzer.pendingLocation = location
+    analyzer.fail("constructor.argument:${call.text}")
+    return
 }
 
 @noinline

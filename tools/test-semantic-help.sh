@@ -51,7 +51,7 @@ expect everyday 'help: `d` is declared `int`, and the value is `string`; to read
 expect everyday 'help: no function or class named `aera` is visible here; did you mean `area`?'
 expect everyday 'help: nothing named `widht` is visible here; did you mean `width`?'
 expect everyday 'help: `area` expects 2 arguments, but this call gives 1'
-expect everyday 'help: an argument of `Point(...)` has a type its constructor parameter doesn'"'"'t take'
+expect everyday 'help: parameter `x` of `Point` expects `int`, but got `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
 expect everyday 'help: an array literal'"'"'s elements all have the array'"'"'s element type, and one of these doesn'"'"'t'
 expect everyday 'help: `n` is declared `string`, and the initializer is `int`; to make text of it: `"$value"`'
 expect everyday 'help: `half` is declared to return `int`, and this value is `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
