@@ -1569,6 +1569,7 @@ fun bootstrapAnalysisReplayShiftedTemporary(before: Json, after: Json,
 /** `declaration`, a scalar function, with a literal of its result type for its body: its interface alone. */
 fun bootstrapAnalysisScalarPlaceholder(declaration: BootstrapDeclaration): BootstrapDeclaration {
     val type = declaration.resultType
+    if (bootstrapAnalysisScalarArray(type)) return bootstrapAnalysisEmptyGlobal(declaration)
     // A string method's: an empty string.
     if (type == "string") return bootstrapDeclarationWithExpression(declaration,
         BootstrapExpression("string", "", declaration.expression.begin, declaration.expression.end, []))
@@ -1629,7 +1630,8 @@ fun bootstrapAnalysisCheckScalarBody(document: BootstrapAnalysisGraphDocument, e
     for (record in edit.records) {
         // A function of another module: its interface, with a placeholder body, like the module's callees.
         declarations.append(if (record.kind == "class") bootstrapAnalysisScalarRecordView(record, given)
-            else if (bootstrapAnalysisScalarType(record.resultType) || record.resultType == "f32") bootstrapAnalysisScalarPlaceholder(record)
+            else if (bootstrapAnalysisScalarType(record.resultType) || record.resultType == "f32" ||
+                record.kind == "fun") bootstrapAnalysisScalarPlaceholder(record)
             else if (bootstrapAnalysisSequenceGlobalType(record.resultType)) bootstrapAnalysisEmptyGlobal(record)
             else record)
     }
@@ -1645,6 +1647,8 @@ fun bootstrapAnalysisCheckScalarBody(document: BootstrapAnalysisGraphDocument, e
     // is the published name (`pair__int`), which no token of the source is.
     val names: Map<string, string> = Map()
     bootstrapAnalysisGraphDeclarationCallNames(declaration, names)
+    if (declaration.resultType == "void" && declaration.parameters.size == 0 &&
+        !bootstrapAnalysisProcedureTargets(declarations, names, checked.typedCalls)) return null
     val calls: array<BootstrapTypedCall> = []
     for (call in checked.typedCalls) {
         val written = names.get("${call.sourceIdentity}:${call.begin}:${call.end}:${call.kind}")
@@ -1705,6 +1709,34 @@ fun bootstrapAnalysisCheckScalarBody(document: BootstrapAnalysisGraphDocument, e
         } else ids.append(id)
     }
     BootstrapAnalysisOccurrenceSet(set.begins, set.ends, ids, set.types)
+}
+
+// Match every requested call span to exactly one selected declaration in the
+// supplied bucket, using the same published overload names as the front end.
+// The body admits just one built-in method and no implicit default arguments.
+private fun bootstrapAnalysisProcedureTargets(declarations: array<BootstrapDeclaration>,
+    names: Map<string, string>, calls: array<BootstrapTypedCall>): bool {
+    if (names.keys().size != calls.size) return false
+    if (calls.size == 0) return true
+    val overloads = bootstrapOverloadSets(bootstrapOverloadMembers(declarations))
+    val targets: Map<string, string> = Map()
+    for (index in 1 until declarations.size) {
+        val callee = declarations[index]
+        if (callee.kind != "fun") continue
+        val published = bootstrapOverloadedName(overloads, "", callee)
+        targets.set("abla:${callee.sourceIdentity}:${callee.begin}:$published", callee.name)
+    }
+    val seen: Map<string, bool> = Map()
+    for (call in calls) {
+        val key = "${call.sourceIdentity}:${call.begin}:${call.end}:${call.kind}"
+        val written = names.get(key) ?? return false
+        if (seen.has(key) || call.insertedDefaults != 0 || call.isTrusted || call.isCompileOnly || call.isContract) return false
+        seen.set(key, true)
+        if (call.kind == "member.call") {
+            if (written != "slice" || call.targetId != "builtin:string.slice") return false
+        } else if (targets.get(call.targetId) != written) return false
+    }
+    true
 }
 
 // Inspect the prepared expressions as well as the prior resolved occurrences.

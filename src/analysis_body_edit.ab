@@ -252,6 +252,17 @@ fun bootstrapAnalysisScalarExpression(expression: BootstrapExpression, parameter
         else -1
     // A string parameter's size and bytes: `s.size`, `s[i]`. A project that extends `string` or declares a type of that name leaves them to
     // full typing (bootstrapAnalysisScalarChange).
+    // Procedures have no class receivers here. An inferred local or a call result can be a
+    // string or scalar array. The checker validates the actual receiver and both bounds.
+    if (members.size > 0 && members[0] == "builtin:string.slice" &&
+        ((kind == "member" && expression.text == "size" && expression.children.size == 1) ||
+         (kind == "index" && expression.children.size == 2) ||
+         (kind == "member.call" && expression.text == "slice" && expression.children.size == 3))) {
+        for (child in expression.children) {
+            if (!bootstrapAnalysisScalarExpression(child, parameters, depth + 1, calls, strings, members)) return false
+        }
+        return true
+    }
     // A class parameter's scalar field: `p.x`. The class is the document's, unchanged by the edit, and its name has no other
     // declaration and no extension in the project (bootstrapAnalysisScalarChange).
     if (kind == "member" && expression.children.size == 1) {
@@ -363,12 +374,14 @@ fun bootstrapAnalysisScalarFunction(declaration: BootstrapDeclaration, calls: bo
     for (defaultValue in declaration.parameterDefaults) if (defaultValue.kind != "missing") return false
     val body = declaration.expression
     if (result != "void") return bootstrapAnalysisScalarExpression(body, scalars, 0, calls, strings, members)
-    // A void procedure of scalar parameters and local statements has no inferred result,
-    // borrow result, global reads or callees whose effects could change.
+    // A parameterless procedure can also call functions whose complete interfaces
+    // we can publish. No receiver classes or globals participate in that check.
     if (body.kind != "block" || body.text != "" || scalars.size != declaration.parameters.size || members.size != 0) return false
+    val procedure = calls && declaration.parameters.size == 0 && strings.size == 0
+    if (procedure) members.append("builtin:string.slice")
     for (statement in body.children) {
         if (statement.kind == "return" && statement.children.size == 1 && statement.children[0].kind == "missing") continue
-        if (!bootstrapAnalysisScalarStatement(statement, scalars, 0, false)) {
+        if (!bootstrapAnalysisScalarStatement(statement, scalars, 0, procedure, strings, members)) {
             val first = if (statement.children.size == 0) "" else " / ${statement.children[0].kind}"
             bootstrapAnalysisBodyTrace("unsupported void statement ${statement.kind}$first at ${statement.begin}")
             return false
@@ -423,11 +436,13 @@ fun bootstrapAnalysisScalarRecord(declaration: BootstrapDeclaration): bool {
 
 /** Whether `declaration`, a function of another module, is one a checked body may call: a public plain function of scalar, string,
  *  scalar-array or `classes` (bootstrapAnalysisScalarRecord) parameters without defaults and a scalar result. The classes it takes are
- *  given to the checker too. */
+ *  given to the checker too. A procedure can also use scalar-array results and fully
+ *  supplied signatures with a trailing literal string default. */
 fun bootstrapAnalysisScalarSignature(declaration: BootstrapDeclaration, classes: Map<string, BootstrapDeclaration> = Map(),
-    sameModule: bool = false, overload: bool = false): bool {
+    sameModule: bool = false, overload: bool = false, procedure: bool = false): bool {
     val result = declaration.resultType
-    if (declaration.kind != "fun" || (!bootstrapAnalysisScalarType(result) && !(overload && result == "f32")) ||
+    if (declaration.kind != "fun" || (!bootstrapAnalysisScalarType(result) && !(overload && result == "f32") &&
+        !(procedure && bootstrapAnalysisScalarArray(result))) ||
         (declaration.isPrivate && !sameModule) ||
         declaration.isTrusted || declaration.isResource || declaration.isNoEscape || !bootstrapAnalysisScalarAnnotations(declaration) ||
         declaration.typeParameters.size != 0 || declaration.extensionOwner != "" || declaration.externalLibrary != "" ||
@@ -436,7 +451,10 @@ fun bootstrapAnalysisScalarSignature(declaration: BootstrapDeclaration, classes:
         declaration.parameterDefaults.size != declaration.parameters.size) return false
     for (index in 0 until declaration.parameters.size) {
         val type = declaration.parameterTypes[index]
-        if (declaration.parameterKinds[index] != "parameter" || declaration.parameterDefaults[index].kind != "missing" ||
+        val value = declaration.parameterDefaults[index]
+        if (value.kind != "missing" && !(procedure && index + 1 == declaration.parameters.size &&
+            type == "string" && value.kind == "string" && value.children.size == 0)) return false
+        if (declaration.parameterKinds[index] != "parameter" || (procedure && classes.has(type)) ||
             (!bootstrapAnalysisScalarType(type) && type != "string" && !bootstrapAnalysisScalarArray(type) && !classes.has(type) &&
              !(overload && type == "f32"))) return false
     }
@@ -544,8 +562,8 @@ fun bootstrapAnalysisScalarInterfaceMatches(surface: BootstrapDeclaration, prepa
 
 /** Whether `prepared`, the module's callee as the project has it, has `surface`'s interface (bootstrapAnalysisScalarSignature). */
 fun bootstrapAnalysisScalarHeaderMatches(surface: BootstrapDeclaration, prepared: BootstrapDeclaration,
-    classes: Map<string, BootstrapDeclaration>): bool =
-    bootstrapAnalysisScalarSignature(prepared, classes, true) && surface.sourceIdentity == prepared.sourceIdentity &&
+    classes: Map<string, BootstrapDeclaration>, procedure: bool = false): bool =
+    bootstrapAnalysisScalarSignature(prepared, classes, true, procedure = procedure) && surface.sourceIdentity == prepared.sourceIdentity &&
     surface.resultType == prepared.resultType &&
     bootstrapAnalysisReplayStrings(surface.parameters, prepared.parameters) &&
     bootstrapAnalysisReplayStrings(surface.parameterTypes, prepared.parameterTypes) &&
@@ -679,6 +697,7 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
         bootstrapAnalysisScalarLocalNames(body, locals)
         if (!bootstrapAnalysisReplayStrings(oldLocals.keys(), locals.keys())) return null
         for (name in locals.keys()) if (candidates.has(name) || name == declaration.name) return null
+        val procedure = declaration.resultType == "void" && declaration.parameters.size == 0
         candidates.set(declaration.name, 0)
         // The classes of its parameters: each is the only top-level declaration of its name in the project (above) and must be extended
         // by nothing, so `p.x` names its field.
@@ -692,6 +711,7 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
         for (name in candidates.keys()) {
             val record = classes.get(name)
             if (record == null) continue
+            if (procedure) return null
             // Every field passed: the full pipeline fills in defaulted arguments before typing, the checker does not.
             if (!bootstrapAnalysisScalarPlainRecord(record, classes) ||
                 !bootstrapAnalysisScalarCallArity(body, name, record.parameters.size)) return null
@@ -706,6 +726,13 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
         for (item in 0 until project.declarations.size) {
             val candidate = project.declarations[item]
             if (bootstrapIsOperatorDeclaration(candidate)) return null
+            // Only size and slice can be members in this grammar. A local called
+            // all, for example, does not depend on the array extension of that name.
+            if (procedure && candidate.extensionOwner != "" &&
+                (candidate.extensionOwner == "string" || candidate.extensionOwner.startsWith("array"))) {
+                val member = bootstrapCanonicalDeclarationSourceName(candidate.name)
+                if ((member == "slice" || member == "size") && written.has(member)) return null
+            }
             // What `s.size` and `s[i]` could also name: a `size` extension of string or an array, or a type of either name (an indexing
             // operator is an operator declaration, refused above). A function so named, or another type's member, changes neither.
             if (readsStrings && (((candidate.extensionOwner == "string" || candidate.extensionOwner.startsWith("array")) &&
@@ -743,8 +770,10 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
             // Its interface only: the checker is given its body as a placeholder (bootstrapAnalysisScalarPlaceholder), so what the body
             // does (calls, loops, locals) does not matter here.
             if (target == 0 || callee.sourceIdentity != declaration.sourceIdentity ||
-                !bootstrapAnalysisScalarSignature(callee, classes, true) ||
-                !bootstrapAnalysisScalarHeaderMatches(callee, project.declarations[target - 1], classes)) return null
+                !bootstrapAnalysisScalarSignature(callee, classes, true, procedure = procedure) ||
+                !bootstrapAnalysisScalarHeaderMatches(callee, project.declarations[target - 1], classes, procedure)) return null
+            if (procedure && (!bootstrapAnalysisScalarCallArity(body, callee.name, callee.parameters.size) ||
+                !bootstrapAnalysisScalarCallArity(old.declarations[0].expression, callee.name, callee.parameters.size))) return null
             callees.append(item)
             local.set(callee.name, 0)
             for (type in callee.parameterTypes) if (classes.has(type)) used.set(type, 0)
@@ -764,7 +793,9 @@ fun bootstrapAnalysisScalarChange(before: string, after: string,
             if (set == null) members.append(callee) else for (item in set) members.append(project.declarations[item])
             for (member in members) {
                 if (member.sourceIdentity == declaration.sourceIdentity ||
-                    !bootstrapAnalysisScalarSignature(member, classes, false, set != null)) return null
+                    !bootstrapAnalysisScalarSignature(member, classes, false, set != null, procedure)) return null
+                if (procedure && (!bootstrapAnalysisScalarCallArity(body, name, member.parameters.size) ||
+                    !bootstrapAnalysisScalarCallArity(old.declarations[0].expression, name, member.parameters.size))) return null
             }
             if (imports == null) imports = bootstrapAnalysisDirectImports(after, declaration.sourceIdentity)
             if (!(imports?.has(callee.sourceIdentity) ?? false)) return null
@@ -1105,6 +1136,9 @@ fun bootstrapAnalysisScalarStatement(statement: BootstrapExpression, var scope: 
     strings: array<string> = [], members: array<string> = []): bool {
     if (depth > 24) return false
     val kind = statement.kind
+    if ((kind == "call" || kind == "member.call") && members.size > 0 && members[0] == "builtin:string.slice") {
+        return bootstrapAnalysisScalarExpression(statement, scope, depth + 1, calls, strings, members)
+    }
     if (kind == "local.val" || kind == "local.var") {
         if (statement.children.size != 2 || statement.children[1].kind != "type") return false
         val declared = statement.children[1].text

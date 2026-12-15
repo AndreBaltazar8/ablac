@@ -4356,6 +4356,87 @@ tests.undo_side = async () => {
     } finally { await Promise.all(sessions.map(s => s.close())); }
 };
 
+tests.checked_procedures = async () => {
+    const helpers = [
+        'fun matchValue(x: int, label: string = ""): bool = x == label.size',
+        'fun matchValue(x: string, label: string = ""): bool = x == label',
+        // A local name alone does not select an extension.
+        'fun array<int>.data(k: int): int = k',
+        '',
+    ].join('\n');
+    const original = [
+        'import "helpers.ab"',
+        'fun numbers(x: int): array<int> = [x, x + 1]',
+        'fun inspect(): void {',
+        '    val text = "sample"',
+        '    val data = numbers(5)',
+        '    matchValue(data[0], "first")',
+        '    matchValue(numbers(7).size, "length")',
+        '    matchValue(text.slice(0, 2), "sa")',
+        '    return',
+        '}',
+        'fun main: int = 0',
+        '',
+    ].join('\n');
+    const p = fixture('checked-procedures', { 'main.ab': original, 'helpers.ab': helpers });
+    const main = path.join(p, 'main.ab');
+    const run = (mode, check) => start(p, { mode: 'graph-v2', unusedImports: true, log: mode + '.stderr',
+        env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TYPING: mode, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1', ABLA_ANALYSIS_CHECK: check } });
+    const sessions = [await run('2', '1'), await run('0', '0')];
+    const hit = 'abla-analysis-typing rechecked one scalar body';
+    let version = 0, hits = 0, since;
+    const compare = async (label, call) => {
+        const [actual, full] = await Promise.all(sessions.map(call));
+        if (JSON.stringify(actual) !== JSON.stringify(full)) sameReply(actual, full, label);
+        return actual;
+    };
+    const edit = async (label, text, expectHit, valid = true) => {
+        const params = { uri: uri(main), version: ++version, text };
+        await compare(label, s => s.rpc(version === 1 ? 'document/open' : 'document/change', params));
+        const answer = await compare(label, s => s.analyze());
+        if (since) await compare(label, s => s.rpc('analyze', { since }));
+        since = answer.revision;
+        const d = doc(answer, main);
+        assert.equal(d.version, version);
+        assert.equal(d.diagnostics.some(x => x.code.startsWith('E_')), !valid, label);
+        if (expectHit) hits++;
+        assert.equal(traced(sessions[0], hit), hits, label + '\n' + fs.readFileSync(sessions[0].log, 'utf8').slice(-1100));
+        if (!expectHit) return;
+        for (const token of ['numbers(5', 'matchValue(', 'data[', 'slice(', 'matchValue(text']) {
+            const at = text.indexOf(token);
+            if (at < 0) continue;
+            const query = { uri: uri(main), revision: since, offset: bytes(text.slice(0, at)) };
+            for (const method of ['definition', 'hover', 'references']) {
+                await compare(label + ' ' + token, s => s.rpc('query/' + method, query));
+            }
+        }
+    };
+    try {
+        await edit('initial', original, false);
+        let seed = 1132;
+        for (let i = 0; i < 5; i++) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            const argument = i % 2 ? 'text' : 'data[' + (seed % 2) + ']';
+            await edit('selected overload ' + i, original.replace('data[0]', argument).replace('first', 'é😀' + seed), true);
+        }
+        await edit('omitted default', original.replace('data[0], "first"', 'data[0]'), false);
+        await edit('restore explicit arguments', original, false);
+        await edit('wrong result use', original.replace('data[0]', 'data[0].size'), false, false);
+        await edit('clean again', original, false);
+        const shadow = original.replace('    return', '    val matchValue = 3\n    return');
+        await edit('introduce shadow', shadow, false);
+        await edit('local shadows the function', shadow.replace('first', 'new'), false);
+        await edit('remove shadow', original, false);
+        fs.appendFileSync(path.join(p, 'helpers.ab'), 'fun string.slice(n: int): string = this\n');
+        const extended = original.replace('first', 'with extension');
+        await edit('changed dependency', extended, false);
+        await edit('competing extension', original, false);
+        assert.equal(traced(sessions[1], hit), 0);
+        assert.ok(traced(sessions[0], 'abla-analysis-check ok revision') > 0);
+        assert.equal(traced(sessions[0], 'abla-analysis-check FAILED'), 0);
+    } finally { await Promise.all(sessions.map(s => s.close())); }
+};
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
