@@ -127,8 +127,9 @@ These are in `abla/array/query`: `import "abla/array/query"` first (a call witho
 | `values.count { v -> test }` | how many |
 | `values.firstOrNull { v -> test }` | the first such element (lent, as `first()` does), or `null` |
 | `values.indexOfFirst { v -> test }` | its position, or `-1` |
-| `values.sumOf { v -> int }` | the total (`0` for an empty array) |
-| `ints.sum()`, `floats.sum()` | the total of an `array<int>` or `array<f64>` |
+| `values.sumOf { v -> int }` | the total (`0` for an empty array), wrapping on overflow. Use `sumOfChecked` to detect overflow. |
+| `ints.sum()`, `floats.sum()` | the total. Integer `sum()` wraps on overflow. Use `sumChecked()` to detect it. |
+| `ints.sumChecked()`, `values.sumOfChecked { v -> int }` | the total as `int?` (`0` for an empty array). Both stop at the first overflowing addition and return `null`, without calling the block on later elements. |
 | `values.maxOf { v -> int }`, `values.minOf { v -> int }` | the largest (smallest) of what the block returns; an empty array panics |
 | `values.maxOfOrNull { v -> int }`, `minOfOrNull` | the same, `null` for an empty array |
 
