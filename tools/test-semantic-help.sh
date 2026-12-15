@@ -50,12 +50,38 @@ expect everyday 'help: `area` takes `int` there, and this argument is `string`; 
 expect everyday 'help: `d` is declared `int`, and the value is `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
 expect everyday 'help: no function or class named `aera` is visible here; did you mean `area`?'
 expect everyday 'help: nothing named `widht` is visible here; did you mean `width`?'
-expect everyday 'help: the call gives `area` another number of arguments than it declares (a parameter with a default may be left out)'
+expect everyday 'help: `area` expects 2 arguments, but this call gives 1'
 expect everyday 'help: an argument of `Point(...)` has a type its constructor parameter doesn'"'"'t take'
 expect everyday 'help: an array literal'"'"'s elements all have the array'"'"'s element type, and one of these doesn'"'"'t'
 expect everyday 'help: `n` is declared `string`, and the initializer is `int`; to make text of it: `"$value"`'
 expect everyday 'help: `half` is declared to return `int`, and this value is `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
 absent everyday 'named `completelyUnrelatedName`'
+cat > "$output_directory/messages.ab" <<'ABLA'
+import "abla/json"
+import "abla/result"
+
+class Plain(val error: int)
+fun adder(n: int): (int) -> int = { x: int -> x + n }
+fun scale(value: int, factor: int = 2): int = value * factor
+fun check(parsed: JsonParseResult, failure: Err<string>, plain: Plain): void {
+    val a = parsed.message
+    val b = failure.message
+    val c = scale(1, 2, 3)
+    val d = adder(2)()
+    val e = plain.message
+}
+fun main: int = 0
+ABLA
+if "$compiler" build "$output_directory/messages.ab" -o "$output_directory/messages" --fast > "$output_directory/messages.log" 2>&1; then
+    echo "semantic-help: invalid member and arity calls built" >&2
+    exit 1
+fi
+expect messages 'help: read `error.message` on `JsonParseResult` to get the message'
+expect messages 'help: read `error.message` on `Err<string>` to get the message'
+expect messages 'help: `scale` expects 1 to 2 arguments, but this call gives 3'
+expect messages 'help: the function value expects 1 argument, but this call gives 0'
+expect messages 'error[E_SEMANTIC]: member:Plain.message'
+absent messages 'read `error.message` on `Plain`'
 
 build hidden
 expect hidden 'help: no function or class named `helperTwp` is visible here; did you mean `helperTwo`?'

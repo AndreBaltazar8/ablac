@@ -25,6 +25,12 @@ cp "$project_root/tests/cases/modules/run-built.ab" \
 export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
 cd "$work"
 source=tests/cases/modules/run-built.ab
+# A positional argument before -- is a usage error. Give the correction first.
+status=0
+"$compiler" run "$source" sales.csv > /dev/null 2> misplaced.err || status=$?
+[[ $status == 2 && $(head -1 misplaced.err) == "help: put \`--\` before program arguments, for example \`ablac run $source -- sales.csv\`" &&
+   $(sed -n '2p' misplaced.err) == usage:* ]] || { cat misplaced.err >&2; exit 1; }
+
 executable=build/.abla-run/tests_cases_modules_run-built.ab
 expected=$'argument a\nargument b c\nenvironment probe\ndirectory '"${project_root##*/}"$'\ninput line'
 
