@@ -5052,6 +5052,67 @@ async function overloadLabels(mode) {
 tests.overload_labels = () => overloadLabels('graph-v1');
 tests.overload_labels_v2 = () => overloadLabels('graph-v2');
 
+// Only the receiver tells us that b: T conflicts with a Boolean. Vary
+// the slot binding T, the parameter slot, the argument order and the
+// spelling of the receiver. A valid positional call still selects flag.
+function* ownerParameterCases() {
+    const target = 'E_NAMED_ARGUMENT_TARGET';
+    for (const width of ['int', 'u8']) for (const second of [false, true]) {
+        const owner = second ? 'Box<U, T>' : 'Box<T, U>';
+        const type = second ? `Box<bool, ${width}>` : `Box<${width}, bool>`;
+        for (const last of [false, true]) {
+            const params = value => last ? 'n: int, ' + value : value + ', n: int';
+            const decl = `class ${owner} {
+ fun get(${params('flag: bool')}): int = 11
+ fun get(${params('b: T')}): int = 22
+}
+fun make(): ${type} = ${type}()
+`;
+            for (const [receiver, init] of [[type + '()', ''], ['make()', ''],
+                ['box', ` val box: ${type} = make()\n`], ['box', ' val box = make()\n']]) {
+                for (const [args, error] of [
+                    ['b = true, n = 1', target], ['n = 1, b = true', target],
+                    ['b = 255, n = 1'], ['flag = true, n = 1'], [last ? '1, true' : 'true, 1'],
+                    ['other = 1, n = 1', target], ['n = 1', target],
+                ]) yield [decl + `fun main: int {\n${init} ${receiver}.get(${args})\n}\n`, error];
+            }
+        }
+    }
+    const box = 'class Box<T> {\n fun get(n: int, flag: bool): int = 11\n fun get(n: int, b: T): int = 22\n}\n';
+    yield [box + 'fun <U> use(x: Box<U>, v: U): int = x.get(b = v, n = 1)\nfun main: int = use<int>(Box<int>(), 1)\n'];
+    yield [box + 'fun <U> use(x: Box<U>): int = x.get(b = true, n = 1)\nfun main: int = use<int>(Box<int>())\n', 'method.argument'];
+    yield [box + 'fun main: int = missing().get(b = true, n = 1)\n', 'call.target'];
+    yield [box.replace('fun get(n: int, b:', 'fun <T> get(n: int, b:') +
+        'fun main: int = Box<int>().get<bool>(b = true, n = 1)\n', 'generic.method-shadows'];
+    // The early check must leave the float literal to overload resolution.
+    yield [box + 'fun main: int = Box<f32>().get(b = 1.0, n = 1)\n', 'call.overload-no-match'];
+}
+
+async function ownerParameterLabels(mode) {
+    let count = 0;
+    for (const [text, error] of ownerParameterCases()) {
+        const p = fixture('owner-parameter-' + mode + '-' + count++, { 'main.ab': text });
+        const file = path.join(p, 'main.ab');
+        const s = await start(p, { mode });
+        try {
+            let snapshot = await s.analyze();
+            if (snapshot.deferred) snapshot = await s.analyze();
+            assert.ok(snapshot.complete && !snapshot.deferred);
+            const diagnostics = doc(snapshot, file).diagnostics;
+            if (error) assert.ok(diagnostics[0]?.message.includes(error), text + JSON.stringify(diagnostics));
+            else assert.deepEqual(diagnostics, [], text);
+            if (mode === 'graph-v1') {
+                const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+                assert.equal(cli.status, error ? 1 : 0, text + cli.stderr);
+                if (error) assert.ok(cli.stderr.includes(diagnostics[0].message), text + cli.stderr);
+            }
+        } finally { await s.close(); }
+    }
+    assert.equal(count, 229);
+}
+tests.owner_parameter_labels = () => ownerParameterLabels('graph-v1');
+tests.owner_parameter_labels_v2 = () => ownerParameterLabels('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

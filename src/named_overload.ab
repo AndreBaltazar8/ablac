@@ -108,11 +108,12 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
     val methods: array<int> = []
     var index = 0
     // A plain receiver method wins over a free function as in receiver_names.
-    if (receiver != "" && !bootstrapNamedProbeUnknown(receiver)) {
-        // Factories and locals may still carry Box<u8> where a constructor
-        // already has the instance name. Match both against the same owner.
-        val shape = if (members && named)
-            bootstrapGenericParse(bootstrapGenericWrittenInstance(receiver)) else null
+    // Factories and locals may still carry Box<u8> where a constructor
+    // already has the instance name. Match both against the same owner.
+    val knownReceiver = receiver != "" && !bootstrapNamedProbeUnknown(receiver)
+    val shape = if (knownReceiver && members && named)
+        bootstrapGenericParse(bootstrapGenericWrittenInstance(receiver)) else null
+    if (knownReceiver) {
         while (index < analyzer.declarations.size) {
             val owner = analyzer.declarations[index]
             if (owner.kind == "class" || owner.kind == "interface") {
@@ -326,6 +327,24 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
                     methods[candidate] >= 0 && bootstrapGenericIsTemplate(owner)
                 if (genericOwner && bootstrapGenericMentions(bound, bootstrapGenericParameterNames(owner))) {
                     deferredOwner = true
+                    // A known instance can rule out a conflicting label before
+                    // positional lowering. Never use these bindings to rank
+                    // overloads or infer a return type in the early probe.
+                    if (declarations.size > 1 && !unknown && parameters.size == 0 &&
+                        shape != null && shape.instance && shape.head == owner.name &&
+                        shape.arguments.size == owner.typeParameters.size &&
+                        !bootstrapGenericMentions(shape, contextParameters)) {
+                        val arguments: array<string> = []
+                        for (arg in shape.arguments) arguments.append(bootstrapGenericTypeString(arg))
+                        val resolved = bootstrapGenericSubstitute(bound,
+                            bootstrapGenericParameterNames(owner), arguments)
+                        val concrete = bootstrapNormalizeType(bootstrapGenericTypeString(resolved))
+                        if (!bootstrapNamedUnknownIn(concrete, contextParameters, false) &&
+                            !bootstrapGenericMentionsParameter(concrete) &&
+                            !(concrete == "f32" && actual == "f64" &&
+                              bootstrapIsFloatLiteralExpression(values[index])) &&
+                            !analyzer.typesOrUpcast(concrete, actual)) excluded = true
+                    }
                 } else {
                     if (!unknown && (genericOwner || !bootstrapGenericIsTemplate(owner)) &&
                         !bootstrapGenericIsTemplate(declaration))
