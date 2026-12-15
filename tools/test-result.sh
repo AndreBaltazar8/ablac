@@ -102,6 +102,16 @@ if [[ $status -ne 101 ]] || ! grep -Fq 'panic: unwrap of an Err: level.9: failed
     exit 1
 fi
 
+# The success local in a Result propagation block is no longer nullable at
+# its tail. A lost type made array.size lower as a class field access.
+for mode in fast release; do
+    flags=()
+    if [[ $mode == fast ]]; then flags=(--fast); fi
+    output="$output_directory/propagate-fields-$mode"
+    "$compiler" build "$project_root/tests/cases/result/propagate-fields.ab" -o "$output" "${flags[@]}"
+    "$output" || { echo "result: propagated fields ($mode) failed with $?" >&2; exit 1; }
+done
+
 # unwrap of a reference value (array, nullable array, class): the Err arm's panic gives no value (tests/cases/result/unwrap-reference.ab).
 output="$output_directory/unwrap-reference"
 rm -f "$output"

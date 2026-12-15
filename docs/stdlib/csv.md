@@ -10,7 +10,7 @@ import "abla/io"
 import "abla/result"
 
 fun totalUnits(text: string): Result<int> {
-    val table: CsvTable = csvRows(text, header = true) ?? return
+    val table = csvRows(text, header = true) ?? return
     var total = 0
     for (row in table.rows) {
         if (row.size != 2) return failed<int>("sales.columns", "Expected two columns")
@@ -54,7 +54,7 @@ fun countFields(text: string): Result<int> {
     var count = 0
     while (true) {
         val next = reader.nextRow() ?? return
-        val row: array<string> = next ?? break
+        val row = next ?? break
         count = count + row.size
     }
     Ok(count)
