@@ -42,6 +42,10 @@ reject() {
         printf 'Missing ambiguity details for %s\n' "$fixture" >&2
         exit 1
     fi
+    if grep -Fq "__abla_import_choice_" "$output/error.log"; then
+        cat "$output/error.log" >&2
+        exit 1
+    fi
     if (($# == 0)); then
         local note_count=2
         if [[ $fixture == ambiguous-named ]]; then
@@ -153,4 +157,23 @@ checkEditor().catch(error => {
   process.exitCode = 1;
 });
 JS
+# Keep the real failures, including one in an argument and a user name with
+# the internal prefix. Only the missing target for the import choice is extra.
+cp "$cases/left.ab" "$cases/right.ab" "$output/"
+cat > "$output/user.ab" <<'ABLA'
+import "./left.ab"
+import "./right.ab"
+
+fun main: int {
+    tied(missing())
+    tied("wrong")
+    return __abla_import_choice_missing()
+}
+ABLA
+if "$compiler" --emit-llvm "$output/user.ab" > /dev/null 2> "$output/user.err"; then exit 1; fi
+grep -F 'E_IMPORT_UNQUALIFIED_AMBIGUOUS' "$output/user.err"
+grep -F 'call.target:missing' "$output/user.err"
+grep -F 'call.overload-no-match:tied(string)' "$output/user.err"
+grep -F 'call.target:__abla_import_choice_missing' "$output/user.err"
+[[ $(grep -c '^error\[' "$output/user.err") == 4 ]]
 echo 'import use resolution: overloads, shadowing, ambiguity and eager checking'

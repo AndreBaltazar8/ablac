@@ -108,8 +108,15 @@ cp "$app/abla.lock" "$work/lock.after"
 cp "$app/src/deps.ab" "$work/deps.after"
 if "$compiler" package add owner/second --project "$app" --tag v1.2.0 --module src/deps.ab > "$work/out" 2> "$work/err"; then exit 1; fi
 grep -F 'already a dependency' "$work/err"
+grep -F 'edit the tag in the import and run `ablac package update`' "$work/err"
+grep -F 'Commit the source file and abla.lock together' "$work/err"
 cmp "$work/lock.after" "$app/abla.lock"
 cmp "$work/deps.after" "$app/src/deps.ab"
+status=0
+"$compiler" package add ../mylib --project "$app" > "$work/out" 2> "$work/err" || status=$?
+[[ $status == 2 ]]
+grep -F 'catalog name or GitHub owner/repo' "$work/err"
+grep -F 'gitImportSource with a file:// URL' "$work/err"
 
 # Use both imports from the generated project and build without network fallback.
 printf 'fun answer(): int = secondValue()\n' >> "$app/src/deps.ab"

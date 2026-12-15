@@ -63,3 +63,16 @@ if "$compiler" package update --project "$project" > "$out/hidden.log" 2>&1; the
 fi
 grep -q 'error\[E_PACKAGE_MANIFEST\]' "$out/hidden.log" || { echo "manifest grammar: a dependency in a string was not refused as E_PACKAGE_MANIFEST:" >&2; cat "$out/hidden.log" >&2; exit 1; }
 echo "ok   the compiler refuses a manifest outside the grammar, and a lock record that is not valid, naming the line as a place"
+
+# A local path in an inline dependency fails at the key, with a supported alternative.
+printf 'name = "app"\n[dependencies]\nmylib = { path = "../mylib" }\n' > "$project/abla.toml"
+if "$compiler" build --project "$project" > "$out/path.log" 2>&1; then exit 1; fi
+grep -F 'line 3: [dependencies] does not support path' "$out/path.log"
+grep -F 'gitImportSource with a file:// URL' "$out/path.log"
+
+# A misspelt entry key falls back to src/main.ab, which a library may not have.
+mkdir -p "$out/lib/src"
+printf 'name = "lib"\nmain = "src/lib.ab"\n' > "$out/lib/abla.toml"
+printf 'fun value(): int = 1\n' > "$out/lib/src/lib.ab"
+if "$compiler" build --project "$out/lib" --emit object -o "$out/lib.o" > "$out/entry.log" 2>&1; then exit 1; fi
+grep -F 'set `entry` in ' "$out/entry.log" | grep -F 'default: src/main.ab'
