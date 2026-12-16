@@ -174,6 +174,39 @@ grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
     grep -q '^no hints: analysis incomplete (E_PARSE_.*broken.ab).* in partial/src/blocked.ab$' partial.log ||
     fail "partial project: an untyped file was treated as covered" partial.log
 
+# The compound assignment produces a direct hint even without a source
+# record. A bad path anywhere must prevent every write in the selection.
+(
+    mkdir source-paths
+    cd source-paths
+    bad=$'line\nname.ab'
+    parent=$'line\ndir'
+    mkdir "$parent"
+    printf 'fun main: int {\n    var x = 1\n    x = x + 2\n    x\n}\n' > original
+    for file in main.ab "$bad" "$parent/main.ab"; do cp original "$file"; done
+    refused_path() {
+        local status=0
+        "$compiler" "$@" > out 2> error || status=$?
+        [[ $status != 0 ]] && grep -qF 'file names containing a newline are not supported' error ||
+            fail "$1: expected a newline path error, got status $status" error
+    }
+    refused_path fix main.ab "$bad" --write
+    refused_path fix . --write
+    refused_path fix-imports "$bad"
+    refused_path --emit-llvm "$bad"
+    refused_path build "$parent/main.ab" --fast -o program
+    (cd "$parent" && refused_path --emit-llvm main.ab)
+    printf 'import """\n./line\nname.ab\n"""\nfun other: int = 0\n' > importer.ab
+    refused_path --emit-llvm importer.ab
+    for file in main.ab "$bad" "$parent/main.ab"; do cmp original "$file"; done
+    for file in 'literal%0A.ab' $'tab\tname.ab' $'cr\rname.ab'; do
+        cp original "$file"
+        "$compiler" --emit-llvm "$file" > /dev/null
+        "$compiler" fix "$file" --write > out
+        grep -qF 'x += 2' "$file" || fail "control path was not fixed" out
+    done
+)
+
 # Apply the complete preview, including its summary, outside any Git repo.
 # Compare to --write so a successful patch in the wrong place fails too.
 (

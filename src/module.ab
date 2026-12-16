@@ -1192,7 +1192,8 @@ class BootstrapModuleState(
     var reusedPrepares: int = 0,
     val rawDiscoveredIn: Map<string, int> = Map(),
     var syntaxInputs: BootstrapModuleSyntaxInputs = BootstrapModuleSyntaxInputs(),
-    var captureSyntaxInputs: bool = false
+    var captureSyntaxInputs: bool = false,
+    var refusedSourcePath: bool = false
 ) {
     fun beginBuild(): void {
         if (this.discoveryPrepared) this.discoveryPrepared = false
@@ -1204,6 +1205,7 @@ class BootstrapModuleState(
     // and later ones in the same build (an import's ambiguity check, then its
     // load) return that snapshot, so one build reads one version of a file.
     fun beginCounting(): void {
+        this.refusedSourcePath = false
         this.reused = 0
         this.refreshed = 0
         this.reusedParsed = 0
@@ -6642,9 +6644,23 @@ class BootstrapModuleGraph(
         this.index.contractErrorCounts.append(this.errors - errorsBefore)
     }
 
+    fun refusesSourcePath(identity: string): bool {
+        // The host runtime can load before a relative entry. Check the
+        // entry's resolved parent even when it isn't the first module.
+        val entry = this.modules.size == 0 || this.index.authorityOwner == identity
+        if (!identity.contains("\n") && (!entry || !bootstrapAbsoluteModulePath(identity).contains("\n"))) return false
+        if (!this.state.refusedSourcePath || this.errors == 0) {
+            this.errors = this.errors + 1
+            this.diagnostics = "${this.diagnostics}error[E_SOURCE_PATH]: $BOOTSTRAP_SOURCE_PATH_ERROR\n"
+            this.state.refusedSourcePath = true
+        }
+        true
+    }
+
     fun loadContract(modulePath: string, typesOnly: bool = false): string {
         if (this.state.syntaxOnly && bootstrapAnalysisBudgetExpired()) return ""
         val identity = bootstrapNormalizeModulePath(modulePath)
+        if (this.refusesSourcePath(identity)) return ""
         if (!typesOnly) this.index.contractRoots.set(identity, 1)
         if (!this.contains(identity)) {
             this.checkModuleManifest(identity)
@@ -6913,6 +6929,7 @@ class BootstrapModuleGraph(
         if (this.state.syntaxOnly && bootstrapAnalysisBudgetExpired()) return ""
         bootstrapLexMemoActive = true
         val identity = bootstrapNormalizeModulePath(modulePath)
+        if (this.refusesSourcePath(identity)) return ""
         if (this.index.remapRoot == "" &&
             !bootstrapStandardLibraryModuleSource(identity)) {
             this.useRootManifest(identity)

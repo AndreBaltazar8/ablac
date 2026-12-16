@@ -5777,6 +5777,46 @@ async function unusedImportOffsets(mode) {
         }
     } finally { await s.close(); }
 }
+async function sourcePathLineFeed(mode) {
+    const text = 'fun main: int = noSuchVariable\n';
+    const p = fixture('source-path-' + mode, { 'main.ab': text });
+    const s = await start(p, { mode });
+    const message = 'file names containing a newline are not supported';
+    try {
+        for (const name of ['line\nname.ab', 'line\ndir/main.ab']) {
+            const file = path.join(p, name);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, text);
+            for (const method of ['document/open', 'document/change']) {
+                const reply = await s.rpc(method, { uri: uri(file), version: 1, text });
+                assert.equal(reply.error?.code, 'invalid_params');
+                assert.equal(reply.error.message, message);
+            }
+            for (const root of [file, uri(file)]) {
+                const result = await succeeded(s, 'analyze', { roots: [root] });
+                assert.equal(result.complete, false);
+                assert.deepEqual(result.issues, [{ code: 'E_ANALYSIS_SCOPE', message }]);
+            }
+        }
+        // A normal entry can still name such a dependency in a raw import.
+        const importer = path.join(p, 'importer.ab');
+        fs.writeFileSync(importer, 'import """\n./line\nname.ab\n"""\nfun other: int = 0\n');
+        const rejected = await succeeded(s, 'analyze', { roots: [importer] });
+        assert.equal(rejected.complete, false);
+        assert.deepEqual(rejected.issues, [{ code: 'E_ANALYSIS_SCOPE', message }]);
+        // A literal %0A is encoded as %250A in a file URI. Decode exactly once.
+        for (const name of ['main.ab', 'line%0Aname.ab', 'line\rname.ab', 'line\tname.ab']) {
+            const file = path.join(p, name);
+            fs.writeFileSync(file, text);
+            await succeeded(s, 'document/open', { uri: uri(file), version: 1, text });
+            const result = await succeeded(s, 'analyze', { roots: [file] });
+            assert.ok(doc(result, file).diagnostics.some(d => d.code === 'E_SEMANTIC'));
+            await succeeded(s, 'document/close', { uri: uri(file) });
+        }
+    } finally { await s.close(); }
+}
+tests.source_path_lf = () => sourcePathLineFeed('graph-v1');
+tests.source_path_lf_v2 = () => sourcePathLineFeed('graph-v2');
 tests.unused_import_offsets = () => unusedImportOffsets('graph-v1');
 tests.unused_import_offsets_v2 = () => unusedImportOffsets('graph-v2');
 tests.bulk_import_offsets = () => bulkImportOffsets('graph-v1');

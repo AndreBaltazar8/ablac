@@ -115,6 +115,8 @@ graph under `vendor/`. The provider and lock contract is specified in
 
 ## Build
 
+Source file names and their parent directories cannot contain a newline (LF) because compiler diagnostics use one line per location.
+
 `build` loads the module graph, executes bounded compile-time actions, verifies
 typed IR, emits LLVM objects, and links the requested executable or library.
 `--emit executable|object|static-library|shared-library` selects the hosted
