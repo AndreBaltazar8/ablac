@@ -3898,8 +3898,44 @@ async function debugHeap() {
     await s.close();
 }
 
+// Compare the cost of the same workspace scan under short and long paths.
+// Only the extra bytes count, independent of the checkout path and stdlib size.
+async function importableUriCost() {
+    const name = 'importable-uri';
+    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    const files = { 'main.ab': 'fun main: int = 0\n' };
+    const folder = 'a #%🍋';
+    const extra = 'x'.repeat(96);
+    const count = 32;
+    for (let i = 0; i < count; i++) {
+        files[`${folder}/part${i}.ab`] = `fun pathProbe${i}(): int = ${i}\n`;
+    }
+    const p = fixture(name, files);
+    const s = await start(p, { mode: 'graph-v2', env: { ...process.env, ABLA_ANALYSIS_ALLOCATION_TRACE: '1' } });
+    try {
+        const { revision } = await s.analyze();
+        const ask = prefix => succeeded(s, 'query/importable', { uri: uri(path.join(p, 'main.ab')), revision, prefix });
+        const measure = async dir => {
+            const result = await ask('pathProbe');
+            const item = result.items.find(i => i.name === 'pathProbe0');
+            assert.equal(item?.module, uri(path.join(p, dir, 'part0.ab')));
+            await ask('noSuchProbeName');
+            const log = fs.readFileSync(s.log, 'utf8');
+            return Number([...log.matchAll(/^abla-analysis-allocation handled (-?\d+) /gm)].at(-1)[1]);
+        };
+        const short = await measure(folder);
+        fs.renameSync(path.join(p, folder), path.join(p, folder + extra));
+        const long = await measure(folder + extra);
+        // Allow several copies of the path, but no allocation per byte.
+        assert.ok(short > 0 && long > 0 && long - short < 24 * count * extra.length, `warm importable bytes: ${short} -> ${long}`);
+    } finally {
+        await s.close();
+    }
+}
+
 // ABLA_ANALYSIS_ALLOCATION_TRACE: each phase of a request with the bytes it allocated, and nothing without the variable.
 async function allocationTrace() {
+    await importableUriCost();
     const name = 'allocation-trace';
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
     const p = fixture(name, { 'main.ab': 'import "dep.ab"\nfun main: int = answer()\n', 'dep.ab': 'fun answer: int {\n    42\n}\n' });
