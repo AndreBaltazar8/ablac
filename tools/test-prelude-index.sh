@@ -15,6 +15,7 @@ getOrNull abla/array,abla/text
 ifEmpty abla/text
 lines abla/text
 mulChecked abla/integer
+parseDigits abla/integer
 removeLastOrNull abla/array
 splitExact abla/text
 subChecked abla/integer

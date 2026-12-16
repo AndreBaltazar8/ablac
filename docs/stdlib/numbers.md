@@ -8,7 +8,7 @@
 | `abla/float` | conversions between integers and floats, and float bit patterns |
 | `abla/float/text` | float formatting and parsing ([text.md](text.md#ablafloattext-floats-as-text)) |
 | `abla/bits` | named bit operations (`bitAnd`, `bitShiftLeft`, ...) |
-| `abla/integer` | `u32.countLeadingZeros()`, `string.parseInt()` (both [automatic](../language.md#methods-of-built-in-types-need-no-import)), plus checked `int` arithmetic with an explicit import |
+| `abla/integer` | `u32.countLeadingZeros()`, `string.parseInt()` (both [automatic](../language.md#methods-of-built-in-types-need-no-import)), plus `string.parseDigits()` and checked `int` arithmetic with an explicit import |
 | [`abla/uint256`](uint256.md) | unsigned 256-bit integers |
 | [`abla/int256`](int256.md) | signed 256-bit integers |
 | [`abla/uint128`](uint128.md) | unsigned 128-bit integers |
@@ -32,9 +32,15 @@ returns `null` for empty text, whitespace, other characters, and values
 outside the signed 64-bit `int` range. Trim explicitly first when desired:
 `text.trim().parseInt()` without importing either module.
 
+Import `abla/integer` for `text.parseDigits(): int?` when a setting must
+contain only ASCII digits. It accepts zero and leading zeros. Empty input,
+signs (even `+1` or `-0`), whitespace, other characters and values above
+`9223372036854775807` return `null`. Check any narrower range separately.
+
 ```abla
 import "abla/integer"
 val count: int? = "-42".parseInt()
+val jobs = "004".parseDigits() ?? 1
 ```
 
 ## `abla/math`
