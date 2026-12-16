@@ -187,6 +187,54 @@ returned('inferred-value', identity, 'val g = if (true) ({ n -> 23 }) else ({ n 
 returned('generic-name', identity + 'fun positive(n: int): int = n + 1\n', '', ' = id(positive)', '7');
 returned('inferred-return', identity + 'fun make() = { n -> 23 }\n', '', ' = id(make())', '"hi"', [missingType]);
 
+// A return and a when arm can both bypass the ordinary block-tail check.
+// Check each source of the value, including branches never taken at runtime.
+for (const mode of ['unused', 'used', 'typed', 'context', 'contextbad']) {
+    const contextual = mode.startsWith('context');
+    const annotation = contextual ? ': ' + functionType : '';
+    const body = mode === 'used' || mode === 'context' ? 'n + 1' : '23';
+    const fn = `{ n${mode === 'typed' ? ': int' : ''} -> ${body} }`;
+    const arg = mode === 'context' || mode === 'typed' ? '7' : '"hi"';
+    const missing = !contextual && mode !== 'typed';
+    const one = missing ? [missingType] : [];
+    const two = [...one, ...one];
+    function check(route, setup, expected, head = '') {
+        const source = `${head}fun main: int {\n${setup}\nf(${arg})\n}\n`;
+        const errors = [...expected];
+        if (arg === '"hi"' && (mode === 'contextbad' || route === 'late' || route === 'overwrite') && route !== 'elvis') {
+            errors.push(`function.argument:f@${source.indexOf(arg)}:i64:string`);
+        }
+        cases.push([`result-${route}-${mode}`, source, errors]);
+    }
+    // Declared types don't yet flow through explicit returns or when arms.
+    for (const early of [false, true]) {
+        const head = `fun make()${annotation} { ${early ? `if (true) return (${fn}); ` : ''}return (${fn}) }\n`;
+        const errors = early ? [...two] : [...one];
+        if (contextual) for (const match of head.matchAll(/return /g)) {
+            if (mode === 'context') errors.push('identifier:n');
+            errors.push(`return.type@${match.index}:function:(i64)->i64:function:(unknown)->${mode === 'context' ? 'opaque' : 'i64'}`);
+        }
+        check(early ? 'early' : 'return', 'val f = make()', errors, head);
+    }
+    for (const block of [false, true]) {
+        const arm = block ? `{ val a = 1; ${fn} }` : `(${fn})`;
+        const errors = contextual ? ['local.initializer:f'] : [...two];
+        if (mode === 'context') errors.push('identifier:n', 'identifier:n');
+        check(block ? 'whenblock' : 'when', `val f${annotation} = when (1) {\n1 -> ${arm}\nelse -> ${arm}\n}`, errors);
+    }
+    const make = `val make${contextual ? ': () -> (int) -> int' : ''} = { -> `;
+    check('nested', make + `(${fn}) }\nval f = make()`, one);
+    check('nestedreturn', make + `return (${fn}) }\nval f = make()`, contextual ? [missingType, 'local.initializer:make'] : one);
+    check('var', `var f${annotation} = ${fn}\nf = ${fn}`, mode === 'used' ? [missingType, 'identifier:n'] : one);
+    check('overwrite', `var f${annotation} = { x: int -> x }\nf = ${fn}`, []);
+    check('late', `var f: (int) -> int\nf = ${fn}`, []);
+    const maybe = 'fun maybe(): ((int) -> int)? = null\n';
+    check('coalesce', `val f${annotation} = maybe() ?? (${fn})`, missing ? [missingType,
+        `null-default.type:function:(i64)->i64:function:(unknown)->${mode === 'used' ? 'opaque' : 'i64'}`, 'call.target:f'] : [], maybe);
+    check('elvis', `val f${annotation} = maybe() ?: (${fn})`, ["error[E_PARSE_ELVIS]: Abla writes Kotlin's `?:` as `??`: `x ?? fallback`"], maybe);
+    check('nullleft', `val f${annotation} = null ?? (${fn})`, contextual ? ['local.initializer:f'] : [...one, 'call.target:f']);
+}
+
 const checked = [];
 for (const [name, source, expected] of cases) {
     const file = dir + '/' + name + '.ab';
@@ -200,7 +248,10 @@ for (const [name, source, expected] of cases) {
         [...expected].sort(), name + '\n' + cli.stderr);
     assert(!cli.stderr.includes('did you mean `lines`'));
     if (expected.includes(missingType)) {
-        for (const match of source.matchAll(/\{ n ->/g)) {
+        const count = expected.filter(code => code === missingType).length;
+        const parameters = [...source.matchAll(/\{ n ->/g)].slice(0, count);
+        assert.equal(parameters.length, count, name);
+        for (const match of parameters) {
             const start = match.index + 2;
             assert(cli.stderr.includes(`source[semantic]:${file}:${start}:${start + 1}\n`), cli.stderr);
         }
