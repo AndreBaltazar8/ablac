@@ -1287,7 +1287,13 @@ async function ownMembers(mode) {
 }
 
 async function membersQuery(mode) {
-    const lib = 'class Box(val n: int)\nfun Box.twice(): int = n * 2\nfun <T> array<T>.second(): T = this[1]\n';
+    const lib = [
+        'class Box(val n: int)',
+        '// Box.twFake() is only a comment.',
+        'fun Box.twice(): int = n * 2 // Box.twice()',
+        'fun Box.twoMore(): int = n + 2',
+        'fun <T> array<T>.second(): T = this[1]',
+    ].join('\r\n'); // No newline after the generic extension.
     const head = 'import "abla/io"\nimport "./lib.ab"\n';
     const body = 'fun main {\n    val xs = [1, 2, 3]\n    val a = xs.fil\n    val s = "abc"\n    val b = s.tri\n    val c = xs.sec\n    val box = Box(1)\n    val d = box.tw\n    val e = 5\n}\n';
     const p = fixture(`members-${mode}`, { 'main.ab': head + body, 'lib.ab': lib });
@@ -1313,7 +1319,9 @@ async function membersQuery(mode) {
     assert.ok(second && second.imported === true && second.module.endsWith('/lib.ab') && !('import' in second), JSON.stringify(second));
     const trim = (await ask('s.tri')).items.find((x) => x.name === 'trim');
     assert.ok(trim && trim.module === 'abla/text' && trim.imported === true && !('import' in trim), JSON.stringify(trim)); // (the prelude: no import)
-    const twice = (await ask('box.tw')).items.find((x) => x.name === 'twice');
+    const box = (await ask('box.tw')).items;
+    assert.deepEqual(box.map(x => x.name), ['twice', 'twoMore']);
+    const twice = box.find((x) => x.name === 'twice');
     assert.ok(twice && twice.imported === true, JSON.stringify(twice));
     // After the import is written, the same name is imported (the document changes, the revision with it).
     await succeeded(s, 'document/open', { uri: uri(main), version: 1, text: head.replace('import "abla/io"\n', 'import "abla/io"\nimport "abla/array/query"\n') + body });
@@ -3933,8 +3941,36 @@ async function importableUriCost() {
     }
 }
 
+// The same empty reply, with a class pass and then a possible extension.
+// Neither should need a second copy of all symbols or a slice of every line.
+async function memberScanCost() {
+    const text = 'class Plain()\nclass Probe()\n// Probe.member\n'
+        + Array.from({ length: 512 }, (_, i) => `fun unrelated${i}(): int = ${i}\n`).join('')
+        + 'fun main: int = 0\n// x.zzz';
+    const p = fixture('member-scan', { 'main.ab': text });
+    const s = await start(p, { mode: 'graph-v2', env: { ...process.env, ABLA_ANALYSIS_ALLOCATION_TRACE: '1' } });
+    try {
+        const { revision } = await s.analyze();
+        const measure = async type => {
+            const result = await succeeded(s, 'query/members', { uri: uri(path.join(p, 'main.ab')), revision, offset: bytes(text), type });
+            assert.deepEqual(result.items, []);
+            const log = fs.readFileSync(s.log, 'utf8');
+            return Number([...log.matchAll(/^abla-analysis-allocation handled (-?\d+) /gm)].at(-1)[1]);
+        };
+        await measure('Other'); // Warm the standard library index.
+        const absent = await measure('Other');
+        const plain = await measure('Plain');
+        const probe = await measure('Probe');
+        assert.ok(absent > 0 && plain > 0 && probe > 0 && plain - absent < 8192 && probe - plain < 8192,
+            `warm member bytes: ${absent} -> ${plain} -> ${probe}`);
+    } finally {
+        await s.close();
+    }
+}
+
 // ABLA_ANALYSIS_ALLOCATION_TRACE: each phase of a request with the bytes it allocated, and nothing without the variable.
 async function allocationTrace() {
+    await memberScanCost();
     await importableUriCost();
     const name = 'allocation-trace';
     fs.rmSync(path.join(root, name), { recursive: true, force: true });

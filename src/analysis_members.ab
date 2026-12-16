@@ -217,14 +217,22 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
         if (moduleUri.contains("/stdlib/") || !moduleUri.endsWith(".ab") || !bootstrapAnalysisGraphUriValid(moduleUri)) continue
         own.append([moduleUri, bootstrapAnalysisGraphModules.acquire(bootstrapAnalysisGraphPath(moduleUri)).source])
     }
-    val receiverPrefix = "$owner."
+    val needle = if (owner == "array") owner else "$owner."
     for (module in own) {
         val source = module[1]
         // The name scanner only rewrites array<T>.member to array.member. Other receiver names are literal.
-        if (!source.contains(receiverPrefix) && !(owner == "array" && source.contains("array<"))) continue
+        // Visit each matching line once, in source order. The declaration scanner still decides what it declares.
+        var hit = source.indexOf(needle)
+        if (hit < 0) continue
         var project: Map<string, string> = Map()
         var loaded = false
-        for (line in source.split("\n")) {
+        while (hit >= 0) {
+            var start = hit
+            while (start > 0 && source[start - 1] != 10) start = start - 1
+            var end = source.indexOf("\n", hit)
+            if (end < 0) end = source.size
+            hit = source.indexOf(needle, end + 1)
+            val line = source.slice(start, end)
             val declared = bootstrapDeclaredTopLevelName(line)
             val dotAt = declared.indexOf(".")
             if (dotAt <= 0 || declared.slice(0, dotAt) != owner) continue
@@ -351,9 +359,11 @@ fun bootstrapAnalysisHeaderSupertypes(signature: string): array<string> {
  *  then those it inherits from its superclass and interfaces (default methods included), each name once, the nearest declaration's. */
 fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: string, type: string, prefix: string): array<Json> {
     val items: array<Json> = []
+    // Materialize the same ordered snapshot only once for the class and member passes.
+    val symbols = index.symbols.values()
     val classes: Map<string, array<string>> = Map()
     val order: array<string> = []
-    for (candidate in index.symbols.values()) {
+    for (candidate in symbols) {
         val kind = candidate.getString("kind")
         if ((kind == "class" || kind == "interface" || kind == "enum") && candidate.getString("name") == owner) {
             val signature = if (candidate.has("signature")) candidate.getString("signature") else ""
@@ -369,7 +379,7 @@ fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: 
         // (An analysis that stopped before typing has none: the headers say what each names.)
         val byName: Map<string, string> = Map()
         val headers: Map<string, string> = Map()
-        for (candidate in index.symbols.values()) {
+        for (candidate in symbols) {
             val kind = candidate.getString("kind")
             if (kind != "class" && kind != "interface" && kind != "enum") continue
             if (!byName.has(candidate.getString("name"))) byName.set(candidate.getString("name"), candidate.getString("id"))
@@ -413,7 +423,7 @@ fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: 
         if (open > 0 && written.endsWith(">")) for (argument in bootstrapGenericSplitTopLevel(written.slice(open + 1, written.size - 1))) arguments.append(argument.trim())
     }
     val byClass: Map<string, array<Json>> = Map()
-    for (member in index.symbols.values()) {
+    for (member in symbols) {
         if (!member.has("containerId")) continue
         val container = member.getString("containerId")
         if (!classes.has(container)) continue
