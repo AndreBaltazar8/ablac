@@ -878,6 +878,7 @@ test-serial: ablac
 	tools/test-package-dependency-data.sh $(COMPILER)
 	tools/test-package-install.sh $(COMPILER)
 	tools/test-duplicate-options.sh $(COMPILER)
+	tools/test-dash-paths.sh $(COMPILER)
 	tools/test-package-prepared-integrity.sh $(COMPILER)
 	tools/test-package-add.sh $(COMPILER)
 	tools/test-package-git-source.sh $(COMPILER)
