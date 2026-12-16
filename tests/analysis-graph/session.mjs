@@ -5876,10 +5876,9 @@ async function namedLambdaContext(mode) {
         const snapshot = await succeeded(s, 'analyze', { roots: [file] });
         assert.equal(snapshot.complete, true, source);
         const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
-        // The selected overload's declaration index depends on the loaded modules.
-        const message = line => line.replace(/__abla_named_selected_take_\d+@/, '__abla_named_selected_take_@');
-        assert.deepEqual(ds.map(d => message(d.message)), errors.map(message), source);
+        assert.deepEqual(ds.map(d => d.message), errors, source);
         assert.deepEqual(ds.flatMap(d => d.help ?? []), help, source);
+        return help;
     }
     const take = 'fun take(n: int, f: (int,int) -> bool): bool = f(n,2)\n';
     const method = 'class Box { ' + take + '}\n';
@@ -5892,11 +5891,28 @@ async function namedLambdaContext(mode) {
             [method, 'Box().take', 'method.argument:Box.take'],
             ['class Box\n' + take.replace('take', 'Box.take'), 'Box().take', 'method.argument:Box.take'],
             [generic, 'take<int>', 'function.argument:take'],
-            [take + 'fun take(s: string, f: (string,string) -> bool): bool = false\n', 'take', 'function.argument:'],
+            [take + 'fun take(s: string, f: (string,string) -> bool): bool = false\n', 'take', 'function.argument:take@'],
         ]) {
             await check(head + main(call + args));
             await check(head + main(call + '(n = 1, f = { x,y -> x <= y })'));
             await check(head + main(call + '(f = { x -> true }, n = 1)'), [error], true);
+        }
+        // A selected overload's diagnostic must use its callee spelling, even
+        // when a real declaration occupies the generated name in either graph.
+        const declare = name => take.replace('take', name);
+        const overloaded = name => declare(name) + 'fun ' + name + '(s: string, f: (string,string) -> bool): bool = false\n';
+        const fake = '__abla_named_selected_take_0';
+        const occupied = overloaded('take') + declare(fake) + declare('__abla_named_selected_take_1117');
+        for (const [head, name, nested] of [
+            [occupied, 'take', false], [occupied, fake, false],
+            [overloaded(fake), fake, false], [overloaded('take_0_1'), 'take_0_1', false],
+            [overloaded('outer') + overloaded('take'), 'take', true],
+            [overloaded('outer') + declare(fake), fake, true],
+        ]) {
+            const bad = name + '(f = { a,b -> a+b }, n = 1)';
+            const source = head + main(nested ? 'outer(f = { x,y -> ' + bad + ' }, n = 1)' : bad);
+            const help = await check(source, ['function.argument:' + name + '@']);
+            assert.deepEqual(help, ['`' + name + '` takes `(int, int) -> bool` there, and this argument is `(int, int) -> int`'], source);
         }
         await check('val x = "outside"\n' + take + main('take' + args));
         await check(take + main('take(f = { x: int,y -> x < y }, n = 1)'));
