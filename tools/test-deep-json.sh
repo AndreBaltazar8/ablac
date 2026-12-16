@@ -114,6 +114,23 @@ for stack in 8192 7808 7424 7260 6656; do
         exit 1
     fi
 done
+# At 101 the handler unwinds through syntaxCall with a missing name. Only
+# the real missing call below should be diagnosed, even with a lookalike
+# overload name in scope.
+{
+    cat "$output_directory/deepest.ab"
+    printf '\nfun realFailure() { missingCall() }\nfun missingCall__user() {}\n'
+} > "$output_directory/missing.ab"
+missing_status=0
+ABLA_EVAL_DEPTH_LIMIT=101 "$compiler" build "$output_directory/missing.ab" \
+    -o "$output_directory/missing" --no-cache > "$output_directory/missing.log" 2>&1 || missing_status=$?
+if [[ $missing_status -ne 1 || $(grep -c '^error\[' "$output_directory/missing.log") -ne 2 ]] ||
+    ! grep -q '^error\[E_EVAL_STACK_DEPTH\]' "$output_directory/missing.log" ||
+    ! grep -qx 'error\[E_SEMANTIC\]: call.target:missingCall' "$output_directory/missing.log"; then
+    printf 'deep json: missing call at cap 101, status %s\n' "$missing_status" >&2
+    grep '^error' "$output_directory/missing.log" >&2 || true
+    exit 1
+fi
 # Wherever the guard stops the descent (here at caps in a range of levels,
 # and at each of seven consecutive ones, which covers every point of one JSON
 # level), the levels it unwinds evaluate nothing more: one error, never a loop
