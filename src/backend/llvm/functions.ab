@@ -7,6 +7,7 @@ import "analysis.ab"
 import "core.ab"
 import "bindings.ab"
 import "../../sema.ab"
+import "../../eval.ab"
 import "exports.ab"
 import "abla/unsafe/memory/raw"
 import "abla/unsafe/memory"
@@ -9837,7 +9838,21 @@ fun bootstrapLlvmEmitFunction(
             // A function that failed typed IR verification is already
             // reported (E_IR_FUNCTION_VERIFICATION); its unlowerable
             // instructions are a consequence, counted by the emission error.
-            if (function.verificationErrors == 0) linuxPrintStandardError((
+            // Only LLVM's folded operand establishes whether the capacity
+            // is constant. Count this refusal instead of an emission failure.
+            if (function.verificationErrors == 0 && opcode == "extern.intrinsic" &&
+                instruction.text == "nativeStaticAllocate" && instruction.operands.size == 1) {
+                val position = if (instruction.position >= 0) instruction.position else function.position
+                val file = bootstrapIrSourcePositionFile(position)
+                var diagnostic = "error[E_STATIC_CAPACITY]: nativeStaticAllocate requires a constant capacity\n"
+                if (file >= 0 && file < bootstrapIrSourceFiles.size) {
+                    val offset = bootstrapIrSourcePositionOffset(position)
+                    diagnostic = "${diagnostic}source[target]:${bootstrapIrSourceFiles[file]}:$offset:${offset + 1}\n"
+                }
+                bootstrapStageDriverDiagnostic(diagnostic +
+                    "help: Use a compile-time integer up to 2147483647 directly at the call, e.g. nativeStaticAllocate(4 * 8).\n")
+                bootstrapNoteDiagnosedLoweringErrors(1)
+            } else if (function.verificationErrors == 0) linuxPrintStandardError((
                 if ((opcodeHead == 101 && opcode == "extern.intrinsic") &&
                     instruction.text.startsWith("nativeXtensa") &&
                     !bootstrapTextContains(backend.targetTriple, "xtensa"))
