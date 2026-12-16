@@ -114,8 +114,37 @@ lambda('independent', `noSuch { x, y ->
         val wrong = "bad" + 1
         combined > missing
     }`, [...arithmetic, 'arithmetic.type:string:i64']);
-lambda('standalone', '{ n -> n > 0 }', ['identifier:n']);
+const missingType = 'lambda.parameter-type:n';
+lambda('standalone', '{ n -> n > 0 }', [missingType]);
+lambda('unused', '{ n -> 7 }', [missingType]);
+lambda('twice', '{ n -> n + n }', [missingType]);
+lambda('mixed', '{ n: int, k -> n + k }', ['lambda.parameter-type:k']);
+lambda('capture', '{ n -> n > missing }', [missingType, 'identifier:missing']);
+lambda('nested-standalone', '{ x: int -> val f = { n -> n > x }; f(1) }', [missingType]);
+// A field or global once supplied the body's type while the callable
+// signature still accepted any argument, even a string compared with 0.
+for (const [scope, value] of [['none', ''], ['global', '42'], ['global', '"outer"'],
+    ['local', '42'], ['local', '"outer"'], ['field', '42'], ['field', '"outer"']]) {
+    const binding = `val n = ${value}\n`;
+    const field = scope === 'field';
+    const head = field ? `class Box(val n: ${value === '42' ? 'int' : 'string'}) { fun test(): int` :
+        (scope === 'global' ? binding : '') + 'fun main: int';
+    const tail = field ? ` }\nfun main: int = Box(${value}).test()` : '';
+    for (const [kind, decl] of [['untyped', 'f = { n'], ['typed', 'f = { n: int'], ['context', 'f: (int) -> bool = { n']]) {
+        for (const [use, body] of [['idle', '0'], ['called', 'if (f(-1)) 11 else if (f(1)) 22 else 33'],
+            ['mismatch', 'if (f("hi")) 11 else 22']]) {
+            const source = `${head} {\n${scope === 'local' ? binding : ''}val ${decl} -> n > 0 }\n${body}\n}${tail}\n`;
+            const expected = kind === 'untyped' ? [missingType] :
+                use === 'mismatch' ? [`function.argument:f@${source.indexOf('"hi"')}:i64:string`] : [];
+            cases.push([`lambda-${scope}-${value.length}-${kind}-${use}`, source, expected]);
+        }
+    }
+}
 lambda('arity', 'values.firstOrNull { x, y -> x > y }', ['identifier:x', 'identifier:y', 'method.argument'], query);
+// The arity mismatch supplies no types and has no failed-inference marker.
+// Neither parameter may fall through to a global in findType.
+lambda('arity-globals', 'values.firstOrNull { x, y -> x > y }', ['identifier:x', 'identifier:y', 'method.argument'],
+    query + 'val x = 1\nval y = 2\n');
 
 const checked = [];
 for (const [name, source, expected] of cases) {
@@ -129,6 +158,11 @@ for (const [name, source, expected] of cases) {
     assert.deepEqual(codes.sort(),
         [...expected].sort(), name + '\n' + cli.stderr);
     assert(!cli.stderr.includes('did you mean `lines`'));
+    if (expected.includes(missingType)) {
+        const start = source.indexOf('{ n ->') + 2;
+        assert(cli.stderr.includes(`source[semantic]:${file}:${start}:${start + 1}\n`), cli.stderr);
+        assert(cli.stderr.includes('help: give the parameter a type: `{ n: int -> … }`'), cli.stderr);
+    }
     if (expected.includes(ownedError)) {
         assert.match(cli.stderr, /help: .*when \(r\).*move\(r\.value\).*ResourceErr.*else/);
     }

@@ -12997,7 +12997,9 @@ class BootstrapAnalyzer(
         val local = this.visibleLocalIndex(name)
         if (local >= 0) {
             result = this.locals[local].type
-            if (result == "unknown" && this.failedLocal(local)) return "unknown"
+            // Even without a contextual type, a parameter shadows fields and globals.
+            if (result == "unknown" && (this.locals[local].kind == "parameter" ||
+                this.locals[local].kind == "mutable.parameter" || this.failedLocal(local))) return "unknown"
             binding = bootstrapRefinementBinding(this.locals[local])
         }
         // A refinement narrows the declaration it was made for, never a
@@ -20743,13 +20745,18 @@ fun bootstrapLambdaParameterIsVar(parameter: BootstrapExpression): bool =
 private fun bootstrapLambdaParameterIdentity(source: string, parameter: BootstrapExpression): string =
     "abla:${bootstrapSourceKey(source)}:${parameter.begin}:parameter:${parameter.text}"
 
-// Only a missing target proves why the lambda lacks a parameter type. Keep
-// the binding in scope and check the whole body, including captured names.
-private fun bootstrapMissingLambdaContext(var analyzer: BootstrapAnalyzer, argument: BootstrapExpression): void {
+// A missing call target already has a diagnostic. An inferred local has
+// no context of its own. In both cases keep checking captures and the body.
+private fun bootstrapMissingLambdaContext(var analyzer: BootstrapAnalyzer, argument: BootstrapExpression, standalone: bool): void {
     if (argument.kind != "lambda" && argument.kind != "lambda.move") return
     for (parameter in argument.children) {
         if (parameter.kind == "lambda.parameter" && parameter.children.size > 0 && parameter.children[0].text == "unknown") {
             analyzer.failedInferences.set(bootstrapLambdaParameterIdentity(analyzer.currentSourceIdentity, parameter), true)
+            if (standalone) {
+                analyzer.pendingLocation = "source[semantic]:${analyzer.currentSourceIdentity}:${parameter.begin}:${parameter.begin + parameter.text.size}\n"
+                bootstrapPendingTypedHelp = "give the parameter a type: `{ ${parameter.text}: int -> … }`, or declare the local's function type"
+                analyzer.fail("lambda.parameter-type:${parameter.text}@${parameter.begin}")
+            }
         }
     }
 }
@@ -21381,7 +21388,7 @@ fun bootstrapInferCall(
             if (overloadedCallee) analyzer.declaredParameterAt(expression.text, expression.children.size, argument)
             else expectedArgument,
             expression.children[argument], calleeIsGeneric)
-        if (missingTarget) bootstrapMissingLambdaContext(analyzer, expression.children[argument])
+        if (missingTarget) bootstrapMissingLambdaContext(analyzer, expression.children[argument], false)
         resolvedArgumentTypes.append(
             analyzer.infer(expression.children[argument])
         )
@@ -22460,7 +22467,7 @@ fun bootstrapInferMemberCall(
                     analyzer.methodParameterAt(receiver, expression.text, expression.children.size - 1, argument - 1),
                     expression.children[argument], false)
             }
-            if (parameterCount < 0) bootstrapMissingLambdaContext(analyzer, expression.children[argument])
+            if (parameterCount < 0) bootstrapMissingLambdaContext(analyzer, expression.children[argument], false)
             val actual = analyzer.infer(expression.children[argument])
             if (bootstrapImplicitIntegerNarrowing(
                 expected, analyzer.scalarValueType(actual),
@@ -23774,6 +23781,8 @@ fun bootstrapInferLocal(
                     expression.children[0],
                     bootstrapNormalizeType(expression.children[1].text)
                 )
+            } else if (expression.children[0].kind == "lambda" || expression.children[0].kind == "lambda.move") {
+                bootstrapMissingLambdaContext(analyzer, expression.children[0], true)
             }
             if (analyzer.generics.probing && expression.children.size > 1 &&
                 expression.children[1].text != "inferred") {
