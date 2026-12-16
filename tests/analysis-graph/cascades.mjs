@@ -82,38 +82,82 @@ const cases = [
     ['typed', 'fun main { val n: int = "wrong"; if (!n) return }\n', ['local.initializer:n', 'unary.boolean']],
 ];
 
-const server = spawn(compiler, ['analyze', '--stdio'], { stdio: ['pipe', 'pipe', 'inherit'] });
-const replies = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
-let id = 0;
-async function request(method, params) {
-    server.stdin.write(JSON.stringify({ schema: 1, id: ++id, method, params }) + '\n');
-    const reply = JSON.parse((await replies.next()).value);
-    assert.equal(reply.id, id);
-    assert(!reply.error, JSON.stringify(reply.error));
-    return reply.result;
+// Missing targets leave inferred lambda parameters without a type. They
+// still bind, while unknown captures and calls in the body remain errors.
+const query = 'import "abla/array/query"\n';
+const missingMethod = 'method.unknown:array:i64.firstOrNull';
+const missingCall = 'call.target:noSuch';
+function lambda(name, expression, expected, head = '') {
+    cases.push(['lambda-' + name, head + 'fun main {\n    val values = [1, 2]\n    val result = ' + expression + '\n}\n', expected]);
+}
+for (const [kind, target, head, errors] of [
+    ['import', 'values.firstOrNull', '', [missingMethod]],
+    ['typo', 'values.firstOrNul', query, ['method.unknown:array:i64.firstOrNul']],
+    ['free', 'noSuch', '', [missingCall]],
+    ['valid', 'values.firstOrNull', query, []],
+]) {
+    for (const typed of [false, true]) for (const capture of [false, true]) {
+        lambda(`${kind}-${typed}-${capture}`, `${target} { n${typed ? ': int' : ''} -> n > ${capture ? 'noThreshold' : '0'} }`,
+            capture ? [...errors, 'identifier:noThreshold'] : errors, head);
+    }
+}
+lambda('global', 'values.firstOrNull { n -> n + 1 > 0 }', [missingMethod, 'comparison.type:opaque:i64'], 'val n = "outer"\n');
+lambda('nested', 'noSuch { n -> values.any { x -> x > n && x > missing } }', [missingCall, 'identifier:missing']);
+lambda('inner', 'noSuch { n -> noInner { x -> x > n && x > missing } }', [missingCall, 'call.target:noInner', 'identifier:missing']);
+lambda('shadow', 'values.firstOrNull { n -> values.any { n -> n > missing } }', [missingMethod, 'identifier:missing']);
+lambda('body', 'values.firstOrNull { n -> otherMissing(n) }', [missingMethod, 'call.target:otherMissing']);
+lambda('two', 'noSuch { x, y -> x > y && missing }', [missingCall, 'identifier:missing', 'logical.type']);
+const arithmetic = [missingCall, 'identifier:missing', 'comparison.type:opaque:unknown'];
+lambda('sum', 'noSuch { x, y -> x + y > missing }', arithmetic);
+lambda('independent', `noSuch { x, y ->
+        val combined = x + y
+        val wrong = "bad" + 1
+        combined > missing
+    }`, [...arithmetic, 'arithmetic.type:string:i64']);
+lambda('standalone', '{ n -> n > 0 }', ['identifier:n']);
+lambda('arity', 'values.firstOrNull { x, y -> x > y }', ['identifier:x', 'identifier:y', 'method.argument'], query);
+
+const checked = [];
+for (const [name, source, expected] of cases) {
+    const file = dir + '/' + name + '.ab';
+    writeFileSync(file, source);
+    const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+    assert.equal(cli.status, expected.length ? 1 : 0, cli.stderr);
+    const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
+    const codes = errors.map(line => line.replace(/^error\[E_SEMANTIC\]: /, '').replace(/@\d+$/, '')
+        .replace(/^arithmetic\.type@\d+:/, 'arithmetic.type:').replace(/^method\.argument:.*$/, 'method.argument'));
+    assert.deepEqual(codes.sort(),
+        [...expected].sort(), name + '\n' + cli.stderr);
+    assert(!cli.stderr.includes('did you mean `lines`'));
+    if (expected.includes(ownedError)) {
+        assert.match(cli.stderr, /help: .*when \(r\).*move\(r\.value\).*ResourceErr.*else/);
+    }
+    checked.push({ file, name, errors });
 }
 
-try {
-    await request('initialize', { workspaceRoots: [dir], clientName: 'cascades', clientVersion: '1', analysisMode: 'graph-v1' });
-    for (const [name, source, expected] of cases) {
-        const file = dir + '/' + name + '.ab';
-        writeFileSync(file, source);
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
-        assert.equal(cli.status, 1, cli.stderr);
-        const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
-        assert.deepEqual(errors.map(line => line.replace(/^error\[E_SEMANTIC\]: /, '').replace(/@\d+$/, '')).sort(),
-            [...expected].sort(), name + '\n' + cli.stderr);
-        assert(!cli.stderr.includes('did you mean `lines`'));
-        if (expected.includes(ownedError)) {
-            assert.match(cli.stderr, /help: .*when \(r\).*move\(r\.value\).*ResourceErr.*else/);
-        }
-        const { documents } = await request('analyze', { roots: [file] });
-        const doc = documents.find(d => d.uri === pathToFileURL(file).href);
-        const messages = doc.diagnostics.filter(d => d.code.startsWith('E_')).map(d => d.message);
-        assert.deepEqual(messages.sort(), errors.sort(), name);
+for (const analysisMode of ['graph-v1', 'graph-v2']) {
+    const server = spawn(compiler, ['analyze', '--stdio'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const replies = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
+    let id = 0;
+    async function request(method, params) {
+        server.stdin.write(JSON.stringify({ schema: 1, id: ++id, method, params }) + '\n');
+        const reply = JSON.parse((await replies.next()).value);
+        assert.equal(reply.id, id);
+        assert(!reply.error, JSON.stringify(reply.error));
+        return reply.result;
     }
-    await request('shutdown', {});
-} finally {
-    server.stdin.end();
+
+    try {
+        await request('initialize', { workspaceRoots: [dir], clientName: 'cascades', clientVersion: '1', analysisMode });
+        for (const { file, name, errors } of checked) {
+            const { documents } = await request('analyze', { roots: [file] });
+            const doc = documents.find(d => d.uri === pathToFileURL(file).href);
+            const messages = doc.diagnostics.filter(d => d.code.startsWith('E_')).map(d => d.message);
+            assert.deepEqual(messages.sort(), errors.sort(), name);
+        }
+        await request('shutdown', {});
+    } finally {
+        server.stdin.end();
+    }
 }
 console.log('cascade counts and primary messages agree between CLI and editor');

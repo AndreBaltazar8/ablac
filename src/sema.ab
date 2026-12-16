@@ -12918,7 +12918,12 @@ class BootstrapAnalyzer(
     ): void {
         // An unknown operand follows an error already reported (an unknown
         // name or method): one mistake, one error.
-        if ((left == "unknown" || right == "unknown") && this.errors > 0) return
+        if (left == "unknown" || right == "unknown") {
+            if (this.errors > 0) return
+            // A missing free call is diagnosed after its lambda arguments.
+            if (left == "unknown" && expression.children.size > 0 && this.failedReceiver(expression.children[0])) return
+            if (right == "unknown" && expression.children.size > 1 && this.failedReceiver(expression.children[1])) return
+        }
         if (code == "arithmetic.type" && expression.children.size == 2) {
             bootstrapPendingTypedHelp = bootstrapArithmeticHelp(expression.kind, expression.children[0], expression.children[1], left, right)
         }
@@ -20735,6 +20740,20 @@ fun bootstrapInferIdentifier(
 fun bootstrapLambdaParameterIsVar(parameter: BootstrapExpression): bool =
     parameter.children.size > 1 && parameter.children[1].kind == "lambda.parameter.var"
 
+private fun bootstrapLambdaParameterIdentity(source: string, parameter: BootstrapExpression): string =
+    "abla:${bootstrapSourceKey(source)}:${parameter.begin}:parameter:${parameter.text}"
+
+// Only a missing target proves why the lambda lacks a parameter type. Keep
+// the binding in scope and check the whole body, including captured names.
+private fun bootstrapMissingLambdaContext(var analyzer: BootstrapAnalyzer, argument: BootstrapExpression): void {
+    if (argument.kind != "lambda" && argument.kind != "lambda.move") return
+    for (parameter in argument.children) {
+        if (parameter.kind == "lambda.parameter" && parameter.children.size > 0 && parameter.children[0].text == "unknown") {
+            analyzer.failedInferences.set(bootstrapLambdaParameterIdentity(analyzer.currentSourceIdentity, parameter), true)
+        }
+    }
+}
+
 @noinline
 fun bootstrapInferLambda(
     var analyzer: BootstrapAnalyzer,
@@ -20800,7 +20819,7 @@ fun bootstrapInferLambda(
                 parameterType,
                 analyzer.currentScope,
                 "",
-                "abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${found.begin}:parameter:${found.text}"
+                bootstrapLambdaParameterIdentity(analyzer.currentSourceIdentity, found)
             ))
             // A lambda made in a region is called with the region's values (`keep(small)`), so a parameter of a heap type
             // may be region memory: its body may not store it into anything outer it captured.
@@ -21311,6 +21330,13 @@ fun bootstrapInferCall(
             }
         }
     }
+    // Overload failures and ambiguous imports were diagnosed by the overload probe.
+    // Check the rewrite itself so a user name with the internal prefix still gets checked.
+    val missingTarget = !bootstrapIsFunctionType(functionType) &&
+        symbolKind != "class" && symbolKind != "type" &&
+        primitiveType == "" &&
+        !bootstrapHasOverloadMember(analyzer.declarations, expression.text) &&
+        bootstrapImportedOverloadOf(expression.text) == null
     while (argument < expression.children.size) {
         var expectedArgument = "unknown"
         if (bootstrapIsFunctionType(functionType)) {
@@ -21354,21 +21380,13 @@ fun bootstrapInferCall(
             if (overloadedCallee) analyzer.declaredParameterAt(expression.text, expression.children.size, argument)
             else expectedArgument,
             expression.children[argument], calleeIsGeneric)
+        if (missingTarget) bootstrapMissingLambdaContext(analyzer, expression.children[argument])
         resolvedArgumentTypes.append(
             analyzer.infer(expression.children[argument])
         )
         argument = argument + 1
     }
-    // An overloaded name is published only as its `name__<types>` members; a call
-    // the overload probe couldn't resolve was reported there (ambiguous or no
-    // match), so it isn't also a missing target.
-    if (!bootstrapIsFunctionType(functionType) &&
-        symbolKind != "class" && symbolKind != "type" &&
-        primitiveType == "" &&
-        !bootstrapHasOverloadMember(analyzer.declarations, expression.text) &&
-        // An unresolved choice between imports was diagnosed by the same probe.
-        // Look up the rewrite so a user name with the internal prefix still gets checked.
-        bootstrapImportedOverloadOf(expression.text) == null) {
+    if (missingTarget) {
         analyzer.inferBegin = expression.begin
         analyzer.inferSource = analyzer.currentSourceIdentity
         val privateModule = analyzer.privateModuleOf(expression.text)
@@ -22441,6 +22459,7 @@ fun bootstrapInferMemberCall(
                     analyzer.methodParameterAt(receiver, expression.text, expression.children.size - 1, argument - 1),
                     expression.children[argument], false)
             }
+            if (parameterCount < 0) bootstrapMissingLambdaContext(analyzer, expression.children[argument])
             val actual = analyzer.infer(expression.children[argument])
             if (bootstrapImplicitIntegerNarrowing(
                 expected, analyzer.scalarValueType(actual),
