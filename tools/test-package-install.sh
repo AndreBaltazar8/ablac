@@ -81,6 +81,41 @@ for order in 'main.ab --offline' '--offline main.ab'; do
     grep -q 'define' "$test_root/emit.ll" || fail "--emit-llvm $order printed no IR" "$test_root/emit.log"
     [ "$(cat "$app/.abla/packages/dep/revision")" = "$locked" ] || fail "--emit-llvm $order installed another revision"
 done
+# Project and dependency diagnostics stand alone. Invalid options still
+# get usage, including when a target error follows a project error.
+(
+    mkdir "$test_root/diagnostics"
+    cd "$test_root/diagnostics"
+    export ABLA_PACKAGE_CACHE=$test_root/empty
+    build_error() {
+        local expected=$1 usage=$2 rc=0
+        shift 2
+        "$compiler" build "$@" > build.log 2>&1 || rc=$?
+        [[ $rc == 2 ]] && grep -Fq "$expected" build.log || fail "build $* expected $expected" build.log
+        [[ $(grep -c '^usage:' build.log || true) == "$usage" ]] || fail "build $* unexpected usage count" build.log
+    }
+    build_error 'missing package manifest' 0
+    build_error 'missing package manifest' 0 --project .
+    build_error 'unsupported target' 1 --project . --target nowhere
+    grep -q 'missing package manifest' build.log || fail 'missing project error before target error' build.log
+    build_error 'a raw target requires' 1 --project . --target x86_64-linux --target-triple x86_64-unknown-linux-gnu --object-format elf
+    grep -q 'missing package manifest' build.log || fail 'missing project error before raw target conflict' build.log
+    build_error 'usage:' 1 --project . --unknown
+    printf 'name = "bad name"\n' > abla.toml
+    build_error 'invalid package name' 0 --project .
+    cp "$app/abla.toml" .
+    build_error 'package entry does not exist' 0 --project .
+    printf 'import gitImportSource("dep", "/some path", "branch", "main")\nfun main: int = 0\n' > main.ab
+    build_error E_IMPORT_PROVIDER_DESCRIPTOR 0 --project .
+    cp "$app/main.ab" .
+    build_error E_PACKAGE_LOCK_MISSING 0 --project . --offline
+    cp "$app/abla.lock" .
+    build_error E_PACKAGE_OFFLINE_MISS 0 --project . --offline
+    build_error E_PACKAGE_OFFLINE_MISS 0 main.ab --offline
+    echo malformed > abla.lock
+    build_error E_PACKAGE_MANIFEST 0 main.ab --offline
+)
+
 # Run options stop at the first --. Use distinct program exits for the
 # locked value and each exact argument list, both in process and built.
 cat > "$app/main.ab" <<'T'
