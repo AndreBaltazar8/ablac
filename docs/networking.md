@@ -127,12 +127,13 @@ test that builds requests by hand:
 ```abla
 import "abla/io"
 import "abla/http"
+import "abla/json"
 
 fun showUser(request: HttpRequest): HttpResponse =
     httpText("user ${request.routeParameter("id")}, verbose=${request.queryParameter("verbose")}")
 
 fun createUser(request: HttpRequest): HttpResponse =
-    httpJson("{\"created\":\"${request.body}\"}", 201)
+    httpJson($jsons {"created": request.body}, 201)
 
 fun main {
     val router = httpRouter()
@@ -140,14 +141,14 @@ fun main {
     router.post("/users", createUser)
     val first = router.dispatch(httpParseRequest("GET /users/42?verbose=1 HTTP/1.1\r\nHost: example\r\n\r\n"))
     println("${first.status} ${first.body}")
-    val second = router.dispatch(httpPost("/users", "ada"))
+    val second = router.dispatch(httpPost("/users", "Ada \"Ace\""))
     println("${second.status} ${second.header("Content-Type")} ${second.body}")
     val missing = router.dispatch(httpGet("/nowhere"))
     println("${missing.status} ${httpStatusReason(missing.status)}")
 }
 // output:
 // 200 user 42, verbose=1
-// 201 application/json {"created":"ada"}
+// 201 application/json {"created":"Ada \"Ace\""}
 // 404 Not Found
 ```
 
