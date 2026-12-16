@@ -21,6 +21,7 @@ import "abla/sys/linux/process"
 import "abla/memory"
 import "abla/json"
 import "abla/array"
+import "abla/bytes"
 import "abla/text"
 import "parser.ab"
 import "fix_imports.ab"
@@ -655,15 +656,19 @@ fun bootstrapFixLine(text: string, offset: int): int {
 /** The changes from `before` to `after`, as unified-diff hunks without context (both are split into lines; a hunk ends where the
  *  lines meet again within 200 lines of each other). */
 fun bootstrapFixDiff(path: string, before: string, after: string): string {
-    val old = before.split("\n")
-    val new = after.split("\n")
+    val old = bootstrapDiffLines(before)
+    val new = bootstrapDiffLines(after)
+    val oldNl = before.endsWith("\n")
+    val newNl = after.endsWith("\n")
     val left = bootstrapDiffPath("a/$path")
     val right = bootstrapDiffPath("b/$path")
-    var out = "--- $left\n+++ $right\n"
+    val out = byteBuffer()
+    out.appendText("--- $left\n+++ $right\n")
     var i = 0
     var j = 0
     while (i < old.size || j < new.size) {
-        if (i < old.size && j < new.size && old[i] == new[j]) {
+        if (i < old.size && j < new.size && old[i] == new[j] &&
+            (i + 1 < old.size || oldNl) == (j + 1 < new.size || newNl)) {
             i = i + 1
             j = j + 1
             continue
@@ -677,7 +682,8 @@ fun bootstrapFixDiff(path: string, before: string, after: string): string {
             var a = 0
             while (!found && a <= k) {
                 val b = k - a
-                if (i + a < old.size && j + b < new.size && old[i + a] == new[j + b]) {
+                if (i + a < old.size && j + b < new.size && old[i + a] == new[j + b] &&
+                    (i + a + 1 < old.size || oldNl) == (j + b + 1 < new.size || newNl)) {
                     meetI = i + a
                     meetJ = j + b
                     found = true
@@ -686,13 +692,16 @@ fun bootstrapFixDiff(path: string, before: string, after: string): string {
             }
             k = k + 1
         }
-        out = out + "@@ -${i + 1},${meetI - i} +${j + 1},${meetJ - j} @@\n"
-        for (line in i until meetI) out = out + "-${old[line]}\n"
-        for (line in j until meetJ) out = out + "+${new[line]}\n"
+        // An empty range names the preceding line, including zero at the start.
+        val leftStart = if (meetI == i) i else i + 1
+        val rightStart = if (meetJ == j) j else j + 1
+        out.appendText("@@ -$leftStart,${meetI - i} +$rightStart,${meetJ - j} @@\n")
+        for (line in i until meetI) bootstrapDiffLine(out, "-", old[line], line + 1 < old.size || oldNl)
+        for (line in j until meetJ) bootstrapDiffLine(out, "+", new[line], line + 1 < new.size || newNl)
         i = meetI
         j = meetJ
     }
-    out
+    out.toText()
 }
 
 fun bootstrapFixCommand(arguments: array<string>): int {

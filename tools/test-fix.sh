@@ -215,6 +215,27 @@ grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
     preview_case controls "$dirty" $'a\r\001\177.ab'
     preview_case multi "$dirty" a.ab 'src/🍋.ab' src/x.ab
     preview_case multispaces "$dirty" z.ab 'src/a b.ab' 'src/é.ab'
+
+    # An empty range at the beginning is 0,0. With 1,0 GNU patch inserts
+    # after the first line and still reports success.
+    mkdir -p insert/ref
+    printf 'fun alpha(): int = 1\n' > insert/ref/alpha.ab
+    printf 'fun middle(): int = 2\n' > insert/ref/middle.ab
+    printf 'import "./alpha.ab"\nfun roof(): int = 3\n' > insert/ref/roof.ab
+    preview_case insert $'import "./middle.ab"\nimport "./roof.ab"\nfun main: int = alpha() + middle() + roof()\n' main.ab
+    grep -Fxq '@@ -0,0 +1,1 @@' insert/diff
+    unused=$'import "abla/text"\nfun main: int = 0\n'
+    preview_case delete "$unused" main.ab
+    grep -Fxq '@@ -1,1 +0,0 @@' delete/diff
+    preview_case crlf $'fun main: int = int(42)\r\n' main.ab
+    preview_case raw $'val text = """\r\n    a\r\n    b\r\n    """\r\nfun main: int = int(42)\r\n' raw.ab
+    preview_case eof "${unused%$'\n'}" main.ab
+    preview_case nofinal "${dirty%$'\n'}" main.ab
+    [[ $(grep -Fxc '\ No newline at end of file' nofinal/diff) == 2 ]]
+    preview_case empties $'\n\n'"$dirty"$'\n' main.ab
+    preview_case context $'// a\n// b\n// c\n// d\n'"$dirty"$'// e\n// f\n// g\n// h\n' main.ab
+    preview_case removed "$unused"$'\n\n\n' main.ab
+    preview_case mixed $'// h\r\nfun main: int = int(42)' main.ab
 )
 
 # A BOM belongs before the first sorted import and stays when that line
