@@ -5335,6 +5335,58 @@ async function mapKeyDiagnostics(mode) {
 tests.map_key = () => mapKeyDiagnostics('graph-v1');
 tests.map_key_v2 = () => mapKeyDiagnostics('graph-v2');
 
+async function explicitGenericCalls(mode) {
+    const text = [
+        'fun <T> choose(left: T, right: T): T = left',
+        'fun twice(text: string): string = text + text',
+        'class Box<T>(val item: T, val count: int)',
+        'fun twice(x: int): int = x + x',
+        'fun shadow(): int { val choose = 42\n    choose }',
+        'fun main {',
+        '    choose(1, 2)',
+        '    choose<int>(1, 2)',
+        '    choose<array<int>>([1], [2])',
+        '    choose<int>(right = 2, left = 1)',
+        '    twice(choose<int>(3, 4))',
+        '    twice("text")',
+        '    Box(1, 2)',
+        '    Box<int>(1, 2)',
+        '    Box<array<int>>([1], 2)',
+        '}', '',
+    ].join('\n');
+    const p = fixture('explicit-generic-calls-' + mode, { 'main.ab': text });
+    const s = await start(p, { mode });
+    try {
+        const a = await s.analyze();
+        noErrors(a);
+        const d = doc(a, path.join(p, 'main.ab'));
+        async function check(use, declaration, type) {
+            const offset = text.indexOf(use);
+            const symbol = d.symbols.find(x => x.selectionRange.start === text.indexOf(declaration));
+            const call = d.occurrences.find(o => o.range.start === offset);
+            assert.ok(symbol && call, use);
+            assert.equal(call.declarationId, symbol.id, use);
+            assert.equal(call.type, type, use);
+            const params = { uri: d.uri, offset, revision: a.revision };
+            assert.equal((await s.rpc('query/definition', params)).result.value?.id, symbol.id, use);
+            assert.equal((await s.rpc('query/hover', params)).result.value?.type, type, use);
+        }
+        await check('choose }', 'choose = 42', 'int');
+        await check('twice("text")', 'twice(text:', 'string');
+        await check('twice(choose', 'twice(x:', 'int');
+        await check('choose(1, 2)', 'choose(left:', 'int');
+        await check('choose<int>(1', 'choose(left:', 'int');
+        await check('choose<array', 'choose(left:', 'array<int>');
+        await check('choose<int>(right', 'choose(left:', 'int');
+        await check('choose<int>(3', 'choose(left:', 'int');
+        await check('Box(1', 'Box<T>', 'Box<int>');
+        await check('Box<int>', 'Box<T>', 'Box<int>');
+        await check('Box<array', 'Box<T>', 'Box<array<int>>');
+    } finally { await s.close(); }
+}
+tests.explicit_generic_calls = () => explicitGenericCalls('graph-v1');
+tests.explicit_generic_calls_v2 = () => explicitGenericCalls('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
