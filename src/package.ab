@@ -2679,11 +2679,26 @@ fun bootstrapPackageVendorWithDependencies(
     var index = 0
     while (status == 0 && index < lock.packages.size) {
         val package = lock.packages[index]
-        val readable = bootstrapPackageReadableCache(package, bootstrapPackageCachePath(package))
+        val existing = "$destination/${package.name}"
         val target = "$temporary/${package.name}"
-        if (readable == "" || !bootstrapPackageCopyTree("$readable/source", target)) status = 1
+        // Preparation may have used vendor/ without filling the cache. Stage
+        // each locked package separately so a mixed graph works offline too.
+        val fromVendor = bootstrapPackageVendorMarked(existing, package)
+        if (fromVendor) {
+            if (!bootstrapPackageCopyTree(existing, target)) status = 1
+        } else {
+            val readable = bootstrapPackageReadableCache(package, bootstrapPackageCachePath(package))
+            if (readable == "" || !bootstrapPackageCopyTree("$readable/source", target)) status = 1
+        }
         if (status == 0) bootstrapPackageRemoveTree("$target/.git")
-        if (status == 0) {
+        if (status == 0 && fromVendor) {
+            // Validate what will be published, even if the original changed during the copy.
+            if (!bootstrapPackageVendorMarked(target, package) ||
+                bootstrapPackageVendorDigest(projectRoot, target) != package.digest) {
+                status = 1
+                diagnostic = bootstrapPackageVendorMismatch(package)
+            }
+        } else if (status == 0) {
             var written = Path("$target/.abla-revision").writeText(package.revision)
             if (written) written = Path("$target/.abla-digest").writeText(package.digest)
             if (!written) status = 1

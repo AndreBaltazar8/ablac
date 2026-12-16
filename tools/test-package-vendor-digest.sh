@@ -47,4 +47,61 @@ grep -q "E_PACKAGE_VENDOR_DIGEST_MISMATCH.*'dep'" "$test_root/added.log" || fail
 rm "$app/vendor/dep/extra.ab"
 [ "$(build restored)" = 7 ] || fail 'the restored vendored copy no longer builds' "$test_root/restored.log"
 
-echo "package vendor digest: a vendored copy whose files differ from the locked digest is refused naming the package; the untouched and the restored copy build"
+# A fresh checkout can republish from vendor alone. Rebuild the graph
+# even then, since it may contain a dependency no longer in the lock.
+offline_vendor() {
+    rm -rf "$app/.abla"
+    ABLA_PACKAGE_CACHE=$1 "$compiler" package vendor --offline --project "$app" > "$test_root/replay.log" 2>&1
+}
+refuse_vendor() {
+    cp -R "$app/vendor" "$test_root/before"
+    cp "$app/abla.lock" "$test_root/before.lock"
+    if offline_vendor "$1"; then fail "expected $2"; fi
+    grep -q "$2" "$test_root/replay.log" || fail "expected $2" "$test_root/replay.log"
+    diff -r "$test_root/before" "$app/vendor" || fail 'failed refresh changed vendor'
+    cmp "$test_root/before.lock" "$app/abla.lock" || fail 'failed refresh changed the lock'
+    rm -rf "$test_root/before"
+}
+cp -R "$app/vendor" "$test_root/single"
+mkdir "$app/vendor/obsolete"
+offline_vendor "$test_root/empty" || fail 'offline refresh needed a cache' "$test_root/replay.log"
+diff -r "$test_root/single" "$app/vendor" || fail 'refresh did not keep exactly the locked package'
+# Simulate a change during the copy, after preparation checked the original.
+mkdir "$test_root/bin"
+export VENDOR_TEST_CP=$(command -v cp)
+cat > "$test_root/bin/cp" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+"$VENDOR_TEST_CP" "$@"
+case "${!#}" in
+    */vendor.tmp.*/dep) echo 'fun extra(): int = 1' > "${!#}/extra.ab" ;;
+esac
+EOF
+chmod +x "$test_root/bin/cp"
+PATH="$test_root/bin:$PATH" refuse_vendor "$test_root/empty" "E_PACKAGE_VENDOR_DIGEST_MISMATCH.*'dep'"
+echo 'fun depValue(): int = 99' > "$app/vendor/dep/dep.ab"
+refuse_vendor "$test_root/cache" "E_PACKAGE_VENDOR_DIGEST_MISMATCH.*'dep'"
+echo stale > "$app/vendor/dep/.abla-revision"
+offline_vendor "$test_root/cache" || fail 'stale revision was not replaced' "$test_root/replay.log"
+diff -r "$test_root/single" "$app/vendor" || fail 'replacement differs from the original'
+
+# Add a second dependency. Keep the first only in vendor and the second
+# only in cache, then replay with no cache once both have been vendored.
+other=$test_root/other
+git init -q --initial-branch=main "$other"
+printf 'name = "other"\nentry = "other.ab"\n' > "$other/abla.toml"
+echo 'fun otherValue(): int = 5' > "$other/other.ab"
+git -C "$other" add -- abla.toml other.ab
+git -C "$other" -c user.name=t -c user.email=t@example.invalid commit -qm other
+git config --file "$GIT_CONFIG_GLOBAL" url."$other".insteadOf https://github.com/owner/other.git
+printf 'import github("owner/dep")\nimport github("owner/other")\nfun main: int = depValue() + otherValue()\n' > "$app/main.ab"
+"$compiler" package update --project "$app" > "$test_root/update.log" 2>&1 || fail 'two-package update failed' "$test_root/update.log"
+refuse_vendor "$test_root/empty" "E_PACKAGE_OFFLINE_MISS.*'other'"
+rm -rf "$test_root/cache/git/dep"
+offline_vendor "$test_root/cache" || fail 'mixed refresh failed' "$test_root/replay.log"
+diff -r "$test_root/single/dep" "$app/vendor/dep" || fail 'mixed refresh changed the first package'
+cmp "$other/other.ab" "$app/vendor/other/other.ab" || fail 'mixed refresh omitted the second package'
+offline_vendor "$test_root/empty" || fail 'two-package refresh failed' "$test_root/replay.log"
+[ "$(build mixed)" = 12 ] || fail 'refreshed graph did not build' "$test_root/mixed.log"
+
+echo "package vendor digest: changed files are refused and offline refresh preserves matching packages in full and mixed graphs"
