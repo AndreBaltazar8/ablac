@@ -174,6 +174,49 @@ grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
     grep -q '^no hints: analysis incomplete (E_PARSE_.*broken.ab).* in partial/src/blocked.ab$' partial.log ||
     fail "partial project: an untyped file was treated as covered" partial.log
 
+# Apply the complete preview, including its summary, outside any Git repo.
+# Compare to --write so a successful patch in the wrong place fails too.
+(
+    mkdir previews
+    cd previews
+    export GIT_CEILING_DIRECTORIES="$PWD"
+    gnu_patch=patch
+    if ! patch --version 2>/dev/null | grep -q 'GNU patch'; then gnu_patch=gpatch; fi
+    preview_case() {
+        local dir=$1 text=$2 file
+        shift 2
+        mkdir -p "$dir/ref"
+        for file in "$@"; do
+            mkdir -p "$dir/ref/$(dirname "$file")"
+            printf %s "$text" > "$dir/ref/$file"
+        done
+        cp -R "$dir/ref" "$dir/git"
+        cp -R "$dir/ref" "$dir/patch"
+        (cd "$dir/ref" && "$compiler" fix "$@" > ../diff && "$compiler" fix "$@" --write > ../log)
+        (cd "$dir/git" && git apply --unidiff-zero -p1 - < ../diff) || fail "$dir: git apply" "$dir/diff"
+        (cd "$dir/patch" && "$gnu_patch" --batch -s -p1 < ../diff) || fail "$dir: GNU patch" "$dir/diff"
+        for file in "$@"; do
+            cmp "$dir/ref/$file" "$dir/git/$file" && cmp "$dir/ref/$file" "$dir/patch/$file" ||
+                fail "$dir: preview differs from --write" "$dir/diff"
+        done
+    }
+    dirty=$'fun main: int = int(42)\n'
+    preview_case plain "$dirty" main.ab
+    preview_case nested "$dirty" src/main.ab
+    preview_case utf8 "$dirty" 'café/🍋.ab'
+    grep -Fxq -- '--- a/main.ab' plain/diff
+    grep -Fxq -- '+++ b/café/🍋.ab' utf8/diff
+    preview_case spaces "$dirty" 'a b.ab'
+    preview_case dirspace "$dirty" 'my app/src/main.ab'
+    preview_case both "$dirty" 'café 🍋.ab'
+    preview_case tab "$dirty" $'tab\tname.ab'
+    preview_case quote "$dirty" '"say hi".ab'
+    preview_case backslash "$dirty" 'back\ name.ab'
+    preview_case controls "$dirty" $'a\r\001\177.ab'
+    preview_case multi "$dirty" a.ab 'src/🍋.ab' src/x.ab
+    preview_case multispaces "$dirty" z.ab 'src/a b.ab' 'src/é.ab'
+)
+
 # A BOM belongs before the first sorted import and stays when that line
 # is removed. Compare entire files, including CRLF and any leading comment.
 (
