@@ -107,6 +107,38 @@ log=$output/object-no-main.log
     >"$log" 2>&1 || fail "object: no-main.ab did not build" "$log"
 [[ -s $output/library.o ]] || fail "object: missing library.o" "$log"
 
+# A foreign entry suffices for host IR and library artifacts. Executables
+# still need main, even when the object for the same source is cached.
+cat > "$output/export-only.ab" <<'AB'
+@export("score_export")
+fun twice(n: int): int = n * 2
+AB
+(
+    cd "$output"
+    export ABLA_CACHE_DIR="$output/export-cache"
+    "$compiler" --emit-llvm export-only.ab > export-only.ll
+    grep -q '@score_export' export-only.ll
+    for kind in object static-library shared-library; do
+        "$compiler" build export-only.ab --fast --emit "$kind" -o "scores-$kind"
+        [[ -s scores-$kind ]]
+    done
+    for profile in default fast; do
+        flags=()
+        if [[ $profile == fast ]]; then flags+=(--fast); fi
+        for mode in implicit explicit; do
+            if [[ $mode == explicit ]]; then flags+=(--emit executable); fi
+            log="export-$profile-$mode.log"
+            status=0
+            "$compiler" build export-only.ab "${flags[@]}" -o scores >"$log" 2>&1 || status=$?
+            [[ $status == 1 && ! -e scores ]] || fail "export-only: unexpected result $status" "$log"
+            grep -q '^error\[E_NO_MAIN\]' "$log" || fail "export-only: no E_NO_MAIN" "$log"
+            grep -q '^help: .*--emit object.*--emit shared-library' "$log" || fail "export-only: no library help" "$log"
+            [[ $(grep -c '^error\[' "$log") == 1 ]] && grep -q '1 IR, 1 total error' "$log" ||
+                fail "export-only: wrong error count" "$log"
+        done
+    done
+)
+
 # A main with parameters (the entry calls it with none, so it built and trapped at start) is refused once, with the help.
 log=$output/main-parameters.log
 build_fails main-parameters.ab "$log"
