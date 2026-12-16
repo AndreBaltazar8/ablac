@@ -5235,6 +5235,70 @@ async function typeNamesAsValues(mode) {
 tests.type_names_as_values = () => typeNamesAsValues('graph-v1');
 tests.type_names_as_values_v2 = () => typeNamesAsValues('graph-v2');
 
+async function mapKeyDiagnostics(mode) {
+    const helper = 'fun <K> checkKey(key: K): int {\n val m = Map<K, int>()\n m.set(key, (m.get(key) ?? 0) + 1)\n m.size\n}\n';
+    const prefix = 'import "abla/array/count"\nfun main {\n val xs = [1, 2]\n';
+    const bad = 'xs.countBy { x -> x == 1 }';
+    const wide = 'xs.countBy { x -> 1.0 }';
+    const cases = [
+        ['local', 'fun main { val m = Map<bool, int>()\n m.set(true, (m.get(true) ?? 0) + 1)\n m.clear() }', ['bool']],
+        ['inferred', 'fun main { val m = Map()\n m.set(true, 1)\n m.get(false) }', ['bool']],
+        ['scopes', 'fun main {\n if (true) { val m = Map<bool, int>()\n m.set(true, 1) }\n if (true) { val m = Map<bool, int>()\n m.set(false, 2) }\n}', ['bool', 'bool']],
+        ['independent', 'fun main { val m = Map<bool, int>()\n m.set(true, 1)\n m.set(false, missingValue)\n val n = Map<bool, int>()\n n.set(true, 2) }', ['bool', 'bool']],
+        ['unused', 'fun main { val m = Map<bool, int>() }', []],
+        ['helper', 'import "dep.ab"\nfun main: int = checkKey(true) + checkKey(false)', ['bool'], ['checkKey(true)']],
+        ['nested', helper + 'fun <K> outer(k: K): int = checkKey(k)\nfun main: int = outer(true)', ['bool'], ['outer(true)']],
+        ['shared', prefix + ' val a = ' + bad + '\n val b = xs.countBy { x -> x == 2 }\n}', ['bool'], [bad]],
+        ['distinct', prefix + ' val a = ' + bad + '\n val b = ' + wide + '\n}', ['bool', 'f64'], [bad, wide]],
+        ['neighbours', prefix + ' val a = xs.countBy { x -> x }\n val b = ' + bad + '\n val c = xs.countBy { x -> "$x" }\n}', ['bool'], [bad]],
+    ];
+    for (const [id, body, keys, callers = []] of cases) {
+        const text = '// 🍋\n' + body + '\n';
+        const files = { 'main.ab': text };
+        if (id === 'helper') files['dep.ab'] = helper;
+        const p = fixture('map-key-' + mode + '-' + id, files);
+        const file = path.join(p, 'main.ab');
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const s = await start(p, { mode });
+        try {
+            const snapshot = await s.analyze();
+            assert.ok(snapshot.complete && !snapshot.deferred);
+            const errors = snapshot.documents.flatMap(d => d.diagnostics.map(e => ({ ...e, uri: d.uri })));
+            const expected = keys.length + Number(id === 'independent');
+            const detail = id + JSON.stringify(errors) + cli.stderr;
+            assert.equal(cli.status, expected ? 1 : 0, detail);
+            assert.equal(cli.stderr.match(/^error\[/gm)?.length ?? 0, expected, detail);
+            assert.equal(errors.length, expected, detail);
+            if (expected) assert.ok(cli.stderr.includes(expected + ' total error(s)'), detail);
+            if (id === 'independent') assert.ok(errors.some(e => e.message.includes('identifier:missingValue')), detail);
+            const invalid = errors.filter(e => e.message.includes('map.key-type:'));
+            assert.deepEqual(invalid.map(e => e.message.split('map.key-type:')[1]), keys, detail);
+            for (const [i, error] of invalid.entries()) {
+                assert.ok(cli.stderr.includes(error.message), detail);
+                assert.ok(error.help.includes('Map keys must be string or int'), detail);
+                assert.ok(cli.stderr.includes('help: Map keys must be string or int'), detail);
+                if (!callers[i]) {
+                    assert.equal(error.related?.length ?? 0, 0, detail);
+                    continue;
+                }
+                if (id === 'helper') assert.equal(error.uri, uri(path.join(p, 'dep.ab')), detail);
+                if (callers[i].startsWith('xs.')) assert.ok(error.uri.endsWith('/abla/array/count/entry.ab'), detail);
+                const start = bytes(text.slice(0, text.indexOf(callers[i])));
+                // A parsed call can extend to the next token, including trailing whitespace.
+                const end = error.related?.[0]?.range.end;
+                assert.equal(Buffer.from(text).subarray(start, end).toString().trimEnd(), callers[i], detail);
+                const message = id === 'helper' || id === 'shared'
+                    ? 'this call and 1 other call site instantiate the generic helper'
+                    : 'this call instantiates the generic helper';
+                assert.deepEqual(error.related, [{ message, uri: uri(file), range: { start, end } }], detail);
+                assert.ok(cli.stderr.includes('note: ' + message + '\nsource[related]:' + file + ':' + start + ':' + end), detail);
+            }
+        } finally { await s.close(); }
+    }
+}
+tests.map_key = () => mapKeyDiagnostics('graph-v1');
+tests.map_key_v2 = () => mapKeyDiagnostics('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
