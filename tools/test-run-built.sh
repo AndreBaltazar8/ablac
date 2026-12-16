@@ -31,6 +31,27 @@ status=0
 [[ $status == 2 && $(head -1 misplaced.err) == "help: put \`--\` before program arguments, for example \`ablac run $source -- sales.csv\`" &&
    $(sed -n '2p' misplaced.err) == usage:* ]] || { cat misplaced.err >&2; exit 1; }
 
+# A valid invocation can also exit 2 before compilation. Its specific
+# diagnostic should stand alone, without the command-line synopsis.
+project_error() {
+    local message=$1 rc=0
+    shift
+    "$compiler" run "$@" > /dev/null 2> project.err || rc=$?
+    if [[ $rc != 2 ]] || ! grep -Fq "$message" project.err || grep -q '^usage:' project.err; then
+        cat project.err >&2
+        exit 1
+    fi
+}
+(
+    mkdir project
+    cd project
+    project_error 'missing package manifest'
+    printf 'name = "app"\nentry = "main.ab"\n' > abla.toml
+    project_error 'package entry does not exist' --project .
+    printf 'import gitImportSource("dep", "/some path", "branch", "main")\nfun main: int = 0\n' > main.ab
+    project_error 'E_IMPORT_PROVIDER_DESCRIPTOR' --project . --offline
+)
+
 executable=build/.abla-run/tests_cases_modules_run-built.ab
 expected=$'argument a\nargument b c\nenvironment probe\ndirectory '"${project_root##*/}"$'\ninput line'
 

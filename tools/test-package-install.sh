@@ -101,7 +101,8 @@ run_case() {
     rm -rf "$app/.abla"
     (cd "$app" && ABLA_PACKAGE_CACHE="$test_root/$cache" "$compiler" run "$@") > "$log" 2>&1 || rc=$?
     if [ "$expected" = miss ]; then
-        [ "$rc" != 0 ] && grep -q E_PACKAGE_OFFLINE_MISS "$log" || fail "run $* did not report an offline miss" "$log"
+        [ "$rc" = 2 ] && grep -q E_PACKAGE_OFFLINE_MISS "$log" || fail "run $* did not report an offline miss" "$log"
+        if grep -q '^usage:' "$log"; then fail "run $* added usage after an offline miss" "$log"; fi
         [ -z "$(ls -A "$test_root/$cache" 2>/dev/null)" ] || fail "run $* filled an offline cache"
     else
         [ "$rc" = "$expected" ] || fail "run $* returned $rc, expected $expected" "$log"
