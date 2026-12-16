@@ -291,7 +291,7 @@ value, and several times faster on large documents. Its `root()` is a
 - `at(index)` (an element, or an object's member value), `keyAt(index)`,
   `get(key)`, `has(key)`, `getString(key)`, `getInt(key)`;
 - `asString()`, `asNumber()`, `asInt()`, `intAvailable()`, `asBoolean()`,
-  `asF64()` (a number as the nearest `f64`, as a reader's `readNumber`);
+  `asF64()` (the nearest `f64` for a number, `0.0` for a missing or nonnumeric value);
 - `raw()`: the value's source text exactly as written, a slice, not a copy;
 - `toJson()`: the `Json` tree `jsonParse` builds for that value.
 
@@ -315,6 +315,42 @@ fun main {
 // 2 x 2 2.5e1
 // {"name":"x","versions":[1,2.5e1]}
 ```
+
+When zero is a valid measurement, check `isNumber()` before calling
+`asF64()`. Then use `isFinite` to reject numbers such as `1e309` that
+are valid JSON but overflow to infinity.
+
+```abla
+import "abla/io"
+import "abla/json"
+import "abla/math"
+import "abla/float/text"
+
+fun reading(text: string): f64? {
+    val parsed = jsonDocument(text)
+    if (!parsed.succeeded) return null
+    val field = parsed.document.root().get("x")
+    if (!field.isNumber()) return null
+    val x = field.asF64()
+    if (isFinite(x)) x else null
+}
+
+fun main {
+    for (text in ["{\"x\":0}", "{}", "{\"x\":\"0\"}", "{\"x\":1e309}"]) {
+        val x = reading(text)
+        println(if (x == null) "invalid" else f64Text(x))
+    }
+}
+// output:
+// 0
+// invalid
+// invalid
+// invalid
+```
+
+For a `Json` tree, use the same checks with `f64Parse(field.asNumber().text)`
+in place of `field.asF64()`. For a streaming reader, check that `readNumber()`
+gave a finite value and that `finish()` succeeds after consuming the input.
 
 To go through every element or member, take a cursor: `elements()` on an
 array, `members()` on an object. `next()` steps to the next one, and the
