@@ -31,6 +31,97 @@ fun main: int = depValue() + 41
 T
 "$compiler" package update --project "$app" > "$test_root/update.log" 2>&1 || fail 'update failed' "$test_root/update.log"
 
+# Isolate each command: a previous install, build or vendor must not
+# supply the copy under test. Exercise both Git and generated packages.
+offline_matrix() (
+    local seed=$1 kind=$2 state op dir rc expected
+    "$compiler" package vendor --offline --project "$seed"
+    for state in prepared fresh warm vendored; do
+        for op in install build-file build-project run-file run-project emit vendor; do
+            dir="$test_root/$kind-$state-$op"
+            mkdir "$dir"
+            cp "$seed"/{main.ab,abla.toml,abla.lock} "$dir/"
+            if [ "$kind" = content ]; then cp "$seed/provider.ab" "$dir/"; fi
+            export ABLA_PACKAGE_CACHE="$dir/cache"
+            case "$state" in
+                prepared) cp -R "$seed/.abla" "$dir/" ;;
+                warm) export ABLA_PACKAGE_CACHE="$test_root/cache" ;;
+                vendored) cp -R "$seed/vendor" "$dir/" ;;
+            esac
+            cd "$dir"
+            expected=0
+            case "$op" in
+                install|vendor) set -- package "$op" --project . ;;
+                build-file) set -- build main.ab --fast --no-cache -o out ;;
+                build-project) set -- build --project . --fast --no-cache -o out ;;
+                run-file) set -- run main.ab; expected=42 ;;
+                run-project) set -- run --project .; expected=42 ;;
+                emit) set -- --emit-llvm main.ab ;;
+            esac
+            rc=0
+            "$compiler" "$@" --offline > stdout 2> log || rc=$?
+            if [[ $state == fresh || ( $state == prepared && $op == vendor ) ]]; then
+                [[ $rc != 0 ]] && grep -q E_PACKAGE_OFFLINE_MISS log || fail "$kind $state $op should miss" log
+            else
+                [[ $rc == "$expected" ]] || fail "$kind $state $op returned $rc" log
+                if [[ $op == build-* ]]; then
+                    ./out || rc=$?
+                    [[ $rc == 42 ]] || fail "$kind $state $op ran the wrong code"
+                fi
+            fi
+            cmp abla.lock "$seed/abla.lock" || fail "$op changed the lock"
+        done
+    done
+)
+
+generated=$test_root/generated
+mkdir "$generated"
+printf 'name = "app"\nentry = "main.ab"\ncompileCapabilities = ["environment"]\n' > "$generated/abla.toml"
+cat > "$generated/provider.ab" <<'T'
+import "abla/compiler"
+compile fun generate(): ResolvedImport = resolvedImport("one", "lib.ab", [
+    importFile("abla.toml", "name = \"generated\"\nentry = \"lib.ab\"\ncompileCapabilities = [\"environment\"]\n"),
+    importFile("lib.ab", "fun answer(): int = 42\n")
+])
+compile fun dependency(): ImportSource = importSource("generated", "example:generated", "v1", generate)
+T
+printf 'import "provider.ab"\nimport dependency()\nfun main: int = answer()\n' > "$generated/main.ab"
+"$compiler" package update --project "$generated"
+offline_matrix "$generated" content
+offline_matrix "$app" git
+rm -rf "$app/vendor"
+
+# Reusing a local package must still check its files, the project's grants
+# and the provider selector. Online content resolution still needs cache.
+refuse_project() (
+    local dir=$1 code=$2
+    shift 2
+    cd "$dir"
+    export ABLA_PACKAGE_CACHE=$dir/cache
+    if "$compiler" "$@" --project . > log 2>&1; then fail "expected $code"; fi
+    grep -q "$code" log || fail "expected $code" log
+)
+local_git=$test_root/git-prepared-build-project
+cp -R "$test_root/git-vendored-install/vendor" "$local_git/"
+echo 'fun depValue(): int = 2' > "$local_git/vendor/dep/src/dep.ab"
+refuse_project "$local_git" E_PACKAGE_VENDOR_DIGEST_MISMATCH run --offline
+rm -rf "$local_git/vendor"
+echo 'fun depValue(): int = 2' > "$local_git/.abla/packages/dep/source/src/dep.ab"
+refuse_project "$local_git" E_PACKAGE_OFFLINE_MISS build --offline
+refuse_project "$local_git" E_PACKAGE_OFFLINE_MISS run --offline
+local_content=$test_root/content-prepared-run-project
+refuse_project "$local_content" E_PACKAGE_CACHE_MISS build
+sed '/compileCapabilities/d' "$generated/abla.toml" > "$local_content/abla.toml"
+refuse_project "$local_content" E_PACKAGE_CAPABILITY_DENIED run --offline
+cp "$generated/abla.toml" "$local_content/"
+sed 's/"v1"/"v2"/' "$generated/provider.ab" > "$local_content/provider.ab"
+refuse_project "$local_content" E_PACKAGE_LOCK_DISAGREEMENT build --offline
+
+# An online Git build must still fill its external cache.
+local_online=$test_root/git-prepared-run-project
+ABLA_PACKAGE_CACHE=$local_online/cache "$compiler" build --project "$local_online" --fast -o "$test_root/online"
+[ -d "$local_online/cache/git/dep" ] || fail 'online build skipped its Git cache fill'
+
 tamper() { echo 'fun depValue(): int = 2' > "$app/.abla/packages/dep/source/src/dep.ab"; }
 # $1 names the case; the rest are the build's arguments. The locked code exits 42, the changed copy 43.
 check() {

@@ -326,7 +326,10 @@ locked package under `.abla/packages/<package>` at its locked revision when it
 isn't there (fetched into the cache if needed, never re-resolved), so a fresh
 checkout builds what its lock says. `ablac package install [--project .]
 [--offline]` does the same on its own, for CI; `build`, `run` and `--emit-llvm` take
-`--offline` as well, and then never fetch: a locked package missing from the cache is `E_PACKAGE_OFFLINE_MISS`.
+`--offline` as well, and then never fetch. A verified prepared copy under
+`.abla/packages` is enough for an offline build or run even after the
+external cache is cleared. If no valid prepared, vendored or cached copy
+is available, the command reports `E_PACKAGE_OFFLINE_MISS`.
 
 Resolved content uses `$ABLA_PACKAGE_CACHE` when set, then
 `$XDG_CACHE_HOME/abla`, then `$HOME/.cache/abla`. Git fetches are shallow and
@@ -375,6 +378,8 @@ ablac package vendor --project .
 
 This publishes `vendor/<package>` with revision/digest markers. Offline builds
 prefer a matching vendor tree when the external cache is unavailable.
+`ablac package vendor --offline` can reuse a matching vendored package.
+For each missing package it needs the external cache.
 
 A single-file build (`ablac build path/to/program.ab`, no `--project`) installs
 the locked packages of the project it is under (the nearest `abla.toml` with an
