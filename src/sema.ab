@@ -21594,7 +21594,8 @@ fun bootstrapInferCall(
                 expression.children[argument]
             ) &&
                 !analyzer.upcastsToInterface(expected, actual)) {
-                bootstrapPendingTypedHelp = bootstrapArgumentHelp(expression.text, expected, actual)
+                bootstrapPendingTypedHelp = bootstrapLambdaArityHelp(expression.children[argument], expected) ??
+                    bootstrapArgumentHelp(expression.text, expected, actual)
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument)
                 analyzer
                     .fail("function.argument:${expression.text}@${expression.children[argument].begin}:$expected:$actual")
@@ -22574,6 +22575,7 @@ fun bootstrapInferMemberCall(
                 expression.children[argument]
             ) &&
                 !analyzer.upcastsToInterface(expected, actual)) {
+                bootstrapPendingTypedHelp = bootstrapLambdaArityHelp(expression.children[argument], expected) ?? ""
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument - 1)
                 analyzer
                     .fail("method.argument:${receiver}.${expression.text}@${expression.children[argument].begin}:$expected:$actual")
@@ -23516,6 +23518,18 @@ fun bootstrapConversionHint(expected: string, actual: string): string {
 /** The help line the next `fail` prints instead of one made from its code: set by a site that knows both types of a
  *  mismatch the code doesn't carry (an assignment, a local's initializer); `fail` clears it. */
 var bootstrapPendingTypedHelp: string = ""
+
+// Only a direct lambda tells us how many parameters the author wrote.
+private fun bootstrapLambdaArityHelp(value: BootstrapExpression, expected: string): string? {
+    if (value.kind != "lambda" && value.kind != "lambda.move") return null
+    val type = if (bootstrapIsNullableType(expected)) bootstrapNullableElementType(expected) else expected
+    val count = bootstrapFunctionParameterCount(type)
+    val given = value.children.size - 1
+    if (count < 0 || given < 0 || count == given) return null
+    val unit = if (count == 1) "parameter" else "parameters"
+    "expected a lambda with $count $unit, but this one declares $given"
+}
+
 // Keep the diagnostic key stable. Only the call site knows how many defaults may be omitted.
 fun bootstrapArityHelp(target: string, required: int, total: int, given: int): string {
     if (total < 0 || required < 0) return ""
@@ -23803,7 +23817,8 @@ fun bootstrapInferReturn(
                 "${analyzer.diagnostics}help: the returned closure consumes what it captured, so its type is `FnOnce`: declare the result as `FnOnce(...) -> T`\n"
         } else {
             val help = if (expected == "void") "write `return` without a value in a function declared `: void`"
-                else "return a value of type `${bootstrapShownType(expected)}`${bootstrapConversionHint(expected, returned)}"
+                else bootstrapLambdaArityHelp(expression.children[0], expected) ??
+                    "return a value of type `${bootstrapShownType(expected)}`${bootstrapConversionHint(expected, returned)}"
             analyzer.diagnostics = "${analyzer.diagnostics}help: $help\n"
         }
     }
@@ -24003,7 +24018,7 @@ fun bootstrapInferLocal(
                 if (hasInitializer &&
                     !analyzer.typesCompatible(type, initializerType)) {
                     if (initializerType != "unknown") {
-                        bootstrapPendingTypedHelp =
+                        bootstrapPendingTypedHelp = bootstrapLambdaArityHelp(expression.children[0], type) ??
                             bootstrapTypedMismatchHelp(expression.text, type, initializerType, "initializer")
                     }
                     analyzer.fail("local.initializer:${expression.text}")

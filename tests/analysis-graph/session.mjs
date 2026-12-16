@@ -5858,6 +5858,57 @@ async function nestedCallbacks(mode) {
     } finally { await s.close(); }
 }
 
+async function lambdaArityHelp(mode) {
+    const p = fixture('lambda-arity-help-' + mode, { 'main.ab': 'fun main {}\n' });
+    const file = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    async function check(text, code, count, given) {
+        fs.writeFileSync(file, text);
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
+        const help = [...cli.stderr.matchAll(/^help: (.*)$/gm)].map(m => m[1]);
+        assert.equal(cli.status, code ? 1 : 0, text + cli.stderr);
+        assert.equal(errors.length, code ? 1 : 0, text + cli.stderr);
+        if (code) assert.ok(errors[0].includes(code), text + cli.stderr);
+        if (count !== undefined) {
+            const unit = count === 1 ? 'parameter' : 'parameters';
+            assert.deepEqual(help, [`expected a lambda with ${count} ${unit}, but this one declares ${given}`], text);
+        } else assert.ok(!help.some(h => h.includes('expected a lambda')), text);
+        await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        assert.equal(snapshot.complete, true, text);
+        const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
+        assert.deepEqual(ds.map(d => d.message), errors, text);
+        assert.deepEqual(ds.flatMap(d => d.help ?? []), help, text);
+    }
+    const take = 'fun take(f: (int, int) -> bool): bool = f(1, 2)\n';
+    const call = expr => 'fun main { val result = ' + expr + ' }\n';
+    const single = '{ x -> true }';
+    try {
+        for (const [value, given] of [['{ -> true }', 0], [single, 1], ['move ' + single, 1], ['{ x,y,z -> true }', 3]]) {
+            await check(take + call('take(' + value + ')'), 'function.argument:take', 2, given);
+        }
+        await check('class Box { ' + take + '}\n' + call('Box().take(' + single + ')'), 'method.argument:Box.take', 2, 1);
+        await check('import "abla/array"\n' + call('[1,2].sortedBy ' + single), 'method.argument:', 2, 1);
+        await check('fun make(): (int,int) -> bool { return (' + single + ') }\nfun main {}\n', 'return.type', 2, 1);
+        for (const type of ['(int,int) -> bool', '((int,int) -> bool)?', '((int) -> int, int) -> bool']) {
+            await check('fun main { val f: ' + type + ' = ' + single + ' }\n', 'local.initializer:f', 2, 1);
+        }
+        await check('fun main { val f: (int) -> bool = { x,y -> true } }\n', 'local.initializer:f', 1, 2);
+        await check('fun main { val f: () -> bool = ' + single + ' }\n', 'local.initializer:f', 0, 1);
+        await check('fun main { val f: int = { x: int -> true } }\n', 'local.initializer:f');
+        await check('fun main { val f: (int,int) -> bool = if (true) ({ x: int -> true }) else ({ y: int -> true }) }\n', 'local.initializer:f');
+        await check('fun array<int>.fake__abla_on_array_cT(f: (int,int) -> bool): bool = true\n' +
+            call('[1,2].fake__abla_on_array_cT ' + single), 'method.argument:', 2, 1);
+        await check(take + call('take({ x,y -> 1 })'), 'function.argument:take');
+        await check(take + call('take({ x: string,y: int -> true })'), 'function.argument:take');
+        await check(take + 'fun key(x: int): bool = true\n' + call('take(key)'), 'function.argument:take');
+        await check(take + 'fun take(f: (string,string) -> bool): bool = true\n' + call('take(' + single + ')'), 'call.overload-no-match');
+        await check(take + call('take({ x,y -> x < y })'));
+    } finally { await s.close(); }
+}
+
 async function sortByHelp(mode) {
     const p = fixture('sort-by-' + mode, { 'main.ab': 'fun main: int = 0\n' });
     const file = path.join(p, 'main.ab');
@@ -6019,6 +6070,8 @@ tests.sort_by_help = () => sortByHelp('graph-v1');
 tests.sort_by_help_v2 = () => sortByHelp('graph-v2');
 tests.nested_callbacks = () => nestedCallbacks('graph-v1');
 tests.nested_callbacks_v2 = () => nestedCallbacks('graph-v2');
+tests.lambda_arity_help = () => lambdaArityHelp('graph-v1');
+tests.lambda_arity_help_v2 = () => lambdaArityHelp('graph-v2');
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
