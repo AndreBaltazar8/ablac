@@ -19,7 +19,8 @@ failure, an unknown option or an I/O error. `-` reads stdin and writes formatted
 source to stdout; it cannot be combined with file operands. With `--check -`,
 stdout contains the diff instead. Diffs use one enclosing prefix/suffix hunk
 per changed file; they are deterministic and valid unified diffs, but need not
-be minimal when changes are far apart.
+be minimal when changes are far apart. Paths with whitespace, control
+characters, quotes or backslashes use Git-style C quoting in diff headers.
 
 ## Style
 

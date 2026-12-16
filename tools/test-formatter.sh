@@ -111,6 +111,60 @@ fmt 0 /dev/null "$out/none" "$selection"
 is "$selection/stdlib/abla/build/entry.ab" 'fun main: int = 0\n' "a build API module was not formatted"
 is "$selection/build/generated.ab" 'fun main:int=0\n' "generated build output was touched"
 
+# Apply the diff to fresh files and compare bytes, including every file in
+# a multi-file patch. Keep Git from discovering the enclosing repository.
+(
+    cd "$out"
+    export GIT_CEILING_DIRECTORIES="$out"
+    gnu_patch=patch
+    if ! patch --version 2>/dev/null | grep -q 'GNU patch'; then gnu_patch=gpatch; fi
+    dirty=$'fun  main: int=0\n'
+    clean='fun main: int = 0'
+    diff_case() {
+        local dir=$1 text=$2 file
+        shift 2
+        mkdir -p "$dir/reference"
+        for file in "$@"; do
+            mkdir -p "$dir/reference/$(dirname "$file")"
+            printf '%s' "$text" > "$dir/reference/$file"
+        done
+        cp -R "$dir/reference" "$dir/git"
+        cp -R "$dir/reference" "$dir/patch"
+        (cd "$dir/reference" && fmt 1 /dev/null "$out/$dir/diff" --check "$@" && fmt 0 /dev/null "$out/none" "$@")
+        (cd "$dir/git" && git apply -p0 - < ../diff) || fail "$dir: git apply failed"
+        for file in "$@"; do same "$dir/git/$file" "$dir/reference/$file" "$dir: git result"; done
+        # GNU patch recognises a quoted newline but cannot rename its temporary file to it.
+        if [[ $dir != newline ]]; then
+            (cd "$dir/patch" && "$gnu_patch" --batch -s -p0 < ../diff) || fail "$dir: GNU patch failed"
+            for file in "$@"; do same "$dir/patch/$file" "$dir/reference/$file" "$dir: patch result"; done
+        fi
+    }
+    diff_case plain "$dirty" main.ab
+    diff_case nested "$dirty" src/main.ab
+    diff_case utf8 "$dirty" 'café/🍋.ab'
+    grep -Fxq -- '--- main.ab' plain/diff || fail "quoted a plain path"
+    grep -Fxq -- '+++ café/🍋.ab' utf8/diff || fail "quoted plain UTF-8"
+    diff_case spaces "$dirty" 'a b.ab'
+    diff_case dirspace "$dirty" 'my app/src/main.ab'
+    diff_case both "$dirty" 'café 🍋.ab'
+    diff_case tab "$dirty" $'tab\tname.ab'
+    diff_case newline "$dirty" $'line\nname.ab'
+    diff_case quote "$dirty" '"say hi".ab'
+    diff_case backslash "$dirty" 'back\ name.ab'
+    diff_case trailing "$dirty" 'name.ab '
+    diff_case crlf $'fun  main: int=0\r\n' main.ab
+    diff_case raw $'fun  main {\r\nval text= """\r\n    a\r\n    b\r\n    """\r\n}\r\n' raw.ab
+    diff_case eof "$clean" main.ab
+    diff_case nofinal 'fun  main: int=0' main.ab
+    diff_case empties $'\n\n\n' main.ab
+    diff_case context $'// a\n// b\n// c\n// d\nfun  main: int=0\n// e\n// f\n// g\n// h\n' main.ab
+    diff_case removed "$clean"$'\n\n\n\n' main.ab
+    diff_case mixed "$clean"$'\r\nfun  main: int=0' main.ab
+    diff_case multi "$dirty" a.ab 'src/🍋.ab' src/x.ab
+    diff_case multispaces "$dirty" z.ab 'src/a b.ab' 'src/é.ab'
+    diff_case controls "$dirty" $'a\r\001\177.ab'
+)
+
 # Newline-at-EOF diffs and exact opaque bytes, including CRLF raw/comment text.
 eof=0
 for text in '' '\n\n' 'fun main:int=0' '// comment\r\nfun main:int=0\r\n' \
