@@ -5815,6 +5815,49 @@ async function sourcePathLineFeed(mode) {
         }
     } finally { await s.close(); }
 }
+// Exercise the callback in valid programs. Leave it unused in invalid ones
+// so that a call.target error inside take cannot mask a wrongly accepted lambda.
+async function nestedCallbacks(mode) {
+    const p = fixture('nested-callbacks-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const file = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    async function check(text, valid) {
+        fs.writeFileSync(file, text);
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
+        assert.equal(cli.status, valid ? 0 : 1, text + cli.stderr);
+        assert.equal(errors.length, valid ? 0 : 1, text + cli.stderr);
+        if (!valid) assert.match(errors[0], /function\.argument:take/);
+        await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        assert.equal(snapshot.complete, true, text);
+        const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
+        assert.deepEqual(ds.map(d => d.message), errors, text);
+    }
+    try {
+        for (const [type, arg, body] of [
+            ['(int) -> int', '{ n -> n + 1 }', 'g(x)'],
+            ['((int) -> int, int) -> int', '{ h, y -> h(y) }', 'g({ n -> n + 1 }, x)'],
+            ['((int) -> int)?', '{ n -> n + 1 }', 'if (g != null) g(x) else 0'],
+            ['array<(int) -> int>', '[{ n: int -> n + 1 }]', 'g[0](x)'],
+            ['(T) -> T', '{ n -> n }', 'g(x)'],
+        ]) for (const reverse of [false, true]) {
+            const pair = (a, b) => reverse ? b + ', ' + a : a + ', ' + b;
+            const generic = type === '(T) -> T';
+            const scalar = generic ? 'T' : 'int';
+            const value = generic ? 'value' : '41';
+            const signature = '(' + pair(type, scalar) + ') -> ' + scalar;
+            const head = 'fun ' + (generic ? '<T> ' : '') + 'take(f: ' + signature +
+                (generic ? ', value: T' : '') + '): ' + scalar + ' = ';
+            const main = '\nfun main: int = take' + (generic ? '<int>' : '') + '({ ';
+            const tail = ' }' + (generic ? ', 42' : '') + ')\n';
+            await check(head + value + main + 'ignored -> 42' + tail, false);
+            await check(head + 'f(' + pair(arg, value) + ')' + main + pair('g', 'x') + ' -> ' + body + tail, true);
+        }
+    } finally { await s.close(); }
+}
+
 async function sortByHelp(mode) {
     const p = fixture('sort-by-' + mode, { 'main.ab': 'fun main: int = 0\n' });
     const file = path.join(p, 'main.ab');
@@ -5974,6 +6017,8 @@ tests.explicit_generic_calls = () => explicitGenericCalls('graph-v1');
 tests.explicit_generic_calls_v2 = () => explicitGenericCalls('graph-v2');
 tests.sort_by_help = () => sortByHelp('graph-v1');
 tests.sort_by_help_v2 = () => sortByHelp('graph-v2');
+tests.nested_callbacks = () => nestedCallbacks('graph-v1');
+tests.nested_callbacks_v2 = () => nestedCallbacks('graph-v2');
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
