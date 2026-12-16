@@ -6287,6 +6287,51 @@ async function ownershipOnSave(mode) {
 tests.ownership_save = () => ownershipOnSave('graph-v1');
 tests.ownership_save_v2 = () => ownershipOnSave('graph-v2');
 
+async function ownershipLabels(mode) {
+    // A linker name joins owner and member with "_". Neither that separator
+    // nor an extension_ prefix proves where an identifier starts or ends.
+    const body = '\n    val item = Item(42)\n    val other = move(item)\n    item.n\n';
+    const cases = [
+        ['Box<i64>.readIt', 'class Box<T> { fun readIt(x: T): int {' + body + '} }', 'Box<int>().readIt(1)'],
+        ['Box.readIt', 'class Box { fun <T> readIt(x: T): int {' + body + '} }', 'Box().readIt<int>(1)'],
+        ['Box<i64>.runIt.lambda', 'fun take(f: (int) -> int): int = f(1)\n' +
+            'class Box<T> { fun runIt(): int = take({ x: int ->' + body + '}) }', 'Box<int>().runIt()'],
+        ['My_Box.read_it', 'class My_Box\nfun My_Box.read_it(): int {' + body + '}', 'My_Box().read_it()'],
+        // Preserve the recorded overload suffix. A user identifier can end the same way.
+        ['Box<i64>.pick__i64', 'class Box<T> {\n fun pick(x: int): int {' + body +
+            '}\n fun pick(x: bool): int = 0\n}', 'Box<int>().pick(1)'],
+        ['extension_Box_readIt', 'fun extension_Box_readIt(): int {' + body + '}', 'extension_Box_readIt()'],
+        ['readIt__i64', 'fun readIt__i64(): int {' + body + '}', 'readIt__i64()'],
+    ];
+    for (const [i, [label, declaration, call]] of cases.entries()) {
+        const source = 'resource class Item(val n: int)\n' + declaration + '\n';
+        const alias = i < 5;
+        const main = (alias ? 'import "dep.ab" as lib\n' : source) + 'fun main: int = ' + (alias ? 'lib.' : '') + call + '\n';
+        const p = fixture('ownership-labels-' + mode + '-' + i, alias ? { 'main.ab': main, 'dep.ab': source } : { 'main.ab': main });
+        const cli = spawnSync(compiler, ['--emit-llvm', path.join(p, 'main.ab')], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        assert.equal(cli.status, 1, cli.stderr);
+        const s = await start(p, { mode, initialize: false });
+        try {
+            await succeeded(s, 'initialize', { workspaceRoots: [p], clientName: 'labels', clientVersion: '1',
+                analysisMode: mode, ownershipOnSave: true });
+            const target = uri(path.join(p, alias ? 'dep.ab' : 'main.ab'));
+            await succeeded(s, 'document/open', { uri: target, version: 1, text: alias ? source : main });
+            const snapshot = await s.analyze();
+            noErrors(snapshot);
+            const result = await succeeded(s, 'query/ownership', { uri: target, version: 1, revision: snapshot.revision });
+            assert.equal(result.checked, true);
+            assert.equal(result.diagnostics.length, 1);
+            const [finding] = result.diagnostics;
+            assert.equal(finding.code, 'E_OWNERSHIP');
+            assert.equal(finding.range.start, bytes(source.slice(0, source.indexOf('item.n'))));
+            assert.ok(finding.message.includes('in `' + label + '`,'), finding.message);
+            assert.deepEqual(cli.stderr.split('\n').filter(line => line.startsWith('error[')), [finding.message]);
+        } finally { await s.close(); }
+    }
+}
+tests.ownership_labels = () => ownershipLabels('graph-v1');
+tests.ownership_labels_v2 = () => ownershipLabels('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
