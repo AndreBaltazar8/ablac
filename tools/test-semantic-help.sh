@@ -87,6 +87,40 @@ build hidden
 expect hidden 'help: no function or class named `helperTwp` is visible here; did you mean `helperTwo`?'
 absent hidden 'did you mean `helperOne`'
 
+# The importing alias changes the compiler's spelling, not what the author
+# of the imported module can write. Keep generated and foreign names hidden.
+mkdir -p "$output_directory/alias"
+cat >"$output_directory/alias/main.ab" <<'ABLA'
+import "./user.ab" as user
+fun main: int = user.example()
+ABLA
+echo 'fun remoteOnly(): int = 0' >"$output_directory/alias/other.ab"
+cat >"$output_directory/alias/user.ab" <<'ABLA'
+import "./other.ab" as other
+fun parseInts(text: string): int = 42
+private fun privateOnly(): int = 0
+fun manyKinds(x: int): int = x
+fun manyKinds(x: string): int = 1
+fun internalOnly__impl(): int = 1
+fun example(): int {
+    val a = remoteOnli()
+    val b = privateOnli()
+    val c = manyKindz(1)
+    val d = internalOnli()
+    parseInt("42")
+}
+ABLA
+if "$compiler" --emit-llvm "$output_directory/alias/main.ab" > /dev/null 2>"$output_directory/alias.log"; then
+    echo "semantic-help: invalid calls in aliased module compiled" >&2
+    exit 1
+fi
+expect alias 'help: no function or class named `parseInt` is visible here; did you mean `parseInts`?'
+for name in remoteOnli privateOnli manyKindz internalOnli; do
+    expect alias "error[E_SEMANTIC]: call.target:$name"
+    absent alias "named \`$name\` is visible here"
+done
+absent alias 'text.parseInt()'
+
 # Messages that name the source's own types, and the way out: a `val` assigned again (a local, a parameter, a loop's variable, a field)
 # says what it is and points at its declaration; a value that may be null in a sum, once; text plus a number; a template of a nullable.
 build immutable

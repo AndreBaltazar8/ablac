@@ -49,6 +49,16 @@ if (coldHello) process.exit(failed ? 1 : 0);
         direct.status !== 0 && direct.stderr.includes(hint) && !evaluated.ok && evaluated.diagnostics.includes(hint),
         direct.stderr.includes(hint) && evaluated.diagnostics.includes(hint) ? "" : direct.stderr + evaluated.diagnostics);
 }
+// The evaluator's alias must not hide a better suggestion from this file.
+{
+    const files = new Map([["main.ab", 'fun parseInts(text: string): int = 42\nfun main: int = parseInt("42")\n']]);
+    const hint = 'did you mean `parseInts`?';
+    const direct = await compile(module, base, files);
+    const evaluated = await run(module, base, files);
+    check("same-file suggestion survives the evaluator alias",
+        direct.stderr.includes(hint) && evaluated.diagnostics.includes(hint) && !evaluated.diagnostics.includes("text.parseInt()"),
+        evaluated.diagnostics.includes(hint) ? "" : evaluated.diagnostics);
+}
 // The evaluator imports the program under an alias. Its longer internal names
 // must not move the tour's errors down the page or past the end of the file.
 {
