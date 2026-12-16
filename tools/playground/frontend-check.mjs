@@ -39,6 +39,21 @@ for (const [name, source] of (coldHello ? [["hello", hello]] : [["hello", hello]
     check(`lower ${name}`, ok, ok ? `${lowered[1]} functions` : result.stderr.slice(-400) || `compiler exit ${result.status} without a lowering report`);
 }
 if (coldHello) process.exit(failed ? 1 : 0);
+// The evaluator imports the program under an alias. Its longer internal names
+// must not move the tour's errors down the page or past the end of the file.
+{
+    const source = readFileSync(join(root, "tests/cases/tour/03-arguments.ab"), "utf8");
+    const result = await run(module, base, new Map([["main.ab", source]]));
+    const places = result.locations.map(l => [l.code, l.file, l.line, l.column]);
+    const expected = [
+        ["E_NAMED_ARGUMENT_UNKNOWN", "main.ab", 9, 14],
+        ["E_NAMED_ARGUMENT_DUPLICATE", "main.ab", 10, 14],
+        ["E_NAMED_ARGUMENT_ORDER", "main.ab", 11, 21],
+        ["E_NAMED_ARGUMENT_REQUIRED", "main.ab", 12, 5],
+        ["E_NAMED_ARGUMENT_TARGET", "main.ab", 13, 5],
+    ];
+    check("named argument errors point into the written calls", !result.ok && JSON.stringify(places) === JSON.stringify(expected), JSON.stringify(places));
+}
 const wrong = await compile(module, base, new Map([["main.ab", 'fun main: int = "wrong"\n']]));
 check("a wrong return type is an error", wrong.status === 1 && /E_SEMANTIC|error\[/.test(wrong.stderr), wrong.stderr.split("\n").find((line) => line.startsWith("error")) ?? "");
 

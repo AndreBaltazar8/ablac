@@ -4814,6 +4814,42 @@ async function namedArgumentDiagnostics(mode) {
 tests.named_arguments = () => namedArgumentDiagnostics('graph-v1');
 tests.named_arguments_v2 = () => namedArgumentDiagnostics('graph-v2');
 
+async function namedPlaces(mode) {
+    const source = fs.readFileSync('tests/cases/tour/03-arguments.ab', 'utf8');
+    const p = fixture('named-places-' + mode, {
+        'main.ab': 'import "pricing.ab" as user\nfun main { user.main() }\n',
+        'pricing.ab': source,
+    });
+    const file = path.join(p, 'pricing.ab');
+    const expected = [
+        ['UNKNOWN', 9, 14, 'shiping = 3'],
+        ['DUPLICATE', 10, 14, 'quantity = 3'],
+        ['ORDER', 11, 21, '2'],
+        ['REQUIRED', 12, 5, 'price(unit = 7)'],
+        ['TARGET', 13, 5, 'Shop(unit = 5).total(unit = 2)'],
+    ];
+    const cli = spawnSync(compiler, ['--emit-llvm', path.join(p, 'main.ab')], { encoding: 'utf8' });
+    assert.equal(cli.status, 1, cli.stderr);
+    const s = await start(p, { mode });
+    try {
+        const diagnostics = doc(await s.analyze(), file).diagnostics;
+        assert.equal(diagnostics.length, expected.length);
+        const lines = source.split(/(?<=\n)/);
+        for (const [i, [kind, line, column, written]] of expected.entries()) {
+            const start = bytes(lines.slice(0, line - 1).join('')) + column - 1;
+            const end = start + bytes(written);
+            assert.equal(source.slice(start, end), written);
+            const code = 'E_NAMED_ARGUMENT_' + kind;
+            assert.equal(diagnostics[i].code, code);
+            assert.deepEqual(diagnostics[i].range, { start, end });
+            const record = cli.stderr.split('error[' + code + ']')[1]?.split('error[')[0];
+            assert.ok(record?.includes(`source[named-argument]:${file}:${start}:${end}\n  --> ${file}:${line}:${column}\n`), cli.stderr);
+        }
+    } finally { await s.close(); }
+}
+tests.named_places = () => namedPlaces('graph-v1');
+tests.named_places_v2 = () => namedPlaces('graph-v2');
+
 async function constructorArguments(mode) {
     // Both files contain non-ASCII text. A default's byte range can also
     // be a valid (but unrelated) range in the caller.
