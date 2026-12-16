@@ -30,6 +30,12 @@ export ABLA_PACKAGE_CACHE=$test_root/cache
 "$compiler" package update --project "$app" > "$test_root/update.log" 2>&1 || fail 'update failed' "$test_root/update.log"
 "$compiler" package vendor --project "$app" > "$test_root/vendor.log" 2>&1 || fail 'vendor failed' "$test_root/vendor.log"
 [ -f "$app/vendor/dep/.abla-digest" ] || fail 'no vendored copy'
+cp -R "$app/vendor" "$test_root/single"
+cp "$app/abla.lock" "$test_root/locked"
+check_help() {
+    grep -Fq "help: Move 'vendor/dep' outside vendor/ to save local changes. Restore the entire directory from a copy matching abla.lock, or run 'ablac package vendor --offline' from the project root if all missing packages are cached." "$1" ||
+        fail 'missing recovery instructions' "$1"
+}
 
 build() { (cd "$app" && rm -rf .abla && ABLA_PACKAGE_CACHE=$test_root/cache-$1 "$compiler" run main.ab > "$test_root/$1.log" 2>&1; echo $?); }
 [ "$(build clean)" = 7 ] || fail 'the untouched vendored copy no longer builds' "$test_root/clean.log"
@@ -38,14 +44,30 @@ echo 'fun depValue(): int = 99' > "$app/vendor/dep/dep.ab"
 changed_status=$(build changed)
 [ "$changed_status" != 99 ] && [ "$changed_status" != 7 ] || fail 'a vendored file with another content was used' "$test_root/changed.log"
 grep -q "E_PACKAGE_VENDOR_DIGEST_MISMATCH.*'dep'" "$test_root/changed.log" || fail 'no mismatch diagnostic naming the package for a changed file' "$test_root/changed.log"
+check_help "$test_root/changed.log"
 
-git -C "$dep" show HEAD:dep.ab > "$app/vendor/dep/dep.ab"
+# With a warm cache, save the edited copy and regenerate from the lock.
+mv "$app/vendor/dep" "$test_root/saved-edit"
+rm -rf "$app/.abla"
+(cd "$app" && "$compiler" package vendor --offline) > "$test_root/recover.log" 2>&1 ||
+    fail 'cached recovery failed' "$test_root/recover.log"
+diff -r "$test_root/single" "$app/vendor" || fail 'cached recovery changed the package'
+cmp "$test_root/locked" "$app/abla.lock" || fail 'cached recovery changed the lock'
+grep -q '= 99' "$test_root/saved-edit/dep.ab" || fail 'lost the saved edit'
 echo 'fun extra(): int = 1' > "$app/vendor/dep/extra.ab"
 [ "$(build added)" != 7 ] || fail 'a vendored copy with an added file was used' "$test_root/added.log"
 grep -q "E_PACKAGE_VENDOR_DIGEST_MISMATCH.*'dep'" "$test_root/added.log" || fail 'no mismatch diagnostic for an added file' "$test_root/added.log"
 
-rm "$app/vendor/dep/extra.ab"
+check_help "$test_root/added.log"
+# A clean directory also removes untracked additions, even with no cache.
+mv "$app/vendor/dep" "$test_root/saved-addition"
+cp -R "$test_root/single/dep" "$app/vendor/"
+rm -rf "$app/.abla"
+ABLA_PACKAGE_CACHE=$test_root/cold "$compiler" build --project "$app" --fast --offline --no-cache -o "$test_root/out" > "$test_root/cold.log" 2>&1 ||
+    fail 'cold offline recovery failed' "$test_root/cold.log"
 [ "$(build restored)" = 7 ] || fail 'the restored vendored copy no longer builds' "$test_root/restored.log"
+cmp "$test_root/locked" "$app/abla.lock" || fail 'cold recovery changed the lock'
+test -f "$test_root/saved-addition/extra.ab" || fail 'lost the saved addition'
 
 # A fresh checkout can republish from vendor alone. Rebuild the graph
 # even then, since it may contain a dependency no longer in the lock.
@@ -62,7 +84,6 @@ refuse_vendor() {
     cmp "$test_root/before.lock" "$app/abla.lock" || fail 'failed refresh changed the lock'
     rm -rf "$test_root/before"
 }
-cp -R "$app/vendor" "$test_root/single"
 mkdir "$app/vendor/obsolete"
 offline_vendor "$test_root/empty" || fail 'offline refresh needed a cache' "$test_root/replay.log"
 diff -r "$test_root/single" "$app/vendor" || fail 'refresh did not keep exactly the locked package'
@@ -81,6 +102,7 @@ chmod +x "$test_root/bin/cp"
 PATH="$test_root/bin:$PATH" refuse_vendor "$test_root/empty" "E_PACKAGE_VENDOR_DIGEST_MISMATCH.*'dep'"
 echo 'fun depValue(): int = 99' > "$app/vendor/dep/dep.ab"
 refuse_vendor "$test_root/cache" "E_PACKAGE_VENDOR_DIGEST_MISMATCH.*'dep'"
+check_help "$test_root/replay.log"
 echo stale > "$app/vendor/dep/.abla-revision"
 offline_vendor "$test_root/cache" || fail 'stale revision was not replaced' "$test_root/replay.log"
 diff -r "$test_root/single" "$app/vendor" || fail 'replacement differs from the original'
