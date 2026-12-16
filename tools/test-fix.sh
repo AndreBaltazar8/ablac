@@ -214,7 +214,7 @@ grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
     cd previews
     export GIT_CEILING_DIRECTORIES="$PWD"
     gnu_patch=patch
-    if ! patch --version 2>/dev/null | grep -q 'GNU patch'; then gnu_patch=gpatch; fi
+    if ! patch --version 2>/dev/null | grep 'GNU patch' >/dev/null; then gnu_patch=gpatch; fi
     preview_case() {
         local dir=$1 text=$2 file
         shift 2
