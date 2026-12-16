@@ -140,11 +140,29 @@ for (const [scope, value] of [['none', ''], ['global', '42'], ['global', '"outer
         }
     }
 }
-lambda('arity', 'values.firstOrNull { x, y -> x > y }', ['identifier:x', 'identifier:y', 'method.argument'], query);
-// The arity mismatch supplies no types and has no failed-inference marker.
-// Neither parameter may fall through to a global in findType.
-lambda('arity-globals', 'values.firstOrNull { x, y -> x > y }', ['identifier:x', 'identifier:y', 'method.argument'],
+// A wrong arity leaves parameters untyped, but they still shadow outer names.
+// The argument mismatch is reported after checking the body.
+lambda('arity', 'values.firstOrNull { x, y -> x > y }', ['method.argument'], query);
+lambda('arity-globals', 'values.firstOrNull { x, y -> x > y }', ['method.argument'],
     query + 'val x = 1\nval y = 2\n');
+const rows = 'class Row(val id: int) { fun read(): int = id }\nval x = "outer"\n';
+for (const [name, body, errors] of [
+    ['field', 'x.id', []],
+    ['method', 'x.read()', []],
+    ['arguments', 'x.read(miss).read(other)', ['identifier:miss', 'identifier:other']],
+    ['arithmetic', 'x.read("bad" + 1)', ['arithmetic.type:string:i64']],
+    ['known-field', 'x.read(Row(1).bad)', ['member:Row.bad']],
+    ['known-method', 'x.id == Row(1).bad()', ['method.unknown:Row.bad']],
+]) {
+    lambda('arity-' + name, '[Row(1)].sortedBy { x -> ' + body + ' }', [...errors, 'method.argument'], rows);
+}
+lambda('arity-typed', '[Row(1)].sortedBy { x: Row -> x.bad }', ['member:Row.bad', 'method.argument'], rows);
+lambda('arity-valid', '[Row(1)].sortedBy { x, y -> x.id < y.read() }', [], rows);
+cases.push(['lambda-arity-local', rows + 'fun main { val result: (Row, Row) -> bool = { x -> x.id } }\n',
+    ['local.initializer:result']]);
+const arityCall = 'fun take(f: (int, int) -> bool): bool = f(1, 2)\nfun main { val result = take({ x -> x == 1 }) }\n';
+cases.push(['lambda-arity-call', arityCall,
+    [`function.argument:take@${arityCall.indexOf('{ x')}:function:(i64,i64)->bool:function:(unknown)->bool`]]);
 
 // Missing types must be caught where the function value originates, even
 // if the parameter is unused and the value reaches its caller through id.
@@ -252,7 +270,7 @@ maker('nested-untyped', '{ val g = { -> return ({ n -> 23 }) }; return ({ n: int
 maker('different', '{ val g: () -> (string) -> int = { -> return ({ n -> n.size }) }; return ({ n -> n + 1 }) }');
 const wrongReturn = 'return.type@27:function:(i64)->i64:function:';
 maker('explicit-bad', '{ return ({ n: string -> n.size }) }', [wrongReturn + '(string)->i64']);
-maker('arity', '{ return ({ x, y -> x + y }) }', ['identifier:x', 'identifier:y', wrongReturn + '(unknown,unknown)->opaque']);
+maker('arity', '{ return ({ x, y -> x + y }) }', [wrongReturn + '(unknown,unknown)->opaque']);
 maker('bad-body', '{ return ({ x -> "bad" }) }', [wrongReturn + '(i64)->string']);
 maker('when-bad-body', '= ' + arms.replace('n + 2', '"bad"'), ['function.result:make:function:(i64)->i64:void']);
 maker('capture', '{ return ({ n -> n + missing }) }', ['identifier:missing', wrongReturn + '(i64)->opaque']);
