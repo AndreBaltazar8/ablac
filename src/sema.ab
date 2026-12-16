@@ -21192,6 +21192,24 @@ fun bootstrapInferCallValue(
     result
 }
 
+// The automatic extension need not be loaded until the suggested call is written.
+// Don't promise its nullable result for a shadow or a user overload. Bound the
+// published-overload scan and omit this optional hint on larger programs.
+fun bootstrapSuggestParseInt(var analyzer: BootstrapAnalyzer): void {
+    if (analyzer.hasVisibleLocal("parseInt") || analyzer.declarations.size > 4096 ||
+        analyzer.declarationNames.first("parseInt__") >= 0 ||
+        bootstrapHasOverloadMember(analyzer.declarations, "parseInt")) return
+    val node = analyzer.declarationNames.first("parseInt")
+    if (node >= 0) {
+        val declaration = analyzer.declarations[analyzer.declarationNames.nodeDeclarations[node]]
+        val source = bootstrapGenericSourceFile(declaration.sourceIdentity)
+        if (analyzer.declarationNames.nodeNexts[node] >= 0 ||
+            !bootstrapStandardLibraryModuleSource(source) ||
+            !source.endsWith("/abla/integer/entry.ab")) return
+    }
+    analyzer.diagnostics = "${analyzer.diagnostics}help: use `text.parseInt()` from abla/integer for a signed decimal integer. It returns `int?`, with `null` for invalid text or overflow. If zero is a suitable default, use `text.parseInt() ?? 0`\n"
+}
+
 @noinline
 fun bootstrapInferCall(
     var analyzer: BootstrapAnalyzer,
@@ -21461,6 +21479,8 @@ fun bootstrapInferCall(
                     val near = analyzer.suggestVisibleNames(expression.text, true)
                     if (near.size > 0) analyzer.diagnostics =
                         "${analyzer.diagnostics}help: no function or class named `${expression.text}` is visible here; did you mean ${bootstrapNameChoices(near)}?\n"
+                    else if (expression.text == "parseInt" && resolvedArgumentTypes.size == 1 &&
+                        resolvedArgumentTypes[0] == "string") bootstrapSuggestParseInt(analyzer)
                 }
             }
         }
@@ -21680,6 +21700,7 @@ fun bootstrapInferCall(
                 underlying, analyzer.scalarValueType(resolvedArgumentTypes[0])
             )) {
             analyzer.fail("type.constructor-argument:${expression.text}")
+            if (expression.text == "int" && resolvedArgumentTypes[0] == "string") bootstrapSuggestParseInt(analyzer)
         }
         if (bootstrapRedundantConversionsRequested && expression.children.size == 1) {
             analyzer.noteConversion(expression, resolvedArgumentTypes[0])
@@ -22470,6 +22491,8 @@ fun bootstrapInferMemberCall(
                 val near = analyzer.suggestMember(receiver, expression.text, false)
                 if (near != "") analyzer.diagnostics =
                     "${analyzer.diagnostics}help: `${bootstrapShownType(receiver)}` has no method `${expression.text}`; did you mean `$near`?\n"
+                else if (rawReceiver == "string" && suppliedCount == 0 &&
+                    (expression.text == "toInt" || expression.text == "toIntOrNull")) bootstrapSuggestParseInt(analyzer)
             }
         } else if (suppliedCount > parameterCount ||
                    suppliedCount < requiredCount) {

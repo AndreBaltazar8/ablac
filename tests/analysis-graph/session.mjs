@@ -5815,6 +5815,51 @@ async function sourcePathLineFeed(mode) {
         }
     } finally { await s.close(); }
 }
+async function parseIntHelp(mode) {
+    const p = fixture('parse-int-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const file = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    async function check(expr, expected, prefix = '', local = '') {
+        const text = [prefix, 'fun main: int {', '    val text = "42"', local,
+            '    val value = ' + expr, '    0', '}'].filter(Boolean).join('\n') + '\n';
+        fs.writeFileSync(file, text);
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        assert.equal(cli.status, 1, text + cli.stderr);
+        await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        const errors = doc(snapshot, file).diagnostics.filter(d => d.code === 'E_SEMANTIC');
+        assert.equal(errors.length, 1, text + JSON.stringify(errors));
+        const [error] = errors;
+        assert.ok(cli.stderr.includes(error.message), text + cli.stderr);
+        const help = [...cli.stderr.matchAll(/^help: (.*)$/gm)].map(m => m[1]);
+        assert.deepEqual(error.help ?? [], help, text);
+        if (expected) assert.match(help.join('\n'), expected, text);
+        else assert.deepEqual(help, [], text);
+        if (expected === hint) assert.deepEqual(error.fixes ?? [], [], text);
+    }
+    const hint = /text\.parseInt\(\).*int\?.*null.*invalid text or overflow.*text\.parseInt\(\) \?\? 0/;
+    try {
+        for (const expr of ['text.toInt()', 'text.toIntOrNull()', 'parseInt(text)', 'int(text)']) {
+            await check(expr, hint);
+            await check(expr, hint, 'import "abla/integer"');
+            await check(expr, null, 'fun string.parseInt(): int = 8');
+            // With overloaded extensions the free call fails only at lowering.
+            if (expr !== 'parseInt(text)') {
+                await check(expr, null, 'fun string.parseInt(): int = 8\nfun string.parseInt(base: int): int = base');
+            }
+            await check(expr, null, '', '    val parseInt = 5');
+        }
+        await check('text.toInt()', /did you mean `toInts`/, 'fun string.toInts(): int = 5');
+        await check('parseInt(text)', /did you mean `parseInts`/, 'fun parseInts(t: string): int = 5');
+        await check('text.parseIn()', /did you mean `parseInt`/, 'import "abla/integer"');
+        await check('text.parseDigits()', /add `import "abla\/integer"`/);
+        for (const expr of ['Int.parse(text)', 'Number(text)', 'text.toInt(10)', 'parseInt(text, 10)',
+            'parseInt(1)', '1.toInt()', 'text.parseInt(10)']) await check(expr, null);
+    } finally { await s.close(); }
+}
+tests.parse_int_help = () => parseIntHelp('graph-v1');
+tests.parse_int_help_v2 = () => parseIntHelp('graph-v2');
 tests.source_path_lf = () => sourcePathLineFeed('graph-v1');
 tests.source_path_lf_v2 = () => sourcePathLineFeed('graph-v2');
 tests.unused_import_offsets = () => unusedImportOffsets('graph-v1');
