@@ -118,14 +118,20 @@ graph under `vendor/`. The provider and lock contract is specified in
 `build` loads the module graph, executes bounded compile-time actions, verifies
 typed IR, emits LLVM objects, and links the requested executable or library.
 `--emit executable|object|static-library|shared-library` selects the hosted
-artifact container; executable remains the default. Libraries without `main`
-must explicitly publish at least one supported foreign adapter through the
-compiler API; internal Abla symbols remain hidden.
+artifact container. The default is `executable`.
+
+You can compile an Abla library without `main` or a foreign export using
+`ablac build <file.ab> --emit object -o module.o`. Set
+`ABLA_KEEP_LLVM_TEXT=1` on that build to keep the IR in `module.o.ll`.
+The compiler can omit unused functions even when other Abla modules can
+import them. To expose a function to a foreign caller, explicitly publish
+a supported foreign adapter. Internal Abla symbols remain hidden.
 
 `ablac --emit-llvm <file.ab>` writes host LLVM IR to standard output for a
-program with `main` or a module with a foreign export. For a module without
-either, use `ablac build <file.ab> --emit object -o module.o`. Set
-`ABLA_KEEP_LLVM_TEXT=1` on that build to keep the IR in `module.o.ll`.
+program with `main` or a module with a foreign export. To inspect a library
+function, import the library in a small program, call the function from
+`main`, and run `--emit-llvm` on that program.
+
 For the selected target's IR, use `ABLA_KEEP_LLVM_TEXT=1 ablac build <file.ab> -o app`
 with your usual target options. Each successful build with this setting writes
 the current IR to `app.ll`. If a cache entry contains only the object, the
