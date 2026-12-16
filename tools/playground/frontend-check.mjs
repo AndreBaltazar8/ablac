@@ -39,6 +39,18 @@ for (const [name, source] of (coldHello ? [["hello", hello]] : [["hello", hello]
     check(`lower ${name}`, ok, ok ? `${lowered[1]} functions` : result.stderr.slice(-400) || `compiler exit ${result.status} without a lowering report`);
 }
 if (coldHello) process.exit(failed ? 1 : 0);
+// Only P lacks readX. Keep the receiver and argument errors on the other calls.
+{
+    const source = name => readFileSync(join(root, "tests/cases/semantic-help", name), "utf8");
+    const files = new Map([["main.ab", source("overload-member.ab")], ["overload-lib.ab", source("overload-lib.ab")]]);
+    const result = await run(module, base, files);
+    const errors = result.locations.map(l => l.message);
+    check("failed overloads do not also report missing methods",
+        errors.length === 9 && errors.filter(e => e.startsWith("call.overload-no-match:")).length === 5 &&
+        ["call.overload-ambiguous:A.pick", "identifier:noSuchReceiver", "identifier:noSuchArg", "method.unknown:P.readX"]
+            .every(prefix => errors.some(e => e.startsWith(prefix))),
+        errors.length === 9 ? "" : errors.join(", "));
+}
 // The compiler's library lives at /stdlib even when the program lives in /work.
 {
     const files = new Map([["main.ab", 'fun main: int = "42".parseDigits() ?? 0\n']]);

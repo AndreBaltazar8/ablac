@@ -15547,6 +15547,17 @@ class BootstrapAnalyzer(
         common
     }
 
+    // Keep the failure on this occurrence through the same rewrite as a
+    // winner. Final typing still checks its receiver and every argument.
+    fun failedOverload(expression: BootstrapExpression, kind: string): string {
+        this.overloadResolutions.append(BootstrapOverloadResolution(
+            this.currentSourceIdentity, expression.begin, expression.end,
+            expression.kind, expression.text, kind, expression.text,
+            this.overloadBodyBegin, this.overloadBodyEnd
+        ))
+        "unknown"
+    }
+
     /** The type of an overloaded free call, else "" (nothing inferred). */
     fun inferOverloadedCall(expression: BootstrapExpression): string {
         if (!this.overloads.has(expression.text, false) ||
@@ -15565,16 +15576,7 @@ class BootstrapAnalyzer(
         // subparser's stand-in): it picks no candidate, and is no new error.
         val chosen = if (bootstrapHasInvalidChild(expression, 0)) ""
             else this.chooseOverload(expression, "", expression.text, types, false)
-        if (chosen == "") {
-            // The probe owns this failure (or its invalid argument already has
-            // an error). Carry that fact through the same rewrite as a winner.
-            this.overloadResolutions.append(BootstrapOverloadResolution(
-                this.currentSourceIdentity, expression.begin, expression.end,
-                expression.kind, expression.text, "call.overload.failed", expression.text,
-                this.overloadBodyBegin, this.overloadBodyEnd
-            ))
-            return "unknown"
-        }
+        if (chosen == "") return this.failedOverload(expression, "call.overload.failed")
         this.resolveOverload(expression, "call", "", chosen, expression.children)
     }
 
@@ -15596,7 +15598,7 @@ class BootstrapAnalyzer(
         }
         if (bootstrapHasInvalidChild(expression, 1)) return "unknown"
         val chosen = this.chooseOverload(expression, receiver, key, types, false)
-        if (chosen == "") return "unknown"
+        if (chosen == "") return this.failedOverload(expression, "member.call.overload.failed")
         this.resolveOverload(expression, "member.call", receiver, chosen, expression.children)
     }
 
@@ -19022,7 +19024,7 @@ class BootstrapAnalyzer(
         else if ((kindHead == 105 && kind == "index.assign")) {
             result = bootstrapInferIndexAssign(this, expression, result)
         }
-        else if ((kindHead == 109 && kind == "member.call")) {
+        else if (kindHead == 109 && (kind == "member.call" || kind == "member.call.overload.failed")) {
             if (this.enumsPresent && expression.text == "fromValue") {
                 val enumRead = bootstrapInferEnumFromValue(this, expression)
                 if (enumRead != "") return enumRead
@@ -22481,7 +22483,9 @@ fun bootstrapInferMemberCall(
         if (parameterCount >= 0 && (analyzer.trustedDepth == 0 || bootstrapUnusedTrustedRequested)) {
             analyzer.checkTrustedOnlyMember(receiver, expression.text, expression.begin, expression.end)
         }
-        if (parameterCount < 0 && receiver == "unknown" && analyzer.errors > 0) {
+        if (parameterCount < 0 && expression.kind == "member.call.overload.failed") {
+            // The method exists. The probe already reported no match or ambiguity.
+        } else if (parameterCount < 0 && receiver == "unknown" && analyzer.errors > 0) {
             // The receiver already failed (a class named as a value): no second error at the same place.
         } else if (parameterCount < 0 && expression.text == "__ablaResultFailure" &&
             expression.children[0].kind == "identifier" && bootstrapTextContains(expression.children[0].text, "__abla_null_default_") &&

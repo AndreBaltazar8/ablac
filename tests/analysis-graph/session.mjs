@@ -5893,6 +5893,30 @@ async function freeCallFailures(mode) {
             'pick(P(1), Q(2))', ['call.overload-ambiguous:pick(P,Q)']);
     } finally { await s.close(); }
 }
+async function memberCallFailures(mode) {
+    const source = name => fs.readFileSync(path.resolve('tests/cases/semantic-help', name), 'utf8');
+    const p = fixture('member-call-' + mode, {
+        'main.ab': source('overload-member.ab'), 'overload-lib.ab': source('overload-lib.ab'),
+    });
+    const file = path.join(p, 'main.ab');
+    const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+    assert.equal(cli.status, 1);
+    const errors = Array.from(cli.stderr.matchAll(/^error\[.*$/gm), m => m[0]);
+    assert.match(cli.stderr, /9 semantic, 0 IR, 9 total/);
+    assert.equal(errors.length, 9);
+    assert.equal(errors.filter(e => e.includes('call.overload-no-match:')).length, 5);
+    for (const part of ['call.overload-ambiguous:A.pick', 'identifier:noSuchReceiver', 'identifier:noSuchArg', 'method.unknown:P.readX']) {
+        assert.ok(errors.some(e => e.includes(part)), part);
+    }
+    const s = await start(p, { mode });
+    try {
+        const snapshot = await s.analyze();
+        const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
+        assert.deepEqual(ds.map(d => d.message).sort(), errors.sort());
+    } finally { await s.close(); }
+}
+tests.member_call_failures = () => memberCallFailures('graph-v1');
+tests.member_call_failures_v2 = () => memberCallFailures('graph-v2');
 tests.free_call_failures = () => freeCallFailures('graph-v1');
 tests.free_call_failures_v2 = () => freeCallFailures('graph-v2');
 tests.parse_int_help = () => parseIntHelp('graph-v1');
