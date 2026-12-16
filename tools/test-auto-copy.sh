@@ -8,7 +8,7 @@ mkdir -p "$out"
 cd "$root/tests/cases/auto-copy"
 "$compiler" build main.ab --fast --strict-imports --no-cache -o "$out/main"
 "$out/main" > "$out/actual"
-expected='7 true true true 7 keep 3 2 7 12 9 6 rnc'
+expected='7 true true true 7 keep 3 2 7 12 9 6 rnc 1 1 2 2'
 printf '%s\n%s\n' "$expected" "$expected" > "$out/expected"
 cmp "$out/expected" "$out/actual"
 ABLA_NAMED_PROBE_TRACE=1 "$compiler" build written-only.ab --fast --strict-imports \
