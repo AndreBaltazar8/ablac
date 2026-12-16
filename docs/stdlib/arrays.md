@@ -6,6 +6,18 @@ The [automatic methods](../language.md#methods-of-built-in-types-need-no-import)
 `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all` and `contains` also need no import.
 Import `abla/array` for `removeLastOrNull` and `getOrNull`.
 
+| Task | Example | Import |
+|---|---|---|
+| [Read either end](#read-the-ends-when-present), or use a fallback | `values.first() ?? 0` or `values.last() ?? 0` | None |
+| [Read an index](#read-a-possibly-missing-index) that might be out of range | `values.getOrNull(i)` | `abla/array` |
+| [Append another array](#appending-another-array) of copyable elements | `values.appendAll(more)` | None |
+| [Check for a value](#looking-for-an-element) | `values.contains(5)` | None |
+| [Find the first positive number](#filtering-counting-and-totals) | `values.firstOrNull { n -> n > 0 }` | `abla/array/query` |
+
+`first()`, `last()`, `getOrNull(i)` and `firstOrNull { ... }` borrow the element
+and return `null` if they find none. For an array of nullable elements,
+`getOrNull(i)` also returns `null` for a stored `null`.
+
 The built-in `filledArray(count, value)` creates a fresh mutable array with
 `count` copies of one value. It works with numbers, booleans, characters
 and strings. A zero count gives an empty array, and a negative count
