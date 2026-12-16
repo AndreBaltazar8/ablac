@@ -81,6 +81,32 @@ for order in 'main.ab --offline' '--offline main.ab'; do
     grep -q 'define' "$test_root/emit.ll" || fail "--emit-llvm $order printed no IR" "$test_root/emit.log"
     [ "$(cat "$app/.abla/packages/dep/revision")" = "$locked" ] || fail "--emit-llvm $order installed another revision"
 done
+# Options may surround a single source. Make the implicit project exit
+# differently so ignoring the requested file cannot pass these checks.
+(
+    mkdir "$test_root/order"
+    cd "$test_root/order"
+    cp "$app"/{abla.toml,abla.lock,main.ab} .
+    sed 's/+ 41/+ 42/' main.ab > other.ab
+    export ABLA_PACKAGE_CACHE=$test_root/cache-1
+    check_source() {
+        local expected=$1 rc=0
+        shift
+        rm -rf .abla
+        rm -f result.ab
+        "$compiler" build "$@" > build.log 2>&1 || fail "build $* failed" build.log
+        ./result.ab || rc=$?
+        [[ $rc == "$expected" ]] || fail "build $* selected the wrong source (exit $rc)"
+    }
+    check_source 43 --offline other.ab --fast -o result.ab
+    check_source 43 --fast other.ab -o result.ab
+    check_source 43 -o result.ab --cache-dir objects.ab other.ab --offline --fast
+    check_source 43 other.ab --offline --fast -o result.ab
+    check_source 42 --offline --cache-dir objects.ab -o result.ab --fast
+    check_source 42 --offline --project . -o result.ab --fast
+    cmp abla.lock "$test_root/lock.before" || fail 'reordered build changed the lock'
+)
+
 # Project and dependency diagnostics stand alone. Invalid options still
 # get usage, including when a target error follows a project error.
 (
@@ -112,6 +138,15 @@ done
     cp "$app/abla.lock" .
     build_error E_PACKAGE_OFFLINE_MISS 0 --project . --offline
     build_error E_PACKAGE_OFFLINE_MISS 0 main.ab --offline
+    build_error E_PACKAGE_OFFLINE_MISS 0 --offline main.ab
+    build_error 'usage:' 1 --offline main.ab other.ab
+    build_error 'usage:' 1 --offline --project . main.ab
+    build_error 'usage:' 1 main.ab --offline --project .
+    build_error 'usage:' 1 --project "" main.ab --offline
+    build_error 'usage:' 1 --offline -- main.ab
+    build_error 'usage:' 1 --release main.ab --offline
+    build_error 'usage:' 1 main.ab --release --offline
+    [[ ! -d $ABLA_PACKAGE_CACHE/git ]] || fail 'offline build filled the cache'
     echo malformed > abla.lock
     build_error E_PACKAGE_MANIFEST 0 main.ab --offline
 )

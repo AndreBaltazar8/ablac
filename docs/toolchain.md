@@ -471,7 +471,10 @@ cache ABI tag in `src/toolchain.ab` must be bumped whenever
 object semantics change without a corresponding source-graph change.
 `--no-cache` bypasses both lookup and publication while still emitting the
 `.ll`/object sidecars. It is the reproducibility and profiling mode used by the
-pure self-rebuild gate; options after the source are order-independent.
+pure self-rebuild gate. Build options can come before or after the source
+file. For example, `ablac build --offline main.ab -o app` and
+`ablac build main.ab -o app --offline` are equivalent. Pass one source
+file or `--project <dir>`. Omitting both builds the current project.
 
 The cache distinguishes explicit compile-time evaluation limits and options,
 unused-import warnings, and the Wasm code generation route and unit settings.
