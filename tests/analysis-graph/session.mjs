@@ -5815,6 +5815,49 @@ async function sourcePathLineFeed(mode) {
         }
     } finally { await s.close(); }
 }
+async function sortByHelp(mode) {
+    const p = fixture('sort-by-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const file = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    const hint = '`sortedBy` returns a copy and compares two elements, for example `xs.sortedBy { a, b -> key(a) < key(b) }`';
+    const ints = 'fun key(x: int): int = x % 2';
+    const items = 'class Item(val id: int)\nfun key(x: Item): int = x.id';
+    async function check(prefix, input, call, expected) {
+        const text = prefix + '\nfun main: int {\n    val xs = ' + input + '\n    val ys = xs.' + call + '\n    0\n}\n';
+        fs.writeFileSync(file, text);
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        assert.equal(cli.status, expected === 'valid' ? 0 : 1, text + cli.stderr);
+        await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        const errors = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
+        const help = [...cli.stderr.matchAll(/^help: (.*)$/gm)].map(m => m[1]);
+        assert.equal(errors.length, expected === 'valid' ? 0 : 1, text + JSON.stringify(errors));
+        if (errors.length) {
+            assert.match(errors[0].message, /method\.unknown:/);
+            assert.ok(cli.stderr.includes(errors[0].message), text + cli.stderr);
+            assert.deepEqual(errors[0].help ?? [], help, text);
+        }
+        if (expected === 'hint') {
+            assert.deepEqual(help, [hint], text);
+            assert.deepEqual(errors[0].fixes ?? [], [], text);
+        } else assert.ok(!help.includes(hint), text);
+    }
+    try {
+        for (const [prefix, input] of [[ints, '[2, 1]'], [items, '[Item(2), Item(1)]']]) {
+            await check(prefix, input, 'sortBy(key)', 'hint');
+            await check(prefix, input, 'sortBy { x -> key(x) }', 'hint');
+            await check(prefix, input, 'sortedBy { a, b -> key(a) < key(b) }', 'valid');
+        }
+        // Even with a nearby sorted() in scope, it cannot take the key argument.
+        await check('import "abla/array"\nimport "abla/array/query"\n' + ints, '[1]', 'sortBy(key)', 'hint');
+        await check(ints, '[1]', 'sortBy()', 'other');
+        await check(ints, '[1]', 'sortBy(1, 2)', 'other');
+        await check(ints, '"abc"', 'sortBy(key)', 'other');
+        await check('fun array<int>.sortBy(n: int): int = n', '[1]', 'sortBy(2)', 'valid');
+    } finally { await s.close(); }
+}
+
 async function parseIntHelp(mode) {
     const p = fixture('parse-int-' + mode, { 'main.ab': 'fun main: int = 0\n' });
     const file = path.join(p, 'main.ab');
@@ -5929,6 +5972,8 @@ tests.bulk_import_offsets = () => bulkImportOffsets('graph-v1');
 tests.bulk_import_offsets_v2 = () => bulkImportOffsets('graph-v2');
 tests.explicit_generic_calls = () => explicitGenericCalls('graph-v1');
 tests.explicit_generic_calls_v2 = () => explicitGenericCalls('graph-v2');
+tests.sort_by_help = () => sortByHelp('graph-v1');
+tests.sort_by_help_v2 = () => sortByHelp('graph-v2');
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
