@@ -81,4 +81,45 @@ for order in 'main.ab --offline' '--offline main.ab'; do
     grep -q 'define' "$test_root/emit.ll" || fail "--emit-llvm $order printed no IR" "$test_root/emit.log"
     [ "$(cat "$app/.abla/packages/dep/revision")" = "$locked" ] || fail "--emit-llvm $order installed another revision"
 done
-echo "package install: a single-file build and package install take the locked revision with the head moved on, leave abla.lock alone, and offline (install and --emit-llvm) refuses an empty cache"
+# Run options stop at the first --. Use distinct program exits for the
+# locked value and each exact argument list, both in process and built.
+cat > "$app/main.ab" <<'T'
+import github("owner/dep")
+import "abla/process/arguments"
+fun main: int {
+    if (processArgumentCount() == 0) return depValue() + 41
+    if (processArgumentCount() == 1 && processArgument(0) == "--offline") return 43
+    if (processArgumentCount() == 3 && processArgument(0) == "--offline" &&
+        processArgument(1) == "--" && processArgument(2) == "--built") return 44
+    99
+}
+T
+run_case() {
+    local cache=$1 expected=$2 rc=0 log=$test_root/run.log
+    shift 2
+    if [ "$mode" = built ]; then set -- --built "$@"; fi
+    rm -rf "$app/.abla"
+    (cd "$app" && ABLA_PACKAGE_CACHE="$test_root/$cache" "$compiler" run "$@") > "$log" 2>&1 || rc=$?
+    if [ "$expected" = miss ]; then
+        [ "$rc" != 0 ] && grep -q E_PACKAGE_OFFLINE_MISS "$log" || fail "run $* did not report an offline miss" "$log"
+        [ -z "$(ls -A "$test_root/$cache" 2>/dev/null)" ] || fail "run $* filled an offline cache"
+    else
+        [ "$rc" = "$expected" ] || fail "run $* returned $rc, expected $expected" "$log"
+    fi
+}
+for mode in default built; do
+    for cache in empty cache-1; do
+        expected=miss
+        if [ "$cache" = cache-1 ]; then expected=42; fi
+        run_case "$cache" "$expected" main.ab --offline
+        run_case "$cache" "$expected" --offline main.ab
+        run_case "$cache" "$expected" --offline
+        run_case "$cache" "$expected" --offline --project .
+        run_case "$cache" "$expected" --project . --offline
+    done
+    run_case cache-1 43 main.ab --offline -- --offline
+    run_case "tail-$mode" 43 main.ab -- --offline
+    run_case "operand-$mode" 44 --cache-dir --offline main.ab -- --offline -- --built
+done
+cmp -s "$app/abla.lock" "$test_root/lock.before" || fail 'run changed abla.lock'
+echo "package install: build, install, emit and run respect the lock and offline mode, program arguments pass through"
