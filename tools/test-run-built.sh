@@ -31,6 +31,29 @@ status=0
 [[ $status == 2 && $(head -1 misplaced.err) == "help: put \`--\` before program arguments, for example \`ablac run $source -- sales.csv\`" &&
    $(sed -n '2p' misplaced.err) == usage:* ]] || { cat misplaced.err >&2; exit 1; }
 
+# A lone option can be a file name. Only suggest the missing directory
+# when that exact spelling fails source lookup.
+(
+    mkdir operands
+    cd operands
+    for name in --project --cache-dir ./--project --unknown; do
+        printf 'error[E_SOURCE_NOT_FOUND]: no such file: %s\n' "$name" > expected.err
+        case "$name" in
+            --project) echo 'help: --project requires a directory, for example `ablac run --project .`' >> expected.err ;;
+            --cache-dir) echo 'help: --cache-dir requires a directory, for example `ablac run --cache-dir .cache main.ab`' >> expected.err ;;
+        esac
+        status=0
+        "$compiler" run "$name" > /dev/null 2> actual.err || status=$?
+        [[ $status == 1 ]] && diff -u expected.err actual.err || exit 1
+    done
+    for name in --project --cache-dir; do
+        echo 'fun main: int = 41' > "./$name"
+        status=0
+        "$compiler" run "$name" > /dev/null 2> actual.err || status=$?
+        [[ $status == 41 && ! -s actual.err ]] || { cat actual.err >&2; exit 1; }
+    done
+)
+
 # A valid invocation can also exit 2 before compilation. Its specific
 # diagnostic should stand alone, without the command-line synopsis.
 project_error() {
