@@ -4122,8 +4122,32 @@ async function memberScanCost() {
     }
 }
 
+// A miss should scan top-level names without copying all the member keys.
+async function importableMemberCost(count) {
+    const p = fixture('importable-members', { 'main.ab': 'fun main: int = 0\n' });
+    const library = fixture('member-library', {
+        'abla/sample/entry.ab': Array.from({ length: count }, (_, i) =>
+            `@inline fun string.member${i}(): int = ${i}\n`).join('') + 'fun sampleName(): int = 1\n',
+    });
+    const s = await start(p, { mode: 'graph-v2', env: { ...process.env, ABLA_STDLIB: library, ABLA_ANALYSIS_ALLOCATION_TRACE: '1' } });
+    try {
+        const params = { uri: uri(path.join(p, 'main.ab')), revision: (await s.analyze()).revision };
+        const ask = prefix => succeeded(s, 'query/importable', { ...params, prefix });
+        assert.deepEqual((await ask('sampleN')).items.map(x => x.name), ['sampleName']);
+        assert.deepEqual((await ask('member')).items, []);
+        const log = fs.readFileSync(s.log, 'utf8');
+        return Number([...log.matchAll(/^abla-analysis-allocation handled (-?\d+) /gm)].at(-1)[1]);
+    } finally {
+        await s.close();
+    }
+}
+
 // ABLA_ANALYSIS_ALLOCATION_TRACE: each phase of a request with the bytes it allocated, and nothing without the variable.
 async function allocationTrace() {
+    const few = await importableMemberCost(0);
+    const many = await importableMemberCost(2048);
+    // Even a single extra array of 2,048 key references would need 16 KiB.
+    assert.ok(few > 0 && many > 0 && many - few < 16384, `warm importable bytes: ${few} -> ${many}`);
     await memberScanCost();
     await importableUriCost();
     const name = 'allocation-trace';
