@@ -827,6 +827,9 @@ fun main {
 - The right side of `??` may be `return`, `break` or `continue` (also
   `break@label` / `continue@label`), which leave as an `if` branch does:
   `val x = y ?? return`.
+  With `import "abla/integer"`, `numbers.append(text.parseInt() ?? continue)`
+  appends only valid integers. If parsing returns `null`, `continue` skips
+  the append and any remaining statements in that iteration.
 - Each side is evaluated at most once, left to right. The left side must be
   able to be `null`: `?.` on a value that can't be is `safe-call.non-null:<T>`
   (use `.`), and `??` after one is `null-default.non-null:<T>`.
