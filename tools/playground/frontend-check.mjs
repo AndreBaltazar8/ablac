@@ -39,6 +39,32 @@ for (const [name, source] of (coldHello ? [["hello", hello]] : [["hello", hello]
     check(`lower ${name}`, ok, ok ? `${lowered[1]} functions` : result.stderr.slice(-400) || `compiler exit ${result.status} without a lowering report`);
 }
 if (coldHello) process.exit(failed ? 1 : 0);
+// The instance tag belongs in the context, never in the file path. Both
+// the template and its specialization point at the same written receiver.
+{
+    const source = 'fun <T> readBox(v: T): int = v.oops()\nfun main: int = readBox<int>(2)\n';
+    const files = new Map([["main.ab", source]]);
+    const direct = await compile(module, base, files);
+    const result = await run(module, base, files);
+    const context = "context[generic-instance]: readBox<i64>";
+    const ok = direct.stderr.includes("errors=2 parser=0 extension=0 semantic=2 ir=0") &&
+        direct.stderr.includes(context) && !direct.stderr.includes("\u001f") &&
+        result.diagnostics.includes(context) && result.locations.length === 2 &&
+        result.locations.every(l => l.file === "main.ab" && l.line === 1 && l.column === 30) &&
+        result.diagnostics.includes("method.unknown:T.oops") && result.diagnostics.includes("method.unknown:i64.oops");
+    check("generic body errors keep their source locations", ok, ok ? "" : direct.stderr + result.diagnostics);
+}
+{
+    const source = 'class Bag<T> {}\nfun main: int = Bag<Bag<string>>().oops()\n';
+    const files = new Map([["main.ab", source]]);
+    const direct = await compile(module, base, files);
+    const result = await run(module, base, files);
+    const message = "method.unknown:Bag<Bag<string>>.oops";
+    const ok = direct.stderr.includes(message) && result.locations.length === 1 &&
+        result.locations[0].message.includes(message) && result.locations[0].line === 2 &&
+        result.diagnostics.includes(message) && !result.diagnostics.includes("__abla_");
+    check("nested generic names in direct and aliased diagnostics", ok, ok ? "" : direct.stderr + result.diagnostics);
+}
 // Only P lacks readX. Keep the receiver and argument errors on the other calls.
 {
     const source = name => readFileSync(join(root, "tests/cases/semantic-help", name), "utf8");
