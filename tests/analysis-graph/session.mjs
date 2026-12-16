@@ -5198,6 +5198,43 @@ async function receiverFloats(mode) {
 tests.receiver_floats = () => receiverFloats('graph-v1');
 tests.receiver_floats_v2 = () => receiverFloats('graph-v2');
 
+async function typeNamesAsValues(mode) {
+    const decl = '// 🍋\nenum Button { Sm, Md }\ntype Count = int\ninterface Shape {}\n';
+    const cases = [
+        ['fun main: int = if (Button.Sm == Button) 1 else 0', 'Button', 'enum', 'enum variant'],
+        ['fun main { val x = Button }', 'Button', 'enum', 'fromValue'],
+        ['fun main { val x = Count }', 'Count', 'type', 'Count(1)'],
+        ['fun main { val x = Shape }', 'Shape', 'interface', 'implements the interface'],
+        ['fun main { val b = Button.Sm\n val x = Button.fromValue(0)\n val n = Count(1) }'],
+        ['fun main: int {\n val Button = 1\n val Count = 2\n val Shape = 3\n Button + Count + Shape\n}'],
+    ];
+    for (const [i, [body, name, kind, hint]] of cases.entries()) {
+        const text = decl + body + '\n';
+        const p = fixture('type-value-' + mode + '-' + i, { 'main.ab': text });
+        const file = path.join(p, 'main.ab');
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const s = await start(p, { mode });
+        try {
+            const snapshot = await s.analyze();
+            assert.ok(snapshot.complete && !snapshot.deferred);
+            const errors = doc(snapshot, file).diagnostics;
+            assert.equal(cli.status, name ? 1 : 0, cli.stderr);
+            assert.equal(errors.length, name ? 1 : 0, text + JSON.stringify(errors));
+            if (!name) continue;
+            const start = bytes(text.slice(0, text.lastIndexOf(name)));
+            const end = start + bytes(name);
+            assert.deepEqual(errors[0].range, { start, end });
+            assert.ok(errors[0].message.includes(`${kind}.as-value:${name}@${start}`), errors[0].message);
+            assert.ok(errors[0].help.some(line => line.includes(hint)));
+            assert.equal(cli.stderr.match(/^error\[/gm)?.length, 1, cli.stderr);
+            assert.ok(cli.stderr.includes(errors[0].message + `\nsource[semantic]:${file}:${start}:${end}\n`), cli.stderr);
+            assert.ok(cli.stderr.includes(hint), cli.stderr);
+        } finally { await s.close(); }
+    }
+}
+tests.type_names_as_values = () => typeNamesAsValues('graph-v1');
+tests.type_names_as_values_v2 = () => typeNamesAsValues('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
