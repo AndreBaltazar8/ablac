@@ -432,7 +432,10 @@ program that links LLVM links its ordinary object and builds it either way. A `-
 build that links the prebuilt fast runtime object (x86-64 Linux) links its program's
 object and the runtime's as two inputs, so its sidecar, the two merged by a second
 `ld.lld -r`, follows the same rule: only on request. Elsewhere a `--fast` build's
-ordinary object is the link's input and stays beside the executable. External cross targets run a bounded
+ordinary object is the link's input and stays beside the executable.
+If linking fails, the previous executable stays in place, but `<output>.ll` and `<output>.o` may come from the failed build.
+Use a separate `-o` path for each target to keep debug files from different builds apart.
+External cross targets run a bounded
 `default<O1>,globaldce` pass in fast mode, because target lowering must not
 validate unreachable host-only runtime assembly. It still runs the complete
 frontend, compile-time evaluator, verifier, object emitter, and linker; it is
