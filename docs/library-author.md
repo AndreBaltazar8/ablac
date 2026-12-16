@@ -31,6 +31,7 @@ cd hello-app
 
 In `src/main.ab`, add this import above the existing imports. Replace
 `/absolute/path/hello-lib` with the absolute path to the Git repository.
+Write each space as `%20` in the URL, as in `file:///home/me/My%20Projects/hello-lib`.
 
 ```abla fragment
 import gitImportSource("hello-lib", "file:///absolute/path/hello-lib", "tag", "v0.1.0")

@@ -111,6 +111,42 @@ set -e
 cat >> "$application/abla.toml" <<'EOF'
 compileCapabilities = ["network"]
 EOF
+
+# Local sources with spaces need a file URL. The consumer path can contain
+# literal spaces. Use a separate cache so the two source URLs never compete.
+(
+    export ABLA_PACKAGE_CACHE="$test_root/space-cache"
+    local_repo="$test_root/local source"
+    consumer="$test_root/local consumer"
+    cp -R "$leaf_repository" "$local_repo"
+    mkdir -p "$consumer/src"
+    cp "$application/abla.toml" "$consumer/"
+    write_import() {
+        printf 'import gitImportSource("provider-leaf", "%s", "branch", "main")\nfun main: int = leafAnswer()\n' \
+            "$1" > "$consumer/src/main.ab"
+    }
+    hint='use an absolute file URL with `%20`'
+    for source in "$local_repo" "file://$local_repo" "https://example.invalid/local source"; do
+        write_import "$source"
+        if "$compiler" package update --project "$consumer" >"$test_root/error" 2>&1; then
+            echo 'unexpectedly accepted a space in a Git source' >&2
+            exit 1
+        fi
+        grep -Fq 'E_IMPORT_PROVIDER_DESCRIPTOR' "$test_root/error"
+        if [[ $source == https:* ]]; then
+            if grep -Fq "$hint" "$test_root/error"; then exit 1; fi
+        else
+            grep -Fq "$hint" "$test_root/error"
+        fi
+    done
+    write_import "file://${local_repo// /%20}"
+    "$compiler" package update --project "$consumer"
+    "$compiler" build --project "$consumer" --fast --offline --no-cache -o "$consumer/out"
+    status=0
+    "$project_root/tools/run-limited.sh" "$consumer/out" || status=$?
+    [[ $status == 2 ]]
+)
+
 ABLA_PACKAGE_CACHE="$cache" "$compiler" package update \
     --project "$application"
 grep -q "revision = \"$first_revision\"" "$application/abla.lock"

@@ -140,7 +140,9 @@ the declared entry, and total content is bounded to 128 MiB.
 `importSubpath(source, path)` returns `source` naming one module inside it
 ([Subpaths](#subpaths)). `gitImportSource(name, url, selectorKind, selector)` is the Git implementation
 of the same `ImportSource` type. Selector kinds are `rev`, `tag`, `branch`, and
-`head`. `github("owner/repository")` is a convenience provider using `HEAD`.
+`head`. For local paths with spaces, use a file URL such as `file:///home/me/My%20Projects/hello-lib`. Git treats `%20` literally in a plain path.
+
+`github("owner/repository")` is a convenience provider using `HEAD`.
 For example:
 
 ```abla fragment
