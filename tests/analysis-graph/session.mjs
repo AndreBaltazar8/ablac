@@ -5738,6 +5738,26 @@ async function explicitGenericCalls(mode) {
         await check('Box<array', 'Box<T>', 'Box<array<int>>');
     } finally { await s.close(); }
 }
+async function bulkImportOffsets(mode) {
+    const p = fixture('bulk-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const s = await start(p, { mode });
+    const file = uri(path.join(p, 'main.ab'));
+    let version = 0;
+    try {
+        for (const bom of ['', '\uFEFF']) for (const eol of ['\n', '\r\n']) {
+            for (const header of ['', '// 🍋' + eol]) for (const first of ['', 'import "abla/text"' + eol]) {
+                const prefix = bom + header + first;
+                const text = prefix + 'fun main { println("a"); println("b") }' + eol;
+                await succeeded(s, version ? 'document/change' : 'document/open', { uri: file, version: ++version, text });
+                const { revision } = await s.analyze();
+                const edit = await succeeded(s, 'query/missingImports', { uri: file, revision });
+                assert.deepEqual(edit, { offset: bytes(prefix), newText: 'import "abla/io"\n' + (first ? '' : '\n') });
+            }
+        }
+    } finally { await s.close(); }
+}
+tests.bulk_import_offsets = () => bulkImportOffsets('graph-v1');
+tests.bulk_import_offsets_v2 = () => bulkImportOffsets('graph-v2');
 tests.explicit_generic_calls = () => explicitGenericCalls('graph-v1');
 tests.explicit_generic_calls_v2 = () => explicitGenericCalls('graph-v2');
 

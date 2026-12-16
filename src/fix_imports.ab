@@ -17,6 +17,7 @@ import "abla/sys/linux/random"
 import "abla/fs/secure"
 import "abla/text"
 import "module_paths.ab"
+import "parser.ab"
 import "sema.ab"
 import "sourcemap.ab"
 import "import_edits.ab"
@@ -124,14 +125,22 @@ fun bootstrapFixImportsPlan(report: string, root: string): BootstrapFixImportsPl
     BootstrapFixImportsPlan(files, imports, unresolved)
 }
 
-/** Adds `wanted` (import lines) to `file` that it doesn't already import; how many. Writes nothing when `dryRun`. */
+fun bootstrapFixImportsParses(file: string, output: string): bool {
+    if (bootstrapParse(output).errors == 0) return true
+    linuxPrintStandardError("fix-imports: $file: edited source does not parse, file left unchanged\n")
+    false
+}
+
+/** Returns the number of additions, or -1 for a refused edit. */
 fun bootstrapFixImportsApply(file: string, wanted: array<string>, dryRun: bool): int {
     val path = Path(file)
     val text = path.readText()
     val insertion = bootstrapFixImportsInsertion(text, wanted)
     if (insertion.added.size == 0) return 0
+    val output = "${text.slice(0, insertion.at)}${insertion.newText}${text.slice(insertion.at, text.size)}"
+    if (!bootstrapFixImportsParses(file, output)) return -1
     for (line in insertion.added) linuxPrintStandardOutput("$file: ${if (dryRun) "would add" else "added"} $line\n")
-    if (!dryRun) path.writeTextAtomic("${text.slice(0, insertion.at)}${insertion.newText}${text.slice(insertion.at, text.size)}")
+    if (!dryRun) path.writeTextAtomic(output)
     insertion.added.size
 }
 
@@ -197,6 +206,10 @@ fun bootstrapFixImportsCommand(arguments: array<string>): int {
         var file = 0
         while (file < plan.files.size) {
             val count = bootstrapFixImportsApply(plan.files[file], plan.imports[file], dryRun)
+            if (count < 0) {
+                Path(scratch).removeTree()
+                return 1
+            }
             if (count > 0) changed.set(plan.files[file], true)
             addedThisRound = addedThisRound + count
             file = file + 1
@@ -347,12 +360,14 @@ fun bootstrapFixImportsPruneCommand(source: string, project: string, root: strin
     }
     val originals: Map<string, string> = Map()
     val pruned: Map<string, int> = Map()
+    var refused = false
     var kept = 0
     var file = 0
     while (file < files.size) {
         val path = Path(files[file])
         val text = path.readText()
-        val lines = text.split("\n")
+        val start = bootstrapImportTextStart(text)
+        val lines = text.slice(start, text.size).split("\n")
         val drop: Map<int, bool> = Map()
         for (number in removals[file]) {
             if (number > lines.size) continue
@@ -379,6 +394,17 @@ fun bootstrapFixImportsPruneCommand(source: string, project: string, root: strin
             listed.append("${files[file]}:${lastDropped + 1}: `${lines[lastDropped].trim()}` kept: the last import of a file with a #compilerGrant")
         }
         if (drop.keys().size > 0) {
+            var output = text.slice(0, start)
+            index = 0
+            while (index < lines.size) {
+                if (!drop.has(index)) output = if (index + 1 < lines.size) "$output${lines[index]}\n" else "$output${lines[index]}"
+                index = index + 1
+            }
+            if (!bootstrapFixImportsParses(files[file], output)) {
+                refused = true
+                file = file + 1
+                continue
+            }
             for (line in removals[file]) {
                 if (drop.has(line - 1))
                     linuxPrintStandardOutput("${files[file]}:$line: ${if (dryRun) "would remove" else "removed"} ${lines[line - 1].trim()}\n")
@@ -386,12 +412,6 @@ fun bootstrapFixImportsPruneCommand(source: string, project: string, root: strin
             pruned.set(files[file], drop.keys().size)
             if (!dryRun) {
                 originals.set(files[file], text)
-                var output = ""
-                index = 0
-                while (index < lines.size) {
-                    if (!drop.has(index)) output = if (index + 1 < lines.size) "$output${lines[index]}\n" else "$output${lines[index]}"
-                    index = index + 1
-                }
                 path.writeTextAtomic(output)
             }
         }
@@ -428,5 +448,5 @@ fun bootstrapFixImportsPruneCommand(source: string, project: string, root: strin
     linuxPrintStandardOutput(
         "fix-imports: ${if (dryRun) "would remove" else "removed"} $removed unused import(s) in ${pruned.keys().size} file(s); $restored restored, ${listed.size} left\n"
     )
-    0
+    if (refused) 1 else 0
 }

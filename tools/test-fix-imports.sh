@@ -95,6 +95,52 @@ status=$?
 set -e
 [[ $status -eq 0 ]] || fail "linked temporary directory: exit $status, expected 0" "$work/linked.log"
 
+# The line planner skips a UTF-8 BOM but its byte offsets include it. Preserve
+# existing line endings and the CLI's LF for newly inserted lines.
+mkdir "$work/lines"
+file="$work/lines/main.ab"
+for bom in '' $'\xef\xbb\xbf'; do
+    for eol in $'\n' $'\r\n'; do
+        for kind in bare header first second one prune; do
+            prefix=
+            body='fun main { println("a"); println("b") }'
+            insert=$'import "abla/io"\n\n'
+            flags=()
+            case "$kind" in
+                header|second) prefix="// 🍋$eol" ;;
+                one) body='fun main { println("hello") }' ;;
+                prune) body='fun main: int = 0'; flags=(--prune) ;;
+            esac
+            case "$kind" in
+                first|second|prune)
+                    prefix="$prefix"'import "abla/text"'"$eol"
+                    insert=$'import "abla/io"\n' ;;
+            esac
+            printf %s "$bom$prefix$body$eol" > "$file"
+            if [[ $kind == prune ]]; then prefix=; insert=; fi
+            printf %s "$bom$prefix$insert$body$eol" > "$work/expected"
+            run lines "$file" "${flags[@]}"
+            [[ $status == 0 ]] && cmp "$work/expected" "$file" || fail "$kind: wrong edit" "$work/lines.log"
+        done
+    done
+done
+
+# Even a write followed by a rollback would break the hard link.
+refuse_edit() {
+    cp "$file" "$work/before"
+    ln "$file" "$work/original"
+    run refused "$file" "$@"
+    [[ $status == 1 && $file -ef $work/original ]] && cmp "$work/before" "$file" &&
+        grep -qF 'edited source does not parse' "$work/refused.log" || fail "unsafe edit $*" "$work/refused.log"
+    rm "$work/original"
+}
+# The line planner mistakes a comment for an import and inserts inside main.
+printf '/*\nimport "fake" */ fun main {\n    println("x")\n}\n' > "$file"
+refuse_edit
+# Removing this entire line would strand the closing comment.
+printf 'import "abla/text" /*\n still comment */\nfun main: int = 0\n' > "$file"
+refuse_edit --prune
+
 # The only lines written into a source file: one plain import (bootstrapFixImportsIsImportLine).
 "$compiler" build tests/cases/fix-imports/import-line.ab -o "$work/import-line" --fast > "$work/import-line-build.log" 2>&1 ||
     fail "import-line: the test program does not build" "$work/import-line-build.log"
