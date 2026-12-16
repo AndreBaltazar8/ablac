@@ -5756,6 +5756,29 @@ async function bulkImportOffsets(mode) {
         }
     } finally { await s.close(); }
 }
+async function unusedImportOffsets(mode) {
+    const p = fixture('remove-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const file = path.join(p, 'main.ab');
+    const s = await start(p, { mode, unusedImports: true });
+    let version = 0;
+    try {
+        const statement = 'import "abla/text"';
+        for (const bom of ['', '\uFEFF']) for (const eol of ['\n', '\r\n']) {
+            for (const header of ['', '// 🍋' + eol]) for (const tail of ['', ' // keep', '; fun helper: int = 1']) {
+                const prefix = bom + header;
+                const line = '\t' + statement + '  ' + tail + eol;
+                const text = prefix + line + 'fun main: int = 0' + eol;
+                await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
+                const warning = doc(await s.analyze(), file).diagnostics.find(d => d.code === 'W_UNUSED_IMPORT');
+                const start = bytes(prefix) + (tail ? 1 : 0);
+                const end = start + bytes(tail ? statement : line);
+                assert.deepEqual(warning?.fixes[0].edits, [{ range: { start, end }, newText: '' }], JSON.stringify(text));
+            }
+        }
+    } finally { await s.close(); }
+}
+tests.unused_import_offsets = () => unusedImportOffsets('graph-v1');
+tests.unused_import_offsets_v2 = () => unusedImportOffsets('graph-v2');
 tests.bulk_import_offsets = () => bulkImportOffsets('graph-v1');
 tests.bulk_import_offsets_v2 = () => bulkImportOffsets('graph-v2');
 tests.explicit_generic_calls = () => explicitGenericCalls('graph-v1');

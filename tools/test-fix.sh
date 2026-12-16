@@ -174,6 +174,41 @@ grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
     grep -q '^no hints: analysis incomplete (E_PARSE_.*broken.ab).* in partial/src/blocked.ab$' partial.log ||
     fail "partial project: an untyped file was treated as covered" partial.log
 
+# A BOM belongs before the first sorted import and stays when that line
+# is removed. Compare entire files, including CRLF and any leading comment.
+(
+    mkdir boundaries
+    cd boundaries
+    check_boundary() {
+        printf %s "$bom$header$2$nl" > main.ab
+        printf %s "$bom$header$3$nl" > expected
+        "$compiler" fix main.ab --only "$1" --write > fix.log 2>&1 || fail "$1: write" fix.log
+        cmp main.ab expected || fail "$1: wrong bytes" fix.log
+    }
+    for bom in '' $'\xef\xbb\xbf'; do
+        for nl in $'\n' $'\r\n'; do
+            for header in '' "// 🍋$nl"; do
+                a='import "./alpha.ab"'$nl
+                m='import "./middle.ab"'$nl
+                r='import "./roof.ab"'$nl
+                body="fun main: int = alpha() + middle() + roof()"
+                printf 'fun alpha(): int = 1\n' > alpha.ab
+                printf 'fun roof(): int = 3\n' > roof.ab
+                printf 'import "./alpha.ab"\nimport "./roof.ab"\nfun middle(): int = 2\n' > middle.ab
+                check_boundary E_NAME_NOT_IMPORTED "$m$r$nl$body" "$a$m$r$nl$body"
+                check_boundary E_NAME_NOT_IMPORTED "$m$a$nl$body" "$r$m$a$nl$body"
+                printf 'fun middle(): int = 2\n' > middle.ab
+                printf 'import "./middle.ab"\nfun roof(): int = 3\n' > roof.ab
+                check_boundary E_NAME_NOT_IMPORTED "$a$r$nl$body" "$a$m$r$nl$body"
+                check_boundary W_UNUSED_IMPORT 'import "abla/text"'"$nl"'fun main: int = 0' 'fun main: int = 0'
+                before="fun main: int {$nl    var x = 1$nl    "
+                after="$nl    x$nl}"
+                check_boundary W_COMPOUND_ASSIGNMENT "${before}x = x + 2$after" "${before}x += 2$after"
+            done
+        done
+    done
+)
+
 # Strict import checking stops before typing. The CLI must validate the
 # entire import repair together and preserve the existing path order.
 mkdir missing-imports
