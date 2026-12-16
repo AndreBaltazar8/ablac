@@ -5863,9 +5863,13 @@ async function namedLambdaContext(mode) {
     const file = path.join(p, 'main.ab');
     const s = await start(p, { mode });
     let version = 0;
-    async function check(source, codes = [], arity = false) {
+    async function check(source, codes = [], arity = false, probes) {
         fs.writeFileSync(file, source);
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--emit-llvm', file], {
+            encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'],
+            env: probes === undefined ? process.env : { ...process.env, ABLA_NAMED_PROBE_TRACE: '1' },
+        });
+        if (probes !== undefined) assert.equal((cli.stderr.match(/^named\.probe:1 /gm) ?? []).length, probes, source + cli.stderr);
         const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
         const help = [...cli.stderr.matchAll(/^help: (.*)$/gm)].map(m => m[1]);
         assert.equal(cli.status, codes.length ? 1 : 0, source + cli.stderr);
@@ -5924,10 +5928,28 @@ async function namedLambdaContext(mode) {
         // No callback type can be borrowed from an arbitrary owner or from an inferred T.
         const other = 'class Other { fun take(n: int, f: (string,string) -> bool): bool = false }\n';
         const untyped = ['lambda.parameter-type:x', 'lambda.parameter-type:y'];
-        for (const head of [other + method, method + other]) {
-            await check(head + main('Box().take' + args), [...untyped, 'method.argument:Box.take']);
-            await check(head + main('Box().take' + args.replace('x,y', 'x: int,y: int')));
+        const ext = 'class Box\n' + take.replace('take', 'Box.take');
+        for (const owner of [method, ext]) {
+            await check(owner + main('Box().take' + args), [], false, 0);
+            for (const rival of [other, other.replaceAll('string', 'int')]) {
+                for (const head of [rival + owner, owner + rival]) {
+                    await check(head + main('Box().take' + args), [], false, 1);
+                }
+            }
         }
+        const both = other + method;
+        await check(both + main('Box().take' + args.replace('x,y', 'x: int,y: int')));
+        await check(both + 'fun make(): Box = Box()\n' + main('make().take' + args), [], false, 1);
+        await check('val x = "outside"\n' + both + 'fun main { val b = Box()\n val ok = b.take(n = 1, f = { x,y -> x <= y }) }\n', [], false, 1);
+        await check(both + main('Box().take(1, { x,y -> x <= y })'), [], false, 0);
+        await check(both + main('Box().take' + args.replace('{', 'move {')), ['method.argument:Box.take'], false, 1);
+        // Two signatures on Box itself remain ambiguous. Do not select by declaration order.
+        const ambiguous = method.replace('}\n', other.slice(other.indexOf('fun ')));
+        await check(ambiguous + main('Box().take' + args),
+            ['call.overload-no-match:Box.take', ...untyped, 'if.condition'], false, 1);
+        await check('class A { fun id(n: int): int = n }\nclass B { fun id(n: int): int = n }\nfun main: int = A().id(n = 1)\n', [], false, 0);
+        await check(both + 'fun less(a: int,b: int): bool = a < b\n' + main('Box().take(n = 1, f = less)'), [], false, 0);
+        await check(take + main('take' + args), [], false, 0);
         await check(generic + main('take' + args), [...untyped, 'function.argument:take']);
         await check('class Bag(val f: (int,int) -> bool)\nfun main { val b = Bag(f = { x,y -> x < y }) }\n',
             [...untyped, 'constructor.argument:Bag']);
