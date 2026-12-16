@@ -39,6 +39,16 @@ for (const [name, source] of (coldHello ? [["hello", hello]] : [["hello", hello]
     check(`lower ${name}`, ok, ok ? `${lowered[1]} functions` : result.stderr.slice(-400) || `compiler exit ${result.status} without a lowering report`);
 }
 if (coldHello) process.exit(failed ? 1 : 0);
+// The compiler's library lives at /stdlib even when the program lives in /work.
+{
+    const files = new Map([["main.ab", 'fun main: int = "42".parseDigits() ?? 0\n']]);
+    const hint = 'add `import "abla/integer"`';
+    const direct = await compile(module, base, files);
+    const evaluated = await run(module, base, files);
+    check("missing import in direct and evaluator diagnostics",
+        direct.status !== 0 && direct.stderr.includes(hint) && !evaluated.ok && evaluated.diagnostics.includes(hint),
+        direct.stderr.includes(hint) && evaluated.diagnostics.includes(hint) ? "" : direct.stderr + evaluated.diagnostics);
+}
 // The evaluator imports the program under an alias. Its longer internal names
 // must not move the tour's errors down the page or past the end of the file.
 {
