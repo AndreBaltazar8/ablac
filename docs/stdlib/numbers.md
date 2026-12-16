@@ -31,6 +31,7 @@ followed by one or more ASCII decimal digits, including leading zeros. It
 returns `null` for empty text, whitespace, other characters, and values
 outside the signed 64-bit `int` range. Trim explicitly first when desired:
 `text.trim().parseInt()` without importing either module.
+For floats, [`f64Parse`](text.md#finite-readings) returns NaN for malformed text and positive or negative infinity on overflow instead of `null`.
 
 Import `abla/integer` for `text.parseDigits(): int?` when a setting must
 contain only ASCII digits. It accepts zero and leading zeros. Empty input,
@@ -125,7 +126,7 @@ fun main {
 | `sin`, `cos`, `tan`, `atan`, `atan2(y, x)` | radians; all five are correctly rounded, for every finite argument however large |
 | `floor`, `ceil`, `trunc`, `roundEven` | `roundEven` rounds halves to even; there is no other rounding mode |
 | `hypot(x, y)`, `lerp(from, to, t)` | `hypot` is correctly rounded (the double nearest the exact root), never overflows or underflows on the way, and gives infinity when either argument is infinite, even if the other is NaN |
-| `isNaN`, `isFinite` | |
+| `isNaN`, `isFinite` | `isNaN` detects NaN alone. `isFinite` rejects both NaN and infinities. |
 | `mathPi`, `mathHalfPi`, `mathQuarterPi`, `mathTau`, `mathE`, `mathLn2` | constants |
 
 Every function above that takes `f64`s also has an `f32` overload, which a float

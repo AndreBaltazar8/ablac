@@ -249,6 +249,37 @@ fun main {
 - The results are identical at compile time and at run time, on every
   target.
 
+### Finite readings
+
+For a measurement, use `isFinite` from `abla/math` to reject both malformed
+text (NaN) and values that overflow to infinity. This helper returns `null`
+in either case.
+
+```abla
+import "abla/float/text"
+import "abla/io"
+import "abla/math"
+
+fun reading(text: string): f64? {
+    val value = f64Parse(text)
+    if (isFinite(value)) value else null
+}
+
+fun main {
+    for (text in ["12.5", "oops", "1e309"]) {
+        val value = reading(text)
+        if (value == null) println("invalid") else println("$value")
+    }
+}
+// output:
+// 12.5
+// invalid
+// invalid
+```
+
+Check the range your application accepts separately. Very small values
+such as `1e-400` can round to zero, which passes `isFinite`.
+
 ## `abla/float/fixed`: a fixed number of decimals
 
 `f64Fixed(value, decimals)` writes `value` with exactly `decimals` digits after
