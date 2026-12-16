@@ -206,25 +206,17 @@ for (const mode of ['unused', 'used', 'typed', 'context', 'contextbad']) {
         }
         cases.push([`result-${route}-${mode}`, source, errors]);
     }
-    // Declared types don't yet flow through explicit returns or when arms.
     for (const early of [false, true]) {
         const head = `fun make()${annotation} { ${early ? `if (true) return (${fn}); ` : ''}return (${fn}) }\n`;
-        const errors = early ? [...two] : [...one];
-        if (contextual) for (const match of head.matchAll(/return /g)) {
-            if (mode === 'context') errors.push('identifier:n');
-            errors.push(`return.type@${match.index}:function:(i64)->i64:function:(unknown)->${mode === 'context' ? 'opaque' : 'i64'}`);
-        }
-        check(early ? 'early' : 'return', 'val f = make()', errors, head);
+        check(early ? 'early' : 'return', 'val f = make()', early ? two : one, head);
     }
     for (const block of [false, true]) {
         const arm = block ? `{ val a = 1; ${fn} }` : `(${fn})`;
-        const errors = contextual ? ['local.initializer:f'] : [...two];
-        if (mode === 'context') errors.push('identifier:n', 'identifier:n');
-        check(block ? 'whenblock' : 'when', `val f${annotation} = when (1) {\n1 -> ${arm}\nelse -> ${arm}\n}`, errors);
+        check(block ? 'whenblock' : 'when', `val f${annotation} = when (1) {\n1 -> ${arm}\nelse -> ${arm}\n}`, two);
     }
     const make = `val make${contextual ? ': () -> (int) -> int' : ''} = { -> `;
     check('nested', make + `(${fn}) }\nval f = make()`, one);
-    check('nestedreturn', make + `return (${fn}) }\nval f = make()`, contextual ? [missingType, 'local.initializer:make'] : one);
+    check('nestedreturn', make + `return (${fn}) }\nval f = make()`, one);
     check('var', `var f${annotation} = ${fn}\nf = ${fn}`, mode === 'used' ? [missingType, 'identifier:n'] : one);
     check('overwrite', `var f${annotation} = { x: int -> x }\nf = ${fn}`, []);
     check('late', `var f: (int) -> int\nf = ${fn}`, []);
@@ -234,6 +226,38 @@ for (const mode of ['unused', 'used', 'typed', 'context', 'contextbad']) {
     check('elvis', `val f${annotation} = maybe() ?: (${fn})`, ["error[E_PARSE_ELVIS]: Abla writes Kotlin's `?:` as `??`: `x ?? fallback`"], maybe);
     check('nullleft', `val f${annotation} = null ?? (${fn})`, contextual ? ['local.initializer:f'] : [...one, 'call.target:f']);
 }
+
+// Only an arm's value receives the type. Explicit returns use the nearest
+// function or lambda's result, even if an enclosing function has another one.
+const arms = 'when (1) {\n1 -> ({ n -> n + 1 })\nelse -> ({ n -> n + 2 })\n}';
+function declared(name, source, errors = []) {
+    cases.push(['declared-' + name, source + '\n', errors]);
+}
+function maker(name, body, errors = []) {
+    declared(name, `fun make(): (int) -> int ${body}\nfun main: int { val f = make(); f(7) }`, errors);
+}
+declared('method', 'class Maker { fun make(): (int) -> int { return ({ n -> n + 1 }) } }\n' +
+    'fun main: int { val f = Maker().make(); f(7) }');
+maker('when-return', `{ return ${arms} }`);
+maker('when-fun', '= ' + arms);
+maker('when-if', `= if (true) { ${arms} } else { { x -> x } }`);
+declared('when-callback', `fun first(f: (int) -> int): int = f(7)\nfun main: int = first(${arms})`);
+declared('when-assignment', `fun main: int { var f: (int) -> int = { x -> x }; f = ${arms}; f(7) }`);
+declared('when-nullable', `fun main: int { val f: ((int) -> int)? = ${arms}; if (f != null) return f(7); 0 }`);
+declared('nullable-return', 'fun make(): ((int) -> int)? { return ({ n -> n + 1 }) }\n' +
+    'fun main: int { val f = make(); if (f != null) return f(7); 0 }');
+declared('nested-early', 'fun main: int { val make: () -> (int) -> int = ' +
+    '{ -> if (true) return ({ n -> n + 1 }); { n -> n + 2 } }; val f = make(); f(7) }');
+maker('nested-untyped', '{ val g = { -> return ({ n -> 23 }) }; return ({ n: int -> n + 1 }) }', [missingType]);
+maker('different', '{ val g: () -> (string) -> int = { -> return ({ n -> n.size }) }; return ({ n -> n + 1 }) }');
+const wrongReturn = 'return.type@27:function:(i64)->i64:function:';
+maker('explicit-bad', '{ return ({ n: string -> n.size }) }', [wrongReturn + '(string)->i64']);
+maker('arity', '{ return ({ x, y -> x + y }) }', ['identifier:x', 'identifier:y', wrongReturn + '(unknown,unknown)->opaque']);
+maker('bad-body', '{ return ({ x -> "bad" }) }', [wrongReturn + '(i64)->string']);
+maker('when-bad-body', '= ' + arms.replace('n + 2', '"bad"'), ['function.result:make:function:(i64)->i64:void']);
+maker('capture', '{ return ({ n -> n + missing }) }', ['identifier:missing', wrongReturn + '(i64)->opaque']);
+declared('match', `fun main: int { val f: (int) -> int = ${arms.replace('1 ->', 'missing ->')}; f(7) }`,
+    ['identifier:missing']);
 
 const checked = [];
 for (const [name, source, expected] of cases) {
