@@ -1739,6 +1739,55 @@ fun bootstrapLiteralImportCurrent(rootManifest: string, dependency: BootstrapPac
         Path(vendor).child(".abla-digest").readText() == package.digest
 }
 
+// Only after bootstrapLiteralImportCurrent refused the copy. A module outside
+// the entry project can resolve against a different, equally valid lock.
+private fun bootstrapImportLockDiagnostic(rootManifest: string, dependency: BootstrapPackageDependency,
+    imported: string, site: string): string {
+    val code = "error[E_PACKAGE_LOCK_DISAGREEMENT]: "
+    val fallback = "${code}materialized package metadata does not match the root lock\n$site"
+    if (rootManifest == "" || rootManifest == "-") return fallback
+    val name = dependency.name
+    val entry = bootstrapUnusedImportAbsolute(imported)
+    val prepared = entry.endsWith("/.abla/packages/$name/entry.ab")
+    val wrapper = Path(entry).parent()
+    val vendor = if (prepared) "" else bootstrapPackageRootOfEntryHook(entry, name)
+    if (!prepared && !vendor.endsWith("/vendor/$name")) return fallback
+    val project = Path(bootstrapUnusedImportAbsolute(rootManifest)).parent()
+    val other = if (prepared) wrapper.parent().parent().parent() else Path(vendor).parent().parent()
+    if (project.text == other.text || project.text.contains("\n") || other.text.contains("\n") ||
+        project.text.contains("\r") || other.text.contains("\r")) return fallback
+    val rootPath = project.child("abla.lock").text
+    val otherPath = other.child("abla.lock").text
+    val rootLock = bootstrapPackageReadLock(rootPath)
+    val otherLock = bootstrapPackageReadLock(otherPath)
+    val rootIndex = bootstrapPackageLockIndex(rootLock.packages, name)
+    val otherIndex = bootstrapPackageLockIndex(otherLock.packages, name)
+    if (!rootLock.valid || !otherLock.valid || rootIndex < 0 || otherIndex < 0) return fallback
+    val expected = rootLock.packages[rootIndex]
+    val selected = otherLock.packages[otherIndex]
+    if (!bootstrapPackageDependencyMatches(dependency, expected)) return fallback
+    if (prepared) {
+        if (wrapper.child("revision").readText() != selected.revision ||
+            wrapper.child("digest").readText() != selected.digest ||
+            wrapper.child("source-url").readText() != selected.source) return fallback
+    } else if (bootstrapNormalizeModulePath("$vendor/${selected.entry}") != entry ||
+        !bootstrapPackageVendorMarked(vendor, selected)) return fallback
+    val fields: array<string> = []
+    if (selected.revision != expected.revision) fields.append("revision")
+    if (selected.digest != expected.digest) fields.append("digest")
+    if (selected.source != expected.source) fields.append("source")
+    if (fields.size == 0) return fallback
+    var help = ""
+    // Neither revision is known to be newer. Never suggest moving a pin.
+    if (selected.revision != expected.revision && bootstrapPackageDependencyMatches(dependency, selected) &&
+        dependency.provider == "git" && (dependency.selectorKind == "head" || dependency.selectorKind == "branch")) {
+        val first = project.text.replace("'", "'\\''")
+        val second = other.text.replace("'", "'\\''")
+        help = "help: if both projects should follow the current branch tip, run `ablac package update --project '$first'` and `ablac package update --project '$second'`, then review both locks\n"
+    }
+    "${code}package `$name` differs between the root lock `$rootPath` and `$otherPath` (${fields.join(", ")})\n$site$help"
+}
+
 /** `diagnostics` with `position` (a source line) after each error line that has no source line of its own: what the evaluation of an import
  *  provider's expression reports is at offsets of the expression's own text (`at 1:2`), so the import is the place. */
 fun bootstrapPlaceUnplacedErrors(diagnostics: string, position: string): string {
@@ -6961,8 +7010,8 @@ class BootstrapModuleGraph(
                         if (imported != "" &&
                             !bootstrapLiteralImportCurrent(this.index.remapRoot,
                                 provider.dependency, imported)) {
-                            subpathDiagnostic =
-                                "error[E_PACKAGE_LOCK_DISAGREEMENT]: materialized package metadata does not match the root lock\n"
+                            subpathDiagnostic = bootstrapImportLockDiagnostic(this.index.remapRoot, provider.dependency,
+                                imported, "source[import]:$identity:${edge.begin}:${edge.end}\n")
                         }
                         if (subpathDiagnostic == "" && imported != "" &&
                             provider.dependency.subpaths.size > 0) {
@@ -6973,12 +7022,12 @@ class BootstrapModuleGraph(
                             // (Spelled as the module's own path, as an entry's import is: a
                             // strict importer otherwise sees nothing of it.)
                             imported = bootstrapNormalizeModulePath(found.path)
-                            subpathDiagnostic = found.diagnostic
+                            if (found.diagnostic != "") subpathDiagnostic =
+                                "${found.diagnostic}source[import]:$identity:${edge.begin}:${edge.end}\n"
                         }
                         if (subpathDiagnostic != "") {
                             this.errors = this.errors + 1
-                            this.diagnostics =
-                                "${this.diagnostics}${subpathDiagnostic}source[import]:$identity:${edge.begin}:${edge.end}\n"
+                            this.diagnostics = "${this.diagnostics}$subpathDiagnostic"
                         } else if (imported != "") {
                             this.recordImportEdge(
                                 snapshot,

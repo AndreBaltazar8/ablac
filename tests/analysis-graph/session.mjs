@@ -235,7 +235,150 @@ async function negativeProtocol() {
     await bare.close();
 }
 
+// An import outside the entry project resolves against the copy beside the
+// importer. Both locks can be valid, yet disagree about that same package.
+async function nestedPackageLocks() {
+    const dir = fs.mkdtempSync(path.join(root, 'nested-locks-'));
+    const repo = path.join(dir, 'upstream');
+    const app = path.join(dir, 'app project');
+    const tests = path.join(app, 'tests');
+    const api = path.join(app, 'api.ab');
+    const main = path.join(tests, 'main.ab');
+    const copy = path.join(app, '.abla/packages/leaf');
+    const lock = path.join(app, 'abla.lock');
+    const rootLock = path.join(tests, 'abla.lock');
+    const env = { ...process.env, ABLA_PACKAGE_CACHE: path.join(dir, 'cache') };
+    const run = (cmd, ...args) => {
+        const r = spawnSync(cmd, args, { env, encoding: 'utf8', timeout: 30000 });
+        assert.equal(r.status, 0, r.error?.message ?? r.stderr);
+    };
+    const git = (...args) => run('git', '-C', repo, ...args);
+    const update = project => run(compiler, 'package', 'update', '--project', project);
+    const install = project => run(compiler, 'package', 'install', '--offline', '--project', project);
+    const revision = value => {
+        fs.writeFileSync(path.join(repo, 'leaf.ab'), `fun leafValue(): int = ${value}\n`);
+        git('add', '--', 'leaf.ab', 'abla.toml');
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture change');
+    };
+    let clause = `import gitImportSource("leaf", "${repo}", "branch", "main")`;
+    const check = async (fields, hint = true) => {
+        const code = fields === 'missing' ? 'E_PACKAGE_IMPORT' : 'E_PACKAGE_LOCK_DISAGREEMENT';
+        const cli = spawnSync(compiler, ['--emit-llvm', main], { env, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'ignore', 'pipe'] });
+        assert.equal(cli.status, fields ? 1 : 0, cli.stderr);
+        const lines = cli.stderr.trim().split('\n');
+        if (fields) {
+            assert.equal(lines.filter(l => l.startsWith('error[')).length, 1, cli.stderr);
+            assert.ok(lines[0].startsWith(`error[${code}]`), cli.stderr);
+            assert.ok(lines.includes(`source[import]:${api}:0:${bytes(clause)}`), cli.stderr);
+            assert.ok(!cli.stderr.includes(repo), cli.stderr);
+            if (fields !== 'missing') {
+                for (const part of ['`leaf`', rootLock, lock, `(${fields})`]) assert.ok(lines[0].includes(part), cli.stderr);
+                assert.equal(cli.stderr.includes('package update'), hint, cli.stderr);
+                if (hint) for (const project of [tests, app]) assert.ok(cli.stderr.includes(`ablac package update --project '${project}'`), cli.stderr);
+            }
+        }
+        for (const mode of ['graph-v1', 'graph-v2']) {
+            const s = await start(tests, { mode, env });
+            try {
+                const a = await s.analyze();
+                assert.equal(a.complete, !fields, JSON.stringify(errors(a)));
+                const ds = a.documents.flatMap(d => d.diagnostics.filter(x => x.code.startsWith('E_')));
+                if (!fields) { assert.deepEqual(ds, []); continue; }
+                assert.equal(ds.length, 1, JSON.stringify(ds));
+                assert.equal(ds[0].code, code);
+                assert.equal(ds[0].message, lines[0]);
+                assert.deepEqual(ds[0].range, { start: 0, end: bytes(clause) });
+                assert.ok(doc(a, api).diagnostics.includes(ds[0]));
+                assert.deepEqual(ds[0].help ?? [], lines.filter(l => l.startsWith('help: ')).map(l => l.slice(6)));
+            } finally { await s.close(); }
+        }
+    };
+    try {
+        fs.mkdirSync(repo);
+        fs.mkdirSync(tests, { recursive: true });
+        git('init', '-q', '-b', 'main');
+        for (const [folder, name, entry] of [[repo, 'leaf', 'leaf.ab'], [app, 'app', 'api.ab'], [tests, 'tests', 'main.ab']]) {
+            fs.writeFileSync(path.join(folder, 'abla.toml'), `name = "${name}"\nentry = "${entry}"\n`);
+        }
+        fs.writeFileSync(api, clause + '\nfun api(): int = leafValue()\n');
+        fs.writeFileSync(main, 'import "../api.ab"\nfun main: int = api()\n');
+        revision(1);
+        update(app);
+        const first = fs.readFileSync(lock, 'utf8');
+        revision(2);
+        update(tests);
+        const both = 'revision, digest';
+        await check(both);
+        install(tests);
+        await check(both);
+        update(tests);
+        await check(both);
+        install(app);
+        await check(both);
+        run(compiler, 'package', 'vendor', '--project', app);
+        const saved = path.join(dir, 'saved');
+        fs.renameSync(copy, saved);
+        await check(both);
+        fs.renameSync(path.join(app, 'vendor'), path.join(dir, 'vendor'));
+        fs.renameSync(saved, copy);
+        for (const marker of ['revision', 'digest', 'source-url']) {
+            const file = path.join(copy, marker);
+            fs.renameSync(file, saved);
+            await check('missing');
+            fs.renameSync(saved, file);
+        }
+        update(app);
+        await check(null);
+        fs.unlinkSync(path.join(copy, 'digest'));
+        await check('missing');
+        install(app);
+        await check(null);
+        const second = fs.readFileSync(lock, 'utf8');
+        revision(1); // Same content as the first commit at a different revision.
+        update(tests);
+        fs.writeFileSync(lock, first);
+        install(app);
+        await check('revision');
+        fs.copyFileSync(rootLock, lock);
+        install(app);
+        await check(null);
+        // Only the importing project's digest differs. Moving the branch
+        // is not a remedy for different digests at the same revision.
+        const digest = second.match(/^digest = "(.*)"$/m)[1];
+        fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace(/^digest = .*$/m, `digest = "${digest}"`));
+        fs.writeFileSync(path.join(copy, 'digest'), digest);
+        await check('digest', false);
+        const aligned = fs.readFileSync(rootLock, 'utf8');
+        fs.writeFileSync(lock, aligned.replaceAll(repo, repo + '-other'));
+        const marker = field => path.join(copy, field);
+        fs.writeFileSync(marker('digest'), aligned.match(/^digest = "(.*)"$/m)[1]);
+        fs.writeFileSync(marker('source-url'), repo + '-other');
+        await check('source', false);
+        fs.writeFileSync(lock, second.replace('selector = "main"', 'selector = "other"'));
+        install(app);
+        await check(both, false);
+        fs.writeFileSync(lock, second);
+        update(app);
+        fs.writeFileSync(rootLock, second);
+        install(tests);
+        await check(both); // Now only the tests project needs updating.
+        update(app);
+        await check(both);
+        update(tests);
+        await check(null);
+        // Even identical tag selectors must never prompt an update.
+        clause = clause.replace('"branch"', '"tag"');
+        fs.writeFileSync(api, clause + '\nfun api(): int = leafValue()\n');
+        const tag = text => text.replace('selector-kind = "branch"', 'selector-kind = "tag"');
+        fs.writeFileSync(rootLock, tag(fs.readFileSync(rootLock, 'utf8')));
+        fs.writeFileSync(lock, tag(second));
+        install(app);
+        await check(both, false);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
 async function packages() {
+    await nestedPackageLocks();
     let p = fixture('packages', { 'main.ab': 'import github("fixture/locked")\nfun main: int = answer()\n' });
     const pkg = path.join(p, '.abla/packages/locked');
     fs.mkdirSync(pkg, { recursive: true });
