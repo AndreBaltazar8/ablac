@@ -5858,6 +5858,69 @@ async function nestedCallbacks(mode) {
     } finally { await s.close(); }
 }
 
+async function namedLambdaContext(mode) {
+    const p = fixture('named-lambda-' + mode, { 'main.ab': 'fun main {}\n' });
+    const file = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    async function check(source, codes = [], arity = false) {
+        fs.writeFileSync(file, source);
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
+        const help = [...cli.stderr.matchAll(/^help: (.*)$/gm)].map(m => m[1]);
+        assert.equal(cli.status, codes.length ? 1 : 0, source + cli.stderr);
+        assert.equal(errors.length, codes.length, source + cli.stderr);
+        for (const code of codes) assert.ok(errors.some(e => e.includes(code)), source + cli.stderr);
+        assert.equal(help.includes('expected a lambda with 2 parameters, but this one declares 1'), arity, source + cli.stderr);
+        await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text: source });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        assert.equal(snapshot.complete, true, source);
+        const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
+        // The selected overload's declaration index depends on the loaded modules.
+        const message = line => line.replace(/__abla_named_selected_take_\d+@/, '__abla_named_selected_take_@');
+        assert.deepEqual(ds.map(d => message(d.message)), errors.map(message), source);
+        assert.deepEqual(ds.flatMap(d => d.help ?? []), help, source);
+    }
+    const take = 'fun take(n: int, f: (int,int) -> bool): bool = f(n,2)\n';
+    const method = 'class Box { ' + take + '}\n';
+    const generic = 'fun <T> take(n: T, f: (T,T) -> bool): bool = f(n,n)\n';
+    const main = call => 'fun main: int = if (' + call + ') 42 else 1\n';
+    const args = '(f = { x,y -> x <= y }, n = 1)';
+    try {
+        for (const [head, call, error] of [
+            [take, 'take', 'function.argument:take'],
+            [method, 'Box().take', 'method.argument:Box.take'],
+            ['class Box\n' + take.replace('take', 'Box.take'), 'Box().take', 'method.argument:Box.take'],
+            [generic, 'take<int>', 'function.argument:take'],
+            [take + 'fun take(s: string, f: (string,string) -> bool): bool = false\n', 'take', 'function.argument:'],
+        ]) {
+            await check(head + main(call + args));
+            await check(head + main(call + '(n = 1, f = { x,y -> x <= y })'));
+            await check(head + main(call + '(f = { x -> true }, n = 1)'), [error], true);
+        }
+        await check('val x = "outside"\n' + take + main('take' + args));
+        await check(take + main('take(f = { x: int,y -> x < y }, n = 1)'));
+        await check(take + main('take(f = { x,y -> x < missing }, n = 1)'), ['identifier:missing']);
+        await check(take + main('take(f = { x -> x.foo + missing }, n = 1)'), ['identifier:missing', 'function.argument:take'], true);
+        for (const lambda of ['{ x,y -> x + y }', '{ x: string,y: int -> true }', 'move { x,y -> x < y }']) {
+            await check(take + main('take(f = ' + lambda + ', n = 1)'), ['function.argument:take']);
+        }
+        // No callback type can be borrowed from an arbitrary owner or from an inferred T.
+        const other = 'class Other { fun take(n: int, f: (string,string) -> bool): bool = false }\n';
+        const untyped = ['lambda.parameter-type:x', 'lambda.parameter-type:y'];
+        for (const head of [other + method, method + other]) {
+            await check(head + main('Box().take' + args), [...untyped, 'method.argument:Box.take']);
+            await check(head + main('Box().take' + args.replace('x,y', 'x: int,y: int')));
+        }
+        await check(generic + main('take' + args), [...untyped, 'function.argument:take']);
+        await check('class Bag(val f: (int,int) -> bool)\nfun main { val b = Bag(f = { x,y -> x < y }) }\n',
+            [...untyped, 'constructor.argument:Bag']);
+        // The exact generated spelling alone cannot prove this is a lambda argument.
+        const forged = take + 'fun main { val __abla_named_000_0 = { x: int -> true }\n val r = take(1, __abla_named_000_0) }\n';
+        await check(forged.replaceAll('000', String(forged.lastIndexOf('take('))), ['function.argument:take']);
+    } finally { await s.close(); }
+}
+
 async function lambdaArityHelp(mode) {
     const p = fixture('lambda-arity-help-' + mode, { 'main.ab': 'fun main {}\n' });
     const file = path.join(p, 'main.ab');
@@ -6072,6 +6135,8 @@ tests.nested_callbacks = () => nestedCallbacks('graph-v1');
 tests.nested_callbacks_v2 = () => nestedCallbacks('graph-v2');
 tests.lambda_arity_help = () => lambdaArityHelp('graph-v1');
 tests.lambda_arity_help_v2 = () => lambdaArityHelp('graph-v2');
+tests.named_lambda_context = () => namedLambdaContext('graph-v1');
+tests.named_lambda_context_v2 = () => namedLambdaContext('graph-v2');
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
