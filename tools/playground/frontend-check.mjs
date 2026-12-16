@@ -39,6 +39,52 @@ for (const [name, source] of (coldHello ? [["hello", hello]] : [["hello", hello]
     check(`lower ${name}`, ok, ok ? `${lowered[1]} functions` : result.stderr.slice(-400) || `compiler exit ${result.status} without a lowering report`);
 }
 if (coldHello) process.exit(failed ? 1 : 0);
+// Check and Run must catch invalid bodies before evaluating main, including
+// a function that main never calls. A runtime trap is not an ownership error.
+{
+    const item = "resource class Item(val n: int)\n";
+    const moved = "val item = Item(42)\n    val other = move(item)\n    item.n";
+    const bad = item + `fun main: int {\n    ${moved}\n}\n`;
+    const cases = [
+        ["local", bad, "use-after-move"],
+        ["field", item + `resource class Holder(val child: Item)
+fun main: int {
+    val box = Holder(Item(42))
+    val another = move(box.child)
+    box.child.n
+}
+`, "use-after-move"],
+        ["conditional", item + `fun consume(own item: Item) { }
+fun check(flag: bool): int {
+    val item = Item(42)
+    if (flag) consume(move(item))
+    item.n
+}
+fun main: int = check(true)
+`, "use-after-conditional-move"],
+        ["once", "fun twice(own cb: FnOnce() -> int): int = cb() + cb()\nfun main: int = twice(move { -> 21 })\n", "once-called-again"],
+        ["await", "fun main: int {\n    val work = task { 21 }\n    val first = await work\n    first + await work\n}\n", "use-after-move"],
+        ["unused", item + `fun unused(): int {\n    ${moved}\n}\nfun main: int = 0\n`, "use-after-move"],
+        ["method", item + `class C {\n    fun check(): int {\n    ${moved}\n    }\n}\nfun main: int = C().check()\n`, "use-after-move"],
+    ];
+    for (const [name, source, kind] of cases) {
+        const files = new Map([["main.ab", source]]);
+        const checked = await compile(module, base, files);
+        const ran = await run(module, base, files);
+        const error = "error[E_OWNERSHIP]: ownership." + kind;
+        const ok = checked.status === 1 && checked.stderr.includes(error) && checked.stderr.includes("errors=1 ") &&
+            !ran.ok && ran.diagnostics.includes(error) && ran.locations.length === 1 &&
+            ran.locations[0].file === "main.ab" && ran.locations[0].code === "E_OWNERSHIP";
+        check(`ownership before evaluation (${name})`, ok, ok ? "" : checked.stderr + ran.diagnostics);
+    }
+    // The host marks only the generated wrapper. The same path can be user code.
+    const files = new Map([["eval.ab", bad]]);
+    const user = await compile(module, base, files, { entry: "eval.ab" });
+    const wrapper = await compile(module, base, files, { entry: "eval.ab", evaluation: true });
+    check("ownership excludes only the marked wrapper", user.stderr.includes("error[E_OWNERSHIP]") && wrapper.status === 0);
+    const valid = await run(module, base, new Map([["main.ab", bad.replace("item.n", "other.n")]]));
+    check("ownership allows the new owner", valid.ok && valid.status === 42);
+}
 // The instance tag belongs in the context, never in the file path. Both
 // the template and its specialization point at the same written receiver.
 {

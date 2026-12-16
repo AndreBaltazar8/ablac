@@ -51,6 +51,7 @@ export async function compile(module, base, files, options = {}) {
     const outputLimit = options.outputLimit ?? outputLimitBytes;
     let outputTruncated = false;
     if (options.entry) vfs.put("/work/entry", encoder.encode(at(options.entry)));
+    if (options.evaluation) vfs.put("/.abla-browser-evaluation", encoder.encode("1"));
     if (options.emitGuest) vfs.put("/.abla-browser-emit", encoder.encode("wasm"));
     if (options.evalDepthLimit > 0) vfs.put("/.abla-eval-depth-limit", encoder.encode(String(options.evalDepthLimit)));
     const fileCalls = createSyscalls(vfs, () => memory, { cwd: options.cwd ?? root, stdin: options.stdin, unknown: (n) => { unknown[n] = (unknown[n] ?? 0) + 1; } });

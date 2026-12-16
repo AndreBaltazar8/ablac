@@ -20,6 +20,22 @@ import "abla/memory"
 import "abla/text"
 
 var browserEmitGuest: bool = false
+var browserHarness = ""
+
+// Run evaluates a wrapper during lowering. Diagnose ownership before that
+// evaluation can fail on the emptied value or skip an uncalled body entirely.
+private fun browserAnalyze(parsed: BootstrapParseResult, triple: string): BootstrapSemanticResult {
+    val a = bootstrapCtAnalyzeInterpreted(parsed, triple)
+    if (a.errors != 0 || a.extensionErrors != 0) return a
+    val findings = bootstrapIrBodyOwnership(parsed, a, "/work/", browserHarness)
+    if (findings.size == 0) return a
+    BootstrapSemanticResult(
+        a.symbols, findings.size, a.extensionErrors, a.diagnostics + findings.join(),
+        a.mutableReceivers, a.compileEffects, a.typedCalls, a.resolvedNames,
+        a.managedAliasBegins, a.managedAliasEnds, a.managedAliasSources, a.managedAliasFiles,
+        a.inferredResults, a.contextualLiterals, a.shadowedIdentifiers, a.methodTargets, a.refinementSites
+    )
+}
 
 fun browserEmit(program: BootstrapIrProgram, targetTriple: string, requireMain: bool, buildingExecutable: bool): BootstrapLlvmEmission {
     if (browserEmitGuest) return browserWasmEmit(program)
@@ -59,6 +75,9 @@ fun main: int {
     // The program to compile: the path in /work/entry when the page wrote one, else /work/main.ab. A native build of this entry (the
     // debugging harness) takes it from its first argument.
     val named = linuxReadFile("/work/entry").trim()
+    // Direct Wasm already verifies its emitted program.
+    if (!browserEmitGuest) bootstrapCtAnalyzeHook = browserAnalyze
+    if (named == "/work/eval.ab" && linuxReadFile("/.abla-browser-evaluation", 1) == "1") browserHarness = named
     var entry = if (named != "") named else "/work/main.ab"
     if (named == "" && linuxArgumentCount() > 0) entry = linuxArgument(0)
     val result = bootstrapCompileHostEmit(entry)

@@ -9733,7 +9733,7 @@ class BootstrapLowerer(
             reportedFunction.verificationErrors > 0) {
             this.validationFailures.append(reportedFunction)
         }
-        if (!validationOnly) {
+        if (!validationOnly || this.validationOnly) {
             var emitted = 0
             while (emitted < functionSink.size) {
                 this.functions.append(functionSink[emitted])
@@ -9962,7 +9962,7 @@ class BootstrapLowerer(
             )
         }
         functionSink.append(reportedMethod)
-        if (!validationOnly) {
+        if (!validationOnly || this.validationOnly) {
             var emitted = 0
             while (emitted < functionSink.size) {
                 this.functions.append(functionSink[emitted])
@@ -10079,15 +10079,7 @@ class BootstrapLowerer(
         result
     }
 
-    fun lower(
-        parsed: BootstrapParseResult,
-        contextFirst: int,
-        contextSecond: int,
-        var cache: BootstrapIrCacheState,
-        pruneUnused: bool
-    ): BootstrapIrProgram {
-        val classes: array<BootstrapIrClass> = []
-        val natives: array<BootstrapIrNative> = []
+    fun prepareLayouts(parsed: BootstrapParseResult, var classes: array<BootstrapIrClass>, var natives: array<BootstrapIrNative>) {
         val slotFields = bootstrapIrExtensionSlotFields(parsed.declarations, this.affineTypes)
         var index = 0
         while (index < parsed.declarations.size) {
@@ -10162,13 +10154,23 @@ class BootstrapLowerer(
             }
             index = index + 1
         }
-        index = 0
-        val borrowReturnCallNames = bootstrapBuildBorrowReturnCallNames(
-            parsed.declarations
-        )
         bootstrapIrAffineExtensionFields = bootstrapIrHasAffineExtensionFields(
             parsed.declarations, this.affineTypes
         )
+    }
+
+    fun lower(
+        parsed: BootstrapParseResult,
+        contextFirst: int,
+        contextSecond: int,
+        var cache: BootstrapIrCacheState,
+        pruneUnused: bool
+    ): BootstrapIrProgram {
+        val classes: array<BootstrapIrClass> = []
+        val natives: array<BootstrapIrNative> = []
+        this.prepareLayouts(parsed, classes, natives)
+        var index = 0
+        val borrowReturnCallNames = bootstrapBuildBorrowReturnCallNames(parsed.declarations)
         val sourceReachable: array<bool> = []
         if (pruneUnused) {
             val found = bootstrapSourceReachableDeclarations(
@@ -14337,22 +14339,18 @@ fun bootstrapAddLazyCaches(parsed: BootstrapParseResult): BootstrapParseResult {
     )
 }
 
-fun bootstrapLowerParsedCached(
-    analyzedParse: BootstrapParseResult,
-    analyzed: BootstrapSemanticResult,
-    var cache: BootstrapIrCacheState,
-    pruneUnused: bool = false
-): BootstrapIrProgram {
+private fun bootstrapIrPrepareBodies(analyzedParse: BootstrapParseResult, analyzed: BootstrapSemanticResult): BootstrapParseResult {
     // The literals analysis typed from an inferred receiver lower as typed.
-    val parsed = bootstrapAddLazyCaches(bootstrapLowerInterfaceDispatchers(
+    bootstrapAddLazyCaches(bootstrapLowerInterfaceDispatchers(
         bootstrapApplyContextualLiterals(analyzedParse, analyzed.contextualLiterals)
     ))
-    val outerTestCallSites = bootstrapIrTestCallSites
-    bootstrapIrTestCallSites = bootstrapProgramHasTestAssertions(parsed.declarations)
-    defer { bootstrapIrTestCallSites = outerTestCallSites }
-    ctNativeSetLoweringGrants(parsed, analyzed.errors)
-    val instructions: array<BootstrapInstruction> = []
-    val functions: array<BootstrapIrFunction> = []
+}
+
+private fun bootstrapProgramLowerer(
+    parsed: BootstrapParseResult, analyzed: BootstrapSemanticResult,
+    instructions: array<BootstrapInstruction>, functions: array<BootstrapIrFunction>,
+    compileInputPaths: array<string>, compileInputContents: array<string>, validationOnly: bool
+): BootstrapLowerer {
     val parameters: array<string> = []
     val parameterTypes: array<string> = []
     val locals: array<string> = []
@@ -14361,8 +14359,128 @@ fun bootstrapLowerParsedCached(
     val localScopes: array<int> = []
     val evaluatedValues: array<BootstrapEvalValue> = []
     val evaluatedResults: array<int> = []
+    BootstrapLowerer(
+        instructions,
+        functions,
+        parameters,
+        parameterTypes,
+        [],
+        [],
+        locals,
+        localTypes,
+        localStorage,
+        localScopes,
+        [],
+        [],
+        [],
+        [-1],
+        0,
+        parsed.declarations,
+        bootstrapFunctionDeclarationIndex(parsed.declarations),
+        bootstrapTypeDeclarationIndex(parsed.declarations),
+        bootstrapScalarTypeDeclarationIndex(parsed.declarations),
+        bootstrapValueDeclarationIndex(parsed.declarations),
+        bootstrapMethodDeclarationIndex(parsed.declarations),
+        bootstrapBuildAffineTypeNames(parsed.declarations),
+        bootstrapBuildNeverCallNames(parsed.declarations),
+        analyzed.mutableReceivers,
+        analyzed.managedAliasBegins,
+        analyzed.managedAliasEnds,
+        analyzed.managedAliasSources,
+        analyzed.managedAliasFiles,
+        [],
+        [],
+        [],
+        [],
+        "",
+        evaluatedValues,
+        evaluatedResults,
+        compileInputPaths,
+        compileInputContents,
+        0,
+        0,
+        -1,
+        -1,
+        -1,
+        -1,
+        validationOnly,
+        analyzed.errors,
+        bootstrapIrLocalNames(),
+        [],
+        BootstrapLiftProbe([], []),
+        analyzed.inferredResults,
+        bootstrapStringSetOf(analyzed.shadowedIdentifiers),
+        [],
+        [],
+        [],
+        []
+    )
+}
+
+/** Validate ordinary bodies in one file or a directory (trailing slash). Skip
+ * global initializers and compile functions. Validation-only lowering never
+ * evaluates a # expression. Keep each body's nested functions for the same
+ * checks as native lowering, then let that body's IR go. */
+fun bootstrapIrBodyOwnership(
+    written: BootstrapParseResult, analyzed: BootstrapSemanticResult,
+    scope: string, excluded: string = ""
+): array<string> {
+    val parsed = bootstrapIrPrepareBodies(written, analyzed)
+    val files = bootstrapIrSourceFiles
+    val fields = bootstrapIrAffineExtensionFields
+    val sites = bootstrapIrRefinementSites
+    val remaining = bootstrapIrRemainingTypes
+    val tests = bootstrapIrTestCallSites
+    defer {
+        bootstrapIrSourceFiles = files
+        bootstrapIrAffineExtensionFields = fields
+        bootstrapIrRefinementSites = sites
+        bootstrapIrRemainingTypes = remaining
+        bootstrapIrTestCallSites = tests
+    }
+    bootstrapIrSourceFiles = []
+    bootstrapIrRefinementSites = bootstrapStringSetOf(analyzed.refinementSites)
+    bootstrapIrRemainingTypes = bootstrapIrRemainingTypesOf(analyzed.refinementSites)
+    bootstrapIrTestCallSites = bootstrapProgramHasTestAssertions(parsed.declarations)
+    val diagnostics: array<string> = []
+    val functions: array<BootstrapIrFunction> = []
+    var lowerer = bootstrapProgramLowerer(parsed, analyzed, [], functions, [], [], true)
+    lowerer.prepareLayouts(parsed, [], [])
+    for (d in parsed.declarations) {
+        if (d.generatedNamespace != "") continue
+        val path = bootstrapGenericSourceFile(d.sourceIdentity)
+        if (path == excluded || !(path == scope || (scope.endsWith("/") && path.startsWith(scope)))) continue
+        if (d.kind == "fun" && d.expression.kind != "missing") {
+            lowerer.lowerFunctionDeclaration(d, true)
+        }
+        for (m in d.methods) {
+            if (m.kind != "compile.fun" && m.expression.kind != "missing" && m.generatedNamespace == "")
+                lowerer.lowerMethodDeclaration(d, m, true)
+        }
+        for (function in functions) if (function.verificationErrors > 0) {
+            for (finding in bootstrapIrOwnershipFindings(function)) if (finding.code != "assignment.unassigned") {
+                diagnostics.append(bootstrapIrFindingDiagnostic(finding, bootstrapIrReadableFunctionName(function.name)))
+            }
+        }
+        functions.truncate(0)
+    }
+    diagnostics
+}
+
+fun bootstrapLowerParsedCached(
+    analyzedParse: BootstrapParseResult,
+    analyzed: BootstrapSemanticResult,
+    var cache: BootstrapIrCacheState,
+    pruneUnused: bool = false
+): BootstrapIrProgram {
+    val parsed = bootstrapIrPrepareBodies(analyzedParse, analyzed)
+    val outerTestCallSites = bootstrapIrTestCallSites
+    bootstrapIrTestCallSites = bootstrapProgramHasTestAssertions(parsed.declarations)
+    defer { bootstrapIrTestCallSites = outerTestCallSites }
+    ctNativeSetLoweringGrants(parsed, analyzed.errors)
+    val instructions: array<BootstrapInstruction> = []
+    val functions: array<BootstrapIrFunction> = []
     val compileInputPaths: array<string> = []
-    val validationFailures: array<BootstrapIrFunction> = []
     val compileInputContents: array<string> = []
     bootstrapMergeCompileInputs(
         compileInputPaths,
@@ -14399,62 +14517,8 @@ fun bootstrapLowerParsedCached(
         if (analyzed.errors == 0) 1 else analyzed.errors,
         bootstrapIrLookupOf(instructions, [])
     ) else {
-        var lowerer = BootstrapLowerer(
-            instructions,
-            functions,
-            parameters,
-            parameterTypes,
-            [],
-            [],
-            locals,
-            localTypes,
-            localStorage,
-            localScopes,
-            [],
-            [],
-            [],
-            [-1],
-            0,
-            parsed.declarations,
-            bootstrapFunctionDeclarationIndex(parsed.declarations),
-            bootstrapTypeDeclarationIndex(parsed.declarations),
-            bootstrapScalarTypeDeclarationIndex(parsed.declarations),
-            bootstrapValueDeclarationIndex(parsed.declarations),
-            bootstrapMethodDeclarationIndex(parsed.declarations),
-            bootstrapBuildAffineTypeNames(parsed.declarations),
-            bootstrapBuildNeverCallNames(parsed.declarations),
-            analyzed.mutableReceivers,
-            analyzed.managedAliasBegins,
-            analyzed.managedAliasEnds,
-            analyzed.managedAliasSources,
-            analyzed.managedAliasFiles,
-            [],
-            [],
-            [],
-            [],
-            "",
-            evaluatedValues,
-            evaluatedResults,
-            compileInputPaths,
-            compileInputContents,
-            0,
-            0,
-            -1,
-            -1,
-            -1,
-            -1,
-            false,
-            analyzed.errors,
-            bootstrapIrLocalNames(),
-            validationFailures,
-            BootstrapLiftProbe([], []),
-            analyzed.inferredResults,
-            bootstrapStringSetOf(analyzed.shadowedIdentifiers),
-            [],
-            [],
-            [],
-            []
-        )
+        var lowerer = bootstrapProgramLowerer(parsed, analyzed, instructions, functions,
+            compileInputPaths, compileInputContents, false)
         // (Restored after: compile-time code is lowered for an analysis of its own while another program is.)
         val outerSites = bootstrapIrRefinementSites
         val outerRemaining = bootstrapIrRemainingTypes
@@ -14681,16 +14745,20 @@ fun bootstrapIrNamedVerificationErrors(
         }
         named.append("${diagnostic}help: finish using the borrower before changing its owner; save a separate value first if you need it after the change\n")
     }
+    for (finding in bootstrapIrOwnershipFindings(function)) {
+        named.append(bootstrapIrFindingDiagnostic(finding, where))
+    }
+    named
+}
+
+private fun bootstrapIrOwnershipFindings(function: BootstrapIrFunction): array<BootstrapIrOwnershipFinding> {
     val findings: array<BootstrapIrOwnershipFinding> = []
     bootstrapCheckIrLocals(
         function.instructions, function.blocks, function.locals,
         bootstrapBuildImmediateDominators(function.blocks), findings
     )
     bootstrapCheckIrPlaces(function.instructions, function.blocks, findings)
-    for (finding in findings) {
-        named.append(bootstrapIrFindingDiagnostic(finding, where))
-    }
-    named
+    findings
 }
 
 fun bootstrapIrDecimal(text: string): int {
