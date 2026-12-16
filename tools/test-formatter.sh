@@ -117,7 +117,7 @@ is "$selection/build/generated.ab" 'fun main:int=0\n' "generated build output wa
     cd "$out"
     export GIT_CEILING_DIRECTORIES="$out"
     gnu_patch=patch
-    if ! patch --version 2>/dev/null | grep -q 'GNU patch'; then gnu_patch=gpatch; fi
+    if ! patch --version 2>/dev/null | grep 'GNU patch' >/dev/null; then gnu_patch=gpatch; fi
     dirty=$'fun  main: int=0\n'
     clean='fun main: int = 0'
     diff_case() {
