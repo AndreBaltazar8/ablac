@@ -1,3 +1,4 @@
+import "abla/csv"
 import "abla/csv/file"
 import "abla/fs"
 import "abla/fs/secure"
@@ -104,7 +105,45 @@ fun checkPaths(): int {
     0
 }
 
+fun rowLines(text: string, header: bool): bool {
+    var mem = csvReader(text, header).unwrap()
+    val dir = secureDirectory("build/csv")
+    val file = dir.openFile("lines.csv")
+    var disk = CsvFileReader(move(file))
+    if (disk.rowLine() != 0) return false
+    if (header && !disk.readHeader().isOk()) return false
+    if (mem.rowLine() != 0 || disk.rowLine() != 0) return false
+    for (line in [1, 2, 4, 5]) {
+        if (header && line == 1) continue
+        if (mem.nextRow().unwrap() == null || disk.nextRow().unwrap() == null) return false
+        if (mem.rowLine() != line || disk.rowLine() != line) return false
+    }
+    if (mem.nextRow().unwrap() != null || disk.nextRow().unwrap() != null) return false
+    mem.rowLine() == 5 && disk.rowLine() == 5
+}
+
+// 88 inputs, each with and without header handling. Slide the quoted newline
+// and UTF-8 character across the 64 KiB refill, then force multiple refills.
+fun checkLines(): bool {
+    for (bom in ["", "\xef\xbb\xbf"]) {
+        for (nl in ["\n", "\r\n"]) {
+            val head = bom + "name,units" + nl
+            for (tail in ["", nl]) {
+                for (gap in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 131072]) {
+                    val pad = if (gap == 0) 2 else if (gap > 9) gap else 65536 - head.size - gap
+                    val text = head + "\"" + "a".repeat(pad) + nl + "🍋\",2" + nl +
+                        "bad,oops" + nl + "\"another" + nl + "line\",3" + tail
+                    if (!Path("build/csv/lines.csv").writeText(text)) return false
+                    if (!rowLines(text, true) || !rowLines(text, false)) return false
+                }
+            }
+        }
+    }
+    true
+}
+
 fun main: int {
+    if (!checkLines()) return 37
     val paths = checkPaths()
     if (paths != 0) return paths
     if (!positions()) return 27

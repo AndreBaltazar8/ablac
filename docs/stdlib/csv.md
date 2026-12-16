@@ -83,7 +83,9 @@ fun sumUnits(): Result<int> {
     while (true) {
         val next = reader.nextRow() ?? return
         val row = next ?? break
-        val units = row[column].parseInt() ?? return failed<int>("sales.units", "Expected a signed 64-bit integer")
+        val units = row[column].parseInt() ?? return failed<int>(
+            "sales.units", "Expected a signed 64-bit integer in the row starting on line ${reader.rowLine()}"
+        )
         total = total.addChecked(units) ?? return failed<int>("sales.overflow", "Unit total is out of range")
     }
     Ok(total)
@@ -185,6 +187,12 @@ Result<CsvReader>` retains the input string and reads only the optional
 header when opened. Its `header` works like the table's. Its `nextRow()`
 has the same result and error behavior as the file reader. Both readers
 let you keep a row after advancing.
+
+On both readers, `rowLine()` gives the first physical line of the last
+data row returned by `nextRow()`, counting from 1. In the playground
+example, the tea row starts on line 2 and the coffee row on line 4.
+Before the first data row, even after reading a header, `rowLine()`
+returns 0. End of input and failed reads leave it unchanged.
 
 ## Records and fields
 
