@@ -29,7 +29,7 @@ grep -q 'named call `mixed` matches methods whose default for `b` differs' "$err
 echo "named method arguments: receiver defaults, order, and ambiguity errors"
 node "$project_root/tools/named-method-labels.mjs" "$compiler" "$output_directory"
 
-# Failures 1..32 identify the runtime row, 101..132 its staged counterpart.
+# Failures 1..35 identify the runtime row, 101..135 its staged counterpart.
 order="$project_root/tests/cases/named-arguments/order.ab"
 for mode in interp jit; do
     ABLA_COMPILE_EVAL=$mode ABLA_COMPILE_EVAL_TRACE=1 "$compiler" build "$order" \

@@ -5951,8 +5951,28 @@ async function namedLambdaContext(mode) {
         await check(both + 'fun less(a: int,b: int): bool = a < b\n' + main('Box().take(n = 1, f = less)'), [], false, 0);
         await check(take + main('take' + args), [], false, 0);
         await check(generic + main('take' + args), [...untyped, 'function.argument:take']);
-        await check('class Bag(val f: (int,int) -> bool)\nfun main { val b = Bag(f = { x,y -> x < y }) }\n',
-            [...untyped, 'constructor.argument:Bag']);
+        const bag = 'class Bag(val f: (int,int) -> bool)\n';
+        const store = value => 'fun main { val b = Bag(f = ' + value + ') }\n';
+        await check(bag + store('{ x,y -> x < y }'));
+        await check('val x = "outside"\n' + bag.replace('val f', 'var f') + store('{ x,y -> x < y }'));
+        for (const bad of ['{ x -> true }', '{ x,y -> x + y }', 'move { x,y -> x < y }']) {
+            await check(bag + store(bad), ['constructor.argument:Bag']);
+        }
+        await check(bag + store('{ x,y -> absent }'), ['identifier:absent', 'constructor.argument:Bag']);
+        const local = 'fun factory(f: (int,int) -> bool): Bag = Bag(f)\n';
+        await check(bag + local + 'fun main { val Bag = factory\n val b = Bag(f = { x,y -> true }) }\n',
+            ['E_NAMED_ARGUMENT_TARGET']);
+        for (const [head, name] of [
+            ['class Holder(val a: int, val f: (int) -> int, val b: int = a)\n', 'Holder'],
+            ['class Holder<T>(val a: T, val f: (T) -> T, val b: T = a)\n', 'Holder<int>'],
+        ]) {
+            // Omitting b lifts even a positional callback into a temporary.
+            for (const args of ['1, { x -> x + 1 }', 'f = { x -> x + 1 }, a = 1', 'a = 1, f = { x -> x + 1 }, b = 2']) {
+                await check(head + 'fun main { val h = ' + name + '(' + args + ') }\n');
+            }
+        }
+        await check('class Holder<T>(val a: T, val f: (T) -> T)\nfun main { val h = Holder(a = 1, f = { x -> x + 1 }) }\n',
+            ['lambda.parameter-type:x', 'constructor.argument:Holder']);
         // The exact generated spelling alone cannot prove this is a lambda argument.
         const forged = take + 'fun main { val __abla_named_000_0 = { x: int -> true }\n val r = take(1, __abla_named_000_0) }\n';
         await check(forged.replaceAll('000', String(forged.lastIndexOf('take('))), ['function.argument:take']);
