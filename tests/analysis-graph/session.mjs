@@ -1191,6 +1191,7 @@ async function outsideProjectHeaders(mode) {
 // library's `trim`, which the extension prelude needs no import for. A cursor not after a `.` or after a receiver the compiler typed with no extension owner answers null. Asking builds
 // nothing analyze needs: the answer is the same with or without a first query.
 async function importableNames(mode) {
+    await importableLimit(mode);
     await projectHeaders(mode);
     await outsideProjectHeaders(mode);
     const files = {
@@ -1237,6 +1238,30 @@ async function importableNames(mode) {
     assert.ok(during !== null && during.items.some((x) => x.name === 'helperThing'), JSON.stringify(during));
     await s.close();
     await completionHeaders(mode);
+}
+
+// Two providers for the last available slot must not take the reply past 60.
+async function importableLimit(mode) {
+    const library = fixture(`cap-library-${mode}`, {
+        'abla/left/entry.ab': 'fun capShared(): int = 1\n',
+        'abla/right/entry.ab': 'fun capShared(): int = 2\n',
+    });
+    const p = fixture(`cap-project-${mode}`, {
+        'main.ab': 'fun main: int = 0\n',
+        'names.ab': Array.from({ length: 59 }, (_, i) => `fun capLocal${i}(): int = ${i}\n`).join(''),
+    });
+    const s = await start(p, { mode, env: { ...process.env, ABLA_STDLIB: library } });
+    try {
+        const params = { uri: uri(path.join(p, 'main.ab')), revision: (await s.analyze()).revision };
+        const ask = async prefix => (await succeeded(s, 'query/importable', { ...params, prefix })).items;
+        const shared = await ask('capShared');
+        assert.equal(shared.length, 2);
+        const capped = await ask('cap');
+        assert.equal(capped.length, 60);
+        assert.deepEqual(capped[59], shared[0]);
+    } finally {
+        await s.close();
+    }
 }
 
 // Index the same shapes as both functions and extensions. The last overload
