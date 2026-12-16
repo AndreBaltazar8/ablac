@@ -935,22 +935,42 @@ class BootstrapNamedArgumentNormalizer(
     // Only the method identified on the actual receiver can lend a
     // type to a literal. An unrelated class can have the same labels.
     fun receiverFloatLiteral(expression: BootstrapExpression, targets: BootstrapNamedMethodTargets,
-        parameter: int): bool {
+        parameter: int, fallback: string): string {
         if (this.typeProbe == null)
             this.typeProbe = bootstrapBuildNamedProbe(this.declarations, this.actions, this.actionSources)
-        val probe = this.typeProbe ?? return false
-        val choice = probe.find(this.sourceIdentity, expression) ?? return false
-        val context = choice.literalReceiver ?? return false
+        val probe = this.typeProbe ?? return fallback
+        val choice = probe.find(this.sourceIdentity, expression) ?? return fallback
+        val context = choice.literalReceiver ?? return fallback
+        val owner = this.declarations[context.owner]
+        // A leading f32 overload must not narrow the temporary before
+        // positional resolution sees its exact f64 alternative. Require
+        // the same two methods, identical except for this argument.
+        if (context.second >= 0) {
+            if (fallback != "f32" || targets.owners.size != 2 ||
+                targets.owners[0] != context.owner || targets.owners[1] != context.owner ||
+                targets.methods[0] != context.method || targets.methods[1] != context.second) return fallback
+            val first = owner.methods[context.method]
+            val other = owner.methods[context.second]
+            if (first.parameters.size != other.parameters.size) return fallback
+            for (i in 0 until first.parameters.size) {
+                if (first.parameters[i] != other.parameters[i] || first.parameterKinds[i] != other.parameterKinds[i] ||
+                    (i != parameter && first.parameterTypes[i] != other.parameterTypes[i])) return fallback
+            }
+            for (p in 0 until owner.typeParameters.size) {
+                if (bootstrapGenericParameterName(owner.typeParameters[p]) == other.parameterTypes[parameter] &&
+                    bootstrapGenericTypeString(context.shape.arguments[p]) == "f64") return "f64"
+            }
+            return fallback
+        }
         for (i in 0 until targets.owners.size) {
             if (targets.owners[i] != context.owner || targets.methods[i] != context.method) continue
-            val owner = this.declarations[context.owner]
             val type = owner.methods[context.method].parameterTypes[parameter]
             for (p in 0 until owner.typeParameters.size) {
                 if (bootstrapGenericParameterName(owner.typeParameters[p]) == type)
-                    return bootstrapGenericTypeString(context.shape.arguments[p]) == "f32"
+                    return if (bootstrapGenericTypeString(context.shape.arguments[p]) == "f32") "f32" else fallback
             }
         }
-        false
+        fallback
     }
 
     // Once the call sees only an identifier, it can no longer prove the
@@ -1293,8 +1313,8 @@ class BootstrapNamedArgumentNormalizer(
                                 value.begin, value.end, []
                             )
                             val literalType = if (method && hasNamed && (generic || memberTargets.owners.size > 1) &&
-                                bootstrapIsFloatLiteralExpression(value) &&
-                                this.receiverFloatLiteral(expression, memberTargets, selected)) "f32"
+                                bootstrapIsFloatLiteralExpression(value))
+                                this.receiverFloatLiteral(expression, memberTargets, selected, parameterTypes[selected])
                                 else parameterTypes[selected]
                             var initializer = bootstrapNamedTypedLiteral(value, literalType, generic)
                             // Borrow an affine place at its original evaluation
