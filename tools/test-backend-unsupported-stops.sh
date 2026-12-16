@@ -29,4 +29,36 @@ for mode in "" "--fast"; do
         exit 1
     fi
 done
+
+# The source fuzzer uses Linux prlimit. Pin the input independently of
+# corpus order, then plant the same refusal elsewhere and an extra error.
+if [[ $(uname -s) == Linux ]] && command -v prlimit >/dev/null; then
+    replay() {
+        FUZZ_FIRST=${4:-8} FUZZ_CORPUS="$1" node "$project_root/tools/source-fuzz/fuzz.mjs" \
+            "$2" 20803048 1 "$output_directory/$3" >"$output_directory/$3.log"
+    }
+    fixture=tests/cases/backend-unsupported-stops/main.ab
+    replay "$fixture" "$compiler" known
+    grep -F '"refused":1' "$output_directory/known.log" >/dev/null
+    cp "$project_root/$fixture" "$output_directory/copy.ab"
+    cat >"$output_directory/extra.sh" <<'EOF'
+#!/usr/bin/env bash
+"$REAL_COMPILER" "$@"
+echo 'error[E_IR_EMISSION]: planted extra failure' >&2
+exit 1
+EOF
+    chmod +x "$output_directory/extra.sh"
+    export REAL_COMPILER="$compiler"
+    # Index 28 duplicates whitespace in the signature, outside the comments.
+    if replay build/backend-unsupported-stops/copy.ab "$compiler" copy ||
+        replay "$fixture" "$compiler" changed 28 ||
+        replay "$fixture" "$output_directory/extra.sh" extra; then
+        echo "source fuzz: missed an unexpected backend failure" >&2
+        exit 1
+    fi
+    for control in copy changed extra; do
+        grep '^internal ' "$output_directory/$control.log" >/dev/null
+        grep '^nopos ' "$output_directory/$control.log" >/dev/null
+    done
+fi
 echo "backend unsupported stops: ok"

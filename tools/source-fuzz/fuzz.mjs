@@ -79,10 +79,26 @@ const first = Number(process.env.FUZZ_FIRST ?? 0);
 // FUZZ_KNOWN_NOPOS=E_A,E_B: error codes that have no position by design (E_NO_MAIN after a mutation broke `fun main`, a build node that
 // --emit-llvm cannot run); their lines are not nopos findings. Empty by default.
 const knownNopos = new Set((process.env.FUZZ_KNOWN_NOPOS ?? "").split(",").filter(Boolean));
+// test-backend-unsupported-stops.sh intentionally reaches the backend.
+// Mutating only its leading comments can reproduce the exact refusal.
+// Keep checking any changed code, missing position or extra diagnostic.
+function expectedBackendStop(file, original, source, work, stderr) {
+  if (file !== path.join(root, "tests/cases/backend-unsupported-stops/main.ab")) return false;
+  const comments = /^(?:\/\/[^\r\n\0]*\n){2}/;
+  if (!comments.test(source) || source.replace(comments, "") !== original.replace(comments, "")) return false;
+  return stderr === [
+    'error[E_LLVM_INSTRUCTION_UNSUPPORTED]: function `cString` cannot lower result `4` `extern.intrinsic` target `nativeStaticAllocate`',
+    `  --> ${work}:7:14`,
+    "error[E_IR_EMISSION]: LLVM IR emission or module verification failed (failure 1 of 1)",
+    "LLVM compilation failed: 0 parser, 0 extension, 0 semantic, 1 IR, 1 total error(s)",
+    ""
+  ].join("\n");
+}
 for (let index = first; index < first + count; index++) {
   const rand = stream((seed * 1000003 + index) | 0);
   const file = sources[Math.floor(rand() * sources.length)];
-  const labels = []; let source = mutate(rand, fs.readFileSync(file, "utf8"), labels);
+  const original = fs.readFileSync(file, "utf8");
+  const labels = []; let source = mutate(rand, original, labels);
   // FUZZ_ADD_MAIN=1: a module with no `fun main` (the standard library's) gets one, so it is checked whole and not refused for E_NO_MAIN.
   if (process.env.FUZZ_ADD_MAIN === "1" && !/\bfun main\b/.test(source)) source += "\nfun main: int = 0\n";
   const work = path.join(outDir, "work.ab"); fs.writeFileSync(work, source);
@@ -94,6 +110,7 @@ for (let index = first; index < first + count; index++) {
   if (r.signal) { noteFinding("crash", `${r.signal}:${labels.join(",")}`, `signal ${r.signal}; ${stderr.split("\n").slice(-3).join(" | ").slice(0, 200)}`, file, source, labels, index); continue; }
   if (r.status === 0) { tally.ok++; continue; }
   tally.refused++;
+  if (r.status === 1 && expectedBackendStop(file, original, source, work, stderr)) continue;
   const lines = stderr.split("\n"); const errors = []; for (let i = 0; i < lines.length; i++) if (/^error\[/.test(lines[i])) errors.push(i);
   if (errors.length === 0) { noteFinding("silent", `${r.status}`, `exit ${r.status} with no error line: ${lines.filter(Boolean).slice(0, 2).join(" | ").slice(0, 200)}`, file, source, labels, index); continue; }
   // A build node --emit-llvm cannot run (E_BUILD_COMMAND_UNSUPPORTED) leaves what depends on its result unevaluated: the errors after it are no findings.
