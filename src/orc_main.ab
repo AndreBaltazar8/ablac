@@ -190,6 +190,10 @@ fun bootstrapOrcEmit(sourcePath: string): int {
     status
 }
 
+private noescape extern:"c" fun LLVMCreateMemoryBufferWithMemoryRangeCopy(
+    data: cstring, length: int, name: cstring
+): i64*
+
 // `ablac run` (the default, and --jit): compiles the program in process, runs
 // the IR pipeline `passes` on it (the --o1 one unless --fast), and calls it
 // there through LLVM ORC. The object goes through the JIT object cache
@@ -209,10 +213,10 @@ trusted fun bootstrapRunInProcess(
     var status = session.status
     var generation = bootstrapFailedOrcGeneration(128)
     var entry = 0
-    var cached = if (status == 0) jitRunCachedObject(key) else ""
-    if (cached != "" && live && !bootstrapLlvmLiveRecordLoad(Path("$cached.live").readText())) cached = ""
-    if (cached != "") {
-        generation = session.addObjectFile(cached)
+    val cached = if (status == 0) jitRunCachedObject(key) else null
+    if (cached != null && (!live || bootstrapLlvmLiveRecordLoad(Path("${cached.path}.live").readText()))) {
+        val buffer = LLVMCreateMemoryBufferWithMemoryRangeCopy(cached.bytes, cached.bytes.size, cached.path)
+        if (!pointerIsNull(buffer)) generation = session.addObjectBuffer(buffer)
         if (generation.status == 0) {
             val lookup = session.lookup("main")
             if (lookup.status == 0) {
@@ -239,6 +243,17 @@ trusted fun bootstrapRunInProcess(
             linuxPrintStandardError("live: ${bootstrapLlvmLiveCount} functions through the table\n")
         }
         status = prepared.status
+        // Establish the program's entry before transferring the module to the
+        // session. Only an object captured from a checked module is reusable.
+        if (status == 0) {
+            val module = bootstrapLlvmHeldModule
+            val main = if (pointerIsNull(module)) nativeNullPointer() else LLVMGetNamedFunction(module, "main")
+            if (pointerIsNull(main) || LLVMIsDeclaration(main) != 0 || LLVMGetLinkage(main) != 0) {
+                bootstrapDisposeHeldModule()
+                linuxPrintStandardError("error[E_NO_MAIN]: the program has no `fun main`\n")
+                status = 1
+            }
+        }
         if (status == 0) {
             // The session owns the held module from here on.
             generation = session.addModule(bootstrapLlvmHeldContext, bootstrapLlvmHeldModule,

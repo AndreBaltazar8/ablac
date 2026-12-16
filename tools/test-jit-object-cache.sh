@@ -49,6 +49,7 @@ expect() {
 
 expect '42 first seven a|[jit-cache] miss [jit-cache] stored ' "$(run a)"
 expect '42 first seven b|[jit-cache] hit ' "$(run b)"
+cp build/.abla-cache/run-*.o first.o
 printf 'fun greeting(): string = "second"\n' >helper.ab
 expect '42 second seven c|[jit-cache] miss [jit-cache] stored ' "$(run c)"
 expect '42 second seven d|[jit-cache] hit ' "$(run d)"
@@ -60,5 +61,22 @@ ABLA_JIT_CACHE=0 ABLA_JIT_CACHE_TRACE=1 "$compiler" run main.ab -- g >out.txt 2>
 expect '42 second eight g|[jit-cache] off ' "$status $(cat out.txt)|$(grep -o '\[jit-cache\] [a-z]*' err.txt | tr '\n' ' ')"
 # One record per entry: the replaced records' objects are gone.
 expect 1 "$(find build/.abla-cache -name 'run-*.o' | wc -l | tr -d ' ')"
+
+# Removing main from the source invalidates the previously working entry.
+mv main.ab original.ab
+printf '@export("greeting_length")\nfun length(): int = 42\n' >main.ab
+expect '1 |[jit-cache] miss ' "$(run h)"
+grep -q '^error\[E_NO_MAIN\]' err.txt
+mv original.ab main.ab
+expect '42 second eight i|[jit-cache] hit ' "$(run i)"
+
+# A previous build's complete object and a partial object both differ from
+# the one recorded for the current program. Recompile before running either.
+objects=(build/.abla-cache/run-*.o)
+cp first.o "${objects[0]}"
+expect '42 second eight j|[jit-cache] miss [jit-cache] stored ' "$(run j)"
+printf 'incomplete object\n' >"${objects[0]}"
+expect '42 second eight k|[jit-cache] miss [jit-cache] stored ' "$(run k)"
+expect '42 second eight l|[jit-cache] hit ' "$(run l)"
 
 printf '%s\n' 'JIT object cache: hit on rerun, miss on a changed module'

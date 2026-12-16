@@ -28,7 +28,9 @@ import "module_paths.ab"
 import "module.ab"
 import "sema.ab"
 
-val JIT_RUN_RECORD_HEADER = "abla-run-object-v6"
+// v7 records are published only after checking the module defines main.
+// Bind that check to the captured object as well as the program inputs.
+val JIT_RUN_RECORD_HEADER = "abla-run-object-v7"
 
 var jitCompilerIdentity: string = ""
 
@@ -99,15 +101,17 @@ fun jitRecordFileLines(path: string): string {
     "${jitFileLine(path)}$status\n"
 }
 
-// The object a valid record names, or "" (no record, a changed file or input, or
-// a record this version does not read).
-fun jitRunCachedObject(key: JitRunKey): string {
-    var object = ""
+class JitRunObject(val path: string, val bytes: string)
+
+// Keep the checked bytes so the runner need not reopen the file.
+fun jitRunCachedObject(key: JitRunKey): JitRunObject? {
+    var object: JitRunObject? = null
     if (key.valid) {
         val record = Path("${key.stem}.record").readText()
         val lines = JitRecordReader(record, 0, true)
         lines.ok = lines.line() == JIT_RUN_RECORD_HEADER
         val candidate = lines.line()
+        val mainObject = lines.line()
         val plan = lines.line()
         val count = bootstrapDecimalIndex(lines.line())
         if (count < 0) lines.ok = false
@@ -135,10 +139,14 @@ fun jitRunCachedObject(key: JitRunKey): string {
         if (lines.ok) {
             lines.ok = bootstrapValidateCompileInputs(record.slice(lines.at, record.size))
         }
-        if (lines.ok && candidate != "" && Path(candidate).info().isFile()) object = candidate
+        if (lines.ok && candidate != "" && Path(candidate).info().isFile()) {
+            val read = Path(candidate).readTextResult()
+            if (read.succeeded && read.text.size > 0 && mainObject == ctContentKey(read.text)) {
+                object = JitRunObject(candidate, read.text)
+            }
+        }
     }
-    jitCacheTrace(if (!key.valid) "off" else if (object ==
-        "") "miss ${key.stem}" else "hit ${key.stem}")
+    jitCacheTrace(if (!key.valid) "off" else if (object == null) "miss ${key.stem}" else "hit ${key.stem}")
     object
 }
 
@@ -149,6 +157,7 @@ fun jitRunRecordedPaths(key: JitRunKey): array<string> {
     val record = Path("${key.stem}.record").readText()
     val lines = JitRecordReader(record, 0, true)
     lines.ok = lines.line() == JIT_RUN_RECORD_HEADER
+    lines.line()
     lines.line()
     lines.line()
     val count = bootstrapDecimalIndex(lines.line())
@@ -197,9 +206,11 @@ fun jitRunRecord(
     inputPaths: array<string>,
     inputContents: array<string>
 ): string {
+    val captured = Path(objectPath).readTextResult()
+    if (!captured.succeeded || captured.text.size == 0) return ""
     var files = ""
     for (path in paths) files = "$files${jitRecordFileLines(path)}"
-    "$JIT_RUN_RECORD_HEADER\n$objectPath\n${jitRunPlanLine(key, paths)}\n${paths.size}\n$files${bootstrapSerializeCompileInputs(inputPaths, inputContents)}"
+    "$JIT_RUN_RECORD_HEADER\n$objectPath\n${ctContentKey(captured.text)}\n${jitRunPlanLine(key, paths)}\n${paths.size}\n$files${bootstrapSerializeCompileInputs(inputPaths, inputContents)}"
 }
 
 // The object path a new record will name: the key's stem and the record's own
@@ -213,6 +224,7 @@ fun jitRunObjectPath(key: JitRunKey, paths: array<string>): string {
 // Publishes `record` for `key` (written beside it, then renamed), removing the
 // object of the record it replaces.
 fun jitRunPublish(key: JitRunKey, record: string, objectPath: string): bool {
+    if (record == "") return false
     val path = Path("${key.stem}.record")
     val previous = path.readText()
     val published = path.writeTextAtomic(record)
