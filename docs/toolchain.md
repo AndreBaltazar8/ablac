@@ -126,6 +126,10 @@ compiler API; internal Abla symbols remain hidden.
 program with `main` or a module with a foreign export. For a module without
 either, use `ablac build <file.ab> --emit object -o module.o`. Set
 `ABLA_KEEP_LLVM_TEXT=1` on that build to keep the IR in `module.o.ll`.
+For the selected target's IR, use `ABLA_KEEP_LLVM_TEXT=1 ablac build <file.ab> -o app`
+with your usual target options. Each successful build with this setting writes
+the current IR to `app.ll`. If a cache entry contains only the object, the
+compiler regenerates the IR.
 
 An x86-64 or AArch64 Linux executable without C-library dependencies links no C library. It is a static
 position-independent executable with its own entry point, memory routines,
@@ -314,7 +318,9 @@ left in the old context is freed and the build's peak memory stays below that of
 separate `opt` and `llc`. `ABLA_KEEP_LLVM_TEXT=1` keeps the text, as
 `<module>.ll` beside the module, and runs `opt` and `llc` on it;
 `ABLA_LLVM_OUT_OF_PROCESS=1` runs them on the module as bitcode instead. Release
-builds always write that text (their LTO step reads it), and so do native builds.
+WebAssembly builds write that text for LTO. Without `ABLA_KEEP_LLVM_TEXT=1`,
+native builds can keep the module in memory, and an object cache hit can
+leave an earlier `.ll` file untouched.
 After in-process Wasm code generation, the compiler restores LLVM 23's global
 minimum jump-table size to its default of 4 (Wasm sets it to 2). This keeps later
 native optimization independent of earlier Wasm builds in the same process.
@@ -472,8 +478,9 @@ adapter's source, `clang`, SDK and target; a local adapter change is never
 hidden. The
 cache ABI tag in `src/toolchain.ab` must be bumped whenever
 object semantics change without a corresponding source-graph change.
-`--no-cache` bypasses both lookup and publication while still emitting the
-`.ll`/object sidecars. It is the reproducibility and profiling mode used by the
+`--no-cache` bypasses both lookup and publication. Use `ABLA_KEEP_LLVM_TEXT=1`
+to request LLVM text and `--sidecar` to request the object. `--no-cache`
+is the reproducibility and profiling mode used by the
 pure self-rebuild gate. Build options can come before or after the source
 file. For example, `ablac build --offline main.ab -o app` and
 `ablac build main.ab -o app --offline` are equivalent. Pass one source

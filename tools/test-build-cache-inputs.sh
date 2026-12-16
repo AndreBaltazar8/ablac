@@ -308,6 +308,26 @@ SH
         if [[ $partition_layout == true ]]; then cp "$output.abi.json" "$directory/warm.abi.json"; fi
         if [[ -n $sidecar ]]; then cp "$output$sidecar" "$directory/warm$sidecar"; fi
     fi
+    if [[ $name == keep-text || $name == wasm-text ]]; then
+        # A second request with identical inputs must replace earlier IR, even
+        # when the program object is cached. Check object-only emission too.
+        local emit
+        local -a request=("${after_env[@]}" "$compiler" build "$input" "${after_flags[@]}"
+            --cache-dir "$directory/warm-cache" -o "$output")
+        for emit in program object; do
+            if [[ $emit == object ]]; then
+                request+=(--emit object)
+                rm -f "$output.ll"
+                run_build object "${request[@]}"
+                [[ $(<"$directory/object.status") == 0 ]]
+            fi
+            cp "$output.ll" "$directory/expected.ll"
+            printf 'stale\n' > "$output.ll"
+            run_build repeat "${request[@]}"
+            [[ $(<"$directory/repeat.status") == 0 ]]
+            cmp "$directory/expected.ll" "$output.ll"
+        done
+    fi
     rm -f "$output" "$output".*
     run_build clean "${after_env[@]}" "$compiler" build "$input" "${after_flags[@]}" \
         --no-cache --cache-dir "$directory/clean-cache" -o "$output"
