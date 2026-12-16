@@ -1461,7 +1461,44 @@ async function ownMembers(mode) {
     await t.close();
 }
 
+// A standard module contributes its canonical name only. Project folders
+// named stdlib or sharing the configured root's prefix remain visible.
+async function memberLibraryRoots(mode) {
+    const text = 'import "abla/probe"\nimport "custom/stdlib/local.ab"\nimport "plain-extra/extra.ab"\n' +
+        'fun main: int {\n    val s = "hello"\n    s.probeStd() + s.probeLocal() + s.probeExtra()\n}\n';
+    const library = 'fun string.probeStd(): int = 1\n';
+    const p = fixture(`member-roots-${mode}`, {
+        'main.ab': text,
+        'custom/stdlib/local.ab': 'fun string.probeLocal(): int = 2\n',
+        'plain-extra/extra.ab': 'fun string.probeExtra(): int = 3\n',
+        'stdlib/abla/probe/entry.ab': library,
+        'plain/abla/probe/entry.ab': library,
+        'lib #🍋%/abla/probe/entry.ab': library,
+    });
+    const plain = path.join(p, 'plain');
+    const file = path.join(p, 'main.ab');
+    const offset = bytes(text.slice(0, text.indexOf('s.probeStd') + 's.probe'.length));
+    for (const root of [path.join(p, 'stdlib'), plain, path.join(p, 'lib #🍋%'),
+        path.relative(process.cwd(), plain), plain + '/../plain/', plain + '/']) {
+        const s = await start(p, { mode, env: { ...process.env, ABLA_STDLIB: root } });
+        try {
+            const snapshot = await s.analyze();
+            assert.ok(snapshot.complete, root);
+            noErrors(snapshot);
+            const { items } = await succeeded(s, 'query/members', { uri: uri(file), offset, revision: snapshot.revision });
+            assert.deepEqual(items.map(x => [x.name, x.module, x.imported]).sort(), [
+                ['probeExtra', uri(path.join(p, 'plain-extra/extra.ab')), true],
+                ['probeLocal', uri(path.join(p, 'custom/stdlib/local.ab')), true],
+                ['probeStd', 'abla/probe', true],
+            ], root);
+        } finally {
+            await s.close();
+        }
+    }
+}
+
 async function membersQuery(mode) {
+    await memberLibraryRoots(mode);
     const lib = [
         'class Box(val n: int)',
         '// Box.twFake() is only a comment.',
