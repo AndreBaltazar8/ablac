@@ -10,7 +10,9 @@ trap 'rm -rf -- "$work"' EXIT
 run_case() {
     local name=$1 seed=$2 expected=$3 limit=${4:-30} seconds=${5:-20} status=0
     echo "analysis replies: $name (seed $seed)"
-    timeout -k 3 "$limit" node "$fuzzer" "$work/service" "$seed" 1 "$work/$name" "$seconds" >"$work/log" || status=$?
+    # Node 24 can stall at exit with a V8 worker still waiting after the 129 MiB reply.
+    # Keep background V8 tasks out of this pipe test and leave the nightly driver unchanged.
+    timeout -k 3 "$limit" node --single-threaded "$fuzzer" "$work/service" "$seed" 1 "$work/$name" "$seconds" >"$work/log" || status=$?
     if [[ $status == 124 || $status == 137 ]]; then
         echo "analysis replies: $name timed out after ${limit}s or was killed (status $status)" >&2
         exit 1
