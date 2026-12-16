@@ -91,11 +91,20 @@ fun sumUnits(): Result<int> {
     Ok(total)
 }
 
-fun main {
+fun main: int {
     val total = sumUnits()
     when (total) {
-        is Ok<int> -> println("units: ${total.value}")
-        is Err<int> -> println(total.error.message)
+        is Ok<int> -> {
+            println("units: ${total.value}")
+            0
+        }
+        is Err<int> -> {
+            val error = total.error
+            if (error.code == "stdin.tooLarge") {
+                println("Input exceeds ${error.detail} bytes. For larger files, use csvFile locally.")
+            } else println(error.message)
+            1
+        }
     }
 }
 ```
