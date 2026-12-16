@@ -54,6 +54,15 @@ if (coldHello) process.exit(failed ? 1 : 0);
     ];
     check("named argument errors point into the written calls", !result.ok && JSON.stringify(places) === JSON.stringify(expected), JSON.stringify(places));
 }
+{
+    const source = readFileSync(join(root, "tests/cases/modules/invalid-finalizer-function-handle.ab"), "utf8");
+    const result = await run(module, base, new Map([["main.ab", source]]));
+    const [error] = result.locations;
+    check("one finalizer error shows both the failure and the request", !result.ok && result.locations.length === 1 &&
+        error.code === "E_EXT_FUNCTION_HANDLE_OUT_OF_RANGE" && error.line === 8 && error.column === 5 &&
+        result.diagnostics.includes("  --> main.ab:8:5\n") && result.diagnostics.includes("  --> main.ab:35:28"),
+        result.diagnostics);
+}
 const wrong = await compile(module, base, new Map([["main.ab", 'fun main: int = "wrong"\n']]));
 check("a wrong return type is an error", wrong.status === 1 && /E_SEMANTIC|error\[/.test(wrong.stderr), wrong.stderr.split("\n").find((line) => line.startsWith("error")) ?? "");
 

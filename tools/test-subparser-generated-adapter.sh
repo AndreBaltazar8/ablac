@@ -264,12 +264,26 @@ grep -q 'out of range; expected a compilation-scoped function declaration handle
     "$output_directory/invalid-function-handle.err"
 grep -q 'context\[generated-extension-finalizer\]: `finalizeInvalidFunctionHandle`' \
     "$output_directory/invalid-function-handle.err"
-grep -q 'source\[extension-request\]:invalid.function.handle:' \
-    "$output_directory/invalid-function-handle.err"
-grep -q '0 parser, 1 extension, 0 semantic, 0 IR, 1 total error' \
-    "$output_directory/invalid-function-handle.err"
-assert_compiler_diagnostic_accounting \
-    "$output_directory/invalid-function-handle.err"
+# The finalizer failed at compilerFunctionName. The request expression
+# invalidFunctionHandleTarget(42) is a second place on that same diagnostic.
+check_request_places() {
+    local file=$1 log=$2
+    grep -Fxq 'context[generated-namespace]: invalid.function.handle' "$log"
+    grep -Fxq "source[extension-request]:$file:859:890" "$log"
+    grep -Fxq "  --> $file:8:5" "$log"
+    grep -Fxq "  --> $file:35:28" "$log"
+    grep -q '0 parser, 1 extension, 0 semantic, 0 IR, 1 total error' "$log"
+    assert_compiler_diagnostic_accounting "$log"
+}
+provider="$project_root/tests/cases/modules/invalid-finalizer-function-handle.ab"
+check_request_places "$provider" "$output_directory/invalid-function-handle.err"
+cp "$provider" "$output_directory/provider.ab"
+printf 'import "provider.ab" as user\nfun main { user.main() }\n' >"$output_directory/alias.ab"
+if "$compiler" --emit-llvm "$output_directory/alias.ab" > /dev/null 2>"$output_directory/alias.err"; then
+    echo "expected the imported finalizer to fail" >&2
+    exit 1
+fi
+check_request_places "$output_directory/provider.ab" "$output_directory/alias.err"
 
 set +e
 "$compiler" --emit-llvm \
