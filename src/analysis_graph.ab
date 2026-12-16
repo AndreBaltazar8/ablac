@@ -1,4 +1,5 @@
 import "generic_types.ab"
+import "ir.ab"
 import "json_construction.ab"
 // Opt-in graph-aware analysis for compiler-protocol clients. No LSP transport.
 import "analysis_service.ab"
@@ -255,6 +256,7 @@ fun bootstrapAnalysisGraphIncomplete(revision: int, message: string, mode: strin
     }
 
 fun BootstrapAnalysisService.graphBudgetIncomplete(): Json {
+    if (this.graphEntryOverride == "") this.graphOwnershipInput = null
     bootstrapAnalysisReleaseHeld()
     if (this.graphEntryOverride != "") this.graphClearSideReplay()
     // A request may have populated only part of a cache. Nothing from that
@@ -2266,6 +2268,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             return held.snapshot
         }
     }
+    // A replay can prove the semantic reply, but it does not produce typed bodies.
+    if (this.graphEntryOverride == "") this.graphOwnershipInput = null
     val outside = if (reuseTyping) this.graphHeldOutsideEdits(entry) else null
     if (outside != null) return outside
     bootstrapSourceRewrites = []
@@ -2536,7 +2540,11 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             bootstrapAnalysisGraphDeclarationAliases(declaration, documents, aliases, lookup)
         }
         val names = bootstrapAnalysisGraphNames(documents, nameDocuments)
-        // The typed program is let go here: only its declarations (typedDeclarations) and the converted result are read from now on.
+        // Save the lowering inputs before conversion releases the typed program.
+        if (this.graphOwnershipEnabled && this.graphEntryOverride == "" && analyzed.clean &&
+            pending.size == 0 && bootstrapSubparserAppliedSources.size == 0) {
+            this.graphOwnershipInput = bootstrapAnalysisOwnershipInput(this.revision)
+        }
         val converted = bootstrapAnalysisConvertTyped(documents, names, lookup, aliases, builtinIds) ?? return this.graphBudgetIncomplete()
         semanticDiagnostics = converted
         // Only after a front end without errors: one that stopped early never recorded every use (orc_main.ab does the same).
@@ -3051,6 +3059,7 @@ fun BootstrapAnalysisService.graphDebugHeap(): Json {
     this.graphParsed = Map()
     bootstrapAnalysisHeapStep(steps, "graphParsed")
     this.graphLoadKey = null
+    this.graphOwnershipInput = null
     bootstrapAnalysisHeapStep(steps, "load key")
     for (path in bootstrapAnalysisGraphModules.heldParses.keys()) bootstrapAnalysisGraphModules.heldParses.remove(path)
     bootstrapAnalysisHeapStep(steps, "held parses")
@@ -3082,6 +3091,84 @@ fun BootstrapAnalysisService.graphWorkspaceFile(path: string): bool {
         }
     }
     false
+}
+
+class BootstrapAnalysisOwnershipInput(
+    val revision: int, val parsed: BootstrapParseResult, val semantic: BootstrapSemanticResult,
+    val rewrites: array<BootstrapSourceRewrite>
+)
+
+// Keep the facts used by bootstrapProgramLowerer, without holding the editor's
+// resolved names, call tables or the whole effect summary through idle time.
+private fun bootstrapAnalysisOwnershipInput(revision: int): BootstrapAnalysisOwnershipInput? {
+    val held = bootstrapAnalysisTypedProgram ?? return null
+    val a = held.semantic
+    val facts = BootstrapSemanticResult(
+        [], 0, 0, "", a.mutableReceivers, BootstrapCompileEffectSummary([], [], [], [], [], [], []),
+        [], [], a.managedAliasBegins, a.managedAliasEnds, a.managedAliasSources, a.managedAliasFiles,
+        a.inferredResults, a.contextualLiterals, a.shadowedIdentifiers, refinementSites = a.refinementSites
+    )
+    val rewrites: array<BootstrapSourceRewrite> = []
+    for (rewrite in bootstrapSourceRewrites) rewrites.append(rewrite)
+    BootstrapAnalysisOwnershipInput(revision, held.parsed, facts, rewrites)
+}
+
+private fun BootstrapAnalysisService.ownershipInputsCurrent(entry: string): bool {
+    if (this.graphUnchangedSinceLoad(entry)) return true
+    // The disk check can refresh the module state itself. A second check would
+    // then see no further reads and could serve the old semantic snapshot.
+    // Require the next analyze to observe the new inputs and revision.
+    this.graphOwnershipInput = null
+    this.graphLoadKey = null
+    this.graphIndexRevision = -1
+    false
+}
+
+/** A second reply for a saved overlay. Never force a semantic analysis to
+ * replace absent bodies. A missing check must differ from a clean check. */
+fun BootstrapAnalysisService.graphOwnership(id: int, params: Json): string {
+    val uri = params.getString("uri")
+    val revision = params.getString("revision")
+    val version = params.getInt("version")
+    if (!bootstrapAnalysisGraphUriValid(uri) || !params.get("version").intAvailable() || revision == "" ||
+        bootstrapAnalysisGraphPath(uri).contains("\n"))
+        return bootstrapAnalysisError(id, "invalid_params", "ownership requires a local file URI, version and revision")
+    val stale = bootstrapAnalysisError(id, "stale_revision", "ownership inputs changed since analysis")
+    val overlay = this.overlayIndex(uri)
+    if (revision != "${this.revision}" || overlay < 0 || !this.overlays[overlay].active ||
+        this.overlays[overlay].version != version) return stale
+    val skipped = bootstrapAnalysisResponse(id, $json {
+        "revision": revision, "uri": uri, "version": version, "phase": "ownership",
+        "checked": false, "message": "ownership not checked yet"
+    })
+    val held = this.graphOwnershipInput ?? return skipped
+    val key = this.graphLoadKey ?? return skipped
+    val index = this.graphQueryIndex ?? return skipped
+    if (held.revision != this.revision || this.graphIndexRevision != this.revision ||
+        !index.snapshot.get("complete").asBoolean()) return skipped
+    val path = bootstrapAnalysisGraphPath(uri)
+    val document = index.documents.get(path) ?? return skipped
+    if (document.getInt("version") != version || document.getString("text") != this.overlays[overlay].text) return stale
+    if (!this.ownershipInputsCurrent(key.entry)) return stale
+    val saved = bootstrapSourceRewrites
+    bootstrapSourceRewrites = held.rewrites
+    val findings = bootstrapIrBodyOwnership(held.parsed, held.semantic, path)
+    val diagnostics = bootstrapSourceRewriteDiagnostics(bootstrapGenericDiagnostics(findings.join()))
+    bootstrapSourceRewrites = saved
+    val values: array<BootstrapFrontendDiagnostic> = []
+    bootstrapFrontendAppendLocatedDiagnostics(diagnostics, "source[ownership]:$path:", path, document.getString("text"), values)
+    val items: array<Json> = []
+    for (value in values) {
+        for (place in value.related) place.uri = if (place.path == path) uri else bootstrapAnalysisGraphUri(place.path)
+        items.append(bootstrapFrontendDiagnosticJson(value))
+    }
+    if (!this.ownershipInputsCurrent(key.entry)) return stale
+    if (bootstrapAnalysisBudgetExpired() || items.size != findings.size) return skipped
+    val result = jsonArray(items)
+    bootstrapAnalysisResponse(id, $json {
+        "revision": revision, "uri": uri, "version": version, "phase": "ownership",
+        "checked": true, "diagnostics": result
+    })
 }
 
 /** `query/document` (analysis-document-v1): the analysis of one document with its symbols, occurrences and diagnostics, whether the

@@ -6196,6 +6196,97 @@ tests.lambda_arity_help_v2 = () => lambdaArityHelp('graph-v2');
 tests.named_lambda_context = () => namedLambdaContext('graph-v1');
 tests.named_lambda_context_v2 = () => namedLambdaContext('graph-v2');
 
+async function ownershipOnSave(mode) {
+    const source = [
+        'import "abla/io"',
+        'import "dep.ab" as library',
+        'resource class Item(val n: int)',
+        'fun main: int {',
+        '    // 🍋',
+        '    val item = Item(library.answer())',
+        '    val other = move(item)',
+        '    item.n',
+        '}', '',
+    ].join('\r\n');
+    // The dependency has an ownership error too. Only the saved file's
+    // findings belong in its reply, even for an aliased source.
+    const dep = 'fun answer(): int = 42\nfun twice(own cb: FnOnce() -> int): int = cb() + cb()\n';
+    const p = fixture('ownership-' + mode, { 'main.ab': source, 'dep.ab': dep });
+    const file = path.join(p, 'main.ab'), target = uri(file);
+    const plain = await start(p, { mode });
+    try {
+        assert(!plain.initialized.capabilities.includes('analysis-ownership-v1'));
+        assert.equal(code(await plain.rpc('query/ownership', {})), 'method_not_found');
+    } finally { await plain.close(); }
+    const s = await start(p, { mode, initialize: false, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TYPING: '2' } });
+    try {
+        const init = await succeeded(s, 'initialize', { workspaceRoots: [p], clientName: 'save', clientVersion: '1',
+            analysisMode: mode, ownershipOnSave: true, unusedImports: true });
+        assert(init.capabilities.includes('analysis-ownership-v1'));
+        const save = params => succeeded(s, 'query/ownership', params);
+        const skipped = async params => assert.deepEqual(await save(params), { ...params, phase: 'ownership',
+            checked: false, message: 'ownership not checked yet' });
+        const request = async version => {
+            const snapshot = await s.analyze();
+            return { uri: target, version, revision: snapshot.revision };
+        };
+        await succeeded(s, 'document/open', { uri: target, version: 1, text: source });
+        const before = await s.analyze();
+        const params = { uri: target, version: 1, revision: before.revision };
+        assert(doc(before, file).diagnostics.some(d => d.code === 'W_UNUSED_IMPORT'));
+        assert(!doc(before, file).diagnostics.some(d => d.code === 'E_OWNERSHIP'));
+        fs.writeFileSync(file, source); // Save touches the file after the overlay was typed.
+        const result = await save(params);
+        const [finding] = result.diagnostics;
+        assert.deepEqual(result, { ...params, phase: 'ownership', checked: true, diagnostics: [finding] });
+        assert.equal(finding.code, 'E_OWNERSHIP');
+        assert.match(finding.message, /ownership.use-after-move:item/);
+        assert.equal(finding.range.start, Buffer.from(source).indexOf('item.n'));
+        assert.equal(finding.related[0].range.start, Buffer.from(source).indexOf('move(item)'));
+        assert.equal(finding.related[0].uri, target);
+        assert(finding.help.length > 0);
+        sameReply(await s.analyze(), before);
+        for (const change of [{ revision: '0' }, { version: 0 }])
+            assert.equal(code(await s.rpc('query/ownership', { ...params, ...change })), 'stale_revision');
+        assert.equal(code(await s.rpc('query/ownership', { ...params, version: '1' })), 'invalid_params');
+        sameReply(await save(params), result);
+        fs.writeFileSync(path.join(p, 'dep.ab'), dep.replace('42', '43'));
+        assert.equal(code(await s.rpc('query/ownership', params)), 'stale_revision');
+        const refreshed = await request(1);
+        assert.notEqual(refreshed.revision, params.revision);
+        assert.equal((await save(refreshed)).diagnostics.length, 1);
+        const clean = source.replace('item.n', 'other.n');
+        await succeeded(s, 'document/change', { uri: target, version: 2, text: clean });
+        assert.equal(code(await s.rpc('query/ownership', refreshed)), 'stale_revision');
+        const fixed = await request(2);
+        assert.deepEqual(await save(fixed), { ...fixed, phase: 'ownership', checked: true, diagnostics: [] });
+        await succeeded(s, 'document/change', { uri: target, version: 3, text: 'fun main: int = noSuchName\n' });
+        await skipped(await request(3));
+        await succeeded(s, 'document/change', { uri: target, version: 4, text: 'fun divide(n: int): int = 1 / n\nfun main: int = #divide(0)\n' });
+        await skipped(await request(4));
+        await succeeded(s, 'document/change', { uri: target, version: 5, text: 'fun main: int = 42\n' });
+        assert.equal((await save(await request(5))).checked, true);
+        await succeeded(s, 'document/change', { uri: target, version: 6, text: 'fun main: int = 42\n' });
+        const replay = await request(6);
+        if (mode === 'graph-v2') await skipped(replay);
+        else assert.equal((await save(replay)).checked, true);
+        const dependency = uri(path.join(p, 'dep.ab'));
+        const changed = dep.replace('42', '43');
+        await succeeded(s, 'document/open', { uri: dependency, version: 1, text: changed });
+        await succeeded(s, 'document/change', { uri: target, version: 7, text: source });
+        const current = await request(7);
+        const other = await save({ ...current, uri: dependency, version: 1 });
+        assert.equal(other.diagnostics.length, 1);
+        assert.match(other.diagnostics[0].message, /ownership.once-called-again/);
+        assert.equal(other.diagnostics[0].range.start, bytes(changed.slice(0, changed.lastIndexOf('cb()'))));
+        assert.equal((await save(current)).diagnostics.length, 1);
+        await succeeded(s, 'document/close', { uri: target });
+        assert.equal(code(await s.rpc('query/ownership', current)), 'stale_revision');
+    } finally { await s.close(); }
+}
+tests.ownership_save = () => ownershipOnSave('graph-v1');
+tests.ownership_save_v2 = () => ownershipOnSave('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

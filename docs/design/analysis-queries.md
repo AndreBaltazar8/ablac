@@ -6,6 +6,30 @@ Clients opt in with `analysisMode: "graph-v1"` and check `analysis-queries-v1`.
 The [fields projection](analysis-fields.md) lets background refreshes omit
 occurrences from the reply while retaining the complete internal query index.
 
+## Ownership on save
+
+In either graph mode, set `ownershipOnSave: true` in `initialize` and check for
+`analysis-ownership-v1`. This retains lowering inputs for the current fully
+typed primary graph. After publishing the semantic reply, a client can send
+`query/ownership` for the saved open document. Pass its `uri`, integer
+`version` and the analysis `revision` string.
+
+The reply echoes those three fields and sets `phase` to `"ownership"`.
+With `checked: true`, `diagnostics` holds just the file's `E_OWNERSHIP`
+findings, with the usual byte ranges, related locations and help. The check
+covers ordinary functions and methods, including nested closures. Global
+initializers, compile-time code and definite assignment are outside its scope.
+
+If typed input is unavailable, including after an incremental replay, expect
+`checked: false`, `message: "ownership not checked yet"` and no diagnostics
+field. The query never forces full typing. The semantic snapshot's `complete`
+flag is independent of this check.
+
+Discard a `stale_revision` error or a reply overtaken by an edit. Keep the
+ownership findings separate from semantic diagnostics and replace them on
+each save. Publish both lists together and clear the ownership list on edits,
+dependency changes, close or service restart.
+
 ## Queries
 
 The JSON-lines schema-1 envelope is unchanged. New methods:
