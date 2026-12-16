@@ -5844,10 +5844,7 @@ async function parseIntHelp(mode) {
             await check(expr, hint);
             await check(expr, hint, 'import "abla/integer"');
             await check(expr, null, 'fun string.parseInt(): int = 8');
-            // With overloaded extensions the free call fails only at lowering.
-            if (expr !== 'parseInt(text)') {
-                await check(expr, null, 'fun string.parseInt(): int = 8\nfun string.parseInt(base: int): int = base');
-            }
+            await check(expr, null, 'fun string.parseInt(): int = 8\nfun string.parseInt(base: int): int = base');
             await check(expr, null, '', '    val parseInt = 5');
         }
         await check('text.toInt()', /did you mean `toInts`/, 'fun string.toInts(): int = 5');
@@ -5858,6 +5855,46 @@ async function parseIntHelp(mode) {
             'parseInt(1)', '1.toInt()', 'text.parseInt(10)']) await check(expr, null);
     } finally { await s.close(); }
 }
+// Only the overload probe can say that the failure of this exact call has
+// already been reported. Extension overloads and user names can share a prefix.
+async function freeCallFailures(mode) {
+    const p = fixture('free-call-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const file = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    const extensions = 'fun string.readX(): int = 0\nfun string.readX(base: int): int = base';
+    const overloaded = 'fun readX(a: int): int = a\nfun readX(b: bool): int = 1';
+    async function check(prefix, expr = 'readX("42")', expected = ['call.target:readX']) {
+        const text = prefix + '\nfun main: int {\n    val value = ' + expr + '\n    0\n}\n';
+        fs.writeFileSync(file, text);
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        assert.equal(cli.status, expected.length ? 1 : 0, text + cli.stderr);
+        const errors = Array.from(cli.stderr.matchAll(/^error\[.*$/gm), m => m[0]);
+        assert.deepEqual(errors, expected.map(e => 'error[E_SEMANTIC]: ' + e), text + cli.stderr);
+        await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        assert.equal(snapshot.complete, true, text);
+        const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
+        assert.deepEqual(ds.map(d => d.message), errors, text);
+    }
+    try {
+        await check(extensions);
+        await check('fun string.readX(): int = 0');
+        await check('fun int.readX(a: string): int = 0\nfun int.readX(b: int): int = b');
+        await check('class A {\n fun readX(a: int): int = a\n fun readX(b: string): int = 0\n}');
+        await check('fun readX__fake(): int = 1');
+        await check('fun readX__string(a: string): int = 1');
+        await check(overloaded.replaceAll('readX', 'readY'));
+        await check(overloaded, 'readX(1)', []);
+        await check(overloaded, 'readX("42")', ['call.overload-no-match:readX(string)']);
+        await check(extensions, '"42".readX(1)', []);
+        await check(extensions.replaceAll('readX', 'parseInt'), 'parseInt("42")', ['call.target:parseInt']);
+        await check('class P(val v: int)\nclass Q(val v: int)\nfun pick(p: P, q: any): int = 1\nfun pick(p: any, q: Q): int = 2',
+            'pick(P(1), Q(2))', ['call.overload-ambiguous:pick(P,Q)']);
+    } finally { await s.close(); }
+}
+tests.free_call_failures = () => freeCallFailures('graph-v1');
+tests.free_call_failures_v2 = () => freeCallFailures('graph-v2');
 tests.parse_int_help = () => parseIntHelp('graph-v1');
 tests.parse_int_help_v2 = () => parseIntHelp('graph-v2');
 tests.source_path_lf = () => sourcePathLineFeed('graph-v1');
