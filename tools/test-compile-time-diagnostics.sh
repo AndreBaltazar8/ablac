@@ -118,6 +118,22 @@ AB
     export ABLA_CACHE_DIR="$output/export-cache"
     "$compiler" --emit-llvm export-only.ab > export-only.ll
     grep -q '@score_export' export-only.ll
+    # In-process run also needs main, including the second compilation
+    # when formatting an erased float pulls in the runtime bridge.
+    cat > export-float.ab <<'AB'
+fun show(value: any): string = "$value"
+@export("score_float")
+fun score(): int = show(1.5).size
+AB
+    for source in export-only.ab export-float.ab; do
+        log="$source.run.log"
+        status=0
+        "$compiler" run "$source" >"$log" 2>&1 || status=$?
+        [[ $status == 1 && $(grep -c '^error\[' "$log") == 1 ]] ||
+            fail "$source: expected one run error and status 1" "$log"
+        grep -q '^error\[E_NO_MAIN\]' "$log" || fail "$source: no E_NO_MAIN on run" "$log"
+        grep -q '^help: .*--emit object' "$log" || fail "$source: no library help on run" "$log"
+    done
     for kind in object static-library shared-library; do
         "$compiler" build export-only.ab --fast --emit "$kind" -o "scores-$kind"
         [[ -s scores-$kind ]]
