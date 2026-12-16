@@ -4034,6 +4034,7 @@ async function completionSupport(mode) {
 // fix for each; an editor hint's rewrite has kind "rewrite" (fix-all applies those); a missing import its `import` fix; a
 // `main` that takes its arguments as a parameter reads them with processArgument, when every use is `.size` or `[i]`.
 async function quickFixes() {
+    for (const mode of ['graph-v1', 'graph-v2']) await quickFixPositions(mode);
     const name = 'quick-fixes';
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
     const p = fixture(name, { 'main.ab': 'fun main: int = 0\n' });
@@ -4098,6 +4099,47 @@ async function quickFixes() {
     const iterated = await analyze('fun main(args: array<string>): int {\n    var n = 0\n    for (a in args) n += a.size\n    n\n}\n');
     assert.ok(!iterated.diagnostics.some((d) => (d.fixes ?? []).some((f) => f.title === 'Read the arguments with processArgument')));
     await s.close();
+}
+
+// The BOM is three bytes of the original text. An import before it turns
+// it into a parse error. Reanalyze the actual edits, including CRLF headers.
+async function quickFixPositions(mode) {
+    function applyEdit(text, { range, newText }) {
+        const source = Buffer.from(text);
+        return Buffer.concat([source.subarray(0, range.start), Buffer.from(newText), source.subarray(range.end)]).toString();
+    }
+    const p = fixture('quick-fix-positions-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const file = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    let version = 0;
+    async function analyze(text) {
+        await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
+        return doc(await s.analyze(), file).diagnostics.filter(d => d.code.startsWith('E_'));
+    }
+    try {
+        for (const bom of ['\uFEFF', '']) for (const eol of ['\n', '\r\n']) {
+            for (const header of ['', '// header 🍋' + eol, 'import "abla/io"' + eol]) {
+                const prefix = bom + header;
+                const text = prefix + 'fun main: int = if ("🍋".size > 0 && sqrt(4.0) > 1.0) 0 else 1' + eol;
+                const [error] = await analyze(text);
+                const at = bytes(text.slice(0, text.indexOf('sqrt')));
+                assert.deepEqual(error.range, { start: at, end: at + 1 });
+                const fix = error.fixes.find(f => f.title === 'Add import "abla/math"');
+                const offset = bytes(prefix);
+                assert.deepEqual(fix.edits, [{ range: { start: offset, end: offset }, newText: 'import "abla/math"\n' }]);
+                assert.deepEqual(await analyze(applyEdit(text, fix.edits[0])), []);
+                if (header.startsWith('import')) continue;
+                const nullable = prefix + 'fun main: int = if ("🍋".size > 0) name().size ?? 0 else 0' + eol +
+                    'fun name(): string? = null' + eol;
+                const [member] = await analyze(nullable);
+                const start = bytes(nullable.slice(0, nullable.indexOf('name()')));
+                assert.deepEqual(member.range, { start, end: start + 1 });
+                const safe = member.fixes.find(f => f.title === 'Use `?.size`');
+                assert.deepEqual(safe.edits, [{ range: { start: start + 6, end: start + 7 }, newText: '?.' }]);
+                assert.deepEqual(await analyze(applyEdit(nullable, safe.edits[0])), []);
+            }
+        }
+    } finally { await s.close(); }
 }
 
 // debug/heap (ABLA_ANALYSIS_DEBUG_HEAP=1): what the service holds, holder by holder; refused without the variable.
