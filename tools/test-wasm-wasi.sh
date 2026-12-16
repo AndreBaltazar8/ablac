@@ -5,13 +5,27 @@ compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
+out=build/wasm-wasi
+mkdir -p "$out"
+# Wasmtime's CLI always supplies argv[0]. Node can start with neither
+# vector, or with just one, and lets the test inject host failures.
+if command -v node >/dev/null; then
+    for profile in release fast; do
+        flags=()
+        [[ $profile == release ]] || flags+=(--fast)
+        "$compiler" build tests/cases/wasm-wasi/startup.ab --target wasm32-wasi \
+            --no-debug --no-cache "${flags[@]}" -o "$out/startup-$profile.wasm"
+        node --no-warnings tests/cases/wasm-wasi/startup.mjs "$out/startup-$profile.wasm"
+    done
+    echo 'wasm-wasi: Node startup vectors and host failures passed'
+else
+    echo 'wasm-wasi: Node startup checks skipped (node not installed)'
+fi
 runtime=${ABLA_WASMTIME:-wasmtime}
 if ! command -v "$runtime" >/dev/null; then
     echo 'wasm-wasi: skipped (wasmtime not installed)'
     exit 0
 fi
-out=build/wasm-wasi
-mkdir -p "$out"
 printf 'input line\n' > "$out/input"
 printf 'hello from WASI\n' > "$out/hello.expected"
 printf 'return:two words\nfirst:second\n' > "$out/return.expected"
