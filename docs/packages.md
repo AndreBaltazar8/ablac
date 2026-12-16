@@ -330,8 +330,11 @@ checkout builds what its lock says. `ablac package install [--project .]
 
 Resolved content uses `$ABLA_PACKAGE_CACHE` when set, then
 `$XDG_CACHE_HOME/abla`, then `$HOME/.cache/abla`. Git fetches are shallow and
-content providers are materialized from their returned files. Both paths are
-bounded to 128 MiB, indexed by a deterministic tree digest, validated against
+content providers are materialized from their returned files. Git entries
+are keyed by package name, revision, source identity and exact URL. Two
+mirrors of the same commit take two entries. Offline builds can still use
+a matching older entry without moving it. Content providers use the tree
+digest as their key. Both paths are bounded to 128 MiB, validated against
 the lock, and published by rename only after validation. A fetched tree is inspected before
 it is checked out: it is refused (`E_PACKAGE_TREE`, `E_PACKAGE_SIZE`) with a submodule, an entry that is not a
 regular file or symbolic link, a path of more than 1024 bytes or 64 levels or with a control character, more than

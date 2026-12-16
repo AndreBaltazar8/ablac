@@ -95,5 +95,63 @@ chmod +x "$t/bin/chmod"
 writable=$(find "$cache" ! -type l \( -perm -020 -o -perm -002 \) -print -quit)
 [ -z "$writable" ] || fail "the cache entry is writable by group or others under umask 000 ($writable)"
 
+# 5. Two URLs for the same commit must stay usable offline. Always replay
+# from fresh projects: install can otherwise succeed from a prepared copy.
+mkdir "$t/mirror"
+cp "$t/seed/main.ab" "$t/mirror/"
+sed 's|git = "|git = "file://|' "$t/seed/abla.toml" > "$t/mirror/abla.toml"
+ABLA_PACKAGE_CACHE=$t/mirrorcache "$compiler" package update --project "$t/mirror"
+fresh() {
+    mkdir "$t/$2"
+    cp "$t/$1"/{abla.toml,main.ab,abla.lock} "$t/$2/"
+}
+offline() {
+    fresh "$1" "$2"
+    ABLA_PACKAGE_CACHE=$cache "$compiler" package install --offline --project "$t/$2" > "$t/$2.log" 2>&1 ||
+        fail "$2 failed offline" "$t/$2.log"
+}
+cache=$t/mixed
+pids=()
+for app in seed mirror; do
+    fresh "$app" "fill-$app"
+    install "$cache" "$t/fill-$app" "$t/fill-$app.log" &
+    pids+=($!)
+done
+for pid in "${pids[@]}"; do wait "$pid" || fail "concurrent mirror install failed"; done
+offline seed parallel-seed
+offline mirror parallel-mirror
+
+# Install reads only the lock. Vary each component independently so a key
+# based on just the identity or just the URL cannot pass by coincidence.
+for app in seed mirror; do
+    fresh "$app" "custom-$app"
+    sed 's/^identity = .*/identity = "custom:dep"/' "$t/$app/abla.lock" > "$t/custom-$app/abla.lock"
+    install "$cache" "$t/custom-$app" "$t/custom-$app.log" || fail "custom $app install" "$t/custom-$app.log"
+done
+for app in seed mirror custom-seed custom-mirror; do offline "$app" "replay-$app"; done
+
+# 6. Recreate the revision-only layout. A matching reader (including
+# vendor) may use it, but a different source must miss and updates must
+# publish beside it, leaving the old compiler's copy intact.
+cache=$t/migration
+legacy=$cache/git/dep/$revision
+mkdir -p "$cache/git/dep"
+cp -R "$t/seedcache/git/dep/"* "$legacy"
+offline seed old-seed
+ABLA_PACKAGE_CACHE=$cache "$compiler" package vendor --offline --project "$t/old-seed"
+cmp "$repo/lib.ab" "$t/old-seed/vendor/dep/lib.ab"
+fresh mirror old-mirror
+if ABLA_PACKAGE_CACHE=$cache "$compiler" package install --offline --project "$t/old-mirror" > "$t/miss.log" 2>&1; then
+    fail "legacy entry satisfied a different URL"
+fi
+grep -q E_PACKAGE_OFFLINE_MISS "$t/miss.log" || fail "expected an offline miss" "$t/miss.log"
+for app in mirror seed mirror; do
+    ABLA_PACKAGE_CACHE=$cache "$compiler" package update --project "$t/$app"
+    diff -r "$t/seedcache/git/dep/"* "$legacy" >/dev/null || fail "update changed the legacy entry"
+done
+offline seed updated-seed
+offline mirror updated-mirror
+[ "$(find "$cache/git/dep" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 3 ] || fail "expected two keyed entries and the legacy entry"
+
 [ "$failures" = 0 ] || { printf 'package cache integrity: %d failure(s)\n' "$failures" >&2; exit 1; }
-echo "package cache integrity: parallel installs share one valid entry, a changed or reconfigured entry is not trusted, and entries are not writable by others"
+echo "package cache integrity: concurrent installs share matching entries, mirrors coexist, legacy reads work, and changed files and permissions are checked"

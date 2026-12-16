@@ -896,8 +896,13 @@ fun bootstrapPackageCacheRoot(): string {
 }
 
 fun bootstrapPackageCachePath(package: BootstrapLockedPackage): string {
-    val key = if (package.provider == "content") package.digest
-        else package.revision
+    // Two mirrors can serve the same commit. Give each its own publication
+    // path, since the lock requires both the identity and the exact URL.
+    var key = package.digest
+    if (package.provider == "git") {
+        val sourceKey = ctContentKey("${package.identity.size}:${package.identity}${package.source}")
+        key = "${package.revision}-$sourceKey"
+    }
     "${bootstrapPackageCacheRoot()}/${package.provider}/${package.name}/$key"
 }
 
@@ -1072,8 +1077,7 @@ fun bootstrapPackageGitWriteTree(directory: string): string {
     result
 }
 
-fun bootstrapPackageCacheValid(package: BootstrapLockedPackage): bool {
-    val root = bootstrapPackageCachePath(package)
+fun bootstrapPackageCacheValid(package: BootstrapLockedPackage, root: string): bool {
     val source = "$root/source"
     var valid = Path(source).info().isDirectory() &&
         Path("$root/provider").readText() == package.provider &&
@@ -1085,6 +1089,17 @@ fun bootstrapPackageCacheValid(package: BootstrapLockedPackage): bool {
     }
     // The files are the tree the lock names. git inside the entry is not asked: its index, config (core.fsmonitor is a command) and objects are as writable as the files.
     valid && bootstrapPackageDirectoryDigest(source, false) == package.digest
+}
+
+// Only locked readers may fall back to the old revision-only path. Writers
+// and concurrent publishers must always validate their exact destination.
+fun bootstrapPackageReadableCache(package: BootstrapLockedPackage, root: string): string {
+    if (bootstrapPackageCacheValid(package, root)) return root
+    if (package.provider == "git") {
+        val legacy = "${bootstrapPackageCacheRoot()}/git/${package.name}/${package.revision}"
+        if (bootstrapPackageCacheValid(package, legacy)) return legacy
+    }
+    ""
 }
 
 // The root of the dependency copy (`.../.abla/packages/<name>/source` or a checked-in `.../vendor/<name>`) a module path
@@ -1125,7 +1140,7 @@ fun bootstrapPackagePublishEntry(temporary: string, root: string, package: Boots
     }
     var aside = ""
     if (Path(root).exists()) {
-        if (bootstrapPackageCacheValid(package)) {
+        if (bootstrapPackageCacheValid(package, root)) {
             bootstrapPackageRemoveTree(temporary)
             return true
         }
@@ -1134,7 +1149,7 @@ fun bootstrapPackagePublishEntry(temporary: string, root: string, package: Boots
         if (!Path(root).moveTo(Path(aside))) aside = ""
     }
     var moved = Path(temporary).moveTo(Path(root))
-    if (!moved && bootstrapPackageCacheValid(package)) {
+    if (!moved && bootstrapPackageCacheValid(package, root)) {
         bootstrapPackageRemoveTree(temporary)
         moved = true
     }
@@ -2485,7 +2500,8 @@ fun bootstrapPackageMaterialize(
         return BootstrapPackageResult(1, bootstrapPackageVendorMismatch(package))
     }
     val vendorValid = vendorMarked
-    if (!vendorValid && !bootstrapPackageCacheValid(package)) {
+    var readable = if (vendorValid) "" else bootstrapPackageReadableCache(package, cacheRoot)
+    if (!vendorValid && readable == "") {
         if (offline) {
             status = 1
             diagnostic =
@@ -2503,7 +2519,8 @@ fun bootstrapPackageMaterialize(
             val fetched = bootstrapPackageFetch(dependency, package.revision)
             status = fetched.status
             diagnostic = fetched.diagnostic
-            if (status == 0 && !bootstrapPackageCacheValid(package)) {
+            readable = cacheRoot
+            if (status == 0 && !bootstrapPackageCacheValid(package, cacheRoot)) {
                 status = 1
                 diagnostic =
                     "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${package.name}', ImportSource '${package.identity}', locked revision '${package.revision}' does not match digest '${package.digest}'\n"
@@ -2518,7 +2535,7 @@ fun bootstrapPackageMaterialize(
         val temporary = "$packageRoot.tmp.${linuxProcessId()}"
         bootstrapPackageRemoveTree(temporary)
         val materializationSource = if (vendorValid) vendorRoot
-            else "$cacheRoot/source"
+            else "$readable/source"
         if (!bootstrapPackageCopyTree(materializationSource, "$temporary/source")) {
             status = 1
         }
@@ -2662,9 +2679,9 @@ fun bootstrapPackageVendorWithDependencies(
     var index = 0
     while (status == 0 && index < lock.packages.size) {
         val package = lock.packages[index]
-        val source = "${bootstrapPackageCachePath(package)}/source"
+        val readable = bootstrapPackageReadableCache(package, bootstrapPackageCachePath(package))
         val target = "$temporary/${package.name}"
-        if (!bootstrapPackageCopyTree(source, target)) status = 1
+        if (readable == "" || !bootstrapPackageCopyTree("$readable/source", target)) status = 1
         if (status == 0) bootstrapPackageRemoveTree("$target/.git")
         if (status == 0) {
             var written = Path("$target/.abla-revision").writeText(package.revision)
