@@ -1196,6 +1196,8 @@ async function importableNames(mode) {
     const files = {
         'main.ab': 'import "seen.ab"\nfun main: int {\n    val a = helperSeen()\n    val b = help\n    val c = Js\n    return 0\n}\n',
         'seen.ab': 'fun helperSeen(): int = 1\n',
+        'util/inline.ab': '@inline fun probePublic(): int = 1\nprivate @inline fun probeHidden(): int = 0\n' +
+            '@noinline fun probeOther(): int = 2\nprivate @noinline fun probeSecret(): int = 0\n',
         'util/helper.ab': 'fun helperThing(): int = 7\nclass HelperBox(val inner: int)\nprivate fun helperHidden(): int = 0\nfun String.helperShout(): string = this\n',
     };
     const p = fixture(`importable-${mode}`, files);
@@ -1204,6 +1206,11 @@ async function importableNames(mode) {
     const main = path.join(p, 'main.ab');
     const ask = async (prefix) => (await s.rpc('query/importable', { uri: uri(main), revision: a.revision, prefix })).result;
     const help = await ask('help');
+    const probes = (await ask('probe')).items.filter(x => x.module.endsWith('/util/inline.ab'));
+    assert.deepEqual(probes.map(x => x.name).sort(), ['probeOther', 'probePublic']);
+    const digit = (await ask('asciiIsD')).items.find(x => x.name === 'asciiIsDigit');
+    assert.equal(digit?.import.newText, 'import "abla/text"\n');
+    assert.ok(digit.signature.endsWith('fun asciiIsDigit(byte: int): bool'), digit.signature);
     const names = help.items.map((x) => x.name).sort();
     // The project's other module: its public names, not a private one or an extension, and not the module the document imports already.
     assert.deepEqual(names.filter((x) => x.startsWith('helper') || x.startsWith('Helper')), ['HelperBox', 'helperThing'], JSON.stringify(names));
@@ -1458,6 +1465,8 @@ async function membersQuery(mode) {
     assert.ok(Number.isInteger(found.import.offset) && found.import.offset >= 0);
     assert.ok(found.signature.includes('filter'), found.signature);
     assert.ok(filter.items.every((x) => x.name.toLowerCase().startsWith('fil')), JSON.stringify(filter.items.map((x) => x.name)));
+    const append = (await ask('xs.')).items.find(item => item.name === 'appendAll');
+    assert.ok(append?.imported && !append.import && append.signature.includes('array<T>.appendAll('));
     const second = (await ask('xs.sec')).items.find((x) => x.name === 'second');
     assert.ok(second && second.imported === true && second.module.endsWith('/lib.ab') && !('import' in second), JSON.stringify(second));
     const trim = (await ask('s.tri')).items.find((x) => x.name === 'trim');
@@ -1479,10 +1488,12 @@ async function membersQuery(mode) {
     // The prelude admits individual names. Other methods in the same modules need an import.
     for (const [module, name, prefix, call] of [
         ['text', 'lines', '.lin', 'fun count(s: string): int = s.lin().size'],
+        ['text', 'getOrNull', '.getOr', 'fun byte(s: string): int? = s.getOr(0)'],
+        ['array', 'getOrNull', '.getOr', 'fun hasItem(xs: array<int>): bool = xs.getOr(0) != null'],
         ['integer', 'addChecked', '.addC', 'fun inc(n: int): int? = n.addC(1)'],
     ]) {
         const source = '// 💡\nimport "abla/http"\n' + call + '\nfun main: int = 0\n';
-        const project = fixture(`member-import-${mode}-${module}`, { 'main.ab': source },
+        const project = fixture(`member-import-${mode}-${module}-${name}`, { 'main.ab': source },
             'name = "analysis-fixture"\nentry = "main.ab"\nvisibility = "imports"\n');
         const file = path.join(project, 'main.ab');
         const service = await start(project, { mode });
