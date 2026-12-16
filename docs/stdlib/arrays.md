@@ -154,6 +154,35 @@ fun main {
 // 2 2
 ```
 
+## Counting occurrences
+
+Import `abla/array/count` to count how often each string or integer occurs.
+Use `frequencies()` for the elements themselves, or `countBy` to choose a
+`string` or `int` key for each element. For example, count words and then
+count them by their size in bytes.
+
+```abla
+import "abla/array/count"
+import "abla/io"
+import "abla/text"
+
+fun main {
+    val words = "red blue red".splitWhitespace()
+    val counts = words.frequencies()
+    for (word in counts.keys()) println("$word ${counts.get(word) ?? 0}")
+    val bySize = words.countBy { word -> word.size }
+    println("Three bytes: ${bySize.get(3) ?? 0}")
+}
+// output:
+// red 2
+// blue 1
+// Three bytes: 2
+```
+
+Both return a fresh `Map<K, int>` with keys in order of first occurrence.
+An empty array gives an empty map. `countBy` calls the block once per element
+in array order. For a key that never occurred, `get` returns `null`.
+
 ## Appending another array
 
 `values.appendAll(more)` appends each element of `more` to the end of `values`,

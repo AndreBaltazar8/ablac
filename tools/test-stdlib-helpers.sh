@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check the values from the array, text and checked integer parity probes.
-# Only checked arithmetic needs an explicit import. Run it under WASI when available.
+# Run checked arithmetic and frequency counts under WASI when available.
 # Usage: tools/test-stdlib-helpers.sh [compiler]
 set -euo pipefail
 compiler=${1:-build/ablac}
@@ -19,11 +19,15 @@ run() {
     [[ $got == "$expected" ]] || { echo "got: $got" >&2; echo "stdlib helpers: $name printed something else than: $expected" >&2; exit 1; }
 }
 run checked-int checked
+run array-count 0
 if command -v wasmtime >/dev/null; then
     "$compiler" build "$out/checked-int.ab" --target wasm32-wasi --fast -o "$out/checked-int.wasm"
+    "$compiler" build "$out/array-count.ab" --target wasm32-wasi --fast --no-cache -o "$out/array-count.wasm"
+    counts=$(wasmtime "$out/array-count.wasm")
+    [[ $counts == 0 ]] || { echo "array count under WASI: $counts" >&2; exit 1; }
     checked=$(wasmtime "$out/checked-int.wasm")
     [[ $checked == checked ]] || { echo "checked int under WASI: $checked" >&2; exit 1; }
 fi
 run array-helpers '2 b 2 b 2 -1 18 4 6 8 4 -1 -1 0'
 run text-helpers 'int abc file k v=w k=v w none name ada=lovelace true'
-echo 'stdlib helpers: checked int arithmetic, filter, count, firstOrNull, indexOfFirst, sum, sumOf, maxOf, minOf, removePrefix, substringBefore and splitOnce give the expected values'
+echo 'stdlib helpers: checked int arithmetic, countBy, frequencies, filter, count, firstOrNull, indexOfFirst, sum, sumOf, maxOf, minOf, removePrefix, substringBefore and splitOnce give the expected values'
