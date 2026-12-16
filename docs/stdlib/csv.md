@@ -4,6 +4,7 @@ Import `abla/csv` and [`abla/result`](result.md). For a small file, pass the
 text from a [successful read](system.md#files-ablafs) to `csvRows`. One call
 checks the entire input before the loop starts. Look up `units` once so
 the total stays correct when columns move or the file gains extra columns.
+For prices, see [Money in cents](numbers.md#money-in-cents) for an exact total.
 
 ```abla
 import "abla/csv"

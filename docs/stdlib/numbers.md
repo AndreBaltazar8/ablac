@@ -43,6 +43,53 @@ val count: int? = "-42".parseInt()
 val jobs = "004".parseDigits() ?? 1
 ```
 
+### Money in cents
+
+Abla has no general exact decimal type. For prices with two decimal places,
+store cents as integers. With `f64`, multiplying `0.29` by 100 gives
+`28.999999999999996`. Converting that to an integer truncates it to 28 cents.
+
+If you control the CSV format, use a `price_cents` column. Read `29` with
+`parseDigits()` for a nonnegative price, or use `parseInt()` for signed
+amounts such as refunds. Check for overflow when multiplying and adding.
+Here three items at 29 cents plus one at 1,250 cents cost 13.37.
+
+```abla
+import "abla/bytes"
+import "abla/float"
+import "abla/float/text"
+import "abla/integer"
+import "abla/io"
+
+fun totalCents(price: string): int? {
+    val cents = price.parseDigits() ?? return null
+    val subtotal = cents.mulChecked(3) ?? return null
+    subtotal.addChecked(1250)
+}
+
+fun main {
+    val truncated = f64ToInt(f64Parse("0.29") * 100.0)
+    println("$truncated")
+    val total = totalCents("29")
+    if (total == null) {
+        println("Invalid price or total out of range")
+        return
+    }
+    val out = byteBuffer()
+    out.appendFixed(total, 2)
+    println(out.toText())
+}
+// output:
+// 28
+// 13.37
+```
+
+For a field like `12.50`, agree on a format first. For example, require one
+or more ASCII digits, a dot and exactly two ASCII digits. Validate that
+shape before removing the dot and parsing `1250` as cents. This rejects
+`12.5` instead of silently turning it into 125 cents. To print the amount,
+[`appendFixed(total, 2)`](text.md#ablabytes-building-strings) puts the point back.
+
 ## `abla/math`
 
 For `int` values use `min(length, capacity)` to cap a length,

@@ -224,6 +224,7 @@ fun main {
 value, the way JavaScript's `Number#toString` does. `f64Parse` reads decimal
 text as the nearest `f64`, the way `Number()` and `JSON.parse` do. Importing
 this module is also what lets a string template insert an `f64` or `f32`.
+For prices that must add up exactly, see [Money in cents](numbers.md#money-in-cents).
 
 ```abla
 import "abla/io"
