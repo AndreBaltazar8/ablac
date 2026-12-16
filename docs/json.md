@@ -183,6 +183,10 @@ duplicate object keys, and non-whitespace trailing input. Escaped surrogate
 pairs are decoded to UTF-8. Error offsets count source bytes; line and column
 are one-based.
 
+If a file may start with a UTF-8 byte order mark (BOM), import `abla/text`
+and use `jsonParse(text.removePrefix("\xef\xbb\xbf"))` to strip one leading
+BOM before parsing (error offsets then count from the stripped text).
+
 On failure, `succeeded` is false, `value` is JSON null, and `error.code` is one
 of:
 
