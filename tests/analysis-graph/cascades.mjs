@@ -146,12 +146,53 @@ lambda('arity', 'values.firstOrNull { x, y -> x > y }', ['identifier:x', 'identi
 lambda('arity-globals', 'values.firstOrNull { x, y -> x > y }', ['identifier:x', 'identifier:y', 'method.argument'],
     query + 'val x = 1\nval y = 2\n');
 
+// Missing types must be caught where the function value originates, even
+// if the parameter is unused and the value reaches its caller through id.
+const functionType = '(int) -> int';
+const identity = 'fun <T> id(x: T): T = x\n';
+const cannotInfer = ['generic.cannot-infer:id:T', 'call.target:f'];
+function returned(name, head, setup, value, arg, errors) {
+    const source = `${head}fun main: int {\n${setup}val f${value}\nf(${arg})\n}\n`;
+    cases.push(['returned-' + name, source, errors ??
+        (arg === '"hi"' ? [`function.argument:f@${source.indexOf(arg)}:i64:string`] : [])]);
+}
+for (const mode of ['unused', 'used', 'shadow', 'typed', 'context', 'contextbad']) {
+    const contextual = mode.startsWith('context');
+    const annotation = contextual ? ': ' + functionType : '';
+    const body = mode === 'used' || mode === 'shadow' ? 'n + 1' : '23';
+    const fn = `{ n${mode === 'typed' ? ': int' : ''} -> ${body} }`;
+    const head = mode === 'shadow' ? 'val n = 42\n' : '';
+    const arg = mode === 'context' || mode === 'typed' ? '7' : '"hi"';
+    const single = contextual || mode === 'typed' ? undefined : [missingType];
+    const both = single && [missingType, missingType];
+    returned('direct-' + mode, head, '', `${annotation} = ${fn}`, arg, single);
+    returned('if-' + mode, head, '', `${annotation} = if (true) (${fn}) else (${fn})`, arg, both);
+    returned('block-' + mode, head, '', `${annotation} = if (true) { val t = 1; ${fn} } else { ${fn} }`, arg, both);
+    returned('array-' + mode, head, `val fs${contextual ? ': array<' + functionType + '>' : ''} = [${fn}]\n`, ' = fs[0]', arg, single);
+    returned('expression-' + mode, head + `fun make()${annotation} = ${fn}\n`, '', ' = make()', arg, single);
+    returned('tail-' + mode, head + `fun make()${annotation} { val t = 1; ${fn} }\n`, '', ' = make()', arg, single);
+    returned('method-' + mode, head + `class Box { fun make()${annotation} = ${fn} }\n`, '', ' = Box().make()', arg, single);
+    returned('id-' + mode, head + identity, '', ` = id${contextual ? '<' + functionType + '>' : ''}(${fn})`,
+        arg, contextual ? undefined : cannotInfer);
+    returned('callback-' + mode, head + 'fun accept(x: (int) -> int): (int) -> int = x\n', '', ` = accept(${fn})`, arg);
+}
+for (const arg of ['7', '"hi"']) {
+    const suffix = arg === '7' ? '' : '-bad';
+    returned('typed-value' + suffix, identity, 'val g = { n: int -> 23 }\n', ' = id(g)', arg);
+    returned('result-context' + suffix, identity, '', ': (int) -> int = id({ n -> 23 })', arg);
+    returned('explicit-body' + suffix, identity, '', ' = id({ n: int -> n + 1 })', arg, cannotInfer);
+}
+returned('inferred-value', identity, 'val g = if (true) ({ n -> 23 }) else ({ n -> 23 })\n',
+    ' = id(g)', '"hi"', [missingType, missingType]);
+returned('generic-name', identity + 'fun positive(n: int): int = n + 1\n', '', ' = id(positive)', '7');
+returned('inferred-return', identity + 'fun make() = { n -> 23 }\n', '', ' = id(make())', '"hi"', [missingType]);
+
 const checked = [];
 for (const [name, source, expected] of cases) {
     const file = dir + '/' + name + '.ab';
     writeFileSync(file, source);
     const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
-    assert.equal(cli.status, expected.length ? 1 : 0, cli.stderr);
+    assert.equal(cli.status, expected.length ? 1 : 0, name + '\n' + cli.stderr);
     const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
     const codes = errors.map(line => line.replace(/^error\[E_SEMANTIC\]: /, '').replace(/@\d+$/, '')
         .replace(/^arithmetic\.type@\d+:/, 'arithmetic.type:').replace(/^method\.argument:.*$/, 'method.argument'));
@@ -159,8 +200,10 @@ for (const [name, source, expected] of cases) {
         [...expected].sort(), name + '\n' + cli.stderr);
     assert(!cli.stderr.includes('did you mean `lines`'));
     if (expected.includes(missingType)) {
-        const start = source.indexOf('{ n ->') + 2;
-        assert(cli.stderr.includes(`source[semantic]:${file}:${start}:${start + 1}\n`), cli.stderr);
+        for (const match of source.matchAll(/\{ n ->/g)) {
+            const start = match.index + 2;
+            assert(cli.stderr.includes(`source[semantic]:${file}:${start}:${start + 1}\n`), cli.stderr);
+        }
         assert(cli.stderr.includes('help: give the parameter a type: `{ n: int -> … }`'), cli.stderr);
     }
     if (expected.includes(ownedError)) {

@@ -19952,6 +19952,7 @@ class BootstrapAnalyzer(
                 )
                 bootstrapGenericExpect(this, this.currentResultType, declaration.expression)
                 this.contextualizeLambdaParameters(declaration.expression, this.currentResultType)
+                if (declaration.resultType == "inferred") bootstrapCheckInferredLambda(this, declaration.expression)
                 val actual = this.infer(declaration.expression)
                 this.noteTrustedUnused(declaration, "")
                 bootstrapRecordBodyResult(this, declaration, index, actual)
@@ -20165,6 +20166,7 @@ class BootstrapAnalyzer(
                 )
                 bootstrapGenericExpect(this, this.currentResultType, method.expression)
                 this.contextualizeLambdaParameters(method.expression, this.currentResultType)
+                if (method.resultType == "inferred") bootstrapCheckInferredLambda(this, method.expression)
                 val actual = this.infer(method.expression)
                 this.noteTrustedUnused(method, owner.name)
                 bootstrapRecordBodyResult(
@@ -20580,6 +20582,7 @@ fun bootstrapInferArray(
     var element = 0
     while (element < expression.children.size) {
         if (typed) analyzer.contextualizeLambdaParameters(expression.children[element], elementType)
+        else bootstrapCheckInferredLambda(analyzer, expression.children[element])
         if (contextual && typed) {
             analyzer.recordContextualLiteral(
                 expression.children[element], declared.slice(6, declared.size - 1)
@@ -20745,7 +20748,20 @@ fun bootstrapLambdaParameterIsVar(parameter: BootstrapExpression): bool =
 private fun bootstrapLambdaParameterIdentity(source: string, parameter: BootstrapExpression): string =
     "abla:${bootstrapSourceKey(source)}:${parameter.begin}:parameter:${parameter.text}"
 
-// A missing call target already has a diagnostic. An inferred local has
+// Follow only the positions that produce the inferred value. Calls and
+// arrays supply their own context before checking their arguments or elements.
+private fun bootstrapCheckInferredLambda(var analyzer: BootstrapAnalyzer, value: BootstrapExpression): void {
+    if (value.kind == "if" && value.children.size == 3) {
+        bootstrapCheckInferredLambda(analyzer, value.children[1])
+        bootstrapCheckInferredLambda(analyzer, value.children[2])
+    } else if (value.kind == "block" && value.children.size > 0) {
+        bootstrapCheckInferredLambda(analyzer, value.children[value.children.size - 1])
+    } else if (value.kind == "lambda" || value.kind == "lambda.move") {
+        bootstrapMissingLambdaContext(analyzer, value, true)
+    }
+}
+
+// A missing call target already has a diagnostic. An inferred value has
 // no context of its own. In both cases keep checking captures and the body.
 private fun bootstrapMissingLambdaContext(var analyzer: BootstrapAnalyzer, argument: BootstrapExpression, standalone: bool): void {
     if (argument.kind != "lambda" && argument.kind != "lambda.move") return
@@ -20754,7 +20770,7 @@ private fun bootstrapMissingLambdaContext(var analyzer: BootstrapAnalyzer, argum
             analyzer.failedInferences.set(bootstrapLambdaParameterIdentity(analyzer.currentSourceIdentity, parameter), true)
             if (standalone) {
                 analyzer.pendingLocation = "source[semantic]:${analyzer.currentSourceIdentity}:${parameter.begin}:${parameter.begin + parameter.text.size}\n"
-                bootstrapPendingTypedHelp = "give the parameter a type: `{ ${parameter.text}: int -> … }`, or declare the local's function type"
+                bootstrapPendingTypedHelp = "give the parameter a type: `{ ${parameter.text}: int -> … }`, or declare the expected function type"
                 analyzer.fail("lambda.parameter-type:${parameter.text}@${parameter.begin}")
             }
         }
@@ -23781,8 +23797,8 @@ fun bootstrapInferLocal(
                     expression.children[0],
                     bootstrapNormalizeType(expression.children[1].text)
                 )
-            } else if (expression.children[0].kind == "lambda" || expression.children[0].kind == "lambda.move") {
-                bootstrapMissingLambdaContext(analyzer, expression.children[0], true)
+            } else {
+                bootstrapCheckInferredLambda(analyzer, expression.children[0])
             }
             if (analyzer.generics.probing && expression.children.size > 1 &&
                 expression.children[1].text != "inferred") {
