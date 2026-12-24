@@ -447,6 +447,21 @@ functions or raw constructors (`nativePointerAddress`, `NativeByteBuffer(address
 functions (a warning in v0.2.72, an error from v0.2.73: [language.md](language.md#trusted-native-implementations)), so
 it needs this line too.
 
+`ablac package update` starts at the project entry and follows its imports.
+A test file outside that graph can import a Git package by declaring the
+same source and selector in `abla.toml`, then running `ablac package update`.
+For example, a test importing
+`gitImportSource("points", "file:///work/points", "tag", "v1")` can use
+
+```toml
+[dependencies]
+points = { git = "file:///work/points", tag = "v1" }
+```
+
+Changing a tag to a branch changes the selector even if both currently
+point to the same commit. For an intentional change, run
+`ablac package update` and review the new lock.
+
 Legacy manifest `[dependencies]` entries using inline `git` plus exactly one
 of `rev`, `tag`, or `branch` remain accepted and share the same lock graph.
 Provider expressions are preferred because they are typed and composable Abla

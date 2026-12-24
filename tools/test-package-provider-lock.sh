@@ -75,3 +75,46 @@ mv "$test_root/abla.lock.saved" "$app/abla.lock"
 (cd "$app" && timeout 120 "$compiler" run --cache-dir "$test_root/cache-again" main.ab > "$test_root/again.log" 2>&1) || fail 'the app does not run again with its lock' "$test_root/again.log"
 grep -q '^dep=7$' "$test_root/again.log" || fail 'the app does not print dep=7 again' "$test_root/again.log"
 echo "package provider lock: --emit-llvm and serve install the locked packages first, and a prepared copy with no lock row is not read"
+
+# A selector can change without the commit changing. Explain both selectors.
+git -C "$dep" tag v1
+app_selector="$test_root/selector"
+mkdir -p "$app_selector"
+cp "$app/abla.toml" "$app_selector/"
+(
+    cd "$app_selector"
+    printf 'import gitImportSource("dep", "file://%s", "tag", "v1")\nfun main: int = depValue() - 7\n' "$dep" >main.ab
+    "$compiler" package update
+    sed 's/"tag", "v1"/"branch", "main"/' main.ab >changed.ab
+    mv changed.ab main.ab
+    for target in --project file; do
+        if [[ $target == --project ]]; then set -- --project .; else set -- main.ab; fi
+        if "$compiler" run --fast --offline "$@" >log 2>&1; then fail 'stale selector ran'; fi
+        grep -Fq 'E_PACKAGE_LOCK_DISAGREEMENT' log || fail "missing diagnostic detail" log
+        grep -Fq "branch 'main'" log || fail "missing diagnostic detail" log
+        grep -Fq "tag 'v1'" log || fail "missing diagnostic detail" log
+        grep -Fq 'ablac package update' log || fail "missing diagnostic detail" log
+    done
+    "$compiler" package update
+    "$compiler" run --fast --offline --project .
+)
+
+# A test is outside the entry's graph. Its Git provider needs a manifest
+# declaration even after a successful update of the empty application.
+only="$test_root/only"
+mkdir -p "$only/tests"
+cp "$app/abla.toml" "$only/"
+(
+    cd "$only"
+    echo 'fun main {}' >main.ab
+    cp "$app_selector/main.ab" tests/only.test.ab
+    "$compiler" package update
+    if "$compiler" test --fast tests/only.test.ab >log 2>&1; then fail 'unlocked test ran'; fi
+    grep -Fq 'E_PACKAGE_IMPORT' log || fail "missing diagnostic detail" log
+    grep -Fq 'project entry' log || fail "missing diagnostic detail" log
+    grep -Fq '[dependencies]' log || fail "missing diagnostic detail" log
+    grep -Fq 'ablac package update' log || fail "missing diagnostic detail" log
+    printf '\n[dependencies]\ndep = { git = "file://%s", branch = "main" }\n' "$dep" >>abla.toml
+    "$compiler" package update
+    "$compiler" test --fast tests/only.test.ab
+)

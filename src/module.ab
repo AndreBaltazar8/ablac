@@ -1716,6 +1716,10 @@ fun bootstrapLiteralImportProvider(
     val index = bootstrapPackageLockIndex(lock.packages, decoded.dependency.name)
     if (!lock.valid || index < 0 || !bootstrapPackageDependencyMatches(decoded.dependency,
         lock.packages[index])) {
+        if (lock.valid && index >= 0) {
+            val selector = bootstrapPackageSelectorDiagnostic(decoded.dependency, lock.packages[index])
+            if (selector != "") return BootstrapImportProviderResult(empty, 1, selector)
+        }
         return BootstrapImportProviderResult(empty, 1,
             "error[E_PACKAGE_LOCK_DISAGREEMENT]: literal import provider does not match the root abla.lock; update packages explicitly\n")
     }
@@ -1741,6 +1745,24 @@ fun bootstrapLiteralImportCurrent(rootManifest: string, dependency: BootstrapPac
         Path(vendor).child(".abla-digest").readText() == package.digest
 }
 
+// Only diagnose an absent row when a valid lock proves it. A package
+// that is locked but unavailable needs a different remedy.
+private fun bootstrapUnresolvedProvider(rootManifest: string, dependency: BootstrapPackageDependency,
+    identity: string, site: string): string {
+    val name = dependency.name
+    if (rootManifest != "" && rootManifest != "-") {
+        val lock = bootstrapPackageReadLock(Path(rootManifest).parent().child("abla.lock").text)
+        if (lock.valid && bootstrapPackageLockIndex(lock.packages, name) < 0) {
+            val manifest = if (dependency.provider == "git" && dependency.selectorKind != "head")
+                " For a test-only dependency, add `$name` with the same git and ${dependency.selectorKind} under `[dependencies]` in abla.toml."
+                else ""
+            return "error[E_PACKAGE_IMPORT]: package `$name` imported by `$identity` has no entry in abla.lock\n$site" +
+                "help: `ablac package update` follows imports from the project entry and reads manifest dependencies.$manifest Run it after updating the project.\n"
+        }
+    }
+    "error[E_PACKAGE_IMPORT]: locked package `$name` could not be resolved from module `$identity`\n$site"
+}
+
 // Only after bootstrapLiteralImportCurrent refused the copy. A module outside
 // the entry project can resolve against a different, equally valid lock.
 private fun bootstrapImportLockDiagnostic(rootManifest: string, dependency: BootstrapPackageDependency,
@@ -1756,7 +1778,16 @@ private fun bootstrapImportLockDiagnostic(rootManifest: string, dependency: Boot
     if (!prepared && !vendor.endsWith("/vendor/$name")) return fallback
     val project = Path(bootstrapUnusedImportAbsolute(rootManifest)).parent()
     val other = if (prepared) wrapper.parent().parent().parent() else Path(vendor).parent().parent()
-    if (project.text == other.text || project.text.contains("\n") || other.text.contains("\n") ||
+    if (project.text == other.text) {
+        val lock = bootstrapPackageReadLock(project.child("abla.lock").text)
+        val index = bootstrapPackageLockIndex(lock.packages, name)
+        if (lock.valid && index >= 0) {
+            val selector = bootstrapPackageSelectorDiagnostic(dependency, lock.packages[index], site)
+            if (selector != "") return selector
+        }
+        return fallback
+    }
+    if (project.text.contains("\n") || other.text.contains("\n") ||
         project.text.contains("\r") || other.text.contains("\r")) return fallback
     val rootPath = project.child("abla.lock").text
     val otherPath = other.child("abla.lock").text
@@ -7058,8 +7089,9 @@ class BootstrapModuleGraph(
                         } else {
                             // At the import in a build too (as the subpath error above), not only in analysis.
                             this.errors = this.errors + 1
-                            this.diagnostics =
-                                "${this.diagnostics}error[E_PACKAGE_IMPORT]: locked package `${provider.dependency.name}` could not be resolved from module `$identity`\nsource[import]:$identity:${edge.begin}:${edge.end}\n"
+                            val message = bootstrapUnresolvedProvider(this.index.remapRoot, provider.dependency,
+                                identity, "source[import]:$identity:${edge.begin}:${edge.end}\n")
+                            this.diagnostics = "${this.diagnostics}$message"
                         }
                     } else {
                         this.errors = this.errors + provider.errors
