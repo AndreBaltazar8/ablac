@@ -1234,6 +1234,28 @@ fun bootstrapExportCallbackUseValid(
     name: string
 ): bool = bootstrapExportCallbackUseValidAt(expression, name, false)
 
+// Called only for a refused export. Use the same ABI checks for annotations
+// and reflected functions, but show the type as the caller wrote it.
+private fun bootstrapExportTypeProblem(
+    declarations: array<BootstrapDeclaration>,
+    declaration: BootstrapDeclaration
+): string {
+    if (declaration.kind != "fun") return ""
+    val scalar = "help: use a scalar (bool, char, a fixed-width integer including int, f32 or f64)"
+    if (!bootstrapExportResultTypeValid(bootstrapExportRuntimeType(declarations, declaration.resultType))) {
+        return "unsupported result type `${bootstrapShownCodeType(declaration.resultType)}`\n$scalar, void or string (where owned strings are supported)"
+    }
+    var i = 0
+    while (i < declaration.parameters.size && i < declaration.parameterTypes.size) {
+        val type = declaration.parameterTypes[i]
+        if (!bootstrapExportParameterTypeValid(bootstrapExportRuntimeType(declarations, type))) {
+            return "unsupported type `${bootstrapShownCodeType(type)}` for parameter `${declaration.parameters[i]}`\n$scalar, string or a direct non-escaping (int) -> int callback"
+        }
+        i = i + 1
+    }
+    ""
+}
+
 fun bootstrapStageAnnotatedExports(parsed: BootstrapParseResult): int {
     var errors = 0
     var declarationIndex = 0
@@ -1349,8 +1371,10 @@ fun bootstrapStageAnnotatedExports(parsed: BootstrapParseResult): int {
                         }
                         duplicateIndex = duplicateIndex + 1
                     }
+                    val problem = bootstrapExportTypeProblem(parsed.declarations, declaration)
+                    val reason = if (problem != "") "has $problem" else "requires unique non-reserved string name(s) and a supported top-level export signature"
                     bootstrapStageDriverDiagnostic(
-                        "error[E_EXPORT_ANNOTATION]: @${annotationName} on `${declaration.name}` requires unique non-reserved string name(s) and a supported top-level export signature\nsource[semantic]:${declaration.sourceIdentity}:${declaration.begin}:${declaration.end}\n${places}"
+                        "error[E_EXPORT_ANNOTATION]: @${annotationName} on `${declaration.name}` $reason\nsource[semantic]:${declaration.sourceIdentity}:${declaration.begin}:${declaration.end}\n${places}"
                     )
                 }
             }
@@ -13850,7 +13874,13 @@ fun bootstrapEvaluateCallCompiler(
                 else if (evaluator.sourceIdentity != "")
                 "source[export]:${evaluator.sourceIdentity}:${expression.begin}:${if (expression.end > expression.begin) expression.end else expression.begin + 1}\n"
                 else ""
-            if (declarationPath == "") {
+            val problem = if (reflected.integer >= 0 && reflected.integer < evaluator.declarations.size)
+                bootstrapExportTypeProblem(evaluator.declarations, evaluator.declarations[reflected.integer]) else ""
+            if (declarationPath == "" && problem != "") {
+                bootstrapStageDriverDiagnostic(
+                    "error[E_EXPORT_SIGNATURE_UNSUPPORTED]: $targetName rejected `$source` with $problem\n" + refusedAt
+                )
+            } else if (declarationPath == "") {
                 val symbolRequirement =
                     if (targetName == "compilerInternalFunction" ||
                         targetName == "compilerRequiredInternalFunction") {

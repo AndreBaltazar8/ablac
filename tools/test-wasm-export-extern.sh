@@ -36,3 +36,29 @@ done
 "$compiler" build "$dir/plain.ab" --target-triple wasm32-unknown-unknown --object-format wasm --emit object --fast -o "$dir/plain.o"
 echo 'fun main {}' >"$dir/start.ab"
 "$compiler" build "$dir/start.ab" --target wasm32-wasi --fast -o "$dir/start.wasm"
+
+# A legal export name should not obscure the offending type.
+for kind in result parameter reflected; do
+    case $kind in
+        result)
+            echo 'import "abla/result"
+@export("quote")
+fun quote(q: int): Result<int> = Ok(q)' >"$dir/plain.ab"
+            want='unsupported result type `Result<int>`' ;;
+        parameter)
+            echo '@export("quote")
+fun quote(q: array<int>): int = q.size' >"$dir/plain.ab"
+            want='unsupported type `array<int>` for parameter `q`' ;;
+        reflected)
+            echo 'import "abla/build"
+fun quote(q: array<int>): int = q.size
+#exportFunction("quote", "quote")' >"$dir/plain.ab"
+            want='unsupported type `array<int>` for parameter `q`' ;;
+    esac
+    if "$compiler" build "$dir/build.ab" --fast -o "$dir/driver" >"$dir/log" 2>&1 ||
+        ! grep -Fq "$want" "$dir/log" || ! grep -Fq 'help: use a scalar' "$dir/log"; then
+        cat "$dir/log"
+        echo "expected $want and supported types"
+        exit 1
+    fi
+done
