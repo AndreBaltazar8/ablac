@@ -1409,6 +1409,23 @@ class BootstrapParser(
     // library's Frozen.get and TVar.getValue are given theirs by the compiler.)
     fun checkFunctionBodies(declaration: BootstrapDeclaration) {
         if ((declaration.kind == "fun" || declaration.kind == "compile.fun") && declaration.expression.kind == "missing") {
+            // A single value on the next line and an otherwise unmatched closing brace.
+            val gap = this.position
+            if (this.at(BOOTSTRAP_TOKEN_NEWLINE)) {
+                this.skipSeparators()
+                if (this.atLiteral() || this.at(BOOTSTRAP_TOKEN_IDENTIFIER)) {
+                    this.position += 1
+                    this.skipSeparators()
+                    if (this.consume(BOOTSTRAP_TOKEN_RBRACE)) {
+                        val at = this.tokens[gap].begin()
+                        this.failAt("MISSING_BODY", "missing `{` before the function body", at, at,
+                            "insert `{` after the function signature")
+                        return
+                    }
+                }
+                this.position = gap
+                this.kindPosition = -1
+            }
             this.failAt(
                 "MISSING_BODY",
                 "the function `${declaration.name}` has no body",
@@ -1559,6 +1576,17 @@ class BootstrapParser(
 
     fun failStatementSeparator() {
         if (this.foreignDeclaration(this.position - 1)) return
+        // A name and arguments ending in a lone close parenthesis.
+        if (this.position > 0 && this.tokens[this.position - 1].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+            (this.atLiteral() || this.at(BOOTSTRAP_TOKEN_IDENTIFIER))) {
+            var next = this.position + 1
+            while (next + 1 < this.tokens.size && this.tokens[next].kind() == BOOTSTRAP_TOKEN_COMMA &&
+                this.tokens[next + 1].kind() != BOOTSTRAP_TOKEN_END) next += 2
+            if (next < this.tokens.size && this.tokens[next].kind() == BOOTSTRAP_TOKEN_RPAREN) {
+                this.fail("EXPECTED_TOKEN", "missing `(` before arguments", "insert `(` after the function name")
+                return
+            }
+        }
         this.fail(
             "STATEMENT_SEPARATOR",
             "expected a newline, `;`, or `}` after statement",
@@ -2352,6 +2380,7 @@ class BootstrapParser(
                 )
                 this.position = this.position + 1
             }
+            if (this.at(BOOTSTRAP_TOKEN_ELSE)) break
             if (
                 !this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_NEWLINE) &&
                 !this.at(BOOTSTRAP_TOKEN_SEMICOLON) && !this.at(BOOTSTRAP_TOKEN_END)
@@ -2362,7 +2391,9 @@ class BootstrapParser(
             this.skipSeparators()
         }
         val end = this.tokens[this.position]
-        this.expect(BOOTSTRAP_TOKEN_RBRACE)
+        if (this.at(BOOTSTRAP_TOKEN_ELSE))
+            this.fail("EXPECTED_TOKEN", "missing `}` before `else`", "insert `}` to close the preceding block")
+        else this.expectClose(BOOTSTRAP_TOKEN_RBRACE, start)
         this.leaveBindings(bindings)
         BootstrapExpression("block", "", start.begin(), end.end(), statements)
     }
@@ -2567,6 +2598,7 @@ class BootstrapParser(
         while (true) {
             val start = this.tokens[this.position]
             this.expect(BOOTSTRAP_TOKEN_IF)
+            val paren = this.tokens[this.position]
             this.expect(BOOTSTRAP_TOKEN_LPAREN)
             this.skipSeparators()
             val first = this.position
@@ -2580,7 +2612,9 @@ class BootstrapParser(
                     equal.begin(), equal.end(), "use `==` to compare the values")
             }
             this.skipSeparators()
-            this.expect(BOOTSTRAP_TOKEN_RPAREN)
+            if (this.atLiteral() || this.at(BOOTSTRAP_TOKEN_LBRACE) || this.at(BOOTSTRAP_TOKEN_IDENTIFIER))
+                bootstrapParserFailExpected(this, BOOTSTRAP_TOKEN_RPAREN, this.tokens[this.position].kind())
+            else this.expectClose(BOOTSTRAP_TOKEN_RPAREN, paren)
             this.skipSeparators()
             val thenBranch = this.parseControlBody()
             val beforeElseSeparators = this.position
@@ -3087,6 +3121,40 @@ class BootstrapParser(
         )
     }
 
+    // At EOF the useful location is the opener. An enclosing block's brace still
+    // belongs to that block, even if a bracket or parenthesis was left open.
+    fun expectClose(kind: int, opener: BootstrapToken) {
+        if (this.consume(kind)) return
+        if (this.at(BOOTSTRAP_TOKEN_END) || this.at(BOOTSTRAP_TOKEN_NEWLINE)) {
+            val close = bootstrapTokenKindName(kind)
+            this.failAt("EXPECTED_TOKEN", "missing `$close` for this `${bootstrapTokenKindName(opener.kind())}`",
+                opener.begin(), opener.end(), "close the construct with `$close`")
+        } else {
+            bootstrapParserFailExpected(this, kind, this.tokens[this.position].kind())
+            if (!this.at(BOOTSTRAP_TOKEN_RBRACE) && !(kind == BOOTSTRAP_TOKEN_RBRACKET &&
+                this.at(BOOTSTRAP_TOKEN_RPAREN))) this.position += 1
+        }
+    }
+
+    // Only on a missing list separator across lines. A new statement before
+    // the surrounding block ends can mean the list itself was left open.
+    // Bound the lookahead even on a long run of malformed elements.
+    fun listEndsBeforeStatement(): bool {
+        if (this.at(BOOTSTRAP_TOKEN_VAL) || this.at(BOOTSTRAP_TOKEN_VAR) || this.at(BOOTSTRAP_TOKEN_RETURN)) return true
+        if (!this.at(BOOTSTRAP_TOKEN_IDENTIFIER)) return false
+        var depth = 0
+        var next = this.position
+        while (next < this.tokens.size && next - this.position < 32) {
+            val kind = this.tokens[next].kind()
+            if (kind == BOOTSTRAP_TOKEN_RBRACE || kind == BOOTSTRAP_TOKEN_END) return true
+            if (kind == BOOTSTRAP_TOKEN_LBRACKET) depth += 1
+            if (kind == BOOTSTRAP_TOKEN_RBRACKET) depth -= 1
+            if (depth < 0 || (depth == 0 && kind == BOOTSTRAP_TOKEN_COMMA)) return false
+            next += 1
+        }
+        false
+    }
+
     fun parsePrimary(): BootstrapExpression {
         val token = this.tokens[this.position]
         val expansion = this.expansionAt(token.begin())
@@ -3269,31 +3337,32 @@ class BootstrapParser(
             this.skipSeparators()
             val expression = this.parseExpression()
             this.skipSeparators()
-            this.expect(BOOTSTRAP_TOKEN_RPAREN)
+            this.expectClose(BOOTSTRAP_TOKEN_RPAREN, token)
             expression
         } else if (this.consume(BOOTSTRAP_TOKEN_LBRACKET)) {
             val elements: array<BootstrapExpression> = []
             this.skipSeparators()
-            var open = true
-            while (open && !this.at(BOOTSTRAP_TOKEN_RBRACKET) && !this.at(BOOTSTRAP_TOKEN_END)) {
+            while (!this.at(BOOTSTRAP_TOKEN_RBRACKET) && !this.at(BOOTSTRAP_TOKEN_END)) {
+                val before = this.position
                 elements.append(this.parseExpression())
+                val after = this.position
                 this.skipSeparators()
-                if (!this.consume(BOOTSTRAP_TOKEN_COMMA) && !this.at(BOOTSTRAP_TOKEN_RBRACKET)) {
-                    this.fail(
-                        "ARRAY_SEPARATOR",
-                        "expected `,` or `]` after array element"
-                    )
-                    // Another construct's closer ends the list; anything
-                    // else is skipped, so the loop always moves on.
-                    if (this.at(BOOTSTRAP_TOKEN_RPAREN) || this.at(BOOTSTRAP_TOKEN_RBRACE)) open =
-                        false
-                    // (A list after a list lacks only its comma: skipping its `[` would leave its `]` to end this one.)
-                    else if (!this.at(BOOTSTRAP_TOKEN_END) && !this.at(BOOTSTRAP_TOKEN_LBRACKET)) this.position = this.position + 1
+                if (!this.consume(BOOTSTRAP_TOKEN_COMMA)) {
+                    if (this.at(BOOTSTRAP_TOKEN_RBRACKET) || this.at(BOOTSTRAP_TOKEN_RPAREN) ||
+                        this.at(BOOTSTRAP_TOKEN_RBRACE) || this.at(BOOTSTRAP_TOKEN_END)) break
+                    if (this.tokens[after].kind() == BOOTSTRAP_TOKEN_NEWLINE && this.listEndsBeforeStatement()) {
+                        this.position = after
+                        this.kindPosition = -1
+                        break
+                    }
+                    this.fail("ARRAY_SEPARATOR", "expected `,` or `]` after array element",
+                        "insert `,` before the next element")
+                    if (this.position == before) this.position += 1
                 }
                 this.skipSeparators()
             }
             val end = this.tokens[this.position]
-            this.expect(BOOTSTRAP_TOKEN_RBRACKET)
+            this.expectClose(BOOTSTRAP_TOKEN_RBRACKET, token)
             BootstrapExpression("array", "", token.begin(), end.end(), elements)
         } else if (this.at(BOOTSTRAP_TOKEN_LBRACE)) {
             this.parseLambda()
@@ -3351,10 +3420,11 @@ class BootstrapParser(
                 )
             } else if (this.at(BOOTSTRAP_TOKEN_LPAREN)) {
                 val arguments: array<BootstrapExpression> = []
+                val paren = this.tokens[this.position]
                 this.position = this.position + 1
                 this.skipSeparators()
-                var open = true
-                while (open && !this.at(BOOTSTRAP_TOKEN_RPAREN) && !this.at(BOOTSTRAP_TOKEN_END)) {
+                while (!this.at(BOOTSTRAP_TOKEN_RPAREN) && !this.at(BOOTSTRAP_TOKEN_END)) {
+                    val before = this.position
                     if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) &&
                         this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_EQUAL) {
                         val name = this.tokens[this.position]
@@ -3370,18 +3440,16 @@ class BootstrapParser(
                         ))
                     } else arguments.append(this.parseExpression())
                     this.skipSeparators()
-                    if (!this.consume(BOOTSTRAP_TOKEN_COMMA) && !this.at(BOOTSTRAP_TOKEN_RPAREN)) {
-                        this.fail(
-                            "ARGUMENT_SEPARATOR",
-                            "expected `,` or `)` after argument"
-                        )
-                        if (this.at(BOOTSTRAP_TOKEN_RBRACKET) ||
-                            this.at(BOOTSTRAP_TOKEN_RBRACE)) open = false
-                        else if (!this.at(BOOTSTRAP_TOKEN_END)) this.position = this.position + 1
+                    if (!this.consume(BOOTSTRAP_TOKEN_COMMA)) {
+                        if (this.at(BOOTSTRAP_TOKEN_RPAREN) || this.at(BOOTSTRAP_TOKEN_RBRACKET) ||
+                            this.at(BOOTSTRAP_TOKEN_RBRACE) || this.at(BOOTSTRAP_TOKEN_END)) break
+                        this.fail("ARGUMENT_SEPARATOR", "expected `,` or `)` after argument",
+                            "insert `,` before the next argument")
+                        if (this.position == before) this.position += 1
                     }
                     this.skipSeparators()
                 }
-                this.expect(BOOTSTRAP_TOKEN_RPAREN)
+                this.expectClose(BOOTSTRAP_TOKEN_RPAREN, paren)
                 if (expression.kind == "member") {
                     val memberArguments: array<BootstrapExpression> = []
                     memberArguments.append(expression.children[0])
@@ -3455,7 +3523,7 @@ class BootstrapParser(
                 val list = this.at(BOOTSTRAP_TOKEN_COMMA)
                 if (list) this.failIndexList(bracket)
                 val end = this.tokens[this.position]
-                if (!list || !this.at(BOOTSTRAP_TOKEN_END)) this.expect(BOOTSTRAP_TOKEN_RBRACKET)
+                if (!list || !this.at(BOOTSTRAP_TOKEN_END)) this.expectClose(BOOTSTRAP_TOKEN_RBRACKET, bracket)
                 expression = BootstrapExpression(
                     "index",
                     "",

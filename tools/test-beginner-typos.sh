@@ -129,3 +129,20 @@ ABLA
 for place in outer.ab:3:5 outer.ab:9:5 child.ab:3:5; do
     [[ $(grep -Fc "/$place" "$out/outer.log") == 1 ]]
 done
+check list-comma E_PARSE_ARRAY_SEPARATOR 2:17 'insert `,`' '' ',' \
+    $'fun main: int {\n    val xs = [1@ 2, 3]\n    xs[0]\n}'
+add=$'fun add(a: int, b: int): int = a + b\nfun main: int = add'
+check call-comma E_PARSE_ARGUMENT_SEPARATOR 2:23 'insert `,`' '' ',' "$add(1@ 2)"
+check call-close E_PARSE_EXPECTED_TOKEN 2:20 'close the construct with `)`' '' ')' "$add(1, 2@"
+check call-open E_PARSE_EXPECTED_TOKEN 2:21 'insert `(`' ' ' '(' "$add@1, 2)"
+check if-close E_PARSE_EXPECTED_TOKEN 1:26 'close the construct with `)`' '' ')' 'fun main: int = if (true@ 1 else 0'
+check group-close E_PARSE_EXPECTED_TOKEN 1:17 'close the construct with `)`' '' ')' 'fun main: int = (2 + 3@ * 4'
+check list-close E_PARSE_EXPECTED_TOKEN 2:14 'close the construct with `]`' '' ']' \
+    $'fun main: int {\n    val xs = [1, 2@\n    xs[0]\n}'
+check index-close E_PARSE_EXPECTED_TOKEN 4:1 'close the construct with `]`' '' ']' \
+    $'fun main: int {\n    val xs = [1, 2]\n    xs[0@\n}'
+check call-wrong E_PARSE_EXPECTED_TOKEN 2:25 'close the construct with `)`' ']' ')' "$add(1, 2@"
+check body-close E_PARSE_EXPECTED_TOKEN 1:15 'close the construct with `}`' '' '}' $'fun main: int {\n    42\n@'
+check else-close E_PARSE_EXPECTED_TOKEN 2:20 'insert `}`' '' '}' \
+    $'fun main: int {\n    if (true) { 1 @ else { 0 }\n}'
+check body-open E_PARSE_MISSING_BODY 1:15 'insert `{`' '' '{' $'fun main: int @\n    42\n}'
