@@ -16,34 +16,35 @@ cd "$work"
 for project in hello-app hello-lib; do
     grep -Fx "name = \"$project\"" "$project/abla.toml"
     test -s "$project/.gitignore"
-    test -s "$project/README.md"
+    grep -Fx 'ablac test tests/greeting.test.ab' "$project/README.md"
+    test -s "$project/tests/greeting.test.ab"
     grep -F "/docs/library-author.md)" "$project/README.md"
 done
 grep -Fx 'entry = "src/main.ab"' hello-app/abla.toml
 grep -Fx 'entry = "src/lib.ab"' hello-lib/abla.toml
 # The library's entry is an index over its modules, and the library still builds and tests through it.
 grep -Fx 'export import "greeting.ab"' hello-lib/src/lib.ab
-grep -Fx 'import "../src/lib.ab"' hello-lib/tests/greeting.ab
+grep -Fx 'import "../src/lib.ab"' hello-lib/tests/greeting.test.ab
 grep -Fx 'fun libraryGreeting(): string = "Hello, Abla!"' hello-lib/src/greeting.ab
 grep -F 'AndreBaltazar8/setup-abla@v1' hello-lib/.github/workflows/ci.yml
 compiler_version=$("$compiler" --version)
 grep -Fx "          version: '${compiler_version#ablac }'" hello-lib/.github/workflows/ci.yml
 grep -Fx '      - run: ablac build --project . --emit object -o build/lib.o' hello-lib/.github/workflows/ci.yml
-grep -Fx '      - run: ablac test tests/greeting.ab' hello-lib/.github/workflows/ci.yml
+grep -Fx '      - run: ablac test tests/greeting.test.ab' hello-lib/.github/workflows/ci.yml
 
 (
     cd hello-app
     "$builder" build --project .
     [[ $(build/hello-app) == 'Hello, Abla!' ]]
     [[ $("$builder" run --project .) == 'Hello, Abla!' ]]
-    "$builder" test tests/greeting.ab
+    "$builder" test tests/greeting.test.ab
 )
 (
     cd hello-lib
     "$builder" build --project . --emit object -o build/lib.o
     test -s build/lib.o
     [[ $("$builder" run examples/hello.ab) == 'Hello, Abla!' ]]
-    "$builder" test tests/greeting.ab
+    "$builder" test tests/greeting.test.ab
 )
 
 # A shell glob works for both scaffolds. Bare test points there without the full usage.
@@ -55,6 +56,32 @@ grep -Fx '      - run: ablac test tests/greeting.ab' hello-lib/.github/workflows
     grep -F 'ablac test tests/*.ab' err
     if grep -F 'usage: ablac build' err; then exit 1; fi
     "$builder" test tests/*.ab
+)
+
+# A directory runs the scaffold and reports skipped checks once per file.
+(
+    cd hello-app
+    cp tests/greeting.test.ab tests/legacy.ab
+    cp tests/legacy.ab tests/another.ab
+    cat > tests/helper.ab <<'AB'
+import "abla/test"
+// expect(false)
+fun helper(): string = "expectEqual(2, 1)"
+AB
+    "$compiler" test --fast tests >out 2>err
+    grep -Fx 'PASS tests/greeting.test.ab' out
+    grep -Fx '1 passed, 0 failed' out
+    grep -F 'skipped 2 .ab files with abla/test checks' err
+    grep -F 'names ending in test.ab' err
+    "$compiler" test --fast tests ./tests/legacy.ab >out 2>err
+    grep -Fx '2 passed, 0 failed' out
+    grep -F 'skipped 1 .ab file with abla/test checks' err
+    mv tests/greeting.test.ab tests/greeting.ab
+    status=0
+    "$compiler" test tests >out 2>err || status=$?
+    [[ $status == 2 ]]
+    grep -F 'skipped 3 .ab files with abla/test checks' err
+    mv tests/greeting.ab tests/greeting.test.ab
 )
 
 # Follow the author checklist with a local tag. Both greetings must resolve.

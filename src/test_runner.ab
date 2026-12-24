@@ -1,3 +1,6 @@
+import "abla/text"
+import "abla/sys/linux/io"
+import "lexer.ab"
 import "module.ab"
 import "module_paths.ab"
 import "parser.ab"
@@ -17,23 +20,58 @@ import "abla/sys/linux/fs"
 // separate bundles. A file a bundle can't build with is built and run on its own, as a
 // single file always is.
 
+// Only a hint. Do not load modules, evaluate import providers or build files
+// outside the requested set. Scan tokens so comments and strings do not count.
+private fun bootstrapTestHasChecks(path: Path): bool {
+    val source = path.readText()
+    var library = false
+    for (edge in bootstrapScanImports(source).edges) {
+        if (!edge.provider && edge.source == "abla/test") library = true
+    }
+    if (!library) return false
+    val tokens = bootstrapLex(source)
+    for (index in 0 until tokens.size - 1) {
+        if (tokens[index].kind() != BOOTSTRAP_TOKEN_IDENTIFIER ||
+            tokens[index + 1].kind() != BOOTSTRAP_TOKEN_LPAREN) continue
+        val name = bootstrapTokenText(source, tokens[index])
+        if (name == "expect" || name == "expectEqual") return true
+    }
+    false
+}
+
 /** The test files `arguments` name, each once: a file as given, a directory's files
  *  whose names end in `test.ab` (sorted). */
-fun bootstrapTestSources(arguments: array<string>): array<string> {
+fun bootstrapTestSources(arguments: array<string>, watch: bool): array<string> {
     val sources: array<string> = []
+    val candidates: array<string> = []
     for (argument in arguments) {
         val path = Path(argument)
         if (path.info().isDirectory()) {
             val found: array<string> = []
             for (entry in path.entries()) {
                 val name = entry.name()
-                if (name.size >= 7 && name.slice(name.size - 7, name.size) == "test.ab" &&
-                    !entry.info().isDirectory()) {
+                if (name.endsWith("test.ab") && !entry.info().isDirectory()) {
                     found.append(bootstrapTestJoin(argument, name))
+                } else if (name.endsWith(".ab") && entry.linkInfo().isFile()) {
+                    candidates.append(bootstrapAbsoluteModulePath(entry.text))
                 }
             }
             for (name in bootstrapTestSorted(found)) bootstrapTestAppendOnce(sources, name)
         } else bootstrapTestAppendOnce(sources, argument)
+    }
+    // In watch mode the child reports the count on each run.
+    if (candidates.size > 0 && (!watch || sources.size == 0)) {
+        val seen: Map<string, bool> = Map()
+        for (source in sources) seen.set(bootstrapAbsoluteModulePath(source), true)
+        var skipped = 0
+        for (candidate in candidates) {
+            if (seen.has(candidate)) continue
+            seen.set(candidate, true)
+            if (bootstrapTestHasChecks(Path(candidate))) skipped += 1
+        }
+        if (skipped > 0) linuxPrintStandardError(
+            "ablac test: skipped $skipped .ab file${if (skipped == 1) "" else "s"} with abla/test checks. Directory runs select names ending in test.ab. Rename or pass the files explicitly.\n"
+        )
     }
     sources
 }

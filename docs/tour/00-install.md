@@ -41,7 +41,7 @@ from a directory you own:
 ablac new hello-app
 cd hello-app
 ablac run --project .
-ablac test tests/greeting.ab
+ablac test tests/greeting.test.ab
 ```
 
 The app prints `Hello, Abla!`. The scaffold includes a manifest, an entry

@@ -66,7 +66,11 @@ FAIL checks.ab (exit 1)
 exit status is 1 when any program failed. Use `--offline` to install locked packages from local copies only. Unknown
 options stop the command before installation or testing. It accepts `--no-cache` and
 `--cache-dir <dir>` like `ablac build`. A directory names its files ending in
-`test.ab`. Test programs are built with the `--o1` profile (inlining and local
+`test.ab`. The runner warns when it skips other regular `.ab` files that
+directly import `abla/test` and call `expect` or `expectEqual`. Pass those
+files by name or rename them to end in `.test.ab`.
+
+Test programs are built with the `--o1` profile (inlining and local
 cleanup), since a suite's time is mostly its tests running; `--fast` builds them
 with the development profile, for tests that run for less time than their build
 takes.
