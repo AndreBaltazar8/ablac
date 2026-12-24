@@ -34,6 +34,48 @@ expect_note() {
         END { exit !found }' "$out/$name.log" ||
         fail "$name: no \"note: $note\" at $place: $(grep -A2 '^note:' "$out/$name.log" | head -12)"
 }
+# An extension is still visible under an import alias. In particular the
+# rejected Path method must not change the result type seen inside abla/fs.
+cat > "$out/extensions.ab" <<'AB'
+import "abla/fs"
+import "abla/integer" as numbers
+import "abla/csv"
+import "abla/csv/file"
+import "abla/http"
+import "abla/http/json"
+import "abla/json"
+fun Path.writeTextAtomicResult(contents: string, mode: int = 0o666): bool = true
+fun string.parseDigits(): int? = 0
+fun CsvReader.rowLine(): int = 0
+fun CsvFileReader.rowLine(): int = 0
+fun HttpResponse.parseJson(limits: JsonLimits = httpJsonLimits()): JsonParseResult = jsonParse(this.body, limits)
+fun main: int = 0
+AB
+build extensions "$out/extensions.ab"
+for name in Path.writeTextAtomicResult string.parseDigits CsvReader.rowLine CsvFileReader.rowLine HttpResponse.parseJson; do
+    grep -qF "symbol.duplicate:$name@" "$out/extensions.log" || fail "missing duplicate $name"
+done
+[[ $(grep -c '^error\[' "$out/extensions.log") == 5 ]] || fail "secondary errors: $(grep '^error' "$out/extensions.log")"
+grep -q '^help: rename or remove your extension. An import alias does not hide' "$out/extensions.log" || fail "missing extension help"
+if grep -q 'alias one of the imports' "$out/extensions.log"; then fail "aliases do not separate extensions"; fi
+sed '/^fun .*\./s/(/Custom(/' "$out/extensions.ab" > "$out/renamed.ab"
+"$compiler" --emit-llvm "$out/renamed.ab" >/dev/null
+
+# Both modules can use their own result type while the error is reported.
+printf 'fun string.score(): int = 1\nfun a(): int = "a".score()\n' > "$out/a.ab"
+printf 'fun string.score(): bool = true\nfun b(): bool = "b".score()\n' > "$out/b.ab"
+printf 'fun string.parseDigits(): bool = true\nfun mine(): bool = "1".parseDigits()\n' > "$out/mine.ab"
+for order in 'a.ab b.ab' 'b.ab a.ab' 'mine.ab abla/integer' 'abla/integer mine.ab'; do
+    printf 'import "%s"\nimport "%s"\nfun main: int = 0\n' "${order% *}" "${order#* }" > "$out/order.ab"
+    build order "$out/order.ab"
+    [[ $(grep '^error\[' "$out/order.log") == 'error[E_SEMANTIC]: symbol.duplicate:string.'* ]] &&
+        [[ $(grep -c '^error\[' "$out/order.log") == 1 ]] || fail "$order: $(grep '^error' "$out/order.log")"
+    if [[ $order == *mine.ab* ]]; then
+        grep -qFx "  --> $out/mine.ab:1:1" "$out/order.log" &&
+            grep -qF "source[semantic]:$out/mine.ab:" "$out/order.log" || fail "$order: primary must name mine.ab"
+    fi
+done
+
 build duplicates "$cases/duplicates.ab"
 expect_note duplicates '`twice` is first declared here' "$cases/duplicates.ab:2:1"
 expect_note duplicates 'the parameter `count` is declared here' "$cases/duplicates.ab:5:1"

@@ -11326,6 +11326,10 @@ fun bootstrapBuiltinMemberKey(receiver: string, name: string): string {
 fun bootstrapSemanticDeclarationId(declaration: BootstrapDeclaration): string =
     "abla:${declaration.sourceIdentity}:${declaration.begin}:${declaration.name}"
 
+// Only for error recovery. Both modules may call their own extension with
+// different result types. Keep those calls local, irrespective of import order.
+class BootstrapExtensionClash(val slot: int, var preferred: int, val entries: array<int>)
+
 class BootstrapMethodDeclarationIndex(
     val keys: array<string>,
     val owners: array<string>,
@@ -11339,6 +11343,48 @@ class BootstrapMethodDeclarationIndex(
     // The entry of each inherent method, by its ordinal (its handle less the number of top-level declarations).
     val inherentEntries: array<int> = []
 ) {
+    // The index normally selects the last matching declaration. Only a
+    // diagnosed duplicate changes that choice, never an overload.
+    fun recordClash(var clashes: array<BootstrapExtensionClash>, first: int, other: int): void {
+        var original = -1
+        var duplicate = -1
+        for (entry in 0 until this.handles.size) {
+            if (this.handles[entry] == first) original = entry
+            if (this.handles[entry] == other) {
+                duplicate = entry
+                break
+            }
+        }
+        if (original < 0 || duplicate < 0) return
+        val key = this.keys[duplicate]
+        for (slot in 0 until this.slots.size) {
+            val selected = this.slots[slot]
+            if (selected < 0 || this.keys[selected] != key) continue
+            for (clash in clashes) {
+                if (clash.slot != slot) continue
+                clash.entries.append(duplicate)
+                if (bootstrapStandardLibraryModuleSource(this.declarations[duplicate].sourceIdentity)) clash.preferred = duplicate
+                return
+            }
+            clashes.append(BootstrapExtensionClash(slot,
+                if (bootstrapStandardLibraryModuleSource(this.declarations[duplicate].sourceIdentity)) duplicate else original,
+                [original, duplicate]))
+            return
+        }
+    }
+
+    fun selectLocalExtensions(clashes: array<BootstrapExtensionClash>, source: string): void {
+        for (clash in clashes) {
+            this.slots[clash.slot] = clash.preferred
+            for (entry in clash.entries) {
+                if (this.declarations[entry].sourceIdentity == source) {
+                    this.slots[clash.slot] = entry
+                    break
+                }
+            }
+        }
+    }
+
     fun find(owner: string, name: string): int {
         var result = -1
         if (this.slots.size > 0) {
@@ -19431,6 +19477,7 @@ class BootstrapAnalyzer(
             }
             capabilityAction = capabilityAction + 1
         }
+        val extensionClashes: array<BootstrapExtensionClash> = []
         // Publish declaration signatures before inferring any initializer or
         // body. Module flattening order must not make a later imported
         // function or nominal class invisible to an earlier view module.
@@ -19507,18 +19554,32 @@ class BootstrapAnalyzer(
                 // its default function.
                 if (!overload && !(declaration.extensionOwner != "" &&
                     declaration.name.startsWith(bootstrapExtensionFieldDefaultName("")))) {
-                    // (At the declaration; then where each module comes in.)
-                    this.fail(
-                        "symbol.duplicate:$symbolName@${declaration.begin}:$previousSource:${declaration.sourceIdentity}"
-                    )
-                    if (previousSource != "unknown") this.noteRelated("`$symbolName` is first declared here", previousSource, previousBegin, -1)
+                    var here = declaration
+                    var related = "first declared"
+                    if (declaration.extensionOwner != "") {
+                        publish = false
+                        this.methodDeclarations.recordClash(extensionClashes, previous - 1, index)
+                        // Point at the declaration the user can change even if
+                        // the app module was imported before the library.
+                        if (bootstrapStandardLibraryModuleSource(declaration.sourceIdentity) &&
+                            !bootstrapStandardLibraryModuleSource(previousSource)) {
+                            here = parsed.declarations[previous - 1]
+                            previousSource = declaration.sourceIdentity
+                            previousBegin = declaration.begin
+                            related = "declared by the standard library"
+                        }
+                    }
+                    this.currentSourceIdentity = here.sourceIdentity
+                    this.fail("symbol.duplicate:$symbolName@${here.begin}:$previousSource:${here.sourceIdentity}")
+                    this.currentSourceIdentity = declaration.sourceIdentity
+                    if (previousSource != "unknown") this.noteRelated("`$symbolName` is $related here", previousSource, previousBegin, -1)
                     if (bootstrapGenericSourceFile(previousSource).endsWith("/abla/core/members.ab") ||
-                        bootstrapGenericSourceFile(declaration.sourceIdentity).endsWith("/abla/core/members.ab")) {
+                        bootstrapGenericSourceFile(here.sourceIdentity).endsWith("/abla/core/members.ab")) {
                         // (The always-loaded members file: nothing was imported to alias or remap.)
                         this.diagnostics = "${this.diagnostics}help: `${declaration.name}` is a member every program has from v0.2.82: delete this extension, or rename it\n"
                     } else this.diagnostics = "${this.diagnostics}${bootstrapModuleClashNotes(
                         this.moduleImports, this.clashesExplained,
-                        previousSource, declaration.sourceIdentity
+                        previousSource, here.sourceIdentity, declaration.extensionOwner != ""
                     )}"
                 }
             }
@@ -19536,12 +19597,17 @@ class BootstrapAnalyzer(
         }
         this.checkExternExports(parsed)
         this.checkLoweredNames(parsed)
+        var extensionSource = ""
         index = 0
         while (index < parsed.declarations.size) {
             if ((index & 63) == 0 && bootstrapAnalysisBudgetExpired()) return this.budgetStopped()
             val declaration = parsed.declarations[index]
             this.currentSourceIdentity = declaration.sourceIdentity
             bootstrapFloatDemandSource = this.currentSourceIdentity
+            if (extensionClashes.size > 0 && extensionSource != declaration.sourceIdentity) {
+                extensionSource = declaration.sourceIdentity
+                this.methodDeclarations.selectLocalExtensions(extensionClashes, extensionSource)
+            }
             this.currentGeneratedNamespace = declaration.generatedNamespace
             this.currentGeneratedOriginBegin =
                 declaration.generatedOriginBegin
@@ -19850,6 +19916,10 @@ class BootstrapAnalyzer(
             if (this.currentSourceIdentity == "" && parsed.actions[actionIndex].kind == "compile") {
                 this.currentSourceIdentity = bootstrapActionPlaceSource(parsed.declarations, parsed.actions.size, actionIndex, parsed.actions[actionIndex])
             }
+            if (extensionClashes.size > 0) {
+                extensionSource = this.currentSourceIdentity
+                this.methodDeclarations.selectLocalExtensions(extensionClashes, extensionSource)
+            }
             this.currentGeneratedNamespace = ""
             this.overloadBodyBegin = -1
             this.overloadBodyEnd = -1
@@ -19877,6 +19947,10 @@ class BootstrapAnalyzer(
             val declaration = parsed.declarations[index]
             this.currentSourceIdentity = declaration.sourceIdentity
             bootstrapFloatDemandSource = this.currentSourceIdentity
+            if (extensionClashes.size > 0 && extensionSource != declaration.sourceIdentity) {
+                extensionSource = declaration.sourceIdentity
+                this.methodDeclarations.selectLocalExtensions(extensionClashes, extensionSource)
+            }
             this.currentGeneratedNamespace = declaration.generatedNamespace
             this.currentGeneratedOriginBegin = declaration.generatedOriginBegin
             this.currentGeneratedOriginEnd = declaration.generatedOriginEnd
