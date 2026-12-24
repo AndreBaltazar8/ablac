@@ -111,6 +111,8 @@ HOME='' ABLA_EXPECT_HOME='<none>' "$output_directory/path-home"
 "$compiler" build "$project_root/tests/cases/process-pipeline/main.ab" \
     --fast -o "$output_directory/pipeline"
 "$output_directory/pipeline"
+# A pipeline's children get SIGPIPE's default action back although this shell ignores it.
+(trap '' PIPE; "$output_directory/pipeline")
 "$compiler" build "$project_root/tests/cases/process-pipeline/groups.ab" \
     --fast -o "$output_directory/pipeline-groups"
 ABLA_GROUP_TEST_FILE="$output_directory/pipeline-group.txt" "$output_directory/pipeline-groups"
