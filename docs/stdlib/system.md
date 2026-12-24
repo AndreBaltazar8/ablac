@@ -184,6 +184,58 @@ system's `errorCode` when the read failed (2 for a file that doesn't exist, 13
 for permission denied, 21 for a directory). Under `#`, a failed read is
 journaled like a successful one, so creating the file later rebuilds.
 
+### Listing a directory with `abla/fs/secure`
+
+Use `secureDirectory(path)` when a failed scan must be distinguishable from
+an empty directory. Choose a trusted parent path. The open refuses to follow
+a symbolic link in the final component. Check `descriptor < 0` first on this
+handle and on each file or directory you open through it. A negative descriptor
+means the open failed. Its numeric value is unstable, so do not interpret it
+as an error code. Calling `list` on a failed handle reports `"invalid"` and
+cannot tell you why the open failed.
+
+Save this file as `note.txt` in the directory where you run the example.
+
+```text file=note.txt
+buy milk
+```
+
+```abla
+import "abla/io"
+import "abla/fs/secure"
+
+fun main: int {
+    val dir = secureDirectory(".")
+    if (dir.descriptor < 0) {
+        println("cannot open directory")
+        return 1
+    }
+    val scan = dir.list(10000, 255)
+    if (scan.error != "") {
+        println("cannot list directory: ${scan.error}")
+        return 1
+    }
+    for (name in scan.names) {
+        if (name == "note.txt") println(dir.entryKind(name))
+    }
+    0
+}
+// output:
+// file
+```
+
+`list(maxEntries, maxNameBytes)` limits the number of entries and the byte
+length of each name. Only use `names` when `error` is empty. Exceeding either
+limit gives `"limit"`.
+
+`dir.entryKind(name)` checks one child without following a symbolic link.
+It returns `"file"` for a regular file, `"directory"`, `"symlink"`, or
+`"other"` for another kind such as a pipe. It returns `"missing"` when
+the child is absent and `"error"` for an invalid handle, invalid name or
+other lookup failure. The child can change after the check. Open it through
+`dir.openRegularFile(name)` or `dir.openDirectory(name)` and check the new
+handle before using it.
+
 ## Processes: `abla/process`
 
 ```abla
