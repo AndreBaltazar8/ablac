@@ -72,7 +72,7 @@ diagnostics=(
     'ownership.borrow-return-indirect-mode:callback'
     'ownership.borrow-return-source-default:defaultedView:owner'
     'error[E_BORROW_CONFLICT]: in `invalidRuntimeBorrowLifetime`, `owner` is changed while `view`'
-    'error[E_BORROW_CONFLICT]: in `Inspector_invalidBorrowLifetime`, `owner` is changed while `view`'
+    'error[E_BORROW_CONFLICT]: in `Inspector.invalidBorrowLifetime`, `owner` is changed while `view`'
     'error[E_BORROW_CONFLICT]: in `invalidReturnedBorrowLifetime`, `owner` is changed while `borrowed`'
     'error[E_BORROW_CONFLICT]: in `invalidIndirectBorrowLifetime`, `owner` is changed while `borrowed`'
     'error[E_BORROW_CONFLICT]: in `main`, `holder.handle` is changed while `view`'
