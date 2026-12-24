@@ -73,6 +73,8 @@ AB
     grep -Fx '1 passed, 0 failed' out
     grep -F 'skipped 2 .ab files with abla/test checks' err
     grep -F 'names ending in test.ab' err
+    grep -Fx '  tests/another.ab' err
+    grep -Fx '  tests/legacy.ab' err
     "$compiler" test --fast tests ./tests/legacy.ab >out 2>err
     grep -Fx '2 passed, 0 failed' out
     grep -F 'skipped 1 .ab file with abla/test checks' err
@@ -81,7 +83,22 @@ AB
     "$compiler" test tests >out 2>err || status=$?
     [[ $status == 2 ]]
     grep -F 'skipped 3 .ab files with abla/test checks' err
+    [[ $(grep -c 'names ending in test.ab' err) == 1 ]]
+    for i in {1..9}; do cp tests/legacy.ab "tests/copy$i.ab"; done
+    status=0
+    "$compiler" test tests ./tests >out 2>err || status=$?
+    [[ $status == 2 && $(grep -c '^  tests/.*\.ab$' err) == 5 ]]
+    grep -Fx '  ... and 7 more' err
     mv tests/greeting.ab tests/greeting.test.ab
+    cp tests/greeting.test.ab tests/-dash.ab
+    (cd tests && {
+        status=0
+        "$compiler" test -dash.ab >out 2>err || status=$?
+        [[ $status == 2 ]]
+        grep -F './-dash.ab' err
+        "$compiler" test --fast ./-dash.ab >out
+        grep -Fx '1 passed, 0 failed' out
+    })
 )
 
 # Follow the author checklist with a local tag. Both greetings must resolve.
@@ -113,6 +130,12 @@ fun main { println(libraryGreeting()) }
 AB
     export ABLA_PACKAGE_CACHE="$work/empty"
     rm -rf .abla
+    status=0
+    "$compiler" test --offline tests/offline.test.ab tests/greeting.ab >out 2>err || status=$?
+    [[ $status == 2 && ! -s out && ! -e .abla/packages/hello-lib ]]
+    grep -F "test path 'tests/greeting.ab'" err
+    grep -F "tests/greeting.test.ab" err
+    if grep -F 'E_PACKAGE' err; then exit 1; fi
     for option in --offlne -z --cache-dir; do
         status=0
         "$compiler" test tests/offline.test.ab "$option" >out 2>err || status=$?
