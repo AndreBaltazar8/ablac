@@ -122,6 +122,7 @@ fun main {
 | `p.writeText(text, mode = 0o666)` | write; creation permissions filtered by umask; `bool` success |
 | `p.appendText(text)` | append; `bool` success |
 | `p.writeTextAtomic(text, mode = 0o666)` | write a temporary file and rename it over `p`, so readers never see a partial file |
+| `p.writeTextAtomicResult(text, mode = 0o666)` | the same replacement with a `FileWriteResult` giving `succeeded`, `operation` and `errorCode` |
 | `p.createDirectories(mode = 0o777)`, `p.createParentDirectories()` | `mkdir -p`; `mode` applies to each new directory and is filtered by the process umask |
 | `p.entries()` | the entries of a directory, as `Path`s |
 | `p.copyTo(destination)`, `p.copyTreeTo(destination, followLinks = false)`, `p.moveTo(destination)` | copy a file; copy a tree into `destination`, merging with what is there, and return the number of files and links copied; move |
@@ -143,19 +144,26 @@ the size or swaps in a new file, as `writeTextAtomic` does. The modification tim
 repeat there: kernels before 6.13 stamp a file nobody has read yet from a clock that ticks every few
 milliseconds.
 
-`writeText` and `writeTextAtomic` accept creation modes from `0o000` through
+`writeTextAtomicResult` returns an empty operation and zero error code on success.
+On failure it gives the first failed step and a positive system error number.
+The steps are `mode` (invalid creation mode), `parent` (prepare the directory),
+`open` (create the temporary file), `chmod` (preserve permissions), `write`,
+`sync`, `close` and `rename` (replace the destination).
+A write that makes no progress reports error 5.
+
+`writeText`, `writeTextAtomic` and `writeTextAtomicResult` accept creation modes from `0o000` through
 `0o777`. Special bits and negative modes fail without writing. For example,
 `Path("secret.txt").writeText("secret", mode = 0o600)` creates a private file;
-the process umask can further restrict it. Neither operation changes an existing
+the process umask can further restrict it. These operations preserve an existing
 file's permissions. Atomic replacement applies the existing mode with `fchmod`
 on the empty temporary's descriptor before writing any bytes, then renames it.
 There is no interval in which secret contents have broader permissions.
-Compile-time writes stage the creation mode and publish only on a successful
-build; rewrites preserve it and moves carry it. These operations work on Linux
-and Darwin. Runtime filesystem writes remain unsupported on Wasm (returning
-`false`); compile-time writes use the host filesystem, including Wasm builds.
+Compile-time writes use the host filesystem, including during Wasm builds.
+A later compile-time error leaves completed writes in place. These operations
+work on Linux and Darwin. Runtime filesystem writes remain unsupported on Wasm.
 
-Write operations return `false` on failure instead of stopping the program.
+Boolean write operations return `false` on failure. Use `writeTextAtomicResult`
+when you need the reason.
 `homePath()` does not consult NSS, so an LDAP/SSSD-only account without `HOME`
 does not have a fallback. On macOS it uses only `HOME`.
 Directory modes use integer literals too: for example, `0o700`, with a

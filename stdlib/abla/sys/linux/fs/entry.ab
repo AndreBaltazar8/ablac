@@ -327,41 +327,38 @@ trusted fun linuxReadAtDescriptor(descriptor: int, offset: int, capacity: int, v
 
 // Writes all `contents` to the open `descriptor`. Returns false on an error or a write that made no progress. The caller owns the descriptor.
 @__abla_trusted_only("error: a descriptor number is a capability: for a file opened through a SecureDirectory call SecureFile.write; otherwise use a small trusted wrapper that owns the connection or file")
-trusted fun linuxWriteAll(descriptor: int, contents: string): bool {
+trusted fun linuxWriteAll(descriptor: int, contents: string): bool =
+    linuxWriteAllStatus(descriptor, contents) == 0
+
+// Zero or a negative errno. No progress on a nonempty write counts as EIO.
+private trusted fun linuxWriteAllStatus(descriptor: int, contents: string): int {
     val address = nativeStringDataAddress(contents)
     var written = 0
-    var success = true
-    while (success && written < contents.size) {
-        val amount = linuxSyscall3(
-            1,
-            descriptor,
-            address + written,
-            contents.size - written
-        )
-        if (amount > 0) written = written + amount
-        if (amount <= 0) success = false
+    while (written < contents.size) {
+        val amount = linuxSyscall3(1, descriptor, address + written, contents.size - written)
+        if (amount < 0) return amount
+        if (amount == 0) return -5
+        written += amount
     }
-    success
+    0
 }
 
-private trusted fun linuxCreateDirectories(text: string, mode: int = 0o777): bool {
-    var success = true
+private fun linuxCreateDirectories(text: string, mode: int = 0o777): bool =
+    linuxCreateDirectoriesStatus(text, mode) == 0
+
+private trusted fun linuxCreateDirectoriesStatus(text: string, mode: int): int {
     var index = 1
-    while (success && index <= text.size) {
+    while (index <= text.size) {
         if (index == text.size || text[index] == 47) {
             val component = text.slice(0, index)
             if (component != "" && component != ".") {
-                val status = linuxSyscall2(
-                    83,
-                    nativeCStringAddress(component),
-                    mode
-                )
-                if (status != 0 && status != -17) success = false
+                val status = linuxSyscall2(83, nativeCStringAddress(component), mode)
+                if (status != 0 && status != -17) return status
             }
         }
-        index = index + 1
+        index += 1
     }
-    success
+    0
 }
 
 // Attempts to create every path component with `mode` filtered by the process umask. Returns false on a mkdir error other than already exists. Existing components are accepted without checking their kind.
@@ -420,39 +417,60 @@ private trusted fun linuxTemporaryName(text: string): string {
 // inherits the existing mode on its empty temporary FD before any write.
 // Each write has its own temporary, so writes of one file from several
 // threads each replace the file whole.
-trusted fun Path.writeTextAtomic(contents: string, mode: int = 0o666): bool {
-    if (mode < 0 || mode > 0o777) return false // 0o777 maximum.
+trusted fun Path.writeTextAtomic(contents: string, mode: int = 0o666): bool =
+    this.writeTextAtomicResult(contents, mode).succeeded
+
+// An atomic save reports the first failed operation and a positive system
+// error number. Success has an empty operation and error code zero.
+class FileWriteResult(val succeeded: bool, val operation: string, val errorCode: int)
+
+// Always close the temporary. A close error must not mask an earlier failure.
+private trusted fun linuxFinishTemporary(descriptor: int, contents: string, permissions: int, sync: bool): FileWriteResult {
+    var operation = "chmod"
+    var status = if (permissions < 0) 0 else linuxSyscall2(91, descriptor, permissions)
+    if (status == 0) {
+        operation = "write"
+        status = linuxWriteAllStatus(descriptor, contents)
+    }
+    if (status == 0 && sync) {
+        operation = "sync"
+        status = linuxSyscall1(74, descriptor)
+    }
+    val closed = linuxSyscall1(3, descriptor)
+    if (status != 0) return FileWriteResult(false, operation, -status)
+    if (closed != 0) return FileWriteResult(false, "close", -closed)
+    FileWriteResult(true, "", 0)
+}
+
+// Like writeTextAtomic, with the failed operation ("mode", "parent", "open",
+// "chmod", "write", "sync", "close" or "rename") and positive errorCode.
+// "mode" means an invalid creation mode, "parent" a directory preparation
+// failure, and "open" a failure creating the temporary file.
+trusted fun Path.writeTextAtomicResult(contents: string, mode: int = 0o666): FileWriteResult {
+    if (mode < 0 || mode > 0o777) return FileWriteResult(false, "mode", 22)
     val existingMode = this.permissions()
     val createMode = if (existingMode >= 0) existingMode else mode
-    var success = linuxCreateDirectories(linuxParentPath(this.text))
+    val parentStatus = linuxCreateDirectoriesStatus(linuxParentPath(this.text), 0o777)
+    if (parentStatus != 0) return FileWriteResult(false, "parent", -parentStatus)
     var temporary = Path(linuxTemporaryName(this.text))
-    var descriptor = -1
     // O_WRONLY | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC.
-    if (success) descriptor = linuxOpen(temporary.text, 524993, createMode).descriptor
+    var descriptor = linuxOpen(temporary.text, 524993, createMode).descriptor
     // A name that is taken (EEXIST) belongs to another write: a new name, never removing that one.
     var attempts = 0
-    while (success && descriptor == -17 && attempts < 8) {
+    while (descriptor == -17 && attempts < 8) {
         temporary = Path(linuxTemporaryName(this.text))
         descriptor = linuxOpen(temporary.text, 524993, createMode).descriptor
-        attempts = attempts + 1
+        attempts += 1
     }
-    if (descriptor < 0) success = false
-    if (success && existingMode >= 0) {
-        success = linuxSyscall2(91, descriptor, existingMode) == 0
-    }
-    if (success) success = linuxWriteAll(descriptor, contents)
-    if (success && linuxSyscall1(74, descriptor) != 0) success = false
-    if (descriptor >= 0 && linuxSyscall1(3, descriptor) != 0) success = false
-    if (success) {
-        success = linuxSyscall2(
-            82,
-            nativeCStringAddress(temporary.text),
-            nativeCStringAddress(this.text)
-        ) == 0
+    if (descriptor < 0) return FileWriteResult(false, "open", -descriptor)
+    var result = linuxFinishTemporary(descriptor, contents, existingMode, true)
+    if (result.succeeded) {
+        val status = linuxSyscall2(82, nativeCStringAddress(temporary.text), nativeCStringAddress(this.text))
+        if (status != 0) result = FileWriteResult(false, "rename", -status)
     }
     // Only a temporary this write made is removed.
-    if (!success && descriptor >= 0) temporary.remove()
-    success
+    if (!result.succeeded) temporary.remove()
+    result
 }
 
 // Creates the file with these contents and permissions, failing if anything
@@ -1249,6 +1267,7 @@ private trusted fun anchoredOpenDirectory(names: array<string>, count: int, crea
         if (next == -2 && create) {
             val made = linuxSyscall3(258, descriptor, nativeCStringAddress(names[index]), mode)
             if (made == 0 || made == -17) next = linuxSyscall4(257, descriptor, nativeCStringAddress(names[index]), anchoredDirectoryFlags, 0)
+            else next = made
         }
         linuxSyscall1(3, descriptor)
         descriptor = next
@@ -1445,19 +1464,29 @@ trusted fun AnchoredPath.appendText(contents: string): bool {
 }
 
 // Replaces the file through a temporary beside it, as Path.writeTextAtomic.
-fun AnchoredPath.writeTextAtomic(contents: string, mode: int = 0o666): bool {
-    if (anchoredPlain(this.text)) return Path(this.text).writeTextAtomic(contents, mode)
-    this.replace(contents, mode, false, true, true)
+fun AnchoredPath.writeTextAtomic(contents: string, mode: int = 0o666): bool =
+    this.writeTextAtomicResult(contents, mode).succeeded
+
+// The same operation names and error codes as Path.writeTextAtomicResult.
+// "parent" includes failures opening a directory in the anchored walk.
+fun AnchoredPath.writeTextAtomicResult(contents: string, mode: int = 0o666): FileWriteResult {
+    if (anchoredPlain(this.text)) return Path(this.text).writeTextAtomicResult(contents, mode)
+    anchoredReplaceResult(this.text, contents, mode, false, true, true)
 }
 
 // The replacement writeTextAtomic and a build's own files share: a new temporary named like the file's with the process id and the process's next count
 // (linuxTemporaryName, one per write), O_EXCL, written, optionally synced, renamed over the file. `exactMode` gives the file `mode` whatever it
 // had; otherwise an existing file keeps its permissions when `preserveExisting`.
 // Not for an absolute path or a system with no directory-relative calls: those use the Path implementation.
-trusted fun AnchoredPath.replace(contents: string, mode: int, exactMode: bool, preserveExisting: bool, sync: bool): bool {
-    if (mode < 0 || mode > 0o777) return false
-    val leaf = anchoredLeaf(this.text, true)
-    if (leaf.descriptor < 0) return false
+trusted fun AnchoredPath.replace(contents: string, mode: int, exactMode: bool, preserveExisting: bool, sync: bool): bool =
+    anchoredReplaceResult(this.text, contents, mode, exactMode, preserveExisting, sync).succeeded
+
+private trusted fun anchoredReplaceResult(text: string, contents: string, mode: int, exactMode: bool,
+    preserveExisting: bool, sync: bool): FileWriteResult {
+    if (mode < 0 || mode > 0o777) return FileWriteResult(false, "mode", 22)
+    val leaf = anchoredLeaf(text, true)
+    if (leaf.descriptor < 0) return FileWriteResult(false, "parent", -leaf.descriptor)
+    defer { val _closed = linuxSyscall1(3, leaf.descriptor) }
     val existingMode = if (preserveExisting) linuxExistingMode(leaf.descriptor, leaf.name) else -1
     val keptMode = if (exactMode) mode else if (existingMode >= 0) existingMode else mode
     var temporary = linuxTemporaryName(leaf.name)
@@ -1469,15 +1498,15 @@ trusted fun AnchoredPath.replace(contents: string, mode: int, exactMode: bool, p
         descriptor = linuxSyscall4(257, leaf.descriptor, nativeCStringAddress(temporary), 705 + anchoredLeafFlags, keptMode)
         attempts = attempts + 1
     }
-    var success = descriptor >= 0
-    if (success && (exactMode || existingMode >= 0)) success = linuxSyscall2(91, descriptor, keptMode) == 0
-    if (success) success = linuxWriteAll(descriptor, contents)
-    if (success && sync && linuxSyscall1(74, descriptor) != 0) success = false
-    if (descriptor >= 0 && linuxSyscall1(3, descriptor) != 0) success = false
-    if (success) success = linuxSyscall5(264, leaf.descriptor, nativeCStringAddress(temporary), leaf.descriptor, nativeCStringAddress(leaf.name), 0) == 0
-    if (!success && descriptor >= 0) linuxSyscall3(263, leaf.descriptor, nativeCStringAddress(temporary), 0)
-    linuxSyscall1(3, leaf.descriptor)
-    success
+    if (descriptor < 0) return FileWriteResult(false, "open", -descriptor)
+    val permissions = if (exactMode || existingMode >= 0) keptMode else -1
+    var result = linuxFinishTemporary(descriptor, contents, permissions, sync)
+    if (result.succeeded) {
+        val status = linuxSyscall5(264, leaf.descriptor, nativeCStringAddress(temporary), leaf.descriptor, nativeCStringAddress(leaf.name), 0)
+        if (status != 0) result = FileWriteResult(false, "rename", -status)
+    }
+    if (!result.succeeded) linuxSyscall3(263, leaf.descriptor, nativeCStringAddress(temporary), 0)
+    result
 }
 
 // Whether a relative path is walked by AnchoredPath (not an absolute path, not a system with no directory-relative calls): the build's own file writes use it then.

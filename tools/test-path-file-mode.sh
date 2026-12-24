@@ -37,6 +37,8 @@ for mask in 000 022 077; do
     [[ $mask != 022 ]] || default=644
     [[ $mask != 077 ]] || default=600
     check "$dir" "$default"
+    [[ $(mode_of "$dir/result") == 600 && $(cat "$dir/result") == ok ]]
+    [[ -z $(find "$out" -name '*.tmp.*' -print -quit) ]]
     [[ $(mode_of "$dir/zero") == 0 ]]
     all=777
     [[ $mask != 022 ]] || all=755
@@ -68,6 +70,12 @@ compile fun writeFiles(): bool {
     if (root.child("existing-atomic").writeTextAtomic("bad", mode = 0o1000)) return false
     if (root.child("invalid/child").writeText("bad", mode = 0o4000)) return false
     if (root.child("invalid-atomic/child").writeTextAtomic("bad", mode = 0o2000)) return false
+    val saved = root.child("result").writeTextAtomicResult("first", mode = 0o600)
+    if (!saved.succeeded || saved.operation != "" || saved.errorCode != 0) return false
+    val invalid = root.child("result").writeTextAtomicResult("wrong", mode = -1)
+    if (invalid.succeeded || invalid.operation != "mode" || invalid.errorCode != 22) return false
+    val directory = root.writeTextAtomicResult("wrong")
+    if (directory.succeeded || directory.operation != "rename" || directory.errorCode <= 0) return false
     val recreated = root.child("recreated")
     if (!recreated.writeText("old", mode = 0o666)) return false
     if (!recreated.remove()) return false
@@ -87,6 +95,7 @@ for evaluator in interp jit; do
     [[ $mask != 077 ]] || default=600
     check "$dir" "$default"
     [[ ! -e "$dir/move-source" ]]
+    [[ $(mode_of "$dir/result") == 600 && $(cat "$dir/result") == first ]]
     [[ $(mode_of "$dir/recreated") == 600 && $(cat "$dir/recreated") == private ]]
   done
 done
@@ -125,4 +134,4 @@ if (imports.some(x => /file|open|chmod/.test(x.name))) throw Error('unexpected f
 const { exports } = new WebAssembly.Instance(module, { abla_host: { write: () => { throw Error("unexpected host write"); } } });
 if (exports.check() !== 42n) throw Error('Wasm filesystem behavior changed');
 JS
-echo 'file creation modes: native, staged interp/JIT, failed build discard and Wasm; umask, rewrites, moves and existing targets'
+echo 'file creation modes: native, staged interp/JIT, failed build retention and Wasm; umask, rewrites, moves and existing targets'
