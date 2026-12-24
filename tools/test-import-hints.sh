@@ -27,4 +27,4 @@ expect 'help: `Path` is declared in abla/fs; add `import "abla/fs"`'
 expect 'help: no function or class called `notDeclaredAnywhere` is visible here. Check its spelling and imports.'
 [[ $(grep -c '^help: ' "$log") == 5 ]] || { cat "$log" >&2; exit 1; }
 grep -q 'call.target:notDeclaredAnywhere' "$log" || { echo "import-hints: the undeclared call was not reported" >&2; exit 1; }
-echo "import-hints: println, jsonParse, sha256 and Path (through abla/fs) name their import; an undeclared name gets none"
+echo "import-hints: println, jsonParse, sha256 and Path (through abla/fs) name their import; an undeclared name gets spelling help"
