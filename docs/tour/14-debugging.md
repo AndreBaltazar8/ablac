@@ -55,8 +55,9 @@ crash stacks, WebAssembly source maps and debugger source-path mapping.
 
 Some warnings come with a fix that keeps what the program means: an import nothing uses, a conversion that converts
 nothing, a `return` at the end of a body that returns nothing. `ablac fix` applies them. It prints a diff and writes
-nothing until you add `--write`; `--check` exits 1 while a fix is left (for CI), and a fix that is a choice, such as a
-did-you-mean, is only applied when `--only` names its code. See [the toolchain reference](../toolchain.md).
+nothing until you add `--write`. For CI, `--check` exits 2 if any selected file could not be checked. Otherwise it exits 1
+if a fix applies or 0 if none do. A fix that is a choice, such as a did-you-mean, is only applied when `--only` names
+its code. See [the toolchain reference](../toolchain.md).
 
 ```sh
 ablac fix src            # show the fixes as a diff

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # `ablac fix`: the editor's quick fixes applied to files (tests/cases/fix/existing.ab: an unused import, a conversion that converts
 # nothing, a trailing `return` of a void body, `x = x + y`). With no path it prints its usage and changes nothing; a dry run prints
-# the diff and leaves the file as it was; --write gives existing.expected.ab, and a second run has nothing to do; --check exits 1
-# while there is a fix; --only takes the codes named. Both programs build and exit 42. The checks are tested with planted
-# fixes: ABLA_FIX_CONTROL=parse (a new text that does not parse to the same program) and =type (a conversion replaced by a string),
-# and =retype (a fix that changes a type with no error, tests/cases/fix/retype.ab), each fix left with its reason and the
-# file unchanged. W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab,
+# the diff and leaves the file as it was; --write gives existing.expected.ab, and a second run has nothing to do; --check exits 2
+# for incomplete analysis, otherwise 1 for applicable fixes or 0 for none. --only takes the codes named. Both programs
+# build and exit 42. The checks are tested with planted fixes: ABLA_FIX_CONTROL=parse (a new text that does not parse to
+# the same program), =type (a conversion replaced by a string) and =retype (a fix that changes a type with no error,
+# tests/cases/fix/retype.ab), each fix left with its reason and the file unchanged.
+# W_SIZE_COMPARISON is checked on tests/cases/fix/size.ab against size.expected.ab,
 # W_LOGICAL_ASSIGNMENT on logical.ab against logical.expected.ab,
 # W_BYTE_NUMBER on bytes.ab against bytes.expected.ab, and the default fixes of W_COPY_CALL, W_POSITIONAL_CONSTRUCTOR and W_INDEX_LOOP on copy.ab,
 # positional.ab and index.ab; several files and a directory (multi/), a program with compile-time code (compile-time.ab), and code a
@@ -18,6 +19,12 @@ project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cases="$project_root/tests/cases/fix"
 work="$project_root/build/fix"
 fail() { echo "fix: $1"; [[ -f ${2:-} ]] && cat "$2"; exit 1; }
+check_status() {
+    local expected=$1 log=$2 actual=0
+    shift 2
+    "$compiler" fix "$@" --check > "$log" 2>&1 || actual=$?
+    [[ $actual -eq $expected ]] || fail "fix $* --check exited $actual, expected $expected" "$log"
+}
 rm -rf "$work"; mkdir -p "$work"
 cd "$work"
 cp "$cases/existing.ab" main.ab
@@ -36,17 +43,14 @@ grep -qxF -- '-    total = total + 1' dry.log && grep -qxF -- '+    total += 1' 
 grep -qF 'would apply 5 fix(es) in 1 file(s) (W_COMPOUND_ASSIGNMENT 1, W_REDUNDANT_CONVERSION 1, W_REDUNDANT_RETURN 1, W_UNUSED_IMPORT 2); 0 left' dry.log ||
     fail "the dry run's count" dry.log
 
-set +e
-"$compiler" fix main.ab --check > check.log 2>&1
-status=$?
-set -e
-[[ $status -eq 1 ]] || fail "--check exited $status with fixes to make" check.log
+check_status 1 check.log main.ab
+cmp -s main.ab "$cases/existing.ab" || fail "--check changed the file"
 
 "$compiler" fix main.ab --write > write.log 2>&1 || fail "--write failed" write.log
 cmp -s main.ab "$cases/existing.expected.ab" || { diff main.ab "$cases/existing.expected.ab" || true; fail "--write did not give existing.expected.ab"; }
 "$compiler" fix main.ab --write > again.log 2>&1 || fail "the second run failed" again.log
 grep -qF 'applied 0 fix(es) in 0 file(s); 0 left' again.log || fail "the second run found more" again.log
-"$compiler" fix main.ab --check > check2.log 2>&1 || fail "--check exited non-zero with nothing to fix" check2.log
+check_status 0 check2.log main.ab
 
 cp "$cases/existing.ab" only.ab
 "$compiler" fix only.ab --only W_REDUNDANT_RETURN --write > only.log 2>&1 || fail "--only failed" only.log
@@ -174,6 +178,35 @@ grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
     grep -q '^no hints: analysis incomplete (E_PARSE_.*broken.ab).* in partial/src/blocked.ab$' partial.log ||
     fail "partial project: an untyped file was treated as covered" partial.log
 
+# Only the final coverage of the selected files counts. The independent
+# file succeeds on retry, even when the project entry could not be typed.
+check_status 0 filtered.log partial/src/independent.ab --only W_REDUNDANT_RETURN
+check_status 1 retry.log partial/src/independent.ab --only W_COMPOUND_ASSIGNMENT
+check_status 2 partial-check.log partial/src/independent.ab partial/src/blocked.ab --only W_COMPOUND_ASSIGNMENT
+cmp -s partial.log partial-check.log || fail "--check changed the partial preview" partial-check.log
+check_status 2 partial-write.log partial/src/independent.ab partial/src/blocked.ab --write --only W_COMPOUND_ASSIGNMENT
+grep -qF 'result += 1' partial/src/independent.ab || fail "--write --check missed a fix" partial-write.log
+check_status 2 partial-clean.log partial/src/independent.ab partial/src/blocked.ab --only W_COMPOUND_ASSIGNMENT
+grep -q '^no hints: analysis incomplete .* in partial/src/blocked.ab$' partial-clean.log &&
+    ! grep -q '^fix: would apply' partial-clean.log || fail "expected only a blocked dependency" partial-clean.log
+
+# A check that cannot run must not pass even when no fixes were found.
+check_status 2 parse-check.log partial/src/broken.ab
+grep -q '^no hints: analysis incomplete (E_PARSE_' parse-check.log || fail "parse failure" parse-check.log
+printf 'fun main: int = "wrong"\n' > wrong.ab
+check_status 2 type-check.log wrong.ab
+grep -q '^no hints: analysis incomplete (E_SEMANTIC:' type-check.log || fail "typing failure" type-check.log
+printf 'import "./absent.ab"\nfun main: int = 0\n' > missing.ab
+check_status 2 missing-check.log missing.ab
+grep -q '^no hints: analysis incomplete (E_IMPORT_NOT_FOUND:' missing-check.log || fail "missing dependency" missing-check.log
+
+# Only the first twenty files get individual messages.
+mkdir broken
+for i in {1..21}; do cp partial/src/broken.ab "broken/$i.ab"; done
+check_status 2 many.log broken
+[[ $(grep -c '^no hints: analysis incomplete (' many.log) == 20 ]] &&
+    grep -qxF 'no hints: analysis incomplete in 1 more file(s)' many.log || fail "truncated coverage report" many.log
+
 # The compound assignment produces a direct hint even without a source
 # record. A bad path anywhere must prevent every write in the selection.
 (
@@ -198,6 +231,9 @@ grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
     (cd "$parent" && refused_path --emit-llvm main.ab)
     printf 'import """\n./line\nname.ab\n"""\nfun other: int = 0\n' > importer.ab
     refused_path --emit-llvm importer.ab
+    check_status 2 importer.log importer.ab
+    grep -q '^no hints: analysis incomplete (E_ANALYSIS_SCOPE: .*newline.*) in importer.ab$' importer.log ||
+        fail "newline in an imported path" importer.log
     for file in main.ab "$bad" "$parent/main.ab"; do cmp original "$file"; done
     for file in 'literal%0A.ab' $'tab\tname.ab' $'cr\rname.ab'; do
         cp original "$file"
@@ -335,6 +371,7 @@ ABLA
 grep -qF '+import "./middle.ab"' missing-imports.preview &&
     grep -qF '+import "./next.ab"' missing-imports.preview &&
     cmp -s missing-imports/main.ab missing-imports.original || fail "incorrect missing import preview" missing-imports.preview
+check_status 1 missing-imports.check missing-imports/main.ab --only E_NAME_NOT_IMPORTED
 ABLA_FIX_CONTROL=parse "$compiler" fix missing-imports/main.ab --only E_NAME_NOT_IMPORTED --write > missing-imports.control 2>&1 ||
     fail "missing import parse control failed" missing-imports.control
 grep -q 'the edited text does not parse to the same program' missing-imports.control &&
@@ -397,6 +434,10 @@ cp "$cases/compile-time.ab" ct.ab
 "$compiler" fix ct.ab --write > ct.log 2>&1 || fail "compile-time code failed" ct.log
 cmp -s ct.ab "$cases/compile-time.expected.ab" || { diff ct.ab "$cases/compile-time.expected.ab" || true; fail "compile-time code: not compile-time.expected.ab" ct.log; }
 grep -q "^skipped W_REDUNDANT_CONVERSION .*ct.ab:8: graph analysis is incomplete" ct.log || fail "compile-time code: the fix inside a # site was not left" ct.log
+
+# The only remaining edit is skipped. The file itself was checked.
+check_status 0 skipped.log ct.ab
+grep -q '^skipped W_REDUNDANT_CONVERSION ' skipped.log || fail "expected a skipped edit" skipped.log
 
 # Code run at compile time (subparser/): `named` in word.ab runs inside `$word`, which the analysis does not expand, so its
 # fix is left; the one in main.ab is applied.

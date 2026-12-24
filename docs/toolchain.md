@@ -558,12 +558,28 @@ last import of a file with a `#compilerGrant`, never one in another project), bu
 build got worse, and refuses a build that stops in the front end.
 
 `ablac fix <file.ab | directory>...` applies the editor's quick fixes to those files and the `.ab` files under those
-directories (not a package's copy, `build/` or a link). By default it prints them as a diff and writes nothing; `--write`
-applies them, `--check` exits 1 while there is one (for CI), `--only W_CODE,...` takes the codes named only, and `--list`
-shows the codes it takes by default: the fixes that keep what the program means (an unused import, a conversion that
-converts nothing, a hand-built JSON value or regex, and the editor's idiom hints such as a `return` that ends a void body or
-`x = x + y`). A fix that is a choice (a did-you-mean, a rename to `_x`) is applied only when `--only` names its code. Each
-fix is kept only when the edited file parses to the same program apart from the edited text and the program, analysed with
+directories (excluding package copies, `build/` and links). By default it prints a diff and writes nothing. Add `--write`
+to apply the fixes.
+
+For CI, `--check` reports the result across all selected files after retries and validated repairs.
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | All selected files were checked and there are no applicable fixes. Skipped edits alone do not fail the check. |
+| 1 | All selected files were checked and at least one fix applies. |
+| 2 | Analysis is still incomplete for at least one selected file, even if fixes apply elsewhere. Usage and command errors also exit 2. |
+
+Checking a directory containing intentionally broken fixtures now returns 2 if those files cannot be analysed.
+In CI, name just the files or directories you want checked. Without `--check`, preview and `--write` still report
+incomplete analysis without failing for it. With `--write --check`, applicable fixes are written even if another
+file cannot be checked. The exit status counts fixes made in that run.
+
+`--only W_CODE,...` selects fixes by code. `--list` shows the default fixes, which keep what the program means
+(an unused import, a conversion that converts nothing, a hand-built JSON value or regex, and the editor's idiom hints
+such as a `return` that ends a void body or `x = x + y`). A fix that is a choice (a did-you-mean, a rename to `_x`)
+is applied only when `--only` names its code.
+
+Each fix is kept only when the edited file parses to the same program apart from the edited text and the program, analysed with
 the edits, has no new error and keeps every other file's declarations; any other fix is listed with its reason. Each file
 is analysed as a program from itself, together with the named files it imports, so a file only another named file imports
 is fixed with that one. The analysis does not run compile-time code (`#` sites): a fix inside one is left, the others are
