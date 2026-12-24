@@ -31,3 +31,52 @@ check parameter-colon E_PARSE_PARAMETER_COLON 1:13 'insert `:`' '' ':' \
     $'fun twice(x@ int): int = x * 2\nfun main: int = twice(3)'
 check result-colon E_PARSE_RESULT_COLON 1:19 'insert `:`' '' ':' \
     $'fun twice(x: int)@ int = x * 2\nfun main: int = twice(3)'
+check bare-value E_PARSE_INITIALIZER 2:11 'insert `=`' '' '=' \
+    $'fun main: int {\n    val x@ 42\n    x\n}'
+check colon-value E_PARSE_INITIALIZER 2:11 'use `=`' ':' '=' \
+    $'fun main: int {\n    val x @ 42\n    x\n}'
+check equal-value E_PARSE_INITIALIZER 2:11 'use `=`' '==' '=' \
+    $'fun main: int {\n    val x @ 42\n    x\n}'
+check compare-condition E_PARSE_CONDITION_ASSIGNMENT 3:11 'use `==`' '=' '==' \
+    $'fun main: int {\n    val x = 1\n    if (x @ 1) 3 else 4\n}'
+
+# Check both a cold and a cached build. Turning off import warnings is independent.
+cat >"$out/compare.ab" <<'ABLA'
+fun main: int {
+    var x = 1
+    x == 2
+    x
+}
+ABLA
+cache=$(mktemp -d "$out/cache.XXXXXXXX")
+trap 'rm -rf "$cache"' EXIT
+export ABLA_CACHE_DIR="$cache"
+for pass in cold warm; do
+    "$compiler" build "$out/compare.ab" --fast --no-warn-unused-imports -o "$out/compare" 2>"$out/$pass.log"
+    [[ $(grep -c '^warning\[W_DISCARDED_COMPARISON\]' "$out/$pass.log") == 1 ]]
+    grep -Fxq "  --> $out/compare.ab:3:5" "$out/$pass.log"
+    grep -F 'use `=`' "$out/$pass.log" >/dev/null
+done
+grep -F 'W_DISCARDED_COMPARISON' "$cache"/native-*.unused >/dev/null
+sed 's/x == 2/x = 2/' "$out/compare.ab" >"$out/update.ab"
+"$compiler" --emit-llvm "$out/update.ab" >/dev/null 2>"$out/update.log"
+if grep -F 'W_DISCARDED_COMPARISON' "$out/update.log"; then exit 1; fi
+
+cat >"$out/operands.ab" <<'ABLA'
+fun one: int = 1
+fun equal(x: int): bool { x == 1 }
+fun main: int {
+    val x = 1
+    one() < x
+    x >= 1 + one()
+    var b = false
+    if (b = true) { x != 3 }
+    if (equal(x)) 1 else 0
+}
+ABLA
+"$compiler" --emit-llvm "$out/operands.ab" >/dev/null 2>"$out/operands.log"
+if grep -F 'W_DISCARDED_COMPARISON' "$out/operands.log"; then exit 1; fi
+
+sed 's/x == 2/x < 2/' "$out/compare.ab" >"$out/less.ab"
+"$compiler" --emit-llvm "$out/less.ab" >/dev/null 2>"$out/less.log"
+[[ $(grep -c '^warning\[W_DISCARDED_COMPARISON\]' "$out/less.log") == 1 ]]

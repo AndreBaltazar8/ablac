@@ -588,6 +588,7 @@ Warnings do not by themselves refuse a build. These categories are separate:
 
 | Code | Control and scope |
 |---|---|
+| `W_DISCARDED_COMPARISON` | Batch builds warn when a statement compares two values and discards the result. A comparison that contains a call or ends a block is exempt. Use `=` for assignment or use the comparison as a condition. |
 | `W_UNUSED_IMPORT` | On for batch builds by default; `--no-warn-unused-imports` or `ABLA_WARN_UNUSED_IMPORTS=0` disables it, `--warn-unused-imports` enables it over the environment; cached builds replay their saved import warnings |
 | `W_UNUSED_LOCAL` | Opt in with `--warn-unused-locals`; an unused local binding in the project's own checked code |
 | `W_UNUSED_PARAMETER` | Opt in with `--warn-unused-parameters`; an unused parameter, with exported/native/protocol cases excluded |

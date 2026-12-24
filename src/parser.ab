@@ -2194,6 +2194,10 @@ class BootstrapParser(
         this.destructureLocals(names, temporary, localKind, statements)
     }
 
+    fun atLiteral(): bool =
+        this.at(BOOTSTRAP_TOKEN_INTEGER) || this.at(BOOTSTRAP_TOKEN_FLOAT) || this.at(BOOTSTRAP_TOKEN_STRING_START) ||
+        this.at(BOOTSTRAP_TOKEN_TRUE) || this.at(BOOTSTRAP_TOKEN_FALSE) || this.at(BOOTSTRAP_TOKEN_NULL)
+
     fun parseLocal(): BootstrapExpression {
         val start = this.tokens[this.position]
         val localKind = bootstrapTokenKindName(this.tokens[this.position].kind())
@@ -2201,8 +2205,21 @@ class BootstrapParser(
         val name = this.tokens[this.position]
         this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
         var declaredType = "inferred"
+        var recoverValue = false
         if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
-            declaredType = this.parseType()
+            if (this.atLiteral()) {
+                val colon = this.tokens[this.position - 1]
+                this.failAt("INITIALIZER", "expected a type after `:`", colon.begin(), colon.end(),
+                    "use `=` before the initial value")
+                recoverValue = true
+            } else declaredType = this.parseType()
+        } else if (this.at(BOOTSTRAP_TOKEN_EQUAL_EQUAL)) {
+            this.fail("INITIALIZER", "`==` compares two values", "use `=` before the initial value")
+            this.position += 1
+            recoverValue = true
+        } else if (this.atLiteral() && name.kind() == BOOTSTRAP_TOKEN_IDENTIFIER) {
+            this.fail("INITIALIZER", "missing `=` after the name", "insert `=` before the initial value")
+            recoverValue = true
         }
         var initializer = BootstrapExpression(
             "missing",
@@ -2231,7 +2248,7 @@ class BootstrapParser(
                     )
                 ]
             )
-        } else if (this.consume(BOOTSTRAP_TOKEN_EQUAL)) {
+        } else if (recoverValue || this.consume(BOOTSTRAP_TOKEN_EQUAL)) {
             this.skipSeparators()
             initializer = this.parseExpression()
         }
@@ -2520,7 +2537,16 @@ class BootstrapParser(
             this.expect(BOOTSTRAP_TOKEN_IF)
             this.expect(BOOTSTRAP_TOKEN_LPAREN)
             this.skipSeparators()
+            val first = this.position
             val condition = this.parseExpression()
+            // Assignment is an expression. Only suggest a comparison for a binding
+            // that cannot be assigned to, and only for a plain `=`.
+            if (condition.kind == "assign" && this.tokens[first].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+                this.tokens[first + 1].kind() == BOOTSTRAP_TOKEN_EQUAL && this.stableBinding(condition.text)) {
+                val equal = this.tokens[first + 1]
+                this.failAt("CONDITION_ASSIGNMENT", "cannot assign to `${condition.text}` in this condition",
+                    equal.begin(), equal.end(), "use `==` to compare the values")
+            }
             this.skipSeparators()
             this.expect(BOOTSTRAP_TOKEN_RPAREN)
             this.skipSeparators()
