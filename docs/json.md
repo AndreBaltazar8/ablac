@@ -893,12 +893,15 @@ fun main {
 // true ping 200
 ```
 
-`HttpRequest.parseJson` accepts `application/json` and media types whose subtype
-ends in `+json`; matching is ASCII case-insensitive and ignores parameters. A
+`HttpRequest.parseJson` and `HttpResponse.parseJson` accept `application/json` and media types whose subtype
+ends in `+json`. Matching is ASCII case-insensitive and ignores parameters. A
 missing or unsupported Content-Type returns `unsupported_media_type` (its message is
 "Content-Type must be application/json (or a media type ending in +json)") without
-parsing the body. `httpJsonLimits()` currently uses the standard conservative
-limits.
+parsing the body. Both take an optional `JsonLimits` argument that defaults to
+`httpJsonLimits()`. A JSON error body on a 4xx or 5xx response can be parsed
+the same way. Check both `succeeded` and `complete` on the client result
+before calling `result.response.parseJson()` and check its own `succeeded`
+before using the JSON value.
 
 `httpJsonValue` replaces every supplied Content-Type with exactly
 `application/json; charset=utf-8`. `httpPostJson` does the same and adds
