@@ -1,4 +1,6 @@
 import "abla/sys/linux/fs"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
 import "manifest_grammar.ab"
 import "abla/sys/linux/process"
 import "eval.ab"
@@ -1077,29 +1079,66 @@ fun bootstrapPackageGitWriteTree(directory: string): string {
     result
 }
 
-fun bootstrapPackageCacheValid(package: BootstrapLockedPackage, root: string): bool {
-    val source = "$root/source"
-    var valid = Path(source).info().isDirectory() &&
-        Path("$root/provider").readText() == package.provider &&
-        Path("$root/digest").readText() == package.digest
-    if (valid && package.provider == "git") {
-        valid = Path("$root/identity").readText() == package.identity &&
-            Path("$root/revision").readText() == package.revision &&
-            Path("$root/source-url").readText() == package.source
-    }
-    // The files are the tree the lock names. git inside the entry is not asked: its index, config (core.fsmonitor is a command) and objects are as writable as the files.
-    valid && bootstrapPackageDirectoryDigest(source, false) == package.digest
+// Only a completed check can establish a mismatch. A diagnostic stops the
+// operation before it tries another copy, fetches or replaces anything.
+class BootstrapPackageCheck(val valid: bool, val diagnostic: string = "")
+
+private fun bootstrapPackageCheckFailure(path: string, reason: string): BootstrapPackageCheck =
+    BootstrapPackageCheck(false, "error[E_PACKAGE_DIGEST_CHECK]: cannot verify '$path': $reason\n")
+
+// Like Path.info(), but keep the stat error. ENOENT and ENOTDIR mean there
+// is no copy at this path. Other errors do not establish that it is absent.
+private trusted fun bootstrapPackageCheckPath(path: string, directory: bool): BootstrapPackageCheck {
+    val status = nativeByteBuffer(144)
+    val result = linuxSyscall4(262, -100, nativeCStringAddress(path), nativePointerAddress(status.address), 0)
+    val mode = if (result == 0) status.loadI64(24) & 0o170000 else 0
+    status.close()
+    if (result == -2 || result == -20) return BootstrapPackageCheck(false)
+    if (result != 0) return bootstrapPackageCheckFailure(path, "stat failed (errno ${-result})")
+    BootstrapPackageCheck(mode == (if (directory) 0o040000 else 0o100000))
 }
+
+private fun bootstrapPackageMarkers(root: string, names: array<string>, expected: array<string>): BootstrapPackageCheck {
+    for (index in 0 until names.size) {
+        val path = "$root/${names[index]}"
+        val file = bootstrapPackageCheckPath(path, false)
+        if (!file.valid) return file
+        val read = Path(path).readTextResult()
+        if (!read.succeeded) return bootstrapPackageCheckFailure(path, "cannot read marker (errno ${read.errorCode})")
+        if (read.text != expected[index]) return BootstrapPackageCheck(false)
+    }
+    BootstrapPackageCheck(true)
+}
+
+fun bootstrapPackageCacheValid(package: BootstrapLockedPackage, root: string): BootstrapPackageCheck {
+    val source = "$root/source"
+    val directory = bootstrapPackageCheckPath(source, true)
+    if (!directory.valid) return directory
+    val markers = bootstrapPackageMarkers(root, ["provider", "digest"], [package.provider, package.digest])
+    if (!markers.valid) return markers
+    if (package.provider == "git") {
+        val git = bootstrapPackageMarkers(root, ["identity", "revision", "source-url"], [package.identity, package.revision, package.source])
+        if (!git.valid) return git
+    }
+    // Never use the index, config or objects in the entry itself.
+    bootstrapPackageDirectoryDigest(source, false, package.digest)
+}
+
+class BootstrapPackageCacheLookup(val root: string, val diagnostic: string = "")
 
 // Only locked readers may fall back to the old revision-only path. Writers
 // and concurrent publishers must always validate their exact destination.
-fun bootstrapPackageReadableCache(package: BootstrapLockedPackage, root: string): string {
-    if (bootstrapPackageCacheValid(package, root)) return root
+fun bootstrapPackageReadableCache(package: BootstrapLockedPackage, root: string): BootstrapPackageCacheLookup {
+    val current = bootstrapPackageCacheValid(package, root)
+    if (current.valid) return BootstrapPackageCacheLookup(root)
+    if (current.diagnostic != "") return BootstrapPackageCacheLookup("", current.diagnostic)
     if (package.provider == "git") {
         val legacy = "${bootstrapPackageCacheRoot()}/git/${package.name}/${package.revision}"
-        if (bootstrapPackageCacheValid(package, legacy)) return legacy
+        val previous = bootstrapPackageCacheValid(package, legacy)
+        if (previous.valid) return BootstrapPackageCacheLookup(legacy)
+        if (previous.diagnostic != "") return BootstrapPackageCacheLookup("", previous.diagnostic)
     }
-    ""
+    BootstrapPackageCacheLookup("")
 }
 
 // The root of the dependency copy (`.../.abla/packages/<name>/source` or a checked-in `.../vendor/<name>`) a module path
@@ -1128,7 +1167,7 @@ fun bootstrapPackageCopyRootOf(path: string): string {
 // Publishes the finished entry `temporary` as `root` (the cache path of `package`) by rename. An entry already there that is valid is another build's
 // identical one: it stays, and `temporary` is dropped (removing it first broke the build reading it, and made the loser of two parallel fills fail). One that
 // is not valid is moved aside, then removed. Group and others cannot write what is published, whatever the umask.
-fun bootstrapPackagePublishEntry(temporary: string, root: string, package: BootstrapLockedPackage): bool {
+fun bootstrapPackagePublishEntry(temporary: string, root: string, package: BootstrapLockedPackage): BootstrapPackageResult {
     if (!linuxHostIsWindows()) {
         val chmod = linuxCommand("chmod")
         chmod.argument("-R")
@@ -1136,25 +1175,25 @@ fun bootstrapPackagePublishEntry(temporary: string, root: string, package: Boots
         chmod.argument("--")
         chmod.argument("go-w")
         chmod.argument(temporary)
-        if (chmod.run() != 0) return false
+        if (chmod.run() != 0) return BootstrapPackageResult(1, "")
     }
     var aside = ""
     if (Path(root).exists()) {
-        if (bootstrapPackageCacheValid(package, root)) {
+        val existing = bootstrapPackageCacheValid(package, root)
+        if (existing.diagnostic != "") return BootstrapPackageResult(1, existing.diagnostic)
+        if (existing.valid) {
             bootstrapPackageRemoveTree(temporary)
-            return true
+            return BootstrapPackageResult(0, "")
         }
         aside = "$root.old.${linuxProcessId()}"
         bootstrapPackageRemoveTree(aside)
         if (!Path(root).moveTo(Path(aside))) aside = ""
     }
-    var moved = Path(temporary).moveTo(Path(root))
-    if (!moved && bootstrapPackageCacheValid(package, root)) {
-        bootstrapPackageRemoveTree(temporary)
-        moved = true
-    }
+    val moved = Path(temporary).moveTo(Path(root))
+    val winner = if (moved) BootstrapPackageCheck(true) else bootstrapPackageCacheValid(package, root)
+    if (!moved && winner.valid) bootstrapPackageRemoveTree(temporary)
     if (aside != "") bootstrapPackageRemoveTree(aside)
-    moved
+    BootstrapPackageResult(if (winner.valid) 0 else 1, winner.diagnostic)
 }
 
 // Whether the module at `path` is reached through a symbolic link of its dependency copy that leaves the package. An
@@ -1405,10 +1444,10 @@ fun bootstrapPackageFetch(
         state.argument("$temporary/source")
         state.argument("status")
         state.argument("--porcelain")
-        val observed = state.capture()
-        if (observed.status != 0 || bootstrapPackageTrim(observed.output) != "") {
+        val observed = bootstrapPackageDigestGit(state, "status", "$temporary/source", "")
+        if (!observed.valid) {
             status = 1
-            diagnostic =
+            diagnostic = if (observed.diagnostic != "") observed.diagnostic else
                 "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${dependency.name}', revision '$revision': its checkout on this file system is not the revision's tree (paths that differ only in case or Unicode form collapse to one file here, or a file could not be written)\n"
         }
     }
@@ -1434,7 +1473,9 @@ fun bootstrapPackageFetch(
             dependency.name, "git", dependency.identity, dependency.source,
             dependency.selectorKind, dependency.selector, revision, digest, "entry.ab"
         )
-        if (!bootstrapPackagePublishEntry(temporary, root, published)) status = 1
+        val publication = bootstrapPackagePublishEntry(temporary, root, published)
+        status = publication.status
+        diagnostic = publication.diagnostic
     }
     if (status != 0) {
         bootstrapPackageRemoveTree(temporary)
@@ -1529,12 +1570,14 @@ fun bootstrapPackagePublishContent(
             dependency.name, "content", dependency.identity, "", "", "",
             dependency.resolvedRevision, digest, dependency.resolvedEntry
         )
-        if (!bootstrapPackagePublishEntry(temporary, root, published)) status = 1
+        val publication = bootstrapPackagePublishEntry(temporary, root, published)
+        status = publication.status
+        diagnostic = publication.diagnostic
         if (status == 0) source = "$root/source"
     }
     if (status != 0) {
         bootstrapPackageRemoveTree(temporary)
-        diagnostic =
+        if (diagnostic == "") diagnostic =
             "error[E_IMPORT_PROVIDER_RESOLUTION]: provider '${dependency.identity}' returned invalid, duplicate, oversized, or unpublishable source files for dependency '${dependency.name}'\n"
     }
     BootstrapPackageContentResult(status, diagnostic, digest, source)
@@ -1623,11 +1666,6 @@ fun bootstrapPackageStringsContain(
     found
 }
 
-fun bootstrapPackageCheckoutValid(
-    source: string,
-    package: BootstrapLockedPackage
-): bool = Path(source).info().isDirectory() && bootstrapPackageDirectoryDigest(source, false) == package.digest
-
 // Whether the prepared copy at `packageRoot` (.abla/packages/<name>) is the locked tree of `package`: its markers name the
 // locked revision and digest, and its files hash to that digest. An import reads the copy, so the markers alone prove
 // nothing: a restored CI cache, a commit of .abla or a compile-time write can change the files and leave them. A copy made
@@ -1635,20 +1673,23 @@ fun bootstrapPackageCheckoutValid(
 // Hashing every copy on every build costs about 60 ms per package of a few hundred files, so a copy that hashed to the digest is
 // recorded by its fingerprint (bootstrapPackageTreeFingerprint) in the package cache, and a later build whose copy has the same
 // fingerprint skips the hash.
-fun bootstrapPackagePreparedValid(packageRoot: string, package: BootstrapLockedPackage, fromVendor: bool): bool {
+fun bootstrapPackagePreparedValid(packageRoot: string, package: BootstrapLockedPackage, fromVendor: bool): BootstrapPackageCheck {
     val source = "$packageRoot/source"
     // The three markers the loader checks (bootstrapResolvePackageImport): a copy whose source-url is not the lock's is
     // prepared again, never left for the loader to refuse.
-    if (Path("$packageRoot/revision").readText() != package.revision || Path("$packageRoot/digest").readText() != package.digest ||
-        Path("$packageRoot/source-url").readText() != package.source || !Path(source).info().isDirectory()) return false
+    val markers = bootstrapPackageMarkers(packageRoot, ["revision", "digest", "source-url"],
+        [package.revision, package.digest, package.source])
+    if (!markers.valid) return markers
+    val directory = bootstrapPackageCheckPath(source, true)
+    if (!directory.valid) return directory
     val absolute = if (Path(source).isAbsolute()) source else currentDirectory().child(source).text
     val record = Path(bootstrapPackageCacheRoot()).child("verified").child(ctContentKey("$absolute\n${package.digest}\n$fromVendor"))
     // Taken before the hash: a file changed while it is hashed fails the hash, or changes the fingerprint after it.
     val fingerprint = bootstrapPackageTreeFingerprint(source)
-    if (fingerprint != "" && record.readText() == fingerprint) return true
-    if (bootstrapPackageDirectoryDigest(source, fromVendor) != package.digest) return false
-    if (fingerprint != "" && record.parent().createDirectories()) record.writeTextAtomic(fingerprint)
-    true
+    if (fingerprint != "" && record.readText() == fingerprint) return BootstrapPackageCheck(true)
+    val checked = bootstrapPackageDirectoryDigest(source, fromVendor, package.digest)
+    if (checked.valid && fingerprint != "" && record.parent().createDirectories()) record.writeTextAtomic(fingerprint)
+    checked
 }
 
 fun bootstrapPackageValidateCapabilityPolicy(
@@ -2179,59 +2220,89 @@ fun bootstrapPackageValidateDependencies(
     BootstrapPackageResult(status, diagnostic)
 }
 
-// The tree hash of a vendored copy with its two marker files left out: what `git write-tree` gives for the same
-// files, so it is the digest abla.lock records. The markers say which revision a copy claims to be; this says
-// whether the files are the ones the lock was made from.
-// The tree digest of the files of `directory` (as `git add` makes it in a repository of ours with attributes unset, never by git inside the directory,
-// whose index, config and objects a writer of the files could set as it likes); `excludeMarkers` leaves out the two marker files of a vendored copy.
-fun bootstrapPackageDirectoryDigest(directory: string, excludeMarkers: bool): string {
-    // git runs inside the vendored directory, so every path it is given must not depend on the working directory. The
-    // scratch repository lives in the package cache: a build of a vendored project creates nothing in the project.
-    val cacheRoot = bootstrapPackageCacheRoot()
-    val scratchName = "$cacheRoot/vendor-check.${linuxProcessId()}"
-    val scratch = if (Path(cacheRoot).isAbsolute()) scratchName else currentDirectory().child(scratchName).text
-    bootstrapPackageRemoveTree(scratch)
-    var result = ""
-    if (Path(scratch).parent().createDirectories()) {
-        val init = bootstrapPackageGit()
-        init.argument("init")
-        init.argument("--quiet")
-        init.argument("--bare")
-        init.argument("--object-format=sha1")
-        init.argument(scratch)
-        if (init.run() == 0 && bootstrapPackageRawAttributes(scratch)) {
-            val add = bootstrapPackageGit()
-            add.workingDirectory = directory
-            add.argument("--git-dir=$scratch")
-            add.argument("--work-tree=.")
-            add.argument("add")
-            add.argument("--all")
-            add.argument("--force")
-            add.argument("--")
-            add.argument(".")
-            if (excludeMarkers) {
-                add.argument(":(exclude).abla-revision")
-                add.argument(":(exclude).abla-digest")
-            }
-            if (add.run() == 0) {
-                val write = bootstrapPackageGit()
-                write.argument("--git-dir=$scratch")
-                write.argument("write-tree")
-                val captured = write.capture()
-                if (captured.status == 0) result = bootstrapPackageTrim(captured.output)
-            }
-        }
+// Keep stderr separate from the tree ID and distinguish failure to start
+// from an exit status returned by git itself.
+private fun bootstrapPackageDigestGit(command: LinuxCommand, step: string, directory: string,
+    expected: string? = null): BootstrapPackageCheck {
+    val result = linuxPipelineStart([command], false, true, true).wait()
+    val errors = bootstrapPackageTrim(result.errors)
+    val detail = if (errors == "") "" else "\n$errors"
+    if (result.launchError != "") {
+        val reason = if (result.status == 127) "check git on PATH and access to the working directory" else result.launchError
+        return bootstrapPackageCheckFailure(directory, "git $step failed to start (status ${result.status}): $reason$detail")
     }
-    bootstrapPackageRemoveTree(scratch)
-    result
+    if (result.status != 0) {
+        return bootstrapPackageCheckFailure(directory, "git $step exited with status ${result.status}$detail")
+    }
+    if (expected == null) return BootstrapPackageCheck(true)
+    val output = bootstrapPackageTrim(result.output)
+    if (step == "write-tree" && !bootstrapPackageHexRevision(output)) {
+        return bootstrapPackageCheckFailure(directory, "git write-tree returned an invalid tree ID$detail")
+    }
+    BootstrapPackageCheck(output == expected)
 }
 
-fun bootstrapPackageVendorDigest(projectRoot: string, vendorRoot: string): string = bootstrapPackageDirectoryDigest(vendorRoot, true)
+// Never trust the index, config or objects in the directory being checked.
+// The caller owns scratch and may read the verified objects before cleanup.
+private fun bootstrapPackageCheckTree(directory: string, excludeMarkers: bool, expected: string, scratch: string): BootstrapPackageCheck {
+    if (!Path(scratch).parent().createDirectories()) return bootstrapPackageCheckFailure(directory, "cannot create parent of '$scratch'")
+    if (!Path(scratch).removeTree()) return bootstrapPackageCheckFailure(directory, "cannot clear '$scratch'")
+    val init = bootstrapPackageGit()
+    init.argument("init")
+    init.argument("--quiet")
+    init.argument("--bare")
+    init.argument("--object-format=sha1")
+    init.argument(scratch)
+    val initialized = bootstrapPackageDigestGit(init, "init", directory)
+    if (!initialized.valid) return initialized
+    if (!bootstrapPackageRawAttributes(scratch)) return bootstrapPackageCheckFailure(directory, "cannot write '$scratch/info/attributes'")
+    val add = bootstrapPackageGit()
+    add.workingDirectory = directory
+    add.argument("--git-dir=$scratch")
+    add.argument("--work-tree=.")
+    add.argument("add")
+    add.argument("--all")
+    add.argument("--force")
+    add.argument("--")
+    add.argument(".")
+    if (excludeMarkers) {
+        add.argument(":(exclude).abla-revision")
+        add.argument(":(exclude).abla-digest")
+    }
+    val added = bootstrapPackageDigestGit(add, "add", directory)
+    if (!added.valid) return added
+    val write = bootstrapPackageGit()
+    write.argument("--git-dir=$scratch")
+    write.argument("write-tree")
+    bootstrapPackageDigestGit(write, "write-tree", directory, expected)
+}
+
+private fun bootstrapPackageScratchPath(operation: string): string {
+    val cacheRoot = bootstrapPackageCacheRoot()
+    val name = "$cacheRoot/$operation.${linuxProcessId()}"
+    if (Path(cacheRoot).isAbsolute()) name else currentDirectory().child(name).text
+}
+
+fun bootstrapPackageDirectoryDigest(directory: string, excludeMarkers: bool, expected: string): BootstrapPackageCheck {
+    val scratch = bootstrapPackageScratchPath("vendor-check")
+    val checked = bootstrapPackageCheckTree(directory, excludeMarkers, expected, scratch)
+    Path(scratch).removeTree()
+    checked
+}
+
+private fun bootstrapPackageVendorMarkers(vendorRoot: string, package: BootstrapLockedPackage): BootstrapPackageCheck =
+    bootstrapPackageMarkers(vendorRoot, [".abla-revision", ".abla-digest"], [package.revision, package.digest])
 
 fun bootstrapPackageVendorMarked(vendorRoot: string, package: BootstrapLockedPackage): bool =
-    Path("$vendorRoot/.abla-revision").readText() == package.revision &&
-        Path("$vendorRoot/.abla-digest").readText() == package.digest &&
-        Path(vendorRoot).info().isDirectory()
+    bootstrapPackageVendorMarkers(vendorRoot, package).valid
+
+private fun bootstrapPackageCheckVendor(vendorRoot: string, package: BootstrapLockedPackage): BootstrapPackageCheck {
+    val marked = bootstrapPackageVendorMarkers(vendorRoot, package)
+    if (!marked.valid) return marked
+    val checked = bootstrapPackageDirectoryDigest(vendorRoot, true, package.digest)
+    if (!checked.valid && checked.diagnostic == "") return BootstrapPackageCheck(false, bootstrapPackageVendorMismatch(package))
+    checked
+}
 
 fun bootstrapPackageVendorMismatch(package: BootstrapLockedPackage): string =
     "error[E_PACKAGE_VENDOR_DIGEST_MISMATCH]: the vendored copy of dependency '${package.name}' (vendor/${package.name}) does not match the digest '${package.digest}' in abla.lock: its files differ from the locked revision\nhelp: Move 'vendor/${package.name}' outside vendor/ to save local changes. Restore the entire directory from a copy matching abla.lock, or run 'ablac package vendor --offline' from the project root if all missing packages are cached.\n"
@@ -2361,40 +2432,6 @@ fun bootstrapPackageTreeFile(gitArguments: array<string>, tree: string, name: st
     BootstrapPackageDependencyFile(true, captured.output, "")
 }
 
-// The scratch repository holding the tree of a vendored copy (as bootstrapPackageVendorDigest builds it), or "": the
-// bytes then come from the objects `git add` made, whose tree the caller compares with the lock's digest.
-fun bootstrapPackageVendorScratch(vendorRoot: string): string {
-    val cacheRoot = bootstrapPackageCacheRoot()
-    val scratchName = "$cacheRoot/vendor-read.${linuxProcessId()}"
-    val scratch = if (Path(cacheRoot).isAbsolute()) scratchName else currentDirectory().child(scratchName).text
-    bootstrapPackageRemoveTree(scratch)
-    if (!Path(scratch).parent().createDirectories()) return ""
-    val init = bootstrapPackageGit()
-    init.argument("init")
-    init.argument("--quiet")
-    init.argument("--bare")
-    init.argument("--object-format=sha1")
-    init.argument(scratch)
-    if (init.run() != 0) return ""
-    if (!bootstrapPackageRawAttributes(scratch)) return ""
-    val add = bootstrapPackageGit()
-    add.workingDirectory = vendorRoot
-    add.argument("--git-dir=$scratch")
-    add.argument("--work-tree=.")
-    add.argument("add")
-    add.argument("--all")
-    add.argument("--force")
-    add.argument("--")
-    add.argument(".")
-    add.argument(":(exclude).abla-revision")
-    add.argument(":(exclude).abla-digest")
-    if (add.run() != 0) {
-        bootstrapPackageRemoveTree(scratch)
-        return ""
-    }
-    scratch
-}
-
 // The file `relative` of the direct dependency `name` of the package `sitePackage` ("" the root project at `root`, whose
 // manifest is `rootManifest`), from the root's lock: the dependency must be in that package's own manifest, match a
 // lock record that pins a content digest, and be present as a checked-in vendor copy or a prepared copy under
@@ -2434,44 +2471,30 @@ fun bootstrapPackageReadDependencyFile(
     }
     val package = lock.packages[lockedIndex]
     val vendor = "$root/vendor/$name"
-    if (bootstrapPackageVendorMarked(vendor, package)) {
-        val scratch = bootstrapPackageVendorScratch(vendor)
-        if (scratch == "") {
-            return bootstrapPackageDependencyFileFailure("E_PACKAGE_FILE_UNAVAILABLE", name, relative, "the vendored copy cannot be read")
-        }
-        val write = bootstrapPackageGit()
-        write.argument("--git-dir=$scratch")
-        write.argument("write-tree")
-        val tree = write.capture()
-        if (tree.status != 0 || bootstrapPackageTrim(tree.output) != package.digest) {
-            bootstrapPackageRemoveTree(scratch)
-            return BootstrapPackageDependencyFile(false, "", bootstrapPackageVendorMismatch(package))
-        }
-        val read = bootstrapPackageTreeFile(["--git-dir=$scratch"], package.digest, name, relative)
-        bootstrapPackageRemoveTree(scratch)
-        return read
-    }
+    val marked = bootstrapPackageVendorMarkers(vendor, package)
+    if (marked.diagnostic != "") return BootstrapPackageDependencyFile(false, "", marked.diagnostic)
     val packageRoot = "$root/.abla/packages/$name"
-    val source = "$packageRoot/source"
-    if (Path("$packageRoot/revision").readText() != package.revision || Path("$packageRoot/digest").readText() != package.digest ||
-        !bootstrapPackageCheckoutValid(source, package)) {
-        return bootstrapPackageDependencyFileFailure("E_PACKAGE_FILE_UNAVAILABLE", name, relative,
+    val source = if (marked.valid) vendor else "$packageRoot/source"
+    if (!marked.valid) {
+        val markers = bootstrapPackageMarkers(packageRoot, ["revision", "digest"], [package.revision, package.digest])
+        val directory = if (markers.valid) bootstrapPackageCheckPath(source, true) else markers
+        if (directory.diagnostic != "") return BootstrapPackageDependencyFile(false, "", directory.diagnostic)
+        val checkout = if (directory.valid) bootstrapPackageDirectoryDigest(source, false, package.digest)
+            else BootstrapPackageCheck(false)
+        if (checkout.diagnostic != "") return BootstrapPackageDependencyFile(false, "", checkout.diagnostic)
+        if (!checkout.valid) return bootstrapPackageDependencyFileFailure("E_PACKAGE_FILE_UNAVAILABLE", name, relative,
             "its locked revision '${package.revision}' is not prepared under the project (a build prepares it from the cache; this read never fetches)")
     }
-    val scratch = bootstrapPackageVendorScratch(source)
-    if (scratch == "") {
-        return bootstrapPackageDependencyFileFailure("E_PACKAGE_FILE_UNAVAILABLE", name, relative, "the prepared copy cannot be read")
-    }
-    val write = bootstrapPackageGit()
-    write.argument("--git-dir=$scratch")
-    write.argument("write-tree")
-    val tree = write.capture()
-    if (tree.status != 0 || bootstrapPackageTrim(tree.output) != package.digest) {
-        bootstrapPackageRemoveTree(scratch)
+    val scratch = bootstrapPackageScratchPath("vendor-read")
+    val checked = bootstrapPackageCheckTree(source, true, package.digest, scratch)
+    if (!checked.valid) {
+        Path(scratch).removeTree()
+        if (checked.diagnostic != "") return BootstrapPackageDependencyFile(false, "", checked.diagnostic)
+        if (marked.valid) return BootstrapPackageDependencyFile(false, "", bootstrapPackageVendorMismatch(package))
         return bootstrapPackageDependencyFileFailure("E_PACKAGE_FILE_UNAVAILABLE", name, relative, "the prepared copy of '${package.revision}' does not hold the locked files")
     }
     val read = bootstrapPackageTreeFile(["--git-dir=$scratch"], package.digest, name, relative)
-    bootstrapPackageRemoveTree(scratch)
+    Path(scratch).removeTree()
     read
 }
 
@@ -2492,23 +2515,23 @@ fun bootstrapPackageMaterialize(
 ): BootstrapPackageResult {
     val cacheRoot = bootstrapPackageCachePath(package)
     val vendorRoot = "$projectRoot/vendor/${package.name}"
-    val vendorMarked = bootstrapPackageVendorMarked(vendorRoot, package)
+    val vendor = bootstrapPackageCheckVendor(vendorRoot, package)
+    if (vendor.diagnostic != "") return BootstrapPackageResult(1, vendor.diagnostic)
+    val vendorValid = vendor.valid
     var status = 0
     var diagnostic = ""
-    // A vendored copy that claims the locked revision must also hold the locked files: a mismatch is an error, not
-    // a reason to fall back to another copy.
-    if (vendorMarked && bootstrapPackageVendorDigest(projectRoot, vendorRoot) != package.digest) {
-        return BootstrapPackageResult(1, bootstrapPackageVendorMismatch(package))
-    }
-    val vendorValid = vendorMarked
     val packageRoot = "$projectRoot/.abla/packages/${package.name}"
     // Offline build and run only need the locked local copy. Vendor still
     // needs a source to publish, and a marked vendor tree takes precedence.
-    if (offline && allowPrepared && !vendorValid &&
-        bootstrapPackagePreparedValid(packageRoot, package, false)) {
-        return BootstrapPackageResult(0, "")
+    val triedPrepared = offline && allowPrepared && !vendorValid
+    if (triedPrepared) {
+        val prepared = bootstrapPackagePreparedValid(packageRoot, package, false)
+        if (prepared.diagnostic != "") return BootstrapPackageResult(1, prepared.diagnostic)
+        if (prepared.valid) return BootstrapPackageResult(0, "")
     }
-    var readable = if (vendorValid) "" else bootstrapPackageReadableCache(package, cacheRoot)
+    val cache = if (vendorValid) BootstrapPackageCacheLookup("") else bootstrapPackageReadableCache(package, cacheRoot)
+    if (cache.diagnostic != "") return BootstrapPackageResult(1, cache.diagnostic)
+    var readable = cache.root
     if (!vendorValid && readable == "") {
         if (offline) {
             status = 1
@@ -2528,17 +2551,19 @@ fun bootstrapPackageMaterialize(
             status = fetched.status
             diagnostic = fetched.diagnostic
             readable = cacheRoot
-            if (status == 0 && !bootstrapPackageCacheValid(package, cacheRoot)) {
-                status = 1
-                diagnostic =
-                    "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${package.name}', ImportSource '${package.identity}', locked revision '${package.revision}' does not match digest '${package.digest}'\n"
+            if (status == 0) {
+                val checked = bootstrapPackageCacheValid(package, cacheRoot)
+                if (checked.diagnostic != "") return BootstrapPackageResult(1, checked.diagnostic)
+                if (!checked.valid) return BootstrapPackageResult(1,
+                    "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${package.name}', ImportSource '${package.identity}', locked revision '${package.revision}' does not match digest '${package.digest}'\n")
             }
         }
     }
-    val sourceRoot = "$packageRoot/source"
+    if (status != 0) return BootstrapPackageResult(status, diagnostic)
     // A valid vendored copy does not vouch for the prepared one: imports read the prepared copy first.
-    val existing = bootstrapPackagePreparedValid(packageRoot, package, vendorValid)
-    if (status == 0 && !existing) {
+    val existing = if (triedPrepared) BootstrapPackageCheck(false) else bootstrapPackagePreparedValid(packageRoot, package, vendorValid)
+    if (existing.diagnostic != "") return BootstrapPackageResult(1, existing.diagnostic)
+    if (!existing.valid) {
         val temporary = "$packageRoot.tmp.${linuxProcessId()}"
         bootstrapPackageRemoveTree(temporary)
         val materializationSource = if (vendorValid) vendorRoot
@@ -2547,10 +2572,13 @@ fun bootstrapPackageMaterialize(
             status = 1
         }
         // What the build reads is what was hashed: the copy, after it was made, not the entry before (a writer of the cache could swap it in between).
-        if (status == 0 && bootstrapPackageDirectoryDigest("$temporary/source", vendorValid) != package.digest) {
-            status = 1
-            diagnostic =
-                "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${package.name}', locked revision '${package.revision}': the files copied for this build are not the locked tree (the cache entry or the vendored copy changed while it was copied)\n"
+        if (status == 0) {
+            val copied = bootstrapPackageDirectoryDigest("$temporary/source", vendorValid, package.digest)
+            if (!copied.valid) {
+                status = 1
+                diagnostic = if (copied.diagnostic != "") copied.diagnostic else
+                    "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${package.name}', locked revision '${package.revision}': the files copied for this build are not the locked tree (the cache entry or the vendored copy changed while it was copied)\n"
+            }
         }
         if (status == 0) {
             var written = Path("$temporary/revision").writeText(package.revision)
@@ -2651,18 +2679,17 @@ fun bootstrapPackageInstallLocked(projectRoot: string, offline: bool): Bootstrap
     for (package in lock.packages) {
         // A checked-in vendor copy at the locked revision is what a build resolves to: nothing to install.
         val vendor = "$projectRoot/vendor/${package.name}"
-        if (bootstrapPackageVendorMarked(vendor, package)) {
-            if (bootstrapPackageVendorDigest(projectRoot, vendor) != package.digest) {
-                return BootstrapPackageResult(1, bootstrapPackageVendorMismatch(package))
-            }
-            // An import takes a prepared copy at the locked revision before the vendored tree: one whose files are not the
-            // locked tree goes, so the import reads vendor/.
-            val prepared = "$projectRoot/.abla/packages/${package.name}"
-            if (Path(prepared).exists() && !bootstrapPackagePreparedValid(prepared, package, true)) bootstrapPackageRemoveTree(prepared)
+        val checked = bootstrapPackageCheckVendor(vendor, package)
+        if (checked.diagnostic != "") return BootstrapPackageResult(1, checked.diagnostic)
+        val root = "$projectRoot/.abla/packages/${package.name}"
+        val prepared = bootstrapPackagePreparedValid(root, package, checked.valid)
+        if (prepared.diagnostic != "") return BootstrapPackageResult(1, prepared.diagnostic)
+        if (prepared.valid) continue
+        if (checked.valid) {
+            // Imports prefer prepared copies. Remove only a known mismatch.
+            if (Path(root).exists()) bootstrapPackageRemoveTree(root)
             continue
         }
-        val root = "$projectRoot/.abla/packages/${package.name}"
-        if (bootstrapPackagePreparedValid(root, package, false)) continue
         val materialized = bootstrapPackageMaterialize(projectRoot, package, offline)
         if (materialized.status != 0) return materialized
         installed = true
@@ -2692,20 +2719,26 @@ fun bootstrapPackageVendorWithDependencies(
         val target = "$temporary/${package.name}"
         // Preparation may have used vendor/ without filling the cache. Stage
         // each locked package separately so a mixed graph works offline too.
-        val fromVendor = bootstrapPackageVendorMarked(existing, package)
-        if (fromVendor) {
+        val marked = bootstrapPackageVendorMarkers(existing, package)
+        if (marked.diagnostic != "") {
+            status = 1
+            diagnostic = marked.diagnostic
+        } else if (marked.valid) {
             if (!bootstrapPackageCopyTree(existing, target)) status = 1
         } else {
             val readable = bootstrapPackageReadableCache(package, bootstrapPackageCachePath(package))
-            if (readable == "" || !bootstrapPackageCopyTree("$readable/source", target)) status = 1
+            if (readable.root == "" || !bootstrapPackageCopyTree("${readable.root}/source", target)) {
+                status = 1
+                diagnostic = readable.diagnostic
+            }
         }
         if (status == 0) bootstrapPackageRemoveTree("$target/.git")
-        if (status == 0 && fromVendor) {
+        if (status == 0 && marked.valid) {
             // Validate what will be published, even if the original changed during the copy.
-            if (!bootstrapPackageVendorMarked(target, package) ||
-                bootstrapPackageVendorDigest(projectRoot, target) != package.digest) {
+            val checked = bootstrapPackageCheckVendor(target, package)
+            if (!checked.valid) {
                 status = 1
-                diagnostic = bootstrapPackageVendorMismatch(package)
+                diagnostic = if (checked.diagnostic != "") checked.diagnostic else bootstrapPackageVendorMismatch(package)
             }
         } else if (status == 0) {
             var written = Path("$target/.abla-revision").writeText(package.revision)

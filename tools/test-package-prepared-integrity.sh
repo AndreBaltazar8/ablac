@@ -31,11 +31,131 @@ fun main: int = depValue() + 41
 T
 "$compiler" package update --project "$app" > "$test_root/update.log" 2>&1 || fail 'update failed' "$test_root/update.log"
 
+# A failed verification must stop before any fallback or replacement. Use
+# fresh copies with no fingerprint record, including the content-provider
+# build path. For the copy case let the cache hash succeed first.
+digest_failures() (
+    local seed=$1 mode step dir search expected status calls tool entry errors=0
+    export REAL_GIT
+    REAL_GIT=$(command -v git)
+    mkdir "$test_root/stub" "$test_root/no-git"
+    # Keep the compiler launcher and its resource limits working without Git.
+    for tool in bash dirname basename readlink opt timeout prlimit setpriv ps awk sleep; do
+        if type -P "$tool" >/dev/null; then ln -s "$(type -P "$tool")" "$test_root/no-git/$tool"; fi
+    done
+    cat > "$test_root/stub/git" <<'GIT'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    if [[ $arg == "$FAIL_STEP" ]]; then
+        echo "$arg" >> "$TRACE"
+        if [[ $MODE == copy && $(wc -l < "$TRACE") -eq 1 ]]; then break; fi
+        if [[ $MODE == malformed ]]; then echo "no tree ID"; exit 0; fi
+        if [[ $MODE == dirty ]]; then echo " M lib.ab"; exit 0; fi
+        echo "stub: cannot $arg" >&2
+        exit 73
+    fi
+done
+exec "$REAL_GIT" "$@"
+GIT
+    chmod +x "$test_root/stub/git"
+    # A checkout that could not be inspected differs from a dirty one.
+    for mode in failed dirty; do
+        dir="$test_root/checkout-$mode"
+        mkdir "$dir"
+        cp "$app"/{main.ab,abla.toml,abla.lock} "$dir/"
+        export ABLA_PACKAGE_CACHE="$dir/cache"
+        if MODE="$mode" TRACE="$dir/trace" FAIL_STEP=status PATH="$test_root/stub:$PATH" \
+            "$compiler" package install --project "$dir" > "$dir/log" 2>&1; then fail "accepted $mode checkout"; fi
+        if [[ $mode == failed ]]; then
+            grep -q 'E_PACKAGE_DIGEST_CHECK.*git status exited with status 73' "$dir/log" &&
+                grep -q 'stub: cannot status' "$dir/log" || { cat "$dir/log" >&2; errors=$((errors + 1)); }
+        else
+            grep -q "E_PACKAGE_DIGEST_MISMATCH.*its checkout" "$dir/log" || fail "dirty checkout" "$dir/log"
+        fi
+    done
+    for mode in prepared vendored cache install copy; do
+        for step in init add write-tree missing; do
+            [[ $mode == copy && $step == missing ]] && continue
+            dir="$test_root/failure-$mode-$step"
+            mkdir "$dir"
+            cp "$seed"/{main.ab,provider.ab,abla.toml,abla.lock} "$dir/"
+            export ABLA_PACKAGE_CACHE="$dir/cache"
+            set -- build --project . --fast -o out
+            case "$mode" in
+                prepared|install) cp -R "$seed/.abla" "$dir/" ;;
+                vendored) cp -R "$seed/vendor" "$dir/" ;;
+                cache|copy) export ABLA_PACKAGE_CACHE="$test_root/cache" ;;
+            esac
+            if [[ $mode == install || $mode == copy ]]; then set -- package install --project .; fi
+            cd "$dir"
+            calls=1
+            if [[ $mode == copy ]]; then calls=2; fi
+            search="$test_root/stub:$PATH"
+            expected="git $step exited with status 73"
+            if [[ $step == missing ]]; then
+                search="$test_root/no-git"
+                expected="git init failed to start"
+            fi
+            status=0
+            MODE="$mode" TRACE="$dir/trace" FAIL_STEP="$step" PATH="$search" \
+                "$compiler" "$@" --offline > stdout 2> log || status=$?
+            if [[ $status == 0 ]] || ! grep -Fq 'error[E_PACKAGE_DIGEST_CHECK]' log ||
+                ! grep -Fq "$expected" log || grep -Eq 'E_PACKAGE_(OFFLINE_MISS|CACHE_MISS|.*DIGEST_MISMATCH)' log ||
+                [[ $step != missing && ( ! -f trace || $(wc -l < trace) -ne $calls ) ]] ||
+                { [[ $step != missing ]] && ! grep -Fq "stub: cannot $step" log; }; then
+                echo "digest failure: $mode $step returned $status" >&2
+                cat log >&2
+                errors=$((errors + 1))
+            fi
+            cmp abla.lock "$seed/abla.lock" || fail "digest failure changed the lock"
+            if [[ $mode == prepared || $mode == install ]]; then
+                diff -r "$seed/.abla/packages" .abla/packages || fail "failed check replaced the prepared copy"
+            fi
+            if [[ $mode == copy || $mode == cache ]]; then
+                [[ ! -e .abla/packages/generated ]] || fail "published an unchecked copy"
+            fi
+        done
+    done
+    [[ $errors == 0 ]] || fail "$errors digest failures misreported"
+
+    # Failure to obtain a tree ID is not a successful mismatch. A cache
+    # should never replace a prepared copy on an error reading its files.
+    cd "$test_root/failure-prepared-init"
+    export ABLA_PACKAGE_CACHE="$test_root/cache"
+    if MODE=malformed TRACE="$PWD/invalid" FAIL_STEP=write-tree PATH="$test_root/stub:$PATH" \
+        "$compiler" package install --offline > log 2>&1; then fail "accepted malformed tree ID"; fi
+    grep -q 'E_PACKAGE_DIGEST_CHECK.*git write-tree returned an invalid tree ID' log || fail "invalid tree ID" log
+    if [[ $EUID != 0 ]]; then
+        chmod 000 .abla/packages/generated/source-url
+        if "$compiler" package install --offline > log 2>&1; then fail "accepted unreadable marker"; fi
+        chmod 600 .abla/packages/generated/source-url
+        grep -q 'E_PACKAGE_DIGEST_CHECK.*source-url.*cannot read marker' log || fail "marker read error" log
+    fi
+
+    # A missing marker is a miss. An inaccessible marker or source is a
+    # failed check. A self-referential link forces stat to fail even as root.
+    for entry in revision source; do
+        dir="$test_root/stat-$entry"
+        mkdir "$dir"
+        cp "$seed"/{main.ab,provider.ab,abla.toml,abla.lock} "$dir/"
+        cp -R "$seed/.abla" "$dir/"
+        cd "$dir"
+        export ABLA_PACKAGE_CACHE="$dir/cache"
+        mv ".abla/packages/generated/$entry" saved
+        if "$compiler" package install --offline > log 2>&1; then fail "accepted missing $entry"; fi
+        grep -q E_PACKAGE_OFFLINE_MISS log || fail "missing $entry should miss" log
+        ln -s "$entry" ".abla/packages/generated/$entry"
+        if "$compiler" package install --offline > log 2>&1; then fail "accepted inaccessible $entry"; fi
+        grep -q "E_PACKAGE_DIGEST_CHECK.*generated/$entry.*stat failed" log || fail "$entry stat failure" log
+    done
+)
+
 # Isolate each command: a previous install, build or vendor must not
 # supply the copy under test. Exercise both Git and generated packages.
 offline_matrix() (
     local seed=$1 kind=$2 state op dir rc expected
     "$compiler" package vendor --offline --project "$seed"
+    if [[ $kind == content ]]; then digest_failures "$seed"; fi
     for state in prepared fresh warm vendored; do
         for op in install build-file build-project run-file run-project emit vendor; do
             dir="$test_root/$kind-$state-$op"

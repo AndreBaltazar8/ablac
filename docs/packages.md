@@ -331,6 +331,14 @@ checkout builds what its lock says. `ablac package install [--project .]
 external cache is cleared. If no valid prepared, vendored or cached copy
 is available, the command reports `E_PACKAGE_OFFLINE_MISS`.
 
+If the compiler cannot complete a digest check, it stops with
+`E_PACKAGE_DIGEST_CHECK`. The diagnostic identifies the path and the failed
+step. For Git failures it includes the exit status and any stderr from Git.
+Check that Git is on `PATH`, the package is readable and the package cache
+is writable before changing the lock or replacing a copy. A completed check
+that finds different files still reports the usual cache miss or digest
+mismatch.
+
 Resolved content uses `$ABLA_PACKAGE_CACHE` when set, then
 `$XDG_CACHE_HOME/abla`, then `$HOME/.cache/abla`. Git fetches are shallow and
 content providers are materialized from their returned files. Git entries

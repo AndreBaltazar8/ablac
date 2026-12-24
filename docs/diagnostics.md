@@ -479,6 +479,7 @@ listed in [concurrency.md](concurrency.md#diagnostics).
 | `E_IMPORT_REMAP_MISMATCH` | the target doesn't declare everything the source declares publicly with the same signatures; a `note:` per declaration missing or different |
 | `E_IMPORT_REMAP_NOT_ROOT` | a dependency's `abla.toml` (not the root's) has an `[imports]` table |
 | `E_IMPORT_PROVIDER_*` | a source provider expression or its result is invalid ([packages.md](packages.md)) |
+| `E_PACKAGE_DIGEST_CHECK` | the compiler could not verify a package. Check the reported file operation or Git command and its stderr ([packages.md](packages.md)) |
 | `E_PACKAGE_MANIFEST` | an `abla.toml` or `abla.lock` outside the grammar the compiler reads (one-line values, no multi-line strings, a table or package once, the known keys at the top, UTF-8 only, no integer with a leading zero) |
 | `E_PACKAGE_IMPORT_OUTSIDE` | a dependency's module imports a file outside its own copy; it may import its own files, other packages by name and the standard library. Reported by a build and by `package update` |
 | `E_PACKAGE_TRUSTED_DENIED` | a dependency's compile-time code generates a module or function with trusted or extern code without a grant; the help gives the `[dependencyCompileCapabilities]` line to add to the root manifest |
