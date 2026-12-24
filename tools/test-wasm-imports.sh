@@ -40,7 +40,7 @@ if grep -q 'imports\|warning' "$out/plain.txt"; then cat "$out/plain.txt"; echo 
 if command -v script >/dev/null && [[ $(uname -s) == Linux ]]; then
     printf -v command '%q ' "$compiler" build build/wasm-imports/plain/build.ab -o "$out/plain-driver" --fast
     script -qec "$command" /dev/null </dev/null >"$out/terminal.txt"
-    if [[ $(grep -c '^note: .*WebAssembly.instantiate' "$out/terminal.txt") != 1 ]]; then
+    if [[ $(grep -c '^note: .* imports .*by module and field' "$out/terminal.txt") != 1 ]]; then
         cat "$out/terminal.txt"; echo "expected one import note"; exit 1
     fi
     for entry in env.env_log host.now_millis wasi_snapshot_preview1.fd_write; do
