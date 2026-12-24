@@ -6,6 +6,7 @@ import "abla/sys/linux"
 import "abla/sys/linux/process"
 import "abla/sys/linux/descriptor-result"
 import "abla/bytes"
+import "abla/result"
 import "abla/fs/path"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
@@ -1104,48 +1105,53 @@ private trusted fun linuxDirectoryEntryName(
     name.adoptString(length)
 }
 
-// Returns immediate child paths in filesystem order, excluding dot and dot-dot. Returns an empty array if the directory cannot be opened and may return a partial list on a read error.
+// Returns immediate child paths in filesystem order, excluding dot and dot-dot.
+// A failed open looks empty and a read error can leave a partial list. Use entriesResult to detect either.
 trusted fun Path.entries(): array<Path> {
     val entries: array<Path> = []
+    val descriptor = linuxOpen(this.text, 589824).descriptor
+    if (descriptor >= 0) linuxDirectoryScan(this, descriptor, entries)
+    entries
+}
+
+// Lists the same children as entries(), or fails without returning a partial list.
+// The failure code is "directory.open" or "directory.read", detail is the path and status is a positive errno.
+trusted fun Path.entriesResult(): Result<array<Path>> {
     // O_RDONLY | O_DIRECTORY | O_CLOEXEC.
     val descriptor = linuxOpen(this.text, 589824).descriptor
-    if (descriptor >= 0) {
-        val buffer = nativeByteBuffer(65536)
-        var reading = true
-        while (reading) {
-            val measured = linuxSyscall3(
-                217,
-                descriptor,
-                nativePointerAddress(buffer.address),
-                buffer.capacity
-            )
-            if (measured <= 0) reading = false
-            var offset = 0
-            while (offset + 19 <= measured) {
-                val recordLength = linuxLoadU16(buffer, offset + 16)
-                val validRecord = recordLength >= 20 &&
-                    offset + recordLength <= measured
-                if (!validRecord) {
-                    offset = measured
-                    reading = false
-                }
-                if (validRecord) {
-                    val name = linuxDirectoryEntryName(
-                        buffer,
-                        offset + 19,
-                        offset + recordLength
-                    )
-                    if (name != "." && name != "..") {
-                        entries.append(this.child(name))
-                    }
-                    offset = offset + recordLength
-                }
-            }
+    if (descriptor < 0) return failed<array<Path>>("directory.open", "cannot open directory", this.text, -descriptor)
+    val entries: array<Path> = []
+    val error = linuxDirectoryScan(this, descriptor, entries)
+    if (error != 0) return failed<array<Path>>("directory.read", "cannot read directory", this.text, error)
+    Ok<array<Path>>(entries)
+}
+
+// Consumes the descriptor. Keep the prefix for entries(), even if the next read fails.
+private trusted fun linuxDirectoryScan(dir: Path, descriptor: int, var entries: array<Path>): int {
+    val buffer = nativeByteBuffer(65536)
+    var error = 0
+    while (error == 0) {
+        val measured = linuxSyscall3(217, descriptor, nativePointerAddress(buffer.address), buffer.capacity)
+        if (measured == 0) break
+        if (measured < 0) {
+            error = -measured
+            break
         }
-        buffer.close()
-        linuxSyscall1(3, descriptor)
+        var offset = 0
+        while (offset < measured) {
+            // A truncated record or a missing name terminator is an I/O error (EIO).
+            if (measured - offset < 20) { error = 5; break }
+            val length = linuxLoadU16(buffer, offset + 16)
+            if (length < 20 || length > measured - offset) { error = 5; break }
+            val name = linuxDirectoryEntryName(buffer, offset + 19, offset + length)
+            if (name.size == 0 || name.size == length - 19) { error = 5; break }
+            if (name != "." && name != "..") entries.append(dir.child(name))
+            offset += length
+        }
     }
-    entries
+    buffer.close()
+    linuxSyscall1(3, descriptor)
+    error
 }
 
 // Returns a snapshot of metadata and file fingerprints for later change detection.

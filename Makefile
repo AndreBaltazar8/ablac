@@ -568,6 +568,7 @@ test-serial: ablac
 	tools/test-path-home.sh $(COMPILER)
 	tools/test-linux-environment.sh $(COMPILER)
 	tools/test-path-directory-mode.sh $(COMPILER)
+	tools/test-path-entries.sh $(COMPILER)
 	tools/test-path-file-mode.sh $(COMPILER)
 	tools/test-open-nofollow.sh $(COMPILER)
 	tools/test-secure-fs.sh $(COMPILER)
