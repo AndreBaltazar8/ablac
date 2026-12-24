@@ -63,7 +63,8 @@ FAIL checks.ab (exit 1)
 
 `ablac test` builds each file (into `build/abla-test/`), runs it, prints
 `PASS <file>` or `FAIL <file> (exit <status>)`, and ends with a summary. Its
-exit status is 1 when any program failed. It accepts `--no-cache` and
+exit status is 1 when any program failed. Use `--offline` to install locked packages from local copies only. Unknown
+options stop the command before installation or testing. It accepts `--no-cache` and
 `--cache-dir <dir>` like `ablac build`. A directory names its files ending in
 `test.ab`. Test programs are built with the `--o1` profile (inlining and local
 cleanup), since a suite's time is mostly its tests running; `--fast` builds them

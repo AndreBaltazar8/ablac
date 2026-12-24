@@ -75,6 +75,34 @@ git -C hello-lib tag v0.1.0
     [[ $(build/hello-app) == $'Hello, Abla!\nHello, Abla!' ]]
 )
 
+
+# Parse the entire command before preparing locked packages or running tests.
+(
+    cd hello-app
+    cat > tests/offline.test.ab <<'AB'
+import "abla/io"
+import "package/hello-lib"
+fun main { println(libraryGreeting()) }
+AB
+    export ABLA_PACKAGE_CACHE="$work/empty"
+    rm -rf .abla
+    for option in --offlne -z --cache-dir; do
+        status=0
+        "$compiler" test tests/offline.test.ab "$option" >out 2>err || status=$?
+        [[ $status == 2 && ! -s out && ! -e .abla/packages/hello-lib ]]
+        grep -F 'usage: ablac test' err
+        if grep -F 'usage: ablac build' err; then exit 1; fi
+        grep -F -- "$option" err
+    done
+    if "$compiler" test tests/offline.test.ab --offline >out 2>err; then exit 1; fi
+    grep -F 'E_PACKAGE_OFFLINE_MISS' err
+    [[ ! -s out && ! -e .abla/packages/hello-lib ]]
+    export ABLA_PACKAGE_CACHE="$work/cache"
+    "$compiler" test --offline --fast tests/offline.test.ab >out
+    grep -Fx 'Hello, Abla!' out
+    grep -Fx '1 passed, 0 failed' out
+)
+
 cp hello-app/abla.toml before
 mkdir existing
 ln -s absent symlink

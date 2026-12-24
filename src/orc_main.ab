@@ -381,7 +381,7 @@ fun bootstrapRunBuilt(
 // takes the middle profile, between --fast and the release default.
 var bootstrapOrcBalanced = false
 
-// `ablac test <file.ab|directory>... [--fast] [--no-cache] [--cache-dir <dir>] [--each] [-v]
+// `ablac test <file.ab|directory>... [--fast] [--offline] [--no-cache] [--cache-dir <dir>] [--each] [-v]
 //  [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn]`:
 // builds the test programs (--o1, as `ablac run`; or --fast) into build/abla-test and runs
 // each. A test suite's time is mostly its programs running: abla-qr's tests built --fast
@@ -435,9 +435,17 @@ fun bootstrapOrcInstallLockedFor(source: string, offline: bool): bool {
     installed.status == 0
 }
 
+private fun bootstrapTestUsage(message: string): int {
+    linuxPrintStandardError(
+        "$message\nusage: ablac test <file.ab|directory>... [--fast | --o1] [--offline] [--no-cache] [--cache-dir <dir>] [--each] [--watch] [-v | --verbose] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn]\n"
+    )
+    2
+}
+
 fun bootstrapOrcTest(argumentCount: int): int {
     val arguments: array<string> = []
     var useCache = true
+    var offline = false
     var each = false
     var verbose = false
     var watch = false
@@ -450,27 +458,32 @@ fun bootstrapOrcTest(argumentCount: int): int {
         if (value == "--o1") bootstrapOrcBalanced = true
         else if (value == "--fast") bootstrapOrcBalanced = false
         else if (value == "--no-cache") useCache = false
+        else if (value == "--offline") offline = true
         else if (value == "--each") each = true
         else if (value == "-v" || value == "--verbose") verbose = true
         else if (value == "--watch") watch = true
         else if (bootstrapStrictImportsOption(value)) {
             if (bootstrapStrictImportsWarn || bootstrapStdlibInternals) useCache = false
-        } else if (value == "--cache-dir" && option + 1 < argumentCount) {
+        } else if (value == "--cache-dir") {
+            if (option + 1 >= argumentCount || linuxArgument(option + 1) == "" ||
+                linuxArgument(option + 1).startsWith("-")) return bootstrapTestUsage("--cache-dir needs a directory")
             option = option + 1
             bootstrapCacheDirectoryRequest = linuxArgument(option)
             forwarded.append(linuxArgument(option))
-        } else arguments.append(value)
+        } else if (value.startsWith("-")) return bootstrapTestUsage("unknown test option '$value'")
+        else arguments.append(value)
         option = option + 1
     }
+    if (arguments.size == 0) return bootstrapTestUsage("Pass test files, for example: ablac test tests/*.ab")
     val sources = bootstrapTestSources(arguments)
-    if (sources.size == 0) return 2
+    if (sources.size == 0) return bootstrapTestUsage("No test files found. Directory runs select names ending in test.ab.")
     // Their projects' locked packages, once per project.
     val installedRoots: Map<string, bool> = Map()
     for (source in sources) {
         val manifest = bootstrapCompileManifestFor(source)
         if (manifest == "" || installedRoots.has(manifest)) continue
         installedRoots.set(manifest, true)
-        if (!bootstrapOrcInstallLockedFor(source, false)) return 1
+        if (!bootstrapOrcInstallLockedFor(source, offline)) return 1
     }
     // --watch: the same run, again after each change to a file the tests read (test_watch.ab).
     if (watch) return bootstrapTestWatch(forwarded, sources)
@@ -1343,7 +1356,7 @@ private fun bootstrapOrcRepeatedOption(option: string): int {
 
 fun bootstrapOrcUsage(): int {
     linuxPrintStandardError(
-        "usage: ablac build [<file.ab> | --project <dir>] [-o output] [--emit executable|object|static-library|shared-library] [--fast | --o1] [-g | --debug | --no-debug] [--backtrace] [--wasm-names] [--wasm-simd128] [--wasm-opt-level 1|2|3] [--valgrind] [--no-cache] [--sidecar | --no-sidecar] [--offline] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] [--visibility-report <file>] [--path-prefix-map OLD=NEW] [--warn-unused-imports | --no-warn-unused-imports] [--warn-unused-locals] [--warn-unused-parameters] [--warn-unused-declarations] [--warn-redundant-conversions] [--warn-unused-trusted] [--warn-json-construction] [--warn-regex-construction] [--target <name> | --target-triple <triple> --object-format <elf|macho|coff|wasm>]\n       Build options may precede or follow the source file.\n       targets: ${bootstrapSupportedTargets()}\n       --flat-imports sets only packages that do not say visibility: one with visibility = \"imports\" in its abla.toml stays strict\n       ablac new <name> [--lib] [--github]\n       ablac package add <name|owner/repo> [--tag <tag>] [--project <dir>] [--module <file.ab>]\n       ablac package search <words> [--offline]\n       ablac package info <name|owner/repo> [--offline]\n       ablac package outdated [--project <dir>]\n       ablac package update [--project <dir>]\n       ablac package vendor [--project <dir>] [--offline]\n       ablac package install [--project <dir>] [--offline] # the lock's packages at their locked revisions (build, run and test do this themselves)\n       ablac test <file.ab>... [--fast] [--no-cache] [--watch] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] # build (--o1) and run test programs (abla/test)\n       ablac run [--o1 | --fast] [--built | --release] [--live | --no-live | --watch] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] [<file.ab> | --project <dir>] [--offline] [-- <program arguments>] # in-process LLVM ORC (--built: cached build, exec'd; live, its functions redefinable while it runs, by default on x86-64 Linux and macOS: --no-live opts out, --live asks elsewhere; --watch: live, reloaded when a source file changes)\n       ablac repl                                # persistent definitions + expressions\n       ablac serve [<file.ab> | --project <dir>] # watched fast-build service\n       ablac fix <file.ab | directory>... [--write] [--check] [--only CODE,...] [--list] # the editor's quick fixes as a diff (--write applies them)\n       ablac fix-imports [<file.ab> | --project <dir>] [--prune] [--dry-run] # add the imports the program is missing (project modules and the standard library); --prune removes the unused ones\n       ablac fmt [--check] [--width 100] <file.ab|directory|->...\n       ablac symbolize <program> [<crash text>] # the stack a crashed program printed, with functions and file:line\n       ablac analyze --stdio                     # persistent JSON-lines analysis service\n       ablac --emit-llvm <file.ab> [--offline]\n"
+        "usage: ablac build [<file.ab> | --project <dir>] [-o output] [--emit executable|object|static-library|shared-library] [--fast | --o1] [-g | --debug | --no-debug] [--backtrace] [--wasm-names] [--wasm-simd128] [--wasm-opt-level 1|2|3] [--valgrind] [--no-cache] [--sidecar | --no-sidecar] [--offline] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] [--visibility-report <file>] [--path-prefix-map OLD=NEW] [--warn-unused-imports | --no-warn-unused-imports] [--warn-unused-locals] [--warn-unused-parameters] [--warn-unused-declarations] [--warn-redundant-conversions] [--warn-unused-trusted] [--warn-json-construction] [--warn-regex-construction] [--target <name> | --target-triple <triple> --object-format <elf|macho|coff|wasm>]\n       Build options may precede or follow the source file.\n       targets: ${bootstrapSupportedTargets()}\n       --flat-imports sets only packages that do not say visibility: one with visibility = \"imports\" in its abla.toml stays strict\n       ablac new <name> [--lib] [--github]\n       ablac package add <name|owner/repo> [--tag <tag>] [--project <dir>] [--module <file.ab>]\n       ablac package search <words> [--offline]\n       ablac package info <name|owner/repo> [--offline]\n       ablac package outdated [--project <dir>]\n       ablac package update [--project <dir>]\n       ablac package vendor [--project <dir>] [--offline]\n       ablac package install [--project <dir>] [--offline] # the lock's packages at their locked revisions (build, run and test do this themselves)\n       ablac test <file.ab|directory>... [--fast] [--offline] [--no-cache] [--watch] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] # build (--o1) and run test programs (abla/test)\n       ablac run [--o1 | --fast] [--built | --release] [--live | --no-live | --watch] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] [<file.ab> | --project <dir>] [--offline] [-- <program arguments>] # in-process LLVM ORC (--built: cached build, exec'd; live, its functions redefinable while it runs, by default on x86-64 Linux and macOS: --no-live opts out, --live asks elsewhere; --watch: live, reloaded when a source file changes)\n       ablac repl                                # persistent definitions + expressions\n       ablac serve [<file.ab> | --project <dir>] # watched fast-build service\n       ablac fix <file.ab | directory>... [--write] [--check] [--only CODE,...] [--list] # the editor's quick fixes as a diff (--write applies them)\n       ablac fix-imports [<file.ab> | --project <dir>] [--prune] [--dry-run] # add the imports the program is missing (project modules and the standard library); --prune removes the unused ones\n       ablac fmt [--check] [--width 100] <file.ab|directory|->...\n       ablac symbolize <program> [<crash text>] # the stack a crashed program printed, with functions and file:line\n       ablac analyze --stdio                     # persistent JSON-lines analysis service\n       ablac --emit-llvm <file.ab> [--offline]\n"
     )
     linuxPrintStandardError("       ablac doc [--stdlib <stdlib-root>] [--output <directory>] [--coverage-debt <file>] # source reference and doc coverage (default build/docs)\n")
     2
@@ -1917,7 +1930,7 @@ fun main: int {
             linuxPrintStandardError("Pass test files, for example: ablac test tests/*.ab\n")
             return 2
         }
-        status = bootstrapOrcTest(argumentCount)
+        return bootstrapOrcTest(argumentCount)
     }
     if (argumentCount >= 1 && argument0 == "run") {
         var runSource = ""
