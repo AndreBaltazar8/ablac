@@ -293,7 +293,7 @@ set +e
 invalid_parser_status=$?
 set -e
 [[ $invalid_parser_status -ne 0 ]] || exit 1
-grep -q 'error\[E_PARSE_PARAMETER_SEPARATOR\]:' \
+grep -q 'error\[E_PARSE_PARAMETER_COLON\]:' \
     "$output_directory/invalid-parser.err"
 grep -Fq \
     'source[parser]:'"$project_root"'/tests/cases/bootstrap/invalid-parser-diagnostics.ab:' \
