@@ -6332,6 +6332,49 @@ async function ownershipLabels(mode) {
 tests.ownership_labels = () => ownershipLabels('graph-v1');
 tests.ownership_labels_v2 = () => ownershipLabels('graph-v2');
 
+async function ownershipCounts(mode) {
+    // A closure's error belongs to its own IR function. Charging it to
+    // the parent too used to exhaust the CLI total before the next body.
+    const header = 'resource class R(val n: int)\nfun call(f: (int) -> int): int = f(1)\n';
+    const bad = '\n    val a = R(1)\n    val b = move(a)\n    a.n\n';
+    const closure = 'call({ x: int ->' + bad + '})';
+    const first = 'fun first(): int = ' + closure + '\n';
+    const last = 'fun last(): int {' + bad + '}\n';
+    const cases = [
+        [first + last, 'first() + last()', 2],
+        [last + first, 'first() + last()', 2],
+        [first + first.replace('first', 'last'), 'first() + last()', 2],
+        ['fun first(): int = call({ y: int -> ' + closure + ' })\n' + last, 'first() + last()', 2],
+        ['class Box {\n' + first + '}\n' + last, 'Box().first() + last()', 2],
+        ['fun first(): int {\n    val result = ' + closure + bad + '}\n' + last, 'first() + last()', 3],
+        [first.replace('a.n', 'b.n') + last, 'first() + last()', 1],
+    ];
+    for (const [i, [declarations, call, count]] of cases.entries()) {
+        const text = header + declarations + 'fun main: int = ' + call + '\n';
+        const p = fixture('ownership-count-' + mode + '-' + i, { 'main.ab': text });
+        const file = path.join(p, 'main.ab');
+        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        assert.equal(cli.status, 1, cli.stderr);
+        assert.ok(cli.stderr.includes(`, ${count} IR, ${count} total error(s)`), cli.stderr);
+        const s = await start(p, { mode, initialize: false });
+        try {
+            await succeeded(s, 'initialize', { workspaceRoots: [p], clientName: 'counts', clientVersion: '1',
+                analysisMode: mode, ownershipOnSave: true });
+            await succeeded(s, 'document/open', { uri: uri(file), version: 1, text });
+            const snapshot = await s.analyze();
+            noErrors(snapshot);
+            const result = await succeeded(s, 'query/ownership', { uri: uri(file), version: 1, revision: snapshot.revision });
+            assert.equal(result.checked, true);
+            assert.equal(result.diagnostics.length, count);
+            assert.ok(result.diagnostics.every(d => d.code === 'E_OWNERSHIP'));
+            assert.deepEqual(cli.stderr.split('\n').filter(line => line.startsWith('error[')).sort(),
+                result.diagnostics.map(d => d.message).sort(), text);
+        } finally { await s.close(); }
+    }
+}
+tests.ownership_counts = () => ownershipCounts('graph-v1');
+tests.ownership_counts_v2 = () => ownershipCounts('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
