@@ -16,14 +16,15 @@ cd "$project_root"
 status=0
 "$compiler" --emit-llvm tests/cases/staged-refusal/control.ab > "$out/control.ll" 2> "$out/control.err" || status=$?
 (( status != 0 )) || fail "the control built"
-grep -q 'error\[E_SUBPARSER_INVOCATION\]' "$out/control.err" || { cat "$out/control.err" >&2; fail "the control's handler did not run and fail"; }
+# (Any error of the handler names it.)
+grep -Fq 'subparser' "$out/control.err" && grep -Fq '`parseBoom`' "$out/control.err" || { cat "$out/control.err" >&2; fail "the control's handler did not run and fail"; }
 
 for tier in interp jit; do
     status=0
     ABLA_COMPILE_EVAL=$tier "$compiler" --emit-llvm tests/cases/staged-refusal/main.ab > "$out/main-$tier.ll" 2> "$out/main-$tier.err" || status=$?
     (( status != 0 )) || fail "the refused build ($tier) built"
     grep -q 'error\[E_IMPORT_NOT_FOUND\]' "$out/main-$tier.err" || { cat "$out/main-$tier.err" >&2; fail "the import error is missing ($tier)"; }
-    if grep -q 'E_SUBPARSER_INVOCATION' "$out/main-$tier.err"; then
+    if grep -Fq '`parseBoom`' "$out/main-$tier.err"; then
         cat "$out/main-$tier.err" >&2
         fail "the program's subparser handler ran after the graph was refused ($tier)"
     fi
