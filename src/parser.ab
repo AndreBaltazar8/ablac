@@ -805,7 +805,55 @@ fun bootstrapInvalidOctalOffset(raw: string): int {
     if (digits == 0) raw.size else -1
 }
 
+// The digits that can decide how a decimal rounds to an f64 (767) or f32, with room to spare. LLVM's decimal reader writes
+// past a fixed buffer when a literal's digits scale it by more than about 10^16000.
+val BOOTSTRAP_FLOAT_TEXT_DIGITS = 800
+
+/** A long float literal with the same value to every rounding: its leading digits, a last `1` when a digit left out is not zero,
+ *  and the exponent that puts the point back. */
+fun bootstrapShortFloatText(raw: string): string {
+    val digits: array<string> = []
+    var index = 0
+    var exponent = 0
+    var fraction = false
+    var rest = false
+    while (index < raw.size && raw[index] != 101 && raw[index] != 69) {
+        val byte = raw[index]
+        if (byte == 46) fraction = true
+        if (byte >= 48 && byte <= 57) {
+            if (digits.size < BOOTSTRAP_FLOAT_TEXT_DIGITS) {
+                if (byte != 48 || digits.size > 0) digits.append(raw.slice(index, index + 1))
+                if (fraction) exponent = exponent - 1
+            } else {
+                if (byte != 48) rest = true
+                if (!fraction) exponent = exponent + 1
+            }
+        }
+        index = index + 1
+    }
+    if (digits.size == 0) return "0.0"
+    if (rest) {
+        digits.append("1")
+        exponent = exponent - 1
+    }
+    index = index + 1
+    var negative = false
+    if (index < raw.size && (raw[index] == 45 || raw[index] == 43)) {
+        negative = raw[index] == 45
+        index = index + 1
+    }
+    var written = 0
+    while (index < raw.size) {
+        // (Past a billion the literal's digits can't bring the value back in range.)
+        if (raw[index] != 95 && written < 1000000000) written = written * 10 + raw[index] - 48
+        index = index + 1
+    }
+    exponent = if (negative) exponent - written else exponent + written
+    "${digits.join("")}e$exponent"
+}
+
 fun bootstrapFloatText(raw: string): string {
+    if (raw.size > 1024) return bootstrapShortFloatText(raw)
     var result = ""
     var index = 0
     while (index < raw.size) {

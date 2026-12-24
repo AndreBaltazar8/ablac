@@ -49,6 +49,32 @@ for name in arith literals math optimizer; do
     ! cmp -s "$out/$name-mutated.expected" "$out/$name-fast.txt" || { echo "numeric edges: the negative control matched in $name" >&2; exit 1; }
 done
 
+# Literals longer than any rounding needs: LLVM's decimal reader overran its buffer on them. 2^53+1 is halfway between two
+# f64 values, so a digit far behind it decides; zeros there do not.
+zeros=$(printf '%0*d' 20000 0)
+nines=${zeros//0/9}
+cat > "$out/long-floats.ab" <<ABLA
+fun check(): int {
+    var bad = 0
+    if (0.0${nines} != 0.1) bad = bad + 1
+    if (9007199254740993.${zeros} != 9007199254740992.0) bad = bad + 2
+    if (9007199254740993.${zeros}1 != 9007199254740994.0) bad = bad + 4
+    if (0.${zeros}25e20001 != 2.5) bad = bad + 8
+    if (25${zeros}.0e-2_0001 != 2.5) bad = bad + 16
+    if (-1.5${zeros} != -1.5) bad = bad + 32
+    if (0.${zeros} != 0.0) bad = bad + 64
+    val single: f32 = 16777217.${zeros}1
+    val above: f32 = 16777218.0
+    if (single != above) bad = bad + 128
+    return bad
+}
+fun main: int = if (#check() == 0) check() else 255
+ABLA
+for flag in --fast --no-cache; do
+    "$compiler" build "$out/long-floats.ab" -o "$out/long-floats$flag" "$flag"
+    "$out/long-floats$flag" || { echo "numeric edges: a long float literal has another value ($flag, status $?)" >&2; exit 1; }
+done
+
 node=${NUMERIC_EDGES_NODE:-$(command -v node || true)}
 if [[ -z $node ]]; then
     echo "numeric edges: native tables agree with their records; the WebAssembly part is skipped (no node)"
