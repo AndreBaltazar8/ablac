@@ -500,6 +500,7 @@ if [[ $suite_cpus =~ ^[1-9][0-9]*$ ]] && ((jobs > suite_cpus)); then
             *tools/test-playground-build.sh*) slots=3 ;;
             *tools/test-image-identity.sh*) slots=3 ;;   # three compiler-sized builds at once
             *tools/test-analysis-gc-stress.sh*) slots=2 ;;
+            *tools/test-analysis-check.sh*) slots=3 ;;   # the service and its driver hold about 5 GB of the suite's 16 GB limit
             *) continue ;;
         esac
         if ((slots > jobs)); then slots=$jobs; fi

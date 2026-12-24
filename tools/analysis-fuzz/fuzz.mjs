@@ -77,7 +77,7 @@ function build(index) {
         case 0: raw(""); break; case 1: raw("   "); break; case 2: raw("{"); break; case 3: raw("[1,2,3]"); break; case 4: raw("null"); break; case 5: raw("\"string\""); break;
         case 6: raw("{\"schema\":1,\"id\":" + i + ",\"method\":"); break; case 7: raw("{\"schema\":1,\"id\":1,\"method\":\"analyze\",\"params\":{}}x"); break;
         case 8: raw("[".repeat(1 + pick(5000))); break; case 9: raw("{\"a\":".repeat(1 + pick(3000)) + "1" + "}".repeat(pick(3000))); break;
-        case 10: raw(JSON.stringify({ schema: 1, id: 7, method: "document/open", params: { uri: one(uris), version: 1, text: "x".repeat(pick(20000000)) } })); break;
+        case 10: raw(JSON.stringify({ schema: 1, id: 7, method: "document/open", params: { uri: one(uris), version: 1, text: "x".repeat(pick(4000000)) } })); break;
         case 11: raw("\u0000\u0001￾\ud800"); break; case 12: raw("{\"schema\":1,\"id\":1e999,\"method\":\"analyze\"}"); break;
         default: raw("{\"schema\":1,\"id\":3,\"method\":\"analyze\",\"params\":{\"since\":" + "\"" + "r".repeat(pick(100000)) + "\"}}"); break;
       }

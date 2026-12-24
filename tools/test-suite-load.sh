@@ -44,5 +44,6 @@ check_wave() {
 }
 check_wave 2 4 test-playground-build 2
 check_wave 2 4 test-analysis-gc-stress 3
+check_wave 2 4 test-analysis-check 2
 check_wave 4 4 test-playground-build 4
 check_wave 1 2 test-playground-build 1
