@@ -52,6 +52,10 @@ fun main {
 | `bufferedTextWriter(capacity, sink, initiallyFailed)` | a writer over any `(string) -> bool` sink |
 | `bufferedFileWriter(path, capacity = 65536, append = false)` | from `abla/io/buffered`: a writer to a file |
 
+`readInputLine()` and `readLine()` remove the ending LF or CRLF. They preserve
+an isolated CR, including a CR at the end of input. For example, the bytes
+`a\rb\r\n` produce the text `a\rb`. A final line without LF is still available.
+
 A `BufferedTextWriter` is flushed when you call `flush()`, and when its
 buffer fills.
 

@@ -25,3 +25,22 @@ expected=$'1 aa\n0 --\n2 bc\n65528 xx\n33554432 yy\n4 tl\nlines 6'
 [[ "$(cat "$out/output.txt")" == "$expected" ]] || { echo "input long line: got" >&2; cat "$out/output.txt" >&2; echo "expected" >&2; echo "$expected" >&2; exit 1; }
 rm -f "$out/input.txt"
 echo "input long line: a 32 MiB line within 20 s, empty, CRLF, a CR at a read's end and a last unterminated line"
+
+# The unbuffered public APIs strip only a line terminator. A CR at EOF,
+# between characters, or immediately before CRLF is part of the text.
+cat > "$out/lines.ab" <<'AB'
+import "abla/io"
+fun main: int {
+    val first = readInputLine()
+    if (!first.available || first.text != "a\rb") return 1
+    if (readLine() != "c\rd\r") return 2
+    val blank = readInputLine()
+    if (!blank.available || blank.text != "") return 3
+    val tail = readInputLine()
+    if (!tail.available || tail.text != "tail\r") return 4
+    if (readInputLine().available || readLine() != "") return 5
+    0
+}
+AB
+"$compiler" build "$out/lines.ab" --fast -o "$out/lines"
+printf 'a\rb\r\nc\rd\r\r\n\r\ntail\r' | "$out/lines"
