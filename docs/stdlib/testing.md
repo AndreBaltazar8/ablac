@@ -25,7 +25,10 @@ fun main: int {
 | `testsPassed()` | prints the check totals and returns `0` when every check held, or `1` otherwise |
 
 Each check returns whether it held. A failing check lets the program
-continue so one run reports every failure.
+continue so one run reports every failure. `ablac test` fails the file once
+if any check failed, even when `main` returns zero or omits `testsPassed()`.
+It preserves an explicit nonzero exit status. Return `testsPassed()` for the
+check summary and to signal failure when running the program directly.
 
 ## Read a failure location
 

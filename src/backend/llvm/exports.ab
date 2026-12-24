@@ -2345,6 +2345,10 @@ private fun bootstrapLlvmEmitWasmPageRuntimeExports(
     }
 }
 
+// Set only while compiling an ablac test executable. The runner still
+// receives just one exit status, even for several checks or a bundle.
+var bootstrapLlvmTestCounters: array<string> = []
+
 fun bootstrapLlvmEmitMain(
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram,
@@ -2489,7 +2493,7 @@ fun bootstrapLlvmEmitMain(
         // A `void` main has no status to read: it exits 0. Otherwise only an
         // integer result is the exit status; any other value (the null an
         // unannotated main returns, a string) exits 0.
-        val status = if (program.functions[mainId].resultType == "void") {
+        var status = if (program.functions[mainId].resultType == "void") {
             LLVMConstInt(backend.i64Type, 0, 0)
         } else {
             val tag = LLVMBuildLoad2(
@@ -2521,6 +2525,20 @@ fun bootstrapLlvmEmitMain(
                 word0, LLVMConstInt(backend.i64Type, 0, 0),
                 "main.status.i64"
             )
+        }
+        // A failed check turns success into failure. Preserve a test's own
+        // nonzero status, including the one returned by testsPassed().
+        for (counter in bootstrapLlvmTestCounters) {
+            val slot = LLVMGetNamedGlobal(backend.module, bootstrapLlvmGlobalSymbol(counter))
+            if (pointerIsNull(slot)) continue
+            val failures = LLVMBuildLoad2(backend.builder, backend.i64Type, slot, "test.failures")
+            val zero = LLVMConstInt(backend.i64Type, 0, 0)
+            val failed = LLVMBuildICmp(backend.builder, llvmIntNotEqual(), failures, zero, "test.failed")
+            // The parent observes the low byte of a process exit status.
+            val exitCode = LLVMBuildAnd(backend.builder, status, LLVMConstInt(backend.i64Type, 255, 0), "test.exit")
+            val ok = LLVMBuildICmp(backend.builder, llvmIntEqual(), exitCode, zero, "test.zero")
+            status = LLVMBuildSelect(backend.builder, LLVMBuildAnd(backend.builder, failed, ok, "test.override"),
+                LLVMConstInt(backend.i64Type, 1, 0), status, "test.status")
         }
         if (globalRootCount > 0) {
             bootstrapLlvmCallNamed(

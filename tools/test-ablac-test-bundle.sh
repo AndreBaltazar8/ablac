@@ -208,3 +208,69 @@ for mode in interp jit auto; do
         { cat "$work/staged-$mode.log" >&2; fail "staged assertion did not report its location under $mode"; }
 done
 echo 'test bundle: staged assertions identify their call sites under interp, jit and auto'
+
+# A failed library check must survive a missing or ignored testsPassed(), even
+# inside a bundle. Unrelated output and user globals are not test results.
+checks="$work/checks"
+mkdir -p "$checks"
+cat > "$checks/zero.ab" <<'AB'
+import "abla/test"
+fun main: int {
+    expect(false, "first")
+    expectEqual(2, 1, "second")
+    0
+}
+AB
+cat > "$checks/implicit.ab" <<'AB'
+import "abla/test"
+fun main {
+    expect(false, "implicit")
+}
+AB
+cat > "$checks/code.ab" <<'AB'
+import "abla/test"
+fun main: int {
+    expect(false, "custom")
+    7
+}
+AB
+cat > "$checks/plain.ab" <<'AB'
+import "abla/io"
+var __ablaTestFailures = 1
+fun main: int {
+    println("FAIL is just text $__ablaTestFailures")
+    0
+}
+AB
+# Ordinary builds and test executables must not reuse each other's cache entry.
+"$compiler" build --fast "$checks/zero.ab" -o "$checks/ordinary"
+"$checks/ordinary" > /dev/null
+for mode in single bundled each; do
+    case $mode in
+        single) set -- --fast "$checks/implicit.ab" ;;
+        bundled) set -- -v "$checks/zero.ab" "$checks/code.ab" ;;
+        each) set -- --fast --each "$checks/zero.ab" "$checks/code.ab" "$checks/plain.ab" ;;
+    esac
+    status=0
+    "$compiler" test "$@" > "$checks/$mode" 2>&1 || status=$?
+    [[ $status == 1 ]] || { cat "$checks/$mode" >&2; fail "failed checks ($mode) exited $status"; }
+    case $mode in
+        single)
+            grep -Fx "FAIL $checks/implicit.ab (exit 1)" "$checks/$mode"
+            grep -Fx "0 passed, 1 failed" "$checks/$mode" ;;
+        bundled|each)
+            grep -Fx "FAIL $checks/zero.ab (exit 1)" "$checks/$mode"
+            grep -Fx "FAIL $checks/code.ab (exit 7)" "$checks/$mode"
+            grep -F ': first' "$checks/$mode"
+            grep -F ': second' "$checks/$mode"
+            if [[ $mode == bundled ]]; then
+                grep -F 'bundle 0 (2 files,' "$checks/$mode"
+                grep -Fx "0 passed, 2 failed" "$checks/$mode"
+            else
+                grep -Fx "PASS $checks/plain.ab" "$checks/$mode"
+                grep -Fx "1 passed, 2 failed" "$checks/$mode"
+            fi ;;
+    esac
+done
+"$compiler" build --fast "$checks/zero.ab" -o "$checks/again"
+"$checks/again" > /dev/null
