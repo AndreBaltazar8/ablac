@@ -146,3 +146,7 @@ check body-close E_PARSE_EXPECTED_TOKEN 1:15 'close the construct with `}`' '' '
 check else-close E_PARSE_EXPECTED_TOKEN 2:20 'insert `}`' '' '}' \
     $'fun main: int {\n    if (true) { 1 @ else { 0 }\n}'
 check body-open E_PARSE_MISSING_BODY 1:15 'insert `{`' '' '{' $'fun main: int @\n    42\n}'
+check unclosed-string E_PARSE_STRING_UNTERMINATED 2:20 'closing double quote' '' '"' \
+    $'import "abla/io"\nfun main { println("hi@) }'
+check empty-string E_PARSE_STRING_UNTERMINATED 2:20 'closing double quote' '' '"' \
+    $'import "abla/io"\nfun main { println("@) }'

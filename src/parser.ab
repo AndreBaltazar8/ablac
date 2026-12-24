@@ -1321,9 +1321,9 @@ class BootstrapParser(
     // allocations. A formatter starts with ";" and decodes offset:priority;.
     var layoutTrace: string,
     var typeTokensOwned: bool = false,
-    // The nesting error was reported (an error after it is not). A flag: searching the diagnostics for it at every error was quadratic in
-    // their number (a 40 KB file of errors took a minute).
-    var nestingFailed: bool = false,
+    // A terminal error consumed the rest of the file. Searching the diagnostics
+    // for it on every error was quadratic in their number.
+    var terminalError: bool = false,
     // How many destructurings were read: the name of each one's local (the position of the source would change when the formatter moves it).
     var destructurings: int = 0,
     // The type a `Result<R>` function's body returns (`R`), "" in any other function, in a lambda and outside a function: `x ?? return` is a
@@ -1373,9 +1373,9 @@ class BootstrapParser(
     }
 
     fun failAt(code: string, message: string, begin: int, end: int, help: string = "") {
-        // After the nesting error the parser ends the file, and every construct it was inside would report that it did not end: only the first error is.
-        if (this.nestingFailed) return
-        if (code == "NESTING") this.nestingFailed = true
+        // Do not report a missing closer for every construct around a terminal error.
+        if (this.terminalError) return
+        if (code == "NESTING") this.terminalError = true
         this.errors = this.errors + 1
         this.diagnostics =
             "${this.diagnostics}error[E_PARSE_$code]: $message\n"
@@ -1441,7 +1441,7 @@ class BootstrapParser(
     // of a `defer`, or of a function declared `: void`. (A lambda as the last expression of any other block is that
     // block's value, as when a function returns one.)
     fun failDiscardedLambda(statement: BootstrapExpression) {
-        if (this.nestingFailed) return
+        if (this.terminalError) return
         this.errors = this.errors + 1
         this.diagnostics =
             "${this.diagnostics}error[E_PARSE_DISCARDED_LAMBDA]: this `{ ... }` is a lambda that nothing calls, so its body never runs\n" +
@@ -3300,6 +3300,16 @@ class BootstrapParser(
                     while (this.at(BOOTSTRAP_TOKEN_NEWLINE)) this.position = this.position + 1
                     this.expect(BOOTSTRAP_TOKEN_INTERPOLATION_END)
                     this.position = this.position
+                } else if (!rawLiteral && this.at(BOOTSTRAP_TOKEN_INVALID) &&
+                    this.tokens[this.position].begin() == token.begin() &&
+                    this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_END) {
+                    // The lexer marks the span from this opener through EOF.
+                    // An invalid interpolation has its own, different start.
+                    this.failAt("STRING_UNTERMINATED", "unterminated string", token.begin(), token.end(),
+                        "add a closing double quote after the text")
+                    this.terminalError = true
+                    this.position += 1
+                    break
                 } else if (rawLiteral && this.at(BOOTSTRAP_TOKEN_INVALID)) {
                     this.failAt("RAW_UNTERMINATED", "unterminated raw string", token.begin(),
                         this.tokens[this.position].end())
