@@ -1,7 +1,7 @@
 // Count the same primary errors in the CLI and the editor, including repeated
 // missing call targets. Only the receiver depends on the failed binding.
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
@@ -277,11 +277,22 @@ maker('capture', '{ return ({ n -> n + missing }) }', ['identifier:missing', wro
 declared('match', `fun main: int { val f: (int) -> int = ${arms.replace('1 ->', 'missing ->')}; f(7) }`,
     ['identifier:missing']);
 
+function compile(file) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(compiler, ['--emit-llvm', file], { stdio: ['ignore', 'ignore', 'pipe'] });
+        let stderr = '';
+        child.stderr.setEncoding('utf8').on('data', text => { stderr += text; });
+        child.on('error', reject);
+        child.on('close', status => resolve({ status, stderr }));
+    });
+}
+
 const checked = [];
-for (const [name, source, expected] of cases) {
+async function check(index) {
+    const [name, source, expected] = cases[index];
     const file = dir + '/' + name + '.ab';
     writeFileSync(file, source);
-    const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+    const cli = await compile(file);
     assert.equal(cli.status, expected.length ? 1 : 0, name + '\n' + cli.stderr);
     const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
     const codes = errors.map(line => line.replace(/^error\[E_SEMANTIC\]: /, '').replace(/@\d+$/, '')
@@ -302,10 +313,16 @@ for (const [name, source, expected] of cases) {
     if (expected.includes(ownedError)) {
         assert.match(cli.stderr, /help: .*when \(r\).*move\(r\.value\).*ResourceErr.*else/);
     }
-    checked.push({ file, name, errors });
+    checked[index] = { file, name, errors };
 }
+// Each case compiles its own file, so a few can run at once.
+assert.equal(new Set(cases.map(([name]) => name)).size, cases.length, 'case names repeat');
+let next = 0;
+await Promise.all(Array.from({ length: 4 }, async () => { while (next < cases.length) await check(next++); }));
+assert.equal(checked.filter(Boolean).length, cases.length);
 
-for (const analysisMode of ['graph-v1', 'graph-v2']) {
+// Two sessions a mode, each with every other case: a full reply holds the whole library, so one session takes minutes.
+await Promise.all(['graph-v1', 'graph-v2'].flatMap(mode => [[mode, 0], [mode, 1]]).map(async ([analysisMode, half]) => {
     const server = spawn(compiler, ['analyze', '--stdio'], { stdio: ['pipe', 'pipe', 'inherit'] });
     const replies = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
     let id = 0;
@@ -319,15 +336,15 @@ for (const analysisMode of ['graph-v1', 'graph-v2']) {
 
     try {
         await request('initialize', { workspaceRoots: [dir], clientName: 'cascades', clientVersion: '1', analysisMode });
-        for (const { file, name, errors } of checked) {
+        for (const { file, name, errors } of checked.filter((_, index) => index % 2 === half)) {
             const { documents } = await request('analyze', { roots: [file] });
             const doc = documents.find(d => d.uri === pathToFileURL(file).href);
             const messages = doc.diagnostics.filter(d => d.code.startsWith('E_')).map(d => d.message);
-            assert.deepEqual(messages.sort(), errors.sort(), name);
+            assert.deepEqual(messages.sort(), [...errors].sort(), name);
         }
         await request('shutdown', {});
     } finally {
         server.stdin.end();
     }
-}
+}));
 console.log('cascade counts and primary messages agree between CLI and editor');
