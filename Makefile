@@ -155,6 +155,8 @@ test-serial: ablac
 	tools/test-run-tests-bookkeeping.sh $(COMPILER)
 	tools/test-static-compiler-aarch64.sh $(COMPILER)
 	tools/test-libsystem-imports.sh $(COMPILER)
+	tools/test-macos-ir-imports.sh $(COMPILER) arm64-macos
+	tools/test-macos-ir-imports.sh $(COMPILER) x86_64-macos
 	tools/test-libc-memory-routines.sh $(COMPILER)
 	tools/test-darwin-syscalls.sh $(COMPILER)
 	tools/test-darwin-routines.sh $(COMPILER)
