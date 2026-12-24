@@ -17,8 +17,11 @@
 | `abla/process/metrics` | CPU time, memory, open descriptors, start time and heap of the running process |
 
 These run on Linux and macOS. They talk to the kernel directly, without
-libc (`abla/process/metrics` reads macOS's numbers from its system library). At compile time they are not available yet
-([compile-time.md](../compile-time.md#what-works-at-compile-time-today)).
+libc (`abla/process/metrics` reads macOS's numbers from its system library).
+At compile time, file operations and clocks are available with the
+corresponding [capabilities](../compile-time.md#capabilities-files-environment-processes-network).
+See [paths at compile time](../compile-time.md#paths-at-compile-time) for how
+the compiler resolves file names.
 
 ## Console: `abla/io`
 

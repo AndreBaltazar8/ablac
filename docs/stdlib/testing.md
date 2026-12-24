@@ -1,8 +1,8 @@
 # Testing: `abla/test` and `ablac test`
 
-A test program is an ordinary program whose `main` makes checks and returns
-`testsPassed()`. `ablac test` builds and runs any number of them and
-summarizes the results.
+A test is an ordinary program. `ablac test` builds and runs each test and
+summarizes the results. A program passes if it exits successfully and no
+`abla/test` check failed. Programs that use only exit codes work too.
 
 ```abla
 import "abla/test"
@@ -63,10 +63,13 @@ FAIL checks.ab (exit 1)
 
 `ablac test` builds each file (into `build/abla-test/`), runs it, prints
 `PASS <file>` or `FAIL <file> (exit <status>)`, and ends with a summary. Its
-exit status is 1 when any program failed. Use `--offline` to install locked packages from local copies only. Unknown
-options stop the command before installation or testing. It accepts `--no-cache` and
-`--cache-dir <dir>` like `ablac build`. A directory names its files ending in
-`test.ab`. The runner warns when it skips other regular `.ab` files that
+exit status is 1 when any program failed. Use `--offline` to install locked
+packages from local copies only. Unknown options exit 2 before installation
+or testing. For a file name starting with a dash, put `./` before it.
+The runner accepts `--no-cache` and `--cache-dir <dir>` like `ablac build`.
+
+For a directory, the runner selects files whose names end in `test.ab`.
+It warns when it skips other regular `.ab` files that
 directly import `abla/test` and call `expect` or `expectEqual`. Pass those
 files by name or rename them to end in `.test.ab`.
 

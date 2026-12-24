@@ -71,7 +71,7 @@ A name is written as it is typed, `-o` or `--out`; several are separated by comm
 ## Reading
 
 - An option takes the next word or `--name=value`; the value may start with `-` (`--ctx -1`). A flag or toggle given a value (`--quiet=1`) is an error.
-- `--` ends the options (what follows is positional), and a lone `-` is a positional. `-h` and `--help` are reserved for help.
+- Unless an option takes it as a value, `--` ends option parsing. Everything after it is positional. `-h` and `--help` are reserved for help before that point.
 - A number that is not a whole number that fits an `int`, a missing value, an unknown option, and a count of positionals outside `min` and `max` are errors:
   `parsed.ok` is false and `parsed.message` is one line starting with the program's name. An unknown option near a known one (within two edits) names it:
   `fetch: unknown option --retires (did you mean --retries?)`.
@@ -87,7 +87,7 @@ Edge cases, as they behave:
 - A number may have a sign (`+5`, `-5`). `" 5"`, `0x10` and `5.0` are "needs a number"; a whole number too large for an `int` is "does not fit a whole number".
 - `--tag=` is the empty text with `given` true; `--quiet=` and `--no-fuse=1` are "takes no value". Given twice, an option's last value wins, and `--fuse --no-fuse` is false (given).
 - With no `positionals` declared the first word is "unexpected argument"; with too many, the first extra is named; with too few, the message says "expected at least N arguments".
-- A second `--` is a positional word. A lone `-` is a positional word.
+- After the option terminator, another `--` is a positional word. A lone `-` is positional unless an option takes it as its value.
 - An unknown option within two edits of a known one suggests it, whatever the case (`--Quiet`); `--bogus` and `-x` get "(see --help)".
 
 `cli.usage()` is the usage line, and `cli.help()` the usage line, the summary and a table of every option (in the order declared) with its value name, help and default.

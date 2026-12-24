@@ -3335,13 +3335,11 @@ fun main {
   Use `--strict-imports=error` to check for collisions at the import itself,
   including names the module never uses. See the
   [overlapping import examples](tour/10-modules.md#when-imports-share-a-name).
-- Visibility is program-wide by default. A declaration that isn't `private`
-  is visible by its short name in every module of the program, including
-  modules that don't import its module, directly or at all. Importing still
-  decides ambiguity and aliases, and a module's own declaration of a name, or
-  a local, shadows the others. A package can opt into
-  [strict imports](#strict-imports), where a module sees only what it
-  imports. Two modules that both declare a name (`symbol.duplicate`) are
+- [Strict imports](#strict-imports) are the default. Import a module to use
+  its public declarations, or import a module that passes them on with
+  `export import`. A module with the deprecated `visibility = "flat"`
+  setting can also see public names from modules it never imports.
+- Two modules that both declare a name (`symbol.duplicate`) are
   kept apart by aliasing one import, or, when one module stands in for the
   other, by a [remap](packages.md#import-remaps) in the root `abla.toml`,
   which gives every module of the build the same one.
