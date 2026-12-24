@@ -16466,6 +16466,23 @@ class BootstrapAnalyzer(
         false
     }
 
+    /** Whether what `body`, the lambda of an `atomic` or of an `orElse` alternative, returns is new. One that ends in
+     *  `retry` returns nothing. */
+    fun transactionBodyIsFresh(body: BootstrapExpression, depth: int, allowVisibleLocals: bool): bool {
+        if (body.children.size == 0) return false
+        val block = body.children[0]
+        if (block.kind == "block" && block.children.size > 0) {
+            val tail = block.children[block.children.size - 1]
+            if (tail.kind == "identifier" && tail.text == "retry" && !this.hasVisibleLocal("retry") &&
+                this.findKind("retry") == "unknown") return true
+            if (block.children.size == 1 && tail.kind == "stm.orElse" && tail.children.size == 2) {
+                return this.transactionBodyIsFresh(tail.children[0], depth, allowVisibleLocals) &&
+                    this.transactionBodyIsFresh(tail.children[1], depth, allowVisibleLocals)
+            }
+        }
+        this.expressionProducesFreshManagedReference(block, depth, allowVisibleLocals)
+    }
+
     fun expressionProducesFreshManagedReference(
         expression: BootstrapExpression,
         depth: int,
@@ -16536,6 +16553,10 @@ class BootstrapAnalyzer(
             fresh = this.expressionProducesFreshManagedReference(
                 expression.children[0], depth, allowVisibleLocals
             )
+        }
+        // A transaction's result, as its body made it.
+        if (!fresh && expression.kind == "atomic" && expression.children.size == 1) {
+            fresh = this.transactionBodyIsFresh(expression.children[0], depth, allowVisibleLocals)
         }
         // What a function value or an interface method returns is new, unless its type says it's a
         // view of an argument: a body returning its parameter has to say so, or it doesn't compile.
