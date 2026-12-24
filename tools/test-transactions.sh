@@ -76,6 +76,7 @@ fixtures=(
     effect-io effect-fs effect-thread effect-delegate effect-native
     resource-tvar resource-local
     mutation-local mutation-object mutation-global
+    mutation-alias mutation-alias-loop mutation-alias-assigned mutation-alias-lent mutation-helper mutation-method
     control-return orelse-type reserved outside-transactional
 )
 diagnostics=(
@@ -86,6 +87,8 @@ diagnostics=(
     'stm.resource:TVar<Ticket>' 'stm.resource:ticket'
     'stm.outside-mutation:seen' 'stm.outside-mutation:log.append()'
     'stm.outside-mutation:count:calls'
+    'stm.outside-mutation:q.takeAt()' 'stm.outside-mutation:box.n' 'stm.outside-mutation:q.append()'
+    'stm.outside-mutation:q@' 'stm.outside-mutation:push:queue' 'stm.outside-mutation:Pool.push:items'
     'stm.control:return' 'stm.orElse-type:i64:string'
     'annotation.reserved:__abla_runtime_value' 'stm.outside-atomic:total'
 )

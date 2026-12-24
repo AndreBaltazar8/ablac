@@ -11960,6 +11960,9 @@ class BootstrapAnalyzer(
     val stmBegins: array<int> = [],
     val stmSources: array<string> = [],
     val stmTexts: array<string> = [],
+    // The locals that may hold an object made outside the transaction, or a TVar's value (stmOutsideRoot), by identity,
+    // with the name it was reached through.
+    val stmOutsideLocals: Map<string, string> = Map(),
     // Whether any declaration is a private extension member: -1 not known yet.
     var privateExtensionsKnown: int = -1,
     // The generics probe (generics.ab): the generics, and the calls of them
@@ -14822,14 +14825,99 @@ class BootstrapAnalyzer(
         return
     }
 
+    /** The type of a name or of fields read from one, without inferring it again; "unknown" for anything else. */
+    fun stmPlaceType(place: BootstrapExpression): string {
+        if (place.kind == "identifier") return if (place.text == "this" && this.currentOwner != "") this.currentOwner
+            else this.findType(place.text)
+        if (place.kind != "member" || place.children.size == 0) return "unknown"
+        val owner = bootstrapNormalizeType(bootstrapBorrowElementType(this.stmPlaceType(place.children[0])))
+        if (owner == "unknown") "unknown" else this.fieldType(owner, place.text)
+    }
+
+    /** The name through which `expression` may be an object the transaction
+     *  did not make: a captured local, a global, a TVar's value, what one of
+     *  them holds, or a local that was given one. "" when none is seen; a
+     *  call's result counts only for the reads of a collection. */
+    fun stmOutsideRoot(expression: BootstrapExpression): string {
+        val kind = expression.kind
+        val children = expression.children
+        if (kind == "identifier") {
+            val local = this.visibleLocalIndex(expression.text)
+            if (local >= 0) {
+                val held = this.stmOutsideLocals.get(this.locals[local].identity)
+                if (held != null) return held
+                return if ((this.atomicDepth > 0 && this.locals[local].scope < this.stmScopeFloor) ||
+                    this.isTransactionalType(this.delegateType(expression.text))) expression.text else ""
+            }
+            if (this.currentOwner != "" && this.fieldType(this.currentOwner, expression.text) != "unknown") {
+                return if (this.atomicDepth > 0) expression.text else ""
+            }
+            val symbol = this.findKind(expression.text)
+            return if (symbol == "var" || symbol == "val") expression.text else ""
+        }
+        if (kind == "delegate.project" && children.size == 1) {
+            val owner = this.stmOutsideRoot(children[0])
+            if (owner != "" || this.atomicDepth > 0) return owner
+            val name = bootstrapPlaceRootName(children[0])
+            return if (name == "") "a TVar" else name
+        }
+        if ((kind == "member" || kind == "index") && children.size > 0) return this.stmOutsideRoot(children[0])
+        if (kind == "member.call" && children.size > 0 && (expression.text == "getValue" || expression.text == "get" ||
+            expression.text == "getOrNull" || expression.text == "values" || expression.text == "first" ||
+            expression.text == "last" || expression.text == "firstOrNull" || expression.text == "lastOrNull")) {
+            val owner = this.stmOutsideRoot(children[0])
+            // In a helper, a TVar's value: `cell.getValue()`, or a delegated property (`this.items.getValue()` by now).
+            return if (owner == "" && this.atomicDepth == 0 && expression.text == "getValue" &&
+                this.isTransactionalType(this.stmPlaceType(children[0]))) children[0].text else owner
+        }
+        if (kind == "block" && children.size > 0) {
+            // `a ?? b` holds `a` in a local of its own.
+            if (expression.text == "??" && children[0].children.size > 0) {
+                val subject = this.stmOutsideRoot(children[0].children[0])
+                if (subject != "") return subject
+            }
+            return this.stmOutsideRoot(children[children.size - 1])
+        }
+        if (kind == "if" && children.size == 3) {
+            val present = this.stmOutsideRoot(children[1])
+            return if (present != "") present else this.stmOutsideRoot(children[2])
+        }
+        // A nested transaction's result.
+        if (kind == "atomic" && children.size == 1 && children[0].children.size > 0) return this.stmOutsideRoot(children[0].children[0])
+        if (kind == "stm.orElse" && children.size == 2 && children[0].children.size > 0 && children[1].children.size > 0) {
+            val first = this.stmOutsideRoot(children[0].children[0])
+            return if (first != "") first else this.stmOutsideRoot(children[1].children[0])
+        }
+        if (kind == "when") {
+            var arm = 2
+            while (arm < children.size) {
+                val value = this.stmOutsideRoot(children[arm])
+                if (value != "") return value
+                arm = arm + 2
+            }
+        }
+        ""
+    }
+
+    /** Remembers that the local `identity` was given `value`, when that may be an outside object. It stays so: another
+     *  value assigned later may not have been, on some path. */
+    fun stmNoteHeld(identity: string, type: string, value: BootstrapExpression): void {
+        if (bootstrapRegionResultIsIndependent(type) || type == "string" || bootstrapIsFunctionType(type)) return
+        val root = this.stmOutsideRoot(value)
+        if (root != "") this.stmOutsideLocals.set(identity, root)
+        return
+    }
+
     /** Inside a transaction, a change through `place` (`name`, `name.f…`,
      *  `name[i]…`) must reach a TVar or what the transaction made: a local
-     *  declared inside it. A captured outer local, a global or an outside
-     *  object is stm.outside-mutation, as an abandoned attempt would leave
-     *  it changed. */
-    fun stmCheckMutation(place: BootstrapExpression, at: int, what: string): void {
+     *  declared inside it that holds no outside object. A captured outer
+     *  local, a global or an outside object is stm.outside-mutation, as an
+     *  abandoned attempt would leave it changed. `rebinds`: the name itself
+     *  is assigned, not what it holds. */
+    fun stmCheckMutation(place: BootstrapExpression, at: int, what: string, rebinds: bool = false): void {
         if (!this.stmEnabled) return
         val root = bootstrapPlaceRootName(place)
+        val outside = if (rebinds || bootstrapRuntimeModuleSource(this.currentSourceIdentity)) "" else this.stmOutsideRoot(place)
         val global = root != "" && !this.hasVisibleLocal(root) &&
             (this.currentOwner == "" || this.fieldType(this.currentOwner, root) == "unknown") &&
             (this.findKind(root) == "var" || this.findKind(root) == "val")
@@ -14838,10 +14926,16 @@ class BootstrapAnalyzer(
         if (global && !this.isTransactionalType(this.delegateType(root)) &&
             !bootstrapRuntimeModuleSource(this.currentSourceIdentity)) {
             this.stmNote("global", -1, at, root)
+        } else if (outside != "" && this.atomicDepth == 0) {
+            // A function that changes it runs only where no transaction does.
+            this.stmNote("global", -1, at, outside)
         }
         if (this.atomicDepth == 0) return
         if (root != "" && this.hasVisibleLocal(root) &&
-            this.visibleLocalScope(root) >= this.stmScopeFloor) return
+            this.visibleLocalScope(root) >= this.stmScopeFloor) {
+            if (outside == "") return
+            bootstrapPendingTypedHelp = "`$root` is an object from outside the transaction, reached through `$outside`: an abandoned attempt would leave it changed. Change a copy made here, and assign that to a TVar"
+        }
         this.fail("stm.outside-mutation:${if (what == "") root else what}@$at")
         return
     }
@@ -24166,6 +24260,9 @@ fun bootstrapInferLocal(
             borrowSource,
             "abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}"
         ))
+        if (analyzer.stmEnabled && hasInitializer) {
+            analyzer.stmNoteHeld(analyzer.locals[analyzer.locals.size - 1].identity, type, expression.children[0])
+        }
         if (analyzer.regionDepth > 0 && hasInitializer &&
             analyzer.regionExpressionIsOwned(expression.children[0])) {
             analyzer.markRegionOwned(expression.text, analyzer.currentScope)
@@ -24212,8 +24309,11 @@ fun bootstrapInferAssign(
         analyzer.stmNote("access", -1, expression.begin, expression.text)
     } else analyzer.stmCheckMutation(
         BootstrapExpression("identifier", expression.text, expression.begin, expression.end, []),
-        expression.begin, ""
+        expression.begin, "", true
     )
+    if (analyzer.stmEnabled && analyzer.hasVisibleLocal(expression.text)) {
+        analyzer.stmNoteHeld(analyzer.visibleLocalIdentity(expression.text), value, expression.children[0])
+    }
     if (target == "unknown" ||
         !analyzer.typesCompatible(target, value)) {
         if (target != "unknown" && value != "unknown") {
@@ -24844,6 +24944,9 @@ fun bootstrapInferFor(
         elementSource,
         "abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:for:$iteratorName"
     ))
+    if (analyzer.stmEnabled) {
+        analyzer.stmNoteHeld(analyzer.locals[analyzer.locals.size - 1].identity, elementType, expression.children[0])
+    }
     // An element of what the region owns is the region's too, as `val s = items[i]` is: stores of it out are refused.
     if (analyzer.regionDepth > 0 && !bootstrapRegionResultIsIndependent(elementType) &&
         analyzer.regionExpressionIsOwned(expression.children[0])) {
@@ -25785,6 +25888,7 @@ fun bootstrapCheckStm(var analyzer: BootstrapAnalyzer): void {
                 code = "stm.effect:thread:${names[target]}"
             } else if (inside && globals[target] != "") {
                 code = "stm.outside-mutation:${names[target]}:${globals[target]}"
+                bootstrapPendingTypedHelp = "`${names[target]}` changes `${globals[target]}` in place, which an abandoned attempt would leave changed. If a TVar holds it, change a copy and assign that to the TVar"
             }
         }
         // (A call is recorded at each lookup of its callee: once per body.)
@@ -25795,6 +25899,7 @@ fun bootstrapCheckStm(var analyzer: BootstrapAnalyzer): void {
             bootstrapFloatDemandSource = analyzer.currentSourceIdentity
             analyzer.fail("$code@$at")
         }
+        bootstrapPendingTypedHelp = ""
         event = event + 1
     }
     // On WebAssembly an `orElse` alternative that reaches a `retry` (itself,
