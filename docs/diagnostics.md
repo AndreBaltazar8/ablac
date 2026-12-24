@@ -287,6 +287,7 @@ fun main {}
 | `interface.extend-unknown:<name>` | `extend` names something that isn't a class |
 | `interface.resource-into-plain:<I>:<C>` | a resource class conforming to a plain interface, whose values copy freely |
 | `interface.affine-into-plain:<I>:<C>` | a class a resource field makes affine (a resource, an array or map of them, or another such class, also through a generic's type argument) conforming to a plain interface, behind which the resource would never be dropped |
+| `type.missing:<name>` | a parameter, result or global of this name has a `:` with no type after it |
 | `type.unknown:<name>` | a type a class field, a function or method parameter or result, a global or an interface member writes that nothing declares or imports (also when nothing uses the declaration) |
 | `interface.cast:<from>:<to>` | `x as? C` where `C` doesn't conform to `x`'s interface, so the cast could never succeed |
 | `interface.inheritance-cycle:<I>` | an interface extending itself, directly or through its parents |

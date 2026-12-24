@@ -11,7 +11,7 @@ mkdir -p "$output_directory"
 
 # fixture:the name it is rejected by
 fixtures=(field:Nope method-parameter:Nope method-result:Nope function-parameter:Nope function-result:Nope global:Nope interface-member:Nope one-error:Nope
-    type-argument:Nope extension-receiver:Strng)
+    type-argument:Nope extension-receiver:Strng number-result:1e999)
 for entry in "${fixtures[@]}"; do
     fixture=${entry%%:*}
     name=${entry#*:}
@@ -30,6 +30,16 @@ for entry in "${fixtures[@]}"; do
     [[ $fixture == global ]] || [[ $(grep -c '^error\[' "$output.err") == 1 ]] ||
         { echo "unknown type: $fixture did not report one error" >&2; cat "$output.err" >&2; exit 1; }
     [[ ! -e $output ]] || exit 1
+done
+# A `:` with no type after it names what it was written for.
+for entry in missing-parameter:x missing-result:alarm; do
+    fixture=${entry%%:*}
+    if "$compiler" build "$project_root/tests/cases/unknown-type/$fixture.ab" -o "$output_directory/$fixture" >"$output_directory/$fixture.err" 2>&1 ||
+        [[ $(grep '^error\[' "$output_directory/$fixture.err") != "error[E_SEMANTIC]: type.missing:${entry#*:}" ]]; then
+        echo "unknown type: $fixture was not rejected with type.missing:${entry#*:} alone" >&2
+        sed -n '1,30p' "$output_directory/$fixture.err" >&2
+        exit 1
+    fi
 done
 output="$output_directory/ok-known-types"
 "$compiler" build "$project_root/tests/cases/unknown-type/ok-known-types.ab" -o "$output" >"$output.out" 2>"$output.err" ||
