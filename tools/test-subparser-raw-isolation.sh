@@ -43,6 +43,11 @@ for tier in interp bridge; do
     ABLA_COMPILE_EVAL=$tier check_failure arity-extra \
         'error[E_EVAL_INTRINSIC_ARITY]: parserExpect expects 2 arguments, got 3'"$sema_arity"
 done
+ABLA_COMPILE_EVAL=interp check_failure arity-syntax \
+    'error[E_EVAL_INTRINSIC_ARITY]: syntaxBinary expects 3 arguments, got 2'$'\nerror[E_SEMANTIC]: function.arity:syntaxBinary'
+# (The bridge refuses the call before the evaluator counts its arguments.)
+ABLA_COMPILE_EVAL=bridge check_failure arity-syntax \
+    'error[E_EVAL_EXPRESSION]: compile-time evaluation failed while evaluating `call` `syntaxBinary`'$'\nerror[E_SEMANTIC]: function.arity:syntaxBinary'
 echo 'raw isolation: opaque text, local and transitive discovery, nested holes, and bounded recovery'
 
 stdlib="$out/stdlib"
