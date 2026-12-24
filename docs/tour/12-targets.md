@@ -88,6 +88,32 @@ and open [the page](http://127.0.0.1:8080/). Click **Split** to see
 `334 cents per person`. Change the party size to four and click again for
 `250 cents per person`.
 
+### Printing from an exported function
+
+If you add `println`, the module needs a host function to write the bytes.
+Run the build with `--wasm-imports` to see the names. For a module that
+imports only `abla_host.write`, replace the page's instantiation line with
+the following code. The function runs when the page calls the export.
+
+```js
+const decoder = new TextDecoder();
+const imports = {
+  abla_host: {
+    write(fd, ptr, length) {
+      const bytes = new Uint8Array(instance.exports.memory.buffer, ptr, length);
+      const text = decoder.decode(bytes, {stream: true});
+      if (fd === 2) console.error(text);
+      else console.log(text);
+      return length;
+    }
+  }
+};
+const { instance } = await WebAssembly.instantiateStreaming(fetch("split.wasm"), imports);
+```
+
+Supply each [host import](../toolchain.md#browser-host-imports) under its
+module and field name.
+
 ### Standard input in the browser
 
 The [playground](https://abla.dev/playground) evaluator feeds the **Standard

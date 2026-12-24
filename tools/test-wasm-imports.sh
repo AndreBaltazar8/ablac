@@ -35,4 +35,16 @@ sed -i '/^wasmHostImports/d' "$out/plain/abla.toml"
 "$compiler" build build/wasm-imports/plain/build.ab -o "$out/plain-driver" --fast >"$out/plain.txt" 2>&1
 "$out/plain-driver" >>"$out/plain.txt" 2>&1
 if grep -q 'imports\|warning' "$out/plain.txt"; then cat "$out/plain.txt"; echo "unexpected note"; exit 1; fi
+# A person building into a terminal gets one actionable note. A pipe
+# (including the plain build above) stays quiet without --wasm-imports.
+if command -v script >/dev/null && [[ $(uname -s) == Linux ]]; then
+    printf -v command '%q ' "$compiler" build build/wasm-imports/plain/build.ab -o "$out/plain-driver" --fast
+    script -qec "$command" /dev/null </dev/null >"$out/terminal.txt"
+    if [[ $(grep -c '^note: .*WebAssembly.instantiate' "$out/terminal.txt") != 1 ]]; then
+        cat "$out/terminal.txt"; echo "expected one import note"; exit 1
+    fi
+    for entry in env.env_log host.now_millis wasi_snapshot_preview1.fd_write; do
+        grep '^note: ' "$out/terminal.txt" | grep -Fq "$entry" || { cat "$out/terminal.txt"; exit 1; }
+    done
+fi
 echo "wasm-imports ok"

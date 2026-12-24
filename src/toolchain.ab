@@ -2175,6 +2175,17 @@ fun bootstrapWasmImportExpected(expected: array<string>, entry: string): bool {
     found
 }
 
+// Keep redirected builds, services and other commands quiet. TCGETS
+// checks both output descriptors without changing the terminal settings.
+private trusted fun bootstrapWasmInteractiveBuild(): bool {
+    if (linuxArgumentCount() == 0 || linuxArgument(0) != "build") return false
+    val settings = nativeByteBuffer(64)
+    val terminal = linuxSyscall3(16, 1, 21505, nativePointerAddress(settings.address)) == 0 &&
+        linuxSyscall3(16, 2, 21505, nativePointerAddress(settings.address)) == 0
+    settings.close()
+    terminal
+}
+
 // `ablac build --wasm-imports` lists the linked module's imports; the entry's abla.toml `wasmHostImports` (module.name
 // strings, `module.*` for a whole module) names the ones the embedding host defines, and any other import is a warning:
 // an extern that no Abla code and no library defines links as an `env` import (wasm-ld --allow-undefined) and the module
@@ -2183,11 +2194,16 @@ fun bootstrapWasmImportsCheck(sourcePath: string, outputPath: string, publishPat
     val manifest = bootstrapRootManifestPath(sourcePath)
     val expected = if (manifest.exists()) bootstrapPackageManifestStringArray(manifest.text, "wasmHostImports") else []
     val declared = expected.size > 0
-    if (!bootstrapWasmImportsReport && !declared) return
+    val interactive = !bootstrapWasmImportsReport && bootstrapWasmInteractiveBuild()
+    if (!bootstrapWasmImportsReport && !interactive && !declared) return
     val imports = bootstrapWasmImportList(publishPath)
     if (bootstrapWasmImportsReport) {
         linuxPrintStandardError("note: $outputPath imports ${imports.size} host functions:\n")
         for (entry in imports) linuxPrintStandardError("note:   $entry\n")
+    } else if (interactive && imports.size > 0) {
+        linuxPrintStandardError(
+            "note: $outputPath imports ${imports.join(", ")}. Supply them by module and field in the second argument to WebAssembly.instantiateStreaming(fetch(url), imports)\n"
+        )
     }
     if (declared) {
         for (entry in imports) {
