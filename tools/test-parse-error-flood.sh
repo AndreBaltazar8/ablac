@@ -35,6 +35,23 @@ grep -Fq '9 more errors like this in this parameter list (missing separator)' "$
 grep -Fq 'LLVM compilation failed: 19 parser, 0 extension, 0 semantic, 0 IR, 19 total error(s)' "$log"
 echo "parameter recovery: 19 positioned errors across two lists, repetitions summarized"
 
+# A call of a class whose parameter list holds an array asked for each element as a parameter (`1`, `]`): ten calls of a list of 176000 took
+# all the memory there is. The class's errors say it; a call is still asked for the parameters that have a name.
+{
+    printf 'class Item([1'
+    for ((i = 1; i < 20000; i++)); do printf ', 1'; done
+    echo ']val value: int)'
+    echo 'fun main: int {'
+    for ((i = 0; i < 10; i++)); do echo "    val v$i = Item(1)"; done
+    echo '    0'; echo '}'
+} > "$output_directory/list-parameters.ab"
+status=0
+timeout 20 "$compiler" --emit-llvm "$output_directory/list-parameters.ab" > "$log" 2>&1 || status=$?
+[[ $status == 1 && $(wc -l < "$log") -lt 120 ]] || { echo "list in a parameter list: status $status, $(wc -l < "$log") lines"; exit 1; }
+[[ $(grep -Fc 'required parameter `value` is missing from `Item`' "$log") == 10 && $(grep -c '^error\[E_NAMED_ARGUMENT_REQUIRED\]' "$log") == 10 ]] ||
+    { echo "list in a parameter list: a call asks for a parameter with no name"; exit 1; }
+echo "list in a parameter list: its own errors and one for each call"
+
 source_file="$output_directory/flood.ab"
 { for ((i = 0; i < 16000; i++)); do echo 'val = 1'; done; echo 'fun main: int = 0'; } > "$source_file"
 set +e
