@@ -66,4 +66,23 @@ for case in bounds division panic exit deep late denied; do
     [[ $path == "${expected_path[$case]} " ]] || fail "$case: the path is '$path', not '${expected_path[$case]}'" "$jit"
     echo "ok   $case: $(grep '^error\[' "$jit" | cut -c1-70); interp at $place, site $site_place"
 done
+# A top-level action (a call or compiler.transform) that fails is one error too, with a place, the functions it was in and the
+# action. The step limit has no place of its own, so its place is the action.
+for case in action-bounds:7:1 transform-bounds:8:2 action-endless:4:1 transform-endless:4:2; do
+    place=${case#*:} case=${case%%:*}
+    log=$out/$case.log
+    status=0
+    ABLA_COMPILE_EVAL=interp ABLA_EVAL_STEP_LIMIT=100000 timeout 120 "$compiler" --emit-llvm $case.ab > /dev/null 2> "$log" || status=$?
+    [[ $status == 1 ]] || fail "$case: the compiler exited $status, not 1" "$log"
+    [[ $(grep -c '^error\[' "$log") == 1 ]] || fail "$case: not one error" "$log"
+    grep -q '^LLVM compilation failed: .*, 1 total error(s)$' "$log" || fail "$case: not counted once" "$log"
+    grep -q "^  = note: in \`generate\`, declared at $case.ab:" "$log" || fail "$case: no function" "$log"
+    grep -q "^  = note: in \`[^\`]*\` at $case.ab:$place$" "$log" || fail "$case: no action" "$log"
+    if [[ $case == *-endless ]]; then
+        grep -q '^error\[E_EVAL_STEP_LIMIT\]' "$log" || fail "$case: not the step limit" "$log"
+        grep -q "^  --> $case.ab:$place$" "$log" || fail "$case: not placed at the action" "$log"
+    else
+        grep -q "^  --> $case.ab:[12]:48$" "$log" || fail "$case: not placed at the index" "$log"
+    fi
+done
 echo "ct site errors: a failing site's report has the same code and text in both tiers, the place where it failed and its site"
