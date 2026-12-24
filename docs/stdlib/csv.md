@@ -40,6 +40,27 @@ default every record is data and the header is null. With `header = true`
 the first record goes into `header`, preserving order, empty names and
 duplicates. A header alone gives an empty data array.
 
+## Write one record
+
+`csvRecord(fields)` returns one record without a line ending. Use `println`
+for LF or append `"\r\n"` for CRLF. Fields with a comma, double quote, CR or LF
+are quoted, and each inner quote is doubled. A leading UTF-8 BOM in the first
+field is quoted so that reading the record preserves it. An empty array
+produces no record (`""`). A single empty field produces two quote characters.
+
+```abla
+import "abla/csv"
+import "abla/io"
+
+fun main {
+    println(csvRecord(["group", "total"]))
+    println(csvRecord(["Tea, green", "3"]))
+}
+// output:
+// group,total
+// "Tea, green",3
+```
+
 ## Find a column by name
 
 `csvColumnIndex(header: array<string>?, name: string): Result<int>` takes
