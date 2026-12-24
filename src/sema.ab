@@ -22427,6 +22427,31 @@ fun bootstrapInferIndexAssign(
     result
 }
 
+// A member call spans its receiver and arguments. Only on a failed lookup,
+// recover the name after the receiver, allowing comments and a line break.
+// Generated calls may have no corresponding token in the written source.
+fun bootstrapUnknownMethodOffset(analyzer: BootstrapAnalyzer, expression: BootstrapExpression): int {
+    val file = bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
+    val source = analyzer.moduleImports.sources.get(file) ?? ""
+    val rewrite = bootstrapSourceRewriteOf(file)
+    val begin = rewrite.originalEnd(expression.children[0].end)
+    val end = rewrite.originalEnd(expression.end)
+    if (begin < 0 || begin >= end || end > source.size) return expression.begin
+    // Do not repeatedly lex nested argument lists on an error path.
+    val limit = begin + expression.text.size + 256
+    val tail = source.slice(begin, if (limit < end) limit else end)
+    val tokens = bootstrapLex(tail)
+    for (i in 0 until tokens.size - 1) {
+        val kind = tokens[i].kind()
+        if (kind == BOOTSTRAP_TOKEN_NEWLINE || kind == BOOTSTRAP_TOKEN_RPAREN || kind == BOOTSTRAP_TOKEN_QUESTION) continue
+        if (kind == BOOTSTRAP_TOKEN_DOT && tokens[i + 1].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+            bootstrapTokenText(tail, tokens[i + 1]) == expression.text)
+            return rewrite.rewritten(begin + tokens[i + 1].begin())
+        break
+    }
+    expression.begin
+}
+
 @noinline
 fun bootstrapInferMemberCall(
     var analyzer: BootstrapAnalyzer,
@@ -22800,9 +22825,8 @@ fun bootstrapInferMemberCall(
             // The rest of that `?? return`: its type test was refused as `result.propagate-subject` (inferInterfaceCast), which is the one error.
             return "unknown"
         } else if (parameterCount < 0) {
-            analyzer.fail(
-                "method.unknown:${receiver}.${expression.text}@${expression.begin}"
-            )
+            val nameBegin = bootstrapUnknownMethodOffset(analyzer, expression)
+            analyzer.fail("method.unknown:${receiver}.${expression.text}@$nameBegin")
             val module = bootstrapStandardMethodModule(
                 receiver, expression.text
             )
@@ -24565,7 +24589,7 @@ fun bootstrapInferAssign(
         !analyzer.localIsMutable(expression.text)) {
         val identity = analyzer.visibleLocalIdentity(expression.text)
         bootstrapPendingTypedHelp = bootstrapImmutableLocalHelp(expression.text, identity)
-        analyzer.fail("assignment.immutable:${expression.text}")
+        analyzer.failAtOffset("assignment.immutable:${expression.text}", expression.begin)
         analyzer.noteLocalRelated(expression.text, if (bootstrapTextContains(identity, ":parameter:")) "`${expression.text}` is a parameter, declared here"
             else if (bootstrapTextContains(identity, ":for:")) "`${expression.text}` is the loop's variable, declared here"
             else "`${expression.text}` is declared here with `val`")

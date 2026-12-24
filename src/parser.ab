@@ -1372,6 +1372,27 @@ class BootstrapParser(
         -1
     }
 
+    // A missing quote can pair the opener with the next string's opening quote.
+    // Look back only at the first error, balancing strings inside interpolations.
+    fun precedingMultilineString(): int {
+        var index = this.position - 1
+        if (index < 0 || this.tokens[index].kind() != BOOTSTRAP_TOKEN_STRING_END) return -1
+        val close = this.tokens[index].begin()
+        var depth = 1
+        while (index > 0) {
+            index -= 1
+            val token = this.tokens[index]
+            if (token.kind() == BOOTSTRAP_TOKEN_STRING_END) depth += 1
+            if (token.kind() != BOOTSTRAP_TOKEN_STRING_START) continue
+            depth -= 1
+            if (depth != 0) continue
+            if (token.end() - token.begin() != 1) return -1
+            for (i in token.end() until close) if (this.source[i] == 10) return token.begin()
+            break
+        }
+        -1
+    }
+
     fun failAt(code: string, message: string, begin: int, end: int, help: string = "") {
         // Do not report a missing closer for every construct around a terminal error.
         if (this.terminalError) return
@@ -1381,7 +1402,11 @@ class BootstrapParser(
             "${this.diagnostics}error[E_PARSE_$code]: $message\n"
         this.diagnostics =
             "${this.diagnostics}source[parser]:${this.sourceIdentity}:$begin:$end\n"
-        if (help != "") this.diagnostics = "${this.diagnostics}help: $help\n"
+        val quote = if (this.errors == 1 && this.position < this.tokens.size &&
+            this.tokens[this.position].begin() == begin) this.precedingMultilineString() else -1
+        if (quote >= 0) {
+            this.diagnostics = "${this.diagnostics}note: this string runs over several lines. Is its closing quote missing?\nsource[related]:${this.sourceIdentity}:$quote:${quote + 1}\n"
+        } else if (help != "") this.diagnostics = "${this.diagnostics}help: $help\n"
     }
 
     /** Reports a character literal that bootstrapDecodeCharLiteral refused (`value` is its negative result, `inside` the text between the quotes). */
@@ -1401,6 +1426,18 @@ class BootstrapParser(
         } else {
             this.failAt("INVALID_ESCAPE", "this escape in a character literal is not one of \\n \\r \\t \\b \\0 \\\\ \\' \\\" \\xHH \\u0041 \\u{41}", begin, end)
         }
+    }
+
+    // A type is read up to the end of the declaration. Without an equals
+    // sign it can include a trailing literal, as in `fun main: int 42`.
+    fun valueGap(): int {
+        if (this.position > 0) {
+            val last = this.tokens[this.position - 1]
+            if (last.kind() == BOOTSTRAP_TOKEN_INTEGER || last.kind() == BOOTSTRAP_TOKEN_FLOAT ||
+                last.kind() == BOOTSTRAP_TOKEN_TRUE || last.kind() == BOOTSTRAP_TOKEN_FALSE ||
+                last.kind() == BOOTSTRAP_TOKEN_NULL) return last.begin()
+        }
+        this.tokens[this.position].begin()
     }
 
     // A top-level function written with no body (`fun f(): int` and nothing after it) was dropped when nothing used it, and failed in
@@ -1429,7 +1466,7 @@ class BootstrapParser(
             this.failAt(
                 "MISSING_BODY",
                 "the function `${declaration.name}` has no body",
-                declaration.begin,
+                this.valueGap(),
                 declaration.end,
                 "write `= value` or `{ ... }` after it, or declare a foreign function with `extern:\"c\"`"
             )
@@ -4415,7 +4452,7 @@ class BootstrapParser(
                 this.failAt(
                     "MISSING_INITIALIZER",
                     "the global `$kind $declarationName` has no value",
-                    begin,
+                    this.valueGap(),
                     this.tokens[this.position].begin(),
                     "write `$kind $declarationName = value`, or `$kind $declarationName by lazy { value }`"
                 )

@@ -150,3 +150,35 @@ check unclosed-string E_PARSE_STRING_UNTERMINATED 2:20 'closing double quote' ''
     $'import "abla/io"\nfun main { println("hi@) }'
 check empty-string E_PARSE_STRING_UNTERMINATED 2:20 'closing double quote' '' '"' \
     $'import "abla/io"\nfun main { println("@) }'
+check global-value E_PARSE_MISSING_INITIALIZER 1:7 'val x = value' '' '= ' \
+    $'val x @42\nfun main: int = x'
+check function-value E_PARSE_MISSING_BODY 1:15 'write `= value`' '' '= ' 'fun main: int @42'
+check misspelt-method E_SEMANTIC 2:24 'did you mean `double`' 'duble' 'double' \
+    $'class Box(val n: int) { fun double(): int = this.n * 2 }\nfun main: int = Box(2).@()'
+check immutable E_SEMANTIC 3:5 'declare it `var x`' val var \
+    $'fun main: int {\n    @ x = 1\n    x = 2\n    x\n}'
+grep -F 'note: `x` is declared here with `val`' "$out/immutable.log" >/dev/null
+grep -Fx "  --> $out/immutable.ab:2:5" "$out/immutable.log" >/dev/null
+
+# The next call's opening quote can end the string in the preceding call.
+cat >"$out/spill.ab" <<'ABLA'
+import "abla/io"
+fun main {
+    println("hi)
+    println("there")
+}
+ABLA
+if "$compiler" --emit-llvm "$out/spill.ab" >/dev/null 2>"$out/spill.log"; then exit 1; fi
+[[ $(grep -c '^note: this string runs over several lines' "$out/spill.log") == 1 ]]
+grep -Fx "  --> $out/spill.ab:3:13" "$out/spill.log" >/dev/null
+sed 's/"hi)/"hi")/' "$out/spill.ab" >"$out/closed.ab"
+"$compiler" --emit-llvm "$out/closed.ab" >/dev/null 2>"$out/closed.log"
+cat >"$out/multiline.ab" <<'ABLA'
+import "abla/io"
+fun main {
+    println("hi
+there")
+}
+ABLA
+"$compiler" --emit-llvm "$out/multiline.ab" >/dev/null 2>"$out/multiline.log"
+if grep -F 'this string runs over several lines' "$out/closed.log" "$out/multiline.log"; then exit 1; fi
