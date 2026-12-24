@@ -71,19 +71,19 @@ A name is written as it is typed, `-o` or `--out`; several are separated by comm
 ## Reading
 
 - An option takes the next word or `--name=value`; the value may start with `-` (`--ctx -1`). A flag or toggle given a value (`--quiet=1`) is an error.
-- `--` ends the options (what follows is positional), and a lone `-` is a positional. `-h` and `--help` give `helpRequested`, unless the program declares them.
+- `--` ends the options (what follows is positional), and a lone `-` is a positional. `-h` and `--help` are reserved for help.
 - A number that is not a whole number that fits an `int`, a missing value, an unknown option, and a count of positionals outside `min` and `max` are errors:
   `parsed.ok` is false and `parsed.message` is one line starting with the program's name. An unknown option near a known one (within two edits) names it:
   `fetch: unknown option --retires (did you mean --retries?)`.
 - `parse` starts from the defaults every time: nothing read by an earlier call, or by a call that failed, is left in a handle.
-- `-h` or `--help` anywhere before a `--` is help, whatever else is wrong with the line (so `--tag -h` is help, not a tag named `-h`). The program cannot declare `-h` or `--help` itself.
+- `-h` or `--help` anywhere before the option terminator is help, whatever else is wrong with the line (so `--tag -h` is help, not a tag named `-h`). The program cannot declare `-h` or `--help` itself.
 - A declaration mistake (a name without its dash, `--`, `-h`, a name declared twice, a `--no-name` that another option has) is reported by `parse` as its message, since a declaration cannot stop the program.
 - The help says `(default N)` after an option's help, unless that help text already contains the word "default" (write `"context length (default: the prompt plus 8)"` and the help is left as written).
 - Not supported: subcommands, an option given several times as an array (the last one wins), `-abc` bundles of short flags and `-ovalue` (they are unknown options, with a hint: `-ofile` and `-o=file` suggest `-o file`, `-qx` says switches are not combined).
 
 Edge cases, as they behave:
 
-- A negative number as a positional word (`-5`) is an unknown option: write `-- -5`. As the value of an option it is fine: `--ctx -1`, `--ctx=-7`. An option takes the next word whatever it looks like (`-o -q` is the value `-q`; `-o --` is the value `--`).
+- A negative number as a positional word (`-5`) is an unknown option: write `-- -5`. As the value of an option it is fine: `--ctx -1`, `--ctx=-7`. An option takes the next word whatever it looks like (`-o -q` takes the value `-q`, and `-o --` takes the value `--`). In `-o -- --help` the last word requests help. In `-o -- -- --help` the second `--` ends option parsing and `--help` is positional.
 - A number may have a sign (`+5`, `-5`). `" 5"`, `0x10` and `5.0` are "needs a number"; a whole number too large for an `int` is "does not fit a whole number".
 - `--tag=` is the empty text with `given` true; `--quiet=` and `--no-fuse=1` are "takes no value". Given twice, an option's last value wins, and `--fuse --no-fuse` is false (given).
 - With no `positionals` declared the first word is "unexpected argument"; with too many, the first extra is named; with too few, the message says "expected at least N arguments".
