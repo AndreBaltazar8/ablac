@@ -52,6 +52,14 @@ timeout 20 "$compiler" --emit-llvm "$output_directory/list-parameters.ab" > "$lo
     { echo "list in a parameter list: a call asks for a parameter with no name"; exit 1; }
 echo "list in a parameter list: its own errors and one for each call"
 
+# An error whose first line is longer than what is kept of it was dropped whole, and counted as one with no diagnostic and no place.
+{ printf '@export("job")\nfun job(n: int): '; printf 'q%.0s' {1..9000}; printf ' = n\nfun main: int = 0\n'; } > "$output_directory/long-name.ab"
+status=0
+"$compiler" --emit-llvm "$output_directory/long-name.ab" > "$log" 2>&1 || status=$?
+[[ $status == 1 ]] && ! grep -Fq 'without a more specific diagnostic' "$log" && grep -Eq '^error\[E_EXPORT_ANNOTATION\].*q\.\.\.$' "$log" &&
+    grep -A3 '^error\[E_EXPORT_ANNOTATION\]' "$log" | grep -Fq 'long-name.ab:1:1' || { echo "a long error line: status $status"; cut -c1-200 "$log"; exit 1; }
+echo "a long error line: shortened, with its place"
+
 source_file="$output_directory/flood.ab"
 { for ((i = 0; i < 16000; i++)); do echo 'val = 1'; done; echo 'fun main: int = 0'; } > "$source_file"
 set +e
