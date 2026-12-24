@@ -75,6 +75,11 @@ rejected invalid-modules 'global.initialization-cycle:qy->px->qy' 'cycle-q.ab:'
 rejected invalid-compile-time 'global.initialization-cycle:a2->b2->a2'
 rejected invalid-call-value-cycle 'global.initialization-cycle:maker->node->maker'
 rejected invalid-address-call 'global.initialization-cycle:selfish->selfish'
+# Without a type annotation, lowering used to type the initializer forever.
+rejected invalid-inferred-self 'global.initialization-cycle:f->f@0' 'invalid-inferred-self.ab:0:1'
+rejected invalid-inferred-cycles 'global.initialization-cycle:first->second->first@0' \
+    'global.initialization-cycle:called->called'
+rejected invalid-inferred-compile-time 'global.initialization-cycle:f->f@0'
 if grep -q 'E_EVAL' "$output_directory/invalid-compile-time.err"; then
     echo "init order: the cycle was evaluated under #"; exit 1
 fi
