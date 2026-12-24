@@ -182,3 +182,40 @@ there")
 ABLA
 "$compiler" --emit-llvm "$out/multiline.ab" >/dev/null 2>"$out/multiline.log"
 if grep -F 'this string runs over several lines' "$out/closed.log" "$out/multiline.log"; then exit 1; fi
+
+# An intrinsic has no function behind its name: this used to pass every check and fail in the LLVM module.
+check intrinsic-value E_SEMANTIC 3:13 'pass a lambda' nativeStaticAllocate 'nativeStaticAllocate(8)' \
+    $'import "abla/unsafe/memory/raw"\nfun main: int {\n    val f = @\n    0\n}'
+
+# A compiler builtin called with too few arguments where its import is missing: an error with its place, no panic.
+sed '/^import "abla.compiler.parser"/d' "$root/tests/cases/modules/invalid-compiler-builtin-arity.ab" >"$out/undeclared.ab"
+status=0
+"$compiler" --emit-llvm "$out/undeclared.ab" >/dev/null 2>"$out/undeclared.log" || status=$?
+if [[ $status != 1 ]] || ! grep -F 'nothing in the program declares `compiler' "$out/undeclared.log" >/dev/null; then
+    echo "a builtin without its import: status $status" >&2
+    head -20 "$out/undeclared.log" >&2
+    exit 1
+fi
+
+# A builtin without its arguments, in the program and in a subparser, which runs before its body is checked.
+check take-at E_SEMANTIC 3:5 'the index of the element' 'takeAt()' 'takeAt(0)' $'fun main: int {\n    val xs = [1]\n    xs.@\n    0\n}'
+for call in 'xs.takeAt()' 'xs.truncate()' 'typedCallTarget()' 'typedExpressionType()'; do
+    cat >"$out/builtin.ab" <<ABLA
+import "abla/compiler"
+import "abla/compiler/parser"
+compile fun early(cursor: ParserCursor): SyntaxExpression {
+    val xs = [1]
+    $call
+    parserParseAblaExpression(cursor)
+}
+#compilerRegisterSubparser("early", early)
+fun main: int = \$early(42)
+ABLA
+    status=0
+    "$compiler" --emit-llvm "$out/builtin.ab" >/dev/null 2>"$out/builtin.log" || status=$?
+    if [[ $status != 1 ]] || ! grep -Fx "  --> $out/builtin.ab:5:5" "$out/builtin.log" >/dev/null; then
+        echo "$call in a subparser: status $status" >&2
+        head -20 "$out/builtin.log" >&2
+        exit 1
+    fi
+done

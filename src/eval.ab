@@ -5912,12 +5912,11 @@ class BootstrapEvaluator(
             ctBridgeLoopbackTarget(this, builtinName)
         } else -1
         val errorsBefore = this.errors
-        if (builtinName.startsWith("compiler") && !bootstrapCheckCompilerBuiltinArity(this, expression, builtinName)) return BOOTSTRAP_EVAL_STOPPED
+        if ((builtinName.startsWith("compiler") || builtinName.startsWith("typed") || builtinName.startsWith("abla") ||
+            builtinName.startsWith("syntax")) && !bootstrapCheckCompilerBuiltinArity(this, expression, builtinName, true)) return BOOTSTRAP_EVAL_STOPPED
         if (routed >= 0) {
             if (builtinName.startsWith("parser") &&
                 !bootstrapCheckParserBuiltinArity(this, expression, builtinName)) return BOOTSTRAP_EVAL_STOPPED
-            if (builtinName.startsWith("syntax") &&
-                !bootstrapCheckCompilerBuiltinArity(this, expression, builtinName)) return BOOTSTRAP_EVAL_STOPPED
             ctBridgeLoopbackNoteRouted()
             result = ctBridgeLoopbackCall(this, expression, routed)
         } else result = bootstrapEvaluateIntrinsicCall(
@@ -9990,6 +9989,11 @@ fun bootstrapEvaluateMemberCall(
         expression.children.size == 2) {
         receiver.elements.append(bootstrapEvalStored(evaluator, expression.children[1]))
         result = bootstrapEvalVoid()
+    } else if (receiver.kind == "array" && expression.children.size != 2 &&
+        (expression.text == "takeAt" || expression.text == "truncate")) {
+        // (A subparser runs before its body is checked.)
+        result = bootstrapEvalRuntimePanic(evaluator, "E_EVAL_ARITY",
+            "`${expression.text}` expects 1 argument, got ${expression.children.size - 1}", expression)
     } else if (expression.text == "takeAt" && receiver.kind == "array") {
         val indexValue = evaluator.evaluate(expression.children[1])
         if (bootstrapEvalLeaves(indexValue)) return indexValue
@@ -14278,18 +14282,21 @@ fun bootstrapParserBuiltinArity(name: string): int {
     -1
 }
 
-// A call of a `compiler*` builtin with more or fewer arguments than its extern declares: the cases read their arguments by position,
-// so each would index past the call's arguments (a panic) where this is an error with the call's place. Externs without a declaration
-// in the program are not checked.
+// A call of a `compiler*`, `syntax*`, `typed*` or `abla*` builtin with more or fewer arguments than its extern declares: the cases read their arguments by position,
+// so each would index past the call's arguments (a panic) where this is an error with the call's place. So is a `written` call of one
+// that nothing in the program declares (its import is missing). The native bridge's calls have no declarations to look at.
 fun bootstrapCheckCompilerBuiltinArity(
     var evaluator: BootstrapEvaluator,
     expression: BootstrapExpression,
-    name: string
+    name: string,
+    written: bool = false
 ): bool {
-    var node = evaluator.firstNamed(name)
+    // (A module's own copy of a declaration has a longer name than the builtin: the one the call has.)
+    val declared = if (evaluator.firstNamed(name) >= 0) name else expression.text
+    var node = evaluator.firstNamed(declared)
     while (node >= 0) {
         val declaration = evaluator.declarations[evaluator.namedDeclaration(node)]
-        if (declaration.name == name && declaration.kind == "extern") {
+        if (declaration.name == declared && declaration.kind == "extern") {
             val actual = expression.children.size
             val most = declaration.parameters.size
             var least = most
@@ -14305,7 +14312,14 @@ fun bootstrapCheckCompilerBuiltinArity(
         }
         node = evaluator.nextNamed(node)
     }
-    true
+    if (!written || expression.text != name || evaluator.firstNamed(name) >= 0) return true
+    // The library's own subparsers call `abla*` helpers whose declarations the program never sees. All of them take arguments.
+    if (name.startsWith("abla") && expression.children.size > 0) return true
+    evaluator.errors += 1
+    evaluator.recordEvaluatorDiagnostic("E_EVAL_INTRINSIC_UNDECLARED", "nothing in the program declares `$name`: is an import missing?")
+    evaluator.diagnostics =
+        "${evaluator.diagnostics}source[evaluator]:${evaluator.sourceIdentity}:${expression.begin}:${expression.end}\n"
+    false
 }
 
 fun bootstrapCheckParserBuiltinArity(
