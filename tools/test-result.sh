@@ -125,6 +125,12 @@ if [[ $status -ne 42 ]]; then
     exit 1
 fi
 
+# valueOrNull of a Result whose value may be null already: `T?` is then `T` (tests/cases/result/value-or-null-nullable.ab).
+output="$output_directory/value-or-null-nullable"
+rm -f "$output"
+"$compiler" build "$project_root/tests/cases/result/value-or-null-nullable.ab" -o "$output"
+"$output" || { echo "result: valueOrNull of a nullable value failed with $?" >&2; exit 1; }
+
 output="$output_directory/unwrap-panic-detail"
 rm -f "$output"
 "$compiler" build "$project_root/tests/cases/result/unwrap-panic-detail.ab" -o "$output"
