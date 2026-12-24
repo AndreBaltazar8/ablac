@@ -37,7 +37,9 @@ calls a single Wasm function. This needs no threads or isolation headers.
 In an empty directory, save [share.ab](../../tests/cases/tour/share.ab).
 `@export` gives JavaScript a stable function name. Abla `int` is a Wasm
 `i64`, so JavaScript calls `share(1000n, 3n)` and gets `334n`. For a form
-field, use `BigInt(input.value)`.
+field with these bounds, check that `input.valueAsNumber` is a safe integer
+and convert it with `BigInt`. The browser accepts `1e2` and `1.0` as whole
+numbers, but `BigInt` cannot parse those strings directly.
 
 ```abla file=share.ab source=../../tests/cases/tour/share.ab
 @export("share")
@@ -74,7 +76,12 @@ const { instance } = await WebAssembly.instantiateStreaming(fetch("split.wasm"))
 const form = document.querySelector("form");
 form.onsubmit = event => {
   event.preventDefault();
-  const [bill, people] = Array.from(form.querySelectorAll("input"), input => BigInt(input.value));
+  const values = Array.from(form.querySelectorAll("input"), input => input.valueAsNumber);
+  if (!values.every(Number.isSafeInteger)) {
+    form.querySelector("output").value = "Enter two whole numbers.";
+    return;
+  }
+  const [bill, people] = values.map(BigInt);
   const amount = instance.exports.share(bill, people);
   form.querySelector("output").value = amount + " cents per person";
 };

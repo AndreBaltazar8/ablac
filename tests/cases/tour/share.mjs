@@ -14,8 +14,11 @@ export default async function check() {
         });
         observer.observe(button, { attributeFilter: ["disabled"] });
     });
-    for (const [people, expected] of [[3, 334], [4, 250]]) {
-        if (people === 4) page.querySelectorAll("input")[1].value = people;
+    const [bill, party] = page.querySelectorAll("input");
+    for (const [amount, people, expected] of [["1000", "3", 334], ["1000", "4", 250], ["1e2", "2", 50], ["125", "1.0", 125]]) {
+        bill.value = amount;
+        party.value = people;
+        if (!bill.checkValidity() || !party.checkValidity()) throw new Error("Expected valid numbers");
         button.click();
         const actual = page.querySelector("output").value;
         if (actual !== expected + " cents per person") throw new Error(`Party of ${people}: got "${actual}"`);

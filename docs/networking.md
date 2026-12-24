@@ -122,7 +122,13 @@ remain untrusted headers and never populate this field.
 `abla/http` separates routing from transport: a router maps a method and a
 path pattern to a handler, and `dispatch` runs it for one request. The
 same router serves `serveHttp(router, port)`, the event server below, or a
-test that builds requests by hand:
+test that builds requests by hand.
+
+For a direct `dispatch` test, `httpGet`, `httpPost` and `httpRequest` keep the
+path exactly as supplied. For example, `httpGet("/users?q=red")` leaves the
+query empty and the path includes `?q=red`, so a route for `/users` misses.
+Use `httpParseRequest` as below to split the query from the path just as
+the server does.
 
 ```abla
 import "abla/io"
@@ -139,6 +145,8 @@ fun main {
     val router = httpRouter()
     router.get("/users/:id", showUser)
     router.post("/users", createUser)
+    val literal = httpGet("/users/42?verbose=1")
+    println("path=${literal.path} query=[${literal.query}]")
     val first = router.dispatch(httpParseRequest("GET /users/42?verbose=1 HTTP/1.1\r\nHost: example\r\n\r\n"))
     println("${first.status} ${first.body}")
     val second = router.dispatch(httpPost("/users", "Ada \"Ace\""))
@@ -147,6 +155,7 @@ fun main {
     println("${missing.status} ${httpStatusReason(missing.status)}")
 }
 // output:
+// path=/users/42?verbose=1 query=[]
 // 200 user 42, verbose=1
 // 201 application/json {"created":"Ada \"Ace\""}
 // 404 Not Found
@@ -245,6 +254,47 @@ fun main {
 | `hostedSocketPoller()` | readiness for many sockets: epoll on Linux, kqueue on macOS |
 
 All of these are resources: they close when their owner goes away.
+
+### Check a JSON response before reading it
+
+After `client.send`, check both `succeeded` and `complete`. A status line can
+parse successfully while the body is still short. For example, a server might
+send only the first two bytes of `123`. The prefix `12` is valid JSON too.
+Check the HTTP status separately from the result of parsing JSON.
+
+This test uses a local transport callback so it can reproduce the short read
+without starting a server. The same guard works with `httpIpv4Client` and
+`httpsClient`.
+
+```abla
+import "abla/http"
+import "abla/http/json"
+import "abla/json"
+import "abla/io"
+
+fun readTotal(client: HttpClient): string {
+    val result = client.send(httpGet("/total"))
+    if (!result.succeeded) return "request failed"
+    if (!result.complete) return "incomplete response"
+    if (result.response.status != 200) return "unexpected status"
+    val parsed = result.response.parseJson()
+    if (!parsed.succeeded) return parsed.error.code
+    jsonStringify(parsed.value)
+}
+
+fun main {
+    val head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n"
+    for (body in ["12", "123"]) {
+        val client = httpClient("example.test", { request: string, limit: int, timeout: int ->
+            HttpTransportResult(head + body, true)
+        })
+        println(readTotal(client))
+    }
+}
+// output:
+// incomplete response
+// 123
+```
 
 ## WebSockets
 
