@@ -86,7 +86,7 @@ fun main: int = check(true)
     check("ownership allows the new owner", valid.ok && valid.status === 42);
 }
 // The instance tag belongs in the context, never in the file path. Both
-// the template and its specialization point at the same written receiver.
+// the template and its specialization point at the same written method name.
 {
     const source = 'fun <T> readBox(v: T): int = v.oops()\nfun main: int = readBox<int>(2)\n';
     const files = new Map([["main.ab", source]]);
@@ -96,7 +96,7 @@ fun main: int = check(true)
     const ok = direct.stderr.includes("errors=2 parser=0 extension=0 semantic=2 ir=0") &&
         direct.stderr.includes(context) && !direct.stderr.includes("\u001f") &&
         result.diagnostics.includes(context) && result.locations.length === 2 &&
-        result.locations.every(l => l.file === "main.ab" && l.line === 1 && l.column === 30) &&
+        result.locations.every(l => l.file === "main.ab" && l.line === 1 && l.column === 32) &&
         result.diagnostics.includes("method.unknown:T.oops") && result.diagnostics.includes("method.unknown:i64.oops");
     check("generic body errors keep their source locations", ok, ok ? "" : direct.stderr + result.diagnostics);
 }
