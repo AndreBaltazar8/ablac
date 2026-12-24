@@ -5790,12 +5790,12 @@ async function sourcePathLineFeed(mode) {
             for (const method of ['document/open', 'document/change']) {
                 const reply = await s.rpc(method, { uri: uri(file), version: 1, text });
                 assert.equal(reply.error?.code, 'invalid_params');
-                assert.equal(reply.error.message, message);
+                assert.equal(reply.error.message, message + ': ' + JSON.stringify(file));
             }
             for (const root of [file, uri(file)]) {
                 const result = await succeeded(s, 'analyze', { roots: [root] });
                 assert.equal(result.complete, false);
-                assert.deepEqual(result.issues, [{ code: 'E_ANALYSIS_SCOPE', message }]);
+                assert.deepEqual(result.issues, [{ code: 'E_ANALYSIS_SCOPE', message: message + ': ' + JSON.stringify(file) }]);
             }
         }
         // A normal entry can still name such a dependency in a raw import.
@@ -5803,7 +5803,8 @@ async function sourcePathLineFeed(mode) {
         fs.writeFileSync(importer, 'import """\n./line\nname.ab\n"""\nfun other: int = 0\n');
         const rejected = await succeeded(s, 'analyze', { roots: [importer] });
         assert.equal(rejected.complete, false);
-        assert.deepEqual(rejected.issues, [{ code: 'E_ANALYSIS_SCOPE', message }]);
+        assert.deepEqual(rejected.issues, [{ code: 'E_ANALYSIS_SCOPE',
+            message: message + ': ' + JSON.stringify(path.join(p, 'line\nname.ab')) + ' at ' + importer + ':1:8' }]);
         // A literal %0A is encoded as %250A in a file URI. Decode exactly once.
         for (const name of ['main.ab', 'line%0Aname.ab', 'line\rname.ab', 'line\tname.ab']) {
             const file = path.join(p, name);

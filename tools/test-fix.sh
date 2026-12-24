@@ -231,16 +231,27 @@ check_status 2 many.log broken
             fail "$1: expected a newline path error, got status $status" error
     }
     refused_path fix main.ab "$bad" --write
+    grep -qF 'line\nname.ab"' error || fail "fix: no escaped path" error
     refused_path fix . --write
     refused_path fix-imports "$bad"
+    grep -qF 'line\nname.ab"' error || fail "fix-imports: no escaped path" error
     refused_path --emit-llvm "$bad"
+    grep -qF '"line\nname.ab"' error || fail "entry: no escaped path" error
     refused_path build "$parent/main.ab" --fast -o program
     (cd "$parent" && refused_path --emit-llvm main.ab)
     printf 'import """\n./line\nname.ab\n"""\nfun other: int = 0\n' > importer.ab
     refused_path --emit-llvm importer.ab
+    grep -qF 'line\nname.ab"' error && grep -qxF '  --> importer.ab:1:8' error &&
+        [[ $(grep -c '^error\[' error) == 1 ]] || fail "expected escaped import at opening quote" error
     check_status 2 importer.log importer.ab
+    grep -qF 'line\nname.ab"' importer.log && grep -qF 'importer.ab:1:8' importer.log ||
+        fail "missing analysis location" importer.log
     grep -q '^no hints: analysis incomplete (E_ANALYSIS_SCOPE: .*newline.*) in importer.ab$' importer.log ||
         fail "newline in an imported path" importer.log
+    printf '// missing too\nimport """\n./absent\nname.ab\n"""\nfun main: int = 0\n' > missing.ab
+    refused_path --emit-llvm missing.ab
+    grep -qF 'absent\nname.ab"' error && grep -qxF '  --> missing.ab:2:8' error &&
+        [[ $(grep -c '^error\[' error) == 1 ]] || fail "missing path split the import error" error
     for file in main.ab "$bad" "$parent/main.ab"; do cmp original "$file"; done
     for file in 'literal%0A.ab' $'tab\tname.ab' $'cr\rname.ab'; do
         cp original "$file"
