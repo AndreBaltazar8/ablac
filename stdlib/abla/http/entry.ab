@@ -60,7 +60,10 @@ class HttpTransportResult(
     val bytes: string,
     val succeeded: bool,
     // A custom transport returns a complete exchange unless it says otherwise.
-    val eof: bool = true
+    val eof: bool = true,
+    // refused, timeout, too_large, closed_early, name_lookup or tls. A peer reset before or during
+    // the response is closed_early. Empty if no cause is known. Handle unknown values as new reasons may be added.
+    val transportReason: string = ""
 )
 
 // A response and flags reporting whether parsing succeeded and whether framing identified a complete response.
@@ -69,7 +72,10 @@ class HttpClientResult(
     val succeeded: bool,
     val complete: bool,
     // Why the request was not sent (httpClientRequestError names the part), "" otherwise.
-    val error: string = ""
+    val error: string = "",
+    // refused, timeout, too_large, closed_early, name_lookup or tls. A peer reset before or during
+    // the response is closed_early. Empty if no cause is known. Handle unknown values as new reasons may be added.
+    val transportReason: string = ""
 )
 
 // Holds decoded body bytes and consumed input length, with separate flags for a complete and a valid chunk stream.
@@ -1471,25 +1477,32 @@ private fun httpParseFinalResponseBounded(
     val transferEncoding = provisional.header("Transfer-Encoding")
     val chunked = httpCoreHeaderTokenContains(transferEncoding, "chunked")
     var complete = status >= 100 && bodyBegin <= input.size
+    // Only EOF establishes a short reply. Invalid framing and a read
+    // that may still deliver more bytes are separate cases.
+    var short = eof && (input == "" || (status >= 100 && bodyBegin > input.size))
     val noBody = responseToHead || (status >= 100 && status < 200) ||
         status == 204 || status == 304
     if (noBody) body = ""
     else if (chunked) {
         // A response's chunk-size lines and trailers are held to 64 KiB, as its head is (the 16 KiB limit is the servers').
         val decoded = httpCoreDecodeChunked(body, maximumBodyBytes, 65536)
+        if (eof && complete && decoded.valid && !decoded.complete) short = true
         complete = complete && decoded.complete && decoded.valid
         body = decoded.body
     } else if (transferEncoding == "" && encodedLength != "") {
         val expected = httpDecimalLength(encodedLength, maximumBodyBytes)
+        if (eof && complete && expected > body.size) short = true
         complete = complete && expected >= 0 && body.size >= expected
         if (expected >= 0 && body.size > expected) {
             body = body.slice(0, expected)
         }
     } else complete = complete && eof && body.size <= maximumBodyBytes
+    val ambiguous = (complete || short) && httpResponseLengthsDiffer(headers)
     HttpClientResult(
         HttpResponse(status, headers, body),
         status >= 100,
-        complete && !httpResponseLengthsDiffer(headers)
+        complete && !ambiguous,
+        transportReason = if (short && !ambiguous) "closed_early" else ""
     )
 }
 
@@ -1564,6 +1577,12 @@ private fun httpExchangeIpv4(
     httpExchangeStream(connection, request, maximumResponseBytes, timeoutMilliseconds, deadline)
 }
 
+// A blocking socket with a receive or send timeout returns EAGAIN
+// when that wait expires. ECONNRESET and EPIPE mean the peer is gone.
+private fun httpSocketFailure(code: int): string =
+    if (code == 11 || code == 110) "timeout"
+    else if (code == 104 || code == 32) "closed_early" else ""
+
 // Consumes the connected stream, including on failure.
 private fun httpExchangeStream(
     var connection: TcpConnection,
@@ -1573,16 +1592,21 @@ private fun httpExchangeStream(
     deadline: int
 ): HttpTransportResult {
     var succeeded = connection.descriptor >= 0
+    var reason = if (connection.descriptor == -111) "refused"
+        else httpSocketFailure(-connection.descriptor)
     if (succeeded) succeeded = connection.setTimeouts(
         timeoutMilliseconds, timeoutMilliseconds
     )
     var written = 0
     while (succeeded && written < request.size) {
         val wait = httpExchangeWait(deadline, timeoutMilliseconds)
+        if (wait <= 0) reason = "timeout"
         succeeded = wait > 0 && (deadline == 0 || connection.setTimeouts(wait, wait))
         if (succeeded) {
             val end = if (request.size - written < 65536) request.size else written + 65536
-            succeeded = connection.write(request.slice(written, end)) == end - written
+            val sent = connection.writeResult(request.slice(written, end))
+            succeeded = sent.succeeded() && sent.written == end - written
+            if (!succeeded) reason = httpSocketFailure(sent.errorCode)
             written = end
         }
     }
@@ -1594,13 +1618,18 @@ private fun httpExchangeStream(
         // At the limit, one byte distinguishes EOF from an oversized response.
         val readMaximum = if (remaining == 0) 1 else if (remaining < 65536) remaining else 65536
         val wait = httpExchangeWait(deadline, timeoutMilliseconds)
+        if (wait <= 0) reason = "timeout"
         succeeded = wait > 0 && (deadline == 0 || connection.setTimeouts(wait, wait))
         reading = succeeded
         if (reading) {
             val read = connection.readResult(readMaximum)
-            if (read.status == "error") { succeeded = false; reading = false }
+            if (read.failed() || read.timedOut()) {
+                reason = if (read.timedOut()) "timeout" else httpSocketFailure(read.errorCode)
+                succeeded = false
+                reading = false
+            }
             else if (read.status == "eof") { eof = true; reading = false }
-            else if (read.bytes.size > remaining) { succeeded = false; reading = false }
+            else if (read.bytes.size > remaining) { reason = "too_large"; succeeded = false; reading = false }
             else response = "$response${read.bytes}"
             // A peer that keeps the connection open has finished at its own framing.
             val parsed = httpParseResponseBounded(response, maximumResponseBytes,
@@ -1610,7 +1639,7 @@ private fun httpExchangeStream(
         }
     }
     if (connection.descriptor >= 0) connection.close()
-    HttpTransportResult(response, succeeded, eof)
+    HttpTransportResult(response, succeeded, eof, reason)
 }
 
 // Creates a client sending Host `authority` over IPv4 to `address` and `port`. Caps response bytes at `maximumResponseBytes`, bounds individual waits by `timeoutMilliseconds`, and optionally caps the whole exchange by `deadlineMilliseconds`. Errors are reported by send.
@@ -1666,11 +1695,12 @@ fun HttpClient.send(request: HttpRequest): HttpClientResult {
         this.maximumResponseBytes,
         this.timeoutMilliseconds
     )
-    var result = HttpClientResult(HttpResponse(0, [], ""), false, false)
-    if (exchanged.succeeded) result = httpParseResponseBounded(
+    if (!exchanged.succeeded) return HttpClientResult(
+        HttpResponse(0, [], ""), false, false, transportReason = exchanged.transportReason
+    )
+    httpParseResponseBounded(
         exchanged.bytes, this.maximumResponseBytes, request.method == "HEAD", exchanged.eof
     )
-    result
 }
 
 private fun httpPathParts(path: string): array<string> {

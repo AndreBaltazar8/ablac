@@ -23,6 +23,14 @@ openssl req -x509 -new -key "$out/key.pem" -days 2 -subj /CN=localhost \
 # the HTTP framing above it, not TLS). The plain and async cases use no TLS at all.
 "$compiler" build "$root/tests/cases/http-close-delimited-peer/peer.ab" -o "$out/peer" --fast > "$out/peer-build.log" 2>&1 ||
     fail 'the peer did not build' "$out/peer-build.log"
+# Only the resolver's configuration changes. The test serves DNS on
+# loopback at the port passed to httpsClient, without any system lookup.
+lib="$out/stdlib"
+mkdir -p "$lib"
+cp -R "$root/stdlib/." "$lib/"
+sed 's@dnsResolve(host, timeoutMilliseconds, deadline = deadline)@dnsResolve(host, timeoutMilliseconds, "127.0.0.1", port, "/nonexistent/resolv.conf", "/nonexistent/hosts", deadline)@' \
+    "$root/stdlib/abla/dns/entry.ab" >"$lib/abla/dns/entry.ab"
+grep -Fq 'dnsResolve(host, timeoutMilliseconds, "127.0.0.1", port,' "$lib/abla/dns/entry.ab" || fail 'local DNS configuration missing'
 peer_pid=
 trap 'if [[ -n $peer_pid ]]; then kill "$peer_pid" 2>/dev/null || true; wait "$peer_pid" 2>/dev/null || true; fi' EXIT
 # run_client [peer argument...]: start a peer (hard timeout 120 s), build the client for
@@ -36,7 +44,7 @@ run_client() {
     read -r plain_port tls_port < "$out/ready" || fail "the peer's ready file is not one line of two ports: $(head -c 100 "$out/ready")"
     sed -e "s/39092/$plain_port/g" -e "s/39093/$tls_port/g" \
         "$root/tests/cases/http-close-delimited/main.ab" > "$out/main.ab"
-    "$compiler" build "$out/main.ab" -o "$out/main" --fast > "$out/client-build.log" 2>&1 || fail 'the client did not build' "$out/client-build.log"
+    ABLA_STDLIB="$lib" "$compiler" build "$out/main.ab" -o "$out/main" --fast > "$out/client-build.log" 2>&1 || fail 'the client did not build' "$out/client-build.log"
     status=0
     SSL_CERT_FILE="$out/cert.pem" "$out/main" || status=$?
     # The peer serves until it is stopped: one that has already ended (a crash, its 120 s limit) is said, with its status.

@@ -41,7 +41,9 @@ private fun tlsPurePlaceholderServer(): TlsServer =
  *  13 timed out. */
 resource class TlsPureConnection(var tcp: TcpConnection, var client: TlsClient, var server: TlsServer,
     var isServer: bool, var lastError: string, var stage: int, var broken: bool = false,
-    var brokenStage: int = 9) {
+    var brokenStage: int = 9,
+    // Socket errno alongside the TLS stage, including a reset during a read or a write.
+    var socketError: int = 0) {
     /// Closes the socket and attempts to send a TLS close notification when the connection is usable.
     fun drop(): void {
         if (this.tcp.descriptor >= 0) {
@@ -135,6 +137,7 @@ private fun TlsPureConnection.flush(): bool {
         // Part of a record may be on the wire: nothing more can be written to this stream (a timeout is final).
         this.broken = true
         val timedOut = result.timedOut() || result.errorCode == 11
+        this.socketError = result.errorCode
         this.lastError = if (timedOut) "TLS read or write timed out" else "TLS write failed"
         this.stage = if (timedOut) 13 else 9
         this.brokenStage = this.stage
@@ -164,6 +167,7 @@ private fun TlsPureConnection.handshake(timeoutMilliseconds: int, deadline: int,
         val wait = tlsPureDeadlineWait(deadline, timeoutMilliseconds)
         if (wait <= 0) {
             this.lastError = "TLS read or write timed out"
+            this.socketError = 110
             this.stage = failStage
             running = false
         } else {
@@ -174,6 +178,7 @@ private fun TlsPureConnection.handshake(timeoutMilliseconds: int, deadline: int,
                 running = this.flush()
             } else {
                 val timedOut = received.timedOut() || received.errorCode == 11
+                this.socketError = if (timedOut) 110 else received.errorCode
                 this.lastError = if (timedOut) "TLS read or write timed out"
                     else if (received.reachedEof()) "TLS failed at handshake: the connection closed"
                     else "TLS failed at handshake"
@@ -232,7 +237,7 @@ fun tlsPureConnect(config: TlsClientConfig, port: int = 443, timeoutMilliseconds
         else tcpConnectHost(config.host, port, connectTimeout, deadline)
     if (tcp.descriptor < 0) {
         val failed = TlsPureConnection(closedTcpConnection(), tlsClientNew(config), tlsPurePlaceholderServer(), false,
-            "TLS failed at tcp_connect", 2)
+            "TLS failed at tcp_connect", 2, socketError = if (connectTimeout <= 0) 110 else -tcp.descriptor)
         return failed
     }
     tlsPureUpgrade(tcp, config, timeoutMilliseconds, readWriteTimeoutMilliseconds, deadline, identity)
@@ -278,6 +283,7 @@ fun TlsPureConnection.read(maximum: int = 65536): string {
         this.stage = this.brokenStage
         return ""
     }
+    this.socketError = 0
     while (true) {
         val buffered = this.pending()
         if (buffered.size > 0) {
@@ -305,6 +311,7 @@ fun TlsPureConnection.read(maximum: int = 65536): string {
             return ""
         } else {
             val timedOut = received.timedOut() || received.errorCode == 11
+            this.socketError = received.errorCode
             this.lastError = if (timedOut) "TLS read or write timed out" else "TLS read failed"
             this.stage = if (timedOut) 13 else 9
             return ""

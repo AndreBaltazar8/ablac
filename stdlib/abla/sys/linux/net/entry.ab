@@ -813,7 +813,7 @@ trusted fun tcpConnectIpv4(
         )
         socketAddress.close()
         var ready = connected == 0
-        var connectionError = 0
+        var connectionError = if (connected < 0 && connected != -115) -connected else 0
         if (connected == -115) {
             val pollDescriptor = nativeByteBuffer(8)
             linuxNetStoreU32(pollDescriptor, 0, descriptor)
@@ -832,6 +832,7 @@ trusted fun tcpConnectIpv4(
                     timeoutMilliseconds
                 )
             }
+            if (polled == 0) connectionError = 110
             ready = polled > 0 && pollDescriptor.load(6) != 0
             pollDescriptor.close()
             if (ready) {
@@ -894,12 +895,15 @@ trusted fun tcpConnectIpv6(
         )
         socketAddress.close()
         var ready = connected == 0
-        var connectionError = 0
+        var connectionError = if (connected < 0 && connected != -115) -connected else 0
         if (connected == -115) {
             val readiness = linuxPollSocket(
                 descriptor, false, true, timeoutMilliseconds
             )
-            ready = readiness.writable && !readiness.failed()
+            // POLLERR can accompany POLLOUT on refusal. Read SO_ERROR
+            // in that case too so the actual errno reaches the caller.
+            if (readiness.timedOut) connectionError = 110
+            ready = readiness.writable
             if (ready) {
                 val error = nativeByteBuffer(8)
                 val errorLength = nativeByteBuffer(8)
@@ -917,7 +921,7 @@ trusted fun tcpConnectIpv6(
                 } else connectionError = -inspected
                 error.close()
                 errorLength.close()
-                ready = connectionError == 0
+                ready = connectionError == 0 && !readiness.failed()
             }
         }
         if (ready) linuxSyscall3(72, descriptor, 4, 0)

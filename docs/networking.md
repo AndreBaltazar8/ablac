@@ -296,6 +296,30 @@ fun main {
 // 123
 ```
 
+### What went wrong during a request
+
+For a blocking client, `result.error` says why an invalid request could not
+be sent. `result.transportReason` reports a known transport failure. It is
+empty for a complete response (including a 404 or 500), an invalid outgoing
+request or a failure without a known transport cause. Handle unknown values
+too, as future releases may add reasons.
+
+| Reason | Meaning |
+|---|---|
+| `refused` | The peer refused the connection. |
+| `timeout` | A socket wait or the whole exchange ran out of time. |
+| `too_large` | The response exceeded `maximumResponseBytes`, including headers. |
+| `closed_early` | The peer closed early or reset the connection before or during the response. |
+| `name_lookup` | The host name could not be resolved. |
+| `tls` | TLS setup, verification or secure I/O failed. |
+
+A failed exchange gives status 0 with both flags false. If the connection
+ends after a valid status line but before all the promised bytes arrive,
+the status and received bytes are still available, `succeeded` can be true,
+and `complete` is false. Use the flags to decide whether to read the body.
+A custom transport can pass `transportReason` when returning an unsuccessful
+`HttpTransportResult`. It defaults to `""`.
+
 ## WebSockets
 
 `abla/websocket` contains a transport-independent RFC 6455 frame codec and an

@@ -715,7 +715,12 @@ fun dnsResolve(
     )
 }
 
-// Connects to `host` (a numeric address or DNS name) on `port`. Uses `timeoutMilliseconds` for waits and caps them by a positive monotonic `deadline`. Returns a negative descriptor when resolution or connection fails.
+// A failed lookup owns no socket. Use negative ENOENT or ETIMEDOUT
+// so a caller can distinguish it from a peer refusing a connection.
+private trusted fun dnsFailedConnection(timedOut: bool): TcpConnection =
+    TcpConnection(if (timedOut) -110 else -2)
+
+// Connects to `host` (a numeric address or DNS name) on `port`. Uses `timeoutMilliseconds` for waits and caps them by a positive monotonic `deadline`. Returns a negative descriptor on failure, including -2 for no resolved address and -110 for a timeout.
 fun tcpConnectHost(
     host: string,
     port: int,
@@ -726,18 +731,19 @@ fun tcpConnectHost(
     val ipv4 = ipv4SocketAddress(host, port)
     val ipv6 = ipv6SocketAddress(host, port)
     val initialWait = dnsDeadlineWait(deadline, timeoutMilliseconds)
-    if (initialWait <= 0) return connection
+    if (initialWait <= 0) return dnsFailedConnection(true)
     if (ipv4.isValid()) connection = tcpConnect(ipv4, initialWait)
     else if (ipv6.isValid()) {
         connection = tcpConnectIpv6(ipv6, initialWait)
     } else {
         val resolution = dnsResolve(host, timeoutMilliseconds, deadline = deadline)
+        if (resolution.addresses.size == 0) return dnsFailedConnection(resolution.timedOut)
         var index = 0
         while (connection.descriptor < 0 &&
             index < resolution.addresses.size) {
             val address = resolution.addresses[index]
             val wait = dnsDeadlineWait(deadline, timeoutMilliseconds)
-            if (wait <= 0) return connection
+            if (wait <= 0) return dnsFailedConnection(true)
             if (address.family == 6) {
                 connection = tcpConnectIpv6(
                     ipv6SocketAddress(address.address, port),

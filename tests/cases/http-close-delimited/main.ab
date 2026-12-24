@@ -2,6 +2,9 @@ import "abla/http"
 import "abla/http/tls"
 import "abla/http/async"
 import "abla/io"
+import "abla/net"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
 import "abla/process/time"
 import "abla/text"
 
@@ -14,6 +17,31 @@ fun awaitCompletion(var client: HttpAsyncClient, id: int): HttpAsyncCompletion {
         loops = loops + 1
     }
     result
+}
+
+// The test copy directs the resolver at this socket, with the HTTPS
+// port as its DNS port. Reply NXDOMAIN to both AAAA and A. Checking the
+// child's status ensures a missing or misdirected query fails the test.
+fun missingName(socket: UdpSocket): int {
+    for (i in 0 until 2) {
+        val query = socket.receiveFromWithTimeout(4096, 5000)
+        if (!query.received || query.bytes.size < 12) return 1
+        val reply = query.bytes.slice(0, 2) + "\x81\x83" + query.bytes.slice(4, query.bytes.size)
+        socket.sendTo(reply, query.source)
+    }
+    0
+}
+
+trusted fun lookupFailure(): bool {
+    val socket = udpBind(ipv4Loopback(0))
+    val port = socket.localPort()
+    if (port <= 0) return false
+    val child = linuxSyscall0(57)
+    if (child < 0) return false
+    if (child == 0) linuxSyscall1(60, missingName(socket))
+    socket.close()
+    val result = httpsClient("missing.test.", port).send(httpGet("/"))
+    linuxWaitProcess(child).status == 0 && transportFailed(result, "name_lookup")
 }
 
 fun main: int {
@@ -67,6 +95,22 @@ fun main: int {
     at = lap(timeline, "tlsHead", at)
     val tlsNext = patient.send(httpGet("/tls-next"))
     at = lap(timeline, "tlsNext", at)
+    val shortBody = client.send(httpGet("/short"))
+    val tlsShort = patient.send(httpGet("/short"))
+    val tlsOver = httpsClient("127.0.0.1", 39093, 64, 20000).send(httpGet("/over"))
+    val lookup = lookupFailure()
+    // Send TLS to the plain HTTP port. The peer replies in cleartext.
+    val badTls = httpsClient("127.0.0.1", 39092).send(httpGet("/"))
+    val invalid = client.send(httpGet("/bad target"))
+    // Keep a client port occupied but not listening, so another test
+    // cannot bind the port between choosing it and testing refusal.
+    val listener = tcpListenAddress(ipv4Loopback(0))
+    val reserved = tcpConnect(ipv4Loopback(listener.localPort()))
+    val port = reserved.localAddress().port
+    val refused = httpIpv4Client("localhost", "127.0.0.1", port).send(httpGet("/"))
+    val tlsRefused = httpsClient("127.0.0.1", port).send(httpGet("/"))
+    reserved.close()
+    listener.close()
     val async = httpAsyncClient()
     at = lap(timeline, "async", at)
     val asyncUrl = "http://127.0.0.1:39092"
@@ -85,6 +129,16 @@ fun main: int {
     // Each check that fails is named on standard error with what came back, so a failure under load says which one
     // (a nightly run once failed this test with no output at all).
     val failures: array<string> = []
+    expect(failures, "refused", transportFailed(refused, "refused"), sent(refused))
+    expect(failures, "tls-refused", transportFailed(tlsRefused, "refused"), sent(tlsRefused))
+    expect(failures, "lookup", lookup, "expected name_lookup after two local NXDOMAIN replies")
+    expect(failures, "bad TLS", transportFailed(badTls, "tls"), sent(badTls))
+    expect(failures, "invalid target", invalid.error != "" && invalid.transportReason == "", sent(invalid))
+    expect(failures, "short", shortReply(shortBody), sent(shortBody))
+    expect(failures, "tls-short", shortReply(tlsShort), sent(tlsShort))
+    expect(failures, "tls-over", transportFailed(tlsOver, "too_large"), sent(tlsOver))
+    expect(failures, "no reason", close.transportReason == "" && tls.transportReason == "" &&
+        differ.transportReason == "" && head.transportReason == "" && atLimit.transportReason == "", sent(differ))
     expect(failures, "close", close.succeeded && close.complete && close.response.status == 200 &&
         close.response.body == "delayed body", sent(close))
     expect(failures, "head", head.succeeded && head.complete && head.response.body == "", sent(head))
@@ -93,12 +147,12 @@ fun main: int {
     expect(failures, "info", info.succeeded && info.complete && info.response.body == "", sent(info))
     expect(failures, "framed", framed.succeeded && framed.complete && framed.response.body == "ok", sent(framed))
     expect(failures, "chunked", chunked.succeeded && chunked.complete && chunked.response.body == "chunk", sent(chunked))
-    expect(failures, "stall", !stalled.succeeded || !stalled.complete, sent(stalled))
+    expect(failures, "stall", transportFailed(stalled, "timeout"), sent(stalled))
     expect(failures, "at-limit", atLimit.succeeded && atLimit.complete && atLimit.response.body.size == 45, sent(atLimit))
-    expect(failures, "over", !oversized.succeeded || !oversized.complete, sent(oversized))
+    expect(failures, "over", transportFailed(oversized, "too_large"), sent(oversized))
     expect(failures, "tls-deadline", deadlineResponse.succeeded && deadlineResponse.complete, sent(deadlineResponse))
     expect(failures, "tls-close", tls.succeeded && tls.complete && tls.response.body == "secure body", sent(tls))
-    expect(failures, "tls-stall", !tlsStall.succeeded || !tlsStall.complete, sent(tlsStall))
+    expect(failures, "tls-stall", transportFailed(tlsStall, "timeout"), sent(tlsStall))
     expect(failures, "tls-head", tlsHead.succeeded && tlsHead.complete && tlsHead.response.body == "", sent(tlsHead))
     expect(failures, "tls-next", tlsNext.succeeded && tlsNext.complete, sent(tlsNext))
     expect(failures, "async-close", asyncClose.succeeded() && asyncClose.body == "async body", done(asyncClose))
@@ -124,8 +178,15 @@ fun expect(var failures: array<string>, name: string, passed: bool, detail: stri
     return
 }
 
+fun transportFailed(r: HttpClientResult, reason: string): bool =
+    !r.succeeded && !r.complete && r.response.status == 0 && r.error == "" && r.transportReason == reason
+
+fun shortReply(r: HttpClientResult): bool =
+    r.succeeded && !r.complete && r.response.status == 200 && r.response.body == "12" &&
+        r.error == "" && r.transportReason == "closed_early"
+
 fun sent(result: HttpClientResult): string =
-    "succeeded ${result.succeeded}, complete ${result.complete}, status ${result.response.status}, body `${result.response.body}`, error `${result.error}`"
+    "succeeded ${result.succeeded}, complete ${result.complete}, status ${result.response.status}, body `${result.response.body}`, error `${result.error}`, transport `${result.transportReason}`"
 
 fun done(completion: HttpAsyncCompletion): string =
     "succeeded ${completion.succeeded()}, status ${completion.status}, body `${completion.body}`, error `${completion.error}`, after ${completion.elapsedMilliseconds} ms"
