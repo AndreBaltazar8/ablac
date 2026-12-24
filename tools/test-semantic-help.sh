@@ -75,7 +75,70 @@ fun i(var xs: array<int>) { xs.append("x") }
 fun j(): int = pick("x")
 fun main: int = 0
 ABLA
-for fixture in fallback arguments; do
+# Only the use of row inside the bad loop depends on the source. Keep unrelated() and the out-of-scope use.
+cat >"$output_directory/loops.ab" <<'ABLA'
+import "abla/json"
+resource class State(var count: int)
+fun read(rows: Json) {
+    for (row in rows) {
+        row.isNull()
+        unrelated()
+    }
+    val first = rows[0]
+    row
+}
+fun watch(i: int) {
+    val job = thread { i }
+    await job
+}
+fun check() {
+    val m = Mutex(State(0))
+    val count = m.with { s -> s.count }
+    val other = m
+    val shared = Shared(State(1))
+    val second = shared
+    val weak = shared.downgrade()
+    val third = weak
+}
+fun main {}
+ABLA
+cat >"$output_directory/local-json.ab" <<'ABLA'
+class Json
+fun read(rows: Json) {
+    for (row in rows) row
+    val first = rows[0]
+}
+fun main {}
+ABLA
+cat >"$output_directory/controls.ab" <<'ABLA'
+import "abla/json"
+resource class State(var count: int)
+resource class Input(val value: int)
+fun read(rows: Json) {
+    for (i in 0 until rows.size()) rows.at(i).isNull()
+    val first = rows.getOrNull(0)
+}
+fun watch(i: int) {
+    val input = Shared(Input(i))
+    val job = thread { input.get().value }
+    await job
+}
+fun main {
+    read(jsonParse("[1]").value)
+    watch(1)
+    val m = Mutex(State(0))
+    val count = m.with { var s -> s.count }
+    val other = m.clone()
+    val shared = Shared(State(1))
+    val second = shared.clone()
+    val weak = shared.downgrade()
+    val third = weak.clone()
+    val single = State(2)
+    val fourth = move(single)
+}
+ABLA
+"$compiler" --emit-llvm "$output_directory/controls.ab" >/dev/null
+for fixture in fallback arguments loops local-json; do
     if "$compiler" --emit-llvm "$output_directory/$fixture.ab" > /dev/null 2>"$output_directory/$fixture.log"; then
         echo "semantic-help: $fixture errors compiled" >&2
         exit 1
@@ -83,6 +146,21 @@ for fixture in fallback arguments; do
         [[ $? == 1 ]]
     fi
 done
+expect loops 'help: a JSON array is a `Json` value. Use `for (i in 0 until rows.size())` and read each element with `rows.at(i)`.'
+expect loops 'help: use `rows.getOrNull(0)` to read a JSON array element, or `rows.at(0)` if the index is in bounds.'
+expect loops 'help: `Mutex.with` requires a `var` parameter even when the callback only reads the value. Write `{ var s -> … }`.'
+for handle in m shared weak; do
+    expect loops "help: use \`$handle.clone()\` to share this handle and keep using \`$handle\`. Use \`move($handle)\` only if you no longer need the original."
+done
+absent loops 'jobs.clone()'
+absent local-json 'getOrNull'
+absent local-json '.at('
+absent local-json 'identifier:row'
+if "$compiler" --emit-llvm "$project_root/tests/cases/affine-default/invalid.ab" >/dev/null 2>"$output_directory/ticket.log"; then
+    exit 1
+fi
+expect ticket 'help: this value has a single owner: give it away with move(name), after which the name can no longer be used'
+absent ticket '.clone()'
 expect arguments 'help: no overload of `pick` matches this call with argument types `(string)`.'
 expect arguments 'help: `Box<int>.take` takes `int` there, and this argument is `int?`'
 expect arguments 'help: `Box<int>.take` expects 1 to 2 arguments, but this call gives 0'
@@ -274,13 +352,13 @@ if (!count || !(count.help || []).some((h) => h.startsWith("`count` is declared 
 # header comments). Applied to the source, the edits give the corrected names and the one import line.
 node -e '
 const fs = require("fs");
-const [root, dir, out, fallback, args] = process.argv.slice(1);
-const files = [dir + "/everyday.ab", dir + "/repeated.ab", fallback, args];
+const [root, dir, out, fallback, args, loops] = process.argv.slice(1);
+const files = [dir + "/everyday.ab", dir + "/repeated.ab", fallback, args, loops];
 const lines = [{ schema: 1, id: 1, method: "initialize", params: { workspaceRoots: [root], clientName: "semantic-help", clientVersion: "1", analysisMode: "graph-v1" } }];
 files.forEach((file, i) => lines.push({ schema: 1, id: 2 + i, method: "analyze", params: { roots: [file] } }));
 lines.push({ schema: 1, id: 9, method: "shutdown", params: {} });
 fs.writeFileSync(out, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-' "$project_root/tests/cases/semantic-help" "$project_root/tests/cases/semantic-help" "$output_directory/fixes.jsonl" "$output_directory/fallback.ab" "$output_directory/arguments.ab"
+' "$project_root/tests/cases/semantic-help" "$project_root/tests/cases/semantic-help" "$output_directory/fixes.jsonl" "$output_directory/fallback.ab" "$output_directory/arguments.ab" "$output_directory/loops.ab"
 "$compiler" analyze --stdio < "$output_directory/fixes.jsonl" > "$output_directory/fixes.out" 2> "$output_directory/fixes.err"
 node -e '
 const fs = require("fs");
@@ -311,11 +389,16 @@ const checkHints = (id, file, log, expected) => {
   if ([headers, hints, sources, fallback].some(a => a.length !== expected.length)) fail("expected " + expected.length + " errors, each with one hint");
   for (let i = 0; i < fallback.length; i++) {
     const d = fallback[i];
-    const [message, start, end] = expected[i];
+    const [message, start, end, replacement] = expected[i];
     if (headers[i] !== "error[E_SEMANTIC]: " + message || !sources[i].endsWith(":" + start + ":" + end) ||
         d.range.start !== start || d.range.end !== end) fail("changed header or location for " + message);
-    if (d.message !== headers[i] || d.help?.length !== 1 || d.help[0] !== hints[i] || d.fixes?.length)
+    if (d.message !== headers[i] || d.help?.length !== 1 || d.help[0] !== hints[i])
       fail("CLI and analysis disagree on fallback " + i + ": " + JSON.stringify(d));
+    if (replacement) {
+      const edit = d.fixes?.[0]?.edits?.[0];
+      if (edit?.newText !== replacement || edit.range.start !== start || edit.range.end !== end)
+        fail("missing correction for " + message);
+    } else if (d.fixes?.length) fail("unexpected correction for " + message);
   }
 };
 // These headers and byte spans predate the help. Pin the order as well as CLI/editor parity.
@@ -332,6 +415,12 @@ checkHints(5, "arguments.ab", process.argv[4], [
   ["local.duplicate:n", 323, 324], ["call.not-function:scale@378", 378, 379],
   ["type.constructor-argument:int", 408, 409], ["index.receiver:nullable:i64", 438, 439],
   ["while.condition", 458, 459], ["append.value", 504, 505],
+]);
+checkHints(6, "loops.ab", process.argv[5], [
+  ["for.source", 95, 96], ["call.target:unrelated", 132, 133], ["index.receiver:Json", 171, 172],
+  ["identifier:row@178", 178, 181, "rows"], ["thread.capture-type:i:i64", 218, 219],
+  ["mutex.with.callback-mode", 319, 320], ["ownership.move-required:local.other:m", 345, 346],
+  ["ownership.move-required:local.second:shared", 398, 399], ["ownership.move-required:local.third:weak", 455, 456],
 ]);
 const everyday = documentOf(2, "everyday.ab");
 const source = fs.readFileSync(dir + "/everyday.ab", "utf8");
@@ -359,5 +448,5 @@ for (const fix of imports) {
   const header = text.slice(0, text.indexOf("fun main"));
   if (fixed !== header + "import \"abla/io\"\n" + text.slice(header.length)) fail("the import is not after the header comments:\n" + fixed);
 }
-' "$output_directory/fixes.out" "$project_root/tests/cases/semantic-help" "$output_directory/fallback.log" "$output_directory/arguments.log" || { echo "semantic-help: the editor's analysis lost a fix" >&2; exit 1; }
-echo "semantic-help: CLI and editor agree on eighteen fallback hints and their locations. Specific hints and fixes take priority. Repeated hints print once and stay on each editor diagnostic."
+' "$output_directory/fixes.out" "$project_root/tests/cases/semantic-help" "$output_directory/fallback.log" "$output_directory/arguments.log" "$output_directory/loops.log" || { echo "semantic-help: the editor's analysis lost a fix" >&2; exit 1; }
+echo "semantic-help: CLI and editor agree on fallback hints and their locations. Specific hints and fixes take priority. Repeated hints print once and stay on each editor diagnostic."

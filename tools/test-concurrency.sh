@@ -69,7 +69,7 @@ for diagnostic in "${diagnostics[@]}"; do
     grep -Fq "$diagnostic" "$output_directory/invalid.err"
 done
 grep -Fq 'a thread cannot capture `value` of type `int` even as a read-only local. It can take `Shared`, `Mutex`, `Weak` or `TVar`' "$output_directory/invalid.err"
-grep -Fq 'clone it before spawning, for example `val other = jobs.clone()` then `thread { work(other) }`' "$output_directory/invalid.err"
+grep -Fq '`resource class Input(val value: int)`, create `val input = Shared(Input(value))` before starting the thread and read `input.get().value` inside it' "$output_directory/invalid.err"
 [[ ! -e $output_directory/invalid ]] || exit 1
 
 defer_fixtures=(invalid-defer-result invalid-defer-control)

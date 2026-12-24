@@ -17100,6 +17100,8 @@ class BootstrapAnalyzer(
                 (context.size >= 7 && context.slice(0, 7) == "method.")
             if (expression.kind == "identifier" &&
                 this.hasMovableLocal(expression.text) && !returning) {
+                if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
+                    bootstrapSharingMoveHelp(expression.text, this.findType(expression.text))
                 this.fail(
                     "ownership.move-required:$context:${expression.text}"
                 )
@@ -17891,7 +17893,7 @@ class BootstrapAnalyzer(
             }
             if (this.hasVisibleLocal(name) &&
                 !this.threadCaptureTypeIsSend(captureType)) {
-                bootstrapPendingTypedHelp = "a thread cannot capture `$name` of type `${bootstrapShownType(captureType)}` even as a read-only local. It can take `Shared`, `Mutex`, `Weak` or `TVar`. To keep a shared handle, clone it before spawning, for example `val other = jobs.clone()` then `thread { work(other) }`"
+                if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapThreadCaptureHelp(name, captureType)
                 this.fail(
                     "thread.capture-type:$name:$captureType"
                 )
@@ -22431,7 +22433,7 @@ fun bootstrapInferIndex(
         }
         result = result
     } else {
-        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapIndexReceiverHelp(receiver)
+        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapIndexReceiverHelp(analyzer, receiver, expression, index)
         analyzer.fail("index.receiver:$receiver")
         result = "unknown"
     }
@@ -22686,6 +22688,8 @@ fun bootstrapInferMemberCall(
                     bootstrapFunctionParameterCount(callback) == 1) {
                     if (bootstrapFunctionParameterKind(callback, 0) !=
                         "var") {
+                        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
+                            bootstrapMutexCallbackModeHelp(callbackExpression, bootstrapMutexElementType(receiver))
                         analyzer.fail("mutex.with.callback-mode")
                     }
                     if (!bootstrapTypesCompatible(
@@ -24003,7 +24007,56 @@ private fun bootstrapScalarConversionHelp(target: string, actual: string): strin
     "this conversion cannot turn `${bootstrapShownCodeType(actual)}` into `${bootstrapShownCodeType(target)}`."
 }
 
-private fun bootstrapIndexReceiverHelp(receiver: string): string {
+private fun bootstrapSharingMoveHelp(name: string, type: string): string {
+    if (!bootstrapIsSharedType(type) && !bootstrapIsMutexType(type) && !bootstrapIsWeakType(type)) return ""
+    val handle = bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(name))
+    "use `$handle.clone()` to share this handle and keep using `$handle`. Use `move($handle)` only if you no longer need the original."
+}
+
+private fun bootstrapThreadCaptureHelp(name: string, type: string): string {
+    val local = bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(name))
+    val shown = bootstrapShownCodeType(type)
+    val why = "a thread cannot capture `$local` of type `$shown` even as a read-only local. It can take `Shared`, `Mutex`, `Weak` or `TVar`."
+    if (bootstrapIsNumericScalarType(type) || type == "bool" || type == "string") {
+        return "$why Declare `resource class Input(val value: $shown)`, create `val input = Shared(Input($local))` before starting the thread and read `input.get().value` inside it."
+    }
+    "$why Put the data in a resource class and use `Shared` for reading or `Mutex` for changes."
+}
+
+private fun bootstrapMutexCallbackModeHelp(callback: BootstrapExpression, element: string): string {
+    val why = "`Mutex.with` requires a `var` parameter even when the callback only reads the value."
+    if ((callback.kind == "lambda" || callback.kind == "lambda.move") && callback.children.size == 2) {
+        return "$why Write `{ var ${bootstrapShortDiagnosticCode(callback.children[0].text)} -> … }`."
+    }
+    "$why Declare the callback parameter as `var item: ${bootstrapShownCodeType(element)}`."
+}
+
+// A user class called Json need not have the standard library's accessors.
+private fun bootstrapIsLibraryJson(analyzer: BootstrapAnalyzer, type: string): bool {
+    if (type != "Json") return false
+    val index = analyzer.typeDeclarations.find(type)
+    if (index < 0) return false
+    val source = bootstrapGenericSourceFile(analyzer.declarations[index].sourceIdentity)
+    source.endsWith("/abla/json/entry.ab") && bootstrapStandardLibraryModuleSource(source)
+}
+
+private fun bootstrapForSourceHelp(analyzer: BootstrapAnalyzer, source: BootstrapExpression, type: string): string {
+    if (bootstrapIsLibraryJson(analyzer, type)) {
+        val rows = bootstrapIndexShown(source, "rows")
+        return "a JSON array is a `Json` value. Use `for (i in 0 until $rows.size())` and read each element with `$rows.at(i)`."
+    }
+    val rule = "a `for` loop needs an array, a string, a generator or a range"
+    if (bootstrapDiagnosticTypeUnavailable(type) || bootstrapIsArrayType(type) || bootstrapIsGeneratorType(type)) return rule
+    "$rule, but this value is `${bootstrapShownCodeType(type)}`."
+}
+
+private fun bootstrapIndexReceiverHelp(analyzer: BootstrapAnalyzer, receiver: string, expression: BootstrapExpression, index: string): string {
+    if (bootstrapIsLibraryJson(analyzer, receiver)) {
+        val name = bootstrapIndexShown(expression.children[0], "value")
+        if (index == "string") return "use `$name.getOrNull(${bootstrapIndexShown(expression.children[1], "key")})` to look up a key in a JSON object."
+        val key = if (index == "i64") bootstrapIndexShown(expression.children[1], "i") else "i"
+        return "use `$name.getOrNull($key)` to read a JSON array element, or `$name.at($key)` if the index is in bounds."
+    }
     if (bootstrapDiagnosticTypeUnavailable(receiver)) return "use `[ ]` on an array or a string."
     "you cannot index `${bootstrapShownCodeType(receiver)}` with `[ ]`. Use an array or a string."
 }
@@ -25312,8 +25365,14 @@ fun bootstrapInferFor(
         elementType = bootstrapGeneratorElementType(sourceType)
     }
     if (sourceType == "string") elementType = "i64"
-    val failedSource = sourceType == "unknown" && analyzer.failedReceiver(expression.children[0])
-    if (elementType == "unknown" && !failedSource) analyzer.fail("for.source")
+    var failedSource = sourceType == "unknown" && analyzer.failedReceiver(expression.children[0])
+    if (elementType == "unknown" && !failedSource) {
+        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
+            bootstrapForSourceHelp(analyzer, expression.children[0], sourceType)
+        analyzer.fail("for.source")
+        // The iterator is in scope. Its type is missing only because of the source error above.
+        failedSource = true
+    }
     // An element of a global's array is as lasting as the global; one
     // of a shared parameter's array is read-only like the parameter
     // (`for (row in rows) row.append(x)` mutates the caller's rows).
