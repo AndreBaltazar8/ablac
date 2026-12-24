@@ -6094,7 +6094,18 @@ async function parseIntHelp(mode) {
         const help = [...cli.stderr.matchAll(/^help: (.*)$/gm)].map(m => m[1]);
         assert.deepEqual(error.help ?? [], help, text);
         if (expected) assert.match(help.join('\n'), expected, text);
-        else assert.deepEqual(help, [], text);
+        else {
+            // A shadow or a different call must not suggest the library conversion.
+            // Keep the ordinary lookup hint when that is the failed check.
+            const fallback = error.message.includes('method.unknown:') ? /has no method .* in scope/
+                : error.message.includes('call.target:') ? /no function or class called/
+                : error.message.includes('identifier:') ? /no value called/ : null;
+            if (fallback) {
+                assert.equal(help.length, 1, text);
+                assert.match(help[0], fallback, text);
+                assert.doesNotMatch(help[0], /text\.parseInt\(\)|abla\/integer/, text);
+            } else assert.deepEqual(help, [], text);
+        }
         if (expected === hint) assert.deepEqual(error.fixes ?? [], [], text);
     }
     const hint = /text\.parseInt\(\).*int\?.*null.*invalid text or overflow.*text\.parseInt\(\) \?\? 0/;

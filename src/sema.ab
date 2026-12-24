@@ -18982,6 +18982,14 @@ class BootstrapAnalyzer(
         } else operands.append(expression)
     }
 
+    fun failLogicalOperand(expression: BootstrapExpression, operand: BootstrapExpression, type: string, role: string) {
+        if (bootstrapLogicalLocalRhs(expression)) this.fail("logical.assignment.bool:$role@${operand.begin}")
+        else {
+            if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapLogicalHelp(expression.kind, type)
+            this.fail("logical.type")
+        }
+    }
+
     fun inferLogicalExpression(expression: BootstrapExpression): string {
         val operation = expression.kind
         val operands: array<BootstrapExpression> = []
@@ -18990,8 +18998,7 @@ class BootstrapAnalyzer(
         var noValue = false
         if (inferred != "bool") {
             noValue = inferred == "void" && this.reportMissingActionValue(expression, operands[0])
-            if (!noValue) this.fail(if (bootstrapLogicalLocalRhs(expression))
-                "logical.assignment.bool:target@${operands[0].begin}" else "logical.type")
+            if (!noValue) this.failLogicalOperand(expression, operands[0], inferred, "target")
         }
         val previousScope = this.enterScope()
         var operand = 1
@@ -19001,8 +19008,9 @@ class BootstrapAnalyzer(
             )
             inferred = this.infer(operands[operand])
             if (inferred != "bool" && !noValue &&
-                !(inferred == "void" && this.reportMissingActionValue(expression, operands[operand]))) this.fail(if (bootstrapLogicalLocalRhs(expression))
-                "logical.assignment.bool:operand@${operands[operand].begin}" else "logical.type")
+                !(inferred == "void" && this.reportMissingActionValue(expression, operands[operand]))) {
+                this.failLogicalOperand(expression, operands[operand], inferred, "operand")
+            }
             operand = operand + 1
         }
         this.leaveScope(previousScope)
@@ -21054,7 +21062,9 @@ fun bootstrapInferIdentifier(
     }
     if (result == "unknown") {
         if (analyzer.failedLocal(analyzer.visibleLocalIndex(expression.text))) return "unknown"
+        val before = analyzer.errors
         val privateModule = analyzer.privateModuleOf(expression.text)
+        val fallback = bootstrapPendingTypedHelp == ""
         analyzer.fail(
             if (privateModule != "")
                 "name.private:${expression.text}:$privateModule@${expression.begin}"
@@ -21071,6 +21081,8 @@ fun bootstrapInferIdentifier(
                 val near = analyzer.suggestVisibleName(expression.text, false)
                 if (near != "") analyzer.diagnostics =
                     "${analyzer.diagnostics}help: nothing named `${expression.text}` is visible here; did you mean `$near`?\n"
+                else if (fallback && analyzer.errors > before) analyzer.diagnostics =
+                    "${analyzer.diagnostics}help: ${bootstrapIdentifierHelp(expression.text)}\n"
             }
         }
     }
@@ -21817,6 +21829,7 @@ fun bootstrapInferCall(
         analyzer.inferBegin = expression.begin
         analyzer.inferSource = analyzer.currentSourceIdentity
         val privateModule = analyzer.privateModuleOf(expression.text)
+        val fallback = bootstrapPendingTypedHelp == ""
         analyzer.fail(
             if (privateModule != "")
                 "name.private:${expression.text}:$privateModule@${expression.begin}"
@@ -21844,11 +21857,15 @@ fun bootstrapInferCall(
                     analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapSiblingDeclarationHelp(expression.text, besideFiles)}\n"
                 } else {
                     // A misspelling of a function or class this module can call (`aera` for `area`); a tie names each.
+                    // The parseInt hint can decline a shadowed name. Fall back only if no hint was emitted.
+                    val before = analyzer.diagnostics.size
                     val near = analyzer.suggestVisibleNames(expression.text, true)
                     if (near.size > 0) analyzer.diagnostics =
                         "${analyzer.diagnostics}help: no function or class named `${expression.text}` is visible here; did you mean ${bootstrapNameChoices(near)}?\n"
                     else if (expression.text == "parseInt" && resolvedArgumentTypes.size == 1 &&
                         resolvedArgumentTypes[0] == "string") bootstrapSuggestParseInt(analyzer)
+                    if (fallback && analyzer.diagnostics.size == before) analyzer.diagnostics =
+                        "${analyzer.diagnostics}help: ${bootstrapCallTargetHelp(expression.text)}\n"
                 }
             }
         }
@@ -22867,6 +22884,7 @@ fun bootstrapInferMemberCall(
             return "unknown"
         } else if (parameterCount < 0) {
             val nameBegin = bootstrapUnknownMethodOffset(analyzer, expression)
+            val fallback = bootstrapPendingTypedHelp == ""
             analyzer.fail("method.unknown:${receiver}.${expression.text}@$nameBegin")
             val module = bootstrapStandardMethodModule(
                 receiver, expression.text
@@ -22889,11 +22907,14 @@ fun bootstrapInferMemberCall(
                 analyzer.diagnostics = "${analyzer.diagnostics}help: `sortedBy` returns a copy and compares two elements, for example `xs.sortedBy { a, b -> key(a) < key(b) }`\n"
             } else {
                 // A misspelled method (`p.lenght()` for `length`).
+                val before = analyzer.diagnostics.size
                 val near = analyzer.suggestMember(receiver, expression.text, false)
                 if (near != "") analyzer.diagnostics =
                     "${analyzer.diagnostics}help: `${bootstrapShownType(receiver)}` has no method `${expression.text}`; did you mean `$near`?\n"
                 else if (rawReceiver == "string" && suppliedCount == 0 &&
                     (expression.text == "toInt" || expression.text == "toIntOrNull")) bootstrapSuggestParseInt(analyzer)
+                if (fallback && analyzer.diagnostics.size == before) analyzer.diagnostics =
+                    "${analyzer.diagnostics}help: ${bootstrapUnknownMethodHelp(receiver, expression.text)}\n"
             }
         } else if (suppliedCount > parameterCount ||
                    suppliedCount < requiredCount) {
@@ -23881,6 +23902,33 @@ fun bootstrapShownCodeType(type: string): string {
         index = index + 1
     }
     "$family($parameters) -> ${bootstrapShownCodeType(text.slice(close + 3, text.size))}"
+}
+
+// Build these sentences only on failure, while the checker still has the operator and the whole types.
+// The name lookups try spelling, import and other specific hints first.
+private fun bootstrapIdentifierHelp(name: string): string =
+    "no value called `${bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(name))}` is visible here. Check its spelling or declare it before use."
+
+private fun bootstrapCallTargetHelp(name: string): string =
+    "no function or class called `${bootstrapShortDiagnosticCode(name)}` is visible here. Check its spelling and imports."
+
+private fun bootstrapUnknownMethodHelp(receiver: string, name: string): string =
+    "`${bootstrapShownCodeType(receiver)}` has no method `${bootstrapShortDiagnosticCode(name)}` in scope. Check its spelling and any extension imports."
+
+private fun bootstrapComparisonHelp(op: string, left: string, right: string): string {
+    if (left == "unknown" || right == "unknown") return "use values of compatible types on both sides of `$op`."
+    if (left == right) return "`$op` cannot order values of type `${bootstrapShownCodeType(left)}`."
+    "`$op` cannot compare `${bootstrapShownCodeType(left)}` with `${bootstrapShownCodeType(right)}`."
+}
+
+private fun bootstrapIfConditionHelp(condition: string): string {
+    if (condition == "unknown") return "an `if` condition must be `bool`."
+    "an `if` condition must be `bool`, but this one is `${bootstrapShownCodeType(condition)}`."
+}
+
+private fun bootstrapLogicalHelp(op: string, operand: string): string {
+    if (operand == "unknown") return "both operands of `$op` must be `bool`."
+    "both operands of `$op` must be `bool`, but this operand is `${bootstrapShownCodeType(operand)}`."
 }
 
 /** How to turn a value of type `actual` into the `expected` one, for the common pairs, or "". */
@@ -24956,7 +25004,10 @@ fun bootstrapInferIf(
         bootstrapResultRefusedAt = -1
         return payload
     }
-    if (condition != "bool") analyzer.fail("if.condition")
+    if (condition != "bool") {
+        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapIfConditionHelp(condition)
+        analyzer.fail("if.condition")
+    }
     val previousThenScope = analyzer.enterScope()
     analyzer.addNullableRefinements(expression.children[0], true)
     bootstrapGenericExpect(analyzer, expected, expression.children[1])
@@ -25692,6 +25743,7 @@ fun bootstrapInferComparison(
     }
     if (!analyzer.typesCompatible(left, right) &&
         !analyzer.typesCompatible(right, left)) {
+        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapComparisonHelp(expression.kind, left, right)
         analyzer.fail("comparison.type:$left:$right")
     } else if (!wideOrder && expression.kind != "==" && expression.kind != "!=" &&
                (!bootstrapOrderedComparisonType(analyzer.scalarValueType(left)) ||
@@ -25706,6 +25758,7 @@ fun bootstrapInferComparison(
                 return "bool"
             }
         }
+        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapComparisonHelp(expression.kind, left, right)
         analyzer.fail("comparison.type:$left:$right")
     }
     result = "bool"

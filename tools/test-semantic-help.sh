@@ -36,6 +36,34 @@ absent() { # case text
     fi
 }
 
+# Generic fallbacks belong to their own error. A more specific spelling or import hint replaces them.
+cat >"$output_directory/fallback.ab" <<'ABLA'
+class Box<T>(val value: T)
+fun missingValue(): int = absentValue
+fun missingCall(): int = absentFunction()
+fun missingMethod(box: Box<int>): int = box.absentMethod()
+fun compare(x: int?): bool = x == "text"
+fun order(a: Box<int>, b: Box<int>): bool = a < b
+fun choose(x: int): int = if (x) 1 else 0
+fun first(x: int): bool = x && true
+fun last(x: string): bool = false || x
+fun main: int = 0
+ABLA
+if "$compiler" --emit-llvm "$output_directory/fallback.ab" > /dev/null 2>"$output_directory/fallback.log"; then
+    echo "semantic-help: fallback errors compiled" >&2
+    exit 1
+else
+    [[ $? == 1 ]]
+fi
+expect fallback 'help: no value called `absentValue` is visible here. Check its spelling or declare it before use.'
+expect fallback 'help: no function or class called `absentFunction` is visible here. Check its spelling and imports.'
+expect fallback 'help: `Box<int>` has no method `absentMethod` in scope. Check its spelling and any extension imports.'
+expect fallback 'help: `==` cannot compare `int?` with `string`.'
+expect fallback 'help: `<` cannot order values of type `Box<int>`.'
+expect fallback 'help: an `if` condition must be `bool`, but this one is `int`.'
+expect fallback 'help: both operands of `&&` must be `bool`, but this operand is `int`.'
+expect fallback 'help: both operands of `||` must be `bool`, but this operand is `string`.'
+
 build everyday
 # The machine-readable lines are as they were.
 for line in 'method.unknown:Point.lenght@' 'member:Point.lenght' 'function.argument:area@' 'assignment.type:d@' \
@@ -56,6 +84,9 @@ expect everyday 'help: an array literal'"'"'s elements all have the array'"'"'s 
 expect everyday 'help: `n` is declared `string`, and the initializer is `int`; to make text of it: `"$value"`'
 expect everyday 'help: `half` is declared to return `int`, and this value is `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
 absent everyday 'named `completelyUnrelatedName`'
+absent everyday 'called `aera`'
+absent everyday 'called `widht`'
+absent everyday 'method `lenght` in scope'
 cat > "$output_directory/messages.ab" <<'ABLA'
 import "abla/json"
 import "abla/result"
@@ -159,6 +190,7 @@ absent shown-types 'help: `total` takes `array:'
 # Five uses of println without abla/io: five errors, and on the command line one help line; an assignment of a string
 # to an int names both types (from the nodes: its code names only the target).
 build repeated
+absent repeated 'called `println`'
 [[ $(grep -c '^error\[E_SEMANTIC\]: call.target:println$' "$output_directory/repeated.log") -eq 5 ]] ||
     { echo "semantic-help: repeated: not five errors" >&2; cat "$output_directory/repeated.log" >&2; exit 1; }
 [[ $(grep -c '^help: `println` is declared in abla/io' "$output_directory/repeated.log") -eq 1 ]] ||
@@ -189,13 +221,13 @@ if (!count || !(count.help || []).some((h) => h.startsWith("`count` is declared 
 # header comments). Applied to the source, the edits give the corrected names and the one import line.
 node -e '
 const fs = require("fs");
-const [root, dir, out] = process.argv.slice(1);
-const files = ["everyday.ab", "repeated.ab"].map((f) => dir + "/" + f);
+const [root, dir, out, fallback] = process.argv.slice(1);
+const files = [dir + "/everyday.ab", dir + "/repeated.ab", fallback];
 const lines = [{ schema: 1, id: 1, method: "initialize", params: { workspaceRoots: [root], clientName: "semantic-help", clientVersion: "1", analysisMode: "graph-v1" } }];
 files.forEach((file, i) => lines.push({ schema: 1, id: 2 + i, method: "analyze", params: { roots: [file] } }));
 lines.push({ schema: 1, id: 9, method: "shutdown", params: {} });
 fs.writeFileSync(out, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-' "$project_root/tests/cases/semantic-help" "$project_root/tests/cases/semantic-help" "$output_directory/fixes.jsonl"
+' "$project_root/tests/cases/semantic-help" "$project_root/tests/cases/semantic-help" "$output_directory/fixes.jsonl" "$output_directory/fallback.ab"
 "$compiler" analyze --stdio < "$output_directory/fixes.jsonl" > "$output_directory/fixes.out" 2> "$output_directory/fixes.err"
 node -e '
 const fs = require("fs");
@@ -217,6 +249,27 @@ const apply = (text, edits) => {
   }
   return Buffer.concat([out, bytes.subarray(at)]).toString();
 };
+const fallback = documentOf(4, "fallback.ab").diagnostics.filter(d => d.code === "E_SEMANTIC");
+const cli = fs.readFileSync(process.argv[3], "utf8").split("\n");
+const headers = cli.filter(l => l.startsWith("error["));
+const hints = cli.filter(l => l.startsWith("help: ")).map(l => l.slice(6));
+// These headers and byte spans predate the help. Pin the order as well as CLI/editor parity.
+const expected = [
+  ["identifier:absentValue@53", 53, 64], ["call.target:absentFunction", 90, 91],
+  ["method.unknown:Box<i64>.absentMethod@151", 151, 152],
+  ["comparison.type:nullable:i64:string", 200, 201], ["comparison.type:Box<i64>:Box<i64>", 255, 256],
+  ["if.condition", 287, 288], ["logical.type", 325, 326], ["logical.type", 372, 373],
+];
+const sources = cli.filter(l => l.startsWith("source[semantic]:"));
+if ([headers, hints, sources, fallback].some(a => a.length !== expected.length)) fail("expected eight errors, each with one hint");
+for (let i = 0; i < fallback.length; i++) {
+  const d = fallback[i];
+  const [message, start, end] = expected[i];
+  if (headers[i] !== "error[E_SEMANTIC]: " + message || !sources[i].endsWith(":" + start + ":" + end) ||
+      d.range.start !== start || d.range.end !== end) fail("changed header or location for " + message);
+  if (d.message !== headers[i] || d.help?.length !== 1 || d.help[0] !== hints[i] || d.fixes?.length)
+    fail("CLI and analysis disagree on fallback " + i + ": " + JSON.stringify(d));
+}
 const everyday = documentOf(2, "everyday.ab");
 const source = fs.readFileSync(dir + "/everyday.ab", "utf8");
 const bytes = Buffer.from(source);
@@ -243,5 +296,5 @@ for (const fix of imports) {
   const header = text.slice(0, text.indexOf("fun main"));
   if (fixed !== header + "import \"abla/io\"\n" + text.slice(header.length)) fail("the import is not after the header comments:\n" + fixed);
 }
-' "$output_directory/fixes.out" "$project_root/tests/cases/semantic-help" || { echo "semantic-help: the editor's analysis lost a fix" >&2; exit 1; }
-echo "semantic-help: 11 everyday errors have their help line; a far name and a name strict imports hide are not suggested; a repeated help line is printed once on the command line and kept on each error in the analysis; a did-you-mean and a missing import also come as edits (fixes)"
+' "$output_directory/fixes.out" "$project_root/tests/cases/semantic-help" "$output_directory/fallback.log" || { echo "semantic-help: the editor's analysis lost a fix" >&2; exit 1; }
+echo "semantic-help: CLI and editor agree on eight fallback hints and their locations. Specific hints and fixes take priority. Repeated hints print once and stay on each editor diagnostic."
