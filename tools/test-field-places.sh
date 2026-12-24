@@ -43,11 +43,11 @@ check_rejected invalid-method-field-copy 'ownership.place-move-required:local.vi
 check_rejected invalid-method-field-move 'ownership.place-owner:this'
 check_rejected invalid-method-field-return 'ownership.place-move-required:method.Booking.view'
 check_rejected invalid-method-field-view \
-    'in `Box_peek`, `this.items[0]` is changed while `view`'
+    'in `Box.peek`, `this.items[0]` is changed while `view`'
 check_rejected invalid-val-field-array 'in `main`, `box.items[0]` is changed while `view`'
 check_rejected invalid-nested-field-array \
     'in `main`, `outer.box.items[0]` is changed while `view`'
 check_rejected invalid-field-view-compile-time \
-    'in `Box_peek`, `this.items[0]` is changed while `view`'
+    'in `Box.peek`, `this.items[0]` is changed while `view`'
 
 echo "field places: one place per field, however it is named"
