@@ -34,6 +34,21 @@ for doc in docs/tour/*.md; do
     done < "$blocks/index"
 done
 [[ $count == 41 ]] || { echo "tour: expected 41 source blocks, got $count" >&2; exit 1; }
+# The tour promises a runnable cancellation example. Race the cancellation
+# request against workers taking the job and going back to sleep.
+grep -Fq 'concurrency.md#cooperative-cancellation' docs/tour/11-concurrency.md
+awk '/^## Cooperative cancellation$/ { section=1; next }
+     /^## / { section=0 }
+     section && /^```abla$/ { code=1; next }
+     code && /^```$/ { exit }
+     code { print }' docs/concurrency.md > "$out/cancellation.ab"
+[[ -s $out/cancellation.ab ]] || { echo 'tour: missing cooperative cancellation example' >&2; exit 1; }
+"$compiler" build "$out/cancellation.ab" --fast -o "$out/cancellation"
+for _ in {1..10}; do
+    ABLA_MAX_SECONDS=15 "$root/tools/run-limited.sh" "$out/cancellation" > "$out/cancellation.out"
+    grep -Fxq 'total 49' "$out/cancellation.out"
+done
+
 # Keep the visible transcript tied to the actual REPL input as well.
 awk '/^```text$/ {inside=1; next} inside && /^```$/ {inside=0; next} inside {print}' docs/tour/13-repl.md > "$out/repl.input"
 cmp "$out/repl.input" tests/cases/tour/repl.in

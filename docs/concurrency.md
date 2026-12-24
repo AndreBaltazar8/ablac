@@ -9,6 +9,7 @@ cleanup that runs when a scope ends (`defer`), sequences produced on demand
 - [Generators](#generators)
 - [Tasks](#tasks)
 - [Threads](#threads)
+- [Cooperative cancellation](#cooperative-cancellation)
 - [Two workers, ordered results](#two-workers-ordered-results)
 - [At compile time](#at-compile-time)
 - [Diagnostics](#diagnostics)
@@ -313,6 +314,62 @@ fun main {
 
 To share a mutable counter, define a resource class for it and wrap an instance in a `Mutex`
 ([ownership.md](ownership.md#sharing-cell-shared-weak-mutex)).
+
+## Cooperative cancellation
+
+A worker decides when to stop. Use a shared flag to ask it to finish,
+then `await` it. The flag must wake workers waiting for work, too. In
+a [transaction](language.md#transactions), read the flag **before**
+`retry` so that changing it wakes the waiting transaction.
+
+Here two workers share one slot for positive job numbers. Zero means
+the slot is empty. The parent starts one job, waits for a worker to
+take it, then asks both workers to stop. Whoever took the job finishes
+it before checking the flag again.
+
+```abla
+import "abla/io"
+
+var job: int by TVar(0)
+var cancelled: bool by TVar(false)
+
+fun takeJob(): int = atomic {
+    if (cancelled) 0 else {
+        if (job == 0) retry
+        val taken = job
+        job = 0
+        taken
+    }
+}
+
+fun worker(): int {
+    var total = 0
+    while (true) {
+        val n = takeJob()
+        if (n == 0) break
+        total += n * n
+    }
+    total
+}
+
+fun main {
+    val first = thread { worker() }
+    val second = thread { worker() }
+    atomic { job = 7 }
+    atomic {
+        if (job != 0) retry
+        cancelled = true
+    }
+    println("total ${await first + await second}")
+}
+// output:
+// total 49
+```
+
+Cancellation takes effect at the next check. A long computation can
+check the flag between chunks. Setting it cannot interrupt a blocking
+system call. If a producer can block on a full slot, it should read
+the same flag before retrying.
 
 ## Two workers, ordered results
 
