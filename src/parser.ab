@@ -81,9 +81,9 @@ fun bootstrapParserShown(text: string): string {
 
 /** At `<` after a name: the index of the `>` closing a list of type
  *  arguments followed by `(` or `{` (`first<int>(xs)`, `xs.map<int> {`),
- *  else -1. `a < b > (c)` reads as type arguments too (as in Kotlin);
+ *  else -1. A result type checks its own suffix instead. `a < b > (c)` reads as type arguments too (as in Kotlin);
  *  as a comparison it never type-checked. */
-fun bootstrapTypeArgumentsEnd(tokens: array<BootstrapToken>, begin: int): int {
+fun bootstrapTypeArgumentsEnd(tokens: array<BootstrapToken>, begin: int, result: bool = false): int {
     var index = begin
     var angles = 0
     var parentheses = 0
@@ -103,6 +103,7 @@ fun bootstrapTypeArgumentsEnd(tokens: array<BootstrapToken>, begin: int): int {
         if (angles < 0 || parentheses < 0) return -1
         if (angles == 0) {
             if (parentheses != 0 || index + 1 >= tokens.size) return -1
+            if (result) return index
             val next = tokens[index + 1].kind()
             return if (next == BOOTSTRAP_TOKEN_LPAREN || next ==
                 BOOTSTRAP_TOKEN_LBRACE) index else -1
@@ -1539,7 +1540,25 @@ class BootstrapParser(
         this.failAt(code, message, token.begin(), token.end(), help)
     }
 
+    // Only on a path that already failed, and only two adjacent names.
+    // These words are ordinary identifiers in valid programs.
+    fun foreignDeclaration(index: int): bool {
+        if (index < 0 || index + 1 >= this.tokens.size || this.tokens[index].kind() != BOOTSTRAP_TOKEN_IDENTIFIER ||
+            this.tokens[index + 1].kind() != BOOTSTRAP_TOKEN_IDENTIFIER) return false
+        val token = this.tokens[index]
+        val word = bootstrapTokenText(this.source, token)
+        if (word == "let" || word == "const") {
+            this.failAt("BINDING_KEYWORD", "a binding starts with `val` or `var`",
+                token.begin(), token.end(), "use `val` instead of `$word`, or `var` for a mutable binding")
+        } else if (word == "function" || word == "def") {
+            this.failAt("TOP_LEVEL_DECLARATION", "a function starts with `fun`",
+                token.begin(), token.end(), "use `fun` instead of `$word`")
+        } else return false
+        true
+    }
+
     fun failStatementSeparator() {
+        if (this.foreignDeclaration(this.position - 1)) return
         this.fail(
             "STATEMENT_SEPARATOR",
             "expected a newline, `;`, or `}` after statement",
@@ -1674,6 +1693,19 @@ class BootstrapParser(
             this.atWord("own") || this.atWord("const")) next += 1
         next + 1 < this.tokens.size && this.tokens[next].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
             this.tokens[next + 1].kind() == BOOTSTRAP_TOKEN_COLON
+    }
+
+    // Before reporting a missing result colon, require the body after the whole type.
+    fun atResultWithoutColon(): bool {
+        if (!this.at(BOOTSTRAP_TOKEN_IDENTIFIER) || this.atWord("where")) return false
+        var next = this.position + 1
+        if (this.tokens[next].kind() == BOOTSTRAP_TOKEN_LESS) {
+            val end = bootstrapTypeArgumentsEnd(this.tokens, next, true)
+            if (end < 0) return false
+            next = end + 1
+        }
+        if (this.tokens[next].kind() == BOOTSTRAP_TOKEN_QUESTION) next += 1
+        this.tokens[next].kind() == BOOTSTRAP_TOKEN_EQUAL || this.tokens[next].kind() == BOOTSTRAP_TOKEN_LBRACE
     }
 
     fun parseType(parameter: bool = false): string {
@@ -4190,9 +4222,7 @@ class BootstrapParser(
             if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
                 resultType = this.parseType()
             }
-            else if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) && !this.atWord("where") &&
-                (this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_EQUAL ||
-                    this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_LBRACE)) {
+            else if (this.atResultWithoutColon()) {
                 this.fail("RESULT_COLON", "missing `:` before result type", "insert `:` before the result type")
                 resultType = this.parseType()
             }
@@ -5053,11 +5083,16 @@ class BootstrapParser(
             ) {
                 declarations.append(this.parseDeclaration())
             } else {
-                this.fail(
-                    "TOP_LEVEL_DECLARATION",
-                    "expected a top-level declaration or compile expression",
-                    "put executable statements inside `fun main { ... }` or another function"
-                )
+                if (!this.foreignDeclaration(this.position)) {
+                    if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_COLON)
+                        this.fail("TOP_LEVEL_DECLARATION", "missing `fun` before the function name",
+                            "insert `fun` before the name, as in `fun main: int = 0`")
+                    else this.fail(
+                        "TOP_LEVEL_DECLARATION",
+                        "expected a top-level declaration or compile expression",
+                        "put executable statements inside `fun main { ... }` or another function"
+                    )
+                }
                 this.skipToDeclarationEnd()
             }
             if (declarations.size == declaredBefore + 1 && this.errors == errorsBefore) {

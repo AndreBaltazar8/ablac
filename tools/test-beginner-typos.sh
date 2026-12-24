@@ -69,6 +69,8 @@ fun main: int {
     val x = 1
     one() < x
     x >= 1 + one()
+    var y = 0
+    x == (y = 2)
     var b = false
     if (b = true) { x != 3 }
     if (equal(x)) 1 else 0
@@ -80,3 +82,50 @@ if grep -F 'W_DISCARDED_COMPARISON' "$out/operands.log"; then exit 1; fi
 sed 's/x == 2/x < 2/' "$out/compare.ab" >"$out/less.ab"
 "$compiler" --emit-llvm "$out/less.ab" >/dev/null 2>"$out/less.log"
 [[ $(grep -c '^warning\[W_DISCARDED_COMPARISON\]' "$out/less.log") == 1 ]]
+check missing-fun E_PARSE_TOP_LEVEL_DECLARATION 1:1 'insert `fun`' '' 'fun ' '@main: int = 42'
+for word in let const; do
+    check "$word" E_PARSE_BINDING_KEYWORD 2:5 'use `val`' "$word" val \
+        $'fun main: int {\n    @ x = 42\n    x\n}'
+done
+for word in function def; do
+    check "$word" E_PARSE_TOP_LEVEL_DECLARATION 1:1 'use `fun`' "$word" fun '@ main: int = 42'
+done
+check generic-result E_PARSE_RESULT_COLON 1:12 'insert `:`' '' ':' \
+    $'fun list()@ array<int> = [2]\nfun main: int = list()[0]'
+check nullable-result E_PARSE_RESULT_COLON 1:13 'insert `:`' '' ':' \
+    $'fun maybe()@ int? = null\nfun main: int = maybe() ?? 0'
+cat >"$out/names.ab" <<'ABLA'
+fun function(def: int): int {
+    val let = def
+    val const = let + 1
+    const
+}
+fun main: int = function(41)
+ABLA
+"$compiler" --emit-llvm "$out/names.ab" >/dev/null
+
+cat >"$out/child.ab" <<'ABLA'
+fun main: int {
+    val n = 1
+    n != 2
+    n
+}
+ABLA
+cat >"$out/outer.ab" <<'ABLA'
+import "abla/build"
+fun before(n: int): int {
+    n < 2
+    n
+}
+val built = #buildProgram("child", "child.ab", "child", "host", "executable", true, false)
+fun main: int {
+    val n = before(1)
+    n > 2
+    if (built) n else 0
+}
+ABLA
+"$compiler" build "$out/outer.ab" -o "$out/outer" --fast --no-cache 2>"$out/outer.log"
+[[ $(grep -c '^warning\[W_DISCARDED_COMPARISON\]' "$out/outer.log") == 3 ]]
+for place in outer.ab:3:5 outer.ab:9:5 child.ab:3:5; do
+    [[ $(grep -Fc "/$place" "$out/outer.log") == 1 ]]
+done
