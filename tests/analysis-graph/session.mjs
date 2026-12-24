@@ -6284,6 +6284,27 @@ async function ownershipOnSave(mode) {
         assert.equal(code(await s.rpc('query/ownership', current)), 'stale_revision');
     } finally { await s.close(); }
 }
+// An unclosed parameter list takes the next line's names as parameters. A name written twice was found at its second
+// place, after the end of the first one's default, and slicing the label ended the service.
+async function unclosedParameters(mode) {
+    const texts = ['fun f(a b = 8\n    g(b)', 'fun f(var a b = [8]\n    g(b, 1)', 'fun f(a b = 8 g(b)',
+        '}\nfun f(a b = 8\n    g(b)\n    g(b)\n}\n'];
+    for (const [i, text] of texts.entries()) {
+        const p = fixture('unclosed-parameters-' + mode + '-' + i, { 'main.ab': text });
+        const s = await start(p, { mode });
+        try {
+            const target = uri(path.join(p, 'main.ab'));
+            await succeeded(s, 'document/open', { uri: target, version: 1, text });
+            const snapshot = await s.analyze();
+            assert.ok(errors(snapshot).some((item) => /PARAMETER_SEPARATOR/.test(JSON.stringify(item))), text);
+            const closed = 'fun f(a: int, b: int = 8): int = a + b\nfun main: int = f(1)\n';
+            await succeeded(s, 'document/change', { uri: target, version: 2, text: closed });
+            noErrors(await s.analyze());
+        } finally { await s.close(); }
+    }
+}
+tests.unclosed_parameters = () => unclosedParameters('graph-v1');
+tests.unclosed_parameters_v2 = () => unclosedParameters('graph-v2');
 tests.ownership_save = () => ownershipOnSave('graph-v1');
 tests.ownership_save_v2 = () => ownershipOnSave('graph-v2');
 
