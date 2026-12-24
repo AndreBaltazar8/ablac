@@ -49,12 +49,50 @@ fun first(x: int): bool = x && true
 fun last(x: string): bool = false || x
 fun main: int = 0
 ABLA
-if "$compiler" --emit-llvm "$output_directory/fallback.ab" > /dev/null 2>"$output_directory/fallback.log"; then
-    echo "semantic-help: fallback errors compiled" >&2
-    exit 1
-else
-    [[ $? == 1 ]]
-fi
+cat >"$output_directory/arguments.ab" <<'ABLA'
+class Box<T>(val item: T) {
+    fun take(n: int, step: int = 1): int = n + step
+}
+val scale = { n: int -> n * 2 }
+fun pick(n: int): int = n
+fun pick(n: bool): int = 1
+fun a(box: Box<int>, x: int?): int = box.take(x)
+fun b(box: Box<int>): int = box.take()
+fun c(): Box<int> = Box<int>(1, 2)
+fun d(): int {
+    val n = 1
+    val n = 2
+    n
+}
+fun e(): int {
+    val scale = 3
+    scale(1)
+}
+fun f(): int = int(true)
+fun g(x: int?): int = x[0]
+fun h() { while (1) {} }
+fun i(var xs: array<int>) { xs.append("x") }
+fun j(): int = pick("x")
+fun main: int = 0
+ABLA
+for fixture in fallback arguments; do
+    if "$compiler" --emit-llvm "$output_directory/$fixture.ab" > /dev/null 2>"$output_directory/$fixture.log"; then
+        echo "semantic-help: $fixture errors compiled" >&2
+        exit 1
+    else
+        [[ $? == 1 ]]
+    fi
+done
+expect arguments 'help: no overload of `pick` matches this call with argument types `(string)`.'
+expect arguments 'help: `Box<int>.take` takes `int` there, and this argument is `int?`'
+expect arguments 'help: `Box<int>.take` expects 1 to 2 arguments, but this call gives 0'
+expect arguments 'help: the constructor for `Box<int>` expects 1 argument, but this call gives 2'
+expect arguments 'help: `n` is already declared in this scope. Choose another name or remove the second declaration.'
+expect arguments 'help: the local binding `scale` hides a global value of the same name. Rename the local binding to refer to the global value.'
+expect arguments 'help: this conversion cannot turn `bool` into `int`.'
+expect arguments 'help: you cannot index `int?` with `[ ]`. Use an array or a string.'
+expect arguments 'help: a `while` condition must be `bool`, but this one is `int`.'
+expect arguments 'help: this array holds `int` values, but the value passed to `append` is `string`.'
 expect fallback 'help: no value called `absentValue` is visible here. Check its spelling or declare it before use.'
 expect fallback 'help: no function or class called `absentFunction` is visible here. Check its spelling and imports.'
 expect fallback 'help: `Box<int>` has no method `absentMethod` in scope. Check its spelling and any extension imports.'
@@ -63,6 +101,21 @@ expect fallback 'help: `<` cannot order values of type `Box<int>`.'
 expect fallback 'help: an `if` condition must be `bool`, but this one is `int`.'
 expect fallback 'help: both operands of `&&` must be `bool`, but this operand is `int`.'
 expect fallback 'help: both operands of `||` must be `bool`, but this operand is `string`.'
+
+# Arithmetic recovery uses an internal placeholder. The conversion must not present it as a type.
+if "$compiler" --emit-llvm "$project_root/tests/cases/integer-literal-operand/invalid-variable.ab" > /dev/null 2>"$output_directory/recovery.log"; then
+    exit 1
+fi
+expect recovery 'help: check the type of the value being converted to `int`.'
+absent recovery 'help: this conversion cannot turn `opaque`'
+
+# The generated JSON conversion has a more useful explanation than the overload helper name.
+if "$compiler" --emit-llvm "$project_root/tests/cases/modules/json-unconvertible.ab" > /dev/null 2>"$output_directory/json.log"; then
+    exit 1
+fi
+grep -F 'error[E_SEMANTIC]: call.overload-no-match:ablaJsonValue' "$output_directory/json.log" >/dev/null
+grep -F 'help: $json can' "$output_directory/json.log" >/dev/null
+absent json 'help: no overload'
 
 build everyday
 # The machine-readable lines are as they were.
@@ -221,13 +274,13 @@ if (!count || !(count.help || []).some((h) => h.startsWith("`count` is declared 
 # header comments). Applied to the source, the edits give the corrected names and the one import line.
 node -e '
 const fs = require("fs");
-const [root, dir, out, fallback] = process.argv.slice(1);
-const files = [dir + "/everyday.ab", dir + "/repeated.ab", fallback];
+const [root, dir, out, fallback, args] = process.argv.slice(1);
+const files = [dir + "/everyday.ab", dir + "/repeated.ab", fallback, args];
 const lines = [{ schema: 1, id: 1, method: "initialize", params: { workspaceRoots: [root], clientName: "semantic-help", clientVersion: "1", analysisMode: "graph-v1" } }];
 files.forEach((file, i) => lines.push({ schema: 1, id: 2 + i, method: "analyze", params: { roots: [file] } }));
 lines.push({ schema: 1, id: 9, method: "shutdown", params: {} });
 fs.writeFileSync(out, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-' "$project_root/tests/cases/semantic-help" "$project_root/tests/cases/semantic-help" "$output_directory/fixes.jsonl" "$output_directory/fallback.ab"
+' "$project_root/tests/cases/semantic-help" "$project_root/tests/cases/semantic-help" "$output_directory/fixes.jsonl" "$output_directory/fallback.ab" "$output_directory/arguments.ab"
 "$compiler" analyze --stdio < "$output_directory/fixes.jsonl" > "$output_directory/fixes.out" 2> "$output_directory/fixes.err"
 node -e '
 const fs = require("fs");
@@ -249,27 +302,37 @@ const apply = (text, edits) => {
   }
   return Buffer.concat([out, bytes.subarray(at)]).toString();
 };
-const fallback = documentOf(4, "fallback.ab").diagnostics.filter(d => d.code === "E_SEMANTIC");
-const cli = fs.readFileSync(process.argv[3], "utf8").split("\n");
-const headers = cli.filter(l => l.startsWith("error["));
-const hints = cli.filter(l => l.startsWith("help: ")).map(l => l.slice(6));
+const checkHints = (id, file, log, expected) => {
+  const fallback = documentOf(id, file).diagnostics.filter(d => d.code === "E_SEMANTIC");
+  const cli = fs.readFileSync(log, "utf8").split("\n");
+  const headers = cli.filter(l => l.startsWith("error["));
+  const hints = cli.filter(l => l.startsWith("help: ")).map(l => l.slice(6));
+  const sources = cli.filter(l => l.startsWith("source[semantic]:"));
+  if ([headers, hints, sources, fallback].some(a => a.length !== expected.length)) fail("expected " + expected.length + " errors, each with one hint");
+  for (let i = 0; i < fallback.length; i++) {
+    const d = fallback[i];
+    const [message, start, end] = expected[i];
+    if (headers[i] !== "error[E_SEMANTIC]: " + message || !sources[i].endsWith(":" + start + ":" + end) ||
+        d.range.start !== start || d.range.end !== end) fail("changed header or location for " + message);
+    if (d.message !== headers[i] || d.help?.length !== 1 || d.help[0] !== hints[i] || d.fixes?.length)
+      fail("CLI and analysis disagree on fallback " + i + ": " + JSON.stringify(d));
+  }
+};
 // These headers and byte spans predate the help. Pin the order as well as CLI/editor parity.
-const expected = [
+checkHints(4, "fallback.ab", process.argv[3], [
   ["identifier:absentValue@53", 53, 64], ["call.target:absentFunction", 90, 91],
   ["method.unknown:Box<i64>.absentMethod@151", 151, 152],
   ["comparison.type:nullable:i64:string", 200, 201], ["comparison.type:Box<i64>:Box<i64>", 255, 256],
   ["if.condition", 287, 288], ["logical.type", 325, 326], ["logical.type", 372, 373],
-];
-const sources = cli.filter(l => l.startsWith("source[semantic]:"));
-if ([headers, hints, sources, fallback].some(a => a.length !== expected.length)) fail("expected eight errors, each with one hint");
-for (let i = 0; i < fallback.length; i++) {
-  const d = fallback[i];
-  const [message, start, end] = expected[i];
-  if (headers[i] !== "error[E_SEMANTIC]: " + message || !sources[i].endsWith(":" + start + ":" + end) ||
-      d.range.start !== start || d.range.end !== end) fail("changed header or location for " + message);
-  if (d.message !== headers[i] || d.help?.length !== 1 || d.help[0] !== hints[i] || d.fixes?.length)
-    fail("CLI and analysis disagree on fallback " + i + ": " + JSON.stringify(d));
-}
+]);
+checkHints(5, "arguments.ab", process.argv[4], [
+  ["call.overload-no-match:pick(string)", 526, 535],
+  ["method.argument:Box<i64>.take@213:i64:nullable:i64", 213, 214],
+  ["method.arity:Box<i64>.take@244", 244, 245], ["constructor.arity:Box<i64>", 287, 288],
+  ["local.duplicate:n", 323, 324], ["call.not-function:scale@378", 378, 379],
+  ["type.constructor-argument:int", 408, 409], ["index.receiver:nullable:i64", 438, 439],
+  ["while.condition", 458, 459], ["append.value", 504, 505],
+]);
 const everyday = documentOf(2, "everyday.ab");
 const source = fs.readFileSync(dir + "/everyday.ab", "utf8");
 const bytes = Buffer.from(source);
@@ -296,5 +359,5 @@ for (const fix of imports) {
   const header = text.slice(0, text.indexOf("fun main"));
   if (fixed !== header + "import \"abla/io\"\n" + text.slice(header.length)) fail("the import is not after the header comments:\n" + fixed);
 }
-' "$output_directory/fixes.out" "$project_root/tests/cases/semantic-help" "$output_directory/fallback.log" || { echo "semantic-help: the editor's analysis lost a fix" >&2; exit 1; }
-echo "semantic-help: CLI and editor agree on eight fallback hints and their locations. Specific hints and fixes take priority. Repeated hints print once and stay on each editor diagnostic."
+' "$output_directory/fixes.out" "$project_root/tests/cases/semantic-help" "$output_directory/fallback.log" "$output_directory/arguments.log" || { echo "semantic-help: the editor's analysis lost a fix" >&2; exit 1; }
+echo "semantic-help: CLI and editor agree on eighteen fallback hints and their locations. Specific hints and fixes take priority. Repeated hints print once and stay on each editor diagnostic."

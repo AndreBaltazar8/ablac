@@ -6096,9 +6096,11 @@ async function parseIntHelp(mode) {
         if (expected) assert.match(help.join('\n'), expected, text);
         else {
             // A shadow or a different call must not suggest the library conversion.
-            // Keep the ordinary lookup hint when that is the failed check.
+            // Keep the hint for the actual error, including a bad conversion or an extra argument.
             const fallback = error.message.includes('method.unknown:') ? /has no method .* in scope/
                 : error.message.includes('call.target:') ? /no function or class called/
+                : error.message.includes('method.arity:string.parseInt@') ? /^`string\.parseInt` expects 0 arguments, but this call gives 1$/
+                : error.message.includes('type.constructor-argument:int') ? /cannot turn `string` into `int`/
                 : error.message.includes('identifier:') ? /no value called/ : null;
             if (fallback) {
                 assert.equal(help.length, 1, text);

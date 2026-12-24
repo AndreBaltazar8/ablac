@@ -15666,6 +15666,10 @@ class BootstrapAnalyzer(
             if (!ambiguous && key == "ablaJsonValue") {
                 this.overloadFailures =
                     "${this.overloadFailures}help: \$json can't convert a value of type $types: a value must be a Json, string, int, bool, f64 or JsonNumber, or an array of Json, string, int, f64 or bool\n"
+            } else if (!ambiguous) {
+                val target = if (owner == "") shown else "${bootstrapShownCodeType(owner)}.${at.text}"
+                this.overloadFailures =
+                    "${this.overloadFailures}help: ${bootstrapNoMatchingOverloadHelp(target, argumentTypes)}\n"
             }
             return ""
         }
@@ -21675,6 +21679,8 @@ fun bootstrapInferCall(
     // function, but a global function value isn't: lowering would call the local.
     if (!localCallable && analyzer.shadowsGlobal(expression.text) &&
         analyzer.topLevelIsValue(expression.text)) {
+        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
+            bootstrapNotFunctionHelp(expression.text, analyzer.hasVisibleLocal(expression.text))
         analyzer.fail("call.not-function:${expression.text}@${expression.begin}")
     }
     val externalLibrary = if (localCallable) "" else analyzer.functionExternalLibrary(
@@ -22022,6 +22028,8 @@ fun bootstrapInferCall(
         if (declaration.parameters.size != expression.children.size &&
             !(expression.children.size < declaration.parameters.size &&
               bootstrapClassDefaultsCycle(analyzer.declarations, declaration))) {
+            if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
+                bootstrapConstructorArityHelp(declaration, expression.children.size)
             analyzer.fail("constructor.arity:${expression.text}")
         }
         var parameter = 0
@@ -22094,8 +22102,12 @@ fun bootstrapInferCall(
             !bootstrapScalarConversionCompatible(
                 underlying, analyzer.scalarValueType(resolvedArgumentTypes[0])
             )) {
+            val fallback = bootstrapPendingTypedHelp == ""
             analyzer.fail("type.constructor-argument:${expression.text}")
+            val before = analyzer.diagnostics.size
             if (expression.text == "int" && resolvedArgumentTypes[0] == "string") bootstrapSuggestParseInt(analyzer)
+            if (fallback && analyzer.diagnostics.size == before) analyzer.diagnostics =
+                "${analyzer.diagnostics}help: ${bootstrapScalarConversionHelp(expression.text, resolvedArgumentTypes[0])}\n"
         }
         if (bootstrapRedundantConversionsRequested && expression.children.size == 1) {
             analyzer.noteConversion(expression, resolvedArgumentTypes[0])
@@ -22419,6 +22431,7 @@ fun bootstrapInferIndex(
         }
         result = result
     } else {
+        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapIndexReceiverHelp(receiver)
         analyzer.fail("index.receiver:$receiver")
         result = "unknown"
     }
@@ -22750,6 +22763,8 @@ fun bootstrapInferMemberCall(
                 bootstrapArrayElementType(receiver),
                 value
             )) {
+                if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
+                    bootstrapAppendValueHelp(bootstrapArrayElementType(receiver), value)
                 analyzer.fail("append.value")
             } else if (bootstrapImplicitIntegerNarrowing(
                 bootstrapArrayElementType(receiver), analyzer.scalarValueType(value),
@@ -22930,6 +22945,8 @@ fun bootstrapInferMemberCall(
             }
         } else if (suppliedCount > parameterCount ||
                    suppliedCount < requiredCount) {
+            if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
+                bootstrapMethodArityHelp(receiver, expression.text, requiredCount, parameterCount, suppliedCount)
             analyzer.fail("method.arity:${receiver}.${expression.text}@${expression.begin}")
         }
         var argument = 1
@@ -22973,12 +22990,16 @@ fun bootstrapInferMemberCall(
                 expression.children[argument]
             ) &&
                 !analyzer.upcastsToInterface(expected, actual)) {
-                bootstrapPendingTypedHelp = bootstrapCallLambdaHelp(analyzer.currentBody, expression, argument, expected) ?? ""
+                if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
+                    bootstrapCallLambdaHelp(analyzer.currentBody, expression, argument, expected) ?? ""
+                val fallback = bootstrapPendingTypedHelp == ""
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument - 1)
                 analyzer
                     .fail("method.argument:${receiver}.${expression.text}@${expression.children[argument].begin}:$expected:$actual")
-                analyzer.explainClosureArgument(receiver, expression.text, argument - 1, expected,
-                    actual)
+                val before = analyzer.diagnostics.size
+                analyzer.explainClosureArgument(receiver, expression.text, argument - 1, expected, actual)
+                if (fallback && analyzer.diagnostics.size == before) analyzer.diagnostics =
+                    "${analyzer.diagnostics}help: ${bootstrapMethodArgumentHelp(receiver, expression.text, expected, actual)}\n"
             }
             if (analyzer.methodParameterKind(
                     receiver,
@@ -23943,6 +23964,76 @@ private fun bootstrapLogicalHelp(op: string, operand: string): string {
     "both operands of `$op` must be `bool`, but this operand is `${bootstrapShownCodeType(operand)}`."
 }
 
+// A rejected expression (for example arithmetic on incompatible integers) may leave an "opaque"
+// placeholder for the next check. Describe the requirement without presenting it as a source type.
+private fun bootstrapDiagnosticTypeUnavailable(type: string): bool =
+    type == "unknown" || type == "inferred" || type == "opaque" || type == "never"
+
+private fun bootstrapMethodArgumentHelp(receiver: string, method: string, expected: string, actual: string): string {
+    val target = "${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(method)}"
+    if (bootstrapDiagnosticTypeUnavailable(expected) || bootstrapDiagnosticTypeUnavailable(actual))
+        return "check the argument types for `$target`."
+    bootstrapArgumentHelp(target, expected, actual)
+}
+
+private fun bootstrapMethodArityHelp(receiver: string, method: string, required: int, total: int, given: int): string =
+    bootstrapArityHelp("`${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(method)}`", required, total, given)
+
+private fun bootstrapConstructorArityHelp(declaration: BootstrapDeclaration, given: int): string {
+    var required = 0
+    var i = 0
+    while (i < declaration.parameters.size) {
+        if (i >= declaration.parameterDefaults.size || declaration.parameterDefaults[i].kind == "missing") required = required + 1
+        i = i + 1
+    }
+    bootstrapArityHelp("the constructor for `${bootstrapShownCodeType(declaration.name)}`", required, declaration.parameters.size, given)
+}
+
+private fun bootstrapDuplicateLocalHelp(name: string): string =
+    "`${bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(name))}` is already declared in this scope. Choose another name or remove the second declaration."
+
+private fun bootstrapNotFunctionHelp(name: string, local: bool): string {
+    val kind = if (local) "local binding" else "field"
+    "the $kind `${bootstrapShortDiagnosticCode(name)}` hides a global value of the same name. Rename the $kind to refer to the global value."
+}
+
+private fun bootstrapScalarConversionHelp(target: string, actual: string): string {
+    if (bootstrapDiagnosticTypeUnavailable(actual))
+        return "check the type of the value being converted to `${bootstrapShownCodeType(target)}`."
+    "this conversion cannot turn `${bootstrapShownCodeType(actual)}` into `${bootstrapShownCodeType(target)}`."
+}
+
+private fun bootstrapIndexReceiverHelp(receiver: string): string {
+    if (bootstrapDiagnosticTypeUnavailable(receiver)) return "use `[ ]` on an array or a string."
+    "you cannot index `${bootstrapShownCodeType(receiver)}` with `[ ]`. Use an array or a string."
+}
+
+private fun bootstrapWhileConditionHelp(condition: string): string {
+    if (bootstrapDiagnosticTypeUnavailable(condition)) return "a `while` condition must be `bool`."
+    "a `while` condition must be `bool`, but this one is `${bootstrapShownCodeType(condition)}`."
+}
+
+private fun bootstrapAppendValueHelp(element: string, actual: string): string {
+    if (bootstrapDiagnosticTypeUnavailable(element) || bootstrapDiagnosticTypeUnavailable(actual))
+        return "append a value of the array's element type."
+    "this array holds `${bootstrapShownCodeType(element)}` values, but the value passed to `append` is `${bootstrapShownCodeType(actual)}`."
+}
+
+// The early probe for an imported overload in a generic body has a name but no list of inferred argument types.
+fun bootstrapNoMatchingOverloadHelp(name: string, types: array<string>?): string {
+    val target = bootstrapShortDiagnosticCode(bootstrapSourceVisibleType(name))
+    val fallback = "no overload of `$target` matches these arguments. Check their number and types."
+    if (types == null || types.size > 8) return fallback
+    if (types.size == 0) return "no overload of `$target` takes zero arguments."
+    var arguments = ""
+    for (type in types) {
+        if (bootstrapDiagnosticTypeUnavailable(type)) return fallback
+        val shown = bootstrapShownCodeType(type)
+        arguments = if (arguments == "") shown else "$arguments, $shown"
+    }
+    "no overload of `$target` matches this call with argument types `($arguments)`."
+}
+
 /** How to turn a value of type `actual` into the `expected` one, for the common pairs, or "". */
 fun bootstrapConversionHint(expected: string, actual: string): string {
     val wanted = bootstrapShownType(expected)
@@ -24316,6 +24407,7 @@ fun bootstrapInferLocal(
 ): string {
     var result = initial
     if (analyzer.hasLocal(expression.text)) {
+        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapDuplicateLocalHelp(expression.text)
         analyzer.fail("local.duplicate:${expression.text}")
         analyzer.noteLocalRelated(expression.text, "`${expression.text}` is first declared here")
     } else if (analyzer.redeclaresParameter(expression.text)) {
@@ -25086,7 +25178,10 @@ fun bootstrapInferWhile(
     bootstrapCheckUnroll(analyzer, expression)
     var result = initial
     val condition = analyzer.infer(expression.children[0])
-    if (condition != "bool") analyzer.fail("while.condition")
+    if (condition != "bool") {
+        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapWhileConditionHelp(condition)
+        analyzer.fail("while.condition")
+    }
     bootstrapEnterLoop(analyzer, expression)
     analyzer.infer(expression.children[1])
     bootstrapLeaveLoop(analyzer)
