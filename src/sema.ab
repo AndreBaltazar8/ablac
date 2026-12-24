@@ -11949,9 +11949,14 @@ class BootstrapAnalyzer(
     var stmLambdaDepth: int = 0,
     var stmBodyPending: int = -1,
     var stmScopeFloor: int = -1,
+    // The outermost lambda being analyzed inside a transaction, and that transaction's first scope; -1 for neither.
+    var stmLambdaBegin: int = -1,
+    var stmLambdaFloor: int = -1,
     // What the checks need of each body: a TVar access or `retry`
     // ("access"), a call or read of a declaration ("call", its handle), a
-    // thread or task started ("thread"), a global changed ("global"), with
+    // thread or task started ("thread"), a global changed ("global"), what a
+    // lambda in a transaction changes ("lambda", with the lambda's begin) and
+    // a lambda a call there may run ("lent"), with
     // the body (stmOwner), whether it is inside a transaction, and where.
     val stmKinds: array<string> = [],
     val stmOwners: array<int> = [],
@@ -14930,7 +14935,17 @@ class BootstrapAnalyzer(
             // A function that changes it runs only where no transaction does.
             this.stmNote("global", -1, at, outside)
         }
-        if (this.atomicDepth == 0) return
+        if (this.atomicDepth == 0) {
+            // In a lambda written in a transaction, and wrong if a call there runs it.
+            if (this.stmLambdaBegin >= 0 && root != "") {
+                val captured = this.hasVisibleLocal(root) && this.visibleLocalScope(root) < this.stmLambdaFloor
+                if (captured || outside != "" || (global && !this.isTransactionalType(this.delegateType(root)) &&
+                    !bootstrapRuntimeModuleSource(this.currentSourceIdentity))) {
+                    this.stmNote("lambda", this.stmLambdaBegin, at, if (what == "") root else what)
+                }
+            }
+            return
+        }
         if (root != "" && this.hasVisibleLocal(root) &&
             this.visibleLocalScope(root) >= this.stmScopeFloor) {
             if (outside == "") return
@@ -16802,8 +16817,10 @@ class BootstrapAnalyzer(
         context: string
     ): void {
         this.validateArrayElementLoan(expression, context)
-        // Lent to be changed: inside a transaction, it must be its own.
-        this.stmCheckMutation(expression, expression.begin, "")
+        // Lent to be changed: inside a transaction, it must be its own. (A lambda written here is, and the callee
+        // runs it in the transaction: what it changes is checked too, by bootstrapCheckStm.)
+        if (expression.kind != "lambda") this.stmCheckMutation(expression, expression.begin, "")
+        else if (this.atomicDepth > 0) this.stmNote("lent", -1, expression.begin, "")
         val kinds: array<int> = []
         val values: array<string> = []
         bootstrapCollectOwnershipPlace(expression, kinds, values)
@@ -18089,6 +18106,11 @@ class BootstrapAnalyzer(
             var source = this.managedReturnParameterSource(expression)
             if (source == "") source = "nonfresh"
             if (context == "lambda") {
+                // `atomic { …; queue = q }`: an assignment's value is the transaction's, and here the TVar's own object.
+                if (this.atomicDepth > 0 && source == "nonfresh" && expression.kind == "block" && expression.children.size > 0) {
+                    val tail = expression.children[expression.children.size - 1]
+                    if (tail.kind == "assign") bootstrapPendingTypedHelp = "this body ends in an assignment, so its result is the object `${tail.text}` now holds. End it with a value to return instead, such as a size, a count or `true`"
+                }
                 this.fail("ownership.borrow-escape:lambda:$source")
                 this.noteBorrowEscape(expression, source)
             } else {
@@ -20981,7 +21003,12 @@ fun bootstrapInferLambda(
     val transactionBody = expression.begin == analyzer.stmBodyPending
     analyzer.stmBodyPending = -1
     val previousAtomicDepth = analyzer.atomicDepth
+    val previousLambdaBegin = analyzer.stmLambdaBegin
     if (!transactionBody) {
+        if (previousAtomicDepth > 0) {
+            analyzer.stmLambdaBegin = expression.begin
+            analyzer.stmLambdaFloor = analyzer.stmScopeFloor
+        }
         analyzer.atomicDepth = 0
         analyzer.stmLambdaDepth = analyzer.stmLambdaDepth + 1
     }
@@ -21111,6 +21138,7 @@ fun bootstrapInferLambda(
     }
     analyzer.leaveScope(previousScope)
     analyzer.atomicDepth = previousAtomicDepth
+    analyzer.stmLambdaBegin = previousLambdaBegin
     if (!transactionBody) analyzer.stmLambdaDepth = analyzer.stmLambdaDepth - 1
     val functionType = "function:($parameters)->$bodyType"
     if (!bootstrapTypeMentions(functionType, "unknown")) {
@@ -25760,6 +25788,17 @@ fun bootstrapExpressionUsesStm(expression: BootstrapExpression): bool {
     false
 }
 
+/** Where a transaction in `expression` first calls `name` (a function or a method), or -1. */
+fun bootstrapStmCallBegin(expression: BootstrapExpression, name: string, inside: bool): int {
+    if (inside && expression.begin > 0 && expression.text == name &&
+        (expression.kind == "call" || expression.kind == "member.call")) return expression.begin
+    for (child in expression.children) {
+        val found = bootstrapStmCallBegin(child, name, inside || expression.kind == "atomic")
+        if (found >= 0) return found
+    }
+    -1
+}
+
 fun bootstrapStringSetOf(keys: array<string>): BootstrapStringSet {
     val set = bootstrapStringSet()
     for (key in keys) set.add(key)
@@ -25884,8 +25923,10 @@ fun bootstrapCheckStm(var analyzer: BootstrapAnalyzer): void {
     // Where a TVar access outside a transaction is reported: a transactional
     // delegate's getter or setter called there is that same mistake.
     val accessed = bootstrapStringSet()
+    val lent = bootstrapStringSet()
     event = 0
     while (event < events) {
+        if (analyzer.stmKinds[event] == "lent") lent.add("${analyzer.stmSources[event]}:${analyzer.stmBegins[event]}")
         if (analyzer.stmKinds[event] == "access" && !analyzer.stmInside[event]) {
             accessed.add("${analyzer.stmSources[event]}:${analyzer.stmBegins[event]}")
         }
@@ -25902,6 +25943,9 @@ fun bootstrapCheckStm(var analyzer: BootstrapAnalyzer): void {
         var code = ""
         if (kind == "access" && !inside && anywhere) {
             code = "stm.outside-atomic:${analyzer.stmTexts[event]}"
+        }
+        if (kind == "lambda" && lent.contains("${analyzer.stmSources[event]}:$target")) {
+            code = "stm.outside-mutation:${analyzer.stmTexts[event]}"
         }
         if (kind == "call" && target >= 0 && target < nodes && callable[target]) {
             if (!inside && anywhere && transactional[target]) {
@@ -25922,7 +25966,13 @@ fun bootstrapCheckStm(var analyzer: BootstrapAnalyzer): void {
             reported.add(key)
             analyzer.currentSourceIdentity = analyzer.stmSources[event]
             bootstrapFloatDemandSource = analyzer.currentSourceIdentity
-            analyzer.fail("$code@$at")
+            // A call is recorded at the expression inferred last, often around it or in its arguments: find the call itself.
+            var shown = at
+            if (kind == "call" && inside && owner >= 0 && owner < analyzer.declarations.size) {
+                val found = bootstrapStmCallBegin(analyzer.declarations[owner].expression, names[target].slice(names[target].lastIndexOf(".") + 1, names[target].size), false)
+                if (found >= 0) shown = found
+            }
+            analyzer.fail("$code@$shown")
         }
         bootstrapPendingTypedHelp = ""
         event = event + 1
