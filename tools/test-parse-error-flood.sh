@@ -60,6 +60,31 @@ status=0
     grep -A3 '^error\[E_EXPORT_ANNOTATION\]' "$log" | grep -F 'long-name.ab:1:1' >/dev/null || { echo "a long error line: status $status"; cut -c1-200 "$log"; exit 1; }
 echo "a long error line: shortened, with its place"
 
+# A comma missing between two lists is one error, and the parser goes on after it. A generated list after a value (`[1[1, 1, …], 2]`)
+# gave two errors for each element, 180000 of them all the memory there is.
+{
+    echo 'fun main: int {'
+    echo '    val rows = [[1, 2] [3, 4], [5, 6]]'
+    echo '    val more = ['
+    echo '        [1, 2]'
+    echo '        [3, 4]'
+    echo '    ]'
+    printf '    val long = [1[1'
+    for ((i = 0; i < 20000; i++)); do printf ', 1'; done
+    echo '], 2]'
+    echo '    rows[0, 1]'
+    echo '}'
+} > "$output_directory/list-commas.ab"
+status=0
+"$compiler" --emit-llvm "$output_directory/list-commas.ab" > "$log" 2>&1 || status=$?
+[[ $status == 1 && $(grep -c '^error\[' "$log") == 4 ]] || { echo "missing list commas: status $status"; head -20 "$log" | cut -c1-200; exit 1; }
+for place in 'INDEX_LIST 2:24' 'ARRAY_SEPARATOR 5:9' 'INDEX_LIST 7:18' 'INDEX_LIST 8:9'; do
+    grep -A2 "^error\[E_PARSE_${place% *}\]" "$log" | grep "list-commas.ab:${place#* }\$" > /dev/null || { echo "missing list commas: no $place"; exit 1; }
+done
+printf 'fun main: int {\n    val rows = [[1, 2], [3, 4]]\n    rows[1][0] + [5, 6][\n        1\n    ] - 9\n}\n' > "$output_directory/list-index.ab"
+"$compiler" --emit-llvm "$output_directory/list-index.ab" > /dev/null
+echo "missing list commas: one error each"
+
 source_file="$output_directory/flood.ab"
 { for ((i = 0; i < 16000; i++)); do echo 'val = 1'; done; echo 'fun main: int = 0'; } > "$source_file"
 set +e
