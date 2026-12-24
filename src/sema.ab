@@ -12972,6 +12972,34 @@ class BootstrapAnalyzer(
         }
     }
 
+    // compilerGrant has no declared result. It is an action, even for
+    // equality, where two identical placeholder types would otherwise pass.
+    fun rejectGrantOperator(expression: BootstrapExpression): bool {
+        if (expression.children.size != 2 || !(this.scalarBinaryExpression(expression) ||
+            bootstrapIsComparisonKind(expression.kind) || expression.kind == "&&" || expression.kind == "||")) return false
+        for (operand in expression.children) {
+            if (operand.kind != "compile" || operand.children.size != 1) continue
+            val call = operand.children[0]
+            if (call.kind == "call" && call.text == "compilerGrant" && this.functionIsCompilerApi(call.text) &&
+                expression.children[0].kind == "compile" && expression.children[1].kind == "compile") {
+                // Check both calls even when the operator cannot take their results.
+                for (child in expression.children) this.infer(child)
+                return this.reportMissingActionValue(expression, operand)
+            }
+        }
+        false
+    }
+
+    // A trailing operator can join two actions. Only suggest separating
+    // them when both operands are # expressions, and one has no value.
+    fun reportMissingActionValue(expression: BootstrapExpression, operand: BootstrapExpression): bool {
+        if (expression.children.size != 2 || expression.children[0].kind != "compile" ||
+            expression.children[1].kind != "compile") return false
+        bootstrapPendingTypedHelp = "remove `${expression.kind}` and put each `#` action on its own line"
+        this.failAtOffset("the `#` expression does not produce a value for `${expression.kind}`", operand.begin)
+        true
+    }
+
     // Keep location-rich scalar diagnostics out of the recursive inference
     // frame. Recovered low-level modules can contain very deep expression
     // trees, so building the diagnostic only on the failing edge avoids
@@ -12991,6 +13019,8 @@ class BootstrapAnalyzer(
             if (right == "unknown" && expression.children.size > 1 && this.failedReceiver(expression.children[1])) return
         }
         if (code == "arithmetic.type" && expression.children.size == 2) {
+            if ((left == "void" || right == "void") &&
+                this.reportMissingActionValue(expression, expression.children[if (left == "void") 0 else 1])) return
             bootstrapPendingTypedHelp = bootstrapArithmeticHelp(expression.kind, expression.children[0], expression.children[1], left, right)
         }
         this.fail("$code@${expression.begin}:$left:$right")
@@ -18954,8 +18984,12 @@ class BootstrapAnalyzer(
         val operands: array<BootstrapExpression> = []
         this.appendLogicalOperands(expression, operation, operands)
         var inferred = this.infer(operands[0])
-        if (inferred != "bool") this.fail(if (bootstrapLogicalLocalRhs(expression))
-            "logical.assignment.bool:target@${operands[0].begin}" else "logical.type")
+        var noValue = false
+        if (inferred != "bool") {
+            noValue = inferred == "void" && this.reportMissingActionValue(expression, operands[0])
+            if (!noValue) this.fail(if (bootstrapLogicalLocalRhs(expression))
+                "logical.assignment.bool:target@${operands[0].begin}" else "logical.type")
+        }
         val previousScope = this.enterScope()
         var operand = 1
         while (operand < operands.size) {
@@ -18963,7 +18997,8 @@ class BootstrapAnalyzer(
                 operands[operand - 1], operation == "&&"
             )
             inferred = this.infer(operands[operand])
-            if (inferred != "bool") this.fail(if (bootstrapLogicalLocalRhs(expression))
+            if (inferred != "bool" && !noValue &&
+                !(inferred == "void" && this.reportMissingActionValue(expression, operands[operand]))) this.fail(if (bootstrapLogicalLocalRhs(expression))
                 "logical.assignment.bool:operand@${operands[operand].begin}" else "logical.type")
             operand = operand + 1
         }
@@ -19957,11 +19992,14 @@ class BootstrapAnalyzer(
         var actionIndex = 0
         while (actionIndex < parsed.actions.size) {
             if ((actionIndex & 63) == 0 && bootstrapAnalysisBudgetExpired()) return this.budgetStopped()
-            this.currentSourceIdentity = if (this.namedProbe != null &&
+            // A top-level # expression can be the operand of an operator.
+            // The whole action then belongs to that file, not just a bare # call.
+            val top = parsed.actions[actionIndex]
+            this.currentSourceIdentity = if ((this.namedProbe != null || top.kind != "compile") &&
                 actionIndex < parsed.actionSources.size) parsed.actionSources[actionIndex] else ""
             bootstrapFloatDemandSource = this.currentSourceIdentity
-            if (this.currentSourceIdentity == "" && parsed.actions[actionIndex].kind == "compile") {
-                this.currentSourceIdentity = bootstrapActionPlaceSource(parsed.declarations, parsed.actions.size, actionIndex, parsed.actions[actionIndex])
+            if (this.currentSourceIdentity == "" && (top.kind == "compile" || top.children.size > 0)) {
+                this.currentSourceIdentity = bootstrapActionPlaceSource(parsed.declarations, parsed.actions.size, actionIndex, top)
             }
             if (extensionClashes.size > 0) {
                 extensionSource = this.currentSourceIdentity
@@ -19984,7 +20022,7 @@ class BootstrapAnalyzer(
                     this.failAtOffset("subparser.registration", call.begin)
                 refusal = refusal + 1
             }
-            this.infer(parsed.actions[actionIndex])
+            if (!this.rejectGrantOperator(top)) this.infer(top)
             bootstrapLiftDiscardedAction = 0
             actionIndex = actionIndex + 1
         }

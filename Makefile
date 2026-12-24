@@ -477,6 +477,7 @@ test-serial: ablac
 	tools/test-semantic-help.sh $(COMPILER)
 	tools/test-fix-imports.sh $(COMPILER)
 	tools/test-ct-grant-help.sh $(COMPILER)
+	tools/test-action-operands.sh $(COMPILER)
 	tools/test-unused-imports.sh $(COMPILER)
 	tools/test-unused-locals.sh $(COMPILER)
 	tools/test-unknown-types.sh $(COMPILER)
