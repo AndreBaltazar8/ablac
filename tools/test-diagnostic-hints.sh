@@ -64,6 +64,8 @@ check invalid-global-without-name 3 "E_PARSE_EXPECTED_TOKEN"
 # A class named where a value goes was accepted and failed in the typed IR with no place (E_IR_FUNCTION_VERIFICATION, E_IR_EMISSION).
 check invalid-class-as-value 5 "class.as-value:A" "a class is not a value"
 check invalid-class-default-cycle 38 "constructor.arity:P" "E_NAMED_ARGUMENT_DEFAULT_CYCLE" "inside an \`if\` or \`when\` branch too" 'builds a `P` again'
+# A function's or method's default that calls it again by name was expanded until the stack ran out.
+check invalid-function-default-cycle 4 "E_NAMED_ARGUMENT_DEFAULT_CYCLE" 'calls `direct` again' 'calls `first` again' 'calls `grow` again' "calls the function again"
 # An import with a mistake in it is an import provider expression that does not parse: the error names the import (it had no place).
 check invalid-import-provider 1 "E_IMPORT_PROVIDER_PARSE" "source[import]:"
 # A subparser that fails is counted once, as what it reported: 60 `<` in a $jsonw literal were 17 errors, one with a text and 16 padding lines.

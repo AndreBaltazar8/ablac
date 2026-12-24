@@ -268,7 +268,7 @@ fun main {}
 | `E_PACKAGE_SUBPATH_MISSING` | no module at that subpath of the package; it says where it looked |
 | `E_PACKAGE_SUBPATH_PRIVATE` | the package has `[exports]`, and that subpath isn't in it |
 | `E_NAMED_ARGUMENT_HIDDEN` | a default left out of a named call calls a constructor or foreign function that a local or function-typed field in the caller hides, and its type has a type parameter no earlier parameter gives: pass the argument |
-| `E_NAMED_ARGUMENT_DEFAULT_CYCLE` | a class's default builds the class again (`class P(val y: P = P())`, also through other classes and when generic): every call that leaves the parameter out would expand the default for ever. Pass a value or break the cycle; a default counts wherever it is written, also in an `if` or `when` branch |
+| `E_NAMED_ARGUMENT_DEFAULT_CYCLE` | a class's default builds the class again (`class P(val y: P = P())`, also through other classes and when generic), or a function's or method's default calls it again with a named argument (`fun f(a: int, b: int = f(a = 1))`): every call that leaves the parameter out would expand the default for ever. Pass a value or break the cycle; a default counts wherever it is written, also in an `if` or `when` branch |
 | `E_NAMED_ARGUMENT_DELEGATED` | a constructor argument names a delegated property, whose delegate comes from its `by` ([delegated properties](language.md#delegated-class-properties)) |
 | `field.extension-owner:<T>` | an extension field on a type with no object to hold it: a scalar, string, array, nominal type or interface ([extension fields](language.md#extension-fields)) |
 | `field.extension-shadows:<T>.<f>` | an extension field named like a field or method of its class |
