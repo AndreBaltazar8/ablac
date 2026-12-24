@@ -73,8 +73,9 @@ class HttpClientResult(
     val complete: bool,
     // Why the request was not sent (httpClientRequestError names the part), "" otherwise.
     val error: string = "",
-    // refused, timeout, too_large, closed_early, name_lookup or tls. A peer reset before or during
-    // the response is closed_early. Empty if no cause is known. Handle unknown values as new reasons may be added.
+    // refused, timeout, too_large, closed_early, name_lookup, tls or invalid_response (bad status or framing).
+    // A peer reset before or during the response is closed_early. Empty if no cause is known.
+    // Handle unknown values as new reasons may be added.
     val transportReason: string = ""
 )
 
@@ -823,6 +824,17 @@ fun httpDecimalLength(value: string, maximum: int): int {
     if (valid) result else -1
 }
 
+// Only after a bounded length parse failed: did a valid numeral exceed the limit?
+private fun httpSizeDigits(text: string, begin: int, end: int, hex: bool): bool {
+    for (i in begin until end) {
+        val c = text[i]
+        if (c >= 48 && c <= 57) continue
+        if (hex && ((c >= 65 && c <= 70) || (c >= 97 && c <= 102))) continue
+        return false
+    }
+    end > begin
+}
+
 private fun httpCoreHexLength(value: string, maximum: int): int {
     var result = 0
     var valid = value.size > 0
@@ -1013,6 +1025,22 @@ fun httpCoreDecodeChunked(
         }
     }
     HttpCoreChunkDecode(output, offset, complete, valid, if (resume >= 0) resume else offset, need)
+}
+
+// On a failed decode, resume points at the offending size line. Distinguish a
+// configured limit from bad framing without changing the chunk decoder's API.
+private fun httpChunkLimitExceeded(body: string, decoded: HttpCoreChunkDecode, maximum: int, element: int): bool {
+    val begin = decoded.resume
+    val end = httpLineEnd(body, begin)
+    if (end - begin > element) return true
+    var stop = begin
+    while (stop < end && body[stop] != 59) stop += 1
+    if (!httpSizeDigits(body, begin, stop, true)) return false
+    val size = httpCoreHexLength(body.slice(begin, stop), maximum - decoded.body.size)
+    if (size < 0) return true
+    if (size != 0) return false
+    val trailer = httpHeaderEnd(body.slice(begin, body.size))
+    (if (trailer < 0) body.size - begin else trailer) - (end - begin + 2) > element
 }
 
 // Reads request bytes within the supplied bounds and the default deadlines of `httpServeOptions()`, returning empty text for rejected framing or a deadline, or partial bytes when the stream ends early.
@@ -1476,33 +1504,47 @@ private fun httpParseFinalResponseBounded(
     val encodedLength = provisional.header("Content-Length")
     val transferEncoding = provisional.header("Transfer-Encoding")
     val chunked = httpCoreHeaderTokenContains(transferEncoding, "chunked")
-    var complete = status >= 100 && bodyBegin <= input.size
+    val haveHead = bodyBegin <= input.size
+    var complete = status >= 100 && haveHead
+    var invalid = status < 100 && statusLineEnd < input.size
+    var tooLarge = false
     // Only EOF establishes a short reply. Invalid framing and a read
     // that may still deliver more bytes are separate cases.
-    var short = eof && (input == "" || (status >= 100 && bodyBegin > input.size))
+    var short = eof && !haveHead && !invalid
     val noBody = responseToHead || (status >= 100 && status < 200) ||
         status == 204 || status == 304
     if (noBody) body = ""
     else if (chunked) {
         // A response's chunk-size lines and trailers are held to 64 KiB, as its head is (the 16 KiB limit is the servers').
         val decoded = httpCoreDecodeChunked(body, maximumBodyBytes, 65536)
+        if (!decoded.valid) {
+            tooLarge = httpChunkLimitExceeded(body, decoded, maximumBodyBytes, 65536)
+            if (!tooLarge) invalid = true
+        }
         if (eof && complete && decoded.valid && !decoded.complete) short = true
         complete = complete && decoded.complete && decoded.valid
         body = decoded.body
     } else if (transferEncoding == "" && encodedLength != "") {
         val expected = httpDecimalLength(encodedLength, maximumBodyBytes)
+        if (expected < 0) {
+            tooLarge = httpSizeDigits(encodedLength, 0, encodedLength.size, false)
+            if (!tooLarge) invalid = true
+        }
         if (eof && complete && expected > body.size) short = true
         complete = complete && expected >= 0 && body.size >= expected
         if (expected >= 0 && body.size > expected) {
             body = body.slice(0, expected)
         }
-    } else complete = complete && eof && body.size <= maximumBodyBytes
-    val ambiguous = (complete || short) && httpResponseLengthsDiffer(headers)
+    } else {
+        tooLarge = body.size > maximumBodyBytes
+        complete = complete && eof && !tooLarge
+    }
+    if (httpResponseLengthsDiffer(headers)) invalid = true
     HttpClientResult(
         HttpResponse(status, headers, body),
         status >= 100,
-        complete && !ambiguous,
-        transportReason = if (short && !ambiguous) "closed_early" else ""
+        complete && !invalid,
+        transportReason = if (invalid) "invalid_response" else if (tooLarge) "too_large" else if (short) "closed_early" else ""
     )
 }
 
@@ -1634,8 +1676,7 @@ private fun httpExchangeStream(
             // A peer that keeps the connection open has finished at its own framing.
             val parsed = httpParseResponseBounded(response, maximumResponseBytes,
                 httpRequestIsHead(request), false)
-            val ambiguous = httpResponseLengthsDiffer(parsed.response.headers)
-            if (parsed.complete || ambiguous) reading = false
+            if (parsed.complete || parsed.transportReason != "") reading = false
         }
     }
     if (connection.descriptor >= 0) connection.close()
