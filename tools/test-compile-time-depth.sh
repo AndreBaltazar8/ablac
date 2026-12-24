@@ -34,4 +34,32 @@ reject compile-time-recursion-deep
 reject compile-time-recursion ABLA_EVAL_DEPTH_LIMIT=300
 [[ $diagnostics == *"(recursion deeper than 300 levels of evaluation, a few for each call)"* && $diagnostics != *unbounded* ]] ||
     { echo "compile-time-recursion: the bound of 300 levels not named"; echo "$diagnostics"; exit 1; }
+# A subparser that calls itself twice stops as well: each level it unwinds through called it again, which never ended.
+cat >"$output_directory/twice.ab" <<'ABLA'
+import "abla/compiler/parser"
+
+compile fun twice(cursor: ParserCursor): SyntaxExpression {
+    val first = twice(cursor)
+    val second = twice(cursor)
+    first
+}
+
+#compilerRegisterSubparser("twice", twice)
+
+fun main: int = $twice(42)
+ABLA
+set +e
+diagnostics=$(timeout 60 "$compiler" --emit-llvm "$output_directory/twice.ab" 2>&1 >/dev/null)
+status=$?
+set -e
+[[ $status -eq 1 && $(grep -c 'E_EVAL_STACK_DEPTH' <<<"$diagnostics") -eq 1 ]] ||
+    { echo "a subparser calling itself twice: status $status"; echo "$diagnostics"; exit 1; }
+# Nor does it report an error for each of those levels.
+sed 's/    first$/    typedCallTarget(first)\n    first/' "$output_directory/twice.ab" >"$output_directory/twice-errors.ab"
+set +e
+diagnostics=$(timeout 60 "$compiler" --emit-llvm "$output_directory/twice-errors.ab" 2>&1 >/dev/null)
+status=$?
+set -e
+[[ $status -eq 1 && $(grep -c 'E_EVAL_STACK_DEPTH' <<<"$diagnostics") -eq 1 && $(grep -c '^error' <<<"$diagnostics") -lt 40 ]] ||
+    { echo "a subparser failing at every level: status $status"; head -20 <<<"$diagnostics"; exit 1; }
 echo "compile-time depth: deep recursion is a diagnostic, not a crash, and a bound in levels is named"

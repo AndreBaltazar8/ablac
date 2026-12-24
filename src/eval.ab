@@ -3319,6 +3319,11 @@ class BootstrapEvaluator(
         this.diagnostics =
             "${this.diagnostics}error[$code]: $message\n"
         bootstrapSemanticUnit()
+        // Every level a stack-depth stop unwinds through may report what the invalid value broke there: thousands of errors, one cause.
+        if (bootstrapEvalDepthReported) {
+            bootstrapEvalUnwindErrors += 1
+            if (bootstrapEvalUnwindErrors > 20) bootstrapEvalDepthHalted = true
+        }
     }
 
     fun functionHandleLimit(): int {
@@ -7264,6 +7269,10 @@ var bootstrapEvalDepthReported: bool = false
 // A stop in a `#` site ends the site: nothing after it runs. A subparser goes on
 // unwinding with invalid values instead, to keep the syntax it built so far.
 var bootstrapEvalDepthHalted: bool = false
+// The step past which such an unwinding that reaches the stack's end again is halted too.
+var bootstrapEvalUnwindStepLimit: int = 0
+// The errors reported while it unwinds: past 20 it is halted.
+var bootstrapEvalUnwindErrors: int = 0
 
 // The stack the outermost evaluation started at, and how far below it nested
 // evaluation may go: the stack limit less 1 MB for the compiler's own frames
@@ -7719,9 +7728,14 @@ fun bootstrapEvalErrorLines(diagnostics: string): int {
 fun bootstrapEvalDepthLimitReached(var evaluator: BootstrapEvaluator, at: BootstrapExpression): void {
     if (bootstrapEvalDepthReported) {
         evaluator.errors = evaluator.errors + 1
+        // A subparser that calls itself twice descends here again from every level it unwinds through, twice as often per level.
+        if (evaluator.steps > bootstrapEvalUnwindStepLimit) bootstrapEvalDepthHalted = true
         return
     }
     bootstrapEvalDepthReported = true
+    // Unwinding may take as long as the descent did, and a little more.
+    bootstrapEvalUnwindStepLimit = evaluator.steps * 2 + 100000
+    bootstrapEvalUnwindErrors = 0
     bootstrapEvalDepthHalted = bootstrapSubparserSourceFile == ""
     bootstrapEvalDepthStops = bootstrapEvalDepthStops + 1
     // (The native tier says the same for a site that runs past the end of the compiler's stack, ct_eval.ab.)
