@@ -25,8 +25,38 @@ trap 'rm -rf "$work"' EXIT
 failed=0
 fail() { echo "parity guard: $*"; failed=1; }
 
+# An empty selection must fail before xargs can start a compiler with a missing case.
+cat >"$work/compiler" <<'SH'
+#!/usr/bin/env bash
+touch "$0.called"
+exit 1
+SH
+chmod +x "$work/compiler"
+check_empty_filter() {
+    local pattern=$1
+    if PARITY_FILTER="$pattern" PARITY_SET=modules PARITY_LIST_ONLY= PARITY_MODES=interp \
+        PARITY_OUTPUT="$work/empty" PARITY_NEGATIVE=tests/cases/parity/negative.txt \
+        tools/test-compile-time-parity.sh "$work/compiler" >"$work/log" 2>&1; then
+        fail "empty filter selection succeeded: $pattern"
+    fi
+    grep -F "PARITY_FILTER '$pattern' selected no cases" "$work/log" >/dev/null ||
+        fail "no empty selection diagnostic for $pattern"
+    if [[ -n ${2:-} ]]; then
+        grep -F "$2 is excluded by tests/cases/parity/negative.txt" "$work/log" >/dev/null ||
+            fail "did not explain why $2 was excluded"
+    elif grep -F 'excluded by' "$work/log" >/dev/null; then
+        fail "reported an exclusion for an unknown case: $pattern"
+    fi
+    if [[ -e $work/compiler.called ]]; then
+        fail "ran the compiler with an empty selection: $pattern"
+        rm -f "$work/compiler.called"
+    fi
+}
+check_empty_filter '^module/no-such-parity-case$'
+check_empty_filter '^module/json-unconvertible$' module/json-unconvertible
+
 # The cases, as the harness lists them (negative ones left out).
-PARITY_LIST_ONLY=1 PARITY_NEGATIVE="$negative" tools/test-compile-time-parity.sh >"$work/cases"
+PARITY_FILTER= PARITY_LIST_ONLY=1 PARITY_NEGATIVE="$negative" tools/test-compile-time-parity.sh >"$work/cases"
 [[ -s $work/cases ]] || { echo "parity guard: the harness lists no cases"; exit 1; }
 
 # 1. An expectation line per case and mode, and no line for anything else.

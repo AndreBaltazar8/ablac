@@ -23,7 +23,7 @@
 #                   auto" runs both in one pass; `auto` is the compiler's
 #                   default tier)
 #   PARITY_SET      probes | modules | all (default all)
-#   PARITY_FILTER   extended regex on case names (default: every case)
+#   PARITY_FILTER   extended regex on case names (default: every case). A filter that selects no case fails.
 #   PARITY_JOBS     cases built at once (default: the number of CPUs; 2 under tools/run-tests.sh)
 #   PARITY_SECONDS  wall limit per compile and per run (default 120)
 #   PARITY_KNOWN_TIMEOUT_SECONDS
@@ -151,10 +151,27 @@ list_cases() {
     fi
 }
 
+# Select once for listing and running. Check before clearing the previous results.
+cases=$(list_cases | while read -r kind name source; do
+    [[ -z $filter || $name =~ $filter ]] || continue
+    printf '%s %s %s\n' "$kind" "$name" "$source"
+done)
+if [[ -z $cases && -n $filter ]]; then
+    printf "compile-time parity: PARITY_FILTER '%s' selected no cases\n" "$filter" >&2
+    if [[ $set_name == all || $set_name == modules ]]; then
+        for name in $negative_names; do
+            if [[ $name =~ $filter ]]; then
+                printf '  %s is excluded by %s (its run-time build is expected to fail)\n' "$name" "$negative" >&2
+            fi
+        done
+    fi
+    exit 1
+fi
+
 # PARITY_LIST_ONLY=1: print the cases ("<kind> <name> <source>") and stop
 # (tools/test-compile-time-parity-guard.sh reads them).
 if [[ -n ${PARITY_LIST_ONLY:-} ]]; then
-    list_cases
+    [[ -z $cases ]] || printf '%s\n' "$cases"
     exit 0
 fi
 
@@ -549,8 +566,7 @@ export output compiler seconds long_builds backend_builds grants known_timeout_s
 # names, slowest first), so none of them is left running alone at the end;
 # the order changes no result.
 ordered_cases() {
-    local cases first name
-    cases=$(list_cases)
+    local first name
     first=$(awk '$1 != "" && $1 !~ /^#/ { print $1 }' "$order" 2>/dev/null)
     for name in $first; do
         awk -v n="$name" '$2 == n' <<<"$cases"
@@ -558,10 +574,12 @@ ordered_cases() {
     awk -v first=" $(tr '\n' ' ' <<<"$first")" 'index(first, " " $2 " ") == 0' <<<"$cases"
 }
 
-ordered_cases | while read -r kind name source; do
-    [[ -z $filter || $name =~ $filter ]] || continue
-    printf '%s\0%s\0%s\0' "$kind" "$name" "$source"
-done | xargs -0 -n3 -P "$jobs" bash -c 'run_case "$@"' run_case
+# Some xargs implementations run the command once even on empty input.
+if [[ -n $cases ]]; then
+    ordered_cases | while read -r kind name source; do
+        printf '%s\0%s\0%s\0' "$kind" "$name" "$source"
+    done | xargs -0 -n3 -P "$jobs" bash -c 'run_case "$@"' run_case
+fi
 rm -rf "$output/work"
 
 find "$output/cases" -name result.tsv -exec cat {} + | sort >"$output/results.tsv"
