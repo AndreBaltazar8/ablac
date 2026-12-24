@@ -159,7 +159,7 @@ cp -r "$cases/project-entry" incomplete
 sed -i 's/"flat"/"imports"/' incomplete/abla.toml
 "$compiler" fix incomplete/src/lib.ab --only W_POSITIONAL_CONSTRUCTOR > incomplete.log 2>&1 ||
     fail "incomplete analysis: fix failed" incomplete.log
-grep -q '^no hints: analysis incomplete (E_SEMANTIC: call.target:Wide.*) in incomplete/src/lib.ab$' incomplete.log ||
+grep -q '^no hints: analysis incomplete (E_SEMANTIC: call.target:Wide.*) in incomplete/src/lib.ab:[0-9][0-9]*:[0-9][0-9]*$' incomplete.log ||
     fail "incomplete analysis: no error from the file's own analysis" incomplete.log
 ! grep -q '^fix: would apply 0' incomplete.log ||
     fail "incomplete analysis: printed a zero-fix summary" incomplete.log
@@ -175,7 +175,7 @@ printf 'fun broken(: int = 0\n' > partial/src/broken.ab
 "$compiler" fix partial/src/independent.ab partial/src/blocked.ab --only W_COMPOUND_ASSIGNMENT > partial.log 2>&1 ||
     fail "partial project: fix failed" partial.log
 grep -qF 'W_COMPOUND_ASSIGNMENT 1' partial.log &&
-    grep -q '^no hints: analysis incomplete (E_PARSE_.*broken.ab).* in partial/src/blocked.ab$' partial.log ||
+    grep -q '^no hints: analysis incomplete (E_PARSE_.*) in partial/src/broken.ab:1:[0-9][0-9]* (checking partial/src/blocked.ab)$' partial.log ||
     fail "partial project: an untyped file was treated as covered" partial.log
 
 # Only the final coverage of the selected files counts. The independent
@@ -184,18 +184,24 @@ check_status 0 filtered.log partial/src/independent.ab --only W_REDUNDANT_RETURN
 check_status 1 retry.log partial/src/independent.ab --only W_COMPOUND_ASSIGNMENT
 check_status 2 partial-check.log partial/src/independent.ab partial/src/blocked.ab --only W_COMPOUND_ASSIGNMENT
 cmp -s partial.log partial-check.log || fail "--check changed the partial preview" partial-check.log
+grep -q '^fix: would apply 1 .*; 1 file(s) not checked$' partial-check.log || fail "missing coverage count" partial-check.log
 check_status 2 partial-write.log partial/src/independent.ab partial/src/blocked.ab --write --only W_COMPOUND_ASSIGNMENT
 grep -qF 'result += 1' partial/src/independent.ab || fail "--write --check missed a fix" partial-write.log
 check_status 2 partial-clean.log partial/src/independent.ab partial/src/blocked.ab --only W_COMPOUND_ASSIGNMENT
-grep -q '^no hints: analysis incomplete .* in partial/src/blocked.ab$' partial-clean.log &&
+grep -q '^no hints: analysis incomplete .* (checking partial/src/blocked.ab)$' partial-clean.log &&
     ! grep -q '^fix: would apply' partial-clean.log || fail "expected only a blocked dependency" partial-clean.log
 
 # A check that cannot run must not pass even when no fixes were found.
 check_status 2 parse-check.log partial/src/broken.ab
 grep -q '^no hints: analysis incomplete (E_PARSE_' parse-check.log || fail "parse failure" parse-check.log
-printf 'fun main: int = "wrong"\n' > wrong.ab
+printf '// a valid comment\nfun main: int = "wrong"\n' > wrong.ab
 check_status 2 type-check.log wrong.ab
-grep -q '^no hints: analysis incomplete (E_SEMANTIC:' type-check.log || fail "typing failure" type-check.log
+grep -q '^no hints: analysis incomplete (E_SEMANTIC: .*) in wrong.ab:2:17$' type-check.log &&
+    grep -q 'ablac build .*full diagnostics' type-check.log &&
+    grep -qxF 'fix: 1 file(s) not checked' type-check.log || fail "typing failure" type-check.log
+printf 'fun main: int = 0\n' > right.ab
+check_status 0 right.log right.ab
+if grep -q 'not checked\|full diagnostics' right.log; then fail "clean file reported as incomplete" right.log; fi
 printf 'import "./absent.ab"\nfun main: int = 0\n' > missing.ab
 check_status 2 missing-check.log missing.ab
 grep -q '^no hints: analysis incomplete (E_IMPORT_NOT_FOUND:' missing-check.log || fail "missing dependency" missing-check.log
@@ -204,7 +210,8 @@ grep -q '^no hints: analysis incomplete (E_IMPORT_NOT_FOUND:' missing-check.log 
 mkdir broken
 for i in {1..21}; do cp partial/src/broken.ab "broken/$i.ab"; done
 check_status 2 many.log broken
-[[ $(grep -c '^no hints: analysis incomplete (' many.log) == 20 ]] &&
+[[ $(grep -c '^no hints: analysis incomplete (' many.log) == 20 && $(grep -c 'full diagnostics' many.log) == 1 ]] &&
+    grep -qxF 'fix: 21 file(s) not checked' many.log &&
     grep -qxF 'no hints: analysis incomplete in 1 more file(s)' many.log || fail "truncated coverage report" many.log
 
 # The compound assignment produces a direct hint even without a source

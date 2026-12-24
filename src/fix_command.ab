@@ -24,6 +24,7 @@ import "abla/array"
 import "abla/bytes"
 import "abla/text"
 import "parser.ab"
+import "diagnostic_positions.ab"
 import "fix_imports.ab"
 import "import_edits.ab"
 import "unified_diff.ab"
@@ -125,14 +126,25 @@ fun bootstrapFixProjectEntry(file: string, var cache: Map<string, string>): stri
     found
 }
 
-/** Returns the first error in a document, or an empty string. The service omits severity for errors. */
+private fun bootstrapFixShown(path: string): string {
+    val here = bootstrapFixImportsAbsolute(".")
+    if (path.startsWith("$here/")) path.slice(here.size + 1, path.size) else path
+}
+
+/** Returns the first error and its place in the analyzed text. The service omits severity for errors. */
 private fun bootstrapFixFirstError(document: Json): string {
     for (diagnostic in document.get("diagnostics").values) {
         if (diagnostic.has("severity")) continue
         val code = diagnostic.getString("code")
         val prefix = "error[$code]: "
         val line = diagnostic.getString("message").split("\n")[0]
-        return "$code: ${if (line.startsWith(prefix)) line.slice(prefix.size, line.size) else line}"
+        val path = bootstrapFixShown(bootstrapAnalysisGraphPath(document.getString("uri")))
+        val text = document.getString("text")
+        val range = diagnostic.get("range")
+        val at = range.getInt("start")
+        val place = if (range.has("start") && at >= 0 && at <= text.size)
+            bootstrapDiagnosticLineColumn(path, text, at) else path
+        return "($code: ${if (line.startsWith(prefix)) line.slice(prefix.size, line.size) else line}) in $place"
     }
     ""
 }
@@ -145,7 +157,7 @@ private fun bootstrapFixRecordDocuments(result: Json, known: Map<string, bool>,
         val path = bootstrapAnalysisGraphPath(document.getString("uri"))
         if (!known.has(path)) continue
         val localError = bootstrapFixFirstError(document)
-        val failure = if (localError != "") localError else graphError
+        val failure = if (localError != "" || graphError == "") localError else "$graphError (checking ${bootstrapFixShown(path)})"
         if (failure == "") {
             covered.set(path, true)
             incomplete.set(path, "")
@@ -162,9 +174,9 @@ private fun bootstrapFixUntypedGraphReason(result: Json, index: BootstrapAnalysi
     if (index == null || index.occurrences.size != 0) return ""
     for (document in result.get("documents").values) {
         val failure = bootstrapFixFirstError(document)
-        if (failure != "") return "$failure (in ${bootstrapAnalysisGraphPath(document.getString("uri"))})"
+        if (failure != "") return failure
     }
-    "project analysis stopped before checking types"
+    "(project analysis stopped before checking types)"
 }
 
 /** Runs the editor service with `requests` (JSON lines) and answers by request id. */
@@ -817,7 +829,8 @@ fun bootstrapFixCommand(arguments: array<string>): int {
                     val issues = result.get("issues").values
                     val issue = if (issues.size > 0) issues[0] else analysis.get("error")
                     val message = issue.getString("message")
-                    incomplete.set(entry, if (message != "") "${issue.getString("code")}: $message" else "analysis gave no document")
+                    val reason = if (message != "") "${issue.getString("code")}: $message" else "analysis gave no document"
+                    incomplete.set(entry, "($reason) in ${bootstrapFixShown(entry)}")
                 }
                 break
             }
@@ -910,21 +923,22 @@ fun bootstrapFixCommand(arguments: array<string>): int {
     // A file no analysis typed has no hints whatever it holds: say so, not "0 fixes".
     var unhinted = 0
     for (file in known.keys().sorted()) {
-        val reason = incomplete.get(file) ?? "analysis gave no document"
+        val reason = incomplete.get(file) ?? "(analysis gave no document) in ${bootstrapFixShown(file)}"
         if (reason == "") continue
         unhinted = unhinted + 1
         if (unhinted <= 20) {
-            val shown = if (file.startsWith("$here/")) file.slice(here.size + 1, file.size) else file
-            linuxPrintStandardOutput("no hints: analysis incomplete ($reason) in $shown\n")
+            linuxPrintStandardOutput("no hints: analysis incomplete $reason\n")
         }
     }
     if (unhinted > 20) linuxPrintStandardOutput("no hints: analysis incomplete in ${unhinted - 20} more file(s)\n")
+    if (unhinted > 0) linuxPrintStandardOutput("help: run `ablac build <file.ab>` on the entry file for full diagnostics\n")
     val byCode: array<string> = []
     for (code in counts.keys().sorted()) byCode.append("$code ${counts.get(code) ?? 0}")
     if (applied > 0 || unhinted == 0 || listed.keys().size > 0) {
         linuxPrintStandardOutput("fix: ${if (write) "applied" else "would apply"} $applied fix(es) in ${current.keys().size} file(s)" +
-            "${if (byCode.isEmpty()) "" else " (${byCode.join(", ")})"}; ${listed.keys().size} left\n")
-    }
+            "${if (byCode.isEmpty()) "" else " (${byCode.join(", ")})"}; ${listed.keys().size} left" +
+            "${if (unhinted > 0) "; $unhinted file(s) not checked" else ""}\n")
+    } else linuxPrintStandardOutput("fix: $unhinted file(s) not checked\n")
     if (check && unhinted > 0) return 2
     if (check && applied > 0) 1 else 0
 }
