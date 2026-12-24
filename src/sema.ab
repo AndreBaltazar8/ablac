@@ -24,6 +24,7 @@ import "abla/sys/linux/process"
 import "abla/sys/linux/fs"
 import "abla/process/exit"
 import "parser.ab"
+import "lexer.ab"
 import "unused_declarations.ab"
 import "json_construction.ab"
 import "ct_eval.ab"
@@ -2555,6 +2556,7 @@ fun bootstrapTypesCompatibleWithInferredNoEscape(
     expression: BootstrapExpression
 ): bool {
     var compatible = bootstrapTypesCompatible(expected, actual)
+    if (!compatible && analyzer.emptyAnnotation(expected, actual)) return true
     if (!compatible) {
         val scalarUnderlying = bootstrapScalarTypeUnderlying(
             analyzer.declarations, actual
@@ -12104,6 +12106,7 @@ class BootstrapAnalyzer(
     val trustedFieldNames: array<string> = [],
     var trustedFieldNamesReady: bool = false,
     val refusedSubparsers: array<string> = [],
+    var missingSignatureType: bool = false,
     // The next effect denial can name a user call in a different file from its compile site.
     var pendingLocation: string = ""
 ) {
@@ -12213,14 +12216,19 @@ class BootstrapAnalyzer(
                 compatible = bootstrapTypesCompatible(expected, underlying)
             }
         }
-        if (!compatible) compatible = this.upcastsToInterface(expected, actual)
+        if (!compatible) compatible = this.upcastsToInterface(expected, actual) || this.emptyAnnotation(expected, actual)
         compatible
     }
+
+    // Only the empty type of an already diagnosed signature is unknown.
+    // In particular, keep checking other arguments and the function body.
+    fun emptyAnnotation(expected: string, actual: string): bool =
+        this.missingSignatureType && (expected == "" || actual == "")
 
     /** bootstrapTypesCompatible, plus the class-to-interface upcast. */
     fun typesOrUpcast(expected: string, actual: string): bool =
         bootstrapTypesCompatible(expected, actual) ||
-            this.upcastsToInterface(expected, actual)
+            this.upcastsToInterface(expected, actual) || this.emptyAnnotation(expected, actual)
 
     /** The interface declaration named `name`, or -1. */
     fun interfaceDeclaration(name: string): int {
@@ -13708,7 +13716,41 @@ class BootstrapAnalyzer(
         }
     }
 
+    // Resolve only a missing annotation. The signature has no token ranges,
+    // and a module's names may have been rewritten before parsing.
+    // Scan once even if many parameters lack a type. The empty key is the result.
+    fun missingTypeOffsets(declaration: BootstrapDeclaration): Map<string, int> {
+        val offsets: Map<string, int> = Map()
+        this.missingSignatureType = true
+        val file = bootstrapGenericSourceFile(this.currentSourceIdentity)
+        val source = this.moduleImports.sources.get(file) ?? ""
+        val rewrite = bootstrapSourceRewriteOf(file)
+        val begin = rewrite.original(declaration.begin)
+        val end = rewrite.originalEnd(declaration.end)
+        if (begin >= 0 && end > begin && end <= source.size) {
+            val text = source.slice(begin, end)
+            val tokens = bootstrapLex(text)
+            var depth = 0
+            for (i in 1 until tokens.size) {
+                val kind = tokens[i].kind()
+                if (kind == BOOTSTRAP_TOKEN_LPAREN) depth += 1
+                if (kind == BOOTSTRAP_TOKEN_RPAREN) depth -= 1
+                if (kind != BOOTSTRAP_TOKEN_COLON || tokens[i - 1].kind() == BOOTSTRAP_TOKEN_EXTERN) continue
+                if (depth == 0) {
+                    offsets.set("", rewrite.rewritten(begin + tokens[i].begin()))
+                    break
+                }
+                if (depth == 1) {
+                    val name = bootstrapTokenText(text, tokens[i - 1])
+                    if (!offsets.has(name)) offsets.set(name, rewrite.rewritten(begin + tokens[i].begin()))
+                }
+            }
+        }
+        offsets
+    }
+
     fun checkDeclarationTypes(declaration: BootstrapDeclaration, owner: BootstrapDeclaration, var reported: BootstrapStringSet, var seen: BootstrapStringSet): void {
+        var missing: Map<string, int>? = null
         // (An extension field with an unknown receiver has its own error.)
         if (declaration.extensionOwner != "" && (declaration.kind == "fun" || declaration.kind == "extern")) {
             this.checkTypeName(declaration.extensionOwner, owner, reported, seen)
@@ -13718,14 +13760,19 @@ class BootstrapAnalyzer(
             for (parameter in 0 until declaration.parameterTypes.size) {
                 val type = declaration.parameterTypes[parameter]
                 if (type == "" && parameter < declaration.parameters.size) {
-                    this.failAtOffset("type.missing:${declaration.parameters[parameter]}", owner.begin)
+                    val offsets = missing ?? this.missingTypeOffsets(declaration)
+                    missing = offsets
+                    val name = declaration.parameters[parameter]
+                    this.failAtOffset("type.missing:$name", offsets.get(name) ?? declaration.begin)
                 } else this.checkTypeName(type, owner, reported, seen)
             }
         }
         if (declaration.kind == "fun" || declaration.kind == "extern" || declaration.kind == "val" || declaration.kind == "var" ||
             declaration.kind == "type") {
-            if (declaration.resultType == "") this.failAtOffset("type.missing:${declaration.name}", owner.begin)
-            else if (declaration.resultType != "inferred") this.checkTypeName(declaration.resultType, owner, reported, seen)
+            if (declaration.resultType == "") {
+                val offsets = missing ?? this.missingTypeOffsets(declaration)
+                this.failAtOffset("type.missing:${declaration.name}", offsets.get("") ?? declaration.begin)
+            } else if (declaration.resultType != "inferred") this.checkTypeName(declaration.resultType, owner, reported, seen)
         }
     }
 
@@ -20185,7 +20232,7 @@ class BootstrapAnalyzer(
                 this.currentBorrowResultSource = bootstrapBorrowResultSource(
                     declaration.resultType
                 )
-                if (declaration.resultType != "inferred") {
+                if (declaration.resultType != "inferred" && declaration.resultType != "") {
                     this.currentResultType = bootstrapNormalizeType(
                         declaration.resultType
                     )
@@ -20399,7 +20446,7 @@ class BootstrapAnalyzer(
                 this.currentBorrowResultSource = bootstrapBorrowResultSource(
                     method.resultType
                 )
-                if (method.resultType != "inferred") {
+                if (method.resultType != "inferred" && method.resultType != "") {
                     this.currentResultType = bootstrapNormalizeType(
                         method.resultType
                     )

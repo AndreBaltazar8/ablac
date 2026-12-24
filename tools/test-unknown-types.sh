@@ -41,6 +41,31 @@ for entry in missing-parameter:x missing-result:alarm; do
         exit 1
     fi
 done
+# Report each empty annotation at its colon, including calls and explicit
+# returns in the recovery path. The independent result error must remain.
+cat > "$output_directory/empty.ab" <<'AB'
+fun half(
+    x  :
+): int = 1
+val count: = 3
+fun square(x: int): = x * x
+fun bad(): int = "wrong"
+class Box(val x: ) {
+    fun size(): { return 1 }
+}
+fun main: int = half(1)
+AB
+log="$output_directory/empty.err"
+if "$compiler" --emit-llvm "$output_directory/empty.ab" >/dev/null 2>"$log"; then exit 1; fi
+for place in 2:8 4:10 5:19 7:16 8:15; do
+    grep -qFx "  --> $output_directory/empty.ab:$place" "$log" || { cat "$log" >&2; exit 1; }
+done
+[[ $(grep -c '^error\[E_SEMANTIC\]: type.missing:' "$log") == 5 && $(grep -c '^error\[' "$log") == 6 ]] &&
+    grep -qF 'function.result:bad:i64:string' "$log" || { cat "$log" >&2; exit 1; }
+sed -e '2s/:/: int/' -e '4,5s/: =/: int =/' -e '6s/"wrong"/1/' -e '7s/: )/: int)/' -e '8s/: {/: int {/' \
+    "$output_directory/empty.ab" > "$output_directory/filled.ab"
+"$compiler" --emit-llvm "$output_directory/filled.ab" >/dev/null
+
 output="$output_directory/ok-known-types"
 "$compiler" build "$project_root/tests/cases/unknown-type/ok-known-types.ab" -o "$output" >"$output.out" 2>"$output.err" ||
     { echo "unknown type: ok-known-types did not build" >&2; cat "$output.err" >&2; exit 1; }
