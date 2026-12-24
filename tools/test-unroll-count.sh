@@ -9,6 +9,8 @@
 # - the form alone: a valid form's build prints nothing and its program exits as listed; a refused form's build exits 1
 #   and its log is exactly the listed errors, `CODE@OFFSET`, each once per listing, each in the form's own file, and
 #   the closing summary with that count. Any other line in the log fails the form. `@end` is the written file's size.
+#   `@body` is the opening `{` of f. If recovery skips the closing brace or the file ends inside f, the missing
+#   `}` points back there. A missing `)` of @unroll still points at the line end or EOF.
 # - with a later parse error after it: reported, at its two places, beside the form's own errors.
 # - with a later type error after it: reported at its place for a valid form; for a refused form only the errors listed.
 # Marks: `§` the first extra token, `¶` and `‡` the later parse error's places, `¤` the later type error's place.
@@ -149,6 +151,8 @@ $6"
     clean=${clean//‡/}
     clean=${clean//¤/}
     printf '%s' "$clean" > "$1"
+    before=${clean%%"{"*}
+    at_body=${#before}
     at_end=$(($(wc -c < "$1")))
 }
 # errors LOG FILE KIND: the log's errors as sorted CODE@OFFSET (CODE@none without a source line), then
@@ -213,6 +217,7 @@ expected() {
     list=${list//@¶/@$at_equal}
     list=${list//@‡/@$at_one}
     list=${list//@¤/@$at_type}
+    list=${list//@body/@$at_body}
     list=${list//@end/@$at_end}
     # shellcheck disable=SC2086
     printf '%s\n' $list | sort | tr '\n' ' ' | sed 's/ $//'
@@ -471,14 +476,14 @@ form missing-close for '    @unroll(4' 'E_PARSE_EXPECTED_TOKEN@60'
 form missing-close-junk for '    @unroll(4 §junk' "$ONE E_PARSE_EXPECTED_TOKEN@65"
 
 # Five forms whose later parse error is not reported: a `)` is left over, and the skip from it runs to the end.
-NESTED="$ONE E_PARSE_EXPRESSION@64 E_PARSE_STATEMENT_SEPARATOR@64 E_PARSE_UNROLL_TARGET@64 E_PARSE_EXPECTED_TOKEN@end"
+NESTED="$ONE E_PARSE_EXPRESSION@64 E_PARSE_STATEMENT_SEPARATOR@64 E_PARSE_UNROLL_TARGET@64 E_PARSE_EXPECTED_TOKEN@body"
 form nested-parens for '    @unroll(4 §(5))' "$NESTED" lf "$NESTED"
-CALL="$ONE E_PARSE_EXPRESSION@65 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@65 E_PARSE_EXPECTED_TOKEN@end"
+CALL="$ONE E_PARSE_EXPRESSION@65 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@65 E_PARSE_EXPECTED_TOKEN@body"
 form nested-call for '    @unroll(4 §f(5))' "$CALL" lf "$CALL"
-LOST='E_PARSE_EXPECTED_TOKEN@65 E_PARSE_EXPRESSION@70 E_PARSE_STATEMENT_SEPARATOR@70 E_PARSE_UNROLL_TARGET@70 E_PARSE_EXPECTED_TOKEN@end'
+LOST='E_PARSE_EXPECTED_TOKEN@65 E_PARSE_EXPRESSION@70 E_PARSE_STATEMENT_SEPARATOR@70 E_PARSE_UNROLL_TARGET@70 E_PARSE_EXPECTED_TOKEN@body'
 form missing-close-comment for '    @unroll(4 // c
     )' "$LOST" lf "$LOST"
-NEXT='E_PARSE_EXPECTED_TOKEN@60 E_PARSE_EXPRESSION@65 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@65 E_PARSE_EXPECTED_TOKEN@end'
+NEXT='E_PARSE_EXPECTED_TOKEN@60 E_PARSE_EXPRESSION@65 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@65 E_PARSE_EXPECTED_TOKEN@body'
 form close-next-line for '    @unroll(4
     )' "$NEXT" lf "$NEXT"
 form word-then-close-next-line for '    @unroll(4 §junk
@@ -487,29 +492,30 @@ form word-then-close-next-line for '    @unroll(4 §junk
 # A string or comment left open to the end of the file takes in anything added later: its end-of-file errors move to the
 # new end. The closed forms (string, raw-closed, comment-after and the other comments) report the later error.
 form raw-closed for '    @unroll(4 §"""x""")' "$ONE"
-OPEN="$ONE E_PARSE_EXPECTED_TOKEN@end E_PARSE_EXPECTED_TOKEN@end E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end"
+OPEN="$ONE E_PARSE_EXPECTED_TOKEN@end E_PARSE_EXPECTED_TOKEN@body E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end"
 form eof-string for '    @unroll(4 §"x' "$OPEN" lf "$OPEN"
 form eof-raw for '    @unroll(4 §"""x' "$OPEN" lf "$OPEN"
-COMMENT='E_PARSE_EXPECTED_TOKEN@61 E_PARSE_UNTERMINATED_COMMENT@61 E_PARSE_EXPECTED_TOKEN@end E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end'
+COMMENT='E_PARSE_EXPECTED_TOKEN@61 E_PARSE_UNTERMINATED_COMMENT@61 E_PARSE_EXPECTED_TOKEN@body E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end'
 form eof-comment for '    @unroll(4 /*' "$COMMENT" lf "$COMMENT"
 
 # The file ends after the count: no `)`, no loop, no closing `}`. A declaration added after it follows on the next
-# line. It is read where the loop belongs, and recovery skips its bad line (see the header).
-ENDS='E_PARSE_EXPECTED_TOKEN@60 E_PARSE_EXPECTED_TOKEN@end E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end'
+# line. Recovery consumes the parse trailer's `}` as the end of f. The type trailer has no brace, so the
+# missing `}` is still reported at the opening brace of f.
+ENDS='E_PARSE_EXPECTED_TOKEN@60 E_PARSE_EXPECTED_TOKEN@body E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end'
 ADDED='E_PARSE_EXPECTED_TOKEN@60 E_PARSE_EXPRESSION@61 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@61'
-form end-after-count end '    @unroll(4' "$ENDS" none "$ADDED" "$ADDED E_PARSE_EXPECTED_TOKEN@end"
-form end-after-count-line end '    @unroll(4' "$ENDS" lf "$ADDED" "$ADDED E_PARSE_EXPECTED_TOKEN@end"
-CRLF_ENDS='E_PARSE_EXPECTED_TOKEN@63 E_PARSE_EXPECTED_TOKEN@end E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end'
+form end-after-count end '    @unroll(4' "$ENDS" none "$ADDED" "$ADDED E_PARSE_EXPECTED_TOKEN@body"
+form end-after-count-line end '    @unroll(4' "$ENDS" lf "$ADDED" "$ADDED E_PARSE_EXPECTED_TOKEN@body"
+CRLF_ENDS='E_PARSE_EXPECTED_TOKEN@63 E_PARSE_EXPECTED_TOKEN@body E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end'
 CRLF_ADDED='E_PARSE_EXPECTED_TOKEN@63 E_PARSE_EXPRESSION@65 E_PARSE_STATEMENT_SEPARATOR@69 E_PARSE_UNROLL_TARGET@65'
-form end-after-count-crlf end '    @unroll(4' "$CRLF_ENDS" crlf "$CRLF_ADDED" "$CRLF_ADDED E_PARSE_EXPECTED_TOKEN@end"
-NOTE_ENDS='E_PARSE_EXPECTED_TOKEN@68 E_PARSE_EXPECTED_TOKEN@end E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end'
+form end-after-count-crlf end '    @unroll(4' "$CRLF_ENDS" crlf "$CRLF_ADDED" "$CRLF_ADDED E_PARSE_EXPECTED_TOKEN@body"
+NOTE_ENDS='E_PARSE_EXPECTED_TOKEN@68 E_PARSE_EXPECTED_TOKEN@body E_PARSE_EXPRESSION@end E_PARSE_UNROLL_TARGET@end'
 NOTE_ADDED='E_PARSE_EXPECTED_TOKEN@68 E_PARSE_EXPRESSION@69 E_PARSE_STATEMENT_SEPARATOR@73 E_PARSE_UNROLL_TARGET@69'
-form end-after-count-comment end '    @unroll(4 /* c */' "$NOTE_ENDS" none "$NOTE_ADDED" "$NOTE_ADDED E_PARSE_EXPECTED_TOKEN@end"
+form end-after-count-comment end '    @unroll(4 /* c */' "$NOTE_ENDS" none "$NOTE_ADDED" "$NOTE_ADDED E_PARSE_EXPECTED_TOKEN@body"
 # Before the count: a word, or a comment over two lines. After such a comment: a word.
 form word-before-count for '    @unroll(§junk 4)' "$ONE"
 # A line end before the count is not a space: the count is refused there. With the `)` on the later line, the later
 # parse error is not reported either: the skip from that `)` runs to the end.
-BEFORE='E_PARSE_UNROLL_COUNT@59 E_PARSE_EXPECTED_TOKEN@59 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@64 E_PARSE_EXPECTED_TOKEN@end'
+BEFORE='E_PARSE_UNROLL_COUNT@59 E_PARSE_EXPECTED_TOKEN@59 E_PARSE_STATEMENT_SEPARATOR@65 E_PARSE_UNROLL_TARGET@64 E_PARSE_EXPECTED_TOKEN@body'
 form line-end-before-count for '    @unroll(
     4)' "$BEFORE" lf "$BEFORE"
 form comment-multi-line-before for '    @unroll(/*
