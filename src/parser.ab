@@ -1665,7 +1665,18 @@ class BootstrapParser(
         }
     }
 
-    fun parseType(): string {
+    // At the outer level of a parameter type, another name followed by
+    // a colon starts the next parameter. Never join it onto the type.
+    fun parameterBoundary(): bool {
+        if (this.at(BOOTSTRAP_TOKEN_COLON)) return true
+        var next = this.position
+        if (this.at(BOOTSTRAP_TOKEN_VAL) || this.at(BOOTSTRAP_TOKEN_VAR) ||
+            this.atWord("own") || this.atWord("const")) next += 1
+        next + 1 < this.tokens.size && this.tokens[next].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+            this.tokens[next + 1].kind() == BOOTSTRAP_TOKEN_COLON
+    }
+
+    fun parseType(parameter: bool = false): string {
         // The token texts are joined once at the end: appending to a string per token is quadratic in a long type.
         val pieces: array<string> = []
         var written = false
@@ -1687,6 +1698,8 @@ class BootstrapParser(
             } else if (angles == 0 && parentheses == 0 &&
                 // A `)` that closes nothing the type opened ends it, as in `class Box: int)`: it is no part of the type.
                 (this.at(BOOTSTRAP_TOKEN_COMMA) || this.at(BOOTSTRAP_TOKEN_RPAREN))) {
+                finished = true
+            } else if (parameter && written && angles == 0 && parentheses == 0 && this.parameterBoundary()) {
                 finished = true
             } else {
                 if (this.at(BOOTSTRAP_TOKEN_LESS)) angles = angles + 1
@@ -1733,6 +1746,7 @@ class BootstrapParser(
         val defaults: array<BootstrapExpression> = []
         val kinds: array<string> = []
         var separators = 0
+        var missingClose = false
         var badNames: Map<int, int>? = null
         this.expect(BOOTSTRAP_TOKEN_LPAREN)
         this.skipSeparators()
@@ -1767,7 +1781,15 @@ class BootstrapParser(
             parameters.append(bootstrapTokenText(this.source, name))
             var declaredType = "inferred"
             if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
-                declaredType = this.parseType()
+                declaredType = this.parseType(true)
+                types.append(declaredType)
+            } else if (name.kind() == BOOTSTRAP_TOKEN_IDENTIFIER && this.at(BOOTSTRAP_TOKEN_IDENTIFIER) &&
+                !this.atWord("by") && (this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_RPAREN ||
+                    this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_COMMA)) {
+                separators += 1
+                if (separators <= BOOTSTRAP_PARAMETER_ERROR_LIMIT)
+                    this.fail("PARAMETER_COLON", "missing `:` after parameter name", "insert `:` before the parameter type")
+                declaredType = this.parseType(true)
                 types.append(declaredType)
             } else types.append("unknown")
             if (this.atWord("by")) {
@@ -1809,6 +1831,11 @@ class BootstrapParser(
                 []
             ))
             this.skipSeparators()
+            if (this.at(BOOTSTRAP_TOKEN_COLON) && declaredType != "inferred") {
+                this.fail("EXPECTED_TOKEN", "missing `)` before result type", "insert `)` before this `:`")
+                missingClose = true
+                break
+            }
             val separated = this.consume(BOOTSTRAP_TOKEN_COMMA)
             if (separated && this.layoutTrace != "") this.layoutTrace =
                 "${this.layoutTrace}${this.tokens[this.position - 1].end()}:1;"
@@ -1816,7 +1843,8 @@ class BootstrapParser(
                 separators = separators + 1
                 if (separators <= BOOTSTRAP_PARAMETER_ERROR_LIMIT) this.fail(
                     "PARAMETER_SEPARATOR",
-                    "expected `,` or `)` after parameter"
+                    "expected `,` or `)` after parameter",
+                    if (this.parameterBoundary()) "insert `,` before the next parameter" else ""
                 )
             }
             this.skipSeparators()
@@ -1829,7 +1857,7 @@ class BootstrapParser(
                     "expected a name, found `${bootstrapTokenKindName(found)}`")
             }
         }
-        this.expect(BOOTSTRAP_TOKEN_RPAREN)
+        if (!missingClose) this.expect(BOOTSTRAP_TOKEN_RPAREN)
         BootstrapParameters(parameters, types, defaults, kinds)
     }
 
@@ -4134,6 +4162,12 @@ class BootstrapParser(
                 }
             }
             if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
+                resultType = this.parseType()
+            }
+            else if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) && !this.atWord("where") &&
+                (this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_EQUAL ||
+                    this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_LBRACE)) {
+                this.fail("RESULT_COLON", "missing `:` before result type", "insert `:` before the result type")
                 resultType = this.parseType()
             }
             // `where T : Shape`: a generic's constraints.
