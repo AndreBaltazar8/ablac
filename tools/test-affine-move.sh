@@ -185,6 +185,79 @@ check_rejected invalid-use-after-move 'ownership.use-after-move:source:'
 check_rejected invalid-conditional-move \
     'ownership.use-after-conditional-move:source:'
 check_rejected invalid-double-move 'ownership.use-after-move:source:'
+# A loop comes back to the value its body moved: a body without a branch is one block, whose move the search for a used-up value
+# skipped, so each of these compiled and stopped with a trap on its second turn.
+loops="$output_directory/loops"
+rm -rf "$loops"
+mkdir -p "$loops"
+cat >"$loops/head.txt" <<'ABLA'
+import "abla/io"
+resource class Counter(var next: int)
+fun take(counter: Counter): int = counter.next
+ABLA
+loop_case() { # name; the body of main on stdin
+    { cat "$loops/head.txt"; echo 'fun main {'; cat; echo '}'; } >"$loops/$1.ab"
+}
+loop_case for-move <<'ABLA'
+    val state = Counter(5)
+    for (i in 0 until 2) {
+        val copy = move(state)
+        println("${copy.next}")
+    }
+ABLA
+loop_case while-move <<'ABLA'
+    val state = Counter(5)
+    var i = 0
+    while (i < 2) {
+        val copy = move(state)
+        println("${copy.next}")
+        i += 1
+    }
+ABLA
+loop_case thread-capture <<'ABLA'
+    val state = Mutex(Counter(0))
+    for (i in 0 until 2) {
+        val worker = thread { state.with { var c -> c.next } }
+        println("${await worker}")
+    }
+ABLA
+for name in for-move while-move thread-capture; do
+    if "$compiler" --emit-llvm "$loops/$name.ab" >/dev/null 2>"$loops/$name.err"; then
+        echo "affine move: loop $name compiled" >&2
+        exit 1
+    fi
+    if ! grep -Fq 'ownership.use-after-conditional-move:state:' "$loops/$name.err" ||
+        [[ $(grep -c '^error' "$loops/$name.err") != 1 ]]; then
+        echo "affine move: loop $name: wrong errors" >&2
+        cat "$loops/$name.err" >&2
+        exit 1
+    fi
+done
+# A value given back before the next turn, one of the turn's own, and a move the loop leaves after are fine.
+loop_case valid <<'ABLA'
+    var state = Counter(5)
+    var sum = 0
+    for (i in 0 until 3) {
+        val copy = move(state)
+        sum += take(copy)
+        state = Counter(i)
+    }
+    val last = Counter(9)
+    while (true) {
+        val copy = move(last)
+        sum += take(copy)
+        break
+    }
+    for (i in 0 until 2) {
+        val fresh = Counter(i)
+        val copy = move(fresh)
+        sum += take(copy)
+    }
+    println("$sum ${take(state)}")
+ABLA
+"$compiler" build "$loops/valid.ab" -o "$loops/valid"
+[[ $("$project_root/tools/run-limited.sh" "$loops/valid") == "16 2" ]] || { echo "affine move: valid loops: wrong output" >&2; exit 1; }
+
 check_rejected invalid-inferred-borrow-nominal 'ownership.borrow-escape:function.leak'
 for fixture in \
     invalid-managed-alias-active-mutation \
