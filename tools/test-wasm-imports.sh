@@ -44,7 +44,7 @@ if command -v script >/dev/null && [[ $(uname -s) == Linux ]]; then
         cat "$out/terminal.txt"; echo "expected one import note"; exit 1
     fi
     for entry in env.env_log host.now_millis wasi_snapshot_preview1.fd_write; do
-        grep '^note: ' "$out/terminal.txt" | grep -Fq "$entry" || { cat "$out/terminal.txt"; exit 1; }
+        grep '^note: ' "$out/terminal.txt" | grep -F "$entry" >/dev/null || { cat "$out/terminal.txt"; exit 1; }
     done
 fi
 echo "wasm-imports ok"

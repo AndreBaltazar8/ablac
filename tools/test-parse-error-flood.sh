@@ -57,7 +57,7 @@ echo "list in a parameter list: its own errors and one for each call"
 status=0
 "$compiler" --emit-llvm "$output_directory/long-name.ab" > "$log" 2>&1 || status=$?
 [[ $status == 1 ]] && ! grep -Fq 'without a more specific diagnostic' "$log" && grep -Eq '^error\[E_EXPORT_ANNOTATION\].*q\.\.\.$' "$log" &&
-    grep -A3 '^error\[E_EXPORT_ANNOTATION\]' "$log" | grep -Fq 'long-name.ab:1:1' || { echo "a long error line: status $status"; cut -c1-200 "$log"; exit 1; }
+    grep -A3 '^error\[E_EXPORT_ANNOTATION\]' "$log" | grep -F 'long-name.ab:1:1' >/dev/null || { echo "a long error line: status $status"; cut -c1-200 "$log"; exit 1; }
 echo "a long error line: shortened, with its place"
 
 source_file="$output_directory/flood.ab"
