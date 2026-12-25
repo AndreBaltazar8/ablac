@@ -240,3 +240,10 @@ one 'val n: int? = None' 'Use `null`'
 echo 'class None(val n: int)
 fun main { val n: None? = None(1); if (n is None) return }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+one 'val row = ["N"]; val name = row["region"]' 'An array index'
+absent 'parseInt'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'parseInt'
+one 'val row = ["N"]; val name = row["0"]' 'parseInt'
+one 'val row = ["N"]; val key = "0"; val name = row[key]' 'parseInt'
