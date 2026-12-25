@@ -82,3 +82,18 @@ rm -f "$out/named/made"
     fail "a capabilities-only manifest narrowed the boundary" "$out/named.log"
 [[ -x $out/named/made ]] || fail "no named/made" "$out/named.log"
 echo "build paths: read against the build file from the root, its directory and a decoy's; an entry spelled from the working directory fails; paths stay inside the build file's project (an escape, an absolute path outside, a dependency into its consumer: refused)"
+
+# Native staging needs a directory even when the binary goes elsewhere.
+mkdir "$out/blocked"
+echo 'fun main: int = 0' >"$out/blocked/main.ab"
+echo keep >"$out/blocked/build"
+for mode in fast optimized; do
+    flags=()
+    if [[ $mode == fast ]]; then flags+=(--fast); fi
+    status=0
+    (cd "$out/blocked" && "$compiler" build "${flags[@]}" main.ab -o demo) >"$out/$mode.log" 2>&1 || status=$?
+    [[ $status == 153 ]] || fail "blocked $mode build exited $status" "$out/$mode.log"
+    grep -F "error[E_BUILD_IO]: expected a directory at 'build'" "$out/$mode.log" >/dev/null ||
+        fail "missing staging path in $mode build" "$out/$mode.log"
+    [[ $(cat "$out/blocked/build") == keep ]] || fail "overwrote the blocking file"
+done
