@@ -103,3 +103,47 @@ fun main { val x = Custom(1); x.n = 2 }
 AB
 has 'member.immutable:Custom.n'
 if grep -F '.copy(' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+import "abla/http"
+import "abla/http/json"
+import "abla/result"
+fun bad(req: HttpRequest): bool = req.parseJson() is Err
+fun main {}
+AB
+has '`is Err` checks a `Result`, but this value is `JsonParseResult`.'
+
+reject 1 <<'AB'
+import "abla/http"
+import "abla/http/json"
+import "abla/json"
+fun main { val response = httpJson($json {"ok": true}) }
+AB
+has 'Use `httpJsonValue` from `abla/http/json`'
+reject 1 <<'AB'
+class Json {}
+fun httpJson(text: string) {}
+fun main { httpJson(Json()) }
+AB
+if grep -F 'httpJsonValue' "$tmp/errors"; then exit 1; fi
+
+status=0
+"$compiler" build "$tmp/main.ab" --release 2>"$tmp/errors" || status=$?
+[[ $status == 2 ]]
+has 'ablac build is already optimized'
+
+cat >"$tmp/page.ab" <<'AB'
+@wasmImport("stock")
+trusted noescape extern:"c" fun fetchStock(): void
+@export("refresh")
+fun refresh(): void = trusted("The page supplies a no-argument request callback") {
+    fetchStock()
+}
+AB
+cat >"$tmp/driver.ab" <<'AB'
+import "abla/wasm/build"
+val built = #wasmBuildModule("stock", "page.ab", "stock.wasm", fast = true, cache = false)
+fun main: int = if (built) 0 else 1
+AB
+(cd "$tmp" && "$compiler" build driver.ab --fast --wasm-imports -o driver 2>errors)
+has 'imports 1 host function:'
