@@ -47,7 +47,7 @@ adjacent comments, not `@param` tags in a function's comment.
 | Page | Modules |
 |---|---|
 | [Text, bytes and number formatting](stdlib/text.md) | `abla/text`, `abla/bytes`, `abla/float/text` |
-| [Arrays](stdlib/arrays.md) | `abla/array`, `abla/array/query`, `abla/array/count` |
+| [Arrays](stdlib/arrays.md) | `abla/array`, `abla/array/query`, `abla/array/count`, `abla/array/equality` |
 | [Double-ended queues](stdlib/arrays.md#double-ended-queues) | `abla/collections` |
 | [Console, files, processes and time](stdlib/system.md) | `abla/io`, `abla/fs`, `abla/process/*` |
 | [Numbers, bits and randomness](stdlib/numbers.md) | `abla/core`, `abla/math`, `abla/math/v8`, `abla/math/fast`, `abla/float`, `abla/bits`, `abla/integer`, `abla/random` |

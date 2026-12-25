@@ -20,6 +20,17 @@ run() {
 }
 run checked-int checked
 run array-count 0
+run array-equality equal
+cat > "$out/objects.ab" <<'EOF'
+import "abla/array/equality"
+class Item(val id: int)
+fun main { val same = [Item(1)].sameElements([Item(1)]) }
+EOF
+if "$compiler" --emit-llvm "$out/objects.ab" >/dev/null 2>"$out/objects.log"; then exit 1; fi
+grep -F "sameElementsBy" "$out/objects.log" >/dev/null || { cat "$out/objects.log"; exit 1; }
+echo 'fun main { val same = [1].sameElements([1]) }' > "$out/opt-in.ab"
+if "$compiler" --emit-llvm "$out/opt-in.ab" >/dev/null 2>"$out/opt-in.log"; then exit 1; fi
+grep -F 'import "abla/array/equality"' "$out/opt-in.log" >/dev/null || { cat "$out/opt-in.log"; exit 1; }
 if command -v wasmtime >/dev/null; then
     "$compiler" build "$out/checked-int.ab" --target wasm32-wasi --fast -o "$out/checked-int.wasm"
     "$compiler" build "$out/array-count.ab" --target wasm32-wasi --fast --no-cache -o "$out/array-count.wasm"

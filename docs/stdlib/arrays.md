@@ -12,6 +12,7 @@ Import `abla/array` for `removeLastOrNull` and `getOrNull`.
 | [Read an index](#read-a-possibly-missing-index) that might be out of range | `values.getOrNull(i)` | `abla/array` |
 | [Append another array](#appending-another-array) of copyable elements | `values.appendAll(more)` | None |
 | [Check for a value](#looking-for-an-element) | `values.contains(5)` | None |
+| [Compare contents in order](#comparing-array-contents) | `xs.sameElements(ys)` | `abla/array/equality` |
 | [Find the first positive number](#filtering-counting-and-totals) | `values.firstOrNull { n -> n > 0 }` | `abla/array/query` |
 
 `first()`, `last()`, `getOrNull(i)` and `firstOrNull { ... }` borrow the element
@@ -126,6 +127,33 @@ fun main {
 // output:
 // true true
 // true false
+```
+
+## Comparing array contents
+
+`xs == ys` checks whether both names refer to the same array. Import
+`abla/array/equality` to compare lengths and elements in order. For the
+same scalar types as `contains`, `sameElements` compares each pair with
+`==`. Even an array compared with itself fails this check if it contains NaN.
+
+Use `sameElementsBy` for objects, nested arrays or a comparison of your
+own. Different lengths give `false` without calling the predicate. Otherwise
+it runs from left to right and stops at the first mismatch.
+
+```abla
+import "abla/array/equality"
+import "abla/io"
+
+class Row(val id: int, val name: string)
+
+fun main {
+    val old = [Row(1, "Sue")]
+    val current = [Row(1, "Susan")]
+    val idsMatch = old.sameElementsBy(current) { a, b -> a.id == b.id }
+    println("${[1, 2].sameElements([2, 1])} $idsMatch")
+}
+// output:
+// false true
 ```
 
 ## Filtering, counting and totals
