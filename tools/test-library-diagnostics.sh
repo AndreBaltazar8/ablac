@@ -106,3 +106,13 @@ publish exposed
         "$compiler" package update
     done
 )
+
+echo 'private class Badge(val name: string)
+fun makeBadge(name: string): Badge = Badge(name)' >api.ab
+echo 'import "api.ab"
+fun main { val b: Badge = makeBadge("Ada") }' >main.ab
+reject --emit-llvm main.ab
+expect 'a private type named `Badge` from another module'
+expect 'help: Omit the type annotation'
+sed -i 's/b: Badge/b/' main.ab
+"$compiler" --emit-llvm main.ab >/dev/null
