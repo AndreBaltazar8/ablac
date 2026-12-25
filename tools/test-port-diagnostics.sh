@@ -203,3 +203,15 @@ reject --diagnostic-format=legacy --emit-llvm main.ab
 expect '3 total error'
 echo 'fun main { for (x in [1]) { if ([1].contains(x)) return } }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+one 'val a = [1]; val b = [x * 2 for x in a if x > 0]' 'values.mapped'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'insert `,`'
+echo 'fun main {
+    val b = [x for x in [[1], [2]]]
+    val later =
+}' >main.ab
+reject --emit-llvm main.ab
+expect 'comprehension'
+expect 'main.ab:4:'
+expect '2 total error'
