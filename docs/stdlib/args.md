@@ -32,8 +32,8 @@ fun main {
 //   -h, --help      show this help
 ```
 
-In a program, pass the process arguments as the array. `processArgument(0)` is the first argument the user typed, not the program's
-own name (that is `processExecutable()`), so collect them from 0 (`abla/process/arguments`):
+Pass `processArguments()` from `abla/process/arguments` directly to `cli.parse`. Its first element is
+`processArgument(0)`. The program name belongs to `processExecutable()` and is excluded from the array.
 
 ```abla build
 import "abla/args"
@@ -44,9 +44,7 @@ fun main: int {
     val cli = Cli("count", "Counts the lines of a file.")
     val quiet = cli.flag("-q,--quiet", "print only the number")
     val files = cli.positionals("<file>", 1, 1)
-    val words: array<string> = []
-    for (i in 0 until processArgumentCount()) words.append(processArgument(i))
-    val parsed = cli.parse(words)
+    val parsed = cli.parse(processArguments())
     if (parsed.helpRequested) { print(cli.help()); return 0 }
     if (!parsed.ok) { println(parsed.message); println(cli.usage()); return 2 }
     println(if (quiet.value) files.values[0] else "counting ${files.values[0]}")

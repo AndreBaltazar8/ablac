@@ -378,6 +378,7 @@ fun main {
 
 | Function | Result |
 |---|---|
+| `processArguments()` | a fresh `array<string>` of user arguments in order, empty when none were supplied |
 | `processArgumentCount()`, `processArgument(i)` | the program's arguments, not counting the program itself |
 | `processExecutable()` | the program's path |
 | `processEnvironment(name)` | `string?`: `null` when unset (from `abla/process/environment`) |
@@ -392,7 +393,8 @@ fun main {
 | `panic(message)` | print the message and a stack trace, and exit with status 101 |
 
 `ablac run file.ab -- a b` passes `a` and `b` as `processArgument(0)` and
-`processArgument(1)`.
+`processArgument(1)`. `processArguments()` returns `["a", "b"]` for that invocation. It leaves out
+`argv[0]` because that identifies the program itself. Read it with `processExecutable()`.
 
 A command's environment is this process's, with `environment(name, value)` set on it and
 `removeEnvironment(name)` taken out of it.

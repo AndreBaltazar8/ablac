@@ -37,6 +37,7 @@ check 0 'out=-- chunk=512 ctx=0 quiet=false fuse=false/false files=-h' -o -- -- 
 check 0 'out=--ctx chunk=512 ctx=0 quiet=false fuse=false/false files=-h' --out --ctx -- -h
 check 0 'out=abc chunk=512 ctx=0 quiet=false fuse=false/false files=--help' --out=abc -- --help
 check 0 'out= chunk=512 ctx=0 quiet=false fuse=false/false files=m' m
+check 0 'out= chunk=512 ctx=0 quiet=false fuse=false/false files=duas 🍵,' 'duas 🍵' ''
 check 0 'out=x chunk=8 ctx=-1 quiet=true fuse=true/true files=m,ids' -o x --chunk=8 --ctx -1 -q --fuse m ids
 check 0 'out=y chunk=512 ctx=0 quiet=false fuse=false/true files=m' --out=y --no-fuse m
 check 0 'out= chunk=512 ctx=0 quiet=false fuse=false/false files=-q' -- -q
