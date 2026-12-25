@@ -3425,6 +3425,63 @@ fun bootstrapAppendShadowNames(
     return
 }
 
+// Distinct signatures usually coexist. A generic free function, however,
+// rejects even an unused ordinary overload after flattening. Split only an
+// otherwise bare pair where the ordinary owner cannot see the template.
+private fun bootstrapHiddenTemplate(
+    owner: int, ordinary: BootstrapDeclaration, library: int, template: BootstrapDeclaration,
+    aliases: array<BootstrapModuleAlias>, snapshots: array<BootstrapModuleSnapshot>,
+    summary: BootstrapAliasSummary, importers: array<int>, targets: array<int>,
+    var bindings: array<array<string>>
+): bool {
+    if (ordinary.kind != "fun" || ordinary.typeParameters.size != 0 ||
+        template.kind != "fun" || !bootstrapGenericIsTemplate(template) ||
+        ordinary.name == "main" || ordinary.name.startsWith("__abla") ||
+        ordinary.annotations.size != 0 || template.annotations.size != 0 ||
+        ordinary.generatedNamespace != "" || template.generatedNamespace != "") return false
+    val path = snapshots[owner].path
+    val source = snapshots[library].path
+    if (bootstrapStandardLibraryModuleSource(path) || bootstrapRuntimeModuleSource(source) ||
+        summary.isContractTarget(path) || summary.isContractTarget(source) ||
+        summary.twinnedTargets.has(path) || summary.twinnedTargets.has(source) ||
+        !bootstrapModuleReaches(owner, library, importers, targets, snapshots.size) ||
+        bootstrapModuleReaches(library, owner, importers, targets, snapshots.size)) return false
+
+    // bootstrapGenericsAllUnreachable can drop unused stdlib functions.
+    // A generic class alongside the template guarantees the full pass.
+    if (bootstrapStandardLibraryModuleSource(source)) {
+        var required = false
+        for (item in snapshots[library].discovery.declarations) {
+            if (item.kind == "class" && bootstrapGenericIsTemplate(item)) required = true
+        }
+        if (!required) return false
+    }
+    // Leave mixed and flat graphs alone. Implicit modules and re-exports
+    // count just like direct imports, before the owner's local hiding.
+    for (snapshot in snapshots) if (!bootstrapModuleStrict(snapshot.path)) return false
+    val edges = bootstrapStrictEdgesOf(aliases, snapshots)
+    val strict = filledArray(snapshots.size, true)
+    if (bootstrapStrictVisibleModules(owner, edges, snapshots, strict)[library]) return false
+
+    // Direct importers already receive the shadow. Carry it across facades
+    // too. When both are imported, plain import choices settle each use.
+    for (edge in aliases) {
+        if (!edge.exported || edge.alias != "" || edge.target != path) continue
+        for (index in 0 until snapshots.size) {
+            if (index == owner || index == library ||
+                bootstrapModuleDeclares(snapshots[index].discovery, ordinary.name)) continue
+            val visible = bootstrapStrictVisibleModules(index, edges, snapshots, strict)
+            if (visible[owner] && !visible[library]) {
+                if (bindings.size == 0) for (snapshot in snapshots) bindings.append([])
+                bindings[index].append(ordinary.name)
+                bindings[index].append(path)
+            }
+        }
+        break
+    }
+    true
+}
+
 fun bootstrapModuleShadows(
     aliases: array<BootstrapModuleAlias>,
     snapshots: array<BootstrapModuleSnapshot>,
@@ -3478,6 +3535,7 @@ fun bootstrapModuleShadows(
     // Names that two sibling modules (neither imports the other) declare:
     // each such module's declaration carries its prefix, and every module
     // that only reaches one of them through its imports means that one.
+    val hiddenBindings: array<array<string>> = []
     val siblingNames: array<string> = []
     if (shared.size > 0) {
         val edgeImporters: array<int> = []
@@ -3505,13 +3563,19 @@ fun bootstrapModuleShadows(
                 var second = shared[group]
                 while (second >= 0 && !shadows && !sibling) {
                     if (entryModules[second] != entryModules[first]) {
-                        val overloads = bootstrapDeclarationsOverload(
-                            firstDeclaration,
-                            snapshots[entryModules[second]].discovery.declarations[entryDeclarations[second]]
-                        )
+                        val secondDeclaration = snapshots[entryModules[second]]
+                            .discovery.declarations[entryDeclarations[second]]
+                        val overloads = bootstrapDeclarationsOverload(firstDeclaration, secondDeclaration)
                         val needsName = !overloads ||
                             (!bootstrapStrictImportsEagerAmbiguity && firstDeclaration.typeParameters.size > 0)
-                        if (needsName && bootstrapModuleReaches(entryModules[first], entryModules[second],
+                        // shared[group] heads a chain of at least two. Leave larger groups alone.
+                        if (!needsName && secondDeclaration.typeParameters.size > 0 &&
+                            chains[chains[shared[group]]] < 0 && bootstrapHiddenTemplate(
+                                entryModules[first], firstDeclaration, entryModules[second], secondDeclaration,
+                                aliases, snapshots, summary, edgeImporters, edgeTargets, hiddenBindings
+                            )) {
+                            shadows = true
+                        } else if (needsName && bootstrapModuleReaches(entryModules[first], entryModules[second],
                                 edgeImporters, edgeTargets, snapshots.size)) {
                             shadows = true
                         } else if (needsName && bootstrapModuleSiblingShadowable(
@@ -3580,6 +3644,7 @@ fun bootstrapModuleShadows(
             module, siblingNames, aliases, snapshots, summary,
             entryModules, entryNames, shadowModules, shadowNames
         )
+        if (hiddenBindings.size > 0) for (part in hiddenBindings[module]) bound.append(part)
         if (names.size > 0 || bound.size > 0) {
             val boundTargets: array<string> = []
             val boundNames: array<string> = []

@@ -6442,6 +6442,62 @@ async function ordinaryFlip(mode) {
 tests.ordinary_shadow_flip = () => ordinaryFlip('graph-v1');
 tests.ordinary_shadow_flip_v2 = () => ordinaryFlip('graph-v2');
 
+// The ordinary function is prepared under its module prefix only while
+// the template is hidden. Edits and queries always use the source spelling.
+async function hiddenTemplate(mode) {
+    const source = '// café 👋\nimport "bridge.ab"\nfun pick(x: int, y: int): int = x + y\nfun main(): int = pick(3, 5)\n';
+    const plain = 'import "generic.ab"\n';
+    const p = fixture('hidden-template-' + mode, {
+        'main.ab': source, 'bridge.ab': plain,
+        'generic.ab': 'fun <T> pick(x: T): T = x\nfun probe(): int = pick(11)\n'
+    });
+    const main = path.join(p, 'main.ab');
+    const s = await start(p, { mode });
+    const spans = [source.indexOf('pick'), source.lastIndexOf('pick')].map(i => {
+        const start = bytes(source.slice(0, i));
+        return { uri: uri(main), range: { start, end: start + 4 } };
+    });
+    const clean = value => assert.doesNotMatch(JSON.stringify(value), /__abla_module_/);
+    async function check(a) {
+        clean(a);
+        noErrors(a);
+        const at = { uri: uri(main), offset: spans[0].range.start, revision: a.revision };
+        const hover = (await s.rpc('query/hover', at)).result;
+        clean(hover);
+        assert.equal(hover.value.symbol.signature, 'fun pick(x: int, y: int): int');
+        const refs = (await s.rpc('query/references', at)).result;
+        clean(refs);
+        assert.deepEqual(refs.value, spans);
+        return refs.value;
+    }
+    try {
+        await check(await s.analyze());
+        for (const [version, text] of [[1, 'export ' + plain], [2, plain]]) {
+            const warm = await checkBridgeEdit(s, version, text);
+            clean(warm);
+            if (version === 1) assert.ok(errors(warm).some(([, , message]) => message.includes('generic.overload:pick')));
+            else await check(warm);
+        }
+        // Clients rename by editing the returned references, in reverse byte order.
+        const refs = await check(await s.analyze());
+        let next = Buffer.from(source);
+        for (const { range } of refs.reverse()) {
+            next = Buffer.concat([next.subarray(0, range.start), Buffer.from('total'), next.subarray(range.end)]);
+        }
+        await s.rpc('document/open', { uri: uri(main), version: 1, text: next.toString() });
+        const renamed = await s.analyze();
+        clean(renamed);
+        noErrors(renamed);
+        const d = doc(renamed, main);
+        assert.equal(d.text, source.replaceAll('pick', 'total'));
+        const id = d.symbols.find(symbol => symbol.name === 'total').id;
+        assert.deepEqual(occurrence(d, 'total').map(o => o.declarationId), [id, id]);
+    } finally { await s.close(); }
+}
+tests.hidden_template = () => hiddenTemplate('graph-v1');
+tests.hidden_template_v2 = () => hiddenTemplate('graph-v2');
+
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

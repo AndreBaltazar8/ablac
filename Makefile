@@ -620,6 +620,7 @@ test-serial: ablac
 	tools/test-hosted-network.sh $(COMPILER)
 	tools/test-net-address-parsing.sh $(COMPILER)
 	tools/test-module-siblings.sh $(COMPILER)
+	node tools/test-hidden-template.mjs $(COMPILER)
 	tools/test-import-use-resolution.sh $(COMPILER)
 	tools/test-device-serial.sh $(COMPILER)
 	tools/test-uuid.sh $(COMPILER)
