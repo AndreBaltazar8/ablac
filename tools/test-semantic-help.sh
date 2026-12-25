@@ -195,6 +195,20 @@ grep -F 'error[E_SEMANTIC]: call.overload-no-match:ablaJsonValue' "$output_direc
 grep -F 'help: $json can' "$output_directory/json.log" >/dev/null
 absent json 'help: no overload'
 
+# A generated module names its own problem in a call to nothing: advice on that name's spelling is no help.
+cat >"$output_directory/generated.ab" <<'ABLA'
+import "abla/compiler"
+#compilerGenerateModule("sentinel", "fun problem(): int = GENERATOR_ERROR__too_large()\nfun other(): int = GENERATOR_ERROR__value\n")
+fun main: int = 0
+ABLA
+if "$compiler" --emit-llvm "$output_directory/generated.ab" >/dev/null 2>"$output_directory/generated.log"; then
+    echo "semantic-help: a generated problem compiled" >&2
+    exit 1
+fi
+expect generated 'error[E_SEMANTIC]: call.target:GENERATOR_ERROR__too_large'
+grep -qF 'identifier:GENERATOR_ERROR__value' "$output_directory/generated.log" || { cat "$output_directory/generated.log" >&2; exit 1; }
+absent generated 'is visible here. Check its spelling'
+
 build everyday
 # The machine-readable lines are as they were.
 for line in 'method.unknown:Point.lenght@' 'member:Point.lenght' 'function.argument:area@' 'assignment.type:d@' \
