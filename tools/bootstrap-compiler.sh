@@ -3,21 +3,21 @@ set -euo pipefail
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 output=${1:-$project_root/build/ablac.bin}
-version=v0.2.96
+version=v0.2.97
 platform=$(uname -s)
 machine=$(uname -m)
 case "$platform/$machine" in
     Linux/x86_64)
         artifact=ablac-x86_64-linux
-        platform_sha256=52cd29a3e4fabce447c2713001938133b2795a4d2e7ba4e90327fecab0349f6c
+        platform_sha256=7de9823f723b04ae4c4abde3b33328c9e3597563c43bfb8ba7dce8a523803250
         ;;
     Darwin/x86_64)
         artifact=ablac-x86_64-macos
-        platform_sha256=78a708e8689fbedfcb678411d91eef7377545bded3837595f786332a129bf749
+        platform_sha256=31dbdfed4355484e9bb417a53ae7d1219f8bad5dca697d7b90db900de7bfa8e5
         ;;
     Darwin/arm64)
         artifact=ablac-arm64-macos
-        platform_sha256=dfef0678e35d96b6d44fae4ad83bcda989d2bd77f5ba661f704a4ca0506e819a
+        platform_sha256=57b473d6b0ea45f77ae0fe56a6720355cc9ffb0684f360c63213d6129a06c25f
         ;;
     *)
         printf 'unsupported bootstrap host: %s/%s\n' "$platform" "$machine" >&2
