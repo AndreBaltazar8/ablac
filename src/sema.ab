@@ -12812,6 +12812,39 @@ class BootstrapAnalyzer(
             this.headline("`$target` holds ${bootstrapTypedValue(expected)}, but this assignment gives it ${bootstrapTypedValue(actual)}.")
     }
 
+    // A named callback whose only mismatch is a missing var. Use its own
+    // parameter spelling, never a name from the generic extension instance.
+    fun callbackSentence(call: BootstrapExpression, receiver: string, argument: int,
+        expected: string, actual: string): bool {
+        val value = call.children[argument]
+        if (value.kind != "identifier" || !expected.contains("var:") ||
+            this.hasVisibleLocal(value.text) || !bootstrapIsFunctionType(actual)) return false
+        val index = this.functionIndexOf(value.text)
+        if (index < 0) return false
+        val handler = this.declarations[index]
+        val count = bootstrapFunctionParameterCount(expected)
+        if (count != handler.parameters.size || count != bootstrapFunctionParameterCount(actual) ||
+            bootstrapFunctionResultType(expected) != bootstrapFunctionResultType(actual)) return false
+        var missing = -1
+        for (i in 0 until count) {
+            if (bootstrapFunctionParameterType(expected, i) != bootstrapFunctionParameterType(actual, i)) return false
+            val wanted = bootstrapFunctionParameterKind(expected, i)
+            val given = bootstrapFunctionParameterKind(actual, i)
+            if (wanted == given) continue
+            if (missing >= 0 || wanted != "var" || given != "parameter") return false
+            missing = i
+        }
+        if (missing < 0) return false
+        val mark = call.text.indexOf("__abla_on_")
+        val method = if (mark > 0) call.text.slice(0, mark) else call.text
+        val target = "${bootstrapShownCodeType(receiver)}.$method"
+        val type = bootstrapShownCodeType(bootstrapFunctionParameterType(expected, missing))
+        val parameter = handler.parameters[missing]
+        this.headline("The handler for `$target` needs `var $parameter: $type` as parameter ${missing + 1}.",
+            bootstrapMethodArgumentHelp(receiver, call.text, expected, actual))
+        true
+    }
+
     fun argumentSentence(name: string, number: int, expected: string, actual: string, indirect: bool = false) {
         val target = if (indirect) "this function" else "`$name`"
         val argument = if (number == 1) "The first argument" else "Argument $number"
@@ -23342,7 +23375,8 @@ fun bootstrapInferMemberCall(
                     bootstrapCallLambdaHelp(analyzer.currentBody, expression, argument, expected) ?? ""
                 val fallback = bootstrapPendingTypedHelp == ""
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument - 1)
-                if (!bootstrapDiagnosticTypeUnavailable(expected) && !bootstrapDiagnosticTypeUnavailable(actual))
+                if (!bootstrapDiagnosticTypeUnavailable(expected) && !bootstrapDiagnosticTypeUnavailable(actual) &&
+                    !analyzer.callbackSentence(expression, receiver, argument, expected, actual))
                     analyzer.argumentSentence("${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}", argument, expected, actual)
                 analyzer
                     .fail("method.argument:${receiver}.${expression.text}@${expression.children[argument].begin}:$expected:$actual")

@@ -57,3 +57,17 @@ class Server { fun port(): int = 8080 }
 fun logPort(server: Server): Json = $json {"port": server.port()}
 fun main { val x = !false }
 AB
+
+reject 1 <<'AB'
+import "abla/http"
+class Store(val items: Map<string, int>)
+fun show(req: HttpRequest, state: Store): HttpResponse = httpText("ok")
+fun main {
+    val router = httpContextRouter<Store>()
+    router.get("/", show)
+}
+AB
+has 'The handler for `HttpContextRouter<Store>.get` needs `var state: Store` as parameter 2.'
+if grep -E '^(error|help).*__abla_' "$tmp/errors"; then exit 1; fi
+sed 's/, state: Store/, var state: Store/' "$tmp/main.ab" >"$tmp/fixed.ab"
+"$compiler" --emit-llvm "$tmp/fixed.ab" >/dev/null
