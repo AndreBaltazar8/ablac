@@ -101,7 +101,6 @@ class BootstrapAnalysisGraphParsed(
     val full: bool,
     val parsed: BootstrapParseResult,
     val symbols: Json,
-    val rewrite: BootstrapSourceRewrite,
     // For a service with stable ids (graph-v2): each symbol's stable id by its offset-based one, and the exported symbols with them
     // (`symbols` itself is what the compiler's identities are translated to, and keeps its offset-based ids). Empty and `symbols`
     // for graph-v1.
@@ -858,11 +857,6 @@ fun BootstrapAnalysisService.graphObserveInputs(project: BootstrapFrontendHostPr
     return
 }
 
-fun bootstrapAnalysisGraphReuse(cached: BootstrapAnalysisGraphParsed): BootstrapAnalysisGraphParsed {
-    bootstrapRecordSourceRewrite(cached.rewrite)
-    cached
-}
-
 /** The editor's caches are built whole and only read afterwards (every field a `val`, nothing appends to their arrays), so
  *  each module's entry and snapshot is copied into read-only memory the collector neither marks nor sweeps
  *  (docs/design/frozen-heap.md): an edit analysis would otherwise re-mark the unchanged modules at each collection.
@@ -904,7 +898,7 @@ fun bootstrapAnalysisGraphParse(source: string, uri: string, full: bool,
     val symbols = bootstrapAnalysisSymbolsJson(source, uri, contract, hostSource)
     val stable = bootstrapAnalysisStableIdsOf(path, contract, symbols, stableIds)
     val exported = if (stableIds) bootstrapAnalysisStableSymbols(symbols, stable) else symbols
-    BootstrapAnalysisGraphParsed(source, uri, full, contract, symbols, bootstrapSourceRewriteOf(path),
+    BootstrapAnalysisGraphParsed(source, uri, full, contract, symbols,
         stable, exported, if (stableIds) bootstrapAnalysisGraphHash("${bootstrapAnalysisGraphHash(source)}${jsonStringify(exported)}") else "",
         pending, hostSource)
 }
@@ -2363,9 +2357,11 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             // The other entry's (graphSwapSide) when this one has none: a module both reach is parsed and held once.
             val own = this.graphParsed.get(module.path)
             val cached = if (own != null) own else this.graphSideParsed.get(module.path)
-            // The parser's only effect outside its result is recording the module's source rewrites: the cached ones are put back.
+            // Loading the project has already recorded this build's rewrites. A different
+            // module's import can change a shadow without changing this document's text.
+            // Reuse the surface parse, but always map offsets with the current rewrite.
             val entryParsed = if (cached != null && cached.source == source && cached.uri == uri &&
-                cached.full == full && cached.hostSource == module.hostSource) bootstrapAnalysisGraphReuse(cached)
+                cached.full == full && cached.hostSource == module.hostSource) cached
                 else bootstrapAnalysisGraphFrozen(
                     bootstrapAnalysisGraphParse(source, uri, full, module.path, this.graphStableIds, module.hostSource))
             this.graphParsed.set(module.path, entryParsed)
@@ -2377,7 +2373,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             sourceBytes = sourceBytes + source.size
             documents.append(BootstrapAnalysisGraphDocument(
                 BootstrapAnalysisDocument(uri, module.path, version, source, true), parsed,
-                entryParsed.symbols, entryParsed.rewrite, entryParsed.stable, entryParsed.exported, entryParsed.key, module.hostSource))
+                entryParsed.symbols, bootstrapSourceRewriteOf(module.path), entryParsed.stable, entryParsed.exported,
+                entryParsed.key, module.hostSource))
         }
     }
     bootstrapAnalysisSampleAllocation("graph documents")
@@ -2402,12 +2399,13 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         val builtinSource = Path(builtinPath).readText()
         val cachedBuiltins = this.graphParsed.get(builtinPath)
         val builtinParsed = if (cachedBuiltins != null && cachedBuiltins.source == builtinSource && cachedBuiltins.uri == builtinUri)
-            bootstrapAnalysisGraphReuse(cachedBuiltins)
+            cachedBuiltins
             else bootstrapAnalysisGraphParse(builtinSource, builtinUri, true, builtinPath, this.graphStableIds)
         this.graphParsed.set(builtinPath, builtinParsed)
         documents.append(BootstrapAnalysisGraphDocument(
             BootstrapAnalysisDocument(builtinUri, builtinPath, 0, builtinSource, true), builtinParsed.parsed,
-            builtinParsed.symbols, builtinParsed.rewrite, builtinParsed.stable, builtinParsed.exported, builtinParsed.key, ""))
+            builtinParsed.symbols, bootstrapSourceRewriteOf(builtinPath), builtinParsed.stable, builtinParsed.exported,
+            builtinParsed.key, ""))
         builtinIds = bootstrapAnalysisGraphBuiltinIds(builtinParsed.parsed.declarations)
         for (declaration in builtinParsed.parsed.declarations) builtinDeclarations.append(declaration)
     }

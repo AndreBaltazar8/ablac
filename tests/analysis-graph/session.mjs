@@ -6410,6 +6410,38 @@ async function ownershipCounts(mode) {
 tests.ownership_counts = () => ownershipCounts('graph-v1');
 tests.ownership_counts_v2 = () => ownershipCounts('graph-v2');
 
+async function checkBridgeEdit(s, version, text) {
+    const params = { uri: uri(path.join(s.project, 'bridge.ab')), version, text };
+    await succeeded(s, version === 1 ? 'document/open' : 'document/change', params);
+    const warm = await s.analyze();
+    const cold = await start(s.project, { mode: s.mode, log: 'cold.stderr' });
+    try {
+        await succeeded(cold, 'document/open', params);
+        sameReply(warm.documents, (await cold.analyze()).documents, 'plain/export flip');
+    } finally { await cold.close(); }
+    return warm;
+}
+
+// An aliased facade passes on the other pick only when it re-exports its
+// import. That changes which declarations need prefixes in unchanged files.
+async function ordinaryFlip(mode) {
+    const plain = 'import "other.ab"\n';
+    const p = fixture('ordinary-flip-' + mode, {
+        'main.ab': 'import "bridge.ab" as lib\nfun pick(x: int): int = x\nfun main(): int = pick(11)\n',
+        'bridge.ab': plain,
+        'other.ab': 'fun pick(x: int): int = 0\n'
+    });
+    const s = await start(p, { mode });
+    try {
+        noErrors(await s.analyze());
+        for (const [version, text] of [[1, 'export ' + plain], [2, plain]]) {
+            noErrors(await checkBridgeEdit(s, version, text));
+        }
+    } finally { await s.close(); }
+}
+tests.ordinary_shadow_flip = () => ordinaryFlip('graph-v1');
+tests.ordinary_shadow_flip_v2 = () => ordinaryFlip('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
