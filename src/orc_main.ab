@@ -54,6 +54,8 @@ import "live_reload.ab"
 import "live_watch.ab"
 import "test_watch.ab"
 import "abla/process/signal"
+import "abla/platform/host"
+import "abla/process/exit"
 import "abla/integer"
 import "live_repl.ab"
 import "abla/text"
@@ -475,7 +477,8 @@ fun bootstrapOrcTest(argumentCount: int): int {
             val seconds = bootstrapArgument(option)
             timeout = seconds.parseDigits() ?? 0
             if (timeout <= 0) return bootstrapTestUsage("--timeout needs a positive whole number of seconds")
-            if (!bootstrapHostTargetName().endsWith("-linux")) return bootstrapTestUsage("--timeout requires Linux")
+            if (!ablaHostIsMacOS() && !bootstrapHostTargetName().endsWith("-linux"))
+                return bootstrapTestUsage("--timeout requires Linux or macOS")
             forwarded.append(seconds)
         }
         else if (bootstrapStrictImportsOption(value)) {
@@ -600,15 +603,19 @@ private fun testPanicReport(output: string, source: string, entry: string, tail:
 }
 
 private trusted fun testWatchParent(parent: int): bool =
-    parent > 0 && linuxSyscall2(157, 1, signalHangup) == 0 && linuxSyscall0(110) == parent
+    parent > 0 && (ablaHostIsMacOS() || linuxSyscall2(157, 1, signalHangup) == 0) && linuxSyscall0(110) == parent
 
 // A timed test has a single-threaded supervisor. It leaves the terminal's
 // session without changing its foreground group or the inherited stdio.
 // The test has its own process group inside this session, so terminal reads
-// cannot stop it with SIGTTIN. PR_SET_PDEATHSIG covers Ctrl-C, hangup and
-// a killed runner. Check getppid after arming to close the startup race.
+// cannot stop it with SIGTTIN. Linux arms PR_SET_PDEATHSIG before checking
+// the parent. On macOS check again immediately after setsid, before spawning
+// anything, then watch for reparenting on the same poll as the deadline.
 private trusted fun testSupervisor(): int {
-    if (!bootstrapHostTargetName().endsWith("-linux") || linuxArgumentCount() != 6) return 2
+    if (!bootstrapHostTargetName().endsWith("-linux")) {
+        if (!ablaHostIsMacOS()) return 2
+    }
+    if (linuxArgumentCount() != 6) return 2
     val parent = linuxArgument(1).parseDigits() ?? 0
     val timeout = linuxArgument(2).parseDigits() ?? 0
     val output = linuxArgument(3)
@@ -619,6 +626,12 @@ private trusted fun testSupervisor(): int {
     if (!signals.started || !testWatchParent(parent) || linuxSyscall0(112) < 0) {
         linuxPrintStandardError("ablac test: could not isolate timed test $source\n")
         return 2
+    }
+    if (ablaHostIsMacOS()) {
+        if (linuxSyscall0(110) != parent) {
+            linuxPrintStandardError("ablac test: runner exited before starting $source\n")
+            return 2
+        }
     }
     val status = testExecute(output, source, index, timeout, signals)
     if (status == -3) return 2
@@ -639,10 +652,31 @@ private fun testRun(output: string, source: string, index: int, verbose: bool, t
     supervisor.argument(output)
     supervisor.argument(source)
     supervisor.argument("$index")
-    val status = supervisor.run()
+    val status = if (ablaHostIsMacOS()) testWaitForSupervisor(supervisor) else supervisor.run()
     if (status == 0 || status == 1) return status == 0
     bootstrapOrcTestReport(source, true, status)
 }
+
+// With --watch there is one more link: watcher -> runner -> supervisor.
+// A signal sent to the watcher alone must also stop the runner. Its exit
+// in turn tells the supervisor to stop the group, even after SIGKILL.
+private trusted fun testWaitForSupervisor(supervisor: LinuxCommand): int {
+    if (bootstrapCommandOffset == 0 || bootstrapArgument(-1) != "--watched-test") return supervisor.run()
+    val watcher = bootstrapArgument(0).parseDigits() ?? 0
+    if (watcher <= 0 || linuxSyscall0(110) != watcher) exit(2)
+    val child = supervisor.start()
+    if (child.process <= 0) return 127
+    while (true) {
+        if (linuxSyscall0(110) != watcher) exit(2)
+        val state = linuxWaitProcess(child.process, true)
+        if (state.output != "pending") return state.status
+        linuxSleep(50)
+    }
+    127
+}
+
+// Keep PID parsing off the Linux path, including its GC root frame.
+private fun testMacRunner(): int = linuxArgument(1).parseDigits() ?? 0
 
 // Forward stderr as it arrives, retaining only a bounded suffix. We own
 // the single pipeline child and its stderr pipe. Poll the child too: a
@@ -653,6 +687,11 @@ private trusted fun testExecute(output: string, source: string, index: int, time
     // Windows poll reports non-sockets as always ready. A blocking pipe
     // read there could outlive the test if a grandchild inherited stderr.
     if (linuxHostIsWindows()) return command.run()
+    // Use the runner's original PID even if it died between setsid and here.
+    var runner = 0
+    if (ablaHostIsMacOS()) {
+        if (signals != null) runner = testMacRunner()
+    }
     val started = linuxMonotonicMilliseconds()
     val running = linuxPipelineStart([command], timeout > 0, false, true)
     if (running.processes.size == 0) return 127
@@ -670,6 +709,9 @@ private trusted fun testExecute(output: string, source: string, index: int, time
         if (!done && signals != null) {
             val now = linuxMonotonicMilliseconds()
             if (signals.received() != 0) interrupted = true
+            if (ablaHostIsMacOS()) {
+                if (linuxSyscall0(110) != runner) interrupted = true
+            }
             if (stopping < 0 && ((now - started) / 1000 >= timeout || interrupted)) {
                 stopping = now
                 linuxSyscall2(62, 0 - process, 15)
@@ -1551,7 +1593,7 @@ private fun bootstrapUsageText(command: string): string {
         "package update [--project <dir>]",
         "package vendor [--project <dir>] [--offline]",
         "package install [--project <dir>] [--offline] # the lock's packages at their locked revisions (build, run and test do this themselves)",
-        "test <file.ab|directory>... [--fast | --o1] [--offline] [--no-cache] [--cache-dir <dir>] [--each] [--watch] [--timeout <seconds>] [-v | --verbose] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] # directories select direct children ending in test.ab. --timeout is Linux only, per file, off by default",
+        "test <file.ab|directory>... [--fast | --o1] [--offline] [--no-cache] [--cache-dir <dir>] [--each] [--watch] [--timeout <seconds>] [-v | --verbose] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] # directories select direct children ending in test.ab. --timeout is for Linux and macOS, per file, off by default",
         "run [--o1 | --fast] [--built | --release] [--live | --no-live | --watch] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] [<file.ab> | --project <dir>] [--offline] [-- <program arguments>] # in-process LLVM ORC (--built: cached build, exec'd; live, its functions redefinable while it runs, by default on x86-64 Linux and macOS: --no-live opts out, --live asks elsewhere; --watch: live, reloaded when a source file changes)",
         "repl                                # persistent definitions + expressions",
         "serve [<file.ab> | --project <dir>] # watched fast-build service",
@@ -1714,7 +1756,7 @@ fun main: int {
     }
     // A timed watch runs this compiler as its child. A signal directed
     // just at the watcher must reach the running test as well.
-    if (argument0 == "--watched-test" && bootstrapHostTargetName().endsWith("-linux")) {
+    if (argument0 == "--watched-test" && (ablaHostIsMacOS() || bootstrapHostTargetName().endsWith("-linux"))) {
         if (!testWatchParent(argument1.parseDigits() ?? 0)) return 2
         bootstrapCommandOffset += 1
         return bootstrapOrcTest(argumentCount - 1)

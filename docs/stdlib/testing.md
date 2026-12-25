@@ -98,7 +98,7 @@ builds every file on its own; `-v` prints how many programs the files make
 It prints `RUN <file>` immediately before each program starts, so you can
 see which test is still running.
 
-On Linux, `ablac test -v --timeout 30 tests` gives each test file 30 seconds
+On Linux and macOS, `ablac test -v --timeout 30 tests` gives each test file 30 seconds
 to run, excluding the build. Choose a positive whole number of seconds.
 There is no deadline by default. Other hosts reject the option before
 building (exit 2).

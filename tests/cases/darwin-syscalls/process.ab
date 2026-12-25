@@ -9,9 +9,9 @@ extern:"c" fun malloc(size: int): i64*
 extern:"c" fun free(block: i64*): void
 
 // The process calls a macOS program issues by BSD system call (#811 group 5), through the portable
-// Linux-numbered surface (fork 57, execve 59, wait4 61, kill 62, setpgid 109); on Linux the same
-// numbers are the kernel's, so the program prints the same lines everywhere. Each line is
-// "name: ok (value)"; exit status 7 when all are right. The children run /bin/sh.
+// Linux-numbered surface (fork 57, execve 59, wait4 61, kill 62, setpgid 109, getppid 110, setsid 112);
+// on Linux the same numbers are the kernel's. Each line is "name: ok (value)".
+// Exit status 7 when all are right.
 
 trusted fun report(name: string, ok: bool, value: int): bool {
     println("${name}: ${if (ok) "ok" else "FAIL"} ($value)")
@@ -115,6 +115,21 @@ trusted fun main: int {
     linuxSyscall4(61, grouped, status, 0, 0)
     good = report("setpgid", ((ablaRuntimeLoadI32(status) >> 8) & 255) == 11,
         ablaRuntimeLoadI32(status)) && good
+    // The test supervisor leaves the terminal session but keeps its parent.
+    val parent = linuxSyscall0(39)
+    val detached = linuxSyscall0(57)
+    if (detached == 0) {
+        val pid = linuxSyscall0(39)
+        val before = linuxSyscall0(110)
+        val session = linuxSyscall0(112)
+        val isolated = before == parent && session == pid && linuxSyscall0(110) == parent &&
+            linuxSyscall1(121, 0) == pid
+        linuxSyscall1(231, if (isolated) 13 else 14)
+    }
+    ablaRuntimeStoreI32(status, -1)
+    val waited = linuxSyscall4(61, detached, status, 0, 0)
+    val result = ablaRuntimeLoadI32(status)
+    good = report("getppid and setsid", detached > 0 && waited == detached && result == (13 << 8), result) && good
     // Errors in Linux's numbering.
     val nobody = linuxSyscall2(62, 2147483646, 0)
     good = report("kill of no process", nobody == -3, nobody) && good
