@@ -1,0 +1,53 @@
+// Keep the advice executable. Check the original detail and location in legacy mode too.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const compiler = resolve(process.argv[2] || 'build/ablac')
+const directory = name => resolve('build/go-ports', name)
+function compile(name, text, status = 0, legacy = false) {
+  const cwd = directory(name)
+  mkdirSync(cwd, { recursive: true })
+  writeFileSync(resolve(cwd, name + '.ab'), text + '\n')
+  const args = ['--emit-llvm', name + '.ab']
+  if (legacy) args.unshift('--diagnostic-format=legacy')
+  const run = spawnSync(compiler, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] })
+  assert.equal(run.status, status, name + '\n' + run.stderr)
+  return run.stderr
+}
+
+function refused(name, text, code, advice, count = 1) {
+  const legacy = compile(name, text, 1, true)
+  const log = compile(name, text, 1)
+  const range = s => s.match(/^source\[\w+\]:.*?:(\d+):(\d+)/m).slice(1).map(Number)
+  assert.ok(legacy.includes(code) && !legacy.includes(advice), legacy)
+  assert.deepEqual(range(log), range(legacy))
+  assert.equal(log.match(/^error\[/gm)?.length, count, log)
+  assert.ok(log.includes(advice), log)
+  const ds = analyze(name, text)
+  const d = ds.find(d => d.message.includes(code))
+  assert.ok(d && JSON.stringify(d.display).includes(advice), JSON.stringify(ds))
+  const [start, end] = range(legacy)
+  // Analyze expands call targets to the full written name.
+  assert.deepEqual(d.range, { start, end: code.startsWith('call.target:') ? start + code.split(':')[1].length : end })
+  assert.equal(ds.filter(d => d.message.startsWith('error[')).length, count)
+  return log
+}
+
+function analyze(name, text) {
+  const cwd = directory(name)
+  const path = resolve(cwd, name + '.ab')
+  const uri = pathToFileURL(path).href
+  const input = [
+    ['initialize', { workspaceRoots: [cwd], clientName: 'ports', clientVersion: '1', analysisMode: 'graph-v2' }],
+    ['document/open', { uri, text: text + '\n', version: 1 }],
+    ['analyze', { roots: [path], fields: ['diagnostics'] }]
+  ].map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
+  const r = spawnSync(compiler, ['analyze', '--stdio'], { input, cwd, encoding: 'utf8' })
+  assert.equal(r.status, 0, r.stderr)
+  return JSON.parse(r.stdout.trim().split('\n').pop()).result.documents.find(d => d.uri === uri).diagnostics
+}
+refused('go', 'fun produce() = 1\nfun main { go produce() }', 'E_PARSE_STATEMENT_SEPARATOR', 'await worker')
+compile('go-name', 'fun go() = 1\nfun main { val worker = thread { go() }\n await worker }')

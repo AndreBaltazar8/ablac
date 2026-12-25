@@ -421,6 +421,7 @@ test-serial: ablac
 	tools/test-beginner-typos.sh $(COMPILER)
 	node tools/test-discarded-result.mjs $(COMPILER)
 	node tools/test-worker-diagnostics.mjs $(COMPILER)
+	node tools/test-go-ports.mjs $(COMPILER)
 	tools/test-parser-eof.sh $(COMPILER)
 	tools/test-misdirected-diagnostics.sh $(COMPILER)
 	tools/test-defer-captures.sh $(COMPILER)
