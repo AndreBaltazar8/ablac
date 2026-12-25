@@ -93,11 +93,75 @@ assert.match(invoke(2, '--diagnostic-format=bad', emit, bad), /usage: .*--diagno
 const repeated = invoke(1, emit, 'tests/cases/semantic-help/repeated.ab');
 assert.equal(payloads(repeated, 'detail: call.target:println').length, 5);
 assert.equal(payloads(repeated, 'help: `println`').length, 1);
-const mixed = fixture('mixed', 'fun main: int {\n    foo()\n    return "a"\n}\n');
+const mixed = fixture('mixed', 'fun main: int {\n    foo()\n    val a = [1, "s"]\n    0\n}\n');
 const output = invoke(1, emit, mixed);
-assert.match(output, /detail: call.target:foo\nerror\[E_SEMANTIC\]: return.type@/);
+assert.match(output, /detail: call.target:foo\nerror\[E_SEMANTIC\]: array.element-type/);
 const original = invoke(1, old, emit, mixed);
-assert.equal(output.slice(output.indexOf('return.type@')), original.slice(original.indexOf('return.type@')));
+assert.equal(output.slice(output.indexOf('array.element-type')), original.slice(original.indexOf('array.element-type')));
+
+const extra = fixture('extra', `class Item(val price: int) {
+    fun total(): int = price
+}
+fun printLine(n: int, b: int = 0): int = n + b
+fun explicit: int { return "a" }
+fun conditions {
+    var count = 0
+    if (count) {}
+    if (count = 3) {}
+    while (count) {}
+}
+fun calls {
+    val f: (int) -> string = 1
+    printLine()
+    printLin(2)
+}
+fun names(item: Item, width: int) {
+    val x = widht
+    val y = item.prcie
+    val z = item.totl()
+}
+fun main {
+    val item = Item(1)
+    item.price = 3
+}
+`);
+const more = invoke(1, emit, extra);
+const previous = invoke(1, old, emit, extra);
+assert.deepEqual(payloads(more, 'detail: '), payloads(previous, error));
+for (const part of [
+    'This `return` must provide `int`, but the value is `string`.',
+    'A `while` condition must be `bool`, but this one is `int`.',
+    'The field `Item.price` is a `val` and cannot be reassigned.',
+    '`f` is declared as `(int) -> string`, but its initial value is `int`.',
+    '`printLine` expects 1 or 2 arguments, but this call supplies none.',
+]) assert.ok(more.includes(error + part), more);
+for (const name of ['printLine', 'width', 'price', 'total'])
+    assert.ok(more.includes('help: Did you mean `' + name + '`?\n'), more);
+assert.match(more, /help: Use `==` to compare values\./);
+assert.doesNotMatch(human, /Use `==`/);
+const compound = fixture('compound', 'fun main {\n    var count = 0\n    if (count += 1) {}\n}\n');
+const compoundError = invoke(1, emit, compound);
+assert.match(compoundError, /detail: if.condition/);
+assert.doesNotMatch(compoundError, /Use `==`/);
+assert.match(previous, /; did you mean `printLine`\?/);
+assert.match(previous, /1 to 2 arguments/);
+const functions = fixture('functions', `fun f(x: int): int = x
+fun bad(): (int) -> string { return f }
+fun main {
+    val g: (int) -> string = f
+    val nullable: ((int) -> string)? = 42
+    val a: array<(int) -> string> = 1
+}
+`);
+const rendered = payloads(invoke(1, emit, functions), error).join('\n');
+assert.doesNotMatch(rendered, /function:|\bi64\b/);
+for (const type of ['(int) -> string', '(int) -> int', '((int) -> string)?', 'array<(int) -> string>'])
+    assert.ok(rendered.includes('`' + type + '`'), rendered);
+const cannot = 'tests/cases/generics/errors/cannot-infer.ab';
+const generic = invoke(1, emit, cannot);
+assert.match(generic, /This call to `make` does not give enough information to infer the type of `T`\./);
+assert.deepEqual(payloads(generic, 'detail: '), ['generic.cannot-infer:make:T']);
+assert.deepEqual(payloads(invoke(1, old, emit, cannot), error), ['generic.cannot-infer:make:T']);
 const unchanged = 'tests/cases/generics/errors/instance-ownership.ab';
 const context = invoke(1, emit, unchanged);
 assert.match(context, /context\[generic-instance\]/);
@@ -114,4 +178,4 @@ assert.match(hidden, /The first argument to `helper` must be `int`/);
 assert.doesNotMatch(hidden, /__abla_/);
 const args = fixture('args', 'import "abla/process"\nfun main: int = if (processArgument(0) == "--diagnostic-format=legacy") 0 else 1\n');
 invoke(0, old, 'run', args, '--', old);
-console.log('diagnostic format: fifteen sentences, legacy records, positions, notes, context, child and program arguments');
+console.log('diagnostic format: nineteen sentences, legacy records, positions, notes, context, child and program arguments');

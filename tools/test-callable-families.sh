@@ -81,7 +81,7 @@ diagnostics+=('ownership.borrow-escape:append:ticket' 'ownership.borrow-escape:l
 # A lambda that returns an interface keeps a named function's checks: each `return`, FnMut, a region's memory, a resource in a
 # plain interface.
 fixtures+=(invalid-lambda-interface-return invalid-lambda-interface-fnmut invalid-lambda-interface-region invalid-lambda-interface-affine)
-diagnostics+=('return.type@' 'initializer is `mut:function:(int)->Shape`' 'region.escape:append'
+diagnostics+=('return.type@' 'initial value is `FnMut(int) -> Shape`' 'region.escape:append'
     'interface.affine-into-plain:Result<Ticket>:Ok<Ticket>')
 
 index=0

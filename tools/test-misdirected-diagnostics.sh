@@ -41,7 +41,7 @@ check() { # file count expected… [!unexpected…] (count = number of `error[` 
 check beside/main.ab 2 "call.target:orgMine" \
     'help: `orgMine` is declared in org_rules.ab, beside this file, which no module of the program imports; add `import "./org_rules.ab"`' \
     "call.target:hiddenRule" '!`hiddenRule` is declared in'
-check tied.ab 1 "call.target:printl" 'did you mean `print` or `println`?'
+check tied.ab 1 "call.target:printl" 'Did you mean `print` or `println`?'
 check nullable-local.ab 1 "call.target:g" '`g` may be null and cannot be called without a check.' \
     'help: `g` has type `(() -> int)?`, so it may be null: call it after a check, `if (g != null) g(...)`, or read it first, `val call = g ?? return`'
 check nullable-field.ab 1 "method.unknown:Box.action" 'The field `Box.action` may be null and cannot be called without a check.' \

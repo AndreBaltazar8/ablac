@@ -155,7 +155,10 @@ private fun bootstrapDiagnosticSpelling(line: string): string {
 }
 
 fun bootstrapCommandLineDiagnostics(raw: string): string {
-    val positioned = bootstrapDiagnosticPositions(raw)
+    val records = bootstrapDiagnosticPositions(raw)
+    // Deduplicate the final repairs. Two identical condition errors may need
+    // different advice when only one was an assignment.
+    val positioned = if (bootstrapLegacyDiagnostics) records else bootstrapRenderHumanDiagnostics(records)
     val seen: Map<string, bool> = Map()
     val pieces: array<string> = []
     var source = ""
@@ -185,8 +188,7 @@ fun bootstrapCommandLineDiagnostics(raw: string): string {
         }
         start = end + 1
     }
-    val output = pieces.join("")
-    if (bootstrapLegacyDiagnostics) output else bootstrapRenderHumanDiagnostics(output)
+    pieces.join("")
 }
 
 // Only the CLI renders sentences. Protocol clients retain canonical records.
@@ -223,7 +225,7 @@ private fun bootstrapRenderHumanDiagnostics(output: string): string {
     var replaces = ""
     var repair = ""
     for (at in 0 until lines.size) {
-        val line = lines[at]
+        val line = bootstrapDiagnosticSourceNames(lines[at])
         if (line.startsWith("error[") || line.startsWith("warning[") || (at == lines.size - 1 && line == "")) {
             if (detail != "") pieces.append("detail: $detail")
             detail = ""
@@ -242,6 +244,17 @@ private fun bootstrapRenderHumanDiagnostics(output: string): string {
                     pieces.append("$prefix$text")
                     continue
                 }
+            }
+        }
+        // Only shorten spelling hints on the four matching name errors.
+        // Leave other suggestions (such as grant names) and editor records intact.
+        if (line.startsWith("help: ") && (detail.startsWith("identifier:") || detail.startsWith("call.target:") ||
+            detail.startsWith("member:") || detail.startsWith("method.unknown:"))) {
+            val marker = "; did you mean "
+            val start = line.indexOf(marker)
+            if (start >= 0) {
+                pieces.append("help: Did you mean ${line.slice(start + marker.size, line.size)}")
+                continue
             }
         }
         if (replaces != "" && line == "help: $replaces") {

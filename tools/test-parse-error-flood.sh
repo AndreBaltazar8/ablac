@@ -153,7 +153,7 @@ near_misses() { # near_misses COUNT: a function with COUNT names and COUNT near 
 suggestions() { # suggestions FILE EXPECTED
     local file=$1 expected=$2 actual
     "$compiler" build "$file" -o "$output_directory/near" > "$output_directory/near-out.txt" 2>&1 || true
-    actual=$(grep -c '^help: .*did you mean' "$output_directory/near-out.txt" || true)
+    actual=$(grep -c '^help: Did you mean' "$output_directory/near-out.txt" || true)
     [[ $actual == "$expected" ]] || { echo "did-you-mean: $actual suggestions in $file, expected $expected"; exit 1; }
 }
 near_misses 250 > "$output_directory/near-250.ab"; suggestions "$output_directory/near-250.ab" 250

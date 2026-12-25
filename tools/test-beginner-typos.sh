@@ -153,9 +153,9 @@ check empty-string E_PARSE_STRING_UNTERMINATED 2:20 'closing double quote' '' '"
 check global-value E_PARSE_MISSING_INITIALIZER 1:7 'val x = value' '' '= ' \
     $'val x @42\nfun main: int = x'
 check function-value E_PARSE_MISSING_BODY 1:15 'write `= value`' '' '= ' 'fun main: int @42'
-check misspelt-method E_SEMANTIC 2:24 'did you mean `double`' 'duble' 'double' \
+check misspelt-method E_SEMANTIC 2:24 'Did you mean `double`' 'duble' 'double' \
     $'class Box(val n: int) { fun double(): int = this.n * 2 }\nfun main: int = Box(2).@()'
-check immutable E_SEMANTIC 3:5 'declare it `var x`' val var \
+check immutable E_SEMANTIC 3:5 'Declare `var x`' val var \
     $'fun main: int {\n    @ x = 1\n    x = 2\n    x\n}'
 grep -F 'note: `x` is declared here with `val`' "$out/immutable.log" >/dev/null
 grep -Fx "  --> $out/immutable.ab:2:5" "$out/immutable.log" >/dev/null

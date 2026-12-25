@@ -12791,7 +12791,8 @@ class BootstrapAnalyzer(
 
     fun aritySentence(target: string, required: int, total: int, given: int) {
         if (total < 0 || required < 0) return
-        val count = if (required != total) "$required to $total arguments"
+        val count = if (required + 1 == total) "$required or $total arguments"
+            else if (required != total) "$required to $total arguments"
             else if (total == 1) "one argument" else if (total == 0) "no arguments" else "$total arguments"
         val supplied = if (given == 0) "none" else "$given"
         this.headline("$target expects $count, but this call supplies $supplied.", bootstrapPendingTypedHelp)
@@ -22999,7 +23000,7 @@ fun bootstrapInferMemberCall(
             val fallback = bootstrapPendingTypedHelp == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)
             val fieldType = analyzer.fieldType(receiver, expression.text)
             if (bootstrapIsNullableFunctionType(fieldType)) analyzer.headline(
-                "The field `${bootstrapShownType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
+                "The field `${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
             else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline("No method called `${bootstrapShortDiagnosticCode(expression.text)}` is visible on `${bootstrapShownCodeType(receiver)}`.",
                 bootstrapUnknownMethodHelp(receiver, expression.text), "Check its spelling and any extension imports.")
             analyzer.fail("method.unknown:${receiver}.${expression.text}@$nameBegin")
@@ -23235,6 +23236,7 @@ fun bootstrapInferMemberAssign(
     if (delegated != "") {
         var action = "assign"
         if (!bootstrapDelegatedIsMutable(delegated)) {
+            analyzer.headline("The delegated property `${bootstrapShownCodeType(receiver)}.${expression.text}` cannot be reassigned.")
             analyzer.failProperty("member.immutable:${receiver}.${expression.text}")
             action = "drop.assign"
         } else if (!bootstrapTypesCompatible(expected, actual)) {
@@ -23262,6 +23264,8 @@ fun bootstrapInferMemberAssign(
     )
     if (!analyzer.fieldIsMutable(receiver, expression.text)) {
         bootstrapPendingTypedHelp = "`${expression.text}` is a `val` field of `${bootstrapShownType(receiver)}`, set when the object is made; declare it `var ${expression.text}` in the class to assign it, or make a new `${bootstrapShownType(receiver)}`"
+        analyzer.headline("The field `${bootstrapShownCodeType(receiver)}.${expression.text}` is a `val` and cannot be reassigned.",
+            bootstrapPendingTypedHelp, "Declare `var ${expression.text}` in the class or make a new `${bootstrapShownCodeType(receiver)}`.")
         analyzer.fail("member.immutable:${receiver}.${expression.text}")
         analyzer.noteTypeRelated(receiver, "`${bootstrapShownType(receiver)}` is declared here")
     }
@@ -24155,6 +24159,9 @@ private fun bootstrapIndexReceiverHelp(analyzer: BootstrapAnalyzer, receiver: st
     "you cannot index `${bootstrapShownCodeType(receiver)}` with `[ ]`. Use an array or a string."
 }
 
+private fun bootstrapReturnValueHelp(expected: string, returned: string): string =
+    "return a value of type `${bootstrapShownType(expected)}`${bootstrapConversionHint(expected, returned)}"
+
 private fun bootstrapWhileConditionHelp(condition: string): string {
     if (bootstrapDiagnosticTypeUnavailable(condition)) return "a `while` condition must be `bool`."
     "a `while` condition must be `bool`, but this one is `${bootstrapShownCodeType(condition)}`."
@@ -24528,12 +24535,16 @@ fun bootstrapInferReturn(
         analyzer.currentResultType != "inferred" &&
         !analyzer.typesCompatible(analyzer.currentResultType, returned) &&
         !analyzer.borrowResultAccepts(analyzer.currentResultType, returned, expression.children[0])) {
+        val expected = analyzer.currentResultType
+        val sentence = if (expected == "void") "This function returns no value, but this `return` gives it `${bootstrapShownCodeType(returned)}`."
+            else if (returned == "void") "This `return` must provide `${bootstrapShownCodeType(expected)}`, but gives no value."
+            else "This `return` must provide `${bootstrapShownCodeType(expected)}`, but the value is `${bootstrapShownCodeType(returned)}`."
+        analyzer.headline(sentence, bootstrapReturnValueHelp(expected, returned), bootstrapConversionRepair(expected, returned))
         analyzer.fail(
             "return.type@${expression.begin}:${analyzer.currentResultType}:$returned"
         )
         // A closure that changes what it captured is an FnMut (one that
         // consumes a capture, an FnOnce): a plain function type can't hold it.
-        val expected = analyzer.currentResultType
         if (returned.size > 4 && returned.slice(0, 4) == "mut:" &&
             !(expected.size > 4 && expected.slice(0, 4) == "mut:")) {
             analyzer.diagnostics =
@@ -24545,7 +24556,7 @@ fun bootstrapInferReturn(
         } else {
             val help = if (expected == "void") "write `return` without a value in a function declared `: void`"
                 else bootstrapLambdaArityHelp(expression.children[0], expected) ??
-                    "return a value of type `${bootstrapShownType(expected)}`${bootstrapConversionHint(expected, returned)}"
+                    bootstrapReturnValueHelp(expected, returned)
             analyzer.diagnostics = "${analyzer.diagnostics}help: $help\n"
         }
     }
@@ -24753,7 +24764,7 @@ fun bootstrapInferLocal(
                         bootstrapPendingTypedHelp = bootstrapLambdaArityHelp(expression.children[0], type) ??
                             bootstrapTypedMismatchHelp(expression.text, type, initializerType, "initializer")
                     }
-                    analyzer.headline("`${expression.text}` is declared as `${bootstrapShownType(type)}`, but its initial value is `${bootstrapShownType(initializerType)}`.",
+                    analyzer.headline("`${expression.text}` is declared as `${bootstrapShownCodeType(type)}`, but its initial value is `${bootstrapShownCodeType(initializerType)}`.",
                         bootstrapTypedMismatchHelp(expression.text, type, initializerType, "initializer"), bootstrapConversionRepair(type, initializerType))
                     analyzer.fail("local.initializer:${expression.text}")
                 } else if (hasInitializer && bootstrapImplicitIntegerNarrowing(
@@ -25294,8 +25305,12 @@ fun bootstrapInferIf(
     }
     if (condition != "bool") {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapIfConditionHelp(condition)
+        // A compound assignment has a synthesized RHS starting at the target (parseAssignmentTail).
+        val test = expression.children[0]
+        val plain = test.kind == "assign" && test.children.size == 1 && test.children[0].begin > test.begin
         analyzer.headline("An `if` condition must be `bool`, but this one is `${bootstrapShownCodeType(condition)}`.",
-            bootstrapIfConditionHelp(condition))
+            bootstrapIfConditionHelp(condition),
+            if (plain) "Use `==` to compare values. A single `=` assigns a value." else "")
         analyzer.fail("if.condition")
     }
     val previousThenScope = analyzer.enterScope()
@@ -25366,6 +25381,9 @@ fun bootstrapInferWhile(
     val condition = analyzer.infer(expression.children[0])
     if (condition != "bool") {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapWhileConditionHelp(condition)
+        val sentence = if (bootstrapDiagnosticTypeUnavailable(condition)) "A `while` condition must be `bool`."
+            else "A `while` condition must be `bool`, but this one is `${bootstrapShownCodeType(condition)}`."
+        analyzer.headline(sentence, bootstrapWhileConditionHelp(condition))
         analyzer.fail("while.condition")
     }
     bootstrapEnterLoop(analyzer, expression)
