@@ -1520,7 +1520,30 @@ async function memberLibraryRoots(mode) {
     }
 }
 
+async function completionVisibility(mode) {
+    const text = 'import "api.ab"\nfun <T: Ticket> read(x: T): int = x.cents()\n' +
+        'fun <U: Ticket> total(xs: array<U>): int {\n    var sum = 0\n    for (item in xs) sum += item.cents()\n    return sum\n}\n' +
+        'fun main: int = read(Single(42))\n';
+    const p = fixture('completion-scope-' + mode, {
+        'main.ab': text, 'api.ab': 'export import "types.ab"\nprivate fun discount(): int = 0\n',
+        'types.ab': 'interface Ticket { fun cents(): int }\nclass Single(val cost: int): Ticket { fun cents(): int = this.cost }\n',
+    });
+    const s = await start(p, { mode });
+    const a = await s.analyze();
+    noErrors(a);
+    for (const name of ['x.', 'item.']) {
+        const members = await succeeded(s, 'query/members', {uri: uri(path.join(p, 'main.ab')),
+            revision: a.revision, offset: text.indexOf(name) + name.length});
+        assert.deepEqual(members?.items.map(m => m.name), ['cents'], name);
+    }
+    const api = a.documents.find(d => d.uri.endsWith('/api.ab'));
+    assert.equal(api.imports.find(i => i.source === 'types.ab').exported, true);
+    assert.equal(api.symbols.find(s => s.name === 'discount').private, true);
+    await s.close();
+}
+
 async function membersQuery(mode) {
+    await completionVisibility(mode);
     await memberLibraryRoots(mode);
     const lib = [
         'class Box(val n: int)',

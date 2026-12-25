@@ -78,12 +78,33 @@ fun bootstrapAnalysisMemberOwner(written: string): string {
 private fun memberWord(byte: int): bool =
     (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || byte == 95 || (byte >= 97 && byte <= 122)
 
-private fun memberImported(document: Json, name: string, module: string): bool {
+// Follow resolved edges only. Plain imports of a facade stay in that file.
+private fun memberImports(index: BootstrapAnalysisGraphQueryIndex, document: Json): array<Json> {
+    val edges: array<Json> = []
+    val seen: Map<string, bool> = Map()
+    val pending = [document]
+    var next = 0
+    while (next < pending.size) {
+        for (edge in pending[next].get("imports").values) {
+            if (edge.getString("alias") != "" || (next > 0 && !edge.has("exported"))) continue
+            val uri = edge.getString("uri")
+            if (seen.has(uri)) continue
+            seen.set(uri, true)
+            edges.append(edge)
+            val imported = index.documents.get(bootstrapAnalysisGraphPath(uri))
+            if (imported != null) pending.append(imported)
+        }
+        next = next + 1
+    }
+    edges
+}
+
+private fun memberImported(imports: array<Json>, name: string, module: string): bool {
     val row = bootstrapPreludeIndexed(name)
     if (row != null) {
         for (each in bootstrapPreludeModuleLists[row]) if (each == module) return true
     }
-    for (entry in document.get("imports").values) {
+    for (entry in imports) {
         val source = entry.getString("source")
         if (source == module) return true
         for (target in bootstrapStandardReexports.get(source) ?? []) if (target == module) return true
@@ -177,6 +198,31 @@ fun bootstrapProjectHeaders(doc: Json?, source: string): Map<string, string> {
     headers
 }
 
+private fun memberBinding(index: BootstrapAnalysisGraphQueryIndex, set: BootstrapAnalysisOccurrenceSet, end: int): Json? {
+    var low = 0
+    var high = set.ends.size
+    while (low < high) {
+        val middle = low + (high - low) / 2
+        if (set.ends[middle] < end) low = middle + 1
+        else high = middle
+    }
+    if (low >= set.ends.size || set.ends[low] != end) return null
+    index.symbols.get(set.ids[low])
+}
+
+// A generic body can use the contract, regardless of which calls happened to
+// instantiate it. For an array loop follow the iterable's identity, not its spelling.
+private fun memberConstraint(index: BootstrapAnalysisGraphQueryIndex, set: BootstrapAnalysisOccurrenceSet, end: int): string {
+    val receiver = memberBinding(index, set, end) ?? return ""
+    val loop = receiver.has("iterableEnd")
+    val binding = if (loop) memberBinding(index, set, receiver.getInt("iterableEnd")) else receiver
+    if (binding == null || binding.getString("kind") != "parameter" || !binding.has("genericParameter")) return ""
+    val written = binding.getString("genericParameter")
+    val name = bootstrapGenericParameterName(written)
+    if (binding.getString("detail") != (if (loop) "array<$name>" else name)) return ""
+    written
+}
+
 fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     val uri = params.getString("uri")
     if (!bootstrapAnalysisGraphUriValid(uri)) return bootstrapAnalysisError(id, "invalid_params", "members requires a local absolute file URI")
@@ -200,6 +246,16 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     while (begin > 0 && memberWord(text[begin - 1])) begin = begin - 1
     // The receiver ends at the `.` before what is typed.
     if (begin == 0 || text[begin - 1] != 46) return bootstrapAnalysisResponse(id, jsonNull())
+    val constraint = memberConstraint(index, set, begin - 1)
+    if (constraint != "") {
+        val members: array<Json> = []
+        val prefix = text.slice(begin, cursor).lowercase()
+        for (bound in bootstrapGenericParameterBounds(constraint)) {
+            for (member in bootstrapAnalysisOwnMembers(index, bootstrapAnalysisMemberOwner(bound), bound, prefix)) members.append(member)
+        }
+        val name = bootstrapGenericParameterName(constraint)
+        return bootstrapAnalysisResponse(id, $json {"receiver": {"type": name, "owner": name}, "items": jsonArray(members)})
+    }
     var type = bootstrapMemberReceiverType(set, text, begin - 1, 0)
     // (Text being typed does not parse and has no type of its own: the editor names the receiver's type from an earlier analysis.)
     if (type == "" && params.get("type").isString()) type = params.getString("type")
@@ -215,7 +271,8 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     val own: array<array<string>> = [[uri, text]]
     // Import edges use graph URIs. Compare with the same escaping and a directory boundary.
     val stdlib = bootstrapPathUnderPrefix(bootstrapAnalysisGraphUri(bootstrapNormalizeModulePath(bootstrapStandardLibraryRoot())))
-    for (entry in document.get("imports").values) {
+    val imports = memberImports(index, document)
+    for (entry in imports) {
         val moduleUri = entry.getString("uri")
         if (moduleUri.startsWith(stdlib) || !moduleUri.endsWith(".ab") || !bootstrapAnalysisGraphUriValid(moduleUri)) continue
         own.append([moduleUri, bootstrapAnalysisGraphModules.acquire(bootstrapAnalysisGraphPath(moduleUri)).source])
@@ -259,7 +316,7 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
         if (seen.has(key)) continue
         seen.set(key, true)
         val line = this.standardHeader("$owner.${found[0]}", found[1])
-        if (memberImported(document, found[0], found[1])) {
+        if (memberImported(imports, found[0], found[1])) {
             items.append($json {"name": found[0], "kind": "function", "signature": line, "module": found[1], "imported": true})
         } else {
             val fixes = bootstrapFrontendImportFix(text, found[1])
@@ -427,7 +484,7 @@ fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: 
     }
     val byClass: Map<string, array<Json>> = Map()
     for (member in symbols) {
-        if (!member.has("containerId")) continue
+        if (!member.has("containerId") || member.has("private")) continue
         val container = member.getString("containerId")
         if (!classes.has(container)) continue
         val kind = member.getString("kind")
@@ -541,7 +598,7 @@ fun BootstrapAnalysisService.graphImportable(id: int, params: Json): string {
     val text = document.getString("text")
     val wanted = prefix.lowercase()
     val imported: Map<string, bool> = Map()
-    for (entry in document.get("imports").values) {
+    for (entry in memberImports(index, document)) {
         imported.set(entry.getString("source"), true)
         imported.set(entry.getString("uri"), true)
     }
