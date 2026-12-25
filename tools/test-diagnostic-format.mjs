@@ -202,6 +202,13 @@ for (const [name, source, headline] of [
 const interpolation = invoke(1, emit, 'tests/cases/semantic-help/class-print.ab');
 assert.match(interpolation, /This template cannot turn `Point` into text\./);
 assert.match(interpolation, /implements `Text`/);
+const map = fixture('map-print', 'fun main {\n    val counts: Map<string, int> = Map()\n    val s = "$counts"\n}\n');
+const mapMessage = invoke(1, emit, map);
+assert.match(mapMessage, /This template cannot turn `Map<string, int>` into text\./);
+assert.match(mapMessage, /^help: .*for \(key in map\.keys\(\)\).*map\.get\(key\)/m);
+assert.match(mapMessage, /^detail: string\.interpolation:map:string:i64$/m);
+assert.doesNotMatch(invoke(1, old, emit, map), /map\.keys/);
+invoke(0, 'build', '--fast', '-o', dir + '/map-loop', fixture('map-loop', 'import "abla/io"\nfun main {\n    val map: Map<string, int> = Map()\n    for (key in map.keys()) println("$key=${map.get(key) ?? 0}")\n}\n'));
 // Parser records already have codes. Change the human headline only.
 for (const [name, source, headline, original] of [
     ['operator', 'fun main: int = 2 +', 'The `+` operator needs a value on its right.', 'expected an expression'],
