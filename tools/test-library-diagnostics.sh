@@ -63,3 +63,9 @@ fun main: int = kit.$member()" >main.ab
     fi
     absent 'Did you mean'
 done
+
+echo 'class Ticket<T>(val guest: T)
+fun main { val t = Ticket<int>("Ada") }' >main.ab
+reject --emit-llvm main.ab
+expect 'parameter `guest` of `Ticket<int>` needs an `int`'
+expect 'detail: constructor.argument:Ticket<i64>'
