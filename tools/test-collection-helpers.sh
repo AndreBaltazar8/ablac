@@ -26,8 +26,8 @@ done
 grep -Fxq ' D1 D2 D10 D20 D30 D1 D2 D3' "$out/collection-helpers-fast.log" || { cat "$out/collection-helpers-fast.log" >&2; exit 1; }
 grep -Fxq ' D10 D20 D30 D40 D50 D60' "$out/borrow-result-in-callee-fast.log" || { cat "$out/borrow-result-in-callee-fast.log" >&2; exit 1; }
 
-# Programs that run to 42: members under `#` without a grant, and an extension written for one receiver type.
-for name in compile-time specific-extension; do
+# Programs that run to 42: members under `#` without a grant, an extension written for one receiver type, and a built-in one without its import.
+for name in compile-time specific-extension any-without-import; do
     "$compiler" build "tests/cases/collection-helpers/$name.ab" -o "$out/$name" --fast --no-cache
     status=0
     "$out/$name" > "$out/$name.log" 2>&1 || status=$?
@@ -43,7 +43,6 @@ refused=(
     'first-returned|ownership.borrow-escape:function.keep|'
     'last-of-objects-is-read-only|ownership.borrow-mutation:member.assign|'
     'own-isempty|generic.overload:isEmpty|'
-    'any-without-import|method.unknown:array:i64.any|'
 )
 for entry in "${refused[@]}"; do
     IFS='|' read -r name code help <<< "$entry"
