@@ -308,26 +308,40 @@ const small = await run(bounded, base, new Map([["main.ab", fib]]));
 check("run: a bounded module still runs a program", small.ok && small.stdout === "fib = 6765\n" && small.status === 3, JSON.stringify({ ok: small.ok, status: small.status }));
 
 const cases = join(root, "tests/cases/wasm-browser-frontend");
-for (const [name, status, stdout] of [
+for (const [name, status, stdout, mayRefuse = false] of [
     ["compiled-hello", 0, "hello from Wasm\n"],
     ["compiled-plain", 0, "Hello, Abla!\n"],
     ["compiled-answer", 0, "The answer is 42\n"],
     ["compiled-template", 0, "-9223372036854775808\nmax 9223372036854775807!\n" +
         "i = 0\nagain 0 -> 1 and -2\ni = 1\nagain 1 -> 2 and -1\ni = 2\nagain 2 -> 3 and 0\n"],
     ["compiled-loop", 7, ""],
+    // Casts and unsigned formatting are outside the subset. If the guest
+    // accepts one, its digits must agree with the CLI, even above 2^63.
+    ["compiled-u64", 0, "9223372036854775809\n", true],
+    ["compiled-named-u64", 0, "18446744073709551615\n", true],
+    ["compiled-named-int", 0, "-3\n", true],
+    ["compiled-u8", 0, "255\n", true],
+    ["compiled-u16", 0, "65535\n", true],
+    ["compiled-u32", 0, "4294967295\n", true],
 ]) {
     const source = readFileSync(join(cases, name + ".ab"));
     const compiled = await compileGuest(bounded, base, new Map([["main.ab", source]]));
-    check(`emit ${name}`, compiled.ok && compiled.wasm instanceof ArrayBuffer && compiled.stdout === "", compiled.stderr.trim());
-    if (!compiled.ok) continue;
-    const guest = await runGuest(compiled.wasm, compiled.stdoutBudget);
-    check(`run ${name}`, guest.stdout === stdout && guest.status === status && guest.memoryBytes === 65536);
+    const guest = compiled.ok ? await runGuest(compiled.wasm, compiled.stdoutBudget) : null;
+    if (mayRefuse && !compiled.ok) {
+        check(`clean refusal ${name}`, compiled.wasm === null && compiled.stdout === "" &&
+            compiled.stderr.includes("error[E_PLAYGROUND_WASM_UNSUPPORTED]"), compiled.stderr.trim());
+    } else {
+        check(`emit ${name}`, compiled.ok && compiled.wasm instanceof ArrayBuffer && compiled.stdout === "", compiled.stderr.trim());
+        if (guest) check(`run ${name}`, guest.stdout === stdout && guest.status === status && guest.memoryBytes === 65536);
+    }
     const cliOutput = wasiDirectory ? join(wasiDirectory, name + ".wasm") : "";
     if (cliOutput && existsSync(cliOutput)) {
         const cli = spawnSync("wasmtime", ["run", cliOutput], { encoding: "utf8", timeout: 30000 });
-        check(`CLI WASI parity ${name}`, !cli.error && cli.status === guest.status && cli.stdout === guest.stdout,
+        check(`CLI WASI ${guest ? "parity" : "reference"} ${name}`, !cli.error &&
+            cli.status === (guest?.status ?? status) && cli.stdout === (guest?.stdout ?? stdout),
             cli.error?.message ?? String(cli.stderr).trim());
     } else console.log(`skip CLI WASI parity ${name} (wasmtime or its comparison module is missing)`);
+    if (!guest) continue;
     if (name === "compiled-template") {
         const capped = await runGuest(compiled.wasm, 5);
         check("guest output can stop inside a decimal", capped.status === 1 && capped.outputTruncated && capped.stdout === "-9223");
