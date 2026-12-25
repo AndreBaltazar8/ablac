@@ -284,7 +284,8 @@ AB
 expect 'newly created object is always `false`'
 expect 'newly created array is always `true`'
 expect 'Compare the fields'
-expect 'Compare the lengths'
+expect 'xs.sameElements(ys)'
+expect 'sameElementsBy'
 expect 'Use `xs.isEmpty()`'
 expect 'Use `!xs.isEmpty()`'
 "$compiler" build main.ab -o check >log 2>&1

@@ -8,9 +8,13 @@ Two Kotlin data class instances can be equal because their constructor
 fields are equal. In Abla, `==` on objects asks whether both names refer to
 the same instance. A [copy](language.md#copy-with-selected-fields-replaced)
 is a new instance. Arrays and maps also compare by identity.
+For Kotlin’s `contentEquals` on scalar arrays, use
+[`sameElements`](stdlib/arrays.md#comparing-array-contents). For arrays of
+objects, pass the comparison to `sameElementsBy`.
 
 ```abla
 import "abla/io"
+import "abla/array/equality"
 
 class Point(val x: int, val y: int = 0)
 fun Point.samePosition(p: Point): bool = this.x == p.x && this.y == p.y
@@ -19,9 +23,12 @@ fun main {
     val p = Point(y = 3, x = 2)
     val other = p.copy()
     val (x, y) = other
+    val same = [p].sameElementsBy([other]) { a, b -> a.samePosition(b) }
+    println("${[x, y].sameElements([2, 3])} $same")
     println("$x $y ${p == other} ${p.samePosition(other)}")
 }
 // output:
+// true true
 // 2 3 false true
 ```
 

@@ -30,8 +30,11 @@ fun main {
 Rust's `Vec` compares elements and a struct can derive `PartialEq`.
 Abla's default `==` on arrays and class instances compares identity.
 Two successful parses can produce distinct trees with the same contents.
+Use [`sameElements`](stdlib/arrays.md#comparing-array-contents) for scalar arrays
+and `sameElementsBy` to choose which fields to compare.
 
 ```abla
+import "abla/array/equality"
 import "abla/io"
 
 class Num(val n: int)
@@ -41,10 +44,10 @@ fun main {
     val b = Num(7)
     val xs = [1, 2]
     val ys = [1, 2]
-    println("${a == b} ${a.n == b.n} ${xs == ys}")
+    println("${a == b} ${a.n == b.n} ${xs == ys} ${xs.sameElements(ys)}")
 }
 // output:
-// false true false
+// false true false true
 ```
 
 ### 3. Word boundaries and case conversion are ASCII

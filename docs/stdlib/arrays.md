@@ -140,6 +140,10 @@ Use `sameElementsBy` for objects, nested arrays or a comparison of your
 own. Different lengths give `false` without calling the predicate. Otherwise
 it runs from left to right and stops at the first mismatch.
 
+Both helpers stop at the first difference, so timing can reveal where it is.
+For secret tokens or MACs, use `constantTimeEquals(left, right)` from
+`abla/crypto` on equal-length byte strings at runtime.
+
 ```abla
 import "abla/array/equality"
 import "abla/io"
