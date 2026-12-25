@@ -83,3 +83,9 @@ for (const op of ['timeout(10)', 'cancel()']) {
     'method.unknown:', 'shared stop flag')
 }
 refused('selection', 'fun main {\n select {\n case n = <-jobs: return\n }\n}', 'E_PARSE_STATEMENT_SEPARATOR', 'orElse')
+
+const net = 'import "abla/net"\nfun main {\n val server = tcpListenAddress(ipv4Loopback(0))\n '
+refused('dial', net + 'tcpConnectAddress(ipv4Loopback(1), 5000)\n}', 'call.target:tcpConnectAddress', 'tcpConnect(ipv4Loopback')
+for (const op of ['shutdown()', 'acceptWithTimeout(50)'])
+  refused(op.split('(')[0], net + 'server.' + op + '\n}', 'method.unknown:', 'await the workers')
+
