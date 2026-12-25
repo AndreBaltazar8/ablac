@@ -1544,6 +1544,17 @@ async function completionVisibility(mode) {
 
 async function membersQuery(mode) {
     await completionVisibility(mode);
+    const textWithPrelude = 'fun value(m: Map<string, int>): int {\n    return m.getOrDefault("a".trim(), 0)\n}\nfun main: int = 0\n';
+    const projectWithPrelude = fixture('builtin-completion-' + mode, {'main.ab': textWithPrelude});
+    const prelude = await start(projectWithPrelude, {mode});
+    const program = await prelude.analyze();
+    noErrors(program);
+    for (const [prefix, name] of [['m.', 'getOrDefault'], ['"a".', 'trim']]) {
+        const answer = await succeeded(prelude, 'query/members', {uri: uri(path.join(projectWithPrelude, 'main.ab')),
+            revision: program.revision, offset: textWithPrelude.indexOf(prefix) + prefix.length});
+        assert.ok(answer?.items.some(item => item.name === name && item.imported && !item.import), prefix);
+    }
+    await prelude.close();
     await memberLibraryRoots(mode);
     const lib = [
         'class Box(val n: int)',
