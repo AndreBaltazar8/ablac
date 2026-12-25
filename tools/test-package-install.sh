@@ -144,8 +144,10 @@ done
     build_error 'usage:' 1 main.ab --offline --project .
     build_error 'usage:' 1 --project "" main.ab --offline
     build_error 'usage:' 1 --offline -- main.ab
-    build_error 'usage:' 1 --release main.ab --offline
-    build_error 'usage:' 1 main.ab --release --offline
+    build_error 'already optimized' 0 --release main.ab --offline
+    build_error 'already optimized' 0 main.ab --release --offline
+    build_error 'usage:' 1 --no-such-option main.ab --offline
+    build_error 'usage:' 1 main.ab --no-such-option --offline
     [[ ! -d $ABLA_PACKAGE_CACHE/git ]] || fail 'offline build filled the cache'
     echo malformed > abla.lock
     build_error E_PACKAGE_MANIFEST 0 main.ab --offline
