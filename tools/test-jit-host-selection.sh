@@ -39,3 +39,26 @@ for program in bootstrap/block modules/filesystem modules/host-runtime; do
 done
 printf '%s\n' \
     'JIT host resolution: pure, portable-raw and host-capability programs ran in process, no adapter built'
+
+# A thread the program leaves running ends with the process, as in a built program: its code and arguments stay until
+# then (unloading them after main crashed such a run).
+cat > "$work/threads.ab" <<'AB'
+import "abla/io"
+import "abla/process/arguments"
+fun main {
+    thread { 3 }
+    thread { while (true) { if (processArgument(0) != "hello") eprintln("wrong argument") } }
+}
+AB
+for mode in --live --no-live; do
+    for _ in 1 2 3 4 5; do
+        status=0
+        "$compiler" run --fast "$mode" "$work/threads.ab" -- hello > "$work/threads.log" 2>&1 || status=$?
+        if [[ $status != 0 || -s $work/threads.log ]]; then
+            printf 'jit host selection: %s with threads left running exited %s\n' "$mode" "$status" >&2
+            cat "$work/threads.log" >&2
+            exit 1
+        fi
+    done
+done
+printf 'jit host selection: threads left running at the end of main passed\n'

@@ -854,10 +854,7 @@ private trusted fun llvmOrcCallMain(address: int, program: string, arguments: ar
     // The program may run threads of its own, whose thread-locals (emulated on macOS: abla/runtime/emutls) allocate from
     // this process's heap: its lock must be live before the first of them exists.
     runtimeMemoryEnableSharing()
-    var block = llvmOrcMainBlock(program, arguments)
-    val status = ablaUnsafeCallExact_I32_I32_Pointer(address, arguments.size + 1, block.address)
-    block.close()
-    status
+    ablaUnsafeCallExact_I32_I32_Pointer(address, arguments.size + 1, llvmOrcMainBlock(program, arguments))
 }
 
 // `main`'s address, its argument count and the address of its argv block, for the thread that runs it (private: one made
@@ -909,19 +906,18 @@ trusted fun LlvmOrcSession.runMainWatched(program: string, arguments: array<stri
 // result once it returns. `ablac run --watch` waits for source changes in `step`.
 private trusted fun llvmOrcCallMainWatched(address: int, program: string, arguments: array<string>, step: () -> void): int {
     runtimeMemoryEnableSharing()
-    var block = llvmOrcMainBlock(program, arguments)
-    val call = Shared(LlvmOrcMainCall(address, arguments.size + 1, nativePointerAddress(block.address)))
+    val block = llvmOrcMainBlock(program, arguments)
+    val call = Shared(LlvmOrcMainCall(address, arguments.size + 1, nativePointerAddress(block)))
     val done = Mutex(LlvmOrcMainDone(false))
     val running = done.clone()
     val runner = thread { llvmOrcRunMainCall(call, running) }
     while (!done.with(llvmOrcIsDone)) step()
-    val status = await runner
-    block.close()
-    status
+    await runner
 }
 
-// The argv block: [program, arguments…, NULL], then the host's envp and NULL, then the argument strings.
-private trusted fun llvmOrcMainBlock(program: string, arguments: array<string>): NativeByteBuffer {
+// The argv block: [program, arguments…, NULL], then the host's envp and NULL, then the argument strings. It is never
+// freed: a thread the program leaves running can still read its arguments and environment.
+private trusted fun llvmOrcMainBlock(program: string, arguments: array<string>): i64* {
     val argc = arguments.size + 1
     val environment = linuxEnvironmentPointer()
     var environmentCount = 0
@@ -957,7 +953,8 @@ private trusted fun llvmOrcMainBlock(program: string, arguments: array<string>):
         entry = entry + 1
     }
     block.storePointer((argc + 1 + environmentCount) * 8, nativeNullPointer())
-    block
+    block.closed = true // The caller keeps the storage.
+    block.address
 }
 
 // Returns the JIT-compiled program's main result. Infrastructure failures use
