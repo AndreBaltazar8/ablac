@@ -6,56 +6,36 @@ until you await it. See [Threads](concurrency.md#threads).
 
 ## Channels and a bounded pool
 
-In Abla `slot <- 42` compares `slot` with negative 42. A delegated TVar
-uses `slot = 42` inside `atomic`. For a small bounded queue, check the
-capacity and update the array in one transaction. `retry` waits for a
-change to a TVar the transaction read. Closing lets workers drain the
-remaining jobs. This recipe copies the queue on each update, so keep it
-short.
+`Channel<T>` is Go's buffered channel, with methods in place of the arrow:
+`jobs.send(42)` for `jobs <- 42` and `jobs.receive()` for `<-jobs`. (In Abla
+`slot <- 42` compares `slot` with negative 42.) The capacity is at least 1.
+`receive` returns `null` once the channel is closed and empty, so
+`receive() ?? break` does what `range` does. See
+[Channels](concurrency.md#channels) for what a channel can carry.
 
 ```abla
 import "abla/io"
+import "abla/channel"
 
-var jobs: array<int> by TVar([])
-var closed: bool by TVar(false)
 resource class Settings(val factor: int)
-
-fun take(): int? = atomic {
-    if (jobs.size == 0) {
-        if (!closed) retry
-        null
-    } else {
-        val copy = jobs.mapped { x -> x }
-        val value = copy.takeAt(0)
-        jobs = copy
-        value
-    }
-}
 
 fun main {
     val settings = Shared(Settings(2))
+    val jobs = Channel<int>(4)
     val workers: array<Thread<int>> = []
     for (i in 0 until 2) {
         val config = settings.clone()
         workers.append(thread {
             var total = 0
             while (true) {
-                val job = take() ?? break
+                val job = jobs.receive() ?? break
                 total += job * config.get().factor
             }
             total
         })
     }
-    for (n in 1 until 11) {
-        atomic {
-            if (jobs.size == 4) retry
-            val copy = jobs.mapped { x -> x }
-            copy.append(n)
-            jobs = copy
-            true
-        }
-    }
-    atomic { closed = true }
+    for (n in 1 until 11) jobs.send(n)
+    jobs.close()
     var sum = 0
     for (worker in move(workers)) sum += await worker
     println("$sum")
@@ -71,9 +51,10 @@ a thread, so move the array into the loop or take one handle out with
 
 ## Cancellation, timeouts and select
 
-A stop flag is cooperative. In a pipeline, check it **inside** both the
-send and receive transactions before they can retry, so cancellation wakes
-blocked workers on either side. Check it between CPU-bound steps too.
+To stop a pipeline, `cancel` its channels: every blocked `send` and
+`receive` returns. Check a stop flag, a `TVar<bool>`, between CPU-bound steps.
+
+`select` over several channels has no equivalent yet. Waiting on `TVar`s does.
 
 `orElse` tries the next arm when the first retries. Unlike Go's `select`,
 the first ready arm wins. Here a timer changes a TVar after 20 ms. The

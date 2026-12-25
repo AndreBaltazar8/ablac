@@ -62,6 +62,7 @@ adjacent comments, not `@param` tags in a function's comment.
 | [Hashing, encryption and encoding](stdlib/security-and-dates.md) | `abla/crypto` |
 | [Dates: calendar fields, ISO 8601 and HTTP dates, days between dates](stdlib/security-and-dates.md#dates-abladate) | `abla/date`, `abla/date/rfc3339` |
 | [Testing](stdlib/testing.md) | `abla/test` and `ablac test` |
+| [Channels between threads](concurrency.md#channels) | `abla/channel` |
 | [CSV](stdlib/csv.md) | `abla/csv`, `abla/csv/file` |
 | [JSON](json.md) | `abla/json`, `abla/http/json`, `$json` |
 | [Networking](networking.md) | `abla/net`, `abla/http/*`, `abla/websocket/*`, `abla/tls/pure`, `abla/dns`, `abla/dns/async`, `abla/jwt` |
@@ -90,6 +91,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/collections` | ring-buffer double-ended queues |
 | `abla/collections/set` | insertion-ordered hash sets (`set<K>()`, `setOf(values)`) |
 | `abla/collections/render` | `Set.asText()` for interpolation and printing |
+| `abla/channel` | bounded queues between threads ([Channels](concurrency.md#channels)) |
 | `abla/map` | Automatic `getOrDefault` on maps (`isEmpty`, `size`, `get`, `set` and the rest are built in); automatic `entries()`, the keys with their values as `array<MapEntry<K, V>>` (`key`, `value`) |
 | `abla/tuple` | `Pair<A, B>` (`first`, `second`) and `Triple<A, B, C>` (`first`, `second`, `third`): classes for two or three results, taken apart by `val (a, b) = pair` |
 | `abla/result` | `Result<T>` (`Ok<T>`, `Err<T>`), `Failure(code, message, detail)`, `valueOrNull`, `unwrap`, `orFail`, `failed`; `ResourceResult<T>` for a resource value ([results](stdlib/result.md)) |

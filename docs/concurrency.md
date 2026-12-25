@@ -226,8 +226,7 @@ fun main {
 
 ## Threads
 
-For a bounded queue and a pool joined with `for (worker in move(workers))`,
-see [Channels and a bounded pool](coming-from-go.md#channels-and-a-bounded-pool).
+To pass values between threads, see [Channels](#channels).
 
 `thread { ... }` starts an operating-system thread immediately and returns
 a `Thread<T>`. `await` joins it and returns its result. A thread that goes
@@ -264,15 +263,15 @@ two results always add up to 30.
 A thread shares nothing by accident:
 
 - A thread body may capture only `Shared<T>`, `Mutex<T>` and `Weak<T>`
-  handles, which move into the thread, and `TVar<T>`s, which change only in
-  [transactions](language.md#transactions). Clone a handle first if the
+  handles, which move into the thread, `TVar<T>`s, which change only in
+  [transactions](language.md#transactions), and [channels](#channels). Clone a handle first if the
   parent needs it too (`thread.capture-type`).
 - It can't assign to a captured variable (`thread.capture-mutation`) or name
   a mutable top-level `var` (`thread.mutable-global`).
 - Every global it reaches, in its body or through the functions, methods and
   function values it calls, must be one no other thread can change: a `val`
   of a scalar, a string, a function, or a `Shared`, `Mutex` or `Weak`
-  handle or a `TVar` (or an optional one of those), a `val` or `var`
+  handle, a `TVar` or a channel (or an optional one of those), a `val` or `var`
   delegated to a `TVar` (`var balance: int by TVar(100)`; replacing its
   delegate in a thread is `thread.mutable-global`), or a compile-time value. A class
   instance, an array, a map or a `var` is `thread.shared-global:<name>`:
@@ -321,6 +320,64 @@ fun main {
 
 To share a mutable counter, define a resource class for it and wrap an instance in a `Mutex`
 ([ownership.md](ownership.md#sharing-cell-shared-weak-mutex)).
+
+## Channels
+
+A `Channel<T>` from `abla/channel` hands values from one thread to another,
+oldest first. It holds up to the number of values given when it is made, and
+any number of threads may send and receive. A thread may capture one.
+
+```abla
+import "abla/io"
+import "abla/channel"
+
+fun main {
+    val jobs = Channel<int>(4)
+    val results = Channel<int>(4)
+    val workers: array<Thread<void>> = []
+    for (i in 0 until 2) {
+        workers.append(thread {
+            while (true) {
+                val job = jobs.receive() ?? break
+                results.send(job * job)
+            }
+        })
+    }
+    val sender = thread {
+        for (n in 1 until 11) jobs.send(n)
+        jobs.close()
+    }
+    var sum = 0
+    for (n in 1 until 11) sum += results.receive() ?? 0
+    await sender
+    for (worker in move(workers)) { await worker }
+    println("$sum")
+}
+// output:
+// 385
+```
+
+| Call | What it does |
+|---|---|
+| `send(value)` | waits for room, then queues `value`; `false` once the channel is closed |
+| `trySend(value)` | queues `value` if there is room now; `false` if not |
+| `receive()` | waits for the oldest value; `null` once the channel is closed and empty |
+| `tryReceive()` | the oldest value if there is one now, else `null` |
+| `close()` | refuses further sends; what is queued can still be received |
+| `cancel()` | refuses further sends and drops what is queued, so every waiting thread returns |
+
+Close a channel when its last sender is done: a receiver's loop ends at the
+`null`. To stop early, `cancel` it. A `send` or `receive` that no other thread
+could ever complete panics instead of waiting forever.
+
+Both threads keep what is sent, so a channel carries only values no thread
+can change: numbers, `bool`, `string`, enums, a `TVar` or another channel,
+and classes whose fields are all `val`s of such types. An array, a map, a
+function, a resource or an optional value is `channel.element:<type>`.
+
+A transaction can't use a channel, because an abandoned attempt couldn't
+take back what it sent (`stm.effect:thread`), and neither can code that runs
+at compile time.
 
 ## Cooperative cancellation
 
@@ -554,7 +611,8 @@ expression ([compile-time.md](compile-time.md#expression)).
 | `ownership.await-borrow` | `await` on a borrowed task, such as a loop element |
 | `task.affine-result`, `thread.affine-result` | a task or thread whose result is affine or borrowed |
 | `await.operation` | `await` without an operand |
-| `thread.capture-type` | a local capture must be a `Shared`, `Mutex` or `Weak` handle or a `TVar` |
+| `thread.capture-type` | a local capture must be a `Shared`, `Mutex` or `Weak` handle, a `TVar` or a `Channel` |
+| `channel.element:<type>` | a channel of a type whose values could change after they are sent |
 | `thread.capture-mutation` | a thread body assigns to a captured variable |
 | `thread.mutable-global` | a thread body names a mutable top-level `var` |
 | `thread.shared-global:<name>@<offset>` | a thread reaches a global another thread may change or alias |
