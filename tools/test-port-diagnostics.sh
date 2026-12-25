@@ -270,7 +270,9 @@ fun main {
     val third = [1, 2] != xs
     val fourth = p.copy(x = 3) != p
     val fifth = xs == [1, 2]
-    val negatives = k == k.copy() && p == same(p) && shadow(p) && xs == xs &&
+    val empty = xs == []
+    val nonempty = [] != xs
+    val negatives = empty == xs.isEmpty() && nonempty == !xs.isEmpty() && k == k.copy() && p == same(p) && shadow(p) && xs == xs &&
         Color.Red != Color.Blue && "a" == "a" && 1 == 1
     val maybe: P? = p
     val present = maybe != null
@@ -278,11 +280,13 @@ fun main {
 }
 AB
 "$compiler" --emit-llvm main.ab >/dev/null 2>log
-[[ $(grep -c '^warning\[W_FRESH_IDENTITY\]' log) == 5 ]] || { cat log; exit 1; }
+[[ $(grep -c '^warning\[W_FRESH_IDENTITY\]' log) == 7 ]] || { cat log; exit 1; }
 expect 'newly created object is always `false`'
 expect 'newly created array is always `true`'
 expect 'Compare the fields'
 expect 'Compare the lengths'
+expect 'Use `xs.isEmpty()`'
+expect 'Use `!xs.isEmpty()`'
 "$compiler" build main.ab -o check >log 2>&1
-[[ $(grep -c '^warning\[W_FRESH_IDENTITY\]' log) == 5 ]]
+[[ $(grep -c '^warning\[W_FRESH_IDENTITY\]' log) == 7 ]]
 [[ $(./check) == 'false false true true false true true' ]]
