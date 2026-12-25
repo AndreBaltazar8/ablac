@@ -12099,10 +12099,10 @@ class BootstrapAnalyzer(
     // overload resolution records.
     var overloadBodyBegin: int = -1,
     var overloadBodyEnd: int = -1,
-    // The label of each loop being analyzed ("" for an unlabeled one),
+    // The loops being analyzed,
     // innermost last. Only the last loopDepth of them enclose the code
     // being analyzed: a lambda sets loopDepth to 0, hiding its caller's.
-    val loopLabels: array<string> = [],
+    val enclosingLoops: array<BootstrapExpression> = [],
     var namedProbe: BootstrapNamedProbe? = null,
     // The did-you-mean searches made so far in each file (a search reads every name code here can reach: the first few hundred of a file are made).
     val suggestionSearches: Map<string, int> = Map(),
@@ -23300,6 +23300,7 @@ fun bootstrapInferMemberCall(
         }
         result = "void"
     } else if (expression.text == "takeAt" && bootstrapIsArrayType(receiver)) {
+        bootstrapCheckLoopShrink(analyzer, expression)
         if (bootstrapIsBorrowType(rawReceiver)) {
             analyzer.fail("ownership.borrow-mutation:takeAt")
         }
@@ -23320,6 +23321,7 @@ fun bootstrapInferMemberCall(
     } else if ((expression.text == "truncate" ||
                 expression.text == "clear") &&
                bootstrapIsArrayType(receiver)) {
+        bootstrapCheckLoopShrink(analyzer, expression)
         // `items.truncate(n)` keeps the first n elements (0 <= n <=
         // size, else a trap) and `items.clear()` keeps none; the
         // array keeps its capacity for what is appended next.
@@ -23593,6 +23595,11 @@ fun bootstrapInferMemberCall(
         // The extension the call selects by its receiver's type, for the evaluator, which would select by the value's class.
         if (resolvedTarget >= 0 && resolvedTarget < analyzer.declarations.size &&
             analyzer.declarations[resolvedTarget].extensionOwner != "") {
+            if (analyzer.loopDepth > 0 && expression.text.startsWith("remove") && bootstrapIsArrayType(receiver)) {
+                val file = bootstrapGenericSourceFile(analyzer.declarations[resolvedTarget].sourceIdentity)
+                if (file.endsWith("/abla/array/entry.ab") && bootstrapStandardLibraryModuleSource(file))
+                    bootstrapCheckLoopShrink(analyzer, expression)
+            }
             bootstrapRecordExtensionCall(analyzer.extensionCalls, analyzer.currentSourceIdentity, expression,
                 bootstrapNormalizeType(analyzer.declarations[resolvedTarget].extensionOwner))
         }
@@ -23762,7 +23769,7 @@ private @inline fun bootstrapPossibleDiscard(type: string): bool =
 // its tail to the parent, including an inferred function or lambda result.
 private fun bootstrapDiscardResult(analyzer: BootstrapAnalyzer, value: BootstrapExpression, type: string): void {
     if (type[0] != 82 && type[0] != 116) return // Result or task
-    val sites = bootstrapDiscardedResults
+    val sites = bootstrapStatementWarnings
     if (sites == null || analyzer.generics.probing || analyzer.inferredResults.quietDepth > 0 ||
         analyzer.currentGeneratedNamespace != "" || value.begin < 0 || value.end <= value.begin) return
     var statement = value
@@ -23774,7 +23781,7 @@ private fun bootstrapDiscardResult(analyzer: BootstrapAnalyzer, value: Bootstrap
     if (!deferred && !isResult) return
     if (bootstrapDiscardedParameter(analyzer, statement)) return
     val propagate = analyzer.currentBody.kind == "block" && bootstrapStandardResult(analyzer, analyzer.currentResultType)
-    sites.append(BootstrapDiscardedResult(analyzer.currentSourceIdentity, statement.begin, statement.end, deferred, propagate && isResult, !isResult))
+    sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, statement.begin, statement.end, deferred, propagate && isResult, !isResult))
 }
 
 // A T in a template can happen to be Result<int> in one instance.
@@ -26014,6 +26021,61 @@ fun bootstrapInferWhile(
     result
 }
 
+// Unlike bootstrapStatementLeaves, continue reaches the next array read.
+fun bootstrapLeavesArrayLoop(node: BootstrapExpression, nested: bool, label: string): bool {
+    if (node.kind == "return") return true
+    if (node.kind == "break") return !nested || (label != "" && node.text == label)
+    if (node.kind == "block" && node.children.size > 0)
+        return bootstrapLeavesArrayLoop(node.children[node.children.size - 1], nested, label)
+    node.kind == "if" && node.children.size == 3 &&
+        bootstrapLeavesArrayLoop(node.children[1], nested, label) &&
+        bootstrapLeavesArrayLoop(node.children[2], nested, label)
+}
+
+// Follow just the path to the mutating call. A previous assignment may
+// have replaced the binding. A later exit must cover this particular arm.
+fun bootstrapShrinkReachesNext(
+    node: BootstrapExpression, at: int, name: string, nested: bool, label: string
+): bool {
+    if (node.kind == "return") return false
+    if (node.kind == "for" && bootstrapForName(node) == name) return false
+    val inner = nested || node.kind == "for" || node.kind == "while" || node.kind == "do.while"
+    var i = 0
+    while (i < node.children.size) {
+        val child = node.children[i]
+        if (child.begin <= at && at < child.end) {
+            if (node.kind == "block" && i + 1 < node.children.size &&
+                bootstrapLeavesArrayLoop(node, inner, label)) return false
+            return bootstrapShrinkReachesNext(child, at, name, inner, label)
+        }
+        if (node.kind == "block" && child.end <= at &&
+            (((child.kind == "local.val" || child.kind == "local.var") && child.text == name) ||
+             bootstrapExpressionAssigns(child, name))) return false
+        i += 1
+    }
+    true
+}
+
+// Only reached on the array builtins and the standard array removal extensions.
+fun bootstrapCheckLoopShrink(analyzer: BootstrapAnalyzer, call: BootstrapExpression): void {
+    val sites = bootstrapStatementWarnings
+    if (sites == null || analyzer.loopDepth == 0 || call.children[0].kind != "identifier") return
+    val name = call.children[0].text
+    var i = analyzer.enclosingLoops.size
+    while (i > analyzer.enclosingLoops.size - analyzer.loopDepth) {
+        i -= 1
+        val loop = analyzer.enclosingLoops[i]
+        if (loop.kind != "for") continue
+        if (bootstrapForName(loop) == name) return
+        val source = loop.children[0]
+        if (source.kind == "identifier" && source.text == name &&
+            bootstrapShrinkReachesNext(loop.children[1], call.begin, name, false, bootstrapLoopLabel(loop))) {
+            sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, call.begin, call.end, false, false, false, true))
+            return
+        }
+    }
+}
+
 // A loop's body is analyzed between these: they count the loop in
 // loopDepth and keep its label, rejecting a label an enclosing loop of the
 // same function already has.
@@ -26024,14 +26086,14 @@ fun bootstrapEnterLoop(var analyzer: BootstrapAnalyzer, loop: BootstrapExpressio
         analyzer.inferSource = analyzer.currentSourceIdentity
         analyzer.fail("loop.label-shadowed:$label")
     }
-    analyzer.loopLabels.append(label)
+    analyzer.enclosingLoops.append(loop)
     analyzer.loopDepth = analyzer.loopDepth + 1
     return
 }
 
 fun bootstrapLeaveLoop(var analyzer: BootstrapAnalyzer): void {
     analyzer.loopDepth = analyzer.loopDepth - 1
-    analyzer.loopLabels.truncate(analyzer.loopLabels.size - 1)
+    analyzer.enclosingLoops.truncate(analyzer.enclosingLoops.size - 1)
     return
 }
 
@@ -26039,8 +26101,8 @@ fun bootstrapLeaveLoop(var analyzer: BootstrapAnalyzer): void {
 // is, or -1 when none is.
 fun bootstrapEnclosingLoopLabel(analyzer: BootstrapAnalyzer, label: string): int {
     var depth = 0
-    while (depth < analyzer.loopDepth && depth < analyzer.loopLabels.size) {
-        if (analyzer.loopLabels[analyzer.loopLabels.size - 1 - depth] == label) {
+    while (depth < analyzer.loopDepth && depth < analyzer.enclosingLoops.size) {
+        if (bootstrapLoopLabel(analyzer.enclosingLoops[analyzer.enclosingLoops.size - 1 - depth]) == label) {
             return depth
         }
         depth = depth + 1

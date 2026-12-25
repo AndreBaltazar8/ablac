@@ -51,11 +51,13 @@ for (const name of ["parameter.ab", "default.ab"]) {
 }
 // A warning survives a successful Check and belongs to the user's file.
 {
-    const source = 'import "abla/result"\nfun main: int {\n    failed<int>("save", "full")\n    task { 1 }\n    0\n}\n';
+    const source = 'import "abla/result"\nfun main: int {\n    failed<int>("save", "full")\n    task { 1 }\n    val a = [1]\n    for (x in a) a.clear()\n    0\n}\n';
     const files = new Map([["main.ab", source]]);
     const checked = await compile(module, base, files);
     const evaluated = await run(module, base, files);
     const warning = evaluated.locations.find(l => l.code === "W_DISCARDED_RESULT");
+    check("shrinking array in Check and Run", checked.stderr.includes("warning[W_LOOP_SHRINKS_ARRAY]") &&
+        evaluated.locations.some(l => l.code === "W_LOOP_SHRINKS_ARRAY" && l.line === 6), checked.stderr.slice(-400));
     check("discarded Task is a warning in Check", checked.stderr.includes("warning[W_DISCARDED_TASK]") &&
         evaluated.locations.some(l => l.code === "W_DISCARDED_TASK" && l.line === 4), checked.stderr.slice(-400));
     check("discarded Result is a warning in Check", checked.status === 0 &&

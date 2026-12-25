@@ -199,9 +199,34 @@ for (const [i, prefix] of ['', 'val _ignored = '].entries()) {
   edit(uri, 8 + i, 'fun main { ' + prefix + 'task { 1 } }\n')
   calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')] }])
 }
+const loopVersion = calls.length
+const shrink = 'W_LOOP_SHRINKS_ARRAY'
+const loop = 'fun main { val a = [1, 2]; for (x in a) { if (x == 1) a.clear() } }\n'
+for (const [i, text] of [loop, loop.replace('a.clear()', '{ a.clear(); break }')].entries()) {
+  edit(uri, 10 + i, text)
+  calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')], fields: ["diagnostics"] }])
+}
+write('loop.ab', loop)
+const loopLog = invoke(['fix', '--check', 'loop.ab']).stderr
+assert.match(loopLog, /W_LOOP_SHRINKS_ARRAY/)
+assert.match(loopLog, /filter.*backwards/)
+for (const [body, count] of [
+  ['a.removeAt(0)', 1], ['a.removeLast()', 1], ['a.removeLastOrNull()', 1],
+  ['a.takeAt(0)', 1], ['a.truncate(0)', 1], ['a.clear(); continue', 1],
+  ['a.append(x)', 0], ['a.clear(); break', 0], ['if (x == 1) { a.clear(); other.clear(); return }', 0],
+  ['a.clear(); if (x == 1) break else return', 0], ['a = other; a.removeAt(0)', 0],
+  ['if (x == 1) { val a = [1]; a.clear() }', 0], ['other.removeLast()', 0]
+]) {
+  write('loop.ab', `import "abla/array"\nfun main { var a = [1, 2]; val other = [3]; for (x in a) { ${body} } }`)
+  const log = invoke(['--emit-llvm', 'loop.ab']).stderr
+  assert.equal(log.split(shrink).length - 1, count, body + '\n' + log)
+}
 const input = calls.map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
 const replies = invoke(['analyze', '--stdio'], input).stdout.trim().split('\n').map(s => JSON.parse(s))
 for (const i of [0, 1]) {
+  const loopDoc = replies[loopVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
+  assert.deepEqual(loopDoc.diagnostics.filter(d => d.code === shrink).map(d => d.range.start),
+    i ? [] : [loop.indexOf('a.clear')])
   const doc = replies[taskVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
   assert.equal(doc.diagnostics.filter(d => d.code === 'W_DISCARDED_TASK').length, 1 - i)
 }
