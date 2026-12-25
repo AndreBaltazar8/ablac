@@ -10,6 +10,7 @@ chmod 000 "$out/denied"
 touch "$out/file" "$out/items/child"
 cat > "$out/list.ab" <<'AB'
 import "abla/fs"
+import "abla/fs/result"
 import "abla/result"
 import "abla/io"
 import "abla/sys/linux/process"
@@ -45,4 +46,21 @@ if [[ $(uname -s) == Linux ]] && command -v strace >/dev/null; then
     grep -E '^getdents64.* = [1-9][0-9]*$' "$out/trace" >/dev/null
     grep -F 'EIO' "$out/trace" >/dev/null
 fi
+# abla/fs reaches most programs: it must leave the names of abla/result to them.
+cat > "$out/names.ab" <<'AB'
+import "abla/fs"
+import "abla/http"
+import "abla/io"
+
+class Failure(val why: string)
+class Ok(val value: int)
+class Err(val value: int)
+fun failed(stage: string, detail: string): int {
+    println("$stage: $detail")
+    Ok(1).value + Err(1).value + Failure("no").why.size
+}
+fun main: int = if (failed("mine", "not the library's") == 4) 0 else 1
+AB
+"$compiler" build "$out/names.ab" -o "$out/names" --fast --no-cache
+"$out/names" | grep -Fx "mine: not the library's" >/dev/null
 echo 'path entries: checked directory scans passed'
