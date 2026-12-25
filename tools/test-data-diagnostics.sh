@@ -40,3 +40,17 @@ AB
     grep -F "main.ab:3:$column" "$out/error" >/dev/null
     if grep 'source\[related\]' "$out/legacy"; then exit 1; fi
 done
+
+cat >"$out/main.ab" <<'AB'
+import "abla/csv/file"
+import "abla/fs"
+import "abla/result"
+fun main {
+    val opened = csvFile(Path("input.csv"))
+    if (opened is ResourceErr<CsvFileReader>) return
+}
+AB
+reject interface.cast-resource
+grep -F 'Use a `when` arm' "$out/error" >/dev/null
+grep -F 'ResourceResult<CsvFileReader>' "$out/error" >/dev/null
+grep -F 'move(r.value)' "$out/error" | grep -F 'else' >/dev/null
