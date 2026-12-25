@@ -5,6 +5,10 @@ to format them in stable path order. Directory traversal selects `.ab` files,
 skips hidden directories, and does not follow symbolic links. A `build`
 directory is treated as generated output unless it contains a module `entry.ab`
 or is an explicit operand; this keeps modules such as `abla/build` included.
+Recursive formatting and `--check` skip copies in `vendor/<package>` marked
+with both `.abla-revision` and `.abla-digest`. Other sources in `vendor` are
+formatted normally. An explicit `ablac fmt vendor/x` can change the copy
+and invalidate its locked digest.
 An explicit symbolic-link operand is rejected rather than replacing the link.
 
 ```sh

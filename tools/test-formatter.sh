@@ -113,6 +113,27 @@ tr '\r\n' '<>' < "$out/raw.out" > "$out/raw.flat"
 grep -qF '/* exact<>  body */' "$out/raw.flat" || fail "CRLF comment bytes changed"
 grep -qF '"""<>  raw<>  """' "$out/raw.flat" || fail "CRLF raw literal bytes changed"
 
+# A vendored copy is immutable during directory traversal. A project may
+# also have its own sources under vendor, and can explicitly select a copy.
+project="$out/project"
+copy="$project/vendor/dep"
+own="$project/vendor/local"
+mkdir -p "$copy" "$own"
+echo abc >"$copy/.abla-revision"
+echo def >"$copy/.abla-digest"
+echo 'fun main:int=0' >"$copy/main.ab"
+cp "$copy/main.ab" "$own/main.ab"
+fmt 1 /dev/null "$out/vendor.diff" --check "$project"
+grep -F 'vendor/local/main.ab' "$out/vendor.diff" >/dev/null
+if grep -F 'vendor/dep/' "$out/vendor.diff"; then fail 'checked a vendored copy'; fi
+fmt 0 /dev/null "$out/none" "$project"
+is "$copy/main.ab" 'fun main:int=0\n' 'changed a vendored copy'
+is "$own/main.ab" 'fun main: int = 0\n' 'ignored project sources in vendor'
+fmt 0 /dev/null "$out/none" --check "$project"
+fmt 1 /dev/null "$out/vendor.diff" --check "$copy"
+fmt 0 /dev/null "$out/none" "$copy"
+is "$copy/main.ab" 'fun main: int = 0\n' 'ignored explicit vendor operand'
+
 # Build API modules are source, while generated build output stays untouched.
 selection="$out/selection"
 mkdir -p "$selection/stdlib/abla/build" "$selection/build"
