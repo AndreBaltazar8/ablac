@@ -36,3 +36,19 @@ for (const [name, type, value] of [
   refused(name, prefix + 'fun main { val m = Mutex(' + value + ') }', 'mutex.element-affine:', wrapper)
   compile(name + '-fixed', prefix + wrapper + '\nfun main { val m = Mutex(Box(' + value + ')) }')
 }
+
+for (const global of [false, true]) {
+  const name = global ? 'global' : 'local'
+  const flag = 'var done = false'
+  const start = (global ? flag + '\nfun main {' : 'fun main {\n    ' + flag) + '\n    val job = thread { '
+  const end = ' }\n    await job\n}'
+  const log = refused(name, start + 'done = true' + end,
+    global ? 'thread.mutable-global' : 'thread.capture-mutation', 'TVar(false)')
+  assert.doesNotMatch(log, /Shared/)
+  refused(name + '-read', start + 'done' + end,
+    global ? 'thread.mutable-global' : 'thread.capture-type:done:', 'Shared')
+  compile(name + '-fixed', start.replace(flag, 'var done: bool by TVar(false)') +
+    'atomic { done = true }' + end)
+}
+refused('another-read', 'fun main {\n var done = false\n val x = true\n val t = thread { done = x }\n await t\n}',
+  'thread.capture-type:x:bool', 'TVar(false)', 2)

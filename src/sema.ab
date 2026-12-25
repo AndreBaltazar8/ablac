@@ -18160,9 +18160,35 @@ class BootstrapAnalyzer(
             this.isTransactionalType(normalized)
     }
 
+    // Find a direct write without confusing a shadowing declaration in the
+    // thread with the captured binding. Only used after a rejected mutation.
+    fun threadWrittenLocal(node: BootstrapExpression, bound: array<string>): string {
+        if (node.kind == "assign" && !this.captureNameIsBound(bound, node.text) &&
+            this.hasVisibleLocal(node.text) && !this.nameIsDelegated(node.text)) return node.text
+        if (node.kind == "lambda" || node.kind == "lambda.move") return ""
+        val scope = if (node.kind == "block") bootstrapCopyBoundNames(bound) else bound
+        for (child in node.children) {
+            val name = this.threadWrittenLocal(child, scope)
+            if (name != "") return name
+            if (node.kind == "block" && bootstrapStatementDeclaresLocal(child)) scope.append(child.text)
+        }
+        ""
+    }
+
+    fun threadWriteSentence(name: string) {
+        val example = if (this.findType(name) == "bool")
+            " For example, declare `var $name: bool by TVar(false)` and write `atomic { $name = true }`." else ""
+        this.headline("A thread cannot assign to `$name` from outside the thread. Share changes through a TVar inside `atomic`.$example")
+    }
+
     fun validateThreadCaptures(body: BootstrapExpression): void {
         val bound: array<string> = []
+        var written = ""
         if (this.lambdaMutatesCapturedPlace(body, bound)) {
+            if (bootstrapCollectSentences || this.display != null) {
+                written = this.threadWrittenLocal(body, bound)
+                if (written != "") this.threadWriteSentence(written)
+            }
             this.fail("thread.capture-mutation")
         }
         val captures: array<string> = []
@@ -18174,7 +18200,7 @@ class BootstrapAnalyzer(
             if (this.nameIsDelegated(name)) {
                 captureType = this.delegateType(name)
             }
-            if (this.hasVisibleLocal(name) &&
+            if (name != written && this.hasVisibleLocal(name) &&
                 !this.threadCaptureTypeIsSend(captureType)) {
                 if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapThreadCaptureHelp(name, captureType)
                 this.fail(
@@ -18185,35 +18211,33 @@ class BootstrapAnalyzer(
         }
     }
 
-    // Whether the analyzed thread body names a global `var`: not a local or
+    // The first use in the analyzed thread body of a global `var`: not a local or
     // field of the code starting the thread, nor a local of the body itself
     // (globalKindNamed reads what each name was where it was analyzed).
-    fun threadUsesMutableGlobal(expression: BootstrapExpression): bool {
-        var found = false
+    fun threadMutableGlobal(expression: BootstrapExpression): BootstrapExpression? {
         // A global delegated to a TVar is read and written through its
         // transactions; replacing its delegate changes the global.
         if ((expression.kind == "identifier" ||
              expression.kind == "assign") &&
             this.globalKindNamed(expression) == "var" &&
-            !this.isTransactionalType(this.delegateType(expression.text))) found = true
+            !this.isTransactionalType(this.delegateType(expression.text))) return expression
         if (expression.kind == "delegate.assign" && expression.children.size > 0 &&
             expression.children[0].kind == "identifier" &&
-            this.globalKindNamed(expression.children[0]) == "var") found = true
+            this.globalKindNamed(expression.children[0]) == "var") return expression
         if ((expression.kind == "member.assign" ||
              expression.kind == "index.assign") &&
             expression.children.size > 0 &&
             this.globalKindNamed(bootstrapPlaceRoot(expression.children[0])) == "var") {
-            found = true
+            return expression
         }
         if (expression.kind != "lambda" &&
             expression.kind != "lambda.move") {
-            var child = 0
-            while (!found && child < expression.children.size) {
-                found = this.threadUsesMutableGlobal(expression.children[child])
-                child = child + 1
+            for (child in expression.children) {
+                val found = this.threadMutableGlobal(child)
+                if (found != null) return found
             }
         }
-        found
+        null
     }
 
     // A call's borrow result contract and the parameter it names, through
@@ -23892,9 +23916,14 @@ fun bootstrapInferTask(
         if (bootstrapIsBorrowType(found) || analyzer.typeIsAffine(found)) {
             analyzer.fail("${expression.kind}.affine-result:$found")
         }
-        if (expression.kind == "thread" &&
-            analyzer.threadUsesMutableGlobal(expression.children[0])) {
-            analyzer.fail("thread.mutable-global")
+        if (expression.kind == "thread") {
+            val global = analyzer.threadMutableGlobal(expression.children[0])
+            if (global != null) {
+                if (global.kind == "assign") analyzer.threadWriteSentence(global.text)
+                else if (global.kind == "identifier")
+                    analyzer.headline("A thread cannot read the mutable global `${global.text}`. Use Shared for a read-only snapshot or a TVar for changes.")
+                analyzer.fail("thread.mutable-global")
+            }
         }
         result = "${expression.kind}:$found"
     }
