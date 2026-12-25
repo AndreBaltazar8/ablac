@@ -60,6 +60,17 @@ fmt 0 "$out/xml-literal" "$out/xml-literal-again" -
 same "$out/xml-literal-again" "$out/xml-literal" "xml-literal/main.ab: formatting is not idempotent"
 grep -qF '{message} &amp; &#xE9;</data>' "$out/xml-literal" || fail "xml-literal/main.ab: the invocation's text changed"
 
+# HTML void elements end at '>'. The same names can enclose text in XML,
+# SVG, MathML and a custom tag provider. Compare what the programs print.
+fmt 0 "$cases/void-tags.ab" "$out/void.ab" -
+fmt 0 "$out/void.ab" "$out/void-again.ab" -
+same "$out/void.ab" "$out/void-again.ab" 'void tags: formatting is not idempotent'
+"$compiler" build "$cases/void-tags.ab" --fast -o "$out/before"
+"$compiler" build "$out/void.ab" --fast -o "$out/after"
+"$out/before" > "$out/before.txt"
+"$out/after" > "$out/after.txt"
+same "$out/before.txt" "$out/after.txt" 'void tags: formatting changed the rendered output'
+
 # Formatting is a parser-only command, independent of an installed sysroot.
 printf 'fun main:int=0\n' > "$out/short.ab"
 status=0
