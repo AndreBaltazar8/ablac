@@ -12092,6 +12092,8 @@ class BootstrapAnalyzer(
     // function's tail), its own locals by name and type, newest last.
     val tailLocalNames: array<string> = [],
     val tailLocalTypes: array<string> = [],
+    // The callees calleeProducesFreshManagedReference found to return only new objects, by owner, name and place.
+    var freshCallees: Map<string, bool> = Map(),
     // Block locals whose results are handed out during an ownership check.
     val transferLocalNames: array<string> = [],
     var transferLocalStart: int = 0,
@@ -16855,6 +16857,20 @@ class BootstrapAnalyzer(
         kind == "parameter" || kind == "owned.parameter"
     }
 
+    /** The type the checker gave the local `statement` declares, also after its scope closed; null for a body not checked yet. */
+    fun checkedLocalType(statement: BootstrapExpression): string? {
+        var index = this.lastLocalNamed(statement.text)
+        if (index < 0) return null
+        val identity = "abla:${bootstrapSourceKey(this.currentSourceIdentity)}:${statement.begin}:local:${statement.text}"
+        while (index >= 0) {
+            val local = this.locals[index]
+            if (local.identity == identity)
+                return bootstrapNormalizeType(local.type)
+            index = this.localIndex.previous[index]
+        }
+        null
+    }
+
     // A block's value is fresh when it is fresh itself, a fresh local of the
     // block, or a branching value each of whose branches is
     // (`val out = make(); if (ok) out else []`).
@@ -16871,11 +16887,12 @@ class BootstrapAnalyzer(
         for (statement in block.children) {
             if ((statement.kind == "local.val" || statement.kind == "local.var") &&
                 statement.children.size > 0) {
-                val declared = if (statement.children.size > 1 &&
+                var declared = if (statement.children.size > 1 &&
                     statement.children[1].kind == "type" &&
                     statement.children[1].text != "inferred")
                     bootstrapNormalizeType(statement.children[1].text)
                 else this.ownershipExpressionType(statement.children[0])
+                if (bootstrapTypeMentions(declared, "unknown")) declared = this.checkedLocalType(statement) ?? declared
                 this.tailLocalNames.append(statement.text)
                 this.tailLocalTypes.append(declared)
             }
@@ -17073,11 +17090,7 @@ class BootstrapAnalyzer(
                      candidate.kind == "compile.fun") &&
                     candidate.extensionOwner == "" &&
                     candidate.name == expression.text) {
-                    fresh = this.expressionProducesFreshManagedReference(
-                        candidate.expression,
-                        depth + 1,
-                        false
-                    )
+                    fresh = this.calleeProducesFreshManagedReference(candidate, "", depth + 1)
                 }
             }
         }
@@ -17093,6 +17106,13 @@ class BootstrapAnalyzer(
 
     fun ownershipExpressionType(expression: BootstrapExpression): string {
         var result = "unknown"
+        // `[2, 1]`: the elements agree, or the literal was refused.
+        if (expression.kind == "array" && expression.children.size > 0) {
+            val element = this.ownershipExpressionType(expression.children[0])
+            if (element != "unknown") result = "array:$element"
+        }
+        if (expression.kind == "integer") result = "i64"
+        if (expression.kind == "string") result = "string"
         if (expression.kind == "identifier") {
             result = this.findType(expression.text)
             // A local of a block judged after its scope closed still shadows
@@ -17146,6 +17166,33 @@ class BootstrapAnalyzer(
         bootstrapNormalizeType(result)
     }
 
+    /** Whether the function or method `callee` (of `owner`, "" for a function) returns a new object. Its body names its own
+     *  parameters and `this`, not the caller's locals of the same names. */
+    fun calleeProducesFreshManagedReference(callee: BootstrapDeclaration, owner: string, depth: int): bool {
+        // One declared a view may return its argument early: only what needs no parameter's type counts there.
+        val result = if (owner == "") bootstrapFunctionResultType(this.findType(callee.name)) else this.methodResultType(owner, callee.name)
+        if (bootstrapIsBorrowType(result)) return this.expressionProducesFreshManagedReference(callee.expression, depth, false)
+        // Helpers that call helpers in both branches would double the work at each level.
+        val key = "$owner|${callee.name}|${callee.begin}|${callee.sourceIdentity}"
+        if (this.freshCallees.has(key)) return true
+        val mark = this.tailLocalNames.size
+        if (owner != "") {
+            this.tailLocalNames.append("this")
+            this.tailLocalTypes.append(owner)
+        }
+        var parameter = 0
+        while (parameter < callee.parameters.size && parameter < callee.parameterTypes.size) {
+            this.tailLocalNames.append(callee.parameters[parameter])
+            this.tailLocalTypes.append(bootstrapNormalizeType(callee.parameterTypes[parameter]))
+            parameter = parameter + 1
+        }
+        val fresh = this.expressionProducesFreshManagedReference(callee.expression, depth, false)
+        this.tailLocalNames.truncate(mark)
+        this.tailLocalTypes.truncate(mark)
+        if (fresh) this.freshCallees.set(key, true)
+        fresh
+    }
+
     fun memberCallProducesFreshManagedReference(
         expression: BootstrapExpression,
         expected: string,
@@ -17167,11 +17214,7 @@ class BootstrapAnalyzer(
                     expected,
                     this.methodResultType(owner, expression.text)
                 )) {
-                fresh = this.expressionProducesFreshManagedReference(
-                    found.expression,
-                    depth,
-                    false
-                )
+                fresh = this.calleeProducesFreshManagedReference(found, owner, depth)
                 if (!fresh && this.expressionReturnsReceiver(
                         found.expression
                     )) {
@@ -20443,6 +20486,7 @@ class BootstrapAnalyzer(
         this.initEdges.declaration = -1
         this.locals = []
         if (this.failedInferences.size > 0) this.failedInferences = Map()
+        if (this.freshCallees.size > 0) this.freshCallees = Map()
         this.resetLocalIndex()
         this.refinementNames = []
         this.refinementTypes = []

@@ -143,7 +143,7 @@ for program in \
     fi
 done
 
-for program in managed-borrow-results inferred-borrow-results inferred-borrow-nominal null-default-plain-reference; do
+for program in managed-borrow-results inferred-borrow-results returned-copies inferred-borrow-nominal null-default-plain-reference; do
     "$compiler" build "$project_root/tests/cases/modules/$program.ab" \
         -o "$output_directory/$program"
     set +e
@@ -300,6 +300,7 @@ for fixture in \
     invalid-managed-mutable-call-alias \
     invalid-managed-mutable-method-alias \
     invalid-managed-overload-freshness \
+    invalid-returned-view-untyped-local \
     invalid-mutable-borrow-type \
     invalid-mutable-borrow-default \
     invalid-mutable-reborrow \
