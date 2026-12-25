@@ -1,0 +1,155 @@
+// public: none
+import "abla/runtime/self"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+// The runtime half of abla/channel's Channel<T>: a bounded queue between threads with a lock of its own.
+//
+// A channel is a 384-byte block the collector reads as layout 7 (one value, at +16), and a value of tag 14 holds it:
+//   +0  1 once closed   +8  the capacity
+//   +16 the ring, as a value of tag 14 over a layout 2 block (24 bytes a slot)
+//   +40 the oldest value's slot   +48 values queued
+//   +56 receivers asleep   +64 senders asleep
+//   +72 receives, +80 sends in a row that looked for a change and slept anyway
+//   +128 the lock   +192 the receivers' condition   +256 the senders'
+// Nothing here allocates or reaches a safe point while it holds the lock, so a collection never finds it held by a thread
+// it stopped. The lock is never destroyed: it is the collector's memory, and a futex word where the runtime owns its locks.
+
+/// Makes a channel of `capacity` slots, panicking unless it is positive.
+trusted fun __ablaRuntimeChannelCreate(capacity: int): any {
+    if (capacity < 1 || capacity > 1 << 30) __ablaRuntimePanic("a channel's capacity must be at least 1")
+    val ring = __ablaRuntimeAllocateLayout(capacity * 24, 2)
+    val held = ablaRuntimeMakeValue(14, 0, ring, 0)
+    val channel = __ablaRuntimeAllocateLayout(384, 7)
+    ablaRuntimeStoreI64(channel, 0)
+    ablaRuntimeStoreI64(channel + 8, capacity)
+    __ablaRuntimeCopyValue(held, channel + 16)
+    var field = 40
+    while (field < 128) {
+        ablaRuntimeStoreI64(channel + field, 0)
+        field = field + 8
+    }
+    __ablaRuntimePlatformMutexInitialize(channel + 128)
+    __ablaRuntimePlatformConditionInitialize(channel + 192)
+    __ablaRuntimePlatformConditionInitialize(channel + 256)
+    ablaRuntimeMakeValue(14, 0, channel, 0)
+}
+
+/// Waits, with the lock held, until `condition` is signalled or for no reason; `side` is 0 for a receiver, 8 for a sender.
+@noinline
+trusted fun __ablaRuntimeChannelWait(channel: int, side: int): void {
+    if (__ablaRuntimePlatformOnlyTransactor()) {
+        __ablaRuntimePlatformMutexUnlock(channel + 128)
+        __ablaRuntimePanic(if (side == 0) "receive can never finish: the channel is empty and no other thread can send"
+            else "send can never finish: the channel is full and no other thread can receive")
+    }
+    val count = ablaRuntimeLoadI64(channel + 48)
+    // The other end is often a moment away. Look for it before sleeping, unless that failed four times in a row, when
+    // one wait in sixteen does (as __ablaRuntimeStmAwaitChange).
+    val wasted = ablaRuntimeLoadI64(channel + 72 + side)
+    if (wasted < 4 || (wasted & 15) == 0) {
+        __ablaRuntimePlatformMutexUnlock(channel + 128)
+        var looks = 0
+        while (looks < 2048 && ablaRuntimeAtomicLoadI64(channel + 48) == count &&
+            ablaRuntimeAtomicLoadI64(channel) == 0) looks = looks + 1
+        __ablaRuntimePlatformMutexLockBlocking(channel + 128)
+        if (looks < 2048) {
+            ablaRuntimeStoreI64(channel + 72 + side, 0)
+            return
+        }
+        ablaRuntimeStoreI64(channel + 72 + side, ablaRuntimeLoadI64(channel + 72 + side) + 1)
+        if (ablaRuntimeLoadI64(channel + 48) != count || ablaRuntimeLoadI64(channel) != 0) return
+    } else ablaRuntimeStoreI64(channel + 72 + side, wasted + 1)
+    ablaRuntimeStoreI64(channel + 56 + side, ablaRuntimeLoadI64(channel + 56 + side) + 1)
+    __ablaRuntimePlatformConditionWait(channel + 192 + side * 8, channel + 128)
+    ablaRuntimeStoreI64(channel + 56 + side, ablaRuntimeLoadI64(channel + 56 + side) - 1)
+}
+
+/// Queues `value` and returns true, or returns false when the channel is closed or, without `wait`, full.
+trusted fun __ablaRuntimeChannelPut(handle: any, value: any, wait: bool): bool {
+    val channel = __ablaRuntimeSharedControl(handle, 14)
+    __ablaRuntimePlatformMutexLockBlocking(channel + 128)
+    val capacity = ablaRuntimeLoadI64(channel + 8)
+    while (ablaRuntimeLoadI64(channel) == 0 && ablaRuntimeLoadI64(channel + 48) == capacity) {
+        if (!wait) {
+            __ablaRuntimePlatformMutexUnlock(channel + 128)
+            return false
+        }
+        __ablaRuntimeChannelWait(channel, 8)
+    }
+    if (ablaRuntimeLoadI64(channel) != 0) {
+        __ablaRuntimePlatformMutexUnlock(channel + 128)
+        return false
+    }
+    val count = ablaRuntimeLoadI64(channel + 48)
+    var slot = ablaRuntimeLoadI64(channel + 40) + count
+    if (slot >= capacity) slot = slot - capacity
+    __ablaRuntimeCopyValue(value, ablaRuntimeLoadI64(channel + 24) + slot * 24)
+    ablaRuntimeAtomicStoreI64(channel + 48, count + 1)
+    val asleep = ablaRuntimeLoadI64(channel + 56) != 0
+    __ablaRuntimePlatformMutexUnlock(channel + 128)
+    if (asleep) __ablaRuntimePlatformConditionBroadcast(channel + 192)
+    true
+}
+
+/// Waits for room, then queues `value`; false once the channel is closed.
+trusted fun __ablaRuntimeChannelSend(handle: any, value: any): bool = __ablaRuntimeChannelPut(handle, value, true)
+
+/// Queues `value` if there is room now.
+trusted fun __ablaRuntimeChannelTrySend(handle: any, value: any): bool = __ablaRuntimeChannelPut(handle, value, false)
+
+/// Takes the oldest value, or null when the channel is closed and empty or, without `wait`, empty.
+trusted fun __ablaRuntimeChannelTake(handle: any, wait: bool): any {
+    val channel = __ablaRuntimeSharedControl(handle, 14)
+    __ablaRuntimePlatformMutexLockBlocking(channel + 128)
+    while (ablaRuntimeLoadI64(channel + 48) == 0) {
+        if (!wait || ablaRuntimeLoadI64(channel) != 0) {
+            __ablaRuntimePlatformMutexUnlock(channel + 128)
+            return __ablaRuntimeNull()
+        }
+        __ablaRuntimeChannelWait(channel, 0)
+    }
+    val head = ablaRuntimeLoadI64(channel + 40)
+    val place = ablaRuntimeLoadI64(channel + 24) + head * 24
+    val value = __ablaRuntimeValueAt(place)
+    // The queue no longer keeps it alive.
+    __ablaRuntimeCopyValue(__ablaRuntimeNull(), place)
+    ablaRuntimeStoreI64(channel + 40, if (head + 1 == ablaRuntimeLoadI64(channel + 8)) 0 else head + 1)
+    ablaRuntimeAtomicStoreI64(channel + 48, ablaRuntimeLoadI64(channel + 48) - 1)
+    val asleep = ablaRuntimeLoadI64(channel + 64) != 0
+    __ablaRuntimePlatformMutexUnlock(channel + 128)
+    if (asleep) __ablaRuntimePlatformConditionBroadcast(channel + 256)
+    value
+}
+
+/// Waits for a value; null once the channel is closed and empty.
+trusted fun __ablaRuntimeChannelReceive(handle: any): any = __ablaRuntimeChannelTake(handle, true)
+
+/// The oldest value if there is one now, else null.
+trusted fun __ablaRuntimeChannelTryReceive(handle: any): any = __ablaRuntimeChannelTake(handle, false)
+
+/// Closes the channel and wakes everyone; with `discard` it also drops what is queued.
+trusted fun __ablaRuntimeChannelEnd(handle: any, discard: bool): void {
+    val channel = __ablaRuntimeSharedControl(handle, 14)
+    __ablaRuntimePlatformMutexLockBlocking(channel + 128)
+    ablaRuntimeAtomicStoreI64(channel, 1)
+    if (discard) {
+        val ring = ablaRuntimeLoadI64(channel + 24)
+        val bytes = ablaRuntimeLoadI64(channel + 8) * 24
+        var offset = 0
+        while (offset < bytes) {
+            __ablaRuntimeCopyValue(__ablaRuntimeNull(), ring + offset)
+            offset = offset + 24
+        }
+        ablaRuntimeAtomicStoreI64(channel + 48, 0)
+    }
+    __ablaRuntimePlatformMutexUnlock(channel + 128)
+    __ablaRuntimePlatformConditionBroadcast(channel + 192)
+    __ablaRuntimePlatformConditionBroadcast(channel + 256)
+}
+
+/// Refuses further sends; what is queued can still be received.
+trusted fun __ablaRuntimeChannelClose(handle: any): void = __ablaRuntimeChannelEnd(handle, false)
+
+/// Refuses further sends and drops what is queued.
+trusted fun __ablaRuntimeChannelCancel(handle: any): void = __ablaRuntimeChannelEnd(handle, true)

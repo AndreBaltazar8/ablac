@@ -18364,7 +18364,7 @@ class BootstrapAnalyzer(
         bootstrapIsSharedType(normalized) ||
             bootstrapIsMutexType(normalized) ||
             bootstrapIsWeakType(normalized) ||
-            this.isTransactionalType(normalized)
+            this.isTransactionalType(normalized) || this.isRuntimeValueType(normalized)
     }
 
     // Find a direct write without confusing a shadowing declaration in the
@@ -22816,6 +22816,19 @@ fun bootstrapInferCall(
             analyzer.aritySentence("The constructor for `$name`", required, declaration.parameters.size, expression.children.size)
             analyzer.fail("constructor.arity:${expression.text}")
         }
+        if (analyzer.isRuntimeValueType(expression.text) && !analyzer.isTransactionalType(expression.text)) {
+            for (element in bootstrapGenericInstanceArguments(bootstrapNormalizeType(expression.text))) {
+                var seen: array<string> = []
+                val reason = if (bootstrapIsNullableType(bootstrapNormalizeType(element)))
+                    "`receive()` returns `null` once the channel is closed, so a `null` sent could not be told from that"
+                    else bootstrapChannelValueReason(analyzer, element, seen)
+                if (reason == "") continue
+                val shown = bootstrapShownCodeType(element)
+                analyzer.headline("A channel cannot carry `$shown`: $reason.",
+                    "", "Send numbers, text or a class whose fields are all `val`s of such types.")
+                analyzer.fail("channel.element:$shown")
+            }
+        }
         var parameter = 0
         while (parameter < declaration.parameters.size &&
                parameter < expression.children.size) {
@@ -23465,9 +23478,9 @@ fun bootstrapInferMemberCall(
     }
     // A runtime-valued class (a TVar) has methods without a body, so the call summaries know nothing of what they keep: a
     // TVar's setValue keeps its argument, and a region-owned one in an outer TVar is freed with the region.
-    if (analyzer.regionDepth > 0 && expression.text == "setValue" && expression.children.size == 2 &&
+    if (analyzer.regionDepth > 0 && expression.children.size == 2 &&
         analyzer.isRuntimeValueType(bootstrapNormalizeType(receiver))) {
-        analyzer.validateRegionStore(expression.children[0], expression.children[1], "setValue")
+        analyzer.validateRegionStore(expression.children[0], expression.children[1], expression.text)
     }
     if (analyzer.regionDepth > 0) {
         val methodName = "$receiver.${expression.text}"
@@ -23735,6 +23748,13 @@ fun bootstrapInferMemberCall(
         // writes (any transactional delegate's).
         if (analyzer.isTransactionalType(receiver)) {
             analyzer.stmNote("access", -1, expression.begin, "${expression.text}()")
+        } else if (analyzer.isRuntimeValueType(receiver)) {
+            // A channel's: an abandoned transaction could not take back what it sent or received.
+            if (analyzer.atomicDepth > 0) {
+                analyzer.headline("A transaction cannot call `${expression.text}` on a channel, because an abandoned attempt could not undo it. Call it before or after `atomic`.")
+                analyzer.fail("stm.effect:thread:${expression.text}@${expression.begin}")
+            }
+            analyzer.stmNote("thread", -1, expression.begin, expression.text)
         }
         val receiverKind = analyzer.methodReceiverKind(
             receiver,
@@ -28048,7 +28068,7 @@ fun bootstrapTransactionalClasses(
     declarationNames: BootstrapDeclarationNameIndex,
     runtimeValued: bool): BootstrapStringSet {
     val names = bootstrapStringSet()
-    if (bootstrapInterfaceIndexOf(declarations, declarationNames, "Transactional") < 0) return names
+    if (!runtimeValued && bootstrapInterfaceIndexOf(declarations, declarationNames, "Transactional") < 0) return names
     for (declaration in declarations) {
         if (declaration.kind == "class" &&
             (if (runtimeValued) bootstrapRuntimeValueSpec(declaration) != ""
@@ -28319,6 +28339,8 @@ fun bootstrapCheckStm(var analyzer: BootstrapAnalyzer): void {
                 if (target == -2) analyzer.headline("Write to `$name` inside a transaction. Put the assignment inside `atomic { … }`.")
             }
             if (kind == "lambda") analyzer.headline("A transaction cannot undo this change to outside state. Make a copy, change the copy and assign it to a TVar.")
+            if (kind == "call" && code.startsWith("stm.effect:thread:"))
+                analyzer.headline("A transaction cannot call `${names[target]}`, because it uses a channel or a thread and an abandoned attempt could not undo that. Call it before or after `atomic`.")
             if (kind == "call" && code.startsWith("stm.outside-mutation:"))
                 analyzer.headline("Calling `${names[target]}` here would change outside state that the transaction cannot restore.")
             analyzer.fail("$code@$shown")
