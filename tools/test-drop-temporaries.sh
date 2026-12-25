@@ -19,6 +19,7 @@
 # - labeled: a labeled break or continue through statements with temporaries, and a generator given to a borrowing
 #   parameter (a `for` over it ends it: only class instances are held as temporaries);
 # - alias: a view of a temporary's field kept after its statement sees what the drop did (it is accepted);
+# - changed: a new object lent to a call that changes it, its constructor's arguments in order, named or defaulted;
 # - refused: a view of a temporary kept after its statement is still refused.
 # - extensions, interfaces, generics, call-forms: the receiver and arguments of an extension function or operator, of
 #   interface dispatch, default bodies and interface extensions, of generic instances, and of named, default,
@@ -72,6 +73,7 @@ runs interfaces ' |dispatch receiver 1 |default body receiver 2 |default body th
 runs generics ' |generic function 1 |generic class method 2 |returns T 3 4 |T is the resource 5 6 |bounded 7 |generic extension 8 |end'
 runs call-forms " |named 1 |default 2 |overloads 3 4 |function value 5 |lambda 6 |when arm 7 |callee's lambda 9 |for over a method's array x10 x11 10 |array append of a field 11 |map key from a method 12 |end"
 runs nested-order $'B2HI2HI1|B4HI4HI3|B6HI6HI5|B8HI8HI7|B10HI10HI9Y1|F12HI12HI11|B14HI14HI13|B19HI19,B18HI18HI17,|\nB2HI2HI1|B4HI4HI3|B6HI6HI5|B8HI8HI7|B10HI10HI9Y1|F12HI12HI11|B14HI14HI13|B19HI19,B18HI18HI17,|'
+runs changed ' |default 11 1:1 |named 23 2:3 |some defaults 31 3:1 |nested 141 51 outer 5:1 outer 4:1 |managed 3 8 |var parameter 6 10 |shared field 4 2 |copy 32 20 6:1 7:1 |many 12517500 |end'
 runs affine-projection $'BHI|BHI|BHI|BHI|B|BHI|BHI|HI\nBHI|BHI|BHI|BHI|B|BHI|BHI|HI'
 
 if "$compiler" build "$cases/affine-projection-refused.ab" -o "$output_directory/affine-refused" --no-cache > "$output_directory/affine-refused.err" 2>&1; then
