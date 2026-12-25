@@ -586,6 +586,8 @@ test-serial: ablac
 	tools/test-xtensa-http-stream.sh $(COMPILER)
 	tools/test-process-pipeline.sh $(COMPILER)
 	tools/test-process-lines.sh $(COMPILER)
+	tools/test-io-lines.sh $(COMPILER)
+	tools/test-line-hints.sh $(COMPILER)
 	tools/test-runtime-checks.sh $(COMPILER)
 	tools/test-stack-guard.sh $(COMPILER)
 	tools/test-probe-stack-targets.sh $(COMPILER)

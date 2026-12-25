@@ -4,6 +4,7 @@
 |---|---|
 | `abla/io` | `print`, `println`, `eprint`, `eprintln`, line input, buffered writers |
 | `abla/io/buffered` | a buffered file writer |
+| `abla/io/lines` | [buffered lines](#buffered-lines) from a regular file or standard input |
 | `abla/io/stdin` | [`readStdin`](#whole-standard-input) for bounded input through EOF |
 | `abla/fs` | `Path`: reading, writing, listing and watching files |
 | `abla/process` | arguments, environment, commands, exit, signals and time |
@@ -68,6 +69,72 @@ For large files or pipelines use the [checked reader](#buffered-lines).
 
 A `BufferedTextWriter` is flushed when you call `flush()`, and when its
 buffer fills.
+
+## Buffered lines
+
+Use `fileLines(path)` for a regular file or `stdinLines()` for standard input.
+Read until `Ok(null)`. A blank line gives `Ok("")`. Check the result of
+each read so an error cannot look like the end of the file.
+
+```text file=items.txt
+one
+two
+```
+
+```abla
+import "abla/io"
+import "abla/io/lines"
+import "abla/fs"
+import "abla/result"
+
+fun count(file: Path): Result<int> {
+    val opened = fileLines(file)
+    when (opened) {
+        is ResourceOk<LineReader> -> {
+            var reader = move(opened.value)
+            while (true) {
+                val line = reader.readLine(65536) ?? return
+                if (line == null) break
+            }
+            Ok(reader.lineNumber())
+        }
+        is ResourceErr<LineReader> -> Err<int>(opened.error)
+        else -> failed<int>("input", "Could not open input")
+    }
+}
+
+fun main {
+    val result = count(path("items.txt"))
+    if (result is Err) eprintln(result.error.message)
+    else println("${result.value}")
+}
+// output:
+// 2
+```
+
+`readLine(maximumBytes)` blocks until a line, EOF or failure. The byte limit
+excludes LF or CRLF. An isolated CR counts as data, including at EOF.
+A final unterminated line is returned once. Embedded zeros and invalid UTF-8
+pass through unchanged. `lineNumber()` counts successful lines starting
+at zero, so a failed read is on the next line. Reads can see appended
+data until EOF. After EOF the result stays `Ok(null)`.
+
+| Failure | Meaning |
+|---|---|
+| `io.open` | Open failed or the handle was not a regular file. The path is in `detail`. |
+| `io.limit` | Negative byte limit. Retry without losing input. |
+| `io.read` | Read failed. The system error number is in `status`. |
+| `io.too_large` | A line exceeds the limit. No partial data is returned. |
+| `io.closed` | The reader was closed. |
+
+Read and size failures persist until close. `reader.close()` is idempotent.
+Leaving scope closes the owned file automatically. Standard input stays open,
+but the reader can read ahead by up to 64 KiB. Once you start reading from
+`stdinLines()`, use that reader exclusively. Switching readers or handing
+stdin to a child can lose the buffered bytes, even after close.
+
+Native hosts and WASI support standard input. For files on WASI grant a
+[working directory](../targets.md). A browser module has no host filesystem.
 
 ## Whole standard input
 

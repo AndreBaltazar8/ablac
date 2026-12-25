@@ -2,7 +2,7 @@ import "abla/process/command"
 import "abla/result"
 import "abla/sys/linux"
 import "abla/sys/linux/process"
-import "abla/text"
+import "../../io/split.ab"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
@@ -20,8 +20,8 @@ sealed interface LineChild {
 
 // Only this private implementation holds the handle. Callers cannot replace its descriptor or undo a close.
 private class LinePipe(val child: LinuxChildProcess, val input: LinuxFileDescriptor,
-    var stopped: bool = false, var status: int = -1, var eof: bool = false, var failure: Failure? = null,
-    var rest: string = "", var pieces: array<string> = [], var length: int = 0, var cr: bool = false): LineChild {
+    var stopped: bool = false, var status: int = -1, var failure: Failure? = null,
+    var buffer: __ablaLineBuffer = __ablaLineBuffer()): LineChild {
     fun readLine(timeoutMilliseconds: int, maximumBytes: int): Result<string?> =
         this.line(timeoutMilliseconds, maximumBytes)
     fun stop(graceMilliseconds: int = 5000): int = this.finish(graceMilliseconds)
@@ -48,8 +48,7 @@ private fun LinePipe.finish(grace: int): int {
         val waited = linuxWaitProcess(this.child.process, true)
         this.status = if (waited.output == "pending") this.child.stop(grace) else waited.status
         this.input.close()
-        this.rest = ""
-        this.pieces = []
+        this.buffer = __ablaLineBuffer()
     }
     this.status
 }
@@ -66,13 +65,13 @@ private trusted fun LinePipe.fill(timeout: int): void {
         val buffer = nativeByteBuffer(4097)
         val count = linuxSyscall3(0, this.input.descriptor, nativePointerAddress(buffer.address), 4096)
         if (count > 0) {
-            this.rest = linuxExactString(buffer, count, 4097)
+            this.buffer.chunk = linuxExactString(buffer, count, 4097)
             return
         }
         buffer.close()
         if (count == -4) return
         if (count == 0) {
-            this.eof = true
+            this.buffer.eof = true
             return
         }
     }
@@ -87,37 +86,13 @@ private fun LinePipe.line(timeout: int, limit: int): Result<string?> {
     val start = linuxMonotonicMilliseconds()
     var polled = false
     while (true) {
-        val newline = this.rest.indexOf("\n")
-        val end = if (newline < 0) this.rest.size else newline
-        // Hold one possible CR apart until we see the next byte. It only counts if it is data.
-        val previousCR = this.cr && (end > 0 || this.eof)
-        val cr = end > 0 && this.rest[end - 1] == 13
-        val bytes = if (cr) end - 1 else end
-        if (this.length > limit - bytes - (if (previousCR) 1 else 0)) {
+        if (!this.buffer.scan(limit)) {
             val problem = Failure("process.too_large", "The command's output line exceeds the byte limit.")
             this.failure = problem
-            this.pieces = []
-            this.rest = ""
+            this.buffer = __ablaLineBuffer()
             return Err<string?>(problem)
         }
-        if (previousCR) {
-            this.pieces.append("\r")
-            this.length += 1
-            this.cr = false
-        }
-        if (bytes > 0) this.pieces.append(this.rest.slice(0, bytes))
-        this.length += bytes
-        if (newline >= 0 || this.eof) {
-            if (this.eof && this.length == 0) return Ok<string?>(null)
-            val text = this.pieces.join()
-            this.pieces = []
-            this.length = 0
-            this.cr = false
-            this.rest = this.rest.slice(newline + 1, this.rest.size)
-            return Ok<string?>(text)
-        }
-        if (cr) this.cr = true
-        this.rest = ""
+        if (this.buffer.text != null || this.buffer.eof) return Ok<string?>(this.buffer.text)
         val left = timeout - (linuxMonotonicMilliseconds() - start)
         if (left <= 0 && polled) return Err<string?>(Failure("process.timeout", "Timed out waiting for a line."))
         this.fill(if (left <= 0) 0 else if (left > 2147483647) 2147483647 else left)

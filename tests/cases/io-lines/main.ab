@@ -1,0 +1,75 @@
+import "abla/io/lines"
+import "abla/fs"
+import "abla/result"
+import "abla/process/arguments"
+import "abla/test"
+import "abla/text"
+
+fun code(item: Result<string?>): string =
+    if (item is Err) item.error.code else "success"
+
+fun refused(name: string) {
+    val opened = fileLines(path(name))
+    when (opened) {
+        is ResourceErr<LineReader> -> expectEqual(opened.error.code, "io.open")
+        else -> expect(false, name)
+    }
+}
+
+fun main: int {
+    refused(".")
+    refused("fifo")
+    refused("missing")
+    val block = "b".repeat(65536)
+    val part = "a".repeat(65535)
+    expect(path("data").writeText("$part\r\n\n\x00\xff\nx\ry\nlast\r"))
+    refused("data\x00tail")
+    val opened = fileLines(path("data"))
+    when (opened) {
+        is ResourceOk<LineReader> -> {
+            var reader = move(opened.value)
+            expectEqual(reader.lineNumber(), 0)
+            expectEqual(code(reader.readLine(-1)), "io.limit")
+            expectEqual(reader.readLine(65535).unwrap() ?? "-", part)
+            expectEqual(reader.readLine(0).unwrap() ?? "-", "")
+            expectEqual(reader.readLine(2).unwrap() ?? "-", "\x00\xff")
+            expectEqual(reader.readLine(3).unwrap() ?? "-", "x\ry")
+            expectEqual(reader.readLine(5).unwrap() ?? "-", "last\r")
+            expect(reader.readLine(0).unwrap() == null)
+            expect(path("data").appendText("more\n"))
+            expect(reader.readLine(0).unwrap() == null)
+            expectEqual(reader.lineNumber(), 5)
+            reader.close()
+            reader.close()
+            expectEqual(code(reader.readLine(0)), "io.closed")
+        }
+        else -> expect(false)
+    }
+    expect(path("data").writeText("$part\n$block\n"))
+    val grown = fileLines(path("data"))
+    when (grown) {
+        is ResourceOk<LineReader> -> {
+            var reader = move(grown.value)
+            expectEqual(reader.readLine(65535).unwrap() ?? "-", part)
+            expect(path("data").appendText("three\n"))
+            expectEqual(reader.readLine(65536).unwrap() ?? "-", block)
+            expectEqual(code(reader.readLine(4)), "io.too_large")
+            expectEqual(code(reader.readLine(5)), "io.too_large")
+            expectEqual(reader.lineNumber(), 2)
+        }
+        else -> expect(false)
+    }
+    val input = stdinLines()
+    val first = input.readLine(2)
+    expectEqual(first.isErr(), processArgumentCount() == 1)
+    if (first is Err) {
+        expectEqual(first.error.code, "io.read")
+        expectEqual(code(input.readLine(100)), "io.read")
+    } else {
+        expectEqual(first.value ?? "-", "ok")
+        expect(input.readLine(0).unwrap() == null)
+    }
+    input.close()
+    expectEqual(code(input.readLine(0)), "io.closed")
+    testsPassed()
+}

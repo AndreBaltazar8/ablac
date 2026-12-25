@@ -1,0 +1,70 @@
+import "abla/fs"
+import "abla/fs/secure"
+import "abla/result"
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../../fs/secure/reader.ab"
+import "../split.ab"
+
+/** A blocking, buffered line reader. Dropping it closes an owned file but never standard input. */
+@__abla_trusted_only("error: use fileLines(path) or stdinLines() to obtain a line reader")
+resource class LineReader(
+    val file: SecureFile, val stdin: bool, var buffer: __ablaLineBuffer = __ablaLineBuffer(),
+    var returned: int = 0, var closed: bool = false, var failure: Failure? = null
+)
+
+/** Open a regular file, following links. io.open includes the path and a positive system status on failure. */
+trusted fun fileLines(path: Path): ResourceResult<LineReader> {
+    val file = __ablaOpenRegularReader(path.text)
+    if (file.descriptor < 0) return ResourceErr<LineReader>(
+        Failure("io.open", "Cannot open a regular file for reading.", path.text, -file.descriptor))
+    ResourceOk<LineReader>(LineReader(move(file), false))
+}
+
+/** After the first read use only this reader for stdin. Read-ahead bytes are lost when it closes. */
+trusted fun stdinLines(): LineReader = LineReader(SecureFile(-1), true)
+
+/** Number of lines successfully returned, starting at zero. */
+fun LineReader.lineNumber(): int = this.returned
+
+/** Discard buffered data and close an owned file once. Standard input stays open. */
+trusted fun LineReader.close(): void {
+    if (!this.closed) {
+        this.closed = true
+        this.buffer = __ablaLineBuffer()
+        this.file.close()
+    }
+}
+
+// Read only from stdin or the owned file. Leave one extra byte for linuxExactString.
+private trusted fun LineReader.fill(): void {
+    val fd = if (this.stdin) 0 else this.file.descriptor
+    val bytes = nativeByteBuffer(65537)
+    var count = linuxSyscall3(0, fd, nativePointerAddress(bytes.address), 65536)
+    while (count == -4) count = linuxSyscall3(0, fd, nativePointerAddress(bytes.address), 65536)
+    if (count < 0) this.failure = Failure("io.read", "Could not read the next line.", "", -count)
+    else if (count == 0) this.buffer.eof = true
+    else this.buffer.chunk = linuxExactString(bytes, count, 65537)
+}
+
+/** Return bytes without LF or CRLF, including a final unterminated line once, then Ok(null).
+ *  io.limit rejects a negative maximum without consuming input. io.read and io.too_large
+ *  persist until close. After close every call gives io.closed. */
+trusted fun LineReader.readLine(maximumBytes: int): Result<string?> {
+    if (this.closed) return failed<string?>("io.closed", "The line reader is closed.")
+    val failedBefore = this.failure
+    if (failedBefore != null) return Err<string?>(failedBefore)
+    if (maximumBytes < 0) return failed<string?>("io.limit", "Use a non-negative byte limit.")
+    while (this.buffer.scan(maximumBytes)) {
+        if (this.buffer.text != null) this.returned += 1
+        if (this.buffer.text != null || this.buffer.eof) return Ok<string?>(this.buffer.text)
+        this.fill()
+        val problem = this.failure
+        if (problem != null) return Err<string?>(problem)
+    }
+    val tooLarge = Failure("io.too_large", "The line exceeds the byte limit.")
+    this.failure = tooLarge
+    this.buffer = __ablaLineBuffer()
+    Err<string?>(tooLarge)
+}
