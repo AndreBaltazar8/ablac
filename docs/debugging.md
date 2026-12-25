@@ -22,15 +22,27 @@ default), with debug information for `--fast` or when `ABLA_DEBUG` asks;
 part of the build cache's identity, so switching it never reuses the other
 kind of object.
 
-With an in-process `ablac run --fast app.ab`, an index panic still prints
-only its message. To find the line, keep a development executable and
-symbolize the panic with the same binary before rebuilding.
+An in-process `ablac run --fast app.ab` has no stack. A panic prints
+commands for finding the line. Pass the same program arguments to the
+development executable and symbolize its panic before rebuilding.
 
 ```sh
 ablac build app.ab --fast -o app
 ./app 2> crash.txt
 ablac symbolize ./app crash.txt
 ```
+
+With `--built` or `--release`, the executable replaces the compiler and
+prints no extra hint. If it already printed addresses, use that same
+binary from `build/.abla-run/` before running again. For example, for
+`app.ab` you can capture the stack and read it with these two commands.
+
+```sh
+ablac run --built --fast app.ab 2> crash.txt
+ablac symbolize build/.abla-run/app.ab crash.txt
+```
+
+For a path like `src/app.ab`, the executable is `build/.abla-run/src_app.ab`.
 
 What a debug build contains:
 

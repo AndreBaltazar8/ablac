@@ -802,6 +802,7 @@ test-serial: ablac
 	tools/test-wasm-devtools.sh $(COMPILER)
 	tools/test-symbolize.sh $(COMPILER)
 	tools/test-test-panic.sh $(COMPILER)
+	tools/test-run-panic.sh $(COMPILER)
 	tools/test-unroll.sh $(COMPILER)
 	tools/test-unroll-count.sh $(COMPILER)
 	tools/test-wasm-backtrace.sh $(COMPILER)
