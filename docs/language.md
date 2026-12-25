@@ -5,7 +5,7 @@ rules, and the diagnostics you get when a rule is broken. Every example on
 this page is a complete program that the documentation tests compile and
 run, with its output.
 
-Porting a program? See [Coming from Rust](coming-from-rust.md), [Coming from Kotlin](coming-from-kotlin.md), [Coming from Go](coming-from-go.md), [Coming from Python](coming-from-python.md) or [Coming from JavaScript](coming-from-javascript.md).
+Porting a program? See [Coming from C#](coming-from-csharp.md), [Coming from Rust](coming-from-rust.md), [Coming from Kotlin](coming-from-kotlin.md), [Coming from Go](coming-from-go.md), [Coming from Python](coming-from-python.md) or [Coming from JavaScript](coming-from-javascript.md).
 
 Larger topics have their own pages:
 
