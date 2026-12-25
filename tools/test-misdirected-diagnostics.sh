@@ -56,3 +56,16 @@ check missing-return-loop.ab 1 "function.result:firstEven" \
     'help: not every path through `firstEven` returns a value: after its last loop the body ends with no `int`; add a `return` after the loop' \
     '!this value is `void`'
 echo "misdirected diagnostics: a function in an unimported file beside, a tied misspelling, nullable function calls, a closure's types, a body that can end without a return"
+
+check routes.ab 1 'ownership.mutable-borrow:receiver.HttpRouter.post' \
+    'register routes on a local router' 'router.get(…)' 'router.post(…)'
+check missing-return-binding.ab 1 'function.result:label:string:void' \
+    'missing-return-binding.ab:2:5' 'final binding gives no result' 'expression of type `string`'
+check missing-return-var.ab 1 'function.result:result:i64:void' \
+    'missing-return-var.ab:2:5' 'expression of type `int`'
+check wasm-call.ab 1 'native.trust:showCount' 'trusted("reason")' 'your promise' 'checking the host function'
+check plain-extern.ab 1 'native.trust:external' '!your promise'
+check outside/main.ab 1 'native.trust:showCount' '!your promise'
+check forgot/main.ab 2 'call.target:Ticket' 'call.target:code' 'add `import "./model.ab"`'
+[[ $(grep -cF 'add `import "./model.ab"`' <<<"$diagnostics") == 1 ]] || { echo "$diagnostics"; exit 1; }
+echo 'misdirected diagnostics: route chains, final bindings, own Wasm imports and repeated sibling imports'

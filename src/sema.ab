@@ -16994,7 +16994,19 @@ class BootstrapAnalyzer(
             if (bootstrapIsFunctionType(actual) && !bootstrapIsMutableFunctionType(actual) &&
                 !bootstrapIsOnceFunctionType(actual)) valid = true
         }
-        if (!valid) this.fail("ownership.mutable-borrow:$context")
+        if (!valid) {
+            if (bootstrapPendingTypedHelp == "" && context.startsWith("receiver.") &&
+                expected == "HttpRouter" && expression.kind == "member.call") {
+                val index = this.typeDeclarations.find(expected)
+                if (index >= 0) {
+                    val source = bootstrapGenericSourceFile(this.declarations[index].sourceIdentity)
+                    if (source.endsWith("/abla/http/entry.ab") && bootstrapStandardLibraryModuleSource(source)) {
+                        bootstrapPendingTypedHelp = "register routes on a local router. Write `val router = httpRouter()`, then call `router.${expression.text}(…)` and `router.${context.slice(context.lastIndexOf(".") + 1, context.size)}(…)` separately."
+                    }
+                }
+            }
+            this.fail("ownership.mutable-borrow:$context")
+        }
     }
 
     // A mutable call returning its receiver lends the same exclusive place to
@@ -20353,21 +20365,22 @@ class BootstrapAnalyzer(
                         declaration.expression
                     )) {
                     val defaultPrefix = bootstrapExtensionFieldDefaultName("")
-                    // A body whose last statement gives no value (an `if` with no `else`, a loop) can reach its end
-                    // without a `return`: say so, not that a value is `void`.
+                    var binding = -1
                     if (actual == "void") {
+                        val body = declaration.expression
+                        val last = if (body.kind == "block" && body.children.size > 0) body.children[body.children.size - 1] else body
+                        // The initializer has a value. It is the binding itself that gives none.
+                        if (last.kind == "local.val" || last.kind == "local.var") binding = last.begin
                         bootstrapPendingTypedHelp = bootstrapMissingReturnHelp(declaration.name,
-                            bootstrapNormalizeType(declaration.resultType), declaration.expression)
+                            bootstrapNormalizeType(declaration.resultType), last)
                     } else if (declaration.extensionOwner == "" || !declaration.name.startsWith(defaultPrefix)) {
                         bootstrapPendingTypedHelp = bootstrapResultHelp(declaration.name, bootstrapNormalizeType(declaration.resultType), actual)
                     }
-                    this.fail(
-                        if (declaration.extensionOwner != "" &&
-                            declaration.name.startsWith(defaultPrefix)) {
-                                // An extension field's default (its default function).
-                                "field.extension-type:${declaration.extensionOwner}.${declaration.name.slice(defaultPrefix.size, declaration.name.size)}:${bootstrapNormalizeType(declaration.resultType)}:$actual"
-                            } else "function.result:${declaration.name}:${bootstrapNormalizeType(declaration.resultType)}:$actual"
-                    )
+                    val code = if (declaration.extensionOwner != "" && declaration.name.startsWith(defaultPrefix)) {
+                        // An extension field's default (its default function).
+                        "field.extension-type:${declaration.extensionOwner}.${declaration.name.slice(defaultPrefix.size, declaration.name.size)}:${bootstrapNormalizeType(declaration.resultType)}:$actual"
+                    } else "function.result:${declaration.name}:${bootstrapNormalizeType(declaration.resultType)}:$actual"
+                    if (binding >= 0) this.failAtOffset(code, binding) else this.fail(code)
                 }
                 if (declaration.resultType != "inferred" && bootstrapImplicitIntegerNarrowing(
                     bootstrapNormalizeType(declaration.resultType), this.scalarValueType(actual),
@@ -21658,7 +21671,13 @@ fun bootstrapInferCall(
         analyzer.regionTaintCallArguments(expression.text, expression.children, 0)
     }
     if (!localCallable && analyzer.functionRequiresTrust(expression.text)) {
-        if (analyzer.trustedDepth == 0) analyzer.fail("native.trust:${bootstrapCanonicalDeclarationSourceName(expression.text)}")
+        if (analyzer.trustedDepth == 0) {
+            if (bootstrapPendingTypedHelp == "") {
+                val declaration = analyzer.declarations[analyzer.functionIndexOf(expression.text)]
+                bootstrapPendingTypedHelp = bootstrapOwnWasmImportHelp(declaration, analyzer.currentSourceIdentity)
+            }
+            analyzer.fail("native.trust:${bootstrapCanonicalDeclarationSourceName(expression.text)}")
+        }
         else analyzer.trustNeeded = true
     }
     // A trusted-only standard-library function or constructor (#1226), from code that is not trusted.
@@ -24146,12 +24165,24 @@ fun bootstrapArityHelp(target: string, required: int, total: int, given: int): s
 }
 
 
-/** The help for a function declared to return `declared` whose `body` gives no value, when its last statement is one
- *  that can end without one: an `if` with no `else`, or a loop. "" for any other body (the usual help then says the
- *  value is `void`). */
-fun bootstrapMissingReturnHelp(name: string, declared: string, body: BootstrapExpression): string {
-    val last = if (body.kind == "block" && body.children.size > 0) body.children[body.children.size - 1] else body
+private fun bootstrapOwnWasmImportHelp(declaration: BootstrapDeclaration, caller: string): string {
+    var imported = false
+    for (name in declaration.annotations) if (name == "wasmImport") imported = true
+    if (!imported) return ""
+    val source = bootstrapGenericSourceFile(declaration.sourceIdentity)
+    if (source == "" || source.startsWith("<") || bootstrapStandardLibraryModuleSource(source)) return ""
+    val entry = if (bootstrapUnusedImportEntry == "") bootstrapGenericSourceFile(caller) else bootstrapUnusedImportEntry
+    val root = bootstrapModuleIdentityProjectRoot(entry)
+    if (root == "" || !bootstrapProjectOwnsPath(root, bootstrapPackagePlanAbsolute(source, currentDirectory().text))) return ""
+    "this Wasm import requires trusted code. A `trusted(\"reason\") { … }` block is your promise that the call is safe. Use it only after checking the host function and its arguments."
+}
+
+/** Explain why the final statement can leave the function without a result. */
+fun bootstrapMissingReturnHelp(name: string, declared: string, last: BootstrapExpression): string {
     val wanted = bootstrapShownType(declared)
+    if (last.kind == "local.val" || last.kind == "local.var") {
+        return "the final binding gives no result. End `$name` with an expression of type `$wanted` or return a value of that type explicitly."
+    }
     if (last.kind == "if" && last.children.size == 3 && last.children[2].kind == "missing") {
         return "not every path through `$name` returns a value: when its last `if` isn't taken, the body ends with no `$wanted`; add a `return` after the `if`, or an `else`"
     }
