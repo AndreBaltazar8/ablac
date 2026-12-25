@@ -22334,7 +22334,7 @@ fun bootstrapInferCall(
         else if (bootstrapIsNullableFunctionType(localType)) analyzer.headline("`${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
         else if (privateModule == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline(
             "No function or class called `${bootstrapShortDiagnosticCode(expression.text)}` is visible here.",
-            bootstrapCallTargetHelp(expression.text), "Check the spelling and imports.")
+            bootstrapCallTargetHelp(expression.text), bootstrapMissingFunctionRepair(expression.text, resolvedArgumentTypes))
         analyzer.fail(
             if (privateModule != "")
                 "name.private:${expression.text}:$privateModule@${expression.begin}"
@@ -22920,9 +22920,12 @@ fun bootstrapInferIndex(
     initial: string
 ): string {
     var result = initial
+    val beforeReceiver = analyzer.errors
     val rawReceiver = analyzer.infer(expression.children[0])
     val receiver = bootstrapBorrowElementType(rawReceiver)
+    val failed = receiver == "unknown" && analyzer.errors > beforeReceiver && (bootstrapCollectSentences || analyzer.display != null)
     val index = analyzer.infer(expression.children[1])
+    if (failed) return "unknown"
     if (receiver == "opaque") return "opaque"
     // A map is read with `get`: one error that says so, not one for the key's type and one for the receiver.
     if (bootstrapIsMapType(receiver)) {
@@ -24724,6 +24727,22 @@ private fun bootstrapSharingMoveHelp(name: string, type: string): string {
     "use `$handle.clone()` to share this handle and keep using `$handle`. Use `move($handle)` only if you no longer need the original."
 }
 
+private fun bootstrapMissingFunctionRepair(name: string, arguments: array<string>): string {
+    if (arguments.size == 1) {
+        val type = bootstrapBorrowElementType(arguments[0])
+        val array = bootstrapIsArrayType(type)
+        if (name == "len" && (array || type == "string" || bootstrapIsMapType(type)))
+            return if (type == "string") "Use `text.size` for bytes or `text.codePointCount()` from `abla/text` for Unicode code points." else "Use `values.size` for the number of elements."
+        if (array) {
+            val element = bootstrapArrayElementType(type)
+            if (name == "enumerate") return "Use `for (i, x in values)` for the zero-based index and element."
+            if (name == "sorted" && (element == "i64" || element == "string")) return "Use `values.sorted()` for a sorted copy."
+            if (name == "sum" && (element == "i64" || element == "f64")) return "Import `abla/array/query` and use `values.sum()`."
+        }
+    }
+    "Check the spelling and imports."
+}
+
 private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: string, method: string): string {
     if (bootstrapIsArrayType(receiver)) {
         if (method == "push") return "Use `a.append(value)` to add one element."
@@ -24737,6 +24756,8 @@ private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: 
     }
     if (receiver == "string") {
         if (method == "includes") return "Use `text.contains(part)` from `abla/text`."
+        if (method == "strip") return "Use `text.trim()` for ASCII whitespace."
+        if (method == "splitlines") return "Import `abla/text` and use `text.lines()` for LF and CRLF."
         if (method == "toUpperCase") return "Use `text.uppercase()` from `abla/text` for ASCII letters."
         if (method == "toLowerCase") return "Use `text.lowercase()` from `abla/text` for ASCII letters."
         if (method == "trimLeft") return "Use `text.trimStart()` from `abla/text`."

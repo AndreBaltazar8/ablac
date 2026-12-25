@@ -155,3 +155,25 @@ fun main {}' >typed.ab
 reject --emit-llvm typed.ab
 expect 'ownership.managed-return-borrow-contract'
 absent 'The last expression'
+
+# Python ports. Keep the legacy diagnostics for scripts.
+one() {
+    printf '%s\n' "fun main { $1 }" >main.ab
+    reject --emit-llvm main.ab
+    expect "$2"
+    expect '1 total error'
+}
+one 'val n = len([1])' 'values.size'
+one 'val a = sorted([1])[0]' 'values.sorted()'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'index.receiver:unknown'
+one 'val n = sum([1])' 'values.sum()'
+one 'val a = enumerate(["x"])' 'for (i, x in values)'
+one 'val s = " x ".strip()' 'text.trim()'
+one 'val a = "x".splitlines()' 'text.lines()'
+one 'val n = sum(["hi"])' 'Check the spelling'
+absent 'values.sum()'
+echo 'fun len(x: int): int = x
+fun string.strip(): string = this
+fun main { val n = len(1); val s = "a".strip() }' >main.ab
+"$compiler" --emit-llvm main.ab >/dev/null
