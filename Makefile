@@ -478,6 +478,7 @@ test-serial: ablac
 	tools/test-semantic-help.sh $(COMPILER)
 	node tools/test-diagnostic-format.mjs $(COMPILER)
 	node tools/test-more-sentences.mjs $(COMPILER)
+	node tools/test-analysis-display.mjs $(COMPILER)
 	tools/test-fix-imports.sh $(COMPILER)
 	tools/test-ct-grant-help.sh $(COMPILER)
 	tools/test-action-operands.sh $(COMPILER)

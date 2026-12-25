@@ -194,11 +194,14 @@ fun bootstrapCommandLineDiagnostics(raw: string): string {
     pieces.join("")
 }
 
-// CLI and playground displays use sentences. Protocol clients retain canonical records.
+// Analysis collects its own display facts for a single check. Only the CLI and playground
+// use the ambient sink. Protocol clients retain their canonical records.
 // The checker supplies the sentence and any redundant help to replace. Match
 // both the exact canonical error and its source record. A probe that reports
 // nothing must never shift the association of the following errors.
 class BootstrapDiagnosticSentence(val text: string, val replaces: string = "", val repair: string = "")
+
+class BootstrapSentenceSink(val records: Map<string, BootstrapDiagnosticSentence> = Map())
 
 var bootstrapCliSentences: Map<string, BootstrapDiagnosticSentence> = Map()
 var bootstrapCollectSentences = false
@@ -208,12 +211,13 @@ fun bootstrapEnableSentences(command: string): void {
         command == "test" || command == "--emit-llvm" || command == "serve" || command == "repl")
 }
 
-fun bootstrapRememberSentence(record: string, sentence: BootstrapDiagnosticSentence): void {
+fun bootstrapRememberSentence(record: string, sentence: BootstrapDiagnosticSentence, var display: BootstrapSentenceSink?): void {
     if (!record.startsWith("error[E_SEMANTIC]: ")) return
     val lines = bootstrapGenericDiagnostics(bootstrapSourceRewriteDiagnostics(record)).split("\n")
     val place = if (lines.size > 1 && lines[1].startsWith("source[")) lines[1] else ""
     val key = "${bootstrapDiagnosticSourceNames(lines[0])}\n$place"
-    bootstrapCliSentences.set(key, sentence)
+    if (display != null) display.records.set(key, sentence)
+    else bootstrapCliSentences.set(key, sentence)
 }
 
 private fun bootstrapHumanText(text: string): string =
@@ -222,7 +226,7 @@ private fun bootstrapHumanText(text: string): string =
 // The parser owns the canonical messages. Recover a more specific explanation
 // only for an exact token span in a readable source. One lex per file per
 // report, binary search per place and bounded context even on error floods.
-private fun bootstrapParserSentence(
+fun bootstrapParserSentence(
     line: string, place: string, var sources: BootstrapDiagnosticSources,
     var tables: array<array<BootstrapToken>>
 ): BootstrapDiagnosticSentence? {
@@ -330,6 +334,23 @@ private fun bootstrapParserSentence(
     null
 }
 
+fun bootstrapDisplaySentence(sentence: BootstrapDiagnosticSentence?): BootstrapDiagnosticSentence? {
+    if (sentence == null) return null
+    val text = bootstrapHumanText(sentence.text)
+    if (text == "" || text.contains("__abla_")) return null
+    BootstrapDiagnosticSentence(text, bootstrapHumanText(sentence.replaces), bootstrapHumanText(sentence.repair))
+}
+
+fun bootstrapDisplayHelp(detail: string, line: string, replaces: string, repair: string): string {
+    if (detail.startsWith("identifier:") || detail.startsWith("call.target:") ||
+        detail.startsWith("member:") || detail.startsWith("method.unknown:")) {
+        val marker = "; did you mean "
+        val start = line.indexOf(marker)
+        if (start >= 0) return "Did you mean ${line.slice(start + marker.size, line.size)}"
+    }
+    if (replaces != "" && line == replaces) repair else line
+}
+
 fun bootstrapRenderHumanDiagnostics(output: string, var sources: BootstrapDiagnosticSources, keepRawNames: bool = false): string {
     if (bootstrapCliSentences.size == 0 && !output.contains("error[E_PARSE_")) return output
     val tokenTables: array<array<BootstrapToken>> = []
@@ -349,36 +370,29 @@ fun bootstrapRenderHumanDiagnostics(output: string, var sources: BootstrapDiagno
         }
         if (line.startsWith(prefix) || line.startsWith("error[E_PARSE_")) {
             val place = if (at + 1 < lines.size && lines[at + 1].startsWith("source[")) lines[at + 1] else ""
-            val sentence = if (line.startsWith(prefix)) bootstrapCliSentences.get("$line\n$place")
+            val raw = if (line.startsWith(prefix)) bootstrapCliSentences.get("$line\n$place")
                 else bootstrapParserSentence(line, place, sources, tokenTables)
+            val sentence = bootstrapDisplaySentence(raw)
             if (sentence != null) {
-                val text = bootstrapHumanText(sentence.text)
-                if (text != "" && !text.contains("__abla_")) {
-                    if (line.startsWith(prefix)) detail = line.slice(prefix.size, line.size)
-                    replaces = bootstrapHumanText(sentence.replaces)
-                    repair = bootstrapHumanText(sentence.repair)
-                    val label = if (detail != "") prefix else line.slice(0, line.indexOf("]: ") + 3)
-                    pieces.append("$label$text")
-                    continue
-                }
-            }
-        }
-        // Only shorten spelling hints on the four matching name errors.
-        // Leave other suggestions (such as grant names) and editor records intact.
-        if (line.startsWith("help: ") && (detail.startsWith("identifier:") || detail.startsWith("call.target:") ||
-            detail.startsWith("member:") || detail.startsWith("method.unknown:"))) {
-            val marker = "; did you mean "
-            val start = line.indexOf(marker)
-            if (start >= 0) {
-                pieces.append("help: Did you mean ${line.slice(start + marker.size, line.size)}")
+                if (line.startsWith(prefix)) detail = line.slice(prefix.size, line.size)
+                replaces = sentence.replaces
+                repair = sentence.repair
+                val label = if (detail != "") prefix else line.slice(0, line.indexOf("]: ") + 3)
+                pieces.append("$label${sentence.text}")
                 continue
             }
         }
-        if (replaces != "" && line == "help: $replaces") {
-            if (repair != "") pieces.append("help: $repair")
+        if (line.startsWith("help: ")) {
+            val original = line.slice(6, line.size)
+            val shown = bootstrapDisplayHelp(detail, original, replaces, repair)
+            if (shown != original) {
+                if (shown != "") pieces.append("help: $shown")
+                continue
+            }
+        }
         // The playground matches runtime and library identities before it
         // strips private prefixes. Keep unconverted records intact there.
-        } else pieces.append(if (keepRawNames) lines[at] else line)
+        pieces.append(if (keepRawNames) lines[at] else line)
     }
     if (detail != "") pieces.append("detail: $detail")
     bootstrapCliSentences = Map()

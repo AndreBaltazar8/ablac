@@ -43,6 +43,14 @@ rewrites. Symbol identities come from compiler declaration/scope identities,
 not cross-file spelling matches. Contract-only imports expose the projected
 public signatures, not implementation locals or private declarations.
 
+A diagnostic with a human rendering also carries `display`. Use its `sentence`
+as the first line and its complete `help` array for the following lines, even
+when that array is empty. Show `display.detail` last when present. For example,
+a semantic error can have `display.detail` equal to `local.initializer:text`.
+Parser sentences have no detail. When `display` is absent, show the original
+`message` and `help`. Use the original fields for matching diagnostics and
+`fixes` for edits. Display text can change as the types in the buffer change.
+
 An open document the entry does not import (a scratch file, or a module before an import names it) is in the answer too, with
 no symbols or occurrences: its diagnostics are its parse errors, from a parse held while its text stays the same, so its edit
 answers in milliseconds (an edit to it changes no module of the graph, so the graph's answer is held). Its type errors need it

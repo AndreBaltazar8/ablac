@@ -12024,6 +12024,7 @@ class BootstrapAnalyzer(
     var privateExtensionsKnown: int = -1,
     // The generics probe (generics.ab): the generics, and the calls of them
     // it typed, the instances those name, and the calls it couldn't bind.
+    var display: BootstrapSentenceSink? = null,
     var nextSentence: BootstrapDiagnosticSentence? = null,
     // The test of a lowered ?? knows the type. Its enclosing if knows the fallback.
     var resultRecord: string = "",
@@ -12793,7 +12794,7 @@ class BootstrapAnalyzer(
     }
 
     fun interpolationSentence(type: string) {
-        if (bootstrapCollectSentences && bootstrapIsMapType(type) && bootstrapPendingTypedHelp == "") {
+        if ((bootstrapCollectSentences || this.display != null) && bootstrapIsMapType(type) && bootstrapPendingTypedHelp == "") {
             bootstrapPendingTypedHelp =
                 "Loop over the keys with `for (key in map.keys())` and look up each value with `map.get(key)`."
         }
@@ -12828,7 +12829,7 @@ class BootstrapAnalyzer(
     }
 
     fun headline(text: string, replaces: string = "", repair: string = "") {
-        if (bootstrapCollectSentences) this.nextSentence = BootstrapDiagnosticSentence(text, replaces, repair)
+        if (bootstrapCollectSentences || this.display != null) this.nextSentence = BootstrapDiagnosticSentence(text, replaces, repair)
     }
 
     fun fail(code: string) {
@@ -12925,7 +12926,7 @@ class BootstrapAnalyzer(
         // Slicing the accumulated diagnostics would flatten the whole string on every error.
         if (sentence != null && headline != "") {
             val record = "$headline$location"
-            bootstrapRememberSentence(record, sentence)
+            bootstrapRememberSentence(record, sentence, this.display)
             if (code.startsWith("result.propagate-type:Result<")) this.resultRecord = record
         }
         // A site that knows both types set its own help for this one error (bootstrapPendingTypedHelp).
@@ -15747,14 +15748,14 @@ class BootstrapAnalyzer(
             val reason = if (ambiguous) "ambiguous" else "no-match"
             val record = "error[E_SEMANTIC]: call.overload-$reason:$shown($types)\nsource[semantic]:${this.currentSourceIdentity}:${at.begin}:${if (at.end > at.begin) at.end else at.begin + 1}\n"
             this.overloadFailures = "${this.overloadFailures}$record"
-            if (bootstrapCollectSentences && !ambiguous) {
+            if ((bootstrapCollectSentences || this.display != null) && !ambiguous) {
                 val target = if (owner == "") shown else "${bootstrapShownCodeType(owner)}.${at.text}"
                 if (key == "ablaJsonValue") bootstrapRememberSentence(record, BootstrapDiagnosticSentence(
-                    "This value cannot be inserted into a `\$json` literal."))
+                    "This value cannot be inserted into a `\$json` literal."), this.display)
                 else if (key.startsWith("ablaSqlBind")) bootstrapRememberSentence(record, BootstrapDiagnosticSentence(
-                    "This value cannot be bound to the requested SQL type.", bootstrapNoMatchingOverloadHelp(target, argumentTypes)))
+                    "This value cannot be bound to the requested SQL type.", bootstrapNoMatchingOverloadHelp(target, argumentTypes)), this.display)
                 else if (!bootstrapWrittenByGenerator(this.currentSourceIdentity))
-                    bootstrapRememberSentence(record, bootstrapOverloadSentence(target, argumentTypes))
+                    bootstrapRememberSentence(record, bootstrapOverloadSentence(target, argumentTypes), this.display)
             }
             // The `\$json` subparser wraps each value in this helper: say what the
             // literal accepts rather than naming the helper alone.
@@ -25546,10 +25547,10 @@ fun bootstrapInferIf(
         if (record != "" && expression.children.size == 3) {
             val other = expression.children[2]
             if (other.kind == "return" && other.children.size == 1 && other.children[0].kind == "missing")
-                bootstrapRememberSentence(record, BootstrapDiagnosticSentence("`?? return` needs a function that returns a `Result`."))
+                bootstrapRememberSentence(record, BootstrapDiagnosticSentence("`?? return` needs a function that returns a `Result`."), analyzer.display)
             else if (other.kind != "return" && other.kind != "break" && other.kind != "continue" &&
                 !bootstrapDiagnosticTypeUnavailable(payload))
-                bootstrapRememberSentence(record, BootstrapDiagnosticSentence("`??` cannot supply a default for a `Result<${bootstrapShownCodeType(payload)}>`."))
+                bootstrapRememberSentence(record, BootstrapDiagnosticSentence("`??` cannot supply a default for a `Result<${bootstrapShownCodeType(payload)}>`."), analyzer.display)
         }
         bootstrapResultRefusedAt = -1
         return payload
@@ -26411,7 +26412,8 @@ fun bootstrapAnalyzeRequestedSourceSpans(
     typedRequestEnds: array<int>,
     typedRequestKinds: array<string>,
     typedRequestSources: array<string>,
-    retainMethodTargets: bool = false
+    retainMethodTargets: bool = false,
+    display: BootstrapSentenceSink? = null
 ): BootstrapSemanticResult {
     val jsonOuter = bootstrapJsonConstructionContext
     if (bootstrapJsonConstructionRequested) bootstrapJsonConstructionContext = bootstrapJsonConstructionPrepare(parsed)
@@ -26423,6 +26425,7 @@ fun bootstrapAnalyzeRequestedSourceSpans(
         typedRequestSources,
         bootstrapNoOverloads()
     )
+    analyzer.display = display
     analyzer.methodTargets = bootstrapResolvedMethodTargets(retainMethodTargets)
     // (Here, not in analyze: the probes of the stages before analyze the same declarations again and again, and report nothing.)
     analyzer.checkSignatureTypes(parsed.declarations)

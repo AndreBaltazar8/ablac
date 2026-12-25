@@ -48,7 +48,8 @@ class BootstrapFrontendDiagnostic(
     // "warning" for a `warning[...]` (W_UNUSED_IMPORT, W_UNUSED_LOCAL), else "error".
     val severity: string = "error",
     // Its second places, in the order the compiler gives them (optional).
-    val related: array<BootstrapFrontendRelated> = []
+    val related: array<BootstrapFrontendRelated> = [],
+    val sentence: BootstrapDiagnosticSentence? = null
 )
 
 /** Whether `text` is one primary expression, which stands anywhere an operand does: a name, a literal, or such followed by member
@@ -255,6 +256,21 @@ fun bootstrapFrontendImportFix(text: string, module: string): array<BootstrapFro
 }
 
 /** The diagnostic as the editor service answers it: `help` and `fixes` only when it has some (both optional). */
+private fun bootstrapFrontendDisplay(value: BootstrapFrontendDiagnostic, sentence: BootstrapDiagnosticSentence): Json {
+    val prefix = "error[E_SEMANTIC]: "
+    val detail = if (value.message.startsWith(prefix)) value.message.slice(prefix.size, value.message.size) else ""
+    val help: array<Json> = []
+    for (line in value.help) {
+        val shown = bootstrapDisplayHelp(detail, line, sentence.replaces, sentence.repair)
+        if (shown != "") help.append(jsonString(shown))
+    }
+    $json {
+        "sentence": sentence.text,
+        "help": help,
+        if (detail != "") "detail": detail
+    }
+}
+
 fun bootstrapFrontendDiagnosticJson(value: BootstrapFrontendDiagnostic): Json {
     val help: array<Json> = []
     for (line in value.help) help.append(jsonString(line))
@@ -268,12 +284,15 @@ fun bootstrapFrontendDiagnosticJson(value: BootstrapFrontendDiagnostic): Json {
             "edits": edits
         })
     }
+    val sentence = value.sentence
+    val display = if (sentence != null) bootstrapFrontendDisplay(value, sentence) else jsonNull()
     // The editor greys these out using LSP's DiagnosticTag.Unnecessary.
     val unnecessary = value.code == "W_UNUSED_IMPORT" || value.code == "W_UNUSED_LOCAL" ||
         value.code == "W_UNUSED_PARAMETER" || value.code == "W_UNUSED_DECLARATION" || value.code == "W_TRUSTED_UNUSED"
     $json {
         "code": value.code,
         "message": value.message,
+        if (sentence != null) "display": display,
         "range": {"start": value.begin, "end": value.end},
         if (value.severity != "error") "severity": value.severity,
         if (unnecessary) "tags": ["unnecessary"],
@@ -362,8 +381,11 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
     prefix: string,
     sourceIdentity: string,
     text: string,
-    var values: array<BootstrapFrontendDiagnostic>
+    var values: array<BootstrapFrontendDiagnostic>,
+    display: BootstrapSentenceSink? = null
 ): void {
+    // At most one lex for this document's parser records, from its exact overlay.
+    val tables: array<array<BootstrapToken>> = []
     var lineBegin = 0
     var previousError = ""
     // The diagnostic this call appended last, which the `help:` lines that follow belong to; -1 after a new error.
@@ -486,10 +508,19 @@ fun bootstrapFrontendAppendLocatedDiagnostics(
                     }
                 }
             }
+            // Use the canonical place before the editor's range adjustments.
+            var raw: BootstrapDiagnosticSentence? = null
+            if (previousError.startsWith("error[E_PARSE_") && prefix.startsWith("source[parser]:")) {
+                var sources = BootstrapDiagnosticSources([sourceIdentity], [text], [true])
+                raw = bootstrapParserSentence(previousError, line, sources, tables)
+            } else if (display != null && previousError.startsWith("error[E_SEMANTIC]: ")) {
+                raw = display.records.get("$previousError\n$line")
+            }
             values.append(BootstrapFrontendDiagnostic(
                 code, previousError, sourceIdentity, begin, end, [], removal,
                 if (code == "W_TRUSTED_UNUSED") "hint"
-                else if (previousError.startsWith("warning[")) "warning" else "error"
+                else if (previousError.startsWith("warning[")) "warning" else "error",
+                sentence = bootstrapDisplaySentence(raw)
             ))
             previousError = ""
             helpTarget = values.size - 1
