@@ -58,3 +58,13 @@ refused('append', queue + ' jobs.append(1)\n} }', 'stm.outside-mutation:jobs.app
 const replacement = queue + ' val copy = jobs.mapped { n -> n }\n copy.append(1)\n jobs = copy\n'
 refused('borrow', replacement + '}\n return\n}', 'ownership.borrow-escape:lambda:nonfresh', 'cannot return the borrowed object')
 compile('append-fixed', replacement + ' true\n}\n return\n}')
+
+const job = 'fun main {\n val job = task { 1 }\n '
+for (const call of ['await job.timeout(50)', 'job.cancel()']) {
+  const log = refused(call.includes('50') ? 'timed' : 'cancel', job + call + '\n}',
+    'method.unknown:', 'Cooperative cancellation')
+  assert.doesNotMatch(log, /await.type|extension imports/)
+}
+refused('await-number', 'fun main { val x = await 1 }', 'await.type:i64', 'but this value is `int`')
+refused('await-missing', 'fun main { val x = await missing() }', 'call.target:missing', 'missing')
+compile('await-fixed', job + 'val x = await job\n}')
