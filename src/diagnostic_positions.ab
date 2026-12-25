@@ -1,4 +1,5 @@
 import "cli_arguments.ab"
+import "source_rewrite.ab"
 // Diagnostics as a person reads them. A diagnostic's place is a record line,
 // `source[kind]:path:begin:end`, in byte offsets of the file (tools read it);
 // the compiler's output adds the line and column it names after it:
@@ -132,8 +133,12 @@ fun bootstrapDiagnosticLineColumnIn(
 /** A diagnostic's message line (`error[`, `warning[`, `help:`, `note:`) with each module-private name as written: `__abla_module_<hex>__name`
  *  is `name`, as the source has it. Records (`source[...]`, whose frames tools read by their full names) and quoted source lines are kept. */
 fun bootstrapDiagnosticSourceNames(line: string): string {
-    if (!(line.startsWith("error[") || line.startsWith("warning[") || line.startsWith("help: ") || line.startsWith("note: ")) ||
-        line.indexOf("__abla_module_") < 0) return line
+    if (!(line.startsWith("error[") || line.startsWith("warning[") || line.startsWith("help: ") || line.startsWith("note: "))) return line
+    bootstrapDiagnosticSpelling(line)
+}
+
+private fun bootstrapDiagnosticSpelling(line: string): string {
+    if (line.indexOf("__abla_module_") < 0) return line
     var out = ""
     var at = 0
     var mark = line.indexOf("__abla_module_", 0)
@@ -185,7 +190,68 @@ fun bootstrapCommandLineDiagnostics(raw: string): string {
 }
 
 // Only the CLI renders sentences. Protocol clients retain canonical records.
-private fun bootstrapRenderHumanDiagnostics(output: string): string = output
+// The checker supplies the sentence and any redundant help to replace. Match
+// both the exact canonical error and its source record. A probe that reports
+// nothing must never shift the association of the following errors.
+class BootstrapDiagnosticSentence(val text: string, val replaces: string = "", val repair: string = "")
+
+var bootstrapCliSentences: Map<string, BootstrapDiagnosticSentence> = Map()
+var bootstrapCollectSentences = false
+
+fun bootstrapEnableSentences(command: string): void {
+    bootstrapCollectSentences = !bootstrapLegacyDiagnostics && (command == "build" || command == "run" ||
+        command == "test" || command == "--emit-llvm" || command == "serve" || command == "repl")
+}
+
+fun bootstrapRememberSentence(record: string, sentence: BootstrapDiagnosticSentence): void {
+    if (!record.startsWith("error[E_SEMANTIC]: ")) return
+    val lines = bootstrapGenericDiagnostics(bootstrapSourceRewriteDiagnostics(record)).split("\n")
+    val place = if (lines.size > 1 && lines[1].startsWith("source[")) lines[1] else ""
+    val key = "${bootstrapDiagnosticSourceNames(lines[0])}\n$place"
+    bootstrapCliSentences.set(key, sentence)
+}
+
+private fun bootstrapHumanText(text: string): string =
+    bootstrapDiagnosticSpelling(bootstrapGenericDiagnostics(text))
+
+private fun bootstrapRenderHumanDiagnostics(output: string): string {
+    if (bootstrapCliSentences.size == 0 || !output.contains("error[E_SEMANTIC]: ")) return output
+    val prefix = "error[E_SEMANTIC]: "
+    val lines = output.split("\n")
+    val pieces: array<string> = []
+    var detail = ""
+    var replaces = ""
+    var repair = ""
+    for (at in 0 until lines.size) {
+        val line = lines[at]
+        if (line.startsWith("error[") || line.startsWith("warning[") || (at == lines.size - 1 && line == "")) {
+            if (detail != "") pieces.append("detail: $detail")
+            detail = ""
+            replaces = ""
+            repair = ""
+        }
+        if (line.startsWith(prefix)) {
+            val place = if (at + 1 < lines.size && lines[at + 1].startsWith("source[")) lines[at + 1] else ""
+            val sentence = bootstrapCliSentences.get("$line\n$place")
+            if (sentence != null) {
+                val text = bootstrapHumanText(sentence.text)
+                if (text != "" && !text.contains("__abla_")) {
+                    detail = line.slice(prefix.size, line.size)
+                    replaces = bootstrapHumanText(sentence.replaces)
+                    repair = bootstrapHumanText(sentence.repair)
+                    pieces.append("$prefix$text")
+                    continue
+                }
+            }
+        }
+        if (replaces != "" && line == "help: $replaces") {
+            if (repair != "") pieces.append("help: $repair")
+        } else pieces.append(line)
+    }
+    if (detail != "") pieces.append("detail: $detail")
+    bootstrapCliSentences = Map()
+    pieces.join("\n")
+}
 
 // A REPL entry (live_repl.ab): the session's source file, which the user never wrote, and the bytes the entry being
 // compiled takes in it. A place in that file is not shown as the file's: one in the entry is `entry:<line>:<column>`
