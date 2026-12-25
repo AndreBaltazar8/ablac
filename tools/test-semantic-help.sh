@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Everyday semantic errors come with a `help:` line, under the machine-readable line they always had (sema.ab:
-# bootstrapEverydayHelp, suggestVisibleName, suggestMember): a mismatched argument, result, assignment or initializer
+# bootstrapEverydayHelp, suggestVisibleName, memberCandidates): a mismatched argument, result, assignment or initializer
 # names both types and the usual conversion; a wrong argument count, a constructor argument and a mixed array literal
 # say what is wrong; a misspelled function, local, method or field suggests the one close name code here can reach.
-# The suggestion is conservative: one name, within 1 edit (2 past four characters), none on a tie, and never a name
+# For fields a tie gives up to three options and a distant name gets examples. Suggestions never include a name
 # strict imports hide from the module (tests/cases/semantic-help/hidden.ab: helperOne is declared in a module it
 # doesn't import).
 set -euo pipefail
@@ -208,6 +208,69 @@ fi
 expect generated 'error[E_SEMANTIC]: call.target:GENERATOR_ERROR__too_large'
 grep -qF 'identifier:GENERATOR_ERROR__value' "$output_directory/generated.log" || { cat "$output_directory/generated.log" >&2; exit 1; }
 absent generated 'is visible here. Check its spelling'
+
+# A close spelling can be private in its own module. Examples stay public.
+cat >"$output_directory/choices.ab" <<'ABLA'
+class Choices(val coat: int, val boat: int) {
+    fun measure(): int = 0
+}
+private fun Choices.hidden(): int = 0
+private class SecretBox {
+    fun total(): int = 0
+}
+ABLA
+cat >"$output_directory/members.ab" <<'ABLA'
+import "abla/net"
+import "./choices.ab"
+fun other(c: Choices): int = c.measur()
+fun inaccessible(c: Choices): int = c.hidde()
+fun probe(c: Choices): int = c.hidde
+fun tied(c: Choices): int = c.goat
+fun status(s: SocketWriteResult): bool = s.ok
+fun main: int = 0
+ABLA
+if "$compiler" --emit-llvm "$output_directory/members.ab" >/dev/null 2>"$output_directory/members.log"; then exit 1; fi
+expect members 'help: Members of `Choices` include `coat`, `boat`, `measure()`.'
+expect members 'help: Did you mean `measure`?'
+expect members 'help: Did you mean `boat` or `coat`?'
+absent members 'hidden'
+expect members 'error[E_SEMANTIC]: `SocketWriteResult` has no visible field called `ok`.'
+expect members 'help: Members of `SocketWriteResult` include `written`, `status`, `errorCode`, `succeeded()`, `timedOut()`.'
+expect members 'detail: member:SocketWriteResult.ok'
+
+cp "$output_directory/choices.ab" "$output_directory/local-members.ab"
+cat >>"$output_directory/local-members.ab" <<'ABLA'
+fun inside(c: Choices): int = c.hidde()
+fun localMeasure(c: Choices): int = c.measur()
+fun distant(c: Choices): int = c.absentMember
+fun own(box: SecretBox): int = box.tota()
+fun main: int = 0
+ABLA
+if "$compiler" --emit-llvm "$output_directory/local-members.ab" >/dev/null 2>"$output_directory/local-members.log"; then exit 1; fi
+expect local-members 'help: Did you mean `hidden`?'
+expect local-members 'help: Did you mean `measure`?'
+expect local-members 'help: Did you mean `total`?'
+expect local-members 'help: Members of `Choices` include `coat`, `boat`, `measure()`.'
+
+for scope in ordinary trusted; do
+    prefix=""
+    if [[ $scope == trusted ]]; then prefix="trusted "; fi
+    cat >"$output_directory/$scope.ab" <<ABLA
+import "abla/fs/secure"
+import "abla/bytes"
+${prefix}fun addressOf(m: FileMap): int = m.nativeAddres()
+${prefix}fun bufferPart(b: ByteBuffer): string = b.stag
+${prefix}fun unknown(b: ByteBuffer): string = b.noSuchField
+fun main: int = 0
+ABLA
+    if "$compiler" --emit-llvm "$output_directory/$scope.ab" >/dev/null 2>"$output_directory/$scope.log"; then exit 1; fi
+    expect "$scope" 'error[E_SEMANTIC]: No method called `nativeAddres` is visible on `FileMap`.'
+    expect "$scope" 'help: Members of `ByteBuffer` include `chunks`, `byteCount`, `staged`.'
+done
+expect trusted 'help: Did you mean `stage`?'
+absent ordinary '`stage`'
+expect trusted 'help: Did you mean `nativeAddress`?'
+absent ordinary 'nativeAddress'
 
 build everyday
 # The machine-readable lines are as they were.

@@ -14087,25 +14087,61 @@ class BootstrapAnalyzer(
         return bootstrapSuggestNames(name, this.visibleNameCandidates(calls))
     }
 
-    /** The one member of `owner` close to `name` that code here can reach, or "": its methods, extension functions
-     *  this module sees, and (`fields`) its fields and constructor properties. */
-    fun suggestMember(owner: string, name: string, fields: bool): string {
-        if (!this.suggestionAllowed()) return ""
+    /** Candidates for a spelling repair. For a field access also keep a short
+     *  list of examples from the class itself, in declaration order. */
+    fun memberCandidates(owner: string, fields: bool, var examples: array<string>): array<string> {
         val candidates: array<string> = []
         val found = this.typeDeclarations.find(owner)
         if (found >= 0 && found < this.declarations.size) {
             val type = this.declarations[found]
+            val local = bootstrapGenericSourceFile(type.sourceIdentity) == bootstrapGenericSourceFile(this.currentSourceIdentity)
+            if (fields) {
+                val restricted: array<string> = []
+                for (i in 0 until type.annotations.size) {
+                    if (type.annotations[i] == "__abla_trusted_fields" && i < type.annotationArguments.size)
+                        for (word in type.annotationArguments[i].text.split(",")) restricted.append(word.trim())
+                }
+                for (i in 0 until type.parameters.size) {
+                    if (i >= type.parameterKinds.size || (type.parameterKinds[i] != "val" && type.parameterKinds[i] != "var")) continue
+                    val parameter = type.parameters[i]
+                    val guarded = restricted.contains(parameter)
+                    if (parameter.contains("__") || (guarded && !local && this.trustedDepth == 0)) continue
+                    candidates.append(parameter)
+                    if (!guarded && examples.size < 5) examples.append(parameter)
+                }
+            }
             for (method in type.methods) {
                 val field = method.kind == "val" || method.kind == "var"
-                if ((fields || !field) && !method.name.contains("__")) candidates.append(method.name)
+                val guarded = bootstrapTrustedOnlySpec(method) != ""
+                if ((!fields && field) || (method.isPrivate && !local) || method.name.contains("__") ||
+                    (guarded && this.trustedDepth == 0)) continue
+                candidates.append(method.name)
+                if (fields && !method.isPrivate && !guarded && examples.size < 5) examples.append(if (field) method.name else
+                    if (method.parameters.size == 0) "${method.name}()" else "${method.name}(…)")
             }
-            if (fields) for (parameter in type.parameters) candidates.append(parameter)
         }
         for (declaration in this.declarations) {
             if (declaration.extensionOwner != "" && bootstrapNormalizeType(declaration.extensionOwner) == owner &&
-                this.declarationReachable(declaration)) candidates.append(declaration.name)
+                this.declarationReachable(declaration) &&
+                (this.trustedDepth > 0 || bootstrapTrustedOnlySpec(declaration) == "")) candidates.append(declaration.name)
         }
-        bootstrapSuggestName(name, candidates)
+        candidates
+    }
+
+    fun suggestMethod(owner: string, name: string): string {
+        if (!this.suggestionAllowed()) return ""
+        val examples: array<string> = []
+        bootstrapSuggestName(name, this.memberCandidates(owner, false, examples))
+    }
+
+    fun fieldHelp(owner: string, name: string): void {
+        if (!this.suggestionAllowed()) return
+        val examples: array<string> = []
+        val near = bootstrapSuggestNames(name, this.memberCandidates(owner, true, examples))
+        if (near.size > 0) this.diagnostics =
+            "${this.diagnostics}help: `${bootstrapShownType(owner)}` has no field `$name`; did you mean ${bootstrapNameChoices(near)}?\n"
+        else if (examples.size > 0) this.diagnostics =
+            "${this.diagnostics}help: Members of `${bootstrapShownCodeType(owner)}` include `${examples.join("`, `")}`.\n"
     }
 
     fun visibleLocalKind(name: string): string {
@@ -22570,6 +22606,7 @@ fun bootstrapInferMember(
                     bootstrapPendingTypedHelp = "read `error.message` on `${bootstrapShownType(receiver)}` to get the message"
                 }
             }
+            val specific = bootstrapPendingTypedHelp != ""
             analyzer.headline("`${bootstrapShownCodeType(receiver)}` has no visible field called `${bootstrapShortDiagnosticCode(expression.text)}`.")
             analyzer.fail("member:${receiver}.${expression.text}")
             // A field of a value that can be null: `?.` reads it only when there is one (the editor's fix).
@@ -22577,10 +22614,7 @@ fun bootstrapInferMember(
             if (inner != "" && (analyzer.fieldType(inner, expression.text) != "unknown" || expression.text == "size" &&
                 (inner == "string" || bootstrapIsArrayType(inner) || bootstrapIsMapType(inner)))) analyzer.diagnostics =
                 "${analyzer.diagnostics}help: `${bootstrapShownType(receiver)}` can be null here: use `?.${expression.text}` to read `${expression.text}` only when there is a value (the result can be null too), or check it for null first\n"
-            // A misspelled field or property (`p.lenght` for `length`).
-            val near = analyzer.suggestMember(receiver, expression.text, true)
-            if (near != "") analyzer.diagnostics =
-                "${analyzer.diagnostics}help: `${bootstrapShownType(receiver)}` has no field `${expression.text}`; did you mean `$near`?\n"
+            else if (!specific && privateField == "") analyzer.fieldHelp(receiver, expression.text)
         }
         // A field that is an address (`@__abla_trusted_fields`): only trusted code, or the class's own module, reads it.
         if (result != "unknown") analyzer.checkTrustedField(receiver, expression.text, expression.begin, expression.end)
@@ -23229,7 +23263,7 @@ fun bootstrapInferMemberCall(
             } else {
                 // A misspelled method (`p.lenght()` for `length`).
                 val before = analyzer.diagnostics.size
-                val near = analyzer.suggestMember(receiver, expression.text, false)
+                val near = analyzer.suggestMethod(receiver, expression.text)
                 if (near != "") analyzer.diagnostics =
                     "${analyzer.diagnostics}help: `${bootstrapShownType(receiver)}` has no method `${expression.text}`; did you mean `$near`?\n"
                 else if (rawReceiver == "string" && suppliedCount == 0 &&
