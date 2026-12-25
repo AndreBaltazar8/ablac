@@ -129,6 +129,7 @@ trusted fun __ablaRuntimeStmDescriptorCreate(): int {
         ablaRuntimeStoreI64(descriptor + field, 0)
         field = field + 8
     }
+    ablaRuntimeStoreI64(descriptor + 744, 0)
     val number = ablaRuntimeAtomicFetchAddI64(shared + 128, 1) + 1
     ablaRuntimeStoreI64(descriptor + 24, number)
     ablaRuntimeStoreI64(descriptor + 40, number * 2654435761 + 1)
@@ -697,6 +698,24 @@ trusted fun __ablaRuntimeStmChanged(descriptor: int): bool {
 
 /// Blocks until the recorded version of a variable in the transaction read set changes.
 trusted fun __ablaRuntimeStmAwaitChange(descriptor: int): void {
+    // Threads handing values to each other wait a few microseconds, less than a sleep and
+    // its wake cost, and a commit with nobody asleep takes no lock. So look for a change
+    // for a while first, a bounded number of loads however much was read. That is wasted
+    // when the wait is long or the other thread needs this CPU, so after four such waits
+    // in a row only one in sixteen looks first, until one finds a change.
+    val wasted = ablaRuntimeLoadI64(descriptor + 744)
+    if (wasted < 4 || (wasted & 15) == 0) {
+        val reads = ablaRuntimeLoadI64(descriptor + 48)
+        var loads = 0
+        while (loads < 4096) {
+            if (__ablaRuntimeStmChanged(descriptor)) {
+                ablaRuntimeStoreI64(descriptor + 744, 0)
+                return
+            }
+            loads = loads + reads + 1
+        }
+    }
+    ablaRuntimeStoreI64(descriptor + 744, wasted + 1)
     val shared = __ablaRuntimeStmShared
     val waitLock = shared + 192 + __ablaRuntimePlatformMutexBytes()
     ablaRuntimeAtomicFetchAddI64(shared + 136, 1)
