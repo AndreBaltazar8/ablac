@@ -11,12 +11,13 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 
 "$compiler" new hello-app
+"$compiler" new ci-app --github
 "$compiler" new hello-lib --lib --github
 [[ ! -e hello-app/.github ]]
 for project in hello-app hello-lib; do
     grep -Fx "name = \"$project\"" "$project/abla.toml"
     test -s "$project/.gitignore"
-    grep -Fx 'ablac test tests/greeting.test.ab' "$project/README.md"
+    grep -Fx 'ablac test tests' "$project/README.md"
     test -s "$project/tests/greeting.test.ab"
     grep -F "/docs/library-author.md)" "$project/README.md"
 done
@@ -30,7 +31,25 @@ grep -F 'AndreBaltazar8/setup-abla@v1' hello-lib/.github/workflows/ci.yml
 compiler_version=$("$compiler" --version)
 grep -Fx "          version: '${compiler_version#ablac }'" hello-lib/.github/workflows/ci.yml
 grep -Fx '      - run: ablac build --project . --emit object -o build/lib.o' hello-lib/.github/workflows/ci.yml
-grep -Fx '      - run: ablac test tests/greeting.test.ab' hello-lib/.github/workflows/ci.yml
+for project in ci-app hello-lib; do
+    (
+        cd "$project"
+        grep -Fx '      - run: ablac test tests' .github/workflows/ci.yml
+        echo 'fun main: int = 1' >tests/second.test.ab
+        if "$builder" test tests >out 2>&1; then exit 1; fi
+        grep -F 'FAIL tests/second.test.ab (exit 1)' out
+        rm tests/second.test.ab
+    )
+done
+(
+    cd hello-lib
+    grep -Fx '      - run: ablac run examples/hello.ab' .github/workflows/ci.yml
+    mv examples/hello.ab hello.saved
+    echo 'fun main: int = missingGreeting()' >examples/hello.ab
+    if "$builder" run examples/hello.ab >out 2>&1; then exit 1; fi
+    grep -F 'missingGreeting' out
+    mv hello.saved examples/hello.ab
+)
 
 (
     cd hello-app
