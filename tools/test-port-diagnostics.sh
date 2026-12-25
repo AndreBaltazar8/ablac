@@ -290,3 +290,60 @@ expect 'Use `!xs.isEmpty()`'
 "$compiler" build main.ab -o check >log 2>&1
 [[ $(grep -c '^warning\[W_FRESH_IDENTITY\]' log) == 7 ]]
 [[ $(./check) == 'false false true true false true true' ]]
+
+# Kotlin ports. Keep the primary errors actionable and leave resolved names alone.
+echo 'data class Item(val n: int)
+fun main {}' >main.ab
+reject --emit-llvm main.ab
+expect 'named `copy` arguments and destructuring'
+expect 'compares object identity'
+expect '1 total error'
+one 'val x = when (3) { in 1..5 -> 1 else -> 0 }' 'if (x >= 1 && x <= 5)'
+one 'val x: int? = null; val n = x!!' 'value ?? fallback'
+one 'val x = [1]; val ok = x === x' 'use `==` to compare object identity'
+one 'try { val n = 1 } catch (e: Exception) { if (true) { val m = 2 } }' 'recoverable errors'
+one 'val ys = [1,2].mapped { it + 1 }' 'Name the lambda parameter'
+one 'val name: string? = null; name?.let { 1 }' 'if (name != null)'
+one 'val xs = [1]; xs.add(2)' 'append(value)'
+one 'val xs = [1]; val ys = xs.sortedByDescending { n -> n }' 'a.sortedBy'
+one 'val xs = [1]; val ys = xs.groupBy { n -> n }' 'Map'
+one 'val joined = ["x"].joinToString(",")' 'parts.join'
+one 'val xs = [1]; val alias = xs; alias.append(2)' 'original binding'
+absent 'declare the parameter'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'declare the parameter'
+echo 'fun inc(f: (int) -> int): int = f(1)
+fun main { val v = inc { it + 1 } }' >main.ab
+reject --emit-llvm main.ab
+expect 'Name the lambda parameter'
+echo 'fun main { val it = 9; val v = [1].mapped { it + 1 } }' >main.ab
+reject --emit-llvm main.ab
+absent 'Name the lambda parameter'
+echo 'fun main { val a = [1]; val b = a === a
+    val later =
+}' >main.ab
+reject --emit-llvm main.ab
+expect 'identity'
+expect '2 total error'
+cat >main.ab <<'AB'
+import "abla/text"
+class Item(val n: int) {
+    fun let(f: () -> int): int = f()
+    fun add(value: int): int = this.n + value
+}
+fun try(): int = 0
+fun catch(): int = 1
+fun main {
+    val data = Item(1)
+    val it = data.add(2)
+    val m: Item? = data
+    val r = m?.let { it }
+    val b = !!true
+    val xs = [1, 2]
+    xs.append(3)
+    val ys = xs.sortedBy { x, y -> x > y }
+    val joined = ["a","b"].join(",")
+    val v = try() + catch()
+}
+AB
+"$compiler" --emit-llvm main.ab >/dev/null

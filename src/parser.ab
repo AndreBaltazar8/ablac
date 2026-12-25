@@ -1729,6 +1729,22 @@ class BootstrapParser(
         true
     }
 
+    // A statement separator was required here. Leave ordinary calls to try and catch alone.
+    fun recoverCatch(start: int): bool {
+        val i = this.position
+        if (!(bootstrapCollectSentences || bootstrapEditorRecovery) || !this.atWord("catch") ||
+            i + 6 >= this.tokens.size || bootstrapTokenText(this.source, this.tokens[start]) != "try" ||
+            this.tokens[start + 1].kind() != BOOTSTRAP_TOKEN_LBRACE || this.tokens[i - 1].kind() != BOOTSTRAP_TOKEN_RBRACE ||
+            this.tokens[i + 1].kind() != BOOTSTRAP_TOKEN_LPAREN || this.tokens[i + 2].kind() != BOOTSTRAP_TOKEN_IDENTIFIER ||
+            this.tokens[i + 3].kind() != BOOTSTRAP_TOKEN_COLON || this.tokens[i + 4].kind() != BOOTSTRAP_TOKEN_IDENTIFIER ||
+            this.tokens[i + 5].kind() != BOOTSTRAP_TOKEN_RPAREN || this.tokens[i + 6].kind() != BOOTSTRAP_TOKEN_LBRACE) return false
+        this.fail("STATEMENT_SEPARATOR", "Abla uses `Result` for recoverable errors instead of `try` and `catch`.",
+            "handle the result with `when` or propagate it with `?? return` in a function returning a `Result`")
+        this.position += 6
+        this.skipBalanced(BOOTSTRAP_TOKEN_LBRACE, BOOTSTRAP_TOKEN_RBRACE)
+        true
+    }
+
     fun failStatementSeparator() {
         if (this.foreignDeclaration(this.position - 1)) return
         if (this.position > 0 && this.at(BOOTSTRAP_TOKEN_IDENTIFIER) &&
@@ -2247,8 +2263,10 @@ class BootstrapParser(
             }
             if (!this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_NEWLINE) &&
                 !this.at(BOOTSTRAP_TOKEN_SEMICOLON) && !this.at(BOOTSTRAP_TOKEN_END)) {
-                this.failStatementSeparator()
-                this.skipToDeclarationEnd()
+                if (!this.recoverCatch(before)) {
+                    this.failStatementSeparator()
+                    this.skipToDeclarationEnd()
+                }
             }
             this.skipSeparators()
         }
@@ -2555,8 +2573,10 @@ class BootstrapParser(
                 !this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_NEWLINE) &&
                 !this.at(BOOTSTRAP_TOKEN_SEMICOLON) && !this.at(BOOTSTRAP_TOKEN_END)
             ) {
-                this.failStatementSeparator()
-                this.skipToDeclarationEnd()
+                if (!this.recoverCatch(before)) {
+                    this.failStatementSeparator()
+                    this.skipToDeclarationEnd()
+                }
             }
             this.skipSeparators()
         }
@@ -3034,6 +3054,17 @@ class BootstrapParser(
     /** A `when` arm's match: a value, or `is Type` (the subject is an
      *  instance of the class, or of a class conforming to the interface). */
     fun parseWhenMatch(): BootstrapExpression {
+        if (this.at(BOOTSTRAP_TOKEN_IN) && (bootstrapCollectSentences || bootstrapEditorRecovery) &&
+            this.position + 4 < this.tokens.size && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_INTEGER &&
+            this.tokens[this.position + 2].kind() == BOOTSTRAP_TOKEN_RANGE &&
+            this.tokens[this.position + 3].kind() == BOOTSTRAP_TOKEN_INTEGER &&
+            this.tokens[this.position + 4].kind() == BOOTSTRAP_TOKEN_ARROW) {
+            val low = bootstrapTokenText(this.source, this.tokens[this.position + 1])
+            val high = bootstrapTokenText(this.source, this.tokens[this.position + 3])
+            this.fail("EXPRESSION", "An inclusive range test needs an `if` condition.",
+                "use `if (x >= $low && x <= $high) { … }` to test an inclusive range")
+            this.position += 1
+        }
         if (!this.atContextualKeyword("is",
             BOOTSTRAP_TOKEN_IDENTIFIER)) return this.parseExpression()
         val begin = this.tokens[this.position].begin()
@@ -3831,7 +3862,16 @@ class BootstrapParser(
                     )
                 }
                 more = more
-            } else more = false
+            } else {
+                if (this.at(BOOTSTRAP_TOKEN_BANG) && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_BANG &&
+                    expression.end == this.tokens[this.position].begin() &&
+                    this.tokens[this.position].end() == this.tokens[this.position + 1].begin() &&
+                    (bootstrapCollectSentences || bootstrapEditorRecovery)) {
+                    this.fail("EXPRESSION", "Abla has no postfix `!!` operator.",
+                        "check for `null` first or use `value ?? fallback`")
+                    this.position += 2
+                } else more = false
+            }
         }
         expression
     }
@@ -4107,6 +4147,12 @@ class BootstrapParser(
                 maximum = BOOTSTRAP_INFIX_COMPARISON - 1
             } else {
                 if (precedence < minimum || precedence > maximum) return expression
+                if (kind == BOOTSTRAP_TOKEN_EQUAL_EQUAL && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_EQUAL &&
+                    this.tokens[this.position].end() == this.tokens[this.position + 1].begin() &&
+                    (bootstrapCollectSentences || bootstrapEditorRecovery)) {
+                    this.position += 1
+                    this.fail("EXPRESSION", "Abla has no `===` operator.", "use `==` to compare object identity")
+                }
                 this.position = this.position + 1
                 this.skipSeparators()
                 val right = this.parseInfix(precedence + 1)
@@ -5376,6 +5422,15 @@ class BootstrapParser(
             ) {
                 declarations.append(this.parseDeclaration())
             } else {
+                if ((bootstrapCollectSentences || bootstrapEditorRecovery) && this.atWord("data") &&
+                    this.position + 3 < this.tokens.size && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_CLASS &&
+                    this.tokens[this.position + 2].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+                    this.tokens[this.position + 3].kind() == BOOTSTRAP_TOKEN_LPAREN) {
+                    this.fail("TOP_LEVEL_DECLARATION", "A plain `class` already supports named `copy` arguments and destructuring.",
+                        "remove `data`. The `==` operator compares object identity")
+                    this.position += 1
+                    continue
+                }
                 if (!this.foreignDeclaration(this.position)) {
                     if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_COLON)
                         this.fail("TOP_LEVEL_DECLARATION", "missing `fun` before the function name",

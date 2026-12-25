@@ -17378,6 +17378,16 @@ class BootstrapAnalyzer(
             this.typeIsBorrowTracked(this.findType(root))) root else ""
     }
 
+    fun failBorrowMutation(receiver: BootstrapExpression, operation: string): void {
+        val root = bootstrapPlaceRootName(receiver)
+        val code = "ownership.borrow-mutation:$operation"
+        if (root != "" && this.visibleLocalKind(root) == "val" && bootstrapIsBorrowType(this.findType(root))) {
+            this.headline("This local alias borrows a value, so it cannot change it.",
+                bootstrapSemanticHelp(code), "Change the original binding directly or make a copy and change that.")
+        }
+        this.fail(code)
+    }
+
     fun validateBorrowMutation(
         receiver: BootstrapExpression,
         context: string
@@ -19154,7 +19164,7 @@ class BootstrapAnalyzer(
         if (method == "set" || method == "remove" || method == "clear" ||
             method == "take") {
             if (bootstrapIsBorrowType(rawReceiver)) {
-                this.fail("ownership.borrow-mutation:map.$method")
+                this.failBorrowMutation(expression.children[0], "map.$method")
             }
             this.validateBorrowMutation(expression.children[0], "map.$method")
             this.stmCheckMutation(
@@ -19375,6 +19385,8 @@ class BootstrapAnalyzer(
                     parameter = parameter + 1
                 }
             } else {
+                if (parameterCount == 0 && bootstrapFunctionParameterCount(expected) == 1)
+                    this.failedInferences.set("one-argument:${expression.begin}", true)
                 bootstrapMissingLambdaContext(this, expression, false)
             }
             // A lambda where a `void` function is expected may end in an
@@ -21559,10 +21571,14 @@ fun bootstrapInferIdentifier(
         val before = analyzer.errors
         val privateModule = analyzer.privateModuleOf(expression.text)
         val fallback = bootstrapPendingTypedHelp == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)
+        val implicit = expression.text == "it" && privateModule == "" && analyzer.currentBody.kind == "lambda" &&
+            analyzer.failedInferences.has("one-argument:${analyzer.currentBody.begin}")
+        if (implicit) analyzer.failedInferences.set("missing-it:${analyzer.currentBody.begin}", true)
         if (privateModule != "") analyzer.privateSentence(expression.text)
         else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline(
             "No value called `${bootstrapShortDiagnosticCode(expression.text)}` is visible here.",
-            bootstrapIdentifierHelp(expression.text), if (expression.text == "None") "Use `null` for a missing value."
+            bootstrapIdentifierHelp(expression.text), if (implicit) bootstrapLambdaNameRepair()
+            else if (expression.text == "None") "Use `null` for a missing value."
             else "Check its spelling or declare it before use.")
         analyzer.fail(
             if (privateModule != "")
@@ -23012,7 +23028,7 @@ fun bootstrapInferIndexAssign(
     )
     val rawReceiver = analyzer.infer(expression.children[0])
     if (bootstrapIsBorrowType(rawReceiver)) {
-        analyzer.fail("ownership.borrow-mutation:index.assign")
+        analyzer.failBorrowMutation(expression.children[0], "index.assign")
     }
     val receiver = bootstrapBorrowElementType(rawReceiver)
     val index = analyzer.infer(expression.children[1])
@@ -23323,7 +23339,7 @@ fun bootstrapInferMemberCall(
         bootstrapIsArrayType(receiver)) {
         val untypedArrayLocal = if (receiver == "array:unknown" && expression.children.size == 2) analyzer.untypedArrayLocal(expression.children[0]) else -1
         if (bootstrapIsBorrowType(rawReceiver)) {
-            analyzer.fail("ownership.borrow-mutation:append")
+            analyzer.failBorrowMutation(expression.children[0], "append")
         }
         analyzer.validateBorrowMutation(
             expression.children[0],
@@ -23382,7 +23398,7 @@ fun bootstrapInferMemberCall(
     } else if (expression.text == "takeAt" && bootstrapIsArrayType(receiver)) {
         bootstrapCheckLoopShrink(analyzer, expression)
         if (bootstrapIsBorrowType(rawReceiver)) {
-            analyzer.fail("ownership.borrow-mutation:takeAt")
+            analyzer.failBorrowMutation(expression.children[0], "takeAt")
         }
         analyzer.validateBorrowMutation(expression.children[0], "takeAt")
         analyzer.stmCheckMutation(
@@ -23406,7 +23422,7 @@ fun bootstrapInferMemberCall(
         // size, else a trap) and `items.clear()` keeps none; the
         // array keeps its capacity for what is appended next.
         if (bootstrapIsBorrowType(rawReceiver)) {
-            analyzer.fail("ownership.borrow-mutation:${expression.text}")
+            analyzer.failBorrowMutation(expression.children[0], "${expression.text}")
         }
         analyzer.validateBorrowMutation(
             expression.children[0],
@@ -23520,7 +23536,7 @@ fun bootstrapInferMemberCall(
             if (bootstrapIsNullableFunctionType(fieldType)) analyzer.headline(
                 "The field `${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
             else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline("No method called `${bootstrapShortDiagnosticCode(expression.text)}` is visible on `${bootstrapShownCodeType(receiver)}`.",
-                bootstrapUnknownMethodHelp(receiver, expression.text), bootstrapMissingMethodRepair(analyzer, receiver, expression.text))
+                bootstrapUnknownMethodHelp(receiver, expression.text), bootstrapMissingMethodRepair(analyzer, receiver, expression))
             analyzer.fail("method.unknown:${receiver}.${expression.text}@$nameBegin")
             val module = bootstrapStandardMethodModule(
                 receiver, expression.text
@@ -23725,7 +23741,7 @@ fun bootstrapInferMemberAssign(
     )
     val rawReceiver = analyzer.infer(expression.children[0])
     if (bootstrapIsBorrowType(rawReceiver)) {
-        analyzer.fail("ownership.borrow-mutation:member.assign")
+        analyzer.failBorrowMutation(expression.children[0], "member.assign")
     }
     val receiver = bootstrapBorrowElementType(rawReceiver)
     // A field of a trusted-only class (#1226, decision #161 A) is written only from trusted code: the class's own functions rely on
@@ -24714,6 +24730,9 @@ private fun bootstrapWrittenByGenerator(source: string): bool = bootstrapGeneric
 
 // Build these sentences only on failure, while the checker still has the operator and the whole types.
 // The name lookups try spelling, import and other specific hints first.
+fun bootstrapLambdaNameRepair(): string =
+    "Name the lambda parameter explicitly, as in `{ x -> … }`, and use `x` instead of `it`."
+
 private fun bootstrapIdentifierHelp(name: string): string =
     "no value called `${bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(name))}` is visible here. Check its spelling or declare it before use."
 
@@ -24864,8 +24883,24 @@ private fun bootstrapMissingFunctionRepair(name: string, arguments: array<string
     "Check the spelling and imports."
 }
 
-private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: string, method: string): string {
+private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: string, call: BootstrapExpression): string {
+    val method = call.text
+    val target = call.children[0]
+    // A safe call reads its narrowed receiver at the dot (parser.nullGuard).
+    if (method == "let" && target.kind == "identifier" && target.begin > call.begin &&
+        call.children.size == 2 && call.children[1].kind == "lambda") {
+        if (target.text.startsWith("__abla_safe_call_"))
+            return "Bind the receiver to a `val` first, then use `if (name != null) { … }`."
+        return "Use `if (${target.text} != null) { … }` and refer to `${target.text}` inside the block."
+    }
     if (bootstrapIsArrayType(receiver)) {
+        if (method == "add" && call.children.size == 2) return "Use `a.append(value)` to add one element."
+        if (method == "joinToString" && receiver == "array:string" && call.children.size <= 2)
+            return "Import `abla/text` and use `parts.join(separator)`."
+        if (call.children.size == 2 && call.children[1].kind == "lambda") {
+            if (method == "sortedByDescending") return "Use `a.sortedBy { x, y -> key(x) > key(y) }` to get a new array in descending order."
+            if (method == "groupBy") return "Group the elements in a loop with a `Map` of arrays. Look up each group with `get`, append the element and store it with `set`."
+        }
         if (method == "push") return "Use `a.append(value)` to add one element."
         if (method == "sort") return "Use `val sorted = a.sortedBy { x, y -> x < y }`. It returns a new array."
         if (method == "map") return "Use `a.mapped { x -> … }` to build a new array."
