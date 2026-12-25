@@ -166,7 +166,9 @@ fun main {
 | `httpRouter(versionHeader = "Abla-Version")` | a router; `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `route(method, pattern, handler)` add routes; `:name` segments are parameters |
 | `router.version("2025-01-01").get(...)` | a versioned route, chosen by the version header ([standard-library.md](standard-library.md#http-versioning)) |
 | `router.dispatch(request)` | the response for one request (404 when no route matches) |
-| `request.header(name)`, `routeParameter(name)`, `queryParameter(name)`, `parameter(name)` | request accessors (`""` when absent; header names are case-insensitive; `queryParameter` returns the raw, still percent-encoded text) |
+| `request.header(name)` | header value or `""` if absent. Header names are case-insensitive. |
+| `request.routeParameter(name)`, `request.queryParameter(name)` | route value or raw, still percent-encoded query value respectively. Both return `""` if absent. |
+| `request.parameter(name)` | route first, then raw query, then `""`. Read [submitted form fields](#reading-a-submitted-html-form) from `request.body`. |
 | `request.queryParameterDecoded(name)` | the query value with `%XX` and `+` undone (`percentDecode` in query mode), or `null` when absent, empty or malformed |
 | `request.path`, route parameters | the raw path and the raw text of each `:name` segment: not percent-decoded (`%2e%2e` and `%2f` stay as written), and `..`, `.` and empty segments (`//`) are not removed or collapsed, so `/a/../b` matches `/a/:x/b` with `x` = `..`. Decode with `percentDecode` and check the result (no `/`, `..` or NUL) before using a parameter as a file name or a key |
 | `httpText(body, status = 200)`, `httpJson(body, status = 200)` | responses with a content type |
@@ -219,6 +221,65 @@ The event and HTTPS servers take the same router and handlers, and keep the cont
 server from then on, and its handlers are the way to read or change it. `httpContextDispatcher(router, context)` is that pair on its own
 (`dispatch(request)`), for a server of your own. A no-escape (region) handler of the event server takes no context.
 `examples/todo-http-server.ab` is a small to-do list server built this way.
+
+### Reading a submitted HTML form
+
+`request.parameter("name")` looks for a route parameter first and then a raw
+query parameter. A form posted with `method="post"` normally sends its fields
+in `request.body`. This handler accepts URL-encoded forms. File uploads use a
+different format (`multipart/form-data`).
+
+Split the pairs at `&` and each pair at its first `=` before decoding either
+side. Otherwise a name such as `A%26B` would turn into two fields. Query mode
+decodes `+` as a space. This example requires exactly one nonblank `name`
+and rejects malformed escapes and repeated names.
+
+```abla
+import "abla/http"
+import "abla/io"
+import "abla/text"
+
+fun greetForm(request: HttpRequest): HttpResponse {
+    val media = request.header("Content-Type").split(";")[0].trim().lowercase()
+    if (media != "application/x-www-form-urlencoded") return httpText("Expected a form", 415)
+    if (request.body == "") return httpText("Name required", 422)
+    var name: string? = null
+    for (pair in request.body.split("&")) {
+        val (key, value) = pair.splitOnce("=") ?? return httpText("Invalid field", 400)
+        val field = percentDecode(key, query = true) ?? return httpText("Invalid key", 400)
+        val text = percentDecode(value, query = true) ?? return httpText("Invalid value", 400)
+        if (field == "name") {
+            if (name != null) return httpText("Repeated name", 400)
+            name = text.trim()
+        }
+    }
+    val who = name ?? ""
+    if (who == "") return httpText("Name required", 422)
+    httpText("Hello, $who")
+}
+
+fun main {
+    val router = httpRouter()
+    router.post("/greet", greetForm)
+    val missing = router.dispatch(httpPost("/greet", "name=Ada"))
+    println("${missing.status} ${missing.body}")
+    val headers = [HttpHeader("Content-Type", "application/x-www-form-urlencoded")]
+    for (body in ["name=Ada+Lee", "name=A%26B", "", "name=+", "name=Jo&name=Lee", "name=%ZZ"]) {
+        val reply = router.dispatch(httpPost("/greet", body, headers))
+        println("${reply.status} ${reply.body}")
+    }
+}
+// output:
+// 415 Expected a form
+// 200 Hello, Ada Lee
+// 200 Hello, A&B
+// 422 Name required
+// 422 Name required
+// 400 Repeated name
+// 400 Invalid value
+```
+
+See [percent decoding](stdlib/text.md#ablatext-string-helpers) for the encoding rules.
 
 ### Portable sockets: `abla/net/hosted`
 

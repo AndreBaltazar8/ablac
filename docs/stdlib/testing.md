@@ -93,3 +93,26 @@ file whose build fails (or whose imports do) is built and run on its own,
 which reports its errors; the others still share their program. `--each`
 builds every file on its own; `-v` prints how many programs the files make
 (and how many modules were read to tell) and lists which files share one.
+
+## Check the application as well as the tests
+
+`ablac test tests` builds the test files and their imports. If a test imports
+`booking.ab` directly, it can still pass after you accidentally remove the
+import from `src/main.ab`. Build the project entry in CI to catch that error.
+
+For a project with a lock file and all dependencies already cached, run
+these commands from the project root and stop at the first failure.
+
+```sh
+set -e
+ablac package install --offline
+ablac build --project . --offline
+ablac test tests --offline
+ablac fmt --check src tests
+ablac fix --check src tests
+```
+
+On a fresh machine, omit `--offline` to allow downloads. Skip the install
+step if the project has no packages. `fix --check` leaves files unchanged.
+It exits 1 for applicable fixes and 2 if it could not check every selected
+file, even when it also found fixes.
