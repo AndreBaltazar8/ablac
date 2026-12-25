@@ -187,8 +187,15 @@ if grep -F 'this string runs over several lines' "$out/closed.log" "$out/multili
 check intrinsic-value E_SEMANTIC 3:13 'pass a lambda' nativeStaticAllocate 'nativeStaticAllocate(8)' \
     $'import "abla/unsafe/memory/raw"\nfun main: int {\n    val f = @\n    0\n}'
 
-# A compiler builtin called with too few arguments where its import is missing: an error with its place, no panic.
-sed '/^import "abla.compiler.parser"/d' "$root/tests/cases/modules/invalid-compiler-builtin-arity.ab" >"$out/undeclared.ab"
+# A compiler builtin called without its arguments where its import is missing: an error with its place, no panic.
+cat >"$out/undeclared.ab" <<'ABLA'
+compile fun early(cursor: ParserCursor): SyntaxExpression {
+    compilerFunctionName()
+    parserParseAblaExpression(cursor)
+}
+#compilerRegisterSubparser("early", early)
+fun main: int = $early(42)
+ABLA
 status=0
 "$compiler" --emit-llvm "$out/undeclared.ab" >/dev/null 2>"$out/undeclared.log" || status=$?
 if [[ $status != 1 ]] || ! grep -F 'nothing in the program declares `compiler' "$out/undeclared.log" >/dev/null; then
