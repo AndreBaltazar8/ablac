@@ -4,6 +4,7 @@ import "parser.ab"
 import "lexer.ab"
 import "module_paths.ab"
 import "module.ab"
+import "sema.ab"
 import "ct_tier.ab"
 import "abla/json"
 import "abla/bytes"
@@ -117,7 +118,29 @@ fun bootstrapDocumentationCoverage(name: string, counts: array<int>): Json = $js
     "total": counts[0] + counts[1]
 }
 
-fun bootstrapDocumentationGenerate(root: string, output: string, debtPath: string): int {
+// Internal input to test-stdlib-names. Keep source files distinct even when
+// the reference manual combines them. Only top-level declarations participate.
+private fun bootstrapDocumentationNames(file: string, source: string,
+    declarations: array<BootstrapDeclaration>): void {
+    val rows = byteBuffer()
+    rows.appendText("file\t$file\n")
+    for (edge in bootstrapScanImportsWithIdentity(source, file).edges) {
+        val kind = if (edge.provider || edge.contractOnly) "unsupported"
+            else if (edge.alias != "") "alias" else if (edge.exported) "export" else "plain"
+        rows.appendText("$kind\t${edge.source}\n")
+    }
+    for (item in declarations) {
+        if (item.isPrivate || item.name.startsWith("__abla_default_") ||
+            (!bootstrapModuleShadowable(item) && item.extensionOwner == "")) continue
+        val parameters: array<string> = []
+        for (typeName in item.parameterTypes) parameters.append(bootstrapNormalizeType(typeName))
+        rows.appendText("name\t${item.name}\t${item.extensionOwner}\t${item.kind}\t${item.typeParameters.size}\t${parameters.join(",")}\n")
+    }
+    linuxPrintStandardOutput(rows.toText())
+}
+
+fun bootstrapDocumentationGenerate(root: string, output: string, debtPath: string,
+    names: bool): int {
     val modules: array<BootstrapDocumentationModule> = []
     if (!bootstrapDocumentationCollect(Path(root).child("abla"), root, modules)) {
         linuxPrintStandardError("error[E_DOC]: cannot read $root/abla\n")
@@ -143,6 +166,11 @@ fun bootstrapDocumentationGenerate(root: string, output: string, debtPath: strin
             if (graph.parsed.errors != 0) {
                 linuxPrintStandardError("error[E_DOC]: cannot parse $file\n${graph.parsed.diagnostics}")
                 return 1
+            }
+            if (names) {
+                bootstrapDocumentationNames(file.slice(root.size + 1, file.size), source,
+                    graph.parsed.declarations)
+                continue
             }
             page.appendText("\nSource: `${file.slice(root.size + 1, file.size)}`\n")
             for (edge in bootstrapScanImportsWithIdentity(source, file).edges) {
@@ -187,6 +215,7 @@ fun bootstrapDocumentationGenerate(root: string, output: string, debtPath: strin
                 }
             }
         }
+        if (names) continue
         val destination = Path(output).child("${module.name}.md")
         if (!destination.createParentDirectories() || !destination.writeText(page.toText())) {
             linuxPrintStandardError("error[E_DOC]: cannot write ${destination.text}\n")
@@ -199,6 +228,7 @@ fun bootstrapDocumentationGenerate(root: string, output: string, debtPath: strin
         totals[1] = totals[1] + counts[1]
         linuxPrintStandardOutput("${module.name}: ${counts[0]} documented, ${counts[1]} undocumented\n")
     }
+    if (names) return 0
     val report = $json {
         "schemaVersion": 1,
         "modules": coverage,
@@ -225,10 +255,14 @@ fun bootstrapDocumentationCommand(): int {
     var root = bootstrapStandardLibraryRoot()
     var output = "build/docs"
     var debtPath = ""
+    var names = false
     var index = 1
     while (index < linuxArgumentCount()) {
         val argument = linuxArgument(index)
-        if ((argument == "--stdlib" || argument == "--output" || argument == "--coverage-debt") && index + 1 <
+        if (argument == "--name-inventory") {
+            names = true
+            index = index + 1
+        } else if ((argument == "--stdlib" || argument == "--output" || argument == "--coverage-debt") && index + 1 <
             linuxArgumentCount()) {
             val value = linuxArgument(index + 1)
             if (argument == "--stdlib") root = value
@@ -242,5 +276,5 @@ fun bootstrapDocumentationCommand(): int {
     }
     // Remove trailing separators so module identities do not depend on them.
     while (root.endsWith("/") && root.size > 1) root = root.slice(0, root.size - 1)
-    bootstrapDocumentationGenerate(root, output, debtPath)
+    bootstrapDocumentationGenerate(root, output, debtPath, names)
 }
