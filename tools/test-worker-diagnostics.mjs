@@ -62,7 +62,7 @@ compile('append-fixed', replacement + ' true\n}\n return\n}')
 const job = 'fun main {\n val job = task { 1 }\n '
 for (const call of ['await job.timeout(50)', 'job.cancel()']) {
   const log = refused(call.includes('50') ? 'timed' : 'cancel', job + call + '\n}',
-    'method.unknown:', 'Cooperative cancellation')
+    'method.unknown:', 'See Cooperative cancellation in the concurrency guide.')
   assert.doesNotMatch(log, /await.type|extension imports/)
 }
 refused('await-number', 'fun main { val x = await 1 }', 'await.type:i64', 'but this value is `int`')
