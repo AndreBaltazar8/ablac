@@ -177,3 +177,12 @@ echo 'fun len(x: int): int = x
 fun string.strip(): string = this
 fun main { val n = len(1); val s = "a".strip() }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+one 'val s = f"{x}"' 'without an `f` prefix'
+one 'println(f"{x:<8}")' 'padEnd'
+one 'val x = "a"; val s = "${x:<12}"' 'without a format specifier'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect '4 total error'
+echo 'fun f(s: string): string = s
+fun main { val s = f("hello") }' >main.ab
+"$compiler" --emit-llvm main.ab >/dev/null

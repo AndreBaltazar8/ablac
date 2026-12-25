@@ -38,8 +38,33 @@ fun BootstrapParser.consumeWord(word: string): bool {
     matched
 }
 
+// Set by the diagnostic renderer. Legacy callers keep the original recovery.
+var bootstrapCollectSentences = false
+
+private fun bootstrapFormatEnd(parser: BootstrapParser): int {
+    var i = parser.position + 1
+    while (i < parser.tokens.size && i - parser.position <= 8) {
+        val token = parser.tokens[i].kind()
+        if (token == BOOTSTRAP_TOKEN_INTERPOLATION_END) return i
+        if (token != BOOTSTRAP_TOKEN_LESS && token != BOOTSTRAP_TOKEN_GREATER &&
+            token != BOOTSTRAP_TOKEN_INTEGER && token != BOOTSTRAP_TOKEN_DOT &&
+            token != BOOTSTRAP_TOKEN_FLOAT && token != BOOTSTRAP_TOKEN_IDENTIFIER) break
+        i += 1
+    }
+    -1
+}
+
 @noinline
 fun bootstrapParserFailExpected(var parser: BootstrapParser, kind: int, found: int) {
+    if (bootstrapCollectSentences && kind == BOOTSTRAP_TOKEN_INTERPOLATION_END && found == BOOTSTRAP_TOKEN_COLON) {
+        val end = bootstrapFormatEnd(parser)
+        if (end >= 0) {
+            parser.fail("EXPECTED_TOKEN", "An interpolation takes an expression without a format specifier.",
+                "use `padEnd` or `padStart` for byte widths, or `f64Fixed` for decimal places")
+            parser.position = end
+            return
+        }
+    }
     val reserved = kind == BOOTSTRAP_TOKEN_IDENTIFIER && bootstrapReservedSuspendingWord(found)
     val expected = bootstrapTokenKindName(kind)
     val help = if (reserved) "choose a different name; this word is reserved"
@@ -1615,6 +1640,16 @@ class BootstrapParser(
 
     fun fail(code: string, message: string, help: string = "") {
         val token = this.tokens[this.position]
+        if (bootstrapCollectSentences && token.kind() == BOOTSTRAP_TOKEN_STRING_START && this.position > 0 &&
+            (code == "ARGUMENT_SEPARATOR" || code == "STATEMENT_SEPARATOR" || code == "ARRAY_SEPARATOR")) {
+            val prefix = this.tokens[this.position - 1]
+            if (prefix.kind() == BOOTSTRAP_TOKEN_IDENTIFIER && prefix.end() == token.begin() &&
+                bootstrapTokenText(this.source, prefix) == "f") {
+                this.failAt(code, "A string uses interpolation without an `f` prefix.", prefix.begin(), prefix.end(),
+                    "write `\"\$name\"` to insert a value. Use `padEnd` or `padStart` for byte widths")
+                return
+            }
+        }
         this.failAt(code, message, token.begin(), token.end(), help)
     }
 
