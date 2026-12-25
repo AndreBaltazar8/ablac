@@ -4194,13 +4194,22 @@ async function quickFixPositions(mode) {
         return doc(await s.analyze(), file).diagnostics.filter(d => d.code.startsWith('E_'));
     }
     try {
+        const typo = 'fun greeting(): string = "hello"\nfun main: int = "🍋 ${greetin()}".size\n';
+        const [unknown] = await analyze(typo);
+        const first = bytes(typo.slice(0, typo.indexOf('greetin()')));
+        assert.match(unknown.message, /call.target:greetin/);
+        assert.deepEqual(unknown.range, { start: first, end: first + 7 });
+        assert.deepEqual(unknown.fixes[0].edits[0].range, unknown.range);
+        const noHint = 'fun main: int = noSuchFunction()\n';
+        const [missing] = await analyze(noHint);
+        assert.deepEqual(missing.range, { start: 16, end: 30 });
         for (const bom of ['\uFEFF', '']) for (const eol of ['\n', '\r\n']) {
             for (const header of ['', '// header 🍋' + eol, 'import "abla/io"' + eol]) {
                 const prefix = bom + header;
                 const text = prefix + 'fun main: int = if ("🍋".size > 0 && sqrt(4.0) > 1.0) 0 else 1' + eol;
                 const [error] = await analyze(text);
                 const at = bytes(text.slice(0, text.indexOf('sqrt')));
-                assert.deepEqual(error.range, { start: at, end: at + 1 });
+                assert.deepEqual(error.range, { start: at, end: at + 4 });
                 const fix = error.fixes.find(f => f.title === 'Add import "abla/math"');
                 const offset = bytes(prefix);
                 assert.deepEqual(fix.edits, [{ range: { start: offset, end: offset }, newText: 'import "abla/math"\n' }]);
