@@ -23838,6 +23838,22 @@ fun bootstrapRefineAfterWhen(var analyzer: BootstrapAnalyzer, statement: Bootstr
     return
 }
 
+// Only enter from a discarded statement. An atomic body itself returns
+// its final comparison, so the ordinary non-tail check cannot see this.
+private fun bootstrapDroppedAtomic(analyzer: BootstrapAnalyzer, value: BootstrapExpression): void {
+    val sites = bootstrapStatementWarnings
+    if (sites == null || analyzer.currentGeneratedNamespace != "" || analyzer.generics.probing) return
+    var tail = value
+    if (tail.kind == "block" && tail.children.size > 0) {
+        tail = tail.children[tail.children.size - 1]
+        if (tail.kind != "atomic") return
+    }
+    while ((tail.kind == "block" || tail.kind == "lambda" || tail.kind == "atomic") && tail.children.size > 0)
+        tail = tail.children[tail.children.size - 1]
+    if (tail.kind == "<" && tail.text == "<-" && !bootstrapComparisonHasEffect(tail))
+        sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, tail.begin, tail.end, "W_DISCARDED_COMPARISON"))
+}
+
 fun bootstrapComparisonHasEffect(expression: BootstrapExpression): bool {
     if (expression.kind == "call" || expression.kind == "member.call" || expression.kind == "call.value") return true
     if (expression.kind == "assign" || expression.kind == "member.assign" || expression.kind == "index.assign" ||
@@ -23948,6 +23964,8 @@ fun bootstrapInferBlock(
         val inferred = expression.children[statement]
         if (statement + 1 == expression.children.size) bootstrapGenericExpect(analyzer, expected,
             inferred)
+        else if (inferred.kind == "atomic" || (inferred.kind == "<" && inferred.text == "<-"))
+            bootstrapDroppedAtomic(analyzer, inferred)
         else if (inferred.kind.size <= 2 && bootstrapIsComparisonKind(inferred.kind) && analyzer.currentGeneratedNamespace == "") {
             val found = bootstrapDiscardedComparisons
             if (found != null && !bootstrapComparisonHasEffect(inferred)) found.append(BootstrapDiscardedComparison(
@@ -26206,7 +26224,8 @@ fun bootstrapInferIf(
         bootstrapBranchEndsInCall(expression.children[1])
     var elseNever = false
     if (expression.children[2].kind == "missing") {
-        if (bootstrapPossibleDiscard(thenType)) bootstrapDiscardResult(analyzer, expression.children[1], thenType)
+        if (thenType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[1])
+        else if (bootstrapPossibleDiscard(thenType)) bootstrapDiscardResult(analyzer, expression.children[1], thenType)
         result = "void"
     } else {
         val previousElseScope = analyzer.enterScope()
@@ -26273,7 +26292,8 @@ fun bootstrapInferWhile(
     }
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[1])
-    if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
+    if (bodyType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[1])
+    else if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     result = "void"
     if (expression.children[0].kind == "true" &&
@@ -26384,7 +26404,8 @@ fun bootstrapInferDoWhile(
     var result = initial
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[0])
-    if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[0], bodyType)
+    if (bodyType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[0])
+    else if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[0], bodyType)
     bootstrapLeaveLoop(analyzer)
     val condition = analyzer.infer(expression.children[1])
     if (condition != "bool") analyzer.fail("do-while.condition")
@@ -26536,7 +26557,8 @@ fun bootstrapInferFor(
     }
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[1])
-    if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
+    if (bodyType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[1])
+    else if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     analyzer.leaveScope(previousScope)
     result = "void"
@@ -27029,7 +27051,8 @@ fun bootstrapInferComparison(
         !analyzer.typesCompatible(right, left)) {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapComparisonHelp(expression.kind, left, right)
         val sentence = bootstrapComparisonHelp(expression.kind, left, right)
-        analyzer.headline(bootstrapComparisonSentence(expression.kind, left, right), sentence)
+        analyzer.headline(bootstrapComparisonSentence(expression.kind, left, right), sentence,
+            if (expression.text == "<-") "`<-` compares with a negative value. To send a value, see the bounded queue in Coming from Go." else "")
         analyzer.fail("comparison.type:$left:$right")
     } else if (!wideOrder && expression.kind != "==" && expression.kind != "!=" &&
                (!bootstrapOrderedComparisonType(analyzer.scalarValueType(left)) ||

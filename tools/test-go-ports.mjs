@@ -89,3 +89,21 @@ refused('dial', net + 'tcpConnectAddress(ipv4Loopback(1), 5000)\n}', 'call.targe
 for (const op of ['shutdown()', 'acceptWithTimeout(50)'])
   refused(op.split('(')[0], net + 'server.' + op + '\n}', 'method.unknown:', 'await the workers')
 
+refused('receive', 'fun main {\n val next = <-incoming\n}', 'E_PARSE_EXPRESSION', 'cannot receive')
+refused('send', 'fun main {\n val incoming = TVar(0)\n incoming <- 42\n}', 'comparison.type:', 'negative value')
+const start = 'var slot: int by TVar(0)\nfun main {\n '
+for (const [name, body, count] of [
+  ['tail', 'atomic { slot <- 42 }', 1],
+  ['middle', 'atomic { slot <- 42; true }', 1],
+  ['in-loop', 'for (i in 0 until 1) { atomic { slot <- 42 } }', 1],
+  ['conditional', 'if (true) { atomic { slot <- 42 } }', 1],
+  ['used', 'val used = atomic { slot <- 42 }', 0],
+  ['minus', 'atomic { slot < -1 }', 0],
+  ['compact', 'atomic { slot<-1 }', 0]
+]) {
+  const log = compile(name, start + body + '\n return\n}')
+  assert.equal(log.match(/warning\[W_DISCARDED_COMPARISON\]/g)?.length ?? 0, count, log)
+  if (count) assert.match(log, /negative value/)
+  const ds = analyze(name, start + body + '\n return\n}')
+  assert.equal(ds.filter(d => d.code === 'W_DISCARDED_COMPARISON').length, count, JSON.stringify(ds))
+}
