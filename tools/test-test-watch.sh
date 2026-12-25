@@ -56,3 +56,34 @@ wait_runs 3
 [[ $(grep -c '^ablac test --watch: passed' "$out/stderr") -eq 2 ]] ||
     { echo 'test watch: fixing the imported file did not pass again' >&2; cat "$out/stdout" "$out/stderr" >&2; exit 1; }
 echo "test watch: a save of an imported file runs the tests again (fail, then pass); another file runs nothing"
+
+# A directory remains watched with no tests left. A failed rerun also
+# refreshes the roots, so fixing the newly selected file is enough.
+kill "$pid"
+wait "$pid" || true
+pid=
+mkdir suite
+echo 'fun main: int = 0' >suite/first.test.ab
+"$compiler" test --watch suite >stdout 2>stderr &
+pid=$!
+wait_runs 1
+echo 'fun main: int = 1' >added
+mv added suite/added.test.ab
+wait_runs 2
+grep -Fx 'FAIL suite/added.test.ab (exit 1)' stdout
+save 's/= 1/= 0/' suite/added.test.ab
+wait_runs 3
+grep -Fx '2 passed, 0 failed' stdout
+mv suite/added.test.ab suite/renamed.test.ab
+wait_runs 4
+grep -Fx 'PASS suite/renamed.test.ab' stdout
+mv suite/renamed.test.ab suite/ignored.ab
+wait_runs 5
+[[ $(grep -Fxc '1 passed, 0 failed' stdout) == 2 ]]
+rm suite/first.test.ab
+wait_runs 6
+grep -F 'No test files found.' stderr
+mv suite/ignored.ab suite/back.test.ab
+wait_runs 7
+grep -Fx 'PASS suite/back.test.ab' stdout
+echo "test watch: add, repair, rename, move out, remove last and restore"

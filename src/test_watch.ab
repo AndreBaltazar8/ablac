@@ -4,13 +4,14 @@ import "cli_arguments.ab"
 // compiler's tables never outgrow one run; this process only waits. The files are each test's module graph (as
 // import discovery reads it), not the standard library's: abla/fs/watch (inotify on Linux, kqueue on macOS, no
 // libc) wakes it, a burst of writes settles (an editor saves in several steps), and only a file whose contents
-// changed starts a run, as `run --watch` does (live_watch.ab).
+// changed or a change to the set of selected tests starts a run.
 import "abla/fs"
 import "abla/fs/watch"
 import "abla/sys/linux/io"
 import "abla/sys/linux/process"
 import "module.ab"
 import "module_paths.ab"
+import "test_runner.ab"
 
 val bootstrapTestWatchWaitMilliseconds = 250
 val bootstrapTestWatchQuietMilliseconds = 120
@@ -35,23 +36,40 @@ fun bootstrapTestWatchPaths(sources: array<string>): array<string> {
     paths
 }
 
-// Runs the tests, then again after each change, until the process is stopped. `forwarded` are the arguments after
-// `test`, without --watch; `sources` the test files they name.
-fun bootstrapTestWatch(forwarded: array<string>, sources: array<string>): int {
+private fun bootstrapTestSelectionChanged(arguments: array<string>, sources: array<string>): bool {
+    val current = bootstrapTestSources(arguments, true, true)
+    if (current.size != sources.size) return true
+    for (i in 0 until current.size) if (current[i] != sources[i]) return true
+    false
+}
+
+// Watch before starting the child so a save during a build is not lost.
+// Keep named directories armed even after the last test has gone away.
+fun bootstrapTestWatch(forwarded: array<string>, arguments: array<string>): int {
+    val directories: array<string> = []
+    for (argument in arguments) {
+        if (Path(argument).info().isDirectory()) directories.append(bootstrapTestJoin(argument, ""))
+    }
     while (true) {
+        val sources = bootstrapTestSources(arguments, true, true)
+        val paths = bootstrapTestWatchPaths(sources)
+        val targets: array<string> = []
+        val files: array<Path> = []
+        for (path in paths) {
+            targets.append(path)
+            files.append(Path(path))
+        }
+        for (directory in directories) targets.append(directory)
+        val events = fileEvents(targets)
+        val contents = watchFiles(files)
         val child = bootstrapChildCompiler()
         child.argument("test")
         for (argument in forwarded) child.argument(argument)
         val status = child.run()
-        val paths = bootstrapTestWatchPaths(sources)
         linuxPrintStandardError(
             "ablac test --watch: ${if (status == 0) "passed" else "failed"}; watching ${paths.size} files\n"
         )
-        val events = fileEvents(paths)
-        val files: array<Path> = []
-        for (path in paths) files.append(Path(path))
-        val contents = watchFiles(files)
-        var changed = false
+        var changed = directories.size > 0 && bootstrapTestSelectionChanged(arguments, sources)
         while (!changed) {
             if (events.wait(bootstrapTestWatchWaitMilliseconds)) {
                 var rounds = 0
@@ -61,7 +79,7 @@ fun bootstrapTestWatch(forwarded: array<string>, sources: array<string>): int {
             } else if (events.active()) continue
             // macOS gives no events for a file whose directory could not be opened, and a platform without a watch
             // only sleeps: comparing the contents now and then still sees a save.
-            changed = contents.changed()
+            changed = contents.changed() || (directories.size > 0 && bootstrapTestSelectionChanged(arguments, sources))
         }
         events.close()
     }

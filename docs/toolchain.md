@@ -762,7 +762,9 @@ import is watched from then on). `--watch` implies `--live`; it does not go with
 `ablac test --watch <files>` runs the tests, then again each time a file they read changes: each run is a child
 `ablac test` with the same arguments (its output is a plain run's), followed by one line on stderr, `ablac test --watch:
 passed|failed; watching N files`. The files are each test's module graph (import discovery), not the standard
-library's; the wait is `run --watch`'s (inotify or kqueue, a burst of writes settles, only a change of contents runs
+library's. When a directory is named, adding, removing or renaming a matching file also runs the tests.
+The watcher refreshes the selected files even after a failure, and keeps watching if the last file is removed.
+The wait is `run --watch`'s (inotify or kqueue, a burst of writes settles, only a change of contents runs
 the tests). It runs until stopped. `tools/test-test-watch.sh` breaks and fixes a module a test imports, and saves one it
 does not.
 
