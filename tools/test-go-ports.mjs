@@ -37,17 +37,24 @@ function refused(name, text, code, advice, count = 1) {
 }
 
 function analyze(name, text) {
+  return snapshots(name, [text])[0]
+}
+function snapshots(name, texts) {
   const cwd = directory(name)
   const path = resolve(cwd, name + '.ab')
   const uri = pathToFileURL(path).href
   const input = [
     ['initialize', { workspaceRoots: [cwd], clientName: 'ports', clientVersion: '1', analysisMode: 'graph-v2' }],
-    ['document/open', { uri, text: text + '\n', version: 1 }],
-    ['analyze', { roots: [path], fields: ['diagnostics'] }]
+    ...texts.flatMap((text, i) => [
+      [i ? 'document/change' : 'document/open', { uri, text: text + '\n', version: i + 1 }],
+      ['analyze', { roots: [path], fields: ['diagnostics'] }]
+    ])
   ].map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
-  const r = spawnSync(compiler, ['analyze', '--stdio'], { input, cwd, encoding: 'utf8' })
+  const r = spawnSync(compiler, ['analyze', '--stdio'], { input, cwd, encoding: 'utf8', maxBuffer: 16 << 20 })
+  assert.ifError(r.error)
   assert.equal(r.status, 0, r.stderr)
-  return JSON.parse(r.stdout.trim().split('\n').pop()).result.documents.find(d => d.uri === uri).diagnostics
+  const replies = r.stdout.trim().split('\n').map(line => JSON.parse(line))
+  return texts.map((_, i) => replies[2 + 2 * i].result.documents.find(d => d.uri === uri).diagnostics)
 }
 refused('go', 'fun produce() = 1\nfun main { go produce() }', 'E_PARSE_STATEMENT_SEPARATOR', 'await worker')
 compile('go-name', 'fun go() = 1\nfun main { val worker = thread { go() }\n await worker }')
@@ -107,3 +114,56 @@ for (const [name, body, count] of [
   const ds = analyze(name, start + body + '\n return\n}')
   assert.equal(ds.filter(d => d.code === 'W_DISCARDED_COMPARISON').length, count, JSON.stringify(ds))
 }
+
+// Same bytes in length, same operators, only whitespace moves. Leave disk unchanged.
+const arrow = start + 'atomic { slot <- 42 }\n return\n}'
+const ordinary = arrow.replace('<- ', '< -')
+const counts = snapshots('tail', [ordinary, arrow, ordinary, arrow]).map(ds =>
+  ds.filter(d => d.code === 'W_DISCARDED_COMPARISON').length)
+assert.deepEqual(counts, [0, 1, 0, 1])
+
+// Compile-time syntax sees less-than, including when rebuilding the expression.
+const quote = directory('syntax')
+mkdirSync(quote, { recursive: true })
+writeFileSync(resolve(quote, 'main.ab'), `import "abla/io"
+import "abla/compiler"
+import "abla/compiler/parser"
+import "abla/order"
+
+compile fun readOp(cursor: ParserCursor): SyntaxExpression {
+    parserExpect(cursor, "(")
+    val e = parserParseAblaExpression(cursor)
+    parserExpect(cursor, ")")
+    syntaxString(syntaxText(e))
+}
+#compilerRegisterSubparser("readOp", readOp)
+
+compile fun rebuild(cursor: ParserCursor): SyntaxExpression {
+    parserExpect(cursor, "(")
+    val e = parserParseAblaExpression(cursor)
+    parserExpect(cursor, ")")
+    syntaxBinary(syntaxText(e), syntaxChild(e, 0), syntaxChild(e, 1))
+}
+#compilerRegisterSubparser("rebuild", rebuild)
+
+class N(val i: int) : Comparable<N> {
+    fun compareTo(other: N): int = this.i - other.i
+}
+operator fun N.unaryMinus(): N = N(-this.i)
+
+compile fun folded(a: int): bool = a <- 1
+
+fun main {
+    val a = -2
+    val b = N(-2)
+    val c = N(1)
+    println($readOp(a <- 1))
+    val again = $rebuild(a <- 1)
+    val value = #folded(-2)
+    val ordered = b <- c
+    println("$again $value $ordered")
+}
+`)
+const quoted = spawnSync(compiler, ['run', '--built', 'main.ab'], { cwd: quote, encoding: 'utf8' })
+assert.equal(quoted.status, 0, quoted.stderr)
+assert.equal(quoted.stdout, '<\ntrue true true\n')

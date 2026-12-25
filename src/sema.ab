@@ -23838,6 +23838,16 @@ fun bootstrapRefineAfterWhen(var analyzer: BootstrapAnalyzer, statement: Bootstr
     return
 }
 
+// Keep the syntax tree canonical for syntaxText and re-quoting. Only the
+// written bytes around the right operand distinguish `a <- 1` from `a < -1`.
+private fun bootstrapSendSpelling(analyzer: BootstrapAnalyzer, expression: BootstrapExpression): bool {
+    if (expression.kind != "<" || expression.children.size != 2) return false
+    val rewrite = bootstrapSourceRewriteOf(bootstrapGenericSourceFile(analyzer.currentSourceIdentity))
+    val source = rewrite.originalSource
+    val at = rewrite.original(expression.children[1].begin)
+    at > 0 && at + 1 < source.size && source[at - 1] == 60 && source[at] == 45 && source[at + 1] == 32
+}
+
 // Only enter from a discarded statement. An atomic body itself returns
 // its final comparison, so the ordinary non-tail check cannot see this.
 private fun bootstrapDroppedAtomic(analyzer: BootstrapAnalyzer, value: BootstrapExpression): void {
@@ -23850,7 +23860,7 @@ private fun bootstrapDroppedAtomic(analyzer: BootstrapAnalyzer, value: Bootstrap
     }
     while ((tail.kind == "block" || tail.kind == "lambda" || tail.kind == "atomic") && tail.children.size > 0)
         tail = tail.children[tail.children.size - 1]
-    if (tail.kind == "<" && tail.text == "<-" && !bootstrapComparisonHasEffect(tail))
+    if (bootstrapSendSpelling(analyzer, tail) && !bootstrapComparisonHasEffect(tail))
         sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, tail.begin, tail.end, "W_DISCARDED_COMPARISON"))
 }
 
@@ -23964,7 +23974,7 @@ fun bootstrapInferBlock(
         val inferred = expression.children[statement]
         if (statement + 1 == expression.children.size) bootstrapGenericExpect(analyzer, expected,
             inferred)
-        else if (inferred.kind == "atomic" || (inferred.kind == "<" && inferred.text == "<-"))
+        else if (inferred.kind == "atomic" || (inferred.kind == "<" && bootstrapSendSpelling(analyzer, inferred)))
             bootstrapDroppedAtomic(analyzer, inferred)
         else if (inferred.kind.size <= 2 && bootstrapIsComparisonKind(inferred.kind) && analyzer.currentGeneratedNamespace == "") {
             val found = bootstrapDiscardedComparisons
@@ -27052,7 +27062,7 @@ fun bootstrapInferComparison(
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapComparisonHelp(expression.kind, left, right)
         val sentence = bootstrapComparisonHelp(expression.kind, left, right)
         analyzer.headline(bootstrapComparisonSentence(expression.kind, left, right), sentence,
-            if (expression.text == "<-") "`<-` compares with a negative value. To send a value, see the bounded queue in Coming from Go." else "")
+            if (bootstrapSendSpelling(analyzer, expression)) "`<-` compares with a negative value. To send a value, see the bounded queue in Coming from Go." else "")
         analyzer.fail("comparison.type:$left:$right")
     } else if (!wideOrder && expression.kind != "==" && expression.kind != "!=" &&
                (!bootstrapOrderedComparisonType(analyzer.scalarValueType(left)) ||
