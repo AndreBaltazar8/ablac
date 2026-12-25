@@ -42,7 +42,9 @@ echo "CSV corpus passed under # (interp, jit, auto), native and Wasm (fast and r
 {
     echo 'import "abla/io"'
     echo 'import "abla/text"'
+    cp stdlib/abla/fs/secure/reader.ab "$out/reader.ab"
     awk '
+        /import ".*secure\/reader.ab"/ { print "import \"reader.ab\""; next }
         /val chunk = this.file.readChunk/ {
             print "            reads += 1"
             print "            if (reads == closeBefore) this.file.close()"

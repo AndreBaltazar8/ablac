@@ -220,6 +220,11 @@ header when opened. Its `header` works like the table's. Its `nextRow()`
 has the same result and error behavior as the file reader. Both readers
 let you keep a row after advancing.
 
+On both readers, `errorLine()` and `errorColumn()` give the one-based
+physical line and byte column in the error message. They return zero
+without a located failure, including when a file read fails. A quoted
+field may span several physical lines within a single logical row.
+
 On both readers, `rowLine()` gives the first physical line of the last
 data row returned by `nextRow()`, counting from 1. In the playground
 example, the tea row starts on line 2 and the coffee row on line 4.
