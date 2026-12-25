@@ -41,6 +41,10 @@ field with these bounds, check that `input.valueAsNumber` is a safe integer
 and convert it with `BigInt`. The browser accepts `1e2` and `1.0` as whole
 numbers, but `BigInt` cannot parse those strings directly.
 
+A `string` parameter takes a pointer to bytes in Wasm memory and a 64-bit
+byte count, so passing a JavaScript string directly won't work. Keep labels
+in JavaScript and return a number from Abla.
+
 ```abla file=share.ab source=../../tests/cases/tour/share.ab
 @export("share")
 fun share(cents: int, people: int): int = (cents + people - 1) / people
@@ -98,7 +102,7 @@ and open [the page](http://127.0.0.1:8080/). Click **Split** to see
 ### Printing from an exported function
 
 If you add `println`, the module needs a host function to write the bytes.
-Run the build with `--wasm-imports` to see the names. For a module that
+Run `ablac build share-build.ab --fast -o split-build --wasm-imports` to see the names. For a module that
 imports only `abla_host.write`, replace the page's instantiation line with
 the following code. The function runs when the page calls the export.
 

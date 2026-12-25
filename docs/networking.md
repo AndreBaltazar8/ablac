@@ -51,16 +51,86 @@ subsequent cleanup a verified no-op.
 
 ```abla build
 import "abla/net"
+import "abla/io"
 
-fun main {
+fun main: int {
     val listener = tcpListenAddress(ipv4Loopback(8080))
+    if (listener.descriptor < 0) { eprintln("listen failed"); return 1 }
     val connection = listener.accept()
+    if (connection.descriptor < 0) { eprintln("accept failed"); return 1 }
     val request = connection.readWithTimeoutResult(65536, 5000)
-    if (request.hasData()) connection.writeResult("response")
-    connection.close()
-    listener.close()
+    if (!request.hasData()) return 1
+    val sent = connection.writeNetwork("response", 5000)
+    if (!sent.succeeded()) { eprintln("sent ${sent.written} bytes"); return 1 }
+    0
 }
 ```
+
+A failed write may already have sent a prefix. Retrying the whole message
+can duplicate those bytes. Both `writeResult` and the bounded `writeNetwork`
+report `written` and have a `succeeded()` method.
+
+### Taking turns over TCP
+
+Save this as `lines.ab` and run `ablac run lines.ab -- 8080`. Connect two
+clients to 127.0.0.1 on that port. The first sends a line, then the second
+replies. For a local test, pass 0 to let the OS choose a free port. The
+server prints the bound port before waiting for both clients. Those two
+accepts block. Each turn allows one second for a line of up to 4096 bytes
+including LF, then one second to send it. Adjust the deadline for typing by hand.
+
+TCP can split a line between reads or deliver several at once. Each client
+keeps its own unread suffix. A partial read uses up some of the turn's time,
+so each wait gets only the time left. The session ends on EOF, timeout, an
+overlong line or an I/O failure.
+
+```abla run driver=tcp-lines
+import "abla/net"
+import "abla/io"
+import "abla/text"
+import "abla/integer"
+import "abla/process/arguments"
+import "abla/process/time"
+
+class Inbox(var pending: string)
+
+fun relay(sender: TcpConnection, peer: TcpConnection, var input: Inbox): bool {
+    val deadline = monotonicMilliseconds() + 1000
+    while (true) {
+        val end = input.pending.indexOf("\n")
+        if (end >= 0) {
+            val line = input.pending.slice(0, end + 1)
+            input.pending = input.pending.slice(end + 1, input.pending.size)
+            return peer.writeNetwork(line, 1000).succeeded()
+        }
+        val left = deadline - monotonicMilliseconds()
+        val room = 4096 - input.pending.size
+        if (left <= 0 || room == 0) return false
+        val part = sender.readWithTimeoutResult(room, left)
+        if (!part.hasData()) return false
+        input.pending = input.pending + part.bytes
+    }
+    false
+}
+
+fun main: int {
+    val port = processArgument(0).parseDigits() ?? -1
+    if (port < 0 || port > 65535) { eprintln("expected a port from 0 to 65535"); return 2 }
+    val listener = tcpListenAddress(ipv4Loopback(port))
+    if (listener.descriptor < 0) { eprintln("listen failed"); return 1 }
+    println("${listener.localPort()}")
+    val a = listener.accept()
+    if (a.descriptor < 0) { eprintln("accept failed"); return 1 }
+    val b = listener.accept()
+    if (b.descriptor < 0) { eprintln("accept failed"); return 1 }
+    val first = Inbox("")
+    val second = Inbox("")
+    while (relay(a, b, first) && relay(b, a, second)) {}
+    0
+}
+```
+
+### UDP
 
 UDP preserves datagram boundaries and reports the source address:
 

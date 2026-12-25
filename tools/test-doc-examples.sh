@@ -14,6 +14,7 @@
 #                      exit status the `// exit: N` comment (default 0 when the
 #                      block has `// output:`, unchecked otherwise, but a crash
 #                      always fails)
+#   ```abla run driver=tcp-lines   run the turn-based server with two loopback clients
 #   ```abla build      a complete program that is compiled but not run
 #                      (servers, programs that read input)
 #   ```abla error      a program that must NOT compile; each `// error: TEXT`
@@ -123,6 +124,14 @@ check_program() { # $1 = mode, $2 = source, $3 = location, $4 = directory
     fi
     if ((status != 0)); then
         verdict_fail "$dir" "does not compile" "$log"
+        return
+    fi
+    if [[ $mode == tcp-lines ]]; then
+        if ! node "$project_root/tools/test-doc-tcp-lines.mjs" "$binary" >"$dir/clients.log" 2>&1; then
+            verdict_fail "$dir" "TCP exchange failed" "$dir/clients.log"
+            return
+        fi
+        echo pass >"$dir/result"
         return
     fi
     if [[ $mode == build ]] || ((has_main == 0)); then
@@ -248,6 +257,7 @@ for doc in "$@"; do
             run | build | error) ;;
             *) fail "$location" "unknown example mode '$mode'"; continue ;;
         esac
+        if [[ $info == "abla run driver=tcp-lines" ]]; then mode=tcp-lines; fi
         dir=$doc_dir/run-$n
         mkdir -p "$dir"
         cp -R "$doc_dir/files/." "$dir/"

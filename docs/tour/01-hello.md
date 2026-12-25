@@ -1,8 +1,10 @@
 # Hello, Abla
 
 `fun main` is the entry point. `import "abla/io"` makes `println` available;
-printing is a library operation. A main without a result type exits with status
-zero. A main returning `int` uses that value as its exit status.
+printing is a library operation. Abla infers the result of `main` from its last
+expression. Here `println` returns `void`, so the program exits with status 0.
+A final call that returns an `int` sets the exit status to that number.
+Write `fun main: void` to discard the result of that call.
 
 Save the example as `hello.ab`, then run `ablac run hello.ab`. Or build it with
 `ablac build hello.ab -o hello` and run `./hello`. In this repository, use

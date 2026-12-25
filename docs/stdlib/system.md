@@ -103,6 +103,7 @@ fun main {
         return
     }
     for (line in read.text.lines()) println("- $line")
+    // For a complete listing, use entriesResult() as shown below.
     for (entry in dir.entries()) println("entry ${entry.name()}")
     file.writeTextAtomic("done\n")
     print(file.readText())
@@ -115,6 +116,38 @@ fun main {
 // entry todo.txt
 // done
 // removed true, exists=false
+```
+
+`entries()` can give an empty or partial list on failure. For a report that
+needs every file, check `entriesResult()` before using the list. This program
+counts bytes in regular files directly under the working directory. It skips
+symbolic links and stops if it cannot read a child's metadata.
+
+```abla
+import "abla/fs"
+import "abla/fs/result"
+import "abla/result"
+import "abla/io"
+
+fun main: int {
+    val listing = currentDirectory().entriesResult()
+    if (listing is Err) {
+        eprintln("${listing.error.code} at ${listing.error.detail}")
+        return 1
+    }
+    var bytes = 0
+    for (child in listing.value) {
+        val info = child.linkInfo()
+        if (!info.exists()) {
+            eprintln("cannot inspect ${child.text}")
+            return 1
+        }
+        if (info.isFile()) bytes += info.size
+    }
+    println("$bytes bytes")
+    0
+}
+// exit: 0
 ```
 
 | Function | Result |

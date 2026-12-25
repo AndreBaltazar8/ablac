@@ -46,9 +46,11 @@ Contents: [design rules](#design-rules) ·
 
 A program is a module with a `fun main`. `main` takes no parameters
 (`main.parameters` otherwise): the arguments come from `processArgument(index)`,
-index 0 the first, and `processArgumentCount()` in `abla/process/arguments`. If it
-returns an `int`, that is the process exit status; without a result type
-(or with `: void`) the program exits with 0. On Linux and macOS, the shell
+index 0 the first, and `processArgumentCount()` in `abla/process/arguments`. An
+`int` result sets the process exit status. A `void` result gives status 0.
+If you omit the result type, Abla infers it. For example, when `count()`
+returns 7, `fun main { count() }` exits with 7 and
+`fun main: void { count() }` discards the call's result and exits with 0. On Linux and macOS, the shell
 sees only the low eight bits (0–255), so returning 256 means success (0)
 and returning -1 gives 255. Printing comes from the
 standard library's `abla/io`:
