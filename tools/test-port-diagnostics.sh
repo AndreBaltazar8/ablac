@@ -135,7 +135,8 @@ fun throw(n: int): int = n
 fun main { val err = 1; try { 2 }; catch(err) { throw(1) } }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
 
-echo 'fun main { val a = [2, 1]; a.sortedBy { x, y -> x < y } }' >main.ab
+echo 'class Two(val a: array<int>) { fun pick(q: bool): array<int> = if (q) this.a else this.a.sorted() }
+fun main { val t = Two([1]); t.pick(true) }' >main.ab
 reject --emit-llvm main.ab
 expect "The last expression is the function's result."
 expect '`: void`'
@@ -144,6 +145,10 @@ expect 'detail: ownership.managed-return-borrow-contract:function.main:nonfresh'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 absent 'The last expression'
 expect 'a returned reference must be a new value'
+# A sorted copy is new, so main may end in one. It is dropped there: someone expected it to sort in place.
+echo 'fun main { val a = [2, 1]; a.sortedBy { x, y -> x < y } }' >main.ab
+"$compiler" --emit-llvm main.ab >/dev/null 2>log
+expect 'W_DISCARDED_ARRAY_COPY'
 sed 's/fun main {/fun main: void {/' main.ab >void.ab
 "$compiler" --emit-llvm void.ab >/dev/null 2>log
 expect 'W_DISCARDED_ARRAY_COPY'
@@ -151,6 +156,10 @@ sed 's/a.sortedBy/val kept = a.sortedBy/' main.ab >kept.ab
 "$compiler" --emit-llvm kept.ab >/dev/null 2>log
 absent 'W_DISCARDED_ARRAY_COPY'
 echo 'fun order(): array<int> { val a = [2, 1]; a.sortedBy { x, y -> x < y } }
+fun main {}' >typed.ab
+"$compiler" --emit-llvm typed.ab >/dev/null 2>log
+absent 'W_DISCARDED_ARRAY_COPY'
+echo 'fun pick(a: array<int>, q: bool): array<int> { val held = [a]; if (q) held[0] else [1] }
 fun main {}' >typed.ab
 reject --emit-llvm typed.ab
 expect 'ownership.managed-return-borrow-contract'

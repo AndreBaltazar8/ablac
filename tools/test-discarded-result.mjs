@@ -223,13 +223,17 @@ for (const [body, count] of [
 }
 const copyCode = 'W_DISCARDED_ARRAY_COPY'
 const copies = `import "abla/array/query"
-class Custom { fun mapped(): array<int> = [2] }
+import "abla/text"
+class Custom { fun mapped(): array<int> = [2]; fun sorted(): array<int> = [2] }
 fun keep(a: array<int>): array<int> = a.filter { x -> x > 0 }
 fun visit(f: () -> void) { f() }
 fun tail(): void { [1].mapped { x -> x + 1 } }
 fun main {
     val a = [3, 1]
     a.sortedBy { x, y -> x < y }
+    a.sorted()
+    ["b", "a"].sorted()
+    [u64(2), u64(1)].sorted()
     if (true) a.filter { x -> x > 1 }
     visit { a.mapped { x -> x * 2 } }
     for (n in [1]) a.filter { x -> x == n }
@@ -237,6 +241,8 @@ fun main {
     var kept = keep(a)
     kept = a.sortedBy { x, y -> x < y }
     Custom().mapped()
+    Custom().sorted()
+    val _sorted = a.sorted()
     a.filter { x -> x > 1 }.size
     tail()
 }
@@ -244,7 +250,7 @@ fun main {
 write('copies.ab', copies)
 for (const args of [['--emit-llvm', 'copies.ab'], ['fix', '--check', 'copies.ab']]) {
   const log = invoke(args).stderr
-  assert.equal(log.split(copyCode).length - 1, 5, log)
+  assert.equal(log.split(copyCode).length - 1, 8, log)
   assert.match(log, /val sorted =/)
   assert.match(log, /val _ignored =/)
   assert.doesNotMatch(log, /__abla_/)

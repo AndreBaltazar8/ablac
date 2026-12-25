@@ -604,7 +604,7 @@ Warnings do not by themselves refuse a build. These categories are separate:
 
 | Code | Control and scope |
 |---|---|
-| `W_DISCARDED_ARRAY_COPY` | `sortedBy`, `filter` and `mapped` return new arrays. Bind the result or use `val _ignored = …` if only callback effects matter. This default warning leaves the exit status unchanged. |
+| `W_DISCARDED_ARRAY_COPY` | `sorted`, `sortedBy`, `filter` and `mapped` return new arrays. Bind the result or use `val _ignored = …` if only callback effects matter. This default warning leaves the exit status unchanged. |
 | `W_LOOP_SHRINKS_ARRAY` | Removing elements from the array a `for` loop is walking can skip values or cause an out-of-bounds read. Use `filter` or walk the indices backwards. The warning checks direct calls on the iterated name and leaves the exit status unchanged. |
 | `W_DISCARDED_TASK` | A statement drops a [task](concurrency.md#tasks) without starting it. Use `await` to run it. An explicit `val _ignored = …` suppresses the warning. A task returning a `Result` gets only `W_DISCARDED_RESULT`. Neither warning changes the exit status. |
 | `W_DISCARDED_RESULT` | A statement drops an [`abla/result` Result](stdlib/result.md) or a task that yields one. This includes a final call in a `void` body. Handle the result, propagate the failure with `?? return` in a function returning `Result`, or bind an intentional discard to `val _ignored`. Use `await` to run a task. This default warning leaves exit status unchanged. |
