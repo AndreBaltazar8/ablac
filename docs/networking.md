@@ -225,35 +225,23 @@ server from then on, and its handlers are the way to read or change it. `httpCon
 ### Reading a submitted HTML form
 
 `request.parameter("name")` looks for a route parameter first and then a raw
-query parameter. A form posted with `method="post"` normally sends its fields
-in `request.body`. This handler accepts URL-encoded forms. File uploads use a
-different format (`multipart/form-data`).
-
-Split the pairs at `&` and each pair at its first `=` before decoding either
-side. Otherwise a name such as `A%26B` would turn into two fields. Query mode
-decodes `+` as a space. This example requires exactly one nonblank `name`
-and rejects malformed escapes and repeated names.
+query parameter. For a form posted with `method="post"`, use `request.parseForm()`
+from `abla/http/form`. It checks for `application/x-www-form-urlencoded` in
+`Content-Type` (case-insensitive, parameters allowed) and reads the body.
+Multipart uploads need a separate parser for boundaries and file streams.
 
 ```abla
 import "abla/http"
+import "abla/http/form"
 import "abla/io"
-import "abla/text"
+import "abla/result"
 
 fun greetForm(request: HttpRequest): HttpResponse {
-    val media = request.header("Content-Type").split(";")[0].trim().lowercase()
-    if (media != "application/x-www-form-urlencoded") return httpText("Expected a form", 415)
-    if (request.body == "") return httpText("Name required", 422)
-    var name: string? = null
-    for (pair in request.body.split("&")) {
-        val (key, value) = pair.splitOnce("=") ?? return httpText("Invalid field", 400)
-        val field = percentDecode(key, query = true) ?? return httpText("Invalid key", 400)
-        val text = percentDecode(value, query = true) ?? return httpText("Invalid value", 400)
-        if (field == "name") {
-            if (name != null) return httpText("Repeated name", 400)
-            name = text.trim()
-        }
-    }
-    val who = name ?? ""
+    val form = request.parseForm()
+    if (form is Err) return httpText(form.error.message, form.error.status)
+    val name = form.value.single("name")
+    if (name is Err) return httpText(name.error.message, name.error.status)
+    val who = name.value.trim()
     if (who == "") return httpText("Name required", 422)
     httpText("Hello, $who")
 }
@@ -261,8 +249,6 @@ fun greetForm(request: HttpRequest): HttpResponse {
 fun main {
     val router = httpRouter()
     router.post("/greet", greetForm)
-    val missing = router.dispatch(httpPost("/greet", "name=Ada"))
-    println("${missing.status} ${missing.body}")
     val headers = [HttpHeader("Content-Type", "application/x-www-form-urlencoded")]
     for (body in ["name=Ada+Lee", "name=A%26B", "", "name=+", "name=Jo&name=Lee", "name=%ZZ"]) {
         val reply = router.dispatch(httpPost("/greet", body, headers))
@@ -270,16 +256,40 @@ fun main {
     }
 }
 // output:
-// 415 Expected a form
 // 200 Hello, Ada Lee
 // 200 Hello, A&B
+// 422 Missing field
 // 422 Name required
-// 422 Name required
-// 400 Repeated name
-// 400 Invalid value
+// 400 Repeated field
+// 400 Invalid percent escape
 ```
 
-See [percent decoding](stdlib/text.md#ablatext-string-helpers) for the encoding rules.
+`request.parseQuery()` reads the raw query without checking the content type.
+Both methods return [`Result<HttpFields>`](stdlib/result.md). They split on
+`&` and the first `=` before decoding both names and values. A `+` means a
+space, `%2B` means a literal plus. Empty segments are skipped. A bare name
+and `name=` both have an empty value.
+
+| On success | What you get |
+|---|---|
+| `fields.entries` | All `HttpField` pairs (`name`, `value`) in arrival order, including repeats. |
+| `fields.single("name")` | `Ok` with the one value, even if empty. Missing gives `form.missing_field` (422), repeated gives `form.repeated_field` (400). Both put the requested name in `detail`. |
+| `fields.values("color")` | Every matching value in order, useful for checkboxes. An absent name gives an empty array. |
+
+A failure gives no partial fields. For example, `name=%ZZ` gives
+`form.invalid_escape` (400) with detail `field 1, value, byte 5`. Field
+numbers start at one and byte offsets at zero in the encoded input.
+Unlike JavaScript's `URLSearchParams`, these methods reject malformed escapes
+and invalid UTF-8 (`form.invalid_utf8`, 400). A missing or wrong content type
+gives `form.unsupported_media_type` (415).
+
+Both methods take an optional `HttpFormLimits`. The defaults from
+`httpFormLimits()` allow 1 MiB of encoded input (`maximumBytes`), 1 MiB
+per decoded name or value (`maximumStringBytes`) and 1000 fields including
+repeats (`maximumFields`). For example, `request.parseForm(HttpFormLimits(maximumFields = 10))`
+allows ten fields. Exceeding a size or count gives `form.too_large` or
+`form.too_many_fields` (413 for a body, 414 for a query). All limits must be
+positive (`form.invalid_limits`, 500).
 
 ### Portable sockets: `abla/net/hosted`
 

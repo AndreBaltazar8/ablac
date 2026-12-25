@@ -1,0 +1,74 @@
+import "abla/http"
+import "abla/http/form"
+import "abla/result"
+import "abla/test"
+import "abla/text"
+
+fun form(body: string): HttpRequest = httpPost("/", body, [
+    HttpHeader("content-type", " Application/X-Www-Form-Urlencoded \t; charset=UTF-8")
+])
+
+fun query(raw: string): HttpRequest = HttpRequest("GET", "/", raw, [], "", [], [])
+
+fun checkFailure(error: Failure?, code: string, status: int, detail: string = "") {
+    expect(error != null, code)
+    val failure = error ?? return
+    expectEqual(failure.code, "form.$code")
+    expectEqual(failure.status, status)
+    expectEqual(failure.detail, detail)
+    expect(!failure.message.contains("secret") && !failure.message.contains("%73"), "private value")
+    expect(failure.cause == null)
+}
+
+fun main: int {
+    val wrong = httpPost("/", "name=%", [HttpHeader("Content-Type", "multipart/form-data")])
+    checkFailure(wrong.parseForm().failureOrNull(), "unsupported_media_type", 415)
+    checkFailure(httpGet("/").parseForm().failureOrNull(), "unsupported_media_type", 415)
+    expectEqual(form("").parseForm().unwrap().entries.size, 0)
+    val fields = form("&&n=&bare&&%6E=%73ecret&=empty&%26%3D=x=y+z&nul=%00&").parseForm().unwrap()
+    expectEqual(fields.entries.size, 6)
+    expectEqual(fields.entries[1].name, "bare")
+    expectEqual(fields.single("bare").unwrap(), "")
+    expectEqual(fields.single("").unwrap(), "empty")
+    expectEqual(fields.single("&=").unwrap(), "x=y z")
+    expectEqual(fields.single("nul").unwrap().size, 1)
+    expectEqual(fields.single("nul").unwrap()[0], 0)
+    val values = fields.values("n")
+    expectEqual(values.size, 2)
+    expectEqual(values[0], "")
+    expectEqual(values[1], "secret")
+    expectEqual(fields.values("absent").size, 0)
+    checkFailure(fields.single("n").failureOrNull(), "repeated_field", 400, "n")
+    checkFailure(fields.single("N").failureOrNull(), "missing_field", 422, "N")
+    val real = httpParseRequest("GET /?a+b=x%2By HTTP/1.1\r\nHost: example\r\n\r\n")
+    expectEqual(real.parseQuery().unwrap().single("a b").unwrap(), "x+y")
+    for (tail in ["%", "%A", "%GG", "%1&b=2"]) {
+        checkFailure(form("a=1&b=%73ecret$tail").parseForm().failureOrNull(),
+            "invalid_escape", 400, "field 2, value, byte 14")
+    }
+    checkFailure(query("&&%Q0=secret").parseQuery().failureOrNull(), "invalid_escape", 400, "field 1, name, byte 2")
+    checkFailure(form("%FF=secret").parseForm().failureOrNull(), "invalid_utf8", 400, "field 1, name")
+    checkFailure(query("n=secret%C0%80").parseQuery().failureOrNull(), "invalid_utf8", 400, "field 1, value")
+
+    val full = "x=" + "a".repeat(1048574)
+    expect(form(full).parseForm().isOk())
+    checkFailure(form(full + "b").parseForm().failureOrNull(), "too_large", 413)
+    val bytes = HttpFormLimits(maximumBytes = 5)
+    expect(form("x=%41").parseForm(bytes).isOk())
+    checkFailure(form("x=%41b").parseForm(bytes).failureOrNull(), "too_large", 413)
+    checkFailure(query("x=%41b").parseQuery(bytes).failureOrNull(), "too_large", 414)
+    val strings = HttpFormLimits(maximumStringBytes = 2)
+    expectEqual(form("ab=%C3%A9").parseForm(strings).unwrap().single("ab").unwrap(), "é")
+    checkFailure(form("abc=").parseForm(strings).failureOrNull(), "too_large", 413, "field 1, name")
+    checkFailure(query("x=%C3%A9a").parseQuery(strings).failureOrNull(), "too_large", 414, "field 1, value")
+    val count = HttpFormLimits(maximumFields = 2)
+    expectEqual(query("&a&&a&").parseQuery(count).unwrap().entries.size, 2)
+    checkFailure(query("a&a&a").parseQuery(count).failureOrNull(), "too_many_fields", 414)
+    val thousand = "x&".repeat(1000)
+    expectEqual(form(thousand).parseForm().unwrap().entries.size, 1000)
+    checkFailure(form(thousand + "x").parseForm().failureOrNull(), "too_many_fields", 413)
+    for (bad in [HttpFormLimits(0, 1, 1), HttpFormLimits(1, -1, 1), HttpFormLimits(1, 1, 0)]) {
+        checkFailure(form("").parseForm(bad).failureOrNull(), "invalid_limits", 500)
+    }
+    testsPassed()
+}

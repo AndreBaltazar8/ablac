@@ -137,6 +137,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/http/event` | bounded epoll HTTP/1.1 manager with pipelining, partial writes, and backpressure |
 | `abla/http/async` | nonblocking HTTP(S) client driven by a poll loop |
 | `abla/http/tls` | certificate-verified HTTPS client transport |
+| [`abla/http/form`](networking.md#reading-a-submitted-html-form) | checked URL-encoded forms and queries with repeated fields in order |
 | `abla/http/json` | adapters between JSON values and HTTP requests/responses |
 | `abla/compression/gzip` | gzip compression and bounded single-member decompression; `gzipDecompress(input, maxOutputBytes)` collects the result, while `gzipStream` reads bounded chunks. Both reject malformed input and concatenated members. |
 | `abla/archive/tar` | Read bounded POSIX ustar files and directories from memory or a stream, rejecting traversal, duplicates, unsupported entry types and malformed archives. Names that differ only in case are kept (a case-sensitive file system holds them apart); before extracting onto a disk that folds case, `tarCaseFoldCollision(entries)` names the first two that would be one file there (ASCII letters) |

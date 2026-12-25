@@ -1,0 +1,118 @@
+// Opt-in URL-encoded fields for HTTP requests.
+import "abla/http"
+import "abla/result"
+import "abla/text"
+
+/** Byte limits on the encoded input and on each decoded name or value, and a count including repeats. */
+class HttpFormLimits(
+    val maximumBytes: int = 1048576,
+    val maximumStringBytes: int = 1048576,
+    val maximumFields: int = 1000
+)
+
+/** The HTTP defaults for forms and queries: 1 MiB and 1000 fields. */
+fun httpFormLimits(): HttpFormLimits = HttpFormLimits()
+
+/** One decoded name and value. Either may be empty. */
+class HttpField(val name: string, val value: string)
+
+/** All fields in wire order, including repeated names. */
+class HttpFields(val entries: array<HttpField>)
+
+/** All values of this exact decoded name in order, or an empty array if absent. */
+fun HttpFields.values(name: string): array<string> {
+    val matches: array<string> = []
+    for (field in this.entries) {
+        if (field.name == name) matches.append(field.value)
+    }
+    matches
+}
+
+/** One value (possibly empty), or form.missing_field (422) or form.repeated_field (400).
+ *  The error detail is the requested name. */
+fun HttpFields.single(name: string): Result<string> {
+    var found: string? = null
+    for (field in this.entries) {
+        if (field.name == name) {
+            if (found != null) return failed<string>("form.repeated_field", "Repeated field", name, 400)
+            found = field.value
+        }
+    }
+    val value = found ?? return failed<string>("form.missing_field", "Missing field", name, 422)
+    Ok(value)
+}
+
+// Check the decoded length before allocating. Offsets refer to the original input.
+// No part of the submitted text belongs in an error.
+private fun httpFormPart(input: string, begin: int, end: int, maximum: int,
+    number: int, part: string, status: int): Result<string> {
+    var at = begin
+    var bytes = 0
+    while (at < end) {
+        if (bytes >= maximum) return failed<string>("form.too_large", "Field exceeds the decoded byte limit",
+            "field $number, $part", status)
+        if (input[at] == 37) {
+            if (end - at < 3 || !asciiIsHexDigit(input[at + 1]) || !asciiIsHexDigit(input[at + 2])) {
+                return failed<string>("form.invalid_escape", "Invalid percent escape", "field $number, $part, byte $at", 400)
+            }
+            at += 3
+        } else at += 1
+        bytes += 1
+    }
+    val decoded = percentDecode(input.slice(begin, end), query = true) ??
+        return failed<string>("form.invalid_utf8", "Invalid UTF-8", "field $number, $part", 400)
+    Ok(decoded)
+}
+
+private fun httpParseFields(input: string, limits: HttpFormLimits, status: int): Result<HttpFields> {
+    if (limits.maximumBytes <= 0 || limits.maximumStringBytes <= 0 || limits.maximumFields <= 0) {
+        return failed<HttpFields>("form.invalid_limits", "Field limits must be positive", status = 500)
+    }
+    if (input.size > limits.maximumBytes) {
+        return failed<HttpFields>("form.too_large", "Encoded input exceeds the byte limit", status = status)
+    }
+    val fields: array<HttpField> = []
+    var begin = 0
+    while (begin < input.size) {
+        if (input[begin] == 38) {
+            begin += 1
+            continue
+        }
+        if (fields.size >= limits.maximumFields) {
+            return failed<HttpFields>("form.too_many_fields", "Too many fields", status = status)
+        }
+        // Split before decoding so escaped '&' and '=' remain data.
+        var separator = begin
+        while (separator < input.size && input[separator] != 38 && input[separator] != 61) separator += 1
+        var valueBegin = separator
+        if (separator < input.size && input[separator] == 61) valueBegin += 1
+        var end = valueBegin
+        while (end < input.size && input[end] != 38) end += 1
+        val number = fields.size + 1
+        val name = httpFormPart(input, begin, separator, limits.maximumStringBytes, number, "name", status) ?? return
+        val value = httpFormPart(input, valueBegin, end, limits.maximumStringBytes, number, "value", status) ?? return
+        fields.append(HttpField(name, value))
+        begin = end + 1
+    }
+    Ok(HttpFields(fields))
+}
+
+/** Decode an application/x-www-form-urlencoded body. Missing or unsupported Content-Type gives
+ *  form.unsupported_media_type (415). Limits give 413. Bad escapes or invalid UTF-8 give 400. */
+fun HttpRequest.parseForm(limits: HttpFormLimits = httpFormLimits()): Result<HttpFields> {
+    val header = this.header("Content-Type")
+    var begin = 0
+    while (begin < header.size && (header[begin] == 32 || header[begin] == 9)) begin += 1
+    var end = begin
+    while (end < header.size && header[end] != 59) end += 1
+    while (end > begin && (header[end - 1] == 32 || header[end - 1] == 9)) end -= 1
+    if (!httpAsciiEqualInsensitive(header.slice(begin, end), "application/x-www-form-urlencoded")) {
+        return failed<HttpFields>("form.unsupported_media_type", "Expected application/x-www-form-urlencoded", status = 415)
+    }
+    httpParseFields(this.body, limits, 413)
+}
+
+/** Decode the raw query with form rules (including '+' as space), regardless of Content-Type.
+ *  Limits give 414. Like parseForm, a malformed name or value fails the whole result. */
+fun HttpRequest.parseQuery(limits: HttpFormLimits = httpFormLimits()): Result<HttpFields> =
+    httpParseFields(this.query, limits, 414)
