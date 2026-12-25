@@ -71,3 +71,9 @@ refused('index', workers + 'val joined = await workers[0]\n}', 'ownership.await-
 refused('loop', workers + 'for (worker in workers) { await worker }\n}', 'ownership.await-borrow:worker', 'in move(workers)')
 compile('join', workers + 'for (worker in move(workers)) { await worker }\n}')
 compile('one', workers + 'val worker = workers.takeAt(0)\n await worker\n}')
+
+for (const op of ['getValue()', 'setValue(1)']) {
+  const name = op.split('(')[0]
+  refused(name, 'fun main {\n val slot = TVar(0)\n slot.' + op + '\n}',
+    'stm.outside-atomic:' + name, 'atomic { slot.' + name)
+}
