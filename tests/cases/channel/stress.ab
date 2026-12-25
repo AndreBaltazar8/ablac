@@ -1,0 +1,53 @@
+import "abla/io"
+import "abla/channel"
+class Item(val name: string, val n: int)
+resource class Input(val s: int)
+fun main {
+    // Many senders and receivers over objects, with garbage made on every thread.
+    for (capacity in [1, 3, 64]) {
+        val jobs = Channel<Item>(capacity)
+        val results = Channel<int>(capacity)
+        val senders: array<Thread<void>> = []
+        for (s in 0 until 4) {
+            val input = Shared(Input(s))
+            senders.append(thread {
+            val s = input.get().s
+            for (i in 0 until 5000) jobs.send(Item("item ${s * 5000 + i}", s * 5000 + i))
+        })
+        }
+        val workers: array<Thread<int>> = []
+        for (w in 0 until 4) workers.append(thread {
+            var bad = 0
+            while (true) {
+                val item = jobs.receive() ?? break
+                if (item.name != "item ${item.n}") bad += 1
+                results.send(item.n)
+            }
+            bad
+        })
+        val closer = thread {
+            var sum = 0
+            for (i in 0 until 20000) sum += results.receive() ?? 0
+            sum
+        }
+        for (s in move(senders)) { await s }
+        jobs.close()
+        var bad = 0
+        for (w in move(workers)) bad += await w
+        println("$capacity ${await closer} $bad")
+    }
+    // cancel wakes blocked senders and receivers.
+    for (round in 0 until 300) {
+        val full = Channel<string>(1)
+        full.send("x")
+        val empty = Channel<string>(1)
+        val sender = thread { full.send("y") }
+        val receiver = thread { empty.receive() ?? "none" }
+        full.cancel()
+        empty.cancel()
+        val sent = await sender
+        val got = await receiver
+        if (sent || got != "none") println("round $round: $sent $got")
+    }
+    println("cancel ok")
+}

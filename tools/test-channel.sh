@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# abla/channel's Channel<T>: order, closing and cancelling, many threads under collection, and what the compiler refuses.
+set -euo pipefail
+compiler=${1:-build/ablac}
+[[ $compiler == /* ]] || compiler="$PWD/$compiler"
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+fail() { echo "channel: $*" >&2; exit 1; }
+
+"$compiler" build "$root/tests/cases/channel/behaviour.ab" -o "$work/behaviour"
+"$root/tools/run-limited.sh" "$work/behaviour" >"$work/out" || fail "behaviour exited with $?"
+cmp "$root/tests/cases/channel/behaviour.expected" "$work/out" || fail 'behaviour printed something else'
+
+# A sender asleep holds a value nothing else names: a collection on another thread must keep it. Capacity 3 lost one in
+# about two runs of three before its caller rooted it.
+"$compiler" build "$root/tests/cases/channel/stress.ab" -o "$work/stress"
+printf '%s\n' '1 199990000 0' '3 199990000 0' '64 199990000 0' 'cancel ok' >"$work/expected"
+for run in 1 2 3 4 5 6 7 8; do
+    "$root/tools/run-limited.sh" "$work/stress" >"$work/out" || fail "stress run $run exited with $?"
+    cmp "$work/expected" "$work/out" || { cat "$work/out" >&2; fail "stress run $run lost or changed a value"; }
+done
+
+# panics <message> <body>: the program stops with it.
+panics() {
+    printf 'import "abla/channel"\nfun main {\n    val c = Channel<int>(%s)\n    %s\n}\n' "$2" "$3" >"$work/panic.ab"
+    "$compiler" build "$work/panic.ab" -o "$work/panic"
+    local status=0
+    "$root/tools/run-limited.sh" "$work/panic" >"$work/out" 2>&1 || status=$?
+    [[ $status == 101 ]] || fail "expected exit 101, got $status: $3"
+    grep -Fq "$1" "$work/out" || { cat "$work/out" >&2; fail "no '$1'"; }
+}
+panics "a channel's capacity must be at least 1" 0 'c.close()'
+panics 'receive can never finish' 1 'c.receive()'
+panics 'send can never finish' 1 'for (i in 0 until 2) c.send(i)'
+
+# refused <sentence> <program>: the build fails with it.
+refused() {
+    printf 'import "abla/io"\nimport "abla/channel"\n%s\n' "$2" >"$work/refused.ab"
+    rm -f "$work/refused"
+    if "$compiler" build "$work/refused.ab" -o "$work/refused" >"$work/out" 2>&1; then fail "accepted: $2"; fi
+    [[ ! -e $work/refused ]] || fail "wrote a program: $2"
+    grep -Fq "$1" "$work/out" || { cat "$work/out" >&2; fail "no '$1'"; }
+}
+refused 'A channel cannot carry `array<int>`: it can change after it is sent.' 'fun main { val c = Channel<array<int>>(1)
+c.send([1]) }'
+refused 'A channel cannot carry `P`: its field `x` is a `var`.' 'class P(var x: int)
+fun main { val c = Channel<P>(1)
+c.send(P(1)) }'
+refused 'its field `xs` is `array<int>`, which can change after it is sent' 'class Q(val xs: array<int>)
+fun main { val c = Channel<Q>(1)
+c.send(Q([1])) }'
+refused 'of its field `p`: its field `x` is a `var`' 'class P(var x: int)
+class Q(val p: P)
+fun main { val c = Channel<Q>(1)
+c.send(Q(P(1))) }'
+refused 'its extension field `mark` can be assigned' 'class P(val x: int)
+var P.mark: int = 0
+fun main { val c = Channel<P>(1)
+c.send(P(1)) }'
+refused 'any class can implement this interface' 'interface I { fun f(): int }
+fun main { val c = Channel<I>(1)
+c.close() }'
+refused 'in `B`, its field `n` is a `var`' 'sealed interface I
+class A(val n: int): I
+class B(var n: int): I
+fun main { val c = Channel<I>(1)
+c.send(A(1)) }'
+refused 'a function can hold values that change' 'fun main { val c = Channel<() -> int>(1)
+c.close() }'
+refused 'it owns a resource' 'resource class R(val x: int)
+fun main { val c = Channel<R>(1)
+c.close() }'
+refused 'A channel cannot carry `int?`' 'fun main { val c = Channel<int?>(1)
+c.send(1) }'
+refused 'A transaction cannot call `send` on a channel' 'fun main { val c = Channel<int>(1)
+atomic { c.send(1) } }'
+refused 'A transaction cannot call `put`' 'fun put(c: Channel<int>) { c.send(1) }
+fun main { val c = Channel<int>(1)
+atomic { put(c) } }'
+refused 'a channel works only while the program runs' 'fun f(): int { val c = Channel<int>(1)
+c.send(4)
+c.receive() ?? 0 }
+fun main { println("${#f()}") }'
+echo 'channel: order, closing, cancelling, threads under collection and refusals passed'

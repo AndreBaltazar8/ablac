@@ -865,6 +865,7 @@ test-serial: ablac
 	tools/test-export-global-roots.sh $(COMPILER)
 	tools/test-stm.sh $(COMPILER)
 	tools/test-stm-scan-invariant.sh $(COMPILER)
+	tools/test-channel.sh $(COMPILER)
 	tools/test-frame-closures.sh $(COMPILER)
 	tools/test-wasm-mvc-extension.sh $(COMPILER)
 	tools/test-initializer-evaluation.sh $(COMPILER)
