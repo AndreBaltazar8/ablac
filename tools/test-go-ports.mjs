@@ -51,3 +51,10 @@ function analyze(name, text) {
 }
 refused('go', 'fun produce() = 1\nfun main { go produce() }', 'E_PARSE_STATEMENT_SEPARATOR', 'await worker')
 compile('go-name', 'fun go() = 1\nfun main { val worker = thread { go() }\n await worker }')
+
+for (const [ctor, advice] of [['WaitGroup()', 'move(workers)'], ['Channel<int>(2)', 'bounded queue']]) {
+  const name = ctor.split(/[<(]/)[0]
+  refused(name, 'fun main {\n val wg = ' + ctor + '\n val t = thread { wg.done() }\n await t\n}',
+    'call.target:' + ctor.split('(')[0], advice)
+}
+compile('own', 'class WaitGroup()\nclass Channel<T>(val x: T)\nfun main { val w = WaitGroup()\n val c = Channel<int>(1) }')
