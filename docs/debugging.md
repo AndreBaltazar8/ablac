@@ -22,6 +22,16 @@ default), with debug information for `--fast` or when `ABLA_DEBUG` asks;
 part of the build cache's identity, so switching it never reuses the other
 kind of object.
 
+With an in-process `ablac run --fast app.ab`, an index panic still prints
+only its message. To find the line, keep a development executable and
+symbolize the panic with the same binary before rebuilding.
+
+```sh
+ablac build app.ab --fast -o app
+./app 2> crash.txt
+ablac symbolize ./app crash.txt
+```
+
 What a debug build contains:
 
 - **Line tables** (DWARF 5). Each instruction's location is the Abla
@@ -95,7 +105,7 @@ What a debug build contains:
 
 ## Native: lldb, atos, crash reports
 
-The executable's DWARF stays in its object file (`<output>.o`, kept beside the
+On macOS the executable's DWARF stays in its object file (`<output>.o`, kept beside the
 output; Mach-O executables point at it, as with any unlinked debug map). Keep
 the object next to the executable, or run `dsymutil <output>` to gather a
 `.dSYM` that travels with it.
@@ -112,10 +122,37 @@ lldb build/app -o 'breakpoint set -n _exit' -o run -k bt   # stops at a panic
   frame #6: app`app.main at app.ab:14:18
 ```
 
+On Linux, GDB can stop at the exit system call even when the executable
+has no `_exit` symbol. This also catches normal exits. For a panic, look
+for status 101 and follow the stack back to your first Abla frame.
+
+```sh
+ablac build app.ab -o build/app --fast
+gdb -q build/app -ex 'catch syscall exit_group' -ex run -ex bt
+```
+
 Breakpoints take Abla files and lines (`breakpoint set -f app.ab -l 10`) or
 the readable names as a pattern (`breakpoint set -r 'app\.middle$'`; lldb reads
 a plain dotted name as a C++ scope). gdb takes them as they are
 (`break app.middle`, `break app.ab:10`).
+
+### My program never finishes
+
+Build with `ablac build app.ab --fast -o app`, start `gdb ./app`, then type
+`run` with the program's usual arguments. When it stops making progress,
+press Ctrl-C and type `bt`. Find the first frame in your code. Use
+`frame 3` (replace 3 with its number), then `list` and `info locals`.
+
+* If the stack leads into a loop, type `continue`, interrupt again and
+  check whether the value in the loop condition changes.
+* If the stack shows `readInputLine` inside a task, the task may be waiting
+  for input. Follow the frames back to the caller of `await`. Try supplying
+  a line or closing stdin. For a program with several threads, use
+  `thread apply all bt` to see which one can make progress.
+
+For an unattended reproduction on Linux, `timeout -k 2s 5s ./app` asks the
+program to stop after five seconds and kills it two seconds later if needed.
+Use the debugger separately to see where it waits.
 
 ### Variables
 
@@ -148,6 +185,12 @@ table = {tag = 7, flags = 0, word0 = 140737352593664, word1 = 0}
 total = 5
 ratio = 3.75
 ```
+
+If a function breakpoint shows `<optimized out>` for a parameter, try
+breaking on the first executable line of its body, as in `break probe.ab:18`.
+A string can share a buffer with the text after it. GDB may show that extra
+text when it follows the pointer. For a nonempty string with non-null
+`data`, use `print *label.data@label.length` to read exactly its bytes.
 
 The universal value's four words read as numbers (`tag` 1 is a null; its type carries the Abla name, `string?` or
 `Map`). What reads how, without the VS Code extension: gdb shows every row above as it is (a string as

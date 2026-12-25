@@ -177,6 +177,8 @@ fun main {
 is the body's result. It doesn't start yet. `await` runs it, waits for it
 to finish and returns its result. A task runs on the current OS thread, and
 awaiting a task from inside a task doesn't block that thread.
+If an `await` never returns, see [My program never finishes](debugging.md#my-program-never-finishes)
+to distinguish a busy loop from a task waiting for input.
 
 ```abla
 import "abla/io"

@@ -22,6 +22,9 @@ fun main {
 // {"name":"Abla","versions":[1,2.5e1]}
 ```
 
+For a complete handler that checks both the file and the field type, see
+[Serve a count from a JSON file](#serve-a-count-from-a-json-file).
+
 ## Decoding with a typed outcome
 
 `jsonParse` answers with a `JsonParseResult` whose `value` is JSON null when the input is bad, so a caller that skips `succeeded` reads a null.
@@ -158,6 +161,63 @@ fun main {
 
 Use a kind predicate, `has`, or `intAvailable` when a sentinel could be
 ambiguous.
+
+### Serve a count from a JSON file
+
+Check the field before doing arithmetic or sending a success response.
+A default of zero would make a quoted number look like an empty shelf.
+Save these two files alongside the program.
+
+```json file=empty.json
+{"count":0}
+```
+
+```json file=quoted.json
+{"count":"8"}
+```
+
+The handler selects a fixed file for each route. `orFail` turns a missing
+or mistyped count into an error and [`?? return`](stdlib/result.md) passes
+it back to the handler. A broken server file gives HTTP 500.
+
+```abla
+import "abla/fs"
+import "abla/http"
+import "abla/io"
+import "abla/json"
+import "abla/result"
+
+fun loadCount(path: string): Result<int> {
+    val file = Path(path).readTextResult()
+    if (!file.succeeded) return failed<int>("stock.read", "Cannot read stock")
+    val parsed = jsonParse(file.text)
+    if (!parsed.succeeded) return failed<int>("stock.json", "Invalid JSON")
+    val count = parsed.value.intOrNull("count").orFail("stock.count", "Expected an integer count") ?? return
+    Ok(count)
+}
+
+fun stock(request: HttpRequest): HttpResponse {
+    val path = if (request.path == "/empty") "empty.json" else "quoted.json"
+    val result = loadCount(path)
+    when (result) {
+        is Ok<int> -> httpText("${result.value}")
+        is Err<int> -> httpText(result.error.message, 500)
+    }
+}
+
+fun main {
+    val router = httpRouter()
+    router.get("/empty", stock)
+    router.get("/quoted", stock)
+    for (path in ["/empty", "/quoted"]) {
+        val response = router.dispatch(httpGet(path))
+        println("${response.status} ${response.body}")
+    }
+}
+// output:
+// 200 0
+// 500 Expected an integer count
+```
 
 ## Strict parsing
 
