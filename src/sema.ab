@@ -17796,7 +17796,8 @@ class BootstrapAnalyzer(
     ): void {
         // A statement is examined just after inference, before typing
         // another call. Keep the selected declaration for that node only.
-        if (bootstrapPossibleDiscard(resultType) && (resultType[0] == 82 || resultType[0] == 116)) {
+        if (bootstrapPossibleDiscard(resultType) && (resultType[0] == 82 || resultType[0] == 116 ||
+            (resultType[0] == 97 && expression.kind == "member.call"))) {
             this.resultCall = expression
             this.resultTarget = target
         }
@@ -23782,25 +23783,40 @@ fun bootstrapComparisonHasEffect(expression: BootstrapExpression): bool {
 
 // A Task can have a one-letter result type. Keep short scalar types off the warning path.
 private @inline fun bootstrapPossibleDiscard(type: string): bool =
-    type.size >= 21 || (type.size >= 6 && type[0] == 116 && type[1] == 97)
+    type.size >= 21 || (type.size >= 6 && (type[0] == 97 || (type[0] == 116 && type[1] == 97)))
 
 // Only value-discarding edges call this. A block used for its value hands
 // its tail to the parent, including an inferred function or lambda result.
 private fun bootstrapDiscardResult(analyzer: BootstrapAnalyzer, value: BootstrapExpression, type: string): void {
-    if (type[0] != 82 && type[0] != 116) return // Result or task
+    if (type[0] != 82 && type[0] != 116 && type[0] != 97) return // Result, task or array
     val sites = bootstrapStatementWarnings
     if (sites == null || analyzer.generics.probing || analyzer.inferredResults.quietDepth > 0 ||
         analyzer.currentGeneratedNamespace != "" || value.begin < 0 || value.end <= value.begin) return
     var statement = value
     while (statement.kind == "block" && statement.children.size > 0) statement = statement.children[statement.children.size - 1]
     if (bootstrapIsAssignment(statement) || statement.kind == "delegate.assign") return
+    if (type[0] == 97) {
+        // A same-named method on a user type can have different effects.
+        val target = analyzer.resultTarget
+        if (statement != analyzer.resultCall || statement.kind != "member.call" ||
+            target < 0 || target >= analyzer.declarations.size || !bootstrapIsArrayType(type)) return
+        val method = bootstrapStrictShownName(statement.text)
+        if (method != "mapped" && method != "sortedBy" && method != "filter") return
+        val file = bootstrapGenericSourceFile(analyzer.declarations[target].sourceIdentity)
+        val suffix = if (method == "filter") "/abla/array/query/entry.ab" else "/abla/array/entry.ab"
+        if (file.endsWith(suffix) && bootstrapStandardLibraryModuleSource(file))
+            sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, statement.begin, statement.end,
+                "W_DISCARDED_ARRAY_COPY", method = method))
+        return
+    }
     val deferred = bootstrapIsTaskType(type)
     val result = if (deferred) bootstrapTaskResultType(type) else type
     val isResult = bootstrapStandardResult(analyzer, result)
     if (!deferred && !isResult) return
     if (bootstrapDiscardedParameter(analyzer, statement)) return
     val propagate = analyzer.currentBody.kind == "block" && bootstrapStandardResult(analyzer, analyzer.currentResultType)
-    sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, statement.begin, statement.end, deferred, propagate && isResult, !isResult))
+    sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, statement.begin, statement.end,
+        if (isResult) "W_DISCARDED_RESULT" else "W_DISCARDED_TASK", deferred, propagate && isResult))
 }
 
 // A T in a template can happen to be Result<int> in one instance.
@@ -26171,7 +26187,7 @@ fun bootstrapCheckLoopShrink(analyzer: BootstrapAnalyzer, call: BootstrapExpress
         val source = loop.children[0]
         if (source.kind == "identifier" && source.text == name &&
             bootstrapShrinkReachesNext(loop.children[1], call.begin, name, false, bootstrapLoopLabel(loop))) {
-            sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, call.begin, call.end, false, false, false, true))
+            sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, call.begin, call.end, "W_LOOP_SHRINKS_ARRAY"))
             return
         }
     }

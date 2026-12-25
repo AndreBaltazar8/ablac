@@ -221,9 +221,45 @@ for (const [body, count] of [
   const log = invoke(['--emit-llvm', 'loop.ab']).stderr
   assert.equal(log.split(shrink).length - 1, count, body + '\n' + log)
 }
+const copyCode = 'W_DISCARDED_ARRAY_COPY'
+const copies = `import "abla/array/query"
+class Custom { fun mapped(): array<int> = [2] }
+fun keep(a: array<int>): array<int> = a.filter { x -> x > 0 }
+fun visit(f: () -> void) { f() }
+fun tail(): void { [1].mapped { x -> x + 1 } }
+fun main {
+    val a = [3, 1]
+    a.sortedBy { x, y -> x < y }
+    if (true) a.filter { x -> x > 1 }
+    visit { a.mapped { x -> x * 2 } }
+    for (n in [1]) a.filter { x -> x == n }
+    val _ignored = a.mapped { x -> x + 1 }
+    var kept = keep(a)
+    kept = a.sortedBy { x, y -> x < y }
+    Custom().mapped()
+    a.filter { x -> x > 1 }.size
+    tail()
+}
+`
+write('copies.ab', copies)
+for (const args of [['--emit-llvm', 'copies.ab'], ['fix', '--check', 'copies.ab']]) {
+  const log = invoke(args).stderr
+  assert.equal(log.split(copyCode).length - 1, 5, log)
+  assert.match(log, /val sorted =/)
+  assert.match(log, /val _ignored =/)
+  assert.doesNotMatch(log, /__abla_/)
+}
+const copyVersion = calls.length
+for (const [i, prefix] of ['', 'val sorted = '].entries()) {
+  edit(uri, 12 + i, 'fun main: void { val a = [2, 1]; ' + prefix + 'a.sortedBy { x, y -> x < y } }\n')
+  calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')], fields: ['diagnostics'] }])
+}
 const input = calls.map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
 const replies = invoke(['analyze', '--stdio'], input).stdout.trim().split('\n').map(s => JSON.parse(s))
 for (const i of [0, 1]) {
+  const copyDoc = replies[copyVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
+  assert.deepEqual(copyDoc.diagnostics.filter(d => d.severity !== 'warning'), [])
+  assert.equal(copyDoc.diagnostics.filter(d => d.code === copyCode).length, 1 - i)
   const loopDoc = replies[loopVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
   assert.deepEqual(loopDoc.diagnostics.filter(d => d.code === shrink).map(d => d.range.start),
     i ? [] : [loop.indexOf('a.clear')])
