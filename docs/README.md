@@ -12,6 +12,7 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | Document | What it covers |
 |---|---|
 | [language.md](language.md) | The language reference: syntax, declarations, types, ownership, control flow, modules |
+| [Coming from Rust](coming-from-rust.md) | Ranges, equality, ASCII text, eager mapping, threads and results |
 | [Coming from Kotlin](coming-from-kotlin.md) | Identity, lambda returns, text indexing, integer widths and mutable arrays |
 | [Coming from Go](coming-from-go.md) | Bounded queues, worker pools, cancellation and TCP shutdown |
 | [Coming from Python](coming-from-python.md) | CSV grouping, columns, division, rounding, slices and a recursive directory walk |
