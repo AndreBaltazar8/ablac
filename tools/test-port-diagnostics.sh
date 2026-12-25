@@ -91,3 +91,11 @@ done
 echo 'class X(val length: int) { fun push(n: int): int = n }
 fun main { val a = X(1); a.push(a.length) }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+echo 'fun walk(steps: int = 2, cost: int = 3): int = cost
+fun main { val n = walk(cost: 4) }' >main.ab
+reject --emit-llvm main.ab
+expect 'cost ='
+expect '1 total error'
+sed -i 's/cost: 4/cost = 4/' main.ab
+"$compiler" --emit-llvm main.ab >/dev/null
