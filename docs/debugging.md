@@ -227,6 +227,10 @@ names). The program must be the very one that crashed. On macOS a release
 DWARF, since the objects its debug map names are gone after the build); keep
 it with the program, where atos and lldb find it.
 
+By default, generic methods read as `Result<Stock>.unwrap` and frames at
+line zero are skipped. Use `ablac symbolize --raw build/app crash.txt` to
+see the tool's original names and all frames.
+
 ```sh
 build/app 2> crash.txt
 ablac symbolize build/app crash.txt

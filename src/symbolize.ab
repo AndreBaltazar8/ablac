@@ -1,5 +1,7 @@
 import "cli_arguments.ab"
-// `ablac symbolize <program> [<crash text>]`: the stack a program with debug information printed when it crashed
+import "generic_types.ab"
+import "sema.ab"
+// `ablac symbolize [--raw] <program> [<crash text>]`: the stack a program with debug information printed when it crashed
 // (a panic or a fatal signal: docs/debugging.md), with each frame's function and file:line:column, the functions
 // inlined into it included. It reads the text (a file, or standard input) for its return addresses (lines that are
 // a 0x... address first) and the program's load address (`load address 0x...`), and asks llvm-symbolizer, the toolchain's,
@@ -137,18 +139,60 @@ fun bootstrapSymbolizeFrames(program: string, stack: BootstrapCrashStack, macho:
     command.capture()
 }
 
+// DWARF carries the concrete receiver and the lowered extension name.
+// Receiver arguments occur twice. Only additional method parameters
+// belong after the method name. Leave file paths and inline labels alone.
+private fun symbolizeName(name: string): string {
+    if (!bootstrapIsGenericInstanceName(name)) return name
+    val dot = name.lastIndexOf(".")
+    if (dot < 0) return bootstrapShownIntWords(bootstrapGenericVisible(name))
+    val owner = name.slice(0, dot)
+    val method = name.slice(dot + 1, name.size)
+    val on = method.indexOf("__abla_on_")
+    if (on < 0) return bootstrapShownIntWords(bootstrapGenericVisible(name))
+    val receiver = owner.slice(owner.lastIndexOf(".") + 1, owner.size)
+    val receiverArguments = bootstrapGenericInstanceArguments(receiver)
+    val arguments = bootstrapGenericInstanceArguments(method)
+    var suffix = ""
+    var index = receiverArguments.size
+    while (index < arguments.size) {
+        val shown = bootstrapShownCodeType(arguments[index])
+        suffix = if (suffix == "") "<$shown" else "$suffix, $shown"
+        index += 1
+    }
+    if (suffix != "") suffix = "$suffix>"
+    "${bootstrapShownIntWords(bootstrapGenericVisible(owner))}.${method.slice(0, on)}$suffix"
+}
+
+private fun symbolizeDisplay(line: string, macho: bool): string {
+    val split = line.indexOf(if (macho) " (in " else " at ")
+    if (split < 0) return line
+    val location = line.slice(split, line.size)
+    // An unsourced fault in a stripped executable can still have a
+    // useful symbol. Preserve that name without a fictitious location.
+    val unknown = location == " at ??:0:0"
+    if (!unknown && (location.contains(":0:") || location.endsWith(":0)"))) return ""
+    val label = line.slice(0, split)
+    val start = label.lastIndexOf(" ") + 1
+    val name = symbolizeName(label.slice(start, label.size))
+    if (unknown && name == "??") return ""
+    "${label.slice(0, start)}$name${if (unknown) " (no line information)" else location}"
+}
+
 fun bootstrapSymbolizeCommand(): int {
     val count = bootstrapArgumentCount()
-    if (count < 2 || count > 3) {
-        linuxPrintStandardError("usage: ablac symbolize <program> [<crash text>]   # the stack it printed, with file:line\n")
+    val raw = count > 1 && bootstrapArgument(1) == "--raw"
+    val programIndex = if (raw) 2 else 1
+    if (count <= programIndex || count > programIndex + 2) {
+        linuxPrintStandardError("usage: ablac symbolize [--raw] <program> [<crash text>]   # the stack it printed, with file:line\n")
         return 2
     }
-    val program = bootstrapArgument(1)
+    val program = bootstrapArgument(programIndex)
     if (!Path(program).exists()) {
         linuxPrintStandardError("ablac symbolize: no such program: $program\n")
         return 1
     }
-    val text = if (count == 3) Path(bootstrapArgument(2)).readText() else bootstrapSymbolizeStandardInput()
+    val text = if (count == programIndex + 2) Path(bootstrapArgument(programIndex + 1)).readText() else bootstrapSymbolizeStandardInput()
     val stack = bootstrapSymbolizeRead(text)
     if (stack.addresses.size == 0) {
         linuxPrintStandardError("ablac symbolize: no stack in the text (a program prints one with debug information: --fast or -g)\n")
@@ -167,7 +211,9 @@ fun bootstrapSymbolizeCommand(): int {
     var frame = 0
     var started = false
     for (original in result.output.split("\n")) {
-        val line = original.replace("$BOOTSTRAP_FAST_RUNTIME_DEBUG_STDLIB/", "$standardLibrary/")
+        val mapped = original.replace("$BOOTSTRAP_FAST_RUNTIME_DEBUG_STDLIB/", "$standardLibrary/")
+        val line = if (raw) mapped else symbolizeDisplay(mapped, macho)
+        if (line == "" && mapped != "") continue
         if (line.trim() == "") {
             if (started) frame = frame + 1
             started = false

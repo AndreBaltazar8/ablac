@@ -100,6 +100,25 @@ if [[ $(uname -s) == Darwin ]]; then
     [[ $(< "$out/release-without.txt") != *'crash.ab:7'* ]] ||
         { echo 'symbolize: file:line without release.dSYM' >&2; cat "$out/release-without.txt" >&2; exit 1; }
 fi
+# Source-facing generic methods and generated wrappers at line zero.
+cat >"$out/unwrap.ab" <<'AB'
+import "abla/result"
+class Stock(val amount: int)
+fun main: int {
+    val result = failed<Stock>("stock.empty", "empty")
+    result.unwrap().amount
+}
+AB
+"$compiler" build "$out/unwrap.ab" --fast -g -o "$out/unwrap"
+status=0
+"$out/unwrap" 2>"$out/unwrap.err" || status=$?
+[[ $status == 101 ]]
+"$compiler" symbolize "$out/unwrap" "$out/unwrap.err" >"$out/pretty"
+grep -F 'Result<Stock>.unwrap' "$out/pretty" >/dev/null || { cat "$out/pretty"; exit 1; }
+if grep -E '__abla_generic_|__abla_on_|:0:[0-9]+$|:0\)$' "$out/pretty"; then exit 1; fi
+"$compiler" symbolize --raw "$out/unwrap" <"$out/unwrap.err" >"$out/raw"
+grep -F 'Result__abla_generic_Stock.unwrap__abla_on_' "$out/raw" >/dev/null
+if [[ $(uname) == Linux ]]; then grep ':0:0$' "$out/raw" >/dev/null; fi
 # A text with no stack says so.
 if printf 'panic: boom\n' | "$compiler" symbolize "$out/crash" > /dev/null 2> "$out/none.err"; then
     echo 'symbolize: a text without a stack was accepted' >&2
