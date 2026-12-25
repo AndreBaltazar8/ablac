@@ -114,6 +114,39 @@ or hanging up also stops the test group. A descendant that leaves the group
 (for example with `setsid`) is outside this guarantee. The runner does not
 wait for such a descendant to close its inherited stderr pipe.
 
+## Reading a fixture
+
+Run `ablac test tests` from the project root. A test inherits the directory
+where you started the runner. A relative path like `tests/fixtures/name.txt`
+starts there, even when the test itself is in `tests/`.
+
+Save this as `tests/fixtures/name.txt`.
+
+```text file=tests/fixtures/name.txt
+Ada
+```
+
+In `tests/name.test.ab`, check the read before comparing the text.
+`readText()` alone would give the same empty string for a missing file
+and an empty one.
+
+```abla
+import "abla/fs"
+import "abla/test"
+import "abla/text"
+
+fun main: int {
+    val file = path("tests/fixtures/name.txt")
+    val read = file.readTextResult()
+    if (expect(read.succeeded, "${file.text} (error ${read.errorCode})")) {
+        expectEqual(read.text.trim(), "Ada", "fixture name")
+    }
+    testsPassed()
+}
+// output:
+// 2 checks, 0 failed
+```
+
 ## Check the application as well as the tests
 
 `ablac test tests` builds the test files and their imports. If a test imports
