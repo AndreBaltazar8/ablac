@@ -263,7 +263,7 @@ async function nestedPackageLocks() {
     let clause = `import gitImportSource("leaf", "${repo}", "branch", "main")`;
     const check = async (fields, hint = true) => {
         const code = fields === 'missing' ? 'E_PACKAGE_IMPORT' : 'E_PACKAGE_LOCK_DISAGREEMENT';
-        const cli = spawnSync(compiler, ['--emit-llvm', main], { env, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', main], { env, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'ignore', 'pipe'] });
         assert.equal(cli.status, fields ? 1 : 0, cli.stderr);
         const lines = cli.stderr.trim().split('\n');
         if (fields) {
@@ -5165,7 +5165,7 @@ async function namedArgumentDiagnostics(mode) {
         return diagnostics;
     }
     try {
-        const cli = spawnSync(compiler, ['--emit-llvm', main], { encoding: 'utf8' });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', main], { encoding: 'utf8' });
         assert.equal(cli.status, 1, cli.stderr);
         const unknown = 'E_NAMED_ARGUMENT_UNKNOWN';
         const [typo] = await check(bad, [unknown]);
@@ -5204,7 +5204,7 @@ async function namedArgumentDiagnostics(mode) {
             const [wrong] = await check(text, [target]);
             const file = path.join(p, 'generic-foreign.ab');
             fs.writeFileSync(file, text);
-            const rejected = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+            const rejected = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8' });
             assert.equal(rejected.status, 1, text + rejected.stderr);
             assert.ok(rejected.stderr.includes(wrong.message), rejected.stderr);
             await check(text.replace('value = u8(255)', '255'), []);
@@ -5217,7 +5217,7 @@ async function namedArgumentDiagnostics(mode) {
             const [wrong] = await check(text, [target]);
             const file = path.join(p, 'foreign.ab');
             fs.writeFileSync(file, text);
-            const rejected = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+            const rejected = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8' });
             assert.equal(rejected.status, 1, rejected.stderr);
             assert.ok(rejected.stderr.includes(wrong.message), rejected.stderr);
             await check(text.replace('count(headers =', 'count(header ='), []);
@@ -5252,7 +5252,7 @@ async function namedPlaces(mode) {
         ['REQUIRED', 12, 5, 'price(unit = 7)'],
         ['TARGET', 13, 5, 'Shop(unit = 5).total(unit = 2)'],
     ];
-    const cli = spawnSync(compiler, ['--emit-llvm', path.join(p, 'main.ab')], { encoding: 'utf8' });
+    const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', path.join(p, 'main.ab')], { encoding: 'utf8' });
     assert.equal(cli.status, 1, cli.stderr);
     const s = await start(p, { mode });
     try {
@@ -5293,7 +5293,7 @@ async function constructorArguments(mode) {
     const p = fixture('constructor-arguments-' + mode, { 'main.ab': main, 'dep.ab': dep });
     const file = path.join(p, 'main.ab');
     const other = path.join(p, 'dep.ab');
-    const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+    const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8' });
     assert.equal(cli.status, 1, cli.stderr);
     function span(text, token) {
         const start = bytes(text.slice(0, text.indexOf(token)));
@@ -5384,7 +5384,7 @@ async function genericDefaultDiagnostics(mode) {
         const p = fixture('generic-default-' + mode + '-' + kind, { 'dep.ab': dep, 'main.ab': main });
         const source = path.join(p, 'dep.ab');
         const startByte = bytes(dep.slice(0, dep.indexOf('256')));
-        const cli = spawnSync(compiler, ['--emit-llvm', path.join(p, 'main.ab')], { encoding: 'utf8' });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', path.join(p, 'main.ab')], { encoding: 'utf8' });
         assert.equal(cli.status, 1, cli.stderr);
         const s = await start(p, { mode });
         try {
@@ -5457,7 +5457,7 @@ async function genericMethodLabels(mode) {
                     assert.deepEqual(diagnostics[0].range, { start, end: start + bytes(call) }, context);
                 } else assert.deepEqual(diagnostics, [], context);
                 if (mode === 'graph-v1') {
-                    const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+                    const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
                     assert.equal(cli.status, invalid ? 1 : 0, context + cli.stderr);
                     for (const d of diagnostics) assert.ok(cli.stderr.includes(d.message), context + cli.stderr);
                 }
@@ -5499,7 +5499,7 @@ async function overloadLabels(mode) {
                 else assert.deepEqual(diagnostics, [], text);
                 if (mode === 'graph-v1') {
                     fs.writeFileSync(file, text);
-                    const cli = spawnSync(compiler, [expected === undefined ? '--emit-llvm' : 'run', file],
+                    const cli = spawnSync(compiler, ['--diagnostic-format=legacy', expected === undefined ? '--emit-llvm' : 'run', file],
                         { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
                     assert.equal(cli.status, expected ?? 1, text + cli.stderr);
                     if (expected === undefined) assert.ok(cli.stderr.includes(diagnostics[0].message), text + cli.stderr);
@@ -5561,7 +5561,7 @@ async function ownerParameterLabels(mode) {
             if (error) assert.ok(diagnostics[0]?.message.includes(error), text + JSON.stringify(diagnostics));
             else assert.deepEqual(diagnostics, [], text);
             if (mode === 'graph-v1') {
-                const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+                const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
                 assert.equal(cli.status, error ? 1 : 0, text + cli.stderr);
                 if (error) assert.ok(cli.stderr.includes(diagnostics[0].message), text + cli.stderr);
             }
@@ -5587,7 +5587,7 @@ async function namedFloats(mode) {
             assert.equal(errors.length, 1, JSON.stringify(errors));
             assert.match(errors[0].message, /:f32:f64/);
             assert.equal(errors[0].range.start, text.lastIndexOf('v,'));
-            const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+            const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8' });
             assert.equal(cli.status, 1, cli.stderr);
             assert.equal(cli.stderr.match(/^error\[/gm)?.length, 1, cli.stderr);
             assert.ok(cli.stderr.includes(errors[0].message), cli.stderr);
@@ -5647,7 +5647,7 @@ async function receiverFloats(mode) {
             else assert.deepEqual(errors, [], text);
             if (mode === 'graph-v1') {
                 fs.writeFileSync(file, text);
-                const cli = spawnSync(compiler, ['run', file], { encoding: 'utf8' });
+                const cli = spawnSync(compiler, ['--diagnostic-format=legacy', 'run', file], { encoding: 'utf8' });
                 assert.equal(cli.status, expected, text + cli.stderr);
                 if (expected === 1) assert.ok(cli.stderr.includes(errors[0].message), text + cli.stderr);
             }
@@ -5672,7 +5672,7 @@ async function typeNamesAsValues(mode) {
         const text = decl + body + '\n';
         const p = fixture('type-value-' + mode + '-' + i, { 'main.ab': text });
         const file = path.join(p, 'main.ab');
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         const s = await start(p, { mode });
         try {
             const snapshot = await s.analyze();
@@ -6413,7 +6413,7 @@ async function ownershipLabels(mode) {
         const alias = i < 5;
         const main = (alias ? 'import "dep.ab" as lib\n' : source) + 'fun main: int = ' + (alias ? 'lib.' : '') + call + '\n';
         const p = fixture('ownership-labels-' + mode + '-' + i, alias ? { 'main.ab': main, 'dep.ab': source } : { 'main.ab': main });
-        const cli = spawnSync(compiler, ['--emit-llvm', path.join(p, 'main.ab')], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', path.join(p, 'main.ab')], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         assert.equal(cli.status, 1, cli.stderr);
         const s = await start(p, { mode, initialize: false });
         try {
@@ -6458,7 +6458,7 @@ async function ownershipCounts(mode) {
         const text = header + declarations + 'fun main: int = ' + call + '\n';
         const p = fixture('ownership-count-' + mode + '-' + i, { 'main.ab': text });
         const file = path.join(p, 'main.ab');
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         assert.equal(cli.status, 1, cli.stderr);
         assert.ok(cli.stderr.includes(`, ${count} IR, ${count} total error(s)`), cli.stderr);
         const s = await start(p, { mode, initialize: false });
