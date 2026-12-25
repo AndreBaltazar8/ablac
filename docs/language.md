@@ -2817,6 +2817,44 @@ fun main {
 // -2 -2
 ```
 
+An array loop takes the length **once**, when the loop starts. It reads
+the element at each index as it goes. Appending elements won't add more
+iterations. Removing elements can skip a shifted value or leave a later
+index out of bounds, which stops the program.
+
+To keep only some elements, use `filter` from `abla/array/query`. To remove
+items in place, walk the indices backwards so the elements that shift
+have already been visited.
+
+```abla
+import "abla/io"
+import "abla/array/query"
+
+fun main {
+    val a = [1, 2]
+    for (x in a) {
+        print("$x")
+        if (x == 1) a.append(3)
+    }
+    println(" size=${a.size}")
+
+    val values = [0, 0, 1]
+    val kept = values.filter { x -> x != 0 }
+    println("kept ${kept.size}")
+
+    var i = values.size
+    while (i > 0) {
+        i -= 1
+        if (values[i] == 0) values.removeAt(i)
+    }
+    println("left ${values.size}")
+}
+// output:
+// 12 size=3
+// kept 1
+// left 1
+```
+
 `for (i, x in xs)` binds the position of each element as well: `i` is an `int` counting from 0, `x` the element, both `val`s. It works over
 every source a `for` takes (an array, the bytes of a string, a range, a generator). The position is the element's, so `continue` still counts
 it, and a lambda made in the body keeps the `i` of its own pass. Labels and `@unroll` go before the loop as always. (The compiler reads it as
