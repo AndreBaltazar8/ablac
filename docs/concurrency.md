@@ -366,9 +366,44 @@ fun main {
 | `close()` | refuses further sends; what is queued can still be received |
 | `cancel()` | refuses further sends and drops what is queued, so every waiting thread returns |
 
+The capacity is at least 1: `Channel<int>(0)` panics. `tryReceive` returns
+`null` both for an empty channel and for a finished one, and `trySend`
+`false` both for a full and for a closed one, so end a loop on what `receive`
+or `send` returns.
+
 Close a channel when its last sender is done: a receiver's loop ends at the
 `null`. To stop early, `cancel` it. A `send` or `receive` that no other thread
 could ever complete panics instead of waiting forever.
+
+To give up at a deadline, let a timer cancel the channel. It looks at a
+`TVar` between short sleeps, so finished work doesn't wait for it:
+
+```abla
+import "abla/io"
+import "abla/channel"
+import "abla/process/time"
+
+fun main {
+    val answers = Channel<int>(1)
+    val finished = TVar(false)
+    val timer = thread {
+        val end = monotonicMilliseconds() + 20
+        while (!atomic { finished.getValue() }) {
+            if (monotonicMilliseconds() >= end) {
+                answers.cancel()
+                break
+            }
+            sleep(1)
+        }
+    }
+    val answer = answers.receive()
+    atomic { finished.setValue(true) }
+    await timer
+    println(if (answer == null) "too late" else "$answer")
+}
+// output:
+// too late
+```
 
 Both threads keep what is sent, so a channel carries only values no thread
 can change: numbers, `bool`, `string`, enums, a `TVar` or another channel,

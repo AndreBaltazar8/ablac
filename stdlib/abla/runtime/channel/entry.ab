@@ -45,15 +45,16 @@ trusted fun __ablaRuntimeChannelWait(channel: int, side: int): void {
     }
     val count = ablaRuntimeLoadI64(channel + 48)
     // The other end is often a moment away. Look for it before sleeping, unless that failed four times in a row, when
-    // one wait in sixteen does (as __ablaRuntimeStmAwaitChange).
+    // one wait in sixteen does (as __ablaRuntimeStmAwaitChange). The look has to outlast the other end being woken: with
+    // a shorter one, two threads that had both begun to sleep never stopped.
     val wasted = ablaRuntimeLoadI64(channel + 72 + side)
     if (wasted < 4 || (wasted & 15) == 0) {
         __ablaRuntimePlatformMutexUnlock(channel + 128)
         var looks = 0
-        while (looks < 2048 && ablaRuntimeAtomicLoadI64(channel + 48) == count &&
+        while (looks < 8192 && ablaRuntimeAtomicLoadI64(channel + 48) == count &&
             ablaRuntimeAtomicLoadI64(channel) == 0) looks = looks + 1
-        __ablaRuntimePlatformMutexLockBlocking(channel + 128)
-        if (looks < 2048) {
+        __ablaRuntimePlatformMutexLockSoon(channel + 128)
+        if (looks < 8192) {
             ablaRuntimeStoreI64(channel + 72 + side, 0)
             return
         }
@@ -68,7 +69,7 @@ trusted fun __ablaRuntimeChannelWait(channel: int, side: int): void {
 /// Queues `value` and returns true, or returns false when the channel is closed or, without `wait`, full.
 trusted fun __ablaRuntimeChannelPut(handle: any, value: any, wait: bool): bool {
     val channel = __ablaRuntimeSharedControl(handle, 14)
-    __ablaRuntimePlatformMutexLockBlocking(channel + 128)
+    __ablaRuntimePlatformMutexLockSoon(channel + 128)
     val capacity = ablaRuntimeLoadI64(channel + 8)
     while (ablaRuntimeLoadI64(channel) == 0 && ablaRuntimeLoadI64(channel + 48) == capacity) {
         if (!wait) {
@@ -101,7 +102,7 @@ trusted fun __ablaRuntimeChannelTrySend(handle: any, value: any): bool = __ablaR
 /// Takes the oldest value, or null when the channel is closed and empty or, without `wait`, empty.
 trusted fun __ablaRuntimeChannelTake(handle: any, wait: bool): any {
     val channel = __ablaRuntimeSharedControl(handle, 14)
-    __ablaRuntimePlatformMutexLockBlocking(channel + 128)
+    __ablaRuntimePlatformMutexLockSoon(channel + 128)
     while (ablaRuntimeLoadI64(channel + 48) == 0) {
         if (!wait || ablaRuntimeLoadI64(channel) != 0) {
             __ablaRuntimePlatformMutexUnlock(channel + 128)
@@ -131,7 +132,7 @@ trusted fun __ablaRuntimeChannelTryReceive(handle: any): any = __ablaRuntimeChan
 /// Closes the channel and wakes everyone; with `discard` it also drops what is queued.
 trusted fun __ablaRuntimeChannelEnd(handle: any, discard: bool): void {
     val channel = __ablaRuntimeSharedControl(handle, 14)
-    __ablaRuntimePlatformMutexLockBlocking(channel + 128)
+    __ablaRuntimePlatformMutexLockSoon(channel + 128)
     ablaRuntimeAtomicStoreI64(channel, 1)
     if (discard) {
         val ring = ablaRuntimeLoadI64(channel + 24)
