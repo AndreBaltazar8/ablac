@@ -194,6 +194,8 @@ The other arms return a failure before the loop starts.
 
 The opener follows symbolic links and accepts regular files only.
 A bare name like `people.csv` is relative to the working directory.
+On WASI, [grant the guest a working directory](../targets.md) and allow
+`fd_filestat_get`. A host that refuses the check gives `csv.open`.
 To refuse a link at the file name,
 use `SecureDirectory.openRegularFile` from `abla/fs/secure` and pass the
 handle to `CsvFileReader(move(file))`.

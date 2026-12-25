@@ -7,9 +7,12 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 out=build/wasm-wasi
 mkdir -p "$out"
+"$compiler" build tests/cases/wasm-wasi/reader.ab --target wasm32-wasi \
+    --no-debug --no-cache -o "$out/reader.wasm"
 # Wasmtime's CLI always supplies argv[0]. Node can start with neither
 # vector, or with just one, and lets the test inject host failures.
 if command -v node >/dev/null; then
+    node tests/cases/wasm-wasi/reader.mjs "$out/reader.wasm"
     for profile in release fast; do
         flags=()
         [[ $profile == release ]] || flags+=(--fast)
@@ -26,6 +29,8 @@ if ! command -v "$runtime" >/dev/null; then
     echo 'wasm-wasi: skipped (wasmtime not installed)'
     exit 0
 fi
+printf 'one,two\n' > "$out/input.csv"
+"$runtime" run --dir "$out::." "$out/reader.wasm"
 printf 'input line\n' > "$out/input"
 printf 'hello from WASI\n' > "$out/hello.expected"
 printf 'return:two words\nfirst:second\n' > "$out/return.expected"

@@ -64,6 +64,12 @@ directories and reading path metadata use that capability. Absolute paths
 and `..` components are rejected, and the host checks links during
 resolution. Creation permissions come from the host.
 
+| Runtime | File access |
+|---|---|
+| Browser module | No host filesystem. The playground runs WASI with its own in-memory files. |
+| WASI, plain | Relative paths under the preopen named `.`. Reads, plain writes and appends need the corresponding host rights. Regular-file readers such as `csvFile` also need `fd_filestat_get` on the opened file. |
+| WASI, atomic replacement | Unsupported. The adapter lacks file sync and rename. Check `writeTextAtomicResult` for the failed operation. |
+
 [test-wasm-wasi.sh](../tools/test-wasm-wasi.sh) exercises development and
 release commands under Wasmtime when it is installed.
 

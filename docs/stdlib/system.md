@@ -208,7 +208,13 @@ on the empty temporary's descriptor before writing any bytes, then renames it.
 There is no interval in which secret contents have broader permissions.
 Compile-time writes use the host filesystem, including during Wasm builds.
 A later compile-time error leaves completed writes in place. These operations
-work on Linux and Darwin. Runtime filesystem writes remain unsupported on Wasm.
+work on Linux and Darwin. For runtime access on Wasm see [targets](../targets.md).
+
+| Runtime | File access |
+|---|---|
+| Browser module | No host filesystem. The playground runs WASI with its own in-memory files. |
+| WASI, plain | Relative paths under the preopen named `.`. Reads, plain writes and appends need the corresponding host rights. Regular-file readers such as `csvFile` also need `fd_filestat_get` on the opened file. |
+| WASI, atomic replacement | Unsupported. The adapter lacks file sync and rename. Check `writeTextAtomicResult` for the failed operation. |
 
 Boolean write operations return `false` on failure. Use `writeTextAtomicResult`
 when you need the reason.

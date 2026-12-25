@@ -1,0 +1,31 @@
+// public: none
+import "abla/fs/secure"
+import "../../runtime/platform/wasi.ab"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+/// Writes the opened descriptor’s 64-byte Preview 1 filestat and returns zero or a WASI error.
+@wasmImport(["wasi_snapshot_preview1", "fd_filestat_get"])
+trusted noescape extern:"c" fun __ablaWasiFdStat(fd: i32, result: i32): i32
+
+// Preview 1 FD_READ | FD_FILESTAT_GET, NONBLOCK. Never retry without the
+// stat right. A host refusal at either step is an open failure.
+trusted fun __ablaOpenRegularReader(path: string): SecureFile {
+    for (byte in path) if (byte == 0) return SecureFile(-22)
+    val name = nativeCStringAddress(path)
+    val length = wasiRelativePathLength(name)
+    if (length < 0) return SecureFile(length)
+    val stat = nativeByteBuffer(64)
+    val address = nativePointerAddress(stat.address)
+    val root = wasiWorkingDirectory(address)
+    if (root < 0) return SecureFile(root)
+    val error = __ablaWasiPathOpen(i32(root), 1, i32(name), i32(length), 0,
+        i64(2 | 2097152), i64(0), 4, i32(address))
+    if (error != 0) return SecureFile(wasiResult(error))
+    val fd = stat.loadI32(0) & 4294967295
+    val file = SecureFile(fd)
+    val measured = __ablaWasiFdStat(i32(fd), i32(address))
+    if (measured != 0) return SecureFile(wasiResult(measured))
+    if (stat.load(16) != 4) return SecureFile(-21)
+    move(file)
+}

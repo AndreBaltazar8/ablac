@@ -149,7 +149,7 @@ export function wasiHost(memory, request, limits, post) {
     }
 
     function opened(fd, lookup, address, length, flags, rights, inherit, fdflags, result) {
-        if ((lookup & ~1) || (flags & ~13) || (fdflags & ~1) || (rights & ~66n) || inherit) fail("inval");
+        if ((lookup & ~1) || (flags & ~13) || (fdflags & ~5) || (rights & ~(66n | 2097152n)) || inherit) fail("inval");
         const writable = (rights & 64n) !== 0n;
         if ((flags & 8) && !writable) fail("notcapable");
         const path = relativeTo(fd, address, length);
@@ -170,7 +170,7 @@ export function wasiHost(memory, request, limits, post) {
             resize(file, 0);
             file.changed = realTime();
         }
-        fds.set(id, { file, offset: 0, readable: (rights & 2n) !== 0n, writable, append: Boolean(fdflags & 1) });
+        fds.set(id, { file, offset: 0, stat: Boolean(rights & 2097152n), readable: (rights & 2n) !== 0n, writable, append: Boolean(fdflags & 1) });
         slot.setUint32(0, id, true);
     }
 
@@ -178,6 +178,10 @@ export function wasiHost(memory, request, limits, post) {
         if (lookup & ~1) fail("inval");
         const entry = paths.get(relativeTo(fd, address, length));
         if (!entry) fail("noent");
+        writeStat(entry, result);
+    }
+
+    function writeStat(entry, result) {
         bytes(result, 64).fill(0);
         const stat = view(result, 64);
         stat.setBigUint64(8, BigInt(entry.inode), true);
@@ -273,6 +277,11 @@ export function wasiHost(memory, request, limits, post) {
         }),
         path_open: call(opened),
         path_filestat_get: call(filestat),
+        fd_filestat_get: call((fd, result) => {
+            const entry = descriptor(fd);
+            if (!entry.stat) fail("notcapable");
+            writeStat(entry.file, result);
+        }),
         path_create_directory: call((fd, address, length) => {
             const path = relativeTo(fd, address, length);
             if (paths.has(path)) fail("exist");
