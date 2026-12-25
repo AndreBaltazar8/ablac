@@ -19388,7 +19388,7 @@ class BootstrapAnalyzer(
             if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapLogicalHelp(expression.kind, type)
             val side = if (role == "target") "left" else "right"
             this.headline("`${expression.kind}` needs two `bool` values, but the $side operand is `${bootstrapShownCodeType(type)}`.",
-                bootstrapLogicalHelp(expression.kind, type))
+                bootstrapLogicalHelp(expression.kind, type), bootstrapConditionRepair(operand, type))
             this.fail("logical.type")
         }
     }
@@ -24595,6 +24595,19 @@ private fun bootstrapComparisonHelp(op: string, left: string, right: string): st
     "`$op` cannot compare `${bootstrapShownCodeType(left)}` with `${bootstrapShownCodeType(right)}`."
 }
 
+private fun bootstrapConditionRepair(test: BootstrapExpression, type: string): string {
+    if (test.kind != "identifier" || test.text.contains("__abla_")) return ""
+    val name = test.text
+    if (type == "nullable:string")
+        return "Use `$name != null` for presence or `$name != null && $name != \"\"` for nonempty text."
+    if (bootstrapIsNullableType(type)) return "To check for a value, write `$name != null`."
+    if (type == "string") return "To check for nonempty text, write `$name != \"\"`."
+    if (bootstrapIsNumericScalarType(type)) return "Compare with zero explicitly, for example `$name != 0`."
+    if (bootstrapIsArrayType(type) || bootstrapIsMapType(type))
+        return "Test the property you mean, for example `$name.size > 0` for a nonempty collection."
+    ""
+}
+
 private fun bootstrapIfConditionHelp(condition: string): string {
     if (condition == "unknown") return "an `if` condition must be `bool`."
     "an `if` condition must be `bool`, but this one is `${bootstrapShownCodeType(condition)}`."
@@ -25957,11 +25970,16 @@ fun bootstrapInferIf(
         val plain = test.kind == "assign" && test.children.size == 1 && test.children[0].begin > test.begin
         analyzer.headline("An `if` condition must be `bool`, but this one is `${bootstrapShownCodeType(condition)}`.",
             bootstrapIfConditionHelp(condition),
-            if (plain) "Use `==` to compare values. A single `=` assigns a value." else "")
+            if (plain) "Use `==` to compare values. A single `=` assigns a value." else bootstrapConditionRepair(test, condition))
         analyzer.fail("if.condition")
     }
     val previousThenScope = analyzer.enterScope()
-    analyzer.addNullableRefinements(expression.children[0], true)
+    // After rejecting a bare nullable condition, check its true arm as
+    // if the suggested presence test had been written. Keep legacy intact.
+    if (condition != "bool" && (bootstrapCollectSentences || analyzer.display != null) &&
+        bootstrapIsNullableType(condition))
+        analyzer.addTypeRefinement(expression.children[0], bootstrapNullableElementType(condition))
+    else analyzer.addNullableRefinements(expression.children[0], true)
     bootstrapGenericExpect(analyzer, expected, expression.children[1])
     val thenType = analyzer.infer(expression.children[1])
     analyzer.leaveScope(previousThenScope)
