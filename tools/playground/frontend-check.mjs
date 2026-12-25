@@ -310,6 +310,7 @@ check("run: a bounded module still runs a program", small.ok && small.stdout ===
 const cases = join(root, "tests/cases/wasm-browser-frontend");
 for (const [name, status, stdout] of [
     ["compiled-hello", 0, "hello from Wasm\n"],
+    ["compiled-plain", 0, "Hello, Abla!\n"],
     ["compiled-loop", 7, ""],
 ]) {
     const source = readFileSync(join(cases, name + ".ab"));
@@ -359,12 +360,29 @@ const unsupported = await compileGuest(bounded, base, new Map([["main.ab",
 check("compiled mode rejects operations outside its subset",
     !unsupported.ok && unsupported.wasm === null && /unsupported lowered operation/.test(unsupported.stderr),
     unsupported.stderr.trim());
-const initialized = await compileGuest(bounded, base, new Map([["main.ab",
-    'val value = 7\nfun main: int = value\n',
-]]));
-check("compiled mode rejects project runtime initialization",
-    !initialized.ok && initialized.wasm === null && /without runtime global initializers/.test(initialized.stderr),
-    initialized.stderr.trim());
+for (const [source, status] of [
+    ["fun main {}", 0],
+    ["fun main: void { return }", 0],
+    ["fun main { 7 }", 7],
+]) {
+    const compiled = await compileGuest(bounded, base, new Map([["main.ab", source + "\n"]]));
+    const guest = compiled.ok && await runGuest(compiled.wasm, compiled.stdoutBudget);
+    check(`compiled exit status for ${source}`, guest.status === status && guest.stdout === "", compiled.stderr.trim());
+}
+// Parameters are rejected by the common checker before the direct emitter.
+const parameters = await compileGuest(bounded, base, new Map([["main.ab", "fun main(x: int): int = x\n"]]));
+check("main parameters keep their semantic error", !parameters.ok && parameters.wasm === null &&
+    parameters.stderr.includes("error[E_SEMANTIC]: `main` takes no parameters."), parameters.stderr.trim());
+const refused = async (name, source, reason) => {
+    const result = await compileGuest(bounded, base, new Map([["main.ab", source]]));
+    check(name, !result.ok && result.wasm === null &&
+        result.stderr.includes("error[E_PLAYGROUND_WASM_UNSUPPORTED]: " + reason), result.stderr.slice(0, 250));
+};
+await refused("compiled mode identifies the result type", 'fun main: string = "oops"\n', "`main` returns `string`");
+await refused("compiled mode identifies project runtime initialization", "val value = 7\nfun main: int = value\n",
+    "a global is initialized at run time");
+await refused("compiled mode locates initialization in a library", 'import "abla/json"\nfun main {}\n',
+    "a global is initialized at run time in `/stdlib/");
 
 // Compile-phase output counts against the guest's budget; the limits of the subset refuse instead of emitting; a loop that never ends is
 // stopped by the page's deadline (#1139 area 11).
@@ -383,8 +401,7 @@ check("literals that together pass 64 KiB are refused", !crowded.ok && crowded.w
 let straight = "fun main: int {\n    var a = 1\n";
 for (let line = 0; line < 3000; line++) straight += "    a = a + 1\n";
 straight += "    a\n}\n";
-const tooLong = await compileGuest(bounded, base, new Map([["main.ab", straight]]));
-check("a main with more than 4096 lowered instructions is refused", !tooLong.ok && tooLong.wasm === null && /the prototype accepts/.test(tooLong.stderr), tooLong.stderr.slice(0, 120));
+await refused("a main with more than 4096 lowered instructions is refused", straight, "`main` is too large");
 const spin = await compileGuest(bounded, base, new Map([["main.ab", "fun main: int {\n    var i = 0\n    while (i != 12345678901) {\n        i = i + 2\n    }\n    0\n}\n"]]));
 check("an endless loop compiles to a guest", spin.ok && WebAssembly.validate(spin.wasm), spin.stderr.slice(0, 120));
 if (spin.ok) {

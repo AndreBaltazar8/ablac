@@ -1,5 +1,5 @@
 // Fuzzes the browser playground's compiled guest (src/backend/wasm/playground.ab): random programs inside the emitter's subset (an
-// integer main with locals, + - * and comparisons, if/else, counted while loops, literal println) and just outside it, run through the
+// integer or void main with locals, + - * and comparisons, if/else, counted while loops, literal println) and just outside it, run through the
 // browser compiler (compileGuest) and the guest (runGuest), with every module that comes out checked by WebAssembly.validate.
 //   node guest-fuzz.mjs <browser-frontend.wasm> <repository root> [programs, default 200] [seed, default 1] [CLI compiler] [CLI programs]
 // Oracles: an independent BigInt model of the subset (64-bit wrapping, as the language's int) for every program inside it, and, with a
@@ -110,16 +110,18 @@ function statements(depth, size) {
 function unescape(text) {
     return text.replace(/\\t/g, "\t").replace(/\\n/g, "\n").replace(/\\"/g, "\"");
 }
-function inside() {
+function inside(voidMain) {
     loops = 0;
     const declarations = names.map((name) => { const text = pick(constants); return { name, value: { text, eval: () => constantValue(text) } }; });
     const body = statements(2, 2 + Math.floor(random() * 4));
     const result = expression(3);
-    const text = `import "abla/io"\n\nfun main: int {\n${declarations.map((d) => `var ${d.name} = ${d.value.text}`).join("\n")}\n${body.map((s) => s.text).join("\n")}\n${result.text}\n}\n`;
+    const tail = voidMain ? 'println("done")' : result.text;
+    const text = `import "abla/io"\n\nfun main${voidMain ? "" : ": int"} {\n${declarations.map((d) => `var ${d.name} = ${d.value.text}`).join("\n")}\n${body.map((s) => s.text).join("\n")}\n${tail}\n}\n`;
     const env = { out: "" };
     for (const d of declarations) env[d.name] = d.value.eval(env);
     for (const s of body) s.run(env);
-    const value = result.eval(env);
+    if (voidMain) env.out += "done\n";
+    const value = voidMain ? 0n : result.eval(env);
     return { text, model: { stdout: env.out, status: Number(BigInt.asUintN(8, value)), value } };
 }
 // Just outside the subset: one operation the emitter refuses (or accepts and must get right) in an otherwise ordinary program.
@@ -158,7 +160,7 @@ const fail = (name, detail, text) => {
 let cliUsed = 0;
 for (let index = 0; index < count; index++) {
     const insideSubset = index % 4 !== 3;
-    const program = insideSubset ? inside() : outsideProgram();
+    const program = insideSubset ? inside(index % 4 === 1) : outsideProgram();
     const name = `${insideSubset ? "in" : "out"}${index}`;
     const compiled = await compileGuest(bounded, base, new Map([["main.ab", program.text]]));
     let guest = null;

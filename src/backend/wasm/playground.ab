@@ -1,5 +1,6 @@
 // Direct emitter for the browser's opt-in integer and literal-output subset.
 import "../../ir.ab"
+import "../../sema.ab"
 import "../../eval.ab"
 import "../llvm/functions.ab"
 import "../llvm/analysis.ab"
@@ -201,9 +202,15 @@ fun browserWasmInstruction(
         return true
     }
     if (op == "return") {
-        if (browserWasmScalar(scalars.valueTypes, left) != "i64") return false
-        browserWasmRead(body, left)
-        browserWasmBytes(body, [167, 15])
+        // An omitted result type lowers as "unknown". As in the CLI, an
+        // inferred integer still supplies the status, and a void main exits 0.
+        if (function.resultType != "void" && browserWasmScalar(scalars.valueTypes, left) == "i64") {
+            browserWasmRead(body, left)
+            body.appendByteValue(167)
+        } else if (function.resultType == "void" || function.resultType == "unknown") {
+            browserWasmConstant(body, 65, 0)
+        } else return false
+        body.appendByteValue(15)
         return true
     }
     if (op == "jump" || op == "branch") {
@@ -246,19 +253,22 @@ fun browserWasmFailure(program: BootstrapIrProgram, reason: string): BootstrapLl
     BootstrapLlvmEmission("", program.errors + 1, "")
 }
 
-fun browserWasmHasProgramGlobals(program: BootstrapIrProgram): bool {
+fun browserWasmGlobalFailure(program: BootstrapIrProgram): string {
+    val reason = "a global is initialized at run time"
     for (instruction in program.instructions) {
         if (instruction.opcode == "global.store") {
             val file = bootstrapIrSourcePositionFile(instruction.position)
-            if (file < 0 || file >= bootstrapIrSourceFiles.size) return true
+            if (file < 0 || file >= bootstrapIrSourceFiles.size) return reason
             val source = bootstrapIrSourceFiles[file]
             // The browser's lowering includes the bundled native runtime's
             // initialization. This guest subset does not require that runtime.
-            if (source != "/stdlib/abla/runtime/platform/host.ab" &&
-                source != "/stdlib/abla/runtime/self/stm.ab") return true
+            if (source == "/stdlib/abla/runtime/platform/host.ab" ||
+                source == "/stdlib/abla/runtime/self/stm.ab") continue
+            if (bootstrapIrNamePrefix(source, "/stdlib/")) return "$reason in `$source`"
+            return reason
         }
     }
-    false
+    ""
 }
 
 trusted fun browserWasmEmit(program: BootstrapIrProgram): BootstrapLlvmEmission {
@@ -269,13 +279,19 @@ trusted fun browserWasmEmit(program: BootstrapIrProgram): BootstrapLlvmEmission 
     val main = functionIndex.find("main")
     if (main < 0) return browserWasmFailure(program, "a main function is required")
     val function = program.functions[main]
-    if (browserWasmHasProgramGlobals(program) || function.parameters.size != 0 ||
-        bootstrapLlvmScalarType(function.resultType) != "i64" ||
-        function.naked || function.targetFeatures != "" ||
-        function.instructions.size > 4096 || function.blocks.size == 0 || function.blocks.size > 128 ||
-        bootstrapLlvmScalarValueCount(function) > 4096) {
-        return browserWasmFailure(program, "the prototype accepts a parameterless int main without runtime global initializers")
-    }
+    if (function.parameters.size != 0)
+        return browserWasmFailure(program, "`main` must take no parameters")
+    if (function.resultType != "unknown" && function.resultType != "void" &&
+        bootstrapLlvmScalarType(function.resultType) != "i64")
+        return browserWasmFailure(program, "`main` returns `${bootstrapShownCodeType(function.resultType)}`. Direct Wasm accepts `int` or `void`")
+    val globalFailure = browserWasmGlobalFailure(program)
+    if (globalFailure != "") return browserWasmFailure(program, globalFailure)
+    if (function.naked || function.targetFeatures != "")
+        return browserWasmFailure(program, "direct Wasm cannot compile `main` with `@naked` or `@target`")
+    if (function.blocks.size == 0) return browserWasmFailure(program, "`main` needs a body")
+    if (function.instructions.size > 4096 || function.blocks.size > 128 ||
+        bootstrapLlvmScalarValueCount(function) > 4096)
+        return browserWasmFailure(program, "`main` is too large for direct Wasm (up to 4096 instructions, 4096 values and 128 blocks)")
 
     val nativeNames: array<string> = []
     for (native in program.natives) nativeNames.append(native.name)
@@ -287,7 +303,7 @@ trusted fun browserWasmEmit(program: BootstrapIrProgram): BootstrapLlvmEmission 
     val data = byteBuffer()
     val printName = browserWasmPrintName(program)
     // Local 0 is the i32 dispatch index. Each scalar SSA value and local gets
-    // an i64 register. The prototype limits both the IR and this register file.
+    // an i64 register. Direct Wasm limits both the IR and this register file.
     browserWasmBytes(body, [2, 1, 127])
     browserWasmUnsigned(body, scalars.valueTypes.size + function.instructions.size)
     body.appendByteValue(126)
@@ -310,7 +326,7 @@ trusted fun browserWasmEmit(program: BootstrapIrProgram): BootstrapLlvmEmission 
             val end = if (block.end > block.begin) function.instructions[block.end - 1].opcode else ""
             if (end != "jump" && end != "branch" && end != "return") {
                 if (index + 1 >= function.blocks.size || !function.blocks[index + 1].reachable) {
-                    return browserWasmFailure(program, "the final block must return an integer")
+                    return browserWasmFailure(program, "the final block of `main` has no return")
                 }
                 browserWasmConstant(body, 65, index + 1)
                 browserWasmDispatch(body)

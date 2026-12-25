@@ -19,7 +19,7 @@ node "$cases/check.mjs" "$output_directory/browser-frontend.wasm" 20
 node --liftoff-only --stack-size=984 "$project_root/tools/playground/frontend-check.mjs" --cold-hello \
     "$output_directory/browser-frontend.wasm" "$project_root"
 if command -v wasmtime >/dev/null; then
-    for program in compiled-hello compiled-loop; do
+    for program in compiled-hello compiled-plain compiled-loop; do
         (cd "$project_root" && "$compiler" build "$cases/$program.ab" --target wasm32-wasi \
             --fast --no-cache -o "$output_directory/$program.wasm")
     done
