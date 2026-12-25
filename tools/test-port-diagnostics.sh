@@ -62,3 +62,32 @@ expect 'm != null'
 expect '1 total error'
 sed -i 's/if (m)/if (m != null)/' main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+echo 'fun main { val a = [10, 2].sortedBy { x, y -> x - y } }' >main.ab
+reject --emit-llvm main.ab
+expect 'returns `bool`'
+expect 'x < y'
+if grep -E '^(error|help).*__abla_' log; then exit 1; fi
+sed -i 's/x - y/x < y/' main.ab
+"$compiler" --emit-llvm main.ab >/dev/null
+echo 'fun main {
+    val a = [10, 2]
+    val n = a.length
+    a.push(3)
+    a.sort()
+    a.shift()
+    a.includes(3)
+    a.indexOf(3)
+    a.map()
+    a.forEach()
+    "ab".toUpperCase()
+    "ab".trimLeft()
+    "ab".charAt(1)
+}' >main.ab
+reject --emit-llvm main.ab
+for hint in .size append 'val sorted = a.sortedBy' removeAt contains indexOfFirst mapped 'for (x in a)' uppercase trimStart codePointSlice; do
+    expect "$hint"
+done
+echo 'class X(val length: int) { fun push(n: int): int = n }
+fun main { val a = X(1); a.push(a.length) }' >main.ab
+"$compiler" --emit-llvm main.ab >/dev/null
