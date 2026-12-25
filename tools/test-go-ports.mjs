@@ -58,3 +58,10 @@ for (const [ctor, advice] of [['WaitGroup()', 'move(workers)'], ['Channel<int>(2
     'call.target:' + ctor.split('(')[0], advice)
 }
 compile('own', 'class WaitGroup()\nclass Channel<T>(val x: T)\nfun main { val w = WaitGroup()\n val c = Channel<int>(1) }')
+
+const captures = 'fun main {\n val input = 1\n val n = 2\n val t = thread { n + input }\n await t\n}'
+const notes = refused('captures', captures, 'thread.capture-type:n:', 'val input1 = Shared(Input1(n))', 2)
+for (const word of ['n', 'input']) {
+  const pos = captures.indexOf(word, captures.indexOf('n + input'))
+  assert.ok(notes.includes('source[related]:captures.ab:' + pos + ':' + (pos + word.length)), notes)
+}

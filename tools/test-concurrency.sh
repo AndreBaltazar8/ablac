@@ -68,7 +68,8 @@ diagnostics=(
 for diagnostic in "${diagnostics[@]}"; do
     grep -Fq "$diagnostic" "$output_directory/invalid.err"
 done
-grep -Fq 'a thread cannot capture `value` of type `int` even as a read-only local. It can take `Shared`, `Mutex`, `Weak` or `TVar`' "$output_directory/invalid.err"
+grep -Fq 'A thread cannot capture `value` of type `int`.' "$output_directory/invalid.err"
+grep -Fq 'note: `value` is captured here' "$output_directory/invalid.err"
 grep -Fq '`resource class Input(val value: int)`, create `val input = Shared(Input(value))` before starting the thread and read `input.get().value` inside it' "$output_directory/invalid.err"
 [[ ! -e $output_directory/invalid ]] || exit 1
 

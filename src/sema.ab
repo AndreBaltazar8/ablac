@@ -18239,6 +18239,18 @@ class BootstrapAnalyzer(
         this.headline("A thread cannot assign to `$name` from outside the thread. Share changes through a TVar inside `atomic`.$example")
     }
 
+    fun threadSharedExample(name: string, type: string): string {
+        if (!bootstrapIsNumericScalarType(type) && type != "bool" && type != "string")
+            return "Put the data in a resource class before starting the thread. Use `Shared` for reading or `Mutex` for changes."
+        var suffix = ""
+        var n = 0
+        while (this.hasVisibleLocal("input$suffix") || this.typeDeclarations.find("Input$suffix") >= 0) {
+            n += 1
+            suffix = "$n"
+        }
+        return "Declare `resource class Input$suffix(val value: ${bootstrapShownCodeType(type)})`, create `val input$suffix = Shared(Input$suffix($name))` before starting the thread and read `input$suffix.get().value` inside it. Group settings in one resource and clone the handle before sharing it with another worker."
+    }
+
     fun validateThreadCaptures(body: BootstrapExpression): void {
         val bound: array<string> = []
         var written = ""
@@ -18265,9 +18277,14 @@ class BootstrapAnalyzer(
                     continue
                 }
                 if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapThreadCaptureHelp(name, captureType)
-                this.fail(
-                    "thread.capture-type:$name:$captureType"
-                )
+                val display = bootstrapCollectSentences || this.display != null
+                if (display) this.headline("A thread cannot capture `$name` of type `${bootstrapShownCodeType(captureType)}`.",
+                    bootstrapThreadCaptureHelp(name, captureType), this.threadSharedExample(name, captureType))
+                this.fail("thread.capture-type:$name:$captureType")
+                if (display) {
+                    val use = bootstrapThreadUse(body, name)
+                    if (use >= 0) this.noteRelated("`$name` is captured here", this.currentSourceIdentity, use, use + name.size)
+                }
             }
             capture = capture + 1
         }
@@ -24839,6 +24856,23 @@ private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: 
     if (bootstrapIsTaskType(receiver) && (method == "timeout" || method == "cancel"))
         return "Have the task check a stop flag between steps. See Cooperative cancellation in the concurrency guide."
     "Check its spelling and any extension imports."
+}
+
+// Follow the binding rules of collectLambdaCaptureNames only for a rejected capture.
+private fun bootstrapThreadUse(expression: BootstrapExpression, name: string): int {
+    val kind = expression.kind
+    if ((kind == "identifier" || kind == "call" || kind == "assign") && expression.text == name) return expression.begin
+    val children = expression.children
+    if (kind == "lambda" || kind == "lambda.move" || kind == "lambda.generator") {
+        for (i in 0 until children.size - 1) if (children[i].text == name) return -1
+        return bootstrapThreadUse(children[children.size - 1], name)
+    }
+    for (child in children) {
+        val found = bootstrapThreadUse(child, name)
+        if (found >= 0) return found
+        if (kind == "block" && bootstrapStatementDeclaresLocal(child) && child.text == name) break
+    }
+    -1
 }
 
 private fun bootstrapThreadCaptureHelp(name: string, type: string): string {
