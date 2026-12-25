@@ -56,6 +56,31 @@ if [[ -s plain.ll && -s imported.ll ]]; then
     [[ $(wc -l < plain.ll) -eq $(wc -l < imported.ll) ]] || fail "the call without the import loads other modules than the call with it"
 fi
 
+# A call on the line of its function: in the body, in a block, in a default value and in an extension function of another name.
+cat > one-line.ab <<'EOS'
+import "abla/io"
+
+fun size: int = " a ".trim().size
+fun value(m: Map<string, int>): int = m.getOrDefault("a", 7)
+fun block(text: string): string { return text.uppercase() }
+fun fallback(text: string = " b ".trim()): string = text
+fun string.loud: string = this.uppercase()
+
+fun main: int { println("${size()} ${value(Map<string, int>())} ${block("x")} ${fallback()} ${"y".loud()}"); return 0 }
+EOS
+runs one-line "1 7 X b Y"
+
+# An extension function of the program's own on one line still wins, with a call of the same name in its body's strings and a generic receiver.
+cat > one-line-own.ab <<'EOS'
+import "abla/io"
+
+fun string.trim(): string = "own of .trim()"
+fun <T> array<T>.removeLast(): int = this.size + 40
+
+fun main: int { println("${" x ".trim()} ${[1, 2].removeLast()}"); return 0 }
+EOS
+runs one-line-own "own of .trim() 42"
+
 # Another name of the module, and println, still need theirs.
 cat > other-name.ab <<'EOS'
 import "abla/io"
