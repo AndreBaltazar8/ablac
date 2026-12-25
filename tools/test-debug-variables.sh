@@ -7,6 +7,8 @@ set -euo pipefail
 compiler=${1:-build/ablac}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 [[ $compiler == /* ]] || compiler="$PWD/$compiler"
+# CI passes a bare stage compiler, which has no launcher to find the standard library.
+export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
 out="$project_root/build/debug-variables"
 rm -rf "$out"
 mkdir -p "$out"

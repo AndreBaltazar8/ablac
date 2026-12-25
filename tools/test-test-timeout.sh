@@ -145,7 +145,10 @@ kill "$(cat escaped)"
 
 # Keep input open until the session ends. BSD script has a positional
 # command and does not propagate its status, so check the child's output.
+# Node's pipes are sockets, which BSD script refuses as its input: cat gives it
+# a real pipe, and ends only when the session has.
 terminal() {
+    rm -f finished
     bounded 90 node --input-type=module - "$host" "$1" <<'JS'
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
@@ -155,13 +158,16 @@ import {setTimeout as delay} from 'node:timers/promises'
 const [host, mode] = process.argv.slice(2)
 const args = host === 'Darwin' ? ['-q', '/dev/null', 'sh', 'terminal.sh', mode]
     : ['-qec', 'sh terminal.sh ' + mode, '/dev/null']
-const child = spawn('script', args, {stdio:['pipe', 'inherit', 'inherit']})
+const child = spawn('sh', ['-c', 'cat | { script "$@"; touch finished; }', 'sh', ...args], {stdio:['pipe', 'inherit', 'inherit']})
 const exit = once(child, 'exit')
 const marker = mode === 'read' ? 'reading' : 'grandchild'
-while (!existsSync(marker) && child.exitCode === null && child.signalCode === null) await delay(50)
-assert.ok(existsSync(marker), 'terminal did not reach ' + marker)
-child.stdin.write(mode === 'read' ? 'hello\n' : '\x03')
+while (!existsSync(marker) && !existsSync('finished')) await delay(50)
+const reached = existsSync(marker)
+if (reached) child.stdin.write(mode === 'read' ? 'hello\n' : '\x03')
+while (!existsSync('finished')) await delay(50)
+child.stdin.end()
 await exit
+assert.ok(reached, 'terminal did not reach ' + marker)
 JS
 }
 
