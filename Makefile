@@ -477,6 +477,7 @@ test-serial: ablac
 	tools/test-compile-eval-units.sh $(COMPILER)
 	tools/test-import-hints.sh $(COMPILER)
 	tools/test-semantic-help.sh $(COMPILER)
+	tools/test-library-diagnostics.sh $(COMPILER)
 	tools/test-service-diagnostics.sh $(COMPILER)
 	node tools/test-diagnostic-format.mjs $(COMPILER)
 	node tools/test-more-sentences.mjs $(COMPILER)
