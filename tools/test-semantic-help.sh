@@ -466,9 +466,9 @@ const checkHints = (id, file, log, expected) => {
   if ([headers, hints, sources, fallback].some(a => a.length !== expected.length)) fail("expected " + expected.length + " errors, each with one hint");
   for (let i = 0; i < fallback.length; i++) {
     const d = fallback[i];
-    const [message, start, end, replacement] = expected[i];
+    const [message, start, end, replacement, editorEnd = end] = expected[i];
     if (headers[i] !== "error[E_SEMANTIC]: " + message || !sources[i].endsWith(":" + start + ":" + end) ||
-        d.range.start !== start || d.range.end !== end) fail("changed header or location for " + message);
+        d.range.start !== start || d.range.end !== editorEnd) fail("changed header or location for " + message);
     if (d.message !== headers[i] || d.help?.length !== 1 || d.help[0] !== hints[i])
       fail("CLI and analysis disagree on fallback " + i + ": " + JSON.stringify(d));
     if (replacement) {
@@ -478,9 +478,10 @@ const checkHints = (id, file, log, expected) => {
     } else if (d.fixes?.length) fail("unexpected correction for " + message);
   }
 };
-// These headers and byte spans predate the help. Pin the order as well as CLI/editor parity.
+// Both views start at the same byte. For an unknown call the CLI keeps its
+// point and the editor covers the entire written name (optional fifth field).
 checkHints(4, "fallback.ab", process.argv[3], [
-  ["identifier:absentValue@53", 53, 64], ["call.target:absentFunction", 90, 91],
+  ["identifier:absentValue@53", 53, 64], ["call.target:absentFunction", 90, 91, null, 104],
   ["method.unknown:Box<i64>.absentMethod@151", 151, 152],
   ["comparison.type:nullable:i64:string", 200, 201], ["comparison.type:Box<i64>:Box<i64>", 255, 256],
   ["if.condition", 287, 288], ["logical.type", 325, 326], ["logical.type", 372, 373],
@@ -494,7 +495,7 @@ checkHints(5, "arguments.ab", process.argv[4], [
   ["while.condition", 458, 459], ["append.value", 504, 505],
 ]);
 checkHints(6, "loops.ab", process.argv[5], [
-  ["for.source", 95, 96], ["call.target:unrelated", 132, 133], ["index.receiver:Json", 171, 172],
+  ["for.source", 95, 96], ["call.target:unrelated", 132, 133, null, 141], ["index.receiver:Json", 171, 172],
   ["identifier:row@178", 178, 181, "rows"], ["thread.capture-type:i:i64", 218, 219],
   ["mutex.with.callback-mode", 319, 320], ["ownership.move-required:local.other:m", 345, 346],
   ["ownership.move-required:local.second:shared", 398, 399], ["ownership.move-required:local.third:weak", 455, 456],
