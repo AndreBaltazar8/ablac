@@ -108,7 +108,7 @@ action_output=$("$compiler" build "$cases/../action-positions/main.ab" -o "$outp
     { echo "action-positions: wrong place"; echo "$action_output"; exit 1; }
 
 # A semantic error naming a very long text is cut, and keeps its place.
-check invalid-long-name 1 "error[E_SEMANTIC]: identifier:qqq"
+check invalid-long-name 1 "detail: identifier:qqq"
 [[ $(grep "^error\\[E_SEMANTIC\\]" <<<"$diagnostics" | awk '{ print length($0) }') -lt 400 && $diagnostics == *"--> "*"invalid-long-name.ab:2:"* ]] ||
     { echo "invalid-long-name: not cut or no place"; echo "$diagnostics" | cut -c1-300; exit 1; }
 

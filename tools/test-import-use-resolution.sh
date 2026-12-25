@@ -94,7 +94,7 @@ fun main: int {
     return __abla_import_choice_missing()
 }
 ABLA
-if "$compiler" --emit-llvm "$output/user.ab" > /dev/null 2> "$output/user.err"; then exit 1; fi
+if "$compiler" --diagnostic-format=legacy --emit-llvm "$output/user.ab" > /dev/null 2> "$output/user.err"; then exit 1; fi
 grep -F 'E_IMPORT_UNQUALIFIED_AMBIGUOUS' "$output/user.err"
 grep -F 'call.target:missing' "$output/user.err"
 grep -F 'call.overload-no-match:tied(string)' "$output/user.err"

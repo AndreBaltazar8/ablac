@@ -6,19 +6,22 @@ codes with what they mean and where the rule is explained.
 ## Reading a diagnostic
 
 ```text
-error[E_SEMANTIC]: function.argument:add@60:i64:string
-source[semantic]:main.ab:60:61
-  --> main.ab:4:17
-help: ...
+error[E_SEMANTIC]: The first argument to `f` must be `int`, but this value is `string`.
+source[semantic]:main.ab:53:54
+  --> main.ab:3:15
+help: To read a number from text, use `value.parseInt()` from `abla/integer` and handle `null`.
+detail: function.argument:f@53:i64:string
 ```
 
 - `error[CODE]` names the kind of problem. Codes are stable: tests and tools
   match on them, and so can you.
-- For type, ownership and other semantic errors the code is `E_SEMANTIC`,
-  and the first word of the message is a more precise dotted code
-  (`function.argument`). The rest, separated by `:`, are details: here the
-  callee `add`, the byte offset `60` of the argument, the expected type
-  `i64` and the actual type `string`.
+- For a semantic error, look up the more precise code in the tables below.
+  When the compiler explains the error in a sentence, the code appears on
+  the final `detail:` line, after any help and notes. In this example,
+  `function.argument` identifies the rule, `f` the function, `53` the
+  argument's byte offset and `i64:string` the expected and actual types.
+  Other errors still show the code on the first line without a separate
+  `detail:` line. Both forms can appear in the same build.
 - `source[phase]:file:begin:end` locates it as a range of **byte offsets**
   in the file, for tools. The phase is `parser`, `semantic`, `eval` and so
   on. The `-->` line after it gives the same place as `file:line:column`
@@ -36,7 +39,8 @@ help: ...
   `LLVM compilation failed: 0 parser, 0 extension, 1 semantic, 0 IR, 1 total error(s)`; when every error is a
   failing `#` site's, `compile-time evaluation failed: 1 error(s)` ([compile-time.md](compile-time.md#diagnostics)).
 
-Types are written in their canonical spelling: `int` is `i64`, a nullable
+A sentence uses the type as you write it, such as `int?` or `Box<int>`.
+Details and analysis records use canonical spelling. Here `int` is `i64`, a nullable
 type is `nullable:T`, a function type is `function:(i64)->i64`, and a
 generic's instance is `Box<i64>` (its own body's type parameter is `T`). An
 expression whose type couldn't be worked out shows as `unknown`; such errors
@@ -44,6 +48,18 @@ usually follow from an earlier one.
 
 When several errors are reported, fix the first one and build again: later
 errors often follow from it.
+
+### Scripts that read diagnostics
+
+If your script matches the old headline or help text, put
+`--diagnostic-format=legacy` **before the command**. For example, run
+`ablac --diagnostic-format=legacy build main.ab` or
+`ablac --diagnostic-format=legacy --emit-llvm main.ab`. This restores the
+previous layout and help. The default is `--diagnostic-format=human`.
+
+Both formats use the same error counts, source ranges and exit status.
+For automation, match the codes or use the analysis service. Wording can
+change. The option leaves analysis JSON and editor diagnostics unchanged.
 
 ## Parser: `E_PARSE_*`
 

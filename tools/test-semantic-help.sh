@@ -15,7 +15,7 @@ output_directory="$project_root/build/semantic-help"
 mkdir -p "$output_directory"
 
 build() { # case: builds tests/cases/semantic-help/<case>.ab, which must fail, into <case>.log
-    if "$compiler" build "$project_root/tests/cases/semantic-help/$1.ab" -o "$output_directory/$1" --fast \
+    if "$compiler" --diagnostic-format=legacy build "$project_root/tests/cases/semantic-help/$1.ab" -o "$output_directory/$1" --fast \
         > "$output_directory/$1.log" 2>&1; then
         echo "semantic-help: tests/cases/semantic-help/$1.ab built; it is all mistakes" >&2
         exit 1
@@ -139,7 +139,7 @@ fun main {
 ABLA
 "$compiler" --emit-llvm "$output_directory/controls.ab" >/dev/null
 for fixture in fallback arguments loops local-json; do
-    if "$compiler" --emit-llvm "$output_directory/$fixture.ab" > /dev/null 2>"$output_directory/$fixture.log"; then
+    if "$compiler" --diagnostic-format=legacy --emit-llvm "$output_directory/$fixture.ab" > /dev/null 2>"$output_directory/$fixture.log"; then
         echo "semantic-help: $fixture errors compiled" >&2
         exit 1
     else
@@ -248,7 +248,7 @@ fun check(parsed: JsonParseResult, failure: Err<string>, plain: Plain): void {
 }
 fun main: int = 0
 ABLA
-if "$compiler" build "$output_directory/messages.ab" -o "$output_directory/messages" --fast > "$output_directory/messages.log" 2>&1; then
+if "$compiler" --diagnostic-format=legacy build "$output_directory/messages.ab" -o "$output_directory/messages" --fast > "$output_directory/messages.log" 2>&1; then
     echo "semantic-help: invalid member and arity calls built" >&2
     exit 1
 fi
@@ -286,7 +286,7 @@ fun example(): int {
     parseInt("42")
 }
 ABLA
-if "$compiler" --emit-llvm "$output_directory/alias/main.ab" > /dev/null 2>"$output_directory/alias.log"; then
+if "$compiler" --diagnostic-format=legacy --emit-llvm "$output_directory/alias/main.ab" > /dev/null 2>"$output_directory/alias.log"; then
     echo "semantic-help: invalid calls in aliased module compiled" >&2
     exit 1
 fi

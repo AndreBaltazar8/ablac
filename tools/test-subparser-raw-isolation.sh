@@ -22,7 +22,7 @@ done
 
 check_failure() {
     local case=$1 expected=$2 log="$out/$1.log"
-    if "$compiler" build "$cases/$case.ab" --fast -o "$out/$case" >"$log" 2>&1; then
+    if "$compiler" --diagnostic-format=legacy build "$cases/$case.ab" --fast -o "$out/$case" >"$log" 2>&1; then
         echo "raw isolation: $case compiled" >&2
         return 1
     fi

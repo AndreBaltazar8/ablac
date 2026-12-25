@@ -109,7 +109,7 @@ for source in "$cases"/errors/*.ab; do
         /^[a-z-]+$/ { current = $0; next }
         current == name { print }' "$expected_file")
     set +e
-    log=$("$compiler" build "$source" -o "$output_directory/error-$name" --no-cache 2>&1)
+    log=$("$compiler" --diagnostic-format=legacy build "$source" -o "$output_directory/error-$name" --no-cache 2>&1)
     status=$?
     set -e
     [[ $status != 0 ]] || { echo "generics: errors/$name built" >&2; exit 1; }

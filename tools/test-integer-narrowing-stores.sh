@@ -22,7 +22,7 @@ reject() { # $1 = name, $2 = declarations, $3 = statements of main
     if "$compiler" build "$out/$1.ab" -o "$out/$1" --fast --no-cache > "$out/$1.log" 2>&1; then
         echo "integer narrowing stores: $1 was accepted" >&2; exit 1
     fi
-    grep -Eq "error\[E_SEMANTIC\]: ${4:-integer\.narrowing}:" "$out/$1.log" ||
+    grep -Eq "^(error\[E_SEMANTIC\]|detail): ${4:-integer\.narrowing}:" "$out/$1.log" ||
         { echo "integer narrowing stores: $1 lacks integer.narrowing:" >&2; cat "$out/$1.log" >&2; exit 1; }
 }
 reject local-u8 '' '    val a: u8 = 256'

@@ -13,8 +13,10 @@ check_rejected() {
     local expected=$2
     local output="$output_directory/$fixture"
     rm -f "$output"
+    local format=()
+    if [[ ${3:-} == one ]]; then format=(--diagnostic-format=legacy); fi
     set +e
-    "$compiler" build "$project_root/tests/cases/result/$fixture.ab" -o "$output" >"$output.out" 2>"$output.err"
+    "$compiler" "${format[@]}" build "$project_root/tests/cases/result/$fixture.ab" -o "$output" >"$output.out" 2>"$output.err"
     local status=$?
     set -e
     if [[ $status -ne 1 ]] || ! grep -Fq "$expected" "$output.err"; then

@@ -279,7 +279,7 @@ declared('match', `fun main: int { val f: (int) -> int = ${arms.replace('1 ->', 
 
 function compile(file) {
     return new Promise((resolve, reject) => {
-        const child = spawn(compiler, ['--emit-llvm', file], { stdio: ['ignore', 'ignore', 'pipe'] });
+        const child = spawn(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { stdio: ['ignore', 'ignore', 'pipe'] });
         let stderr = '';
         child.stderr.setEncoding('utf8').on('data', text => { stderr += text; });
         child.on('error', reject);

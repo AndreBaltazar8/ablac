@@ -1210,9 +1210,11 @@ same points.
 
 ## Reading ownership diagnostics
 
-Ownership errors are reported as `error[E_SEMANTIC]: <code>:<where>:<name>`,
-followed by a `source[semantic]:<file>:<begin>:<end>` byte range and usually
-a `help:` line. In `ownership.move-required:argument.function.consume:ticket`,
+For an ownership error, look for `<code>:<where>:<name>` in the
+`error[E_SEMANTIC]` headline or on its final `detail:` line. The
+`source[semantic]:<file>:<begin>:<end>` record gives the byte range.
+See [Reading a diagnostic](diagnostics.md#reading-a-diagnostic) for the
+CLI formats and the legacy option. In `ownership.move-required:argument.function.consume:ticket`,
 the code is `ownership.move-required`, the place is the argument of a call
 to `consume`, and the value is `ticket`.
 

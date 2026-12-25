@@ -5348,7 +5348,7 @@ async function defaultArgumentSites(mode) {
         const original = offset(dep, '"wrong"');
         // The unpadded free function's default would split 🍋 in main.ab.
         if (kind === 'free' && !pad) assert.equal(original, offset(main, '🍋'));
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8' });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8' });
         assert.equal(cli.status, 1, cli.stderr);
         const s = await start(p, { mode });
         try {
@@ -5718,7 +5718,7 @@ async function mapKeyDiagnostics(mode) {
         if (id === 'helper') files['dep.ab'] = helper;
         const p = fixture('map-key-' + mode + '-' + id, files);
         const file = path.join(p, 'main.ab');
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         const s = await start(p, { mode });
         try {
             const snapshot = await s.analyze();
@@ -5895,7 +5895,7 @@ async function nestedCallbacks(mode) {
     let version = 0;
     async function check(text, valid) {
         fs.writeFileSync(file, text);
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
         assert.equal(cli.status, valid ? 0 : 1, text + cli.stderr);
         assert.equal(errors.length, valid ? 0 : 1, text + cli.stderr);
@@ -5936,7 +5936,7 @@ async function namedLambdaContext(mode) {
     let version = 0;
     async function check(source, codes = [], arity = false, probes) {
         fs.writeFileSync(file, source);
-        const cli = spawnSync(compiler, ['--emit-llvm', file], {
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], {
             encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'],
             env: probes === undefined ? process.env : { ...process.env, ABLA_NAMED_PROBE_TRACE: '1' },
         });
@@ -6057,7 +6057,7 @@ async function lambdaArityHelp(mode) {
     let version = 0;
     async function check(text, code, count, given) {
         fs.writeFileSync(file, text);
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         const errors = cli.stderr.split('\n').filter(line => line.startsWith('error['));
         const help = [...cli.stderr.matchAll(/^help: (.*)$/gm)].map(m => m[1]);
         assert.equal(cli.status, code ? 1 : 0, text + cli.stderr);
@@ -6112,7 +6112,7 @@ async function sortByHelp(mode) {
     async function check(prefix, input, call, expected) {
         const text = prefix + '\nfun main: int {\n    val xs = ' + input + '\n    val ys = xs.' + call + '\n    0\n}\n';
         fs.writeFileSync(file, text);
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         assert.equal(cli.status, expected === 'valid' ? 0 : 1, text + cli.stderr);
         await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
         const snapshot = await succeeded(s, 'analyze', { roots: [file] });
@@ -6153,7 +6153,7 @@ async function parseIntHelp(mode) {
         const text = [prefix, 'fun main: int {', '    val text = "42"', local,
             '    val value = ' + expr, '    0', '}'].filter(Boolean).join('\n') + '\n';
         fs.writeFileSync(file, text);
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         assert.equal(cli.status, 1, text + cli.stderr);
         await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
         const snapshot = await succeeded(s, 'analyze', { roots: [file] });
@@ -6209,7 +6209,7 @@ async function freeCallFailures(mode) {
     async function check(prefix, expr = 'readX("42")', expected = ['call.target:readX']) {
         const text = prefix + '\nfun main: int {\n    val value = ' + expr + '\n    0\n}\n';
         fs.writeFileSync(file, text);
-        const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+        const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         assert.equal(cli.status, expected.length ? 1 : 0, text + cli.stderr);
         const errors = Array.from(cli.stderr.matchAll(/^error\[.*$/gm), m => m[0]);
         assert.deepEqual(errors, expected.map(e => 'error[E_SEMANTIC]: ' + e), text + cli.stderr);
@@ -6241,7 +6241,7 @@ async function memberCallFailures(mode) {
         'main.ab': source('overload-member.ab'), 'overload-lib.ab': source('overload-lib.ab'),
     });
     const file = path.join(p, 'main.ab');
-    const cli = spawnSync(compiler, ['--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+    const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
     assert.equal(cli.status, 1);
     const errors = Array.from(cli.stderr.matchAll(/^error\[.*$/gm), m => m[0]);
     assert.match(cli.stderr, /9 semantic, 0 IR, 9 total/);

@@ -42,12 +42,12 @@ check beside/main.ab 2 "call.target:orgMine" \
     'help: `orgMine` is declared in org_rules.ab, beside this file, which no module of the program imports; add `import "./org_rules.ab"`' \
     "call.target:hiddenRule" '!`hiddenRule` is declared in'
 check tied.ab 1 "call.target:printl" 'did you mean `print` or `println`?'
-check nullable-local.ab 1 "call.target:g" \
+check nullable-local.ab 1 "call.target:g" '`g` may be null and cannot be called without a check.' \
     'help: `g` has type `(() -> int)?`, so it may be null: call it after a check, `if (g != null) g(...)`, or read it first, `val call = g ?? return`'
-check nullable-field.ab 1 "method.unknown:Box.action" \
+check nullable-field.ab 1 "method.unknown:Box.action" 'The field `Box.action` may be null and cannot be called without a check.' \
     'help: `Box.action` is a field of type `(() -> int)?`, not a method, and it may be null: read it first, `val call = <value>.action ?? return`, then `call(...)`'
 check closure-family.ab 1 "function.argument:twice" \
-    'help: `twice` takes `() -> int` there, and this argument is `FnMut() -> int`' \
+    'The first argument to `twice` must be `() -> int`, but this value is `FnMut() -> int`.' \
     'declare the parameter `var g: FnMut() -> int`' '!takes `function` there'
 check missing-return-if.ab 1 "function.result:sign" \
     'help: not every path through `sign` returns a value: when its last `if` isn'"'"'t taken, the body ends with no `int`; add a `return` after the `if`, or an `else`' \

@@ -432,7 +432,7 @@ programs: for (const { index, region, plain, leak, features, entry } of cases())
   const sourceRegion = path.join(outDir, "prog-r.ab"), sourcePlain = path.join(outDir, "prog-p.ab");
   fs.writeFileSync(sourceRegion, region); fs.writeFileSync(sourcePlain, plain);
   // The front end alone decides: --emit-llvm is a fraction of a build.
-  const compiled = run(compiler, ["--emit-llvm", sourceRegion], {}, { stdio: ["ignore", "ignore", "pipe"] });
+  const compiled = run(compiler, ["--diagnostic-format=legacy", "--emit-llvm", sourceRegion], {}, { stdio: ["ignore", "ignore", "pipe"] });
   if (compiled.status !== 0) {
     const text = (compiled.stderr ?? "") + (compiled.stdout ?? "");
     const code = (features.includes("shape:captured-receiver") &&

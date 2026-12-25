@@ -24,7 +24,8 @@ expect 'help: `println` is declared in abla/io; add `import "abla/io"`'
 expect 'help: `jsonParse` is declared in abla/json; add `import "abla/json"`'
 expect 'help: `sha256` is declared in abla/crypto; add `import "abla/crypto"`'
 expect 'help: `Path` is declared in abla/fs; add `import "abla/fs"`'
-expect 'help: no function or class called `notDeclaredAnywhere` is visible here. Check its spelling and imports.'
+expect 'error[E_SEMANTIC]: No function or class called `notDeclaredAnywhere` is visible here.'
+expect 'help: Check the spelling and imports.'
 [[ $(grep -c '^help: ' "$log") == 5 ]] || { cat "$log" >&2; exit 1; }
 grep -q 'call.target:notDeclaredAnywhere' "$log" || { echo "import-hints: the undeclared call was not reported" >&2; exit 1; }
 echo "import-hints: println, jsonParse, sha256 and Path (through abla/fs) name their import; an undeclared name gets spelling help"

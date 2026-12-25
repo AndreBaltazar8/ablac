@@ -91,7 +91,7 @@ for refused in non-const:const.argument:twice:1 scope:const.argument:twice:1 rec
     status=0
     "$compiler" build "$cases/errors/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
     [[ $status != 0 ]] || fail "errors/$name.ab built"
-    grep -E "error\[E_SEMANTIC\]: $code:$detail${position:+:$position}\b" "$out/$name.log" >/dev/null ||
+    grep -E "^(error\[E_SEMANTIC\]|detail): $code:$detail${position:+:$position}\b" "$out/$name.log" >/dev/null ||
         fail "errors/$name.ab: no $code:$detail${position:+:$position}: $(head -4 "$out/$name.log")"
 done
 echo "const params: 24 copies, folded branches with left-side effects kept, a kernel copy with its launch bounds and its plain wrapper run on the CPU, two modules' private templates, 13 misuses refused"
