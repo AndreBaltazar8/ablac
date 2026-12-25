@@ -12,6 +12,7 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | Document | What it covers |
 |---|---|
 | [language.md](language.md) | The language reference: syntax, declarations, types, ownership, control flow, modules |
+| [Coming from JavaScript](coming-from-javascript.md) | Conditions, arrays, classes, JSON, errors, dates, strings and arithmetic |
 | [ownership.md](ownership.md) | Who may change a value and who cleans it up: `var`/`own` parameters, `move`, resources, borrows, `Shared`/`Mutex`, closures |
 | [concurrency.md](concurrency.md) | `defer`, generators, tasks and threads |
 | [regions.md](regions.md) | `region { ... }`: scoped allocation and its escape rules |

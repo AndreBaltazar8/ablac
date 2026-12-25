@@ -5,6 +5,8 @@ rules, and the diagnostics you get when a rule is broken. Every example on
 this page is a complete program that the documentation tests compile and
 run, with its output.
 
+Porting a script? See [Coming from JavaScript](coming-from-javascript.md).
+
 Larger topics have their own pages:
 
 - [ownership.md](ownership.md): who may change a value and who cleans it
