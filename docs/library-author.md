@@ -15,7 +15,16 @@ Check that `abla.toml` declares the package name, a quoted version such as
 `"0.1.0"` and `entry = "src/lib.ab"`. The entry is the library's public
 [index](language.md#an-index-for-a-directory). Add an `export import` there
 for each module you want to expose. Import `../src/lib.ab` in the tests so
-a missing export fails before you tag a release.
+a missing export fails before you tag a release. If a test suggests importing
+an implementation file directly, first check its `export import` in
+`src/lib.ab`. Importing that file in the test would hide a missing export.
+
+## Document the public API
+
+Put a `/** ... */` comment above each public declaration. Hover over a use
+in an editor with the Abla language server to check its signature and comment.
+`ablac doc` generates reference pages and coverage for the standard library
+only. It does not generate a reference for the current project.
 
 ## Tag a local revision
 

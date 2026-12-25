@@ -101,4 +101,5 @@ fi
 rm "$out/stdlib/abla/broken.ab"
 if "$compiler" doc --stdlib "$out/missing" --output "$out/bad" > "$out/bad.log" 2>&1; then exit 1; fi
 if "$compiler" doc --unknown > "$out/bad.log" 2>&1; then exit 1; fi
+grep -F 'standard library only' "$out/bad.log" >/dev/null
 echo 'stdlib-doc: exact signatures, public surface, docs, coverage, no evaluation and errors passed'
