@@ -111,24 +111,7 @@ fun bootstrapSymbolizeStandardInput(): string {
     text
 }
 
-fun bootstrapSymbolizeCommand(): int {
-    val count = bootstrapArgumentCount()
-    if (count < 2 || count > 3) {
-        linuxPrintStandardError("usage: ablac symbolize <program> [<crash text>]   # the stack it printed, with file:line\n")
-        return 2
-    }
-    val program = bootstrapArgument(1)
-    if (!Path(program).exists()) {
-        linuxPrintStandardError("ablac symbolize: no such program: $program\n")
-        return 1
-    }
-    val text = if (count == 3) Path(bootstrapArgument(2)).readText() else bootstrapSymbolizeStandardInput()
-    val stack = bootstrapSymbolizeRead(text)
-    if (stack.addresses.size == 0) {
-        linuxPrintStandardError("ablac symbolize: no stack in the text (a program prints one with debug information: --fast or -g)\n")
-        return 1
-    }
-    val macho = bootstrapSymbolizeMachO(program)
+fun bootstrapSymbolizeFrames(program: string, stack: BootstrapCrashStack, macho: bool): LinuxProcessResult {
     val command = if (macho) linuxCommand("atos") else linuxCommand("llvm-symbolizer")
     if (macho) {
         command.argument("-o")
@@ -151,7 +134,28 @@ fun bootstrapSymbolizeCommand(): int {
         // A frame below the program (a system library's, loaded lower) is asked as 0: it keeps its number, unnamed.
         command.argument(bootstrapSymbolizeHexText(if (own < 0) 0 else own))
     }
-    val result = command.capture()
+    command.capture()
+}
+
+fun bootstrapSymbolizeCommand(): int {
+    val count = bootstrapArgumentCount()
+    if (count < 2 || count > 3) {
+        linuxPrintStandardError("usage: ablac symbolize <program> [<crash text>]   # the stack it printed, with file:line\n")
+        return 2
+    }
+    val program = bootstrapArgument(1)
+    if (!Path(program).exists()) {
+        linuxPrintStandardError("ablac symbolize: no such program: $program\n")
+        return 1
+    }
+    val text = if (count == 3) Path(bootstrapArgument(2)).readText() else bootstrapSymbolizeStandardInput()
+    val stack = bootstrapSymbolizeRead(text)
+    if (stack.addresses.size == 0) {
+        linuxPrintStandardError("ablac symbolize: no stack in the text (a program prints one with debug information: --fast or -g)\n")
+        return 1
+    }
+    val macho = bootstrapSymbolizeMachO(program)
+    val result = bootstrapSymbolizeFrames(program, stack, macho)
     if (result.status == 127) {
         linuxPrintStandardError(
             "ablac symbolize: ${if (macho) "atos" else "llvm-symbolizer"} was not found (the toolchain's LLVM tools)\n")
@@ -178,4 +182,14 @@ fun bootstrapSymbolizeCommand(): int {
         }
     }
     if (result.status == 0) 0 else 1
+}
+
+fun bootstrapPanicArgument(value: string): string {
+    for (index in 0 until value.size) {
+        val c = value[index]
+        if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            c == 95 || c == 45 || c == 46 || c == 47) continue
+        return "'${value.replace("'", "'\\''")}'"
+    }
+    value
 }

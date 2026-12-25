@@ -32,6 +32,7 @@ import "ct_native.ab"
 import "fix_imports.ab"
 import "fix_command.ab"
 import "diagnostic_positions.ab"
+import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "backend/llvm/debug.ab"
 import "abla/sys/linux/fs"
@@ -544,6 +545,94 @@ fun bootstrapOrcTest(argumentCount: int): int {
     if (failed == 0) 0 else 1
 }
 
+// A stack's relative file names start at the compiler input (the generated
+// entry for a bundle), whereas a test failure should name the user's files.
+private fun testPanicLocation(output: string, source: string, entry: string, text: string): string {
+    val stack = bootstrapSymbolizeRead(text)
+    if (stack.addresses.size == 0 || stack.addresses.size > 256) return ""
+    val macho = bootstrapSymbolizeMachO(output)
+    val result = bootstrapSymbolizeFrames(output, stack, macho)
+    if (result.status != 0) return ""
+    val cwd = currentDirectory().text
+    val input = bootstrapPackagePlanAbsolute(entry, cwd)
+    val directory = Path(input).parent().text
+    val project = bootstrapModuleIdentityProjectRoot(source)
+    val root = if (Path(project).child("abla.toml").exists() || !bootstrapPathUnder(cwd, project)) project else cwd
+    val library = bootstrapFastRuntimeStandardLibraryRoot()
+    for (line in result.output.split("\n")) {
+        val marker = if (macho) " (" else " at "
+        val start = line.lastIndexOf(marker)
+        val end = line.lastIndexOf(".ab:")
+        if (start < 0 || end < start + marker.size) continue
+        val path = line.slice(start + marker.size, end + 3)
+        val position = line.slice(end + 4, line.size).replace(")", "")
+        if (position == "" || position[0] < 49 || position[0] > 57) continue
+        val absolute = bootstrapPackagePlanAbsolute(path, directory)
+        if (absolute == input && entry != source) continue
+        if (bootstrapPathUnder(library, absolute) || !bootstrapProjectOwnsPath(root, absolute)) continue
+        if (Path(absolute).exists()) return "${bootstrapModuleRelativeIdentity(absolute, root)}:$position"
+    }
+    ""
+}
+
+private fun testPanicReport(output: string, source: string, entry: string, tail: string): void {
+    val panicAt = tail.lastIndexOf("panic: ")
+    if (panicAt < 0) return
+    val location = testPanicLocation(output, source, entry, tail.slice(panicAt, tail.size))
+    linuxPrintStandardError("test executable: $output\n")
+    if (location != "") linuxPrintStandardError("  --> $location\n")
+    else {
+        val file = if (source.startsWith("-")) "./$source" else source
+        linuxPrintStandardError("  rerun: ablac test ${bootstrapPanicArgument(file)} --fast\n")
+    }
+}
+
+// Forward stderr as it arrives, retaining only a bounded suffix. We own
+// the single pipeline child and its stderr pipe. Poll the child too: a
+// grandchild can inherit the pipe and keep it open after the test exits.
+private trusted fun testExecute(output: string, source: string, index: int): int {
+    val command = linuxCommand(output)
+    if (index >= 0) command.argument("$index")
+    // Windows poll reports non-sockets as always ready. A blocking pipe
+    // read there could outlive the test if a grandchild inherited stderr.
+    if (linuxHostIsWindows()) return command.run()
+    val running = linuxPipelineStart([command], false, false, true)
+    if (running.processes.size == 0) return 127
+    val process = running.processes[0]
+    val fd = running.errorDescriptor
+    val poll = nativeByteBuffer(8)
+    var tail = ""
+    var done = false
+    var status = -1
+    var drained = 0
+    while (!done || drained < 1048576) {
+        poll.storeI64(0, fd + 4294967296)
+        val ready = linuxSyscall3(7, nativePointerAddress(poll.address), 1, if (done) 0 else 100)
+        if (ready == -4) continue
+        if (done && ready <= 0) break
+        // On a poll error while the child is alive, fall back to a
+        // blocking read. Closing its pipe now could give it SIGPIPE.
+        if (ready != 0) {
+            val chunk = LinuxFileDescriptor(fd).read(65536)
+            if (chunk == "") break
+            linuxPrintStandardError(chunk)
+            tail = "$tail$chunk"
+            if (tail.size > 65536) tail = tail.slice(tail.size - 65536, tail.size)
+            if (done) drained += chunk.size
+        }
+        if (!done) {
+            val waited = linuxWaitProcess(process, true)
+            done = waited.output != "pending"
+            status = waited.status
+        }
+    }
+    poll.close()
+    LinuxFileDescriptor(fd).close()
+    if (!done) status = linuxWaitProcess(process).status
+    if (status == 101) testPanicReport(output, source, if (index < 0) source else "$output.ab", tail)
+    status
+}
+
 // Builds `source` on its own into build/abla-test and runs it; whether it passed.
 fun bootstrapOrcTestAlone(
     source: string,
@@ -556,7 +645,7 @@ fun bootstrapOrcTestAlone(
         "executable", testProgram = true
     )
     val built = result == 0
-    if (built) result = linuxCommand(output).run()
+    if (built) result = testExecute(output, source, -1)
     bootstrapOrcTestReport(source, built, result)
 }
 
@@ -662,7 +751,7 @@ fun bootstrapOrcTestBundle(
     var failed = 0
     var entry = 0
     while (entry < remaining.size) {
-        val result = linuxCommand(output).argument("$entry").run()
+        val result = testExecute(output, remaining[entry], entry)
         if (!bootstrapOrcTestReport(remaining[entry], true, result)) failed = failed + 1
         entry = entry + 1
     }

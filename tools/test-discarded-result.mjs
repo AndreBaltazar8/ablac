@@ -146,6 +146,31 @@ const calls = [['initialize', { workspaceRoots: [cwd], clientName: 'discarded-re
 for (const [i, text] of [main, main.replace('    save()', '    val _ignored = save()'), main].entries()) {
   calls.push([i ? 'document/change' : 'document/open', { uri, text, version: i + 1 }], ['analyze', {}])
 }
+// Keep both buffers open while only one changes. Each snapshot must include
+// the unchanged file's warning too, at the current source offset.
+const other = resolve(cwd, 'other.ab')
+const otherUri = pathToFileURL(other).href
+let first = 'import "other.ab"\nfun main {\n    other()\n    save()\n    return\n}\n'
+let second = lib + 'fun other(): void { save() }\n'
+const snapshots = []
+function edit(target, version, text) {
+  calls.push([version === 1 ? 'document/open' : 'document/change', { uri: target, version, text }])
+}
+function snapshot() {
+  snapshots.push([calls.length, first, second])
+  calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')], fields: ['diagnostics'] }])
+}
+edit(otherUri, 1, second)
+edit(uri, 4, first)
+snapshot()
+edit(uri, 5, first += '// after main\n')
+snapshot()
+edit(uri, 6, first = '\n' + first)
+snapshot()
+edit(otherUri, 2, second = '// before helper\n' + second)
+snapshot()
+edit(uri, 7, first = first.replace('    save()', '    val _ignored = save()'))
+snapshot()
 const input = calls.map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
 const replies = invoke(['analyze', '--stdio'], input).stdout.trim().split('\n').map(s => JSON.parse(s))
 for (const i of [2, 4, 6]) {
@@ -157,6 +182,16 @@ for (const i of [2, 4, 6]) {
     assert.equal(w.range.start, main.lastIndexOf('save()'))
     assert.equal(w.fixes?.length || 0, 0)
     assert.ok(w.help.some(h => h.includes('val _ignored')))
+  }
+}
+for (const [i, a, b] of snapshots) {
+  const result = replies[i].result
+  assert.ok(result.complete, JSON.stringify(result.issues))
+  for (const [target, text] of [[uri, a], [otherUri, b]]) {
+    const doc = result.documents.find(d => d.uri === target)
+    const warnings = doc.diagnostics.filter(d => d.code === code)
+    assert.deepEqual(warnings.map(w => w.range.start),
+      text.includes('_ignored') ? [] : [text.lastIndexOf('save()')], JSON.stringify(doc.diagnostics))
   }
 }
 console.log('discarded Result: statements, tasks, generics, caches, tests, fix and editor passed')
