@@ -79,3 +79,49 @@ ABLA_PACKAGE_CACHE=$test_root/cache-ok "$compiler" package update --project "$ap
 grep -q '^name = "dep"' "$app/abla.lock" || fail 'the lock lacks the local dependency' "$app/abla.lock"
 
 echo "package git source: options, transports and revision expressions in a source or selector are refused; a local repository still resolves"
+
+# Two parents requesting the same URL at different tags must explain
+# which requirements to align. Substitute a local repository even if a
+# regression tries to fetch the synthetic URL below.
+git -C "$dep" tag v1
+echo 'fun depValue(): int = 2' >"$dep/dep.ab"
+git -C "$dep" -c user.name=t -c user.email=t@example.invalid commit -qam second
+git -C "$dep" tag v2
+export ABLA_PACKAGE_CACHE="$test_root/cache-diamond"
+parent_package() {
+    local dir="$test_root/$1"
+    mkdir -p "$dir"
+    if [[ ! -d $dir/.git ]]; then git -C "$dir" init -q --initial-branch=main; fi
+    printf 'name = "%s"\nversion = "1"\nentry = "lib.ab"\n\n[dependencies]\ndep = { git = "%s", tag = "%s" }\n' \
+        "$1" "$2" "$3" >"$dir/abla.toml"
+    echo "fun ${1}Value(): int = 0" >"$dir/lib.ab"
+    git -C "$dir" add -A
+    git -C "$dir" -c user.name=t -c user.email=t@example.invalid commit -qm "$3"
+}
+parent_package left "file://$dep" v1
+parent_package right "file://$dep" v2
+cat >"$app/abla.toml" <<APP
+name = "app"
+version = "1"
+entry = "main.ab"
+[dependencies]
+left = { git = "file://$test_root/left", branch = "main" }
+right = { git = "file://$test_root/right", branch = "main" }
+APP
+collision() {
+    if "$compiler" package update --project "$app" >"$test_root/collision" 2>&1; then fail 'incompatible tags accepted'; fi
+    grep -F 'E_PACKAGE_COLLISION' "$test_root/collision"
+    grep -F "left requires tag 'v1'" "$test_root/collision"
+    grep -F "right requires tag 'v2'" "$test_root/collision"
+    grep -F 'help: align' "$test_root/collision"
+}
+collision
+address='https://sample:placeholder@example.invalid/dep'
+git config --file "$GIT_CONFIG_GLOBAL" "url.file://$dep.insteadOf" "$address"
+parent_package right "$address" v2
+collision
+grep -F 'https://example.invalid/dep' "$test_root/collision"
+if grep -E 'sample|placeholder' "$test_root/collision"; then fail 'printed URL userinfo'; fi
+parent_package right "file://$dep" v1
+"$compiler" package update --project "$app"
+[[ $(grep -c '^name = "dep"$' "$app/abla.lock") == 1 ]]

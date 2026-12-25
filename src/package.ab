@@ -1872,6 +1872,7 @@ fun bootstrapPackageResolveSubpaths(
     dependency: BootstrapPackageDependency,
     cacheSource: string,
     var packages: array<BootstrapLockedPackage>,
+    var parents: Map<string, string>,
     nestedStack: array<string>,
     resolveEffects: int
 ): BootstrapPackageResult {
@@ -1883,7 +1884,7 @@ fun bootstrapPackageResolveSubpaths(
         )
         if (imported.errors != 0) return BootstrapPackageResult(1, imported.diagnostic)
         for (transitive in imported.values) {
-            val resolved = bootstrapPackageResolveOne(transitive, packages, nestedStack,
+            val resolved = bootstrapPackageResolveOne(transitive, packages, parents, nestedStack,
                 resolveEffects)
             if (resolved.status != 0) return resolved
         }
@@ -1891,9 +1892,31 @@ fun bootstrapPackageResolveSubpaths(
     BootstrapPackageResult(0, "")
 }
 
+// Userinfo belongs to the transport, never to the diagnostic. Git also
+// accepts user@host:path. Do not remove an @ in a repository path.
+private fun bootstrapRequirementSource(value: string): string {
+    val scheme = value.indexOf("://")
+    val start = if (scheme < 0) 0 else scheme + 3
+    var end = start
+    var at = -1
+    while (end < value.size && value[end] != 47 && value[end] != 63 && value[end] != 35) {
+        if (value[end] == 64) at = end
+        end += 1
+    }
+    if (at < 0 || (scheme < 0 && !value.contains(":"))) return value
+    value.slice(0, start) + value.slice(at + 1, value.size)
+}
+
+private fun bootstrapRequirement(parent: string, kind: string, selector: string, source: string, identity: string): string {
+    val label = if (kind == "") "selector" else kind
+    val where = bootstrapRequirementSource(if (source == "") identity else source)
+    "  $parent requires $label '$selector' from '$where'\n"
+}
+
 fun bootstrapPackageResolveOne(
     dependency: BootstrapPackageDependency,
     var packages: array<BootstrapLockedPackage>,
+    var parents: Map<string, string>,
     stack: array<string>,
     resolveEffects: int,
     gitRevision: string = ""
@@ -1901,6 +1924,7 @@ fun bootstrapPackageResolveOne(
     var status = 0
     var diagnostic = ""
     val existing = bootstrapPackageLockIndex(packages, dependency.name)
+    val parent = if (stack.size == 0) "the project" else stack[stack.size - 1]
     if (bootstrapPackageStackContains(stack, dependency.name)) {
         status = 1
         diagnostic =
@@ -1914,8 +1938,11 @@ fun bootstrapPackageResolveOne(
             found.selectorKind != dependency.selectorKind ||
             found.selector != dependency.selector) {
             status = 1
-            diagnostic =
-                "error[E_PACKAGE_COLLISION]: dependency '${dependency.name}' has incompatible ImportSource identities or selectors ('${found.identity}' versus '${dependency.identity}')\n"
+            val original = parents.get(dependency.name) ?? "the existing lock"
+            diagnostic = "error[E_PACKAGE_COLLISION]: incompatible requirements for '${dependency.name}'\n" +
+                bootstrapRequirement(original, found.selectorKind, found.selector, found.source, found.identity) +
+                bootstrapRequirement(parent, dependency.selectorKind, dependency.selector, dependency.source, dependency.identity) +
+                "help: align both requirements on the same source and selector, then run `ablac package update`\n"
         }
         // Another importer may reach other modules of it, with their own providers.
         if (status == 0) {
@@ -1924,7 +1951,7 @@ fun bootstrapPackageResolveOne(
             nestedStack.append(dependency.name)
             val resolved = bootstrapPackageResolveSubpaths(
                 dependency, "${bootstrapPackageCachePath(found)}/source",
-                packages, nestedStack, resolveEffects
+                packages, parents, nestedStack, resolveEffects
             )
             status = resolved.status
             diagnostic = resolved.diagnostic
@@ -2037,7 +2064,7 @@ fun bootstrapPackageResolveOne(
             var index = 0
             while (status == 0 && index < transitive.values.size) {
                 val resolved = bootstrapPackageResolveOne(
-                    transitive.values[index], packages, nestedStack,
+                    transitive.values[index], packages, parents, nestedStack,
                     resolveEffects
                 )
                 status = resolved.status
@@ -2046,12 +2073,15 @@ fun bootstrapPackageResolveOne(
             }
             if (status == 0) {
                 val resolved = bootstrapPackageResolveSubpaths(
-                    dependency, cacheSource, packages, nestedStack, resolveEffects
+                    dependency, cacheSource, packages, parents, nestedStack, resolveEffects
                 )
                 status = resolved.status
                 diagnostic = resolved.diagnostic
             }
-            if (status == 0) packages.append(locked)
+            if (status == 0) {
+                packages.append(locked)
+                parents.set(locked.name, parent)
+            }
         }
     }
     BootstrapPackageResult(status, diagnostic)
@@ -2089,6 +2119,8 @@ fun bootstrapPackageUpdateWithDependencies(
         bootstrapPackageManifestDependencies(manifest.text), imported
     )
     val packages: array<BootstrapLockedPackage> = []
+    // Resolution context only. A parent is not part of a lock record.
+    val parents: Map<string, string> = Map()
     var status = if (dependencies.errors == 0) 0 else 1
     var diagnostic = dependencies.diagnostic
     val resolveEffects = bootstrapPackageAuthorizedEffects(projectRoot)
@@ -2096,7 +2128,7 @@ fun bootstrapPackageUpdateWithDependencies(
     while (status == 0 && index < dependencies.values.size) {
         val stack: array<string> = []
         val resolved = bootstrapPackageResolveOne(
-            dependencies.values[index], packages, stack, resolveEffects
+            dependencies.values[index], packages, parents, stack, resolveEffects
         )
         status = resolved.status
         diagnostic = resolved.diagnostic

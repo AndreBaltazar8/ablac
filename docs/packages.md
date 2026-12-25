@@ -245,6 +245,15 @@ then only that can be imported:
 - `E_PACKAGE_SUBPATH_MISSING`: no such module; it says where it looked.
 - `E_PACKAGE_SUBPATH_PRIVATE`: the package has `[exports]`, and this isn't in it.
 
+### When two libraries need different versions
+
+If `left` requires `hello-lib` at tag `v1` and `right` requires it at `v2`,
+`ablac package update` reports `E_PACKAGE_COLLISION`. The lock has one
+record per package name. Aliases change how you refer to a library in
+source, so they cannot select a second version. Choose releases of
+`left` and `right` that agree on the source and selector of `hello-lib`,
+then update and review the lock.
+
 ## Import remaps
 
 The root manifest (the `abla.toml` nearest above the program's entry) may
