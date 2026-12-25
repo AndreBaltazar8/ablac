@@ -99,3 +99,20 @@ expect 'cost ='
 expect '1 total error'
 sed -i 's/cost: 4/cost = 4/' main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+echo 'class Item(val n: int)
+fun main { val i = new Item(4) }' >main.ab
+reject --emit-llvm main.ab
+expect 'Item(…)'
+expect '1 total error'
+echo 'class Item(val n: int)
+class Lot extends Item {}
+fun main {}' >main.ab
+reject --emit-llvm main.ab
+expect 'interface with default methods'
+expect '1 total error'
+echo 'class Item(val n: int)
+class Lot(val item: Item)
+fun new(extends: int): Lot = Lot(Item(extends))
+fun main { val l = new(1) }' >main.ab
+"$compiler" --emit-llvm main.ab >/dev/null
