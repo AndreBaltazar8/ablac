@@ -3,6 +3,7 @@ import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "manifest_grammar.ab"
 import "cli_arguments.ab"
+import "diagnostic_positions.ab"
 import "abla/sys/linux/process"
 import "eval.ab"
 import "module_paths.ab"
@@ -90,20 +91,20 @@ class BootstrapImportProviderResult(
 )
 
 class BootstrapPackageProviderScan(
-    val imports: array<string>,
+    val imports: array<BootstrapImportEdge>,
     val providers: array<string>,
     val errors: int
 )
 
 fun bootstrapPackageScanImports(source: string): BootstrapPackageProviderScan {
-    val imports: array<string> = []
+    val imports: array<BootstrapImportEdge> = []
     val providers: array<string> = []
     val scan = bootstrapScanImports(source)
     var index = 0
     while (index < scan.edges.size) {
         val edge = scan.edges[index]
         if (edge.provider) providers.append(edge.source)
-        else imports.append(edge.source)
+        else imports.append(edge)
         index = index + 1
     }
     BootstrapPackageProviderScan(imports, providers, scan.errors)
@@ -138,7 +139,8 @@ class BootstrapPackageProviderCollector(
     val overlayPath: string = "",
     val overlaySource: string = "",
     // The directory of the dependency whose modules are read ("" for the root project's): see leavesPackage.
-    val packageRoot: string = ""
+    val packageRoot: string = "",
+    val dependency: BootstrapPackageDependency? = null
 ) {
     // Whether `modulePath` is a file the dependency at packageRoot may have read as one of its modules: the build's rule
     // (bootstrapResolveImport) for a module of a dependency copy, applied to the pass that finds its import providers, which
@@ -165,7 +167,21 @@ class BootstrapPackageProviderCollector(
         found
     }
 
-    fun collect(modulePath: string): void {
+    fun missingModule(path: string, importer: string, source: string, begin: int): string {
+        val detail = "missing provider module '$path'"
+        val required = this.dependency
+        if (bootstrapLegacyDiagnostics || required == null || importer == "" || begin < 0 || begin > source.size)
+            return "error[E_IMPORT_PROVIDER_MODULE]: $detail\n"
+        val prefix = "${bootstrapBuildCallAbsolute(this.packageRoot)}/"
+        val from = bootstrapBuildCallAbsolute(importer)
+        val missing = bootstrapBuildCallAbsolute(path)
+        if (!from.startsWith(prefix) || !missing.startsWith(prefix)) return "error[E_IMPORT_PROVIDER_MODULE]: $detail\n"
+        val site = bootstrapDiagnosticLineColumn(from.slice(prefix.size, from.size), source, begin)
+        val selector = if (required.selectorKind == "") "" else " (${required.selectorKind} '${required.selector}')"
+        return "error[E_IMPORT_PROVIDER_MODULE]: package '${required.name}'$selector imports `${missing.slice(prefix.size, missing.size)}` at $site, but the file is missing\ndetail: $detail\n"
+    }
+
+    fun collect(modulePath: string, importer: string = "", contents: string = "", begin: int = -1): void {
         val outside = if (this.contains(modulePath)) "" else this.leavesPackage(modulePath)
         if (outside != "") {
             // Not read: a file of the machine is not the dependency's source, and its providers are not the dependency's.
@@ -180,15 +196,14 @@ class BootstrapPackageProviderCollector(
             if (!Path(modulePath).exists()) {
                 this.errors = this.errors + 1
                 this.diagnostic =
-                    "${this.diagnostic}error[E_IMPORT_PROVIDER_MODULE]: missing provider module '$modulePath'\n"
+                    "${this.diagnostic}${this.missingModule(modulePath, importer, contents, begin)}"
             }
             val scan = bootstrapPackageScanImports(source)
             this.errors = this.errors + scan.errors
             var index = 0
             while (index < scan.imports.size) {
-                this.collect(bootstrapPackageResolveStaticImport(
-                    modulePath, scan.imports[index]
-                ))
+                val edge = scan.imports[index]
+                this.collect(bootstrapPackageResolveStaticImport(modulePath, edge.source), modulePath, source, edge.begin)
                 index = index + 1
             }
             val parsed = bootstrapParse(source)
@@ -223,9 +238,10 @@ fun bootstrapPackageDiscoverImportProviders(
     resolveEffects: int = 0,
     overlayPath: string = "",
     overlaySource: string = "",
-    packageRoot: string = ""
+    packageRoot: string = "",
+    dependency: BootstrapPackageDependency? = null
 ): BootstrapPackageDependencies {
-    val collector = BootstrapPackageProviderCollector([], [], [], 0, "", overlayPath, overlaySource, packageRoot)
+    val collector = BootstrapPackageProviderCollector([], [], [], 0, "", overlayPath, overlaySource, packageRoot, dependency)
     collector.collect(entry)
     val dependencies: array<BootstrapPackageDependency> = []
     var index = 0
@@ -1888,7 +1904,7 @@ fun bootstrapPackageResolveSubpaths(
         val found = bootstrapPackageFindSubpath(cacheSource, dependency.name, subpath)
         if (found.diagnostic != "") return BootstrapPackageResult(1, found.diagnostic)
         val imported = bootstrapPackageDiscoverImportProviders(
-            found.path, true, bootstrapPackageDependencyResolveEffects(cacheSource, resolveEffects), "", "", cacheSource
+            found.path, true, bootstrapPackageDependencyResolveEffects(cacheSource, resolveEffects), "", "", cacheSource, dependency
         )
         if (imported.errors != 0) return BootstrapPackageResult(1, imported.diagnostic)
         for (transitive in imported.values) {
@@ -2060,7 +2076,7 @@ fun bootstrapPackageResolveOne(
             Path("$cacheRoot/digest").writeText(digest)
             val declared = bootstrapPackageManifestDependencies(manifest)
             val imported = bootstrapPackageDiscoverImportProviders(
-                "$cacheSource/$entry", true, bootstrapPackageDependencyResolveEffects(cacheSource, resolveEffects), "", "", cacheSource
+                "$cacheSource/$entry", true, bootstrapPackageDependencyResolveEffects(cacheSource, resolveEffects), "", "", cacheSource, dependency
             )
             val transitive = bootstrapPackageMergeDependencies(
                 declared, imported
@@ -2232,7 +2248,7 @@ fun bootstrapPackageValidateDependencies(
                 "$source/abla.toml"
             )
             val imported = bootstrapPackageDiscoverImportProviders(
-                "$source/${package.entry}", false, 0, "", "", source
+                "$source/${package.entry}", false, 0, "", "", source, dependency
             )
             val nestedDependencies = bootstrapPackageMergeDependencies(
                 declared, imported
@@ -2261,7 +2277,7 @@ fun bootstrapPackageValidateDependencies(
                         nestedStack.append(dependency.name)
                         val nested = bootstrapPackageValidateDependencies(
                             projectRoot, bootstrapPackageDiscoverImportProviders(found.path, false, 0, "", "",
-                                "$projectRoot/.abla/packages/${dependency.name}/source"),
+                                "$projectRoot/.abla/packages/${dependency.name}/source", dependency),
                             packages, visited, nestedStack, walkedSubpaths
                         )
                         status = nested.status

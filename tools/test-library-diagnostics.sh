@@ -116,3 +116,15 @@ expect 'a private type named `Badge` from another module'
 expect 'help: Omit the type annotation'
 sed -i 's/b: Badge/b/' main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+echo 'export import "not-shipped.ab"' >>kit/src/lib.ab
+publish incomplete
+(
+    cd app
+    use_tag incomplete
+    reject package update
+    expect "package 'kit' (tag 'incomplete') imports \`src/not-shipped.ab\` at src/lib.ab:2:"
+    expect "detail: missing provider module '"
+    reject --diagnostic-format=legacy package update
+    expect "error[E_IMPORT_PROVIDER_MODULE]: missing provider module '"
+)
