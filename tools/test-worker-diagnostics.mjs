@@ -52,3 +52,9 @@ for (const global of [false, true]) {
 }
 refused('another-read', 'fun main {\n var done = false\n val x = true\n val t = thread { done = x }\n await t\n}',
   'thread.capture-type:x:bool', 'TVar(false)', 2)
+
+const queue = 'var jobs: array<int> by TVar([])\nfun main { atomic {\n'
+refused('append', queue + ' jobs.append(1)\n} }', 'stm.outside-mutation:jobs.append()', 'change the copy')
+const replacement = queue + ' val copy = jobs.mapped { n -> n }\n copy.append(1)\n jobs = copy\n'
+refused('borrow', replacement + '}\n return\n}', 'ownership.borrow-escape:lambda:nonfresh', 'cannot return the borrowed object')
+compile('append-fixed', replacement + ' true\n}\n return\n}')
