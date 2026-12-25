@@ -2,6 +2,7 @@ import "abla/sys/linux/fs"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "manifest_grammar.ab"
+import "cli_arguments.ab"
 import "abla/sys/linux/process"
 import "eval.ab"
 import "module_paths.ab"
@@ -1781,16 +1782,20 @@ fun bootstrapPackageReadExports(manifestPath: string): BootstrapPackageExports {
         if (line.size > 0 && line[0] == 91) {
             inExports = line == "[exports]"
             if (inExports) found = true
-        } else if (inExports && line.size > 0 && line[0] == 34) {
+        } else if (inExports && line.size > 0) {
+            // The manifest grammar admits both bare and quoted keys. An
+            // equals sign inside a quoted key is part of the name.
+            val quoted = line[0] == 34
             var close = 1
-            while (close < line.size && line[close] != 34) close = close + 1
+            val delimiter = if (quoted) 34 else 61
+            while (close < line.size && line[close] != delimiter) close = close + 1
             val rest = if (close < line.size) line.slice(close + 1, line.size) else ""
             var open = 0
             while (open < rest.size && rest[open] != 34) open = open + 1
             var last = rest.size - 1
             while (last > open && rest[last] != 34) last = last - 1
             if (last > open) {
-                names.append(line.slice(1, close))
+                names.append(if (quoted) line.slice(1, close) else bootstrapPackageTrim(line.slice(0, close)))
                 targets.append(rest.slice(open + 1, last))
             }
         }
@@ -1819,6 +1824,9 @@ fun bootstrapPackageFindSubpath(root: string, name: string,
             var public = ""
             for (exported in exports.names) public = if (public ==
                 "") exported else "$public, $exported"
+            if (public == "" && !bootstrapLegacyDiagnostics)
+                return BootstrapPackageSubpath("",
+                    "error[E_PACKAGE_SUBPATH_PRIVATE]: package '$name' exports nothing; `$subpath` is not available\n")
             return BootstrapPackageSubpath("",
                 "error[E_PACKAGE_SUBPATH_PRIVATE]: package '$name' doesn't export `$subpath`; its [exports] are: $public\n")
         }

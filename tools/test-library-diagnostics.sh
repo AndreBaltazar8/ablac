@@ -69,3 +69,40 @@ fun main { val t = Ticket<int>("Ada") }' >main.ab
 reject --emit-llvm main.ab
 expect 'parameter `guest` of `Ticket<int>` needs an `int`'
 expect 'detail: constructor.argument:Ticket<i64>'
+
+export ABLA_PACKAGE_CACHE="$dir/cache" GIT_ALLOW_PROTOCOL=file
+mkdir -p kit/src app/src
+git -C kit init -q
+publish() {
+    git -C kit add .
+    git -C kit -c user.name=test -c user.email=test@example.invalid commit -qm "$1"
+    git -C kit tag "$1"
+}
+use_tag() {
+    local source="gitImportSource(\"kit\", \"file://$dir/kit\", \"tag\", \"$1\")"
+    if [[ -n ${2:-} ]]; then source="importSubpath($source, \"$2\")"; fi
+    printf 'import %s\nfun main {}\n' "$source" >src/main.ab
+}
+echo 'name = "app"
+entry = "src/main.ab"
+version = "1.0.0"' >app/abla.toml
+echo 'name = "kit"
+entry = "src/lib.ab"
+version = "1.0.0"
+[exports]' >kit/abla.toml
+echo 'fun code(): int = 1' >kit/src/lib.ab
+echo 'fun value(): int = 2' >kit/src/extra.ab
+publish empty
+echo 'extra = "src/extra.ab"
+"alternate" = "src/extra.ab"' >>kit/abla.toml
+publish exposed
+(
+    cd app
+    use_tag empty extra
+    reject package update
+    expect "package 'kit' exports nothing"
+    for key in extra alternate; do
+        use_tag exposed "$key"
+        "$compiler" package update
+    done
+)
