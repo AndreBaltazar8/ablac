@@ -216,6 +216,7 @@ grep -Fq '1 parser, 0 extension, 0 semantic, 0 IR, 1 total error(s)' "$out/dot.e
 
 # This guard fails when a new parser field has no explicit comparison policy.
 # isolatedMemberDot only occurs on a parse error, which fmt rejects before comparison.
+# suggestionSource is set by the semantic pipeline, after parsing. fmt compares plain parses, where it is empty.
 # check_fields PARSER FORMATTER: print every field with no comparison policy.
 check_fields() {
     local parser=$1 formatter=$2 cls function positions field
@@ -240,7 +241,7 @@ check_fields() {
     done <<'LIST'
 BootstrapExpression|bootstrapFormatExpressionEqual|begin end
 BootstrapDeclaration|bootstrapFormatDeclarationEqual|begin end generatedOriginBegin generatedOriginEnd annotationBegins annotationEnds
-BootstrapParseResult|bootstrapFormatAstEqual|stackDepthStoppedSources subparserSpans subparserUses isolatedMemberDot
+BootstrapParseResult|bootstrapFormatAstEqual|stackDepthStoppedSources subparserSpans subparserUses isolatedMemberDot suggestionSource
 LIST
 }
 unguarded=$(check_fields "$root/src/parser.ab" "$root/src/formatter.ab")
