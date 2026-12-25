@@ -73,3 +73,14 @@ const hits = 'import "abla/io"\nvar hits: int by TVar(0)\nfun main { '
 refused('read', hits + 'println("hits=$hits") }', 'stm.outside-atomic:hits', 'Read `hits` inside `atomic { hits }`')
 refused('write', hits + 'hits = 1 }', 'stm.outside-atomic:hits', 'Write to `hits` inside a transaction')
 compile('read-write', hits + 'atomic { hits = 1 }\n println("${atomic { hits }}") }')
+
+const worker = 'fun main {\n val job = thread { 42 }\n '
+const join = refused('join', worker + 'val x = job.join(100)\n}', 'method.unknown:thread:i64.join', 'Thread<int>')
+assert.match(join, /Use `await`/)
+refused('wrong-type', worker + 'val x: string = job\n}', 'local.initializer:x', 'Thread<int>')
+for (const kind of ['thread', 'task']) {
+  const start = worker.replace('thread', kind) + 'val x = await job\n '
+  const twice = refused(kind + '-twice', start + 'val y = await job\n}', 'ownership.use-after-move:', 'Await it once')
+  assert.doesNotMatch(twice, /move a copy/)
+  compile(kind + '-once', start + 'val y = x\n}')
+}
