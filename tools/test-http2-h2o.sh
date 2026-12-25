@@ -64,7 +64,10 @@ start_h2o() {
     plain_port=$(free_port)
     # Nothing listens on either port yet, so free_port can pick the same one twice.
     while [[ $plain_port == "$tls_port" ]]; do plain_port=$(free_port); done
+    # h2o starts a thread for each CPU, each with an io_uring in the locked memory all of the user's processes share
+    # (8 MiB by default): on a large machine a second h2o can fail to start.
     cat > "$out/h2o.conf" << EOF
+num-threads: 2
 listen:
   host: 127.0.0.1
   port: $tls_port
