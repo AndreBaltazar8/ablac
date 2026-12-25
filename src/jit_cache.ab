@@ -30,7 +30,8 @@ import "sema.ab"
 
 // v7 records are published only after checking the module defines main.
 // Bind that check to the captured object as well as the program inputs.
-val JIT_RUN_RECORD_HEADER = "abla-run-object-v7"
+// v8 stores the diagnostic text before the compile inputs, so cache hits replay warnings.
+val JIT_RUN_RECORD_HEADER = "abla-run-object-v8"
 
 var jitCompilerIdentity: string = ""
 
@@ -101,7 +102,7 @@ fun jitRecordFileLines(path: string): string {
     "${jitFileLine(path)}$status\n"
 }
 
-class JitRunObject(val path: string, val bytes: string)
+class JitRunObject(val path: string, val bytes: string, val warnings: string)
 
 // Keep the checked bytes so the runner need not reopen the file.
 fun jitRunCachedObject(key: JitRunKey): JitRunObject? {
@@ -136,13 +137,22 @@ fun jitRunCachedObject(key: JitRunKey): JitRunObject? {
         }
         // The package plan's files as they are now, from the same module files (OWNER-CACHE).
         if (lines.ok) lines.ok = plan == jitRunPlanLine(key, paths)
+        var warnings = ""
+        if (lines.ok) {
+            val size = bootstrapDecimalIndex(lines.line())
+            if (size < 0 || size > record.size - lines.at) lines.ok = false
+            if (lines.ok) {
+                warnings = record.slice(lines.at, lines.at + size)
+                lines.at = lines.at + size
+            }
+        }
         if (lines.ok) {
             lines.ok = bootstrapValidateCompileInputs(record.slice(lines.at, record.size))
         }
         if (lines.ok && candidate != "" && Path(candidate).info().isFile()) {
             val read = Path(candidate).readTextResult()
             if (read.succeeded && read.text.size > 0 && mainObject == ctContentKey(read.text)) {
-                object = JitRunObject(candidate, read.text)
+                object = JitRunObject(candidate, read.text, warnings)
             }
         }
     }
@@ -204,13 +214,14 @@ fun jitRunRecord(
     objectPath: string,
     paths: array<string>,
     inputPaths: array<string>,
-    inputContents: array<string>
+    inputContents: array<string>,
+    warnings: string
 ): string {
     val captured = Path(objectPath).readTextResult()
     if (!captured.succeeded || captured.text.size == 0) return ""
     var files = ""
     for (path in paths) files = "$files${jitRecordFileLines(path)}"
-    "$JIT_RUN_RECORD_HEADER\n$objectPath\n${ctContentKey(captured.text)}\n${jitRunPlanLine(key, paths)}\n${paths.size}\n$files${bootstrapSerializeCompileInputs(inputPaths, inputContents)}"
+    "$JIT_RUN_RECORD_HEADER\n$objectPath\n${ctContentKey(captured.text)}\n${jitRunPlanLine(key, paths)}\n${paths.size}\n$files${warnings.size}\n$warnings${bootstrapSerializeCompileInputs(inputPaths, inputContents)}"
 }
 
 // The object path a new record will name: the key's stem and the record's own

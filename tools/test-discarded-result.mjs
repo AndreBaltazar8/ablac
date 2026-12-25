@@ -1,0 +1,162 @@
+// Check statement contexts, cached runs, and a live editor change.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const compiler = resolve(process.argv[2] || 'build/ablac')
+const root = resolve('build/discarded-result')
+const cwd = resolve(root, 'app')
+rmSync(root, { force: true, recursive: true })
+mkdirSync(cwd, { recursive: true })
+const env = { ...process.env, ABLA_CACHE_DIR: resolve(root, 'cache') }
+const code = 'W_DISCARDED_RESULT'
+const site = /^warning\[W_DISCARDED_RESULT\]: /gm
+const write = (file, text) => writeFileSync(resolve(cwd, file), text + '\n')
+function invoke(args, input, extra = {}) {
+  const { status, stderr, stdout } = spawnSync(compiler, args, {
+    cwd, env: { ...env, ...extra }, encoding: 'utf8', input, maxBuffer: 64 << 20
+  })
+  assert.equal(status, 0, args.join(' ') + '\n' + stderr.slice(-2000))
+  return { stderr, stdout }
+}
+function check(args, count, extra) {
+  const { stderr, stdout } = invoke(args, undefined, extra)
+  assert.equal((stderr.match(site) || []).length, count, args.join(' ') + '\n' + stderr)
+  return stderr + (args[0] === '--emit-llvm' ? '' : stdout)
+}
+const lib = 'import "abla/result"\nfun save(): Result<int> = failed<int>("save.full", "disk full")\n'
+const main = lib + 'fun main {\n    save()\n    return\n}\n'
+write('main.ab', main)
+const one = check(['--emit-llvm', 'main.ab'], 1)
+assert.match(one, /This statement discards a Result without checking for failure\./)
+assert.match(one, /main.ab:4:5/)
+assert.match(one, /val _ignored =/)
+assert.doesNotMatch(one, /\?\? return/)
+for (const options of [[], ['--fast']]) {
+  const result = check(['test', 'main.ab', ...options], 1)
+  assert.match(result, /1 passed, 0 failed/)
+}
+for (let i = 0; i < 2; i++) {
+  check(['build', 'main.ab', '--fast', '-o', 'app'], 1)
+  check(['run', '--built', 'main.ab'], 1)
+  const log = check(['run', 'main.ab'], 1, { ABLA_JIT_CACHE_TRACE: '1' })
+  if (i) assert.match(log, /\[jit-cache\] hit/)
+}
+assert.match(check(['fix', '--check', 'main.ab'], 1), /would apply 0 fix/)
+
+function lines(text, positions) {
+  write('cases.ab', text)
+  const log = check(['--emit-llvm', 'cases.ab'], positions.length)
+  const actual = [...log.matchAll(/--> .*cases\.ab:(\d+):/g)].map(m => Number(m[1]))
+  assert.deepEqual(actual.sort((a, b) => a - b), positions, log)
+  return log
+}
+const controls = lines(lib + `fun later(): Task<Result<int>> = task { save() }
+fun tail(): void { save() }
+fun pass(): Result<int> { save() }
+fun take(f: () -> void): void { f() }
+fun main {
+    save()
+    val _ignored = save()
+    later()
+    val _done = await later()
+    await later()
+    take { save() }
+    tail()
+}`, [4, 8, 10, 12, 13])
+assert.match(controls, /Only `await` runs the task/)
+assert.match(controls, /val _ignored = await/)
+lines(lib + `fun keep(f: () -> Result<int>): Result<int> = f()
+fun main {
+    val _kept = keep { save() }
+    var r = save()
+    r = save()
+    if (true) save()
+    if (true) { save() }
+    for (n in [1,2]) { save() }
+    while (false) save()
+    do { save() } while (false)
+    val pending = task { save() }
+    pending
+    save()
+}`, [8, 9, 10, 11, 12, 14, 15])
+lines(`class Result<T>(val index: T)
+fun main {
+    Result<int>(1)
+    return
+}`, [])
+const generic = lines(lib + `fun <T> give(x: T): T = x
+fun <T> saveAs(x: T): Result<T> = Ok(x)
+fun <T> use(x: T): void {
+    saveAs(x)
+    give(x)
+    x
+    return
+}
+fun forward(): Result<int> {
+    save()
+    Ok(2)
+}
+fun main {
+    use(1)
+    use("hi")
+    use(save())
+    give(save())
+    return
+}`, [6, 12])
+assert.equal(generic.match(/\?\? return/g)?.length, 1)
+assert.doesNotMatch(generic, /__abla_generic_/)
+lines(lib + `class Box<T>(val x: T) {
+    fun read(): T = this.x
+    fun checked(): Result<T> = Ok(this.x)
+}
+fun <T> callback(f: () -> T): void {
+    f()
+    return
+}
+fun main {
+    val box = Box<Result<int>>(save())
+    box.read()
+    box.checked()
+    callback<Result<int>> { save() }
+    return
+}`, [14])
+const stored = lines(lib + `fun main {
+    val pending = task { save() }
+    pending
+    val _result = await pending
+}`, [5])
+assert.doesNotMatch(stored, /won't run/)
+lines(lib + `resource class Ticket(val number: int) {
+    fun drop(): void {}
+}
+fun issue(): ResourceResult<Ticket> = ResourceOk<Ticket>(Ticket(1))
+fun main {
+    issue()
+    return
+}`, [])
+write('../outside.ab', lib + 'fun other(): void { save() }')
+lines('import "../outside.ab"\nfun main { other() }', [])
+
+const uri = pathToFileURL(resolve(cwd, 'main.ab')).href
+const calls = [['initialize', { workspaceRoots: [cwd], clientName: 'discarded-result',
+  clientVersion: '1', analysisMode: 'graph-v2' }]]
+for (const [i, text] of [main, main.replace('    save()', '    val _ignored = save()'), main].entries()) {
+  calls.push([i ? 'document/change' : 'document/open', { uri, text, version: i + 1 }], ['analyze', {}])
+}
+const input = calls.map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
+const replies = invoke(['analyze', '--stdio'], input).stdout.trim().split('\n').map(s => JSON.parse(s))
+for (const i of [2, 4, 6]) {
+  const doc = replies[i].result.documents.find(d => d.uri === uri)
+  const warnings = doc.diagnostics.filter(d => d.code === code)
+  assert.equal(warnings.length, i === 4 ? 0 : 1, JSON.stringify(doc.diagnostics))
+  for (const w of warnings) {
+    assert.equal(w.severity, 'warning')
+    assert.equal(w.range.start, main.lastIndexOf('save()'))
+    assert.equal(w.fixes?.length || 0, 0)
+    assert.ok(w.help.some(h => h.includes('val _ignored')))
+  }
+}
+console.log('discarded Result: statements, tasks, generics, caches, tests, fix and editor passed')

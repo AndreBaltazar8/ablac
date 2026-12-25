@@ -12026,6 +12026,8 @@ class BootstrapAnalyzer(
     // it typed, the instances those name, and the calls it couldn't bind.
     var nextSentence: BootstrapDiagnosticSentence? = null,
     val suggestionSource: array<BootstrapDeclaration> = [],
+    var resultCall: BootstrapExpression? = null,
+    var resultTarget: int = -1,
     val generics: BootstrapGenericTable = bootstrapNoGenerics(),
     val genericResolutions: array<BootstrapOverloadResolution> = [],
     val genericRequests: array<string> = [],
@@ -17541,6 +17543,12 @@ class BootstrapAnalyzer(
         parameterKinds: array<string>,
         insertedDefaults: int
     ): void {
+        // A statement is examined just after inference, before typing
+        // another call. Keep the selected declaration for that node only.
+        if (resultType.size >= 21 && (resultType[0] == 82 || resultType[0] == 116)) {
+            this.resultCall = expression
+            this.resultTarget = target
+        }
         if (bootstrapJsonConstructionRequested && bootstrapJsonConstructionFact(this.currentSourceIdentity, expression) != null) {
             bootstrapJsonConstructionCall(this.currentSourceIdentity, expression, this.handleIdentity(target))
         }
@@ -20417,6 +20425,8 @@ class BootstrapAnalyzer(
                 this.contextualizeLambdaParameters(declaration.expression, this.currentResultType)
                 if (declaration.resultType == "inferred") bootstrapCheckInferredLambda(this, declaration.expression)
                 val actual = this.infer(declaration.expression)
+                if (actual.size >= 21 && declaration.name == "main" && declaration.resultType == "inferred")
+                    bootstrapDiscardResult(this, declaration.expression, actual)
                 this.noteTrustedUnused(declaration, "")
                 bootstrapRecordBodyResult(this, declaration, index, actual)
                 this.validateBorrowReturn(
@@ -23367,6 +23377,73 @@ fun bootstrapComparisonHasEffect(expression: BootstrapExpression): bool {
     false
 }
 
+// Callers skip short types cheaply: even the prefix Result__abla_generic_ is 21 bytes.
+// Only value-discarding edges call this. A block used for its value hands
+// its tail to the parent, including an inferred function or lambda result.
+private fun bootstrapDiscardResult(analyzer: BootstrapAnalyzer, value: BootstrapExpression, type: string): void {
+    if (type[0] != 82 && type[0] != 116) return // Result or task
+    val sites = bootstrapDiscardedResults
+    if (sites == null || analyzer.generics.probing || analyzer.inferredResults.quietDepth > 0 ||
+        analyzer.currentGeneratedNamespace != "" || value.begin < 0 || value.end <= value.begin) return
+    var statement = value
+    while (statement.kind == "block" && statement.children.size > 0) statement = statement.children[statement.children.size - 1]
+    if (bootstrapIsAssignment(statement) || statement.kind == "delegate.assign") return
+    val deferred = type.startsWith("task:Result__abla_generic_")
+    val result = if (deferred) bootstrapTaskResultType(type) else type
+    if (!bootstrapStandardResult(analyzer, result)) return
+    if (bootstrapDiscardedParameter(analyzer, statement)) return
+    val propagate = analyzer.currentBody.kind == "block" && bootstrapStandardResult(analyzer, analyzer.currentResultType)
+    sites.append(BootstrapDiscardedResult(analyzer.currentSourceIdentity, statement.begin, statement.end, deferred, propagate))
+}
+
+// A T in a template can happen to be Result<int> in one instance.
+// Check the original return or parameter type before advising all callers.
+private fun bootstrapDiscardedParameter(analyzer: BootstrapAnalyzer, statement: BootstrapExpression): bool {
+    if (statement == analyzer.resultCall && analyzer.resultTarget >= 0) {
+        val target = analyzer.resultTarget
+        val methods = analyzer.methodDeclarations
+        val ordinal = target - analyzer.declarations.size
+        if (ordinal >= methods.inherentEntries.size) return false
+        val selected = if (ordinal < 0) analyzer.declarations[target]
+            else methods.declarations[methods.inherentEntries[ordinal]]
+        if (bootstrapGenericSourceIsInstance(selected.sourceIdentity)) {
+            val file = bootstrapGenericSourceFile(selected.sourceIdentity)
+            for (original in analyzer.suggestionSource) {
+                if (original.sourceIdentity != file || original.typeParameters.size == 0) continue
+                for (parameter in original.typeParameters) {
+                    val name = bootstrapGenericParameterName(parameter)
+                    if (original.begin == selected.begin && original.resultType == name) return true
+                    for (method in original.methods) {
+                        if (method.begin == selected.begin && method.resultType == name) return true
+                    }
+                }
+            }
+        }
+    }
+    val owner = bootstrapGenericInstanceGeneric(bootstrapGenericSourceInstance(analyzer.currentSourceIdentity))
+    if (owner == "") return false
+    for (original in analyzer.suggestionSource) {
+        if (original.name != owner || original.sourceIdentity != bootstrapGenericSourceFile(analyzer.currentSourceIdentity)) continue
+        for (i in 0 until original.parameters.size) {
+            if (original.parameters[i] != statement.text) continue
+            val written = original.parameterTypes[i]
+            val type = if (statement.kind == "call") bootstrapFunctionResultType(bootstrapNormalizeType(written)) else written
+            for (parameter in original.typeParameters) {
+                if (type == bootstrapGenericParameterName(parameter)) return true
+            }
+        }
+    }
+    false
+}
+
+private fun bootstrapStandardResult(analyzer: BootstrapAnalyzer, type: string): bool {
+    if (!type.startsWith("Result__abla_generic_")) return false
+    val index = analyzer.typeDeclarations.find(type)
+    if (index < 0) return false
+    val source = bootstrapGenericSourceFile(analyzer.declarations[index].sourceIdentity)
+    bootstrapStandardLibraryModuleSource(source) && source == "${bootstrapStandardLibraryModulePrefix}abla/result/entry.ab"
+}
+
 @noinline
 fun bootstrapInferBlock(
     var analyzer: BootstrapAnalyzer,
@@ -23392,6 +23469,7 @@ fun bootstrapInferBlock(
         analyzer.lastIfThenNever = false
         analyzer.lastIfElseNever = false
         result = analyzer.infer(inferred)
+        if (result.size >= 21 && statement + 1 < expression.children.size) bootstrapDiscardResult(analyzer, inferred, result)
         // After `if (x == null) return …` (or `panic(…)`) the rest of the
         // block knows x is not null.
         val after = bootstrapConditionAfterIf(
@@ -25385,6 +25463,7 @@ fun bootstrapInferIf(
         bootstrapBranchEndsInCall(expression.children[1])
     var elseNever = false
     if (expression.children[2].kind == "missing") {
+        if (thenType.size >= 21) bootstrapDiscardResult(analyzer, expression.children[1], thenType)
         result = "void"
     } else {
         val previousElseScope = analyzer.enterScope()
@@ -25450,7 +25529,8 @@ fun bootstrapInferWhile(
         analyzer.fail("while.condition")
     }
     bootstrapEnterLoop(analyzer, expression)
-    analyzer.infer(expression.children[1])
+    val bodyType = analyzer.infer(expression.children[1])
+    if (bodyType.size >= 21) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     result = "void"
     if (expression.children[0].kind == "true" &&
@@ -25505,7 +25585,8 @@ fun bootstrapInferDoWhile(
     bootstrapCheckUnroll(analyzer, expression)
     var result = initial
     bootstrapEnterLoop(analyzer, expression)
-    analyzer.infer(expression.children[0])
+    val bodyType = analyzer.infer(expression.children[0])
+    if (bodyType.size >= 21) bootstrapDiscardResult(analyzer, expression.children[0], bodyType)
     bootstrapLeaveLoop(analyzer)
     val condition = analyzer.infer(expression.children[1])
     if (condition != "bool") analyzer.fail("do-while.condition")
@@ -25649,7 +25730,8 @@ fun bootstrapInferFor(
         }
     }
     bootstrapEnterLoop(analyzer, expression)
-    analyzer.infer(expression.children[1])
+    val bodyType = analyzer.infer(expression.children[1])
+    if (bodyType.size >= 21) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     analyzer.leaveScope(previousScope)
     result = "void"

@@ -39,6 +39,18 @@ for (const [name, source] of (coldHello ? [["hello", hello]] : [["hello", hello]
     check(`lower ${name}`, ok, ok ? `${lowered[1]} functions` : result.stderr.slice(-400) || `compiler exit ${result.status} without a lowering report`);
 }
 if (coldHello) process.exit(failed ? 1 : 0);
+// A warning survives a successful Check and belongs to the user's file.
+{
+    const source = 'import "abla/result"\nfun main: int {\n    failed<int>("save", "full")\n    0\n}\n';
+    const files = new Map([["main.ab", source]]);
+    const checked = await compile(module, base, files);
+    const evaluated = await run(module, base, files);
+    const warning = evaluated.locations.find(l => l.code === "W_DISCARDED_RESULT");
+    check("discarded Result is a warning in Check", checked.status === 0 &&
+        checked.stderr.includes("warning[W_DISCARDED_RESULT]") && evaluated.ok &&
+        warning?.severity === "warning" && warning.file === "main.ab" && warning.line === 3 &&
+        warning.column === 5 && evaluated.diagnostics.includes("Handle the result"), warning ? "" : checked.stderr.slice(-400));
+}
 // Check and Run must catch invalid bodies before evaluating main, including
 // a function that main never calls. A runtime trap is not an ownership error.
 {

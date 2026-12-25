@@ -131,7 +131,7 @@ object=$(sed -n '2p' "$record")
 printf 'incomplete object\n' > "$object"
 [[ $(search_with_helper) == "$helper_result" ]]
 grep -F '[jit-cache] stored ' "$work/helper-error"
-printf 'abla-run-object-v7\n' > "$record"
+printf 'abla-run-object-v8\n' > "$record"
 [[ $(search_with_helper) == "$helper_result" ]]
 grep -F '[jit-cache] miss ' "$work/helper-error"
 grep -F '[jit-cache] stored ' "$work/helper-error"

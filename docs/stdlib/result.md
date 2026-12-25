@@ -60,6 +60,26 @@ A failure passes through layers by being rebuilt for each layer's `T`: `is Err<i
 the type (`val r = failed<int>(...)`). A lambda whose expected function type returns a `Result<T>` returns one too:
 `{ k -> Ok(k > 0) }` is a `(int) -> Result<bool>` there.
 
+## Handling a discarded result
+
+A statement that drops a `Result` or `Task<Result<T>>` gets
+[`W_DISCARDED_RESULT`](../diagnostics.md). Handle the result with `when`,
+or pass a failure to your caller with `?? return` in a function returning
+`Result`. If an operation is deliberately best effort, give the result an
+underscore-prefixed name. Await a task first so the operation runs.
+
+```abla
+import "abla/result"
+
+fun recordVisit(): Result<void> = failed<void>("log.full", "Log is full")
+
+fun main {
+    val _ignored = recordVisit()
+    val visit = task { recordVisit() }
+    val _logged = await visit
+}
+```
+
 ## A resource as the value
 
 Use `ResourceResult<T>` when the caller will own a resource. A plain

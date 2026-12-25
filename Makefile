@@ -419,6 +419,7 @@ test-serial: ablac
 	tools/test-diagnostic-hints.sh $(COMPILER)
 	tools/test-parse-error-flood.sh $(COMPILER)
 	tools/test-beginner-typos.sh $(COMPILER)
+	node tools/test-discarded-result.mjs $(COMPILER)
 	tools/test-parser-eof.sh $(COMPILER)
 	tools/test-misdirected-diagnostics.sh $(COMPILER)
 	tools/test-defer-captures.sh $(COMPILER)

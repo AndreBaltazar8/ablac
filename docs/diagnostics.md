@@ -604,6 +604,7 @@ Warnings do not by themselves refuse a build. These categories are separate:
 
 | Code | Control and scope |
 |---|---|
+| `W_DISCARDED_RESULT` | A statement drops an [`abla/result` Result](stdlib/result.md) or a task that yields one. This includes a final call in a `void` body. Handle the result, propagate the failure with `?? return` in a function returning `Result`, or bind an intentional discard to `val _ignored`. Use `await` to run a task. This default warning leaves exit status unchanged. |
 | `W_DISCARDED_COMPARISON` | Batch builds warn when a statement compares two values and discards the result. A comparison that contains a call or assignment, or ends a block, is exempt. Use `=` for assignment or use the comparison as a condition. |
 | `W_UNUSED_IMPORT` | On for batch builds by default; `--no-warn-unused-imports` or `ABLA_WARN_UNUSED_IMPORTS=0` disables it, `--warn-unused-imports` enables it over the environment; cached builds replay their saved import warnings |
 | `W_UNUSED_LOCAL` | Opt in with `--warn-unused-locals`; an unused local binding in the project's own checked code |
