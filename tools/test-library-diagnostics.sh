@@ -149,3 +149,20 @@ sed -i '/    alias.reserve()/i\    val bad: int = "wrong"' main.ab
 reject --emit-llvm main.ab
 expect 'local.initializer:bad'
 expect '2 total error(s)'
+
+echo 'fun nextNumber(n: int = "1"): int = n + 1' >kit/src/lib.ab
+publish bad-default
+reject --emit-llvm kit/src/lib.ab
+expect 'The default for parameter `n` of `nextNumber` must be `int`, but is `string`.'
+absent 'In package'
+(
+    cd app
+    use_tag bad-default
+    "$compiler" package update
+    reject build --project . --offline
+    expect 'In package `kit`: The default for parameter `n`'
+    expect 'detail: function.default:nextNumber'
+    reject --diagnostic-format=legacy build --project . --offline
+    expect 'error[E_SEMANTIC]: function.default:nextNumber'
+)
+echo 'library diagnostics passed'
