@@ -1274,6 +1274,53 @@ fun bootstrapGenericCalleeArguments(marked: string): array<string> {
     bootstrapGenericSplitTopLevel(text.slice(name.size + 1, text.size - 1))
 }
 
+/** A `source[…]` record without its instance: the place in the generic. */
+fun bootstrapGenericSourceRecordPlace(line: string): string {
+    val mark = bootstrapGenericFind(line, BOOTSTRAP_GENERIC_SOURCE_MARK, 0)
+    if (mark < 0) return line
+    var close = mark
+    while (close < line.size && line[close] != 58) close = close + 1
+    "${line.slice(0, mark)}${line.slice(close, line.size)}"
+}
+
+fun bootstrapGenericBoundHelp(actual: string, bound: string, parameter: string): string =
+    "help: `${bootstrapShownType(actual)}` does not implement `${bootstrapShownType(bound)}`. Use a type that implements this interface for `$parameter`.\n"
+
+// The template is checked before concrete instances. Drop only the same
+// unresolved name at the same source span if the template already failed.
+// Errors specific to concrete instances still carry their instance context.
+fun bootstrapGenericNameDiagnostics(var analyzer: BootstrapAnalyzer): void {
+    val diagnostics = analyzer.diagnostics
+    if (!bootstrapGenericMentionsParameter(diagnostics) || !bootstrapGenericSourceIsInstance(diagnostics)) return
+    var names = bootstrapStringSet()
+    val kept: array<string> = []
+    for (entry in diagnostics.split("\nerror[")) {
+        val lines = entry.split("\n")
+        if (lines.size > 1 && lines[1].startsWith("source[semantic]:") && bootstrapGenericSourceIsInstance(lines[1])) {
+            val head = if (entry.startsWith("error[")) lines[0].slice(6, lines[0].size) else lines[0]
+            val colon = head.indexOf("]: ")
+            val code = if (colon < 0) "" else head.slice(colon + 3, head.size)
+            var key = ""
+            if (code.startsWith("identifier:") || code.startsWith("call.target:")) key = code
+            if (code.startsWith("method.unknown:") || code.startsWith("member:")) {
+                val dot = code.lastIndexOf(".")
+                if (dot >= 0) key = code.slice(0, code.indexOf(":")) + code.slice(dot, code.size)
+            }
+            if (key != "") {
+                val place = "$key\n${bootstrapGenericSourceRecordPlace(lines[1])}"
+                if (bootstrapGenericMentionsParameter(bootstrapGenericSourceInstance(lines[1]))) names.add(place)
+                else if (names.contains(place)) {
+                    analyzer.errors = analyzer.errors - 1
+                    continue
+                }
+            }
+        }
+        kept.append(entry)
+    }
+    val filtered = kept.join("\nerror[")
+    analyzer.diagnostics = if (diagnostics.endsWith("\n") && !filtered.endsWith("\n")) "$filtered\n" else filtered
+}
+
 fun bootstrapGenericFailure(
     var analyzer: BootstrapAnalyzer,
     expression: BootstrapExpression,
@@ -1636,6 +1683,7 @@ fun bootstrapGenericBind(
                     analyzer, expression,
                     "generic.bound:$visible:${parameters[index]}:${bootstrapGenericVisible(bootstrapSourceVisibleType(bindings[index]))}:${bootstrapGenericVisible(bootstrapSourceVisibleType(bound))}"
                 )
+                analyzer.genericFailures = "${analyzer.genericFailures}${bootstrapGenericBoundHelp(bindings[index], bound, parameters[index])}"
                 return BootstrapGenericInstanceCall("", parameters, bindings)
             }
         }

@@ -93,11 +93,11 @@ fun main: int = check(true)
     const direct = await compile(module, base, files);
     const result = await run(module, base, files);
     const context = "context[generic-instance]: readBox<i64>";
-    const ok = direct.stderr.includes("errors=2 parser=0 extension=0 semantic=2 ir=0") &&
-        direct.stderr.includes(context) && !direct.stderr.includes("\u001f") &&
-        result.diagnostics.includes(context) && result.locations.length === 2 &&
+    const ok = direct.stderr.includes("errors=1 parser=0 extension=0 semantic=1 ir=0") &&
+        !direct.stderr.includes(context) && !direct.stderr.includes("\u001f") &&
+        !result.diagnostics.includes(context) && result.locations.length === 1 &&
         result.locations.every(l => l.file === "main.ab" && l.line === 1 && l.column === 32) &&
-        result.diagnostics.includes("method.unknown:T.oops") && result.diagnostics.includes("method.unknown:i64.oops");
+        result.diagnostics.includes("method.unknown:T.oops") && !result.diagnostics.includes("method.unknown:i64.oops");
     check("generic body errors keep their source locations", ok, ok ? "" : direct.stderr + result.diagnostics);
 }
 {
