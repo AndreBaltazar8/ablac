@@ -56,7 +56,7 @@ check() { # file count expected… (count = number of `error[` lines)
     done
 }
 
-check invalid-safe-call 1 "safe-call.non-null:M" "use \`.\`"
+check invalid-safe-call 1 "safe-call.non-null:M" "Use \`.\`"
 check invalid-null-default-non-null 1 "null-default.non-null:i64"
 check invalid-null-default-type 1 "null-default.type:string:i64"
 check invalid-safe-call-assignment 1 "E_PARSE_ASSIGNMENT_TARGET" "a \`?.\` chain is not assignable"

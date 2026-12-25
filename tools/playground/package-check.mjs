@@ -68,6 +68,12 @@ try {
         if (result.locations[0]?.message !== "The `+` operator needs a value on its right.")
             fail("the parser sentence did not reach the marker");
     }
+    const elements = new Map([["main.ab", 'fun main { val xs = [1, "s", true] }\n']]);
+    for (const result of [await host.run(boundedModule, base, elements), await host.compileGuest(boundedModule, base, elements)]) {
+        const [first, second] = result.locations;
+        if (!first?.message.includes("both `int` and `string`") || !second?.message.includes("both `int` and `bool`"))
+            fail("the array elements lost their separate sentences");
+    }
     const bad = 'fun main {\n    // 🍋\n    var n = 0\n    n = "x"\n    n = true\n}\n';
     const files = new Map([["main.ab", bad]]);
     const evaluated = await host.run(boundedModule, base, files);

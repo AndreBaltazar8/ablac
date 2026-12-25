@@ -35,7 +35,8 @@ done
 for entry in missing-parameter:x missing-result:alarm; do
     fixture=${entry%%:*}
     if "$compiler" build "$project_root/tests/cases/unknown-type/$fixture.ab" -o "$output_directory/$fixture" >"$output_directory/$fixture.err" 2>&1 ||
-        [[ $(grep '^error\[' "$output_directory/$fixture.err") != "error[E_SEMANTIC]: type.missing:${entry#*:}" ]]; then
+        [[ $(grep -c '^error\[' "$output_directory/$fixture.err") != 1 ]] ||
+        [[ $(grep '^detail:' "$output_directory/$fixture.err") != "detail: type.missing:${entry#*:}" ]]; then
         echo "unknown type: $fixture was not rejected with type.missing:${entry#*:} alone" >&2
         sed -n '1,30p' "$output_directory/$fixture.err" >&2
         exit 1
@@ -60,7 +61,7 @@ if "$compiler" --emit-llvm "$output_directory/empty.ab" >/dev/null 2>"$log"; the
 for place in 2:8 4:10 5:19 7:16 8:15; do
     grep -qFx "  --> $output_directory/empty.ab:$place" "$log" || { cat "$log" >&2; exit 1; }
 done
-[[ $(grep -c '^error\[E_SEMANTIC\]: type.missing:' "$log") == 5 && $(grep -c '^error\[' "$log") == 6 ]] &&
+[[ $(grep -c '^detail: type.missing:' "$log") == 5 && $(grep -c '^error\[' "$log") == 6 ]] &&
     grep -qF 'function.result:bad:i64:string' "$log" || { cat "$log" >&2; exit 1; }
 sed -e '2s/:/: int/' -e '4,5s/: =/: int =/' -e '6s/"wrong"/1/' -e '7s/: )/: int)/' -e '8s/: {/: int {/' \
     "$output_directory/empty.ab" > "$output_directory/filled.ab"

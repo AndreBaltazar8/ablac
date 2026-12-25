@@ -93,11 +93,11 @@ assert.match(invoke(2, '--diagnostic-format=bad', emit, bad), /usage: .*--diagno
 const repeated = invoke(1, emit, 'tests/cases/semantic-help/repeated.ab');
 assert.equal(payloads(repeated, 'detail: call.target:println').length, 5);
 assert.equal(payloads(repeated, 'help: `println`').length, 1);
-const mixed = fixture('mixed', 'fun main: int {\n    foo()\n    val a = [1, "s"]\n    0\n}\n');
+const mixed = fixture('mixed', 'fun take(x: u8) {}\nfun main: int {\n    foo()\n    take(256)\n    0\n}\n');
 const output = invoke(1, emit, mixed);
-assert.match(output, /detail: call.target:foo\nerror\[E_SEMANTIC\]: array.element-type/);
+assert.match(output, /detail: call.target:foo\nerror\[E_SEMANTIC\]: integer.narrowing:/);
 const original = invoke(1, old, emit, mixed);
-assert.equal(output.slice(output.indexOf('array.element-type')), original.slice(original.indexOf('array.element-type')));
+assert.equal(output.slice(output.indexOf('integer.narrowing:')), original.slice(original.indexOf('integer.narrowing:')));
 
 const extra = fixture('extra', `class Item(val price: int) {
     fun total(): int = price
@@ -157,6 +157,51 @@ const rendered = payloads(invoke(1, emit, functions), error).join('\n');
 assert.doesNotMatch(rendered, /function:|\bi64\b/);
 for (const type of ['(int) -> string', '(int) -> int', '((int) -> string)?', 'array<(int) -> string>'])
     assert.ok(rendered.includes('`' + type + '`'), rendered);
+for (const [code, source, sentence] of [
+    ['type.unknown', 'fun f(x: Foo): int = 0\nfun main: int = 0', 'No type called `Foo`'],
+    ['method.argument', 'class A { fun f(x: int): int = x }\nfun main: int = A().f("a")', 'The first argument to `A.f` must be `int`'],
+    ['method.arity', 'class A { fun f(x: int): int = x }\nfun f() { A().f() }\nfun main: int = 0', '`A.f` expects one argument'],
+    ['string.interpolation', 'fun main: int { val x: int? = 1\nval s = "$x"\n0 }', 'This template includes an `int?`'],
+    ['constructor.argument', 'class A(val x: int)\nfun main: int = A("x").x', 'The constructor parameter `x` of `A` needs an `int`'],
+    ['constructor.arity', 'class A(val x: int)\nval a = A(1,2)\nfun main: int = 0', 'The constructor for `A` expects one argument'],
+    ['array.element-type', 'fun main: int = [1,"x"][0]', 'This array contains both `int` and `string`'],
+    ['index.type', 'fun main: int = [1]["a"]', 'An array index must be `int`'],
+    ['null-default.type', 'fun main: int { val x: int? = 1\nx ?? "a" }', 'The value before `??` is an `int`'],
+    ['safe-call.non-null', 'class A(val n: int)\nfun f(a: A) { a?.n }\nfun main: int = 0', 'The value before `?.` has type `A`'],
+    ['local.duplicate', 'fun main: int { val x = 1\nval x = 2\n0 }', '`x` is already declared'],
+    ['append.value', 'fun main: int { val x = [1]\nx.append(true)\n0 }', 'This array holds `int`'],
+    ['for.source', 'fun main: int { for (x in 1) {}\n0 }', 'A `for` loop cannot iterate over `int`'],
+    ['index.receiver', 'fun main: int = 1[0]', 'You cannot index `int`'],
+    ['member.assign', 'class A(var x: int)\nfun f() { val a = A(1)\na.x = "a" }\nfun main: int = 0', '`A.x` holds an `int`'],
+    ['type.missing', 'fun twice(x: int):  = x * 2\nfun main: int = twice(3)', 'The result type of `twice` is missing']
+]) {
+    const file = fixture(code, source + '\n');
+    const now = invoke(1, emit, file);
+    const raw = invoke(1, old, emit, file);
+    assert.ok(now.startsWith(error + sentence), now);
+    assert.ok(raw.startsWith(error + code), raw);
+    assert.deepEqual(payloads(now, 'detail: '), payloads(raw, error));
+    assert.deepEqual(payloads(now, 'source['), payloads(raw, 'source['));
+    assert.doesNotMatch(now.split('\n')[0], /nullable:|\bi64\b|__abla_/);
+}
+const multiple = fixture('elements', 'fun main { val xs = [1, "s", true] }\n');
+assert.deepEqual(payloads(invoke(1, emit, multiple), error), [
+    'This array contains both `int` and `string` values.',
+    'This array contains both `int` and `bool` values.'
+]);
+for (const [name, source, headline] of [
+    ['typed', 'fun main { val xs: array<int> = ["x"] }', 'This array needs `int` elements'],
+    ['string', 'fun main { val x = "str"[true] }', 'A string index must be `int`'],
+    ['defaults', 'class A { fun f(x: int, y: string = "") {} }\nfun main { A().f() }', '`A.f` expects 1 or 2 arguments'],
+    ['field', 'class A(val x: )\nfun main {}', 'The type of field `x` is missing'],
+    ['parameter', 'fun f(x: ) {}\nfun main {}', 'The type of parameter `x` is missing']
+]) {
+    const message = invoke(1, emit, fixture(name, source + '\n'));
+    assert.ok(message.startsWith(error + headline), message);
+}
+const interpolation = invoke(1, emit, 'tests/cases/semantic-help/class-print.ab');
+assert.match(interpolation, /This template cannot turn `Point` into text\./);
+assert.match(interpolation, /implements `Text`/);
 // Parser records already have codes. Change the human headline only.
 for (const [name, source, headline, original] of [
     ['operator', 'fun main: int = 2 +', 'The `+` operator needs a value on its right.', 'expected an expression'],
@@ -207,4 +252,4 @@ assert.match(hidden, /The first argument to `helper` must be `int`/);
 assert.doesNotMatch(hidden, /__abla_/);
 const args = fixture('args', 'import "abla/process"\nfun main: int = if (processArgument(0) == "--diagnostic-format=legacy") 0 else 1\n');
 invoke(0, old, 'run', args, '--', old);
-console.log('diagnostic format: nineteen sentences, legacy records, positions, notes, context, child and program arguments');
+console.log('diagnostic format: parser and semantic sentences, legacy records, positions, notes, context, child and program arguments');

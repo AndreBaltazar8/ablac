@@ -172,7 +172,7 @@ set -e
 if [[ $same_status -eq 0 || $same_status -ge 100 ]] ||
     [[ $(grep -c '^error\[' "$output_directory/same-file.log") -ne 2 ]] ||
     ! grep -q '^error\[E_EVAL_STACK_DEPTH\]' "$output_directory/same-file.log" ||
-    ! grep -q '^error\[E_SEMANTIC\]: array.element-type' "$output_directory/same-file.log"; then
+    ! grep -q '^detail: array.element-type' "$output_directory/same-file.log"; then
     printf 'deep json: same-file error lost or extra diagnostic, status %s\n' "$same_status" >&2
     grep '^error' "$output_directory/same-file.log" >&2 || true
     exit 1
@@ -193,7 +193,7 @@ set -e
 if [[ $multi_status -eq 0 || $multi_status -ge 100 ]] ||
     [[ $(grep -c '^error\[' "$output_directory/multi.log") -ne 2 ]] ||
     ! grep -q '^error\[E_EVAL_STACK_DEPTH\]' "$output_directory/multi.log" ||
-    ! grep -q '^error\[E_SEMANTIC\]: array.element-type' "$output_directory/multi.log" ||
+    ! grep -q '^detail: array.element-type' "$output_directory/multi.log" ||
     ! grep -q "source\[semantic\]:.*unrelated.ab:" "$output_directory/multi.log"; then
     printf 'deep json: unrelated module error lost or extra diagnostic, status %s\n' "$multi_status" >&2
     grep '^error' "$output_directory/multi.log" >&2 || true

@@ -12782,6 +12782,21 @@ class BootstrapAnalyzer(
         ), 0)
     }
 
+    fun interpolationSentence(type: string) {
+        if (type.startsWith("nullable:")) {
+            this.headline("This template includes ${bootstrapTypedValue(type)} that may be null.",
+                bootstrapEverydayHelp("string.interpolation:$type"), "Give it a default with `\${value ?? ...}`, or check it first.")
+        } else if (!bootstrapDiagnosticTypeUnavailable(type))
+            this.headline("This template cannot turn `${bootstrapShownCodeType(type)}` into text.")
+    }
+
+    fun memberAssignmentSentence(receiver: string, name: string, expected: string, actual: string) {
+        val target = "${bootstrapShownCodeType(receiver)}.$name"
+        if (expected == "unknown") this.headline("No field called `$name` is available for assignment on `${bootstrapShownCodeType(receiver)}`.")
+        else if (!bootstrapDiagnosticTypeUnavailable(actual))
+            this.headline("`$target` holds ${bootstrapTypedValue(expected)}, but this assignment gives it ${bootstrapTypedValue(actual)}.")
+    }
+
     fun argumentSentence(name: string, number: int, expected: string, actual: string, indirect: bool = false) {
         val target = if (indirect) "this function" else "`$name`"
         val argument = if (number == 1) "The first argument" else "Argument $number"
@@ -13828,6 +13843,8 @@ class BootstrapAnalyzer(
                     val offsets = missing ?? this.missingTypeOffsets(declaration)
                     missing = offsets
                     val name = declaration.parameters[parameter]
+                    val role = if (declaration.kind == "class") "field" else "parameter"
+                    this.headline("The type of $role `$name` is missing after `:`.", bootstrapSemanticHelp("type.missing:$name"), "Write the type after the colon.")
                     this.failAtOffset("type.missing:$name", offsets.get(name) ?? declaration.begin)
                 } else this.checkTypeName(type, owner, reported, seen)
             }
@@ -13836,6 +13853,10 @@ class BootstrapAnalyzer(
             declaration.kind == "type") {
             if (declaration.resultType == "") {
                 val offsets = missing ?? this.missingTypeOffsets(declaration)
+                val role = if (declaration.kind == "fun" || declaration.kind == "extern") "result type" else "type"
+                val repair = if (declaration.kind == "fun" && declaration.expression.kind != "missing")
+                    "Write the type, or omit `:` if the result can be inferred." else "Write the type after the colon."
+                this.headline("The $role of `${declaration.name}` is missing after `:`.", bootstrapSemanticHelp("type.missing:${declaration.name}"), repair)
                 this.failAtOffset("type.missing:${declaration.name}", offsets.get("") ?? declaration.begin)
             } else if (declaration.resultType != "inferred") this.checkTypeName(declaration.resultType, owner, reported, seen)
         }
@@ -13851,6 +13872,7 @@ class BootstrapAnalyzer(
         seen.add(type)
         // (`fun f(): 12`: a number where the type goes. Inside a type it can be a count.)
         if (type[0] >= 48 && type[0] <= 57) {
+            this.headline("Expected a type name here, but found `$type`.")
             this.failAtOffset("type.unknown:$type", owner.begin)
             return
         }
@@ -13861,7 +13883,10 @@ class BootstrapAnalyzer(
         if (word == "" || reported.contains(word)) return
         reported.add(word)
         val mark = word.indexOf("__abla_generic_")
-        this.failAtOffset("type.unknown:${if (mark > 0) word.slice(0, mark) else word}", owner.begin)
+        val name = if (mark > 0) word.slice(0, mark) else word
+        this.headline("No type called `$name` is visible here.", bootstrapSemanticHelp("type.unknown:$name"),
+            "Check the spelling or import the module that declares this type.")
+        this.failAtOffset("type.unknown:$name", owner.begin)
     }
 
     /** The standard-library module (`abla/process/environment`) that declares the function or method `name` names
@@ -20793,6 +20818,7 @@ fun bootstrapInferStringTemplate(
         // shortest text that reads back as it (as JavaScript does).
         val float = partType == "f64" || partType == "f32"
         if (float && analyzer.findKind("f64Text") != "fun") {
+            analyzer.headline("To include this float in a template, import \"abla/float/text\".")
             analyzer.fail(
                 "string.interpolation:$partType: import \"abla/float/text\" to interpolate a float"
             )
@@ -20817,6 +20843,7 @@ fun bootstrapInferStringTemplate(
             if (analyzer.findKind(partType) == "class") {
                 bootstrapPendingTypedHelp = "a class has no text in a template unless it implements `Text` (`import \"abla/text/render\"`, then `class $partType(...) : Text` with a `fun text(): string`): or write its fields (`\${value.field}`)"
             }
+            analyzer.interpolationSentence(partType)
             analyzer.fail("string.interpolation:$partType")
         }
         part = part + 1
@@ -21040,7 +21067,11 @@ fun bootstrapInferArray(
             analyzer.noteBorrowedValue(expression.children[element])
         }
         if (typed) {
-            if (!analyzer.typesOrUpcast(elementType, found)) analyzer.fail("array.element-type")
+            if (!analyzer.typesOrUpcast(elementType, found)) {
+                analyzer.headline("This array needs `${bootstrapShownCodeType(elementType)}` elements, but this value is `${bootstrapShownCodeType(found)}`.",
+                    bootstrapEverydayHelp("array.element-type"), bootstrapConversionRepair(elementType, found))
+                analyzer.fail("array.element-type")
+            }
             else if (bootstrapImplicitIntegerNarrowing(
                 elementType, analyzer.scalarValueType(found), expression.children[element])) {
                 analyzer.fail("integer.narrowing:array@${expression.children[element].begin}:$elementType:$found")
@@ -21063,7 +21094,11 @@ fun bootstrapInferArray(
             val joined = bootstrapJoinTypesWith(
                 elementType, found, analyzer.declarations, analyzer.typeDeclarations
             )
-            if (joined == "void") analyzer.fail("array.element-type")
+            if (joined == "void") {
+                analyzer.headline("This array contains both `${bootstrapShownCodeType(elementType)}` and `${bootstrapShownCodeType(found)}` values.",
+                    bootstrapEverydayHelp("array.element-type"), "Use a common type for all elements.")
+                analyzer.fail("array.element-type")
+            }
             else elementType = joined
         }
         element = element + 1
@@ -22023,6 +22058,7 @@ fun bootstrapInferCall(
                         )) {
                         analyzer.inferBegin = expression.children[argument].begin
                         analyzer.inferSource = analyzer.currentSourceIdentity
+                        analyzer.interpolationSentence(printable)
                         analyzer.fail("string.interpolation:$printable")
                         if (expression.text == "mvcHtmlDynamic" && printable == "MvcHtml") {
                             analyzer.diagnostics =
@@ -22111,8 +22147,11 @@ fun bootstrapInferCall(
         if (declaration.parameters.size != expression.children.size &&
             !(expression.children.size < declaration.parameters.size &&
               bootstrapClassDefaultsCycle(analyzer.declarations, declaration))) {
+            val required = bootstrapRequiredConstructorArguments(declaration)
+            val name = bootstrapShownCodeType(declaration.name)
             if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
-                bootstrapConstructorArityHelp(declaration, expression.children.size)
+                bootstrapArityHelp("the constructor for `$name`", required, declaration.parameters.size, expression.children.size)
+            analyzer.aritySentence("The constructor for `$name`", required, declaration.parameters.size, expression.children.size)
             analyzer.fail("constructor.arity:${expression.text}")
         }
         var parameter = 0
@@ -22330,6 +22369,9 @@ fun bootstrapConstructorArgumentError(var analyzer: BootstrapAnalyzer, call: Boo
     }
     bootstrapPendingTypedHelp = "parameter `${declaration.parameters[parameter]}` of `${bootstrapSourceVisibleType(call.text)}` expects `${bootstrapShownCodeType(expected)}`, but got `${bootstrapShownCodeType(actual)}`${bootstrapConversionHint(expected, actual)}"
     analyzer.pendingLocation = location
+    if (!bootstrapDiagnosticTypeUnavailable(expected) && !bootstrapDiagnosticTypeUnavailable(actual))
+        analyzer.headline("The constructor parameter `${declaration.parameters[parameter]}` of `${bootstrapSourceVisibleType(call.text)}` needs ${bootstrapTypedValue(expected)}, but this value is `${bootstrapShownCodeType(actual)}`.",
+            bootstrapPendingTypedHelp, bootstrapConversionRepair(expected, actual))
     analyzer.fail("constructor.argument:${call.text}")
     return
 }
@@ -22498,12 +22540,16 @@ fun bootstrapInferIndex(
         val value = "${bootstrapShownCodeType(bootstrapMapValueType(receiver))}?"
         bootstrapPendingTypedHelp =
             "a Map isn't read with `[ ]`; use `${bootstrapIndexShown(expression.children[0], "map")}.get(${bootstrapIndexShown(expression.children[1], "key")})`, which gives `$value` (null when the key is missing)"
+        analyzer.headline("A map does not support indexing with `[ ]`.")
         analyzer.fail("index.receiver:$receiver")
         return "unknown"
     }
     if (index != "unknown" && index != "i64" && analyzer.scalarTypeUnderlying(index) != "i64") {
         bootstrapPendingTypedHelp =
             "an index is an `int`, and this one is `${bootstrapShownCodeType(index)}`${bootstrapConversionHint("i64", index)}"
+        val subject = if (receiver == "string") "A string index" else if (bootstrapIsArrayType(receiver)) "An array index" else "An index"
+        analyzer.headline("$subject must be `int`, but this index is `${bootstrapShownCodeType(index)}`.",
+            bootstrapPendingTypedHelp, bootstrapConversionRepair("i64", index))
         analyzer.fail("index.type")
     }
     if (receiver == "string") result = "i64"
@@ -22516,6 +22562,9 @@ fun bootstrapInferIndex(
         result = result
     } else {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapIndexReceiverHelp(analyzer, receiver, expression, index)
+        if (!bootstrapDiagnosticTypeUnavailable(receiver))
+            analyzer.headline("You cannot index `${bootstrapShownCodeType(receiver)}` with `[ ]`.",
+                "you cannot index `${bootstrapShownCodeType(receiver)}` with `[ ]`. Use an array or a string.", "Use an array or a string.")
         analyzer.fail("index.receiver:$receiver")
         result = "unknown"
     }
@@ -22851,6 +22900,10 @@ fun bootstrapInferMemberCall(
             )) {
                 if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
                     bootstrapAppendValueHelp(bootstrapArrayElementType(receiver), value)
+                val element = bootstrapArrayElementType(receiver)
+                if (!bootstrapDiagnosticTypeUnavailable(element) && !bootstrapDiagnosticTypeUnavailable(value))
+                    analyzer.headline("This array holds `${bootstrapShownCodeType(element)}` values, but the value passed to `append` is `${bootstrapShownCodeType(value)}`.",
+                        bootstrapAppendValueHelp(element, value), bootstrapConversionRepair(element, value))
                 analyzer.fail("append.value")
             } else if (bootstrapImplicitIntegerNarrowing(
                 bootstrapArrayElementType(receiver), analyzer.scalarValueType(value),
@@ -23037,6 +23090,8 @@ fun bootstrapInferMemberCall(
                    suppliedCount < requiredCount) {
             if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
                 bootstrapMethodArityHelp(receiver, expression.text, requiredCount, parameterCount, suppliedCount)
+            analyzer.aritySentence("`${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}`",
+                requiredCount, parameterCount, suppliedCount)
             analyzer.fail("method.arity:${receiver}.${expression.text}@${expression.begin}")
         }
         var argument = 1
@@ -23084,6 +23139,8 @@ fun bootstrapInferMemberCall(
                     bootstrapCallLambdaHelp(analyzer.currentBody, expression, argument, expected) ?? ""
                 val fallback = bootstrapPendingTypedHelp == ""
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument - 1)
+                if (!bootstrapDiagnosticTypeUnavailable(expected) && !bootstrapDiagnosticTypeUnavailable(actual))
+                    analyzer.argumentSentence("${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}", argument, expected, actual)
                 analyzer
                     .fail("method.argument:${receiver}.${expression.text}@${expression.children[argument].begin}:$expected:$actual")
                 val before = analyzer.diagnostics.size
@@ -23240,6 +23297,7 @@ fun bootstrapInferMemberAssign(
             analyzer.failProperty("member.immutable:${receiver}.${expression.text}")
             action = "drop.assign"
         } else if (!bootstrapTypesCompatible(expected, actual)) {
+            analyzer.memberAssignmentSentence(receiver, expression.text, expected, actual)
             analyzer.failProperty("member.assign:${receiver}.${expression.text}")
             action = "drop.assign"
         } else if (!analyzer.delegatedHasSetter(delegated)) action = "drop.assign"
@@ -23252,6 +23310,7 @@ fun bootstrapInferMemberAssign(
     }
     if (expected == "unknown" ||
         !analyzer.typesOrUpcast(expected, actual)) {
+        analyzer.memberAssignmentSentence(receiver, expression.text, expected, actual)
         analyzer.fail("member.assign:${receiver}.${expression.text}")
     } else if (bootstrapImplicitIntegerNarrowing(
         expected, analyzer.scalarValueType(actual), expression.children[1])) {
@@ -24081,14 +24140,14 @@ private fun bootstrapMethodArgumentHelp(receiver: string, method: string, expect
 private fun bootstrapMethodArityHelp(receiver: string, method: string, required: int, total: int, given: int): string =
     bootstrapArityHelp("`${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(method)}`", required, total, given)
 
-private fun bootstrapConstructorArityHelp(declaration: BootstrapDeclaration, given: int): string {
+private fun bootstrapRequiredConstructorArguments(declaration: BootstrapDeclaration): int {
     var required = 0
     var i = 0
     while (i < declaration.parameters.size) {
         if (i >= declaration.parameterDefaults.size || declaration.parameterDefaults[i].kind == "missing") required = required + 1
         i = i + 1
     }
-    bootstrapArityHelp("the constructor for `${bootstrapShownCodeType(declaration.name)}`", required, declaration.parameters.size, given)
+    required
 }
 
 private fun bootstrapDuplicateLocalHelp(name: string): string =
@@ -24592,6 +24651,8 @@ fun bootstrapInferLocal(
     var result = initial
     if (analyzer.hasLocal(expression.text)) {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapDuplicateLocalHelp(expression.text)
+        analyzer.headline("`${bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(expression.text))}` is already declared in this scope.",
+            bootstrapDuplicateLocalHelp(expression.text), "Choose another name or remove the second declaration.")
         analyzer.fail("local.duplicate:${expression.text}")
         analyzer.noteLocalRelated(expression.text, "`${expression.text}` is first declared here")
     } else if (analyzer.redeclaresParameter(expression.text)) {
@@ -25344,6 +25405,7 @@ fun bootstrapInferIf(
             thenType != "void" && elseType != "void") {
             analyzer.inferBegin = expression.children[0].begin
             analyzer.inferSource = analyzer.currentSourceIdentity
+            analyzer.headline("The value before `??` is ${bootstrapTypedValue(thenType)} when present, but the fallback is `${bootstrapShownCodeType(elseType)}`.")
             analyzer.fail(
                 "null-default.type:${bootstrapNormalizeType(thenType)}:${bootstrapNormalizeType(elseType)}"
             )
@@ -25521,6 +25583,10 @@ fun bootstrapInferFor(
     if (elementType == "unknown" && !failedSource) {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
             bootstrapForSourceHelp(analyzer, expression.children[0], sourceType)
+        if (!bootstrapDiagnosticTypeUnavailable(sourceType) && !bootstrapIsArrayType(sourceType) && !bootstrapIsGeneratorType(sourceType))
+            analyzer.headline("A `for` loop cannot iterate over `${bootstrapShownCodeType(sourceType)}`.",
+                "a `for` loop needs an array, a string, a generator or a range, but this value is `${bootstrapShownCodeType(sourceType)}`.",
+                "Use an array, a string, a generator or a range.")
         analyzer.fail("for.source")
         // The iterator is in scope. Its type is missing only because of the source error above.
         failedSource = true
@@ -26057,6 +26123,8 @@ fun bootstrapInferComparison(
                 if (expression.text == "??") analyzer.headline(
                     "The left side of `??` is ${bootstrapTypedValue(left)} and cannot be null, so the fallback is never used.",
                     bootstrapSemanticHelp("null-default.non-null:$resultType"), "Remove `??` and the fallback.")
+                else analyzer.headline("The value before `?.` has type `${bootstrapShownCodeType(resultType)}` and cannot be null here.",
+                    bootstrapSemanticHelp("safe-call.non-null:$resultType"), "Use `.` here. After `?.`, the rest of the chain already runs only when the receiver is present.")
                 analyzer.fail("${if (expression.text == "??") "null-default" else "safe-call"}.non-null:$resultType")
             }
         }
