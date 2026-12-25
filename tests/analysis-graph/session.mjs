@@ -1464,11 +1464,11 @@ async function ownMembers(mode) {
     const cold = fixture(`cold-dot-${mode}`, { 'main.ab': source });
     const file = path.join(cold, 'main.ab');
     const t = await start(cold, { mode });
-    const check = async (text, expected) => {
+    const check = async (text, expected, cursor) => {
         const snapshot = await t.analyze();
         const errors = doc(snapshot, file).diagnostics.filter(d => d.severity !== 'warning');
         assert.deepEqual(errors.map(d => d.code), expected, JSON.stringify(errors));
-        const offset = text.indexOf('.\n') < 0 ? text.length : text.indexOf('.\n') + 1;
+        const offset = cursor ?? (text.indexOf('.\n') < 0 ? text.length : text.indexOf('.\n') + 1);
         const answer = (await t.rpc('query/members', { uri: uri(file), offset, revision: snapshot.revision })).result;
         assert.ok(answer && own(answer, 'cents'), JSON.stringify(answer));
         return errors;
@@ -1481,6 +1481,13 @@ async function ownMembers(mode) {
     const eof = 'class Rate(val cents: int)\nfun main: int = Rate(7).';
     await succeeded(t, 'document/change', { uri: uri(file), version: 2, text: eof });
     await check(eof, [parse]);
+    const call = 'class Rate(val cents: int)\nfun use(value: int): int = value\nfun main: int {\n    val rate = Rate(7)\n    return use(rate.)\n}\n';
+    const cursor = call.indexOf('rate.)') + 5;
+    await succeeded(t, 'document/change', { uri: uri(file), version: 3, text: call });
+    await check(call, [parse], cursor);
+    const complete = call.replace('rate.)', 'rate.cents)');
+    await succeeded(t, 'document/change', { uri: uri(file), version: 4, text: complete });
+    await check(complete, [], cursor);
     await t.close();
 }
 
