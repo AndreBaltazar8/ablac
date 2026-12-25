@@ -1841,6 +1841,19 @@ async function genericBodies(mode) {
 // The name of a `$name` in a template is a use of that name like any other: it has an occurrence with the declaration's id, so that a find
 // of references and a rename cover it (before, the `$plain` of "$plain-${plain}" was left out and the renamed program did not build).
 async function templateNames(mode) {
+    {
+        const input = 'import "api.ab"\nfun main: int = sumFares(100)\n';
+        const p = fixture('template-typo-' + mode, {
+            'main.ab': input, 'api.ab': 'export import "lib.ab"\n',
+            'lib.ab': 'fun <T> sumFare(n: T): T = n\n',
+        });
+        const s = await start(p, {mode});
+        const a = await s.analyze();
+        const [typo] = doc(a, path.join(p, 'main.ab')).diagnostics;
+        assert.ok(typo.help?.some(line => line.includes('did you mean `sumFare`?')), JSON.stringify(typo));
+        assert.ok(typo.fixes?.some(fix => fix.edits.some(edit => edit.newText === 'sumFare')), JSON.stringify(typo));
+        await s.close();
+    }
     const main = [
         'val scope = "g"',
         'fun main: int {',

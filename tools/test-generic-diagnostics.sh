@@ -28,5 +28,9 @@ fun main: int = read(Single(100)) + read(PairPass(80))'
 grep -F 'method.unknown:T.centz@' "$dir/error"
 grep -F 'method.unknown:T.censt@' "$dir/error"
 grep -E '^LLVM compilation failed: .*2 total error' "$dir/error"
+check 'fun main: int = sumFares([Single(100)])'
+grep -F 'did you mean `sumFare`?' "$dir/error"
+check 'fun main: int = hiddenFares(100)'
+if grep -F 'did you mean `hiddenFare`' "$dir/error"; then exit 1; fi
 printf '%s\n' 'import "lib.ab"' 'fun main: int = sumFare([Single(100)])' >"$dir/main.ab"
 "$compiler" --emit-llvm "$dir/main.ab" >/dev/null
