@@ -24,3 +24,19 @@ grep -F 'main.ab:5:18' "$out/error" >/dev/null
 if grep -F '__abla' "$out/error"; then exit 1; fi
 sed -i 's/var count/val count/' "$out/main.ab"
 "$compiler" --emit-llvm "$out/main.ab" >/dev/null
+
+for binding in 'val sums = Map<Key, int>()' 'var sums: Map<Key, int> = Map()'; do
+    cat >"$out/main.ab" <<AB
+class Key(val day: string)
+fun main {
+    $binding
+    sums.set(Key("Saturday"), 1)
+}
+AB
+    reject map.key-type:Key
+    grep -F 'the key type of `sums` is written here' "$out/error" >/dev/null
+    column=20
+    [[ $binding == val* ]] || column=19
+    grep -F "main.ab:3:$column" "$out/error" >/dev/null
+    if grep 'source\[related\]' "$out/legacy"; then exit 1; fi
+done

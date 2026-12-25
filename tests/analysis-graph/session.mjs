@@ -5832,7 +5832,16 @@ async function mapKeyDiagnostics(mode) {
                 assert.ok(error.help.includes('Map keys must be string or int'), detail);
                 assert.ok(cli.stderr.includes('help: Map keys must be string or int'), detail);
                 if (!callers[i]) {
-                    assert.equal(error.related?.length ?? 0, 0, detail);
+                    if (id === 'inferred') {
+                        assert.equal(error.related?.length ?? 0, 0, detail);
+                        continue;
+                    }
+                    const key = [...text.matchAll(/val (\w+) = Map<(bool),/g)][i];
+                    const start = bytes(text.slice(0, key.index + key[0].indexOf(key[2])));
+                    const message = 'the key type of `' + key[1] + '` is written here';
+                    assert.deepEqual(error.related, [{ message, uri: uri(file),
+                        range: { start, end: start + bytes(key[2]) } }], detail);
+                    assert.ok(!cli.stderr.includes('note: ' + message), detail);
                     continue;
                 }
                 if (id === 'helper') assert.equal(error.uri, uri(path.join(p, 'dep.ab')), detail);

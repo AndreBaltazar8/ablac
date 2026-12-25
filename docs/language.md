@@ -676,6 +676,11 @@ one at or beyond the array size. A stored `null` gives the same result.
 
 ### Maps
 
+To group by several fields, use a single unambiguous key. For example,
+concatenate a fixed-width ISO date (`YYYY-MM-DD`) with the shop name.
+The first ten bytes always identify the date, even if the shop name
+contains digits or hyphens.
+
 `Map<K, V>` is a built-in hash map with `string` or `int` keys. Its type
 must be declared where it is created, or named by the constructor:
 `Map<string, int>()` is `Map()` as a `Map<string, int>`:

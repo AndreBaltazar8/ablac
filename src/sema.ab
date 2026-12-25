@@ -19006,6 +19006,27 @@ class BootstrapAnalyzer(
         }
     }
 
+    // Inspect only the start of this local on a failed access. An alias,
+    // a parameter or an inferred key has no written type here to underline.
+    fun noteMapKey(name: string, key: string): void {
+        val offset = this.localDeclaredAt(this.visibleLocalIndex(name))
+        if (offset < 0) return
+        val file = bootstrapGenericSourceFile(this.currentSourceIdentity)
+        val source = this.moduleImports.sources.get(file) ?? ""
+        val rewrite = bootstrapSourceRewriteOf(file)
+        val begin = rewrite.original(offset)
+        if (begin < 0 || begin >= source.size) return
+        val text = source.slice(begin, if (source.size - begin > 512) begin + 512 else source.size)
+        val tokens = bootstrapLex(text)
+        if (tokens.size < 8 || (tokens[0].kind() != BOOTSTRAP_TOKEN_VAL && tokens[0].kind() != BOOTSTRAP_TOKEN_VAR) ||
+            bootstrapTokenText(text, tokens[1]) != name ||
+            (tokens[2].kind() != BOOTSTRAP_TOKEN_EQUAL && tokens[2].kind() != BOOTSTRAP_TOKEN_COLON) ||
+            bootstrapTokenText(text, tokens[3]) != "Map" || bootstrapTokenText(text, tokens[4]) != "<" ||
+            bootstrapTokenText(text, tokens[5]) != bootstrapShownCodeType(key) || tokens[6].kind() != BOOTSTRAP_TOKEN_COMMA) return
+        this.noteRelated("the key type of `$name` is written here", file,
+            rewrite.rewritten(begin + tokens[5].begin()), rewrite.rewritten(begin + tokens[5].end()))
+    }
+
     // Both set and its nested get can discover the same invalid key.
     // Remember only a resolved local in this body, leaving all argument
     // and mutation checks to run on every access.
@@ -19022,6 +19043,7 @@ class BootstrapAnalyzer(
             "A map key must be `string` or `int`, but this key is `${bootstrapShownCodeType(key)}`.",
             bootstrapSemanticHelp("map.key-type:$key"))
         this.fail("map.key-type:$key")
+        if (receiver.kind == "identifier" && (bootstrapCollectSentences || this.display != null)) this.noteMapKey(receiver.text, key)
     }
 
     // A Map<K, V> method: get (V or null), has, set, remove, keys, values,
