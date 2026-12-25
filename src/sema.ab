@@ -19180,7 +19180,10 @@ class BootstrapAnalyzer(
         if (!bootstrapIsMapBuiltinMethod(method)) {
             if (!bootstrapTypeMentions(receiver, "unknown")) {
                 val advice = if (method == "items" && expression.children.size == 1)
-                    " Import `abla/map` and use `for ((key, value) in map.entries())`." else ""
+                    " Import `abla/map` and use `for ((key, value) in map.entries())`."
+                    else if (method == "entry" && expression.children.size == 2)
+                        " Use `map.get(key)` to read and `map.set(key, value)` to update."
+                    else ""
                 this.headline("`${bootstrapShownCodeType(receiver)}` has no method called `$method`.$advice")
             }
             this.fail("map.member:$method")
@@ -22380,7 +22383,7 @@ fun bootstrapInferCall(
         else if (bootstrapIsNullableFunctionType(localType)) analyzer.headline("`${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
         else if (privateModule == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline(
             "No function or class called `${bootstrapShortDiagnosticCode(expression.text)}` is visible here.",
-            bootstrapCallTargetHelp(expression.text), bootstrapMissingFunctionRepair(expression.text, resolvedArgumentTypes))
+            bootstrapCallTargetHelp(expression.text), bootstrapMissingFunctionRepair(expression, resolvedArgumentTypes))
         analyzer.fail(
             if (privateModule != "")
                 "name.private:${expression.text}:$privateModule@${expression.begin}"
@@ -23301,11 +23304,15 @@ fun bootstrapInferMemberCall(
                     )) analyzer.fail("mutex.with.callback-type")
                     result = bootstrapFunctionResultType(callback)
                     if (!bootstrapRegionResultIsIndependent(result)) {
+                        if (bootstrapIsNullableType(result) && bootstrapRegionResultIsIndependent(bootstrapNullableElementType(result)))
+                            analyzer.headline("An optional value (`${bootstrapShownCodeType(result)}`) cannot leave a `Mutex.with` callback.")
                         analyzer.fail("mutex.with.result:$result")
                     }
                 }
             }
         } else {
+            if (expression.text == "lock" && expression.children.size == 1)
+                analyzer.headline("Use `q.with { var j -> … }` to hold the mutex lock until the block ends.")
             analyzer.fail("mutex.member:${expression.text}")
             result = "unknown"
         }
@@ -24861,7 +24868,16 @@ private fun bootstrapDropUntypedPattern(var analyzer: BootstrapAnalyzer, body: B
     analyzer.errors -= 1
 }
 
-private fun bootstrapMissingFunctionRepair(name: string, arguments: array<string>): string {
+private fun bootstrapMissingFunctionRepair(call: BootstrapExpression, arguments: array<string>): string {
+    val name = call.text
+    if (name == "match" && call.children.size == 2 && call.children[1].kind == "lambda")
+        return "Use `when (n) { 1 -> … else -> … }` to match a value."
+    if (arguments.size == 0) {
+        if (name == "HashMap" || name.startsWith("HashMap<"))
+            return "Use `Map` for a hash map, for example `val counts = Map<string, int>()`."
+        if (name == "Vec" || name.startsWith("Vec<"))
+            return "Use a growable array, for example `val xs: array<int> = []` and `xs.append(1)`."
+    }
     if (name == "tcpConnectAddress" && arguments.size == 2)
         return "Import `abla/net` and use `tcpConnect(ipv4Loopback(port), 5000)` for a loopback connection with a timeout in milliseconds."
     if (name == "WaitGroup" && arguments.size == 0)
@@ -24893,7 +24909,19 @@ private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: 
             return "Bind the receiver to a `val` first, then use `if (name != null) { … }`."
         return "Use `if (${target.text} != null) { … }` and refer to `${target.text}` inside the block."
     }
+    if (bootstrapIsNullableType(receiver)) {
+        if (method == "unwrap" && call.children.size == 1)
+            return "Check for `null` before using the value, or use `value ?? fallback`."
+        if (method == "unwrapOr" && call.children.size == 2)
+            return "Use `value ?? fallback` for a default when the value is null."
+    }
     if (bootstrapIsArrayType(receiver)) {
+        if (method == "iter" && call.children.size == 1)
+            return "Loop directly with `for (x in a) { … }` or use `a.mapped { x -> … }` to transform every element now."
+        if (method == "collect" && call.children.size == 1)
+            return "This value is already an array. Use it directly."
+        if (method == "sortByKey" && call.children.size == 2)
+            return "Use `val sorted = a.sortedBy { x, y -> key(x) < key(y) }` for a new array ordered by a key."
         if (method == "add" && call.children.size == 2) return "Use `a.append(value)` to add one element."
         if (method == "joinToString" && receiver == "array:string" && call.children.size <= 2)
             return "Import `abla/text` and use `parts.join(separator)`."
@@ -24903,7 +24931,7 @@ private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: 
         }
         if (method == "push") return "Use `a.append(value)` to add one element."
         if (method == "sort") return "Use `val sorted = a.sortedBy { x, y -> x < y }`. It returns a new array."
-        if (method == "map") return "Use `a.mapped { x -> … }` to build a new array."
+        if (method == "map") return "Use `a.mapped { x -> … }` to build a new array. The block runs now for every element."
         if (method == "shift") return "Check `a.size > 0` before removing the first element with `a.removeAt(0)`."
         if (method == "includes" && bootstrapEqualityByValueType(bootstrapArrayElementType(receiver)))
             return "Use `a.contains(value)`."

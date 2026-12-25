@@ -347,3 +347,92 @@ fun main {
 }
 AB
 "$compiler" --emit-llvm main.ab >/dev/null
+
+# Rust ports. Failed syntax should not consume a later, independent error.
+one 'for (i in 0..=4) { val n = i }' 'already includes both ends'
+expect 'a until b'
+one 'val p = ("blue", 1)' 'instead of a tuple literal'
+one 'val t = thread move { 2 }' 'clone a mutex handle'
+one 'match (n) { 1 -> 2
+    2 -> 3 }' 'when (n)'
+one 'val n = 1; match (n) { 1 => 2, 2 => 3 }' 'when (n)'
+one 'val n = 1; match (n) {}' 'when (n)'
+one 'val m = HashMap<string, int>()' 'for a hash map'
+one 'val xs = Vec<int>()' 'growable array'
+one 'val a = [1]; a.iter().collect()' 'Loop directly'
+one 'val a = [1]; a.collect()' 'already an array'
+one 'val n: int? = null; n.unwrap()' 'Check for `null`'
+one 'val n: int? = null; n.unwrapOr(5)' 'value ?? fallback'
+one 'val m = Map<string, int>(); m.entry("x")' 'map.set(key, value)'
+one 'val a = [1]; a.sortByKey { x -> x }' 'key(x) < key(y)'
+one 'val a = [1]; a.map { x -> x }' 'runs now for every element'
+echo 'resource class Jobs(var n: int)
+fun main { val q = Mutex(Jobs(1)); q.lock().unwrap() }' >main.ab
+reject --emit-llvm main.ab
+expect 'q.with { var j ->'
+expect '1 total error'
+echo 'import "abla/array"
+resource class Jobs(var pending: array<int>)
+fun main {
+    val q = Mutex(Jobs([1]))
+    val x = q.with { var j -> j.pending.removeLastOrNull() }
+}' >main.ab
+reject --emit-llvm main.ab
+expect 'optional value (`int?`)'
+expect '1 total error'
+for body in 'val n = parse()?
+    Ok<int>(n)' 'Ok<int>(parse()?)'; do
+    echo "import \"abla/result\"
+fun parse(): Result<int> = Ok<int>(1)
+fun next(): Result<int> { $body }
+fun main {}" >main.ab
+    reject --emit-llvm main.ab
+    expect 'val n = parse() ?? return'
+    expect '1 total error'
+done
+for code in 'fun parse(): Result<int, string> = Ok<int>(1)
+fun main {}' 'fun main { val x: Result<int, string> = Ok<int>(1) }'; do
+    echo "import \"abla/result\"
+$code" >main.ab
+    reject --emit-llvm main.ab
+    expect 'takes one type argument'
+    expect 'failed<int>("code", "message")'
+    reject --diagnostic-format=legacy --emit-llvm main.ab
+    expect 'generic.arity:Result:1:2'
+    absent 'failed<int>'
+done
+echo 'class Result<T>(val x: T)
+fun main { val n: Result<int, string> = Result<int>(1) }' >main.ab
+reject --emit-llvm main.ab
+absent 'failed<int>'
+echo 'fun main {
+    match (n) { 1 -> 2 }
+    val later =
+}' >main.ab
+reject --emit-llvm main.ab
+expect '2 total error'
+cat >main.ab <<'AB'
+import "abla/result"
+class HashMap(val n: int)
+class Vec(val n: int) {
+    fun iter(): int = n
+    fun unwrap(): int = n
+    fun unwrapOr(value: int): int = value
+}
+fun match(n: int, block: (int) -> int): int = block(n)
+fun parse(): Result<int> = Ok<int>(2)
+fun run(): Result<int> {
+    val n = parse() ?? return
+    Ok<int>(n)
+}
+fun main {
+    val m = HashMap(match(1) { x -> x + 1 })
+    val v = Vec(m.n)
+    val a = v.iter() + v.unwrapOr(2) + v.unwrap()
+    val b = run().unwrap()
+    val c = (a + b)
+    for (i in 0..4) { val n = i }
+    for (i in 0 until 4) { val n = i }
+}
+AB
+"$compiler" --emit-llvm main.ab >/dev/null

@@ -1729,6 +1729,26 @@ class BootstrapParser(
         true
     }
 
+    // A declared match(n) can take a trailing lambda, including { x -> … }.
+    // Only recover an arm that cannot start a lambda.
+    fun recoverMatch(): bool {
+        if (!(bootstrapCollectSentences || bootstrapEditorRecovery)) return false
+        var first = this.position + 1
+        while (this.tokens[first].kind() == BOOTSTRAP_TOKEN_NEWLINE) first += 1
+        if (first + 2 >= this.tokens.size) return false
+        val pattern = this.tokens[first].kind()
+        val arrow = this.tokens[first + 1]
+        val next = this.tokens[first + 2]
+        val fat = arrow.kind() == BOOTSTRAP_TOKEN_EQUAL && next.kind() == BOOTSTRAP_TOKEN_GREATER &&
+            arrow.end() == next.begin()
+        if (!(pattern == BOOTSTRAP_TOKEN_INTEGER && arrow.kind() == BOOTSTRAP_TOKEN_ARROW) &&
+            !(fat && (pattern == BOOTSTRAP_TOKEN_INTEGER || pattern == BOOTSTRAP_TOKEN_IDENTIFIER))) return false
+        this.failAt("STATEMENT_SEPARATOR", "Use `when` to match a value in Abla.",
+            arrow.begin(), if (fat) next.end() else arrow.end(), "write `when (n) { 1 -> … else -> … }`")
+        this.skipBalanced(BOOTSTRAP_TOKEN_LBRACE, BOOTSTRAP_TOKEN_RBRACE)
+        true
+    }
+
     // A statement separator was required here. Leave ordinary calls to try and catch alone.
     fun recoverCatch(start: int): bool {
         val i = this.position
@@ -1836,6 +1856,15 @@ class BootstrapParser(
             this.position + 1 < this.tokens.size &&
             (this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_QUESTION ||
              this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_COLON)
+        if (!continued && before == this.position && this.at(BOOTSTRAP_TOKEN_QUESTION) &&
+            (bootstrapCollectSentences || bootstrapEditorRecovery) && before > 0 &&
+            this.tokens[before - 1].kind() == BOOTSTRAP_TOKEN_RPAREN &&
+            this.tokens[before - 1].end() == this.tokens[before].begin()) {
+            this.fail("EXPRESSION", "A single `?` after a call does not propagate an error.",
+                "in a function returning a `Result`, write `val n = parse() ?? return`")
+            this.position += 1
+            return false
+        }
         if (!continued) this.position = before
         continued
     }
@@ -2633,6 +2662,12 @@ class BootstrapParser(
         val kind = bootstrapTokenKindName(start.kind())
         this.position = this.position + 1
         this.skipSeparators()
+        if (kind == "thread" && (bootstrapCollectSentences || bootstrapEditorRecovery) &&
+            this.atContextualKeyword("move", BOOTSTRAP_TOKEN_LBRACE)) {
+            this.fail("SUSPENDING_BODY", "A thread block already moves the handles it captures.",
+                "write `thread { … }` and clone a mutex handle first if the caller still needs it")
+            this.position += 1
+        }
         if (!this.at(BOOTSTRAP_TOKEN_LBRACE)) {
             this.fail(
                 "SUSPENDING_BODY",
@@ -3553,6 +3588,14 @@ class BootstrapParser(
             this.skipSeparators()
             val expression = this.parseExpression()
             this.skipSeparators()
+            if (this.at(BOOTSTRAP_TOKEN_COMMA) && (bootstrapCollectSentences || bootstrapEditorRecovery)) {
+                val close = bootstrapRecoveryClose(this.tokens, this.position, BOOTSTRAP_TOKEN_RPAREN)
+                if (close >= 0) {
+                    this.fail("EXPECTED_TOKEN", "Parentheses group one expression in Abla.",
+                        "use a class with named fields instead of a tuple literal")
+                    this.position = close
+                }
+            }
             this.expectClose(BOOTSTRAP_TOKEN_RPAREN, token)
             expression
         } else if (this.consume(BOOTSTRAP_TOKEN_LBRACKET)) {
@@ -3594,6 +3637,14 @@ class BootstrapParser(
             BootstrapExpression("array", "", token.begin(), end.end(), elements)
         } else if (this.at(BOOTSTRAP_TOKEN_LBRACE)) {
             this.parseLambda()
+        } else if (token.kind() == BOOTSTRAP_TOKEN_EQUAL && this.position > 0 &&
+            this.tokens[this.position - 1].kind() == BOOTSTRAP_TOKEN_RANGE &&
+            this.tokens[this.position - 1].end() == token.begin() && (bootstrapCollectSentences || bootstrapEditorRecovery)) {
+            this.fail("EXPRESSION", "In Abla, `a..b` already includes both ends.",
+                "remove `=` for an inclusive range or write `a until b` to exclude the end")
+            this.position += 1
+            this.skipSeparators()
+            this.parseUnary()
         } else {
             this.fail(
                 "EXPRESSION",
@@ -3780,6 +3831,8 @@ class BootstrapParser(
                 )
                 more = more
             } else if (this.at(BOOTSTRAP_TOKEN_LBRACE)) {
+                if (expression.kind == "call" && expression.text == "match" && expression.children.size == 1 &&
+                    this.recoverMatch()) continue
                 val lambda = this.parseLambda()
                 if (expression.kind == "call.value") {
                     val valueArguments: array<BootstrapExpression> = []
