@@ -1,6 +1,7 @@
 import "source_rewrite.ab"
 import "diagnostic_positions.ab"
 import "named_overload.ab"
+import "auto_copy.ab"
 import "named_arguments.ab"
 import "analysis_budget.ab"
 import "call_targets.ab"
@@ -15554,6 +15555,24 @@ class BootstrapAnalyzer(
         identity
     }
 
+    // Mirror named-call selection: a written copy member takes precedence.
+    fun canCopyField(receiver: string, field: string): bool {
+        val index = this.typeDeclarations.find(receiver)
+        if (index < 0 || this.declarations[index].kind != "class") return false
+        val owner = this.declarations[index]
+        if (bootstrapAutoCopyUnavailable(this, owner) != "" || this.fieldType(receiver, "copy") != "unknown" ||
+            (this.generics.hasExtension("copy") && bootstrapGenericExtensionFor(this.generics, "copy", receiver) >= 0)) return false
+        for (method in owner.methods) if (method.name == "copy") return false
+        for (decl in this.declarations) {
+            if (decl.name == "copy" && decl.extensionOwner != "" &&
+                bootstrapNormalizeType(decl.extensionOwner) == receiver) return false
+        }
+        for (i in 0 until owner.parameters.size) {
+            if (owner.parameters[i] == field) return !bootstrapIsLazyMemberProperty(owner, i)
+        }
+        false
+    }
+
     fun fieldIsMutable(owner: string, field: string): bool {
         var result = false
         val declarationIndex = this.typeDeclarations.find(owner)
@@ -23562,7 +23581,9 @@ fun bootstrapInferMemberAssign(
     if (!analyzer.fieldIsMutable(receiver, expression.text)) {
         bootstrapPendingTypedHelp = "`${expression.text}` is a `val` field of `${bootstrapShownType(receiver)}`, set when the object is made; declare it `var ${expression.text}` in the class to assign it, or make a new `${bootstrapShownType(receiver)}`"
         analyzer.headline("The field `${bootstrapShownCodeType(receiver)}.${expression.text}` is a `val` and cannot be reassigned.",
-            bootstrapPendingTypedHelp, "Declare `var ${expression.text}` in the class or make a new `${bootstrapShownCodeType(receiver)}`.")
+            bootstrapPendingTypedHelp, if (analyzer.canCopyField(receiver, expression.text))
+                "Use `.copy(${expression.text} = ...)` to make a new `${bootstrapShownCodeType(receiver)}` with that field changed."
+            else "Declare `var ${expression.text}` in the class or make a new `${bootstrapShownCodeType(receiver)}`.")
         analyzer.fail("member.immutable:${receiver}.${expression.text}")
         analyzer.noteTypeRelated(receiver, "`${bootstrapShownType(receiver)}` is declared here")
     }

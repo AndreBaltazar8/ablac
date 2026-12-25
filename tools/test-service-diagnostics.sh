@@ -84,3 +84,22 @@ import "abla/process"
 fun stopServer(server: ChildProcess) { defer { val status = server.stop() } }
 fun main {}
 AB
+
+reject 1 <<'AB'
+import "abla/http/event"
+fun main {
+    val opts = httpEventServerOptions()
+    opts.drainTimeoutMilliseconds = 500
+}
+AB
+has '.copy(drainTimeoutMilliseconds = ...)'
+accept <<'AB'
+import "abla/http/event"
+fun main { val opts = httpEventServerOptions().copy(drainTimeoutMilliseconds = 500) }
+AB
+reject 1 <<'AB'
+class Custom(val n: int) { fun copy(): int = n }
+fun main { val x = Custom(1); x.n = 2 }
+AB
+has 'member.immutable:Custom.n'
+if grep -F '.copy(' "$tmp/errors"; then exit 1; fi
