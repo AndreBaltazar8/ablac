@@ -2,6 +2,7 @@
 set -euo pipefail
 compiler=${1:-build/ablac}
 [[ $compiler == /* ]] || compiler="$PWD/$compiler"
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 watch=
 trap 'if [[ -n $watch ]]; then kill "$watch" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
@@ -16,6 +17,12 @@ if [[ $(uname) != Linux ]]; then
     usage 1
     grep -F 'requires Linux' out
     exit 0
+fi
+# build/ablac is the development launcher. Its supervisors take a signal sent
+# to the started process, so signal the compiler itself.
+if [[ -x $compiler.bin ]]; then
+    compiler=$compiler.bin
+    export ABLA_SYSROOT=${ABLA_SYSROOT:-$root}
 fi
 for value in 0 -1 +2 2x 18446744073709551617; do
     usage "$value"
