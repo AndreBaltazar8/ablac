@@ -317,6 +317,44 @@ loader. It does not compile foreign project source or introduce implicit
 libraries from source inspection. The root application chooses and audits its
 native dependencies; dependency manifests do not silently add linker inputs.
 
+### A local C archive
+
+On hosted x86-64 Linux with Clang, put these three files in an empty
+directory. Use a library name in `abla.toml` and give the linker its
+search path separately.
+
+```toml
+name = "ledger"
+version = "0.1.0"
+entry = "main.ab"
+nativeLibraries = ["rebate"]
+```
+
+Save this as `rebate.c`. On this target a C `long` and an Abla `int` are
+both signed 64-bit integers.
+
+```c
+long rebate(long cents) { return cents / 10; }
+```
+
+In `main.ab` declare the C function with the same argument and return types.
+
+```abla fragment
+import "abla/io"
+extern:"c" fun rebate(cents: int): int
+fun main { println("${rebate(250)}") }
+```
+
+From that directory, build the archive before linking the application.
+The last command prints `25`.
+
+```sh
+clang -c rebate.c -o rebate.o
+llvm-ar rcs librebate.a rebate.o
+LIBRARY_PATH="$PWD" ablac build --project . -o ledger
+./ledger
+```
+
 ## Lock, cache, offline mode, and vendoring
 
 Create or explicitly refresh the lock with:
