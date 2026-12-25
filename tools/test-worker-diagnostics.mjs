@@ -68,3 +68,8 @@ for (const call of ['await job.timeout(50)', 'job.cancel()']) {
 refused('await-number', 'fun main { val x = await 1 }', 'await.type:i64', 'but this value is `int`')
 refused('await-missing', 'fun main { val x = await missing() }', 'call.target:missing', 'missing')
 compile('await-fixed', job + 'val x = await job\n}')
+
+const hits = 'import "abla/io"\nvar hits: int by TVar(0)\nfun main { '
+refused('read', hits + 'println("hits=$hits") }', 'stm.outside-atomic:hits', 'Read `hits` inside `atomic { hits }`')
+refused('write', hits + 'hits = 1 }', 'stm.outside-atomic:hits', 'Write to `hits` inside a transaction')
+compile('read-write', hits + 'atomic { hits = 1 }\n println("${atomic { hits }}") }')
