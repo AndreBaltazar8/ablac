@@ -53,10 +53,19 @@ for (const [i, [code, source, sentence, help]] of cases.entries()) {
   const legacy = emit(file, true)
   const headers = legacy.match(/^error\[E_SEMANTIC\]: .*$/gm) ?? []
   assert.ok(headers[0]?.startsWith('error[E_SEMANTIC]: ' + code), legacy)
+  if (sentence === update) {
+    assert.equal(headers.length, 2, legacy)
+    assert.deepEqual(human.match(/^detail: .*$/gm), ['detail: ' + code], human)
+    assert.ok(human.includes('1 total error'), human)
+    assert.deepEqual(human.match(/^error\[E_SEMANTIC\]: .*$/gm),
+      ['error[E_SEMANTIC]: ' + update.replaceAll('@', String.fromCharCode(96))], human)
+    assert.equal(human.match(/^  --> .*$/m)?.[0], legacy.match(/^  --> .*$/m)?.[0])
+    continue
+  }
   assert.deepEqual(human.match(/^detail: .*$/gm), headers.map(h => h.replace('error[E_SEMANTIC]: ', 'detail: ')), human)
   assert.deepEqual(human.match(/^(?:source\[|  --> |note: |LLVM compilation).*$/gm), legacy.match(/^(?:source\[|  --> |note: |LLVM compilation).*$/gm))
   assert.deepEqual(human.match(/^error\[E_SEMANTIC\]: .*$/gm),
-    Array(sentence === update ? 2 : 1).fill('error[E_SEMANTIC]: ' + sentence.replaceAll('@', String.fromCharCode(96))), human)
+    Array(1).fill('error[E_SEMANTIC]: ' + sentence.replaceAll('@', String.fromCharCode(96))), human)
   if (help) assert.ok(human.split('\n').some(line => line.startsWith('help: ') && line.includes(help)), human)
 }
 console.log('diagnostic sentences: ' + cases.length + ' examples, including map writes and Result defaults')

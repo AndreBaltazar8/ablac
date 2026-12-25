@@ -186,3 +186,13 @@ expect '4 total error'
 echo 'fun f(s: string): string = s
 fun main { val s = f("hello") }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+one 'val d = Map<string, int>(); val qty = d.get("k", 0)' 'map.get(key) ?? fallback'
+one 'val d = Map<string, int>(); d["tea"] = 1' 'map.set(key, value)'
+one 'val d = Map<string, int>(); d["tea"] += 1' 'map.get(key) ?? 0'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect '3 total error'
+echo 'fun main { val d = Map<string, int>(); d["tea"] += missing }' >main.ab
+reject --emit-llvm main.ab
+expect 'missing'
+expect 'map.set(key, value)'

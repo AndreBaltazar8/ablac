@@ -19151,6 +19151,8 @@ class BootstrapAnalyzer(
                 this.diagnostics = "${this.diagnostics}help: `getOrDefault` is in `abla/map` (add `import \"abla/map\"`) and takes a value that is an integer, a float, `bool` or `string`; for a class, an array or a resource write `m.get(key) ?? fallback`\n"
             }
         } else if (expression.children.size != arity) {
+            if (method == "get" && expression.children.size == 3)
+                this.headline("`Map.get` takes just the key. Use `map.get(key) ?? fallback` for a default.")
             this.fail("map.$method.arity")
         } else {
             if (arity >= 2) {
@@ -22984,6 +22986,28 @@ fun bootstrapInferIndexAssign(
     }
     val receiver = bootstrapBorrowElementType(rawReceiver)
     val index = analyzer.infer(expression.children[1])
+    if (bootstrapIsMapType(receiver) && (bootstrapCollectSentences || analyzer.display != null)) {
+        // A compound update contains a synthetic read of the same invalid target.
+        // Check the written operand independently, without diagnosing that read.
+        val rhs = expression.children[2]
+        val compound = rhs.begin == expression.begin && rhs.children.size == 2 &&
+            rhs.children[0].kind == "index" && rhs.children[0].begin == expression.begin
+        // Keep the first diagnostic's identity and location. A compound
+        // assignment first fails on the indexed read, a plain one after
+        // checking the stored value.
+        if (compound) {
+            analyzer.headline(if (rhs.kind == "+" && bootstrapMapValueType(receiver) == "i64")
+                "A map is updated with `map.set(key, value)`. To add to a count, use `map.set(key, (map.get(key) ?? 0) + amount)`."
+                else "A map is updated with `map.set(key, value)`.")
+            analyzer.fail("index.receiver:$receiver")
+            analyzer.infer(rhs.children[1])
+            return "unknown"
+        }
+        val stored = analyzer.infer(rhs)
+        analyzer.headline("A map is updated with `map.set(key, value)`.")
+        analyzer.fail(if (index != "i64" && analyzer.scalarTypeUnderlying(index) != "i64") "index.assign-index" else "index.assign-value")
+        return stored
+    }
     // A lambda takes its parameter types from the element type.
     if (bootstrapIsArrayType(receiver)) {
         analyzer.contextualizeLambdaParameters(
