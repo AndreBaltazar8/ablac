@@ -222,6 +222,24 @@ check_links() { # $1 = document, $2 = its name for messages
     done < <(markdown_links "$doc")
 }
 
+# Run only the repository's own checklist, never shell blocks from a supplied document.
+check_library_recipe() (
+    set -e
+    cd "$1"
+    mkdir bin
+    printf '%s\n' '#!/bin/sh' 'exec "$DOC_COMPILER" "$@"' >bin/ablac
+    chmod +x bin/ablac
+    export DOC_COMPILER="$compiler" PATH="$PWD/bin:$PATH"
+    ablac new sample --lib
+    cd sample
+    echo 'private fun helper(): string = "internal"' >>src/lib.ab
+    { echo '```abla'; cat examples/hello.ab; echo '```'; } >>README.md
+    sh ../files/check-example.sh
+    sed 's/^private fun helper/fun helper/' src/lib.ab >src/public.ab.tmp
+    mv src/public.ab.tmp src/lib.ab
+    if sh ../files/check-example.sh; then exit 1; fi
+)
+
 for doc in "$@"; do
     name=${doc#"$project_root"/}
     if [[ -z ${DOC_EXAMPLES_FILTER:-} && ${DOC_EXAMPLES_COMPILE_TIME:-0} != 1 ]]; then check_links "$doc" "$name"; fi
@@ -273,6 +291,15 @@ for doc in "$@"; do
         cp "$doc_dir/blocks/$n" "$dir/main.ab"
         printf '%s\0%s\0%s\0%s\0' "${mode:-run}" "$dir/main.ab" "$location" "$dir" >>"$work/examples"
     done <"$doc_dir/blocks/index"
+    if [[ $doc -ef $project_root/docs/library-author.md && -z ${DOC_EXAMPLES_FILTER:-} &&
+          ${DOC_EXAMPLES_COMPILE_TIME:-0} != 1 ]]; then
+        set +e
+        check_library_recipe "$doc_dir" >"$doc_dir/check.log" 2>&1
+        status=$?
+        set -e
+        if ((status == 0)); then passed=$((passed + 1))
+        else fail "$name" "library checklist failed" "$doc_dir/check.log"; fi
+    fi
 done
 
 # Every example is set up in its own directory above (a document's `file=`

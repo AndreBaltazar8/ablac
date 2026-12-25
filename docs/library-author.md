@@ -26,6 +26,35 @@ in an editor with the Abla language server to check its signature and comment.
 `ablac doc` generates reference pages and coverage for the standard library
 only. It does not generate a reference for the current project.
 
+## Check what a reader can copy
+
+Copy the whole of `examples/hello.ab` into the first Abla code block in
+`README.md`. Open the block with `` ```abla `` and close it with `` ``` ``. Keep
+the relative imports as they are and tell readers to save the example in
+`examples/`.
+
+You can also test that a helper stays private. For this example add
+`private fun helper(): string = "internal"` to `src/lib.ab`. Save the
+following as `check-example.sh` and run `sh check-example.sh` from the
+project root in CI. The script compares the README with the file it runs.
+It checks the reason for the compile failure too, so a broken import
+can't make the privacy test pass.
+
+```sh file=check-example.sh
+set -eu
+mkdir -p build
+awk '/^```abla$/{example=1; next} /^```$/{if (example) exit} example' README.md >build/readme.ab
+cmp build/readme.ab examples/hello.ab
+ablac run examples/hello.ab
+echo 'import "../src/lib.ab"
+fun main { helper() }' >build/private.ab
+if ablac --diagnostic-format=legacy build build/private.ab -o build/private >build/private.log 2>&1; then
+    echo "Expected helper to be private" >&2
+    exit 1
+fi
+grep -F 'error[E_SEMANTIC]: name.private:helper:' build/private.log
+```
+
 ## Tag a local revision
 
 ```sh
