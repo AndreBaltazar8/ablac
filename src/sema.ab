@@ -19224,6 +19224,8 @@ class BootstrapAnalyzer(
             if (!bootstrapTypeMentions(receiver, "unknown")) {
                 val advice = if (method == "items" && expression.children.size == 1)
                     " Import `abla/map` and use `for ((key, value) in map.entries())`."
+                    else if (method == "GetValueOrDefault" && (expression.children.size == 2 || expression.children.size == 3))
+                        " Use `map.get(key) ?? fallback` when the key is missing."
                     else if (method == "entry" && expression.children.size == 2)
                         " Use `map.get(key)` to read and `map.set(key, value)` to update."
                     else ""
@@ -19914,6 +19916,9 @@ class BootstrapAnalyzer(
                     "${this.diagnostics}warning[W_SUBPARSER_NOT_EXPANDED]: ${this.currentSourceIdentity}: subparser `\$${expression.text}` is not expanded during analysis (its code is not run in the editor)\nsource[semantic]:${this.currentSourceIdentity}:${expression.begin}:${expression.end}\n"
                 result = "opaque"
             } else {
+                if (expression.text == "" && bootstrapBeforeQuote(this, expression.begin))
+                    this.headline("Put the dollar sign inside the string.", bootstrapSemanticHelp("subparser.unknown:"),
+                        "Write `\"Hi \$name\"` or `\"Total: \${n + 1}\"`.")
                 this.fail("subparser.unknown:${expression.text}@${expression.begin}")
                 result = "unknown"
             }
@@ -21579,6 +21584,10 @@ fun bootstrapInferIdentifier(
         val category = if (kind == "type" && analyzer.enumTypeIndex(expression.text) >= 0) "enum" else kind
         if (analyzer.currentSourceIdentity != "" && expression.end > expression.begin)
             analyzer.pendingLocation = "source[semantic]:${analyzer.currentSourceIdentity}:${expression.begin}:${expression.end}\n"
+        if (bootstrapIsLibraryJson(analyzer, expression.text) &&
+            bootstrapStaticCall(analyzer.currentBody, expression) == "parse")
+            analyzer.headline("Use `jsonParse(text)` to parse JSON.", bootstrapSemanticHelp("class.as-value:Json"),
+                "Check `parsed.succeeded` before reading `parsed.value`.")
         analyzer.fail("$category.as-value:${expression.text}@${expression.begin}")
         return "unknown"
     }
@@ -21626,7 +21635,7 @@ fun bootstrapInferIdentifier(
             "No value called `${bootstrapShortDiagnosticCode(expression.text)}` is visible here.",
             bootstrapIdentifierHelp(expression.text), if (implicit) bootstrapLambdaNameRepair()
             else if (expression.text == "None") "Use `null` for a missing value."
-            else "Check its spelling or declare it before use.")
+            else bootstrapIdentifierRepair(analyzer, expression))
         analyzer.fail(
             if (privateModule != "")
                 "name.private:${expression.text}:$privateModule@${expression.begin}"
@@ -22913,7 +22922,17 @@ fun bootstrapInferMember(
                 }
             }
             val specific = bootstrapPendingTypedHelp != ""
-            if (expression.text == "length" && (receiver == "string" || bootstrapIsArrayType(receiver) || bootstrapIsMapType(receiver)))
+            if (expression.text == "Length" && receiver == "string")
+                analyzer.headline("A string's `.size` counts bytes. It has no `Length` field.")
+            else if ((expression.text == "Count" || expression.text == "Length") && bootstrapIsArrayType(receiver))
+                analyzer.headline("Use `.size` for the number of elements in an array.")
+            else if (expression.text == "Keys" && bootstrapIsMapType(receiver))
+                analyzer.headline("Use `map.keys()` to get the keys of a map.")
+            else if (expression.text == "Count" && bootstrapIsMapType(receiver))
+                analyzer.headline("Use `map.size` for the number of entries in a map.")
+            else if (expression.text == "Result" && bootstrapIsTaskType(receiver))
+                analyzer.headline("Use `await job` to run the task and get its result.")
+            else if (expression.text == "length" && (receiver == "string" || bootstrapIsArrayType(receiver) || bootstrapIsMapType(receiver)))
                 analyzer.headline("`${bootstrapShownCodeType(receiver)}` has no field called `length`. Use `.size`${if (receiver == "string") " for the byte count" else ""}.")
             else analyzer.headline("`${bootstrapShownCodeType(receiver)}` has no visible field called `${bootstrapShortDiagnosticCode(expression.text)}`.")
             analyzer.fail("member:${receiver}.${expression.text}")
@@ -24949,14 +24968,51 @@ private fun bootstrapDropUntypedPattern(var analyzer: BootstrapAnalyzer, body: B
     analyzer.errors -= 1
 }
 
+private fun bootstrapBeforeQuote(analyzer: BootstrapAnalyzer, begin: int): bool {
+    val rewrite = bootstrapSourceRewriteOf(bootstrapGenericSourceFile(analyzer.currentSourceIdentity))
+    // Files with no rewrites normally have no retained source.
+    val source = if (rewrite.originalSource != "") rewrite.originalSource else Path(rewrite.path).readText()
+    val at = rewrite.original(begin)
+    at >= 0 && at + 1 < source.size && source[at] == 36 && source[at + 1] == 34
+}
+
+// Look only at the failed receiver itself, never a same-named call elsewhere.
+private fun bootstrapStaticCall(tree: BootstrapExpression, receiver: BootstrapExpression): string {
+    if (tree.kind == "member.call" && tree.children.size == 2 && tree.children[0] == receiver) return tree.text
+    for (child in tree.children) {
+        val found = bootstrapStaticCall(child, receiver)
+        if (found != "") return found
+    }
+    ""
+}
+
+private fun bootstrapIdentifierRepair(analyzer: BootstrapAnalyzer, expression: BootstrapExpression): string {
+    val name = expression.text
+    if (name == "Task" || name == "File" || name == "Int32" || name == "int") {
+        val method = bootstrapStaticCall(analyzer.currentBody, expression)
+        if (name == "Task") {
+            if (method == "Run") return "Use `task { … }` and `await job`. A task starts when awaited. Use `thread { … }` to start immediately."
+            if (method == "Delay") return "Import `abla/process/time` and use `sleep(milliseconds)`. It blocks the current thread."
+            if (method == "WhenAll") return "Use `for (job in move(pending)) { val result = await job }` for sequential work. Awaiting one by one is not `Task.WhenAll`."
+        }
+        if (name == "File") {
+            if (method == "ReadAllText") return "Import `abla/fs` and use `Path(path).readText()`, or `readTextResult()` to detect a failed read."
+            if (method == "ReadLines") return "Import `abla/io/lines` and open `fileLines(path)`. Check each `readLine(maximumBytes)` result."
+        }
+        if ((name == "int" || name == "Int32") && method == "Parse")
+            return "Use `text.parseInt()`. Handle `null` for invalid input or overflow."
+    }
+    "Check its spelling or declare it before use."
+}
+
 private fun bootstrapMissingFunctionRepair(call: BootstrapExpression, arguments: array<string>): string {
     val name = call.text
     if (name == "match" && call.children.size == 2 && call.children[1].kind == "lambda")
         return "Use `when (n) { 1 -> … else -> … }` to match a value."
     if (arguments.size == 0) {
-        if (name == "HashMap" || name.startsWith("HashMap<"))
+        if (name == "Dictionary" || name.startsWith("Dictionary<") || name == "HashMap" || name.startsWith("HashMap<"))
             return "Use `Map` for a hash map, for example `val counts = Map<string, int>()`."
-        if (name == "Vec" || name.startsWith("Vec<"))
+        if (name == "List" || name.startsWith("List<") || name == "Vec" || name.startsWith("Vec<"))
             return "Use a growable array, for example `val xs: array<int> = []` and `xs.append(1)`."
     }
     if (name == "tcpConnectAddress" && arguments.size == 2)
@@ -24997,17 +25053,20 @@ private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: 
             return "Use `value ?? fallback` for a default when the value is null."
     }
     if (bootstrapIsArrayType(receiver)) {
+        if (method == "Count" && call.children.size == 1) return "Use `a.size` for the number of elements."
+        if (method == "Sum" && call.children.size == 1 && (receiver == "array:i64" || receiver == "array:f64"))
+            return "Import `abla/array/query` and use `a.sum()`."
         if (method == "iter" && call.children.size == 1)
             return "Loop directly with `for (x in a) { … }` or use `a.mapped { x -> … }` to transform every element now."
         if (method == "collect" && call.children.size == 1)
             return "This value is already an array. Use it directly."
         if (method == "sortByKey" && call.children.size == 2)
             return "Use `val sorted = a.sortedBy { x, y -> key(x) < key(y) }` for a new array ordered by a key."
-        if (method == "add" && call.children.size == 2) return "Use `a.append(value)` to add one element."
+        if ((method == "add" || method == "Add") && call.children.size == 2) return "Use `a.append(value)` to add one element."
         if (method == "joinToString" && receiver == "array:string" && call.children.size <= 2)
             return "Import `abla/text` and use `parts.join(separator)`."
         if (call.children.size == 2 && call.children[1].kind == "lambda") {
-            if (method == "sortedByDescending") return "Use `a.sortedBy { x, y -> key(x) > key(y) }` to get a new array in descending order."
+            if (method == "sortedByDescending" || method == "OrderByDescending") return "Use `a.sortedBy { x, y -> key(x) > key(y) }` to get a new array in descending order."
             if (method == "groupBy") return "Group the elements in a loop with a `Map` of arrays. Look up each group with `get`, append the element and store it with `set`."
         }
         if (method == "push") return "Use `a.append(value)` to add one element."
@@ -25037,6 +25096,9 @@ private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: 
                 return "Accept blocks without a timeout. Stop accepting, call `close()` on the listener and await the workers for existing connections."
         }
     }
+    if (bootstrapIsLibraryJson(analyzer, receiver) && ((method == "keys" && call.children.size == 1) ||
+        (method == "keyAt" && call.children.size == 2)))
+        return "Use `for (key in obj.keys) { val value = obj.get(key) }`. The indexed method `keyAt(i)` belongs to `JsonNode`."
     if (receiver == "Path" && (method == "lines" || method == "readLines")) {
         val index = analyzer.typeDeclarations.find(receiver)
         if (index >= 0) {

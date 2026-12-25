@@ -446,3 +446,63 @@ fun main {
 }
 AB
 "$compiler" --emit-llvm main.ab >/dev/null
+
+# Coming from C#. Each failure has one actionable message.
+csharp() {
+    printf '%s\n' 'import "abla/io"' 'import "abla/array"' 'import "abla/json"' "fun main { $1 }" >main.ab
+    reject --emit-llvm main.ab
+    expect "$2"
+    [[ $(grep -c '^error\[' log) == 1 ]] || { cat log; exit 1; }
+}
+csharp 'val name = "Ada"; println($"Hi {name}")' 'Hi $name'
+csharp 'val a = [1]; val b = a.mapped { x => x+1 }' '{ x -> x + 1 }'
+csharp 'val a = [1]; val b = a.OrderByDescending(x => x)' 'sortedBy'
+csharp 'foreach (var n in [1,2]) println("$n")' 'for (n in'
+csharp 'var n = 0; n++' 'n += 1'
+csharp 'val x = Task.Run { 42 }' 'task {'
+csharp 'await Task.Delay(1)' 'sleep'
+csharp 'val jobs = [task { 1 }]; val x = await Task.WhenAll(jobs)' 'one by one'
+csharp 'val job = task { 1 }; val x = job.Result' 'await'
+csharp 'val x = File.ReadAllText("x")' 'readTextResult'
+csharp 'val x = File.ReadLines("x")' 'fileLines'
+csharp 'val x = Json.parse("{}")' 'jsonParse(text)'
+csharp 'val x = jsonParse("{}").value.keys()' 'obj.keys'
+csharp 'val x = jsonParse("{}").value.keyAt(0)' 'JsonNode'
+csharp 'val x = Dictionary<string,int>()' 'Map<string, int>()'
+csharp 'val x = List<int>()' 'array<int> = []'
+csharp 'val x = [1]; x.Add(2)' 'append'
+csharp 'val x = [1].Count' '.size'
+csharp 'val x = [1].Count()' '.size'
+csharp 'val x = "é".Length' 'bytes'
+csharp 'val m = Map<string,int>(); val keys = m.Keys' 'keys()'
+csharp 'val m = Map<string,int>(); val v = m.GetValueOrDefault("a")' 'get(key) ??'
+csharp 'val x = [1].Sum()' 'abla/array/query'
+csharp 'val x = Int32.Parse("1")' 'parseInt()'
+csharp 'val x = int.Parse("1")' 'parseInt()'
+printf '%s\n' 'async fun run(): int = 1' 'fun main {}' >main.ab
+reject --emit-llvm main.ab
+expect 'Task<int>'
+printf '%s\n' 'fun main {' 'foreach (var n in [1,2]) { val x = n }' 'val other = ' '}' >main.ab
+reject --emit-llvm main.ab
+expect 'for (n in'
+expect 'other'
+cat >main.ab <<'AB'
+class Values(val Length: int) {
+    fun Add(n: int): int = n
+    fun Run(): int = 1
+    fun ReadAllText(): int = 1
+    fun parse(): int = 1
+}
+fun foreach(n: int): int = n
+fun async(): int = 2
+fun Dictionary(): int = 3
+fun List(): int = 4
+fun main {
+    val Task = Values(1)
+    val File = Values(2)
+    val Json = Values(3)
+    val total = Task.Run() + File.ReadAllText() + Json.parse() + File.Length + Task.Add(1)
+    val x = foreach(async()) + Dictionary() + List()
+}
+AB
+"$compiler" --emit-llvm main.ab >/dev/null

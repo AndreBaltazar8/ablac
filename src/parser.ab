@@ -2934,6 +2934,10 @@ class BootstrapParser(
         this.expect(BOOTSTRAP_TOKEN_FOR)
         this.expect(BOOTSTRAP_TOKEN_LPAREN)
         this.skipSeparators()
+        this.parseForHeader(start)
+    }
+
+    fun parseForHeader(start: BootstrapToken): BootstrapExpression {
         // `for (x in xs)`, `for ((a, b) in xs)` (the element taken apart), `for (i, x in xs)` and `for (i, (a, b) in xs)`.
         var name = this.tokens[this.position]
         var pattern = false
@@ -3396,6 +3400,22 @@ class BootstrapParser(
         false
     }
 
+    // The greater-than sign cannot start an expression. Consume it only
+    // for a contiguous => after a name, then parse the body once.
+    fun recoverArrow(callee: string): bool {
+        val at = this.position
+        if (!(bootstrapCollectSentences || bootstrapEditorRecovery) || at < 2 ||
+            this.tokens[at - 1].kind() != BOOTSTRAP_TOKEN_EQUAL ||
+            this.tokens[at - 1].end() != this.tokens[at].begin() ||
+            this.tokens[at - 2].kind() != BOOTSTRAP_TOKEN_IDENTIFIER) return false
+        this.fail("EXPRESSION", "A lambda uses `->` inside braces.",
+            if (callee == "OrderByDescending") "use `a.sortedBy { x, y -> key(x) > key(y) }` for descending order"
+            else "write the lambda as `{ x -> x + 1 }`")
+        this.position += 1
+        this.skipSeparators()
+        true
+    }
+
     fun parsePrimary(): BootstrapExpression {
         val token = this.tokens[this.position]
         val expansion = this.expansionAt(token.begin())
@@ -3637,6 +3657,8 @@ class BootstrapParser(
             BootstrapExpression("array", "", token.begin(), end.end(), elements)
         } else if (this.at(BOOTSTRAP_TOKEN_LBRACE)) {
             this.parseLambda()
+        } else if (token.kind() == BOOTSTRAP_TOKEN_GREATER && this.recoverArrow("")) {
+            this.parseUnary()
         } else if (token.kind() == BOOTSTRAP_TOKEN_EQUAL && this.position > 0 &&
             this.tokens[this.position - 1].kind() == BOOTSTRAP_TOKEN_RANGE &&
             this.tokens[this.position - 1].end() == token.begin() && (bootstrapCollectSentences || bootstrapEditorRecovery)) {
@@ -3713,6 +3735,16 @@ class BootstrapParser(
                 val paren = this.tokens[this.position]
                 this.position = this.position + 1
                 this.skipSeparators()
+                if (this.at(BOOTSTRAP_TOKEN_VAR) && expression.kind == "identifier" && expression.text == "foreach" &&
+                    (bootstrapCollectSentences || bootstrapEditorRecovery) && this.position + 2 < this.tokens.size &&
+                    this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+                    this.tokens[this.position + 2].kind() == BOOTSTRAP_TOKEN_IN) {
+                    val name = bootstrapTokenText(this.source, this.tokens[this.position + 1])
+                    this.fail("EXPRESSION", "A loop binds its element directly.",
+                        "write `for ($name in values) { … }` without `var`")
+                    this.position += 1
+                    return this.parseForHeader(paren)
+                }
                 while (!this.at(BOOTSTRAP_TOKEN_RPAREN) && !this.at(BOOTSTRAP_TOKEN_END)) {
                     val before = this.position
                     if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) &&
@@ -3720,14 +3752,18 @@ class BootstrapParser(
                         val name = this.tokens[this.position]
                         this.position = this.position + 2
                         this.skipSeparators()
-                        val value = this.parseExpression()
-                        arguments.append(BootstrapExpression(
-                            "named.argument",
-                            bootstrapTokenText(this.source, name),
-                            name.begin(),
-                            value.end,
-                            [value]
-                        ))
+                        if (this.at(BOOTSTRAP_TOKEN_GREATER) && this.recoverArrow(expression.text)) {
+                            arguments.append(this.parseExpression())
+                        } else {
+                            val value = this.parseExpression()
+                            arguments.append(BootstrapExpression(
+                                "named.argument",
+                                bootstrapTokenText(this.source, name),
+                                name.begin(),
+                                value.end,
+                                [value]
+                            ))
+                        }
                     } else arguments.append(this.parseExpression())
                     this.skipSeparators()
                     if (!this.consume(BOOTSTRAP_TOKEN_COMMA)) {
@@ -5475,6 +5511,13 @@ class BootstrapParser(
             ) {
                 declarations.append(this.parseDeclaration())
             } else {
+                if ((bootstrapCollectSentences || bootstrapEditorRecovery) && this.atWord("async") &&
+                    this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_FUN) {
+                    this.fail("TOP_LEVEL_DECLARATION", "Abla uses a task value instead of an `async` modifier.",
+                        "write `fun run(): Task<int> = task { 1 }` and use `await run()` to run it")
+                    this.position += 1
+                    continue
+                }
                 if ((bootstrapCollectSentences || bootstrapEditorRecovery) && this.atWord("data") &&
                     this.position + 3 < this.tokens.size && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_CLASS &&
                     this.tokens[this.position + 2].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
