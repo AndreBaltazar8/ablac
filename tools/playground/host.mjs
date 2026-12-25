@@ -33,6 +33,21 @@ export function createBase(stdlibFiles) {
     return base;
 }
 
+const displayFile = "/.abla-browser-display";
+const reportLine = /^errors=\d+ parser=\d+ extension=\d+ semantic=\d+ ir=\d+$/;
+
+// Only the compiler's final report has a display copy. Never replace program
+// stderr, a partial report, or output from a compiler without this feature.
+function displayLines(result, lines, report) {
+    if (report < 0 || !result.status || result.outputTruncated || result.memoryLimit || result.stackOverflow) return lines;
+    const bytes = result.vfs.read(displayFile);
+    if (!bytes || bytes.length > outputLimitBytes + 8) return lines;
+    const start = bytes.indexOf(10) + 1;
+    const decoder = new TextDecoder();
+    if (start < 2 || start > 8 || decoder.decode(bytes.subarray(0, start - 1)) !== String(bytes.length - start)) return lines;
+    return lines.slice(0, report + 1).concat(decoder.decode(bytes.subarray(start)).split("\n"));
+}
+
 export async function compile(module, base, files, options = {}) {
     const vfs = new Vfs(base);
     const encoder = new TextEncoder();
@@ -51,6 +66,7 @@ export async function compile(module, base, files, options = {}) {
     const outputLimit = options.outputLimit ?? outputLimitBytes;
     let outputTruncated = false;
     if (options.entry) vfs.put("/work/entry", encoder.encode(at(options.entry)));
+    if (options.display) vfs.put(displayFile, encoder.encode("1"));
     if (options.evaluation) vfs.put("/.abla-browser-evaluation", encoder.encode("1"));
     if (options.emitGuest) vfs.put("/.abla-browser-emit", encoder.encode("wasm"));
     if (options.evalDepthLimit > 0) vfs.put("/.abla-eval-depth-limit", encoder.encode(String(options.evalDepthLimit)));
@@ -267,12 +283,12 @@ export async function run(module, base, files, { stdin = "", onStdout, depthLimi
     all.set("eval.ab", wrapper);
     all.set("abla.toml", 'compileCapabilities = ["clock", "random", "process.io"]\n');
     const result = await compile(module, base, all, { entry: "eval.ab", stdin: typeof stdin === "string" ? new TextEncoder().encode(stdin) : stdin,
-        onStdout, evaluation: true, evalDepthLimit: depthLimit });
+        onStdout, evaluation: true, display: true, evalDepthLimit: depthLimit });
     // The compiler can print timing notes between the wrapper's result and its
     // final reports. Keep those notes and ordinary program stderr.
-    const lines = result.stderr.split("\n");
-    const report = result.outputTruncated || result.memoryLimit ? -1 : lines.findLastIndex(line =>
-        /^errors=\d+ parser=\d+ extension=\d+ semantic=\d+ ir=\d+$/.test(line));
+    const raw = result.stderr.split("\n");
+    const report = result.outputTruncated || result.memoryLimit ? -1 : raw.findLastIndex(line => reportLine.test(line));
+    const lines = displayLines(result, raw, report);
     const marker = /^abla-playground-exit=(-?\d+)$/;
     const exitAt = lines.findLastIndex((line, index) => index < report && marker.test(line));
     const exit = exitAt < 0 ? null : marker.exec(lines[exitAt]);
@@ -317,11 +333,13 @@ export async function compileGuest(module, base, files) {
         }
     }
     project.set("abla.toml", 'compileCapabilities = ["clock", "random", "process.io"]\n');
-    const result = await compile(module, base, project, { entry: "main.ab", emitGuest: true });
+    const result = await compile(module, base, project, { entry: "main.ab", emitGuest: true, display: true });
     const bytes = result.vfs.read("/.abla-browser-guest.wasm");
     const hasModule = bytes instanceof Uint8Array && bytes.byteLength > 0;
     const ok = result.status === 0 && !result.outputTruncated && hasModule;
-    const diagnostics = result.stderr.split("\n").filter(line => !/^errors=/.test(line)).join("\n");
+    const raw = result.stderr.split("\n");
+    const diagnostics = displayLines(result, raw, raw.findLastIndex(line => reportLine.test(line)))
+        .filter(line => !/^errors=/.test(line)).join("\n");
     let reason = "";
     if (result.memoryLimit) reason = "The compiler reached its linear memory limit.";
     else if (result.outputTruncated) reason = "The compiler reached its output limit.";
@@ -329,7 +347,7 @@ export async function compileGuest(module, base, files) {
         reason = bytes instanceof Uint8Array
             ? "error[E_PLAYGROUND_WASM_MISSING]: The browser compiler wrote an empty WebAssembly module file."
             : "error[E_PLAYGROUND_WASM_MISSING]: The browser compiler reported success but did not write a WebAssembly module.";
-    } else if (result.status !== 0 && !/^error\[/m.test(diagnostics)) {
+    } else if (result.status !== 0 && !/^error\[/m.test(result.stderr)) {
         reason = `error[E_PLAYGROUND_COMPILER_EXIT]: The browser compiler exited with status ${result.status} without reporting a compiler error.`;
     }
     const located = locateDiagnostics([diagnostics, reason].filter(Boolean).join("\n"), project, base);

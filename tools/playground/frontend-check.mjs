@@ -107,7 +107,7 @@ fun main: int = check(true)
     const result = await run(module, base, files);
     const message = "method.unknown:Bag<Bag<string>>.oops";
     const ok = direct.stderr.includes(message) && result.locations.length === 1 &&
-        result.locations[0].message.includes(message) && result.locations[0].line === 2 &&
+        result.locations[0].message === "No method called `oops` is visible on `Bag<Bag<string>>`." && result.locations[0].line === 2 &&
         result.diagnostics.includes(message) && !result.diagnostics.includes("__abla_");
     check("nested generic names in direct and aliased diagnostics", ok, ok ? "" : direct.stderr + result.diagnostics);
 }
@@ -119,7 +119,7 @@ fun main: int = check(true)
     const errors = result.locations.map(l => l.message);
     check("failed overloads do not also report missing methods",
         errors.length === 9 && errors.filter(e => e.startsWith("call.overload-no-match:")).length === 5 &&
-        ["call.overload-ambiguous:A.pick", "identifier:noSuchReceiver", "identifier:noSuchArg", "method.unknown:P.readX"]
+        ["call.overload-ambiguous:A.pick", "No value called `noSuchReceiver`", "No value called `noSuchArg`", "No method called `readX` is visible on `P`"]
             .every(prefix => errors.some(e => e.startsWith(prefix))),
         errors.length === 9 ? "" : errors.join(", "));
 }
@@ -140,8 +140,9 @@ fun main: int = check(true)
     const direct = await compile(module, base, files);
     const evaluated = await run(module, base, files);
     check("same-file suggestion survives the evaluator alias",
-        direct.stderr.includes(hint) && evaluated.diagnostics.includes(hint) && !evaluated.diagnostics.includes("text.parseInt()"),
-        evaluated.diagnostics.includes(hint) ? "" : evaluated.diagnostics);
+        direct.stderr.includes(hint) && evaluated.diagnostics.includes("help: Did you mean `parseInts`?") &&
+        !evaluated.diagnostics.includes("text.parseInt()") && !evaluated.diagnostics.includes("; did you mean"),
+        evaluated.diagnostics);
 }
 // The evaluator imports the program under an alias. Its longer internal names
 // must not move the tour's errors down the page or past the end of the file.

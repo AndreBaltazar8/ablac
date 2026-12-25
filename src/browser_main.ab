@@ -13,6 +13,7 @@ import "module_paths.ab"
 import "eval.ab"
 import "sema.ab"
 import "generic_types.ab"
+import "diagnostic_positions.ab"
 import "abla/sys/linux/io"
 import "abla/sys/linux/process"
 import "abla/sys/linux"
@@ -80,10 +81,28 @@ fun main: int {
     if (named == "/work/eval.ab" && linuxReadFile("/.abla-browser-evaluation", 1) == "1") browserHarness = named
     var entry = if (named != "") named else "/work/main.ab"
     if (named == "" && linuxArgumentCount() > 0) entry = linuxArgument(0)
+    // The page requests a display copy in its per-compilation virtual file
+    // system. Keep stderr canonical for matching, tests and older hosts.
+    val display = "/.abla-browser-display"
+    bootstrapCollectSentences = named != "" && linuxReadFile(display, 2) == "1"
     val result = bootstrapCompileHostEmit(entry)
     // A generic instance's source identity includes its specialization. The
     // page needs the original file path to locate the error.
     val diagnostics = bootstrapGenericDiagnostics(result.diagnostics)
     linuxPrintStandardError("errors=${result.errors} parser=${result.parserErrors} extension=${result.extensionErrors} semantic=${result.semanticErrors} ir=${result.irErrors}\n$diagnostics")
+    // A truncated stderr write stops the instance before this point. Only
+    // publish a complete rendering within the host's output budget.
+    if (bootstrapCollectSentences && result.errors != 0 && bootstrapCliSentences.size > 0) {
+        val text = bootstrapRenderHumanDiagnostics(diagnostics, true)
+        if (text.size <= 1048576 && text != diagnostics) {
+            trusted("Replace only the host's display file, close it here, and let the host reject a short write") {
+                val file = linuxOpen(display, 513)
+                if (file.descriptor >= 0) {
+                    file.write("${text.size}\n$text")
+                    file.close()
+                }
+            }
+        }
+    }
     if (result.errors == 0) 0 else 1
 }

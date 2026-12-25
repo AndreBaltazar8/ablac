@@ -61,6 +61,28 @@ try {
     const boundedModule = await host.boundedCompiler(wasm);
     const boundedRun = await host.run(boundedModule, base, new Map([["main.ab", source]]));
     if (!boundedRun.ok || boundedRun.stdout !== "package ok\n" || boundedRun.status !== 7) fail(`the bounded module ran as ${JSON.stringify({ ok: boundedRun.ok, status: boundedRun.status, stdout: boundedRun.stdout })}`);
+    // The evaluator aliases main.ab. The direct emitter doesn't. Two errors
+    // with the same code and name still need their own types and UTF-16 ranges.
+    const bad = 'fun main {\n    // 🍋\n    var n = 0\n    n = "x"\n    n = true\n}\n';
+    const files = new Map([["main.ab", bad]]);
+    const evaluated = await host.run(boundedModule, base, files);
+    if (!evaluated.stderr.includes("error[E_SEMANTIC]: assignment.type:n@") || evaluated.stderr.includes("detail:"))
+        fail("the evaluator lost its canonical report");
+    // A cut-off report cannot publish a display copy, even halfway through the second record.
+    const options = { entry: "main.ab", display: true };
+    const full = await host.compile(boundedModule, base, files, options);
+    const cut = await host.compile(boundedModule, base, files, { ...options, outputLimit: full.stderr.lastIndexOf("assignment.type:") + 5 });
+    if (!cut.outputTruncated || !full.stderr.startsWith(cut.stderr) || cut.vfs.read("/.abla-browser-display")?.length > 1)
+        fail("a partial report replaced compiler stderr");
+    const direct = await host.compileGuest(boundedModule, base, files);
+    for (const [result, text] of [[evaluated, evaluated.diagnostics], [direct, direct.stderr]]) {
+        const [first, second] = result.locations;
+        if (result.ok || result.locations.length !== 2 || !first.message.endsWith("a `string`.") ||
+            !second.message.endsWith("a `bool`.") || first.start !== bad.indexOf('n = "') ||
+            second.start !== bad.indexOf("n = true") || !text.includes(first.message) || !text.includes(second.message) ||
+            !text.includes("help: To read a number") || text.match(/^detail: assignment\.type:n@/gm)?.length !== 2)
+            fail("display sentences and markers: " + text);
+    }
     if (manifest.host.some(entry => entry.file === "guest-worker.mjs")) {
         const { runGuest } = await import(pathToFileURL(join(directory, "guest.mjs")));
         const compiled = await host.compileGuest(boundedModule, base, new Map([["main.ab", source]]));
