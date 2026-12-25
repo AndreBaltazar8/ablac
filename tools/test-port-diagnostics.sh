@@ -231,3 +231,12 @@ reject --diagnostic-format=legacy --emit-llvm main.ab
 expect 'expected token `]`, found `:`'
 one 'val a = [1,2]; val x = a[1:]' 'begin until end'
 one 'val a = [1,2]; val x = a[:1]' 'begin until end'
+
+one 'val n: int? = null; if (n is None) return' 'value == null'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'interface.cast@'
+one 'val n: int? = null; if (n is not None) return' 'value != null'
+one 'val n: int? = None' 'Use `null`'
+echo 'class None(val n: int)
+fun main { val n: None? = None(1); if (n is None) return }' >main.ab
+"$compiler" --emit-llvm main.ab >/dev/null
