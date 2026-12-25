@@ -15681,7 +15681,8 @@ class BootstrapAnalyzer(
         owner: string,
         key: string,
         argumentTypes: array<string>,
-        operatorOnly: bool
+        operatorOnly: bool,
+        failedArgument: bool = false
     ): string {
         val importChoice = if (owner == "") bootstrapImportedOverloadOf(key) else null
         var best = ""
@@ -15842,6 +15843,9 @@ class BootstrapAnalyzer(
             )
             return ""
         }
+        // An unknown from an argument error ties otherwise distinct overloads.
+        // Keep real no-match errors (including wrong arity) and import conflicts.
+        if (ambiguous && failedArgument) return ""
         if (ambiguous || (best == "" && !operatorOnly)) {
             var types = ""
             for (type in argumentTypes) types = if (types == "") type else "$types,$type"
@@ -16014,19 +16018,25 @@ class BootstrapAnalyzer(
         if (!this.overloads.has(expression.text, false) ||
             this.hasVisibleLocal(expression.text)) return ""
         val types: array<string> = []
+        var failed = false
         var position = 0
         for (child in expression.children) {
             if (this.generics.probing && child.kind == "call") {
                 this.expectArgument(
                     this.overloadParameterAt("", expression.text, expression.children.size, position), child, false)
             }
-            types.append(this.infer(child))
+            val before = this.errors
+            val failures = this.overloadFailures.size
+            val type = this.infer(child)
+            if (type == "unknown" && (this.errors > before || this.overloadFailures.size > failures ||
+                this.failedReceiver(child))) failed = true
+            types.append(type)
             position = position + 1
         }
         // An invalid argument stands for an error already reported (a failed
         // subparser's stand-in): it picks no candidate, and is no new error.
         val chosen = if (bootstrapHasInvalidChild(expression, 0)) ""
-            else this.chooseOverload(expression, "", expression.text, types, false)
+            else this.chooseOverload(expression, "", expression.text, types, false, failed)
         if (chosen == "") return this.failedOverload(expression, "call.overload.failed")
         this.resolveOverload(expression, "call", "", chosen, expression.children)
     }
@@ -16037,6 +16047,7 @@ class BootstrapAnalyzer(
         val key = "$receiver.${expression.text}"
         if (!this.overloads.has(key, false)) return ""
         val types: array<string> = []
+        var failed = false
         var argument = 1
         while (argument < expression.children.size) {
             if (this.generics.probing && expression.children[argument].kind == "call") {
@@ -16044,11 +16055,16 @@ class BootstrapAnalyzer(
                     this.overloadParameterAt(receiver, key, expression.children.size - 1, argument - 1),
                     expression.children[argument], false)
             }
-            types.append(this.infer(expression.children[argument]))
+            val before = this.errors
+            val failures = this.overloadFailures.size
+            val type = this.infer(expression.children[argument])
+            if (type == "unknown" && (this.errors > before || this.overloadFailures.size > failures ||
+                this.failedReceiver(expression.children[argument]))) failed = true
+            types.append(type)
             argument = argument + 1
         }
         if (bootstrapHasInvalidChild(expression, 1)) return "unknown"
-        val chosen = this.chooseOverload(expression, receiver, key, types, false)
+        val chosen = this.chooseOverload(expression, receiver, key, types, false, failed)
         if (chosen == "") return this.failedOverload(expression, "member.call.overload.failed")
         this.resolveOverload(expression, "member.call", receiver, chosen, expression.children)
     }
@@ -19704,8 +19720,10 @@ class BootstrapAnalyzer(
             }
         }
         else if ((kindHead == 117 && kind == "unary!")) {
+            val before = this.errors
             result = this.infer(expression.children[0])
-            if (result != "bool" && !(result == "unknown" && this.failedReceiver(expression.children[0]))) {
+            if (result != "bool" && !(result == "unknown" && (this.errors > before ||
+                this.failedReceiver(expression.children[0]) || expression.children[0].kind.endsWith(".overload.failed")))) {
                 if (!bootstrapDiagnosticTypeUnavailable(result))
                     this.headline("`!` needs a `bool`, but this value is `${bootstrapShownCodeType(result)}`.")
                 this.fail("unary.boolean")
