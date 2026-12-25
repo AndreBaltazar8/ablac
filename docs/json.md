@@ -298,6 +298,34 @@ Every parse is bounded by `JsonLimits`. `jsonDefaultLimits()` returns
 | decoded bytes per string | 1 MiB |
 | members per object | 10,000 |
 
+For a larger inventory file, copy the defaults for that call. Raising
+`maximumBytes` alone can still leave you over `maximumNodes`. The other
+three limits are `maximumDepth`, `maximumStringBytes` and
+`maximumObjectMembers`. Use `jsonDecode` to tell a limit from a syntax error.
+
+```abla
+import "abla/io"
+import "abla/json"
+
+fun inventory(source: string): string {
+    val limits = jsonDefaultLimits().copy(maximumBytes = 8000000, maximumNodes = 500000)
+    val decoded = jsonDecode(source, limits)
+    return when (decoded) {
+        is JsonParsed -> "read ${decoded.value.size()} items"
+        is JsonMalformed -> "invalid JSON"
+        is JsonLimitExceeded -> "over the limit"
+    }
+}
+
+fun main {
+    println(inventory("[1,2]"))
+    println(inventory("["))
+}
+// output:
+// read 2 items
+// invalid JSON
+```
+
 Each call's limits are its own: a caller parsing a large trusted document
 raises bytes, nodes, strings and members as far as it needs. Limits must be
 positive, and the depth at most 256, since parsing recurses per level; invalid
