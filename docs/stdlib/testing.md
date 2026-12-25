@@ -98,6 +98,22 @@ builds every file on its own; `-v` prints how many programs the files make
 It prints `RUN <file>` immediately before each program starts, so you can
 see which test is still running.
 
+On Linux, `ablac test -v --timeout 30 tests` gives each test file 30 seconds
+to run, excluding the build. Choose a positive whole number of seconds.
+There is no deadline by default. Other hosts reject the option before
+building (exit 2).
+
+On expiry the runner sends TERM to the test's process group, then KILL
+after one second. It prints `FAIL tests/slow.test.ab (timeout after 30s)`,
+counts one failure and continues with the next file. A run with a timeout
+exits 1. With `--watch` the run fails and the watcher waits for edits.
+
+Timed tests inherit standard input and run in a separate session. The
+terminal's foreground group stays with the runner. Interrupting the runner
+or hanging up also stops the test group. A descendant that leaves the group
+(for example with `setsid`) is outside this guarantee. The runner does not
+wait for such a descendant to close its inherited stderr pipe.
+
 ## Check the application as well as the tests
 
 `ablac test tests` builds the test files and their imports. If a test imports

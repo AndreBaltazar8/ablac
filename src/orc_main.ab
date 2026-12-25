@@ -53,6 +53,8 @@ import "backend/llvm/core.ab"
 import "live_reload.ab"
 import "live_watch.ab"
 import "test_watch.ab"
+import "abla/process/signal"
+import "abla/integer"
 import "live_repl.ab"
 import "abla/text"
 
@@ -450,6 +452,7 @@ fun bootstrapOrcTest(argumentCount: int): int {
     var offline = false
     var each = false
     var verbose = false
+    var timeout = 0
     var watch = false
     val forwarded: array<string> = []
     var option = 1
@@ -464,6 +467,14 @@ fun bootstrapOrcTest(argumentCount: int): int {
         else if (value == "--each") each = true
         else if (value == "-v" || value == "--verbose") verbose = true
         else if (value == "--watch") watch = true
+        else if (value == "--timeout") {
+            option += 1
+            val seconds = bootstrapArgument(option)
+            timeout = seconds.parseDigits() ?? 0
+            if (timeout <= 0) return bootstrapTestUsage("--timeout needs a positive whole number of seconds")
+            if (!bootstrapHostTargetName().endsWith("-linux")) return bootstrapTestUsage("--timeout requires Linux")
+            forwarded.append(seconds)
+        }
         else if (bootstrapStrictImportsOption(value)) {
             if (bootstrapStrictImportsWarn || bootstrapStdlibInternals) useCache = false
         } else if (value == "--cache-dir") {
@@ -498,13 +509,13 @@ fun bootstrapOrcTest(argumentCount: int): int {
         if (!bootstrapOrcInstallLockedFor(source, offline)) return 1
     }
     // --watch: the same run, again after each change to a file the tests read (test_watch.ab).
-    if (watch) return bootstrapTestWatch(forwarded, arguments)
+    if (watch) return bootstrapTestWatch(forwarded, arguments, timeout > 0)
     val target = bootstrapTargetDescriptor(bootstrapHostTargetName())
     Path("build/abla-test").createDirectories()
     var failed = 0
     if (each || sources.size == 1) {
         for (source in sources) {
-            if (!bootstrapOrcTestAlone(source, useCache, target, verbose)) failed = failed + 1
+            if (!bootstrapOrcTestAlone(source, useCache, target, verbose, timeout)) failed = failed + 1
         }
     } else {
         val started = linuxMonotonicMilliseconds()
@@ -532,7 +543,7 @@ fun bootstrapOrcTest(argumentCount: int): int {
                 index = index + 1
             }
             failed = failed + bootstrapOrcTestBundle(
-                bundle, members, useCache, target, verbose, partition.preparedStates
+                bundle, members, useCache, target, verbose, timeout, partition.preparedStates
             )
             bundle = bundle + 1
         }
@@ -585,17 +596,62 @@ private fun testPanicReport(output: string, source: string, entry: string, tail:
     }
 }
 
+private trusted fun testWatchParent(parent: int): bool =
+    parent > 0 && linuxSyscall2(157, 1, signalHangup) == 0 && linuxSyscall0(110) == parent
+
+// A timed test has a single-threaded supervisor. It leaves the terminal's
+// session without changing its foreground group or the inherited stdio.
+// The test has its own process group inside this session, so terminal reads
+// cannot stop it with SIGTTIN. PR_SET_PDEATHSIG covers Ctrl-C, hangup and
+// a killed runner. Check getppid after arming to close the startup race.
+private trusted fun testSupervisor(): int {
+    if (!bootstrapHostTargetName().endsWith("-linux") || linuxArgumentCount() != 6) return 2
+    val parent = linuxArgument(1).parseDigits() ?? 0
+    val timeout = linuxArgument(2).parseDigits() ?? 0
+    val output = linuxArgument(3)
+    val source = linuxArgument(4)
+    val index = linuxArgument(5).parseInt() ?? -1
+    if (parent <= 0 || timeout <= 0) return 2
+    val signals = watchSignals([signalHangup, signalInterrupt, signalTerminate])
+    if (!signals.started || !testWatchParent(parent) || linuxSyscall0(112) < 0) {
+        linuxPrintStandardError("ablac test: could not isolate timed test $source\n")
+        return 2
+    }
+    val status = testExecute(output, source, index, timeout, signals)
+    if (status == -3) return 2
+    if (status == -2) {
+        linuxPrintStandardOutput("FAIL $source (timeout after ${timeout}s)\n")
+        return 1
+    }
+    if (bootstrapOrcTestReport(source, true, status)) 0 else 1
+}
+
+private fun testRun(output: string, source: string, index: int, verbose: bool, timeout: int): bool {
+    if (verbose) linuxPrintStandardOutput("RUN $source\n")
+    if (timeout == 0) return bootstrapOrcTestReport(source, true, testExecute(output, source, index, 0, null))
+    val supervisor = linuxCommand("/proc/self/exe")
+    supervisor.argument("--test-supervisor")
+    supervisor.argument("${linuxProcessId()}")
+    supervisor.argument("$timeout")
+    supervisor.argument(output)
+    supervisor.argument(source)
+    supervisor.argument("$index")
+    val status = supervisor.run()
+    if (status == 0 || status == 1) return status == 0
+    bootstrapOrcTestReport(source, true, status)
+}
+
 // Forward stderr as it arrives, retaining only a bounded suffix. We own
 // the single pipeline child and its stderr pipe. Poll the child too: a
 // grandchild can inherit the pipe and keep it open after the test exits.
-private trusted fun testExecute(output: string, source: string, index: int, verbose: bool): int {
-    if (verbose) linuxPrintStandardOutput("RUN $source\n")
+private trusted fun testExecute(output: string, source: string, index: int, timeout: int, signals: SignalWatch?): int {
     val command = linuxCommand(output)
     if (index >= 0) command.argument("$index")
     // Windows poll reports non-sockets as always ready. A blocking pipe
     // read there could outlive the test if a grandchild inherited stderr.
     if (linuxHostIsWindows()) return command.run()
-    val running = linuxPipelineStart([command], false, false, true)
+    val started = linuxMonotonicMilliseconds()
+    val running = linuxPipelineStart([command], timeout > 0, false, true)
     if (running.processes.size == 0) return 127
     val process = running.processes[0]
     val fd = running.errorDescriptor
@@ -604,22 +660,44 @@ private trusted fun testExecute(output: string, source: string, index: int, verb
     var done = false
     var status = -1
     var drained = 0
+    var stopping = -1
+    var interrupted = false
+    var eof = false
     while (!done || drained < 1048576) {
-        poll.storeI64(0, fd + 4294967296)
+        if (!done && signals != null) {
+            val now = linuxMonotonicMilliseconds()
+            if (signals.received() != 0) interrupted = true
+            if (stopping < 0 && ((now - started) / 1000 >= timeout || interrupted)) {
+                stopping = now
+                linuxSyscall2(62, 0 - process, 15)
+            }
+            // Keep the leader unreaped through the grace period. Its group
+            // cannot be reused, even if only a grandchild ignores TERM.
+            if (stopping >= 0 && now - stopping >= 1000) {
+                linuxSyscall2(62, 0 - process, 9)
+                linuxWaitProcess(process)
+                status = if (interrupted) -3 else -2
+                done = true
+            }
+        }
+        poll.storeI64(0, if (eof) -1 else fd + 4294967296)
         val ready = linuxSyscall3(7, nativePointerAddress(poll.address), 1, if (done) 0 else 100)
         if (ready == -4) continue
         if (done && ready <= 0) break
         // On a poll error while the child is alive, fall back to a
         // blocking read. Closing its pipe now could give it SIGPIPE.
-        if (ready != 0) {
+        if (ready != 0 && (ready > 0 || timeout == 0)) {
             val chunk = LinuxFileDescriptor(fd).read(65536)
-            if (chunk == "") break
+            if (chunk == "") {
+                if (timeout == 0 || done) break
+                eof = true
+            }
             linuxPrintStandardError(chunk)
             tail = "$tail$chunk"
             if (tail.size > 65536) tail = tail.slice(tail.size - 65536, tail.size)
             if (done) drained += chunk.size
         }
-        if (!done) {
+        if (!done && stopping < 0) {
             val waited = linuxWaitProcess(process, true)
             done = waited.output != "pending"
             status = waited.status
@@ -637,16 +715,16 @@ fun bootstrapOrcTestAlone(
     source: string,
     useCache: bool,
     target: BootstrapTargetDescriptor,
-    verbose: bool
+    verbose: bool,
+    timeout: int
 ): bool {
     val output = Path("build/abla-test").child(bootstrapTestAloneName(source)).text
-    var result = bootstrapOrcBuild(
+    val result = bootstrapOrcBuild(
         source, output, !bootstrapOrcBalanced, useCache, target,
         "executable", testProgram = true
     )
-    val built = result == 0
-    if (built) result = testExecute(output, source, -1, verbose)
-    bootstrapOrcTestReport(source, built, result)
+    if (result != 0) return bootstrapOrcTestReport(source, false, result)
+    testRun(output, source, -1, verbose, timeout)
 }
 
 fun bootstrapOrcTestReport(source: string, built: bool, result: int): bool {
@@ -670,6 +748,7 @@ fun bootstrapOrcTestBundle(
     useCache: bool,
     target: BootstrapTargetDescriptor,
     verbose: bool,
+    timeout: int,
     var preparedStates: array<BootstrapModuleState>
 ): int {
     // Consume the handoff before any test body or failed-build retry can
@@ -751,12 +830,11 @@ fun bootstrapOrcTestBundle(
     var failed = 0
     var entry = 0
     while (entry < remaining.size) {
-        val result = testExecute(output, remaining[entry], entry, verbose)
-        if (!bootstrapOrcTestReport(remaining[entry], true, result)) failed = failed + 1
+        if (!testRun(output, remaining[entry], entry, verbose, timeout)) failed = failed + 1
         entry = entry + 1
     }
     for (member in alone) {
-        if (!bootstrapOrcTestAlone(member, useCache, target, verbose)) failed = failed + 1
+        if (!bootstrapOrcTestAlone(member, useCache, target, verbose, timeout)) failed = failed + 1
     }
     failed
 }
@@ -1470,7 +1548,7 @@ private fun bootstrapUsageText(command: string): string {
         "package update [--project <dir>]",
         "package vendor [--project <dir>] [--offline]",
         "package install [--project <dir>] [--offline] # the lock's packages at their locked revisions (build, run and test do this themselves)",
-        "test <file.ab|directory>... [--fast | --o1] [--offline] [--no-cache] [--cache-dir <dir>] [--each] [--watch] [-v | --verbose] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] # directories select direct children ending in test.ab",
+        "test <file.ab|directory>... [--fast | --o1] [--offline] [--no-cache] [--cache-dir <dir>] [--each] [--watch] [--timeout <seconds>] [-v | --verbose] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] # directories select direct children ending in test.ab. --timeout is Linux only, per file, off by default",
         "run [--o1 | --fast] [--built | --release] [--live | --no-live | --watch] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] [<file.ab> | --project <dir>] [--offline] [-- <program arguments>] # in-process LLVM ORC (--built: cached build, exec'd; live, its functions redefinable while it runs, by default on x86-64 Linux and macOS: --no-live opts out, --live asks elsewhere; --watch: live, reloaded when a source file changes)",
         "repl                                # persistent definitions + expressions",
         "serve [<file.ab> | --project <dir>] # watched fast-build service",
@@ -1594,6 +1672,7 @@ fun bootstrapHexDigit(byte: int): int =
 
 fun main: int {
     bootstrapNativeInstall()
+    if (linuxArgument(0) == "--test-supervisor") return testSupervisor()
     bootstrapEnsureCompilerStack()
     // This image runs `--codegen-unit`: a fast build may start it for units.
     bootstrapCodegenUnitsInCompiler = true
@@ -1629,6 +1708,13 @@ fun main: int {
     if (argumentCount == 1 && (bootstrapHelpFlag(argument0) || argument0 == "help")) {
         linuxPrintStandardOutput(bootstrapUsageText(""))
         return 0
+    }
+    // A timed watch runs this compiler as its child. A signal directed
+    // just at the watcher must reach the running test as well.
+    if (argument0 == "--watched-test" && bootstrapHostTargetName().endsWith("-linux")) {
+        if (!testWatchParent(argument1.parseDigits() ?? 0)) return 2
+        bootstrapCommandOffset += 1
+        return bootstrapOrcTest(argumentCount - 1)
     }
     if (argumentCount >= 2 && bootstrapHelpFlag(argument1) && argument0 != "") {
         val help = bootstrapUsageText(argument0)
