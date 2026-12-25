@@ -24684,6 +24684,34 @@ private fun bootstrapMutexCallbackModeHelp(callback: BootstrapExpression, elemen
     "$why Declare the callback parameter as `var item: ${bootstrapShownCodeType(element)}`."
 }
 
+// nullGuard evaluates a call once in a synthetic local. Find that exact
+// initializer only when a non-null left operand has already failed.
+private fun bootstrapDefaultSubject(body: BootstrapExpression, name: string): BootstrapExpression? {
+    if (body.kind == "local.val" && body.text == name && body.children.size > 0) return body.children[0]
+    for (child in body.children) {
+        val subject = bootstrapDefaultSubject(child, name)
+        if (subject != null) return subject
+    }
+    null
+}
+
+private fun bootstrapFallbackRepair(var analyzer: BootstrapAnalyzer, test: BootstrapExpression): string {
+    val plain = "Remove `??` and the fallback."
+    val name = test.children[0].text
+    if (!name.startsWith("__abla_null_default_")) return plain
+    val call = bootstrapDefaultSubject(analyzer.currentBody, name) ?? return plain
+    if (call.kind != "member.call" || call.children.size != 2 ||
+        (call.text != "getInt" && call.text != "getString")) return plain
+    val type = bootstrapBorrowElementType(analyzer.ownershipExpressionType(call.children[0]))
+    if (type != "Json" && type != "JsonNode") return plain
+    val index = analyzer.typeDeclarations.find(type)
+    if (index < 0) return plain
+    val source = bootstrapGenericSourceFile(analyzer.declarations[index].sourceIdentity)
+    if (!source.endsWith("/abla/json/entry.ab") || !bootstrapStandardLibraryModuleSource(source)) return plain
+    if (call.text == "getInt") "Use `intOrNull(key)` with `??` to keep your fallback. `getInt` already returns zero for a missing field."
+    else "Use `stringOrNull(key)` with `??` to keep your fallback. `getString` already returns an empty string for a missing field."
+}
+
 // A user class called Json need not have the standard library's accessors.
 private fun bootstrapIsLibraryJson(analyzer: BootstrapAnalyzer, type: string): bool {
     if (type != "Json") return false
@@ -26748,7 +26776,7 @@ fun bootstrapInferComparison(
             } else {
                 if (expression.text == "??") analyzer.headline(
                     "The left side of `??` is ${bootstrapTypedValue(left)} and cannot be null, so the fallback is never used.",
-                    bootstrapSemanticHelp("null-default.non-null:$resultType"), "Remove `??` and the fallback.")
+                    bootstrapSemanticHelp("null-default.non-null:$resultType"), bootstrapFallbackRepair(analyzer, expression))
                 else analyzer.headline("The value before `?.` has type `${bootstrapShownCodeType(resultType)}` and cannot be null here.",
                     bootstrapSemanticHelp("safe-call.non-null:$resultType"), "Use `.` here. After `?.`, the rest of the chain already runs only when the receiver is present.")
                 analyzer.fail("${if (expression.text == "??") "null-default" else "safe-call"}.non-null:$resultType")
