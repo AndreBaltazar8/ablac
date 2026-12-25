@@ -3630,8 +3630,9 @@ the program has its implementation.
 Portable console programs import `abla/io`; each target supplies the
 implementation behind the same API. `print` and `println` write standard
 output, and `eprint` and `eprintln` write standard error.
-`readInputLine()` returns `InputLine(text, available)`, so end of input is
-distinct from an empty line. The shorter `readLine()` returns `""` at the
+`readInputLine()` returns `InputLine(text, available, errorCode = 0)`.
+Check for a positive `errorCode` before testing `available`. With no error,
+`available` is false at EOF and true for an empty line. The shorter `readLine()` returns `""` at the
 end of input.
 
 ## Annotations

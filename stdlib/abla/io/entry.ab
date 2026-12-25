@@ -1,5 +1,7 @@
 import "abla/sys/linux/io"
 import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
 
 // Bootstrap host file services remain explicit so compile-time capability
 // policy can distinguish them from deterministic phase-safe libraries. The
@@ -21,37 +23,46 @@ fun eprint(text: string): void = linuxPrintStandardError(text)
 fun eprintln(text: string = ""): void =
     linuxPrintStandardError("$text\n")
 
-// A line read from standard input. `text` holds its bytes and `available` records whether any input was consumed, including an empty line's terminator.
+// A successful line (including a blank line) is available. Check errorCode before testing for EOF.
 class InputLine(
     val text: string,
-    val available: bool
+    val available: bool,
+    val errorCode: int = 0
 )
 
-// Reads through the next LF on standard input, stripping LF and one CR
-// immediately before it. Other CR bytes, including a final CR at EOF, remain.
-// A partial final line is available. EOF and read errors both stop the read.
-// With no input consumed, returns an empty string and available = false.
-fun readInputLine(): InputLine {
-    var text = ""
-    var available = false
+// Read only through LF so the next reader, including an inherited stdin in a child, gets every following byte.
+// The kernel has room for one byte even on the last iteration of each chunk. Only LF consumes a preceding CR.
+trusted fun readInputLine(): InputLine {
+    val chunks: array<string> = []
     var finished = false
+    var terminated = false
     while (!finished) {
-        val chunk = linuxStandardInputDescriptor().read(1)
-        if (chunk.size == 0) {
-            finished = true
-            0
-        } else if (chunk[0] == 10) {
-            if (text.size > 0 && text[text.size - 1] == 13) text = text.slice(0, text.size - 1)
-            available = true
-            finished = true
-            0
-        } else {
-            text = "$text$chunk"
-            available = true
-            0
+        val buffer = nativeByteBuffer(4097)
+        var used = 0
+        while (used < 4096) {
+            val n = linuxSyscall3(0, 0, nativePointerAddress(buffer.address) + used, 1)
+            if (n == -4) continue
+            if (n < 0) return InputLine("", false, -n)
+            if (n == 0 || buffer.load(used) == 10) {
+                terminated = n != 0
+                finished = true
+                break
+            }
+            used += 1
         }
+        if (used > 0) chunks.append(linuxExactString(buffer, used, 4097))
     }
-    InputLine(text, available)
+    val text = inputLineJoin(chunks, 0, chunks.size)
+    val cr = terminated && text.size > 0 && text[text.size - 1] == 13
+    InputLine(if (cr) text.slice(0, text.size - 1) else text, terminated || text.size > 0)
+}
+
+// Join in pairs, keeping the console independent of the text module.
+private fun inputLineJoin(chunks: array<string>, first: int, end: int): string {
+    if (end == first) return ""
+    if (end == first + 1) return chunks[first]
+    val middle = first + (end - first) / 2
+    "${inputLineJoin(chunks, first, middle)}${inputLineJoin(chunks, middle, end)}"
 }
 
 // Reads a line as readInputLine does, preserving isolated CR bytes and a CR

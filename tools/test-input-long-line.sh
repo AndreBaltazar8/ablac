@@ -44,3 +44,27 @@ fun main: int {
 AB
 "$compiler" build "$out/lines.ab" --fast -o "$out/lines"
 printf 'a\rb\r\nc\rd\r\r\n\r\ntail\r' | "$out/lines"
+# EOF, a failed read and an available blank line are distinct. A child
+# inheriting stdin starts exactly after the LF consumed by the parent.
+cat >"$out/checked.ab" <<'AB'
+import "abla/io"
+import "abla/process"
+fun main: int {
+    val first = readInputLine()
+    if (first.errorCode != 0) {
+        if (first.available || first.text != "" || first.errorCode != 21) return 1
+        println("directory")
+        return 0
+    }
+    val expected = InputLine("hello", true)
+    if (expected.errorCode != 0 || expected.copy(text = "x").text != "x") return 2
+    if (expected != expected || expected == expected.copy() || expected == InputLine("hello", true)) return 4
+    if (!first.available) { println("eof"); return 0 }
+    if (first.text != expected.text) return 3
+    command("cat").run()
+}
+AB
+"$compiler" build "$out/checked.ab" --fast -o "$out/checked"
+[[ $("$out/checked" </dev/null) == eof ]]
+[[ $(printf 'hello\nchild\n' | "$out/checked") == child ]]
+if [[ $(uname) == Linux ]]; then [[ $("$out/checked" <"$out") == directory ]]; fi

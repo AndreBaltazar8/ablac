@@ -48,7 +48,7 @@ fun main {
 |---|---|
 | `print(text)`, `println(text = "")` | write to standard output |
 | `eprint(text)`, `eprintln(text = "")` | write to standard error |
-| `readInputLine()` | the next input line as `InputLine(text, available)`; `available` is `false` at end of input |
+| `readInputLine()` | the next input line as `InputLine(text, available, errorCode = 0)` with a positive system error number on failure |
 | `readLine()` | the next line, or `""` at end of input |
 | `bufferedStandardOutput(capacity = 4096)`, `bufferedStandardError(...)` | a `BufferedTextWriter` |
 | `writer.write(text)`, `writer.writeLine(text = "")`, `writer.flush()` | buffer text, and write it out; each returns `false` after a failure |
@@ -59,6 +59,12 @@ fun main {
 `readInputLine()` and `readLine()` remove the ending LF or CRLF. They preserve
 an isolated CR, including a CR at the end of input. For example, the bytes
 `a\rb\r\n` produce the text `a\rb`. A final line without LF is still available.
+
+Check `errorCode` first. A failed read returns empty text with `available = false`,
+even after partial input. A loop that checks only `available` will mistake
+failure for EOF. `readLine()` also hides failures. These calls read a byte
+at a time so a child inheriting stdin can read everything after the LF.
+For large files or pipelines use the [checked reader](#buffered-lines).
 
 A `BufferedTextWriter` is flushed when you call `flush()`, and when its
 buffer fills.
