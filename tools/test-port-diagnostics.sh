@@ -247,3 +247,42 @@ reject --diagnostic-format=legacy --emit-llvm main.ab
 expect 'parseInt'
 one 'val row = ["N"]; val name = row["0"]' 'parseInt'
 one 'val row = ["N"]; val key = "0"; val name = row[key]' 'parseInt'
+
+# A fresh value has its own identity. A written copy, factory or local callable can return its input.
+cat >main.ab <<'AB'
+import "abla/io"
+class P(val x: int, val y: int)
+class Keep(val x: int) {
+    fun copy(): Keep = this
+}
+enum Color { Red, Blue }
+fun same(p: P): P = p
+fun shadow(p: P): bool {
+    val P: (P) -> P = { item -> item }
+    p == P(p)
+}
+fun main {
+    val p = P(1, 2)
+    val xs = [1, 2]
+    val k = Keep(1)
+    val first = p == p.copy()
+    val second = p == P(1, 2)
+    val third = [1, 2] != xs
+    val fourth = p.copy(x = 3) != p
+    val fifth = xs == [1, 2]
+    val negatives = k == k.copy() && p == same(p) && shadow(p) && xs == xs &&
+        Color.Red != Color.Blue && "a" == "a" && 1 == 1
+    val maybe: P? = p
+    val present = maybe != null
+    println("$first $second $third $fourth $fifth $negatives $present")
+}
+AB
+"$compiler" --emit-llvm main.ab >/dev/null 2>log
+[[ $(grep -c '^warning\[W_FRESH_IDENTITY\]' log) == 5 ]] || { cat log; exit 1; }
+expect 'newly created object is always `false`'
+expect 'newly created array is always `true`'
+expect 'Compare the fields'
+expect 'Compare the lengths'
+"$compiler" build main.ab -o check >log 2>&1
+[[ $(grep -c '^warning\[W_FRESH_IDENTITY\]' log) == 5 ]]
+[[ $(./check) == 'false false true true false true true' ]]
