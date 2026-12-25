@@ -27,6 +27,20 @@ check_status() {
 }
 rm -rf "$work"; mkdir -p "$work"
 cd "$work"
+# A spelling repair stays advisory. The suggested command must work from
+# the current directory and name the entry that produced the error.
+cat >"two words.ab" <<'AB'
+fun greeting(): string = "hello"
+fun main: string = greetin()
+AB
+check_status 2 spelling.log "two words.ab"
+grep -Fx 'help: Did you mean `greeting`?' spelling.log || fail "lost spelling hint" spelling.log
+grep -Fx "help: run \`ablac build 'two words.ab'\` for full diagnostics" spelling.log ||
+    fail "missing runnable build hint" spelling.log
+"$compiler" fix "two words.ab" >preview.log
+grep -Fx 'help: Did you mean `greeting`?' preview.log
+grep -Fx 'fun main: string = greetin()' "two words.ab"
+rm "two words.ab"
 cp "$cases/existing.ab" main.ab
 
 set +e
