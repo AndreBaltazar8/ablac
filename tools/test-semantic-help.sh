@@ -191,7 +191,7 @@ absent recovery 'help: this conversion cannot turn `opaque`'
 if "$compiler" --emit-llvm "$project_root/tests/cases/modules/json-unconvertible.ab" > /dev/null 2>"$output_directory/json.log"; then
     exit 1
 fi
-grep -F 'error[E_SEMANTIC]: call.overload-no-match:ablaJsonValue' "$output_directory/json.log" >/dev/null
+grep -F 'detail: call.overload-no-match:ablaJsonValue' "$output_directory/json.log" >/dev/null
 grep -F 'help: $json can' "$output_directory/json.log" >/dev/null
 absent json 'help: no overload'
 

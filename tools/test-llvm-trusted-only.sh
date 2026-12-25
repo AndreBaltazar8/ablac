@@ -44,7 +44,7 @@ for what in llvmHostCpuName llvmOrcCreateSession LlvmOrcSession.addText LlvmOrcS
         fail "llvm-modules: $what is not refused: $(head -4 "$out/llvm-modules.log")"
 done
 for what in LLVMContextDispose LLVMContextCreate LlvmOrcMainCall; do
-    grep "error\[E_SEMANTIC\]: name.private:$what:" "$out/llvm-modules.log" > /dev/null ||
+    grep "detail: name.private:$what:" "$out/llvm-modules.log" > /dev/null ||
         fail "llvm-modules: $what is not private: $(head -4 "$out/llvm-modules.log")"
 done
 build llvm-fields

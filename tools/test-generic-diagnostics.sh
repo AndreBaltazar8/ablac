@@ -21,7 +21,8 @@ check() {
 }
 check 'fun main: int = sumFare([100])'
 grep -F 'generic.bound:sumFare:T:i64:Ticket' "$dir/error"
-grep -F 'help: `int` does not implement `Ticket`' "$dir/error"
+grep -F '`sumFare` requires `T` to implement `Ticket`, but `int` does not.' "$dir/error"
+grep -F 'help: Use a type that implements this interface for `T`.' "$dir/error"
 check 'fun <T: Ticket> read(item: T): int = item.centz() + item.censt()
 fun main: int = read(Single(100)) + read(PairPass(80))'
 [[ $(grep -c '^error\[' "$dir/error") == 2 ]]

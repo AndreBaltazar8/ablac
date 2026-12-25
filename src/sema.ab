@@ -12025,6 +12025,8 @@ class BootstrapAnalyzer(
     // The generics probe (generics.ab): the generics, and the calls of them
     // it typed, the instances those name, and the calls it couldn't bind.
     var nextSentence: BootstrapDiagnosticSentence? = null,
+    // The test of a lowered ?? knows the type. Its enclosing if knows the fallback.
+    var resultRecord: string = "",
     val suggestionSource: array<BootstrapDeclaration> = [],
     var resultCall: BootstrapExpression? = null,
     var resultTarget: int = -1,
@@ -12391,6 +12393,8 @@ class BootstrapAnalyzer(
                 return "unknown"
             }
             if (generic != "Result") {
+                if (!bootstrapDiagnosticTypeUnavailable(operand))
+                    this.headline("`?? return` needs a `Result` on its left, but this value is `${bootstrapShownCodeType(operand)}`.")
                 this.fail("result.propagate-subject:$operand")
                 bootstrapResultSubjectPayload = if (bootstrapIsNullableType(operand)) bootstrapNullableElementType(operand) else "unknown"
                 return "unknown"
@@ -12784,6 +12788,10 @@ class BootstrapAnalyzer(
         ), 0)
     }
 
+    fun privateSentence(name: string) {
+        this.headline(bootstrapPrivateHeadline(name), bootstrapSemanticHelp("name.private"))
+    }
+
     fun interpolationSentence(type: string) {
         if (bootstrapCollectSentences && bootstrapIsMapType(type) && bootstrapPendingTypedHelp == "") {
             bootstrapPendingTypedHelp =
@@ -12915,7 +12923,11 @@ class BootstrapAnalyzer(
         }
         if (location != "") this.diagnostics = "${this.diagnostics}$location"
         // Slicing the accumulated diagnostics would flatten the whole string on every error.
-        if (sentence != null && headline != "") bootstrapRememberSentence("$headline$location", sentence)
+        if (sentence != null && headline != "") {
+            val record = "$headline$location"
+            bootstrapRememberSentence(record, sentence)
+            if (code.startsWith("result.propagate-type:Result<")) this.resultRecord = record
+        }
         // A site that knows both types set its own help for this one error (bootstrapPendingTypedHelp).
         val everyday = if (bootstrapPendingTypedHelp != "") bootstrapPendingTypedHelp else bootstrapEverydayHelp(code)
         bootstrapPendingTypedHelp = ""
@@ -13079,6 +13091,8 @@ class BootstrapAnalyzer(
             val operation = if (expression.kind == "+") "add" else "combine"
             this.headline("`${expression.kind}` cannot $operation ${bootstrapTypedValue(left)} and ${bootstrapTypedValue(right)}.")
         }
+        if (code == "unary.numeric" && !bootstrapDiagnosticTypeUnavailable(left))
+            this.headline("Unary `-` needs a number, but this value is `${bootstrapShownCodeType(left)}`.")
         this.fail("$code@${expression.begin}:$left:$right")
         // `x & 1 == 0` parses as `x & (1 == 0)`: bitwise operators bind looser than
         // comparisons, as in C. Say so when an operand is a comparison.
@@ -15731,8 +15745,17 @@ class BootstrapAnalyzer(
             for (type in argumentTypes) types = if (types == "") type else "$types,$type"
             val shown = if (importChoice != null) importChoice.spelling else key
             val reason = if (ambiguous) "ambiguous" else "no-match"
-            this.overloadFailures =
-                "${this.overloadFailures}error[E_SEMANTIC]: call.overload-$reason:$shown($types)\nsource[semantic]:${this.currentSourceIdentity}:${at.begin}:${if (at.end > at.begin) at.end else at.begin + 1}\n"
+            val record = "error[E_SEMANTIC]: call.overload-$reason:$shown($types)\nsource[semantic]:${this.currentSourceIdentity}:${at.begin}:${if (at.end > at.begin) at.end else at.begin + 1}\n"
+            this.overloadFailures = "${this.overloadFailures}$record"
+            if (bootstrapCollectSentences && !ambiguous) {
+                val target = if (owner == "") shown else "${bootstrapShownCodeType(owner)}.${at.text}"
+                if (key == "ablaJsonValue") bootstrapRememberSentence(record, BootstrapDiagnosticSentence(
+                    "This value cannot be inserted into a `\$json` literal."))
+                else if (key.startsWith("ablaSqlBind")) bootstrapRememberSentence(record, BootstrapDiagnosticSentence(
+                    "This value cannot be bound to the requested SQL type.", bootstrapNoMatchingOverloadHelp(target, argumentTypes)))
+                else if (!bootstrapWrittenByGenerator(this.currentSourceIdentity))
+                    bootstrapRememberSentence(record, bootstrapOverloadSentence(target, argumentTypes))
+            }
             // The `\$json` subparser wraps each value in this helper: say what the
             // literal accepts rather than naming the helper alone.
             if (!ambiguous && key == "ablaJsonValue") {
@@ -18796,6 +18819,9 @@ class BootstrapAnalyzer(
                 this.failedInferences.set(mark, true)
             }
         }
+        if (!bootstrapDiagnosticTypeUnavailable(key)) this.headline(
+            "A map key must be `string` or `int`, but this key is `${bootstrapShownCodeType(key)}`.",
+            bootstrapSemanticHelp("map.key-type:$key"))
         this.fail("map.key-type:$key")
     }
 
@@ -18838,6 +18864,8 @@ class BootstrapAnalyzer(
             else 1
         var result = "unknown"
         if (!bootstrapIsMapBuiltinMethod(method)) {
+            if (!bootstrapTypeMentions(receiver, "unknown"))
+                this.headline("`${bootstrapShownCodeType(receiver)}` has no method called `$method`.")
             this.fail("map.member:$method")
             if (method == "getOrDefault") {
                 this.diagnostics = "${this.diagnostics}help: `getOrDefault` is in `abla/map` (add `import \"abla/map\"`) and takes a value that is an integer, a float, `bool` or `string`; for a class, an array or a resource write `m.get(key) ?? fallback`\n"
@@ -18852,6 +18880,9 @@ class BootstrapAnalyzer(
                     if (key != "string" && key != "i64") this.failMapKey(expression.children[0], key)
                 }
                 if (!bootstrapTypesCompatible(key, keyType)) {
+                    if ((method == "get" || method == "set") && !bootstrapDiagnosticTypeUnavailable(key) &&
+                        !bootstrapDiagnosticTypeUnavailable(keyType))
+                        this.headline("This map has `${bootstrapShownCodeType(key)}` keys, but `$method` received ${bootstrapTypedValue(keyType)}.")
                     this.fail("map.$method.key:$key:$keyType")
                 }
             }
@@ -18874,6 +18905,8 @@ class BootstrapAnalyzer(
                     this.noteBorrowedValue(expression.children[2])
                 }
                 if (!bootstrapTypesCompatible(value, stored)) {
+                    if (!bootstrapDiagnosticTypeUnavailable(value) && !bootstrapDiagnosticTypeUnavailable(stored))
+                        this.headline("This map holds `${bootstrapShownCodeType(value)}` values, but the value passed to `set` is `${bootstrapShownCodeType(stored)}`.")
                     this.fail("map.set.value:$value:$stored")
                 } else if (bootstrapImplicitIntegerNarrowing(
                     value, this.scalarValueType(stored), expression.children[2]
@@ -19570,7 +19603,11 @@ class BootstrapAnalyzer(
         }
         else if ((kindHead == 117 && kind == "unary!")) {
             result = this.infer(expression.children[0])
-            if (result != "bool" && !(result == "unknown" && this.failedReceiver(expression.children[0]))) this.fail("unary.boolean")
+            if (result != "bool" && !(result == "unknown" && this.failedReceiver(expression.children[0]))) {
+                if (!bootstrapDiagnosticTypeUnavailable(result))
+                    this.headline("`!` needs a `bool`, but this value is `${bootstrapShownCodeType(result)}`.")
+                this.fail("unary.boolean")
+            }
             result = "bool"
         }
         else if ((kindHead == 117 && kind == "unary~")) {
@@ -19871,7 +19908,11 @@ class BootstrapAnalyzer(
                     if (!this.typesOrUpcast(
                         declaredType,
                         inferredType
-                    )) this.fail("global.type:${declaration.name}")
+                    )) {
+                        if (!bootstrapDiagnosticTypeUnavailable(declaredType) && !bootstrapDiagnosticTypeUnavailable(inferredType))
+                            this.headline("`${declaration.name}` is declared as `${bootstrapShownCodeType(declaredType)}`, but its initial value is `${bootstrapShownCodeType(inferredType)}`.")
+                        this.fail("global.type:${declaration.name}")
+                    }
                     type = declaredType
                 }
                 if (bootstrapIsBorrowType(type)) {
@@ -20323,6 +20364,7 @@ class BootstrapAnalyzer(
                 if (declaration.name == "main" && declaration.kind == "fun" && declaration.extensionOwner == "" &&
                     declaration.externalLibrary == "" && declaration.parameters.size > 0) {
                     bootstrapPendingTypedHelp = "read the program's arguments with processArgument(index), index 0 the first, and processArgumentCount() (abla/process/arguments)"
+                    this.headline("`main` takes no parameters.")
                     this.fail("main.parameters")
                 }
                 var parameter = 0
@@ -20686,6 +20728,9 @@ class BootstrapAnalyzer(
                         actual,
                         method.expression
                     )) {
+                    val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
+                    if (!bootstrapDiagnosticTypeUnavailable(actual))
+                        this.headline("`${bootstrapShownCodeType(owner.name)}.${method.name}` must return `${bootstrapShownCodeType(bootstrapNormalizeType(method.resultType))}`, but $result.")
                     this.fail("method.result:${owner.name}.${method.name}")
                 }
                 val transferResult = if (method.resultType == "inferred") actual
@@ -21131,6 +21176,13 @@ fun bootstrapInferRange(
     val beginType = analyzer.infer(expression.children[0])
     val endType = analyzer.infer(expression.children[1])
     if (beginType != "i64" || endType != "i64") {
+        if (beginType != "i64" && endType != "i64") analyzer.headline("Both ends of a range must be `int`.")
+        else {
+            val side = if (beginType != "i64") "start" else "end"
+            val type = if (beginType != "i64") beginType else endType
+            if (!bootstrapDiagnosticTypeUnavailable(type))
+                analyzer.headline("The $side of this range must be `int`, but it is `${bootstrapShownCodeType(type)}`.")
+        }
         analyzer.fail("range.bound-type")
     }
     result = "array:i64"
@@ -21191,7 +21243,8 @@ fun bootstrapInferIdentifier(
         val before = analyzer.errors
         val privateModule = analyzer.privateModuleOf(expression.text)
         val fallback = bootstrapPendingTypedHelp == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)
-        if (privateModule == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline(
+        if (privateModule != "") analyzer.privateSentence(expression.text)
+        else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline(
             "No value called `${bootstrapShortDiagnosticCode(expression.text)}` is visible here.",
             bootstrapIdentifierHelp(expression.text), "Check its spelling or declare it before use.")
         analyzer.fail(
@@ -21287,6 +21340,7 @@ private fun bootstrapMissingLambdaContext(var analyzer: BootstrapAnalyzer, argum
             if (standalone) {
                 analyzer.pendingLocation = "source[semantic]:${analyzer.currentSourceIdentity}:${parameter.begin}:${parameter.begin + parameter.text.size}\n"
                 bootstrapPendingTypedHelp = "give the parameter a type: `{ ${parameter.text}: int -> … }`, or declare the expected function type"
+                analyzer.headline("The type of the lambda parameter `${parameter.text}` cannot be inferred.")
                 analyzer.fail("lambda.parameter-type:${parameter.text}@${parameter.begin}")
             }
         }
@@ -21970,7 +22024,8 @@ fun bootstrapInferCall(
         val privateModule = analyzer.privateModuleOf(expression.text)
         val fallback = bootstrapPendingTypedHelp == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)
         val localType = if (analyzer.hasVisibleLocal(expression.text)) analyzer.findType(expression.text) else ""
-        if (bootstrapIsNullableFunctionType(localType)) analyzer.headline("`${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
+        if (privateModule != "") analyzer.privateSentence(expression.text)
+        else if (bootstrapIsNullableFunctionType(localType)) analyzer.headline("`${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
         else if (privateModule == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline(
             "No function or class called `${bootstrapShortDiagnosticCode(expression.text)}` is visible here.",
             bootstrapCallTargetHelp(expression.text), "Check the spelling and imports.")
@@ -22239,6 +22294,9 @@ fun bootstrapInferCall(
                 underlying, analyzer.scalarValueType(resolvedArgumentTypes[0])
             )) {
             val fallback = bootstrapPendingTypedHelp == ""
+            if (!bootstrapDiagnosticTypeUnavailable(resolvedArgumentTypes[0])) analyzer.headline(
+                "`${bootstrapShownCodeType(expression.text)}(…)` can't convert ${bootstrapTypedValue(resolvedArgumentTypes[0])}.",
+                bootstrapScalarConversionHelp(expression.text, resolvedArgumentTypes[0]))
             analyzer.fail("type.constructor-argument:${expression.text}")
             val before = analyzer.diagnostics.size
             if (expression.text == "int" && resolvedArgumentTypes[0] == "string") bootstrapSuggestParseInt(analyzer)
@@ -22418,6 +22476,7 @@ fun bootstrapInferMember(
     // Another module's private extension field.
     val privateField = analyzer.privateExtensionModule(receiver, expression.text)
     if (privateField != "") {
+        analyzer.privateSentence("${bootstrapShownCodeType(receiver)}.${expression.text}")
         analyzer
             .fail("name.private:${receiver}.${expression.text}:$privateField@${expression.begin}")
     }
@@ -22504,6 +22563,7 @@ fun bootstrapInferEnumVariant(var analyzer: BootstrapAnalyzer, expression: Boots
     if (enumIndex < 0) return ""
     val value = analyzer.enumVariantValue(enumIndex, expression.text)
     if (value == "") {
+        analyzer.headline("`${owner.text}` has no variant called `${expression.text}`.")
         analyzer.fail("enum.variant:${owner.text}.${expression.text}")
         return "unknown"
     }
@@ -22621,6 +22681,9 @@ fun bootstrapInferIndexAssign(
         analyzer.noteBorrowedValue(expression.children[2])
     }
     if (index != "i64" && analyzer.scalarTypeUnderlying(index) != "i64") {
+        if (bootstrapIsMapType(receiver)) analyzer.headline("A map is updated with `map.set(key, value)`.")
+        else if (bootstrapIsArrayType(receiver) && !bootstrapDiagnosticTypeUnavailable(index))
+            analyzer.headline("An array index must be `int`, but this index is `${bootstrapShownCodeType(index)}`.")
         analyzer.fail("index.assign-index")
     }
     if (!bootstrapIsArrayType(receiver) ||
@@ -22628,6 +22691,13 @@ fun bootstrapInferIndexAssign(
             bootstrapArrayElementType(receiver),
             value
         )) {
+        if (bootstrapIsMapType(receiver)) analyzer.headline("A map is updated with `map.set(key, value)`.")
+        else if (bootstrapIsArrayType(receiver)) {
+            val element = bootstrapArrayElementType(receiver)
+            if (!bootstrapDiagnosticTypeUnavailable(element) && !bootstrapDiagnosticTypeUnavailable(value))
+                analyzer.headline("This array holds `${bootstrapShownCodeType(element)}` values, but the value assigned here is `${bootstrapShownCodeType(value)}`.")
+        } else if (!bootstrapDiagnosticTypeUnavailable(receiver))
+            analyzer.headline("A value of type `${bootstrapShownCodeType(receiver)}` does not support indexed assignment.")
         analyzer.fail("index.assign-value")
     } else if (bootstrapImplicitIntegerNarrowing(
         bootstrapArrayElementType(receiver), analyzer.scalarValueType(value), expression.children[2])) {
@@ -23041,6 +23111,7 @@ fun bootstrapInferMemberCall(
         val privateExtension = if (parameterCount >= 0)
             analyzer.privateExtensionModule(receiver, expression.text) else ""
         if (privateExtension != "") {
+            analyzer.privateSentence("${bootstrapShownCodeType(receiver)}.${expression.text}")
             analyzer.fail(
                 "name.private:${receiver}.${expression.text}:$privateExtension@${expression.begin}"
             )
@@ -23272,6 +23343,7 @@ fun bootstrapInferMemberAssign(
     // A write must obey the same module visibility as a field read.
     val privateField = analyzer.privateExtensionModule(receiver, expression.text)
     if (privateField != "") {
+        analyzer.privateSentence("${bootstrapShownCodeType(receiver)}.${expression.text}")
         analyzer
             .fail("name.private:${receiver}.${expression.text}:$privateField@${expression.begin}")
     }
@@ -24315,6 +24387,27 @@ private fun bootstrapAppendValueHelp(element: string, actual: string): string {
 }
 
 // The early probe for an imported overload in a generic body has a name but no list of inferred argument types.
+fun bootstrapPrivateHeadline(name: string): string =
+    "`${bootstrapSourceVisibleType(name)}` is private to the module that declares it."
+
+fun bootstrapOverloadSentence(name: string, types: array<string>?): BootstrapDiagnosticSentence {
+    val target = bootstrapShortDiagnosticCode(bootstrapSourceVisibleType(name))
+    val help = bootstrapNoMatchingOverloadHelp(name, types)
+    if (types != null && types.size <= 8) {
+        var list = ""
+        for (type in types) {
+            if (bootstrapDiagnosticTypeUnavailable(type))
+                return BootstrapDiagnosticSentence("No overload of `$target` matches these arguments.", help, "Check the number and types of the arguments.")
+            val shown = bootstrapShownCodeType(type)
+            list = if (list == "") shown else "$list, $shown"
+        }
+        if (types.size == 0) return BootstrapDiagnosticSentence("No overload of `$target` takes zero arguments.", help)
+        if (types.size == 1) return BootstrapDiagnosticSentence("No overload of `$target` accepts ${bootstrapTypedValue(types[0])} argument.", help)
+        return BootstrapDiagnosticSentence("No overload of `$target` accepts arguments of types `($list)`.", help)
+    }
+    BootstrapDiagnosticSentence("No overload of `$target` matches these arguments.", help, "Check the number and types of the arguments.")
+}
+
 fun bootstrapNoMatchingOverloadHelp(name: string, types: array<string>?): string {
     val target = bootstrapShortDiagnosticCode(bootstrapSourceVisibleType(name))
     val fallback = "no overload of `$target` matches these arguments. Check their number and types."
@@ -24738,6 +24831,7 @@ fun bootstrapInferLocal(
         analyzer.fail("local.duplicate:${expression.text}")
         analyzer.noteLocalRelated(expression.text, "`${expression.text}` is first declared here")
     } else if (analyzer.redeclaresParameter(expression.text)) {
+        analyzer.headline("`${expression.text}` is already a parameter. Choose another name for this local variable.")
         analyzer.fail("local.shadows-parameter:${expression.text}")
         analyzer.noteLocalRelated(expression.text, "the parameter `${expression.text}` is declared here")
     }
@@ -24947,10 +25041,12 @@ fun bootstrapInferLocal(
         }
         if (!hasInitializer) {
             if (expression.kind != "local.var") {
+                analyzer.headline("`${expression.text}` is declared with `val`, so it needs a value here.")
                 analyzer.fail("local.uninitialized-val:${expression.text}")
             }
             if (expression.children.size < 2 ||
                 expression.children[1].text == "inferred") {
+                analyzer.headline("Declare a type for `${expression.text}` or give it an initial value.")
                 analyzer.fail("local.uninitialized-type:${expression.text}")
             }
         }
@@ -25148,6 +25244,7 @@ fun bootstrapInferAssign(
     }
     if (!analyzer.shadowsGlobal(expression.text) &&
         analyzer.findKind(expression.text) == "val") {
+        analyzer.headline("`${expression.text}` was declared with `val` and cannot be reassigned.")
         analyzer.fail("global.immutable:${expression.text}")
     }
     if (analyzer.shadowsGlobal(expression.text)) analyzer.recordShadowed(expression)
@@ -25444,6 +25541,16 @@ fun bootstrapInferIf(
     if (analyzer.errors > 0 && expression.text == "??" && bootstrapResultRefusedAt == expression.children[0].begin) {
         // (What the expression would have been had it been written right: the Result's payload, so what uses it is not refused for that.)
         val payload = if (bootstrapResultRefusedAt == expression.children[0].begin) bootstrapResultRefusedPayload else "unknown"
+        val record = analyzer.resultRecord
+        analyzer.resultRecord = ""
+        if (record != "" && expression.children.size == 3) {
+            val other = expression.children[2]
+            if (other.kind == "return" && other.children.size == 1 && other.children[0].kind == "missing")
+                bootstrapRememberSentence(record, BootstrapDiagnosticSentence("`?? return` needs a function that returns a `Result`."))
+            else if (other.kind != "return" && other.kind != "break" && other.kind != "continue" &&
+                !bootstrapDiagnosticTypeUnavailable(payload))
+                bootstrapRememberSentence(record, BootstrapDiagnosticSentence("`??` cannot supply a default for a `Result<${bootstrapShownCodeType(payload)}>`."))
+        }
         bootstrapResultRefusedAt = -1
         return payload
     }
@@ -25897,6 +26004,8 @@ fun bootstrapInferWhen(
             (!bootstrapIsNullableType(bootstrapBorrowElementType(subject)) || hasNull)
     }
     if (!hasElse && !armRefused && !(subject == "bool" && hasTrue && hasFalse) && !sealedCovered && !enumCovered) {
+        if (!bootstrapDiagnosticTypeUnavailable(subject))
+            analyzer.headline("This `when` does not cover every value of `${bootstrapShownCodeType(subject)}`.")
         analyzer.fail("when.non-exhaustive:$subject")
         if (missingVariants.size > 0) analyzer.diagnostics =
             "${analyzer.diagnostics}help: no arm for ${missingVariants.join(", ")}: add them, or an `else`\n"
@@ -26137,6 +26246,12 @@ private fun bootstrapRefuseResultPropagation(var analyzer: BootstrapAnalyzer, ty
     // The parser names the block's first local after the ?? offset. Its generated
     // Ok cast uses that same name. An ordinary null guard has no such cast.
     if (held != "") analyzer.failedInferences.set("propagate:${analyzer.currentSourceIdentity}:$held", true)
+    analyzer.resultRecord = ""
+    if (bootstrapGenericInstanceGeneric(type) == "ResourceResult") {
+        analyzer.headline("Use a `when` arm to move the value out of a `${bootstrapShownCodeType(type)}`.")
+    } else {
+        analyzer.headline("This use of `??` cannot handle a `${bootstrapShownCodeType(type)}`.")
+    }
     analyzer.fail("result.propagate-type:${bootstrapGenericVisible(type)}")
     val payloads = bootstrapGenericInstanceArguments(type)
     if (payloads.size > 0) payloads[0] else "unknown"

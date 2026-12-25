@@ -1,0 +1,62 @@
+// Compare the display with the same invocation's canonical records, including
+// two errors at one span and the two different interpretations of ??.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+
+const compiler = process.argv[2] ?? 'build/ablac'
+const dir = 'build/more-sentences'
+mkdirSync(dir, { recursive: true })
+const map = 'fun main {\n    val m: Map<string, int> = Map()\n    '
+const result = 'import "abla/result"\nfun get(): Result<int> = Ok<int>(1)\n'
+const update = 'A map is updated with @map.set(key, value)@.'
+const cases = [
+  ['when.non-exhaustive', 'enum Button { Sm, Md }\nfun f(b: Button): int = when (b) { Button.Sm -> 1 }', 'This @when@ does not cover every value of @Button@.', 'no arm for Md'],
+  ['type.constructor-argument', 'fun main: int = int("12")', "@int(…)@ can't convert a @string@.", 'parseInt'],
+  ['main.parameters', 'fun main(x: int): int = x', '@main@ takes no parameters.', 'processArgument'],
+  ['index.assign-value', 'fun main { val x = [1]\nx[0] = "a" }', 'This array holds @int@ values, but the value assigned here is @string@.'],
+  ['method.result', 'class A { fun f(): int = "x" }', '@A.f@ must return @int@, but its result is @string@.'],
+  ['local.shadows-parameter', 'fun f(x: int): int { val x = 1\nx }', '@x@ is already a parameter. Choose another name for this local variable.'],
+  ['lambda.parameter-type', 'fun main { val f = { y -> y } }', 'The type of the lambda parameter @y@ cannot be inferred.'],
+  ['call.overload-no-match', 'fun pick(x: int): int = x\nfun pick(x: bool): int = 0\nfun main: int = pick("hello")', 'No overload of @pick@ accepts a @string@ argument.'],
+  ['name.private', 'import "abla/uuid"\nfun main: int { var id = Uuid()\nid.uuidBytes = "bad"\nid.toBytes().size }', '@Uuid.uuidBytes@ is private to the module that declares it.'],
+  ['map.member', map + 'm.bad() }', '@Map<string, int>@ has no method called @bad@.'],
+  ['map.member', 'class Point(val x: int)\nfun main { val m: Map<string, Point> = Map()\nm.getOrDefault("a", Point(0)) }', '@Map<string, Point>@ has no method called @getOrDefault@.', 'abla/map'],
+  ['unary.boolean', 'fun main { val a = !1 }', '@!@ needs a @bool@, but this value is @int@.'],
+  ['global.type', 'val x: int = "a"\nfun main {}', '@x@ is declared as @int@, but its initial value is @string@.'],
+  ['global.immutable', 'val answer = 41\nfun main { answer = 42 }', '@answer@ was declared with @val@ and cannot be reassigned.'],
+  ['result.propagate-subject', result + 'fun first(xs: array<int>): Result<int> { val a = xs.first() ?? return\nOk<int>(a) }', '@?? return@ needs a @Result@ on its left, but this value is @int?@.'],
+  ['result.propagate-type', result + 'fun main: int = get() ?? 0', '@??@ cannot supply a default for a @Result<int>@.'],
+  ['result.propagate-type', result + 'fun main: int = get() ?? return', '@?? return@ needs a function that returns a @Result@.'],
+  ['local.uninitialized-val', 'fun main { val x: int\nreturn }', '@x@ is declared with @val@, so it needs a value here.'],
+  ['local.uninitialized-type', 'fun main { var x\nreturn }', 'Declare a type for @x@ or give it an initial value.'],
+  ['range.bound-type', 'fun main { for (i in 1..true) {} }', 'The end of this range must be @int@, but it is @bool@.'],
+  ['enum.variant', 'enum A { X, Y }\nfun main: int = A.Z', '@A@ has no variant called @Z@.'],
+  ['generic.bound', 'import "abla/order"\nfun <T: Ordered> largest(a: T, b: T): T = if (a > b) a else b\nfun main { largest(true, false) }', '@largest@ requires @T@ to implement @Ordered@, but @bool@ does not.', 'Use a type that implements'],
+  ['map.get.key', map + 'm.get(1) }', 'This map has @string@ keys, but @get@ received an @int@.'],
+  ['map.set.value', map + 'm.set("a", true) }', 'This map holds @int@ values, but the value passed to @set@ is @bool@.'],
+  ['index.assign-index', 'fun main { val x = [1]\nx[true] = 2 }', 'An array index must be @int@, but this index is @bool@.'],
+  ['map.set.key', map + 'm.set(1, 1) }', 'This map has @string@ keys, but @set@ received an @int@.'],
+  ['map.key-type', 'fun main { val m = Map()\nm.set(true, 1) }', 'A map key must be @string@ or @int@, but this key is @bool@.'],
+  ['unary.numeric', 'fun main { val x = -true }', 'Unary @-@ needs a number, but this value is @bool@.'],
+  ['index.assign-index', map + 'm["key"] = 1 }', update],
+]
+function emit(file, legacy) {
+  const r = spawnSync(compiler, [...(legacy ? ['--diagnostic-format=legacy'] : []), '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] })
+  assert.equal(r.status, 1, file + '\n' + r.stderr)
+  return r.stderr
+}
+for (const [i, [code, source, sentence, help]] of cases.entries()) {
+  const file = dir + '/case' + i + '.ab'
+  writeFileSync(file, source + '\n')
+  const human = emit(file, false)
+  const legacy = emit(file, true)
+  const headers = legacy.match(/^error\[E_SEMANTIC\]: .*$/gm) ?? []
+  assert.ok(headers[0]?.startsWith('error[E_SEMANTIC]: ' + code), legacy)
+  assert.deepEqual(human.match(/^detail: .*$/gm), headers.map(h => h.replace('error[E_SEMANTIC]: ', 'detail: ')), human)
+  assert.deepEqual(human.match(/^(?:source\[|  --> |note: |LLVM compilation).*$/gm), legacy.match(/^(?:source\[|  --> |note: |LLVM compilation).*$/gm))
+  assert.deepEqual(human.match(/^error\[E_SEMANTIC\]: .*$/gm),
+    Array(sentence === update ? 2 : 1).fill('error[E_SEMANTIC]: ' + sentence.replaceAll('@', String.fromCharCode(96))), human)
+  if (help) assert.ok(human.split('\n').some(line => line.startsWith('help: ') && line.includes(help)), human)
+}
+console.log('diagnostic sentences: ' + cases.length + ' examples, including map writes and Result defaults')
