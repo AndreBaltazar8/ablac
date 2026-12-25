@@ -6,10 +6,11 @@
 | `abla/io/buffered` | a buffered file writer |
 | `abla/io/stdin` | [`readStdin`](#whole-standard-input) for bounded input through EOF |
 | `abla/fs` | `Path`: reading, writing, listing and watching files |
-| `abla/process` | everything below in one import |
+| `abla/process` | arguments, environment, commands, exit, signals and time |
 | `abla/process/arguments` | command-line arguments |
 | `abla/process/environment` | environment variables |
 | `abla/process/command` | running child processes |
+| `abla/process/lines` | reading bounded lines from a running command on Linux and macOS |
 | `abla/process/exit` | `exit` and `panic` |
 | `abla/process/signal` | handling a signal: cleaning up on Ctrl-C or TERM (Linux) |
 | `abla/process/time` | clocks and `sleep` |
@@ -316,6 +317,39 @@ fun main {
 
 A command's environment is this process's, with `environment(name, value)` set on it and
 `removeEnvironment(name)` taken out of it.
+
+### Read lines while a command runs
+
+On Linux and macOS, import `abla/process/lines` and `abla/result` alongside
+`abla/process`. Use `cmd.startLines()` for a `Result<LineChild>`. It pipes
+standard output and leaves standard error alone. A failed launch or a command
+that already redirects standard output gives `process.launch`. On Windows
+the call returns `process.unsupported` before starting anything.
+
+Have one reader and always call `child.stop()`, even after end of file.
+Like `ChildProcess`, this handle has no automatic shutdown. A child blocks
+if its output fills the pipe. Keep reading while you need it to make
+progress. You can still stop a blocked writer.
+
+`child.readLine(timeoutMilliseconds, maximumBytes)` returns a
+`Result<string?>`. Both arguments must be non-negative (`process.limit`).
+The deadline covers the whole line, including pauses between writes.
+
+| Outcome | Result |
+| --- | --- |
+| Line, possibly empty | `Ok(text)` without the final LF or CRLF. Only content bytes count against the limit. |
+| EOF | Any final unterminated line once, then `Ok(null)` on every read. |
+| Deadline reached | `process.timeout`. Call again to continue the partial line. |
+| Line too long or read failed | `process.too_large` or `process.read` on this and subsequent reads until stopped. |
+| After stop | `process.stopped` |
+
+`child.stop(graceMilliseconds = 5000)` returns the exit status. It collects
+an exited child without sending a signal. For a running child it sends TERM,
+then KILL if the grace period expires. It closes the pipe without waiting
+for any descendants that still hold it. Repeating the call gives the same
+status. See [A small web service](../web-service.md) for a readiness check.
+
+### Pipelines
 
 `a.pipe(b).pipe(c)` creates a reusable `Pipeline`, connecting each stage's
 standard output to the next stage's standard input. The pipeline snapshots its

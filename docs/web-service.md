@@ -24,7 +24,6 @@ query, a plus means a space.
 ```abla file=api.ab
 import "abla/result"
 import "abla/text"
-import "abla/fs"
 import "abla/http"
 import "abla/http/event"
 import "abla/http/json"
@@ -92,8 +91,6 @@ fun main: int {
         eprintln(jsonStringify($json {"event": "bind", "error": server.listenError()}))
         return 1
     }
-    val ready = processEnvironmentOr("READY_FILE", "")
-    if (ready != "" && !Path(ready).writeTextAtomic("${server.localPort()}")) return 1
     println(jsonStringify($json {"event": "listen", "port": server.localPort()}))
     server.run()
 }
@@ -125,40 +122,40 @@ Send SIGTERM to stop accepting connections and drain pending responses.
 
 ## Test on a free port
 
-Run `ablac test stock.test.ab` after building `./api`. Run each copy in its
-own directory. The test removes the previous readiness file, starts the
-child with port zero and waits up to about two seconds for the atomic write.
-The child publishes the port only after binding. The helper's `defer`
+Run `ablac test stock.test.ab` after building `./api`. The test starts the
+child with port zero and reads its first JSON log record. The child prints it
+only after binding. [The line reader](stdlib/system.md#read-lines-while-a-command-runs)
+bounds the wait and the record size. This short test produces just one
+more small log line. For longer tests keep draining stdout so a full pipe
+cannot block the service.
+The helper's `defer`
 checks shutdown even on an early return. It finishes before `testsPassed()`
 prints the summary.
 
 ```abla run driver=web-service
 // exit: 0
 import "abla/process"
-import "abla/process/time"
-import "abla/fs"
+import "abla/process/lines"
+import "abla/result"
 import "abla/test"
 import "abla/http"
 import "abla/http/json"
 import "abla/json"
 
 fun integration(): int {
-    val ready = Path("test-port")
-    ready.remove()
-    if (ready.exists()) return 1
-    val server = command("./api").environment("PORT", "0")
-        .environment("UPSTREAM", "9001")
-        .environment("READY_FILE", ready.text).start()
+    val launched = command("./api").environment("PORT", "0")
+        .environment("UPSTREAM", "9001").startLines()
+    if (launched is Err) return 1
+    val server = launched.value
     defer {
         val status = server.stop()
-        expectEqual(status, 0, "graceful SIGTERM")
-        val removed = ready.remove()
+        val checked = expectEqual(status, 0, "graceful SIGTERM")
     }
-    for (i in 0 until 200) {
-        if (ready.exists()) break
-        sleep(10)
-    }
-    val port = ready.readText().parseInt() ?? return 1
+    val line = server.readLine(5000, 4096)
+    if (line is Err) return 1
+    val record = jsonParse(line.value ?? return 1)
+    if (!record.succeeded || record.value.stringOrNull("event") != "listen") return 1
+    val port = record.value.intOrNull("port") ?? return 1
     val client = httpIpv4Client("127.0.0.1:$port", "127.0.0.1", port, 4096, 250, 400)
     expectEqual(client.send(httpGet("/stock/tea?label=x")).response.status, 404)
     expectEqual(client.send(httpPostJson("/stock", $json {"name": "tea", "count": "0"})).response.status, 400)

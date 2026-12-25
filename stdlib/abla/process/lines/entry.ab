@@ -1,0 +1,129 @@
+import "abla/process/command"
+import "abla/result"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+/** A running command with a single reader for standard output. Like ChildProcess, it needs an explicit stop,
+ *  even after EOF. Keep reading while it writes or it can block on a full pipe. stop still ends a blocked writer. */
+sealed interface LineChild {
+    /** One line without LF or CRLF (including an empty line), a final unterminated line once, then Ok(null).
+     *  The limit counts bytes without the terminator. process.timeout preserves partial input for another call.
+     *  process.too_large and process.read persist until stop. After stop the result is process.stopped. */
+    fun readLine(timeoutMilliseconds: int, maximumBytes: int): Result<string?>
+    /** Collect the exit status, sending TERM and then KILL after the grace period only if still running.
+     *  Closes the reader without waiting for EOF from descendants. Repeated calls return the same status. */
+    fun stop(graceMilliseconds: int = 5000): int
+}
+
+// Only this private implementation holds the handle. Callers cannot replace its descriptor or undo a close.
+private class LinePipe(val child: LinuxChildProcess, val input: LinuxFileDescriptor,
+    var stopped: bool = false, var status: int = -1, var eof: bool = false, var failure: Failure? = null,
+    var rest: string = "", var pieces: array<string> = [], var length: int = 0, var cr: bool = false): LineChild {
+    fun readLine(timeoutMilliseconds: int, maximumBytes: int): Result<string?> =
+        this.line(timeoutMilliseconds, maximumBytes)
+    fun stop(graceMilliseconds: int = 5000): int = this.finish(graceMilliseconds)
+}
+
+/** Starts the command on Linux or macOS with stdout piped and stderr inherited unless redirected.
+ *  A launch or redirection failure gives process.launch. Windows returns process.unsupported without starting it. */
+trusted fun Command.startLines(): Result<LineChild> {
+    if (linuxHostIsWindows()) return Err<LineChild>(Failure("process.unsupported",
+        "Reading lines from a running command is not supported on Windows."))
+    val pipeline = linuxPipelineStart([this.native.snapshot()], false, true, false)
+    if (pipeline.launchError != "") {
+        pipeline.wait()
+        return Err<LineChild>(Failure("process.launch", "Could not start the command.", pipeline.launchError))
+    }
+    // A successful single stage owns exactly one child and one close-on-exec capture descriptor.
+    val pipe = LinePipe(LinuxChildProcess(pipeline.processes[0]), LinuxFileDescriptor(pipeline.outputDescriptor))
+    Ok<LineChild>(pipe)
+}
+
+private fun LinePipe.finish(grace: int): int {
+    if (!this.stopped) {
+        this.stopped = true
+        val waited = linuxWaitProcess(this.child.process, true)
+        this.status = if (waited.output == "pending") this.child.stop(grace) else waited.status
+        this.input.close()
+        this.rest = ""
+        this.pieces = []
+    }
+    this.status
+}
+
+// Poll one owned descriptor. The kernel writes at most 4096 bytes into the 4097-byte buffer.
+// A signal returns control to the deadline loop instead of restarting the whole timeout.
+private trusted fun LinePipe.fill(timeout: int): void {
+    val poll = nativeByteBuffer(8)
+    poll.storeI64(0, this.input.descriptor + 4294967296)
+    val ready = linuxSyscall3(7, nativePointerAddress(poll.address), 1, timeout)
+    poll.close()
+    if (ready == 0 || ready == -4) return
+    if (ready > 0) {
+        val buffer = nativeByteBuffer(4097)
+        val count = linuxSyscall3(0, this.input.descriptor, nativePointerAddress(buffer.address), 4096)
+        if (count > 0) {
+            this.rest = linuxExactString(buffer, count, 4097)
+            return
+        }
+        buffer.close()
+        if (count == -4) return
+        if (count == 0) {
+            this.eof = true
+            return
+        }
+    }
+    this.failure = Failure("process.read", "Could not read the command's output.")
+}
+
+private fun LinePipe.line(timeout: int, limit: int): Result<string?> {
+    if (this.stopped) return Err<string?>(Failure("process.stopped", "The command has been stopped."))
+    val failed = this.failure
+    if (failed != null) return Err<string?>(failed)
+    if (timeout < 0 || limit < 0) return Err<string?>(Failure("process.limit", "Use non-negative time and byte limits."))
+    val start = linuxMonotonicMilliseconds()
+    var polled = false
+    while (true) {
+        val newline = this.rest.indexOf("\n")
+        val end = if (newline < 0) this.rest.size else newline
+        // Hold one possible CR apart until we see the next byte. It only counts if it is data.
+        val previousCR = this.cr && (end > 0 || this.eof)
+        val cr = end > 0 && this.rest[end - 1] == 13
+        val bytes = if (cr) end - 1 else end
+        if (this.length > limit - bytes - (if (previousCR) 1 else 0)) {
+            val problem = Failure("process.too_large", "The command's output line exceeds the byte limit.")
+            this.failure = problem
+            this.pieces = []
+            this.rest = ""
+            return Err<string?>(problem)
+        }
+        if (previousCR) {
+            this.pieces.append("\r")
+            this.length += 1
+            this.cr = false
+        }
+        if (bytes > 0) this.pieces.append(this.rest.slice(0, bytes))
+        this.length += bytes
+        if (newline >= 0 || this.eof) {
+            if (this.eof && this.length == 0) return Ok<string?>(null)
+            val text = this.pieces.join()
+            this.pieces = []
+            this.length = 0
+            this.cr = false
+            this.rest = this.rest.slice(newline + 1, this.rest.size)
+            return Ok<string?>(text)
+        }
+        if (cr) this.cr = true
+        this.rest = ""
+        val left = timeout - (linuxMonotonicMilliseconds() - start)
+        if (left <= 0 && polled) return Err<string?>(Failure("process.timeout", "Timed out waiting for a line."))
+        this.fill(if (left <= 0) 0 else if (left > 2147483647) 2147483647 else left)
+        polled = true
+        val problem = this.failure
+        if (problem != null) return Err<string?>(problem)
+    }
+    Ok<string?>(null)
+}

@@ -1,0 +1,95 @@
+import "abla/process"
+import "abla/process/lines"
+import "abla/result"
+import "abla/test"
+import "abla/fs"
+
+fun launch(script: string): LineChild =
+    command("sh").argument("-c").argument(script).startLines().unwrap()
+
+fun reason(line: Result<string?>): string =
+    if (line is Err) line.error.code else "success"
+
+fun waitFor(name: string) {
+    for (i in 0 until 500) {
+        if (Path(name).exists()) return
+        sleep(10)
+    }
+    panic("missing marker $name")
+}
+
+fun main: int {
+    val failed = command("./missing").startLines()
+    expectEqual(failed.failureOrNull()?.code ?? "-", "process.launch")
+    val conflict = command("true").output("output").startLines()
+    expectEqual(conflict.failureOrNull()?.code ?? "-", "process.launch")
+
+    val lines = launch("echo \$\$ >exited.pid; printf 'one\\r\\n\\na\\rb\\nlast'; exit 17")
+    expectEqual(lines.readLine(5000, 3).unwrap() ?? "-", "one")
+    expectEqual(lines.readLine(5000, 0).unwrap() ?? "-", "")
+    expectEqual(lines.readLine(5000, 3).unwrap() ?? "-", "a\rb")
+    expectEqual(lines.readLine(5000, 4).unwrap() ?? "-", "last")
+    expect(lines.readLine(5000, 0).unwrap() == null)
+    expect(lines.readLine(0, 0).unwrap() == null)
+    sleep(50)
+    expectEqual(lines.stop(), 17)
+    expectEqual(lines.stop(), 17)
+    expectEqual(reason(lines.readLine(0, 1)), "process.stopped")
+
+    val large = launch("head -c 8192 /dev/zero; printf '\\r\\nnext\\n'")
+    expectEqual((large.readLine(5000, 8192).unwrap() ?? "").size, 8192, "multiple reads at the limit")
+    expectEqual(large.readLine(5000, 4).unwrap() ?? "-", "next")
+    large.stop()
+
+    val hanging = launch("printf long; exec sleep 15")
+    expectEqual(reason(hanging.readLine(2000, 3)), "process.too_large", "no newline required")
+    hanging.stop()
+
+    val big = launch("printf 'abcd\\nnext\\n'")
+    expectEqual(reason(big.readLine(5000, 3)), "process.too_large")
+    expectEqual(reason(big.readLine(5000, 10)), "process.too_large")
+    big.stop()
+
+    val split = launch("printf 'abc\\r'; touch partial; while [ ! -f more ]; do sleep 0.02; done; printf '\\nz\\r'")
+    waitFor("partial")
+    expectEqual(reason(split.readLine(80, 3)), "process.timeout")
+    expect(Path("more").writeTextAtomic("go"))
+    expectEqual(split.readLine(5000, 3).unwrap() ?? "-", "abc")
+    expectEqual(split.readLine(5000, 2).unwrap() ?? "-", "z\r")
+    split.stop()
+
+    val slow = launch("while :; do printf x; sleep 0.04; done")
+    val before = monotonicMilliseconds()
+    expectEqual(reason(slow.readLine(200, 4096)), "process.timeout")
+    expect(monotonicMilliseconds() - before < 2000, "deadline covers the whole line")
+    slow.stop()
+
+    val blocked = launch("touch writing; exec head -c 1048576 /dev/zero")
+    waitFor("writing")
+    sleep(100)
+    expectEqual(blocked.stop(500), 143, "blocked writer receives TERM")
+
+    val parent = launch("echo \$\$ >parent.pid; sleep 4 & touch leaving; exit 23")
+    waitFor("leaving")
+    sleep(100)
+    val started = monotonicMilliseconds()
+    expectEqual(parent.stop(), 23)
+    expect(monotonicMilliseconds() - started < 2000, "no wait for grandchild's pipe")
+
+    val first = launch("echo \$\$ >first.pid; while [ ! -f done ]; do sleep 0.02; done")
+    waitFor("first.pid")
+    val second = launch("echo \$\$ >second.pid; printf 'ready\\n'; exec sleep 15")
+    expectEqual(second.readLine(5000, 5).unwrap() ?? "-", "ready")
+    // EOF alone cannot detect an inherited *reader*. Compare the actual pipe
+    // identities across exec as well on Linux.
+    if (Path("/proc/self/fd").exists()) {
+        val inherited = command("sh").argument("-c")
+            .argument("pipe=\$(readlink /proc/\$(cat first.pid)/fd/1) || exit 2; for f in /proc/\$(cat second.pid)/fd/*; do if [ \"\$(readlink \"\$f\")\" = \"\$pipe\" ]; then exit 1; fi; done")
+        expectEqual(inherited.run(), 0, "capture pipe closed across exec")
+    }
+    expect(Path("done").writeTextAtomic("go"))
+    expect(first.readLine(3000, 0).unwrap() == null, "EOF with second child alive")
+    first.stop()
+    expectEqual(second.stop(), 143)
+    testsPassed()
+}
