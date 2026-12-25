@@ -1,4 +1,5 @@
 import "cli_arguments.ab"
+import "source_rewrite.ab"
 import "symbolize.ab"
 import "test_call_site.ab"
 import "backend/llvm/exports.ab"
@@ -5599,6 +5600,29 @@ private fun bootstrapFastRuntimeApply(
     }
 }
 
+// Only on rejection. Match the actual export, including one requested by
+// #exportFunction, rather than the first function returning a string.
+private fun bootstrapOwnedExportError(target: string, abi: string, parsed: BootstrapParseResult): string {
+    val prefix = "error[E_EXPORT_TARGET_CAPABILITY]: "
+    val reason = "target '$target' has no owned-bytes allocator/release contract"
+    val exports = jsonParse(abi)
+    if (exports.succeeded) for (entry in exports.value.values) {
+        if (entry.get("result").getString("abi") != "owned-bytes-handle") continue
+        val source = entry.getString("source")
+        for (declaration in parsed.declarations) {
+            if (declaration.kind != "fun" || declaration.name != source || declaration.extensionOwner != "") continue
+            val name = bootstrapCanonicalDeclarationSourceName(source)
+            val position = if (declaration.sourceIdentity == "") "" else
+                "source[export]:${declaration.sourceIdentity}:${declaration.begin}:${declaration.begin + 1}\n"
+            return bootstrapCommandLineDiagnostics(bootstrapSourceRewriteDiagnostics(
+                "${prefix}`$name` returns `string`, but $reason\n" + position +
+                "help: return a number instead and format it in the calling code" +
+                (if (target == "wasm32-module") " (JavaScript for a browser page)" else "") + "\n"))
+        }
+    }
+    "$prefix$reason\n"
+}
+
 trusted fun bootstrapNativeBuildWithEmitterStateCache(
     sourcePath: string,
     outputPath: string,
@@ -6396,9 +6420,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 compilation.abiExports,
                 "\"abi\":\"owned-bytes-handle\""
             )) {
-                linuxPrintStandardError(
-                    "error[E_EXPORT_TARGET_CAPABILITY]: target '${target.name}' has no owned-bytes allocator/release contract\n"
-                )
+                linuxPrintStandardError(bootstrapOwnedExportError(target.name, compilation.abiExports, parsedGraph))
                 status = 154
                 failureKind = "reported"
             } else {

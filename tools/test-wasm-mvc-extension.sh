@@ -202,8 +202,8 @@ owned_result_status=$?
 checked_export_status=$?
 set -e
 [[ $owned_result_status -ne 0 ]] || exit 1
-grep -q 'error\[E_EXPORT_TARGET_CAPABILITY\]' \
-    "$output_directory/owned-result.err"
+grep -F 'error[E_EXPORT_TARGET_CAPABILITY]: `owned` returns `string`' "$output_directory/owned-result.err" >/dev/null
+grep -F 'owned-result.ab:3:1' "$output_directory/owned-result.err" >/dev/null
 [[ $checked_export_status -ne 0 ]] || exit 1
 grep -q 'error\[E_EXPORT_TARGET_CAPABILITY\]' \
     "$output_directory/checked-export.err"

@@ -38,13 +38,22 @@ echo 'fun main {}' >"$dir/start.ab"
 "$compiler" build "$dir/start.ab" --target wasm32-wasi --fast -o "$dir/start.wasm"
 
 # A legal export name should not obscure the offending type.
-for kind in result parameter reflected; do
+for kind in result array class parameter reflected; do
     case $kind in
         result)
             echo 'import "abla/result"
 @export("quote")
 fun quote(q: int): Result<int> = Ok(q)' >"$dir/plain.ab"
             want='unsupported result type `Result<int>`' ;;
+        array)
+            echo '@export("quote")
+fun quote(): array<int> = [1]' >"$dir/plain.ab"
+            want='unsupported result type `array<int>`' ;;
+        class)
+            echo 'class Quote(val price: int)
+@export("quote")
+fun quote(): Quote = Quote(1)' >"$dir/plain.ab"
+            want='unsupported result type `Quote`' ;;
         parameter)
             echo '@export("quote")
 fun quote(q: array<int>): int = q.size' >"$dir/plain.ab"
@@ -61,4 +70,21 @@ fun quote(q: array<int>): int = q.size
         echo "expected $want and supported types"
         exit 1
     fi
+    grep -F 'plain.ab:' "$dir/log" >/dev/null
 done
+
+# Returning strings works on hosted targets. Here the unsupported export
+# must point to the right function even with a helper and another export.
+cat >"$dir/plain.ab" <<'AB'
+fun unrelated(): string = "other"
+@export("quantity")
+fun quantity(): int = 1
+@export("caption")
+fun label(): string = "one"
+AB
+status=0
+"$compiler" build "$dir/build.ab" --fast -o "$dir/driver" >"$dir/log" 2>&1 || status=$?
+test "$status" = 154
+grep -F 'error[E_EXPORT_TARGET_CAPABILITY]: `label` returns `string`' "$dir/log" >/dev/null
+grep -F 'plain.ab:4:1' "$dir/log" >/dev/null
+grep -E '^help: return a number.*JavaScript' "$dir/log" >/dev/null
