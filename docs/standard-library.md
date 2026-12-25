@@ -60,7 +60,7 @@ adjacent comments, not `@param` tags in a function's comment.
 | [Command lines: flags, options, positionals, help](stdlib/args.md) | `abla/args` |
 | [Regular expressions](stdlib/regex.md) | `abla/regex` |
 | [Hashing, encryption and encoding](stdlib/security-and-dates.md) | `abla/crypto` |
-| [Dates: calendar fields, ISO 8601 and HTTP dates, days between dates](stdlib/security-and-dates.md#dates-abladate) | `abla/date` |
+| [Dates: calendar fields, ISO 8601 and HTTP dates, days between dates](stdlib/security-and-dates.md#dates-abladate) | `abla/date`, `abla/date/rfc3339` |
 | [Testing](stdlib/testing.md) | `abla/test` and `ablac test` |
 | [CSV](stdlib/csv.md) | `abla/csv`, `abla/csv/file` |
 | [JSON](json.md) | `abla/json`, `abla/http/json`, `$json` |
@@ -104,6 +104,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/crypto/aes`, `abla/crypto/rsa`, `abla/crypto/pure` | AES and RSA in Abla, no OpenSSL, on every target; what timing protection each has is documented |
 | `abla/crypto/legacy` | 3DES-CBC and RC2-CBC, decrypt only, to read old PKCS#12 files (not constant time; no OpenSSL) |
 | `abla/date` | UTC calendar dates, ISO 8601 and HTTP dates |
+| `abla/date/rfc3339` | [Parse timestamps with numeric offsets and fractional seconds](stdlib/security-and-dates.md#log-timestamps-with-offsets) |
 | `abla/test` | checks for test programs run by `ablac test` |
 | `abla/io` | console output, end-of-input-aware line input, buffered text writers |
 | `abla/io/buffered` | buffered file writer |

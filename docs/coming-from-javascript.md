@@ -73,7 +73,8 @@ cases with `when`, or use `?? return` to pass a failure to your caller
 when it also returns a `Result`. For [dates](stdlib/security-and-dates.md),
 `utcIso8601Parse` returns a nullable millisecond count. A timestamp needs
 `Z` and either no fraction or exactly three fractional digits. Check for
-rejected log lines before grouping by UTC day.
+rejected log lines before grouping by UTC day. For numeric offsets or
+longer fractions use [rfc3339Parse](stdlib/security-and-dates.md#log-timestamps-with-offsets).
 
 ```abla
 import "abla/io"

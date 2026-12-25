@@ -392,6 +392,28 @@ fun main {
 // rejected 2
 ```
 
+### Log timestamps with offsets
+
+Import `abla/date/rfc3339` for `rfc3339Parse(text): int?`. It accepts a
+four-digit date and time with capital `T`, then `Z` or a numeric offset
+from `-23:59` to `+23:59`. Both `-00:00` and `+00:00` give the same UTC
+instant. A decimal fraction of a second can have one or more digits.
+Digits after the first three are discarded. A missing time or zone, a leap
+second, or an invalid date or offset gives `null`.
+
+```abla
+import "abla/io"
+import "abla/date"
+import "abla/date/rfc3339"
+
+fun main {
+    val instant = rfc3339Parse("2024-01-01T23:00:00.123456-03:00") ?? return
+    println(utcIso8601(instant))
+}
+// output:
+// 2024-01-02T02:00:00.123Z
+```
+
 ### Days between dates
 
 `utcIso8601Parse` reads a date alone (`"2026-10-06"`) as its midnight, and a day is 86,400,000 milliseconds, so the days
