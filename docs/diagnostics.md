@@ -360,7 +360,7 @@ fun main: int {
     return "42"
 }
 // error: return.type@
-// error: help: return a value of type
+// error: This `return` must provide `int`
 ```
 
 ## Ownership and borrowing
