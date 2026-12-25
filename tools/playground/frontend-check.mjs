@@ -39,6 +39,16 @@ for (const [name, source] of (coldHello ? [["hello", hello]] : [["hello", hello]
     check(`lower ${name}`, ok, ok ? `${lowered[1]} functions` : result.stderr.slice(-400) || `compiler exit ${result.status} without a lowering report`);
 }
 if (coldHello) process.exit(failed ? 1 : 0);
+for (const name of ["parameter.ab", "default.ab"]) {
+    const source = readFileSync(join(root, "tests/cases/diagnostic-related", name), "utf8");
+    const files = new Map([["main.ab", source]]);
+    const checked = await compile(module, base, files);
+    const result = await run(module, base, files);
+    const begin = source.indexOf("input:");
+    check(name + " note spans its name", checked.stderr.includes(":" + begin + ":" + (begin + 5)) &&
+        result.diagnostics.includes("main.ab:3:5") && result.locations[0]?.line === 4,
+        result.diagnostics.includes("main.ab:3:5") ? "" : result.diagnostics);
+}
 // A warning survives a successful Check and belongs to the user's file.
 {
     const source = 'import "abla/result"\nfun main: int {\n    failed<int>("save", "full")\n    0\n}\n';

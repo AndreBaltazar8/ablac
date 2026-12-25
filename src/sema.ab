@@ -13020,11 +13020,76 @@ class BootstrapAnalyzer(
             this.methodDeclarations.declarations[entry].begin, -1)
     }
 
+    fun parameterToken(declaration: BootstrapDeclaration, index: int, name: string): int {
+        if (index < 0 || index >= declaration.parameterDefaults.size || index >= declaration.parameters.size ||
+            declaration.parameters[index] != name || declaration.generatedNamespace != "") return -1
+        val fallback = declaration.parameterDefaults[index]
+        if (fallback.kind == "missing") return if (fallback.end >= declaration.begin + name.size) fallback.end - name.size else -1
+
+        // An explicit default occupies the marker's slot. Only on a note, read
+        // the written signature up to that default from the same snapshot as
+        // the parser. Skip annotations, nested calls and lambda parameters.
+        val file = bootstrapGenericSourceFile(declaration.sourceIdentity)
+        val source = this.moduleImports.sources.get(file) ?? ""
+        val rewrite = bootstrapSourceRewriteOf(file)
+        val begin = rewrite.original(declaration.begin)
+        val end = rewrite.original(fallback.begin)
+        if (begin < 0 || end <= begin || end > source.size) return -1
+        val text = source.slice(begin, end)
+        val tokens = bootstrapLex(text)
+        var functionSeen = false
+        var depth = 0
+        var parameter = 0
+        for (i in 0 until tokens.size - 1) {
+            val kind = tokens[i].kind()
+            if (kind == BOOTSTRAP_TOKEN_FUN && depth == 0) functionSeen = true
+            if (kind == BOOTSTRAP_TOKEN_LPAREN || kind == BOOTSTRAP_TOKEN_LBRACE || kind == BOOTSTRAP_TOKEN_LBRACKET) depth += 1
+            if (kind == BOOTSTRAP_TOKEN_RPAREN || kind == BOOTSTRAP_TOKEN_RBRACE || kind == BOOTSTRAP_TOKEN_RBRACKET) {
+                depth -= 1
+                if (functionSeen && depth == 0) break
+            }
+            if (functionSeen && depth == 1 && kind == BOOTSTRAP_TOKEN_IDENTIFIER &&
+                tokens[i + 1].kind() == BOOTSTRAP_TOKEN_COLON && bootstrapTokenText(text, tokens[i]) == declaration.parameters[parameter]) {
+                if (parameter == index) return rewrite.rewritten(begin + tokens[i].begin())
+                parameter += 1
+            }
+        }
+        -1
+    }
+
+    // Parameter identities deliberately contain the function offset. The parser
+    // puts the empty default expression just past the name, even in a method
+    // or a rewritten module. A lambda's parameter identity already names its token.
+    fun parameterNoteBegin(identity: string, begin: int, name: string): int {
+        val marker = identity.lastIndexOf(":parameter:")
+        val suffix = identity.slice(marker + 11, identity.size)
+        val colon = suffix.indexOf(":")
+        if (colon < 0) return begin
+        val index = bootstrapIrDecimal(suffix.slice(0, colon))
+        for (owner in this.declarations) {
+            if (owner.sourceIdentity != this.currentSourceIdentity) continue
+            if (owner.begin == begin) return this.parameterToken(owner, index, name)
+            for (method in owner.methods) {
+                if (method.begin == begin) return this.parameterToken(method, index, name)
+            }
+        }
+        -1
+    }
+
     /** noteRelated at the declaration of the visible local `name`, when there is one. */
     fun noteLocalRelated(name: string, note: string): void {
         val index = this.visibleLocalIndex(name)
         if (index >= 0) {
-            this.noteRelated(note, this.currentSourceIdentity, this.localDeclaredAt(index), -1)
+            val begin = this.localDeclaredAt(index)
+            val identity = this.locals[index].identity
+            if (begin >= 0 && identity.contains(":parameter:")) {
+                val token = this.parameterNoteBegin(identity, begin, name)
+                if (token >= 0) {
+                    this.noteRelated(note, this.currentSourceIdentity, token, token + name.size)
+                    return
+                }
+            }
+            this.noteRelated(note, this.currentSourceIdentity, begin, -1)
             return
         }
         // Else a top-level `val` or `var` of that name.

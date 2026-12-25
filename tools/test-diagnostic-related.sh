@@ -78,7 +78,7 @@ done
 
 build duplicates "$cases/duplicates.ab"
 expect_note duplicates '`twice` is first declared here' "$cases/duplicates.ab:2:1"
-expect_note duplicates 'the parameter `count` is declared here' "$cases/duplicates.ab:5:1"
+expect_note duplicates 'the parameter `count` is declared here' "$cases/duplicates.ab:5:12"
 expect_note duplicates '`value` is first declared here' "$cases/duplicates.ab:11:5"
 build modules "$cases/modules/main.ab"
 expect_note modules '`shared` is declared in `[^`]*other.ab` here' "$cases/modules/other.ab:1:1"
@@ -93,7 +93,11 @@ expect_note region 'stored into `escaped`, which outlives the region; it is decl
 build loop "$cases/loop.ab"
 expect_note loop '`row` is borrowed from the loop here' "$cases/loop.ab:3:5"
 build borrow "$cases/borrow.ab"
-expect_note borrow 'the value is borrowed through the parameter `ticket`, declared here' "$cases/borrow.ab:4:1"
+expect_note borrow 'the value is borrowed through the parameter `ticket`, declared here' "$cases/borrow.ab:4:10"
+for example in parameter default; do
+    build "$example" "$cases/$example.ab"
+    expect_note "$example" '`input` is a borrowed parameter; it is declared here' "$cases/$example.ab:3:5"
+done
 
 # The analysis service: the same places as `related`, each by its document's uri and a range that starts at the place.
 node - "$out/requests.jsonl" "$project_root/$cases" <<'EOF'
@@ -103,7 +107,7 @@ const [target, cases] = process.argv.slice(2);
 const lines = [{ schema: 1, id: 1, method: "initialize", params: { workspaceRoots: [], clientName: "related-test", clientVersion: "1",
   analysisMode: "graph-v1" } }];
 let id = 1;
-for (const name of ["duplicates.ab", "modules/main.ab", "trusted.ab", "region.ab", "loop.ab", "borrow.ab"]) {
+for (const name of ["duplicates.ab", "modules/main.ab", "trusted.ab", "region.ab", "loop.ab", "borrow.ab", "parameter.ab", "default.ab"]) {
   const file = path.join(cases, name);
   lines.push({ schema: 1, id: ++id, method: "document/open", params: { uri: `file://${file}`, version: 1, text: fs.readFileSync(file, "utf8") } });
   lines.push({ schema: 1, id: ++id, method: "analyze", params: { roots: [file], fields: ["diagnostics"] } });
@@ -134,6 +138,7 @@ const related = (name) => {
     const text = target !== undefined ? target.text : fs.readFileSync(fileURLToPath(place.uri), "utf8");
     if (!(place.range.start < place.range.end)) fail(`${name}: an empty related range: ${JSON.stringify(place)}`);
     return { code: diagnostic.code, message: place.message, path: fileURLToPath(place.uri),
+      span: Buffer.from(text).subarray(place.range.start, place.range.end).toString(),
       at: Buffer.from(text, "utf8").subarray(place.range.start, place.range.start + 40).toString("utf8") };
   }));
 };
@@ -145,7 +150,7 @@ const expect = (name, message, file, starts) => {
   if (!place.at.startsWith(starts)) fail(`${name}: "${message}" starts at ${JSON.stringify(place.at)}, not ${JSON.stringify(starts)}`);
 };
 expect("duplicates.ab", "`twice` is first declared here", "duplicates.ab", "fun twice(): int = 1");
-expect("duplicates.ab", "the parameter `count` is declared here", "duplicates.ab", "fun hidden(count");
+expect("duplicates.ab", "the parameter `count` is declared here", "duplicates.ab", "count: int");
 expect("duplicates.ab", "`value` is first declared here", "duplicates.ab", "val value = 1");
 expect("modules/main.ab", /^`shared` is declared in `[^`]*other\.ab` here$/, "modules/other.ab", "fun shared(): int = 1");
 expect("modules/main.ab", /^`shared` is declared in `[^`]*again\.ab` here$/, "modules/again.ab", "fun shared(): int = 2");
@@ -153,6 +158,9 @@ const trusted = related("trusted.ab").find((place) => place.message === "`native
 if (trusted === undefined || !/stdlib\/abla\/unsafe\/memory\/raw\//.test(trusted.path)) fail(`trusted.ab: ${JSON.stringify(related("trusted.ab"))}`);
 expect("region.ab", "stored into `escaped`, which outlives the region; it is declared here", "region.ab", "val escaped");
 expect("loop.ab", "`row` is borrowed from the loop here", "loop.ab", "for (row in rows)");
-expect("borrow.ab", "the value is borrowed through the parameter `ticket`, declared here", "borrow.ab", "fun keep(ticket");
-console.log("diagnostic related: 9 notes on the command line and in the analysis");
+expect("borrow.ab", "the value is borrowed through the parameter `ticket`, declared here", "borrow.ab", "ticket: Ticket");
+for (const name of ["parameter.ab", "default.ab"]) {
+  if (!related(name).some(p => p.span === "input")) fail(name + " note must cover exactly input");
+}
+console.log("diagnostic related: 11 notes on the command line and in the analysis");
 EOF
