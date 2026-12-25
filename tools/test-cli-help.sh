@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+compiler=${1:-build/ablac}
+[[ $compiler == /* ]] || compiler="$PWD/$compiler"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+for flag in --help -h help; do
+    "$compiler" "$flag" >out 2>err
+    test ! -s err
+    grep '^usage: ablac build ' out >/dev/null
+    grep '^       targets: ' out >/dev/null
+done
+for flag in -h --help; do
+    for cmd in build new test run repl serve fix fix-imports fmt symbolize analyze --emit-llvm doc package; do
+        "$compiler" "$cmd" "$flag" >out 2>err
+        test ! -s err
+        grep "^usage: ablac $cmd " out >/dev/null
+        if grep '^       ablac ' out | grep -v "^       ablac $cmd "; then exit 1; fi
+    done
+    for cmd in add search info outdated update vendor install; do
+        "$compiler" package "$cmd" "$flag" >out 2>err
+        test ! -s err
+        grep "^usage: ablac package $cmd " out >/dev/null
+        test "$(wc -l <out)" = 1
+    done
+done
+"$compiler" --diagnostic-format=legacy fix --help | grep 'incomplete' >/dev/null
+status=0
+"$compiler" nonsense --help >out 2>err || status=$?
+test "$status" = 2 && test ! -s out || exit 1
+grep 'usage: ablac build ' err >/dev/null
+printf '%s\n' 'import "abla/io"' 'import "abla/process/arguments"' \
+    'fun main { println(processArgument(0)) }' >./--help
+"$compiler" run ./--help -- --help >out
+grep -Fx -- --help out >/dev/null
+echo 'CLI help passed'
