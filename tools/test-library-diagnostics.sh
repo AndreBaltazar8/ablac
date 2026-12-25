@@ -46,3 +46,20 @@ fun main {}' >main.ab
 reject --emit-llvm main.ab
 expect '`noescape fun output(n: int): void`'
 expect 'root.ab:2:5'
+
+echo 'fun issueTicket(): int = 1
+private fun issueSecret(): int = 2' >tickets.ab
+echo 'fun issueHidden(): int = 3' >internal.ab
+echo 'export import "tickets.ab"
+import "internal.ab"' >api.ab
+for member in issueTickt issueSecrt issueHiddn; do
+    echo "import \"api.ab\" as kit
+fun main: int = kit.$member()" >main.ab
+    reject --emit-llvm main.ab
+    expect 'E_IMPORT_ALIAS_MEMBER_UNKNOWN'
+    if [[ $member == issueTickt ]]; then
+        expect 'help: Did you mean `kit.issueTicket`?'
+        reject --diagnostic-format=legacy --emit-llvm main.ab
+    fi
+    absent 'Did you mean'
+done
