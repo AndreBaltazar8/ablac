@@ -1,5 +1,6 @@
 # Networking
 
+See [Dial and drain](coming-from-go.md#dial-and-drain) for a TCP listener and client on loopback.
 See [A small web service](web-service.md) for a complete JSON API and its integration test.
 
 Abla's networking stack is source-level, bounded, and ownership-safe. The

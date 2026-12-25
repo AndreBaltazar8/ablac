@@ -226,6 +226,9 @@ fun main {
 
 ## Threads
 
+For a bounded queue and a pool joined with `for (worker in move(workers))`,
+see [Channels and a bounded pool](coming-from-go.md#channels-and-a-bounded-pool).
+
 `thread { ... }` starts an operating-system thread immediately and returns
 a `Thread<T>`. `await` joins it and returns its result. A thread that goes
 out of scope without being awaited is joined then, so no thread outlives

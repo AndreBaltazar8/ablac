@@ -12,6 +12,7 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | Document | What it covers |
 |---|---|
 | [language.md](language.md) | The language reference: syntax, declarations, types, ownership, control flow, modules |
+| [Coming from Go](coming-from-go.md) | Bounded queues, worker pools, cancellation and TCP shutdown |
 | [Coming from Python](coming-from-python.md) | CSV grouping, columns, division, rounding, slices and a recursive directory walk |
 | [Coming from JavaScript](coming-from-javascript.md) | Conditions, arrays, classes, JSON, errors, dates, strings and arithmetic |
 | [ownership.md](ownership.md) | Who may change a value and who cleans it up: `var`/`own` parameters, `move`, resources, borrows, `Shared`/`Mutex`, closures |
