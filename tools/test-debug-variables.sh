@@ -30,7 +30,9 @@ for expected in 'x = 2' 'y = 3' '"pt"' 'length = 2' 'total = 5' 'ratio = 3.75' '
     'probe.describe' 'probe.main.lambda' 'probe.main' 'tag = 1' 'word0 =' 'word1 ='; do
     [[ $session == *"$expected"* ]] || missing+=("$expected")
 done
+# The linker merges the program's and the runtime's name indexes: gdb drops a section that holds two.
 # The frame names its parameters (gdb: `probe.describe (p=..., label=...)`; lldb names them in `frame variable`).
+[[ $session != *"ignoring .debug_names"* ]] || missing+=('the name index (one merged .debug_names)')
 [[ $session == *'label'* && $session == *'maybe'* && $session == *'items'* ]] || missing+=('the variable names')
 if ((${#missing[@]})); then
     echo "debug variables ($debugger): not shown: ${missing[*]}" >&2
