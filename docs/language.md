@@ -5,7 +5,7 @@ rules, and the diagnostics you get when a rule is broken. Every example on
 this page is a complete program that the documentation tests compile and
 run, with its output.
 
-Porting a program? See [Coming from Go](coming-from-go.md), [Coming from Python](coming-from-python.md) or [Coming from JavaScript](coming-from-javascript.md).
+Porting a program? See [Coming from Kotlin](coming-from-kotlin.md), [Coming from Go](coming-from-go.md), [Coming from Python](coming-from-python.md) or [Coming from JavaScript](coming-from-javascript.md).
 
 Larger topics have their own pages:
 
@@ -1507,6 +1507,8 @@ constructor and every field can be copied from a borrowed receiver. The
 compiler supplies omitted fields from the receiver and calls the primary
 constructor with all the values. Constructor defaults are therefore not run
 again. The new instance shares its untouched arrays, objects and callbacks.
+Object equality compares identity, so `p == p.copy()` is false even when all
+the fields are equal. Compare the fields whose values matter to you.
 The receiver and each supplied argument are evaluated once, in source order.
 
 ```abla
