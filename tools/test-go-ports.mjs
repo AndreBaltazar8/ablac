@@ -77,3 +77,9 @@ for (const op of ['getValue()', 'setValue(1)']) {
   refused(name, 'fun main {\n val slot = TVar(0)\n slot.' + op + '\n}',
     'stm.outside-atomic:' + name, 'atomic { slot.' + name)
 }
+
+for (const op of ['timeout(10)', 'cancel()']) {
+  refused('thread-' + op.split('(')[0], 'fun main {\n val worker = thread { 1 }\n worker.' + op + '\n await worker\n}',
+    'method.unknown:', 'shared stop flag')
+}
+refused('selection', 'fun main {\n select {\n case n = <-jobs: return\n }\n}', 'E_PARSE_STATEMENT_SEPARATOR', 'orElse')
