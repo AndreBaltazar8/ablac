@@ -534,7 +534,7 @@ would report as invalid writes. Any other build leaves the requests out entirely
 
 ```sh
 ablac build app.ab -o app --fast --valgrind
-valgrind --error-exitcode=9 --suppressions=tools/valgrind.supp ./app
+valgrind --error-exitcode=9 ./app
 ```
 
 `tools/test-valgrind.sh` runs standard-library programs this way, with and
@@ -544,8 +544,8 @@ runtime's `memcpy` (`tests/cases/valgrind/use-after-free.ab`) and for a
 planted runtime bug (built from a copy of the standard library whose collector
 writes into each object it has just freed, reported in the sweep), and that a
 plain build next to a valgrind one shares no prebuilt runtime object.
-`tools/valgrind.supp` is where a runtime report that cannot be avoided would
-go, with its reason. There is none.
+From a compiler checkout you can also pass `--suppressions=tools/valgrind.supp`.
+That file currently contains no suppressions. An application does not need it.
 
 ### rr record and replay on x86-64
 
