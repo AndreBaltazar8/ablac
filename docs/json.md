@@ -1,5 +1,7 @@
 # JSON
 
+See [A small web service](web-service.md) for a complete JSON API and its integration test.
+
 `abla/json` provides one phase-safe JSON data model for runtime parsing,
 compile-time evaluation, and `$json` literals. It has no HTTP or host-runtime
 dependency.

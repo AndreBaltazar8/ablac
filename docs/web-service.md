@@ -1,0 +1,179 @@
+# A small web service
+
+This loopback service stores a count for each item. A POST of
+`{"name": "red tea", "count": 0}` creates an entry. A GET of
+`/stock/red%20tea?label=a+b` should return a count of zero and the label
+`"a b"`. Save the first file as `api.ab` and the second as `stock.test.ab`
+in an empty directory on Linux.
+
+## Decode and validate before changing state
+
+The two parsers report failure differently.
+
+| Input | Check | On success |
+| --- | --- | --- |
+| JSON body | `if (!body.succeeded)` | Read fields from `body.value`. |
+| Query | `if (query is Err)` | Use `query.value.single("label")` to require exactly one label. Check that result too. |
+
+`intOrNull` rejects a quoted number. Falling back to zero would make a bad
+count indistinguishable from a genuine zero. The decoder also rejects a name
+that cannot serve as one path segment. The router gives you the raw segment.
+Decode it once with `percentDecode`. In a path, a plus stays a plus. In a
+query, a plus means a space.
+
+```abla file=api.ab
+import "abla/result"
+import "abla/text"
+import "abla/fs"
+import "abla/http"
+import "abla/http/event"
+import "abla/http/json"
+import "abla/http/form"
+import "abla/io"
+import "abla/net"
+import "abla/json"
+import "abla/process/environment"
+import "abla/integer"
+
+class Item(val name: string, val count: int)
+class State(val stock: Map<string, int>, val upstream: int)
+
+fun bad(message: string): HttpResponse = httpJsonValue($json {"error": message}, 400)
+
+fun decode(value: Json): Item? {
+    val name = value.stringOrNull("name") ?? return null
+    val count = value.intOrNull("count") ?? return null
+    if (name.trim() == "" || name == "." || name == "..") return null
+    if (name.contains("/") || name.contains("\u{0}") || count < 0) return null
+    Item(name, count)
+}
+
+fun save(req: HttpRequest, var state: State): HttpResponse {
+    val body = req.parseJson()
+    if (!body.succeeded) return bad(body.error.message)
+    val item = decode(body.value) ?? return bad("expected name and non-negative count")
+    state.stock.set(item.name, item.count)
+    println(jsonStringify($json {"event": "save", "name": item.name, "count": item.count}))
+    httpJsonValue($json {"saved": item.name}, 201)
+}
+
+fun readStock(req: HttpRequest, var state: State): HttpResponse {
+    val name = percentDecode(req.routeParameter("name")) ?? return bad("bad path")
+    val count = state.stock.get(name) ?? return httpJsonValue($json {"error": "not found"}, 404)
+    val query = req.parseQuery()
+    if (query is Err) return bad("invalid query")
+    val label = query.value.single("label")
+    if (label is Err) return bad("one label required")
+    httpJsonValue($json {"name": name, "count": count, "label": label.value})
+}
+
+fun checkStock(req: HttpRequest, var state: State): HttpResponse {
+    val port = state.upstream
+    val client = httpIpv4Client("127.0.0.1:$port", "127.0.0.1", port, 4096, 250, 400)
+    val result = client.send(httpGet("/health"))
+    if (!result.succeeded || !result.complete) return httpJsonValue($json {"error": result.transportReason}, 504)
+    if (result.response.status != 200) return httpJsonValue($json {"error": "bad status"}, 502)
+    val body = result.response.parseJson()
+    if (!body.succeeded) return httpJsonValue($json {"error": "invalid response"}, 502)
+    httpJsonValue(body.value)
+}
+
+fun main: int {
+    val port = processEnvironmentOr("PORT", "0").parseDigits() ?? return 2
+    val upstream = processEnvironmentOr("UPSTREAM", "9001").parseDigits() ?? return 2
+    if (port > 65535 || upstream > 65535) return 2
+    val router = httpContextRouter<State>()
+    router.post("/stock", save)
+    router.get("/stock/:name", readStock)
+    router.get("/check", checkStock)
+    val opts = httpEventServerOptions().copy(drainTimeoutMilliseconds = 500)
+    val server = httpEventServerContext(router, State(Map(), upstream), ipv4Loopback(port), opts)
+    if (server.listenError() != 0) {
+        eprintln(jsonStringify($json {"event": "bind", "error": server.listenError()}))
+        return 1
+    }
+    val ready = processEnvironmentOr("READY_FILE", "")
+    if (ready != "" && !Path(ready).writeTextAtomic("${server.localPort()}")) return 1
+    println(jsonStringify($json {"event": "listen", "port": server.localPort()}))
+    server.run()
+}
+```
+
+The event loop accepts concurrent connections and runs one handler at a
+time. The router passes the same store to each handler. Use `var state`
+even for a handler that only reads it. Restarting clears the store.
+
+The optional `/check` route calls a second service on loopback. The first
+client argument supplies the HTTP Host header including the port. The next
+two supply the connection address and port. The limits are 4096 bytes,
+250 ms per operation and 400 ms overall. A synchronous call holds up other
+handlers, so keep its deadline short. A complete exchange can still carry
+an HTTP error. Check the status before trusting the body.
+
+## Run and stop
+
+```sh
+ablac build api.ab -o api
+PORT=8080 UPSTREAM=9001 ./api
+```
+
+The default build is optimized. Set `PORT=0` to let the kernel choose a
+free port. After checking `listenError()`, the service prints one JSON
+record with the chosen port. Each successful write logs another record.
+Send SIGTERM to stop accepting connections and drain pending responses.
+`copy` changes the drain limit to 500 ms and keeps the other defaults.
+
+## Test on a free port
+
+Run `ablac test stock.test.ab` after building `./api`. Run each copy in its
+own directory. The test removes the previous readiness file, starts the
+child with port zero and waits up to about two seconds for the atomic write.
+The child publishes the port only after binding. The helper's `defer`
+checks shutdown even on an early return. It finishes before `testsPassed()`
+prints the summary.
+
+```abla run driver=web-service
+// exit: 0
+import "abla/process"
+import "abla/process/time"
+import "abla/fs"
+import "abla/test"
+import "abla/http"
+import "abla/http/json"
+import "abla/json"
+
+fun integration(): int {
+    val ready = Path("test-port")
+    ready.remove()
+    if (ready.exists()) return 1
+    val server = command("./api").environment("PORT", "0")
+        .environment("UPSTREAM", "9001")
+        .environment("READY_FILE", ready.text).start()
+    defer {
+        val status = server.stop()
+        expectEqual(status, 0, "graceful SIGTERM")
+        val removed = ready.remove()
+    }
+    for (i in 0 until 200) {
+        if (ready.exists()) break
+        sleep(10)
+    }
+    val port = ready.readText().parseInt() ?? return 1
+    val client = httpIpv4Client("127.0.0.1:$port", "127.0.0.1", port, 4096, 250, 400)
+    expectEqual(client.send(httpGet("/stock/tea?label=x")).response.status, 404)
+    expectEqual(client.send(httpPostJson("/stock", $json {"name": "tea", "count": "0"})).response.status, 400)
+    expectEqual(client.send(httpPostJson("/stock", $json {"name": "red tea", "count": 0})).response.status, 201)
+    val fetched = client.send(httpGet("/stock/red%20tea?label=a+b"))
+    expectEqual(fetched.response.status, 200)
+    expectEqual(fetched.response.parseJson().value.intOrNull("count") ?? -1, 0)
+    expectEqual(fetched.response.parseJson().value.stringOrNull("label") ?? "", "a b")
+    expectEqual(client.send(httpGet("/stock/red%20tea?label=x&label=y")).response.status, 400)
+    0
+}
+
+fun main: int {
+    val status = integration()
+    expectEqual(status, 0, "server published a port")
+    testsPassed()
+}
+```

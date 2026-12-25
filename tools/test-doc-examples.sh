@@ -14,6 +14,7 @@
 #                      exit status the `// exit: N` comment (default 0 when the
 #                      block has `// output:`, unchecked otherwise, but a crash
 #                      always fails)
+#   ```abla run driver=web-service build api.ab beside the integration test
 #   ```abla run driver=tcp-lines   run the turn-based server with two loopback clients
 #   ```abla build      a complete program that is compiled but not run
 #                      (servers, programs that read input)
@@ -125,6 +126,12 @@ check_program() { # $1 = mode, $2 = source, $3 = location, $4 = directory
     if ((status != 0)); then
         verdict_fail "$dir" "does not compile" "$log"
         return
+    fi
+    if [[ $mode == web-service ]]; then
+        if ! (cd "$dir" && "$compiler" build api.ab --fast -o api) >"$dir/api.log" 2>&1; then
+            verdict_fail "$dir" "service does not compile" "$dir/api.log"
+            return
+        fi
     fi
     if [[ $mode == tcp-lines ]]; then
         if ! node "$project_root/tools/test-doc-tcp-lines.mjs" "$binary" >"$dir/clients.log" 2>&1; then
@@ -257,6 +264,7 @@ for doc in "$@"; do
             run | build | error) ;;
             *) fail "$location" "unknown example mode '$mode'"; continue ;;
         esac
+        if [[ $info == "abla run driver=web-service" ]]; then mode=web-service; fi
         if [[ $info == "abla run driver=tcp-lines" ]]; then mode=tcp-lines; fi
         dir=$doc_dir/run-$n
         mkdir -p "$dir"

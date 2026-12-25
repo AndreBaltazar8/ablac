@@ -19,6 +19,7 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | [standard-library.md](standard-library.md) | Every `abla/...` module, by task, with links to their API pages |
 | [stdlib/text.md](stdlib/text.md), [stdlib/system.md](stdlib/system.md), [stdlib/numbers.md](stdlib/numbers.md), [stdlib/security-and-dates.md](stdlib/security-and-dates.md), [stdlib/testing.md](stdlib/testing.md) | Library API pages: text, files and processes, math, hashing and dates, testing |
 | [json.md](json.md) | `abla/json`, `$json` and `$jsons` |
+| [A small web service](web-service.md) | Validate JSON, share state and test a server on a free port |
 | [networking.md](networking.md) | Sockets, HTTP, WebSocket, TLS and JWT |
 | [migrating-from-tls-hosted.md](migrating-from-tls-hosted.md) | Replace the removed hosted TLS and crypto APIs |
 | [migrating-to-v0.2.80.md](migrating-to-v0.2.80.md) | Changes prepared as v0.2.80, which was never published and ships in v0.2.81: what can stop a build or change behaviour, each with the fix |

@@ -1,5 +1,7 @@
 # Networking
 
+See [A small web service](web-service.md) for a complete JSON API and its integration test.
+
 Abla's networking stack is source-level, bounded, and ownership-safe. The
 current production socket backend issues Linux x86-64 system calls directly,
 so TCP, UDP, HTTP, and WebSocket transports do not require a project-owned
