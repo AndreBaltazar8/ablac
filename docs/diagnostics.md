@@ -128,7 +128,7 @@ the operator.
 ```abla error
 fun main: int = (1 +)
 // error: E_PARSE_EXPRESSION
-// error: help: write a value here
+// error: The `+` operator needs a value on its right.
 ```
 
 Two statements on one line need a separator.
@@ -138,7 +138,7 @@ fun main {
     val first = 1 val second = 2
 }
 // error: E_PARSE_STATEMENT_SEPARATOR
-// error: help: put the next statement on a new line
+// error: help: Put the next statement on a new line
 ```
 
 Put a call that runs when the program starts inside `fun main`.
@@ -146,7 +146,7 @@ Put a call that runs when the program starts inside `fun main`.
 ```abla error
 println("hello")
 // error: E_PARSE_TOP_LEVEL_DECLARATION
-// error: help: put executable statements inside
+// error: help: Put executable statements inside
 ```
 
 Close a block comment with `*/`, or use `//` for a single line.

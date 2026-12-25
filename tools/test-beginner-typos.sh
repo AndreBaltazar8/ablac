@@ -7,13 +7,15 @@ out=$root/build/beginner-typos
 mkdir -p "$out"
 check() {
     local name=$1 code=$2 place=$3 hint=$4 bad=$5 good=$6 source=$7
+    local line='^help: '
+    if [[ $name == if-close || $name == call-wrong ]]; then line='^error\['; fi
     local file=$out/$name.ab log=$out/$name.log
     printf '%s\n' "${source/@/$bad}" >"$file"
     if "$compiler" --emit-llvm "$file" >/dev/null 2>"$log" ||
         [[ $(grep -c '^error\[' "$log") != 1 ]] ||
         ! grep -Fq "error[$code]" "$log" ||
         ! grep -Fxq "  --> $file:$place" "$log" ||
-        ! grep '^help: ' "$log" | grep -F "$hint" >/dev/null; then
+        ! grep "$line" "$log" | grep -F "$hint" >/dev/null; then
         echo "unexpected diagnostic for $name" >&2
         head -20 "$log" >&2
         exit 1
@@ -135,13 +137,13 @@ add=$'fun add(a: int, b: int): int = a + b\nfun main: int = add'
 check call-comma E_PARSE_ARGUMENT_SEPARATOR 2:23 'insert `,`' '' ',' "$add(1@ 2)"
 check call-close E_PARSE_EXPECTED_TOKEN 2:20 'close the construct with `)`' '' ')' "$add(1, 2@"
 check call-open E_PARSE_EXPECTED_TOKEN 2:21 'insert `(`' ' ' '(' "$add@1, 2)"
-check if-close E_PARSE_EXPECTED_TOKEN 1:26 'close the construct with `)`' '' ')' 'fun main: int = if (true@ 1 else 0'
+check if-close E_PARSE_EXPECTED_TOKEN 1:26 'Close the `if` condition with `)` before the first branch.' '' ')' 'fun main: int = if (true@ 1 else 0'
 check group-close E_PARSE_EXPECTED_TOKEN 1:17 'close the construct with `)`' '' ')' 'fun main: int = (2 + 3@ * 4'
 check list-close E_PARSE_EXPECTED_TOKEN 2:14 'close the construct with `]`' '' ']' \
     $'fun main: int {\n    val xs = [1, 2@\n    xs[0]\n}'
 check index-close E_PARSE_EXPECTED_TOKEN 4:1 'close the construct with `]`' '' ']' \
     $'fun main: int {\n    val xs = [1, 2]\n    xs[0@\n}'
-check call-wrong E_PARSE_EXPECTED_TOKEN 2:25 'close the construct with `)`' ']' ')' "$add(1, 2@"
+check call-wrong E_PARSE_EXPECTED_TOKEN 2:25 'The argument list ends with `)`, but this is `]`.' ']' ')' "$add(1, 2@"
 check body-close E_PARSE_EXPECTED_TOKEN 1:15 'close the construct with `}`' '' '}' $'fun main: int {\n    42\n@'
 check else-close E_PARSE_EXPECTED_TOKEN 2:20 'insert `}`' '' '}' \
     $'fun main: int {\n    if (true) { 1 @ else { 0 }\n}'

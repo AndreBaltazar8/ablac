@@ -14,6 +14,8 @@ import "abla/sys/linux/fs"
 import "abla/sys/linux/io"
 import "abla/sys/linux/process"
 import "generic_types.ab"
+import "parser.ab"
+import "lexer.ab"
 import "abla/text"
 
 class BootstrapDiagnosticSources(
@@ -155,10 +157,11 @@ private fun bootstrapDiagnosticSpelling(line: string): string {
 }
 
 fun bootstrapCommandLineDiagnostics(raw: string): string {
-    val records = bootstrapDiagnosticPositions(raw)
+    var sources = BootstrapDiagnosticSources([], [], [])
+    val records = bootstrapDiagnosticPositionsIn(raw, sources)
     // Deduplicate the final repairs. Two identical condition errors may need
     // different advice when only one was an assignment.
-    val positioned = if (bootstrapLegacyDiagnostics) records else bootstrapRenderHumanDiagnostics(records)
+    val positioned = if (bootstrapLegacyDiagnostics) records else bootstrapRenderHumanDiagnostics(records, sources)
     val seen: Map<string, bool> = Map()
     val pieces: array<string> = []
     var source = ""
@@ -216,8 +219,120 @@ fun bootstrapRememberSentence(record: string, sentence: BootstrapDiagnosticSente
 private fun bootstrapHumanText(text: string): string =
     bootstrapDiagnosticSpelling(bootstrapGenericDiagnostics(text))
 
-fun bootstrapRenderHumanDiagnostics(output: string, keepRawNames: bool = false): string {
-    if (bootstrapCliSentences.size == 0 || !output.contains("error[E_SEMANTIC]: ")) return output
+// The parser owns the canonical messages. Recover a more specific explanation
+// only for an exact token span in a readable source. One lex per file per
+// report, binary search per place and bounded context even on error floods.
+private fun bootstrapParserSentence(
+    line: string, place: string, var sources: BootstrapDiagnosticSources,
+    var tables: array<array<BootstrapToken>>
+): BootstrapDiagnosticSentence? {
+    val prefix = "source[parser]:"
+    if (!place.startsWith(prefix)) return null
+    val last = place.lastIndexOf(":")
+    val middle = place.slice(0, last).lastIndexOf(":")
+    if (middle <= prefix.size) return null
+    val begin = bootstrapDiagnosticDecimal(place, middle + 1, last)
+    val end = bootstrapDiagnosticDecimal(place, last + 1, place.size)
+    val file = bootstrapDiagnosticSource(sources, place.slice(prefix.size, middle))
+    if (!sources.readable[file] || begin < 0 || end < begin || end > sources.contents[file].size) return null
+    while (tables.size <= file) tables.append([])
+    if (tables[file].size == 0) tables[file] = bootstrapLex(sources.contents[file])
+    val tokens = tables[file]
+    var low = 0
+    var high = tokens.size
+    while (low < high) {
+        val mid = (low + high) / 2
+        if (tokens[mid].begin() < begin) low = mid + 1 else high = mid
+    }
+    if (low >= tokens.size || tokens[low].begin() != begin || tokens[low].end() != end) return null
+    val kind = tokens[low].kind()
+    val found = bootstrapTokenKindName(kind)
+    var prev = low - 1
+    while (prev >= 0 && low - prev < 128 && tokens[prev].kind() == BOOTSTRAP_TOKEN_NEWLINE) prev -= 1
+    val before = if (prev >= 0) tokens[prev].kind() else BOOTSTRAP_TOKEN_END
+    if (line == "error[E_PARSE_EXPRESSION]: expected an expression, found `$found`") {
+        val hint = "write a value here; if an operator is missing its operand, add the operand or remove the operator"
+        if (kind == BOOTSTRAP_TOKEN_RPAREN && before == BOOTSTRAP_TOKEN_LPAREN && prev > 0 &&
+            tokens[prev - 1].kind() == BOOTSTRAP_TOKEN_IF)
+            return BootstrapDiagnosticSentence("Write a condition between the parentheses after `if`.", hint)
+        if (before == BOOTSTRAP_TOKEN_EQUAL && prev >= 2 && tokens[prev - 1].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+            (tokens[prev - 2].kind() == BOOTSTRAP_TOKEN_VAL || tokens[prev - 2].kind() == BOOTSTRAP_TOKEN_VAR)) {
+            val name = bootstrapTokenText(sources.contents[file], tokens[prev - 1])
+            return BootstrapDiagnosticSentence("Give `${bootstrapParserShown(name)}` a value after `=`.", hint)
+        }
+        if (before == BOOTSTRAP_TOKEN_ELSE) return BootstrapDiagnosticSentence("Write a value or a block after `else`.", hint)
+        if (bootstrapInfixPrecedence(before) > 0)
+            return BootstrapDiagnosticSentence("The `${bootstrapTokenKindName(before)}` operator needs a value on its right.", hint)
+    }
+    if (line == "error[E_PARSE_EXPECTED_TOKEN]: expected token `(`, found `$found`" && before == BOOTSTRAP_TOKEN_IF)
+        return BootstrapDiagnosticSentence("Put parentheses around the `if` condition.",
+            "check the syntax just before this token; the construct needs `(` here")
+    if (line == "error[E_PARSE_EXPECTED_TOKEN]: expected token `identifier`, found `=`" && kind == BOOTSTRAP_TOKEN_EQUAL &&
+        (before == BOOTSTRAP_TOKEN_VAL || before == BOOTSTRAP_TOKEN_VAR))
+        return BootstrapDiagnosticSentence("Give this `${bootstrapTokenKindName(before)}` a name before `=`.", "write a name here")
+    if (line == "error[E_PARSE_EXPECTED_TOKEN]: expected token `)`, found `$found`") {
+        val close = "close the construct with `)`"
+        var index = prev
+        while (index > 0 && low - index < 128) {
+            val token = tokens[index].kind()
+            if (token == BOOTSTRAP_TOKEN_LPAREN) {
+                val owner = tokens[index - 1].kind()
+                if (owner == BOOTSTRAP_TOKEN_IF && (kind == BOOTSTRAP_TOKEN_INTEGER || kind == BOOTSTRAP_TOKEN_LBRACE ||
+                    kind == BOOTSTRAP_TOKEN_IDENTIFIER || kind == BOOTSTRAP_TOKEN_STRING_START || kind == BOOTSTRAP_TOKEN_TRUE ||
+                    kind == BOOTSTRAP_TOKEN_FALSE || kind == BOOTSTRAP_TOKEN_NULL || kind == BOOTSTRAP_TOKEN_FLOAT))
+                    return BootstrapDiagnosticSentence("Close the `if` condition with `)` before the first branch.", close)
+                if (owner == BOOTSTRAP_TOKEN_IDENTIFIER && kind == BOOTSTRAP_TOKEN_RBRACKET &&
+                    (index < 2 || (tokens[index - 2].kind() != BOOTSTRAP_TOKEN_FUN && tokens[index - 2].kind() != BOOTSTRAP_TOKEN_CLASS)))
+                    return BootstrapDiagnosticSentence("The argument list ends with `)`, but this is `]`.", close)
+                break
+            }
+            if (token == BOOTSTRAP_TOKEN_RPAREN || token == BOOTSTRAP_TOKEN_LBRACE || token == BOOTSTRAP_TOKEN_RBRACE ||
+                token == BOOTSTRAP_TOKEN_LBRACKET || token == BOOTSTRAP_TOKEN_RBRACKET || token == BOOTSTRAP_TOKEN_SEMICOLON) break
+            index -= 1
+        }
+    }
+    if (line == "error[E_PARSE_STATEMENT_SEPARATOR]: expected a newline, `;`, or `}` after statement") {
+        val hint = "put the next statement on a new line, or insert `;` before it"
+        var index = low - 1
+        while (index >= 0 && low - index < 128) {
+            val token = tokens[index].kind()
+            if (token == BOOTSTRAP_TOKEN_NEWLINE || token == BOOTSTRAP_TOKEN_LBRACE || token == BOOTSTRAP_TOKEN_SEMICOLON) break
+            if (token == BOOTSTRAP_TOKEN_VAL || token == BOOTSTRAP_TOKEN_VAR || token == BOOTSTRAP_TOKEN_FUN) {
+                if (kind == BOOTSTRAP_TOKEN_COMMA && low + 1 < tokens.size &&
+                    (tokens[low + 1].kind() == BOOTSTRAP_TOKEN_END || tokens[low + 1].kind() == BOOTSTRAP_TOKEN_NEWLINE))
+                    return BootstrapDiagnosticSentence("This comma follows a complete declaration.", hint, "Remove the trailing comma.")
+                if (kind == BOOTSTRAP_TOKEN_VAL || kind == BOOTSTRAP_TOKEN_VAR)
+                    return BootstrapDiagnosticSentence("A second declaration starts on the same line.", hint, "Put the next statement on a new line.")
+                break
+            }
+            index -= 1
+        }
+    }
+    if (line == "error[E_PARSE_TOP_LEVEL_DECLARATION]: expected a top-level declaration or compile expression" &&
+        kind == BOOTSTRAP_TOKEN_IDENTIFIER && low + 1 < tokens.size && tokens[low + 1].kind() == BOOTSTRAP_TOKEN_LPAREN) {
+        var index = low + 2
+        var depth = 1
+        while (index + 1 < tokens.size && index - low < 128) {
+            val token = tokens[index].kind()
+            if (token == BOOTSTRAP_TOKEN_LPAREN) depth += 1
+            if (token == BOOTSTRAP_TOKEN_RPAREN) depth -= 1
+            if (depth == 0) {
+                val next = tokens[index + 1].kind()
+                if (next == BOOTSTRAP_TOKEN_END || next == BOOTSTRAP_TOKEN_NEWLINE || next == BOOTSTRAP_TOKEN_SEMICOLON)
+                    return BootstrapDiagnosticSentence("This call is outside a function.",
+                        "put executable statements inside `fun main { ... }` or another function",
+                        "Put executable statements inside `fun main { ... }` or another function.")
+                break
+            }
+            index += 1
+        }
+    }
+    null
+}
+
+fun bootstrapRenderHumanDiagnostics(output: string, var sources: BootstrapDiagnosticSources, keepRawNames: bool = false): string {
+    if (bootstrapCliSentences.size == 0 && !output.contains("error[E_PARSE_")) return output
+    val tokenTables: array<array<BootstrapToken>> = []
     val prefix = "error[E_SEMANTIC]: "
     val lines = output.split("\n")
     val pieces: array<string> = []
@@ -232,16 +347,18 @@ fun bootstrapRenderHumanDiagnostics(output: string, keepRawNames: bool = false):
             replaces = ""
             repair = ""
         }
-        if (line.startsWith(prefix)) {
+        if (line.startsWith(prefix) || line.startsWith("error[E_PARSE_")) {
             val place = if (at + 1 < lines.size && lines[at + 1].startsWith("source[")) lines[at + 1] else ""
-            val sentence = bootstrapCliSentences.get("$line\n$place")
+            val sentence = if (line.startsWith(prefix)) bootstrapCliSentences.get("$line\n$place")
+                else bootstrapParserSentence(line, place, sources, tokenTables)
             if (sentence != null) {
                 val text = bootstrapHumanText(sentence.text)
                 if (text != "" && !text.contains("__abla_")) {
-                    detail = line.slice(prefix.size, line.size)
+                    if (line.startsWith(prefix)) detail = line.slice(prefix.size, line.size)
                     replaces = bootstrapHumanText(sentence.replaces)
                     repair = bootstrapHumanText(sentence.repair)
-                    pieces.append("$prefix$text")
+                    val label = if (detail != "") prefix else line.slice(0, line.indexOf("]: ") + 3)
+                    pieces.append("$label$text")
                     continue
                 }
             }
@@ -333,10 +450,14 @@ fun bootstrapDiagnosticEntryPlace(contents: string, offset: int): string {
 }
 
 fun bootstrapDiagnosticPositions(raw: string): string {
+    var sources = BootstrapDiagnosticSources([], [], [])
+    bootstrapDiagnosticPositionsIn(raw, sources)
+}
+
+private fun bootstrapDiagnosticPositionsIn(raw: string, var sources: BootstrapDiagnosticSources): string {
     // A place in a generic's instance is its generic's (generic_types.ab).
     val diagnostics = bootstrapGenericDiagnostics(raw)
     bootstrapDiagnosticEntryFromEnvironment()
-    var sources = BootstrapDiagnosticSources([], [], [])
     // The text is collected in pieces and joined once: appending each line to one string copied it every time.
     val pieces: array<string> = []
     // The line table of each source, made at its first place (parallel to sources).

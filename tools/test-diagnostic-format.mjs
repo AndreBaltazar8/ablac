@@ -157,6 +157,35 @@ const rendered = payloads(invoke(1, emit, functions), error).join('\n');
 assert.doesNotMatch(rendered, /function:|\bi64\b/);
 for (const type of ['(int) -> string', '(int) -> int', '((int) -> string)?', 'array<(int) -> string>'])
     assert.ok(rendered.includes('`' + type + '`'), rendered);
+// Parser records already have codes. Change the human headline only.
+for (const [name, source, headline, original] of [
+    ['operator', 'fun main: int = 2 +', 'The `+` operator needs a value on its right.', 'expected an expression'],
+    ['value', 'fun main { val x = }', 'Give `x` a value after `=`.', 'expected an expression'],
+    ['empty', 'fun main: int = if () 1 else 0', 'Write a condition between the parentheses after `if`.', 'expected an expression'],
+    ['paren', 'fun main: int = if true 1 else 0', 'Put parentheses around the `if` condition.', 'expected token'],
+    ['name', 'fun main { val = 1 }', 'Give this `val` a name before `=`.', 'expected token'],
+    ['bindings', 'fun main { val x = 1 val y = 2 }', 'A second declaration starts on the same line.', 'expected a newline'],
+    ['comma', 'fun main: int = 1,', 'This comma follows a complete declaration.', 'expected a newline'],
+    ['outside', 'println(2)', 'This call is outside a function.', 'expected a top-level declaration']
+]) {
+    const file = fixture(name, source + '\n');
+    const now = invoke(1, emit, file);
+    const raw = invoke(1, old, emit, file);
+    assert.ok(now.split('\n')[0].endsWith(': ' + headline), now);
+    assert.ok(raw.split('\n')[0].includes(': ' + original), raw);
+    assert.doesNotMatch(now, /^detail:/m);
+    assert.deepEqual(payloads(now, 'source['), payloads(raw, 'source['));
+    if (name === 'comma') {
+        assert.deepEqual(payloads(now, 'help: '), ['Remove the trailing comma.']);
+        assert.match(raw, /insert `;`/);
+    }
+}
+// A grouped expression has no argument list, even when it ends in ']'.
+const group = fixture('wrong-group', 'fun main: int = (2]\n');
+assert.equal(invoke(1, emit, group), invoke(1, old, emit, group));
+const target = fixture('unknown-target', 'fun main { let = 3 }\n');
+assert.doesNotMatch(invoke(1, emit, target), /declared type/);
+assert.match(invoke(1, old, emit, target), /declared type/);
 const cannot = 'tests/cases/generics/errors/cannot-infer.ab';
 const generic = invoke(1, emit, cannot);
 assert.match(generic, /This call to `make` does not give enough information to infer the type of `T`\./);

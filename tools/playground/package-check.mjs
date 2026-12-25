@@ -63,6 +63,11 @@ try {
     if (!boundedRun.ok || boundedRun.stdout !== "package ok\n" || boundedRun.status !== 7) fail(`the bounded module ran as ${JSON.stringify({ ok: boundedRun.ok, status: boundedRun.status, stdout: boundedRun.stdout })}`);
     // The evaluator aliases main.ab. The direct emitter doesn't. Two errors
     // with the same code and name still need their own types and UTF-16 ranges.
+    const syntax = new Map([["main.ab", "fun main: int = 2 +\n"]]);
+    for (const result of [await host.run(boundedModule, base, syntax), await host.compileGuest(boundedModule, base, syntax)]) {
+        if (result.locations[0]?.message !== "The `+` operator needs a value on its right.")
+            fail("the parser sentence did not reach the marker");
+    }
     const bad = 'fun main {\n    // 🍋\n    var n = 0\n    n = "x"\n    n = true\n}\n';
     const files = new Map([["main.ab", bad]]);
     const evaluated = await host.run(boundedModule, base, files);
