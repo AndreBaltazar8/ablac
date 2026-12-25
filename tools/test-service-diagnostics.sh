@@ -71,3 +71,16 @@ has 'The handler for `HttpContextRouter<Store>.get` needs `var state: Store` as 
 if grep -E '^(error|help).*__abla_' "$tmp/errors"; then exit 1; fi
 sed 's/, state: Store/, var state: Store/' "$tmp/main.ab" >"$tmp/fixed.ab"
 "$compiler" --emit-llvm "$tmp/fixed.ab" >/dev/null
+
+reject 1 <<'AB'
+import "abla/process"
+fun stopServer(server: ChildProcess) { defer { server.stop() } }
+fun main {}
+AB
+has 'Its last expression returns `int`.'
+has 'val status = ...'
+accept <<'AB'
+import "abla/process"
+fun stopServer(server: ChildProcess) { defer { val status = server.stop() } }
+fun main {}
+AB
