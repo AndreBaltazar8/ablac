@@ -418,6 +418,41 @@ the job to stop at its next check. Give any blocking operations their
 own timeouts. Leaving the scope also waits for a live thread, so simply
 returning after a timer fires can still leave the caller waiting.
 
+### Waiting with a deadline
+
+A clock read inside a transaction cannot wake `retry`. Give the timer a
+flag to change and read it alongside the
+[queue](language.md#transactions). Here no item arrives, so the timer
+wakes the waiting reader. If the timer fires first, the reader sees the
+flag on its first attempt.
+
+```abla
+import "abla/io"
+import "abla/process/time"
+
+var item: int by TVar(0)
+var expired: bool by TVar(false)
+
+fun main {
+    val timer = thread {
+        sleep(40)
+        atomic { expired = true }
+    }
+    val result = atomic {
+        if (item == 0 && !expired) retry
+        item
+    }
+    println("got $result")
+    await timer
+}
+// output:
+// got 0
+```
+
+Zero marks an empty slot. If an item arrives early, the reader can take
+its value immediately, but the final `await` still waits for the timer.
+Use the stop flag above when the timer should finish early too.
+
 ## Two workers, ordered results
 
 Save these two files in the same directory as the program,

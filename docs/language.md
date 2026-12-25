@@ -3139,7 +3139,9 @@ fun main {
 - `retry` gives up the attempt and waits until a TVar the block read changes,
   then runs it again: a block that can't proceed yet (an empty queue, a
   balance too low) just says so. `retry` is a name like any other: a local or
-  function called `retry` hides it.
+  function called `retry` hides it. Reading the clock cannot wake a waiting
+  transaction. For a deadline, have a timer change a TVar the transaction
+  reads before `retry` (see [waiting with a deadline](concurrency.md#waiting-with-a-deadline)).
 - `atomic { a } orElse { b }` runs `b` when `a` retries, after undoing what
   `a` wrote; when `b` retries too, the whole transaction waits for a change
   to anything either read. `orElse` may follow another `orElse`.
@@ -3244,6 +3246,16 @@ import "abla/io"
 
 var queue: array<int> by TVar([1, 2, 3])
 
+fun put(item: int): void {
+    atomic {
+        val next = queue.mapped { n -> n }
+        next.append(item)
+        queue = next
+        true   // finish with a value other than the array just assigned
+    }
+    return
+}
+
 fun take(): int = atomic {
     if (queue.size == 0) retry
     val rest: array<int> = []
@@ -3254,10 +3266,11 @@ fun take(): int = atomic {
 }
 
 fun main {
+    put(4)
     println("${take()} ${take()}, ${atomic { queue.size }} left")
 }
 // output:
-// 1 2, 1 left
+// 1 2, 2 left
 ```
 
 ```abla error
