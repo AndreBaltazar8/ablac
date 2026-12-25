@@ -65,3 +65,9 @@ for (const word of ['n', 'input']) {
   const pos = captures.indexOf(word, captures.indexOf('n + input'))
   assert.ok(notes.includes('source[related]:captures.ab:' + pos + ':' + (pos + word.length)), notes)
 }
+
+const workers = 'fun main {\n val workers: array<Thread<int>> = []\n workers.append(thread { 1 })\n '
+refused('index', workers + 'val joined = await workers[0]\n}', 'ownership.await-borrow:workers', 'workers.takeAt(i)')
+refused('loop', workers + 'for (worker in workers) { await worker }\n}', 'ownership.await-borrow:worker', 'in move(workers)')
+compile('join', workers + 'for (worker in move(workers)) { await worker }\n}')
+compile('one', workers + 'val worker = workers.takeAt(0)\n await worker\n}')
