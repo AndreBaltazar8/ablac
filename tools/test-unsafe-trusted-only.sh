@@ -53,7 +53,7 @@ done
 # build <stdlib> <name>: the program's build output in $out/<name>.log, its status in $status.
 build() {
     status=0
-    ABLA_STDLIB=$1 "$compiler" build "$cases/$2.ab" -o "$out/$2" --fast --no-cache > "$out/$2.log" 2>&1 || status=$?
+    ABLA_STDLIB=$1 "$compiler" --diagnostic-format=legacy build "$cases/$2.ab" -o "$out/$2" --fast --no-cache > "$out/$2.log" 2>&1 || status=$?
 }
 
 # Phase "warn" (a copy of the standard library with every marker back at "warn 0.2.73": the phase stays tested after the flip).

@@ -193,7 +193,7 @@ outcome() {
     rm -f "$out/program"
     # shellcheck disable=SC2086
     # In $out: a `declare` block emits its program beside the build.
-    (cd "$out" && env ${eval_mode:+ABLA_COMPILE_EVAL=$eval_mode} "$compiler" build "$file" -o "$out/program" $flags --no-cache) \
+    (cd "$out" && env ${eval_mode:+ABLA_COMPILE_EVAL=$eval_mode} "$compiler" --diagnostic-format=legacy build "$file" -o "$out/program" $flags --no-cache) \
         > "$out/build.log" 2>&1 || status=$?
     if [[ $status == 0 ]]; then
         local ran_status=0

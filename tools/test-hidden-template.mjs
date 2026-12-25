@@ -30,7 +30,7 @@ write('aliaslib', from('generic') + ' as g\nfun libraryValue(): int = g.pick(11)
 function check(name, imports, declaration, expression, expected, flags = [], unchanged = false) {
   const file = name + '.ab'
   write(name, [...imports, declaration, 'fun main(): int = ' + expression].filter(Boolean).join('\n'))
-  const result = spawnSync(compiler, ['build', file, '--fast', '--no-cache', '-o', 'program', ...flags],
+  const result = spawnSync(compiler, ['--diagnostic-format=legacy', 'build', file, '--fast', '--no-cache', '-o', 'program', ...flags],
     { cwd, encoding: 'utf8' })
   const log = result.stderr + result.stdout
   assert.doesNotMatch(log, /__abla_module_/)

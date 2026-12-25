@@ -43,31 +43,31 @@ for header in tools/msl/metal_stdlib tools/msl/metal_vectors.h tools/msl/cpu/met
     [[ -f $header ]] || fail "$header is missing: the checkout is incomplete (tools/msl is part of it)"
 done
 
-"$compiler" build "$cases/nvfp4-cpu.ab" -o "$out/nvfp4-cpu" --fast --no-cache > "$out/nvfp4-cpu.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/nvfp4-cpu.ab" -o "$out/nvfp4-cpu" --fast --no-cache > "$out/nvfp4-cpu.log" 2>&1 ||
     fail "nvfp4-cpu did not build: $(head -4 "$out/nvfp4-cpu.log")"
 "$out/nvfp4-cpu" > "$out/nvfp4-cpu.out" 2>&1 || fail "nvfp4-cpu: $(cat "$out/nvfp4-cpu.out")"
 
 # Tensor cores on the CPU backend (#1304): kernelMmaF16 stops the program and says it needs a GPU subgroup.
-"$compiler" build "$cases/mma-cpu.ab" -o "$out/mma-cpu" --fast --no-cache > "$out/mma-cpu.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/mma-cpu.ab" -o "$out/mma-cpu" --fast --no-cache > "$out/mma-cpu.log" 2>&1 ||
     fail "mma-cpu did not build: $(head -4 "$out/mma-cpu.log")"
 if "$out/mma-cpu" > "$out/mma-cpu.out" 2>&1 || ! grep -q "kernelMmaF16 needs a GPU subgroup of 32 lanes" "$out/mma-cpu.out"; then
     fail "mma-cpu: $(cat "$out/mma-cpu.out")"
 fi
 
 # Dynamic shared memory kept past its launch (#1139 K1): writes through the kept buffers change no live array.
-"$compiler" build "$cases/shared-kept.ab" -o "$out/shared-kept" --fast --no-cache > "$out/shared-kept.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/shared-kept.ab" -o "$out/shared-kept" --fast --no-cache > "$out/shared-kept.log" 2>&1 ||
     fail "shared-kept did not build: $(head -4 "$out/shared-kept.log")"
 "$out/shared-kept" > "$out/shared-kept.out" 2>&1 && grep -qx "words changed in live arrays: 0" "$out/shared-kept.out" &&
     grep -qx "read back: 1094795585" "$out/shared-kept.out" || fail "shared-kept: $(cat "$out/shared-kept.out")"
 
 # The half-precision conversions (#1302) on the CPU backend give CUDA C's bits on the 4090 for every input of the set
 # (tools/probe-kernel-half.cu printed the hashes half-cpu.ab records).
-"$compiler" build "$cases/half-cpu.ab" -o "$out/half-cpu" --fast --no-cache > "$out/half-cpu.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/half-cpu.ab" -o "$out/half-cpu" --fast --no-cache > "$out/half-cpu.log" 2>&1 ||
     fail "half-cpu did not build: $(head -4 "$out/half-cpu.log")"
 "$out/half-cpu" > "$out/half-cpu.out" 2>&1 || fail "half-cpu: $(cat "$out/half-cpu.out")"
 
 # The packed fmas are the GPU's own instructions in the PTX (half-fma-ptx.ab), on any host.
-"$compiler" build "$cases/half-fma-ptx.ab" -o "$out/half-fma-ptx" --fast --no-cache > "$out/half-fma-ptx.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/half-fma-ptx.ab" -o "$out/half-fma-ptx" --fast --no-cache > "$out/half-fma-ptx.log" 2>&1 ||
     fail "half-fma-ptx did not build: $(head -4 "$out/half-fma-ptx.log")"
 "$out/half-fma-ptx" > "$out/half-fma.ptx" 2> "$out/half-fma-ptx.err" || fail "half-fma-ptx: $(cat "$out/half-fma-ptx.err")"
 grep -Eq '^\.target sm_80([[:space:],]|$)' "$out/half-fma.ptx" || fail "half-fma-ptx: expected sm_80"
@@ -76,7 +76,7 @@ grep -q "fma.rn.f16x2" "$out/half-fma.ptx" && grep -q "fma.rn.bf16x2" "$out/half
 
 # The conversion kernels use FP8, requiring sm_89. Widening bf16 preserves the
 # input bits in the high half of the f32 word, including NaN payloads.
-"$compiler" build "$cases/half-conversions-ptx.ab" -o "$out/half-conversions" --fast --no-cache > "$out/half-conversions.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/half-conversions-ptx.ab" -o "$out/half-conversions" --fast --no-cache > "$out/half-conversions.log" 2>&1 ||
     fail "half-conversions did not build: $(head -4 "$out/half-conversions.log")"
 "$out/half-conversions" > "$out/half-conversions.ptx"
 grep -Eq '^\.target sm_89([[:space:],]|$)' "$out/half-conversions.ptx" || fail "half-conversions: expected sm_89"
@@ -89,7 +89,7 @@ grep -Eq 'shl\.b32[[:space:]].*, 16;' "$out/half-conversions.ptx" || fail "half-
 # The f32x4 stores are one 16-byte store in the PTX (store4-ptx.ab), on any host: store4 has it beside its checked
 # per-lane stores, and store4Aligned is that store alone. The GPU's floats4 case compares values, which four scalar
 # stores also get right.
-"$compiler" build "$cases/store4-ptx.ab" -o "$out/store4-ptx" --fast --no-cache > "$out/store4-ptx.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/store4-ptx.ab" -o "$out/store4-ptx" --fast --no-cache > "$out/store4-ptx.log" 2>&1 ||
     fail "store4-ptx did not build: $(head -4 "$out/store4-ptx.log")"
 "$out/store4-ptx" > "$out/store4.ptx" 2> "$out/store4-ptx.err" || fail "store4-ptx: $(cat "$out/store4-ptx.err")"
 # Each kernel's own lines: from its .entry to the next one.
@@ -106,7 +106,7 @@ fi
 # The checked word load has a vector path and a scalar fallback. The checked
 # byte load handles arbitrary alignment. The trusted variants each promise
 # one vector load, so their two inputs must give two loads of the same width.
-"$compiler" build "$cases/words-ptx.ab" -o "$out/words-ptx" --fast --no-cache > "$out/words-ptx.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/words-ptx.ab" -o "$out/words-ptx" --fast --no-cache > "$out/words-ptx.log" 2>&1 ||
     fail "words-ptx did not build: $(head -4 "$out/words-ptx.log")"
 "$out/words-ptx" > "$out/words.ptx"
 for kernel in pairs2 words4; do
@@ -126,7 +126,7 @@ grep -q 'ld\.global\.s8[[:space:]]' "$out/words4.ptx" || fail "words4: missing s
 # SIMD-group tiles (#1233) on the CPU backend, a subgroup of one thread holding each whole tile: tilegemm.ab's GEMMs
 # match an FP64 product, and tiles partly outside a buffer, or with rows less than 8 elements apart, load zeros and store
 # nothing.
-"$compiler" build "$cases/tile-cpu.ab" -o "$out/tile-cpu" --fast --no-cache > "$out/tile-cpu.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/tile-cpu.ab" -o "$out/tile-cpu" --fast --no-cache > "$out/tile-cpu.log" 2>&1 ||
     fail "tile-cpu did not build: $(head -4 "$out/tile-cpu.log")"
 "$out/tile-cpu" > "$out/tile-cpu.out" 2>&1 && grep -q "^tile-cpu: .*: true$" "$out/tile-cpu.out" ||
     fail "tile-cpu: $(cat "$out/tile-cpu.out")"
@@ -135,7 +135,7 @@ grep -q 'ld\.global\.s8[[:space:]]' "$out/words4.ptx" || fail "words4: missing s
 for backend in cpu ptx msl; do
     name=refused-tile-forge-$backend
     status=0
-    "$compiler" build "$cases/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
+    "$compiler" --diagnostic-format=legacy build "$cases/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
     [[ $status != 0 ]] || fail "$name built"
     for expected in 'member:KernelTileF32\.values' 'constructor\.argument:KernelTileF16' \
         'name\.private:[^ ]*KernelCpuTileF32\.values' 'name\.private:KernelCpuTileBf16'; do
@@ -150,7 +150,7 @@ done
 for backend in cpu ptx msl; do
     name=refused-tile-stride-$backend
     status=0
-    "$compiler" build "$cases/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
+    "$compiler" --diagnostic-format=legacy build "$cases/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
     [[ $status != 0 ]] || fail "$name built"
     [[ $(grep -c "error\[E_SEMANTIC\]: kernel\.tile-stride:stride:" "$out/$name.log") == 6 ]] ||
         fail "$name: not six kernel.tile-stride refusals: $(grep error "$out/$name.log" | head -8)"
@@ -162,14 +162,14 @@ for backend in cpu ptx msl; do
 done
 
 # Decimal f64 literals keep their value in the PTX (literal-ptx.ab), on any host: the lowering once read every one as 0.
-"$compiler" build "$cases/literal-ptx.ab" -o "$out/literal-ptx" --fast --no-cache > "$out/literal-ptx.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/literal-ptx.ab" -o "$out/literal-ptx" --fast --no-cache > "$out/literal-ptx.log" 2>&1 ||
     fail "literal-ptx did not build: $(head -4 "$out/literal-ptx.log")"
 "$out/literal-ptx" > "$out/literal.ptx" 2> "$out/literal-ptx.err" || fail "literal-ptx: $(cat "$out/literal-ptx.err")"
 grep -q 0d40A0000000000000 "$out/literal.ptx" && grep -q 0d3FB999999999999A "$out/literal.ptx" ||
     fail "literal-ptx: 2048.0 or 0.1 lost its value in the PTX: $(grep -E "0d[0-9A-F]{16}" "$out/literal.ptx" | head -3)"
 
 # Number conversions in a kernel (convert-ptx.ab), on any host: an integer to a float, a float to an integer (saturating, NaN 0) and f64 to f32.
-"$compiler" build "$cases/convert-ptx.ab" -o "$out/convert-ptx" --fast --no-cache > "$out/convert-ptx.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/convert-ptx.ab" -o "$out/convert-ptx" --fast --no-cache > "$out/convert-ptx.log" 2>&1 ||
     fail "convert-ptx did not build: $(head -4 "$out/convert-ptx.log")"
 "$out/convert-ptx" > "$out/convert.ptx" 2> "$out/convert-ptx.err" || fail "convert-ptx: $(cat "$out/convert-ptx.err")"
 for instruction in cvt.rn.f64.u64 cvt.rn.f32.f64 cvt.rn.f32.s64 cvt.rzi.s64.f32 setp.nan.f32; do
@@ -177,7 +177,7 @@ for instruction in cvt.rn.f64.u64 cvt.rn.f32.f64 cvt.rn.f32.s64 cvt.rzi.s64.f32 
 done
 
 # Helpers spelled alike apart from . and _ stay apart (#1317): the CPU's values, and one entry in the PTX.
-"$compiler" build "$cases/same-spelled-helpers.ab" -o "$out/same-spelled-helpers" --fast --no-cache > "$out/same-spelled-helpers.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/same-spelled-helpers.ab" -o "$out/same-spelled-helpers" --fast --no-cache > "$out/same-spelled-helpers.log" 2>&1 ||
     fail "same-spelled-helpers did not build: $(head -4 "$out/same-spelled-helpers.log")"
 "$out/same-spelled-helpers" > "$out/same-spelled.ptx" 2> "$out/same-spelled-helpers.err" ||
     fail "same-spelled-helpers: $(cat "$out/same-spelled-helpers.err")"
@@ -193,7 +193,7 @@ done
 # kernel.metal-unsupported:<feature> at its source line.
 for case in msl-abi msl-scalar msl-flow msl-buffers msl-subgroup msl-shared msl-atomics msl-vector msl-narrow \
     msl-half msl-bits msl-array msl-const msl-math msl-wrap msl-tile msl-hazards msl-store4; do
-    "$compiler" build "$cases/$case.ab" -o "$out/$case" --fast --no-cache > "$out/$case.log" 2>&1 ||
+    "$compiler" --diagnostic-format=legacy build "$cases/$case.ab" -o "$out/$case" --fast --no-cache > "$out/$case.log" 2>&1 ||
         fail "$case did not build: $(head -4 "$out/$case.log")"
     "$out/$case" > "$out/$case.metal" 2>&1 || fail "$case: $(cat "$out/$case.metal")"
     diff "$cases/$case.metal" "$out/$case.metal" > "$out/$case.diff" 2>&1 ||
@@ -240,7 +240,7 @@ if command -v clang++ > /dev/null 2>&1; then
     [[ $actual == "$expected" ]] ||
         fail "msl-wrap: the emitted abla_k_hashOf(5, 8) gives $actual on the host, the CPU gives $expected"
 fi
-"$compiler" build "$cases/msl-abi-ptx.ab" -o "$out/msl-abi-ptx" --fast --no-cache > "$out/msl-abi-ptx.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/msl-abi-ptx.ab" -o "$out/msl-abi-ptx" --fast --no-cache > "$out/msl-abi-ptx.log" 2>&1 ||
     fail "msl-abi-ptx did not build: $(head -4 "$out/msl-abi-ptx.log")"
 "$out/msl-abi-ptx" > "$out/msl-abi.ptx" 2>&1 || fail "msl-abi-ptx: $(cat "$out/msl-abi.ptx")"
 grep '^// abla-kernel' "$out/msl-abi.ptx" > "$out/msl-abi.ptx.lines"
@@ -250,7 +250,7 @@ diff "$out/msl-abi.ptx.lines" "$out/msl-abi.metal.lines" > /dev/null ||
 for refused in f64:f64 f64arg:f64 name:name mma:mma-sync bf16fma:bf16x2-fma; do
     IFS=: read -r name feature <<< "$refused"
     status=0
-    "$compiler" build "$cases/refused-msl-$name.ab" -o "$out/refused-msl-$name" --fast --no-cache \
+    "$compiler" --diagnostic-format=legacy build "$cases/refused-msl-$name.ab" -o "$out/refused-msl-$name" --fast --no-cache \
         > "$out/refused-msl-$name.log" 2>&1 || status=$?
     [[ $status != 0 ]] || fail "refused-msl-$name built"
     grep -q "error\[E_SEMANTIC\]: kernel\.metal-unsupported:$feature:" "$out/refused-msl-$name.log" ||
@@ -259,14 +259,14 @@ for refused in f64:f64 f64arg:f64 name:name mma:mma-sync bf16fma:bf16x2-fma; do
         fail "refused-msl-$name: no source line in the program's own code: $(head -4 "$out/refused-msl-$name.log")"
     # Without kernelMsl() the same kernels still build for CUDA (their kernelPtx() variants).
     if [[ -f $cases/refused-msl-$name-ptx.ab ]]; then
-        "$compiler" build "$cases/refused-msl-$name-ptx.ab" -o "$out/refused-msl-$name-ptx" --fast --no-cache \
+        "$compiler" --diagnostic-format=legacy build "$cases/refused-msl-$name-ptx.ab" -o "$out/refused-msl-$name-ptx" --fast --no-cache \
             > "$out/refused-msl-$name-ptx.log" 2>&1 ||
             fail "refused-msl-$name-ptx did not build: $(head -4 "$out/refused-msl-$name-ptx.log")"
     fi
 done
 # The MSL differential (msl-run.ab): the golden cases' kernels, diverge's SIMD-group operations under divergence, the tile
 # GEMMs and a float remainder, their inputs and expected results printed as comments before the program's kernelMsl().
-"$compiler" build "$cases/msl-run.ab" -o "$out/msl-run" --fast --no-cache > "$out/msl-run.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/msl-run.ab" -o "$out/msl-run" --fast --no-cache > "$out/msl-run.log" 2>&1 ||
     fail "msl-run did not build: $(head -4 "$out/msl-run.log")"
 "$out/msl-run" > "$out/msl-run.metal" 2> "$out/msl-run.err" || fail "msl-run: $(cat "$out/msl-run.err")"
 # The Linux MSL helpers (tools/msl) need a clang++: the stub metal_stdlib type-checks the MSL of every MSL program here
@@ -298,7 +298,7 @@ fi
 for refused in string:operation:string recursion:recursion:depth result:signature native:call:ablaLinuxSyscall launch-target:launch-bounds:helper launch-range:launch-bounds:wide array-index:array-index:index array-size:array-size:count buffers-index:buffers-index:2 name:name:abla_k_answer; do
     IFS=: read -r name rule detail <<< "$refused"
     status=0
-    "$compiler" build "$cases/refused-$name.ab" -o "$out/refused-$name" --fast --no-cache > "$out/refused-$name.log" 2>&1 ||
+    "$compiler" --diagnostic-format=legacy build "$cases/refused-$name.ab" -o "$out/refused-$name" --fast --no-cache > "$out/refused-$name.log" 2>&1 ||
         status=$?
     [[ $status != 0 ]] || fail "refused-$name built"
     grep -q "error\[E_SEMANTIC\]: kernel\.$rule:" "$out/refused-$name.log" ||
@@ -312,7 +312,7 @@ done
 
 # The CUDA host types (#1139 area 13): a device and device memory made by hand are refused outside trusted code.
 status=0
-"$compiler" build "$cases/refused-cuda-forge.ab" -o "$out/refused-cuda-forge" --fast --no-cache > "$out/refused-cuda-forge.log" 2>&1 || status=$?
+"$compiler" --diagnostic-format=legacy build "$cases/refused-cuda-forge.ab" -o "$out/refused-cuda-forge" --fast --no-cache > "$out/refused-cuda-forge.log" 2>&1 || status=$?
 [[ $status != 0 ]] || fail "refused-cuda-forge built"
 for name in CudaKernelDevice CudaKernelMemory; do
     grep -q "error\[E_SEMANTIC\]: native\.trust:.*$name" "$out/refused-cuda-forge.log" ||
@@ -324,13 +324,13 @@ done
 for refused in device-host-load:CudaKernelF32View device-cpu-run:CudaKernelF32View; do
     IFS=: read -r name type <<< "$refused"
     status=0
-    "$compiler" build "$cases/refused-$name.ab" -o "$out/refused-$name" --fast --no-cache > "$out/refused-$name.log" 2>&1 || status=$?
+    "$compiler" --diagnostic-format=legacy build "$cases/refused-$name.ab" -o "$out/refused-$name" --fast --no-cache > "$out/refused-$name.log" 2>&1 || status=$?
     [[ $status != 0 ]] || fail "refused-$name built"
     grep "error\[E_SEMANTIC\]:.*$type" "$out/refused-$name.log" > /dev/null ||
         fail "refused-$name: no error naming $type: $(head -3 "$out/refused-$name.log")"
 done
 status=0
-"$compiler" build "$cases/refused-buffer-address.ab" -o "$out/refused-buffer-address" --fast --no-cache > "$out/refused-buffer-address.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/refused-buffer-address.ab" -o "$out/refused-buffer-address" --fast --no-cache > "$out/refused-buffer-address.log" 2>&1 ||
     status=$?
 [[ $status != 0 ]] || fail "refused-buffer-address built"
 for name in CudaKernelF32View KernelF32Buffer; do
@@ -339,7 +339,7 @@ for name in CudaKernelF32View KernelF32Buffer; do
 done
 # A launch's argument list is the builder's: neither made by hand nor added to directly (a forged address and count).
 status=0
-"$compiler" build "$cases/refused-cuda-arguments.ab" -o "$out/refused-cuda-arguments" --fast --no-cache > "$out/refused-cuda-arguments.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/refused-cuda-arguments.ab" -o "$out/refused-cuda-arguments" --fast --no-cache > "$out/refused-cuda-arguments.log" 2>&1 ||
     status=$?
 [[ $status != 0 ]] || fail "refused-cuda-arguments built"
 for name in 'CudaKernelArguments($|[^.])' 'CudaKernelArguments\.words'; do
@@ -349,13 +349,13 @@ done
 
 # The CPU backend's launch state (shared-memory slot addresses) is private to abla/kernel.
 status=0
-"$compiler" build "$cases/refused-cpu-state.ab" -o "$out/refused-cpu-state" --fast --no-cache > "$out/refused-cpu-state.log" 2>&1 || status=$?
+"$compiler" --diagnostic-format=legacy build "$cases/refused-cpu-state.ab" -o "$out/refused-cpu-state" --fast --no-cache > "$out/refused-cpu-state.log" 2>&1 || status=$?
 [[ $status != 0 ]] || fail "refused-cpu-state built"
 grep -q "error\[E_SEMANTIC\]: name\.private:kernelCpuState" "$out/refused-cpu-state.log" ||
     fail "refused-cpu-state: no name.private error naming kernelCpuState: $(head -3 "$out/refused-cpu-state.log")"
 
 # A shared-memory count that wraps when multiplied by the element size stops the CPU backend (it gave a 4-byte buffer claiming 2^62 + 1 elements).
-"$compiler" build "$cases/shared-count.ab" -o "$out/shared-count" --fast --no-cache > "$out/shared-count.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/shared-count.ab" -o "$out/shared-count" --fast --no-cache > "$out/shared-count.log" 2>&1 ||
     fail "shared-count did not build: $(head -4 "$out/shared-count.log")"
 status=0
 "$out/shared-count" > "$out/shared-count.out" 2>&1 || status=$?
@@ -366,20 +366,20 @@ status=0
 
 # The unchecked fast path (#143): refused outside trusted code, and stopped on the CPU backend past the end.
 status=0
-"$compiler" build "$cases/refused-unchecked.ab" -o "$out/refused-unchecked" --fast --no-cache > "$out/refused-unchecked.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/refused-unchecked.ab" -o "$out/refused-unchecked" --fast --no-cache > "$out/refused-unchecked.log" 2>&1 ||
     status=$?
 [[ $status != 0 ]] || fail "refused-unchecked built"
 grep -q "error\[E_SEMANTIC\]: native\.trust:.*loadUnchecked" "$out/refused-unchecked.log" ||
     fail "refused-unchecked: no native.trust error naming loadUnchecked: $(head -3 "$out/refused-unchecked.log")"
 status=0
-"$compiler" build "$cases/refused-unchecked-wide.ab" -o "$out/refused-unchecked-wide" --fast --no-cache > "$out/refused-unchecked-wide.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/refused-unchecked-wide.ab" -o "$out/refused-unchecked-wide" --fast --no-cache > "$out/refused-unchecked-wide.log" 2>&1 ||
     status=$?
 [[ $status != 0 ]] || fail "refused-unchecked-wide built"
 grep -q "error\[E_SEMANTIC\]: native\.trust:.*loadU32x4Aligned" "$out/refused-unchecked-wide.log" ||
     fail "refused-unchecked-wide: no native.trust error naming loadU32x4Aligned: $(head -3 "$out/refused-unchecked-wide.log")"
 grep -q "error\[E_SEMANTIC\]: native\.trust:.*store4Aligned" "$out/refused-unchecked-wide.log" ||
     fail "refused-unchecked-wide: no native.trust error naming store4Aligned: $(head -3 "$out/refused-unchecked-wide.log")"
-"$compiler" build "$cases/unchecked-cpu.ab" -o "$out/unchecked-cpu" --fast --no-cache > "$out/unchecked-cpu.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/unchecked-cpu.ab" -o "$out/unchecked-cpu" --fast --no-cache > "$out/unchecked-cpu.log" 2>&1 ||
     fail "unchecked-cpu did not build: $(head -4 "$out/unchecked-cpu.log")"
 status=0
 "$out/unchecked-cpu" > "$out/unchecked-cpu.out" 2>&1 || status=$?
@@ -388,7 +388,7 @@ status=0
     ! grep -q "past the end ran" "$out/unchecked-cpu.out" ||
     fail "unchecked-cpu: the CPU backend did not stop past the end (exit $status): $(cat "$out/unchecked-cpu.out")"
 # An index near 2^63 stops each one-load form with its panic, not a fault at a wrapped address (64's review).
-"$compiler" build "$cases/aligned-wrap.ab" -o "$out/aligned-wrap" --fast --no-cache > "$out/aligned-wrap.log" 2>&1 ||
+"$compiler" --diagnostic-format=legacy build "$cases/aligned-wrap.ab" -o "$out/aligned-wrap" --fast --no-cache > "$out/aligned-wrap.log" 2>&1 ||
     fail "aligned-wrap did not build: $(head -4 "$out/aligned-wrap.log")"
 for load in load4Aligned loadU32x4Aligned-words loadU16Aligned loadU32Aligned loadU32x4Aligned store4Aligned; do
     status=0
