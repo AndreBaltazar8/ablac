@@ -42,6 +42,16 @@ refused() {
     [[ ! -e $work/refused ]] || fail "wrote a program: $2"
     grep -Fq "$1" "$work/out" || { cat "$work/out" >&2; fail "no '$1'"; }
 }
+# Common guesses when porting a Go channel loop.
+refused 'while (true) { val x = q.receive() ?? break; … }' 'fun main { val q = Channel<int>(1)
+for (x in q) println("$x") }'
+refused 'Use `receive()` to drain the channel until it returns `null` after closing.' 'fun main { val q = Channel<int>(1)
+q.isClosed() }'
+refused '`Channel<int>.receive` expects no arguments, but this call supplies 1.' 'fun main { val q = Channel<int>(1)
+q.receive(40) }'
+refused '`Channel<int>` has no visible field called `capacity`.' 'fun main { val q = Channel<int>(1)
+val size = q.capacity }'
+
 refused 'A channel cannot carry `array<int>`: it can change after it is sent.' 'fun main { val c = Channel<array<int>>(1)
 c.send([1]) }'
 refused 'A channel cannot carry `P`: its field `x` is a `var`.' 'class P(var x: int)
