@@ -23946,6 +23946,37 @@ fun bootstrapComparisonHasEffect(expression: BootstrapExpression): bool {
 private @inline fun bootstrapPossibleDiscard(type: string): bool =
     type.size >= 21 || (type.size >= 6 && (type[0] == 97 || (type[0] == 116 && type[1] == 97)))
 
+// Only walk a body for a task binding. Look from the declaration to the
+// end of its block, including uses in closures and moves into other values.
+private fun bootstrapUnusedTaskIn(tree: BootstrapExpression, binding: BootstrapExpression): bool {
+    val children = tree.children
+    for (i in 0 until children.size) {
+        val child = children[i]
+        if (child == binding) {
+            if (tree.kind != "block") return false
+            for (j in i + 1 until children.size) {
+                if (bootstrapThreadUse(children[j], binding.text) >= 0) return false
+            }
+            return true
+        }
+        if (child.children.size > 0 && bootstrapUnusedTaskIn(child, binding)) return true
+    }
+    false
+}
+
+private fun bootstrapWarnUnusedTask(analyzer: BootstrapAnalyzer, binding: BootstrapExpression): bool {
+    val sites = bootstrapStatementWarnings
+    if (sites == null || analyzer.generics.probing || analyzer.inferredResults.quietDepth > 0 ||
+        analyzer.currentGeneratedNamespace != "" || binding.begin < 0 || binding.end <= binding.begin ||
+        binding.text.startsWith("_")) return false
+    val value = binding.children[0]
+    if (value.kind != "task" && value.kind != "call" && value.kind != "member.call") return false
+    if (bootstrapDiscardedParameter(analyzer, value) || !bootstrapUnusedTaskIn(analyzer.currentBody, binding)) return false
+    sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, binding.begin, binding.end,
+        "W_DISCARDED_TASK", binding = binding.text))
+    true
+}
+
 // Only value-discarding edges call this. A block used for its value hands
 // its tail to the parent, including an inferred function or lambda result.
 private fun bootstrapDiscardResult(analyzer: BootstrapAnalyzer, value: BootstrapExpression, type: string): void {
@@ -25825,7 +25856,8 @@ fun bootstrapInferLocal(
         if (analyzer.atomicDepth > 0 && analyzer.typeIsAffine(type)) {
             analyzer.fail("stm.resource:${expression.text}@${expression.begin}")
         }
-        analyzer.noteLocalDeclared(expression)
+        if (!(type.size >= 5 && type[0] == 116 && kind == "val" && hasInitializer && !initializerFailed &&
+            bootstrapIsTaskType(type) && bootstrapWarnUnusedTask(analyzer, expression))) analyzer.noteLocalDeclared(expression)
         // The editor's analysis wants the type on the declaration too (a receiver typed before its first use): a row at the keyword, for the
         // local's identity (the occurrence index reads it by that, not by a span).
         if (bootstrapSemanticRecordNames && type != "" && type != "unknown") {

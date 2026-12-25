@@ -79,7 +79,15 @@ fun main {
     if (true) later()
     for (n in [1]) { later() }
     take { later() }
+    val never = task { 3 }
+    val missing = later()
     val _ignored = later()
+    val next = later()
+    val _moved = move(next)
+    val waiting = later()
+    val _items = [move(waiting)]
+    val started = later()
+    val _value = await started
     val _answer = await later()
     tail()
     later()
@@ -87,7 +95,9 @@ fun main {
 for (const args of [['--emit-llvm', 'tasks.ab'], ['test', 'tasks.ab', '--fast'],
     ['run', 'tasks.ab'], ['run', '--built', 'tasks.ab'], ['fix', '--check', 'tasks.ab']]) {
   const log = check(args, 0)
-  assert.equal((log.match(/warning\[W_DISCARDED_TASK\]/g) || []).length, 7, log)
+  assert.equal((log.match(/warning\[W_DISCARDED_TASK\]/g) || []).length, 9, log)
+  assert.match(log, /await never/)
+  assert.match(log, /await missing/)
   assert.match(log, /without starting it/)
 }
 assert.match(controls, /val _ignored = await/)
@@ -195,8 +205,8 @@ snapshot()
 edit(uri, 7, first = first.replace('    save()', '    val _ignored = save()'))
 snapshot()
 const taskVersion = calls.length
-for (const [i, prefix] of ['', 'val _ignored = '].entries()) {
-  edit(uri, 8 + i, 'fun main { ' + prefix + 'task { 1 } }\n')
+for (const [i, suffix] of ['', '; val _value = await job'].entries()) {
+  edit(uri, 8 + i, 'fun main { task { 2 }; val job = task { 1 }' + suffix + ' }\n')
   calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')] }])
 }
 const loopVersion = calls.length
@@ -270,7 +280,7 @@ for (const i of [0, 1]) {
   assert.deepEqual(loopDoc.diagnostics.filter(d => d.code === shrink).map(d => d.range.start),
     i ? [] : [loop.indexOf('a.clear')])
   const doc = replies[taskVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
-  assert.equal(doc.diagnostics.filter(d => d.code === 'W_DISCARDED_TASK').length, 1 - i)
+  assert.equal(doc.diagnostics.filter(d => d.code === 'W_DISCARDED_TASK').length, 2 - i)
 }
 for (const i of [2, 4, 6]) {
   const doc = replies[i].result.documents.find(d => d.uri === uri)
