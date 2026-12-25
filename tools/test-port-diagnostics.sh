@@ -116,3 +116,21 @@ class Lot(val item: Item)
 fun new(extends: int): Lot = Lot(Item(extends))
 fun main { val l = new(1) }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+echo 'fun main {
+    try { val n = 1 }
+    catch (err) { val m = 2 }
+}' >main.ab
+reject --emit-llvm main.ab
+expect '1 total error'
+expect 'Result'
+expect '?? return'
+echo 'fun main { throw Error("missing") }' >main.ab
+reject --emit-llvm main.ab
+expect '1 total error'
+expect 'failed'
+echo 'fun try(f: () -> int): int = f()
+fun catch(n: int, f: () -> int): int = n + f()
+fun throw(n: int): int = n
+fun main { val err = 1; try { 2 }; catch(err) { throw(1) } }' >main.ab
+"$compiler" --emit-llvm main.ab >/dev/null
