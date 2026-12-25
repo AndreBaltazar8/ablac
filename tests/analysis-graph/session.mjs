@@ -6671,6 +6671,84 @@ tests.hidden_template = () => hiddenTemplate('graph-v1');
 tests.hidden_template_v2 = () => hiddenTemplate('graph-v2');
 
 
+// Recovery advances the parser, but keeps the original editor identity, even
+// where the command line points to the prefix or reports a missing ']'.
+async function portRecovery() {
+    const prefix = '// café\nfun main {\n    val a = [1]\n    ';
+    const wrap = body => prefix + body + '\n}\n';
+    const good = wrap('val b = a[0]');
+    const p = fixture('port-recovery', { 'main.ab': good });
+    const main = path.join(p, 'main.ab');
+    // No imports here. Keep the repeated cold starts independent of the installed prelude.
+    const library = fixture('port-recovery-lib', {});
+    const options = { mode: 'graph-v2', env: { ...process.env, ABLA_STDLIB: library } };
+    const s = await start(p, options);
+    let version = 0;
+    let previous = await s.analyze();
+    async function check(text) {
+        const params = { text, uri: uri(main), version: ++version };
+        await succeeded(s, version === 1 ? 'document/open' : 'document/change', params);
+        const delta = await succeeded(s, 'analyze', { since: previous.revision });
+        assert.equal(delta.since, previous.revision);
+        assert.equal(delta.full, false);
+        previous = await s.analyze();
+        const ds = doc(previous, main).diagnostics;
+        sameReply(doc(delta, main).diagnostics, ds, 'delta');
+        const cold = await start(p, { ...options, log: 'cold.log' });
+        try {
+            await succeeded(cold, 'document/open', params);
+            sameReply(doc(await cold.analyze(), main).diagnostics, ds, 'cold');
+        } finally { await cold.close(); }
+        return ds;
+    }
+    try {
+        const typo = await check(wrap('val total = 1\n    val b = totl'));
+        assert.ok(typo.some(d => d.fixes?.length));
+        for (const [body, at, code, sentence] of [
+            ['val b = f"hi"', '"', 'STATEMENT_SEPARATOR', /prefix/],
+            ['print(f"hi")', '"', 'ARGUMENT_SEPARATOR', /prefix/],
+            ['val b = [f"hi"]', '"', 'ARRAY_SEPARATOR', /prefix/],
+            ['val b = "${a:<12}"', ':', 'EXPECTED_TOKEN', /format specifier/],
+            ['val b = [x for x in a]', 'for', 'ARRAY_SEPARATOR', /comprehension/],
+            ['if (1 in a) {}', 'in', 'EXPECTED_TOKEN', /membership/],
+            ['if (a is not None) {}', 'None', 'EXPECTED_TOKEN', /!= null/],
+            ['val b = a[1:3]', ':', 'EXPECTED_TOKEN', /slice/],
+            ['val b = a[:1]', ':', 'EXPRESSION', /slice/],
+        ]) {
+            const ds = await check(wrap(body));
+            assert.equal(ds.length, 1, body);
+            const start = bytes(prefix + body.slice(0, body.indexOf(at)));
+            assert.equal(ds[0].code, 'E_PARSE_' + code);
+            assert.deepEqual(ds[0].range, { start, end: start + bytes(at) });
+            assert.match(ds[0].display?.sentence ?? '', sentence);
+            if (at !== 'None') assert.ok(ds[0].display.help.length, body);
+            assert.equal(ds[0].fixes, undefined);
+            assert.deepEqual(await check(good), []);
+        }
+        const named = wrap('take(x = a[:1], y = )');
+        const args = await check(named);
+        assert.deepEqual(args.map(d => d.range.start), [bytes(named.split(':')[0]), bytes(named.split(')')[0])]);
+        assert.match(args[0].display.sentence, /slice/);
+        assert.equal(args[0].fixes, undefined);
+        assert.doesNotMatch(args[1].display?.sentence ?? '', /slice/);
+        const later = wrap('val b = a[:1]\n    val c = ');
+        const ds = await check(later);
+        assert.deepEqual(ds.map(d => d.range.start), [bytes(later.split(':')[0]), bytes(later.split('}')[0])]);
+        assert.equal(ds[1].code, 'E_PARSE_EXPRESSION');
+        for (const body of ['take(box.)', 'a[box.]']) {
+            const text = 'class Box(val count: int)\nfun main {\n    val box = Box(1)\n    val a = [1]\n    ' + body + '\n}\n';
+            const errors = (await check(text)).filter(d => d.code.startsWith('E_PARSE_'));
+            const offset = bytes(text.split('box.')[0] + 'box.');
+            assert.deepEqual(errors.map(d => [d.code, d.range]), [
+                ['E_PARSE_EXPECTED_TOKEN', { start: offset, end: offset + 1 }],
+            ]);
+            const answer = await succeeded(s, 'query/members', { uri: uri(main), offset, revision: previous.revision });
+            assert.ok(answer?.items.some(item => item.name === 'count'), body);
+        }
+    } finally { await s.close(); }
+}
+tests.port_recovery = portRecovery;
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

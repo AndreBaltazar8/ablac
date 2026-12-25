@@ -206,6 +206,7 @@ class BootstrapSentenceSink(val records: Map<string, BootstrapDiagnosticSentence
 var bootstrapCliSentences: Map<string, BootstrapDiagnosticSentence> = Map()
 
 fun bootstrapEnableSentences(command: string): void {
+    bootstrapEditorRecovery = command == "analyze" && !bootstrapLegacyDiagnostics
     bootstrapCollectSentences = !bootstrapLegacyDiagnostics && (command == "build" || command == "run" ||
         command == "test" || command == "--emit-llvm" || command == "serve" || command == "repl")
 }
@@ -253,6 +254,34 @@ fun bootstrapParserSentence(
     var prev = low - 1
     while (prev >= 0 && low - prev < 128 && tokens[prev].kind() == BOOTSTRAP_TOKEN_NEWLINE) prev -= 1
     val before = if (prev >= 0) tokens[prev].kind() else BOOTSTRAP_TOKEN_END
+    if (bootstrapEditorRecovery) {
+        val text = sources.contents[file]
+        if (kind == BOOTSTRAP_TOKEN_STRING_START && prev == low - 1 && before == BOOTSTRAP_TOKEN_IDENTIFIER &&
+            tokens[prev].end() == begin && bootstrapTokenText(text, tokens[prev]) == "f" &&
+            (line.startsWith("error[E_PARSE_ARGUMENT_SEPARATOR]") || line.startsWith("error[E_PARSE_STATEMENT_SEPARATOR]") ||
+                line.startsWith("error[E_PARSE_ARRAY_SEPARATOR]"))) return BootstrapDiagnosticSentence(bootstrapPrefixSentence())
+        if (kind == BOOTSTRAP_TOKEN_FOR && low + 2 < tokens.size && tokens[low + 1].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
+            tokens[low + 2].kind() == BOOTSTRAP_TOKEN_IN && line.startsWith("error[E_PARSE_ARRAY_SEPARATOR]") &&
+            bootstrapRecoveryClose(tokens, low, BOOTSTRAP_TOKEN_RBRACKET) >= 0)
+            return BootstrapDiagnosticSentence(bootstrapComprehensionSentence())
+        if (kind == BOOTSTRAP_TOKEN_IN && line == "error[E_PARSE_EXPECTED_TOKEN]: expected token `)`, found `in`" &&
+            bootstrapRecoveryClose(tokens, low, BOOTSTRAP_TOKEN_RPAREN) >= 0)
+            return BootstrapDiagnosticSentence(bootstrapMembershipSentence())
+        if (kind == BOOTSTRAP_TOKEN_COLON) {
+            if (line == "error[E_PARSE_EXPECTED_TOKEN]: expected token `interpolation-end`, found `:`" &&
+                bootstrapFormatEnd(tokens, low) >= 0) return BootstrapDiagnosticSentence(bootstrapFormatSentence())
+            if ((line == "error[E_PARSE_EXPECTED_TOKEN]: expected token `]`, found `:`" ||
+                (line == "error[E_PARSE_EXPRESSION]: expected an expression, found `:`" && low >= 2 &&
+                 tokens[low - 1].kind() == BOOTSTRAP_TOKEN_LBRACKET && tokens[low - 2].kind() == BOOTSTRAP_TOKEN_IDENTIFIER)) &&
+                bootstrapRecoveryClose(tokens, low, BOOTSTRAP_TOKEN_RBRACKET) >= 0)
+                return BootstrapDiagnosticSentence(bootstrapSliceSentence())
+        }
+        if (kind == BOOTSTRAP_TOKEN_IDENTIFIER && prev > 0 && low + 1 < tokens.size &&
+            line == "error[E_PARSE_EXPECTED_TOKEN]: expected token `)`, found `identifier`" &&
+            bootstrapTokenText(text, tokens[low]) == "None" && bootstrapTokenText(text, tokens[prev]) == "not" &&
+            bootstrapTokenText(text, tokens[prev - 1]) == "is" && tokens[low + 1].kind() == BOOTSTRAP_TOKEN_RPAREN)
+            return BootstrapDiagnosticSentence(bootstrapPresenceSentence())
+    }
     if (line == "error[E_PARSE_EXPRESSION]: expected an expression, found `$found`") {
         val hint = "write a value here; if an operator is missing its operand, add the operand or remove the operator"
         if (kind == BOOTSTRAP_TOKEN_RPAREN && before == BOOTSTRAP_TOKEN_LPAREN && prev > 0 &&
