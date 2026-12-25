@@ -24,6 +24,25 @@ fail() {
     echo "test bundle: $1" >&2
     exit 1
 }
+# The last line before the test starts identifies the running file, even
+# if it never returns. Exercise the bundle and the standalone runner.
+mkdir "$work/progress"
+for name in first second; do
+    printf 'import "abla/io"\nfun main: int {\n    println("body %s")\n    0\n}\n' "$name" >"$work/progress/$name.test.ab"
+done
+for mode in bundled each; do
+    options=()
+    if [[ $mode == each ]]; then options+=(--each); fi
+    "$compiler" test -v "${options[@]}" "$work/progress" >"$work/progress.out"
+    if [[ $mode == bundled ]]; then grep '^bundle 0 (2 files' "$work/progress.out" >/dev/null; fi
+    for name in first second; do
+        grep -B1 -Fx "body $name" "$work/progress.out" | grep -Fx "RUN $work/progress/$name.test.ab" >/dev/null ||
+            fail "no progress line before $name ($mode)"
+    done
+done
+"$compiler" test "$work/progress" >"$work/quiet.out"
+if grep '^RUN ' "$work/quiet.out"; then fail 'unexpected progress without -v'; fi
+
 status=0
 "$compiler" test -v "$cases" > "$work/bundled.out" 2> "$work/bundled.err" || status=$?
 [[ $status -eq 1 ]] || { cat "$work/bundled.out" "$work/bundled.err" >&2; fail "a suite with failures exited $status"; }

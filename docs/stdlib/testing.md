@@ -95,6 +95,8 @@ file whose build fails (or whose imports do) is built and run on its own,
 which reports its errors; the others still share their program. `--each`
 builds every file on its own; `-v` prints how many programs the files make
 (and how many modules were read to tell) and lists which files share one.
+It prints `RUN <file>` immediately before each program starts, so you can
+see which test is still running.
 
 ## Check the application as well as the tests
 
