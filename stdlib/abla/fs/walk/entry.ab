@@ -1,0 +1,41 @@
+import "abla/fs"
+import "abla/fs/secure"
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+private noescape extern:"intrinsic" fun ablaHostOwnsRuntime(): bool
+private fun walkSupported(): bool = ablaHostOwnsRuntime() && !linuxHostIsWindows()
+
+private class WalkStat(val info: FileInfo, val device: int, val status: int)
+
+private fun walkStatError(path: Path, status: int): WalkStat =
+    WalkStat(FileInfo(path, 0, -1, 0), 0, status)
+
+// The directory stays borrowed across fstat (5) or newfstatat (262). Neither
+// its descriptor nor the address of the owned buffer escapes. A lookup takes
+// just one child name and never follows a link. The syscall adapters (including
+// AArch64's .Lx64_convert_stat for both calls) normalize to linuxStatInfo's
+// x86-64 layout. Only inspect the buffer after a successful call.
+private trusted fun walkStat(directory: SecureDirectory, path: Path, opened: bool): WalkStat {
+    if (!walkSupported()) return walkStatError(path, 38)
+    if (directory.descriptor < 0) return walkStatError(path, 9)
+    val name = path.text
+    if (!opened) {
+        if (name == "" || name == "." || name == "..") return walkStatError(path, 22)
+        for (byte in name) if (byte == 0 || byte == 47) return walkStatError(path, 22)
+    }
+    val stat = nativeByteBuffer(144)
+    var measured = -4
+    while (measured == -4) {
+        for (i in 0 until 18) stat.storeI64(i * 8, 0)
+        measured = if (opened) linuxSyscall2(5, directory.descriptor, nativePointerAddress(stat.address))
+            else linuxSyscall4(262, directory.descriptor, nativeCStringAddress(name), nativePointerAddress(stat.address), 256)
+    }
+    if (measured != 0) return walkStatError(path, -measured)
+    val mode = stat.loadU32(24) / 4096
+    val kind = if (mode == 8) 1 else if (mode == 4) 2 else if (mode == 10) 4 else 3
+    val modified = stat.loadI64(88) * 1000000000 + stat.loadI64(96)
+    val changed = stat.loadI64(104) * 1000000000 + stat.loadI64(112)
+    WalkStat(FileInfo(path, kind, stat.loadI64(48), modified, stat.loadI64(8), changed), stat.loadI64(0), 0)
+}
