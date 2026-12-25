@@ -377,7 +377,54 @@ async function nestedPackageLocks() {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
+async function manifestIssues(mode) {
+    const p = fixture('manifest-issues-' + mode, { 'main.ab': 'fun main: int = 0\n' });
+    const other = fixture('manifest-other-' + mode, { 'main.ab': 'fun main: int = 1\n' });
+    const file = path.join(p, 'abla.toml');
+    const before = '# café 🍋\r\nname = "app"\r\n';
+    const line = 'entry = "main.ab';
+    const s = await start(p, { mode });
+    try {
+        let previous;
+        const next = async (root, delta = true) => {
+            const params = { roots: [root] };
+            if (previous && mode === 'graph-v2' && delta) params.since = previous.revision;
+            previous = (await s.rpc('analyze', params)).result;
+            return previous;
+        };
+        function refused(answer) {
+            assert.equal(answer.complete, false);
+            const issues = answer.issues ?? [];
+            assert.equal(issues.length, 1, JSON.stringify(issues));
+            assert.equal(issues[0].code, 'E_PACKAGE_MANIFEST');
+            assert.equal(issues[0].uri, uri(file));
+            assert.match(issues[0].message, /line 3/);
+            assert.deepEqual(issues[0].range, { start: bytes(before), end: bytes(before + line) });
+            assert.ok(!answer.documents.some(d => d.uri === uri(file)));
+        }
+        const clear = answer => assert.ok(!(answer.issues ?? []).some(i => i.uri === uri(file)), JSON.stringify(answer.issues));
+        const entry = path.join(p, 'main.ab');
+        clear(await next(p));
+        fs.writeFileSync(file, before + line + '\r\n');
+        refused(await next(p));
+        await succeeded(s, 'document/open', { uri: uri(entry), version: 1, text: fs.readFileSync(entry, 'utf8') });
+        refused(await next(entry));
+        refused(await next(entry, false));
+        clear(await next(other));
+        refused(await next(entry));
+        fs.writeFileSync(file, before + line + '"\r\n');
+        clear(await next(entry));
+        clear(await next(entry, false));
+        fs.writeFileSync(file, before + line + '\r\n');
+        refused(await next(entry));
+        fs.unlinkSync(file);
+        clear(await next(entry));
+        clear(await next(entry, false));
+    } finally { await s.close(); }
+}
+
 async function packages() {
+    for (const mode of ['graph-v1', 'graph-v2']) await manifestIssues(mode);
     await nestedPackageLocks();
     let p = fixture('packages', { 'main.ab': 'import github("fixture/locked")\nfun main: int = answer()\n' });
     const pkg = path.join(p, '.abla/packages/locked');
@@ -386,6 +433,31 @@ async function packages() {
     fs.writeFileSync(path.join(p, 'abla.lock'), 'version = 2\n\n[[package]]\n' + Object.entries(fields).map(([k, v]) => `${k} = ${JSON.stringify(v)}\n`).join(''));
     for (const [name, value] of [['revision', fields.revision], ['digest', fields.digest], ['source-url', fields.source]]) fs.writeFileSync(path.join(pkg, name), value);
     fs.writeFileSync(path.join(pkg, 'entry.ab'), 'fun answer: int = 42\n');
+    for (const mode of ['graph-v1', 'graph-v2']) {
+        const session = await start(p, { mode });
+        const lock = path.join(p, 'abla.lock');
+        const valid = fs.readFileSync(lock);
+        try {
+            const good = await session.analyze();
+            fs.unlinkSync(lock);
+            const next = async previous => mode === 'graph-v2'
+                ? (await session.rpc('analyze', { since: previous.revision })).result : session.analyze();
+            const broken = await next(good);
+            const [issue] = broken.issues ?? [];
+            assert.equal(issue?.code, 'E_PACKAGE_LOCK_MISSING', JSON.stringify(errors(broken)));
+            assert.equal(issue.uri, uri(path.join(p, 'abla.toml')));
+            assert.deepEqual(issue.range, { start: 0, end: 0 });
+            assert.ok(issue.message.includes('ablac package update --project ' + p), issue.message);
+            const [diagnostic] = doc(broken, path.join(p, 'main.ab')).diagnostics;
+            assert.equal(diagnostic.code, issue.code);
+            assert.ok(diagnostic.range.start < 'import github("fixture/locked")'.length);
+            assert.equal((await session.analyze()).issues[0].code, issue.code);
+            fs.writeFileSync(lock, valid);
+            const repaired = await next(broken);
+            assert.deepEqual(repaired.issues ?? [], []);
+            noErrors(await session.analyze());
+        } finally { fs.writeFileSync(lock, valid); await session.close(); }
+    }
     let s = await start(p);
     let a = await s.analyze();
     noErrors(a);

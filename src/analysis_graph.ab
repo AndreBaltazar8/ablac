@@ -8,6 +8,7 @@ import "analysis_body_edit.ab"
 import "frontend.ab"
 import "frontend_diagnostics.ab"
 import "module.ab"
+import "manifest_grammar.ab"
 import "module_paths.ab"
 import "lexer.ab"
 import "overload.ab"
@@ -239,9 +240,48 @@ fun bootstrapAnalysisGraphImportsOf(project: BootstrapFrontendHostProject, path:
     jsonArray(values)
 }
 
+private fun bootstrapAnalysisManifestIssue(path: string, text: string): Json? {
+    val problem = bootstrapManifestGrammarProblem(text, false)
+    if (problem == "") return null
+    val line = bootstrapManifestProblemLine(problem)
+    val starts = bootstrapDiagnosticLineStarts(text)
+    val start = if (line > 0 && line <= starts.size) starts[line - 1] else 0
+    var end = start
+    while (end < text.size && text[end] != 10 && text[end] != 13) end = end + 1
+    $json {
+        "code": "E_PACKAGE_MANIFEST", "message": problem, "uri": bootstrapAnalysisGraphUri(path),
+        "range": { "start": start, "end": end }
+    }
+}
+
+// Use the root metadata observed for this revision, including the original UTF-8 bytes before TOML normalization.
+private fun BootstrapAnalysisService.graphProjectIssues(entry: string, diagnostics: string): array<Json> {
+    val issues: array<Json> = []
+    val missing = "error[E_PACKAGE_LOCK_MISSING]: "
+    if (!diagnostics.contains("error[E_PACKAGE_MANIFEST]") && !diagnostics.contains(missing)) return issues
+    val path = Path(bootstrapModuleIdentityProjectRoot(entry)).child("abla.toml").text
+    for (index in 0 until this.graphInputPaths.size) {
+        if (this.graphInputPaths[index] != "metadata:$path") continue
+        val issue = bootstrapAnalysisManifestIssue(path, this.graphInputValues[index])
+        if (issue != null) issues.append(issue)
+        else for (line in diagnostics.split("\n")) {
+            if (!line.startsWith(missing)) continue
+            issues.append($json {
+                "code": "E_PACKAGE_LOCK_MISSING", "message": line.slice(missing.size, line.size),
+                "uri": bootstrapAnalysisGraphUri(path), "range": { "start": 0, "end": 0 }
+            })
+            break
+        }
+        break
+    }
+    issues
+}
+
 private fun bootstrapAnalysisGraphSnapshotJson(
-    revision: int, documents: array<Json>, mode: string, complete: bool, pending: array<Json>, entry: string
+    revision: int, documents: array<Json>, mode: string, complete: bool, pending: array<Json>, entry: string,
+    issues: array<Json> = []
 ): Json = $json {
+    if (issues.size > 0) "issues": issues,
     "revision": "$revision", "documents": documents, "analysisMode": mode,
     "complete": complete, "pending": pending, "entry": entry
 }
@@ -2235,9 +2275,23 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     val entry = this.graphEntry()
     if (entry.contains("\n")) return bootstrapAnalysisGraphIncomplete(this.revision,
         bootstrapSourcePathError(entry), this.graphModeName())
-    if (entry == "") return bootstrapAnalysisGraphIncomplete(this.revision,
-        "select one project entry with entryPoints or analyze roots; no project entry was found",
-        this.graphModeName())
+    if (entry == "") {
+        // A broken entry line can prevent discovery of any Abla document.
+        val roots = if (this.graphEntries.size > 0) this.graphEntries else this.roots
+        if (roots.size == 1) {
+            val manifest = Path(bootstrapAnalysisGraphPath(roots[0])).child("abla.toml")
+            if (manifest.info().isFile()) {
+                val issue = bootstrapAnalysisManifestIssue(manifest.text, manifest.readText())
+                if (issue != null) return $json {
+                    "revision": "${this.revision}", "analysisMode": this.graphModeName(),
+                    "complete": false, "documents": [], "issues": [issue]
+                }
+            }
+        }
+        return bootstrapAnalysisGraphIncomplete(this.revision,
+            "select one project entry with entryPoints or analyze roots; no project entry was found",
+            this.graphModeName())
+    }
     if (bootstrapAnalysisGraphActiveEntry != entry) {
         bootstrapAnalysisGraphActiveEntry = entry
         bootstrapAnalysisGraphModules = bootstrapModuleState()
@@ -2661,7 +2715,8 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         }
     }
     val result = bootstrapAnalysisGraphSnapshotJson(
-        this.revision, values, this.graphModeName(), analyzed.present && pending.size == 0, pending, entry
+        this.revision, values, this.graphModeName(), analyzed.present && pending.size == 0, pending, entry,
+        this.graphProjectIssues(entry, project.written.diagnostics)
     )
     bootstrapAnalysisSampleMemory("answer built")
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()

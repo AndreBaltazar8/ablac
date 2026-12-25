@@ -43,6 +43,17 @@ rewrites. Symbol identities come from compiler declaration/scope identities,
 not cross-file spelling matches. Contract-only imports expose the projected
 public signatures, not implementation locals or private declarations.
 
+Project errors can also appear in `issues` alongside documents. An issue has
+`code` and `message`. When it identifies a manifest it also has `uri` and
+`range`, a half-open pair of UTF-8 byte offsets (`start`, `end`) in the
+`abla.toml` read from disk. A malformed line spans its content without the line
+ending. A missing lock points to byte zero of the manifest and leaves the
+import diagnostic on the Abla source. Neither creates a manifest document.
+
+Replace the entire issue list on every full or delta answer. An omitted list
+clears prior issues. If the file changed or its current buffer does not fit
+the range, show the issue on line one and refresh on the next change.
+
 A diagnostic with a human rendering also carries `display`. Use its `sentence`
 as the first line and its complete `help` array for the following lines, even
 when that array is empty. Show `display.detail` last when present. For example,
