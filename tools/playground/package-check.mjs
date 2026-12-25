@@ -128,6 +128,10 @@ try {
             fail(`missing file guidance for ${reason} in ${denied.diagnostics}`);
         }
     }
+    const lines = await run('import "abla/io/lines"\nimport "abla/fs"\nfun main { val opened = fileLines(Path("notes.txt")) }\n');
+    if (lines.ok || !lines.diagnostics.includes(fileMessage) || lines.diagnostics.includes("csvReader(text)")) {
+        fail(`missing file guidance for fileLines in ${lines.diagnostics}`);
+    }
     for (const body of ["fun main: int = linuxProcessId()", "fun csvFile(): int = linuxProcessId()\nfun main: int = csvFile()"]) {
         const denied = await run('import "abla/sys/linux"\n' + body + "\n");
         if (denied.ok || !denied.diagnostics.includes("compile.effect-denied:trusted.native") || denied.diagnostics.includes(fileMessage)) {

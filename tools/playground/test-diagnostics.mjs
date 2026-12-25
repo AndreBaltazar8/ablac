@@ -25,6 +25,10 @@ const mangled = "__abla_module_70726f6a6563742f6d61696e2e6162__";
     const hint = /no access to your computer’s file system/;
     assert.match(explain("filesystem.write:main->save"), hint);
     assert.match(explain("trusted.native:main->" + frame(fs)), hint);
+    assert.match(explain("trusted.native:main->csvFile->__ablaOpenRegularReader->linuxOpen"), /readStdin\(\) with csvReader/);
+    const lines = explain("trusted.native:csvFile->fileLines->__ablaOpenRegularReader->linuxOpen");
+    assert.match(lines, hint);
+    assert.doesNotMatch(lines, /csvReader/);
     assert.doesNotMatch(explain("filesystem.read:main->read", ""), hint);
     for (const call of ["csvFile->linuxOpen", frame("project/main.ab"), frame(similar), frame("/stdlib/abla/fs/absent.ab")]) {
         assert.doesNotMatch(explain("trusted.native:main->" + call), hint);

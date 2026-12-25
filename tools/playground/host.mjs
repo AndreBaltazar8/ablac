@@ -137,13 +137,21 @@ export async function compile(module, base, files, options = {}) {
 }
 
 // The evaluator can report a native effect for a file operation. Check the
-// compiler's module identity before demangling, never the function's name.
+// compiler's module identity before demangling, not a name a program is likely to use.
 function fileHint(message, base) {
     const denial = /^compile\.(?:effect-denied|capability-not-authorized):([^:@]+)(?::(.*)|@\d+)?$/.exec(message);
     if (!denial) return "";
     let file = denial[1] === "filesystem.read" || denial[1] === "filesystem.write";
     let csv = false;
-    for (const frame of (denial[2] ?? "").split("->")) {
+    const frames = (denial[2] ?? "").split("->");
+    // csvFile and fileLines share a public opener, which has no module identity. Only a program that
+    // picks its internal name for its own function could get this hint by mistake.
+    const opener = frames.indexOf("__ablaOpenRegularReader");
+    if (opener > 0) {
+        file = true;
+        csv = frames[opener - 1] === "csvFile";
+    }
+    for (const frame of frames) {
         const id = /^__abla_module_((?:[0-9a-f]{2})+)__/.exec(frame)?.[1];
         if (!id) continue;
         const path = id.replace(/../g, byte => String.fromCharCode(parseInt(byte, 16)));
