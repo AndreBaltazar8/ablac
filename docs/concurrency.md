@@ -375,6 +375,49 @@ check the flag between chunks. Setting it cannot interrupt a blocking
 system call. If a producer can block on a full slot, it should read
 the same flag before retrying.
 
+### Give a task a deadline
+
+Awaiting two tasks in sequence runs them one at a time. To run a timer
+alongside the work, start a thread. Here the timer sets a flag after
+50 milliseconds and the task checks it between short steps. If the task
+finishes early, it sets the same flag so the timer can finish too.
+
+```abla
+import "abla/io"
+import "abla/process/time"
+
+var stop: bool by TVar(false)
+
+fun main {
+    val timer = thread {
+        val deadline = monotonicMilliseconds() + 50
+        while (!atomic { stop } && monotonicMilliseconds() < deadline) {
+            sleep(5)
+        }
+        atomic { stop = true }
+    }
+    val job = task {
+        var ticks = 0
+        while (ticks < 100 && !atomic { stop }) {
+            sleep(5)
+            ticks += 1
+        }
+        atomic { stop = true }
+        ticks
+    }
+    val completed = await job
+    await timer
+    println("stopped: ${atomic { stop }}")
+}
+// output:
+// stopped: true
+```
+
+The number of completed steps depends on scheduling. The deadline asks
+the job to stop at its next check. Give any blocking operations their
+own timeouts. Leaving the scope also waits for a live thread, so simply
+returning after a timer fires can still leave the caller waiting.
+
 ## Two workers, ordered results
 
 Save these two files in the same directory as the program,
