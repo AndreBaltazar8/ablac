@@ -1,5 +1,5 @@
 // Fuzzes the browser playground's compiled guest (src/backend/wasm/playground.ab): random programs inside the emitter's subset (an
-// integer or void main with locals, + - * and comparisons, if/else, counted while loops, literal println) and just outside it, run through the
+// integer or void main with locals, + - * and comparisons, if/else, counted while loops, literal and integer-template println) and just outside it, run through the
 // browser compiler (compileGuest) and the guest (runGuest), with every module that comes out checked by WebAssembly.validate.
 //   node guest-fuzz.mjs <browser-frontend.wasm> <repository root> [programs, default 200] [seed, default 1] [CLI compiler] [CLI programs]
 // Oracles: an independent BigInt model of the subset (64-bit wrapping, as the language's int) for every program inside it, and, with a
@@ -115,12 +115,12 @@ function inside(voidMain) {
     const declarations = names.map((name) => { const text = pick(constants); return { name, value: { text, eval: () => constantValue(text) } }; });
     const body = statements(2, 2 + Math.floor(random() * 4));
     const result = expression(3);
-    const tail = voidMain ? 'println("done")' : result.text;
+    const tail = voidMain ? 'println("a = $a, b = $b")' : result.text;
     const text = `import "abla/io"\n\nfun main${voidMain ? "" : ": int"} {\n${declarations.map((d) => `var ${d.name} = ${d.value.text}`).join("\n")}\n${body.map((s) => s.text).join("\n")}\n${tail}\n}\n`;
     const env = { out: "" };
     for (const d of declarations) env[d.name] = d.value.eval(env);
     for (const s of body) s.run(env);
-    if (voidMain) env.out += "done\n";
+    if (voidMain) env.out += `a = ${env.a}, b = ${env.b}\n`;
     const value = voidMain ? 0n : result.eval(env);
     return { text, model: { stdout: env.out, status: Number(BigInt.asUintN(8, value)), value } };
 }

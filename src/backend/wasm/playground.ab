@@ -43,13 +43,38 @@ fun browserWasmSection(var output: ByteBuffer, id: int, body: ByteBuffer): void 
     browserWasmName(output, body.toText())
 }
 
-fun browserWasmModule(body: string, text: string): string {
+// Function 2 writes an i64 using the last 20 bytes of the page. Local 0 is
+// the signed argument, 1 the cursor and 2 the unsigned magnitude. A wrapping
+// negation followed by unsigned division also handles -9223372036854775808.
+fun browserWasmDecimal(): string {
+    val code = byteBuffer()
+    browserWasmBytes(code, [2, 1, 127, 1, 126])
+    browserWasmConstant(code, 65, 65536)
+    browserWasmBytes(code, [33, 1])
+    // magnitude = select(0 - n, n, n < 0)
+    browserWasmBytes(code, [66, 0, 32, 0, 125, 32, 0, 32, 0, 66, 0, 83, 27, 33, 2])
+    // Do at least one digit. Store backwards, then loop while the quotient is nonzero.
+    browserWasmBytes(code, [3, 64, 32, 1, 65, 1, 107, 34, 1])
+    browserWasmBytes(code, [32, 2, 66, 10, 130, 167, 65, 48, 106, 58, 0, 0])
+    browserWasmBytes(code, [32, 2, 66, 10, 128, 34, 2, 80, 69, 13, 0, 11])
+    // Prefix a minus sign if n < 0.
+    browserWasmBytes(code, [32, 0, 66, 0, 83, 4, 64])
+    browserWasmBytes(code, [32, 1, 65, 1, 107, 34, 1, 65, 45, 58, 0, 0, 11])
+    // write(cursor, 65536 - cursor)
+    browserWasmBytes(code, [32, 1])
+    browserWasmConstant(code, 65, 65536)
+    browserWasmBytes(code, [32, 1, 107, 16, 0, 11])
+    code.toText()
+}
+
+fun browserWasmModule(body: string, text: string, decimal: bool): string {
     val module = byteBuffer()
     browserWasmBytes(module, [0, 97, 115, 109, 1, 0, 0, 0])
 
     val types = byteBuffer()
     // (i32, i32) -> void for write, then () -> i32 for main.
-    browserWasmBytes(types, [2, 96, 2, 127, 127, 0, 96, 0, 1, 127])
+    browserWasmBytes(types, [if (decimal) 3 else 2, 96, 2, 127, 127, 0, 96, 0, 1, 127])
+    if (decimal) browserWasmBytes(types, [96, 1, 126, 0])
     browserWasmSection(module, 1, types)
 
     val imports = byteBuffer()
@@ -60,7 +85,8 @@ fun browserWasmModule(body: string, text: string): string {
     browserWasmSection(module, 2, imports)
 
     val functions = byteBuffer()
-    browserWasmBytes(functions, [1, 1])
+    browserWasmBytes(functions, [if (decimal) 2 else 1, 1])
+    if (decimal) functions.appendByteValue(2)
     browserWasmSection(module, 3, functions)
 
     val memory = byteBuffer()
@@ -75,8 +101,9 @@ fun browserWasmModule(body: string, text: string): string {
     browserWasmSection(module, 7, exports)
 
     val code = byteBuffer()
-    code.appendByteValue(1)
+    code.appendByteValue(if (decimal) 2 else 1)
     browserWasmName(code, body)
+    if (decimal) browserWasmName(code, browserWasmDecimal())
     browserWasmSection(module, 10, code)
 
     if (text != "") {
@@ -133,27 +160,78 @@ fun browserWasmBlockIndex(function: BootstrapIrFunction, label: int): int {
 // The block is inside an if in the dispatch loop.
 fun browserWasmDispatch(var body: ByteBuffer): void = browserWasmBytes(body, [33, 0, 12, 1])
 
-fun browserWasmWriteLiteral(
-    var body: ByteBuffer, var data: ByteBuffer, function: BootstrapIrFunction, value: int
-): bool {
-    for (producer in function.instructions) {
-        if (producer.result == value && producer.opcode == "const.string") {
-            val text = "${producer.text}\n"
-            val offset = data.size()
-            if (text.size > 65536 - offset) return false
-            data.appendText(text)
-            browserWasmConstant(body, 65, offset)
-            browserWasmConstant(body, 65, text.size)
-            browserWasmBytes(body, [16, 0])
-            return true
+// Trace a direct println argument backwards in its own block. The work list
+// holds SSA values, and the resulting list holds literal and integer producers
+// in print order. No template string is ever stored in the guest.
+fun browserWasmPieces(
+    function: BootstrapIrFunction, scalars: BootstrapLlvmScalarPlan,
+    producers: array<int>, begin: int, value: int, var folded: array<bool>
+): array<int> {
+    val pending = [value]
+    val pieces: array<int> = []
+    var decimal = false
+    while (pending.size > 0) {
+        val next = pending.takeAt(pending.size - 1)
+        if (next < 0 || next >= producers.size) return []
+        val position = producers[next]
+        if (position < begin) return []
+        val part = function.instructions[position]
+        if (part.opcode == "const.string") {
+            pieces.append(position)
+            continue
         }
+        // A shared computation is outside this tree. Only literal padding
+        // (the empty string in a four-part join) needs to be reusable.
+        if (folded[position]) return []
+        folded[position] = true
+        if (part.opcode == "to.string" && browserWasmScalar(scalars.valueTypes, part.left) == "i64") {
+            decimal = true
+            pieces.append(position)
+        } else if (part.opcode == "string.concat") {
+            pending.append(part.right)
+            pending.append(part.left)
+        } else if (part.opcode == "call" && part.text == "__ablaRuntimeStringConcat4" &&
+            part.operands.size == 4) {
+            var index = 4
+            while (index > 0) {
+                index -= 1
+                pending.append(part.operands[index])
+            }
+        } else return []
     }
-    false
+    if (!decimal && pieces.size != 1) return []
+    pieces
+}
+
+fun browserWasmWriteLiteral(var body: ByteBuffer, var data: ByteBuffer, text: string): bool {
+    if (text == "") return true
+    val offset = data.size()
+    if (text.size > 65536 - offset) return false
+    data.appendText(text)
+    browserWasmConstant(body, 65, offset)
+    browserWasmConstant(body, 65, text.size)
+    browserWasmBytes(body, [16, 0])
+    true
+}
+
+fun browserWasmWrite(
+    var body: ByteBuffer, var data: ByteBuffer, function: BootstrapIrFunction, pieces: array<int>
+): bool {
+    if (pieces.size == 1 && function.instructions[pieces[0]].opcode == "const.string")
+        return browserWasmWriteLiteral(body, data, "${function.instructions[pieces[0]].text}\n")
+    for (position in pieces) {
+        val part = function.instructions[position]
+        if (part.opcode == "to.string") {
+            browserWasmRead(body, part.left)
+            browserWasmBytes(body, [16, 2])
+        } else if (!browserWasmWriteLiteral(body, data, part.text)) return false
+    }
+    browserWasmWriteLiteral(body, data, "\n")
 }
 
 fun browserWasmInstruction(
-    var body: ByteBuffer, var data: ByteBuffer, function: BootstrapIrFunction,
-    scalars: BootstrapLlvmScalarPlan, locals: BootstrapLlvmNameIndex, printName: string,
+    var body: ByteBuffer, function: BootstrapIrFunction,
+    scalars: BootstrapLlvmScalarPlan, locals: BootstrapLlvmNameIndex,
     instruction: BootstrapInstruction
 ): bool {
     val op = instruction.opcode
@@ -230,8 +308,6 @@ fun browserWasmInstruction(
         browserWasmDispatch(body)
         return true
     }
-    if (op == "call" && printName != "" && instruction.text == printName &&
-        instruction.operands.size == 1) return browserWasmWriteLiteral(body, data, function, instruction.operands[0])
     false
 }
 
@@ -302,6 +378,29 @@ trusted fun browserWasmEmit(program: BootstrapIrProgram): BootstrapLlvmEmission 
     val body = byteBuffer()
     val data = byteBuffer()
     val printName = browserWasmPrintName(program)
+    val producers = filledArray(scalars.valueTypes.size, -1)
+    val folded = filledArray(function.instructions.size, false)
+    val writes: array<array<int>> = []
+    for (index in 0 until function.instructions.size) writes.append([])
+    var decimal = false
+    // Claim only operations consumed directly by the standard library's println.
+    for (block in function.blocks) {
+        if (!block.reachable) continue
+        var position = block.begin
+        while (position < block.end) {
+            val instruction = function.instructions[position]
+            if (instruction.result >= 0) producers[instruction.result] = position
+            if (instruction.opcode == "call" && printName != "" && instruction.text == printName &&
+                instruction.operands.size == 1) {
+                val pieces = browserWasmPieces(function, scalars, producers, block.begin,
+                    instruction.operands[0], folded)
+                if (pieces.size == 0) return browserWasmFailure(program,
+                    "pass a string literal or an integer template directly to `println` without storing it in a local")
+                writes[position] = pieces
+            }
+            position += 1
+        }
+    }
     // Local 0 is the i32 dispatch index. Each scalar SSA value and local gets
     // an i64 register. Direct Wasm limits both the IR and this register file.
     browserWasmBytes(body, [2, 1, 127])
@@ -318,7 +417,14 @@ trusted fun browserWasmEmit(program: BootstrapIrProgram): BootstrapLlvmEmission 
             var position = block.begin
             while (position < block.end) {
                 val instruction = function.instructions[position]
-                if (!browserWasmInstruction(body, data, function, scalars, locals, printName, instruction)) {
+                if (folded[position]) {
+                    if (instruction.opcode == "to.string") decimal = true
+                } else if (writes[position].size > 0) {
+                    if (!browserWasmWrite(body, data, function, writes[position]))
+                        return browserWasmFailure(program, "literal data exceeds the 64 KiB available in direct Wasm")
+                } else if (instruction.opcode == "to.string") {
+                    return browserWasmFailure(program, "direct Wasm supports integer templates only as direct arguments to `println` from `abla/io`")
+                } else if (!browserWasmInstruction(body, function, scalars, locals, instruction)) {
                     return browserWasmFailure(program, "unsupported lowered operation `${instruction.opcode}`")
                 }
                 position = position + 1
@@ -337,7 +443,9 @@ trusted fun browserWasmEmit(program: BootstrapIrProgram): BootstrapLlvmEmission 
     }
     // The loop can end only through the emitted return. Trap invalid dispatch.
     browserWasmBytes(body, [0, 11, 0, 11])
-    val module = browserWasmModule(body.toText(), data.toText())
+    if (decimal && data.size() > 65536 - 20)
+        return browserWasmFailure(program, "literal data leaves fewer than 20 bytes for printing an integer")
+    val module = browserWasmModule(body.toText(), data.toText(), decimal)
     val output = linuxOpen("/.abla-browser-guest.wasm", 577, 0o600)
     if (output.descriptor < 0) return browserWasmFailure(program, "cannot open the generated Wasm module")
     val wrote = output.write(module)

@@ -311,6 +311,9 @@ const cases = join(root, "tests/cases/wasm-browser-frontend");
 for (const [name, status, stdout] of [
     ["compiled-hello", 0, "hello from Wasm\n"],
     ["compiled-plain", 0, "Hello, Abla!\n"],
+    ["compiled-answer", 0, "The answer is 42\n"],
+    ["compiled-template", 0, "-9223372036854775808\nmax 9223372036854775807!\n" +
+        "i = 0\nagain 0 -> 1 and -2\ni = 1\nagain 1 -> 2 and -1\ni = 2\nagain 2 -> 3 and 0\n"],
     ["compiled-loop", 7, ""],
 ]) {
     const source = readFileSync(join(cases, name + ".ab"));
@@ -325,6 +328,10 @@ for (const [name, status, stdout] of [
         check(`CLI WASI parity ${name}`, !cli.error && cli.status === guest.status && cli.stdout === guest.stdout,
             cli.error?.message ?? String(cli.stderr).trim());
     } else console.log(`skip CLI WASI parity ${name} (wasmtime or its comparison module is missing)`);
+    if (name === "compiled-template") {
+        const capped = await runGuest(compiled.wasm, 5);
+        check("guest output can stop inside a decimal", capped.status === 1 && capped.outputTruncated && capped.stdout === "-9223");
+    }
     if (name === "compiled-hello") {
         const capped = await runGuest(compiled.wasm, 3);
         check("guest output obeys the remaining byte budget", capped.status === 1 && capped.outputTruncated && capped.stdout === "hel");
@@ -384,6 +391,24 @@ await refused("compiled mode identifies project runtime initialization", "val va
 await refused("compiled mode locates initialization in a library", 'import "abla/json"\nfun main {}\n',
     "a global is initialized at run time in `/stdlib/");
 
+const ownPrint = await compileGuest(bounded, base, new Map([["main.ab",
+    'fun println(text: string): int = 9\nfun main: int {\n    val n = 7\n    println("n = $n")\n}\n',
+]]));
+check("a user function named println is not a guest write", !ownPrint.ok && ownPrint.wasm === null &&
+    ownPrint.stderr.includes("E_PLAYGROUND_WASM_UNSUPPORTED") && ownPrint.stderr.includes("`println` from `abla/io`"), ownPrint.stderr.slice(0, 180));
+await refused("stored templates need the evaluator",
+    'import "abla/io"\nfun main {\n    val n = 7\n    val message = "n = $n"\n    println(message)\n}\n',
+    "pass a string literal or an integer template directly to `println` without storing it in a local");
+await refused("only integer conversions are supported",
+    'import "abla/io"\nfun main {\n    val flag = true\n    println("flag = $flag")\n}\n',
+    "pass a string literal or an integer template directly to `println`");
+const packed = (size) => `import "abla/io"\nfun main {\n    val n = 0 - 9223372036854775807 - 1\n    println("\${n}${"x".repeat(size)}")\n}\n`;
+const fits = await compileGuest(bounded, base, new Map([["main.ab", packed(65515)]]));
+const packedRun = fits.ok && await runGuest(fits.wasm, fits.stdoutBudget);
+check("a minimum int cannot overwrite adjacent literal bytes", packedRun.status === 0 &&
+    packedRun.stdout === "-9223372036854775808" + "x".repeat(65515) + "\n", fits.stderr.slice(0, 120));
+await refused("decimal scratch must fit too", packed(65516), "literal data leaves fewer than 20 bytes");
+
 // Compile-phase output counts against the guest's budget; the limits of the subset refuse instead of emitting; a loop that never ends is
 // stopped by the page's deadline (#1139 area 11).
 const noisy = await compileGuest(bounded, base, new Map([["main.ab",
@@ -392,12 +417,12 @@ const noisy = await compileGuest(bounded, base, new Map([["main.ab",
 check("compile-phase stdout is subtracted from the guest's output budget",
     noisy.ok && noisy.stdout === "compile-time noise\n" && noisy.stdoutBudget === 1048576 - 19, JSON.stringify({ ok: noisy.ok, stdout: noisy.stdout, budget: noisy.stdoutBudget, stderr: noisy.stderr.slice(0, 100) }));
 const longLiteral = await compileGuest(bounded, base, new Map([["main.ab", `import "abla/io"\n\nfun main: int {\n    println("${"x".repeat(70000)}")\n    0\n}\n`]]));
-check("a literal that does not fit the 64 KiB memory is refused", !longLiteral.ok && longLiteral.wasm === null && /unsupported lowered operation/.test(longLiteral.stderr), longLiteral.stderr.slice(0, 120));
+check("a literal that does not fit the 64 KiB memory is refused", !longLiteral.ok && longLiteral.wasm === null && /E_PLAYGROUND_WASM_UNSUPPORTED.*literal data exceeds/.test(longLiteral.stderr), longLiteral.stderr.slice(0, 120));
 let manyLines = 'import "abla/io"\n\nfun main: int {\n';
 for (let line = 0; line < 600; line++) manyLines += `    println("${"y".repeat(120)}")\n`;
 manyLines += "    0\n}\n";
 const crowded = await compileGuest(bounded, base, new Map([["main.ab", manyLines]]));
-check("literals that together pass 64 KiB are refused", !crowded.ok && crowded.wasm === null && /unsupported lowered operation/.test(crowded.stderr), crowded.stderr.slice(0, 120));
+check("literals that together pass 64 KiB are refused", !crowded.ok && crowded.wasm === null && /E_PLAYGROUND_WASM_UNSUPPORTED.*literal data exceeds/.test(crowded.stderr), crowded.stderr.slice(0, 120));
 let straight = "fun main: int {\n    var a = 1\n";
 for (let line = 0; line < 3000; line++) straight += "    a = a + 1\n";
 straight += "    a\n}\n";

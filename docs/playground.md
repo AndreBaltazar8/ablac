@@ -77,8 +77,9 @@ and bundle hashes; each compilation uses a fresh instance, because the compiler 
 ## Limits
 
 - The evaluator runs general programs at interpreter speed. Experimental direct Wasm compiles a subset with a parameterless
-  `fun main`, integer arithmetic, loops and literal output. A void main exits with 0. An integer result gives the exit
-  status even when its type is inferred. Use the evaluator for standard input or unsupported programs.
+  `fun main`, integer arithmetic and loops. Pass string literals or integer templates directly to `println`, as in
+  `println("The answer is $answer")`. A void main exits with 0. An integer result gives the exit status even when its
+  type is inferred. Use the evaluator for stored templates, standard input or unsupported programs.
 - A module built unoptimised (`--fast`, a development build) overflows a Chrome worker's stack in deep lowering; ship the release build.
 - The module is built by the release compiler from the same tree as the standard library it reads: a standard library from another version has other
   object layouts.
