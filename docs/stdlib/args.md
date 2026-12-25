@@ -54,6 +54,45 @@ fun main: int {
 }
 ```
 
+## Subcommands
+
+Dispatch on argument zero before calling `parse`. Include the command in
+the name of its parser so `ledger csv --help` shows the right usage.
+Here each command prints the selected input and output paths.
+
+```abla build
+import "abla/args"
+import "abla/io"
+import "abla/process/arguments"
+
+fun main: int {
+    val usage = "usage: ledger csv FILE | ledger jsonl FILE"
+    val name = if (processArgumentCount() == 0) "" else processArgument(0)
+    if (name == "--help" || name == "-h") {
+        println(usage)
+        println("Use ledger COMMAND --help for options.")
+        return 0
+    }
+    if (name != "csv" && name != "jsonl") {
+        eprintln(usage)
+        return 2
+    }
+    val cli = Cli("ledger $name", if (name == "csv") "Read CSV." else "Read JSON Lines.")
+    val out = cli.text("-o,--out", "FILE", "where to write", "report.csv")
+    val files = cli.positionals("FILE", 1, 1)
+    val words: array<string> = []
+    for (i in 1 until processArgumentCount()) words.append(processArgument(i))
+    val parsed = cli.parse(words)
+    if (parsed.helpRequested) { print(cli.help()); return 0 }
+    if (!parsed.ok) { eprintln(parsed.message); eprintln(cli.usage()); return 2 }
+    println("$name ${files.values[0]} -> ${out.value}")
+    0
+}
+```
+
+`ledger csv data.csv --out --help` requests command help. To pass the
+literal file name `--help`, write `ledger csv data.csv --out=--help`.
+
 ## Declaring
 
 A `Cli` is made with the program's name and a one-line summary. Each declaration returns a handle that holds the default until `parse` has read the command line:
