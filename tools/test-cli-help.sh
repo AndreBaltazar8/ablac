@@ -34,4 +34,13 @@ printf '%s\n' 'import "abla/io"' 'import "abla/process/arguments"' \
     'fun main { println(processArgument(0)) }' >./--help
 "$compiler" run ./--help -- --help >out
 grep -Fx -- --help out >/dev/null
+"$compiler" build --help | grep -F -- --wasm-imports >/dev/null
+for args in '--wasm-imports missing.ab' 'missing.ab --wasm-imports'; do
+    status=0
+    "$compiler" run $args >out 2>err || status=$?
+    test "$status" = 2 && test ! -s out || exit 1
+    grep -F 'ablac build <file.ab> --wasm-imports' err >/dev/null
+done
+"$compiler" run ./--help -- --wasm-imports >out
+grep -Fx -- --wasm-imports out >/dev/null
 echo 'CLI help passed'
