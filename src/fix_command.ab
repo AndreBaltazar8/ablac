@@ -32,6 +32,7 @@ import "analysis_graph.ab"
 import "analysis_service.ab"
 import "eval.ab"
 import "module.ab"
+import "package.ab"
 import "module_paths.ab"
 
 val BOOTSTRAP_FIX_ROUNDS = 5
@@ -129,6 +130,18 @@ fun bootstrapFixProjectEntry(file: string, var cache: Map<string, string>): stri
 private fun bootstrapFixShown(path: string): string {
     val here = bootstrapFixImportsAbsolute(".")
     if (path.startsWith("$here/")) path.slice(here.size + 1, path.size) else path
+}
+
+// Installation acts on the whole lock. A single cached import does not
+// guarantee that the rest can be prepared offline. Never materialize here.
+private fun bootstrapFixCachedLock(root: string, scratch: string): bool {
+    val lock = bootstrapPackageReadLock(Path(root).child("abla.lock").text)
+    if (!lock.valid || lock.packages.size == 0) return false
+    for (package in lock.packages) {
+        val cache = bootstrapPackageReadableCache(package, bootstrapPackageCachePath(package), "$scratch/digest")
+        if (cache.root == "") return false
+    }
+    true
 }
 
 /** Returns the first error and its place in the analyzed text. The service omits severity for errors. */
@@ -908,7 +921,6 @@ fun bootstrapFixCommand(arguments: array<string>): int {
             round = round + 1
         }
     }
-    Path(scratch).removeTree()
     val here = bootstrapFixImportsAbsolute(".")
     if (!write) {
         // (Paths as given relative to the current directory when they are under it.)
@@ -926,16 +938,33 @@ fun bootstrapFixCommand(arguments: array<string>): int {
     }
     // A file no analysis typed has no hints whatever it holds: say so, not "0 fixes".
     var unhinted = 0
+    var install = false
+    var offline = true
+    var otherError = false
+    val checkedRoots: Map<string, bool> = Map()
     for (file in known.keys().sorted()) {
         val reason = incomplete.get(file) ?? "(analysis gave no document) in ${bootstrapFixShown(file)}"
         if (reason == "") continue
+        if (reason.startsWith("(E_PACKAGE_IMPORT: locked package ")) {
+            install = true
+            val root = bootstrapModuleIdentityProjectRoot(file)
+            if (offline && !checkedRoots.has(root)) {
+                offline = bootstrapFixCachedLock(root, scratch)
+                checkedRoots.set(root, true)
+            }
+        } else otherError = true
         unhinted = unhinted + 1
         if (unhinted <= 20) {
             linuxPrintStandardOutput("no hints: analysis incomplete $reason\n")
         }
     }
     if (unhinted > 20) linuxPrintStandardOutput("no hints: analysis incomplete in ${unhinted - 20} more file(s)\n")
-    if (unhinted > 0) linuxPrintStandardOutput("help: run `ablac build <file.ab>` on the entry file for full diagnostics\n")
+    Path(scratch).removeTree()
+    if (install) {
+        val option = if (offline) " --offline" else ""
+        linuxPrintStandardOutput("help: run `ablac package install$option` in the project directory before checking fixes\n")
+    }
+    if (otherError) linuxPrintStandardOutput("help: run `ablac build <file.ab>` on the entry file for full diagnostics\n")
     val byCode: array<string> = []
     for (code in counts.keys().sorted()) byCode.append("$code ${counts.get(code) ?? 0}")
     if (applied > 0 || unhinted == 0 || listed.keys().size > 0) {

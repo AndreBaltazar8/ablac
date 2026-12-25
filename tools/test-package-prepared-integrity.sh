@@ -31,6 +31,38 @@ fun main: int = depValue() + 41
 T
 "$compiler" package update --project "$app" > "$test_root/update.log" 2>&1 || fail 'update failed' "$test_root/update.log"
 
+# A fresh checkout has its lock and sources, but no prepared copy. Checking
+# hints must leave both the project and the package cache alone.
+fix_install_hint() (
+    local fresh=$test_root/checkout log=$test_root/check.log status
+    mkdir "$fresh"
+    cp "$app"/{abla.toml,abla.lock} "$fresh/"
+    printf 'import gitImportSource("dep", "%s", "branch", "main")\nfun main: int = depValue() + 41\n' "$dep" > "$fresh/main.ab"
+    cd "$fresh"
+    check_install() {
+        local expected=$1
+        status=0
+        "$compiler" fix --check main.ab >"$log" 2>&1 || status=$?
+        [[ $status == 2 && ! -e .abla ]] || fail "fix installed a package or returned $status" "$log"
+        grep -Fx "help: run \`ablac package install$expected\` in the project directory before checking fixes" "$log" >/dev/null ||
+            fail "wrong install hint" "$log"
+    }
+    cp -R "$ABLA_PACKAGE_CACHE" "$test_root/cache-before"
+    cp -R "$fresh" "$test_root/project-before"
+    check_install ' --offline'
+    diff -r "$test_root/cache-before" "$ABLA_PACKAGE_CACHE"
+    diff -r "$test_root/project-before" "$fresh"
+    ABLA_PACKAGE_CACHE=$test_root/absent check_install ''
+    [[ ! -e "$test_root/absent" ]] || fail "fix created an empty cache"
+    # Marker files alone don't make an offline install possible.
+    echo 'fun depValue(): int = 2' > "$test_root"/cache-before/git/dep/*/source/src/dep.ab
+    ABLA_PACKAGE_CACHE=$test_root/cache-before check_install ''
+    "$compiler" package install --offline >"$log" 2>&1 || fail "offline control" "$log"
+    "$compiler" fix --check main.ab >"$log" 2>&1 || fail "installed control" "$log"
+    if grep -F 'package install' "$log" >/dev/null; then fail 'installed package got an install hint' "$log"; fi
+)
+fix_install_hint
+
 # A failed verification must stop before any fallback or replacement. Use
 # fresh copies with no fingerprint record, including the content-provider
 # build path. For the copy case let the cache hash succeed first.
