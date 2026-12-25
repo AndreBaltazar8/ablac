@@ -17742,7 +17742,7 @@ class BootstrapAnalyzer(
     ): void {
         // A statement is examined just after inference, before typing
         // another call. Keep the selected declaration for that node only.
-        if (resultType.size >= 21 && (resultType[0] == 82 || resultType[0] == 116)) {
+        if (bootstrapPossibleDiscard(resultType) && (resultType[0] == 82 || resultType[0] == 116)) {
             this.resultCall = expression
             this.resultTarget = target
         }
@@ -20643,7 +20643,7 @@ class BootstrapAnalyzer(
                 this.contextualizeLambdaParameters(declaration.expression, this.currentResultType)
                 if (declaration.resultType == "inferred") bootstrapCheckInferredLambda(this, declaration.expression)
                 val actual = this.infer(declaration.expression)
-                if (actual.size >= 21 && declaration.name == "main" && declaration.resultType == "inferred")
+                if (bootstrapPossibleDiscard(actual) && declaration.name == "main" && declaration.resultType == "inferred")
                     bootstrapDiscardResult(this, declaration.expression, actual)
                 this.noteTrustedUnused(declaration, "")
                 bootstrapRecordBodyResult(this, declaration, index, actual)
@@ -23635,7 +23635,10 @@ fun bootstrapComparisonHasEffect(expression: BootstrapExpression): bool {
     false
 }
 
-// Callers skip short types cheaply: even the prefix Result__abla_generic_ is 21 bytes.
+// A Task can have a one-letter result type. Keep short scalar types off the warning path.
+private @inline fun bootstrapPossibleDiscard(type: string): bool =
+    type.size >= 21 || (type.size >= 6 && type[0] == 116 && type[1] == 97)
+
 // Only value-discarding edges call this. A block used for its value hands
 // its tail to the parent, including an inferred function or lambda result.
 private fun bootstrapDiscardResult(analyzer: BootstrapAnalyzer, value: BootstrapExpression, type: string): void {
@@ -23646,12 +23649,13 @@ private fun bootstrapDiscardResult(analyzer: BootstrapAnalyzer, value: Bootstrap
     var statement = value
     while (statement.kind == "block" && statement.children.size > 0) statement = statement.children[statement.children.size - 1]
     if (bootstrapIsAssignment(statement) || statement.kind == "delegate.assign") return
-    val deferred = type.startsWith("task:Result__abla_generic_")
+    val deferred = bootstrapIsTaskType(type)
     val result = if (deferred) bootstrapTaskResultType(type) else type
-    if (!bootstrapStandardResult(analyzer, result)) return
+    val isResult = bootstrapStandardResult(analyzer, result)
+    if (!deferred && !isResult) return
     if (bootstrapDiscardedParameter(analyzer, statement)) return
     val propagate = analyzer.currentBody.kind == "block" && bootstrapStandardResult(analyzer, analyzer.currentResultType)
-    sites.append(BootstrapDiscardedResult(analyzer.currentSourceIdentity, statement.begin, statement.end, deferred, propagate))
+    sites.append(BootstrapDiscardedResult(analyzer.currentSourceIdentity, statement.begin, statement.end, deferred, propagate && isResult, !isResult))
 }
 
 // A T in a template can happen to be Result<int> in one instance.
@@ -23727,7 +23731,7 @@ fun bootstrapInferBlock(
         analyzer.lastIfThenNever = false
         analyzer.lastIfElseNever = false
         result = analyzer.infer(inferred)
-        if (result.size >= 21 && statement + 1 < expression.children.size) bootstrapDiscardResult(analyzer, inferred, result)
+        if (bootstrapPossibleDiscard(result) && statement + 1 < expression.children.size) bootstrapDiscardResult(analyzer, inferred, result)
         // After `if (x == null) return …` (or `panic(…)`) the rest of the
         // block knows x is not null.
         val after = bootstrapConditionAfterIf(
@@ -25759,7 +25763,7 @@ fun bootstrapInferIf(
         bootstrapBranchEndsInCall(expression.children[1])
     var elseNever = false
     if (expression.children[2].kind == "missing") {
-        if (thenType.size >= 21) bootstrapDiscardResult(analyzer, expression.children[1], thenType)
+        if (bootstrapPossibleDiscard(thenType)) bootstrapDiscardResult(analyzer, expression.children[1], thenType)
         result = "void"
     } else {
         val previousElseScope = analyzer.enterScope()
@@ -25826,7 +25830,7 @@ fun bootstrapInferWhile(
     }
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[1])
-    if (bodyType.size >= 21) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
+    if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     result = "void"
     if (expression.children[0].kind == "true" &&
@@ -25882,7 +25886,7 @@ fun bootstrapInferDoWhile(
     var result = initial
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[0])
-    if (bodyType.size >= 21) bootstrapDiscardResult(analyzer, expression.children[0], bodyType)
+    if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[0], bodyType)
     bootstrapLeaveLoop(analyzer)
     val condition = analyzer.infer(expression.children[1])
     if (condition != "bool") analyzer.fail("do-while.condition")
@@ -26027,7 +26031,7 @@ fun bootstrapInferFor(
     }
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[1])
-    if (bodyType.size >= 21) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
+    if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     analyzer.leaveScope(previousScope)
     result = "void"

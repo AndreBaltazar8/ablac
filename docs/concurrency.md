@@ -173,6 +173,8 @@ fun main {
 
 ## Tasks
 
+A task discarded as a statement never starts there. The compiler warns by default, even at the end of a `void` body. Use `await` to run it or bind it to `val _ignored` to discard it deliberately. Threads start on creation.
+
 `task { ... }` creates a cooperative coroutine of type `Task<T>`, where `T`
 is the body's result. It doesn't start yet. `await` runs it, waits for it
 to finish and returns its result. A task runs on the current OS thread, and

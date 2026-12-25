@@ -66,7 +66,30 @@ fun main {
     take { save() }
     tail()
 }`, [4, 8, 10, 12, 13])
-assert.match(controls, /Only `await` runs the task/)
+assert.match(controls, /The task never starts here/)
+assert.doesNotMatch(controls, /W_DISCARDED_TASK/)
+lines('fun main { thread { 3 } }', [])
+assert.doesNotMatch(check(['--emit-llvm', 'cases.ab'], 0), /W_DISCARDED_TASK/)
+write('tasks.ab', `fun later(): Task<int> = task { 1 }
+fun tail(): void { later() }
+fun take(f: () -> void): void { f() }
+fun main {
+    task { 2 }
+    later()
+    if (true) later()
+    for (n in [1]) { later() }
+    take { later() }
+    val _ignored = later()
+    val _answer = await later()
+    tail()
+    later()
+}`)
+for (const args of [['--emit-llvm', 'tasks.ab'], ['test', 'tasks.ab', '--fast'],
+    ['run', 'tasks.ab'], ['run', '--built', 'tasks.ab'], ['fix', '--check', 'tasks.ab']]) {
+  const log = check(args, 0)
+  assert.equal((log.match(/warning\[W_DISCARDED_TASK\]/g) || []).length, 7, log)
+  assert.match(log, /without starting it/)
+}
 assert.match(controls, /val _ignored = await/)
 lines(lib + `fun keep(f: () -> Result<int>): Result<int> = f()
 fun main {
@@ -171,8 +194,17 @@ edit(otherUri, 2, second = '// before helper\n' + second)
 snapshot()
 edit(uri, 7, first = first.replace('    save()', '    val _ignored = save()'))
 snapshot()
+const taskVersion = calls.length
+for (const [i, prefix] of ['', 'val _ignored = '].entries()) {
+  edit(uri, 8 + i, 'fun main { ' + prefix + 'task { 1 } }\n')
+  calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')] }])
+}
 const input = calls.map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
 const replies = invoke(['analyze', '--stdio'], input).stdout.trim().split('\n').map(s => JSON.parse(s))
+for (const i of [0, 1]) {
+  const doc = replies[taskVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
+  assert.equal(doc.diagnostics.filter(d => d.code === 'W_DISCARDED_TASK').length, 1 - i)
+}
 for (const i of [2, 4, 6]) {
   const doc = replies[i].result.documents.find(d => d.uri === uri)
   const warnings = doc.diagnostics.filter(d => d.code === code)
