@@ -128,3 +128,24 @@ publish incomplete
     reject --diagnostic-format=legacy package update
     expect "error[E_IMPORT_PROVIDER_MODULE]: missing provider module '"
 )
+
+echo 'resource class Roll(var next: int = 1) {
+    fun reserve(): int { this.next += 1; this.next }
+}
+fun main: int {
+    val r = Roll()
+    val alias = r
+    alias.reserve()
+}' >main.ab
+reject --emit-llvm main.ab
+expect '`alias` is borrowed'
+expect 'help: Call the method on the owner instead.'
+expect '1 total error(s)'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'ownership.borrow-exclusive:Roll.reserve'
+expect 'ownership.mutable-borrow:receiver.Roll.reserve'
+expect '2 total error(s)'
+sed -i '/    alias.reserve()/i\    val bad: int = "wrong"' main.ab
+reject --emit-llvm main.ab
+expect 'local.initializer:bad'
+expect '2 total error(s)'

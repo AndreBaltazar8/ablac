@@ -17251,7 +17251,8 @@ class BootstrapAnalyzer(
     fun validateMutableBorrowArgument(
         expression: BootstrapExpression,
         expected: string,
-        context: string
+        context: string,
+        reportedBorrow: bool = false
     ): void {
         this.validateArrayElementLoan(expression, context)
         // Lent to be changed: inside a transaction, it must be its own. (A lambda written here is, and the callee
@@ -17265,7 +17266,12 @@ class BootstrapAnalyzer(
         if (values.size > 0 && this.hasVisibleLocal(values[0])) {
             val rootKind = this.visibleLocalKind(values[0])
             if (rootKind == "parameter") valid = false
-            if (bootstrapIsBorrowType(this.findType(values[0]))) valid = false
+            if (bootstrapIsBorrowType(this.findType(values[0]))) {
+                // A direct call on this very borrowed local already reported
+                // the lack of exclusive access. Keep the loan and STM checks above.
+                if (reportedBorrow && expression.kind == "identifier" && !bootstrapLegacyDiagnostics) return
+                valid = false
+            }
             if (this.isSharedLoopElement(values[0])) valid = false
         } else if (values.size > 0) {
             val rootKind = this.findKind(values[0])
@@ -23367,8 +23373,14 @@ fun bootstrapInferMemberCall(
             expression.text
         )
         if (receiverKind == "var") {
-            if (bootstrapIsBorrowType(rawReceiver) &&
-                !analyzer.isExclusiveReceiverChain(expression.children[0])) {
+            val borrowed = bootstrapIsBorrowType(rawReceiver) &&
+                !analyzer.isExclusiveReceiverChain(expression.children[0])
+            if (borrowed) {
+                val target = expression.children[0]
+                if (target.kind == "identifier")
+                    analyzer.headline("`${target.text}` is borrowed, so `${expression.text}` cannot change it.",
+                        bootstrapSemanticHelp("ownership.borrow-exclusive"),
+                        "Call the method on the owner instead.")
                 analyzer.fail(
                     "ownership.borrow-exclusive:${receiver}.${expression.text}"
                 )
@@ -23376,7 +23388,7 @@ fun bootstrapInferMemberCall(
             analyzer.validateMutableBorrowArgument(
                 expression.children[0],
                 receiver,
-                "receiver.${receiver}.${expression.text}"
+                "receiver.${receiver}.${expression.text}", borrowed
             )
         }
         val parameterCount = analyzer.methodParameterCount(
