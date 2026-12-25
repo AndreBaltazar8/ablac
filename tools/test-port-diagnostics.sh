@@ -196,3 +196,10 @@ echo 'fun main { val d = Map<string, int>(); d["tea"] += missing }' >main.ab
 reject --emit-llvm main.ab
 expect 'missing'
 expect 'map.set(key, value)'
+
+one 'if (1 in [1,2]) return' 'values.contains(x)'
+one 'val d = Map<string, int>(); if ("a" in d) return' 'map.has(key)'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect '3 total error'
+echo 'fun main { for (x in [1]) { if ([1].contains(x)) return } }' >main.ab
+"$compiler" --emit-llvm main.ab >/dev/null

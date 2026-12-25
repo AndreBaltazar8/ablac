@@ -41,6 +41,29 @@ fun BootstrapParser.consumeWord(word: string): bool {
 // Set by the diagnostic renderer. Legacy callers keep the original recovery.
 var bootstrapCollectSentences = false
 
+// Only after a syntax error. Resume at the matching delimiter on this
+// line, never across a statement or an unmatched nested delimiter.
+private fun bootstrapRecoveryClose(parser: BootstrapParser, close: int): int {
+    val stack = [close]
+    var i = parser.position + 1
+    while (i < parser.tokens.size && i - parser.position <= 128) {
+        val token = parser.tokens[i].kind()
+        if (token == BOOTSTRAP_TOKEN_END || token == BOOTSTRAP_TOKEN_NEWLINE ||
+            token == BOOTSTRAP_TOKEN_SEMICOLON || token == BOOTSTRAP_TOKEN_VAL ||
+            token == BOOTSTRAP_TOKEN_VAR || token == BOOTSTRAP_TOKEN_RETURN) break
+        if (token == BOOTSTRAP_TOKEN_LPAREN) stack.append(BOOTSTRAP_TOKEN_RPAREN)
+        else if (token == BOOTSTRAP_TOKEN_LBRACKET) stack.append(BOOTSTRAP_TOKEN_RBRACKET)
+        else if (token == BOOTSTRAP_TOKEN_LBRACE) stack.append(BOOTSTRAP_TOKEN_RBRACE)
+        else if (token == BOOTSTRAP_TOKEN_RPAREN || token == BOOTSTRAP_TOKEN_RBRACKET ||
+            token == BOOTSTRAP_TOKEN_RBRACE) {
+            if (stack.removeLast() != token) break
+            if (stack.size == 0) return i
+        }
+        i += 1
+    }
+    -1
+}
+
 private fun bootstrapFormatEnd(parser: BootstrapParser): int {
     var i = parser.position + 1
     while (i < parser.tokens.size && i - parser.position <= 8) {
@@ -56,6 +79,15 @@ private fun bootstrapFormatEnd(parser: BootstrapParser): int {
 
 @noinline
 fun bootstrapParserFailExpected(var parser: BootstrapParser, kind: int, found: int) {
+    if (bootstrapCollectSentences && kind == BOOTSTRAP_TOKEN_RPAREN && found == BOOTSTRAP_TOKEN_IN) {
+        val close = bootstrapRecoveryClose(parser, kind)
+        if (close >= 0) {
+            parser.fail("EXPECTED_TOKEN", "`in` introduces a loop source, not a membership test.",
+                "use `values.contains(x)` for an array or string, or `map.has(key)` for a map")
+            parser.position = close
+            return
+        }
+    }
     if (bootstrapCollectSentences && kind == BOOTSTRAP_TOKEN_INTERPOLATION_END && found == BOOTSTRAP_TOKEN_COLON) {
         val end = bootstrapFormatEnd(parser)
         if (end >= 0) {
