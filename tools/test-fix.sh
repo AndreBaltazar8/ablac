@@ -27,6 +27,10 @@ check_status() {
 }
 rm -rf "$work"; mkdir -p "$work"
 cd "$work"
+# Exercise the first guard directly, before the independent semantic check can mask a missed change.
+"$compiler" build "$cases/parameter-guard.ab" --fast -o parameter-guard >parameter-guard.log 2>&1 ||
+    fail "could not build the parameter guard test" parameter-guard.log
+./parameter-guard >>parameter-guard.log 2>&1 || fail "parameter change outside an edit" parameter-guard.log
 # A spelling repair stays advisory. The suggested command must work from
 # the current directory and name the entry that produced the error.
 cat >"two words.ab" <<'AB'
