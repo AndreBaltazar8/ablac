@@ -68,7 +68,9 @@ packages from local copies only. Unknown options exit 2 before installation
 or testing. For a file name starting with a dash, put `./` before it.
 The runner accepts `--no-cache` and `--cache-dir <dir>` like `ablac build`.
 
-For a directory, the runner selects files whose names end in `test.ab`.
+For a directory, the runner selects only direct children whose names end in `test.ab`.
+It warns about nested tests and shows how to run them. To include a second
+directory, pass both explicitly, as in `ablac test tests tests/integration`.
 It warns when it skips other regular `.ab` files that
 directly import `abla/test` and call `expect` or `expectEqual`. Pass those
 files by name or rename them to end in `.test.ab`.

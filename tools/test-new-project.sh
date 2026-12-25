@@ -66,6 +66,28 @@ done
     "$builder" test tests/greeting.test.ab
 )
 
+# Nested tests are not silently included, and the hint covers just the missed directories.
+(
+    mkdir -p suite/{.hidden,build,vendor/pkg,"sub group"/deep}
+    for dir in suite/.hidden suite/build suite/vendor/pkg "suite/sub group/deep"; do
+        echo 'fun main: int = 1' >"$dir/bad.test.ab"
+    done
+    ln -s .. suite/link
+    status=0
+    "$compiler" test suite >out 2>err || status=$?
+    [[ $status == 2 ]]
+    grep -Fx "  ablac test 'suite/sub group/deep'" err
+    echo 'fun main: int = 0' >suite/ok.test.ab
+    "$compiler" test suite >out 2>err
+    grep -Fx "  ablac test 'suite/sub group/deep'" err
+    grep -Fx '1 passed, 0 failed' out
+    status=0
+    "$compiler" test suite "suite/sub group/deep" >out 2>err || status=$?
+    [[ $status == 1 ]]
+    grep -Fx '1 passed, 1 failed' out
+    if grep 'Run nested tests' err; then exit 1; fi
+)
+
 # A shell glob works for both scaffolds. Bare test points there without the full usage.
 (
     cd hello-lib

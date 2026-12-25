@@ -18,6 +18,7 @@ for flag in -h --help; do
         grep "^usage: ablac $cmd " out >/dev/null
         if grep '^       ablac ' out | grep -v "^       ablac $cmd "; then exit 1; fi
     done
+    "$compiler" test "$flag" | grep -F 'direct children' >/dev/null
     for cmd in add search info outdated update vendor install; do
         "$compiler" package "$cmd" "$flag" >out 2>err
         test ! -s err

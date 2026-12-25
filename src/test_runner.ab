@@ -39,11 +39,31 @@ private fun bootstrapTestHasChecks(path: Path): bool {
     false
 }
 
+private fun bootstrapTestSearchDirectory(name: string): bool =
+    !name.startsWith(".") && name != "vendor" && name != "build" && name != "secrets" && name != "node_modules"
+
+// Report nested tests without loading them or changing which programs run.
+// Never follow directory links. An explicitly selected file is already covered.
+private fun bootstrapTestNested(directory: Path, selected: Map<string, bool>, var missing: array<string>): void {
+    var found = false
+    for (entry in directory.entries()) {
+        val name = entry.name()
+        if (!bootstrapTestSearchDirectory(name)) continue
+        val info = entry.linkInfo()
+        if (info.isDirectory()) bootstrapTestNested(entry, selected, missing)
+        else if (!found && name.endsWith("test.ab") && info.isFile() &&
+            !selected.has(bootstrapAbsoluteModulePath(entry.text))) found = true
+    }
+    if (found) bootstrapTestAppendOnce(missing, directory.text)
+    return
+}
+
 /** The test files `arguments` name, each once: a file as given, a directory's files
  *  whose names end in `test.ab` (sorted). */
 fun bootstrapTestSources(arguments: array<string>, watch: bool): array<string> {
     val sources: array<string> = []
     val candidates: array<string> = []
+    val nested: array<Path> = []
     for (argument in arguments) {
         val path = Path(argument)
         if (path.info().isDirectory()) {
@@ -52,6 +72,8 @@ fun bootstrapTestSources(arguments: array<string>, watch: bool): array<string> {
                 val name = entry.name()
                 if (name.endsWith("test.ab") && !entry.info().isDirectory()) {
                     found.append(bootstrapTestJoin(argument, name))
+                } else if (!watch && bootstrapTestSearchDirectory(name) && entry.linkInfo().isDirectory()) {
+                    nested.append(entry)
                 } else if (name.endsWith(".ab") && entry.linkInfo().isFile()) {
                     candidates.append(bootstrapTestJoin(argument, name))
                 }
@@ -60,9 +82,19 @@ fun bootstrapTestSources(arguments: array<string>, watch: bool): array<string> {
         } else bootstrapTestAppendOnce(sources, argument)
     }
     // In watch mode the child reports the count on each run.
-    if ((!watch && candidates.size > 0) || sources.size == 0) {
+    if ((!watch && (candidates.size > 0 || nested.size > 0)) || sources.size == 0) {
         val seen: Map<string, bool> = Map()
         for (source in sources) seen.set(bootstrapAbsoluteModulePath(source), true)
+        val missing: array<string> = []
+        for (directory in nested) bootstrapTestNested(directory, seen, missing)
+        if (missing.size > 0) {
+            var command = "ablac test"
+            for (directory in bootstrapTestSorted(missing)) {
+                val quoted = directory.replace("'", "'\\''")
+                command = "$command '$quoted'"
+            }
+            linuxPrintStandardError("ablac test: directory runs select direct children only. Run nested tests with:\n  $command\n")
+        }
         val skipped: array<string> = []
         for (candidate in candidates) {
             val key = bootstrapAbsoluteModulePath(candidate)
