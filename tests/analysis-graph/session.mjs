@@ -1488,6 +1488,12 @@ async function ownMembers(mode) {
     const complete = call.replace('rate.)', 'rate.cents)');
     await succeeded(t, 'document/change', { uri: uri(file), version: 4, text: complete });
     await check(complete, [], cursor);
+    const nullable = 'class Rate(val cents: int)\nfun maybe(): Rate? = null\nfun main: int {\n    val n = maybe()\n    val m: Rate? = null\n';
+    for (const [i, expr] of ['n?.', 'm?.', '(n?.)', '(m?.)'].entries()) {
+        const input = nullable + '    val ignored = ' + expr + '\n    return 0\n}\n';
+        await succeeded(t, 'document/change', { uri: uri(file), version: 5 + i, text: input });
+        await check(input, [parse], input.indexOf('?.') + 2);
+    }
     await t.close();
 }
 
