@@ -92,8 +92,9 @@ running. `--fast` builds them with the development profile instead, for tests th
 run for less time than their build takes.
 
 Built-in hosted targets include `x86_64-linux`, `aarch64-linux`, `riscv64-linux`,
-`x86_64-macos`, `arm64-macos`, and `aarch64-windows`. Cross-linking Mach-O on Linux requires
-`ABLA_MACOS_SDK`. The optional `ABLA_MACOS_LLVM_LIB` and
+`x86_64-macos`, `arm64-macos`, and `aarch64-windows`. Hosted macOS builds on Linux require
+`ABLA_MACOS_SDK` even with `--emit object`, because compiling the Darwin
+adapter needs SDK headers. The optional `ABLA_MACOS_LLVM_LIB` and
 `ABLA_MACOS_OPENSSL_LIB` select directories holding
 target dylibs or `.tbd` stubs. `tools/build-macos-from-linux.sh` prepares the
 stubs from the pinned target-library ABIs and builds both Mac architectures.
@@ -403,6 +404,18 @@ any object triple implemented by the installed LLVM and emit an `object` or
 The same generic contract is available directly from the CLI with
 `--target-triple <triple> --object-format <format>`; it defaults to an object
 artifact and deliberately cannot request an executable or shared library.
+For example, to emit an arm64 Mach-O object without an SDK for freestanding
+code that needs no Abla runtime, save this as `rebate.ab`.
+
+```abla fragment
+@export("rebate")
+fun rebate(cents: int): int = cents / 10
+```
+
+```sh
+ablac build rebate.ab --target-triple arm64-apple-macosx11.0 --object-format macho --emit object -o rebate.o
+```
+
 An object or static library does not require a hosted `main`; freestanding
 startup code and interrupt vectors may provide their own roots and entry
 symbols. A hosted executable continues to require `main` unless it publishes a

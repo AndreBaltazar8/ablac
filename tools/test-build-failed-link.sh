@@ -22,3 +22,13 @@ grep -q 'E_MACOS_SDK' build.log || fail "no E_MACOS_SDK: $(head -3 build.log)"
 grep -qa 'arm64-apple-macosx' app.ll || fail "app.ll is not the macOS module"
 [[ -z $(compgen -G "app.tmp.*") ]] || fail "the failed build left its directory: $(compgen -G 'app.tmp.*')"
 echo 'build failed link: a build that fails at the link leaves its module beside the output and no directory'
+
+status=0
+env -u ABLA_MACOS_SDK "$compiler" build main.ab --target arm64-macos --emit object -o hosted.o > object.log 2>&1 || status=$?
+[[ $status == 159 ]] || fail "expected missing SDK for a hosted object, got $status"
+grep -F 'even with `--emit object`' object.log >/dev/null || fail "no object help"
+grep -F 'freestanding code without the runtime' object.log >/dev/null || fail "no freestanding qualification"
+printf '@export("rebate")\nfun rebate(cents: int): int = cents / 10\n' > rebate.ab
+env -u ABLA_MACOS_SDK "$compiler" build rebate.ab --target-triple arm64-apple-macosx11.0 \
+    --object-format macho --emit object -o rebate.o
+[[ -s rebate.o ]] || fail "no freestanding object"
