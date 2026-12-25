@@ -7,7 +7,7 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/app" "$work/tmp"
 export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$work/gitconfig"
 export TMPDIR="$work/tmp" ABLA_PACKAGE_CACHE="$work/cache"
-git config --global uploadpack.allowFilter true
+git config --global uploadpack.allowFilter false
 
 init() {
     git init -q --initial-branch=main "$1"
@@ -92,3 +92,32 @@ grep -Fx 'No newer Git tags found.' "$work/actual"
 
 if "$compiler" package outdated --project "$work" > "$work/actual" 2> "$work/errors"; then exit 1; fi
 grep -F 'E_PACKAGE_LOCK_MISSING' "$work/errors"
+
+# Capture the exact clone arguments without attempting any transport.
+mkdir "$work/bin"
+cat >"$work/bin/git" <<'GIT'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    if [[ $arg == clone ]]; then
+        printf '%s\n' "${@:1:$#-1}" >"$TRACE"
+        exit 1
+    fi
+    shift
+done
+exit 1
+GIT
+chmod +x "$work/bin/git"
+export TRACE=$work/args
+for source in ../plain "$plain" "file://$plain" "https://example.invalid/repo" \
+    "git://example.invalid/repo" "ssh://example.invalid/repo" "user@example.invalid:repo"; do
+    sed "s!^source = .*!source = \"$source\"!" "$app/abla.lock" >"$work/lock"
+    mv "$work/lock" "$app/abla.lock"
+    rm -f "$TRACE"
+    if PATH="$work/bin:$PATH" "$compiler" package outdated --project "$app" >"$work/out" 2>&1; then exit 1; fi
+    {
+        printf '%s\n' clone --quiet --bare --no-local
+        case $source in ../*|/*|file://*) ;; *) echo --filter=blob:none ;; esac
+        printf '%s\n' -- "$source"
+    } >"$work/expected-args"
+    diff -u "$work/expected-args" "$TRACE"
+done
