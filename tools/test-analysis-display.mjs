@@ -74,6 +74,16 @@ assert.equal(update.length, 1)
 assert.equal(update[0].message, 'error[E_SEMANTIC]: index.receiver:map:string:i64')
 assert.deepEqual(update[0].range, { start: 45, end: 46 })
 assert.match(update[0].display.sentence, /map\.get\(key\) \?\? 0/)
+const [[items], [sorted]] = snapshots([
+  [head + 'for ((k, v) in m.items()) {} }\n'],
+  [head + 'val x = sorted([1])[0] }\n'],
+])
+assert.equal(items.length, 1)
+assert.equal(items[0].message, 'error[E_SEMANTIC]: map.member:items')
+assert.deepEqual(items[0].range, { start: 58, end: 59 })
+assert.equal(sorted.length, 1)
+assert.equal(sorted[0].message, 'error[E_SEMANTIC]: call.target:sorted')
+assert.deepEqual(sorted[0].range, { start: 51, end: 57 })
 assert.deepEqual(parse[0].display, { sentence: 'The `&&` operator needs a value on its right.', help: [] })
 assert.match(parse[0].message, /expected an expression/)
 assert.deepEqual(typo[0].display.help, ['Did you mean `total`?'])

@@ -19144,8 +19144,11 @@ class BootstrapAnalyzer(
             else 1
         var result = "unknown"
         if (!bootstrapIsMapBuiltinMethod(method)) {
-            if (!bootstrapTypeMentions(receiver, "unknown"))
-                this.headline("`${bootstrapShownCodeType(receiver)}` has no method called `$method`.")
+            if (!bootstrapTypeMentions(receiver, "unknown")) {
+                val advice = if (method == "items" && expression.children.size == 1)
+                    " Import `abla/map` and use `for ((key, value) in map.entries())`." else ""
+                this.headline("`${bootstrapShownCodeType(receiver)}` has no method called `$method`.$advice")
+            }
             this.fail("map.member:$method")
             if (method == "getOrDefault") {
                 this.diagnostics = "${this.diagnostics}help: `getOrDefault` is in `abla/map` (add `import \"abla/map\"`) and takes a value that is an integer, a float, `bool` or `string`; for a class, an array or a resource write `m.get(key) ?? fallback`\n"
@@ -24751,6 +24754,27 @@ private fun bootstrapSharingMoveHelp(name: string, type: string): string {
     "use `$handle.clone()` to share this handle and keep using `$handle`. Use `move($handle)` only if you no longer need the original."
 }
 
+fun bootstrapPatternError(source: string, read: BootstrapExpression, reason: string, help: string): string =
+    "error[E_DESTRUCTURE]: a value cannot be destructured: $reason\nsource[named-argument]:$source:${read.begin}:${read.end}\nhelp: $help\n"
+
+fun bootstrapIndexedPatternHelp(): string =
+    "`(i, x)` takes a class apart; for the position and the element write `for (i, x in xs)`"
+
+// Normalization runs before the loop source is checked. Only discard its
+// dependent error at the first binding after a real source error was emitted.
+private fun bootstrapDropUntypedPattern(var analyzer: BootstrapAnalyzer, body: BootstrapExpression): void {
+    if (body.kind != "block" || body.children.size == 0) return
+    val binding = body.children[0]
+    if (binding.kind != "local.val" || binding.children.size == 0) return
+    val read = binding.children[0]
+    if (!bootstrapIsDestructureRead(read) || !read.text.endsWith("_of_2")) return
+    val record = bootstrapPatternError(analyzer.currentSourceIdentity, read, "its type is not known here", bootstrapIndexedPatternHelp())
+    val at = analyzer.diagnostics.indexOf(record)
+    if (at < 0) return
+    analyzer.diagnostics = analyzer.diagnostics.slice(0, at) + analyzer.diagnostics.slice(at + record.size, analyzer.diagnostics.size)
+    analyzer.errors -= 1
+}
+
 private fun bootstrapMissingFunctionRepair(name: string, arguments: array<string>): string {
     if (arguments.size == 1) {
         val type = bootstrapBorrowElementType(arguments[0])
@@ -26373,10 +26397,15 @@ fun bootstrapInferFor(
         if (!bootstrapDiagnosticTypeUnavailable(sourceType) && !bootstrapIsArrayType(sourceType) && !bootstrapIsGeneratorType(sourceType))
             analyzer.headline("A `for` loop cannot iterate over `${bootstrapShownCodeType(sourceType)}`.",
                 "a `for` loop needs an array, a string, a generator or a range, but this value is `${bootstrapShownCodeType(sourceType)}`.",
-                "Use an array, a string, a generator or a range.")
+                if (bootstrapIsMapType(sourceType)) "Use `map.keys()` for keys, or import `abla/map` and use `for ((key, value) in map.entries())`."
+                else "Use an array, a string, a generator or a range.")
         analyzer.fail("for.source")
         // The iterator is in scope. Its type is missing only because of the source error above.
         failedSource = true
+    }
+    if (failedSource && (bootstrapCollectSentences || analyzer.display != null) && analyzer.errors > before &&
+        bootstrapForName(expression).startsWith("abla destructure-for ")) {
+        bootstrapDropUntypedPattern(analyzer, expression.children[1])
     }
     // An element of a global's array is as lasting as the global; one
     // of a shared parameter's array is read-only like the parameter

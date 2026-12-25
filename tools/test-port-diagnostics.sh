@@ -215,3 +215,13 @@ reject --emit-llvm main.ab
 expect 'comprehension'
 expect 'main.ab:4:'
 expect '2 total error'
+
+one 'val d = Map<string, int>(); for ((k,v) in d.items()) { }' 'in map.entries()'
+absent 'E_DESTRUCTURE'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'E_DESTRUCTURE'
+one 'val d = Map<string, int>(); for (k,v in d) { }' 'map.keys()'
+one 'for ((a,b) in [1]) { }' 'E_DESTRUCTURE'
+echo 'import "abla/map"
+fun main { val d = Map<string, int>(); for ((k,v) in d.entries()) { } }' >main.ab
+"$compiler" --emit-llvm main.ab >/dev/null
