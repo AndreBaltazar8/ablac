@@ -225,3 +225,9 @@ one 'for ((a,b) in [1]) { }' 'E_DESTRUCTURE'
 echo 'import "abla/map"
 fun main { val d = Map<string, int>(); for ((k,v) in d.entries()) { } }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
+
+one 'val s = "hello"; val x = s[1:3]' 'codePointSlice'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'expected token `]`, found `:`'
+one 'val a = [1,2]; val x = a[1:]' 'begin until end'
+one 'val a = [1,2]; val x = a[:1]' 'begin until end'
