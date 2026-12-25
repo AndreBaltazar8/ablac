@@ -1013,6 +1013,29 @@ async function builtins(mode) {
     // find-references on the declaration in the documentation module finds the use in the program
     const references = (await s.rpc('query/references', { uri: stubUri, offset: stubSymbol('append').selectionRange.start })).result.value;
     assert.ok(references.some((r) => r.uri === d.uri), 'the call of append is a reference of the built-in append');
+    // The stub is parsed as written, outside the project loader. Reuse its
+    // parse after an edit, then reuse the unchanged project on the next request.
+    const edit = { uri: d.uri, version: 1, text: '// café\n' + main };
+    async function builtinHover(session) {
+        const snapshot = await session.analyze();
+        noErrors(snapshot);
+        const use = occurrence(doc(snapshot, path.join(p, 'main.ab')), 'append')[0];
+        const at = async (uri, offset) => {
+            const result = await succeeded(session, 'query/hover', { uri, offset, revision: snapshot.revision });
+            assert.equal(result.value.symbol.name, 'append');
+            assert.equal(result.value.symbol.uri, stubUri);
+            return result.value;
+        };
+        return [await at(d.uri, use.range.start), await at(stubUri, hover.symbol.selectionRange.start)];
+    }
+    await succeeded(s, 'document/open', edit);
+    const cold = await start(p, { mode, log: 'cold.stderr' });
+    try {
+        await succeeded(cold, 'document/open', edit);
+        const expected = await builtinHover(cold);
+        sameReply(await builtinHover(s), expected, 'builtin hover after edit');
+        sameReply(await builtinHover(s), expected, 'builtin hover on unchanged inputs');
+    } finally { await cold.close(); }
     await s.close();
 
     const enabled = await start(p, { mode, redundantAnnotations: true, log: 'annotations.stderr' });
