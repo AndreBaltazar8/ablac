@@ -366,6 +366,32 @@ fun main {
 The current time comes from `utcNow()` in `abla/process/time`
 ([system.md](system.md#time-ablaprocesstime)).
 
+For log timestamps, `utcIso8601Parse` accepts `YYYY-MM-DD` at midnight
+UTC or the same date followed by `Thh:mm:ssZ` or `Thh:mm:ss.sssZ`.
+The time needs a capital `T` and the UTC suffix `Z`. A fraction needs
+exactly three digits. Numeric offsets and longer fractions return `null`.
+Keep a count of rejected rows. Stripping an offset can put an event in
+the wrong UTC day.
+
+```abla
+import "abla/date"
+import "abla/io"
+
+fun main {
+    var rejected = 0
+    for (stamp in ["2024-01-01T23:00:00.123Z", "2024-01-01T23:00:00-03:00",
+                   "2024-01-01T23:00:00.123456Z"]) {
+        val time = utcIso8601Parse(stamp)
+        if (time == null) rejected += 1
+        else println(utcDate(time).isoDate())
+    }
+    println("rejected $rejected")
+}
+// output:
+// 2024-01-01
+// rejected 2
+```
+
 ### Days between dates
 
 `utcIso8601Parse` reads a date alone (`"2026-10-06"`) as its midnight, and a day is 86,400,000 milliseconds, so the days
