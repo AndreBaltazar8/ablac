@@ -759,11 +759,16 @@ watched, not the standard library, the cache or output directories, and the list
 import is watched from then on). `--watch` implies `--live`; it does not go with `--built`, `--release` or
 `--no-live`. `tools/test-live-watch.sh` edits a running program, saves a broken file and changes a result type.
 
-`ablac test --watch <files>` runs the tests, then again each time a file they read changes: each run is a child
-`ablac test` with the same arguments (its output is a plain run's), followed by one line on stderr, `ablac test --watch:
-passed|failed; watching N files`. The files are each test's module graph (import discovery), not the standard
-library's. When a directory is named, adding, removing or renaming a matching file also runs the tests.
+`ablac test --watch <files>` runs the tests and reruns them on changes to
+their source files and imported modules outside the standard library.
+Each run is a child `ablac test` with the same arguments, followed by one
+line on stderr, `ablac test --watch: passed|failed; watching N files`.
+When a directory is named, adding, removing or renaming a matching file also runs the tests.
 The watcher refreshes the selected files even after a failure, and keeps watching if the last file is removed.
+Saving a [fixture](stdlib/testing.md#reading-a-fixture) read at runtime does
+not trigger a run. After changing one, run `ablac test tests` from the project
+root to check the new data.
+
 The wait is `run --watch`'s (inotify or kqueue, a burst of writes settles, only a change of contents runs
 the tests). It runs until stopped. `tools/test-test-watch.sh` breaks and fixes a module a test imports, and saves one it
 does not.
