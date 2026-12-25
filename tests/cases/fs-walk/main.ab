@@ -1,0 +1,113 @@
+import "abla/fs"
+import "abla/fs/walk"
+import "abla/process/arguments"
+import "abla/result"
+import "abla/test"
+import "abla/text"
+
+fun take(walk: FileWalk): string {
+    val step = walk.next()
+    if (step is Err) return "${step.error.code}:${step.error.detail}"
+    val item = step.value
+    if (item == null) return "end"
+    "${item.kind}:${item.path.text}"
+}
+
+fun handles(): int = Path("/proc/self/fd").entries().size
+
+fun abandon(): void {
+    val walk = Path("probe").walk()
+    expectEqual(take(walk), "2:probe/dir")
+    expectEqual(take(walk), "1:probe/dir/file")
+}
+
+fun lifetime(): void {
+    val before = handles()
+    abandon()
+    expectEqual(handles(), before, "drop")
+    val early = Path("probe").walk()
+    expectEqual(take(early), "2:probe/dir")
+    expectEqual(take(early), "1:probe/dir/file")
+    expectEqual(handles(), before + 2, "root and child open")
+    early.close()
+    early.close()
+    expectEqual(handles(), before, "early close")
+    expectEqual(take(early), "walk.closed:probe")
+    val limit = Path("budget").walk(maxPending = 2)
+    expectEqual(take(limit), "2:budget/a")
+    expectEqual(take(limit), "walk.limit:budget/a")
+    expectEqual(take(limit), "walk.limit:budget/a")
+    expectEqual(handles(), before, "failure")
+}
+
+fun order(): void {
+    val walk = Path("tree").walk()
+    for (name in ["1:tree/.hidden", "2:tree/a", "4:tree/a/back", "1:tree/a/z", "1:tree/a.txt", "4:tree/dangling", "1:tree/é", "end", "end"])
+        expectEqual(take(walk), name)
+    val root = Path("probe/link/").walk()
+    val result = root.next()
+    if (result is Err) expect(result.error.message.contains("resolved path")) else expect(false)
+    expectEqual(take(root), "walk.root_link:probe/link")
+    val missing = Path("absent").walk()
+    expectEqual(take(missing), "walk.root_open:absent")
+    expectEqual(take(missing), "walk.root_open:absent")
+    val prune = Path("probe").walk()
+    expectEqual(take(prune), "2:probe/dir")
+    prune.skipChildren()
+    expectEqual(take(prune), "4:probe/link")
+    expectEqual(take(prune), "end")
+    val shallow = Path("probe").walk(maxDepth = 1)
+    expectEqual(take(shallow), "2:probe/dir")
+    expectEqual(take(shallow), "4:probe/link")
+    expectEqual(take(shallow), "end")
+    val zero = Path("probe").walk(maxDepth = 0)
+    expectEqual(take(zero), "end")
+}
+
+fun edits(): void {
+    val walk = Path("changes").walk()
+    expectEqual(take(walk), "2:changes/a")
+    expect(Path("changes/a").moveTo(Path("saved")))
+    expect(Path("changes/a").linkTo("../probe"))
+    expect(Path("changes/b").remove())
+    expect(Path("replacement").moveTo(Path("changes/c")))
+    expectEqual(take(walk), "walk.changed:changes/a")
+    expectEqual(take(walk), "walk.stat:changes/b")
+    expectEqual(take(walk), "walk.changed:changes/c")
+    expectEqual(take(walk), "1:changes/d")
+    expectEqual(take(walk), "end")
+}
+
+fun limits(): void {
+    val wide = Path("wide").walk(maxPending = 1000)
+    for (i in 0 until 1000) expectEqual(take(wide), "1:wide/${i + 1000}")
+    expectEqual(take(wide), "end")
+    val over = Path("wide").walk(maxPending = 999)
+    expectEqual(take(over), "walk.limit:wide")
+    val deep = Path("deep").walk()
+    var name = "deep"
+    for (i in 0 until 256) {
+        name = "$name/a"
+        expectEqual(take(deep), "2:$name")
+    }
+    expectEqual(take(deep), "walk.depth:$name")
+    expectEqual(take(deep), "1:deep/z")
+    expectEqual(take(deep), "end")
+}
+
+fun main: int {
+    val before = handles()
+    lifetime()
+    order()
+    edits()
+    limits()
+    if (processArgumentCount() > 0) {
+        val denied = Path("restricted").walk()
+        expectEqual(take(denied), "2:restricted/a")
+        expectEqual(take(denied), "directory.open:restricted/a")
+        expectEqual(take(denied), "1:restricted/b")
+        expectEqual(take(denied), "end")
+    }
+    expectEqual(handles(), before)
+    testsPassed()
+}

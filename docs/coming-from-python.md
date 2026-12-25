@@ -93,39 +93,33 @@ For [text](stdlib/text.md), `slice(1, 3)` copies bytes and
 
 ## Find TODO lines in a directory tree
 
-This version of `Path.rglob("*.md")` skips symbolic links, checks each
-listing and read, and sorts the file names. The example creates a sample
-tree in the current directory. For an existing tree call `report` with
-its path instead. `for (i, line in lines)` supplies the zero-based index
+On Linux, use [`Path.walk()`](stdlib/system.md#walking-a-directory-tree)
+for the recursive part of `Path.rglob("*.md")`. This example visits siblings
+in byte order, skips links and stops on a failed listing or read. It creates
+a sample tree in the current directory. For an existing tree call `report`
+with its path instead. `for (i, line in lines)` supplies the zero-based index
 like `enumerate`. `lines()` splits on LF and CRLF, keeping isolated CR.
 
 ```abla
 import "abla/fs"
-import "abla/fs/result"
+import "abla/fs/walk"
 import "abla/io"
 import "abla/result"
 import "abla/text"
 
-fun collect(folder: Path, var files: array<string>): bool {
-    val listing = folder.entriesResult()
-    if (listing is Err) return false
-    for (child in listing.value) {
-        val info = child.linkInfo()
-        if (!info.exists()) return false
-        if (info.isDirectory()) {
-            if (!collect(child, files)) return false
-        } else if (info.isFile() && child.name().endsWith(".md")) {
-            files.append(child.text)
-        }
-    }
-    true
-}
-
 fun report(root: Path): int {
-    val files: array<string> = []
-    if (!collect(root, files)) return 1
-    for (file in files.sorted()) {
-        val read = Path(file).readTextResult()
+    val walk = root.walk()
+    while (true) {
+        val step = walk.next()
+        if (step is Err) {
+            eprintln("${step.error.detail}: ${step.error.message}")
+            return 1
+        }
+        val info = step.value
+        if (info == null) break
+        if (!info.isFile() || !info.path.name().endsWith(".md")) continue
+        val file = info.path.text
+        val read = info.path.readTextResult()
         if (!read.succeeded) return 1
         for (i, line in read.text.lines()) {
             if (line.contains("TODO")) println("$file:${i + 1}: ${line.trim()}")

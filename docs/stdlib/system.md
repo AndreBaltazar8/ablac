@@ -298,6 +298,108 @@ system's `errorCode` when the read failed (2 for a file that doesn't exist, 13
 for permission denied, 21 for a directory). Under `#`, a failed read is
 journaled like a successful one, so creating the file later rebuilds.
 
+### Walking a directory tree
+
+On Linux, import `abla/fs/walk` for `Path.walk(maxDepth = -1, maxPending = 100000)`.
+The first `next()` opens the root. Each call returns a `Result<FileInfo?>`.
+`Ok(null)` means the walk is finished. Every skipped subtree due to an error
+has already been reported. `close()` or dropping the walk releases its handles.
+
+The walk excludes the root itself and includes hidden names. It visits siblings
+in byte order, entering each directory before its next sibling. For example,
+`a/z` comes before `a.txt`. Call `skipChildren()` just after receiving a
+directory to prune it. Depth 0 only checks the root, 1 lists direct children
+and -1 requests all depths. An explicit depth cutoff is intentional pruning.
+The safety limit is 256 open levels including the root.
+
+Choose a trusted parent for the root. A root link is refused. Links below it
+are entries of kind 4, even dangling ones. The walk never follows them.
+A file can still change after you receive its metadata. Use
+[secure handles](#listing-a-directory-with-ablafssecure) for operations that
+must stay anchored to a directory. Names created after a listing may be absent.
+
+The walker buffers sorted sibling names and identities across active directories.
+`maxPending` limits the total number still waiting, including the directory
+currently being listed. A wide directory can reach that limit by itself.
+Names are limited to 255 bytes. A limit failure stops the walk.
+
+Every failure has the affected path in `detail`. A metadata failure also has
+the positive system error number in `status` when available.
+
+| What to do | Codes |
+|---|---|
+| Call again to continue past this entry | `directory.open`, `directory.read`, `walk.stat` (including a vanished entry), `walk.changed` (replacement), `walk.cycle`, `walk.depth` (safety limit) |
+| Stop. The failure repeats until close | `walk.root_open`, `walk.root_read`, `walk.root_stat`, `walk.root_link`, `walk.limit` (including invalid bounds), `walk.unsupported` (other hosts), `walk.handle`, `walk.close` |
+| After explicit close, every call fails | `walk.closed` |
+
+To stop at the first failure, propagate it with `?? return`. This example
+counts regular files in a directory you pass to `countFiles`.
+
+```text file=sample.txt
+hello
+```
+
+```abla
+import "abla/fs"
+import "abla/fs/walk"
+import "abla/io"
+import "abla/result"
+
+fun countFiles(root: Path): Result<int> {
+    val walk = root.walk()
+    var count = 0
+    while (true) {
+        val item = walk.next() ?? return
+        if (item == null) return Ok<int>(count)
+        if (item.isFile()) count += 1
+    }
+    Ok<int>(count)
+}
+
+fun main: int {
+    val result = countFiles(Path("."))
+    if (result is Err) {
+        eprintln(result.error.detail)
+        return 1
+    }
+    if (result.value > 0) 0 else 1
+}
+// exit: 0
+```
+
+For a partial report, print each failure once and continue only for the
+recoverable codes. Signal an incomplete report with a nonzero exit status.
+
+```abla
+import "abla/fs"
+import "abla/fs/walk"
+import "abla/io"
+import "abla/result"
+
+fun main: int {
+    val walk = Path(".").walk()
+    var status = 0
+    while (true) {
+        val step = walk.next()
+        if (step is Err) {
+            val code = step.error.code
+            eprintln("${step.error.detail}: ${step.error.message}")
+            status = 1
+            if (code == "directory.open" || code == "directory.read" ||
+                code == "walk.stat" || code == "walk.changed" ||
+                code == "walk.cycle" || code == "walk.depth") continue
+            return status
+        }
+        val item = step.value
+        if (item == null) break
+        if (item.isDirectory() && item.path.name() == "build") walk.skipChildren()
+        if (item.isFile()) println(item.path.text)
+    }
+    status
+}
+// exit: 0
+```
+
 ### Listing a directory with `abla/fs/secure`
 
 Use `secureDirectory(path)` when a failed scan must be distinguishable from

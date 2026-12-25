@@ -1,4 +1,6 @@
 import "abla/fs"
+import "abla/result"
+import "abla/text"
 import "abla/fs/secure"
 import "abla/sys/linux"
 import "abla/unsafe/memory"
@@ -38,4 +40,160 @@ private trusted fun walkStat(directory: SecureDirectory, path: Path, opened: boo
     val modified = stat.loadI64(88) * 1000000000 + stat.loadI64(96)
     val changed = stat.loadI64(104) * 1000000000 + stat.loadI64(112)
     WalkStat(FileInfo(path, kind, stat.loadI64(48), modified, stat.loadI64(8), changed), stat.loadI64(0), 0)
+}
+
+/** A depth-first stream of metadata. Dropping the walk releases its open directories. */
+resource interface FileWalk {
+    /** One entry, Ok(null) when finished, or Err with the affected path in detail.
+     *  After a child error call again for the next sibling. Root, limit, unsupported,
+     *  closed and handle errors persist. */
+    fun next(): Result<FileInfo?>
+    /** Call just after receiving a directory to leave out its contents. */
+    fun skipChildren(): void
+    /** Release all handles. Subsequent reads return walk.closed. */
+    fun close(): void
+}
+
+/** Walk the children of a Linux directory in byte-sorted, depth-first order without
+ *  following links. Depth 1 lists direct children, 0 checks the root only and -1
+ *  requests the whole tree. maxPending bounds unvisited names across all levels.
+ *  Opening and any failure are reported by next(). Choose a trusted parent path. */
+fun Path.walk(maxDepth: int = -1, maxPending: int = 100000): FileWalk {
+    var end = this.text.size
+    while (end > 1 && this.text[end - 1] == 47) end -= 1
+    WalkCursor(Path(this.text.slice(0, end)), maxDepth, maxPending)
+}
+
+private resource class WalkFrame(val directory: SecureDirectory, val path: Path,
+    val device: int, val inode: int, val base: int)
+
+private resource class WalkCursor(val root: Path, val depth: int, val limit: int,
+    val frames: array<WalkFrame> = [], val pending: array<WalkStat> = [],
+    var started: bool = false, var descend: WalkStat? = null, var failure: Failure? = null): FileWalk {
+    fun next(): Result<FileInfo?> = this.advance()
+    fun skipChildren(): void { this.descend = null }
+    fun close(): void { this.stop(Failure("walk.closed", "The walk is closed.", this.root.text)) }
+}
+
+private fun WalkCursor.stop(problem: Failure): void {
+    this.failure = problem
+    this.descend = null
+    while (this.frames.size > 0) {
+        val frame = this.frames.takeAt(this.frames.size - 1)
+        frame.directory.close()
+    }
+    this.pending.clear()
+}
+
+private fun walkSame(a: WalkStat, b: WalkStat): bool =
+    a.device == b.device && a.info.inode == b.info.inode && a.info.kind == b.info.kind
+
+private fun walkChanged(path: Path): Failure =
+    Failure("walk.changed", "The directory entry changed during the walk.", path.text)
+
+private fun walkUnavailable(path: Path, status: int): Failure =
+    if (status == 9) Failure("walk.handle", "A directory handle is no longer valid.", path.text, status)
+    else Failure("walk.stat", "Could not read the entry's metadata.", path.text, status)
+
+private fun WalkCursor.childError(problem: Failure): Result<FileInfo?> {
+    if (problem.code == "walk.limit" || problem.code == "walk.handle") this.stop(problem)
+    Err<FileInfo?>(problem)
+}
+
+// The caller keeps each parent open. Recheck the opened directory against
+// the identity returned to the caller before descending, even after a pause.
+private fun WalkCursor.enter(expected: WalkStat?): Failure? {
+    val path = if (expected == null) this.root else expected.info.path
+    if (this.frames.size >= 256) return Failure("walk.depth", "The walk reached its directory depth limit.", path.text)
+    val directory = if (expected == null) secureDirectory(path.text)
+        else this.frames[this.frames.size - 1].directory.openDirectory(path.name())
+    if (directory.descriptor < 0) {
+        if (expected != null) {
+            val now = walkStat(this.frames[this.frames.size - 1].directory, Path(path.name()), false)
+            if (now.status != 0) return walkUnavailable(path, now.status)
+            if (!walkSame(now, expected)) return walkChanged(path)
+        }
+        return Failure("directory.open", "Cannot open the directory.", path.text)
+    }
+    val actual = walkStat(directory, path, true)
+    if (actual.status != 0) return walkUnavailable(path, actual.status)
+    if (expected != null && !walkSame(actual, expected)) return walkChanged(path)
+    for (frame in this.frames) {
+        if (frame.device == actual.device && frame.inode == actual.info.inode)
+            return Failure("walk.cycle", "This directory is already an ancestor.", path.text)
+    }
+    if (this.depth == 0) return null
+    val listing = directory.list(this.limit - this.pending.size, 255)
+    if (listing.error == "limit") return Failure("walk.limit", "Too many pending entries or a name exceeds 255 bytes.", path.text)
+    if (listing.error == "invalid") return Failure("walk.handle", "The directory scan returned invalid data.", path.text)
+    if (listing.error != "") return Failure("directory.read", "Cannot read the directory.", path.text)
+    val base = this.pending.size
+    // A single stack bounds total storage even down a chain of wide directories.
+    // Save identities now to detect replacement before an entry's turn.
+    val names = sortedStrings(listing.names)
+    var i = names.size
+    while (i > 0) {
+        i -= 1
+        val saved = walkStat(directory, Path(names[i]), false)
+        if (saved.status == 9) return walkUnavailable(path.child(names[i]), saved.status)
+        this.pending.append(saved)
+    }
+    this.frames.append(WalkFrame(move(directory), path, actual.device, actual.info.inode, base))
+    null
+}
+
+private fun WalkCursor.begin(): Failure? {
+    if (!walkSupported()) return Failure("walk.unsupported", "File walking requires Linux.", this.root.text)
+    if (this.depth < -1 || this.limit <= 0) return Failure("walk.limit", "Use maxDepth of at least -1 and positive maxPending.", this.root.text)
+    for (byte in this.root.text) if (byte == 0) return Failure("walk.root_open", "The root path contains NUL.", this.root.text)
+    if (this.root.linkInfo().kind == 4)
+        return Failure("walk.root_link", "The root is a symbolic link. Walk its resolved path instead.", this.root.text)
+    val error = this.enter(null)
+    if (error == null || error.code == "walk.limit" || error.code == "walk.handle") return error
+    val code = if (error.code == "directory.open") "walk.root_open" else if (error.code == "directory.read") "walk.root_read" else "walk.root_stat"
+    Failure(code, error.message, error.detail, error.status)
+}
+
+private fun WalkCursor.advance(): Result<FileInfo?> {
+    val stopped = this.failure
+    if (stopped != null) return Err<FileInfo?>(stopped)
+    if (!this.started) {
+        this.started = true
+        val error = this.begin()
+        if (error != null) {
+            this.stop(error)
+            return Err<FileInfo?>(error)
+        }
+    }
+    val child = this.descend
+    this.descend = null
+    if (child != null) {
+        val problem = this.enter(child)
+        if (problem != null) return this.childError(problem)
+    }
+    while (this.frames.size > 0) {
+        val last = this.frames.size - 1
+        if (this.pending.size == this.frames[last].base) {
+            val frame = this.frames.takeAt(last)
+            if (!frame.directory.close()) {
+                val error = Failure("walk.close", "Could not close the directory.", frame.path.text)
+                this.stop(error)
+                return Err<FileInfo?>(error)
+            }
+            continue
+        }
+        val saved = this.pending.takeAt(this.pending.size - 1)
+        val name = saved.info.path
+        val path = this.frames[last].path.child(name.text)
+        if (saved.status != 0) return Err<FileInfo?>(walkUnavailable(path, saved.status))
+        val now = walkStat(this.frames[last].directory, name, false)
+        if (now.status != 0) return this.childError(walkUnavailable(path, now.status))
+        if (!walkSame(saved, now)) return Err<FileInfo?>(walkChanged(path))
+        val item = now.info
+        val info = FileInfo(path, item.kind, item.size, item.revision, item.inode, item.changed)
+        if (info.isDirectory() && (this.depth < 0 || this.frames.size < this.depth))
+            this.descend = WalkStat(info, now.device, 0)
+        return Ok<FileInfo?>(info)
+    }
+    Ok<FileInfo?>(null)
 }
