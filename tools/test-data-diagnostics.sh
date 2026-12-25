@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+compiler=${1:-build/ablac}
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+reject() {
+    "$compiler" --emit-llvm "$out/main.ab" > /dev/null 2>"$out/error" && exit 1
+    [[ $(grep -c '^error' "$out/error") == 1 ]] || { cat "$out/error"; exit 1; }
+    "$compiler" --diagnostic-format=legacy --emit-llvm "$out/main.ab" >/dev/null 2>"$out/legacy" && exit 1
+    grep -F "error[E_SEMANTIC]: $1" "$out/legacy" >/dev/null
+}
+cat >"$out/main.ab" <<'AB'
+import "abla/array"
+class Row(val key: string, var count: int)
+fun main {
+    val items = [Row("a", 1), Row("b", 2)]
+    val sorted = items.sortedBy { a, b -> a.key < b.key }
+}
+AB
+reject ownership.borrow-store:index.assign
+grep -F '`sortedBy` returns a copy' "$out/error" >/dev/null
+grep -F 'Sort immutable keys or indices' "$out/error" >/dev/null
+grep -F 'main.ab:5:18' "$out/error" >/dev/null
+if grep -F '__abla' "$out/error"; then exit 1; fi
+sed -i 's/var count/val count/' "$out/main.ab"
+"$compiler" --emit-llvm "$out/main.ab" >/dev/null

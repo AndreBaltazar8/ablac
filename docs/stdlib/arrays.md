@@ -248,7 +248,8 @@ unchanged:
 
 String values sort in byte order. Floating-point NaNs sort last and retain
 their input order. The elements are copied, so use these with copyable
-element types. The `sortedStrings(strings)` function in `abla/text` gives
+element types. For a class with mutable fields, sort an array of immutable
+keys or row indices and use them to look up the original rows. The `sortedStrings(strings)` function in `abla/text` gives
 the same string order.
 
 Import `abla/array/query` for `values.min()` and `values.max()` on arrays whose

@@ -1,5 +1,7 @@
 // Generic ownership and map key diagnostics: reconstruct callers only on the failing path.
 import "parser.ab"
+import "diagnostic_positions.ab"
+import "abla/text"
 import "sema.ab"
 import "generic_types.ab"
 
@@ -80,7 +82,8 @@ fun bootstrapGenericOwnershipSites(
 
 fun bootstrapGenericOwnershipBlock(
     block: string,
-    declarations: array<BootstrapDeclaration>
+    declarations: array<BootstrapDeclaration>,
+    var display: BootstrapSentenceSink?
 ): string {
     var headerEnd = 0
     while (headerEnd < block.size && block[headerEnd] != 10) headerEnd = headerEnd + 1
@@ -123,6 +126,20 @@ fun bootstrapGenericOwnershipBlock(
                 }
                 val shared = if (other ==
                     0) "" else "note: and $other other call ${if (other == 1) "site instantiates" else "sites instantiate"} this helper\n"
+                // The insertion sort stores a borrowed element while shifting the copy.
+                // Its internal temporary is not a binding the caller can change.
+                if (header == "error[E_SEMANTIC]: ownership.borrow-store:index.assign" &&
+                    (bootstrapCollectSentences || display != null) &&
+                    bootstrapGenericVisible(instance).startsWith("sortedBy__abla_on_array_cT<") &&
+                    bootstrapGenericSourceFile(source).endsWith("/abla/array/entry.ab") &&
+                    bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(source))) {
+                    val record = "$header\nsource[semantic]:${sites.sources[first]}:${sites.begins[first]}:${sites.ends[first]}\n$shared"
+                    val help = "Sort immutable keys or indices instead, then look up each row."
+                    bootstrapRememberSentence(record, BootstrapDiagnosticSentence(
+                        "`sortedBy` returns a copy, but these elements cannot be copied.",
+                        bootstrapSemanticHelp("ownership.borrow-store:index.assign"), help), display)
+                    if (display == null) return "${record}help: $help\n"
+                }
                 val replacement =
                     "source[semantic]:${sites.sources[first]}:${sites.begins[first]}:${sites.ends[first]}\nnote: ownership error in this generic helper\nsource[generic-helper]:${line.slice(prefix.size, line.size)}\n$shared"
                 return "${block.slice(0, lineBegin)}$replacement${block.slice(if (lineEnd < block.size) lineEnd + 1 else lineEnd, block.size)}"
@@ -135,7 +152,8 @@ fun bootstrapGenericOwnershipBlock(
 
 fun bootstrapGenericOwnershipDiagnostics(
     diagnostics: string,
-    declarations: array<BootstrapDeclaration>
+    declarations: array<BootstrapDeclaration>,
+    var display: BootstrapSentenceSink?
 ): string {
     if ((!bootstrapTextContains(diagnostics, ": ownership.") &&
         !bootstrapTextContains(diagnostics, ": map.key-type:")) ||
@@ -149,10 +167,10 @@ fun bootstrapGenericOwnershipDiagnostics(
         if (lineBegin > blockBegin && lineEnd - lineBegin > 6 &&
             diagnostics.slice(lineBegin, lineBegin + 6) == "error[") {
             output =
-                "$output${bootstrapGenericOwnershipBlock(diagnostics.slice(blockBegin, lineBegin), declarations)}"
+                "$output${bootstrapGenericOwnershipBlock(diagnostics.slice(blockBegin, lineBegin), declarations, display)}"
             blockBegin = lineBegin
         }
         lineBegin = lineEnd + 1
     }
-    "$output${bootstrapGenericOwnershipBlock(diagnostics.slice(blockBegin, diagnostics.size), declarations)}"
+    "$output${bootstrapGenericOwnershipBlock(diagnostics.slice(blockBegin, diagnostics.size), declarations, display)}"
 }
