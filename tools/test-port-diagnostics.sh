@@ -522,3 +522,60 @@ fun main {
 }
 AB
 "$compiler" --emit-llvm main.ab >/dev/null
+
+# Node and TypeScript. Keep the error on the actual use, even after recovery.
+node_case() {
+    printf 'fun main { %s }\n' "$1" >main.ab
+    reject --emit-llvm main.ab
+    expect "$2"
+    expect '1 total error(s)'
+}
+node_case 'val items = [1]; val copy = [...items]' 'Array literals do not support'
+node_case 'val t = undefined' 'Use `null` with a nullable type'
+node_case 'val rows = JSON.parse("[]")' 'Use `jsonParse`'
+node_case 'val d = Date.parse("1970-01-01T00:00:00Z")' 'use `rfc3339Parse`'
+node_case 'val n = 0; val stamp = n.toISOString()' 'use `utcIso8601`'
+node_case 'val mean = 3.125; val text = mean.toFixed(1)' 'Use `f64Fixed`'
+node_case 'val tail = "abc".slice(1)' 'pass its `.size`'
+node_case 'val tail = "abc".slice(1, "2")' 'Both byte offsets'
+node_case 'val response = await fetch("http://localhost/jobs")' 'The call blocks.'
+node_case 'val jobs = [task { 1 }]; val rows = await Promise.all(jobs)' 'start each `thread'
+node_case 'val jobs = [task { 1 }]; val rows = await jobs' 'await each task'
+node_case 'val jobs = [thread { 1 }]; val rows = await jobs' 'await each thread'
+echo 'class Job(val team?: string, val count: int)' >main.ab
+reject --emit-llvm main.ab
+expect '1 total error(s)'
+expect 'Move `?` after the type'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+absent 'Move `?`'
+echo 'class Other(val title?: string)' >>main.ab
+reject --emit-llvm main.ab
+expect '2 total error(s)'
+cat >main.ab <<'AB'
+class Api {
+    fun all(n: int): int = n
+    fun parse(n: int): int = n
+}
+fun fetch(s: string): int = s.size
+fun main {
+    val Promise = Api()
+    val JSON = Api()
+    val Date = Api()
+    val undefined = fetch("abc")
+    val n = Promise.all(undefined) + JSON.parse(1) + Date.parse(2)
+}
+AB
+"$compiler" --emit-llvm main.ab >/dev/null
+node_case 'val label = new Date(0).toISOString()' 'For an ISO string from UTC milliseconds'
+cat >main.ab <<'AB'
+class Group(var count: int)
+fun grouped(): array<Group> {
+    val groups = Map<string, Group>()
+    groups.set("qa", Group(1))
+    groups.values()
+}
+fun main {}
+AB
+reject --emit-llvm main.ab
+expect 'array from `.values()`'
+expect 'before the map goes out of scope'

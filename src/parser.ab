@@ -85,6 +85,33 @@ private fun bootstrapRecoverSlice(var parser: BootstrapParser, leading: bool = f
     true
 }
 
+// Only after a syntax error. Leave the closing token for its owner.
+private fun bootstrapPortSyntax(var parser: BootstrapParser, code: string, token: BootstrapToken): bool {
+    val i = parser.position
+    if (i == 0) return false
+    val previous = parser.tokens[i - 1]
+    if (code == "PARAMETER_SEPARATOR" && token.kind() == BOOTSTRAP_TOKEN_QUESTION &&
+        previous.kind() == BOOTSTRAP_TOKEN_IDENTIFIER && previous.end() == token.begin() &&
+        i + 3 < parser.tokens.size && parser.tokens[i + 1].kind() == BOOTSTRAP_TOKEN_COLON &&
+        parser.tokens[i + 2].kind() == BOOTSTRAP_TOKEN_IDENTIFIER) {
+        val end = parser.tokens[i + 3].kind()
+        if (end != BOOTSTRAP_TOKEN_RPAREN && end != BOOTSTRAP_TOKEN_COMMA) return false
+        parser.failAt(code, "A nullable parameter has `?` after the type.", token.begin(), token.end(),
+            "Move `?` after the type. Add `= null` if callers may omit the argument.")
+        parser.position += 3
+        if (end == BOOTSTRAP_TOKEN_COMMA) parser.position += 1
+        return true
+    }
+    if (code == "EXPRESSION" && token.kind() == BOOTSTRAP_TOKEN_RANGE &&
+        previous.kind() == BOOTSTRAP_TOKEN_LBRACKET && i + 1 < parser.tokens.size &&
+        parser.tokens[i + 1].kind() == BOOTSTRAP_TOKEN_DOT && token.end() == parser.tokens[i + 1].begin()) {
+        parser.failAt(code, "Array literals do not support `...` spread.", token.begin(), token.end(),
+            "To copy elements, loop over the source and append each element to a new array.")
+        return true
+    }
+    false
+}
+
 fun bootstrapFormatEnd(tokens: array<BootstrapToken>, position: int): int {
     var i = position + 1
     while (i < tokens.size && i - position <= 8) {
@@ -1709,6 +1736,7 @@ class BootstrapParser(
                 return
             }
         }
+        if ((bootstrapCollectSentences || bootstrapEditorRecovery) && bootstrapPortSyntax(this, code, token)) return
         this.failAt(code, message, token.begin(), token.end(), help)
     }
 
@@ -1781,8 +1809,11 @@ class BootstrapParser(
             }
             if (bootstrapTokenText(this.source, previous) == "new") {
                 val name = bootstrapTokenText(this.source, this.tokens[this.position])
+                val advice = if (name == "Date" && (bootstrapCollectSentences || bootstrapEditorRecovery))
+                    "For a class you defined, write `Date(…)`. For an ISO string from UTC milliseconds, use `utcIso8601` from `abla/date`."
+                    else "write `$name(…)` to construct the value"
                 this.failAt("STATEMENT_SEPARATOR", "a constructor call does not use `new`",
-                    previous.begin(), previous.end(), "write `$name(…)` to construct the value")
+                    previous.begin(), previous.end(), advice)
                 return
             }
         }

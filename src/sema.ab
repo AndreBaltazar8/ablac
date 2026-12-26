@@ -18841,6 +18841,14 @@ class BootstrapAnalyzer(
                             bootstrapSemanticHelp(code),
                             "If the function returns nothing, declare `: void` or bind the last expression with `val kept = …`.")
                 }
+                if (source == "nonfresh" && bootstrapIsArrayType(actual) &&
+                    expression.kind == "block" && expression.children.size > 0) {
+                    val last = expression.children[expression.children.size - 1]
+                    if (last.kind == "member.call" && last.text == "values" && last.children.size == 1)
+                        this.headline("The compiler cannot verify that the array from `.values()` is safe to return.",
+                            bootstrapSemanticHelp(code),
+                            "If the values borrow from a local map, use them here or pass them to a function before the map goes out of scope.")
+                }
                 this.fail(code)
                 if (source != "nonfresh") this.diagnostics =
                     "${this.diagnostics}help: the result is a view of `$source`: declare it so, `: borrow($source) ${bootstrapNormalizeType(actual)}`\n"
@@ -23822,11 +23830,15 @@ fun bootstrapInferMemberCall(
         result = "void"
     } else if (expression.text == "slice" && receiver == "string") {
         if (expression.children.size != 3) {
+            analyzer.headline("A string slice needs two byte offsets, the start and the exclusive end.")
+            if ((bootstrapCollectSentences || analyzer.display != null) && expression.children.size == 2)
+                bootstrapPendingTypedHelp = "To take the rest of the string, pass its `.size` as the second argument."
             analyzer.fail("slice.arity")
         } else {
             val begin = analyzer.infer(expression.children[1])
             val end = analyzer.infer(expression.children[2])
             if (begin != "i64" || end != "i64") {
+                analyzer.headline("Both byte offsets for a string slice must be `int`.")
                 analyzer.fail("slice.index")
             }
         }
@@ -24697,8 +24709,15 @@ fun bootstrapInferAwait(
     } else if (bootstrapIsThreadType(operation)) {
         result = bootstrapThreadResultType(operation)
     } else {
-        if (!bootstrapDiagnosticTypeUnavailable(operation))
+        if (!bootstrapDiagnosticTypeUnavailable(operation)) {
+            val item = if (bootstrapIsArrayType(operation)) bootstrapArrayElementType(operation) else ""
+            val hint = if (bootstrapIsTaskType(item))
+                "Move the array into a loop and await each task. This runs them one at a time. For parallel blocking work, start threads before joining them."
+                else if (bootstrapIsThreadType(item)) "Move the array into a loop and await each thread to join it."
+                else ""
             analyzer.headline("`await` needs a task or thread, but this value is `${bootstrapShownCodeType(operation)}`.")
+            if ((bootstrapCollectSentences || analyzer.display != null) && hint != "") bootstrapPendingTypedHelp = hint
+        }
         analyzer.fail("await.type:$operation")
         result = "unknown"
     }
@@ -25406,10 +25425,18 @@ private fun bootstrapStaticCall(tree: BootstrapExpression, receiver: BootstrapEx
 
 private fun bootstrapIdentifierRepair(analyzer: BootstrapAnalyzer, expression: BootstrapExpression): string {
     val name = expression.text
-    if (name == "Task" || name == "File" || name == "Int32" || name == "int") {
+    if (name == "undefined") return "Use `null` with a nullable type for a missing value."
+    if (name == "Task" || name == "File" || name == "Int32" || name == "int" ||
+        name == "Promise" || name == "Date" || name == "JSON") {
         val call = bootstrapStaticCall(analyzer.currentBody, expression) ?? return "Check its spelling or declare it before use."
         val method = call.text
         val arg = call.children[1]
+        if (name == "Promise" && method == "all")
+            return "Awaiting tasks one at a time runs them sequentially. For parallel blocking work, start each `thread { … }` before awaiting any of them."
+        if (name == "Date" && method == "parse")
+            return "For RFC 3339 timestamps, use `rfc3339Parse` from `abla/date/rfc3339`. It returns UTC milliseconds or `null` for invalid input."
+        if (name == "JSON" && method == "parse")
+            return "Use `jsonParse` from `abla/json`. Check `.succeeded` before reading `.value`."
         if (name == "Task") {
             if (method == "Run") return "Use `task { … }` and `await` the task. A task starts when awaited. Use `thread { … }` to start immediately."
             if (method == "Delay") return "Import `abla/process/time` and call `sleep` with the delay in milliseconds. It blocks the current thread."
@@ -25487,6 +25514,8 @@ private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: Bo
         val type = bootstrapBorrowElementType(arguments[0])
         val array = bootstrapIsArrayType(type)
         val input = bootstrapRepairReceiver(analyzer, call.children[0])
+        if (name == "fetch" && type == "string")
+            return "Use a client from `abla/http` with `.send(httpGet(\"/\"))`. Give the host to the client and the path to `httpGet`. The call blocks."
         if (name == "httpFile" && type == "string") {
             val index = analyzer.functionDeclarations.find("httpText")
             if (index >= 0 && analyzer.declarationReachable(analyzer.declarations[index])) {
@@ -25529,6 +25558,10 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
     val target = call.children[0]
     val base = bootstrapRepairReceiver(analyzer, target)
     val arg = if (call.children.size == 2) bootstrapRepairSource(analyzer, call.children[1]) else ""
+    if (method == "toFixed" && receiver == "f64" && call.children.size == 2)
+        return "Use `f64Fixed` from `abla/float/fixed` with the value and an integer number of decimal places from 0 to 20."
+    if (method == "toISOString" && receiver == "i64" && call.children.size == 1)
+        return "For UTC milliseconds since the Unix epoch, use `utcIso8601` from `abla/date`."
     if (method == "send" && call.children.size == 1 && receiver == "HttpRequest" &&
         bootstrapCliTypeFrom(analyzer, receiver, "http"))
         return "Send the request with an HTTP client's `.send(request)`. Pass a path such as `/index` to `httpGet` and set the host on the client."
