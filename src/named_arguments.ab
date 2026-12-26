@@ -25,6 +25,10 @@ fun bootstrapNamedDefaultKind(expression: BootstrapExpression): string {
     if (kind == "named.default.borrow" || kind == "named.default.own") kind else ""
 }
 
+// Match only the unresolved free call, never a conflicting signature or an overload.
+fun bootstrapMissingNamedTarget(source: string, call: BootstrapExpression): string =
+    "error[E_NAMED_ARGUMENT_TARGET]: named call `${call.text}` has no declared function or constructor target\nsource[named-argument]:$source:${call.begin}:${call.end}\n"
+
 class BootstrapNamedTargetIndex(
     val names: array<string>,
     var values: array<int>,
@@ -149,7 +153,9 @@ class BootstrapNamedArgumentNormalizer(
     val expandingDefaults: array<string> = [],
     var expandingCount: int = 0,
     // The places a default cycle was reported at (one error for each: a call is normalized more than once).
-    val reportedCycles: array<string> = []
+    val reportedCycles: array<string> = [],
+    val importDiagnostics: string = "",
+    val failedProviders: Map<string, bool>? = null
 ) {
     fun fail(code: string, message: string, expression: BootstrapExpression) {
         this.errors = this.errors + 1
@@ -1273,16 +1279,27 @@ class BootstrapNamedArgumentNormalizer(
         if (normalizeCall) {
             val target = selectedTarget
             val method = result.kind == "member.call"
-            if (target < 0) {
+            val failed = this.failedProviders
+            if (target == -1 && method && failed != null && result.children.size > 0) {
+                val receiver = result.children[0]
+                if (receiver.kind == "identifier" && !bootstrapReceiverNameIn(this.visibleLocals, receiver.text) &&
+                    failed.has("${this.sourceIdentity}\n${receiver.text}")) return result
+            }
+            if (target == -1 && !method) {
+                // A failed alias lookup already explains why no signature is available.
+                val source = this.sourceIdentity
+                if (!this.importDiagnostics.contains("source[qualified-import]:$source:${bootstrapSourceRewriteOf(source).original(result.begin)}:")) {
+                    this.errors += 1
+                    this.diagnostics += bootstrapMissingNamedTarget(source, result)
+                }
+            } else if (target < 0) {
                 this.fail(
                     "TARGET",
                     if (target == -2 && method)
                         "named call `${result.text}` matches methods whose parameters differ: pass its arguments by position"
                     else if (target == -2)
                         "named call `${result.text}` is ambiguous"
-                    else if (method)
-                        "named call `${result.text}` has no method or extension with those parameters"
-                    else "named call `${result.text}` has no declared function or constructor target",
+                    else "named call `${result.text}` has no method or extension with those parameters",
                     result
                 )
             }
@@ -2003,7 +2020,7 @@ var bootstrapDestructureReported: array<string> = []
 var bootstrapDestructureQuiet = false
 
 fun bootstrapNormalizeNamedArguments(
-    parsed: BootstrapParseResult
+    parsed: BootstrapParseResult, failedProviders: Map<string, bool>? = null
 ): BootstrapParseResult {
     bootstrapDestructureReported = []
     // A pattern the parser refused has its error already.
@@ -2013,6 +2030,7 @@ fun bootstrapNormalizeNamedArguments(
         bootstrapNamedTargetIndex(parsed.declarations),
         0,
         "", "", "", false, [], [], bootstrapBuildAffineTypeNames(parsed.declarations),
+        importDiagnostics = if (parsed.errors > 0) parsed.diagnostics else "", failedProviders = failedProviders,
         actions = parsed.actions, actionSources = parsed.actionSources
     )
     val declarations: array<BootstrapDeclaration> = []

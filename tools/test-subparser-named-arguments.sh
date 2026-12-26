@@ -42,6 +42,16 @@ expect_error() {
         grep -q "$code" "$log" || { cat "$log" >&2; fail "$name ($mode): no $code"; }
         # The error is located inside the subparser's text, `$name()`, in main.
         local site
+        if [[ $name == notarget ]]; then
+            # The callee itself failed. Its semantic diagnostic starts at
+            # the subparser invocation and replaces the secondary target error.
+            grep -F ', 1 total error' "$log" >/dev/null || fail "extra target error ($mode)"
+            local offset
+            offset=$(LC_ALL=C grep -boF '$notarget()' "$file" | cut -d: -f1)
+            grep -F "source[semantic]:$file:$offset:$((offset + 1))" "$log" >/dev/null ||
+                fail "wrong target position ($mode)"
+            continue
+        fi
         site=$(grep -m1 -E 'source\[(named-argument|extension-expression)\]' "$log" || true)
         [[ -n $site ]] || { cat "$log" >&2; fail "$name ($mode): no source location"; }
         local begin end text
@@ -58,7 +68,7 @@ expect_error order E_NAMED_ARGUMENT_ORDER
 expect_error arity E_NAMED_ARGUMENT_ARITY
 expect_error duplicate E_NAMED_ARGUMENT_DUPLICATE
 expect_error required E_NAMED_ARGUMENT_REQUIRED
-expect_error notarget E_NAMED_ARGUMENT_TARGET
+expect_error notarget call.target:noSuchFunction
 expect_error inarray E_SUBPARSER_NAMED_ARGUMENT
 expect_error bare E_SUBPARSER_NAMED_ARGUMENT
 expect_error nested E_SUBPARSER_NAMED_ARGUMENT

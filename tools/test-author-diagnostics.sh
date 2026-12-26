@@ -35,3 +35,38 @@ fun main: int = boxes(0)' >tests/check.test.ab
     refuse 1 --emit-llvm tests/check.test.ab
     lacks 'use `export import`'
 )
+
+mkdir no-lock
+(
+    cd no-lock
+    printf 'name = "app"\nentry = "main.ab"\n' >abla.toml
+    echo 'version = 2' >abla.lock
+    echo 'import gitImportSource("kit", "file:///missing", "tag", "v1") as pack
+fun main { pack.boxes(items = 2) }' >main.ab
+    refuse 1 --emit-llvm main.ab
+    has E_PACKAGE_IMPORT
+    lacks E_NAMED_ARGUMENT_TARGET
+    echo 'class Shop { fun price(n: int): int = n }
+fun other: int = Shop().price(bad = 0)' >>main.ab
+    refuse 1 --emit-llvm main.ab
+    has E_PACKAGE_IMPORT
+    has 'named call `price`'
+)
+mkdir caller
+cd caller
+echo 'fun boxes(n: int): int = n
+private fun hidden(n: int): int = n' >lib.ab
+rejectCall() {
+    printf '%s\nfun main: int = %s\n' "$1" "$2" >main.ab
+    refuse 1 --emit-llvm main.ab
+}
+for callee in p.boxs p.hidden boxes; do
+    rejectCall 'import "lib.ab" as p' "$callee(n = 0)"
+    lacks E_NAMED_ARGUMENT_TARGET
+    has '1 total error'
+done
+rejectCall 'import "lib.ab"' 'hidden(n = 0)'
+has 'private'
+has '1 total error'
+rejectCall 'class Shop { fun price(n: int): int = n }' 'Shop().price(bad = 0)'
+has E_NAMED_ARGUMENT_TARGET

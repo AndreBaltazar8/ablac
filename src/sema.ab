@@ -11971,6 +11971,9 @@ class BootstrapAnalyzer(
     val untypedArrayBegins: Map<string, int> = Map(),
     val untypedArrayEnds: Map<string, int> = Map(),
     var failedInferences: Map<string, bool> = Map(),
+    // Recovery detects a new failure by the change in errors. Deduct
+    // redundant target reports only when returning the final count.
+    var explainedNamedTargets: int = 0,
     // The typed-expression requests by their begin offset (typedRequestIndex), built as far as the request arrays reach, and the
     // recorded calls by theirs (typedCallRecorded): a request is looked up for every expression the analysis visits, and every call
     // recorded is checked against the ones already recorded, which were linear scans of both lists.
@@ -21263,7 +21266,7 @@ class BootstrapAnalyzer(
         }
         BootstrapSemanticResult(
             this.symbols,
-            this.errors,
+            this.errors - this.explainedNamedTargets,
             this.extensionErrors,
             this.diagnostics,
             this.mutableReceivers,
@@ -22593,11 +22596,22 @@ fun bootstrapInferCall(
         else if (privateModule == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline(
             "No function or class called `${bootstrapShortDiagnosticCode(expression.text)}` is visible here.",
             bootstrapCallTargetHelp(expression.text), bootstrapMissingFunctionRepair(analyzer, expression, resolvedArgumentTypes))
+        val previous = analyzer.errors
         analyzer.fail(
             if (privateModule != "")
                 "name.private:${expression.text}:$privateModule@${expression.begin}"
             else "call.target:${expression.text}"
         )
+        // Only replace an earlier target failure once its cause has been reported.
+        if (previous > 0 && analyzer.errors > previous && analyzer.diagnostics.contains("error[E_NAMED_ARGUMENT_TARGET]")) {
+            val duplicate = bootstrapMissingNamedTarget(analyzer.currentSourceIdentity, expression)
+            val at = analyzer.diagnostics.indexOf(duplicate)
+            if (at >= 0) {
+                analyzer.diagnostics = analyzer.diagnostics.slice(0, at) +
+                    analyzer.diagnostics.slice(at + duplicate.size, analyzer.diagnostics.size)
+                analyzer.explainedNamedTargets += 1
+            }
+        }
         // A name the program does not see: where the standard library declares it (`println`, abla/io).
         if (privateModule == "") {
             // (In a --visibility-report too, for `ablac fix-imports` to add the import.)
