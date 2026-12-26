@@ -1,12 +1,19 @@
-# Run the --backtrace builds of the programs that tests/cases/windows/programs.txt marks `wine` (they fail on the Windows runner and are
-# not checked there) and print everything about each: the exit status, what it printed on stdout and stderr, and, when its stack
-# printed addresses, the stack symbolized to file:line (llvm-symbolizer follows the image's debug link to <name>.exe.debug).
-# This only reports (it exits 0): the point is to see the failure.
+# Compare both backtrace variants with the Linux reference and show each failure in full.
 # tools/windows/debug-programs.ps1 -Programs build/windows-debug
 param([Parameter(Mandatory = $true)][string]$Programs)
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 $symbolizer = (Get-Command llvm-symbolizer -ErrorAction SilentlyContinue).Source
 if (-not $symbolizer) { $symbolizer = 'C:\Program Files\LLVM\bin\llvm-symbolizer.exe' }
+$failed = @()
+$references = @(Get-ChildItem -LiteralPath $Programs -Filter '*.expected')
+if (!$references.Count) { throw 'missing debug program references' }
+foreach ($reference in $references) {
+    foreach ($suffix in '.exe', '-release.exe') {
+        if (!(Test-Path -LiteralPath (Join-Path $Programs ($reference.BaseName + $suffix)))) {
+            throw "missing $($reference.BaseName)$suffix"
+        }
+    }
+}
 foreach ($image in (Get-ChildItem -LiteralPath $Programs -Filter '*.exe' | Sort-Object Name)) {
     $name = $image.BaseName
     "=== $name"
@@ -16,7 +23,7 @@ foreach ($image in (Get-ChildItem -LiteralPath $Programs -Filter '*.exe' | Sort-
     $stderr = Join-Path $work 'err.txt'
     $process = Start-Process -FilePath $image.FullName -WorkingDirectory $work -PassThru -NoNewWindow `
         -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    if (-not $process.WaitForExit(120000)) { $process.Kill(); 'killed after 120 s' }
+    if (-not $process.WaitForExit(120000)) { $process.Kill($true); $process.WaitForExit(); $failed += $name; "killed after 120 s" }
     $code = $process.ExitCode
     "exit code $code ($('0x{0:X8}' -f ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$code), 0))))"
     '--- stdout'
@@ -24,6 +31,15 @@ foreach ($image in (Get-ChildItem -LiteralPath $Programs -Filter '*.exe' | Sort-
     '--- stderr'
     $report = @(Get-Content -LiteralPath $stderr -ErrorAction SilentlyContinue)
     $report | ForEach-Object { "  $_" }
+    $baseName = $name -replace "-release$", ""
+    $expected = [IO.File]::ReadAllText((Join-Path $Programs "$baseName.expected"))
+    $wanted = [int](Get-Content -Raw -LiteralPath (Join-Path $Programs "$baseName.status"))
+    $actual = [IO.File]::ReadAllText($stdout).Replace("`r`n", "`n")
+    if ($code -ne $wanted -or $actual -cne $expected) {
+        "Expected status $wanted and stdout:"
+        $expected
+        $failed += $name
+    }
     $loadLine = $report | Where-Object { $_ -match '^load address 0x' } | Select-Object -First 1
     $frames = @($report | Where-Object { $_ -match '^0x[0-9a-f]+ in ' })
     if ($loadLine -and $frames.Count -gt 0 -and (Test-Path -LiteralPath $symbolizer)) {

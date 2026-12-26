@@ -34,10 +34,11 @@ unbuilt=""
 # A program marked `wine` passes under Wine only: it is not left for the Windows runner (also when Wine is not installed here)...
 wine_only_finish() {
     [[ $where == wine ]] || return 0
-        rm -f "$exe" "$out/$name.expected" "$out/$name.status"
+        rm -f "$exe"
         # ... but a --backtrace build of it goes to build/windows-debug, and the Windows job runs that one and prints
         # what happens to it (tools/windows/debug-programs.ps1: output, status, the symbolized stack of a crash).
         mkdir -p build/windows-debug
+        mv "$out/$name.expected" "$out/$name.status" build/windows-debug/
         "$compiler" build "$source" --target x86_64-windows -o "build/windows-debug/$name.exe" --fast --backtrace --no-cache \
             > "build/windows-debug/$name.log" 2>&1 || { cat "build/windows-debug/$name.log" >&2; fail "$name did not build with --backtrace"; }
         # --fast builds name the functions of a stack; a release one also has its file:line (<name>-release.exe.debug).
@@ -96,6 +97,7 @@ while read -r source status where; do
         rm -f "$exe.asm"
         if grep -qxF "$source" tests/cases/windows/arm64-debug.txt; then
             mkdir -p build/windows-arm64-debug
+            cp "$out/$name.expected" "$out/$name.status" build/windows-arm64-debug/
             "$compiler" build "$source" --target "$target" -o "build/windows-arm64-debug/$name.exe" --fast --backtrace --no-cache \
                 > "build/windows-arm64-debug/$name.log" 2>&1 || { tail -5 "build/windows-arm64-debug/$name.log" >&2; fail "$name did not build with --backtrace for $target"; }
             "$compiler" build "$source" --target "$target" -o "build/windows-arm64-debug/$name-release.exe" --backtrace --no-cache \
