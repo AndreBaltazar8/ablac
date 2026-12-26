@@ -56,4 +56,27 @@ fi
 grep -Fq 'error[E_SEMANTIC]: mutex.with.result:string' "$output_directory/filename.log"
 grep -Fq 'Return a scalar such as a job index and do I/O after `with` releases the lock' "$output_directory/filename.log"
 
+
+# A method a handle does not have names the ones it has.
+cat > "$output_directory/members.ab" <<'AB'
+resource class Counter(var value: int)
+fun main {
+    val state = Mutex(Counter(0))
+    state.withLock { var c -> c.value }
+    state.with()
+    val owner = Shared(Counter(1))
+    owner.borrow()
+    val seen = owner.downgrade()
+    seen.lock()
+    val hits = Cell(1)
+    hits.update(2)
+}
+AB
+if "$compiler" --emit-llvm "$output_directory/members.ab" > /dev/null 2> "$output_directory/members.log"; then exit 1; fi
+for line in '`Mutex<Counter>` has no method called `withLock`.' '`Mutex.with` takes one function' \
+    '`Shared<Counter>` has no method called `borrow`.' '`Weak<Counter>` has no method called `lock`.' \
+    '`Cell<int>` has no method called `update`.' 'Use `.with { var value -> … }`' 'Read it with `.get()`'; do
+    grep -Fq "$line" "$output_directory/members.log" || { cat "$output_directory/members.log" >&2; exit 1; }
+done
+
 echo 'mutex: synchronized clone/with + staging + LLVM passed'
