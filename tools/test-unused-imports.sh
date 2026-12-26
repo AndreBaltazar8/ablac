@@ -223,7 +223,7 @@ grep -qxF 'warning[W_UNUSED_IMPORT]: main.ab: nothing `import "./kit.ab"` declar
 # (main.ab line 3, and idle.ab line 4, a module main.ab imports, after two comment lines), in a build as in the analysis.
 if (cd "$work/provider" && ABLA_PACKAGE_CACHE="$work/provider/cache" "$compiler" build main.ab -o program --fast --offline) \
     > "$work/provider-unlocked.log" 2>&1; then fail "provider: built with nothing locked" "$work/provider-unlocked.log"; fi
-grep -q 'E_PACKAGE_IMPORT\]: locked package `provided`' "$work/provider-unlocked.log" && grep -q '^ *--> .*main\.ab:3:' "$work/provider-unlocked.log" && grep -q '^ *--> .*idle\.ab:4:' "$work/provider-unlocked.log" ||
+grep -q 'E_PACKAGE_IMPORT\]: `provided` has no abla.lock' "$work/provider-unlocked.log" && grep -q '^ *--> .*main\.ab:3:' "$work/provider-unlocked.log" && grep -q '^ *--> .*idle\.ab:4:' "$work/provider-unlocked.log" ||
     fail "provider: the unlocked import is not E_PACKAGE_IMPORT at main.ab:3 and idle.ab:4" "$work/provider-unlocked.log"
 rm -rf "$work/provider/.abla" "$work/provider/program"
 (cd "$work/provider" && ABLA_PACKAGE_CACHE="$work/provider/cache" "$compiler" package update --project .) \
