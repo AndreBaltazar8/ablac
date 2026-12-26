@@ -122,7 +122,8 @@ class HttpRouter(
     val literalRouteBuckets: array<array<int>> = [],
     val parameterizedRouteIndexes: array<int> = [],
     val routeFingerprints: array<int> = [],
-    val indexedRouteMarkers: array<int> = []
+    val indexedRouteMarkers: array<int> = [],
+    val fallback: array<(HttpRequest) -> HttpResponse> = []
 )
 
 // Registers handlers on an existing router under one API version.
@@ -1822,6 +1823,13 @@ private fun httpVersionCompare(left: string, right: string): int {
     result
 }
 
+/// Sets the handler for unmatched requests, replacing any previous one. Without a handler, dispatch returns a plain 404.
+fun HttpRouter.notFound(handler: (HttpRequest) -> HttpResponse): HttpRouter {
+    this.fallback.clear()
+    this.fallback.append(handler)
+    this
+}
+
 // Registers an unversioned GET handler for path `pattern`. Returns this router for chaining.
 fun HttpRouter.get(
     pattern: string,
@@ -1987,8 +1995,11 @@ private fun httpRequestRouted(request: HttpRequest, match: HttpPathMatch): HttpR
 // or construct `HttpRequest("GET", "/x", "name=Ada", [], "", [], [])` directly.
 fun HttpRouter.dispatch(request: HttpRequest): HttpResponse {
     val selection = this.selectRoute(request)
-    if (selection.index < 0) httpText("not found", 404)
-    else {
+    if (selection.index < 0) {
+        if (this.fallback.size == 0) return httpText("not found", 404)
+        val missing = this.fallback[0]
+        return missing(request)
+    } else {
         val handler = this.routes[selection.index].handler
         handler(httpRequestRouted(request, selection.match))
     }
@@ -2081,7 +2092,8 @@ private fun HttpRouter.selectRoute(request: HttpRequest): HttpRouteSelection {
 /// `dispatch` with a context.
 class HttpContextRouter<C>(
     val router: HttpRouter,
-    val handlers: array<(HttpRequest, var: C) -> HttpResponse>
+    val handlers: array<(HttpRequest, var: C) -> HttpResponse>,
+    val fallback: array<(HttpRequest, var: C) -> HttpResponse> = []
 )
 
 /// An empty router whose handlers take a context of type `C`, reading the requested API version from `versionHeader`:
@@ -2091,6 +2103,13 @@ fun <C> httpContextRouter(versionHeader: string = "Abla-Version"): HttpContextRo
 
 // The handler the inner router of an HttpContextRouter holds: its dispatch calls the context handler at the same index instead.
 private fun httpContextRouteSlot(request: HttpRequest): HttpResponse = httpText("not found", 404)
+
+/// Sets the handler for unmatched requests, replacing any previous one. Without a handler, dispatch returns a plain 404.
+fun <C> HttpContextRouter<C>.notFound(handler: (HttpRequest, var: C) -> HttpResponse): HttpContextRouter<C> {
+    this.fallback.clear()
+    this.fallback.append(handler)
+    this
+}
 
 /// Registers `handler` for `method`, path `pattern` and API `version` ("" for none), then returns the same router.
 fun <C> HttpContextRouter<C>.addRoute(
@@ -2145,8 +2164,11 @@ fun <C> HttpContextRouter<C>.options(pattern: string, handler: (HttpRequest, var
 /// or construct `HttpRequest("GET", "/x", "name=Ada", [], "", [], [])` directly.
 fun <C> HttpContextRouter<C>.dispatch(request: HttpRequest, var context: C): HttpResponse {
     val selection = this.router.selectRoute(request)
-    if (selection.index < 0 || selection.index >= this.handlers.size) httpText("not found", 404)
-    else {
+    if (selection.index < 0) {
+        if (this.fallback.size == 0) return httpText("not found", 404)
+        val missing = this.fallback[0]
+        return missing(request, context)
+    } else if (selection.index >= this.handlers.size) httpText("not found", 404) else {
         val handler = this.handlers[selection.index]
         handler(httpRequestRouted(request, selection.match), context)
     }

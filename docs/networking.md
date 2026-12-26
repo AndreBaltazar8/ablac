@@ -239,6 +239,7 @@ fun main {
 | `httpRouter(versionHeader = "Abla-Version")` | a router; `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `route(method, pattern, handler)` add routes; `:name` segments are parameters |
 | `router.version("2025-01-01").get(...)` | a versioned route, chosen by the version header ([standard-library.md](standard-library.md#http-versioning)) |
 | `router.dispatch(request)` | the response for one request (404 when no route matches) |
+| `router.notFound(handler)` | replace the plain 404 for unmatched requests. The handler receives the original request and returns its response. |
 | `request.header(name)` | header value or `""` if absent. Header names are case-insensitive. |
 | `request.routeParameter(name)`, `request.queryParameter(name)` | route value or raw, still percent-encoded query value respectively. Both return `""` if absent. |
 | `request.parameter(name)` | route first, then raw query, then `""`. Read [submitted form fields](#reading-a-submitted-html-form) from `request.body`. |
@@ -284,6 +285,8 @@ fun main {
 ```
 
 The context router has the same route methods (`addRoute(method, pattern, version, handler)` for a versioned route), and
+Use `router.notFound(handler)` with a context handler to handle an unmatched request. Like other handlers on this router, it takes `(request: HttpRequest, var context: App)` and returns `HttpResponse`.
+
 `router.dispatch(request, context)` runs one request, as in a test. `serveHttpContextOnce`, `serveHttpContextOnListener` and their
 `...With(..., options, context)` forms match the context-free ones. A top-level `val` also works for shared state, but there is one per
 process, and a test can't start from a fresh one.
