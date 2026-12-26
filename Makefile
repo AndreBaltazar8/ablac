@@ -759,6 +759,7 @@ test-serial: ablac
 	tools/test-linux-arguments.sh $(COMPILER)
 	tools/test-linux-io.sh $(COMPILER)
 	tools/test-linux-process.sh $(COMPILER)
+	tools/test-worker-signals.sh $(COMPILER)
 	tools/test-linux-sleep.sh $(COMPILER)
 	tools/test-linux-syscall.sh $(COMPILER)
 	tools/test-aarch64-linux.sh $(COMPILER)

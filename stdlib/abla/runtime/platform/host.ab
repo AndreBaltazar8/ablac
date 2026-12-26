@@ -2083,6 +2083,35 @@ trusted fun __ablaRuntimeHostHeapUnlock(mutex: int): void {
     if (mutex != 0) __ablaRuntimePlatformMutexUnlock(mutex)
 }
 
+// Program-owned TLS (also with a prebuilt heap): bits to release on exec,
+// the set and previous mask for pthread_create, and active program watches.
+trusted fun __ablaRuntimePlatformWorkerSignals(): int =
+    nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+
+/// Install the inherited exec mask before dispatching the closure.
+trusted fun __ablaRuntimePlatformWorkerEnter(control: int): void =
+    ablaRuntimeStoreI64(__ablaRuntimePlatformWorkerSignals(), ablaRuntimeLoadI64(control + 88))
+
+// Block before pthread_create so even a worker that hasn't run yet cannot
+// take a process-directed shutdown signal away from the main thread.
+trusted fun __ablaRuntimePlatformStartWorker(control: int, entry: int): bool {
+    val state = __ablaRuntimePlatformWorkerSignals()
+    val set = state + 8
+    val previous = state + 16
+    ablaRuntimeStoreI64(set, 16387)
+    ablaRuntimeStoreI64(previous, 0)
+    val masked = __ablaRuntimeOsWorkerMask(0, set, previous)
+    val added = if (masked) 16387 & ~ablaRuntimeLoadI64(previous) else 0
+    val inherited = ablaRuntimeLoadI64(state) | (ablaRuntimeLoadI64(state + 24) & 16387)
+    ablaRuntimeStoreI64(control + 88, inherited | added)
+    val created = __ablaRuntimePlatformThreadCreate(control + 72, entry, control)
+    if (added != 0) {
+        ablaRuntimeStoreI64(set, added)
+        if (!__ablaRuntimeOsWorkerMask(1, set, 0)) ablaRuntimeTrap()
+    }
+    created
+}
+
 /// Starts a thread and records the handle, returning false and rolling back tracking if creation fails.
 trusted fun __ablaRuntimePlatformThreadCreate(
     handle: int,

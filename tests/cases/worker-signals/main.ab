@@ -1,0 +1,72 @@
+// The program tests the masks itself, including across exec. Use the same
+// fixture as the replacement so no shell can reset a mask on the way.
+import "abla/process"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+trusted fun mask(): int {
+    val bits = nativeByteBuffer(8)
+    val status = linuxSyscall4(14, 0, 0, nativePointerAddress(bits.address), 8)
+    val value = bits.loadI64(0)
+    bits.close()
+    if (status == 0) value & 16387 else -1
+}
+
+trusted fun replace(): int {
+    if (mask() != 16387) return 2
+    if (linuxCommand("/no/such/program").execute() != 127 || mask() != 16387) return 3
+    val next = if (processArgument(0) == "preblocked") "preserve" else "child"
+    linuxCommand(linuxArgument(-1)).argument(next).execute()
+}
+
+fun nested(): int {
+    val t = thread { replace() }
+    await t
+}
+
+trusted fun main: int {
+    val mode = processArgument(0)
+    if (mode == "child") return if (mask() == 0) 0 else 4
+    if (mode == "preserve") return if (mask() == 2) 0 else 9
+    val bits = nativeByteBuffer(8)
+    bits.storeI64(0, 16387)
+    linuxSyscall4(14, 1, nativePointerAddress(bits.address), 0, 8)
+    if (mode == "preblocked") {
+        bits.storeI64(0, 2)
+        linuxSyscall4(14, 0, nativePointerAddress(bits.address), 0, 8)
+    }
+    bits.close()
+    if (mode == "exec" || mode == "preblocked") {
+        val w = watchSignals([signalTerminate])
+        val t = thread { nested() }
+        val s = await t
+        w.close()
+        return s
+    }
+    if (mode == "default") {
+        val t = thread {
+            sleep(80)
+            linuxSyscall2(62, linuxProcessId(), signalTerminate)
+            sleep(100)
+        }
+        await t
+        return 5
+    }
+    val t = thread { mask() }
+    if (await t != 16387 || mask() != 0) return 6
+    val watch = watchSignals([signalTerminate])
+    if (!watch.started) return 7
+    val worker = thread {
+        val inner = watchSignals([signalTerminate])
+        linuxSyscall2(62, linuxProcessId(), signalTerminate)
+        val signal = inner.received(2000)
+        inner.close()
+        if (mask() == 16387) signal else -1
+    }
+    val received = await worker
+    watch.close()
+    if (received != signalTerminate || mask() != 0) return 8
+    0
+}

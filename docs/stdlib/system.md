@@ -563,6 +563,9 @@ conflict is reported in `launchError` before starting any stage.
 
 A signal doesn't interrupt anything here: `watchSignals` blocks those named, and `received` reads them when the program
 looks, so cleaning up is ordinary code. Children started meanwhile get signals as usual.
+On Linux and macOS, a worker started with `thread` blocks HUP, INT and TERM from the start.
+Watch these on the main thread. A watch in a worker alone leaves the main thread exposed,
+even while it waits in `await`. Without a watch, the usual default actions still apply.
 
 ```abla
 import "abla/fs"

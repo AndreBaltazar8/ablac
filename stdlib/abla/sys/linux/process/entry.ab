@@ -229,12 +229,14 @@ trusted fun linuxReexecute(): void {
         index = index + 1
     }
     val vector = linuxArgumentVector(arguments)
+    linuxWorkerExecMask(1)
     linuxSyscall3(
         59,
         nativeCStringAddress("/proc/self/exe"),
         nativePointerAddress(vector.address),
         nativePointerAddress(linuxEnvironmentPointer())
     )
+    linuxWorkerExecMask(0)
     vector.close()
     return
 }
@@ -250,12 +252,14 @@ trusted fun linuxReexecuteWithEnvironment(environment: array<string>): void {
     }
     val vector = linuxArgumentVector(arguments)
     val entries = linuxArgumentVector(environment)
+    linuxWorkerExecMask(1)
     linuxSyscall3(
         59,
         nativeCStringAddress("/proc/self/exe"),
         nativePointerAddress(vector.address),
         nativePointerAddress(entries.address)
     )
+    linuxWorkerExecMask(0)
     entries.close()
     vector.close()
     return
@@ -266,12 +270,14 @@ trusted fun linuxReexecuteWithEnvironment(environment: array<string>): void {
 // environment carry over. Only returns, with 127, when the exec fails.
 trusted fun linuxExecute(executable: string, arguments: array<string>): int {
     val vector = linuxArgumentVector(arguments)
+    linuxWorkerExecMask(1)
     linuxSyscall3(
         59,
         nativeCStringAddress(executable),
         nativePointerAddress(vector.address),
         nativePointerAddress(linuxEnvironmentPointer())
     )
+    linuxWorkerExecMask(0)
     vector.close()
     127
 }
@@ -434,6 +440,10 @@ trusted fun linuxSignalWatchGet(offset: int): int =
 
 // Writes a native word at byte `offset` in the calling thread's signal-watch state; does nothing when `offset` is not one of its words.
 trusted fun linuxSignalWatchSet(offset: int, value: int): void {
+    if (offset == 0) {
+        val state = __ablaRuntimePlatformWorkerSignals()
+        if (state != 0) ablaUnsafeStoreI64(nativePointerFromAddress(state + 24), value)
+    }
     if (linuxSignalWatchOffset(offset)) ablaUnsafeStoreI64(nativePointerFromAddress(linuxSignalWatchState() + offset), value)
     return
 }
@@ -485,6 +495,7 @@ private trusted fun linuxWindowsSpawn(
 
 private trusted fun linuxFork(): int {
     linuxSignalWatchState()
+    __ablaRuntimePlatformWorkerSignals()
     if (linuxForkFailureAt > 0) {
         linuxForkCount = linuxForkCount + 1
         if (linuxForkCount == linuxForkFailureAt) return -11
@@ -505,6 +516,15 @@ trusted fun linuxChildSetProcessGroup(group: int): int {
     // getpid 39, getpgid 121
     val wanted = if (group == 0) linuxSyscall0(39) else group
     if (linuxSyscall1(121, 0) == wanted) 0 else result
+}
+
+// Release just the worker's inherited signals on exec. A failed exec
+// returns to the worker, so put the mask back on that path.
+private trusted fun linuxWorkerExecMask(how: int): void {
+    val state = __ablaRuntimePlatformWorkerSignals()
+    if (state != 0 && ablaUnsafeLoadI64(nativePointerFromAddress(state)) != 0)
+        linuxSyscall4(14, how, state, 0, 8)
+    return
 }
 
 private trusted fun linuxExecUnblockSignals(): void {
@@ -573,12 +593,14 @@ private trusted fun LinuxCommand.execPrepared(
         ready = linuxRedirect(addresses.error, 577, 2)
     }
     if (ready) {
+        linuxWorkerExecMask(1)
         linuxSyscall3(
             59,
             addresses.executable,
             nativePointerAddress(vector.address),
             nativePointerAddress(environment.address)
         )
+        linuxWorkerExecMask(0)
     }
     127
 }
@@ -845,6 +867,7 @@ trusted fun linuxStartConfiguredProcess(
             if (output > 2) linuxSyscall1(3, output)
         }
         if (ready) {
+            linuxWorkerExecMask(1)
             linuxSyscall3(59, executableAddress, nativePointerAddress(vector.address), nativePointerAddress(environment.address))
         }
         linuxSyscall1(60, 127)
