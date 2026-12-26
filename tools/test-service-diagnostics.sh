@@ -111,7 +111,7 @@ import "abla/result"
 fun bad(req: HttpRequest): bool = req.parseJson() is Err
 fun main {}
 AB
-has '`is Err` checks a `Result`, but this value is `JsonParseResult`.'
+has 'For `JsonParseResult`, check `!result.succeeded` and read `result.error` on failure.'
 
 reject 1 <<'AB'
 import "abla/http"
