@@ -44,6 +44,7 @@ Declared compiler range: >=0.2.60, <0.3.0
 Git tags:
   v0.10.0
   v0.2.0
+To add the default branch from your project directory, run \`ablac package add fixture/metadata\`.
 EOF_EXPECT
 diff -u "$work/expected" "$work/info"
 diff -u <(printf 'existing lock\n') abla.lock
