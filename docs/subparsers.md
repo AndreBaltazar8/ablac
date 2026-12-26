@@ -552,6 +552,12 @@ records as misses.
 
 ## What the editor takes from the last build
 
+For `W_SUBPARSER_NOT_EXPANDED`, run `ablac build --project .` from the
+project root with the default cache enabled, then reopen the file.
+Rebuild after changing an input. For navigation into an argument, bind
+it before the invocation. For example, write `val n = step.next()`
+and pass `$minutes(n)` so the editor can resolve `next` in ordinary code.
+
 The editor never runs a program's own compile-time code, so a `$name(...)` of a subparser the program or a package registers is
 `opaque` there, and so is everything computed from it. A build that has its cache on records, beside the discovery records
 (`<cache>/discovery-v1-<compiler>/subparsers/`), what each such invocation expanded to and the declarations the program's compile-time

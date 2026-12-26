@@ -2669,6 +2669,8 @@ async function subparsers() {
     assert.equal(own_result.complete, true, 'a registration of the program is not a pending evaluation: ' + JSON.stringify(own_result.pending));
     assert.equal(notes.length, 1, JSON.stringify(notes));
     assert.equal(notes[0][1], 'W_SUBPARSER_NOT_EXPANDED');
+    const pending = doc(own_result, path.join(own, 'main.ab')).diagnostics[0];
+    assert.match(pending.help.join(' '), /ablac build --project .*cache.*inputs match/);
 
     // The editor never runs user subparsers, but must still diagnose the second registration at its call.
     const duplicate = fs.readFileSync('tests/cases/modules/subparser-registration-duplicate.ab', 'utf8');

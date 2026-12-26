@@ -87,6 +87,26 @@ stay local. To test a change, commit it in the library, create a new tag,
 edit the tag in the app's import and run `ablac package update` again.
 Keep machine-specific URLs out of shared projects.
 
+## Try a previous caller
+
+Before tagging the next release, run the last release's example against
+the candidate. From the library root, use the previous tag and put the
+file at the same depth as `examples/hello.ab` so its relative imports
+still reach the library under test.
+
+```sh
+set -e
+mkdir -p build
+git show v0.1.0:examples/hello.ab >build/previous.ab
+ablac run build/previous.ab
+```
+
+Compare its output with the previous release. Run this in CI alongside
+the current example. Renaming a function and updating its callers together
+can keep all the current tests green while breaking the old caller.
+This check covers only the API the example exercises. Keep examples of
+named arguments and expected return types for the calls users rely on.
+
 ## Use the published tag
 
 Make the library repository and tag available on GitHub. From a fresh

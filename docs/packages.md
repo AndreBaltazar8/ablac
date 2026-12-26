@@ -208,6 +208,21 @@ The build is otherwise unchanged. To migrate, build with
 and remove the key or the flag (see [strict imports](language.md#strict-imports)).
 CI that knowingly builds flat until then sets `ABLA_ALLOW_FLAT_IMPORTS=1`.
 
+## Trying a sibling checkout
+
+From `app/src/main.ab`, `import "../../meter/src/lib.ab"` reads the
+working files of a sibling checkout. Edits are visible immediately.
+A path import counts as the application's own code. Use it only for code
+you trust as your own. Remove obsolete grants under
+`[dependencyCompileCapabilities]` if the package is no longer a dependency.
+
+To test what a package user gets, replace that import with
+`import gitImportSource("meter", "file:///absolute/path/meter", "tag", "v0.1.0")`.
+Run `ablac package update` from the app. This selects committed files
+and records the revision and digest in `abla.lock`. Working tree edits
+in the checkout stay out of the app. Review any grants the package needs.
+Keep machine-specific paths out of shared projects.
+
 ## Subpaths
 
 `github("owner/repository/path")` is the package `owner/repository`, at the module
@@ -362,6 +377,10 @@ Create or explicitly refresh the lock with:
 ```sh
 ablac package update --project .
 ```
+
+An explicit update lists additions, removals and changed selectors or
+revisions, or prints `No package changes.` Review the full lock diff
+before committing it.
 
 Lock format version 2 records the provider kind, stable identity, selector,
 immutable revision, content-tree digest, and package entry. Git records also
