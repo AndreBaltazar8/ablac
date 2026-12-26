@@ -53,3 +53,17 @@ fun main {
 }
 AB
 grep -F 'E_PARSE_EXPRESSION' err >/dev/null || { cat err; exit 1; }
+refuse 'takes one byte limit and blocks' <<'AB'
+import "abla/io/lines"
+fun main {
+    var input = stdinLines()
+    val result = input.readLine(timeoutMilliseconds = 50, maximumBytes = 512)
+}
+AB
+refuse 'E_NAMED_ARGUMENT_TARGET' <<'AB'
+import "abla/io/lines"
+fun main {
+    var input = stdinLines()
+    val result = input.readLine(timeoutMilliseconds = 50)
+}
+AB
