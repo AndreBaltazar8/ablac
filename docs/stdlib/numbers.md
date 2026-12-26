@@ -85,10 +85,51 @@ fun main {
 // 13.37
 ```
 
-For a field like `12.50`, agree on a format first. For example, require one
-or more ASCII digits, a dot and exactly two ASCII digits. Validate that
-shape before removing the dot and parsing `1250` as cents. This rejects
-`12.5` instead of silently turning it into 125 cents. To print the amount,
+For a field like `12.50`, agree on the spelling first. This reader accepts
+an optional `+` or `-`, one or more ASCII digits, a dot and exactly two
+ASCII digits. It keeps the sign when it removes the dot, so the most
+negative `int` works too. A missing digit or overflow gives `null`.
+
+```abla
+import "abla/io"
+import "abla/text"
+
+fun cents(text: string): int? {
+    val dot = text.size - 3
+    val start = if (text.startsWith("-") || text.startsWith("+")) 1 else 0
+    if (dot <= start || text[dot] != 46) return null
+    for (i in start until text.size) {
+        if (i != dot && (text[i] < 48 || text[i] > 57)) return null
+    }
+    (text.slice(0, dot) + text.slice(dot + 1, text.size)).parseInt()
+}
+
+fun main {
+    for (price in ["0.29", "-12.50", "+0.05", "12.5", "1.234", ".99",
+                   "--1.00", "1.2x", "92233720368547758.07",
+                   "92233720368547758.08", "-92233720368547758.08",
+                   "-92233720368547758.09"]) {
+        val amount = cents(price)
+        if (amount == null) println("$price rejected")
+        else println("$price = $amount cents")
+    }
+}
+// output:
+// 0.29 = 29 cents
+// -12.50 = -1250 cents
+// +0.05 = 5 cents
+// 12.5 rejected
+// 1.234 rejected
+// .99 rejected
+// --1.00 rejected
+// 1.2x rejected
+// 92233720368547758.07 = 9223372036854775807 cents
+// 92233720368547758.08 rejected
+// -92233720368547758.08 = -9223372036854775808 cents
+// -92233720368547758.09 rejected
+```
+
+To print an amount as decimal text,
 [`appendFixed(total, 2)`](text.md#ablabytes-building-strings) puts the point back.
 
 ## `abla/math`
