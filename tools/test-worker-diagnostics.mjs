@@ -53,11 +53,10 @@ for (const global of [false, true]) {
 refused('another-read', 'fun main {\n var done = false\n var x = true\n val t = thread { done = x }\n await t\n}',
   'thread.capture-type:x:bool', 'TVar(false)', 2)
 
-const queue = 'var jobs: array<int> by TVar([])\nfun main { atomic {\n'
-refused('append', queue + ' jobs.append(1)\n} }', 'stm.outside-mutation:jobs.append()', 'change the copy')
-const replacement = queue + ' val copy = jobs.mapped { n -> n }\n copy.append(1)\n jobs = copy\n'
-refused('borrow', replacement + '}\n return\n}', 'ownership.borrow-escape:lambda:nonfresh', 'cannot return the borrowed object')
-compile('append-fixed', replacement + ' true\n}\n return\n}')
+const queue = (type, value, body) => 'class Job(val id: int)\nvar last: ' + type + ' by TVar(' + value + ')\nfun main { atomic {\n' + body
+refused('tvar-array', queue('array<int>', '[1]', ' last.size\n} }'), 'stm.value:array<int>', 'resource class behind a `Mutex`')
+const store = queue('Job', 'Job(1)', ' val next = Job(2)\n last = next\n')
+compile('store', store + '}\n return\n}')
 
 const job = 'fun main {\n val job = task { 1 }\n '
 for (const call of ['await job.timeout(50)', 'job.cancel()']) {

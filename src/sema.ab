@@ -15426,10 +15426,10 @@ class BootstrapAnalyzer(
         if (root != "" && this.hasVisibleLocal(root) &&
             this.visibleLocalScope(root) >= this.stmScopeFloor) {
             if (outside == "") return
-            bootstrapPendingTypedHelp = "`$root` is an object from outside the transaction, reached through `$outside`: an abandoned attempt would leave it changed. Change a copy made here, and assign that to a TVar"
+            bootstrapPendingTypedHelp = "`$root` is an object from outside the transaction, reached through `$outside`: an abandoned attempt would leave it changed. Make the change after `atomic` returns"
         }
         if (rebinds) this.headline("An abandoned transaction cannot undo an assignment to `$root`. Store the value in a TVar and assign to it inside `atomic`.")
-        else this.headline("An abandoned transaction cannot undo in-place changes to `$root`. Make a copy inside `atomic`, change the copy and assign it to the TVar.")
+        else this.headline("An abandoned transaction cannot undo in-place changes to `$root`. Make the change after `atomic` returns, or keep the value in a TVar.")
         this.fail("stm.outside-mutation:${if (what == "") root else what}@$at")
         return
     }
@@ -22871,6 +22871,28 @@ fun bootstrapInferCall(
             analyzer.aritySentence("The constructor for `$name`", required, declaration.parameters.size, expression.children.size)
             analyzer.fail("constructor.arity:${expression.text}")
         }
+        // What a TVar holds is reached outside its transaction too, so it may not change (abla/tls/pure keeps two objects
+        // there that nothing changes once made).
+        if (analyzer.isTransactionalType(expression.text) && analyzer.isRuntimeValueType(expression.text) &&
+            !bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(analyzer.currentSourceIdentity))) {
+            for (element in bootstrapGenericInstanceArguments(bootstrapNormalizeType(expression.text))) {
+                var seen: array<string> = []
+                val reason = bootstrapChannelValueReason(analyzer, element, seen)
+                if (reason == "") continue
+                val shown = bootstrapShownCodeType(element)
+                analyzer.headline("A TVar cannot hold `$shown`: $reason.")
+                analyzer.fail("stm.value:$shown")
+                if (bootstrapCollectSentences || analyzer.display != null) {
+                    val type = bootstrapNormalizeType(element)
+                    val repair = if (bootstrapIsArrayType(type) || bootstrapIsMapType(type))
+                        "To share it, put it in a resource class behind a `Mutex`. To pass items between threads, use a `Channel`."
+                        else if (reason.contains(" is a `var`"))
+                            "Make the field a `val`. To change the value, assign a new `$shown` inside `atomic`."
+                        else "A TVar holds numbers, `bool`, `string`, enums and classes whose fields are all `val`s of such types."
+                    analyzer.diagnostics += "help: $repair\n"
+                }
+            }
+        }
         if (analyzer.isChannelType(expression.text)) {
             for (element in bootstrapGenericInstanceArguments(bootstrapNormalizeType(expression.text))) {
                 var seen: array<string> = []
@@ -28464,7 +28486,7 @@ fun bootstrapCheckStm(var analyzer: BootstrapAnalyzer): void {
                 code = "stm.effect:thread:${names[target]}"
             } else if (inside && globals[target] != "") {
                 code = "stm.outside-mutation:${names[target]}:${globals[target]}"
-                bootstrapPendingTypedHelp = "`${names[target]}` changes `${globals[target]}` in place, which an abandoned attempt would leave changed. If a TVar holds it, change a copy and assign that to the TVar"
+                bootstrapPendingTypedHelp = "`${names[target]}` changes `${globals[target]}` in place, which an abandoned attempt would leave changed. Make the change after `atomic` returns"
             }
         }
         // (A call is recorded at each lookup of its callee: once per body.)
@@ -28488,7 +28510,7 @@ fun bootstrapCheckStm(var analyzer: BootstrapAnalyzer): void {
                 if (target == -3) analyzer.headline("Read `$name` inside `atomic { $name }`, then use the value outside the transaction.")
                 if (target == -2) analyzer.headline("Write to `$name` inside a transaction. Put the assignment inside `atomic { … }`.")
             }
-            if (kind == "lambda") analyzer.headline("A transaction cannot undo this change to outside state. Make a copy, change the copy and assign it to a TVar.")
+            if (kind == "lambda") analyzer.headline("A transaction cannot undo this change to outside state. Return the value from `atomic` and make the change after it.")
             if (kind == "call" && code.startsWith("stm.effect:thread:"))
                 analyzer.headline("A transaction cannot call `${names[target]}`, because it uses a channel or a thread and an abandoned attempt could not undo that. Call it before or after `atomic`.")
             if (kind == "call" && code.startsWith("stm.outside-mutation:"))

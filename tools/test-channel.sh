@@ -69,12 +69,12 @@ q.receive(40) }'
 refused '`Channel<int>` has no visible field called `capacity`.' 'fun main { val q = Channel<int>(1)
 val size = q.capacity }'
 
-refused 'A channel cannot carry `array<int>`: it can change after it is sent.' 'fun main { val c = Channel<array<int>>(1)
+refused 'A channel cannot carry `array<int>`: another thread could change it at the same time.' 'fun main { val c = Channel<array<int>>(1)
 c.send([1]) }'
 refused 'A channel cannot carry `P`: its field `x` is a `var`.' 'class P(var x: int)
 fun main { val c = Channel<P>(1)
 c.send(P(1)) }'
-refused 'its field `xs` is `array<int>`, which can change after it is sent' 'class Q(val xs: array<int>)
+refused 'its field `xs` is `array<int>`, which another thread could change at the same time' 'class Q(val xs: array<int>)
 fun main { val c = Channel<Q>(1)
 c.send(Q([1])) }'
 refused 'of its field `p`: its field `x` is a `var`' 'class P(var x: int)

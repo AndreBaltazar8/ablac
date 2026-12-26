@@ -77,7 +77,8 @@ fixtures=(
     resource-tvar resource-local
     mutation-local mutation-object mutation-global
     mutation-alias mutation-alias-loop mutation-alias-assigned mutation-alias-lent mutation-helper mutation-method
-    mutation-lambda assignment-result
+    mutation-lambda
+    value-array value-field value-generic
     control-return orelse-type reserved outside-transactional
 )
 diagnostics=(
@@ -89,8 +90,9 @@ diagnostics=(
     'stm.outside-mutation:seen' 'stm.outside-mutation:log.append()'
     'stm.outside-mutation:count:calls'
     'stm.outside-mutation:q.takeAt()' 'stm.outside-mutation:box.n' 'stm.outside-mutation:q.append()'
-    'stm.outside-mutation:q@' 'stm.outside-mutation:push:queue@118' 'stm.outside-mutation:Pool.push:items@182'
-    'stm.outside-mutation:total@' 'this body ends in an assignment, so its result is the object `queue` now holds'
+    'stm.outside-mutation:q@' 'stm.outside-mutation:push:queue@99' 'stm.outside-mutation:pool@154'
+    'stm.outside-mutation:total@'
+    'A TVar cannot hold `array<int>`: another thread could change it' 'its field `x` is a `var`' 'stm.value:array<string>'
     'stm.control:return' 'stm.orElse-type:i64:string'
     'annotation.reserved:__abla_runtime_value' 'stm.outside-atomic:total'
 )

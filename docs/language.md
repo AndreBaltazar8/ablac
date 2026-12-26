@@ -3281,45 +3281,10 @@ change only what can be put back. The compiler checks:
 | `stm.outside-atomic:<what>` | A TVar (or `retry`) reached outside any transaction: a function or method that reaches one outside an `atomic`, itself or through what it calls, runs only inside a transaction, and `main`, a global's initializer, a lambda (other than a transaction's body) and a top-level action can't be inside one |
 | `stm.effect:<effect>` | A transaction's body, or anything it calls, prints or reads the standard streams (`io`), touches the file system (`filesystem`), the network (`network`) or native code (`native`), or starts a thread or task (`thread`). Reading the clock, random numbers and the environment is allowed |
 | `stm.resource:<name>` | A `TVar` of a resource or affine type (`stm.resource:TVar<Ticket>`), or a resource-typed local declared in a transaction (`stm.resource:ticket`): an abandoned attempt would skip its drop |
-| `stm.outside-mutation:<what>` | Inside a transaction, a change to anything but a TVar or what the transaction made (its own locals and the objects they hold): assigning a captured local, a global or a field, changing an outside object (a field, an element, a mutating method, a `var` argument), replacing an outer delegate, or calling a function that changes a global or changes a TVar's value in place. A local that was given an outside object (`val q = queue`) is that object, and a lambda passed to a `var` parameter runs in the transaction, so its changes count too |
+| `stm.value:<type>` | A `TVar` of a type that can change once made ([what a TVar can hold](#what-a-tvar-can-hold)) |
+| `stm.outside-mutation:<what>` | Inside a transaction, a change to anything but a TVar or what the transaction made (its own locals and the objects they hold): assigning a captured local, a global or a field, changing an outside object (a field, an element, a mutating method, a `var` argument), replacing an outer delegate, or calling a function that changes a global. A local that was given an outside object (`val q = log.lines`) is that object, and a lambda passed to a `var` parameter runs in the transaction, so its changes count too |
 | `stm.control:return` | `return` inside a transaction's body, which is a closure: it would leave only the block |
 | `stm.orElse-type:<a>:<b>` | The alternatives of an `orElse` have unrelated types |
-
-An array, map or object in a TVar is part of that rule: the transaction can put
-back which value the TVar holds, not what was changed inside it. Change a copy
-and assign it:
-
-```abla
-import "abla/io"
-
-var queue: array<int> by TVar([1, 2, 3])
-
-fun put(item: int): void {
-    atomic {
-        val next = queue.mapped { n -> n }
-        next.append(item)
-        queue = next
-        true   // finish with a value other than the array just assigned
-    }
-    return
-}
-
-fun take(): int = atomic {
-    if (queue.size == 0) retry
-    val rest: array<int> = []
-    for (item in queue) rest.append(item)
-    val first = rest.takeAt(0)   // not `queue.takeAt(0)`
-    queue = rest
-    first
-}
-
-fun main {
-    put(4)
-    println("${take()} ${take()}, ${atomic { queue.size }} left")
-}
-// output:
-// 1 2, 2 left
-```
 
 ```abla error
 import "abla/io"
@@ -3332,6 +3297,38 @@ fun main: int = atomic {
 }
 // error: stm.effect:io:println
 ```
+
+### What a TVar can hold
+
+A TVar holds values that never change once made: numbers, `bool`, `string`,
+enums, another `TVar` or a channel, optional forms of these, and classes whose
+fields are all `val`s of such types. To change an object, assign a new one:
+
+```abla
+import "abla/io"
+
+var seat: Seat by TVar(Seat("free", 0))
+
+class Seat(val name: string, val version: int)
+
+fun reserve(name: string): bool = atomic {
+    val free = seat.name == "free"
+    if (free) seat = Seat(name, seat.version + 1)
+    free
+}
+
+fun main {
+    println("${reserve("Ana")} ${reserve("Rui")} ${atomic { seat.name }}")
+}
+// output:
+// true false Ana
+```
+
+An array, a map, a function or a class with a `var` field is
+`stm.value:<type>`. Code could keep such an object after the transaction and
+change it while another thread reads it. For a queue between threads use a
+[channel](concurrency.md#channels). For a list or map that threads share, put
+it in a resource class behind a [`Mutex`](ownership.md#sharing-cell-shared-weak-mutex).
 
 ## Modules and imports
 
