@@ -1,0 +1,64 @@
+import "abla/sys/linux"
+import "abla/io"
+import "abla/io/lines"
+import "abla/io/lines/signal"
+import "abla/result"
+import "abla/process"
+import "abla/unsafe/native"
+import "abla/unsafe/memory/raw"
+
+private trusted noescape extern:"c" fun signal(number: int, handler: i64*): i64*
+trusted fun ignoreSignal(number: i32): void { return }
+
+trusted fun main: int {
+    val mode = processArgument(0)
+    val watch = watchSignals([signalInterrupt])
+    if (!watch.started) return 1
+    defer { watch.close() }
+    var reader = stdinLines()
+    if (mode == "eintr") signal(10, nativePointerFromAddress(nativeFunctionAddress(ignoreSignal)))
+    if (mode == "closed") {
+        val inactive = reader.readLineWatching(SignalWatch(-1, false), 12)
+        if (inactive is Ok || inactive.error.code != "io.unsupported") return 2
+        watch.close()
+        val refused = reader.readLineWatching(watch, 12)
+        if (refused is Ok || refused.error.code != "io.watch") return 3
+        val plain = reader.readLine(12)
+        if (plain is Err || plain.value != "intact") return 4
+        return 0
+    }
+    if (mode == "buffered") {
+        val first = reader.readLineWatching(watch, 12)
+        if (first is Err || first.value != "first") return 5
+    }
+    val before = reader.lineNumber()
+    println("ready")
+    if (mode == "buffered" || mode == "eof") linuxSyscall2(62, linuxProcessId(), signalInterrupt)
+    val limit = if (mode == "limit") 5 else 12
+    val interrupted = reader.readLineWatching(watch, limit)
+    if (mode == "eintr") {
+        if (interrupted is Err || interrupted.value != "intact") return 6
+        return 0
+    }
+    if (interrupted is Ok || interrupted.error.code != "io.signal" ||
+        interrupted.error.status != signalInterrupt || reader.lineNumber() != before) return 7
+    println("signal")
+    val retry = reader.readLineWatching(watch, limit)
+    if (mode == "limit") {
+        if (retry is Ok || retry.error.code != "io.too_large") return 8
+        val sticky = reader.readLineWatching(watch, 100)
+        if (sticky is Ok || sticky.error.code != "io.too_large") return 9
+        return 0
+    }
+    if (retry is Err) return 10
+    if (mode == "eof") {
+        if (retry.value != null || reader.lineNumber() != 0) return 11
+        return 0
+    }
+    if (retry.value != "intact" || reader.lineNumber() != before + 1) return 12
+    if (mode == "buffered") {
+        val last = reader.readLineWatching(watch, 12)
+        if (last is Err || last.value != "last" || reader.lineNumber() != 3) return 13
+    }
+    0
+}

@@ -4,6 +4,7 @@
 |---|---|
 | `abla/io` | `print`, `println`, `eprint`, `eprintln`, line input, buffered writers |
 | `abla/io/buffered` | a buffered file writer |
+| `abla/io/lines/signal` | [interruptible standard input](#interruptible-standard-input) on Linux |
 | `abla/io/lines` | [buffered lines](#buffered-lines) from a regular file or standard input |
 | `abla/io/stdin` | [`readStdin`](#whole-standard-input) for bounded input through EOF |
 | `abla/fs` | `Path`: reading, writing, listing and watching files |
@@ -145,6 +146,70 @@ stdin to a child can lose the buffered bytes, even after close.
 
 Native hosts and WASI support standard input. For files on WASI grant a
 [working directory](../targets.md). A browser module has no host filesystem.
+
+### Interruptible standard input
+
+On Linux, use `input.readLineWatching(watch, maximumBytes)` from
+`abla/io/lines/signal` to let a watched signal wake a filter waiting for
+stdin. Give one reader exclusive use of stdin and one thread exclusive
+use of the watch. A pending signal wins even over buffered lines or EOF.
+`Err` with code `io.signal` carries the signal number in `status`.
+Retry on the same reader to resume a partial line. Its bytes count
+toward the limit and the line number advances only on a complete line.
+The usual EOF, byte limits and sticky read failures still apply.
+
+An inactive watch, a file reader or an unsupported host gives
+`io.unsupported`. A closed watch gives `io.watch`. Neither consumes input.
+The watch wakes a wait for input readiness. It cannot interrupt work
+already running, such as a write or a disk operation.
+
+The watch checks for a signal before every line, including lines already
+buffered. On an i9-13900K efficiency core running Linux, a default build counting a million
+lines of `short` plus LF from redirected stdin took about 37 ms of CPU time
+with `readLine` and 379 ms with `readLineWatching` (median of four runs
+each). That adds about 0.34 µs per watched line. Use the blocking reader
+when cancellation between records can wait.
+
+This single-writer filter labels input lines, exits with 130 on Ctrl-C
+and treats an early close by `head` as success. It handles SIGPIPE
+separately so a pending interrupt cannot be mistaken for a pipe close.
+
+```abla
+import "abla/io"
+import "abla/io/lines"
+import "abla/io/lines/signal"
+import "abla/process/signal"
+import "abla/result"
+
+fun main: int {
+    val watch = watchSignals([signalInterrupt, signalTerminate])
+    if (!watch.started) return 1
+    defer { watch.close() }
+    val pipe = watchSignals([signalPipe])
+    if (!pipe.started) return 1
+    defer { pipe.close() }
+    var input = stdinLines()
+    val out = bufferedStandardOutput()
+    while (true) {
+        val next = input.readLineWatching(watch, 65536)
+        if (next is Err) {
+            if (next.error.code == "io.signal") return 128 + next.error.status
+            eprintln(next.error.message)
+            return 1
+        }
+        val line = next.value ?? break
+        if (!out.writeLine("[local] $line") || !out.flush()) {
+            if (out.errorCode() == 32) {
+                pipe.received(0)
+                return 0
+            }
+            eprintln("Output failed (${out.errorCode()})")
+            return 1
+        }
+    }
+    0
+}
+```
 
 ## Whole standard input
 
@@ -720,6 +785,7 @@ recipe requires a started Linux watch and no other writer or signal consumer.
 A signal doesn't interrupt anything here: `watchSignals` blocks those named, and `received` reads them when the program
 looks, so cleaning up is ordinary code. A watched signal wakes a waiting
 `received` call. It does not wake a blocking `stdinLines().readLine`.
+For Linux filters see [interruptible standard input](#interruptible-standard-input).
 If you check the watch only between reads, Ctrl-C on idle input can leave
 the program waiting for another line or EOF. Check again after reading,
 before publishing a result. Children started meanwhile get signals as usual.

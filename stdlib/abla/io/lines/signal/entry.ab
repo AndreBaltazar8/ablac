@@ -1,0 +1,74 @@
+import "abla/io/lines"
+import "abla/process/signal"
+import "abla/result"
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../../split.ab"
+
+private noescape extern:"intrinsic" fun ablaHostIsMacOS(): bool
+
+// Two pollfd records. The signal descriptor belongs to a live watch.
+// A negative stdin descriptor ignores it during a buffered-line check.
+// Reuse the storage for one signalfd_siginfo only after poll has returned.
+private trusted fun lineWait(watch: SignalWatch, refill: bool): int {
+    val bytes = nativeByteBuffer(128)
+    val address = nativePointerAddress(bytes.address)
+    while (true) {
+        bytes.storeI64(0, watch.descriptor | (1 << 32))
+        bytes.storeI64(8, if (refill) 1 << 32 else 4294967295)
+        val ready = linuxSyscall3(7, address, 2, if (refill) -1 else 0)
+        if (ready == -4) continue
+        if (ready < 0) return ready
+        if (ready == 0 || bytes.load(6) == 0) return 0
+        if ((bytes.load(6) & 1) == 0) return -9
+        val read = linuxSyscall3(0, watch.descriptor, address, 128)
+        if (read == -4 || read == -11) continue
+        if (read == 128) return bytes.load(0)
+        return if (read < 0) read else -5
+    }
+    -5
+}
+
+/** Linux stdin only. A pending watched signal wins over a line or EOF.
+ *  io.signal carries its number in status. Retry on the same reader to
+ *  resume even a partial line. Use a single reader and an exclusive watch. */
+trusted fun LineReader.readLineWatching(watch: SignalWatch, maximumBytes: int): Result<string?> {
+    if (this.closed) return failed<string?>("io.closed", "The line reader is closed.")
+    if (!this.stdin || !watch.started || ablaHostIsMacOS())
+        return failed<string?>("io.unsupported", "Use a started signal watch and a standard input reader on Linux.")
+    if (watch.closed.get()) return failed<string?>("io.watch", "The signal watch is closed.")
+    val failedBefore = this.failure
+    if (failedBefore != null) return Err<string?>(failedBefore)
+    if (maximumBytes < 0) return failed<string?>("io.limit", "Use a non-negative byte limit.")
+    var refill = false
+    while (true) {
+        val signal = lineWait(watch, refill)
+        if (signal > 0) return Err<string?>(Failure("io.signal", "A watched signal interrupted input.", "", signal))
+        if (signal < 0) return Err<string?>(Failure("io.watch", "Could not wait for a signal.", "", -signal))
+        if (refill) {
+            // After EINTR wait on both descriptors again. A signal may
+            // now be pending. Never read more than the allocated chunk.
+            val bytes = nativeByteBuffer(65537)
+            val count = linuxSyscall3(0, 0, nativePointerAddress(bytes.address), 65536)
+            if (count == -4) continue
+            if (count < 0) {
+                val problem = Failure("io.read", "Could not read the next line.", "", -count)
+                this.failure = problem
+                return Err<string?>(problem)
+            }
+            if (count == 0) this.buffer.eof = true
+            else this.buffer.chunk = linuxExactString(bytes, count, 65537)
+        }
+        if (!this.buffer.scan(maximumBytes)) {
+            val problem = Failure("io.too_large", "The line exceeds the byte limit.")
+            this.failure = problem
+            this.buffer = __ablaLineBuffer()
+            return Err<string?>(problem)
+        }
+        if (this.buffer.text != null) this.returned += 1
+        if (this.buffer.text != null || this.buffer.eof) return Ok<string?>(this.buffer.text)
+        refill = true
+    }
+    Ok<string?>(null)
+}
