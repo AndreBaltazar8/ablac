@@ -197,6 +197,11 @@ path pattern to a handler, and `dispatch` runs it for one request. The
 same router serves `serveHttp(router, port)`, the event server below, or a
 test that builds requests by hand.
 
+For [JSON bodies](json.md#http-adapter), import `abla/http/json` for
+`request.parseJson()`, `httpJsonValue` and `httpPostJson`. Use the last
+one in a test to set the JSON content type. `httpPost` without explicit
+headers takes a body string and does not mark it as JSON.
+
 For unversioned routes on both routers, the first registered match wins.
 Register a literal path like `/users/me` before `/users/:id`, or the latter
 will capture `me` as the ID. A colon introduces a parameter. Braces in
@@ -307,6 +312,43 @@ The event and HTTPS servers take the same router and handlers, and keep the cont
 server from then on, and its handlers are the way to read or change it. `httpContextDispatcher(router, context)` is that pair on its own
 (`dispatch(request)`), for a server of your own. A no-escape (region) handler of the event server takes no context.
 `examples/todo-http-server.ab` is a small to-do list server built this way.
+
+The event server stores its context behind a copyable interface. The
+context cannot be a resource or hold one, even inside another class.
+For example, with abla-postgres, store a `PgConfig` and call `pgQuery` in
+the handler. This opens a connection per call. A reusable `PgClient`
+cannot go in that context. A synchronous query blocks the whole event loop.
+
+### Serve one small text file
+
+For a fixed file, check the read result so an empty file can still return
+200. This reads the whole file relative to the program's working directory.
+Keep the filename under your control. Passing a URL segment to `Path`
+would let the caller choose what the server reads.
+
+```text file=help.txt
+Post a note
+```
+
+```abla
+import "abla/fs"
+import "abla/http"
+import "abla/io"
+
+fun helpPage(request: HttpRequest): HttpResponse {
+    val file = Path("help.txt").readTextResult()
+    if (!file.succeeded) return httpText("help unavailable", 500)
+    httpText(file.text)
+}
+
+fun main {
+    val router = httpRouter()
+    router.get("/help", helpPage)
+    print(router.dispatch(httpGet("/help")).body)
+}
+// output:
+// Post a note
+```
 
 ### Reading a submitted HTML form
 
@@ -1026,7 +1068,9 @@ a quiet conversation can make as long as it likes.
 supports keep-alive and pipelined requests, content-length and chunked request
 bodies, HEAD, gzip negotiation, partial writes, connection/request ceilings,
 and pending-output backpressure. It can dispatch an `HttpRouter`, a router whose handlers take a
-context the server keeps (`httpEventServerContext`, see [HTTP routing](#http-routing)), or one framework callback. On SIGTERM or explicit stop it closes the listener first,
+context the server keeps (`httpEventServerContext`, see [HTTP routing](#http-routing)), or one framework callback.
+With `run()`, SIGTERM starts a drain. For [Ctrl-C and periodic work](#a-timer-and-ctrl-c-on-the-http-event-loop),
+drive the loop with `step`. A drain closes the listener first,
 prevents keep-alive reuse, flushes queued responses up to a configured drain
 deadline, and force-closes stalled peers. The WebSocket event server performs
 the equivalent bounded close-frame drain.
@@ -1160,6 +1204,60 @@ fun main {
 frames one event as a chunk. `httpGzipResponse(request, response, minimumBytes)`
 compresses a response when the client accepts gzip, and
 `httpChunkedResponse(chunks, status, headers)` renders a complete chunked response from an array of strings.
+
+### A timer and Ctrl-C on the HTTP event loop
+
+On Linux, use `run()` for automatic SIGTERM handling. For a periodic job
+and Ctrl-C, drive the loop yourself. Watch both signals on the main thread.
+`step(50)` waits up to 50 ms for I/O and returns the number of readiness
+events. The watch does not interrupt that wait. Check a monotonic clock
+even when the server is busy. Counting calls to `step` would make the timer
+run faster under load.
+
+```abla build
+import "abla/http"
+import "abla/http/event"
+import "abla/io"
+import "abla/net"
+import "abla/process"
+
+fun ping(request: HttpRequest): HttpResponse = httpText("ok")
+
+fun main: int {
+    val router = httpRouter()
+    router.get("/", ping)
+    val server = httpEventServer(router, ipv4Loopback(0))
+    if (server.listenError() != 0) {
+        eprintln("listen failed: ${server.listenError()}")
+        return 1
+    }
+    val watch = watchSignals([signalInterrupt, signalTerminate])
+    if (!watch.started) return 1
+    println("http://127.0.0.1:${server.localPort()}/")
+    var next = monotonicMilliseconds() + 1000
+    while (watch.received(0) == 0) {
+        server.step(50)
+        if (monotonicMilliseconds() >= next) {
+            eprintln("connections: ${server.activeConnections()}")
+            next = monotonicMilliseconds() + 1000
+        }
+    }
+    val status = server.drain()
+    watch.close()
+    status
+}
+```
+
+Save as `ping.ab`, run `ablac run ping.ab`, visit the printed URL and press
+Ctrl-C. `stop()` only starts the drain. `drain()` starts it if needed and
+services outstanding connections until they close or the drain deadline
+expires. A slow handler delays the timer and shutdown too. Keep each tick
+short.
+
+While editing, `ablac run --watch ping.ab` can apply a new body for `ping`
+on the same port. Look for `applied: ping` on stderr. Test shutdown with
+`ablac run ping.ab` or the built executable. Under `--watch`, Ctrl-C can
+terminate the compiler before the server drains.
 
 ## HTTP upgrade behavior
 
