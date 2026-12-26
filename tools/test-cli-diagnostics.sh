@@ -32,3 +32,14 @@ class Cli { fun parse(n: int): int = n }
 fun main { val v = Cli().parse() }
 AB
 ! grep -F 'processArguments' err || exit 1
+refuse 'Use `processEnvironmentOr`' <<'AB'
+import "abla/process/environment"
+import "abla/io"
+fun main { println(processEnvironment("USER")) }
+AB
+refuse 'but this value is' <<'AB'
+import "abla/io"
+fun processEnvironment(key: string): string? = null
+fun main { println(processEnvironment("USER")) }
+AB
+! grep -F 'processEnvironmentOr' err || exit 1
