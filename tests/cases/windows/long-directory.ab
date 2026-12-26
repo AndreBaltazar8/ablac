@@ -1,18 +1,26 @@
 // A directory opened by a path of more than 2040 characters: the descriptor of a directory keeps its search pattern (the path and "\*") in a page of
 // its own, which was a fixed 4096 bytes: a longer path was written past its end (an access violation at the page's end under Wine, the whole process
 // lost to a path of two and a half thousand characters). Directories one level at a time to 2300 characters, then the deepest opened, listed and removed.
-// The same program prints the same on Linux; a Windows without long paths enabled cannot make such a directory (programs.txt: wine).
+// Windows must work even when long paths are disabled for ordinary Win32 names.
 import "abla/io"
 import "abla/fs"
 import "abla/text"
 import "abla/sys/linux"
+import "abla/sys/linux/process"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
 trusted fun main: int {
+    if (linuxArgumentCount() > 0) {
+        val image = nativeByteBuffer(4096)
+        val n = linuxSyscall3(89, nativeCStringAddress("/proc/self/exe"), nativePointerAddress(image.address), 4096)
+        if (n <= 0 || image.adoptString(n).startsWith("//?/")) return 14
+        return 19
+    }
     val buffer = nativeByteBuffer(4096)
     val length = linuxSyscall2(79, nativePointerAddress(buffer.address), 4096)
-    val base = buffer.adoptString(length - 1) + "/long-directory-9"
+    val original = buffer.adoptString(length - 1)
+    val base = original + "/long-directory-9"
     val levels: array<string> = []
     var full = base
     levels.append(full)
@@ -36,6 +44,60 @@ trusted fun main: int {
     println("listed ${names.contains("ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")}")
     linuxSyscall1(3, listed.descriptor)
     linuxSyscall1(3, opened.descriptor)
+    // Forward slashes and ".." must be resolved before requesting verbatim syntax.
+    // The destination is absolute, and the relative source needs a separate slot.
+    val relative = full.slice(length, full.size)
+    val source = relative + "/../original.txt"
+    val moved = full + "/renamed.txt"
+    val madeFile = path(source).writeText("long path")
+    val renamed = linuxSyscall2(82, nativeCStringAddress(source), nativeCStringAddress(moved))
+    val checked = madeFile && renamed == 0 && !path(source).exists() && path(moved).readText() == "long path"
+    println("renamed $checked")
+    path(moved).remove()
+    val linked = full + "/linked.txt"
+    if (!path(moved).writeText("second")) return 1
+    val link = linuxSyscall2(86, nativeCStringAddress(moved), nativeCStringAddress(linked))
+    println("linked ${link == 0 && path(linked).readText() == "second"}")
+    path(linked).remove()
+    // Keep MAX_PATH a limit of the current directory, not of file operations.
+    val windows = linuxHostIsWindows()
+    val change = linuxSyscall1(80, nativeCStringAddress(full))
+    val cwd = nativeByteBuffer(4096)
+    val size = linuxSyscall2(79, nativePointerAddress(cwd.address), 4096)
+    if (size <= 0 || size > 4096) return 15
+    val after = cwd.adoptString(size - 1)
+    val expected = if (windows) original else full
+    if (after != expected || change != (if (windows) -36 else 0)) return 2
+    if (!path("cwd.txt").writeText("cwd") || path("cwd.txt").readText() != "cwd") return 3
+    path("cwd.txt").remove()
+    if (linuxCommand("/proc/self/exe").argument("child").run() != 19) return 4
+    if (linuxSyscall1(80, nativeCStringAddress(original)) != 0) return 5
+    val inLong = linuxCommand("/proc/self/exe").argument("child").directory(full)
+    if (windows) {
+        if (inLong.start().process != -36) return 6
+    } else if (inLong.run() != 19) return 7
+    println("cwd safe")
+
+    // A long lpApplicationName must include .exe even when the caller omits it.
+    val tool = full + "/check"
+    val executable = if (windows) tool + ".exe" else tool
+    if (!path(executable).writeText(linuxReadFile("/proc/self/exe", 67108864))) return 8
+    if (!windows && linuxSyscall2(90, nativeCStringAddress(executable), 448) != 0) return 9
+    if (linuxCommand(tool).argument("child").run() != 19) return 10
+    path(executable).remove()
+    println("long program started")
+    val batch = full + "/check.cmd"
+    if (!path(batch).writeText("@echo off\r\nexit /b 19\r\n")) return 11
+    val unsafe = linuxCommand(batch).argument("a&b")
+    if (windows) {
+        if (unsafe.start().process != -22) return 12
+    } else if (unsafe.run() == 19) return 13
+    path(batch).remove()
+    println("batch refused")
+    path(moved).remove()
+    // A path that cannot fit must be refused, never shortened to one that exists.
+    val tooLong = full + "/" + "a".repeat(33000)
+    println("refused ${!path(tooLong).exists()}")
     var index = levels.size
     while (index > 0) {
         index = index - 1

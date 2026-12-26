@@ -79,6 +79,8 @@ trusted noescape extern:"c" fun DeleteFileW(path: int): i32
 trusted noescape extern:"c" fun MoveFileExW(from: int, to: int, flags: int): i32
 /** kernel32 GetCurrentDirectoryW: stores the current directory as UTF-16 at buffer (size in characters); returns its length, or 0 on failure. */
 trusted noescape extern:"c" fun GetCurrentDirectoryW(size: int, buffer: int): i32
+/** kernel32 GetFullPathNameW: the absolute path length without the NUL, required capacity with it, or zero on failure. */
+private trusted noescape extern:"c" fun GetFullPathNameW(path: int, size: int, buffer: int, filePart: int): i32
 /** kernel32 SetCurrentDirectoryW: makes the UTF-16 path the current directory; returns non-zero on success, 0 on failure. */
 trusted noescape extern:"c" fun SetCurrentDirectoryW(path: int): i32
 /** kernel32 LockFileEx: locks the byte range (low, high lengths) of a file from the overlapped record's offset, shared or (flags 2) exclusive, failing at once with flags 1; waits otherwise; returns non-zero on success. */
@@ -394,7 +396,10 @@ private trusted fun __ablaRuntimeWindowsPathBuffer(): int {
 
 // The UTF-8 path at `text` as UTF-16 in the thread's buffer (`slot` 0 or 1), or 0 when it is too long or not valid.
 // "/proc/self/exe" is the running image (__ablaRuntimeWindowsImagePath), "/dev/null" the null device (NUL).
-private trusted fun __ablaRuntimeWindowsWidePath(text: int, slot: int): int {
+private trusted fun __ablaRuntimeWindowsWidePath(text: int, slot: int): int =
+    __ablaRuntimeWindowsConvertPath(text, slot, false, 248)
+
+private trusted fun __ablaRuntimeWindowsConvertPath(text: int, slot: int, linkTarget: bool, limit: int): int {
     val buffer = __ablaRuntimeWindowsPathBuffer()
     if (buffer == 0) return 0
     val wide = buffer + slot * 65536
@@ -402,8 +407,88 @@ private trusted fun __ablaRuntimeWindowsWidePath(text: int, slot: int): int {
         else if (__ablaRuntimeWindowsPathIs(text, "/dev/null")) __ablaRuntimeWord0("NUL")
         else text
     if (named == 0) return 0
-    if (int(MultiByteToWideChar(65001, 0, named, -1, wide, 32767)) <= 0) return 0
+    val units = int(MultiByteToWideChar(65001, 0, named, -1, wide, 32767))
+    if (units <= 0) return 0
+    // Includes the terminator. CreateDirectoryW needs room for an 8.3 name.
+    if (units <= limit) return wide
+    // A relative symlink target is data relative to the link, never to the process.
+    if (linkTarget && !__ablaRuntimeWindowsWideStarts(wide, units, "/") &&
+        !__ablaRuntimeWindowsWideStarts(wide, units, "\\") && !__ablaRuntimeWindowsWideStarts(wide + 2, units - 1, ":")) return wide
+    __ablaRuntimeWindowsLongPath(wide)
+}
+
+private trusted fun __ablaRuntimeWindowsWideStarts(wide: int, units: int, prefix: string): bool {
+    if (units < prefix.size) return false
+    var i = 0
+    while (i < prefix.size) {
+        if (ablaRuntimeLoadU8(wide + i * 2) != prefix[i] || ablaRuntimeLoadU8(wide + i * 2 + 1) != 0) return false
+        i = i + 1
+    }
+    true
+}
+
+// Verbatim names leave separators and dot components alone. Resolve first, in separate storage:
+// the other 64 KiB slot may still hold the source of a rename or hard link.
+private @noinline trusted fun __ablaRuntimeWindowsLongPath(wide: int): int {
+    if (__ablaRuntimeWindowsWideStarts(wide, 4, "\\\\?\\") || __ablaRuntimeWindowsWideStarts(wide, 4, "\\\\.\\")) return wide
+    val full = VirtualAlloc(0, 65536, 12288, 4)
+    if (full == 0) return 0
+    val count = int(GetFullPathNameW(wide, 32767, full, 0))
+    var result = 0
+    if (count > 0 && count < 32767) {
+        if (__ablaRuntimeWindowsWideStarts(full, count, "\\\\.\\")) {
+            // A DOS device such as NUL. Keep the original route.
+            result = wide
+        } else {
+            result = __ablaRuntimeWindowsPrefix(full, count, wide)
+        }
+    }
+    int(VirtualFree(full, 0, 32768))
+    result
+}
+
+// GetFullPathNameW may return a verbatim name itself, for example after a
+// forward-slash spelling of the prefix. Never turn that into a UNC share.
+private trusted fun __ablaRuntimeWindowsPrefix(full: int, count: int, wide: int): int {
+    val verbatim = __ablaRuntimeWindowsWideStarts(full, count, "\\\\?\\")
+    val share = !verbatim && __ablaRuntimeWindowsWideStarts(full, count, "\\\\")
+    val prefix = if (verbatim) "" else if (share) "\\\\?\\UNC\\" else "\\\\?\\"
+    val skip = if (share) 2 else 0
+    if (count - skip + prefix.size >= 32767) return 0
+    var i = 0
+    while (i < prefix.size) {
+        __ablaRuntimeWindowsStoreWide(wide, i * 2, prefix[i])
+        i = i + 1
+    }
+    var byte = skip * 2
+    while (byte < (count + 1) * 2) {
+        ablaRuntimeStoreU8(wide + (prefix.size - skip) * 2 + byte, ablaRuntimeLoadU8(full + byte))
+        byte = byte + 1
+    }
     wide
+}
+
+// A current directory past MAX_PATH can make even unrelated CreateProcessW
+// calls fail. Check the absolute spelling before changing process state.
+private trusted fun __ablaRuntimeWindowsDirectoryPath(text: int, slot: int): int {
+    val wide = __ablaRuntimeWindowsConvertPath(text, slot, false, 260)
+    if (wide == 0) return -36
+    val scratch = __ablaRuntimeWindowsPathBuffer() + (1 - slot) * 65536
+    val needed = int(GetFullPathNameW(wide, 260, scratch, 0))
+    if (needed == 0) return __ablaRuntimeWindowsErrno()
+    if (needed > 260) return -36
+    wide
+}
+
+// The OS supplied this UTF-16 buffer. Return the number of prefix units to
+// omit on output, restoring both leading separators for a UNC name.
+private trusted fun __ablaRuntimeWindowsDisplayOffset(wide: int, units: int): int {
+    if (!__ablaRuntimeWindowsWideStarts(wide, units, "\\\\?\\")) return 0
+    if (__ablaRuntimeWindowsWideStarts(wide, units, "\\\\?\\UNC\\")) {
+        ablaRuntimeStoreU8(wide + 12, 92)
+        return 6
+    }
+    4
 }
 
 // ---- the running image's path, "/proc/self/exe" ----
@@ -436,7 +521,8 @@ private trusted fun __ablaRuntimeWindowsImagePath(): int {
     val wide = VirtualAlloc(0, 65536, 12288, 4)
     if (wide == 0) return 0
     val count = int(GetModuleFileNameW(0, wide, 32767))
-    val length = if (count > 0 && count < 32767) int(WideCharToMultiByte(65001, 0, wide, -1, text, 98304, 0, 0)) else 0
+    val skip = if (count > 0 && count < 32767) __ablaRuntimeWindowsDisplayOffset(wide, count) else 0
+    val length = if (count > 0 && count < 32767) int(WideCharToMultiByte(65001, 0, wide + skip * 2, -1, text, 98304, 0, 0)) else 0
     int(VirtualFree(wide, 0, 32768))
     if (length <= 0) return 0
     var index = 0
@@ -491,7 +577,9 @@ private trusted fun __ablaRuntimeWindowsReadLink(path: int, buffer: int, size: i
     if (returnedBytes > 16384 || 20 + offset + length > returnedBytes) return -5
     // as UTF-8 in the first half, which the path no longer needs
     val text = __ablaRuntimeWindowsPathBuffer()
-    val bytes = if (length > 0) int(WideCharToMultiByte(65001, 0, data + 20 + offset, length / 2, text, 65536, 0, 0)) else 0
+    val target = data + 20 + offset
+    val skip = __ablaRuntimeWindowsDisplayOffset(target, length / 2)
+    val bytes = if (length > 0) int(WideCharToMultiByte(65001, 0, target + skip * 2, length / 2 - skip, text, 65536, 0, 0)) else 0
     if (length > 0 && bytes <= 0) return -5
     val count = if (bytes < size) bytes else size
     var index = 0
@@ -508,7 +596,7 @@ private trusted fun __ablaRuntimeWindowsReadLink(path: int, buffer: int, size: i
 // administrator) and marked a directory link when `target`, taken from the link's directory as a relative link is, is a directory.
 // A Windows without the flag (before 10 1703) is asked again without it.
 private trusted fun __ablaRuntimeWindowsSymlink(target: int, path: int): int {
-    val wideTarget = __ablaRuntimeWindowsWidePath(target, 0)
+    val wideTarget = __ablaRuntimeWindowsConvertPath(target, 0, true, 248)
     val wideLink = __ablaRuntimeWindowsWidePath(path, 1)
     if (wideTarget == 0 || wideLink == 0) return -2
     var length = 0
@@ -678,9 +766,9 @@ private trusted fun __ablaRuntimeWindowsAnchoredWide(directoryFd: int, name: int
     if (buffer == 0) return -12
     val directory = buffer
     val count = int(GetFinalPathNameByHandleW(handle, directory, 4000, 0))
-    // 0: the system cannot say (the callers fall back to the path call: ENOSYS); more than the buffer: a directory path of at most 4000 characters and a name of 254 are supported.
+    // 0: the system cannot say (the callers fall back to the path call: ENOSYS); more than the buffer: a directory path of fewer than 4000 characters and a name of 254 are supported.
     if (count == 0) return -38
-    if (count > 4000) return -36
+    if (count >= 4000) return -36
     val joined = buffer + at
     var copy = 0
     while (copy < count) {
@@ -717,7 +805,7 @@ private trusted fun __ablaRuntimeWindowsAnchoredVerify(handle: int, joined: int,
     val checked = buffer + 32768
     val count = int(GetFinalPathNameByHandleW(handle, checked, 4300, 0))
     if (count == 0) return -38
-    if (count > 4300) return -40
+    if (count >= 4300) return -40
     val expected = __ablaRuntimeWindowsWideLength(joined)
     if (count != expected) return -40
     if (int(CompareStringOrdinal(joined, expected, checked, count, 1)) != 2) return -40
@@ -935,8 +1023,11 @@ private trusted fun __ablaRuntimeWindowsDirectoryEntries(fd: int, buffer: int, c
 private trusted fun __ablaRuntimeWindowsWorkingDirectory(buffer: int, size: int): int {
     val wide = __ablaRuntimeWindowsPathBuffer()
     if (wide == 0) return -12
-    if (int(GetCurrentDirectoryW(32767, wide)) == 0) return __ablaRuntimeWindowsErrno()
-    val length = int(WideCharToMultiByte(65001, 0, wide, -1, buffer, size, 0, 0))
+    val count = int(GetCurrentDirectoryW(32767, wide))
+    if (count == 0) return __ablaRuntimeWindowsErrno()
+    if (count >= 32767) return -34
+    val skip = __ablaRuntimeWindowsDisplayOffset(wide, count)
+    val length = int(WideCharToMultiByte(65001, 0, wide + skip * 2, -1, buffer, size, 0, 0))
     if (length <= 0) return -34
     var index = 0
     while (index < length) {
@@ -1017,8 +1108,8 @@ private trusted fun __ablaRuntimeWindowsFileCall(number: int, a0: int, a1: int, 
     if (number == 79) return __ablaRuntimeWindowsWorkingDirectory(a0, a1)
     // chdir(path)
     if (number == 80) {
-        val wide = __ablaRuntimeWindowsWidePath(a0, 0)
-        if (wide == 0) return -2
+        val wide = __ablaRuntimeWindowsDirectoryPath(a0, 0)
+        if (wide < 0) return wide
         if (int(SetCurrentDirectoryW(wide)) == 0) return __ablaRuntimeWindowsErrno()
         return 0
     }
@@ -2221,6 +2312,39 @@ private trusted fun __ablaRuntimeWindowsAddInherited(array: int, count: int, han
     count + 1
 }
 
+// An explicit program path normally stays in the command line. Its module-name
+// field is limited to MAX_PATH. For a long path supply lpApplicationName too,
+// restoring the .exe suffix that CreateProcessW adds only when that field is null.
+// The application buffer belongs to this spawn and survives opening its streams.
+private trusted fun __ablaRuntimeWindowsApplication(program: int, wide: int): int {
+    val full = __ablaRuntimeWindowsPathBuffer()
+    if (full == 0) return -12
+    if (int(MultiByteToWideChar(65001, 0, program, -1, wide, 32767)) <= 0) return -36
+    val count = int(GetFullPathNameW(wide, 32767, full, 0))
+    if (count == 0) return __ablaRuntimeWindowsErrno()
+    if (count >= 32767) return -36
+    if (count < 248 || __ablaRuntimeWindowsWideStarts(full, count, "\\\\.\\")) return 0
+    var end = count
+    var at = count
+    while (at > 0) {
+        val unit = __ablaRuntimeWindowsLoadWide(full, (at - 1) * 2)
+        if (unit == 46) break
+        if (unit == 92 || unit == 47) {
+            if (end + 4 >= 32767) return -36
+            __ablaRuntimeWindowsStoreWide(full, end * 2, 46)
+            __ablaRuntimeWindowsStoreWide(full, end * 2 + 2, 101)
+            __ablaRuntimeWindowsStoreWide(full, end * 2 + 4, 120)
+            __ablaRuntimeWindowsStoreWide(full, end * 2 + 6, 101)
+            __ablaRuntimeWindowsStoreWide(full, end * 2 + 8, 0)
+            end = end + 4
+            break
+        }
+        at = at - 1
+    }
+    if (__ablaRuntimeWindowsPrefix(full, end, wide) == 0) return -36
+    wide
+}
+
 // The Windows-only system call 4001: starts the process the eight-word block describes; the process id or -errno.
 private trusted fun __ablaRuntimeWindowsSpawn(block: int): int {
     // a null block is how the standard library asks whether this is Windows: EINVAL (every other target answers ENOSYS)
@@ -2289,8 +2413,24 @@ private trusted fun __ablaRuntimeWindowsSpawn(block: int): int {
             VirtualFree(region, 0, 32768)
             return -2
         }
+    } else {
+        application = __ablaRuntimeWindowsApplication(program, applicationWide)
+        if (application < 0) {
+            int(VirtualFree(region, 0, 32768))
+            return application
+        }
     }
-    if (__ablaRuntimeWindowsIsBatch(program)) {
+    // Check both spellings before deciding whether to pass an application.
+    // The UTF-8 environment buffer is still unused at this point.
+    var batch = __ablaRuntimeWindowsIsBatch(program)
+    if (application != 0) {
+        if (int(WideCharToMultiByte(65001, 0, application, -1, environmentBytes, 524288, 0, 0)) <= 0) {
+            int(VirtualFree(region, 0, 32768))
+            return -22
+        }
+        batch = batch || __ablaRuntimeWindowsIsBatch(environmentBytes)
+    }
+    if (batch) {
         var checked = 1
         while (ablaRuntimeLoadI64(argv + checked * 8) != 0) {
             if (__ablaRuntimeWindowsBatchUnsafe(ablaRuntimeLoadI64(argv + checked * 8))) {
@@ -2299,6 +2439,8 @@ private trusted fun __ablaRuntimeWindowsSpawn(block: int): int {
             }
             checked = checked + 1
         }
+        // A batch file needs command-line dispatch. Never try to load it as an image.
+        if (hasSeparator) application = 0
     }
     ablaRuntimeStoreU8(commandBytes + length, 0)
     if (int(MultiByteToWideChar(65001, 0, commandBytes, length + 1, commandWide, 131072)) <= 0) {
@@ -2341,10 +2483,10 @@ private trusted fun __ablaRuntimeWindowsSpawn(block: int): int {
     }
     var directoryWide = 0
     if (directory != 0) {
-        directoryWide = __ablaRuntimeWindowsWidePath(directory, 1)
-        if (directoryWide == 0) {
+        directoryWide = __ablaRuntimeWindowsDirectoryPath(directory, 1)
+        if (directoryWide < 0) {
             int(VirtualFree(region, 0, 32768))
-            return -2
+            return directoryWide
         }
     }
     var offset = 0

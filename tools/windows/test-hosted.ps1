@@ -6,6 +6,8 @@
 param(
     [Parameter(Mandatory)][string]$Programs,
     [switch]$LookupFallbacks,
+    [switch]$LongPathsOnly,
+    [switch]$ExcludeLongPaths,
     [string]$Logs = 'build/windows-hosted-logs',
     [string[]]$Arguments = @()
 )
@@ -32,6 +34,13 @@ $env:ABLA_WINDOWS_TEST = 'two words and = signs'
 $env:ABLA_WINDOWS_UNICODE = 'héllo €'
 
 $failed = @()
+# Temporary isolation until the long-path case has passed on both runners.
+if ($LongPathsOnly) {
+    $images = @($images | Where-Object BaseName -eq 'windows-long-directory')
+    if ($images.Count -ne 1) { throw 'missing long-directory program' }
+} elseif ($ExcludeLongPaths) {
+    $images = @($images | Where-Object BaseName -ne 'windows-long-directory')
+}
 if ($LookupFallbacks) {
     $images = @($images | Where-Object BaseName -eq 'gc-lookup-main')
     if ($images.Count -ne 1) { throw 'gc-lookup-main.exe missing from the artifact' }

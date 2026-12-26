@@ -499,6 +499,12 @@ fun main {
 | `exit(code)` | end the program now (from `abla/process/exit`) |
 | `panic(message)` | print the message and a stack trace, and exit with status 101 |
 
+On Windows, file operations support long paths, but the working directory
+for the current process or a child must fit in 260 UTF-16 units including
+the terminating zero. A longer directory can prevent Windows from starting
+children. Changing to it or starting a child there fails with `ENAMETOOLONG`
+(`-36` at the system call boundary). Use an absolute file path instead.
+
 `ablac run file.ab -- a b` passes `a` and `b` as `processArgument(0)` and
 `processArgument(1)`. `processArguments()` returns `["a", "b"]` for that invocation. It leaves out
 `argv[0]` because that identifies the program itself. Read it with `processExecutable()`.
