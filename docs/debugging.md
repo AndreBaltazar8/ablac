@@ -6,6 +6,12 @@ each function is named after its declaration, and native code keeps a
 frame-pointer chain. Debuggers, crash reports and browser developer tools then
 show Abla stacks and sources.
 
+For a wrong value, start with `ablac build app.ab --fast -g -o app` so
+you can inspect locals and step through calls. Use the same build if an
+optimized panic trace lost the line you need. For a failure that only
+appears with optimization, or to profile the program, use
+`ablac build app.ab -g -o app` and expect line tables only.
+
 ## When a build has debug information
 
 | Build | Debug information |
@@ -179,6 +185,7 @@ as Abla wrote them (tools/test-debug-variables.sh):
 | an instance of a class | its fields: `{class = …, extension = 0, x = 2, y = 3}` (the first two are its header) |
 | a nullable instance | a pointer to it: `print *maybe` |
 | `array<int>`, `array<float>` | a pointer to `{length, capacity, data}`: `print *items.data@items.length` (gdb), `parray 3 items->data` (lldb) |
+| an array of class instances | each element in `data` is a box with `tag`, `flags`, `word0` and `word1`. To inspect fields, break where a function takes the individual instance as a parameter. |
 | any other value (a nullable string, a `Map`, ...) | the universal value `{tag, flags, word0, word1}` (`tag` 1 is null), its type named as Abla writes it (`string?`, `Map`) |
 
 ```text
@@ -188,6 +195,8 @@ Breakpoint 1, probe.describe (p=..., label=...) at probe.ab:18
 (gdb) info args
 p = {class = 4611826755781206992, extension = 0, x = 2, y = 3}
 label = {data = 0x7ffff7fb2744 "pt", length = 2}
+(gdb) print *label.data@label.length
+$1 = "pt"
 (gdb) info locals
 items = 0x7ffff7ea8080
 maybe = 0x7ffff7ea8030
@@ -198,11 +207,12 @@ total = 5
 ratio = 3.75
 ```
 
-If a function breakpoint shows `<optimized out>` for a parameter, try
-breaking on the first executable line of its body, as in `break probe.ab:18`.
-A string can share a buffer with the text after it. GDB may show that extra
-text when it follows the pointer. For a nonempty string with non-null
-`data`, use `print *label.data@label.length` to read exactly its bytes.
+For a nonempty string with non-null `data`, the print above reads exactly
+`label.length` bytes. A plain `print label` can show neighbouring data in
+a shared buffer. Check the preview before sharing a debugger transcript.
+
+If a parameter shows `<optimized out>` even on the first body line,
+break at the first use of that value or step there with `next`.
 
 The universal value's four words read as numbers (`tag` 1 is a null; its type carries the Abla name, `string?` or
 `Map`). What reads how, without the VS Code extension: gdb shows every row above as it is (a string as
@@ -247,8 +257,10 @@ ablac symbolize build/app crash.txt
 ```
 
 By hand, `atos -o build/app -l <load address> <address>` (macOS) or
-`addr2line -f -i -e build/app <address less the load address>` (Linux) give the
-same.
+`addr2line -f -i -e build/app <address less the load address>` (Linux) can locate
+a frame. GNU `addr2line` can miss calls inlined into `main`. On Linux try
+`llvm-symbolizer --inlining --obj=build/app <address less the load address>`
+for the full inline chain.
 
 On x86-64 Linux the runtime of a `--fast` program is a prebuilt object (the
 toolchain ships it, or the first `--fast` build in a cache compiles it), and its

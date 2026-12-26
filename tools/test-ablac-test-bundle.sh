@@ -213,7 +213,7 @@ for mode in bundled each; do
             { cat "$work/locations-$mode.out" >&2; fail "missing assertion location $line"; }
     done < "$checks"
     grep -qx '8 checks, 7 failed' "$work/locations-$mode.out" || fail "first assertion summary"
-    grep -qx '1 checks, 1 failed' "$work/locations-$mode.out" || fail "second assertion summary"
+    grep -qx '1 check, 1 failed' "$work/locations-$mode.out" || fail "second assertion summary"
     grep -qx '0 passed, 2 failed' "$work/locations-$mode.out" || fail "assertion suite summary"
 done
 echo 'test bundle: assertions identify caller files and lines in bundled and separate builds'
