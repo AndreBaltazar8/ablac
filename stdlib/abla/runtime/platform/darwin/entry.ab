@@ -789,8 +789,9 @@ trusted fun __ablaRuntimeDarwinEpollWait(queue: int, output: int, maximum: int, 
 // (sigpending 52, __sigwait 330: UNVERIFIED, from memory of xnu's syscalls.master). The descriptors (with whether
 // they are nonblocking, which a read must honour itself) are the ones read and close look for: a table of 16 slots,
 // each a descriptor + 1 (0 free) and a nonblocking flag, and the number in use at +256 (what the adapter's static
-// tables were). BSD numbers: read 3, close 6, kqueue 362, kevent 363.
-trusted fun __ablaRuntimeDarwinSignalState(): int = nativeStaticAllocate(264)
+// tables were). At +264: the signal __ablaRuntimeDarwinSignalDiscard is at work on, or 0.
+// BSD numbers: read 3, close 6, kqueue 362, kevent 363.
+trusted fun __ablaRuntimeDarwinSignalState(): int = nativeStaticAllocate(272)
 
 /// Returns the signal tracking slot for the descriptor, or -1 when it is untracked.
 trusted fun __ablaRuntimeDarwinSignalSlot(descriptor: int): int {
@@ -883,15 +884,41 @@ trusted fun __ablaRuntimeDarwinSignalfd(descriptor: int, mask: int, size: int, f
     watcher
 }
 
+// Accept a signal that is pending on another thread. Darwin queues a signal every thread blocks on one of them (usually
+// main), and sigpending shows only the caller's own: a worker that read it left it pending, and it ended the program
+// when main's watch closed. __sigwait would take it from any thread, but waits forever once another reader has.
+// Ignoring a signal drops it from every thread, and a kqueue still sees one that comes meanwhile. Only a signal with the
+// default action: a handler could not be put back (its trampoline is libSystem's). `scratch` holds a struct
+// __sigaction (24 bytes: handler, trampoline, mask, flags) and the current action (16). BSD sigaction 46.
+trusted fun __ablaRuntimeDarwinSignalDiscard(signal: int, scratch: int): void {
+    // SIGCHLD does nothing by default, and ignoring it would discard the status of a child that ends meanwhile.
+    if (signal == 20) return
+    val busy = __ablaRuntimeDarwinSignalState() + 264
+    // One thread at a time, or a second would take the first one's "ignore" for the program's own.
+    while (ablaRuntimeAtomicCompareExchangeI64(busy, 0, signal) != 0) ablaDarwinSyscall(20, 0, 0, 0, 0, 0, 0)
+    val current = scratch + 24
+    ablaRuntimeStoreI64(current, 1)
+    if (ablaDarwinSyscall(46, signal, 0, current, 0, 0, 0) == 0 && ablaRuntimeLoadI64(current) == 0) {
+        ablaRuntimeStoreI64(scratch, 1)
+        ablaRuntimeStoreI64(scratch + 8, 0)
+        // Flag 0x400, as libSystem passes it: the first action a process sets decides whether sigreturn is validated.
+        ablaRuntimeStoreI64(scratch + 16, 1024 << 32)
+        ablaDarwinSyscall(46, signal, scratch, 0, 0, 0, 0)
+        ablaRuntimeStoreI64(scratch, 0)
+        ablaDarwinSyscall(46, signal, scratch, 0, 0, 0, 0)
+    }
+    ablaRuntimeAtomicStoreI64(busy, 0)
+}
+
 // read 0 of a signalfd: up to 16 records of 128 bytes (ssi_signo at 0, the rest zero); EAGAIN 11 when a
-// nonblocking one has none. A mapping holds the kevents (512 bytes), a zero timespec (16) and the pending set and
-// the signal sigwait takes (8 each).
+// nonblocking one has none. A mapping holds the kevents (512 bytes), a zero timespec (16), the pending set and
+// the signal sigwait takes (8 each), and the discard's actions (40).
 trusted fun __ablaRuntimeDarwinSignalfdRead(slot: int, descriptor: int, output: int,
     length: int): int {
     var wanted = length / 128
     if (output == 0 || wanted == 0) return -22
     if (wanted > 16) wanted = 16
-    val memory = __ablaRuntimeDarwinScratch(544)
+    val memory = __ablaRuntimeDarwinScratch(584)
     if (__ablaRuntimeDarwinScratchFailed(memory)) return -12
     val events = memory
     val zero = memory + 512
@@ -905,11 +932,11 @@ trusted fun __ablaRuntimeDarwinSignalfdRead(slot: int, descriptor: int, output: 
             if (nonblocking) zero else 0)
     }
     if (measured == 0) {
-        __ablaRuntimeDarwinScratchFree(memory, 544)
+        __ablaRuntimeDarwinScratchFree(memory, 584)
         return -11
     }
     if (measured < 0) {
-        __ablaRuntimeDarwinScratchFree(memory, 544)
+        __ablaRuntimeDarwinScratchFree(memory, 584)
         return __ablaRuntimeDarwinResult(measured)
     }
     var index = 0
@@ -928,10 +955,12 @@ trusted fun __ablaRuntimeDarwinSignalfdRead(slot: int, descriptor: int, output: 
             ((ablaRuntimeLoadI32(pending) >> (signal - 1)) & 1) != 0) {
             ablaRuntimeStoreI64(pending, 1 << (signal - 1))
             ablaDarwinSyscall(330, pending, pending + 8, 0, 0, 0, 0)
+        } else if (signal > 0 && signal < 32) {
+            __ablaRuntimeDarwinSignalDiscard(signal, memory + 544)
         }
         index = index + 1
     }
-    __ablaRuntimeDarwinScratchFree(memory, 544)
+    __ablaRuntimeDarwinScratchFree(memory, 584)
     measured * 128
 }
 
@@ -1061,6 +1090,22 @@ trusted fun __ablaRuntimeDarwinFork(): int {
     // (src/darwin_fork_export.ab).
     if (!ablaHostIsMacOS() || ablaHostIsIOS()) return -38
     val child = abla_darwin_fork()
+    if (child == 0) {
+        // Forked while another thread discarded a signal: that thread is not here to restore the default action.
+        val busy = __ablaRuntimeDarwinSignalState() + 264
+        val signal = ablaRuntimeAtomicLoadI64(busy)
+        if (signal != 0) {
+            val action = __ablaRuntimeDarwinScratch(24)
+            if (!__ablaRuntimeDarwinScratchFailed(action)) {
+                ablaRuntimeStoreI64(action, 0)
+                ablaRuntimeStoreI64(action + 8, 0)
+                ablaRuntimeStoreI64(action + 16, 1024 << 32)
+                ablaDarwinSyscall(46, signal, action, 0, 0, 0, 0)
+                __ablaRuntimeDarwinScratchFree(action, 24)
+            }
+            ablaRuntimeAtomicStoreI64(busy, 0)
+        }
+    }
     // A failed fork is EAGAIN 11, its usual reason (reading errno would import ___error).
     if (child < 0) -11 else child
 }
