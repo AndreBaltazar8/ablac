@@ -59,6 +59,8 @@ in wall time with the same instruction counts
   against other languages, [README](../tools/bench-languages/README.md)),
   `make benchmark` (a full self-build), `tools/bench-json-stream.sh`,
   `tools/bench-http2-client.sh` and `tools/wasm-bench`.
+- [CSV ledger in Abla, Go and Node.js](measurements/ledger-2026-12-27.md)
+  compares file-to-file processing on four inputs.
 - The `abla-compare` HTTP benchmark compares an Abla web server with Go, Rust
   and Zig ones; its 2026-11-27 rerun across releases is
   [measurements/abla-compare-2026-11-27.md](measurements/abla-compare-2026-11-27.md).

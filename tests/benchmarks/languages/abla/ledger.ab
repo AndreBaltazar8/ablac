@@ -1,0 +1,125 @@
+import "abla/csv"
+import "abla/csv/file"
+import "abla/fs"
+import "abla/result"
+import "abla/process"
+import "abla/io"
+import "abla/date"
+import "abla/json"
+import "abla/integer"
+import "abla/text"
+
+fun cents(text: string): int? {
+    val dot = text.indexOf(".")
+    if (dot <= 0 || dot != text.size - 3) return null
+    val start = if (text.startsWith("-")) 1 else 0
+    if (dot == start) return null
+    for (i in start until text.size) {
+        if (i != dot && (text[i] < 48 || text[i] > 57)) return null
+    }
+    (text.slice(0, dot) + text.slice(dot + 1, text.size)).parseInt()
+}
+
+fun month(text: string): string? {
+    if (text.size != 10) return null
+    val stamp = utcIso8601Parse(text) ?? return null
+    utcDate(stamp).isoDate().slice(0, 7)
+}
+
+fun accountIndex(raw: string): Result<Map<string, string>> {
+    val parsed = jsonParse(raw)
+    if (!parsed.succeeded) return failed<Map<string, string>>("accounts.json", parsed.error.message)
+    val rows = parsed.value
+    if (!rows.isArray()) return failed<Map<string, string>>("accounts.shape", "expected an array")
+    val names: Map<string, string> = Map()
+    for (i in 0 until rows.size()) {
+        val row = rows.at(i)
+        val code = row.stringOrNull("account") ?? return failed<Map<string, string>>("accounts.id",
+            "missing account at $i")
+        val team = row.stringOrNull("team") ?? return failed<Map<string, string>>("accounts.team",
+            "missing team at $i")
+        if (code == "" || team == "" ||
+            names.has(code)) return failed<Map<string, string>>("accounts.key",
+                "empty or duplicate account at $i")
+        names.set(code, team)
+    }
+    Ok(names)
+}
+
+fun summarize(path: Path, names: Map<string, string>): Result<Map<string, int>> {
+    val opened = csvFile(path)
+    var reader = when (opened) {
+        is ResourceOk<CsvFileReader> -> move(opened.value)
+        is ResourceErr<CsvFileReader> -> return Err<Map<string, int>>(opened.error)
+        else -> return failed<Map<string, int>>("csv.open", "cannot open")
+    }
+    val header = reader.readHeader() ?? return
+    val day = csvColumnIndex(header, "date") ?? return
+    val amount = csvColumnIndex(header, "amount") ?? return
+    val id = csvColumnIndex(header, "account") ?? return
+    val totals: Map<string, int> = Map()
+    while (true) {
+        val next = reader.nextRow() ?? return
+        val row = next ?? break
+        val line = reader.rowLine()
+        val team = names.get(row[id]) ?? return failed<Map<string, int>>("ledger.id",
+            "$line: unknown account")
+        val period = month(row[day]) ?? return failed<Map<string, int>>("ledger.date",
+            "$line: invalid date")
+        val value = cents(row[amount]) ?? return failed<Map<string, int>>("ledger.amount",
+            "$line: invalid amount")
+        val key = period + team
+        val old = totals.get(key) ?? 0
+        val sum = old.addChecked(value) ?? return failed<Map<string, int>>("ledger.total",
+            "$line: total overflow")
+        totals.set(key, sum)
+    }
+    Ok(totals)
+}
+
+fun publish(prefix: string, totals: Map<string, int>): int {
+    val items: array<Json> = []
+    var csv = "month,team,cents\n"
+    for (key in totals.keys().sorted()) {
+        val period = key.slice(0, 7)
+        val team = key.slice(7, key.size)
+        val value = totals.get(key) ?? return 3
+        csv += csvRecord([period, team, "$value"]) + "\n"
+        items.append($json {"month": period, "team": team, "cents": value})
+    }
+    val out = Path(prefix + ".json").writeTextAtomicResult(jsonStringify(jsonArray(items)) + "\n")
+    if (!out.succeeded) {
+        eprintln("$prefix.json: ${out.operation} failed (${out.errorCode})")
+        return 3
+    }
+    val saved = Path(prefix + ".csv").writeTextAtomicResult(csv)
+    if (!saved.succeeded) {
+        eprintln("$prefix.csv: ${saved.operation} failed (${saved.errorCode})")
+        return 3
+    }
+    0
+}
+
+fun main: int {
+    val args = processArguments()
+    if (args.size != 3) {
+        eprintln("usage: ledger transactions.csv accounts.json output-prefix")
+        return 1
+    }
+    val config = Path(args[1]).readTextResult()
+    if (!config.succeeded) {
+        eprintln("${args[1]}: read failed (${config.errorCode})")
+        return 2
+    }
+    val names = accountIndex(config.text)
+    if (names is Err) {
+        eprintln("${args[1]}: ${names.error.message}")
+        return 2
+    }
+    val report = summarize(Path(args[0]), names.value)
+    if (report is Err) {
+        eprintln("${args[0]}:${report.error.message} ${report.error.detail}")
+        return 2
+    }
+    publish(args[2], report.value)
+}

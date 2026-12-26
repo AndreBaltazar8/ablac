@@ -27,6 +27,13 @@ remains shared: there is no isolated-core, fixed-frequency or cold-page-cache cl
 Do not wrap an entire long run in a shared-slot lease; each program releases it.
 Run long sessions under a user systemd unit so they survive an agent turn.
 
+## CSV ledger
+
+The [ledger comparison](../../docs/measurements/ledger-2026-12-27.md) has its own
+three-program runner, separate from the C-baseline suite. From the repository
+root, run `node tools/bench-languages/ledger.mjs ablac ledger-smoke --smoke`
+with Go and Node.js available. Use a fresh directory for each run.
+
 ## Workloads
 
 The six scalar tasks follow the [Benchmarks Game task definitions](https://benchmarksgame-team.pages.debian.net/benchmarksgame/description/summary.html).
