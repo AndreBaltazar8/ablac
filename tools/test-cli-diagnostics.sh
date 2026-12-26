@@ -43,3 +43,13 @@ fun processEnvironment(key: string): string? = null
 fun main { println(processEnvironment("USER")) }
 AB
 ! grep -F 'processEnvironmentOr' err || exit 1
+refuse E_PARSE_DEFER_BODY <<'AB'
+fun main { defer cleanup() }
+AB
+refuse E_PARSE_DEFER_BODY 2 <<'AB'
+fun main {
+    defer cleanup()
+    val missing =
+}
+AB
+grep -F 'E_PARSE_EXPRESSION' err >/dev/null || { cat err; exit 1; }
