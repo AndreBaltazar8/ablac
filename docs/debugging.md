@@ -73,9 +73,12 @@ What a debug build contains:
   library's (and any other absolute file outside the root) keep their absolute
   paths, which `--path-prefix-map OLD=NEW` rewrites (clang's
   `-fdebug-prefix-map`: `--path-prefix-map $ABLA_SYSROOT=/abla` makes the object
-  the same on every machine; a build that gives it skips the build cache). Run the
-  debugger from the project root and it finds the sources; elsewhere, map them
-  (`settings set target.source-map . /path/to/project` in lldb). The working
+  the same on every machine; a build that gives it skips the build cache).
+  If the entry is `src/main.ab` and you
+  start GDB from the project root, type `directory src` before `run`.
+  Otherwise a breakpoint can stop at the right line but show
+  `No such file or directory` instead of source. In LLDB use
+  `settings set target.source-map . /path/to/project/src`. The working
   directory never reaches the object, so a copy of a project built from its own
   root gives the same object, and a shared build cache (`--cache-dir`) serves
   both (tools/test-reproducible-paths.sh). A WebAssembly module's DWARF keeps

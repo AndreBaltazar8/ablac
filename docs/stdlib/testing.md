@@ -61,9 +61,35 @@ FAIL checks.ab (exit 1)
 0 passed, 1 failed
 ```
 
+## Rerun one failure
+
+Select a file by path. For `FAIL tests/age.test.ab:6: adult: expected 300, got 150`,
+run `ablac test tests/age.test.ab` from the same directory. Open line 6 to
+find the check. The runner runs the whole file. Neither the line number
+nor the label (`adult`) is a filter. Pass several paths to run a subset.
+
+| What you see | What to do next |
+|---|---|
+| A failed check | Read the expected and actual values. Check the order in `expectEqual(actual, expected)`. |
+| A panic with an executable path | On Linux or macOS, rerun the file with `--fast`. Look for `-->` below the stack for the first project line the runner could resolve. |
+| No progress | Run `ablac test -v --timeout 10 tests` on Linux or macOS. The last `RUN` names the active file. |
+
+For a wrong value, [debug the test](../debugging.md) as an ordinary
+program. For example, run
+`ablac build tests/age.test.ab --fast -g -o build/age`
+and run `gdb -q build/age -ex 'directory tests'` from the project root.
+This keeps relative fixture paths working. Set a breakpoint on the line
+that uses the suspect value and type `run`.
+
+## Running a suite
+
 `ablac test` builds each file (into `build/abla-test/`), runs it, prints
 `PASS <file>` or `FAIL <file> (exit <status>)`, and ends with a summary. Its
-exit status is 1 when any program failed. Use `--offline` to install locked
+exit status is 1 when any program failed, even if a line such as
+`FAIL tests/bounds.test.ab (exit 101)` shows a different status for the
+test process. The summary counts files, while `testsPassed()` counts checks.
+An empty selection exits 2.
+Use `--offline` to install locked
 packages from local copies only. Unknown options exit 2 before installation
 or testing. For a file name starting with a dash, put `./` before it.
 The runner accepts `--no-cache` and `--cache-dir <dir>` like `ablac build`.
