@@ -380,9 +380,9 @@ fun main {
     val listener = hostedTcpListen("127.0.0.1", 0)       // port 0: any free port
     val client = hostedTcpConnect("127.0.0.1", listener.localPort())
     val server = listener.accept()
-    client.writeResult("ping")
+    if (client.writeResult("ping").written != 4) return
     println("server got ${server.readResult(1024).bytes}")
-    server.writeResult("pong")
+    if (server.writeResult("pong").written != 4) return
     println("client got ${client.readResult(1024).bytes}")
 }
 // output:

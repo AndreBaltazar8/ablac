@@ -146,3 +146,29 @@ refuse_edit --prune
     fail "import-line: the test program does not build" "$work/import-line-build.log"
 [[ $("$work/import-line") == "import lines ok" ]] || fail "import-line: $("$work/import-line")"
 echo "fix-imports: a program missing project and standard imports builds after one run; reruns, --dry-run, an ambiguous name and a file outside the project change nothing; nothing is written through another user's scratch directory; a linked temporary directory works; only plain import lines are written"
+
+# Replacement needs a writable parent even when the file is writable.
+if [[ $(id -u) != 0 ]]; then
+    fresh app
+    mkdir "$work/readonly"
+    printf 'import "abla/text"\nfun main: int = 0\n' >"$work/readonly/main.ab"
+    trap 'chmod u+w "$work/app" "$work/readonly"' EXIT
+    chmod a-w "$work/app" "$work/readonly"
+    run no-add "$work/app/main.ab"
+    [[ $status == 1 ]] && grep -F 'could not write' "$work/no-add.log" | grep 'main.ab' >/dev/null &&
+        ! grep -F ': added ' "$work/no-add.log" || fail "claimed to add imports" "$work/no-add.log"
+    run no-prune "$work/readonly/main.ab" --prune
+    [[ $status == 1 ]] && grep -F 'could not write' "$work/no-prune.log" | grep 'main.ab' >/dev/null &&
+        ! grep -F ': removed import' "$work/no-prune.log" || fail "claimed to remove imports" "$work/no-prune.log"
+    grep -F 'import "abla/text"' "$work/readonly/main.ab" >/dev/null
+    chmod u+w "$work/app" "$work/readonly"
+    trap - EXIT
+fi
+# The standalone report applier must also refuse a target it cannot replace.
+mkdir "$work/blocked"
+printf '%s\t1\t1\tfoo\tlib.ab\timport "abla/io"\n' "$work/blocked" >"$work/report.tsv"
+"$compiler" build tools/fix-imports.ab --fast -o "$work/apply"
+status=0
+"$work/apply" "$work/report.tsv" >"$work/no-write.log" 2>&1 || status=$?
+[[ $status == 1 ]] && grep -F "could not write $work/blocked" "$work/no-write.log" >/dev/null &&
+    ! grep -F 'import(s) added' "$work/no-write.log" || fail "report applier claimed success" "$work/no-write.log"

@@ -132,6 +132,15 @@ fun bootstrapFixImportsParses(file: string, output: string): bool {
     false
 }
 
+// Only report edits that reached the file. A failed rollback is more
+// serious: the pruned version may still be on disk.
+private fun bootstrapFixImportsWrite(file: string, text: string, restoring: bool = false): bool {
+    if (Path(file).writeTextAtomic(text)) return true
+    val action = if (restoring) "restore the original imports in" else "write"
+    linuxPrintStandardError("fix-imports: could not $action $file\n")
+    false
+}
+
 /** Returns the number of additions, or -1 for a refused edit. */
 fun bootstrapFixImportsApply(file: string, wanted: array<string>, dryRun: bool): int {
     val path = Path(file)
@@ -140,8 +149,8 @@ fun bootstrapFixImportsApply(file: string, wanted: array<string>, dryRun: bool):
     if (insertion.added.size == 0) return 0
     val output = "${text.slice(0, insertion.at)}${insertion.newText}${text.slice(insertion.at, text.size)}"
     if (!bootstrapFixImportsParses(file, output)) return -1
+    if (!dryRun && !bootstrapFixImportsWrite(file, output)) return -1
     for (line in insertion.added) linuxPrintStandardOutput("$file: ${if (dryRun) "would add" else "added"} $line\n")
-    if (!dryRun) path.writeTextAtomic(output)
     insertion.added.size
 }
 
@@ -201,7 +210,11 @@ fun bootstrapFixImportsCommand(arguments: array<string>): int {
     var round = 0
     while (round < BOOTSTRAP_FIX_IMPORTS_ROUNDS) {
         val report = "$scratch/report-$round.tsv"
-        Path(report).writeText("")
+        if (!Path(report).writeText("")) {
+            linuxPrintStandardError("fix-imports: could not write $report\n")
+            Path(scratch).removeTree()
+            return 1
+        }
         val build = bootstrapChildCompiler().argument("build")
         if (source != "") build.argument(source)
         if (project != "") build.argument("--project").argument(project)
@@ -414,15 +427,17 @@ fun bootstrapFixImportsPruneCommand(source: string, project: string, root: strin
                 file = file + 1
                 continue
             }
+            if (!dryRun && !bootstrapFixImportsWrite(files[file], output)) {
+                refused = true
+                file = file + 1
+                continue
+            }
             for (line in removals[file]) {
                 if (drop.has(line - 1))
                     linuxPrintStandardOutput("${files[file]}:$line: ${if (dryRun) "would remove" else "removed"} ${lines[line - 1].trim()}\n")
             }
             pruned.set(files[file], drop.keys().size)
-            if (!dryRun) {
-                originals.set(files[file], text)
-                path.writeTextAtomic(output)
-            }
+            if (!dryRun) originals.set(files[file], text)
         }
         file = file + 1
     }
@@ -443,7 +458,11 @@ fun bootstrapFixImportsPruneCommand(source: string, project: string, root: strin
         if (worse.size == 0 && (failedNow || moreErrors)) for (changed in originals.keys()) worse.append(changed)
         if (worse.size == 0) break
         for (changed in worse) {
-            Path(changed).writeTextAtomic(originals.get(changed) ?? "")
+            if (!bootstrapFixImportsWrite(changed, originals.get(changed) ?? "", true)) {
+                refused = true
+                originals.remove(changed)
+                continue
+            }
             linuxPrintStandardOutput("$changed: restored: its build got worse without the imports\n")
             restored = restored + (pruned.get(changed) ?? 0)
             pruned.remove(changed)
