@@ -12,6 +12,38 @@ export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
 out="$project_root/build/debug-variables"
 rm -rf "$out"
 mkdir -p "$out"
+
+# Optimized line tables include inlined subprograms. A stale linkage name
+# can leave .debug_names pointing at a name absent from the corresponding DIE.
+cat > "$out/small.ab" <<'AB'
+import "abla/io"
+import "abla/process"
+
+fun scale(x: int): int = x * 7
+@noinline fun tally(x: int): int = scale(x) + 1
+fun main { println("${tally(processArgumentCount())}") }
+AB
+"$compiler" build "$out/small.ab" -g --no-cache -o "$out/small"
+[[ $("$out/small" one) == 8 ]]
+nm "$out/small" > "$out/small.symbols"
+grep -Eq '[[:space:]]_?small\.tally$' "$out/small.symbols" || {
+    echo 'debug names: missing small.tally symbol' >&2
+    exit 1
+}
+dumper=${ABLA_LLVM_TOOLS:-}/llvm-dwarfdump
+if [[ ! -x $dumper ]]; then dumper=$(command -v llvm-dwarfdump || true); fi
+if [[ -n $dumper ]]; then
+    image="$out/small"
+    if [[ $(uname -s) == Darwin ]]; then image="$image.dSYM"; fi
+    "$dumper" --verify "$image" > "$out/verify.log" 2>&1 || {
+        head -20 "$out/verify.log" >&2
+        exit 1
+    }
+    echo 'debug names: optimized DWARF verified'
+else
+    echo 'debug names: skipping DWARF verification (llvm-dwarfdump unavailable)'
+fi
+
 (cd "$out" && "$compiler" build "$project_root/tests/cases/debug-variables/probe.ab" -o "$out/probe" -g --fast --no-cache)
 [[ $("$out/probe") == pt=5 ]] || { echo 'debug variables: the probe did not run' >&2; exit 1; }
 if command -v gdb >/dev/null 2>&1; then
