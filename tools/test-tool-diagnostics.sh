@@ -262,3 +262,33 @@ class CsvReader(val n: int)
 fun main { for (row in CsvReader(1)) {} }
 AB
 has 'Use an array, a string, a generator or a range'
+
+reject 1 <<'AB'
+import "abla/fs"
+import "abla/io"
+fun main {
+    val saved = Path("x").writeTextAtomic("hello")
+    if (!saved.succeeded) println("${saved.operation} ${saved.errorCode}")
+}
+AB
+has '`writeTextAtomic` returns a `bool`'
+has 'writeTextAtomicResult'
+has 'member:bool.succeeded'
+reject 3 <<'AB'
+import "abla/fs"
+fun main {
+    val a = Path("x").writeText("one")
+    val b = Path("y").writeText("two")
+    if (!a.succeeded) return
+    if (!b.succeeded) return
+    val x = b.unrelated
+}
+AB
+has '`writeText` returns a `bool`'
+has 'member:bool.unrelated'
+reject 1 <<'AB'
+class Mock { fun writeText(s: string): bool = true }
+fun main { val saved = Mock().writeText("x"); if (!saved.succeeded) return }
+AB
+has 'member:bool.succeeded'
+if grep -F 'writeTextAtomicResult' "$tmp/errors"; then exit 1; fi

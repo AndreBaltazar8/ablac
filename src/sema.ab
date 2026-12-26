@@ -23088,6 +23088,9 @@ fun bootstrapInferMember(
                 }
             }
             val specific = bootstrapPendingTypedHelp != ""
+            if (receiver == "bool" && !specific && privateField == "" &&
+                (bootstrapCollectSentences || analyzer.display != null) &&
+                bootstrapWriteMemberError(analyzer, expression)) return "unknown"
             if (expression.text == "Length" && receiver == "string")
                 analyzer.headline("A string's `.size` counts bytes. It has no `Length` field.")
             else if ((expression.text == "Count" || expression.text == "Length") && bootstrapIsArrayType(receiver))
@@ -25420,6 +25423,39 @@ private fun bootstrapDefaultSubject(body: BootstrapExpression, name: string): Bo
     null
 }
 
+// Use the resolved target immediately after inference, as for discarded writes.
+private fun bootstrapWriteMethod(analyzer: BootstrapAnalyzer, call: BootstrapExpression): string {
+    if (call.kind != "member.call" || call != analyzer.resultCall) return ""
+    val method = bootstrapStrictShownName(call.text)
+    if (method != "writeText" && method != "writeTextAtomic") return ""
+    val target = analyzer.resultTarget
+    if (target < 0 || target >= analyzer.declarations.size) return ""
+    val file = bootstrapGenericSourceFile(analyzer.declarations[target].sourceIdentity)
+    if (file.endsWith("/abla/sys/linux/fs/entry.ab") && bootstrapStandardLibraryModuleSource(file)) method else ""
+}
+
+// Only coalesce absent FileWriteResult fields on the same immutable binding.
+// A fresh call or another binding still gets its own error.
+private fun bootstrapWriteMemberError(var analyzer: BootstrapAnalyzer, expression: BootstrapExpression): bool {
+    val field = expression.text
+    if (field != "succeeded" && field != "operation" && field != "errorCode") return false
+    val receiver = expression.children[0]
+    val id = if (receiver.kind == "identifier") analyzer.visibleLocalIdentity(receiver.text) else ""
+    val method = if (id == "") bootstrapWriteMethod(analyzer, receiver)
+        else if (analyzer.failedInferences.has("write:writeTextAtomic:$id")) "writeTextAtomic"
+        else if (analyzer.failedInferences.has("write:writeText:$id")) "writeText" else ""
+    if (method == "") return false
+    if (id != "" && analyzer.errors > 0 && analyzer.failedInferences.has("write-error:$id")) return true
+    val alternative = if (method == "writeText") "For an atomic replacement with error details, use `writeTextAtomicResult`."
+        else "Use `writeTextAtomicResult` for error details."
+    analyzer.headline("`$method` returns a `bool`. Check it directly. $alternative")
+    val code = "member:bool.$field"
+    if (analyzer.display != null) analyzer.failAtOffset(code, bootstrapUnknownMethodOffset(analyzer, expression))
+    else analyzer.fail(code)
+    if (id != "") analyzer.failedInferences.set("write-error:$id", true)
+    true
+}
+
 // Some standard library calls predate Result. Only describe fields the
 // actual declaration exposes, never a similarly named application class.
 private fun bootstrapCheckedErrorField(analyzer: BootstrapAnalyzer, type: string): string {
@@ -26162,6 +26198,12 @@ fun bootstrapInferLocal(
             }
             val beforeInitializer = analyzer.errors
             initializerType = analyzer.infer(expression.children[0])
+            if (initializerType == "bool" && expression.kind == "local.val" && analyzer.errors == beforeInitializer &&
+                expression.children[0] == analyzer.resultCall && (bootstrapCollectSentences || analyzer.display != null)) {
+                val method = bootstrapWriteMethod(analyzer, expression.children[0])
+                if (method != "") analyzer.failedInferences.set(
+                    "write:$method:abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}", true)
+            }
             // A dangling dot already has a parser error, so inferring its receiver adds no semantic error.
             // Arithmetic recovery also uses opaque. A deferred subparser can
             // produce that type legitimately, so require a new error here.

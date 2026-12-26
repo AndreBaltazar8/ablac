@@ -92,3 +92,19 @@ assert.ok(typo[0].fixes.length)
 assert.match(overload[0].display.sentence, /No overload of `pick`/)
 assert.match(bound[0].display.sentence, /requires `T` to implement `Ordered`/)
 console.log('analysis display: overlays, same spelling, warm edits, parser, hints, fixes, overloads and bounds')
+
+// A repaired binding loses the hint and all of its dependents on a warm edit.
+const reader = 'import "abla/csv"\nimport "abla/result"\nfun read(): Result<int> {\nvar r = csvReader("a,b") ?? return\nwhile (true) {\nval row = r.nextRow() ?? break\nval s = row[0] + row[1]\n}\nOk(0)\n}\nfun main {}\n'
+const save = 'import "abla/fs"\nimport "abla/io"\nfun main {\nval saved = Path("x").writeTextAtomic("a")\nif (!saved.succeeded) println("${saved.operation} ${saved.errorCode}")\n}\n'
+const [[end], [readOK], [failedWrite], [saveOK]] = snapshots([
+  [reader],
+  [reader.replace('val row = r.nextRow()', 'val next = r.nextRow() ?? return\nval row = next')],
+  [save],
+  [save.replace('writeTextAtomic', 'writeTextAtomicResult')],
+])
+assert.equal(end.length, 1)
+assert.match(end[0].display.help.join(' '), /r\.nextRow\(\) \?\? return.*next \?\? break/)
+assert.equal(readOK.length, 0)
+assert.equal(failedWrite.length, 1)
+assert.match(failedWrite[0].display.sentence, /writeTextAtomicResult/)
+assert.equal(saveOK.length, 0)
