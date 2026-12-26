@@ -60,7 +60,7 @@ private fun CsvReader.reject(code: string, reason: string, field: int, line: int
 }
 
 // Count a CRLF pair once, even inside quotes. Retain the original bytes in the field.
-private fun CsvReader.newline(): void {
+private @inline fun CsvReader.newline(): void {
     val cr = this.text[this.offset] == 13
     this.offset = this.offset + 1
     if (cr && this.offset < this.text.size && this.text[this.offset] == 10) this.offset = this.offset + 1
@@ -76,6 +76,24 @@ fun CsvReader.errorLine(): int = this.failureLine
 
 /** One-based byte column of the parse failure, or zero without a located failure. */
 fun CsvReader.errorColumn(): int = this.failureColumn
+
+// Skip ordinary bytes inside a long quoted field. Bound the lookahead
+// so repeated newlines before the closing quote still take linear time.
+private @noinline fun csvQuotedStop(text: string, start: int): int {
+    var begin = start
+    while (begin < text.size) {
+        val end = if (text.size - begin > 1024) begin + 1024 else text.size
+        val quote = textFindByte(text, 34, begin, end)
+        val beforeQuote = if (quote < 0) end else quote
+        val cr = textFindByte(text, 13, begin, beforeQuote)
+        val beforeCR = if (cr < 0) beforeQuote else cr
+        val lf = textFindByte(text, 10, begin, beforeCR)
+        if (lf >= 0) return lf
+        if (beforeCR < end) return beforeCR
+        begin = end
+    }
+    text.size
+}
 
 // Every interior quote was checked as a doubled pair. Keep the first
 // byte in each pair and skip the second, so no separate append is needed.
@@ -118,6 +136,9 @@ fun CsvReader.nextRow(): Result<array<string>?> {
             // Record the first doubled quote to avoid searching the field again.
             var firstEscape = -1
             var multiple = false
+            // Check two ordinary bytes per iteration on short runs. Only
+            // enter the wider search after 32 bytes without a quote or newline.
+            var scanAt = cursor + 32
             while (cursor < text.size) {
                 val b = text[cursor]
                 if (b == 34) {
@@ -125,11 +146,20 @@ fun CsvReader.nextRow(): Result<array<string>?> {
                     if (firstEscape < 0) firstEscape = cursor
                     else multiple = true
                     cursor = cursor + 2
+                    scanAt = cursor + 32
                 } else if (b == 13 || b == 10) {
                     this.offset = cursor
                     this.newline()
                     cursor = this.offset
-                } else cursor = cursor + 1
+                    scanAt = cursor + 32
+                } else {
+                    cursor += 1
+                    if (cursor < text.size) {
+                        val next = text[cursor]
+                        if (next != 34 && next != 13 && next != 10) cursor += 1
+                    }
+                    if (cursor >= scanAt) cursor = csvQuotedStop(text, cursor)
+                }
             }
             this.offset = cursor
             if (this.offset == text.size && this.partial) return Ok<array<string>?>(null)
