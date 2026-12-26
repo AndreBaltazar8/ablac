@@ -46,13 +46,17 @@ fi
 
 (cd "$out" && "$compiler" build "$project_root/tests/cases/debug-variables/probe.ab" -o "$out/probe" -g --fast --no-cache)
 [[ $("$out/probe") == pt=5 ]] || { echo 'debug variables: the probe did not run' >&2; exit 1; }
+# macOS has no timeout.
+limited() {
+    if command -v timeout >/dev/null; then timeout 120 "$@"; else ABLA_MAX_SECONDS=120 "$project_root/tools/run-limited.sh" "$@"; fi
+}
 if command -v gdb >/dev/null 2>&1; then
     debugger=gdb
-    timeout 120 gdb -q -batch -nx -ex 'set pagination off' -ex 'break probe.ab:18' -ex run -ex 'info args' \
+    limited gdb -q -batch -nx -ex 'set pagination off' -ex 'break probe.ab:18' -ex run -ex 'info args' \
         -ex 'info locals' -ex 'print *maybe' -ex 'print items.data[2]' -ex bt "$out/probe" > "$out/session.txt" 2>&1 || true
 elif command -v lldb >/dev/null 2>&1; then
     debugger=lldb
-    timeout 120 lldb -b -o 'breakpoint set -f probe.ab -l 18' -o run -o 'frame variable' -o 'frame variable *maybe' \
+    limited lldb -b -o 'breakpoint set -f probe.ab -l 18' -o run -o 'frame variable' -o 'frame variable *maybe' \
         -o 'expression -- items->data[2]' -o bt "$out/probe" > "$out/session.txt" 2>&1 || true
 else
     echo 'debug variables: skipped (no gdb or lldb)'
