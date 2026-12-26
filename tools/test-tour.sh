@@ -37,8 +37,8 @@ done
 # The tour promises a runnable cancellation example. Race the cancellation
 # request against workers taking the job and going back to sleep.
 grep -Fq 'concurrency.md#cooperative-cancellation' docs/tour/11-concurrency.md
-awk '/^## Cooperative cancellation$/ { section=1; next }
-     /^## / { section=0 }
+awk '/^### Stopping workers in a transaction$/ { section=1; next }
+     /^##/ { section=0 }
      section && /^```abla$/ { code=1; next }
      code && /^```$/ { exit }
      code { print }' docs/concurrency.md > "$out/cancellation.ab"
