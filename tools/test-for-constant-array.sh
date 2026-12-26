@@ -19,9 +19,9 @@ done
 "$compiler" --emit-llvm tests/cases/modules/for-constant-array.ab > "$out/program.ll"
 cat > "$out/constant-array.awk" <<'AWK'
 BEGIN {
-    n = split("literalForInts literalForBool literalForFloat literalForEmpty literalForSingleton literalForControl literalForReturn literalForSixteen", e, " ")
+    n = split("literalForInts literalForBool literalForFloat literalForEmpty literalForSingleton literalForControl literalForReturn literalForSixteen literalForComputed literalForEffects literalForStrings literalForNarrow", e, " ")
     for (i = 1; i <= n; i++) eligible[e[i]]
-    n = split("literalForFallback literalForLarge literalForStrings", f, " ")
+    n = split("literalForLarge", f, " ")
     for (i = 1; i <= n; i++) fallback[f[i]]
 }
 NR == FNR {
@@ -63,4 +63,4 @@ status=0
 [[ $status == 1 ]]
 grep -q 'assignment.immutable:value' "$out/invalid.log"
 grep -q 'missingInEmptyLiteralLoop' "$out/invalid.log"
-echo 'literal for: scalar constants, fallback effects, captures, loop exits/cleanup and IR passed'
+echo 'literal for: scalars, strings, eager effects, captures, loop exits/cleanup and IR passed'

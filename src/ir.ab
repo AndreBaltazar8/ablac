@@ -13758,30 +13758,12 @@ fun bootstrapLowerDoWhile(
     result
 }
 
-// Only syntax-known native scalar constants qualify. Do not speculate on
-// identifiers or calls, even ones an optimizer might later fold: their source
-// evaluation and ownership remain the ordinary array path's responsibility.
-fun bootstrapForScalarLiteral(expression: BootstrapExpression, type: string): bool {
-    var literal = expression
-    if ((literal.kind == "unary-" || literal.kind == "unary+") &&
-        literal.children.size == 1) {
-        literal = literal.children[0]
-        if (literal.kind == "true" || literal.kind == "false") return false
-    }
-    (type == "i64" && literal.kind == "integer") ||
-        (type == "f64" && literal.kind == "float") ||
-        (type == "f32" && literal.kind == "float32") ||
-        (type == "bool" && (literal.kind == "true" || literal.kind == "false"))
-}
-
-fun bootstrapForConstantArray(expression: BootstrapExpression, type: string): bool {
-    if (expression.kind != "array" || expression.children.size > 16) return false
-    if (type != "i64" && type != "f64" && type != "f32" && type != "bool") return false
-    for (element in expression.children) {
-        if (!bootstrapForScalarLiteral(element, type)) return false
-    }
-    true
-}
+// Keep the selection tree bounded. These element types need no array
+// ownership or per-element cleanup.
+fun bootstrapForLiteralArray(expression: BootstrapExpression, type: string): bool =
+    expression.kind == "array" && expression.children.size <= 16 &&
+        (type == "string" || type == "bool" || type == "f64" || type == "f32" ||
+            bootstrapIsIntegerScalarType(type))
 
 // One copy of the loop body, with a native scalar selection by the public
 // ordinal. Existing IR has no typed constant-table lookup; this bounded tree
@@ -13826,14 +13808,14 @@ fun bootstrapLowerFor(
     // never materialised as an array. Both bounds are evaluated once.
     val rangeKind = expression.children[0].kind
     val range = rangeKind == "range.until" || rangeKind == "range.closed"
-    val literal = bootstrapForConstantArray(expression.children[0], elementType)
-    val constants: array<int> = []
+    val literal = bootstrapForLiteralArray(expression.children[0], elementType)
+    val elements: array<int> = []
     var literalStorage = ""
     if (literal) {
-        // Constants still pass through ordinary literal lowering in source
-        // order. The hidden native slot also types the unreachable empty body.
+        // Evaluate every element once before the loop, even on an early
+        // exit. Select from those values, never from the expressions.
         for (element in expression.children[0].children) {
-            constants.append(lowerer.lowerExpression(element))
+            elements.append(lowerer.lowerExpression(element))
         }
         literalStorage = "for_literal_${lowerer.allocateLabel()}"
         lowerer.emitControl(bootstrapIrLocalZeroOpcode(elementType), -1, -1, -1, literalStorage)
@@ -13930,7 +13912,7 @@ fun bootstrapLowerFor(
         val lengthOpcode = if (sourceType == "string") {
             "string.length"
         } else "array.length"
-        length = if (literal) lowerer.emit("const.i64", -1, -1, "${constants.size}")
+        length = if (literal) lowerer.emit("const.i64", -1, -1, "${elements.size}")
             else lowerer.emit(lengthOpcode, source, -1, "")
         indexStorage = "for_index_${lowerer.nextLabel}"
         lowerer.emitControl(
@@ -13987,9 +13969,9 @@ fun bootstrapLowerFor(
     }
     lowerer.emitControl("branch", more, bodyLabel, mergeLabel, bootstrapIrUnrollText(expression, conditionLabel, ""))
     lowerer.emitControl("label", -1, bodyLabel, -1, "")
-    if (literal && constants.size > 0) {
+    if (literal && elements.size > 0) {
         val selected = lowerer.allocateLabel()
-        bootstrapLowerForLiteralSelect(lowerer, constants, index, 0, constants.size, literalStorage,
+        bootstrapLowerForLiteralSelect(lowerer, elements, index, 0, elements.size, literalStorage,
             selected)
         lowerer.emitControl("label", -1, selected, -1, "")
     }
