@@ -1576,6 +1576,23 @@ async function ownMembers(mode) {
         await succeeded(t, 'document/change', { uri: uri(file), version: version++, text: input });
         await check(input, [parse], input.indexOf('rate.') + 5);
     }
+    // Only a statement-only keyword makes this unambiguously a missing close.
+    for (const [head, following] of [
+        ['use(', 'val next = 1'], ['use(1', 'var next = 2'], ['use(1,', 'return 0'],
+    ]) {
+        const input = call.replace('return use(rate.)', 'val x = ' + head + '\n    ' + following);
+        await succeeded(t, 'document/change', { uri: uri(file), version: version++, text: input });
+        const errors = doc(await t.analyze(), file).diagnostics.filter(d => d.code.startsWith('E_'));
+        const start = input.indexOf('(', input.indexOf('val x'));
+        assert.deepEqual(errors.map(d => [d.code, d.range]), [[parse, {start, end: start + 1}]], input);
+        const later = input.replace('\n}', '\n    val later =\n}');
+        await succeeded(t, 'document/change', { uri: uri(file), version: version++, text: later });
+        const ds = doc(await t.analyze(), file).diagnostics.filter(d => d.code.startsWith('E_'));
+        assert.deepEqual(ds.map(d => d.range.start), [start, later.lastIndexOf('}')], later);
+    }
+    const multiline = call.replace('use(rate.)', 'use(\n        if (true) rate.cents else 0\n    )');
+    await succeeded(t, 'document/change', { uri: uri(file), version: version++, text: multiline });
+    assert.deepEqual(doc(await t.analyze(), file).diagnostics.filter(d => d.code.startsWith('E_')), []);
     await t.close();
 }
 
