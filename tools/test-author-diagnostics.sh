@@ -82,7 +82,25 @@ has '3 total error'
 echo 'export import "lib.ab"' >entry.ab
 rejectCall 'import "entry.ab" as p' 'boxes(0)'
 has 'Use `p.boxes`'
-sed 's/boxes/p.boxes/' main.ab >qualified
+# Reuse an alias index in the same file. Keep an independent signature
+# failure between two unresolved calls, including its position.
+cp main.ab single
+cat >main.ab <<'AB'
+import "entry.ab" as p
+class Shop { fun price(n: int): int = n }
+fun main {
+    boxes(n = 0)
+    Shop().price(bad = 0)
+    boxes(n = 1)
+}
+AB
+refuse 1 --emit-llvm main.ab
+has '3 total error'
+has 'named call `price`'
+has 'main.ab:5:5'
+[[ $(grep -c '^error\[E_NAMED_ARGUMENT_TARGET\]' log) == 1 ]]
+has 'Use `p.boxes`'
+sed 's/boxes/p.boxes/' single >qualified
 mv qualified main.ab
 "$cc" --emit-llvm main.ab >/dev/null
 rejectCall 'import "lib.ab" as p' 'hidden(0)'

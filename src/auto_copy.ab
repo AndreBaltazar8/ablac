@@ -89,6 +89,26 @@ fun bootstrapWrittenCopyType(normalizer: BootstrapNamedArgumentNormalizer,
 // Resolved edges shared by copy visibility and call spelling repairs.
 var bootstrapAutoCopyImports: array<BootstrapModuleAlias> = []
 
+// Index each alias target on its first failed lookup in this analysis.
+// False means non-callable or ambiguous. Local shadowing varies at each call.
+private fun bootstrapAliasCallNames(var analyzer: BootstrapAnalyzer, target: string): Map<string, bool> {
+    val index = analyzer.aliasCallNames ?? Map<string, Map<string, bool>>()
+    val known = index.get(target)
+    if (known != null) return known
+    val paths = bootstrapAliasReachedModules(target, bootstrapAutoCopyImports)
+    val names: Map<string, bool> = Map()
+    for (decl in analyzer.declarations) {
+        if (decl.isPrivate || !paths.contains(decl.sourceIdentity) ||
+            !bootstrapDeclarationNamesModuleMember(decl)) continue
+        val name = bootstrapCanonicalDeclarationSourceName(decl.name)
+        names.set(name, !names.has(name) &&
+            (decl.kind == "fun" || decl.kind == "class" || decl.kind == "extern"))
+    }
+    index.set(target, names)
+    analyzer.aliasCallNames = index
+    names
+}
+
 // The same resolved edges as copy visibility, including only public re-exports.
 // An overload, a shadowed alias or a second spelling is not an exact repair.
 fun bootstrapQualifiedCallHelp(var analyzer: BootstrapAnalyzer, name: string): string {
@@ -97,14 +117,10 @@ fun bootstrapQualifiedCallHelp(var analyzer: BootstrapAnalyzer, name: string): s
     for (edge in bootstrapAutoCopyImports) {
         if (edge.importer != caller || edge.alias == "" || edge.contractOnly ||
             analyzer.hasVisibleLocal(edge.alias)) continue
-        for (path in bootstrapAliasReachedModules(edge.target, bootstrapAutoCopyImports)) {
-            for (decl in analyzer.declarations) {
-                if (decl.sourceIdentity != path || decl.isPrivate || !bootstrapDeclarationNamesModuleMember(decl) ||
-                    !bootstrapCanonicalDeclarationHasSourceName(decl.name, name)) continue
-                if (spelling != "" || (decl.kind != "fun" && decl.kind != "class" && decl.kind != "extern")) return ""
-                spelling = "${edge.alias}.$name"
-            }
-        }
+        val callable = bootstrapAliasCallNames(analyzer, edge.target).get(name)
+        if (callable == null) continue
+        if (!callable || spelling != "") return ""
+        spelling = "${edge.alias}.$name"
     }
     if (spelling == "") "" else "help: Use `$spelling` through the import alias.\n"
 }

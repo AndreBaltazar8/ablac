@@ -11973,7 +11973,8 @@ class BootstrapAnalyzer(
     var failedInferences: Map<string, bool> = Map(),
     // Recovery detects a new failure by the change in errors. Deduct
     // redundant target reports only when returning the final count.
-    var explainedNamedTargets: int = 0,
+    var explainedNamedTargets: Map<string, int>? = null,
+    var aliasCallNames: Map<string, Map<string, bool>>? = null,
     // The typed-expression requests by their begin offset (typedRequestIndex), built as far as the request arrays reach, and the
     // recorded calls by theirs (typedCallRecorded): a request is looked up for every expression the analysis visits, and every call
     // recorded is checked against the ones already recorded, which were linear scans of both lists.
@@ -20769,6 +20770,8 @@ class BootstrapAnalyzer(
     fun analyze(parsed: BootstrapParseResult): BootstrapSemanticResult {
         this.stackDepthStoppedSources = parsed.stackDepthStoppedSources
         this.errors = this.errors + parsed.errors
+        if (parsed.errors > 0 && parsed.diagnostics.contains("error[E_NAMED_ARGUMENT_TARGET]"))
+            this.explainedNamedTargets = Map<string, int>()
         this.enumsPresent = bootstrapProgramHasEnums(parsed.declarations)
         this.prepareSymbolIndex(parsed.declarations.size)
         if (bootstrapCheckCapabilityGrants(this, parsed)) return this.budgetStopped()
@@ -21257,6 +21260,7 @@ class BootstrapAnalyzer(
         if (!probe) bootstrapPublishInferredResults(this)
         if (!probe) bootstrapExtensionCallOwners = this.extensionCalls
         if (!probe) bootstrapStoreTypes = this.storeTypes
+        val removedTargets = bootstrapRemoveExplainedTargets(this)
         // Probes may still have unresolved calls: choose origins only once
         // the concrete program is available, so shared-site counts are final.
         if (!probe && this.errors > 0) {
@@ -21266,7 +21270,7 @@ class BootstrapAnalyzer(
         }
         BootstrapSemanticResult(
             this.symbols,
-            this.errors - this.explainedNamedTargets,
+            this.errors - removedTargets,
             this.extensionErrors,
             this.diagnostics,
             this.mutableReceivers,
@@ -22603,14 +22607,10 @@ fun bootstrapInferCall(
             else "call.target:${expression.text}"
         )
         // Only replace an earlier target failure once its cause has been reported.
-        if (previous > 0 && analyzer.errors > previous && analyzer.diagnostics.contains("error[E_NAMED_ARGUMENT_TARGET]")) {
+        val targets = analyzer.explainedNamedTargets
+        if (targets != null && analyzer.errors > previous) {
             val duplicate = bootstrapMissingNamedTarget(analyzer.currentSourceIdentity, expression)
-            val at = analyzer.diagnostics.indexOf(duplicate)
-            if (at >= 0) {
-                analyzer.diagnostics = analyzer.diagnostics.slice(0, at) +
-                    analyzer.diagnostics.slice(at + duplicate.size, analyzer.diagnostics.size)
-                analyzer.explainedNamedTargets += 1
-            }
+            targets.set(duplicate, (targets.get(duplicate) ?? 0) + 1)
         }
         // A name the program does not see: where the standard library declares it (`println`, abla/io).
         if (privateModule == "") {
