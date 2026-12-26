@@ -5357,7 +5357,10 @@ async function namedArgumentDiagnostics(mode) {
         await check(bad.replace('headers', 'header'), []);
         assert.deepEqual(await check(bad, [unknown]), [typo]);
         const fn = 'fun count(header: bool): int = 1\n';
-        await check(fn + 'fun main: int = count(headers = true)\n', [unknown, 'E_NAMED_ARGUMENT_REQUIRED']);
+        await check(fn + 'fun main: int = count(headers = true)\n', [unknown]);
+        const [, missing] = await check(fn.replace('header:', 'body: int, header:') +
+            'fun main: int = count(headers = true)\n', [unknown, 'E_NAMED_ARGUMENT_REQUIRED']);
+        assert.match(missing.message, /required parameter `body`/);
         await check(fn + 'fun main: int = count(true, header = false)\n', ['E_NAMED_ARGUMENT_DUPLICATE']);
         const [ctor] = await check('class Options(val header: bool = false)\nfun main { val o = Options(headers = true) }\n', [unknown]);
         assert.deepEqual(ctor.help, [hint]);

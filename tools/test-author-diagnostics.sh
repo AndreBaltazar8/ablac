@@ -70,3 +70,11 @@ has 'private'
 has '1 total error'
 rejectCall 'class Shop { fun price(n: int): int = n }' 'Shop().price(bad = 0)'
 has E_NAMED_ARGUMENT_TARGET
+
+rejectCall 'fun pack(items: int, capacity: int): int = items' 'pack(capcity = 1)'
+has 'did you mean `capacity`'
+has 'required parameter `items`'
+lacks 'required parameter `capacity`'
+has '2 total error'
+rejectCall 'fun pack(header: int, heater: int): int = 0' 'pack(heaxer = 1)'
+has '3 total error'

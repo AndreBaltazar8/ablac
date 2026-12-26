@@ -854,7 +854,7 @@ class BootstrapNamedArgumentNormalizer(
     // Only a resolved target can supply a spelling. A later named argument
     // may already claim a parameter that was free at the typo.
     fun unknownArgument(declaration: BootstrapDeclaration, call: BootstrapExpression,
-        supplied: BootstrapExpression, seen: array<bool>) {
+        supplied: BootstrapExpression, seen: array<bool>): string {
         val copying = declaration.kind == "class" && call.kind == "member.call" &&
             call.text == "copy" && !bootstrapLegacyDiagnostics
         if (copying) this.fail("UNKNOWN",
@@ -898,13 +898,18 @@ class BootstrapNamedArgumentNormalizer(
             val heading = if (copying) "Fields you can copy" else "Available parameters"
             this.diagnostics = "${this.diagnostics}help: $heading include ${closest.join(", ")}.\n"
         }
+        near
     }
 
     // Match supplied syntax to parameters once, before either lowering or the
     // early evaluator binds values. Neither path reimplements name/order rules.
-    fun suppliedParameters(
+    fun suppliedParameters(declaration: BootstrapDeclaration, call: BootstrapExpression): array<int> =
+        this.matchParameters(declaration, call, [])
+
+    fun matchParameters(
         declaration: BootstrapDeclaration,
-        call: BootstrapExpression
+        call: BootstrapExpression,
+        var corrections: array<string>
     ): array<int> {
         val selectedParameters: array<int> = []
         val seen: array<bool> = []
@@ -918,7 +923,7 @@ class BootstrapNamedArgumentNormalizer(
             if (supplied.kind == "named.argument") {
                 namedSeen = true
                 selected = this.parameter(declaration, supplied.text)
-                if (selected < 0) this.unknownArgument(declaration, call, supplied, seen)
+                if (selected < 0) corrections.append(this.unknownArgument(declaration, call, supplied, seen))
                 if (selected >= 0 && bootstrapIsAnyDelegatedProperty(declaration, selected)) {
                     this.fail(
                         "DELEGATED",
@@ -1346,7 +1351,9 @@ class BootstrapNamedArgumentNormalizer(
                         )
                     }
                 }
-                val selectedParameters = this.suppliedParameters(declaration, result)
+                // Corrections affect reporting only. Never bind a misspelled argument.
+                var corrections: array<string> = []
+                val selectedParameters = this.matchParameters(declaration, result, corrections)
                 val argumentBegin = if (result.kind == "member.call") 1 else 0
                 var argument = argumentBegin
                 while (argument < result.children.size) {
@@ -1540,7 +1547,8 @@ class BootstrapNamedArgumentNormalizer(
                             defaultValue = defaultValue.children[0]
                         }
                         // (A token in a name's place, such as `]`, has its parse error: no call can give that parameter.)
-                        if (defaultValue.kind == "missing" && bootstrapParameterIsNamed(declaration.parameters[parameter])) this.fail(
+                        if (defaultValue.kind == "missing" && bootstrapParameterIsNamed(declaration.parameters[parameter]) &&
+                            !corrections.contains(declaration.parameters[parameter])) this.fail(
                             "REQUIRED",
                             "required parameter `${declaration.parameters[parameter]}` is missing from `${result.text}`" +
                                 // (`Ok<void>` has a value too, a void one: abla/result's `ok()` makes it.)
