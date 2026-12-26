@@ -303,6 +303,37 @@ system's `errorCode` when the read failed (2 for a file that doesn't exist, 13
 for permission denied, 21 for a directory). Under `#`, a failed read is
 journaled like a successful one, so creating the file later rebuilds.
 
+### Copy binary data
+
+A string holds bytes. `readTextResult()` and `writeTextAtomicResult()` preserve
+them, including zero bytes and invalid UTF-8. To build binary output, use
+[`appendByteValue(n)`](text.md#ablabytes-building-strings) for integers from 0 to 255.
+
+```abla
+import "abla/fs"
+import "abla/io"
+import "abla/bytes"
+
+fun main: int {
+    val data = byteBuffer()
+    for (n in [0, 255, 13, 10]) {
+        if (!data.appendByteValue(n)) return 1
+    }
+    val path = Path("sample.bin")
+    val saved = path.writeTextAtomicResult(data.toText())
+    if (!saved.succeeded) {
+        eprintln("${saved.operation} failed (${saved.errorCode})")
+        return 1
+    }
+    val read = path.readTextResult()
+    if (!read.succeeded || read.text != data.toText()) return 1
+    println("${read.text.size} bytes")
+    return 0
+}
+// output:
+// 4 bytes
+```
+
 ### Walking a directory tree
 
 On Linux and macOS, import `abla/fs/walk` for `Path.walk(maxDepth = -1, maxPending = 100000)`.
@@ -491,6 +522,8 @@ fun main {
 | `processEnvironment(name)` | `string?`: `null` when unset (from `abla/process/environment`) |
 | `processEnvironmentOr(name, fallback)` | the value, or `fallback` |
 | `command(executable)` | a `Command`, found on `PATH`; `.argument(value)` adds an argument and returns the command |
+| `cmd.directory(path)` | set the child's working directory |
+| `cmd.input(path)`, `cmd.output(path)`, `cmd.errors(path)` | redirect standard input, output or error to a file |
 | `cmd.run()` | run it and wait; its exit status |
 | `cmd.captureText()` | run it and wait; its standard output |
 | `cmd.captureBoth()` | run it and capture standard output and standard error separately |
@@ -511,6 +544,35 @@ children. Changing to it or starting a child there fails with `ENAMETOOLONG`
 
 A command's environment is this process's, with `environment(name, value)` set on it and
 `removeEnvironment(name)` taken out of it.
+
+### Check a command's result
+
+An empty `captureText()` result alone cannot tell you whether the command
+started. Use `captureBoth()` for a command with modest output. Check
+`launchError` first. A program that ran and exited with status 127 leaves
+it empty. Both streams are buffered in memory. Relative redirect paths
+are resolved in the child's directory.
+
+```abla
+import "abla/process"
+import "abla/io"
+
+fun main: int {
+    val r = command("echo").directory(".").argument("ready").captureBoth()
+    if (r.launchError != "") {
+        eprintln(r.launchError)
+        return 1
+    }
+    if (r.status != 0) {
+        eprint(r.errors)
+        return 1
+    }
+    print(r.output)
+    return 0
+}
+// output:
+// ready
+```
 
 ### Read lines while a command runs
 

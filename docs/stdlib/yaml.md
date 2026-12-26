@@ -31,6 +31,30 @@ Treat a value and its arrays as immutable after construction.
 returns its empty/zero value. Mapping keys may be any scalar, including null;
 string lookups match only string keys.
 
+Walk `value.keys` to validate the names in a mapping. Each key is a
+`Yaml`, so check its kind before reading it as text. Use `getKey(key)`
+to look up the original scalar. Call `size()` for the member count.
+
+```abla
+import "abla/io"
+import "abla/yaml"
+
+fun main: int {
+    val parsed = yamlParse("web: 8080\ndb: 5432\n", YamlLimits(maximumBytes = 512))
+    if (!parsed.succeeded || !parsed.value.isMapping()) return 1
+    for (key in parsed.value.keys) {
+        if (!key.isString()) return 1
+        val port = parsed.value.getKey(key)
+        if (!port.isNumber() || !port.intAvailable()) return 1
+        println("${key.asString()} ${port.asInt()}")
+    }
+    return 0
+}
+// output:
+// web 8080
+// db 5432
+```
+
 Numbers retain exact original `text`, `integer`, signed-64 `intValue` and
 `intAvailable`. `canonical` is an exact decimal key identity, never an f64
 rounding. Integers larger than int, non-finite `.inf`/`-.inf`/`.nan`, and decimal
@@ -68,18 +92,18 @@ aliases therefore cannot bypass the expansion limits.
 
 Pass a `YamlLimits(...)` to `yamlParse(text, limits)`; defaults are:
 
-| Limit | Default |
-| --- | ---: |
-| Input bytes | 1,048,576 |
-| Physical nesting depth | 64 |
-| Physical nodes | 100,000 |
-| Bytes per scalar | 1,048,576 |
-| Members per collection | 10,000 |
-| Anchor definitions / alias occurrences | 1,000 each |
-| Expanded nodes | 100,000 |
-| Expanded scalar bytes | 8,388,608 |
-| Bytes per numeric text | 1,024 |
-| Parsing work budget | 20,000,000 |
+| Limit | Default | Parameter |
+| --- | ---: | --- |
+| Input bytes | 1,048,576 | `maximumBytes` |
+| Physical nesting depth | 64 | `maximumDepth` |
+| Physical nodes | 100,000 | `maximumNodes` |
+| Bytes per scalar | 1,048,576 | `maximumScalarBytes` |
+| Members per collection | 10,000 | `maximumCollectionMembers` |
+| Anchor definitions / alias occurrences | 1,000 each | `maximumAnchors`, `maximumAliases` |
+| Expanded nodes | 100,000 | `maximumExpandedNodes` |
+| Expanded scalar bytes | 8,388,608 | `maximumExpandedScalarBytes` |
+| Bytes per numeric text | 1,024 | `maximumNumberBytes` |
+| Parsing work budget | 20,000,000 | `maximumWork` |
 
 Depth has a hard maximum of 256; other limits also have finite hard maxima
 (`yamlLimitsValid`). Invalid limits fail explicitly. There is no unlimited-alias
