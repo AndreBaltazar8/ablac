@@ -4382,7 +4382,7 @@ async function quickFixPositions(mode) {
                     'fun name(): string? = null' + eol;
                 const [member] = await analyze(nullable);
                 const start = bytes(nullable.slice(0, nullable.indexOf('name()')));
-                assert.deepEqual(member.range, { start, end: start + 1 });
+                assert.deepEqual(member.range, { start: start + 7, end: start + 11 });
                 const safe = member.fixes.find(f => f.title === 'Use `?.size`');
                 assert.deepEqual(safe.edits, [{ range: { start: start + 6, end: start + 7 }, newText: '?.' }]);
                 assert.deepEqual(await analyze(applyEdit(nullable, safe.edits[0])), []);
