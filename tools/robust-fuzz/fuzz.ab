@@ -25,8 +25,8 @@ import "abla/regex"
 import "abla/date"
 import "abla/uuid"
 import "abla/process/arguments"
+import "abla/process/metrics"
 import "abla/sys/linux"
-import "abla/sys/linux/process"
 import "abla/text"
 import "abla/memory"
 import "abla/integer"
@@ -128,9 +128,13 @@ fun mutateMany(input: string): string {
 /** The input unchanged (a control: it must parse), or several structural changes. */
 fun variant(input: string): string = if (below(5) == 0) input else mutateMany(input)
 
+/** The CPU time this process used, in milliseconds. Not the wall clock: on a shared runner a pause of the machine made a
+ *  step of 440 ms of work take over two seconds. */
+fun cpuMilliseconds(): int = processCpuUserMicroseconds() / 1000
+
 fun timed(seed: int, what: string, started: int): void {
-    val spent = linuxMonotonicMilliseconds() - started
-    if (spent > 2000) finding(seed, "$what took $spent ms")
+    val spent = cpuMilliseconds() - started
+    if (spent > 2000) finding(seed, "$what took $spent ms of CPU")
     return
 }
 
@@ -196,7 +200,7 @@ fun jsonShape(): string {
 fun targetJson(seed: int): void {
     val input = if (below(8) == 0) randomBytes(40) else if (below(6) == 0) jsonShape() else variant(seedOr(jsonBuiltIn))
     dump(input)
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val parsed = jsonParse(input)
     if (parsed.succeeded) {
         cover("json: parsed")
@@ -236,7 +240,7 @@ fun yamlShape(): string {
 fun targetYaml(seed: int): void {
     val input = if (below(8) == 0) randomBytes(40) else if (below(6) == 0) yamlShape() else variant(seedOr(yamlBuiltIn))
     dump(input)
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val parsed = yamlParse(input)
     if (parsed.succeeded) {
         cover("yaml: parsed")
@@ -282,7 +286,7 @@ fun httpShape(response: bool): string {
 
 fun targetHttp(seed: int): void {
     val which = below(3)
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     if (which == 0) {
         val input = if (below(8) == 0) randomBytes(80) else if (below(6) == 0) httpShape(false) else variant(pickFrom(httpRequests))
         dump(input)
@@ -314,7 +318,7 @@ fun targetChunked(seed: int): void {
     val input = if (below(8) == 0) randomBytes(60) else if (kind == 0) scaled("", "1\r\na\r\n", "0\r\n\r\n") else if (kind == 1) scaled("1", ";e=1", "\r\na\r\n0\r\n\r\n") else if (kind == 2) scaled("0\r\n", "T: v\r\n", "\r\n") else variant(pickFrom(chunkedBuiltIn))
     dump(input)
     val limit = [16, 64, 1048576][below(3)]
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val result = httpCoreDecodeChunked(input, limit)
     cover(if (!result.valid) "chunked: invalid" else if (result.complete) "chunked: complete" else "chunked: incomplete")
     if (result.body.size > limit) finding(seed, "chunked: body ${result.body.size} over the limit $limit")
@@ -336,7 +340,7 @@ fun targetInflate(seed: int): void {
     val input = if (below(8) == 0) randomBytes(60) else variant(member)
     dump(input)
     val limit = [64, 1024, 65536][below(3)]
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val result = gzipDecompress(input, limit)
     if (result.error == "") {
         cover("inflate: accepted")
@@ -364,7 +368,7 @@ fun targetRegex(seed: int): void {
     val pattern = if (below(6) == 0) randomBytes(14) else if (kind == 0) scaledUpTo(200, "", "a?", "a") else if (kind == 1) scaledUpTo(200, "", "(", "a" + ")") else if (kind == 2) scaledUpTo(300, "", "a|", "b")
         else if (kind == 3) scaledUpTo(200, "(", "a*", ")*b") else if (kind == 4) scaledUpTo(300, "", "[a-z]", "") else if (kind == 5) scaledUpTo(200, "", "(?:", "x)") else variant(pickFrom(regexBuiltIn))
     dump(pattern)
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val compiled = regexCompile(pattern)
     if (!compiled.succeeded) {
         cover("regex: refused ${compiled.error.message}")
@@ -387,8 +391,8 @@ fun targetRegex(seed: int): void {
         if (all.size > 2 * (text.size + 1)) finding(seed, "regex: ${all.size} matches in ${text.size} bytes for /$pattern/")
         if (replaced.size > 100000000) finding(seed, "regex: replace grew to ${replaced.size} bytes for /$pattern/")
     }
-    val spent = linuxMonotonicMilliseconds() - started
-    if (spent > allowance) finding(seed, "regex /$pattern/ took $spent ms (allowed $allowance)")
+    val spent = cpuMilliseconds() - started
+    if (spent > allowance) finding(seed, "regex /$pattern/ took $spent ms of CPU (allowed $allowance)")
     return
 }
 
@@ -398,7 +402,7 @@ val dateBuiltIn: array<string> = [
     "Tue, 29 Feb 2000 23:59:59 GMT", "Fri, 31 Dec 9999 23:59:59 GMT"]
 
 fun targetDate(seed: int): void {
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     if (below(3) > 0) {
         val input = if (below(8) == 0) randomBytes(40) else variant(pickFrom(dateBuiltIn))
         dump(input)
@@ -420,7 +424,7 @@ fun targetDate(seed: int): void {
 
 // ---- uuid ----
 fun targetUuid(seed: int): void {
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     if (below(2) == 0) {
         val built = uuidFromBytes(randomFixed(16))
         if (built == null) finding(seed, "uuid: 16 bytes refused")

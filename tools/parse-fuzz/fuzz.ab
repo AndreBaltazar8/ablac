@@ -23,8 +23,8 @@ import "abla/crypto/mlkem"
 import "abla/crypto/result"
 import "abla/integer"
 import "abla/process/arguments"
+import "abla/process/metrics"
 import "abla/sys/linux"
-import "abla/sys/linux/process"
 import "abla/tls/pure"
 import "abla/tls/pure/record"
 import "abla/tls/pure/handshake"
@@ -159,10 +159,14 @@ fun mutatePem(text: string): string {
     rePem(label, mutateMany(body))
 }
 
+/** The CPU time this process used, in milliseconds. Not the wall clock: on a shared runner a pause of the machine made a
+ *  step of 440 ms of work take over two seconds. */
+fun cpuMilliseconds(): int = processCpuUserMicroseconds() / 1000
+
 fun timed(seed: int, what: string, started: int): void {
-    val spent = linuxMonotonicMilliseconds() - started
+    val spent = cpuMilliseconds() - started
     // (Under ABLA_GC_STRESS every safe point collects: the time says nothing about the algorithm, so it is not checked.)
-    if (spent > 2000 && !stress) finding(seed, "$what took $spent ms")
+    if (spent > 2000 && !stress) finding(seed, "$what took $spent ms of CPU")
     return
 }
 
@@ -190,7 +194,7 @@ fun walk(data: string, at: int, limit: int, depth: int): int {
 
 fun targetDer(seed: int): void {
     val input = mutateMany(pick(derSeeds))
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     if (walk(input, 0, input.size, 0) < 0) finding(seed, "derItem returned an item outside its limit")
     timed(seed, "der", started)
     return
@@ -199,7 +203,7 @@ fun targetDer(seed: int): void {
 // ---- x509 ----
 fun targetX509(seed: int): void {
     val der = mutateMany(pick(derSeeds))
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val cert = x509ParseDer(der)
     cover(if (cert.ok) "x509: a certificate parsed" else "x509: ${cert.error}")
     val text = if (below(3) == 0) mutateMany(pick(textSeeds)) else mutatePem(pick(textSeeds))
@@ -222,7 +226,7 @@ fun targetX509(seed: int): void {
 // ---- pem ----
 fun targetPem(seed: int): void {
     val text = if (below(3) == 0) mutateMany(pick(textSeeds)) else mutatePem(pick(textSeeds))
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val label = pemLabel(text)
     cover(if (label == "") "pem: no label" else "pem: label $label")
     val body = pemBody(text, if (label == "") "CERTIFICATE" else label)
@@ -249,7 +253,7 @@ fun targetIdentity(seed: int): void {
         // unchanged: the success path
     } else if (below(2) == 0) certificate = if (below(4) == 0) mutateMany(certificate) else mutatePem(certificate)
     else key = if (below(4) == 0) mutateMany(key) else mutatePem(key)
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val identity = tlsIdentityFromPem(certificate, key, if (below(3) == 0) "test-only-password" else "")
     cover(if (identity.ok()) "identity: loaded" else "identity: ${identity.error}")
     timed(seed, "identity", started)
@@ -259,7 +263,7 @@ fun targetIdentity(seed: int): void {
 // ---- pkcs ----
 fun targetPkcs(seed: int): void {
     val password = cryptoPassword("test-only-password")
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     if (below(2) == 0 && p12Seeds.size > 0) {
         val data = mutateMany(pick(p12Seeds))
         val opened = pbeOpenPkcs12(data, password)
@@ -287,7 +291,7 @@ fun targetMlkem(seed: int): void {
         mlkemDk = pair.bytes
         mlkemEk = mlkem768EncapsulationKey(mlkemDk)
     }
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val kind = below(6)
     if (kind == 0) {
         val ek = mutateMany(mlkemEk)
@@ -357,7 +361,7 @@ fun targetRecord(seed: int): void {
         finding(seed, "sealing failed: ${sealed.error}")
         return
     }
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     var tampered = sealed.bytes
     val kind = below(4)
     if (kind == 0) tampered = mutate(sealed.bytes)
@@ -379,7 +383,7 @@ fun targetRecord(seed: int): void {
 
 // ---- handshake ----
 fun targetHandshake(seed: int): void {
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val random = randomBytes(0)
     val shares: array<TlsKeyShare> = [TlsKeyShare(29, randomBytesFixed(32))]
     var hello = tlsBuildClientHello(randomBytesFixed(32), randomBytesFixed(32), [4865, 4866, 4867], "example.com", [29, 23], shares, [1027, 2052, 1025], ["h2", "http/1.1"], "", [49199, 49200],
@@ -450,7 +454,7 @@ fun targetTicket(seed: int): void {
         finding(seed, "no ticket keys")
         return
     }
-    val started = linuxMonotonicMilliseconds()
+    val started = cpuMilliseconds()
     val seal = keys.seal
     val open = keys.open
     val good = seal(4865, 12345, randomBytesFixed(32), "h2", "example.com")
