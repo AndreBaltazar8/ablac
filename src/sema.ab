@@ -12953,6 +12953,13 @@ class BootstrapAnalyzer(
 
     fun fail(code: string) {
         val sentence = this.nextSentence
+        if ((bootstrapCollectSentences || this.display != null) &&
+            (code.startsWith("interface.affine-into-plain:HttpContextDispatcher:") ||
+                code.startsWith("ownership.borrow-escape:argument.constructor.") ||
+                code == "ownership.move-required:append:context")) {
+            val repair = bootstrapHttpContextRepair(this.currentSourceIdentity, code)
+            if (repair != "") bootstrapPendingTypedHelp = repair
+        }
         this.nextSentence = null
         var headline = ""
         if (code == "array.element-type") {
@@ -25402,6 +25409,22 @@ private fun bootstrapChannelElementRepair(analyzer: BootstrapAnalyzer, element: 
     "For an immutable message, use `class ${d.name}(val ${d.parameters[0]}: ${bootstrapShownCodeType(field)})`."
 }
 
+// The user supplies the context, but the dispatcher and its interface belong to
+// abla/http. Neither changing that interface nor moving the argument fixes this.
+private fun bootstrapHttpContextRepair(source: string, code: string): string {
+    val file = bootstrapGenericSourceFile(source)
+    if (!bootstrapStandardLibraryModuleSource(file) ||
+        file != "${bootstrapStandardLibraryModulePrefix}abla/http/entry.ab") return ""
+    val owner = bootstrapGenericInstanceGeneric(bootstrapGenericSourceInstance(source))
+    if (owner == "httpContextDispatcher" && code.startsWith("ownership.borrow-escape:"))
+        return "The dispatcher keeps the context after the call returns, so it cannot borrow a resource."
+    // HttpContextHeld is private and can carry its module prefix.
+    if (owner != "HttpContextHeld" && !owner.endsWith("__HttpContextHeld")) return ""
+    if (code == "ownership.move-required:append:context")
+        return "Moving the context would still leave the dispatcher holding a resource."
+    "An HTTP router context cannot be a resource or contain one. Keep configuration in the context and open the resource in the handler."
+}
+
 private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: BootstrapExpression, arguments: array<string>): string {
     val name = call.text
     if (name == "select" && arguments.size == 2 &&
@@ -25425,6 +25448,14 @@ private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: Bo
         val type = bootstrapBorrowElementType(arguments[0])
         val array = bootstrapIsArrayType(type)
         val input = bootstrapRepairReceiver(analyzer, call.children[0])
+        if (name == "httpFile" && type == "string") {
+            val index = analyzer.functionDeclarations.find("httpText")
+            if (index >= 0 && analyzer.declarationReachable(analyzer.declarations[index])) {
+                val source = analyzer.declarations[index].sourceIdentity
+                if (bootstrapStandardLibraryModuleSource(source) && source == "${bootstrapStandardLibraryModulePrefix}abla/http/entry.ab")
+                    return "For a small text file, use `Path` from `abla/fs` and call `readTextResult()`. Check `succeeded` before passing `text` to `httpText`."
+            }
+        }
         if (name == "len" && (array || type == "string" || bootstrapIsMapType(type)))
             return if (type == "string") "Use `$input.size` for bytes or `$input.codePointCount()` from `abla/text` for Unicode code points." else "Use `$input.size` for the number of elements."
         if (array) {

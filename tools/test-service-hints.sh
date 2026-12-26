@@ -163,3 +163,44 @@ event_call context-address 'Desk(0), 0' ''
 event_call context-options 'Desk(0), ipv4Loopback(0), true' ''
 event_call context-local 'Desk(0), ipv4Loopback(0)' 'val httpEventServerContext = 1'
 if grep -F 'Use `httpEventServerContext`' "$out"/context-{type,address,options,local}.log; then exit 1; fi
+
+# A context owned by the event server goes behind a plain interface in
+# abla/http. The author cannot change the interface or move a borrowed field.
+refuse resource-context <<'AB'
+import "abla/http"
+import "abla/http/event"
+import "abla/net"
+resource class Connection(val n: int)
+class State(val client: Connection)
+fun main: int {
+    val r = httpContextRouter<State>()
+    httpEventServerContext(r, State(Connection(1)), ipv4Loopback(0)).run()
+}
+AB
+grep -F 'An HTTP router context cannot be a resource or contain one.' "$out/resource-context.log"
+grep -F 'Keep configuration in the context' "$out/resource-context.log"
+if grep -E '^help: .*resource interface|^help: .*move\(name\)|^help: .*borrow\(name\)' "$out/resource-context.log"; then exit 1; fi
+sed 's/class State(val client: Connection)/class State(val port: int)/;s/State(Connection(1))/State(1)/' \
+    "$out/resource-context.ab" >"$out/plain-context.ab"
+"$compiler" --emit-llvm "$out/plain-context.ab" >/dev/null
+
+refuse text-file <<'AB'
+import "abla/http"
+fun main: HttpResponse = httpFile("help.txt")
+AB
+grep -F 'readTextResult()' "$out/text-file.log"
+grep -F 'Check `succeeded`' "$out/text-file.log"
+refuse unrelated-file <<'AB'
+fun main = httpFile("help.txt")
+AB
+if grep -F 'readTextResult()' "$out/unrelated-file.log"; then exit 1; fi
+refuse unrelated-context <<'AB'
+interface HttpContextDispatcher { fun n(): int }
+private class HttpContextHeld<C>(val context: C) : HttpContextDispatcher {
+    fun n(): int = 0
+}
+resource class Connection(val n: int)
+fun main: int = HttpContextHeld<Connection>(Connection(1)).n()
+AB
+grep -F 'interface.affine-into-plain:' "$out/unrelated-context.log"
+if grep -F 'HTTP router context' "$out/unrelated-context.log"; then exit 1; fi
