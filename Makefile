@@ -481,6 +481,7 @@ test-serial: ablac
 	tools/test-service-hints.sh $(COMPILER)
 	tools/test-library-diagnostics.sh $(COMPILER)
 	tools/test-author-diagnostics.sh $(COMPILER)
+	tools/test-cli-diagnostics.sh $(COMPILER)
 	tools/test-port-diagnostics.sh $(COMPILER)
 	tools/test-service-diagnostics.sh $(COMPILER)
 	tools/test-tool-diagnostics.sh $(COMPILER)
