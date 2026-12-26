@@ -21701,15 +21701,21 @@ fun bootstrapInferRange(
     initial: string
 ): string {
     var result = initial
+    val beforeStart = analyzer.errors
     val beginType = analyzer.infer(expression.children[0])
+    val beforeEnd = analyzer.errors
     val endType = analyzer.infer(expression.children[1])
     if (beginType != "i64" || endType != "i64") {
-        if ((beginType == "i64" || bootstrapMissingMember(expression.children[0])) &&
-            (endType == "i64" || bootstrapMissingMember(expression.children[1]))) return "array:i64"
-        if (beginType != "i64" && endType != "i64") analyzer.headline("Both ends of a range must be `int`.")
+        // Check each side independently. An unknown end cannot excuse a string start.
+        val badStart = beginType != "i64" && !bootstrapMissingMember(expression.children[0]) &&
+            !bootstrapFailedOperand(analyzer, expression.children[0], beginType, beforeEnd > beforeStart)
+        val badEnd = endType != "i64" && !bootstrapMissingMember(expression.children[1]) &&
+            !bootstrapFailedOperand(analyzer, expression.children[1], endType, analyzer.errors > beforeEnd)
+        if (!badStart && !badEnd) return "array:i64"
+        if (badStart && badEnd) analyzer.headline("Both ends of a range must be `int`.")
         else {
-            val side = if (beginType != "i64") "start" else "end"
-            val type = if (beginType != "i64") beginType else endType
+            val side = if (badStart) "start" else "end"
+            val type = if (badStart) beginType else endType
             if (!bootstrapDiagnosticTypeUnavailable(type))
                 analyzer.headline("The $side of this range must be `int`, but it is `${bootstrapShownCodeType(type)}`.")
         }
@@ -27005,6 +27011,11 @@ fun bootstrapInferComplement(
     result
 }
 
+private fun bootstrapFailedOperand(var analyzer: BootstrapAnalyzer, operand: BootstrapExpression,
+    type: string, reported: bool): bool =
+    type == "unknown" && (bootstrapCollectSentences || analyzer.display != null) &&
+        (reported || analyzer.failedReceiver(operand))
+
 @noinline
 fun bootstrapInferIf(
     var analyzer: BootstrapAnalyzer,
@@ -27048,10 +27059,8 @@ fun bootstrapInferIf(
         bootstrapResultRefusedAt = -1
         return payload
     }
-    val failedCondition = condition == "unknown" && (analyzer.errors > beforeCondition ||
-        bootstrapMissingMember(expression.children[0])) &&
-        (bootstrapCollectSentences || analyzer.display != null)
-    if (condition != "bool" && !failedCondition) {
+    if (condition != "bool" && !bootstrapFailedOperand(analyzer, expression.children[0], condition,
+        analyzer.errors > beforeCondition)) {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapIfConditionHelp(condition)
         // A compound assignment has a synthesized RHS starting at the target (parseAssignmentTail).
         val test = expression.children[0]
@@ -27134,8 +27143,10 @@ fun bootstrapInferWhile(
 ): string {
     bootstrapCheckUnroll(analyzer, expression)
     var result = initial
+    val beforeCondition = analyzer.errors
     val condition = analyzer.infer(expression.children[0])
-    if (condition != "bool") {
+    if (condition != "bool" && !bootstrapFailedOperand(analyzer, expression.children[0], condition,
+        analyzer.errors > beforeCondition)) {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapWhileConditionHelp(condition)
         val sentence = if (bootstrapDiagnosticTypeUnavailable(condition)) "A `while` condition must be `bool`."
             else "A `while` condition must be `bool`, but this one is `${bootstrapShownCodeType(condition)}`."

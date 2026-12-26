@@ -141,3 +141,4 @@ actual=$("$output_directory/lambda-block-values")
 [[ $actual == "21 second inner 1" ]] || { echo "lambda-block-values: '$actual'"; exit 1; }
 node "$project_root/tests/analysis-graph/cascades.mjs" "$compiler" "$output_directory"
 echo "diagnostic hints: method.unknown (+ import), ?. and ?:, defer ending in an assignment, trailing lambda after a member call, a dropped { ... } statement"
+node "$project_root/tests/analysis-graph/failed-operands.mjs" "$compiler" "$output_directory"
