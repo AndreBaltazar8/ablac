@@ -190,10 +190,19 @@ if ((!release)) && [[ -x $tree/tools/bootstrap-stages.sh ]] && grep -q -- '--sta
         [[ \$status == 0 ]]"
 fi
 
+# Keep repeated LLVM code generation out of the regular gate and the
+# already long three-stage hold. Older trees may not have this check.
+repeat_codegen() {
+    if ((release)) && [[ -x $tree/tools/test-repeat-codegen.sh ]]; then
+        step codegen "time taskset -c $cpus tools/test-repeat-codegen.sh build/gate/stage2 build/gate/stage2.bc"
+    fi
+}
+
 step builds "$seed_step
         $stages
         cp build/gate/stage2 build/ablac.bin
         $self_rebuild" &&
+    repeat_codegen &&
     step suite "rm -f build/test-logs/*.log 2>/dev/null || true
         $suite" &&
     if ((release)); then

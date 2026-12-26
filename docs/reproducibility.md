@@ -10,7 +10,7 @@ The claim, stated so that it can be checked and so that its limits are visible. 
 | **A Linux release rebuilds byte for byte, anywhere**: another directory, `HOME`, temporary directory, time zone, locale, any number of processors | `tools/build-self-hosted-current.sh published build/rebuilt && cmp published build/rebuilt` (docs/bootstrap.md) | `tools/test-reproducible-elsewhere.sh --self`, run by `release.yml` |
 | **The release asset is the checked build**: the Linux binary of the workflow run is `cmp` equal to a local stage 2 before the tag is published | `tools/release-check.sh` check `stage2` | `tools/release-check.sh` |
 | **Two seeds reach the same compiler**: the previous release and the one before it, each bootstrapping the candidate, give identical canonical IR | `bootstrap-convergence.yml` (`tools/release-convergence.sh`) | the required `convergence` check of `release-check.sh` |
-| **Code generation is deterministic**: the same program built twice gives the same object and executable | two builds, `cmp` | `tools/test-reproducible-build.sh` |
+| **Repeat builds**: the sample's object and executable match across two builds, and repeated emissions of the optimized compiler module agree in the Linux release gate | compare the files byte for byte with address randomization enabled | `tools/test-reproducible-build.sh`, `tools/test-repeat-codegen.sh` |
 | **The macOS compilers of v0.2.47 rebuild raw-`cmp` equal** on `macos-15` and `macos-15-intel`, with the recorded Xcode, SDK and LLVM | the manual `macos_published_rebuild` input of `ci.yml` | docs/bootstrap.md, run 42158176059 |
 | **The release's files are the ones the project signed** (from v0.2.67) | `tools/verify-release.sh DIR` | docs/bootstrap.md "Signed releases" |
 

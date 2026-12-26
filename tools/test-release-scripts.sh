@@ -500,6 +500,27 @@ expect_fail "convergence notes of another tag" "$notes" v9.9.8 "$draft" --conver
 expect_fail "a draft that is not a notes draft" "$notes" v9.9.9 "$convergence_notes" --convergence "$convergence_notes" --out "$work/p5.md"
 expect_fail "a bad tag" "$notes" 9.9.9 "$draft" --convergence "$convergence_notes"
 
+# A longer body moves the next function. Report only the function whose
+# bytes changed, using the name from the bitcode, even with a section offset.
+printf 'xABCD' >"$work/a.o"
+printf 'xXYZCD' >"$work/b.o"
+for file in a b; do
+    size=2
+    if [[ $file == b ]]; then size=3; fi
+    cat >"$work/$file.o.symbols" <<EOF
+  [ 2] .text PROGBITS 0000000000000000 000001 000005 00 AX 0 0 1
+  1: 00000000 $size FUNC GLOBAL HIDDEN 2 __abla_unit.abla_fn_1_2_direct
+  2: 0000000$size 2 FUNC GLOBAL HIDDEN 2 unchanged
+EOF
+done
+cat >"$work/names.ll" <<'EOF'
+define internal void @abla_fn_1_2_direct() #17 {
+attributes #17 = { "abla.source"="Counter_increment" }
+EOF
+changed=$(node "$project_root/tools/report-codegen-diff.mjs" "$work/names.ll" "$work/a.o" "$work/b.o")
+[[ $changed == '  changed function: Counter.increment (__abla_unit.abla_fn_1_2_direct)' ]] ||
+    fail "wrong changed function: $changed"
+
 # --- gate.sh and gate-release.sh --dry-run, on two made-up trees: one with tools/bootstrap-stages.sh, one without.
 gate=$project_root/tools/gate.sh
 # The dry runs below check each slot's own cores and job count, so a GATE_CPUS or GATE_JOBS the caller's gate was given must
@@ -515,6 +536,7 @@ for tree in "$old_tree" "$new_tree"; do
 done
 printf '#!/bin/sh\nexit 0\n' >"$new_tree/tools/bootstrap-stages.sh"
 chmod +x "$new_tree/tools/bootstrap-stages.sh"
+cp "$new_tree/tools/bootstrap-stages.sh" "$new_tree/tools/test-repeat-codegen.sh"
 # The regular gate, a tree without bootstrap-stages.sh: the pinned seed, three builds and a cmp, the suite (not the full one), no reproducibility check.
 out=$("$gate" "$old_tree" 3 --dry-run 2>&1) || { echo "$out" >&2; fail "gate --dry-run failed"; }
 grep -q 'tools/bootstrap-compiler.sh build/gate/seed.bin' <<<"$out" || fail "the gate does not take its seed from the pin"
@@ -536,6 +558,7 @@ grep -q ' JOBS=9 taskset -c 24-31 tools/run-tests.sh' <<<"$out" || fail "slot 4 
 grep -q 'taskset -c 24-31 tools/test-pure-self-rebuild.sh build/gate/stage1 build/gate/stage2$' <<<"$out" ||
     fail "the self-rebuild does not check the stage 2 that bootstrap-stages built"
 grep -q 'make self-rebuild' <<<"$out" && fail "a tree with bootstrap-stages.sh rebuilds the compiler a third time"
+grep -q 'test-repeat-codegen.sh' <<<"$out" && fail "the regular gate repeats code generation"
 out5=$("$gate" "$new_tree" 5 --dry-run 2>&1)
 grep -q ' JOBS=9 taskset -c 20-27 tools/run-tests.sh' <<<"$out5" || fail "slot 5 is not 9 jobs on 20-27"
 # The release gate: --full stages, the full suite, reproducibility; gate-release.sh is gate.sh --release.
@@ -543,6 +566,8 @@ out=$("$release_gate" "$new_tree" 1 --dry-run 2>&1) || fail "gate-release --dry-
 grep -q 'tools/bootstrap-stages.sh build/gate/seed.bin build/gate --full' <<<"$out" || fail "the release gate does not build stage 3 whole"
 grep -q 'RUN_TESTS_FULL=1 JOBS=9 taskset -c 0-7 tools/run-tests.sh' <<<"$out" || fail "the release gate's suite is not the full one"
 grep -q 'test-reproducible-elsewhere.sh --self build/ablac.bin' <<<"$out" || fail "the reproducibility check is missing"
+grep -q 'taskset -c 0-7 tools/test-repeat-codegen.sh build/gate/stage2 build/gate/stage2.bc$' <<<"$out" ||
+    fail "the release gate does not repeat code generation on stage 2's bitcode"
 grep -q 'tools/test-pure-self-rebuild.sh build/gate/stage2 build/gate/stage3$' <<<"$out" ||
     fail "the release gate's self-rebuild does not check the whole stage 3"
 [[ $("$release_gate" "$old_tree" 2 --dry-run 2>&1) == "$("$gate" "$old_tree" 2 --release --dry-run 2>&1)" ]] || fail "gate-release.sh is not gate.sh --release"

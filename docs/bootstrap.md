@@ -34,11 +34,13 @@ unresolved Abla runtime symbols, and uses it to build and run a native probe.
 of a tree: it builds stage 1 with the given compiler and stage 2 with stage 1,
 keeping the bitcode stage 2 was built from (`ABLA_COMPILER_BITCODE=<path>`),
 then runs stage 2 only up to its own bitcode (`ABLA_COMPILER_BITCODE_ONLY=1`)
-and compares the two byte for byte. Equal bitcode gives the same executable,
-since `opt` and code generation are deterministic
-(`tools/test-reproducible-build.sh`), and skipping them saves about 48 s of a
-three-stage build. It prints `stage2 == stage3` only on a match. `--full`
-builds stage 3 whole and also compares the executables, for release gates.
+and compares the two byte for byte. A match checks the front end and prints
+`stage2 == stage3`. With `--full` it builds stage 3 whole and compares the
+executables too. LLVM can allocate registers differently across processes
+even with identical input. The Linux release gate also runs
+`tools/test-repeat-codegen.sh` on stage 2's bitcode. It optimizes once,
+emits each part in fresh processes with address randomization enabled and
+reports the functions whose machine code changed.
 
 `tools/test-clean-bootstrap.sh` checks that path from a fresh clone: the
 pinned release builds a stage-1 compiler from the current sources, and the

@@ -7,8 +7,8 @@
 #
 # By default stage 3 is only the compiler run: stage 2 is built keeping the bitcode its compiler handed opt
 # (ABLA_COMPILER_BITCODE), stage 2 then emits that bitcode again and stops (ABLA_COMPILER_BITCODE_ONLY=1), and the two
-# are compared byte for byte. Equal bitcode gives the same executable because opt and code generation are
-# deterministic, which tools/test-reproducible-build.sh checks on its own; they are 43 of a stage's 54 s.
+# are compared byte for byte. This quick check stops before optimization and code generation. The release gate
+# also checks the back end with fresh processes and address randomization (tools/test-repeat-codegen.sh).
 # --full builds stage 3 whole and compares the executables as well (the release gate's mode).
 # The check in two parts, so that tools/gate.sh can start the suite on stage 2 while stage 3 is checked beside it:
 # --stages-1-2 builds stages 1 and 2 and stops (no verdict yet), and --stage-3 then checks stage 3 against the stage 2
