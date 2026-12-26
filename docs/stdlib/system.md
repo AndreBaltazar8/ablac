@@ -11,7 +11,7 @@
 | `abla/process/arguments` | command-line arguments |
 | `abla/process/environment` | environment variables |
 | `abla/process/command` | running child processes |
-| `abla/process/lines` | reading bounded lines from a running command on Linux and macOS |
+| `abla/process/lines` | reading bounded lines from a running command on Linux, macOS and Windows |
 | `abla/process/exit` | `exit` and `panic` |
 | `abla/process/signal` | handling a signal: cleaning up on Ctrl-C or TERM (Linux) |
 | `abla/process/time` | clocks and `sleep` |
@@ -508,11 +508,10 @@ A command's environment is this process's, with `environment(name, value)` set o
 
 ### Read lines while a command runs
 
-On Linux and macOS, import `abla/process/lines` and `abla/result` alongside
+On Linux, macOS and Windows, import `abla/process/lines` and `abla/result` alongside
 `abla/process`. Use `cmd.startLines()` for a `Result<LineChild>`. It pipes
 standard output and leaves standard error alone. A failed launch or a command
-that already redirects standard output gives `process.launch`. On Windows
-the call returns `process.unsupported` before starting anything.
+that already redirects standard output gives `process.launch`.
 
 Have one reader and always call `child.stop()`, even after end of file.
 Like `ChildProcess`, this handle has no automatic shutdown. A child blocks
@@ -522,6 +521,9 @@ progress. You can still stop a blocked writer.
 `child.readLine(timeoutMilliseconds, maximumBytes)` returns a
 `Result<string?>`. Both arguments must be non-negative (`process.limit`).
 The deadline covers the whole line, including pauses between writes.
+On Windows the reader checks the pipe at short intervals. The system timer
+can delay a wakeup beyond the requested deadline. A descendant that keeps
+stdout open can cause a timeout even after the command exits.
 
 | Outcome | Result |
 | --- | --- |
@@ -532,8 +534,9 @@ The deadline covers the whole line, including pauses between writes.
 | After stop | `process.stopped` |
 
 `child.stop(graceMilliseconds = 5000)` returns the exit status. It collects
-an exited child without sending a signal. For a running child it sends TERM,
-then KILL if the grace period expires. It closes the pipe without waiting
+an exited child without sending a signal. On Linux and macOS it sends TERM to
+a running child, then KILL if the grace period expires. On Windows it ends
+a running child with `TerminateProcess` (exit 1). It closes the pipe without waiting
 for any descendants that still hold it. Repeating the call gives the same
 status. See [A small web service](../web-service.md) for a readiness check.
 

@@ -89,6 +89,7 @@ foreach ($image in $images) {
         $out
         $failed += $label
     } else {
+        if ($name -eq "process-lines-main") { $err.Trim() }
         "${label}: ok in $([int]$timer.Elapsed.TotalMilliseconds) ms"
     }
 }

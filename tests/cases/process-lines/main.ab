@@ -3,9 +3,71 @@ import "abla/process/lines"
 import "abla/result"
 import "abla/test"
 import "abla/fs"
+import "abla/io"
+import "abla/text"
+import "abla/integer"
+import "abla/sys/linux"
+import "abla/process/metrics"
 
-fun launch(script: string): LineChild =
-    command("sh").argument("-c").argument(script).startLines().unwrap()
+fun launch(mode: string): LineChild =
+    command(processExecutable()).argument(mode).startLines().unwrap()
+
+fun mark(name: string) {
+    if (!Path(name).writeTextAtomic("${linuxProcessId()}")) panic("cannot write $name")
+}
+
+// Use the same writers on all hosts. In particular no shell owns an extra pipe end.
+fun writer(mode: string): int {
+    if (mode == "lines") {
+        mark("exited.pid")
+        print("one\r\n\na\rb\nlast")
+        return 17
+    }
+    if (mode == "large") print("\x00".repeat(8192) + "\r\nnext\n")
+    if (mode == "hanging") { print("long"); sleep(15000) }
+    if (mode == "big") print("abcd\nnext\n")
+    if (mode == "split") {
+        print("abc\r")
+        mark("partial")
+        waitFor("more")
+        print("\nz\r")
+    }
+    if (mode == "slow") {
+        for (i in 0 until 200) { print("x"); sleep(40) }
+    }
+    if (mode == "blocked") {
+        mark("writing")
+        print("x".repeat(1048576))
+    }
+    if (mode == "grandchild") { mark("holding"); waitFor("release") }
+    if (mode == "parent") {
+        mark("parent.pid")
+        val child = command(processExecutable()).argument("grandchild").start()
+        if (child.native.process <= 0) return 2
+        return 23
+    }
+    if (mode == "first") { mark("first.pid"); waitFor("done") }
+    if (mode == "second") { mark("second.pid"); println("ready"); sleep(15000) }
+    if (mode == "kill") { println("${linuxProcessId()}"); print("tail"); mark("written"); sleep(15000) }
+    if (mode == "deadline") {
+        val clock = monotonicClock()
+        println("ready")
+        for (i in 0 until 12) {
+            // Sleep can round up to a whole Windows timer tick in the writer too.
+            val start = clock.nanoseconds()
+            while (clock.nanoseconds() - start < 3000000) {}
+            println("data")
+            println("${clock.milliseconds()}")
+        }
+    }
+    if (mode == "timing") {
+        for (i in 0 until 32) {
+            sleep(25)
+            println("${monotonicNanoseconds()}")
+        }
+    }
+    0
+}
 
 fun reason(line: Result<string?>): string =
     if (line is Err) line.error.code else "success"
@@ -18,13 +80,15 @@ fun waitFor(name: string) {
     panic("missing marker $name")
 }
 
-fun main: int {
+trusted fun main: int {
+    if (processArgument(0) != "") return writer(processArgument(0))
+    val stopped = if (linuxHostIsWindows()) 1 else 143
     val failed = command("./missing").startLines()
     expectEqual(failed.failureOrNull()?.code ?? "-", "process.launch")
-    val conflict = command("true").output("output").startLines()
+    val conflict = command(processExecutable()).output("output").startLines()
     expectEqual(conflict.failureOrNull()?.code ?? "-", "process.launch")
 
-    val lines = launch("echo \$\$ >exited.pid; printf 'one\\r\\n\\na\\rb\\nlast'; exit 17")
+    val lines = launch("lines")
     expectEqual(lines.readLine(5000, 3).unwrap() ?? "-", "one")
     expectEqual(lines.readLine(5000, 0).unwrap() ?? "-", "")
     expectEqual(lines.readLine(5000, 3).unwrap() ?? "-", "a\rb")
@@ -36,60 +100,107 @@ fun main: int {
     expectEqual(lines.stop(), 17)
     expectEqual(reason(lines.readLine(0, 1)), "process.stopped")
 
-    val large = launch("head -c 8192 /dev/zero; printf '\\r\\nnext\\n'")
-    expectEqual((large.readLine(5000, 8192).unwrap() ?? "").size, 8192, "multiple reads at the limit")
+    val large = launch("large")
+    expectEqual(large.readLine(5000, 8192).unwrap() ?? "", "\x00".repeat(8192), "multiple reads at the limit")
     expectEqual(large.readLine(5000, 4).unwrap() ?? "-", "next")
     large.stop()
 
-    val hanging = launch("printf long; exec sleep 15")
+    val hanging = launch("hanging")
     expectEqual(reason(hanging.readLine(2000, 3)), "process.too_large", "no newline required")
     hanging.stop()
 
-    val big = launch("printf 'abcd\\nnext\\n'")
+    val big = launch("big")
     expectEqual(reason(big.readLine(5000, 3)), "process.too_large")
     expectEqual(reason(big.readLine(5000, 10)), "process.too_large")
     big.stop()
 
-    val split = launch("printf 'abc\\r'; touch partial; while [ ! -f more ]; do sleep 0.02; done; printf '\\nz\\r'")
+    val split = launch("split")
     waitFor("partial")
+    expectEqual(reason(split.readLine(-1, 3)), "process.limit")
+    expectEqual(reason(split.readLine(10, -1)), "process.limit")
+    expectEqual(reason(split.readLine(0, 3)), "process.timeout")
     expectEqual(reason(split.readLine(80, 3)), "process.timeout")
     expect(Path("more").writeTextAtomic("go"))
     expectEqual(split.readLine(5000, 3).unwrap() ?? "-", "abc")
     expectEqual(split.readLine(5000, 2).unwrap() ?? "-", "z\r")
     split.stop()
 
-    val slow = launch("while :; do printf x; sleep 0.04; done")
+    val slow = launch("slow")
     val before = monotonicMilliseconds()
     expectEqual(reason(slow.readLine(200, 4096)), "process.timeout")
     expect(monotonicMilliseconds() - before < 2000, "deadline covers the whole line")
     slow.stop()
 
-    val blocked = launch("touch writing; exec head -c 1048576 /dev/zero")
+    val blocked = launch("blocked")
     waitFor("writing")
     sleep(100)
-    expectEqual(blocked.stop(500), 143, "blocked writer receives TERM")
+    expectEqual(blocked.stop(500), stopped, "stop ends a blocked writer")
 
-    val parent = launch("echo \$\$ >parent.pid; sleep 4 & touch leaving; exit 23")
-    waitFor("leaving")
-    sleep(100)
+    val parent = launch("parent")
+    waitFor("holding")
+    expectEqual(reason(parent.readLine(200, 1)), "process.timeout", "a grandchild still holds stdout")
     val started = monotonicMilliseconds()
     expectEqual(parent.stop(), 23)
     expect(monotonicMilliseconds() - started < 2000, "no wait for grandchild's pipe")
 
-    val first = launch("echo \$\$ >first.pid; while [ ! -f done ]; do sleep 0.02; done")
+    mark("release")
+
+    val killed = launch("kill")
+    val pid = (killed.readLine(5000, 20).unwrap() ?? "").parseInt() ?? 0
+    waitFor("written")
+    if (pid <= 0) panic("missing child id")
+    expectEqual(linuxSyscall2(62, pid, 9), 0)
+    expectEqual(killed.readLine(5000, 4).unwrap() ?? "-", "tail")
+    expect(killed.readLine(5000, 1).unwrap() == null)
+    expectEqual(killed.stop(), if (linuxHostIsWindows()) 1 else 137)
+
+    val first = launch("first")
     waitFor("first.pid")
-    val second = launch("echo \$\$ >second.pid; printf 'ready\\n'; exec sleep 15")
+    val second = launch("second")
     expectEqual(second.readLine(5000, 5).unwrap() ?? "-", "ready")
     // EOF alone cannot detect an inherited *reader*. Compare the actual pipe
     // identities across exec as well on Linux.
-    if (Path("/proc/self/fd").exists()) {
+    var inheritance = 0
+    if (!linuxHostIsWindows() && Path("/proc/self/fd").exists()) {
         val inherited = command("sh").argument("-c")
             .argument("pipe=\$(readlink /proc/\$(cat first.pid)/fd/1) || exit 2; for f in /proc/\$(cat second.pid)/fd/*; do if [ \"\$(readlink \"\$f\")\" = \"\$pipe\" ]; then exit 1; fi; done")
-        expectEqual(inherited.run(), 0, "capture pipe closed across exec")
+        inheritance = inherited.run()
     }
+    expectEqual(inheritance, 0, "capture pipe closed across exec")
     expect(Path("done").writeTextAtomic("go"))
     expect(first.readLine(3000, 0).unwrap() == null, "EOF with second child alive")
     first.stop()
-    expectEqual(second.stop(), 143)
+    val cpu = processCpuMicroseconds()
+    val idle = monotonicMilliseconds()
+    expectEqual(reason(second.readLine(1000, 10)), "process.timeout")
+    val elapsed = monotonicMilliseconds() - idle
+    val after = processCpuMicroseconds()
+    val used = after[0] + after[1] - cpu[0] - cpu[1]
+    expect(elapsed >= 990 && elapsed < 4000, "idle deadline")
+    expectEqual(second.stop(), stopped)
+
+    val deadline = launch("deadline")
+    expectEqual(deadline.readLine(5000, 5).unwrap() ?? "-", "ready")
+    for (i in 0 until 12) {
+        val end = monotonicMilliseconds() + 5
+        val attempt = deadline.readLine(5, 4)
+        val timedOut = reason(attempt) == "process.timeout"
+        val data = if (timedOut) deadline.readLine(5000, 4) else attempt
+        expectEqual(data.unwrap() ?? "-", "data")
+        // The child's timestamp follows the completed write. A delayed writer
+        // may legitimately miss the deadline, so only reject proven misses.
+        val written = (deadline.readLine(5000, 32).unwrap() ?? "").parseInt() ?? -1
+        expect(written >= 0 && (!timedOut || written >= end), "timed out with a complete line in the pipe")
+    }
+    deadline.stop()
+
+    val timing = launch("timing")
+    var delay = 0
+    for (i in 0 until 32) {
+        val sent = (timing.readLine(5000, 32).unwrap() ?? "").parseInt() ?? 0
+        delay = delay + (monotonicNanoseconds() - sent)
+    }
+    timing.stop()
+    eprintln("process-lines: idle CPU $used us / $elapsed ms, mean write-to-read ${delay / 32000} us (32 lines)")
     testsPassed()
 }

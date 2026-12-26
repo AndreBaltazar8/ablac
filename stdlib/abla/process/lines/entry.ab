@@ -13,7 +13,7 @@ sealed interface LineChild {
      *  The limit counts bytes without the terminator. process.timeout preserves partial input for another call.
      *  process.too_large and process.read persist until stop. After stop the result is process.stopped. */
     fun readLine(timeoutMilliseconds: int, maximumBytes: int): Result<string?>
-    /** Collect the exit status, sending TERM and then KILL after the grace period only if still running.
+    /** Collect the exit status, ending the command only if still running (TERM then KILL on Unix, TerminateProcess on Windows).
      *  Closes the reader without waiting for EOF from descendants. Repeated calls return the same status. */
     fun stop(graceMilliseconds: int = 5000): int
 }
@@ -27,11 +27,9 @@ private class LinePipe(val child: LinuxChildProcess, val input: LinuxFileDescrip
     fun stop(graceMilliseconds: int = 5000): int = this.finish(graceMilliseconds)
 }
 
-/** Starts the command on Linux or macOS with stdout piped and stderr inherited unless redirected.
- *  A launch or redirection failure gives process.launch. Windows returns process.unsupported without starting it. */
+/** Starts the command on Linux, macOS or Windows with stdout piped and stderr inherited unless redirected.
+ *  A launch or redirection failure gives process.launch. */
 trusted fun Command.startLines(): Result<LineChild> {
-    if (linuxHostIsWindows()) return Err<LineChild>(Failure("process.unsupported",
-        "Reading lines from a running command is not supported on Windows."))
     val pipeline = linuxPipelineStart([this.native.snapshot()], false, true, false)
     if (pipeline.launchError != "") {
         pipeline.wait()
@@ -53,13 +51,39 @@ private fun LinePipe.finish(grace: int): int {
     this.status
 }
 
-// Poll one owned descriptor. The kernel writes at most 4096 bytes into the 4097-byte buffer.
-// A signal returns control to the deadline loop instead of restarting the whole timeout.
-private trusted fun LinePipe.fill(timeout: int): void {
+// Windows poll treats all non-sockets as ready. Peek at this pipe instead.
+// There is only one reader, so no one can consume the bytes before ReadFile.
+// Bound every sleep by the remaining budget, including time spent on earlier chunks.
+private trusted fun LinePipe.waitWindows(start: int, timeout: int): int {
+    var delay = 1
+    while (true) {
+        val available = linuxSyscall1(4012, this.input.descriptor)
+        if (available != 0) return available
+        val left = timeout - (linuxMonotonicMilliseconds() - start)
+        if (left <= 0) return 0
+        linuxSleep(if (left < delay) left else delay)
+        // Even a short sleep can overshoot. Peek again before reporting a timeout.
+        if (delay < 5) delay = if (delay < 4) delay * 2 else 5
+    }
+    0
+}
+
+private trusted fun LinePipe.pollOutput(timeout: int): int {
     val poll = nativeByteBuffer(8)
     poll.storeI64(0, this.input.descriptor + 4294967296)
     val ready = linuxSyscall3(7, nativePointerAddress(poll.address), 1, timeout)
     poll.close()
+    ready
+}
+
+// The kernel writes at most 4096 bytes into the 4097-byte buffer.
+private trusted fun LinePipe.fill(start: int, timeout: int, left: int): void {
+    val ready = if (linuxHostIsWindows()) this.waitWindows(start, timeout)
+        else this.pollOutput(if (left <= 0) 0 else if (left > 2147483647) 2147483647 else left)
+    if (ready == -32 && linuxHostIsWindows()) {
+        this.buffer.eof = true
+        return
+    }
     if (ready == 0 || ready == -4) return
     if (ready > 0) {
         val buffer = nativeByteBuffer(4097)
@@ -95,7 +119,7 @@ private fun LinePipe.line(timeout: int, limit: int): Result<string?> {
         if (this.buffer.text != null || this.buffer.eof) return Ok<string?>(this.buffer.text)
         val left = timeout - (linuxMonotonicMilliseconds() - start)
         if (left <= 0 && polled) return Err<string?>(Failure("process.timeout", "Timed out waiting for a line."))
-        this.fill(if (left <= 0) 0 else if (left > 2147483647) 2147483647 else left)
+        this.fill(start, timeout, left)
         polled = true
         val problem = this.failure
         if (problem != null) return Err<string?>(problem)
