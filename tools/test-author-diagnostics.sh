@@ -157,3 +157,9 @@ sed 's,src/math.ab,math,' main.ab >fixed
 mv fixed main.ab
 "$cc" package update
 "$cc" --emit-llvm --offline main.ab >/dev/null
+
+mv main.ab missing.ab
+refuse 2 package update
+has 'package entry does not exist'
+has 'help: set `entry`'
+lacks 'usage:'
