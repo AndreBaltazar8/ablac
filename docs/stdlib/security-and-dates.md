@@ -33,24 +33,34 @@ fun main {
     val encoded = base64Encode("hello, world")
     println("$encoded -> ${base64Decode(encoded)}")
     println("${sha256("abc").size} bytes; equal: ${constantTimeEquals("token", "token")}")
+    println("invalid iteration counts: ${pbkdf2Sha256("p", "s", 0).size} and ${pbkdf2Sha256("p", "s", 1000001).size} bytes")
 }
 // output:
 // ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 // 6e9ef29b75fffc5b7abae527d58fdadb2fe42e7219011976917343065f58ed4a
 // aGVsbG8sIHdvcmxk -> hello, world
 // 32 bytes; equal: true
+// invalid iteration counts: 0 and 0 bytes
 ```
 
 | Function | Result |
 |---|---|
 | `sha512(data)`, `sha384(data)`, `sha256(data)`, `sha1(data)`, `md5(data)` | raw digest bytes (64, 48, 32, 20 and 16 bytes) |
 | `hmacSha512(key, message)`, `hmacSha384`, `hmacSha256`, `hmacSha1` | raw MAC of the hash's size |
-| `pbkdf2Sha256(password, salt, iterations)` | a raw 32-byte derived key |
+| `pbkdf2Sha256(password, salt, iterations)` | 32 raw bytes for 1 through 1,000,000 iterations, or `""` outside that range |
 | `base64Encode(data)`, `base64Decode(text)` | standard Base64 with padding; `base64Decode` gives `""` for invalid input, which is also what valid empty input gives |
 | `base64DecodeOrNull(text)`, `hexDecodeOrNull(text)` | the decoded bytes, or `null` for invalid input (valid empty input gives `""`): prefer these unless the input is known to be valid |
 | `hexEncode(data)`, `hexDecode(text)` | lowercase hexadecimal; decoding takes either case, and gives `""` for anything invalid |
 | `constantTimeEquals(a, b)` | equality that takes the same time wherever the inputs differ; use it to compare secrets |
 | `binaryXor(a, b)` | bytewise XOR of two equal-length strings |
+
+For password verification, reject a stored key whose decoded size is
+not 32 bytes. Check the iteration count before deriving a key. Otherwise
+an invalid count and an invalid stored value could compare equal as two
+empty strings. Use the same salt and work factor as at registration and
+compare the raw keys with `constantTimeEquals`. Store a fresh random salt
+per password. See the [OWASP password storage guide](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
+for algorithm and work factor choices.
 
 SHA-1 and MD5 are there for protocols that require them (WebSocket
 handshakes, legacy checksums), not for security.

@@ -151,6 +151,11 @@ For a file-backed version, check the `succeeded` flag from
 sync on this loop delays every other request. Measure that
 cost before choosing to save on each write.
 
+For a login route, [password verification](stdlib/security-and-dates.md)
+can also block the event loop. Keep slow work off the loop and bound
+the number of simultaneous checks. See [reading and setting a session cookie](networking.md#reading-and-setting-a-session-cookie) for a request
+test with duplicate cookies and a logout response.
+
 A missing or unsupported Content-Type gets a JSON 415. Invalid JSON gets a
 JSON 400. An unmatched route reaches `missing`, which returns a JSON 404.
 The server can also reject a malformed request or an oversized body with a

@@ -255,7 +255,7 @@ fun main {
 | `router.version("2025-01-01").get(...)` | a versioned route, chosen by the version header ([standard-library.md](standard-library.md#http-versioning)) |
 | `router.dispatch(request)` | the response for one request (404 when no route matches) |
 | `router.notFound(handler)` | replace the plain 404 for unmatched requests. The handler receives the original request and returns its response. |
-| `request.header(name)` | header value or `""` if absent. Header names are case-insensitive. |
+| `request.header(name)` | last matching value or `""` if absent. Header names are case-insensitive. For a [session cookie](#reading-and-setting-a-session-cookie), check all entries in `request.headers`. |
 | `request.routeParameter(name)`, `request.queryParameter(name)` | route value or raw, still percent-encoded query value respectively. Both return `""` if absent. |
 | `request.parameter(name)` | route first, then raw query, then `""`. Read [submitted form fields](#reading-a-submitted-html-form) from `request.body`. |
 | `request.queryParameterDecoded(name)` | the query value with `%XX` and `+` undone (`percentDecode` in query mode), or `null` when absent, empty or malformed |
@@ -349,6 +349,64 @@ fun main {
 // output:
 // Post a note
 ```
+
+### Reading and setting a session cookie
+
+A client sends a `Cookie` header. The server replies with one `Set-Cookie`
+header per cookie. Use `HttpResponse(status, headers, body)` for that reply.
+`request.header("Cookie")` sees only the last field. Check all fields so
+that a second session ID cannot silently replace the first.
+
+This example handles one specific format, an unquoted hexadecimal `sid`.
+It compares with a live session ID supplied by the server. It also shows
+the response to send **after** invalidating that session on logout.
+
+```abla
+import "abla/http"
+import "abla/crypto"
+import "abla/text"
+import "abla/io"
+
+fun matchesSession(req: HttpRequest, active: string): bool {
+    if (active == "") return false
+    var found = false
+    for (field in req.headers) {
+        if (field.name.lowercase() != "cookie") continue
+        for (pair in field.value.split(";")) {
+            val (key, value) = pair.trim().splitOnce("=") ?? continue
+            if (key != "sid") continue
+            if (found || !constantTimeEquals(value, active)) return false
+            found = true
+        }
+    }
+    found
+}
+
+fun signedOut(): HttpResponse {
+    val clear = "sid=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict"
+    HttpResponse(200, [HttpHeader("Set-Cookie", clear)], "")
+}
+
+fun main {
+    val first = HttpHeader("Cookie", "lang=en; sid=ab12")
+    val extra = HttpHeader("cookie", "sid=ab12")
+    println("${matchesSession(httpGet("/", [first]), "ab12")}")
+    println("${matchesSession(httpGet("/", [first, extra]), "ab12")}")
+    println("${signedOut().status}")
+}
+// output:
+// true
+// false
+// 200
+```
+
+The short ID above is test data. After verifying a login, draw a fresh ID
+with `secureRandomBytes(32)` from `abla/random`. Check `succeeded` before
+using `hexEncode(result.bytes)` from `abla/crypto`. Keep the account and
+expiry on the server and check expiry on every request. Send only the ID
+in the cookie over HTTPS, using the same path and attributes as above
+without `Max-Age=0`. See the [OWASP session guide](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+for cookie scope and session renewal.
 
 ### Reading a submitted HTML form
 
