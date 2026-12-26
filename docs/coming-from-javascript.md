@@ -45,6 +45,7 @@ fun main {
 `sortedBy` takes a predicate that answers “does the first element come
 before the second?” Bind the copy it returns. `filter` and `mapped`
 also return new arrays. Use `append` to add to the original.
+For one key calculation per element, import [`abla/array/sort`](stdlib/arrays.md#sort-by-a-key) and use `rows.sortedByKey { r -> r.name }`.
 
 A [for loop](language.md#control-flow) takes the array length once.
 Appending won't extend the loop. Removing can skip an element and stop

@@ -47,7 +47,7 @@ adjacent comments, not `@param` tags in a function's comment.
 | Page | Modules |
 |---|---|
 | [Text, bytes and number formatting](stdlib/text.md) | `abla/text`, `abla/bytes`, `abla/float/text` |
-| [Arrays](stdlib/arrays.md) | `abla/array`, `abla/array/query`, `abla/array/count`, `abla/array/equality`, `abla/array/slice` |
+| [Arrays](stdlib/arrays.md) | `abla/array`, `abla/array/query`, `abla/array/count`, `abla/array/equality`, `abla/array/slice`, `abla/array/sort` |
 | [Double-ended queues](stdlib/arrays.md#double-ended-queues) | `abla/collections` |
 | [Console, files, processes and time](stdlib/system.md) | `abla/io`, `abla/fs`, `abla/process/*` |
 | [Numbers, bits and randomness](stdlib/numbers.md) | `abla/core`, `abla/math`, `abla/math/v8`, `abla/math/fast`, `abla/float`, `abla/bits`, `abla/integer`, `abla/random` |
@@ -89,6 +89,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/array` | Automatic `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays. Import for `getOrNull` and `removeLastOrNull` |
 | `abla/array/count` | [Count occurrences](stdlib/arrays.md#counting-occurrences) with `frequencies()` or group counts by a string or integer key with `countBy` |
 | `abla/array/slice` | [Copy a range](stdlib/arrays.md#copy-a-range) or suffix of an array with `slice(begin, end)` or `slice(begin)` |
+| `abla/array/sort` | [Sort by a key](stdlib/arrays.md#sort-by-a-key) with `sortedByKey`, computing each key once |
 | `abla/collections` | ring-buffer double-ended queues |
 | `abla/collections/set` | insertion-ordered hash sets (`set<K>()`, `setOf(values)`) |
 | `abla/collections/render` | `Set.asText()` for interpolation and printing |

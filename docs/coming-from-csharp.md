@@ -157,7 +157,7 @@ Don't rely on map order after a delete in C#. Sort the keys for display.
 | `new List<int>()` | `val xs: array<int> = []` |
 | `xs.Add(n)`, `xs.Count` | `xs.append(n)`, `xs.size` |
 | `xs.Select(x => x + 1)` | `xs.mapped { x -> x + 1 }` runs immediately |
-| `xs.OrderByDescending(x => x.score)` | `xs.sortedBy { x, y -> x.score > y.score }` |
+| `xs.OrderByDescending(x => x.score)` | Import [`abla/array/sort`](stdlib/arrays.md#sort-by-a-key) and use `xs.sortedByKey({ x: Row -> x.score }, descending = true)` for an array of `Row`. |
 | `new Dictionary<string, int>()` | `Map<string, int>()` |
 | `counts.GetValueOrDefault(key)` | `counts.get(key) ?? 0` |
 | `File.ReadAllText(path)` | `Path(path).readTextResult()` from `abla/fs`, check `succeeded` |

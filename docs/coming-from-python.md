@@ -47,6 +47,9 @@ Here the CSV and header are fixed. For user input handle each `Err` from
 the reader and column lookup. `trim()` strips ASCII whitespace. A nonbreaking
 space stays in the key.
 
+For Python’s `sorted(rows, key=...)`, import [`abla/array/sort`](stdlib/arrays.md#sort-by-a-key)
+and use `rows.sortedByKey { r -> r.name }`.
+
 ## Calculate a statistic
 
 **`//` starts a comment.** The line `val mid = n // 2` assigns all of `n`.

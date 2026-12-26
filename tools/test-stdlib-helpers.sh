@@ -22,6 +22,20 @@ run checked-int checked
 run array-count 0
 run array-equality equal
 run string-sort sorted
+run array-sort stable
+cat > "$out/key-panic.ab" <<'ABLA'
+import "abla/array/sort"
+import "abla/process/exit"
+fun main {
+    val result = [1, 2, 3].sortedByKey { n ->
+        if (n == 2) panic("key stopped at 2")
+        n
+    }
+}
+ABLA
+"$compiler" build "$out/key-panic.ab" --fast -o "$out/key-panic"
+if "$out/key-panic" > "$out/key-panic.log" 2>&1; then exit 1; fi
+grep -F 'key stopped at 2' "$out/key-panic.log" >/dev/null || { cat "$out/key-panic.log"; exit 1; }
 cat > "$out/objects.ab" <<'EOF'
 import "abla/array/equality"
 class Item(val id: int)

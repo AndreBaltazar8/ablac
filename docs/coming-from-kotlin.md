@@ -126,7 +126,7 @@ fun main {
 | `x ?: fallback`, `x!!` | Use `x ?? fallback` or check for `null` before using the value. |
 | `in 200..299` in a `when` | Use `if (status >= 200 && status <= 299)`. |
 | `xs.map { it + 1 }` | Write `xs.mapped { x -> x + 1 }`. Lambda parameters have explicit names. |
-| `xs.sortedByDescending { it.score }` | Bind the new array with `val ranked = xs.sortedBy { a, b -> a.score > b.score }`. |
+| `xs.sortedByDescending { it.score }` | Import [`abla/array/sort`](stdlib/arrays.md#sort-by-a-key) and use `xs.sortedByKey({ x: Row -> x.score }, descending = true)` for an array of `Row`. |
 | `parts.joinToString(",")` | Import `abla/text` and use `parts.join(",")`. |
 | `try` and `catch` | Handle [Result](stdlib/result.md) with `when`, or propagate a failure with `?? return` in a function returning a Result. |
 | `File(...).bufferedReader().use { … }` | For a small file check `Path(name).readTextResult().succeeded` and use the same result's `text`. For larger files see [line readers](stdlib/system.md). |

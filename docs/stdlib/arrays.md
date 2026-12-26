@@ -14,6 +14,7 @@ Import `abla/array` for `removeLastOrNull` and `getOrNull`.
 | [Append another array](#appending-another-array) of copyable elements | `values.appendAll(more)` | None |
 | [Check for a value](#looking-for-an-element) | `values.contains(5)` | None |
 | [Compare contents in order](#comparing-array-contents) | `xs.sameElements(ys)` | `abla/array/equality` |
+| [Sort by a key](#sort-by-a-key) | `jobs.sortedByKey { j -> j.name }` | `abla/array/sort` |
 | [Find the first positive number](#filtering-counting-and-totals) | `values.firstOrNull { n -> n > 0 }` | `abla/array/query` |
 
 `first()`, `last()`, `getOrNull(i)` and `firstOrNull { ... }` borrow the element
@@ -309,6 +310,29 @@ their input order. The elements are copied, so use these with copyable
 element types. For a class with mutable fields, sort an array of immutable
 keys or row indices and use them to look up the original rows. The `sortedStrings(strings)` function in `abla/text` gives
 the same string order.
+
+### Sort by a key
+
+Import `abla/array/sort` for `sortedByKey`. It calls the block once per
+element in input order and returns a new array. The key must satisfy
+`Ordered`. Ties keep their input order, even with `descending = true`.
+NaNs come last in both directions. A panic in the block stops the sort.
+
+```abla
+import "abla/array/sort"
+import "abla/io"
+
+class Job(val name: string, val priority: int)
+
+fun main {
+    val jobs = [Job("zip", 1), Job("mail", 2), Job("copy", 2)]
+    val byName = jobs.sortedByKey { j -> j.name }
+    val rush = jobs.sortedByKey({ j: Job -> j.priority }, descending = true)
+    println("${byName[0].name} ${rush[0].name} ${rush[1].name}")
+}
+// output:
+// copy mail copy
+```
 
 Import `abla/array/query` for `values.min()` and `values.max()` on arrays whose
 elements satisfy `Ordered`. Each returns the first element tied for the

@@ -46,6 +46,9 @@ starting each worker because capture moves the handle. Awaiting consumes
 a thread, so move the array into the loop or take one handle out with
 `workers.takeAt(0)`.
 
+To sort an array of records by job ID, import [`abla/array/sort`](stdlib/arrays.md#sort-by-a-key)
+and keep the copy from `rows.sortedByKey { r -> r.id }`.
+
 ## Cancellation, timeouts and select
 
 To stop a pipeline, `cancel` its channels: every blocked `send` and
