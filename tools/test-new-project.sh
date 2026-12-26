@@ -11,8 +11,22 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 
 "$compiler" new hello-app
-"$compiler" new ci-app --github
-"$compiler" new hello-lib --lib --github
+"$compiler" new --github ci-app >app.out
+"$compiler" new --lib hello-lib --github >lib.out
+grep -Fx '  cd ci-app' app.out
+grep -Fx '  ablac run' app.out
+grep -Fx '  ablac run examples/hello.ab' lib.out
+grep -Fx '  ablac test tests' lib.out
+grep -F '.github/workflows/ci.yml' lib.out
+"$compiler" new --github --lib both
+diff -r hello-lib/src both/src
+cmp hello-lib/.github/workflows/ci.yml both/.github/workflows/ci.yml
+for bad in '--lib' '--bogus bad' '--lib --lib bad' '--github bad --github' 'bad other'; do
+    status=0
+    "$compiler" new $bad >out 2>err || status=$?
+    [[ $status == 2 && ! -s out && ! -e bad && ! -e ./--bogus ]]
+    grep -F 'usage: ablac new' err
+done
 [[ ! -e hello-app/.github ]]
 for project in hello-app hello-lib; do
     grep -Fx "name = \"$project\"" "$project/abla.toml"

@@ -48,7 +48,9 @@ at `src/main.ab` and a greeting test. If your project has the older
 `tests/greeting.ab`, pass that file by name or rename it to
 `tests/greeting.test.ab` so that `ablac test tests` finds it.
 
-Use `ablac new hello-lib --lib` for
+The flags can go before or after the project name. Add `--github` to write
+a local CI workflow. It creates no remote repository.
+Use `ablac new --lib hello-lib` for
 a library skeleton: its entry `src/lib.ab` is an [index](../language.md#an-index-for-a-directory)
 that passes on the library's modules. The [scaffold test](../../tools/test-new-project.sh)
 checks that both generated projects build, run and pass their tests.
