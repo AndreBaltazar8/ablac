@@ -6810,6 +6810,18 @@ async function portRecovery() {
             assert.deepEqual(ds[0].fixes[0].edits, [{ range: ds[0].range, newText: right }]);
             assert.deepEqual(await check(input.replace(wrong, right)), []);
         }
+        for (const [member, suffix, replacement] of [['count', '()', ''], ['doubleCount', '', '()']]) {
+            const input = boxSource + 'b.' + member + suffix + '\n}\n';
+            const [d] = await check(input);
+            const start = input.lastIndexOf(member) + member.length;
+            const end = start + suffix.length;
+            assert.deepEqual(d.fixes?.[0]?.edits, [{ range: {start, end}, newText: replacement }], JSON.stringify(d));
+            assert.deepEqual(await check(input.slice(0, start) + replacement + input.slice(end)), []);
+        }
+        for (const args of ['(1)', '(/* keep */)']) {
+            const [d] = await check(boxSource + 'b.count' + args + '\n}\n');
+            assert.equal(d.fixes, undefined);
+        }
         // A failed binding has one cause, but a bad argument or index still matters.
         for (const use of ['x(0)', 'x[0]', 'x[0] = 1', 'x[0][1]', 'x()[0]', 'x(other)', 'x[other]']) {
             const input = wrap('var x = missing\n    ' + use);
