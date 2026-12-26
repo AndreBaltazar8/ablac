@@ -95,3 +95,18 @@ rejectCall 'import "lib.ab" as p
 import "second.ab" as other' 'boxes(0)'
 lacks 'through the import alias'
 cd ..
+
+mkdir app
+cd app
+echo 'name = "app"
+entry = "main.ab"' >abla.toml
+echo 'fun main {}' >main.ab
+refuse 0 package install --offline
+has 'No abla.lock to install.'
+cp abla.toml bare
+echo '[dependencies]
+kit = { git = "file:///missing", tag = "v1" }' >>abla.toml
+refuse 2 package install --offline
+has E_PACKAGE_LOCK_MISSING
+[[ ! -e abla.lock ]]
+mv bare abla.toml

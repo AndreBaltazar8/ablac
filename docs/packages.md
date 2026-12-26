@@ -391,7 +391,10 @@ next explicit update. Commit `abla.lock`: a build installs what it locks.
 locked package under `.abla/packages/<package>` at its locked revision when it
 isn't there (fetched into the cache if needed, never re-resolved), so a fresh
 checkout builds what its lock says. `ablac package install [--project .]
-[--offline]` does the same on its own for CI. Pass `--offline` to
+[--offline]` does the same on its own for CI. Without a lock, an offline
+install fails if the manifest declares dependencies. Otherwise it reports
+that there is no lock to install. It does not discover imports in source files.
+Pass `--offline` to
 `build`, `run`, `test` or `--emit-llvm` to prevent Git fetches. A verified
 prepared copy under `.abla/packages` is enough for an offline build or run
 even after the external cache is cleared. If no valid prepared, vendored or cached copy
