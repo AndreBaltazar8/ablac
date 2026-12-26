@@ -46,7 +46,7 @@ fun main: int {
     val files = cli.positionals("<file>", 1, 1)
     val parsed = cli.parse(processArguments())
     if (parsed.helpRequested) { print(cli.help()); return 0 }
-    if (!parsed.ok) { println(parsed.message); println(cli.usage()); return 2 }
+    if (!parsed.ok) { eprintln(parsed.message); eprintln(cli.usage()); return 2 }
     println(if (quiet.value) files.values[0] else "counting ${files.values[0]}")
     0
 }

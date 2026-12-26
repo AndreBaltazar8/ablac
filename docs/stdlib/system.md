@@ -28,16 +28,24 @@ the compiler resolves file names.
 
 ## Console: `abla/io`
 
+`println` does not report a failed write. When the output is the result
+of a command, check each `writeLine` and the final `flush`. For bulk output,
+flush once at the end as below. For a live filter, flush after each record
+so the next command can read it while the filter waits for more input.
+
 ```abla
 import "abla/io"
 
-fun main {
+fun main: int {
     print("no newline, ")
     println("then a newline")
     eprintln("this goes to standard error")
     val out = bufferedStandardOutput()
-    for (i in 1..3) out.writeLine("buffered line $i")
-    out.flush()
+    for (i in 1..3) {
+        if (!out.writeLine("buffered line $i")) return 1
+    }
+    if (!out.flush()) return 1
+    0
 }
 // output:
 // no newline, then a newline
@@ -700,7 +708,11 @@ conflict is reported in `launchError` before starting any stage.
 ### Signals: `abla/process/signal`
 
 A signal doesn't interrupt anything here: `watchSignals` blocks those named, and `received` reads them when the program
-looks, so cleaning up is ordinary code. Children started meanwhile get signals as usual.
+looks, so cleaning up is ordinary code. A watched signal wakes a waiting
+`received` call. It does not wake a blocking `stdinLines().readLine`.
+If you check the watch only between reads, Ctrl-C on idle input can leave
+the program waiting for another line or EOF. Check again after reading,
+before publishing a result. Children started meanwhile get signals as usual.
 On Linux and macOS, a worker started with `thread` blocks HUP, INT and TERM from the start.
 Watch these on the main thread. A watch in a worker alone leaves the main thread exposed,
 even while it waits in `await`. Without a watch, the usual default actions still apply.
