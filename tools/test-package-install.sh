@@ -63,6 +63,29 @@ cp "$app/abla.lock" "$test_root/lock.before"
     grep -F 'ablac package update' log
 )
 
+(
+    export ABLA_PACKAGE_CACHE=$test_root/cache-update
+    cp -R "$app" "$test_root/changes"
+    cd "$test_root/changes"
+    update() { "$compiler" package update --project . >log; }
+    grep -F "dep: added -> " "$test_root/update.log"
+    grep -F "${locked:0:12}" "$test_root/update.log"
+    update
+    grep -Fx 'No package changes.' log
+    git -C "$dep" tag v1
+    printf 'import gitImportSource("dep", "%s", "tag", "v1")\nfun main: int = 0\n' "$dep" >main.ab
+    update
+    grep -F " -> tag v1 (${locked:0:12})" log
+    git -C "$dep" tag v2
+    sed 's/"v1"/"v2"/' main.ab >tmp
+    mv tmp main.ab
+    update
+    grep -F "dep: tag v1 (${locked:0:12}) -> tag v2 (${locked:0:12})" log
+    printf 'fun main: int = 0\n' >main.ab
+    update
+    grep -F "dep: tag v2 (${locked:0:12}) -> removed" log
+)
+
 # The dependency moves on: its head now gives 2, the lock still says 1.
 echo 'fun depValue(): int = 2' > "$dep/src/dep.ab"
 commit "$dep"

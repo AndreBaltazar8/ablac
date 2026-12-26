@@ -187,7 +187,9 @@ set -e
 grep -q "revision = \"$first_revision\"" "$application/abla.lock"
 
 ABLA_PACKAGE_CACHE="$cache" "$compiler" package update \
-    --project "$application"
+    --project "$application" > "$test_root/changed"
+grep -F "provider-dep: branch main (${first_revision:0:12}) -> branch main (${second_revision:0:12})" "$test_root/changed"
+if grep -F "$repository" "$test_root/changed"; then exit 1; fi
 grep -q "revision = \"$second_revision\"" "$application/abla.lock"
 ABLA_PACKAGE_CACHE="$cache" "$compiler" package vendor \
     --project "$application"
