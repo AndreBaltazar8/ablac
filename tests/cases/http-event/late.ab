@@ -1,0 +1,86 @@
+// A final byte already waiting in the poller cannot rescue an expired request.
+// Keep server and clients on one thread so the timing of the next pass is explicit.
+import "abla/io"
+import "abla/http"
+import "abla/http/event"
+import "abla/net"
+import "abla/process/time"
+
+var calls = 0
+
+fun answer(request: HttpRequest): HttpResponse {
+    calls += 1
+    httpText("ok")
+}
+
+val head = "GET / HTTP/1.1\r\nHost: local\r\n"
+val body = "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n"
+
+fun late(mode: int, count: int): bool {
+    val router = httpRouter()
+    router.get("/", answer)
+    router.post("/", answer)
+    val opts = httpEventServerOptions().copy(
+        requestHeadTimeoutMilliseconds = if (mode == 0) 150 else 0,
+        requestTimeoutMilliseconds = if (mode == 1) 150 else 0,
+        idleTimeoutMilliseconds = if (mode == 2) 150 else 5000)
+    val server = httpEventServer(router, ipv4Loopback(0), opts)
+    val clients: array<TcpConnection> = []
+    for (i in 0 until count) {
+        clients.append(tcpConnectIpv4("127.0.0.1", server.localPort(), 2000))
+    }
+    for (i in 0 until 10) server.step(0)
+    if (server.activeConnections() != count) return false
+    if (mode == 0) clients[0].write(head)
+    if (mode == 1) clients[0].write(body)
+    server.step(0)
+    sleep(220)
+    if (mode == 0) clients[0].write("\r\n")
+    if (mode == 1) clients[0].write("x")
+    if (mode == 2) clients[0].write("$head\r\n")
+    for (i in 1 until count) clients[i].write("$head\r\n")
+    calls = 0
+    for (i in 0 until 10) server.step(0)
+    val ok = calls == count - 1 && server.activeConnections() == count - 1
+    for (i in 0 until count) clients[i].close()
+    server.forceStop()
+    if (!ok) println("late mode=$mode count=$count calls=$calls")
+    ok
+}
+
+fun quiet(): bool {
+    val opts = httpEventServerOptions().copy(requestHeadTimeoutMilliseconds = 200)
+    val server = httpEventServer(httpRouter(), ipv4Loopback(0), opts)
+    val client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    client.write(head)
+    for (i in 0 until 10) server.step(0)
+    if (server.activeConnections() != 1) return false
+    val start = monotonicMilliseconds()
+    server.step(3000)
+    val elapsed = monotonicMilliseconds() - start
+    client.close()
+    if (elapsed > 1800 || server.activeConnections() != 0) return false
+    true
+}
+
+// Even a caller supplying a long timeout cannot poll past the drain clock.
+fun drainBound(): bool {
+    val opts = httpEventServerOptions().copy(drainTimeoutMilliseconds = 150)
+    val server = httpEventServer(httpRouter(), ipv4Loopback(0), opts)
+    server.beginDrain()
+    val start = monotonicMilliseconds()
+    server.step(3000)
+    server.stopped && monotonicMilliseconds() - start < 1800
+}
+
+fun main: int {
+    val a = late(0, 1)
+    val b = late(1, 1)
+    val c = late(2, 1)
+    val d = late(0, 80)
+    val e = quiet()
+    val f = drainBound()
+    if (!a || !b || !c || !d || !e || !f) return 1
+    println("http-event late ok")
+    0
+}
