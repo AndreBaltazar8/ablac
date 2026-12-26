@@ -5,6 +5,7 @@
 # what Wine only approximates.
 param(
     [Parameter(Mandatory)][string]$Programs,
+    [switch]$LookupFallbacks,
     [string]$Logs = 'build/windows-hosted-logs',
     [string[]]$Arguments = @()
 )
@@ -31,10 +32,20 @@ $env:ABLA_WINDOWS_TEST = 'two words and = signs'
 $env:ABLA_WINDOWS_UNICODE = 'héllo €'
 
 $failed = @()
+if ($LookupFallbacks) {
+    $images = @($images | Where-Object BaseName -eq 'gc-lookup-main')
+    if ($images.Count -ne 1) { throw 'gc-lookup-main.exe missing from the artifact' }
+    $modes = 'openfail', 'nomaps', 'stress'
+} else {
+    $modes = 'default'
+}
+$timerAll = [Diagnostics.Stopwatch]::StartNew()
+foreach ($mode in $modes) {
 foreach ($image in $images) {
     # <name>.<mode>.exe prints what <name>.expected holds.
     $name = $image.BaseName -replace '\.(fast|release)$', ''
     $label = $image.BaseName
+    if ($LookupFallbacks) { $label += "-$mode" }
     $expectedPath = Join-Path $Programs "$name.expected"
     if (-not $verified.ContainsKey("$name.expected")) { throw "$name.expected has no Linux artifact hash" }
     $expected = [IO.File]::ReadAllText($expectedPath, [Text.UTF8Encoding]::new($false))
@@ -45,6 +56,18 @@ foreach ($image in $images) {
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $image.FullName
+    if ($LookupFallbacks) {
+        if ($expected -cne "total 72045600000 kept 1999000`nlazy true directory false`n") {
+            throw "Unexpected default lookup result: $expected"
+        }
+        $expected = "total 72045600000 kept 1999000`nlazy false directory true`n"
+        if ($mode -eq 'stress') {
+            $start.Environment['ABLA_GC_STRESS'] = '1'
+            $start.Environment['ABLA_GC_GROWTH'] = '2097152'
+        } else {
+            $start.Environment['ABLA_GC_LOOKUP'] = $mode
+        }
+    }
     $start.WorkingDirectory = $directory
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $name -eq "io-stdin"
@@ -93,6 +116,8 @@ foreach ($image in $images) {
         "${label}: ok in $([int]$timer.Elapsed.TotalMilliseconds) ms"
     }
 }
+}
 if ($images.Count -eq 0) { throw 'no hosted programs in the artifact' }
 if ($failed.Count -gt 0) { throw "failed: $($failed -join ', ')" }
-"$($images.Count) hosted programs print what the Linux programs print"
+if ($LookupFallbacks) { "GC lookup fallbacks passed in $($timerAll.Elapsed)" }
+else { "$($images.Count) hosted programs print what the Linux programs print" }
