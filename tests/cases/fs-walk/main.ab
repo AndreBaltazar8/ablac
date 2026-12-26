@@ -1,5 +1,6 @@
 import "abla/fs"
 import "abla/fs/walk"
+import "abla/fs/secure"
 import "abla/process/arguments"
 import "abla/result"
 import "abla/test"
@@ -13,7 +14,15 @@ fun take(walk: FileWalk): string {
     "${item.kind}:${item.path.text}"
 }
 
-fun handles(): int = Path("/proc/self/fd").entries().size
+// On macOS there is no procfs. This single-threaded test opens consecutive
+// descriptors, so the next available one also tracks the live walk frames.
+fun handles(): int {
+    val descriptors = Path("/proc/self/fd")
+    if (descriptors.exists()) return descriptors.entries().size
+    val probe = secureDirectory(".")
+    expect(probe.descriptor >= 0)
+    probe.descriptor
+}
 
 fun abandon(): void {
     val walk = Path("probe").walk()
@@ -41,8 +50,16 @@ fun lifetime(): void {
 }
 
 fun order(): void {
+    // Match the exact spelling returned by the volume, including a decomposed é.
+    var accent = ""
+    for (entry in Path("tree").entries()) {
+        val name = entry.name()
+        if (name == "é" || name == "é") accent = name
+    }
+    expect(accent != "")
     val walk = Path("tree").walk()
-    for (name in ["1:tree/.hidden", "2:tree/a", "4:tree/a/back", "1:tree/a/z", "1:tree/a.txt", "4:tree/dangling", "1:tree/é", "end", "end"])
+    for (name in ["1:tree/.hidden", "1:tree/Z", "2:tree/a", "4:tree/a/back", "1:tree/a/z",
+        "1:tree/a.txt", "4:tree/dangling", "1:tree/$accent", "1:tree/ø", "end", "end"])
         expectEqual(take(walk), name)
     val root = Path("probe/link/").walk()
     val result = root.next()

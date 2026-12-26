@@ -7,7 +7,8 @@ import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
 private noescape extern:"intrinsic" fun ablaHostOwnsRuntime(): bool
-private fun walkSupported(): bool = ablaHostOwnsRuntime() && !linuxHostIsWindows()
+private noescape extern:"intrinsic" fun ablaHostIsMacOS(): bool
+private fun walkSupported(): bool = ablaHostIsMacOS() || (ablaHostOwnsRuntime() && !linuxHostIsWindows())
 
 private class WalkStat(val info: FileInfo, val device: int, val status: int)
 
@@ -17,8 +18,8 @@ private fun walkStatError(path: Path, status: int): WalkStat =
 // The directory stays borrowed across fstat (5) or newfstatat (262). Neither
 // its descriptor nor the address of the owned buffer escapes. A lookup takes
 // just one child name and never follows a link. The syscall adapters (including
-// AArch64's .Lx64_convert_stat for both calls) normalize to linuxStatInfo's
-// x86-64 layout. Only inspect the buffer after a successful call.
+// Darwin's stat64 converter and Linux AArch64's .Lx64_convert_stat) use
+// linuxStatInfo's x86-64 layout. Only inspect the buffer after a successful call.
 private trusted fun walkStat(directory: SecureDirectory, path: Path, opened: bool): WalkStat {
     if (!walkSupported()) return walkStatError(path, 38)
     if (directory.descriptor < 0) return walkStatError(path, 9)
@@ -130,6 +131,8 @@ private fun WalkCursor.enter(expected: WalkStat?): Failure? {
     val base = this.pending.size
     // A single stack bounds total storage even down a chain of wide directories.
     // Save identities now to detect replacement before an entry's turn.
+    // Sort the bytes the filesystem returns. A lookup can be case-insensitive
+    // or normalization-insensitive. Recheck identity independently of spelling.
     val names = sortedStrings(listing.names)
     var i = names.size
     while (i > 0) {
@@ -143,7 +146,7 @@ private fun WalkCursor.enter(expected: WalkStat?): Failure? {
 }
 
 private fun WalkCursor.begin(): Failure? {
-    if (!walkSupported()) return Failure("walk.unsupported", "File walking requires Linux.", this.root.text)
+    if (!walkSupported()) return Failure("walk.unsupported", "File walking requires Linux or macOS.", this.root.text)
     if (this.depth < -1 || this.limit <= 0) return Failure("walk.limit", "Use maxDepth of at least -1 and positive maxPending.", this.root.text)
     for (byte in this.root.text) if (byte == 0) return Failure("walk.root_open", "The root path contains NUL.", this.root.text)
     if (this.root.linkInfo().kind == 4)
