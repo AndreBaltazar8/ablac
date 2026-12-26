@@ -46,7 +46,7 @@ ablac build app.ab -o build/app --fast --no-cache
 ablac build app.ab -o build/app -g        # debug information in a release build
 ablac run app.ab -- arguments  # compiled in process (--o1 IR pipeline) and called there, live on x86-64 Linux and macOS (--no-live; --watch reloads on a save)
 ablac run --built app.ab   # built (--o1, cached) and exec'd
-ablac test tests/*.ab      # build and run test programs (abla/test); --watch runs them again on each save
+ablac test tests           # direct children ending in test.ab. Add --watch to rerun on save.
 ablac fmt --check src/     # check layout without writing (formatter.md)
 ablac repl
 ablac serve app.ab

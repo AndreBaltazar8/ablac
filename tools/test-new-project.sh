@@ -94,7 +94,7 @@ done
     status=0
     "$compiler" test >out 2>err || status=$?
     [[ $status == 2 ]]
-    grep -F 'ablac test tests/*.ab' err
+    grep -F 'ablac test tests' err
     if grep -F 'usage: ablac build' err; then exit 1; fi
     "$builder" test tests/*.ab
 )

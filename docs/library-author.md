@@ -5,11 +5,15 @@
 Start in an empty directory with Git and Abla installed.
 
 ```sh
-ablac new hello-lib --lib
+ablac new hello-lib --lib --github
 cd hello-lib
-ablac test tests/*.ab
+ablac test tests
 ablac run examples/hello.ab
 ```
+
+The `--github` flag writes `.github/workflows/ci.yml`. The directory command
+`ablac test tests` runs only direct children whose names end in `test.ab`,
+such as `greeting.test.ab`. Use other names for helpers.
 
 Check that `abla.toml` declares the package name, a quoted version such as
 `"0.1.0"` and `entry = "src/lib.ab"`. The entry is the library's public
@@ -55,11 +59,14 @@ fi
 grep -F 'error[E_SEMANTIC]: name.private:helper:' build/private.log
 ```
 
+Add `- run: sh check-example.sh` after the test step in
+`.github/workflows/ci.yml` to run both checks on each push.
+
 ## Tag a local revision
 
 ```sh
 git init
-git add .gitignore README.md abla.toml src tests examples
+git add .gitignore README.md abla.toml src tests examples .github/workflows/ci.yml check-example.sh
 git commit -m "First greeting library"
 git tag v0.1.0
 cd ..
