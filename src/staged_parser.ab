@@ -1,4 +1,5 @@
 import "abla/array"
+import "abla/integer"
 import "abla/text"
 import "eval.ab"
 import "subparser.ab"
@@ -54,6 +55,34 @@ fun bootstrapGeneratedRequestDiagnostic(
     request: BootstrapExtensionRequest
 ): string =
     "error[$code]: $message\n${bootstrapGeneratedRequestPlace(request)}"
+
+/** The records of `diagnostics` that say a function `request`'s expression calls is unknown: what a finalizer that asked for
+ *  the call's target can't say. Only those: this early typing knows neither the function's locals nor every default argument,
+ *  so its other errors can be wrong. "" when there is none, or when the program itself holds the call, whose own error says it. */
+fun bootstrapRequestUnknownCalls(diagnostics: string, request: BootstrapExtensionRequest): string {
+    if (diagnostics == "") return ""
+    val place = "source[semantic]:${request.sourceIdentity}:"
+    var found = ""
+    var record = ""
+    var inside = false
+    for (line in "${diagnostics}error[".split("\n")) {
+        if (line.startsWith("error[")) {
+            if (inside) {
+                if (bootstrapTextContains(found, record)) return ""
+                found = "$found$record"
+            }
+            record = ""
+            inside = false
+        }
+        if (line.startsWith(place)) {
+            val begin = line.slice(place.size, line.size).split(":")[0].parseDigits() ?? -1
+            inside = record.startsWith("error[E_SEMANTIC]: call.target:") &&
+                begin >= request.expression.begin && begin < request.expression.end
+        }
+        record = "$record$line\n"
+    }
+    found
+}
 
 fun bootstrapRegistrationIndex(
     registry: BootstrapSubparserRegistry,
@@ -992,7 +1021,7 @@ fun bootstrapApplyGeneratedModules(
         literalRequest = literalRequest + 1
     }
     val noTypedCalls: array<BootstrapTypedCall> = []
-    val typedCalls = if (literalRequests) noTypedCalls
+    val typing = if (literalRequests) null
     else bootstrapAnalyzeRequestedSpans(
         BootstrapParseResult(
             typedDeclarations,
@@ -1006,7 +1035,9 @@ fun bootstrapApplyGeneratedModules(
         typedRequestBegins,
         typedRequestEnds,
         typedRequestKinds
-    ).typedCalls
+    )
+    val typedCalls = if (typing == null) noTypedCalls else typing.typedCalls
+    val typingDiagnostics = if (typing == null) "" else typing.diagnostics
     bootstrapMergeCompileInputs(
         compileInputPaths,
         compileInputContents,
@@ -1108,11 +1139,15 @@ fun bootstrapApplyGeneratedModules(
         // As for a subparser invocation, count the errors the finalizer
         // reported. A failed body and its invalid return can be two evaluator
         // failures with one diagnostic. A silent failure gets one below.
-        val reported = if (finalized.errors > 0) bootstrapPrimaryDiagnosticCount(finalized.diagnostics) else 0
+        val unknownCalls = if (finalized.errors > 0 &&
+            bootstrapTextContains(finalized.diagnostics, "error[E_EXT_TYPED_QUERY_BEFORE_RESOLUTION]"))
+            bootstrapRequestUnknownCalls(typingDiagnostics, extensionRequest) else ""
+        val finalizerDiagnostics = if (unknownCalls != "") unknownCalls else finalized.diagnostics
+        val reported = if (finalized.errors > 0) bootstrapPrimaryDiagnosticCount(finalizerDiagnostics) else 0
         if (finalized.errors > 0) errors += if (reported > 0) reported else 1
-        if (finalized.diagnostics != "") {
+        if (finalizerDiagnostics != "") {
             diagnostics =
-                "$diagnostics${finalized.diagnostics}"
+                "$diagnostics$finalizerDiagnostics"
             diagnostics =
                 "${diagnostics}context[generated-extension-finalizer]: `${extensionRequest.finalizer}`\n"
             diagnostics = "$diagnostics${bootstrapGeneratedRequestPlace(extensionRequest)}"
