@@ -4128,8 +4128,8 @@ trusted fun jsonEscapedSize(value: string): int {
     length
 }
 
-// Writes `value` quoted and escaped at `destination` (jsonEscapedSize bytes).
-private trusted fun jsonWriteEscapedAt(value: string, destination: int): void {
+// Write the quoted string and return the address after its closing quote.
+private trusted fun jsonWriteEscapedAt(value: string, destination: int): int {
     val size = value.size
     val source = ablaUnsafeStringAddress(value)
     ablaUnsafeStoreU8(nativePointerFromAddress(destination), 34)
@@ -4164,7 +4164,7 @@ private trusted fun jsonWriteEscapedAt(value: string, destination: int): void {
         index = index + 1
     }
     ablaUnsafeStoreU8(nativePointerFromAddress(destination + written), 34)
-    return
+    destination + written + 1
 }
 
 // Short plain strings need one reservation instead of three token appends.
@@ -4593,6 +4593,14 @@ fun jsonStringifyPretty(value: Json, sortKeys: bool = false, maxDepth: int = 128
 }
 
 private fun jsonStringifyNative(value: Json): string {
+    // At the root the plain check gives both the size and the complete
+    // encoding. Avoid walking a potentially large string a second time.
+    if (value.kind == 1) {
+        val text = value.stringValue
+        if (ablaJsonStringIsPlain(text)) return "\"$text\""
+        if (!text.isValidUtf8()) return "null"
+        return jsonEncodeSized(value, jsonEscapedSize(text))
+    }
     // Compiled code sizes the text first (which also finds anything that can't
     // be written: the result is then "null", as the writer gives), then writes it
     // into one allocation of that size: no buffer of pieces, no copy at the end.
@@ -4720,7 +4728,6 @@ private @inline trusted fun jsonEncodeStringAt(value: string, destination: int):
         return destination + value.size + 2
     }
     jsonWriteEscapedAt(value, destination)
-    destination + jsonEscapedSize(value)
 }
 
 // Builds a single-argument call. Static stringification can return a literal.
