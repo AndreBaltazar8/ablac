@@ -30,8 +30,10 @@ function refused(name, text, code, advice, count = 1) {
   const d = ds.find(d => d.message.includes(code))
   assert.ok(d && JSON.stringify(d.display).includes(advice), JSON.stringify(ds))
   const [start, end] = range(legacy)
-  // Analyze expands call targets to the full written name.
-  assert.deepEqual(d.range, { start, end: code.startsWith('call.target:') ? start + code.split(':')[1].length : end })
+  // Analyze expands call targets and unknown methods to the full written name.
+  const written = code.startsWith('call.target:') ? code.split(':')[1]
+    : code === 'method.unknown:' ? text.slice(start).match(/^\w+/)[0] : ''
+  assert.deepEqual(d.range, { start, end: written ? start + written.length : end })
   assert.equal(ds.filter(d => d.message.startsWith('error[')).length, count)
   return log
 }
