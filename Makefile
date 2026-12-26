@@ -263,6 +263,7 @@ test-serial: ablac
 	tools/test-lambda-null.sh $(COMPILER)
 	tools/test-ownership-shadows-and-globals.sh $(COMPILER)
 	tools/test-wasm-export-extern.sh $(COMPILER)
+	tools/test-wasm-javascript.sh $(COMPILER)
 	tools/test-wasm-import-module.sh $(COMPILER)
 	tools/test-wasm-imports.sh $(COMPILER)
 	tools/test-wasm-float-remainder.sh $(COMPILER)

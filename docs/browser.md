@@ -80,9 +80,19 @@ A direct `string` parameter expects a pointer into module memory and a
 an address. For short labels the example makes one call per UTF-8 byte
 instead. The trusted block relies on the synchronous callback above.
 
-Browser modules cannot return a `string` directly. Here `println` sends
+By default, browser exports cannot return a `string`. Here `println` sends
 the label through `write`. Read the bytes during the call. Memory can
 grow between calls, and a character can span two writes.
+
+For a single-threaded module, `javascript = true` in `wasmBuildModule`
+enables a different host contract. A string result is a handle. Use the
+`data` and `length` exports named in the result's `.wasm.abi.json` entry,
+copy the UTF-8 bytes from the current memory buffer, then call its
+`release` export exactly once, even for an empty string. The byte count
+is a JavaScript `BigInt`. If the module imports `abla_host.panic`, supply
+a callback that copies the message from memory during the call. Its
+arguments are the byte address and byte count, both 32-bit integers.
+The module traps on return from the callback. Discard that instance.
 
 ## Run the page
 
