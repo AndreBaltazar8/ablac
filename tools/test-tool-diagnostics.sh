@@ -68,3 +68,15 @@ class Change(val apply: bool)
 fun enabled(c: Change): int = if (c.apply) 1 else 0
 fun main {}
 AB
+reject 1 <<'AB'
+import "abla/bytes"
+fun add(b: ByteBuffer) { b.appendText("ok") }
+fun main {}
+AB
+has 'var b: ByteBuffer'
+accept <<'AB'
+import "abla/bytes"
+fun add(var b: ByteBuffer) { b.appendText("ok") }
+fun main { val b = byteBuffer()
+    add(b) }
+AB
