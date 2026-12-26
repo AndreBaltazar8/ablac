@@ -1656,6 +1656,20 @@ async function completionVisibility(mode) {
 
 async function membersQuery(mode) {
     await completionVisibility(mode);
+    const yaml = 'import "abla/yaml"\nfun main {\n    val value = yamlNull()\n    value.isMapping()\n}\n';
+    const project = fixture('yaml-members-' + mode, {'main.ab': yaml});
+    const service = await start(project, {mode});
+    try {
+        const snapshot = await service.analyze();
+        noErrors(snapshot);
+        const answer = await succeeded(service, 'query/members', {uri: uri(path.join(project, 'main.ab')),
+            revision: snapshot.revision, offset: yaml.indexOf('value.') + 'value.'.length});
+        for (const name of ['isMapping', 'get', 'isString']) {
+            const matches = answer.items.filter(m => m.name === name);
+            assert.equal(matches.length, 1, name);
+            assert.ok(matches[0].imported && !matches[0].import && matches[0].signature.includes('Yaml.' + name));
+        }
+    } finally { await service.close(); }
     const textWithPrelude = 'fun value(m: Map<string, int>): int {\n    return m.getOrDefault("a".trim(), 0)\n}\nfun main: int = 0\n';
     const projectWithPrelude = fixture('builtin-completion-' + mode, {'main.ab': textWithPrelude});
     const prelude = await start(projectWithPrelude, {mode});
