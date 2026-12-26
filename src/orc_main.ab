@@ -451,6 +451,19 @@ private fun bootstrapTestUsage(message: string): int {
     2
 }
 
+private fun testPathHint(argument: string): string {
+    val colon = argument.lastIndexOf(".ab:")
+    if (colon >= 0 && argument.slice(colon + 4, argument.size).parseDigits() != null) {
+        val file = argument.slice(0, colon + 3)
+        if (Path(file).info().isFile())
+            return " A line number locates a check. Run the whole file with `ablac test ${bootstrapPanicArgument(file)}`."
+    }
+    val stem = if (argument.endsWith(".ab")) argument.slice(0, argument.size - 3) else argument
+    val sibling = "$stem.test.ab"
+    if (Path(sibling).info().isFile()) return " Did you mean '$sibling'?"
+    ""
+}
+
 fun bootstrapOrcTest(argumentCount: int): int {
     val arguments: array<string> = []
     var useCache = true
@@ -490,7 +503,10 @@ fun bootstrapOrcTest(argumentCount: int): int {
             bootstrapCacheDirectoryRequest = bootstrapArgument(option)
             forwarded.append(bootstrapArgument(option))
         } else if (value.startsWith("-")) {
-            val hint = if (Path(value).exists()) " (to run that path, pass './$value')" else ""
+            val hint = if (Path(value).exists()) " (to run that path, pass './$value')"
+                else if (value == "--filter" || value.startsWith("--filter="))
+                    ". Select whole files instead of check labels. For example, run `ablac test tests/greeting.test.ab`."
+                else ""
             return bootstrapTestUsage("unknown test option '$value'$hint")
         } else arguments.append(value)
         option = option + 1
@@ -500,8 +516,7 @@ fun bootstrapOrcTest(argumentCount: int): int {
     for (argument in arguments) {
         val info = Path(argument).info()
         if (info.isFile() || info.isDirectory()) continue
-        val sibling = if (argument.endsWith(".ab")) argument.slice(0, argument.size - 3) + ".test.ab" else ""
-        val hint = if (sibling != "" && Path(sibling).info().isFile()) " Did you mean '$sibling'?" else ""
+        val hint = testPathHint(argument)
         return bootstrapTestUsage("Cannot open test path '$argument' as a file or directory.$hint")
     }
     val sources = bootstrapTestSources(arguments, watch)
@@ -594,10 +609,12 @@ private fun testPanicReport(output: string, source: string, entry: string, tail:
     val panicAt = tail.lastIndexOf("panic: ")
     if (panicAt < 0) return
     val location = testPanicLocation(output, source, entry, tail.slice(panicAt, tail.size))
+    val file = if (source.startsWith("-")) "./$source" else source
     linuxPrintStandardError("test executable: $output\n")
     if (location != "") linuxPrintStandardError("  --> $location\n")
-    else {
-        val file = if (source.startsWith("-")) "./$source" else source
+    else if (!bootstrapOrcBalanced) {
+        linuxPrintStandardError("  No project line found. Build this test separately for a debugger with `ablac build ${bootstrapPanicArgument(file)} --fast -g -o build/debug-test`.\n")
+    } else {
         linuxPrintStandardError("  rerun: ablac test ${bootstrapPanicArgument(file)} --fast\n")
     }
 }
@@ -615,12 +632,14 @@ private trusted fun testSupervisor(): int {
     if (!bootstrapHostTargetName().endsWith("-linux")) {
         if (!ablaHostIsMacOS()) return 2
     }
-    if (linuxArgumentCount() != 6) return 2
+    if (linuxArgumentCount() != 7) return 2
     val parent = linuxArgument(1).parseDigits() ?? 0
     val timeout = linuxArgument(2).parseDigits() ?? 0
     val output = linuxArgument(3)
     val source = linuxArgument(4)
     val index = linuxArgument(5).parseInt() ?? -1
+    // The supervisor is a fresh process. Keep the runner profile for panic advice.
+    bootstrapOrcBalanced = linuxArgument(6) == "o1"
     if (parent <= 0 || timeout <= 0) return 2
     val signals = watchSignals([signalHangup, signalInterrupt, signalTerminate])
     if (!signals.started || !testWatchParent(parent) || linuxSyscall0(112) < 0) {
@@ -652,6 +671,7 @@ private fun testRun(output: string, source: string, index: int, verbose: bool, t
     supervisor.argument(output)
     supervisor.argument(source)
     supervisor.argument("$index")
+    supervisor.argument(if (bootstrapOrcBalanced) "o1" else "fast")
     val status = if (ablaHostIsMacOS()) testWaitForSupervisor(supervisor) else supervisor.run()
     if (status == 0 || status == 1) return status == 0
     bootstrapOrcTestReport(source, true, status)
@@ -847,7 +867,7 @@ fun bootstrapOrcTestBundle(
                 for (member in remaining) alone.append(member)
                 if (verbose) {
                     linuxPrintStandardOutput(
-                        "bundle $index: its errors are in no one file; its ${remaining.size} files build on their own\n"
+                        "bundle $index: could not build these ${remaining.size} files together. Retrying each separately.\n"
                     )
                 }
                 remaining.truncate(0)
@@ -855,7 +875,7 @@ fun bootstrapOrcTestBundle(
                 for (member in dropped) alone.append(member)
                 if (verbose) {
                     linuxPrintStandardOutput(
-                        "bundle $index: ${dropped.size} files build on their own (their errors):\n"
+                        "bundle $index: retrying the following files separately after a build error:\n"
                     )
                     for (member in dropped) linuxPrintStandardOutput("  $member\n")
                 }

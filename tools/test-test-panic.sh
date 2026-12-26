@@ -62,3 +62,25 @@ if command -v llvm-symbolizer >/dev/null || [[ $(uname) == Darwin ]]; then
     panic tests/panic.test.ab --fast
     grep '^  --> stock.ab:3' diagnostics || { cat diagnostics >&2; exit 1; }
 fi
+
+# No usable stack even in a development build. Don't send the reader
+# around the same --fast loop. Simulate the tail so this works with or
+# without a symbolizer installed.
+cat >'no frames.ab' <<'AB'
+import "abla/sys/linux/io"
+fun main: int {
+    linuxPrintStandardError("panic: no frames\n")
+    101
+}
+AB
+fails --fast 'no frames.ab'
+grep -F "ablac build 'no frames.ab' --fast -g -o build/debug-test" diagnostics
+if grep -F 'rerun: ablac test' diagnostics; then exit 1; fi
+"$compiler" build 'no frames.ab' --fast -g -o build/debug-test
+test -x build/debug-test
+if [[ $(uname) == Linux || $(uname) == Darwin ]]; then
+    panic tests/panic.test.ab --timeout 20
+    grep -Fx '  rerun: ablac test tests/panic.test.ab --fast' diagnostics
+    fails --fast --timeout 20 'no frames.ab'
+    grep -F 'No project line found.' diagnostics
+fi

@@ -293,3 +293,23 @@ for mode in single bundled each; do
 done
 "$compiler" build --fast "$checks/zero.ab" -o "$checks/again"
 "$checks/again" > /dev/null
+
+# Copying a failed assertion's location, a stem, or a label filter
+# must point to a runnable file selection without running any tests.
+selection_error() {
+    local rc=0
+    "$compiler" test "$@" >"$work/out" 2>"$work/err" || rc=$?
+    [[ $rc == 2 && ! -s $work/out ]] || fail "unexpected selection result: $*"
+}
+for option in --filter --filter=adult; do
+    selection_error "$work/progress" "$option" adult
+    grep -F 'Select whole files instead of check labels' "$work/err"
+done
+selection_error "$work/progress/first"
+grep -F "Did you mean '$work/progress/first.test.ab'?" "$work/err"
+cp "$work/progress/first.test.ab" "$work/a test.ab"
+selection_error "$work/a test.ab:6"
+grep -F "ablac test '$work/a test.ab'" "$work/err"
+selection_error "$work/no.ab:6"
+if grep -F 'Run the whole file' "$work/err"; then fail 'suggested a nonexistent file'; fi
+grep -F 'retrying the following files separately' "$work/bundled.out"
