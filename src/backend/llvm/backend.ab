@@ -1645,6 +1645,22 @@ private class BootstrapLlvmPreparation(
     val verificationOrigins: array<BootstrapIrVerificationOrigin> = []
 )
 
+// A rejection may skip lowering only if there are no staged sites, including
+// in dependencies and default values. Contract calls have their own diagnostics.
+private fun bootstrapRuntimeOnlyDeclaration(declaration: BootstrapDeclaration): bool {
+    if (declaration.kind == "compile.fun" || declaration.externalLibrary.startsWith("contract:") ||
+        bootstrapExpressionHasCompileTime(declaration.expression)) return false
+    for (argument in declaration.annotationArguments) if (bootstrapExpressionHasCompileTime(argument)) return false
+    for (value in declaration.parameterDefaults) if (bootstrapExpressionHasCompileTime(value)) return false
+    for (method in declaration.methods) if (!bootstrapRuntimeOnlyDeclaration(method)) return false
+    true
+}
+
+private fun bootstrapPlainRuntimeProgram(parsed: BootstrapParseResult): bool {
+    for (declaration in parsed.declarations) if (!bootstrapRuntimeOnlyDeclaration(declaration)) return false
+    true
+}
+
 // Retire the normalized AST and semantic roots before LLVM starts. The
 // finalizer uses only the diagnostic text, counts, and failed-function origins.
 private @noinline fun bootstrapPrepareLlvmCompilation(
@@ -1831,8 +1847,25 @@ private @noinline fun bootstrapPrepareLlvmCompilation(
         action = action + 1
     }
     bootstrapLlvmTraceMemory("frontend.actions.end")
-    bootstrapLlvmTraceMemory("frontend.lowering.begin")
     val _staleDiagnosed = bootstrapTakeDiagnosedLoweringErrors()
+    // With a clean parse and a hard semantic error the driver suppresses emission
+    // and IR verification findings. Keep the final diagnostic and cleanup path,
+    // but do not lower bodies whose only result would be discarded.
+    if (analyzed.errors > 0 && written.errors == 0 && written.extensionErrors == 0 && parsed.extensionErrors == 0 &&
+        analyzed.extensionErrors == 0 && annotationErrors == 0 && bootstrapPeekNamedArgumentErrors() == 0 &&
+        round == 0 && written.actions.size == 0 && parsed.actions.size == 0 &&
+        written.compileInputPaths.size == 0 && written.declarationEdits.size == 0 &&
+        bootstrapPlainRuntimeProgram(written) && !bootstrapParsedHasContractCall(parsed)) {
+        bootstrapLlvmTraceMemory("frontend.lowering.skip:semantic")
+        return BootstrapLlvmPreparation(
+            program = BootstrapIrProgram([], [], [], [], [], [], [], parsed.compileInputPaths,
+                parsed.compileInputContents, analyzed.errors, bootstrapIrLookupOf([], [])),
+            semanticErrors = analyzed.errors,
+            analysisErrors = analyzed.errors,
+            diagnostics = analyzed.diagnostics
+        )
+    }
+    bootstrapLlvmTraceMemory("frontend.lowering.begin")
     bootstrapStagedEvaluationBlocked = analyzed.errors > 0 || actionErrors > 0
     // `#` sites may change the program (compiler.replaceFunctionBody, ...):
     // their edits are committed and the program lowered again (a round), until

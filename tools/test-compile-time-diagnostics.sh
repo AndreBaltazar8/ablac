@@ -182,4 +182,21 @@ grep -q 'effect-denied:trusted.native:printsBeforeLocal->later->poke->' "$log" |
     fail "scoped effects: a call before a local not charged" "$log"
 ! grep -q 'allowed\|quiet' "$log" || fail "scoped effects: a parameter charged" "$log"
 
+# A plain semantic failure should bypass IR without changing the report.
+check_lowering() {
+    local expected=$1 status=0
+    cat > "$output/rejected.ab"
+    ABLA_COMPILER_MEMORY_TRACE=1 "$compiler" build "$output/rejected.ab" --no-cache -o "$output/rejected" >"$log" 2>&1 || status=$?
+    [[ $status == 1 && ! -e "$output/rejected" ]] || fail "expected a rejected build" "$log"
+    grep -F "frontend.lowering.$expected" "$log" >/dev/null || fail "expected lowering $expected" "$log"
+    grep -F '1 semantic, 0 IR, 1 total error(s)' "$log" >/dev/null || fail "wrong semantic error count" "$log"
+}
+check_lowering skip:semantic <<'ABLA'
+fun main { if (1) return }
+ABLA
+check_lowering end: <<'ABLA'
+compile fun twice(n: int): int = n + n
+fun main { if (1) return }
+ABLA
+
 echo "compile-time diagnostics: located, counted, no code-generation noise"
