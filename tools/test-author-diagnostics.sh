@@ -78,3 +78,20 @@ lacks 'required parameter `capacity`'
 has '2 total error'
 rejectCall 'fun pack(header: int, heater: int): int = 0' 'pack(heaxer = 1)'
 has '3 total error'
+
+echo 'export import "lib.ab"' >entry.ab
+rejectCall 'import "entry.ab" as p' 'boxes(0)'
+has 'Use `p.boxes`'
+sed 's/boxes/p.boxes/' main.ab >qualified
+mv qualified main.ab
+"$cc" --emit-llvm main.ab >/dev/null
+rejectCall 'import "lib.ab" as p' 'hidden(0)'
+lacks 'Use `p.hidden`'
+echo 'import "lib.ab"' >entry.ab
+rejectCall 'import "entry.ab" as p' 'boxes(0)'
+lacks 'Use `p.boxes`'
+echo 'fun boxes(n: int): int = n' >second.ab
+rejectCall 'import "lib.ab" as p
+import "second.ab" as other' 'boxes(0)'
+lacks 'through the import alias'
+cd ..
