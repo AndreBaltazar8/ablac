@@ -5316,15 +5316,17 @@ async function namedArgumentDiagnostics(mode) {
         await check(fn + 'fun main: int = count(true, header = false)\n', ['E_NAMED_ARGUMENT_DUPLICATE']);
         const [ctor] = await check('class Options(val header: bool = false)\nfun main { val o = Options(headers = true) }\n', [unknown]);
         assert.deepEqual(ctor.help, [hint]);
-        for (const [declaration, call] of [
-            ['fun count(header: int = 0, heater: int = 0): int = 1', 'count(heaxer = 2)'],
+        for (const [declaration, call, help = []] of [
+            ['fun count(header: int = 0, heater: int = 0): int = 1', 'count(heaxer = 2)',
+                ['Available parameters include `header`, `heater`.']],
             ['fun count(header: bool = false): int = 1', 'count(true, headers = true)'],
             ['fun count(header: bool = false): int = 1', 'count(headers = true, header = false)'],
-            ['fun count(header: bool = false): int = 1', 'count(missing = true)'],
+            ['fun count(header: bool = false): int = 1', 'count(missing = true)',
+                ['Available parameters include `header`.']],
             ['class Store { fun getValue(): int = 0 }\nclass Options(val header: int by Store())', 'Options(headers = 1)'],
         ]) {
             const [rejected] = await check(`${declaration}\nfun main { val result = ${call} }\n`, [unknown]);
-            assert.deepEqual(rejected.help ?? [], [], call);
+            assert.deepEqual(rejected.help ?? [], help, call);
         }
         const target = 'E_NAMED_ARGUMENT_TARGET';
         // A written Box<u8> from a factory or local must resolve like the
@@ -6094,6 +6096,16 @@ async function namedLambdaContext(mode) {
         const snapshot = await succeeded(s, 'analyze', { roots: [file] });
         assert.equal(snapshot.complete, true, source);
         const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
+        // Only legacy adds a condition error when the ambiguous call already failed.
+        if (codes.at(-1) === 'if.condition') {
+            assert.equal(errors.pop(), 'error[E_SEMANTIC]: if.condition', source);
+            assert.equal(help.pop(), 'an `if` condition must be `bool`.', source);
+            const build = spawnSync(compiler, ['build', file, '-o', path.join(p, 'ambiguous')], { encoding: 'utf8' });
+            assert.equal(build.status, 1, build.stderr);
+            const headlines = build.stderr.split('\n').filter(line => line.startsWith('error['));
+            assert.deepEqual(headlines, ds.map(d => d.display?.sentence
+                ? `error[${d.code}]: ${d.display.sentence}` : d.message), build.stderr);
+        }
         assert.deepEqual(ds.map(d => d.message), errors, source);
         assert.deepEqual(ds.flatMap(d => d.help ?? []), help, source);
         return help;
