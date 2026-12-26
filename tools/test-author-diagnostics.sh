@@ -132,3 +132,18 @@ rejectCall "import $(provider kit) as parcel" 'boxes(n = 0)'
 has 'Use `parcel.boxes`'
 has '1 total error'
 mv qualified main.ab
+
+"$cc" package vendor --offline
+stale=1111111111111111111111111111111111111111
+printf %s "$stale" >vendor/kit/.abla-revision
+mv .abla saved-prepared
+mv "$dir/cache" "$dir/saved-cache"
+refuse 1 package install --offline
+has E_PACKAGE_OFFLINE_MISS
+has 'vendor/kit'
+has "$stale"
+has "$(git -C ../kit rev-parse HEAD)"
+has 'Restore the vendor tree for the reviewed lock'
+lacks 'package update'
+mv vendor old-vendor
+mv "$dir/saved-cache" "$dir/cache"
