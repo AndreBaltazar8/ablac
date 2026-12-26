@@ -6773,12 +6773,14 @@ async function portRecovery() {
         const ds = await check(later);
         assert.deepEqual(ds.map(d => d.range.start), [bytes(later.split(':')[0]), bytes(later.split('}')[0])]);
         assert.equal(ds[1].code, 'E_PARSE_EXPRESSION');
-        for (const body of ['take(box.)', 'a[box.]']) {
-            const text = 'class Box(val count: int)\nfun main {\n    val box = Box(1)\n    val a = [1]\n    ' + body + '\n}\n';
+        for (const body of ['take(box.)', 'a[box.]', 'box. * 60', 'box. + 2', 'box?. * 60']) {
+            const box = body.includes('?.') ? 'val box: Box? = Box(1)' : 'val box = Box(1)';
+            const text = 'class Box(val count: int)\nfun main {\n    ' + box + '\n    val a = [1]\n    ' + body + '\n}\n';
             const errors = (await check(text)).filter(d => d.code.startsWith('E_PARSE_'));
-            const offset = bytes(text.split('box.')[0] + 'box.');
+            const offset = bytes(text.slice(0, text.lastIndexOf('.') + 1));
+            const start = offset + (body.includes(' ') ? 1 : 0);
             assert.deepEqual(errors.map(d => [d.code, d.range]), [
-                ['E_PARSE_EXPECTED_TOKEN', { start: offset, end: offset + 1 }],
+                ['E_PARSE_EXPECTED_TOKEN', { start, end: start + 1 }],
             ]);
             const answer = await succeeded(s, 'query/members', { uri: uri(main), offset, revision: previous.revision });
             assert.ok(answer?.items.some(item => item.name === 'count'), body);
