@@ -285,11 +285,11 @@ fun main {
 ```
 
 The context router has the same route methods (`addRoute(method, pattern, version, handler)` for a versioned route), and
-Use `router.notFound(handler)` with a context handler to handle an unmatched request. Like other handlers on this router, it takes `(request: HttpRequest, var context: App)` and returns `HttpResponse`.
-
 `router.dispatch(request, context)` runs one request, as in a test. `serveHttpContextOnce`, `serveHttpContextOnListener` and their
 `...With(..., options, context)` forms match the context-free ones. A top-level `val` also works for shared state, but there is one per
 process, and a test can't start from a fresh one.
+
+Use `router.notFound(handler)` with a context handler to handle an unmatched request. Like other handlers on this router, it takes `(request: HttpRequest, var context: App)` and returns `HttpResponse`.
 
 The event and HTTPS servers take the same router and handlers, and keep the context themselves:
 `httpEventServerContext(router, Counter(0, Map()), address).run()` and `httpsEventServerContext(router, Counter(0, Map()), address, tls)`

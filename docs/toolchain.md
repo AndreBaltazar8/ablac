@@ -842,9 +842,10 @@ The supervisor retains module snapshots across accepted and rejected
 generations, reports refreshed/reused module counts, and updates its watch set
 from the newly active import graph.
 
-Thus `run` is a one-shot JIT execution, while `serve` is the watched,
-reload-safe long-running supervisor. Both can run an HTTP server; only `serve`
-observes source changes and retains the last valid generation.
+`ablac run` executes once by default. With `ablac run --watch`, compatible
+edits can take effect in the running process, and a failed edit leaves the
+last working code in place. Use `serve` for a supervised native worker
+that drains and restarts on a successful rebuild.
 
 An ordinary compile-time action remains bounded and terminating. Network,
 filesystem mutation, processes, clocks, and other ambient effects require

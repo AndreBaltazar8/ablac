@@ -49,7 +49,10 @@ fun decode(value: Json): Item? {
 
 fun save(req: HttpRequest, var state: State): HttpResponse {
     val body = req.parseJson()
-    if (!body.succeeded) return bad(body.error.message)
+    if (!body.succeeded) {
+        val status = if (body.error.code == "unsupported_media_type") 415 else 400
+        return httpJsonValue($json {"error": body.error.message}, status)
+    }
     val item = decode(body.value) ?? return bad("expected name and non-negative count")
     state.stock.set(item.name, item.count)
     println(jsonStringify($json {"event": "save", "name": item.name, "count": item.count}))
@@ -77,14 +80,25 @@ fun checkStock(req: HttpRequest, var state: State): HttpResponse {
     httpJsonValue(body.value)
 }
 
+fun missing(req: HttpRequest, var state: State): HttpResponse =
+    httpJsonValue($json {"error": "no such route"}, 404)
+
 fun main: int {
-    val port = processEnvironmentOr("PORT", "0").parseDigits() ?? return 2
-    val upstream = processEnvironmentOr("UPSTREAM", "9001").parseDigits() ?? return 2
-    if (port > 65535 || upstream > 65535) return 2
+    val port = processEnvironmentOr("PORT", "0").parseDigits() ?? -1
+    if (port < 0 || port > 65535) {
+        eprintln(jsonStringify($json {"event": "config", "message": "PORT must be 0 to 65535"}))
+        return 2
+    }
+    val upstream = processEnvironmentOr("UPSTREAM", "9001").parseDigits() ?? -1
+    if (upstream < 1 || upstream > 65535) {
+        eprintln(jsonStringify($json {"event": "config", "message": "UPSTREAM must be 1 to 65535"}))
+        return 2
+    }
     val router = httpContextRouter<State>()
     router.post("/stock", save)
     router.get("/stock/:name", readStock)
     router.get("/check", checkStock)
+    router.notFound(missing)
     val opts = httpEventServerOptions().copy(drainTimeoutMilliseconds = 500)
     val server = httpEventServerContext(router, State(Map(), upstream), ipv4Loopback(port), opts)
     if (server.listenError() != 0) {
@@ -99,6 +113,16 @@ fun main: int {
 The event loop accepts concurrent connections and runs one handler at a
 time. The router passes the same store to each handler. Use `var state`
 even for a handler that only reads it. Restarting clears the store.
+For a file-backed version, check the `succeeded` flag from
+`writeTextAtomicResult` before reporting success. Waiting for the file to
+sync on this loop delays every other request. Measure that
+cost before choosing to save on each write.
+
+A missing or unsupported Content-Type gets a JSON 415. Invalid JSON gets a
+JSON 400. An unmatched route reaches `missing`, which returns a JSON 404.
+The server can also reject a malformed request or an oversized body with a
+plain 400 **before dispatch**. A client should check the response type
+before decoding an error as JSON.
 
 The optional `/check` route calls a second service on loopback. The first
 client argument supplies the HTTP Host header including the port. The next
@@ -108,6 +132,10 @@ handlers, so keep its deadline short. A complete exchange can still carry
 an HTTP error. Check the status before trusting the body.
 
 ## Run and stop
+
+During development, use `PORT=8080 ablac run --watch --fast api.ab`.
+An edit that fails to compile leaves the running version available.
+For a shutdown test, build and signal the service process directly.
 
 ```sh
 ablac build api.ab -o api
@@ -157,7 +185,11 @@ fun integration(): int {
     if (!record.succeeded || record.value.stringOrNull("event") != "listen") return 1
     val port = record.value.intOrNull("port") ?? return 1
     val client = httpIpv4Client("127.0.0.1:$port", "127.0.0.1", port, 4096, 250, 400)
+    val missing = client.send(httpGet("/nowhere")).response
+    expectEqual(missing.status, 404)
+    expectEqual(missing.parseJson().value.stringOrNull("error") ?? "", "no such route")
     expectEqual(client.send(httpGet("/stock/tea?label=x")).response.status, 404)
+    expectEqual(client.send(httpPost("/stock", "{}")).response.status, 415)
     expectEqual(client.send(httpPostJson("/stock", $json {"name": "tea", "count": "0"})).response.status, 400)
     expectEqual(client.send(httpPostJson("/stock", $json {"name": "red tea", "count": 0})).response.status, 201)
     val fetched = client.send(httpGet("/stock/red%20tea?label=a+b"))
