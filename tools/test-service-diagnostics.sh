@@ -20,6 +20,26 @@ accept() {
     "$compiler" --emit-llvm "$tmp/main.ab" >/dev/null
 }
 
+reject 2 <<'AB'
+import "abla/http"
+fun read(req: HttpRequest, reply: HttpResponse) {
+    req.cookie("sid")
+    reply.setCookie("sid", "value")
+}
+fun main {}
+AB
+has 'Match the whole cookie name and reject duplicate session cookies.'
+has 'Include an `HttpHeader` named `Set-Cookie`'
+reject 2 <<'AB'
+class HttpRequest()
+class HttpResponse()
+fun main {
+    HttpRequest().cookie("sid")
+    HttpResponse().setCookie("sid", "value")
+}
+AB
+if grep -Eq 'duplicate session cookies|Set-Cookie' "$tmp/errors"; then exit 1; fi
+
 reject 1 <<'AB'
 import "abla/http"
 import "abla/http/form"
