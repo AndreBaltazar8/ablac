@@ -157,3 +157,34 @@ sed -i '
 "$compiler" build --fast "$tmp/main.ab" -o "$tmp/repaired"
 "$tmp/repaired" >"$tmp/out"
 printf 'units,2\nunits 2\n6\n4\n2 guests\n17/1/2/2\n' | diff -u - "$tmp/out"
+
+# A class needs a real comparison key. Apply the emitted statement verbatim
+# with decoy locals in scope, including the names bound by the comparator.
+reject 1 <<'AB'
+import "abla/io"
+class Row(val seen: bool, val name: string)
+fun main {
+    val value = 999
+    val x = Row(true, "z")
+    val y = Row(false, "w")
+    val a = [x, y]
+    val rows = [Row(true, "b"), Row(false, "a")]
+    rows.sort()
+}
+AB
+repair=$(awk -F'`' '/^help: Compare a field/ {print $2}' "$tmp/errors")
+[[ "$repair" == 'val sorted = rows.sortedBy { x, y -> x.name < y.name }' ]] || { cat "$tmp/errors"; exit 1; }
+sed -i "s/rows.sort()/$repair/" "$tmp/main.ab"
+sed -i '/val sorted =/a\    println("${sorted[0].name} ${sorted[1].name} ${x.name} ${y.name} $value")' "$tmp/main.ab"
+"$compiler" build --fast "$tmp/main.ab" -o "$tmp/reordered"
+[[ $("$tmp/reordered") == 'a b z w 999' ]]
+
+reject 1 <<'AB'
+class Flag(val enabled: bool)
+fun main { val flags = [Flag(true)]; flags.sort() }
+AB
+has 'compares an orderable field or a derived key'
+reject 1 <<'AB'
+fun main { val words = ["b", "a"]; words.sort() }
+AB
+has 'val sorted = words.sortedBy { x, y -> x < y }'

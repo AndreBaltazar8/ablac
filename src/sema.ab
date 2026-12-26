@@ -14198,7 +14198,7 @@ class BootstrapAnalyzer(
 
     /** Candidates for a spelling repair. For a field access also keep a short
      *  list of examples from the class itself, in declaration order. */
-    fun memberCandidates(owner: string, fields: bool, var examples: array<string>): array<string> {
+    fun memberCandidates(owner: string, fields: bool, var examples: array<string>, allFields: bool = false): array<string> {
         val candidates: array<string> = []
         val found = this.typeDeclarations.find(owner)
         if (found >= 0 && found < this.declarations.size) {
@@ -14216,7 +14216,7 @@ class BootstrapAnalyzer(
                     val guarded = restricted.contains(parameter)
                     if (parameter.contains("__") || (guarded && !local && this.trustedDepth == 0)) continue
                     candidates.append(parameter)
-                    if (!guarded && examples.size < 5) examples.append(parameter)
+                    if (!guarded && (allFields || examples.size < 5)) examples.append(parameter)
                 }
             }
             for (method in type.methods) {
@@ -14225,10 +14225,11 @@ class BootstrapAnalyzer(
                 if ((!fields && field) || (method.isPrivate && !local) || method.name.contains("__") ||
                     (guarded && this.trustedDepth == 0)) continue
                 candidates.append(method.name)
-                if (fields && !method.isPrivate && !guarded && examples.size < 5) examples.append(if (field) method.name else
+                if (fields && !method.isPrivate && !guarded && (if (allFields) field else examples.size < 5)) examples.append(if (field) method.name else
                     if (method.parameters.size == 0) "${method.name}()" else "${method.name}(…)")
             }
         }
+        if (allFields) return candidates
         for (declaration in this.declarations) {
             if (declaration.extensionOwner != "" && bootstrapNormalizeType(declaration.extensionOwner) == owner &&
                 this.declarationReachable(declaration) &&
@@ -25269,7 +25270,24 @@ private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: Bo
     "Check the spelling and imports."
 }
 
-private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: string, call: BootstrapExpression): string {
+// Only print a comparison that the scalar ordering check will accept.
+private fun bootstrapSortRepair(var analyzer: BootstrapAnalyzer, base: string, element: string): string {
+    val type = analyzer.scalarValueType(element)
+    if (base != "" && type != "any" && !bootstrapDiagnosticTypeUnavailable(type) && bootstrapOrderedComparisonType(type))
+        return "Use `val sorted = $base.sortedBy { x, y -> x < y }`. It returns a new array."
+    if (base != "" && analyzer.findKind(element) == "class") {
+        val fields: array<string> = []
+        analyzer.memberCandidates(element, true, fields, true)
+        for (field in fields) {
+            val key = analyzer.scalarValueType(analyzer.fieldType(element, field))
+            if (key != "any" && !bootstrapDiagnosticTypeUnavailable(key) && bootstrapOrderedComparisonType(key))
+                return "Compare a field, for example `val sorted = $base.sortedBy { x, y -> x.$field < y.$field }`. It returns a new array."
+        }
+    }
+    "Use `.sortedBy` with a two-argument block that compares an orderable field or a derived key. It returns a new array."
+}
+
+private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiver: string, call: BootstrapExpression): string {
     val method = call.text
     val target = call.children[0]
     val base = bootstrapRepairReceiver(analyzer, target)
@@ -25305,7 +25323,7 @@ private fun bootstrapMissingMethodRepair(analyzer: BootstrapAnalyzer, receiver: 
             if (method == "sortedByDescending" || method == "OrderByDescending") return "Use `$base.sortedBy` with a two-argument block comparing the keys with `>` to get a new array in descending order."
             if (method == "groupBy") return "Group the elements in a loop with a `Map` of arrays. Look up each group with `get`, append the element and store it with `set`."
         }
-        if (method == "sort") return "Use `val sorted = a.sortedBy { x, y -> x < y }`. It returns a new array."
+        if (method == "sort") return bootstrapSortRepair(analyzer, base, bootstrapArrayElementType(receiver))
         if (method == "map") return "Use `$base.mapped { x -> … }` to build a new array. The block runs now for every element."
         if (method == "shift") return "Check that the array is nonempty before using `$base.removeAt(0)`."
         if (method == "includes" && bootstrapEqualityByValueType(bootstrapArrayElementType(receiver)))
