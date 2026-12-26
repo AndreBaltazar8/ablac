@@ -1,0 +1,70 @@
+import "abla/io"
+import "abla/channel"
+import "abla/process/time"
+
+resource class Plan(val bad: int, val wait: bool)
+
+fun pipeline(fault: int, timed: bool) {
+    val input = Channel<int>(1)
+    val output = Channel<int>(1)
+    val done = TVar(false)
+    val expired = TVar(false)
+    val plan = Shared(Plan(fault, timed))
+    val clock = plan.clone()
+    val source = plan.clone()
+    // The silent input cannot finish until cancellation. On the other
+    // runs the timer just bounds a stuck sender or receiver.
+    val timer = thread {
+        val deadline = monotonicMilliseconds() + (if (clock.get().wait) 4 else 30000)
+        while (!atomic { done.getValue() }) {
+            if (monotonicMilliseconds() >= deadline) {
+                atomic { expired.setValue(true) }
+                input.cancel()
+                output.cancel()
+                break
+            }
+            sleep(1)
+        }
+    }
+    val feed = thread {
+        if (!source.get().wait) {
+            for (i in 1 until 65) if (!input.send(i)) break
+            input.close()
+        }
+    }
+    val stage = thread {
+        while (true) {
+            val n = input.receive() ?? break
+            if (n == plan.get().bad) {
+                // Stop upstream but preserve all earlier results.
+                input.cancel()
+                output.send(-1)
+                break
+            }
+            if (!output.send(n * n)) break
+        }
+        output.close()
+    }
+    var total = 0
+    var error = false
+    while (true) {
+        val r = output.receive() ?? break
+        if (r < 0) {
+            error = true
+            break
+        }
+        total += r
+    }
+    atomic { done.setValue(true) }
+    await stage
+    await feed
+    await timer
+    val late = atomic { expired.getValue() }
+    println("$total $error $late")
+}
+
+fun main {
+    pipeline(0, false)
+    pipeline(7, false)
+    pipeline(0, true)
+}

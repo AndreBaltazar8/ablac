@@ -12,6 +12,23 @@ fail() { echo "channel: $*" >&2; exit 1; }
 "$root/tools/run-limited.sh" "$work/behaviour" >"$work/out" || fail "behaviour exited with $?"
 cmp "$root/tests/cases/channel/behaviour.expected" "$work/out" || fail 'behaviour printed something else'
 
+# A channel must preserve order and wake all participants even when collection
+# interrupts a handoff. Compile once per example, then vary the runtime only.
+for case_name in pool pipeline inbox last; do
+    base="$root/tests/cases/channel/$case_name"
+    "$compiler" build "$base.ab" -o "$work/$case_name"
+    for run in 1 2 3; do
+        for mode in native stress; do
+            if [[ $mode == stress ]]; then
+                ABLA_GC_STRESS=1 "$root/tools/run-limited.sh" "$work/$case_name" >"$work/out"
+            else
+                "$root/tools/run-limited.sh" "$work/$case_name" >"$work/out"
+            fi
+            cmp "$base.expected" "$work/out" || fail "$case_name $mode run $run returned the wrong result"
+        done
+    done
+done
+
 # A sender asleep holds a value nothing else names: a collection on another thread must keep it. Capacity 3 lost one in
 # about two runs of three before its caller rooted it.
 "$compiler" build "$root/tests/cases/channel/stress.ab" -o "$work/stress"
