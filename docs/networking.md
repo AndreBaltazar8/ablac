@@ -315,6 +315,7 @@ server from then on, and its handlers are the way to read or change it. `httpCon
 
 ### Keeping a resource between requests
 
+Use this form for HTTP with ordinary handlers. HTTPS and no-escape handlers do not support it.
 For a plain value use `httpEventServerContext`. Its copyable dispatcher
 cannot hold a resource. To keep one open file or database connection across
 requests on the HTTP event loop, import `abla/http/event/owned` and use `httpEventServerOwned`.
@@ -359,10 +360,47 @@ For a live service, call `server.run()` after the listen check.
 The server owns it even if listening fails. A panic can end the process
 without running cleanup.
 
-For example, with abla-postgres, a resource class can own a `PgClient`.
-The application decides when to replace a lost connection and whether a
-query is safe to retry. Synchronous queries still block the whole event
-loop. HTTPS and no-escape handlers do not support this form.
+### Share one PostgreSQL connection
+
+On Linux, `PgClient` can itself be the context. Import
+`github("AndreBaltazar8/abla-postgres")` alongside the imports in the
+counter example. [Lock the package](packages.md) and review its native
+code before granting `abla-postgres = ["trusted.native"]` under
+`[dependencyCompileCapabilities]` in the application's `abla.toml`.
+Replace the counter and its functions with this code. Set `POSTGRES_HOST`,
+`POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER` and the credentials as
+described in the package README. Two requests to `/backend` should return
+the same PostgreSQL process ID while the connection stays healthy.
+
+```abla fragment
+fun backend(req: HttpRequest, var db: PgClient): HttpResponse {
+    val reply = db.query("SELECT pg_backend_pid()::text AS pid")
+    if (!reply.succeeded) return httpText("database unavailable", 503)
+    httpText(reply.first("pid"))
+}
+
+fun main: int {
+    val router = httpContextRouter<PgClient>()
+    router.get("/backend", backend)
+    val db = pgClient(pgConfigFromEnvironment())
+    val server = httpEventServerOwned(router, move(db), ipv4Loopback(0))
+    if (server.listenError() != 0) return 1
+    println("http://127.0.0.1:${server.localPort()}/backend")
+    server.run()
+}
+```
+
+The client connects on the first query. Let the server close it during
+shutdown. Outside a transaction, a lost session can reconnect on the next
+operation. Return an error for the failed operation. A write may have
+committed before the reply was lost, so don't automatically resend it.
+Inside a transaction, follow the package's transaction-loss rules.
+
+A synchronous query blocks **every** route on this loop, including static
+files. `POSTGRES_READ_TIMEOUT_MS` bounds a wait for reply bytes. PostgreSQL
+can still be working after the client disconnects. Set a server-side
+`statement_timeout` too when the work itself must stop. For a page calling
+this service, see [browser bindings](browser.md#call-your-own-http-service).
 
 ### Serve one small text file
 

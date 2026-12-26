@@ -150,3 +150,18 @@ The loader throws an Error with the message
 instance throws the same error. This also applies if a stack overflow
 or a host exception interrupts the Wasm call. Argument checks that fail
 before the call leave the instance usable. Call `load()` again to start fresh.
+
+## Call your own HTTP service
+
+To save a task, use the bindings for immediate feedback and send JSON to
+your HTTP route with `fetch`. Check the status before treating the change
+as saved. Validate the submitted title again on the server. A caller can
+skip the page entirely. For a database-backed route see
+[sharing one PostgreSQL connection](networking.md#share-one-postgresql-connection).
+
+Serve the generated `.js` as `text/javascript` and `.wasm` as
+`application/wasm` from the same directory URL. Use explicit routes for
+the page and each asset. The loader fetches relative to its own URL, so
+a route that returns the HTML page for a missing Wasm file can produce a
+misleading WebAssembly error. Check the URL, status and response body
+in the browser's Network tab. Keep the two files from the same build.

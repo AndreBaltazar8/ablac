@@ -13,6 +13,9 @@ ablac build api.ab -o api && ablac test stock.test.ab
 The test launches `./api`. Running the test alone can give you a passing
 result for yesterday's executable. The `&&` skips the test if the build fails.
 
+For a [browser client](browser.md) use the same origin for the API and
+the generated files. For persistent state, see [a PostgreSQL context](networking.md#share-one-postgresql-connection).
+
 ## Decode and validate before changing state
 
 The two parsers report failure differently.
@@ -196,7 +199,7 @@ more small log line. For longer tests keep draining stdout so a full pipe
 cannot block the service.
 The helper's `defer`
 checks shutdown even on an early return. It finishes before `testsPassed()`
-prints the summary.
+prints the summary and returns an exit code (0 or 1). Return it directly from `main: int`.
 
 ```abla run driver=web-service
 // exit: 0
