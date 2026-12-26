@@ -77,7 +77,8 @@ class BufferedTextWriter(
     val capacity: int,
     var chunks: array<string>,
     var bufferedBytes: int,
-    var failed: bool
+    var failed: bool,
+    val writeStatus: Cell<int>? = null
 )
 
 // Creates an empty writer that calls `sink` when flushed. `capacity` is the automatic flush threshold in bytes, with 4096 used for nonpositive values. Set `initiallyFailed` to disable writes and flushes. A sink returning false permanently marks the writer failed.
@@ -135,10 +136,45 @@ fun BufferedTextWriter.write(text: string): bool {
 fun BufferedTextWriter.writeLine(text: string = ""): bool =
     this.write("$text\n")
 
+// Zero until failure, then a positive system error number for a standard
+// stream or -1 if the reason is unknown. Test != 0 for any failure.
+fun BufferedTextWriter.errorCode(): int {
+    if (!this.failed) return 0
+    val status = this.writeStatus
+    if (status == null || status.get() <= 0) return -1
+    status.get()
+}
+
+// Only the two standard streams. The address and remaining byte count
+// stay inside text, which remains live across every write.
+private trusted fun writeBufferedStream(errors: bool, text: string): int {
+    val descriptor = if (errors) 2 else 1
+    val address = nativeStringDataAddress(text)
+    var written = 0
+    while (written < text.size) {
+        val n = linuxSyscall3(1, descriptor, address + written, text.size - written)
+        if (n == -4) continue
+        if (n < 0) return -n
+        if (n == 0) return -1
+        written += n
+    }
+    0
+}
+
+private fun bufferedStream(capacity: int, errors: bool): BufferedTextWriter {
+    val status = Cell(0)
+    val sink = { text: string ->
+        val code = writeBufferedStream(errors, text)
+        if (code != 0 && status.get() == 0) status.set(code)
+        code == 0
+    }
+    BufferedTextWriter(sink, if (capacity > 0) capacity else 4096, [], 0, false, status)
+}
+
 // Creates a writer for standard output with a flush threshold of `capacity` bytes. Nonpositive values use 4096. Write errors are reported by the writer when it flushes.
 fun bufferedStandardOutput(capacity: int = 4096): BufferedTextWriter =
-    bufferedTextWriter(capacity, linuxWriteStandardOutputAll)
+    bufferedStream(capacity, false)
 
 // Creates a writer for standard error with a flush threshold of `capacity` bytes. Nonpositive values use 4096. Write errors are reported by the writer when it flushes.
 fun bufferedStandardError(capacity: int = 4096): BufferedTextWriter =
-    bufferedTextWriter(capacity, linuxWriteStandardErrorAll)
+    bufferedStream(capacity, true)

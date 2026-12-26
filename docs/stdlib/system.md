@@ -62,6 +62,7 @@ fun main: int {
 | `readLine()` | the next line, or `""` at end of input |
 | `bufferedStandardOutput(capacity = 4096)`, `bufferedStandardError(...)` | a `BufferedTextWriter` |
 | `writer.write(text)`, `writer.writeLine(text = "")`, `writer.flush()` | buffer text, and write it out; each returns `false` after a failure |
+| `writer.errorCode()` | 0 until failure, a positive system error number for standard streams, or -1 for a failure with unknown reason (including a custom sink returning false). Check `!= 0` for failure. |
 | `writer.pendingBytes()`, `writer.isHealthy()` | inspect it |
 | `bufferedTextWriter(capacity, sink, initiallyFailed)` | a writer over any `(string) -> bool` sink |
 | `bufferedFileWriter(path, capacity = 65536, append = false)` | from `abla/io/buffered`: a writer to a file |
@@ -711,8 +712,9 @@ On Linux a downstream command such as `head` can close its pipe while
 the producer is writing. The default SIGPIPE action terminates the producer
 before deferred cleanup. In a single-writer filter, watch `signalPipe` before
 writing. If a checked write or flush fails, consume the pending signal with
-`watch.received(0)` before closing the watch. Treat SIGPIPE as an early
-end only if that is normal for the command. Report other failures. This
+`watch.received(0)` before closing the watch. Use `writer.errorCode() == 32` (broken pipe)
+to decide whether this was an expected early end. A full disk gives 28.
+The signal alone does not identify which write failed. Report other failures. This
 recipe requires a started Linux watch and no other writer or signal consumer.
 
 A signal doesn't interrupt anything here: `watchSignals` blocks those named, and `received` reads them when the program

@@ -596,6 +596,7 @@ test-serial: ablac
 	tools/test-process-lines.sh $(COMPILER)
 	tools/test-process-capture-within.sh $(COMPILER)
 	tools/test-io-lines.sh $(COMPILER)
+	tools/test-writer-errors.sh $(COMPILER)
 	tools/test-line-hints.sh $(COMPILER)
 	tools/test-data-diagnostics.sh $(COMPILER)
 	tools/test-runtime-checks.sh $(COMPILER)
