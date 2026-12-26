@@ -45,4 +45,19 @@ for mode in "" "--fast"; do
     grep -Fq 'function `cString` cannot lower' "$err"
     grep -Fq 'target `nativeInternalSectionBytes`' "$err"
 done
+# An intrinsic of another target is one ordinary error at its call.
+printf 'import "abla/unsafe/xtensa"\n\n@export("probe")\ntrusted fun probe: void {\n    nativeXtensaDelayCycles(8)\n}\n\nfun main: int = 0\n' \
+    > "$output_directory/target.ab"
+for mode in "" "--fast"; do
+    status=0
+    "$compiler" build "$output_directory/target.ab" ${mode:+"$mode"} --no-cache -o "$output_directory/main" \
+        > "$output_directory/out" 2> "$err" || status=$?
+    if [[ $status != 1 ]] || [[ $(grep -c '^error\[' "$err") != 1 ]] ||
+        ! grep -Fq 'error[E_TARGET_INTRINSIC]: `nativeXtensaDelayCycles` needs an Xtensa target' "$err" ||
+        ! grep -Fq "  --> $output_directory/target.ab:5:5" "$err"; then
+        echo "expected one E_TARGET_INTRINSIC at 5:5 ($mode), got status $status" >&2
+        cat "$err" >&2
+        exit 1
+    fi
+done
 echo "backend unsupported stops: ok"

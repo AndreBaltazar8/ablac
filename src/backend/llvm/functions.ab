@@ -9865,26 +9865,26 @@ fun bootstrapLlvmEmitFunction(
             // is constant. Count this refusal instead of an emission failure.
             if (function.verificationErrors == 0 && opcode == "extern.intrinsic" &&
                 instruction.text == "nativeStaticAllocate" && instruction.operands.size == 1) {
-                val position = if (instruction.position >= 0) instruction.position else function.position
-                val file = bootstrapIrSourcePositionFile(position)
-                var diagnostic = "error[E_STATIC_CAPACITY]: nativeStaticAllocate requires a constant capacity\n"
-                if (file >= 0 && file < bootstrapIrSourceFiles.size) {
-                    val offset = bootstrapIrSourcePositionOffset(position)
-                    diagnostic = "${diagnostic}source[target]:${bootstrapIrSourceFiles[file]}:$offset:${offset + 1}\n"
-                }
-                bootstrapStageDriverDiagnostic(diagnostic +
+                bootstrapStageDriverDiagnostic("error[E_STATIC_CAPACITY]: nativeStaticAllocate requires a constant capacity\n" +
+                    bootstrapLlvmTargetRecord(instruction.position, function.position) +
                     "help: Use a compile-time integer up to 2147483647 directly at the call, e.g. nativeStaticAllocate(4 * 8).\n")
                 bootstrapNoteDiagnosedLoweringErrors(1)
-            } else if (function.verificationErrors == 0) linuxPrintStandardError((
-                if ((opcodeHead == 101 && opcode == "extern.intrinsic") &&
-                    instruction.text.startsWith("nativeXtensa") &&
-                    !bootstrapTextContains(backend.targetTriple, "xtensa"))
-                    "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: function `${function.name}` calls `${instruction.text}`, which only an Xtensa target has, on `${backend.targetTriple}`: build with --target-triple\n"
-                else if (opcode == "extern.intrinsic" && !bootstrapLlvmWasmThreads &&
-                    bootstrapLlvmWasmAtomicIntrinsic(instruction.text))
-                    "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: ${instruction.text} requires --target wasm32-wasi-threads\n"
-                else "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: function `${function.name}` cannot lower result `${instruction.result}` `${opcode}` target `${instruction.text}`\n"
-            ) + bootstrapLlvmUnsupportedPlace(instruction.position, function.position))
+            } else if (function.verificationErrors == 0) {
+                // A call for another target is the program's mistake, not a gap in this backend: one error, with its place.
+                val wrongTarget = if (opcode != "extern.intrinsic") ""
+                    else if (instruction.text.startsWith("nativeXtensa") &&
+                        !bootstrapTextContains(backend.targetTriple, "xtensa"))
+                        "error[E_TARGET_INTRINSIC]: `${instruction.text}` needs an Xtensa target, and this build is for `${backend.targetTriple}`\n"
+                    else if (!bootstrapLlvmWasmThreads && bootstrapLlvmWasmAtomicIntrinsic(instruction.text))
+                        "error[E_TARGET_INTRINSIC]: `${instruction.text}` requires --target wasm32-wasi-threads\n"
+                    else ""
+                if (wrongTarget != "") {
+                    bootstrapStageDriverDiagnostic(wrongTarget + bootstrapLlvmTargetRecord(instruction.position, function.position))
+                    bootstrapNoteDiagnosedLoweringErrors(1)
+                } else linuxPrintStandardError(
+                    "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: function `${function.name}` cannot lower result `${instruction.result}` `${opcode}` target `${instruction.text}`\n" +
+                    bootstrapLlvmUnsupportedPlace(instruction.position, function.position))
+            }
             errors = errors + 1
             // The instruction has no value, and the ones after it may use it:
             // lowering them would hand LLVM a null value. The function stops
@@ -10073,6 +10073,15 @@ fun bootstrapLlvmNativeBracket(
         backend, if (entering) "abla_runtime_native_enter" else "abla_runtime_native_leave", [], "", false, []
     )
     return
+}
+
+// The same place as a record that the driver prints or hands to the editor.
+private fun bootstrapLlvmTargetRecord(instructionPosition: int, functionPosition: int): string {
+    val position = if (instructionPosition >= 0) instructionPosition else functionPosition
+    val file = bootstrapIrSourcePositionFile(position)
+    if (file < 0 || file >= bootstrapIrSourceFiles.size) return ""
+    val offset = bootstrapIrSourcePositionOffset(position)
+    "source[target]:${bootstrapIrSourceFiles[file]}:$offset:${offset + 1}\n"
 }
 
 // Where an instruction the back end cannot lower came from: its own position, else its function's, as a `-->` line ("" for
