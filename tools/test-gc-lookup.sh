@@ -38,6 +38,14 @@ expected_interior+=$'\nlarge 299998 bca cab'
 forced=$(ABLA_GC_LOOKUP=directory "$out/interior")
 [[ $forced == "$expected_interior"$'\n'"directory true" ]] || fail "interior pointers, ABLA_GC_LOOKUP=directory: '$forced'"
 
+# The large block found last answers for its slices only until the next collection: a dropped text's memory is
+# reused by small ones. Keeping the answer across collections loses some of them.
+"$compiler" build "$project_root/tests/cases/gc-lookup/reuse.ab" -o "$out/reuse" --no-cache
+for workers in 1 4; do
+    reused=$(ABLA_GC_WORKERS=$workers "$out/reuse") || fail "reused memory, $workers workers: exit $?, '$reused'"
+    [[ $reused == 'reuse 240160' ]] || fail "reused memory, $workers workers: '$reused'"
+done
+
 # The system calls themselves failing (a null path; a bad descriptor): the directory, the same result.
 if [[ -r /proc/self/maps ]]; then
     for mode in openfail readfail; do

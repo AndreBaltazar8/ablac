@@ -4184,6 +4184,8 @@ trusted fun __ablaRuntimeHostCollectionPagesBuild(): void {
         ablaRuntimeStoreI64(cache + cached * 8, 0)
         cached = cached + 1
     }
+    ablaRuntimeStoreI64(__ablaRuntimeHostCollectionLastLarge(), 0)
+    ablaRuntimeStoreI64(__ablaRuntimeHostCollectionLastLarge() + 8, 0)
     __ablaRuntimeHostCollectionBitmaps = bitmaps
     __ablaRuntimeHostCollectionRanges = list
     __ablaRuntimeHostCollectionLargeCount = listed
@@ -4209,6 +4211,10 @@ trusted fun __ablaRuntimeHostCollectionPagesBuild(): void {
 // where the last page alone caught 36% and the rest probed the directory's table.
 // (Static storage, not a global: one place, which no inlining copies.)
 trusted fun __ablaRuntimeHostCollectionPageCache(): int = nativeStaticAllocate(4096)
+
+// [payload, size] of the large allocation found last, size 0 for none, emptied with the page cache.
+// Slices of one big text all point inside it, where no page has a bitmap to answer.
+trusted fun __ablaRuntimeHostCollectionLastLarge(): int = nativeStaticAllocate(16)
 
 // The bitmap of `page`, or 0 when no small allocation starts in it.
 @inline
@@ -4277,6 +4283,9 @@ trusted fun __ablaRuntimeHostDirectoryContains(bitmap: int, candidate: int): boo
 
 /// Finds the start of the payload that contains a candidate, or zero.
 trusted fun __ablaRuntimeHostCollectionLocate(candidate: int): int {
+    val last = __ablaRuntimeHostCollectionLastLarge()
+    val large = ablaRuntimeLoadI64(last)
+    if (u64(candidate - large) < u64(ablaRuntimeLoadI64(last + 8))) return large
     val page = candidate >>> 16
     val bitmap = __ablaRuntimeHostCollectionBitmapOf(page)
     if ((candidate & 15) == 0 && __ablaRuntimeHostDirectoryContains(bitmap, candidate) &&
@@ -4290,7 +4299,12 @@ trusted fun __ablaRuntimeHostCollectionLocate(candidate: int): int {
         if (previous != 0) payload = __ablaRuntimeHostCollectionNearest(previous, page - 1, 4095)
     }
     if (payload != 0 && u64(candidate - payload) < u64(ablaRuntimeLoadI64(payload - 16))) return payload
-    __ablaRuntimeHostCollectionLocateLarge(candidate)
+    payload = __ablaRuntimeHostCollectionLocateLarge(candidate)
+    if (payload != 0) {
+        ablaRuntimeStoreI64(last, payload)
+        ablaRuntimeStoreI64(last + 8, ablaRuntimeLoadI64(payload - 16))
+    }
+    payload
 }
 
 /// Finds a candidate in the address-ordered table of large payloads.
@@ -4584,7 +4598,7 @@ private trusted fun __ablaRuntimeHostMarkShared(): int = nativeStaticAllocate(72
 // A thread's block: +0 its stack's address, +8 its count, +16 its page cache's address, +24 1 once its thread started,
 // +32 its thread handle, +40 objects it traced, +48 times it took from the pool, +56 times it gave to the pool, +64 idle sleeps,
 // +72 idle looks at the pool (the counts are for ABLA_GC_TRACE=1), +80 ranges it scanned, +88 the payload bytes of the objects it
-// traced (__ablaRuntimeHostMarkedBytes); the stack and the cache follow.
+// traced (__ablaRuntimeHostMarkedBytes), +96 and +104 the large payload it found last and its size; the stack and the cache follow.
 val __ablaRuntimeHostMarkStack: int = 4096
 /// Gives the header size of a parallel mark block in bytes.
 val __ablaRuntimeHostMarkHeader: int = 128
@@ -4659,8 +4673,11 @@ trusted fun __ablaRuntimeHostMarkBitmapOf(cache: int, page: int): int {
     bitmap
 }
 
-// __ablaRuntimeHostCollectionLocate with the thread's own page cache.
-private trusted fun __ablaRuntimeHostMarkLocate(cache: int, candidate: int): int {
+// __ablaRuntimeHostCollectionLocate with the thread's own page cache and last large payload.
+private trusted fun __ablaRuntimeHostMarkLocate(context: int, candidate: int): int {
+    val large = ablaRuntimeLoadI64(context + 96)
+    if (u64(candidate - large) < u64(ablaRuntimeLoadI64(context + 104))) return large
+    val cache = ablaRuntimeLoadI64(context + 16)
     val page = candidate >>> 16
     val bitmap = __ablaRuntimeHostMarkBitmapOf(cache, page)
     if ((candidate & 15) == 0 && __ablaRuntimeHostDirectoryContains(bitmap, candidate) &&
@@ -4674,7 +4691,12 @@ private trusted fun __ablaRuntimeHostMarkLocate(cache: int, candidate: int): int
         if (previous != 0) payload = __ablaRuntimeHostCollectionNearest(previous, page - 1, 4095)
     }
     if (payload != 0 && u64(candidate - payload) < u64(ablaRuntimeLoadI64(payload - 16))) return payload
-    __ablaRuntimeHostCollectionLocateLarge(candidate)
+    payload = __ablaRuntimeHostCollectionLocateLarge(candidate)
+    if (payload != 0) {
+        ablaRuntimeStoreI64(context + 96, payload)
+        ablaRuntimeStoreI64(context + 104, ablaRuntimeLoadI64(payload - 16))
+    }
+    payload
 }
 
 // __ablaRuntimeHostMarkPointer for a thread of the parallel mark: the claim is a compare-and-swap.
@@ -4688,7 +4710,7 @@ private trusted fun __ablaRuntimeHostMarkPointerParallel(context: int, candidate
     }
     if (u64(candidate) < u64(__ablaRuntimeHostCollectionMinimum) ||
         u64(candidate) >= u64(__ablaRuntimeHostCollectionMaximum)) return
-    val payload = __ablaRuntimeHostMarkLocate(ablaRuntimeLoadI64(context + 16), candidate)
+    val payload = __ablaRuntimeHostMarkLocate(context, candidate)
     if (payload == 0) return
     val packed = ablaRuntimeAtomicLoadI64(payload - 8)
     if ((packed & 63) >= 16) return
@@ -4929,6 +4951,8 @@ trusted fun __ablaRuntimeHostTraceParallel(workers: int): void {
         ablaRuntimeStoreI64(context + 72, 0)
         ablaRuntimeStoreI64(context + 80, 0)
         ablaRuntimeStoreI64(context + 88, 0)
+        ablaRuntimeStoreI64(context + 96, 0)
+        ablaRuntimeStoreI64(context + 104, 0)
         // Invalidate the keys. A worker fills a bitmap address when it misses the cache.
         val cache = ablaRuntimeLoadI64(context + 16)
         var cached = 0
