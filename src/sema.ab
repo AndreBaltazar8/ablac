@@ -16171,6 +16171,10 @@ class BootstrapAnalyzer(
             val type = this.infer(child)
             if (type == "unknown" && (this.errors > before || this.overloadFailures.size > failures ||
                 this.failedReceiver(child))) failed = true
+            if (type == "never" && expression.text == "ablaJsonValue" && child.kind == "identifier" && this.errors > 0) {
+                val local = this.visibleLocalIndex(child.text)
+                if (local >= 0 && this.failedInferences.has(this.locals[local].identity)) failed = true
+            }
             types.append(type)
             position = position + 1
         }
@@ -25944,7 +25948,14 @@ fun bootstrapInferLocal(
             // A dangling dot already has a parser error, so inferring its receiver adds no semantic error.
             // Arithmetic recovery also uses opaque. A deferred subparser can
             // produce that type legitimately, so require a new error here.
-            initializerFailed = if (initializerType == "opaque") analyzer.errors > beforeInitializer
+            initializerFailed = if (initializerType == "never") {
+                // In x ?? return the surviving branch can inherit the type
+                // of the return when x failed in an earlier binding.
+                val init = expression.children[0]
+                analyzer.errors > beforeInitializer || (bootstrapIsNullDefault(init) &&
+                    init.children.size > 0 && init.children[0].children.size > 0 &&
+                    analyzer.failedReceiver(init.children[0].children[0]))
+            } else if (initializerType == "opaque") analyzer.errors > beforeInitializer
                 else initializerType == "unknown" && (analyzer.errors > beforeInitializer ||
                     bootstrapMissingMember(expression.children[0]))
             bootstrapRegionLambdaDeclaring = previousDeclaring
@@ -26121,7 +26132,7 @@ fun bootstrapInferLocal(
             analyzer.untypedArrayBegins.set(identity, expression.children[0].begin)
             analyzer.untypedArrayEnds.set(identity, expression.children[0].end)
         }
-        if ((type == "unknown" || type == "opaque") && hasInitializer && (expression.children.size < 2 ||
+        if ((type == "unknown" || type == "opaque" || type == "never") && hasInitializer && (expression.children.size < 2 ||
             expression.children[1].text == "inferred") && (initializerFailed ||
             (type == "unknown" && analyzer.failedReceiver(expression.children[0])))) {
             analyzer.failedInferences.set("abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}", true)

@@ -73,3 +73,37 @@ grep -F 'maximumBodyBytes' "$out/copy.log"
 grep -F 'Point' "$out/typo.log"
 grep -F 'did you mean `right`' "$out/typo.log"
 if grep -F 'result.succeeded' "$out/local.log" || grep -F 'field called' "$out/written.log"; then exit 1; fi
+
+# A failed lookup can flow through ?? return as never. The JSON conversion
+# must not outrank the lookup, including when it happened in an earlier local.
+for init in 'req.parseJson().value' 'parsed.value'; do
+    binding=''
+    if [[ $init == parsed.value ]]; then binding='val parsed = req.parseJson()'; fi
+    refuse missing-json <<AB
+import "abla/http"
+import "abla/json"
+fun serve(req: HttpRequest): Json {
+    $binding
+    val n = $init.intOrNull("n") ?? return jsonNull()
+    \$json {"n": n}
+}
+fun main {}
+AB
+    grep -F 'add `import "abla/http/json"`' "$out/missing-json.log"
+    if grep -F ablaJsonValue "$out/missing-json.log"; then exit 1; fi
+    { echo 'import "abla/http/json"'; cat "$out/missing-json.ab"; } >"$out/with-json.ab"
+    "$compiler" --emit-llvm "$out/with-json.ab" >/dev/null
+done
+# An unrelated error does not turn a genuine never into a failed lookup.
+refuse genuine-never <<'AB'
+import "abla/json"
+import "abla/process/exit"
+fun stop(): never = panic("stop")
+fun serve(): Json {
+    val bad = missing()
+    val n = stop()
+    $json {"n": n}
+}
+fun main {}
+AB
+grep -F 'call.overload-ambiguous:ablaJsonValue(never)' "$out/genuine-never.log"
