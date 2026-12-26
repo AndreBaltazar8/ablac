@@ -313,11 +313,56 @@ server from then on, and its handlers are the way to read or change it. `httpCon
 (`dispatch(request)`), for a server of your own. A no-escape (region) handler of the event server takes no context.
 `examples/todo-http-server.ab` is a small to-do list server built this way.
 
-The event server stores its context behind a copyable interface. The
-context cannot be a resource or hold one, even inside another class.
-For example, with abla-postgres, store a `PgConfig` and call `pgQuery` in
-the handler. This opens a connection per call. A reusable `PgClient`
-cannot go in that context. A synchronous query blocks the whole event loop.
+### Keeping a resource between requests
+
+For a plain value use `httpEventServerContext`. Its copyable dispatcher
+cannot hold a resource. To keep one open file or database connection across
+requests on the HTTP event loop, import `abla/http/event/owned` and use `httpEventServerOwned`.
+Pass a fresh resource or transfer a local with `move`. The router lends
+the same context to each handler as `var`. This example tests a handler
+before transferring its counter to the server.
+
+```abla
+import "abla/http"
+import "abla/http/event"
+import "abla/http/event/owned"
+import "abla/io"
+import "abla/net"
+
+resource class Counter(var hits: int) {
+    fun drop(): void { println("released after ${this.hits}") }
+}
+
+fun hit(req: HttpRequest, var counter: Counter): HttpResponse {
+    counter.hits += 1
+    httpText("${counter.hits}")
+}
+
+fun main {
+    val router = httpContextRouter<Counter>()
+    router.get("/", hit)
+    var counter = Counter(0)
+    println(router.dispatch(httpGet("/"), counter).body)
+    val server = httpEventServerOwned(router, move(counter), ipv4Loopback(0))
+    if (server.listenError() != 0) return
+    server.stop()
+    val status = server.drain()
+}
+// output:
+// 1
+// released after 1
+```
+
+For a live service, call `server.run()` after the listen check.
+`stop()` starts shutdown. The context stays alive until `drain()` finishes,
+`forceStop()` closes the clients, or the server goes out of scope.
+The server owns it even if listening fails. A panic can end the process
+without running cleanup.
+
+For example, with abla-postgres, a resource class can own a `PgClient`.
+The application decides when to replace a lost connection and whether a
+query is safe to retry. Synchronous queries still block the whole event
+loop. HTTPS and no-escape handlers do not support this form.
 
 ### Serve one small text file
 

@@ -74,3 +74,16 @@ const get = (path) => new Promise((done, failed) => {
 done
 [[ $failures == 0 ]] || { printf 'http context: %d failure(s)\n' "$failures" >&2; exit 1; }
 echo "http context: the blocking, event and HTTPS servers lend their context to one request at a time (HTTP/1.1 and HTTP/2), and each request sees what the previous ones changed"
+
+# A moved resource stays live through stop, then drops once at drain or scope exit.
+owned="$project_root/tests/cases/http-context/owned.ab"
+"$compiler" build "$owned" --no-cache -o "$t/owned"
+"$t/owned"
+sed '/    hit(s)/a\
+    c.n += 1
+' "$owned" > "$t/reuse.ab"
+if "$compiler" --emit-llvm "$t/reuse.ab" > /dev/null 2>"$t/errors"; then
+    echo 'http context: server-owned resource reused after move' >&2
+    exit 1
+fi
+grep -F 'ownership.' "$t/errors" >/dev/null || { cat "$t/errors" >&2; exit 1; }

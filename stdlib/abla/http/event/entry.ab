@@ -1,6 +1,7 @@
 // Single-threaded epoll HTTP/1.1 server with bounded connections, input,
 // output backpressure, persistent requests, chunked bodies, and gzip policy.
 
+import "abla/compiler"
 import "abla/http"
 import "abla/http/stream"
 import "abla/memory"
@@ -1089,7 +1090,9 @@ fun HttpEventServer.processSlot(slot: int): void {
             var response = if (contextDispatcher != null) contextDispatcher.dispatch(request) else this.router.dispatch(request)
             if (this.useHandler) {
                 val eventHandler = this.handler
-                response = eventHandler(request)
+                val owned = httpEventOwnedResponse(this, request)
+                if (owned != null) response = owned
+                else response = eventHandler(request)
             }
             this.requestCounts[slot] = this.requestCounts[slot] + 1
             val keepAlive = httpEventKeepAlive(request, frame.http10) &&
@@ -1511,6 +1514,7 @@ fun HttpEventServer.forceStop(): void {
         slot = slot + 1
     }
     this.stopped = true
+    httpEventReleaseOwned(this)
     return
 }
 
@@ -1541,4 +1545,24 @@ fun HttpEventServer.run(): int {
     this.poller.watchGracefulShutdown()
     while (!this.stopped && !tcpShutdownRequested()) this.step(1000)
     if (!this.stopped) this.drain() else 0
+}
+
+resource interface HttpEventOwnedMode {}
+
+resource interface HttpOwnedDispatcher {
+    fun dispatch(request: HttpRequest): HttpResponse
+}
+
+// Borrow the optional field through a parameter rather than moving its owner.
+private fun httpEventDispatchOwned(dispatcher: HttpOwnedDispatcher?, request: HttpRequest): HttpResponse? =
+    if (dispatcher != null) dispatcher.dispatch(request) else null
+
+private @inline fun <S> httpEventOwnedResponse(var server: S, request: HttpRequest): HttpResponse? =
+    if (#compiler.typeConformsTo(S, "HttpEventOwnedMode"))
+        httpEventDispatchOwned(server.ownedDispatcher, request)
+    else null
+
+private @inline fun <S> httpEventReleaseOwned(var server: S): void {
+    if (!#compiler.typeConformsTo(S, "HttpEventOwnedMode")) return
+    else server.ownedDispatcher = null
 }

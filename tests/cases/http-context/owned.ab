@@ -1,0 +1,87 @@
+import "abla/http"
+import "abla/http/event"
+import "abla/http/event/owned"
+import "abla/net"
+import "abla/test"
+
+var closed = ""
+resource class Counter(var n: int) {
+    fun drop(): void { closed = closed + "${this.n}!" }
+}
+
+fun count(req: HttpRequest, var c: Counter): HttpResponse {
+    c.n += 1
+    httpText("${c.n}")
+}
+
+// Drive the event loop on the test thread, including the actual socket path.
+fun hit(var server: HttpEventServer): void {
+    val client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    client.write("GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+    for (i in 0 until 10) server.step(0)
+    client.setNonblocking()
+    expectEqual(httpParseResponse(client.readCompact(4096)).response.body, "3")
+    client.close()
+}
+
+fun checkLifetime() {
+    val r = httpContextRouter<Counter>()
+    r.get("/", count)
+    var c = Counter(0)
+    expectEqual(r.dispatch(httpGet("/"), c).body, "1")
+    expectEqual(r.dispatch(httpGet("/"), c).body, "2")
+    var s = httpEventServerOwned(r, move(c), ipv4Loopback(0))
+    expectEqual(s.listenError(), 0)
+    hit(s)
+    s.stop()
+    expectEqual(closed, "")
+    expectEqual(s.drain(), 0)
+    expectEqual(closed, "3!")
+    s.drain()
+    s.forceStop()
+    expectEqual(closed, "3!")
+}
+
+fun abandon() {
+    val s = httpEventServerOwned(httpContextRouter<Counter>(), Counter(4), ipv4Loopback(0))
+    expectEqual(s.listenError(), 0)
+}
+
+fun occupied(port: int) {
+    val s = httpEventServerOwned(httpContextRouter<Counter>(), Counter(5), ipv4Loopback(port))
+    expectEqual(s.listenError() != 0, true)
+    expectEqual(s.run(), 1)
+}
+
+fun force() {
+    val s = httpEventServerOwned(httpContextRouter<Counter>(), Counter(6), ipv4Loopback(0))
+    expectEqual(s.listenError(), 0)
+    occupied(s.localPort())
+    expectEqual(closed, "3!4!5!")
+    s.forceStop()
+    expectEqual(closed, "3!4!5!6!")
+}
+
+fun three(req: HttpRequest): HttpResponse = httpText("3")
+
+fun plain() {
+    val r = httpRouter()
+    r.get("/", three)
+    var routed = httpEventServer(r, ipv4Loopback(0))
+    hit(routed)
+    routed.drain()
+    var callback = httpEventServerHandler(three, ipv4Loopback(0))
+    hit(callback)
+    callback.drain()
+}
+
+fun main: int {
+    plain()
+    checkLifetime()
+    expectEqual(closed, "3!")
+    abandon()
+    expectEqual(closed, "3!4!")
+    force()
+    expectEqual(closed, "3!4!5!6!")
+    testsPassed()
+}
