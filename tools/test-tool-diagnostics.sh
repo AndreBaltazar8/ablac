@@ -80,3 +80,24 @@ fun add(var b: ByteBuffer) { b.appendText("ok") }
 fun main { val b = byteBuffer()
     add(b) }
 AB
+reject 1 <<'AB'
+import "abla/yaml"
+fun main { val l = YamlLimits(maxBytes = 512) }
+AB
+has 'Available parameters include'
+has '`maximumBytes`'
+reject 1 <<'AB'
+import "abla/yaml"
+fun main { val l = yamlDefaultLimits().copy(maxBytes = 512) }
+AB
+has '`YamlLimits` has no field called `maxBytes`'
+has '`maximumBytes`'
+accept <<'AB'
+import "abla/yaml"
+fun main { val l = YamlLimits(maximumBytes = 512) }
+AB
+reject 1 <<'AB'
+import "abla/process"
+fun main: int = command("true").run(timeoutMilliseconds = 1)
+AB
+has 'E_NAMED_ARGUMENT_TARGET'
