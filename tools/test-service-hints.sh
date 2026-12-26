@@ -107,3 +107,31 @@ fun serve(): Json {
 fun main {}
 AB
 grep -F 'call.overload-ambiguous:ablaJsonValue(never)' "$out/genuine-never.log"
+
+# The context router takes a function, not a response or a plain handler.
+for arg in 'httpText("no", 404)' miss; do
+    refuse fallback <<AB
+import "abla/http"
+class Desk(val n: int)
+fun miss(req: HttpRequest): HttpResponse = httpText("no", 404)
+fun main {
+    val r = httpContextRouter<Desk>()
+    r.notFound($arg)
+}
+AB
+    signature='fun missing(req: HttpRequest, var context: Desk): HttpResponse = httpText("not found", 404)'
+    grep -F "$signature" "$out/fallback.log"
+    { sed 's/r.notFound(.*)/r.notFound(missing)/' "$out/fallback.ab"; echo "$signature"; } >"$out/repaired.ab"
+    "$compiler" --emit-llvm "$out/repaired.ab" >/dev/null
+done
+refuse extension <<'AB'
+class Box<T>(val x: T)
+fun <T> Box<T>.label(text: string): string = text
+fun main {
+    val b = Box<int>(2)
+    b.label(1)
+    b.label()
+}
+AB
+grep -F 'Box<int>.label' "$out/extension.log"
+if grep -E '^(help|error).*__abla_on_' "$out"/{fallback,extension}.log; then exit 1; fi

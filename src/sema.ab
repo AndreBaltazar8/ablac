@@ -12864,6 +12864,26 @@ class BootstrapAnalyzer(
             this.headline("`$target` holds ${bootstrapTypedValue(expected)}, but this assignment gives it ${bootstrapTypedValue(actual)}.")
     }
 
+    // Only the HTTP module defines this handler convention. Keep the more
+    // precise missing-var repair when just the parameter mode is wrong.
+    fun routerHandlerSentence(call: BootstrapExpression, receiver: string,
+        expected: string, actual: string): bool {
+        val method = bootstrapDiagnosticMethod(call.text)
+        if (method != "notFound" || !bootstrapIsFunctionType(expected)) return false
+        val entry = this.methodDeclarations.find(receiver, call.text)
+        if (entry < 0) return false
+        val source = bootstrapGenericSourceFile(this.methodDeclarations.declarations[entry].sourceIdentity)
+        if (!bootstrapStandardLibraryModuleSource(source) ||
+            source != "${bootstrapStandardLibraryModulePrefix}abla/http/entry.ab") return false
+        val state = if (bootstrapFunctionParameterCount(expected) == 2)
+            ", var context: ${bootstrapShownCodeType(bootstrapFunctionParameterType(expected, 1))}" else ""
+        val wanted = "fun missing(req: HttpRequest$state): HttpResponse"
+        this.headline("`notFound` needs a handler function that returns `HttpResponse`.",
+            bootstrapMethodArgumentHelp(receiver, call.text, expected, actual),
+            "Define `$wanted = httpText(\"not found\", 404)` and pass `missing` to `notFound`.")
+        true
+    }
+
     // A named callback whose only mismatch is a missing var. Use its own
     // parameter spelling, never a name from the generic extension instance.
     fun callbackSentence(call: BootstrapExpression, receiver: string, argument: int,
@@ -12887,8 +12907,7 @@ class BootstrapAnalyzer(
             missing = i
         }
         if (missing < 0) return false
-        val mark = call.text.indexOf("__abla_on_")
-        val method = if (mark > 0) call.text.slice(0, mark) else call.text
+        val method = bootstrapDiagnosticMethod(call.text)
         val target = "${bootstrapShownCodeType(receiver)}.$method"
         val type = bootstrapShownCodeType(bootstrapFunctionParameterType(expected, missing))
         val parameter = handler.parameters[missing]
@@ -15995,7 +16014,7 @@ class BootstrapAnalyzer(
             val record = "error[E_SEMANTIC]: call.overload-$reason:$shown($types)\nsource[semantic]:${this.currentSourceIdentity}:${at.begin}:${if (at.end > at.begin) at.end else at.begin + 1}\n"
             this.overloadFailures = "${this.overloadFailures}$record"
             if ((bootstrapCollectSentences || this.display != null) && !ambiguous) {
-                val target = if (owner == "") shown else "${bootstrapShownCodeType(owner)}.${at.text}"
+                val target = if (owner == "") shown else "${bootstrapShownCodeType(owner)}.${bootstrapDiagnosticMethod(at.text)}"
                 if (key == "ablaJsonValue") bootstrapRememberSentence(record, BootstrapDiagnosticSentence(
                     "This value cannot be inserted into a `\$json` literal."), this.display)
                 else if (key.startsWith("ablaSqlBind")) bootstrapRememberSentence(record, BootstrapDiagnosticSentence(
@@ -16009,7 +16028,7 @@ class BootstrapAnalyzer(
                 this.overloadFailures =
                     "${this.overloadFailures}help: \$json can't convert a value of type $types: a value must be a Json, string, int, bool, f64 or JsonNumber, or an array of Json, string, int, f64 or bool\n"
             } else if (!ambiguous) {
-                val target = if (owner == "") shown else "${bootstrapShownCodeType(owner)}.${at.text}"
+                val target = if (owner == "") shown else "${bootstrapShownCodeType(owner)}.${bootstrapDiagnosticMethod(at.text)}"
                 this.overloadFailures =
                     "${this.overloadFailures}help: ${bootstrapNoMatchingOverloadHelp(target, argumentTypes)}\n"
             }
@@ -23758,7 +23777,7 @@ fun bootstrapInferMemberCall(
                    suppliedCount < requiredCount) {
             if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
                 bootstrapMethodArityHelp(receiver, expression.text, requiredCount, parameterCount, suppliedCount)
-            analyzer.aritySentence("`${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}`",
+            analyzer.aritySentence("`${bootstrapShownCodeType(receiver)}.${bootstrapDiagnosticMethod(expression.text)}`",
                 requiredCount, parameterCount, suppliedCount)
             analyzer.fail("method.arity:${receiver}.${expression.text}@${expression.begin}")
         }
@@ -23816,8 +23835,9 @@ fun bootstrapInferMemberCall(
                         bootstrapMethodArgumentHelp(receiver, expression.text, expected, actual),
                         "Use `{ x, y -> x < y }` for ascending numbers instead of `{ x, y -> x - y }`.")
                 } else if (!bootstrapDiagnosticTypeUnavailable(expected) && !bootstrapDiagnosticTypeUnavailable(actual) &&
-                    !analyzer.callbackSentence(expression, receiver, argument, expected, actual))
-                    analyzer.argumentSentence("${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}", argument, expected, actual)
+                    !analyzer.callbackSentence(expression, receiver, argument, expected, actual) &&
+                    !analyzer.routerHandlerSentence(expression, receiver, expected, actual))
+                    analyzer.argumentSentence("${bootstrapShownCodeType(receiver)}.${bootstrapDiagnosticMethod(expression.text)}", argument, expected, actual)
                 analyzer
                     .fail("method.argument:${receiver}.${expression.text}@${expression.children[argument].begin}:$expected:$actual")
                 val before = analyzer.diagnostics.size
@@ -25064,15 +25084,22 @@ private fun bootstrapByteArgumentSentence(var analyzer: BootstrapAnalyzer, actua
     true
 }
 
+// Generic extension instances include their encoded owner and arguments.
+private fun bootstrapDiagnosticMethod(name: string): string {
+    val mark = name.indexOf("__abla_on_")
+    bootstrapShortDiagnosticCode(if (mark > 0 && bootstrapGenericInstanceGeneric(name) != "")
+        name.slice(0, mark) else name)
+}
+
 private fun bootstrapMethodArgumentHelp(receiver: string, method: string, expected: string, actual: string): string {
-    val target = "${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(method)}"
+    val target = "${bootstrapShownCodeType(receiver)}.${bootstrapDiagnosticMethod(method)}"
     if (bootstrapDiagnosticTypeUnavailable(expected) || bootstrapDiagnosticTypeUnavailable(actual))
         return "check the argument types for `$target`."
     bootstrapArgumentHelp(target, expected, actual)
 }
 
 private fun bootstrapMethodArityHelp(receiver: string, method: string, required: int, total: int, given: int): string =
-    bootstrapArityHelp("`${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(method)}`", required, total, given)
+    bootstrapArityHelp("`${bootstrapShownCodeType(receiver)}.${bootstrapDiagnosticMethod(method)}`", required, total, given)
 
 private fun bootstrapRequiredConstructorArguments(declaration: BootstrapDeclaration): int {
     var required = 0
