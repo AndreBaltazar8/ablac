@@ -23,6 +23,11 @@ export HOME=$tmp/home XDG_CACHE_HOME=$tmp/cache ABLA_PACKAGE_CACHE=$tmp/cache/pa
 export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_GLOBAL=$tmp/config GIT_CONFIG_NOSYSTEM=1 GIT_NO_LAZY_FETCH=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT
 git config --file "$GIT_CONFIG_GLOBAL" url."file://$tmp/git/".insteadOf https://github.com/AndreBaltazar8/
+# ablac sets its own GIT_ALLOW_PROTOCOL. Keep unknown owners and other
+# remote Git sources local too. Git prefers the longest matching prefix.
+for scheme in https:// ssh:// git://; do
+    git config --file "$GIT_CONFIG_GLOBAL" --add url."file://$tmp/unlisted/".insteadOf "$scheme"
+done
 
 # The inputs to package update are local, source-only Git snapshots. In
 # particular never check out S3's fixtures. Resolve every head before building
