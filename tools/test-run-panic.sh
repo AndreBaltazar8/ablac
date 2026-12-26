@@ -67,3 +67,9 @@ check "$compiler" run --built explicit.ab
 check ./built
 if grep -F 'help:' err; then exit 1; fi
 grep -Fx 'panic: expected' err
+# The same cached program with and without arguments. Never echo their values.
+check "$compiler" run --fast 'bad index.ab' -- 'private value'
+grep -Fx '  Repeat your program arguments after build/panic-debug in the second command.' err
+if grep -F 'private value' err; then exit 1; fi
+check "$compiler" run --fast 'bad index.ab'
+advice "'bad index.ab'"
