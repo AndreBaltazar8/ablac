@@ -110,3 +110,25 @@ refuse 2 package install --offline
 has E_PACKAGE_LOCK_MISSING
 [[ ! -e abla.lock ]]
 mv bare abla.toml
+
+export GIT_CONFIG_GLOBAL=$dir/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file ABLA_PACKAGE_CACHE=$dir/cache
+git -C ../kit init -q
+git -C ../kit add src abla.toml
+git -C ../kit -c user.name=test -c user.email=test@example.invalid commit -qm kit
+git -C ../kit tag v1
+provider() { printf 'gitImportSource("%s", "file://%s/kit", "tag", "v1")' "$1" "$dir"; }
+echo "import $(provider parcel)
+fun main {}" >main.ab
+refuse 1 package update
+has "dependency 'parcel'"
+has "declares the name 'kit'"
+has '`as parcel`'
+echo "import $(provider kit) as parcel
+fun main: int = parcel.boxes(0)" >main.ab
+"$cc" package update
+"$cc" --emit-llvm --offline main.ab >/dev/null
+cp main.ab qualified
+rejectCall "import $(provider kit) as parcel" 'boxes(n = 0)'
+has 'Use `parcel.boxes`'
+has '1 total error'
+mv qualified main.ab
