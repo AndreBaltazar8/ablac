@@ -12399,7 +12399,9 @@ class BootstrapAnalyzer(
                 return "unknown"
             }
             if (generic != "Result") {
-                if (!bootstrapDiagnosticTypeUnavailable(operand))
+                if (operand == "JsonParseResult" && bootstrapCheckedErrorField(this, operand) == "error")
+                    this.headline("`?? return` cannot propagate a `JsonParseResult`. Check `parsed.succeeded` before using `parsed.value`.")
+                else if (!bootstrapDiagnosticTypeUnavailable(operand))
                     this.headline("`?? return` needs a `Result` on its left, but this value is `${bootstrapShownCodeType(operand)}`.")
                 this.fail("result.propagate-subject:$operand")
                 bootstrapResultSubjectPayload = if (bootstrapIsNullableType(operand)) bootstrapNullableElementType(operand) else "unknown"
@@ -12420,6 +12422,10 @@ class BootstrapAnalyzer(
             if (target == "None" && this.typeDeclarations.find(target) < 0 &&
                 bootstrapIsNullableType(operand))
                 this.headline("To check for a missing value, use `value == null`.")
+            if ((target == "Err" || target == "Ok") && this.typeDeclarations.find(target) < 0) {
+                val hint = bootstrapCheckedResultTest(this, operand, target)
+                if (hint != "") this.headline(hint)
+            }
             this.fail("interface.cast@${expression.begin}:$operand:$target")
         } else if ((this.interfaceDeclaration(source) >= 0 &&
             this.declarations[this.interfaceDeclaration(source)].isResource) ||
@@ -25162,6 +25168,30 @@ private fun bootstrapDefaultSubject(body: BootstrapExpression, name: string): Bo
     null
 }
 
+// Some standard library calls predate Result. Only describe fields the
+// actual declaration exposes, never a similarly named application class.
+private fun bootstrapCheckedErrorField(analyzer: BootstrapAnalyzer, type: string): string {
+    val index = analyzer.typeDeclarations.find(type)
+    if (index < 0) return ""
+    val owner = analyzer.declarations[index]
+    if (owner.kind != "class" || !bootstrapStandardLibraryModuleSource(owner.sourceIdentity)) return ""
+    var succeeded = false
+    var error = ""
+    for (field in owner.parameters) {
+        if (field == "succeeded") succeeded = true
+        if (field == "errorCode" || field == "error") error = field
+    }
+    if (succeeded) error else ""
+}
+
+// Both the unresolved cast and an imported generic Ok/Err can fail here.
+fun bootstrapCheckedResultTest(analyzer: BootstrapAnalyzer, type: string, target: string): string {
+    val field = bootstrapCheckedErrorField(analyzer, type)
+    if (field == "") return ""
+    val test = if (target == "Err") "!result.succeeded" else "result.succeeded"
+    "For `${bootstrapShownCodeType(type)}`, check `$test` and read `result.$field` on failure."
+}
+
 private fun bootstrapFallbackRepair(var analyzer: BootstrapAnalyzer, test: BootstrapExpression): string {
     val plain = "Remove `??` and the fallback."
     val name = test.children[0].text
@@ -27270,7 +27300,12 @@ fun bootstrapInferComparison(
                 bootstrapResultRefusedAt = expression.begin
                 bootstrapResultRefusedPayload = bootstrapRefuseResultPropagation(analyzer, resultType)
             } else {
-                if (expression.text == "??") analyzer.headline(
+                if (expression.text == "??" && resultType == "JsonParseResult" &&
+                    bootstrapCheckedErrorField(analyzer, resultType) == "error")
+                    analyzer.headline("`JsonParseResult` reports a parse failure in `error` instead of returning null.",
+                        bootstrapSemanticHelp("null-default.non-null:$resultType"),
+                        "Bind the result to `parsed` and check `parsed.succeeded` before using `parsed.value`.")
+                else if (expression.text == "??") analyzer.headline(
                     "The left side of `??` is ${bootstrapTypedValue(left)} and cannot be null, so the fallback is never used.",
                     bootstrapSemanticHelp("null-default.non-null:$resultType"), bootstrapFallbackRepair(analyzer, expression))
                 else analyzer.headline("The value before `?.` has type `${bootstrapShownCodeType(resultType)}` and cannot be null here.",

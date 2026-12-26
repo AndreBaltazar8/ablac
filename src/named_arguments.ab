@@ -1,4 +1,5 @@
 import "source_rewrite.ab"
+import "cli_arguments.ab"
 import "named_overload.ab"
 // Named arguments become positional before analysis
 // (bootstrapNormalizeNamedArguments), and compile-time code's edits are
@@ -848,7 +849,11 @@ class BootstrapNamedArgumentNormalizer(
     // may already claim a parameter that was free at the typo.
     fun unknownArgument(declaration: BootstrapDeclaration, call: BootstrapExpression,
         supplied: BootstrapExpression, seen: array<bool>) {
-        this.fail("UNKNOWN", "`${supplied.text}` is not a parameter of `${call.text}`", supplied)
+        val copying = declaration.kind == "class" && call.kind == "member.call" &&
+            call.text == "copy" && !bootstrapLegacyDiagnostics
+        if (copying) this.fail("UNKNOWN",
+            "`${bootstrapShownCodeType(declaration.name)}` has no field called `${supplied.text}` to copy.", supplied)
+        else this.fail("UNKNOWN", "`${supplied.text}` is not a parameter of `${call.text}`", supplied)
         val claimed: Map<string, bool> = Map()
         for (other in call.children) {
             if (other.kind == "named.argument") claimed.set(other.text, true)
@@ -861,6 +866,31 @@ class BootstrapNamedArgumentNormalizer(
         }
         val near = bootstrapSuggestName(supplied.text, candidates)
         if (near != "") this.diagnostics = "${this.diagnostics}help: did you mean `$near`?\n"
+        else if (copying && candidates.size > 0) {
+            // Include the nearest fields even for an unfamiliar option name.
+            // Bound edit distance work on very long identifiers.
+            val closest: array<string> = []
+            val distances: array<int> = []
+            for (field in candidates) {
+                val distance = if (supplied.text.size > 128) 33 else bootstrapEditDistance(supplied.text, field, 32)
+                var at = closest.size
+                while (at > 0 && distance < distances[at - 1]) at -= 1
+                if (at >= 3) continue
+                if (closest.size < 3) {
+                    closest.append("")
+                    distances.append(0)
+                }
+                var i = closest.size - 1
+                while (i > at) {
+                    closest[i] = closest[i - 1]
+                    distances[i] = distances[i - 1]
+                    i -= 1
+                }
+                closest[at] = "`$field`"
+                distances[at] = distance
+            }
+            this.diagnostics = "${this.diagnostics}help: Fields you can copy include ${closest.join(", ")}.\n"
+        }
     }
 
     // Match supplied syntax to parameters once, before either lowering or the
