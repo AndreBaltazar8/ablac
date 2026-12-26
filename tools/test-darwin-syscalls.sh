@@ -19,7 +19,21 @@ for program in main sockets kqueue process signals translate; do
         cat "$out/$program.build.log" >&2
         exit 1
     fi
-    "$out/$program" > "$out/$program.out" 2> "$out/$program.err"
+    (
+        # sockets.ab uses dup2 to 1100 and 1101. A service often starts at 1024.
+        if [[ $program == sockets ]]; then
+            soft=$(ulimit -S -n)
+            hard=$(ulimit -H -n)
+            if [[ $soft != unlimited && $soft -lt 1102 ]]; then
+                if [[ $hard == unlimited || $hard -ge 1102 ]]; then
+                    ulimit -S -n 1102 || exit 1
+                else
+                    ulimit -S -n "$hard" || exit 1
+                fi
+            fi
+        fi
+        exec "$out/$program"
+    ) > "$out/$program.out" 2> "$out/$program.err"
     status=$?
     echo "== $program"
     cat "$out/$program.out"
