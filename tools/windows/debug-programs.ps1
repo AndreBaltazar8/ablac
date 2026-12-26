@@ -1,7 +1,16 @@
 # Compare both backtrace variants with the Linux reference and show each failure in full.
 # tools/windows/debug-programs.ps1 -Programs build/windows-debug
-param([Parameter(Mandatory = $true)][string]$Programs)
+param([Parameter(Mandatory = $true)][string]$Programs, [switch]$WineOnly)
 $ErrorActionPreference = 'Stop'
+if ($WineOnly) {
+    $cases = @(Get-Content "$PSScriptRoot/../../tests/cases/windows/programs.txt" | ForEach-Object {
+        if ($_ -match '^tests/cases/(\S+)\.ab\s+\d+\s+wine\s*$') { $Matches[1] -replace '[/.]', '-' }
+    })
+    if (!$cases.Count) { 'No Wine-only programs listed'; exit 0 }
+    foreach ($case in $cases) {
+        if (!(Test-Path -LiteralPath (Join-Path $Programs "$case.expected"))) { throw "missing $case.expected" }
+    }
+}
 $symbolizer = (Get-Command llvm-symbolizer -ErrorAction SilentlyContinue).Source
 if (-not $symbolizer) { $symbolizer = 'C:\Program Files\LLVM\bin\llvm-symbolizer.exe' }
 $failed = @()
