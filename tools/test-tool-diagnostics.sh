@@ -57,3 +57,14 @@ class Counter { fun plus(n: int): int = n }
 fun main { val n = Counter().plus }
 AB
 if grep -F 'Use `.plus()`' "$tmp/errors"; then exit 1; fi
+reject 1 <<'AB'
+class Change(apply: bool)
+fun enabled(c: Change): int = if (c.apply) 1 else 0
+fun main {}
+AB
+has 'val apply: bool'
+accept <<'AB'
+class Change(val apply: bool)
+fun enabled(c: Change): int = if (c.apply) 1 else 0
+fun main {}
+AB
