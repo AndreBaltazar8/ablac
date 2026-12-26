@@ -13296,17 +13296,19 @@ class BootstrapAnalyzer(
     }
     // Keep recovery local to the binding. An unknown type alone can also mean
     // inference is still in progress, and a later scope can reuse the name.
-    fun failedLocal(index: int): bool = index >= 0 && this.locals[index].type == "unknown" &&
+    fun failedLocal(index: int): bool = index >= 0 &&
+        (this.locals[index].type == "unknown" || this.locals[index].type == "opaque") &&
         this.failedInferences.has(this.locals[index].identity)
 
     // Called after inference, so arguments still get their own diagnostics.
     fun failedReceiver(expression: BootstrapExpression): bool {
         var base = expression
-        while ((base.kind == "member" || base.kind == "member.call") && base.children.size > 0) {
+        while ((base.kind == "member" || base.kind == "member.call" || base.kind == "index" ||
+            base.kind == "call.value") && base.children.size > 0) {
             if (bootstrapMissingMember(base)) return true
             base = base.children[0]
         }
-        base.kind == "identifier" && this.failedLocal(this.visibleLocalIndex(base.text))
+        (base.kind == "identifier" || base.kind == "call") && this.failedLocal(this.visibleLocalIndex(base.text))
     }
 
     fun findType(name: string): string {
@@ -22513,6 +22515,9 @@ fun bootstrapInferCall(
         argument = argument + 1
     }
     if (missingTarget) {
+        // Check the arguments above even if this binding never acquired a type.
+        if ((bootstrapCollectSentences || analyzer.display != null) &&
+            analyzer.failedLocal(analyzer.visibleLocalIndex(expression.text))) return "unknown"
         analyzer.inferBegin = expression.begin
         analyzer.inferSource = analyzer.currentSourceIdentity
         val privateModule = analyzer.privateModuleOf(expression.text)
@@ -23127,9 +23132,9 @@ fun bootstrapInferIndex(
     val beforeReceiver = analyzer.errors
     val rawReceiver = analyzer.infer(expression.children[0])
     val receiver = bootstrapBorrowElementType(rawReceiver)
-    val failed = receiver == "unknown" && (analyzer.errors > beforeReceiver ||
-        bootstrapMissingMember(expression.children[0])) &&
-        (bootstrapCollectSentences || analyzer.display != null)
+    val failed = (receiver == "unknown" || receiver == "opaque") &&
+        (bootstrapCollectSentences || analyzer.display != null) &&
+        (analyzer.errors > beforeReceiver || analyzer.failedReceiver(expression.children[0]))
     val index = analyzer.infer(expression.children[1])
     if (failed) return "unknown"
     if (receiver == "opaque") return "opaque"
@@ -23224,6 +23229,8 @@ fun bootstrapInferIndexAssign(
             bootstrapArrayElementType(receiver))
     }
     val value = analyzer.infer(expression.children[2])
+    if ((receiver == "unknown" || receiver == "opaque") && (bootstrapCollectSentences || analyzer.display != null) &&
+        analyzer.failedReceiver(expression.children[0])) return "unknown"
     if (bootstrapIsBorrowType(value)) {
         analyzer.fail("ownership.borrow-store:index.assign")
         analyzer.noteBorrowedValue(expression.children[2])
@@ -25933,8 +25940,11 @@ fun bootstrapInferLocal(
             val beforeInitializer = analyzer.errors
             initializerType = analyzer.infer(expression.children[0])
             // A dangling dot already has a parser error, so inferring its receiver adds no semantic error.
-            initializerFailed = initializerType == "unknown" && (analyzer.errors > beforeInitializer ||
-                bootstrapMissingMember(expression.children[0]))
+            // Arithmetic recovery also uses opaque. A deferred subparser can
+            // produce that type legitimately, so require a new error here.
+            initializerFailed = if (initializerType == "opaque") analyzer.errors > beforeInitializer
+                else initializerType == "unknown" && (analyzer.errors > beforeInitializer ||
+                    bootstrapMissingMember(expression.children[0]))
             bootstrapRegionLambdaDeclaring = previousDeclaring
             bootstrapRegionLambdaDeclaringScope = previousDeclaringScope
             bootstrapRegionLambdaDeclaringParameters = previousDeclaringParameters
@@ -26109,9 +26119,9 @@ fun bootstrapInferLocal(
             analyzer.untypedArrayBegins.set(identity, expression.children[0].begin)
             analyzer.untypedArrayEnds.set(identity, expression.children[0].end)
         }
-        if (type == "unknown" && hasInitializer && (expression.children.size < 2 ||
+        if ((type == "unknown" || type == "opaque") && hasInitializer && (expression.children.size < 2 ||
             expression.children[1].text == "inferred") && (initializerFailed ||
-            analyzer.failedReceiver(expression.children[0]))) {
+            (type == "unknown" && analyzer.failedReceiver(expression.children[0])))) {
             analyzer.failedInferences.set("abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}", true)
         }
         analyzer.locals.append(BootstrapSymbol(

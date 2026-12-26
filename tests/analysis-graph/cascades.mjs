@@ -277,9 +277,9 @@ maker('capture', '{ return ({ n -> n + missing }) }', ['identifier:missing', wro
 declared('match', `fun main: int { val f: (int) -> int = ${arms.replace('1 ->', 'missing ->')}; f(7) }`,
     ['identifier:missing']);
 
-function compile(file) {
+function compile(file, legacy = true) {
     return new Promise((resolve, reject) => {
-        const child = spawn(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { stdio: ['ignore', 'ignore', 'pipe'] });
+        const child = spawn(compiler, [...(legacy ? ['--diagnostic-format=legacy'] : []), '--emit-llvm', file], { stdio: ['ignore', 'ignore', 'pipe'] });
         let stderr = '';
         child.stderr.setEncoding('utf8').on('data', text => { stderr += text; });
         child.on('error', reject);
@@ -312,6 +312,18 @@ async function check(index) {
     }
     if (expected.includes(ownedError)) {
         assert.match(cli.stderr, /help: .*when \(r\).*move\(r\.value\).*ResourceErr.*else/);
+    }
+    // Legacy includes the call through f even when its initializer failed.
+    // In the default CLI and the editor only the initializer errors remain.
+    if (name === 'result-coalesce-used' || name === 'result-coalesce-unused') {
+        const follow = errors.indexOf('error[E_SEMANTIC]: call.target:f');
+        assert.notEqual(follow, -1, name);
+        errors.splice(follow, 1);
+        const plain = await compile(file, false);
+        assert.equal(plain.status, 1, name);
+        assert.equal(plain.stderr.match(/^error\[/gm)?.length, errors.length, plain.stderr);
+        assert.doesNotMatch(plain.stderr, /call\.target:f\b/);
+        for (const error of errors) assert.ok(plain.stderr.includes(error.split(']: ')[1]), plain.stderr);
     }
     checked[index] = { file, name, errors };
 }

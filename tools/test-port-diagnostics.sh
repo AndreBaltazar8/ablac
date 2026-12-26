@@ -189,6 +189,9 @@ one 'val n = len([1])' 'values.size'
 one 'val a = sorted([1])[0]' 'values.sorted()'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 expect 'index.receiver:unknown'
+for use in 'x(1)' 'x[0]' 'x[0] = 1' 'x[0][1]' 'x()[0]'; do
+    one "var x = absentName; $use" 'absentName'
+done
 one 'val n = sum([1])' 'values.sum()'
 one 'val a = enumerate(["x"])' 'for (i, x in values)'
 one 'val s = " x ".strip()' 'text.trim()'

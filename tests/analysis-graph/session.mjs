@@ -2702,7 +2702,11 @@ async function subparsers() {
     // The editor never runs user subparsers, but must still diagnose the second registration at its call.
     const duplicate = fs.readFileSync('tests/cases/modules/subparser-registration-duplicate.ab', 'utf8');
     const main = uri(path.join(own, 'main.ab'));
-    await s.rpc('document/open', { uri: main, version: 1, text: duplicate });
+    // An opaque initializer without an error must not suppress a bad call.
+    const opaque = fs.readFileSync(path.join(own, 'main.ab'), 'utf8').replace('println(s.size)', 's()');
+    await succeeded(s, 'document/open', { uri: main, version: 1, text: opaque });
+    assert.ok(errors(await s.analyze()).some(row => row[2].includes('call.target:s')));
+    await succeeded(s, 'document/change', { uri: main, version: 2, text: duplicate });
     const refused = await s.analyze();
     const diagnostics = refused.documents.find(d => d.uri === main).diagnostics;
     assert.equal(diagnostics.length, 1, JSON.stringify(errors(refused)));
@@ -6781,6 +6785,20 @@ async function portRecovery() {
         return ds;
     }
     try {
+        // A failed binding has one cause, but a bad argument or index still matters.
+        for (const use of ['x(0)', 'x[0]', 'x[0] = 1', 'x[0][1]', 'x()[0]', 'x(other)', 'x[other]']) {
+            const input = wrap('var x = missing\n    ' + use);
+            const errors = (await check(input)).filter(d => d.code.startsWith('E_'));
+            const names = use.includes('other') ? ['missing', 'other'] : ['missing'];
+            assert.deepEqual(errors.map(d => d.message.split('@')[0]),
+                names.map(name => 'error[E_SEMANTIC]: identifier:' + name), use);
+        }
+        for (const use of ['x(0)', 'x[0] = 1', 'x[0]()']) {
+            const ds = await check(wrap('var x = missing + 1\n    ' + use));
+            assert.deepEqual(ds.map(d => d.message.split('@')[0]), ['error[E_SEMANTIC]: identifier:missing'], use);
+        }
+        const shadow = await check(wrap('val x = missing\n    if (true) { val x = 1\n        x[0] }'));
+        assert.ok(shadow.some(d => d.message.includes('index.receiver:i64')), JSON.stringify(shadow));
         const typo = await check(wrap('val total = 1\n    val b = totl'));
         assert.ok(typo.some(d => d.fixes?.length));
         for (const [body, at, code, sentence] of [
