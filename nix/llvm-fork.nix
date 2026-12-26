@@ -9,7 +9,9 @@ let
   fork = pkgs.fetchzip {
     name = "llvm-project-${commit}";
     url = "https://github.com/AndreBaltazar8/llvm-project/archive/${commit}.tar.gz";
-    sha256 = "19z9pypqvc89i9m61q3pvzclcjg30cymqvkkpscwwll57s5y40cp";
+    # GitHub writes an abbreviated commit id into this file, and its length changes over time.
+    postFetch = "rm $out/clang/bindings/python/.git_archival.txt";
+    sha256 = "1vjvkpfrvbrv5xy3ws1kd9n95ldbv1yqxr9fi0hz9msm5rnfsg3j";
   };
 in
 (base.override {
@@ -19,8 +21,8 @@ in
   devExtraCmakeFlags = [ "-DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=Xtensa" ];
 }).overrideAttrs (old: {
   doCheck = false;
-  # The fork's pinned commit carries the Xtensa patches; the InstCombine fdiv fix
-  # (llvm-project #202482) comes on top as the same nix/ patch llvm.nix applies.
-  patches = (old.patches or [ ]) ++ [ ./llvm-instcombine-fdiv-zero.patch ];
+  # The fork's pinned commit carries the Xtensa patches; the other two fixes come
+  # on top as the same nix/ patches llvm.nix applies.
+  patches = (old.patches or [ ]) ++ [ ./llvm-instcombine-fdiv-zero.patch ./llvm-hoist-spills-order.patch ];
   passthru = (old.passthru or { }) // { inherit commit; };
 })

@@ -37,7 +37,7 @@ cp "$llvm_source/llvm/LICENSE.TXT" "$bundle/LICENSE.TXT"
   printf "%s\n" "$name" "ablac $GITHUB_SHA"
   printf "LLVM fork %s\n" "$(nix-instantiate --eval --raw nix/llvm-aarch64-static.nix -A llvm.commit)"
   printf "%s\n" "nixpkgs 6510408d147d8c5e6d76043e899e9251756f6a75"
-  sha256sum nix/llvm-instcombine-fdiv-zero.patch
+  sha256sum nix/llvm-instcombine-fdiv-zero.patch nix/llvm-hoist-spills-order.patch
 } > "$bundle/SOURCE"
 tar -C pack --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "$name" | xz -9 -T2 > "$name.tar.xz"
 sha256sum "$name.tar.xz" | tee "$name.tar.xz.sha256"

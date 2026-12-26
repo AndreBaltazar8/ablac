@@ -221,7 +221,8 @@ from compilation.
    `tools/package-llvm-xtensa.sh llvm-23.1.3-xtensa-<n+1> <directory>`
    on this kind of machine, not on CI. It writes two archives: the LLVM (`llvm-23.1.3-xtensa-<n+1>-x86_64-linux`) and the static
    archives of the same build (`-static-x86_64-linux`: libLLVM*.a for the static compiler, `staticLibs` in `nix/llvm-prebuilt.nix`).
-   Not every patch is Xtensa: `nix/llvm-instcombine-fdiv-zero.patch` is llvm-project #202482, a fix made after 23.1.3.
+   Not every patch is Xtensa: `nix/llvm-instcombine-fdiv-zero.patch` is llvm-project #202482, a fix made after 23.1.3, and
+   `nix/llvm-hoist-spills-order.patch` keeps two builds of one input identical (llvm-project #249883, not yet fixed upstream).
 5. Compare the new `llc` with the source-built one on Xtensa code, and check the
    archive's contents for local paths and keys.
 6. `gh release create` the archives and their `.sha256` files on the fork, tagged

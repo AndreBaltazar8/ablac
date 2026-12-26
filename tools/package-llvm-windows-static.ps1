@@ -19,6 +19,7 @@ $work = Join-Path $env:RUNNER_TEMP 'abla-llvm'
 $source = Join-Path $work 'src'
 $build = Join-Path $work 'build'
 $patch = Join-Path $work 'llvm-instcombine-fdiv-zero.patch'
+$spillPatch = Join-Path $work 'llvm-hoist-spills-order.patch'
 $optPatch = Join-Path $work 'llvm-windows-opt-utf8.patch'
 $pin = Get-Content (Join-Path $root 'nix/llvm-fork.nix') -Raw
 if ($pin -cnotmatch 'commit = "([0-9a-f]{40})";') {
@@ -37,6 +38,7 @@ if (!(Test-Path $clang) -or !(Test-Path $linker)) {
 New-Item -ItemType Directory -Path $source | Out-Null
 # The Windows checkout may expand the patch to CRLF, while the fork tarball uses LF.
 git -C $root cat-file blob 'HEAD:nix/llvm-instcombine-fdiv-zero.patch' > $patch
+git -C $root cat-file blob 'HEAD:nix/llvm-hoist-spills-order.patch' > $spillPatch
 git -C $root cat-file blob 'HEAD:nix/llvm-windows-opt-utf8.patch' > $optPatch
 $sourceArchive = Join-Path $work 'source.tar.gz'
 $prefix = "llvm-project-$commit"
@@ -49,8 +51,8 @@ Invoke-WebRequest "https://codeload.github.com/AndreBaltazar8/llvm-project/tar.g
 Remove-Item $sourceArchive
 Push-Location (Join-Path $source 'llvm')
 try {
-    git apply --check $patch $optPatch
-    git apply $patch $optPatch
+    git apply --check $patch $spillPatch $optPatch
+    git apply $patch $spillPatch $optPatch
 } finally {
     Pop-Location
 }
@@ -201,12 +203,14 @@ foreach ($exe in @($probe, $opt, $llc, $objcopy, $readobj)) {
 Write-Host 'CRT: no dynamic MSVC or UCRT imports in the probe or LLVM tools'
 
 $patchHash = (Get-FileHash -Algorithm SHA256 $patch).Hash.ToLowerInvariant()
+$spillPatchHash = (Get-FileHash -Algorithm SHA256 $spillPatch).Hash.ToLowerInvariant()
 $optPatchHash = (Get-FileHash -Algorithm SHA256 $optPatch).Hash.ToLowerInvariant()
 @(
     'llvm-project=AndreBaltazar8/llvm-project'
     "commit=$commit"
     "abla-commit=$env:GITHUB_SHA"
     "fdiv-patch-sha256=$patchHash"
+    "spill-order-patch-sha256=$spillPatchHash"
     "opt-utf8-patch-sha256=$optPatchHash"
     "target=$triple"
     'crt=MT'
