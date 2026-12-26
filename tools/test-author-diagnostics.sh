@@ -130,6 +130,28 @@ has E_PACKAGE_LOCK_MISSING
 mv bare abla.toml
 
 export GIT_CONFIG_GLOBAL=$dir/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file ABLA_PACKAGE_CACHE=$dir/cache
+(
+    mkdir "$dir/empty"
+    cd "$dir/empty"
+    echo 'import github("fixture/misspelled")
+fun main {}' >main.ab
+    refuse 1 build main.ab
+    has 'entry = "main.ab"'
+    has 'ablac package update'
+    lacks 'locked package'
+    refuse 2 package update
+    has 'entry = "main.ab"'
+    lacks 'usage:'
+    echo 'entry = "main.ab"' >abla.toml
+    refuse 1 build main.ab
+    has 'ablac package update'
+    lacks 'locked package'
+    git config --file "$GIT_CONFIG_GLOBAL" url."file://$dir/absent/".insteadOf https://github.com/fixture/
+    refuse 1 package update
+    has "dependency 'misspelled'"
+    has 'repository spelling'
+    [[ ! -e abla.lock ]]
+)
 git -C ../kit init -q
 git -C ../kit add src abla.toml
 git -C ../kit -c user.name=test -c user.email=test@example.invalid commit -qm kit

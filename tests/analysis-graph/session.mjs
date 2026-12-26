@@ -467,6 +467,14 @@ async function packages() {
     assert.ok(errors(b).some((e) => e[1].includes('PACKAGE')), JSON.stringify(errors(b)));
     assert.ok(!b.complete);
     await s.close();
+    const hidden = path.join(p, '.abla/packages/away');
+    fs.renameSync(pkg, hidden);
+    s = await start(p);
+    const unavailable = await s.analyze();
+    const missingCopy = doc(unavailable, path.join(p, 'main.ab')).diagnostics.find(d => d.code === 'E_PACKAGE_IMPORT');
+    assert.match(missingCopy.message, /ablac package install/);
+    assert.doesNotMatch(missingCopy.message, /package update/);
+    await s.close();
     p = fixture('dynamic-provider', { 'main.ab': 'compile fun dependency(): ImportSource = github("fixture/locked")\nimport dependency()\nfun main: int = 0\n' });
     s = await start(p);
     a = await s.analyze();
