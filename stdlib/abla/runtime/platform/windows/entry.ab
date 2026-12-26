@@ -412,7 +412,9 @@ private trusted fun __ablaRuntimeWindowsConvertPath(text: int, slot: int, linkTa
     val units = int(MultiByteToWideChar(65001, 0, named, -1, wide, 32767))
     if (units <= 0) return 0
     // Includes the terminator. CreateDirectoryW needs room for an 8.3 name.
-    if (units <= limit) return wide
+    // A short relative name can still pass the limit once Windows puts the current directory before it.
+    if (units <= limit && (linkTarget || limit != 248 || !__ablaRuntimeWindowsWideRelative(wide, units) ||
+        units + (int(GetCurrentDirectoryW(0, 0)) & 4294967295) <= limit)) return wide
     // A relative symlink target is data relative to the link, never to the process.
     if (linkTarget && !__ablaRuntimeWindowsWideStarts(wide, units, "/") &&
         !__ablaRuntimeWindowsWideStarts(wide, units, "\\") && !__ablaRuntimeWindowsWideStarts(wide + 2, units - 1, ":")) return wide
@@ -429,13 +431,48 @@ private trusted fun __ablaRuntimeWindowsWideStarts(wide: int, units: int, prefix
     true
 }
 
+// Neither rooted ("/x", "\\server") nor with a drive ("C:x"): `units` includes the NUL.
+private trusted fun __ablaRuntimeWindowsWideRelative(wide: int, units: int): bool =
+    units > 1 && !__ablaRuntimeWindowsWideStarts(wide, units, "/") && !__ablaRuntimeWindowsWideStarts(wide, units, "\\") &&
+        !__ablaRuntimeWindowsWideStarts(wide + 2, units - 1, ":")
+
+// The absolute spelling of `wide` in the 64 KiB at `full`, and its length as GetFullPathNameW gives it: 0 on failure, 32767 when too long.
+// A process without the long-path manifest cannot rely on that call for a long relative name, so the current directory goes first here.
+// A short name is asked for directly before that: it may be a device such as NUL.
+private @noinline trusted fun __ablaRuntimeWindowsFullPath(wide: int, full: int): int {
+    val length = __ablaRuntimeWindowsWideLength(wide)
+    if (length < 248 || !__ablaRuntimeWindowsWideRelative(wide, length + 1)) {
+        val count = int(GetFullPathNameW(wide, 32767, full, 0))
+        if (count != 0 || !__ablaRuntimeWindowsWideRelative(wide, length + 1)) return count
+    }
+    val joined = VirtualAlloc(0, 65536, 12288, 4)
+    if (joined == 0) return 0
+    var at = int(GetCurrentDirectoryW(32767, joined))
+    var count = 0
+    if (at > 0 && at + length + 1 >= 32767) count = 32767
+    else if (at > 0) {
+        if (__ablaRuntimeWindowsLoadWide(joined, (at - 1) * 2) != 92) {
+            __ablaRuntimeWindowsStoreWide(joined, at * 2, 92)
+            at = at + 1
+        }
+        var byte = 0
+        while (byte < (length + 1) * 2) {
+            ablaRuntimeStoreU8(joined + at * 2 + byte, ablaRuntimeLoadU8(wide + byte))
+            byte = byte + 1
+        }
+        count = int(GetFullPathNameW(joined, 32767, full, 0))
+    }
+    int(VirtualFree(joined, 0, 32768))
+    count
+}
+
 // Verbatim names leave separators and dot components alone. Resolve first, in separate storage:
 // the other 64 KiB slot may still hold the source of a rename or hard link.
 private @noinline trusted fun __ablaRuntimeWindowsLongPath(wide: int): int {
     if (__ablaRuntimeWindowsWideStarts(wide, 4, "\\\\?\\") || __ablaRuntimeWindowsWideStarts(wide, 4, "\\\\.\\")) return wide
     val full = VirtualAlloc(0, 65536, 12288, 4)
     if (full == 0) return 0
-    val count = int(GetFullPathNameW(wide, 32767, full, 0))
+    val count = __ablaRuntimeWindowsFullPath(wide, full)
     var result = 0
     if (count > 0 && count < 32767) {
         if (__ablaRuntimeWindowsWideStarts(full, count, "\\\\.\\")) {
@@ -2330,7 +2367,7 @@ private trusted fun __ablaRuntimeWindowsApplication(program: int, wide: int): in
     val full = __ablaRuntimeWindowsPathBuffer()
     if (full == 0) return -12
     if (int(MultiByteToWideChar(65001, 0, program, -1, wide, 32767)) <= 0) return -36
-    val count = int(GetFullPathNameW(wide, 32767, full, 0))
+    val count = __ablaRuntimeWindowsFullPath(wide, full)
     if (count == 0) return __ablaRuntimeWindowsErrno()
     if (count >= 32767) return -36
     if (count < 248 || __ablaRuntimeWindowsWideStarts(full, count, "\\\\.\\")) return 0
