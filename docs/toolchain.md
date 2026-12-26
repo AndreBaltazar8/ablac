@@ -292,7 +292,9 @@ exact fmod.
 | `abla_host.clock_ns` | `(clock: i32) -> i64` | 0: the wall clock in nanoseconds since 1970-01-01T00:00:00Z; 1: a monotonic clock in nanoseconds |
 | `abla_host.random` | `(data: i32, length: i32) -> i32` | fills `length` bytes at `data` with cryptographically random bytes; `length`, or `-errno` |
 
-Pointers are addresses in the module's exported `memory`.
+Pointers are addresses in the module's exported `memory`. See the
+[browser example](browser.md) for a click handler, UTF-8 input and output,
+and the same code running in Node.
 
 A panic traps. A module that imports `abla_host.write` for another reason also
 writes `panic: <message>` and a newline to descriptor 2 first, in one write when
@@ -310,7 +312,7 @@ module would:
 try { exports.main(); }
 catch (error) {
   if (error instanceof RangeError) console.error("panic: stack overflow");
-  else if (!(error instanceof WebAssembly.RuntimeError)) throw error; // a trap: the panic was written
+  else throw error; // Without abla_host.write a trap may be the only clue.
 }
 ```
 

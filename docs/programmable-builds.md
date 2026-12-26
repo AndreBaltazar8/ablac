@@ -247,7 +247,9 @@ keeping internal Abla symbols and value layouts hidden. This initial bounded
 surface accepts up to 16 value `bool`, `char`, `f32`, `f64`, signed or unsigned
 8/16/32/64-bit integer, borrowed `string`, or direct
 non-escaping `(i64) -> i64` callback parameters and `void`, any supported
-scalar, or owned `string` results. Runtime globals initialize once and retain
+scalar, or owned `string` results where the target supplies the handle
+allocator. For [browser modules](browser.md), send text through a host
+function instead. Runtime globals initialize once and retain
 state between calls; direct exports do not add synchronization. When every
 module global is a scalar with a compile-time-proven initializer, the compiler
 places those initial values directly in the artifact and removes the lazy

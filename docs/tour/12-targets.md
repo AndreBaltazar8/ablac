@@ -43,7 +43,8 @@ numbers, but `BigInt` cannot parse those strings directly.
 
 A `string` parameter takes a pointer to bytes in Wasm memory and a 64-bit
 byte count, so passing a JavaScript string directly won't work. Keep labels
-in JavaScript and return a number from Abla.
+in JavaScript and return a number from Abla. To send text both ways,
+see [Fetch JSON and pass UTF-8 bytes](../browser.md).
 
 ```abla file=share.ab source=../../tests/cases/tour/share.ab
 @export("share")
@@ -107,14 +108,13 @@ imports only `abla_host.write`, replace the page's instantiation line with
 the following code. The function runs when the page calls the export.
 
 ```js
-const decoder = new TextDecoder();
+const out = new TextDecoder(), err = new TextDecoder();
 const imports = {
   abla_host: {
     write(fd, ptr, length) {
-      const bytes = new Uint8Array(instance.exports.memory.buffer, ptr, length);
-      const text = decoder.decode(bytes, {stream: true});
-      if (fd === 2) console.error(text);
-      else console.log(text);
+      const bytes = new Uint8Array(instance.exports.memory.buffer, ptr >>> 0, length);
+      if (fd === 2) console.error(err.decode(bytes, {stream: true}));
+      else console.log(out.decode(bytes, {stream: true}));
       return length;
     }
   }

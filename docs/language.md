@@ -3728,8 +3728,10 @@ Exports:
   every 8- to 64-bit integer type keep their exact width. In WebAssembly,
   narrow integers travel in the `i32` lane. Classes and arrays are not
   exported. A `string` parameter becomes a `(pointer, length)` pair that the
-  adapter copies, and a `string` result becomes a handle with data, length
-  and release functions. See [native declarations](#native-declarations).
+  adapter copies. A `string` result requires a target that provides a handle
+  with data, length and release functions (see [native declarations](#native-declarations)).
+  [Browser modules](browser.md) accept string parameters but cannot return
+  strings directly.
 - A program may publish up to 128 named exports.
 - A scalar-only unchecked export calls the function directly. A checked
   export returns a status and contains panics.

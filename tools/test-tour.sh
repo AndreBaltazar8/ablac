@@ -72,7 +72,27 @@ case "$(uname -s)-$(uname -m)" in
         ;;
 esac
 
-# Serve the exact HTML in the tour with the module its build file produces.
+# Exercise the exact UTF-8 bridge in the browser guide, including on machines
+# without a browser. Use a fresh directory so a missing module can't pass.
+badge="$out/badge"
+rm -rf "$badge"
+mkdir -p "$badge"
+for file in badge.ab build.ab score.json index.html badge.mjs check.mjs; do
+    awk -v file="$file" '
+        inside && /^```$/ {exit}
+        inside {print}
+        $2 == "file=" file || (file=="build.ab" && $1=="```abla" && $2=="run") {inside=1}
+    ' docs/browser.md >"$badge/$file"
+done
+(
+    cd "$badge"
+    "$compiler" build build.ab --fast -o build-badge --wasm-imports
+    node check.mjs >actual
+    printf 'Zoë 🎈: 41\n42\n' >expected
+    cmp expected actual
+)
+
+# Serve the exact HTML from both guides on loopback.
 for name in google-chrome google-chrome-stable chromium chromium-browser; do
     if chrome=$(command -v "$name"); then
         page="$out/browser"
@@ -84,6 +104,8 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         (cd "$page" && "$compiler" build share-build.ab --fast -o split-build)
         cp tests/cases/tour/share.mjs "$page/"
         node tools/wasm-threads/browser.mjs "$chrome" "$page" share.mjs --page-host --no-isolation
+        cp tests/cases/tour/check-badge.mjs "$badge/"
+        node tools/wasm-threads/browser.mjs "$chrome" "$badge" check-badge.mjs --page-host --no-isolation
         break
     fi
 done
