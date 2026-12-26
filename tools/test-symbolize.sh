@@ -126,3 +126,33 @@ if printf 'panic: boom\n' | "$compiler" symbolize "$out/crash" > /dev/null 2> "$
 fi
 grep -q 'no stack' "$out/none.err" || { echo 'symbolize: no reason for a text without a stack' >&2; exit 1; }
 echo 'symbolize: a crash stack comes back with its functions and file:line, the inlined frames included'
+# A fixed symbolizer transcript makes this independent of LLVM's inlining choices.
+mkdir "$out/bin"
+cat >"$out/bin/llvm-symbolizer" <<'SH'
+#!/bin/sh
+cat "$FRAMES"
+SH
+chmod +x "$out/bin/llvm-symbolizer"
+export FRAMES="$out/frames"
+printf '0x1234\n' >"$out/addresses"
+cat >"$FRAMES" <<'END'
+__abla_unit.app.dispatch at ./app.ab:0:0
+ (inlined by) __abla_unit.app.main at ./app.ab:58:5
+ (inlined by) __abla_unit.other.run at ./other.ab:9:1
+
+END
+# Use a non-Mach-O input even on a Mac.
+replay() {
+    PATH="$out/bin:$PATH" "$compiler" symbolize "$@" "$FRAMES" "$out/addresses" >"$out/out" 2>"$out/err"
+}
+replay
+[[ ! -s $out/err ]]
+printf '#0 app.main at ./app.ab:58:5\n    (inlined by) other.run at ./other.ab:9:1\n' | diff -u - "$out/out"
+replay --raw
+grep -Fx '#0 __abla_unit.app.dispatch at ./app.ab:0:0' "$out/out"
+grep -F '(inlined by) __abla_unit.app.main' "$out/out"
+printf 'exit.panic at /other/stdlib/abla/process/exit/entry.ab:30:5\n\napp.main at ./app.ab:0:0\n' >"$FRAMES"
+replay
+[[ $(grep -c 'no application source line.*--fast -g' "$out/err") == 1 ]]
+replay --raw
+[[ ! -s $out/err ]]

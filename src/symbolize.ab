@@ -174,7 +174,9 @@ private fun symbolizeDisplay(line: string, macho: bool): string {
     if (!unknown && (location.contains(":0:") || location.endsWith(":0)"))) return ""
     val label = line.slice(0, split)
     val start = label.lastIndexOf(" ") + 1
-    val name = symbolizeName(label.slice(start, label.size))
+    val generated = "__abla_unit."
+    val offset = if (label.slice(start, label.size).startsWith(generated)) generated.size else 0
+    val name = symbolizeName(label.slice(start + offset, label.size))
     if (unknown && name == "??") return ""
     "${label.slice(0, start)}$name${if (unknown) " (no line information)" else location}"
 }
@@ -210,6 +212,8 @@ fun bootstrapSymbolizeCommand(): int {
     val standardLibrary = bootstrapFastRuntimeStandardLibraryRoot()
     var frame = 0
     var started = false
+    var userLine = false
+    val inline = "(inlined by) "
     for (original in result.output.split("\n")) {
         val mapped = original.replace("$BOOTSTRAP_FAST_RUNTIME_DEBUG_STDLIB/", "$standardLibrary/")
         val line = if (raw) mapped else symbolizeDisplay(mapped, macho)
@@ -219,13 +223,25 @@ fun bootstrapSymbolizeCommand(): int {
             started = false
         } else {
             val prefix = if (!started) "#$frame " else "   "
-            linuxPrintStandardOutput("$prefix$line\n")
+            var display = line
+            if (!raw) {
+                if (!started && line.trim().startsWith(inline)) {
+                    display = line.slice(line.indexOf(inline) + inline.size, line.size)
+                }
+                // Outside the entry directory DWARF can retain another installation's stdlib path.
+                if (display.contains(".ab:") && !display.contains("$standardLibrary/") &&
+                    !display.contains("/stdlib/abla/")) userLine = true
+            }
+            linuxPrintStandardOutput("$prefix$display\n")
             started = true
             if (macho) {
                 frame = frame + 1
                 started = false
             }
         }
+    }
+    if (!raw && result.status == 0 && !userLine) {
+        linuxPrintStandardError("help: no application source line was found. Rebuild with --fast -g and reproduce the failure.\n")
     }
     if (result.status == 0) 0 else 1
 }
