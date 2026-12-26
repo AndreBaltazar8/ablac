@@ -7,6 +7,16 @@ mkdir -p build/process-pipeline-test
 "$compiler" build tests/cases/process-pipeline/main.ab -o build/process-pipeline-test/main --fast --no-cache
 timeout 20 build/process-pipeline-test/main
 timeout 20 build/process-pipeline-test/main >&- 2>&-
+# A later PATH miss must not hide an earlier file without execute permission.
+"$compiler" build tests/cases/process-pipeline/launch-errors.ab -o build/process-pipeline-test/launch-errors --fast --no-cache
+(
+    cd build/process-pipeline-test
+    printf '#!/does-not-exist-abla-098\n' >bad-interpreter
+    chmod +x bad-interpreter
+    printf 'exit 1\n' >abla-denied-command-098
+    chmod 600 abla-denied-command-098
+    PATH="$PWD:$PATH" timeout 20 ./launch-errors
+)
 (ulimit -n 24; timeout 20 build/process-pipeline-test/main)
 (trap '' PIPE; timeout 20 build/process-pipeline-test/main)
 # A blocked SIGPIPE (in the signal mask, inherited through exec) is not the ignored
