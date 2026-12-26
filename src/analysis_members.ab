@@ -268,7 +268,10 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     var type = bootstrapMemberReceiverType(set, text, begin - 1, 0)
     // (Text being typed does not parse and has no type of its own: the editor names the receiver's type from an earlier analysis.)
     if (type == "" && params.get("type").isString()) type = params.getString("type")
-    val owner = bootstrapAnalysisMemberOwner(type)
+    val internal = bootstrapAnalysisMemberOwner(type)
+    val owner = bootstrapCanonicalDeclarationSourceName(internal)
+    val origin = set.origins?.get(internal) ?? ""
+    val ownerUri = if (origin != "") bootstrapAnalysisGraphUri(origin) else ""
     if (owner == "") return bootstrapAnalysisResponse(id, jsonNull())
     val prefix = text.slice(begin, cursor).lowercase()
     val items: array<Json> = []
@@ -276,7 +279,7 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     // The program's own modules: this one and those it imports directly, read as text the way the standard library's index is (a module
     // imported for nothing but its extension functions is not among the snapshot's documents).
     // The members of the receiver's own class, its type arguments put in (`first(): T` of a `Box<int>` is `first(): int`).
-    for (found in bootstrapAnalysisOwnMembers(index, owner, type, prefix)) items.append(found)
+    for (found in bootstrapAnalysisOwnMembers(index, owner, type, prefix, ownerUri)) items.append(found)
     val own: array<array<string>> = [[uri, text]]
     // Import edges use graph URIs. Compare with the same escaping and a directory boundary.
     val stdlib = bootstrapPathUnderPrefix(bootstrapAnalysisGraphUri(bootstrapNormalizeModulePath(bootstrapStandardLibraryRoot())))
@@ -335,7 +338,8 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
         }
         if (items.size >= 200) break
     }
-    bootstrapAnalysisResponse(id, $json {"receiver": {"type": type, "owner": owner}, "items": jsonArray(items)})
+    val shown = if (internal == owner) type else bootstrapAnalysisShownOccurrenceType(type)
+    bootstrapAnalysisResponse(id, $json {"receiver": {"type": shown, "owner": owner}, "items": jsonArray(items)})
 }
 
 /** The names `parameters` of a generic's declaration line (`class Box<T, U : Shape>(...)` is T and U), from the first `<` before its `(`. */
@@ -426,7 +430,7 @@ fun bootstrapAnalysisHeaderSupertypes(signature: string): array<string> {
 
 /** The fields and methods the class `owner` has: its own, with the type arguments of `type` (an instance's name) in the place of its type parameters,
  *  then those it inherits from its superclass and interfaces (default methods included), each name once, the nearest declaration's. */
-fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: string, type: string, prefix: string): array<Json> {
+fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: string, type: string, prefix: string, ownerUri: string = ""): array<Json> {
     val items: array<Json> = []
     // Materialize the same ordered snapshot only once for the class and member passes.
     val symbols = index.symbols.values()
@@ -435,6 +439,7 @@ fun bootstrapAnalysisOwnMembers(index: BootstrapAnalysisGraphQueryIndex, owner: 
     for (candidate in symbols) {
         val kind = candidate.getString("kind")
         if ((kind == "class" || kind == "interface" || kind == "enum") && candidate.getString("name") == owner) {
+            if (ownerUri != "" && candidate.getString("uri") != ownerUri) continue
             val signature = if (candidate.has("signature")) candidate.getString("signature") else ""
             classes.set(candidate.getString("id"), bootstrapAnalysisTypeParameterNames(signature))
             order.append(candidate.getString("id"))

@@ -4182,6 +4182,44 @@ async function completionSupport(mode) {
         assert.ok(same.unchanged.includes(main.uri), JSON.stringify(same));
     }
     await s.close();
+
+    // The provider's selected entry is a facade. Navigation must reach the
+    // declaration in ops, not a homonym in an unexported import.
+    const text = 'import gitImportSource("pkg", "/nowhere", "branch", "main") as meter\n' +
+        'fun main: int {\n    val step = meter.Step(1)\n    meter.ticks(step.n)\n}\n';
+    const app = fixture(name + '-provider', {
+        'main.ab': text,
+        'abla.lock': fs.readFileSync(path.join(p, 'abla.lock'), 'utf8'),
+        'vendor/pkg/.abla-revision': rev,
+        'vendor/pkg/.abla-digest': digest,
+        'vendor/pkg/pkg.ab': 'export import "ops.ab"\nimport "hidden.ab"\n',
+        'vendor/pkg/ops.ab': 'class Step(val n: int)\nfun ticks(n: int): int = n\nprivate fun internal(n: int): int = n\n',
+        'vendor/pkg/hidden.ab': 'fun hidden(n: int): int = n\n',
+    });
+    const service = await start(app, { mode });
+    const entry = uri(path.join(app, 'main.ab'));
+    const ops = uri(path.join(app, 'vendor/pkg/ops.ab'));
+    const snapshot = await service.analyze();
+    noErrors(snapshot);
+    for (const word of ['Step', 'ticks']) {
+        const params = { uri: entry, offset: text.indexOf(word), revision: snapshot.revision };
+        const target = await succeeded(service, 'query/definition', params);
+        assert.equal(target.value?.uri, ops, word);
+        const hover = await succeeded(service, 'query/hover', params);
+        assert.equal(hover.value?.symbol?.name, word);
+    }
+    const members = await succeeded(service, 'query/members', { uri: entry,
+        offset: text.indexOf('step.n') + 5, revision: snapshot.revision });
+    assert.equal(members?.receiver.type, 'Step');
+    assert.ok(members.items.some(item => item.name === 'n'));
+    for (const [i, word] of ['internal', 'hidden'].entries()) {
+        const broken = text.replace('ticks', word);
+        await succeeded(service, 'document/open', { uri: entry, text: broken, version: i + 1 });
+        const edited = await service.analyze();
+        const target = await succeeded(service, 'query/definition', { uri: entry, offset: broken.indexOf(word), revision: edited.revision });
+        assert.equal(target.value, null, word);
+    }
+    await service.close();
 }
 
 // The editor's quick fixes, applied and built: each case's diagnostic carries the fix, the fixed text analyzes without errors and

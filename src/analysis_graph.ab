@@ -595,11 +595,59 @@ fun bootstrapAnalysisConvertTyped(documents: array<BootstrapAnalysisGraphDocumen
     converted.diagnostics
 }
 
+// Use the edges the loader actually selected, including provider imports.
+// Index each aliased surface once. Only unaliased export imports extend it.
+private fun bootstrapAnalysisNamespaces(project: BootstrapFrontendHostProject,
+    documents: array<BootstrapAnalysisGraphDocument>, var lookup: BootstrapAnalysisGraphLookup): BootstrapAnalysisNamespaces {
+    val result = BootstrapAnalysisNamespaces()
+    val exports: Map<string, array<string>> = Map()
+    for (edge in project.imports) {
+        if (edge.target == "") continue
+        if (edge.alias != "") {
+            val names = result.targets.get(edge.importer) ?? Map<string, string>()
+            names.set(edge.alias, edge.target)
+            result.targets.set(edge.importer, names)
+        } else if (edge.exported) {
+            val paths = exports.get(edge.importer) ?? []
+            paths.append(edge.target)
+            exports.set(edge.importer, paths)
+        }
+    }
+    for (edge in project.imports) {
+        if (edge.alias == "" || edge.target == "" || result.surfaces.has(edge.target)) continue
+        val members: Map<string, string> = Map()
+        val pending = [edge.target]
+        val seen = bootstrapStringSet()
+        var at = 0
+        while (at < pending.size) {
+            val path = pending[at]
+            at = at + 1
+            if (seen.contains(path)) continue
+            seen.add(path)
+            val index = bootstrapAnalysisGraphDocumentIndex(documents, path, lookup)
+            if (index < 0) continue
+            val symbols = documents[index].symbols
+            for (i in 0 until symbols.size()) {
+                val symbol = symbols.at(i)
+                if (!symbol.get("topLevel").asBoolean() || symbol.get("private").asBoolean()) continue
+                val name = symbol.getString("name")
+                // An overload or a collision needs a typed target, never a guess.
+                members.set(name, if (members.has(name)) "" else symbol.getString("id"))
+            }
+            val more = exports.get(path)
+            if (more != null) for (child in more) pending.append(child)
+        }
+        result.surfaces.set(edge.target, members)
+    }
+    result
+}
+
 /** The occurrence index of the held converted result (which bootstrapAnalysisConvertTyped made), held for the occurrence sets. */
-fun bootstrapAnalysisIndexConverted(declarations: array<BootstrapDeclaration>, builtins: Map<string, string>): void {
+fun bootstrapAnalysisIndexConverted(declarations: array<BootstrapDeclaration>, builtins: Map<string, string>,
+    namespaces: BootstrapAnalysisNamespaces): void {
     val converted = bootstrapAnalysisConvertedSemantic
     if (converted == null) return
-    bootstrapAnalysisConvertedIndex = bootstrapAnalysisOccurrenceIndex(declarations, converted, builtins)
+    bootstrapAnalysisConvertedIndex = bootstrapAnalysisOccurrenceIndex(declarations, converted, builtins, namespaces)
     return
 }
 
@@ -1787,7 +1835,7 @@ fun bootstrapAnalysisCheckScalarBody(document: BootstrapAnalysisGraphDocument, e
             ids.append(if (canonical != "") canonical else row)
         } else ids.append(id)
     }
-    BootstrapAnalysisOccurrenceSet(set.begins, set.ends, ids, set.types)
+    BootstrapAnalysisOccurrenceSet(set.begins, set.ends, ids, set.types, set.origins)
 }
 
 // Match every requested call span to exactly one selected declaration in the
@@ -2648,7 +2696,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         val supertypesOf: Map<string, array<string>> = Map()
         val subtypesOf: Map<string, array<string>> = Map()
         val extensionsOf: Map<string, array<string>> = Map()
-        bootstrapAnalysisIndexConverted(typedDeclarations, builtinIds)
+        bootstrapAnalysisIndexConverted(typedDeclarations, builtinIds, bootstrapAnalysisNamespaces(project, documents, lookup))
         bootstrapAnalysisSampleMemory("occurrence index")
         val stdlib = bootstrapPathUnderPrefix(bootstrapStandardLibraryRoot())
         val mappedProvider = bootstrapAnalysisMappedProvider(project.written.declarations, "${stdlib}abla/array/entry.ab")
