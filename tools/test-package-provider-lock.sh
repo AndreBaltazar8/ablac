@@ -84,6 +84,10 @@ cp "$app/abla.toml" "$app_selector/"
 (
     cd "$app_selector"
     printf 'import gitImportSource("dep", "file://%s", "tag", "v1")\nfun main: int = depValue() - 7\n' "$dep" >main.ab
+    printf 'version = 2\n' >abla.lock
+    if "$compiler" run --fast --offline --project . >log 2>&1; then fail 'absent selector ran'; fi
+    grep -Fq "selector 'v1' is absent from abla.lock" log || fail 'missing selector diagnostic' log
+    grep -Fq 'run `ablac package update` and review abla.lock' log || fail 'missing lock repair' log
     "$compiler" package update
     sed 's/"tag", "v1"/"branch", "main"/' main.ab >changed.ab
     mv changed.ab main.ab

@@ -68,8 +68,7 @@ cp "$app/abla.lock" "$test_root/lock.before"
     cp -R "$app" "$test_root/changes"
     cd "$test_root/changes"
     update() { "$compiler" package update --project . >log; }
-    grep -F "dep: added -> " "$test_root/update.log"
-    grep -F "${locked:0:12}" "$test_root/update.log"
+    grep -Fx "dep: added -> HEAD (${locked:0:12})" "$test_root/update.log"
     update
     grep -Fx 'No package changes.' log
     git -C "$dep" tag v1
