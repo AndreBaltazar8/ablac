@@ -135,3 +135,31 @@ fun main {
 AB
 grep -F 'Box<int>.label' "$out/extension.log"
 if grep -E '^(help|error).*__abla_on_' "$out"/{fallback,extension}.log; then exit 1; fi
+
+# Check the suggested edit against the real constructor, including its
+# default options. A context of the wrong type or a shadowed name must
+# leave the ordinary argument diagnostics alone.
+event_call() {
+    refuse "$1" <<AB
+import "abla/http"
+import "abla/http/event"
+import "abla/net"
+class Desk(val n: int)
+fun main {
+    val r = httpContextRouter<Desk>()
+    $3
+    val s = httpEventServer(r, $2)
+}
+AB
+}
+for opts in '' ', httpEventServerOptions()'; do
+    event_call event "Desk(0), ipv4Loopback(0)$opts" ''
+    grep -F 'Use `httpEventServerContext`' "$out/event.log"
+    sed 's/httpEventServer(/httpEventServerContext(/' "$out/event.ab" >"$out/context.ab"
+    "$compiler" --emit-llvm "$out/context.ab" >/dev/null
+done
+event_call context-type '1, ipv4Loopback(0)' ''
+event_call context-address 'Desk(0), 0' ''
+event_call context-options 'Desk(0), ipv4Loopback(0), true' ''
+event_call context-local 'Desk(0), ipv4Loopback(0)' 'val httpEventServerContext = 1'
+if grep -F 'Use `httpEventServerContext`' "$out"/context-{type,address,options,local}.log; then exit 1; fi

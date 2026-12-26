@@ -22282,6 +22282,30 @@ fun bootstrapSuggestParseInt(var analyzer: BootstrapAnalyzer): void {
     analyzer.diagnostics = "${analyzer.diagnostics}help: use `text.parseInt()` from abla/integer for a signed decimal integer. It returns `int?`, with `null` for invalid text or overflow. If zero is a suitable default, use `text.parseInt() ?? 0`\n"
 }
 
+// The context overload shifts every parameter after the router. Match
+// only positional calls whose inferred argument types fit that exact API.
+private fun bootstrapContextServerRepair(var analyzer: BootstrapAnalyzer, call: BootstrapExpression,
+    types: array<string>): bool {
+    if (analyzer.errors != 0 || types.size < 3 || types.size > 4 ||
+        bootstrapGenericInstanceGeneric(types[0]) != "HttpContextRouter" ||
+        types[2] != "Ipv4SocketAddress" || (types.size == 4 && types[3] != "HttpEventServerOptions")) return false
+    val arguments = bootstrapGenericInstanceArguments(types[0])
+    if (arguments.size != 1 || arguments[0] != types[1] || bootstrapDiagnosticTypeUnavailable(types[1])) return false
+    for (child in call.children) {
+        if (child.kind == "named.argument" || child.text.startsWith("__abla_named_")) return false
+    }
+    val index = analyzer.functionIndexOf(call.text)
+    if (index < 0 || analyzer.hasVisibleLocal("httpEventServerContext")) return false
+    val source = analyzer.declarations[index].sourceIdentity
+    if (!bootstrapStandardLibraryModuleSource(source) ||
+        source != "${bootstrapStandardLibraryModulePrefix}abla/http/event/entry.ab") return false
+    for (template in analyzer.suggestionSource) {
+        if (template.name == "httpEventServerContext" && template.sourceIdentity == source &&
+            analyzer.declarationReachable(template)) return true
+    }
+    false
+}
+
 @noinline
 fun bootstrapInferCall(
     var analyzer: BootstrapAnalyzer,
@@ -22678,6 +22702,10 @@ fun bootstrapInferCall(
                     bootstrapArgumentHelp(shown, expected, actual)
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument)
                 analyzer.argumentSentence(shown, argument + 1, expected, actual)
+                if (shown == "httpEventServer" && argument == 0 && !localCallable &&
+                    expected == "HttpRouter" && bootstrapContextServerRepair(analyzer, expression, resolvedArgumentTypes))
+                    analyzer.headline("`httpEventServer` takes a plain router, but this router needs a context.",
+                        bootstrapPendingTypedHelp, "Use `httpEventServerContext` with these arguments.")
                 if (shown == "httpJson" && argument == 0 && expected == "string" && actual == "Json") {
                     val index = analyzer.functionIndexOf(expression.text)
                     if (index >= 0) {
