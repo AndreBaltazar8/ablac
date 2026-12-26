@@ -83,41 +83,61 @@ fun CsvReader.nextRow(): Result<array<string>?> {
     val text = this.text
     if (this.offset >= text.size) return Ok<array<string>?>(null)
     val startLine = this.line
-    val fields: array<string> = []
+    // A known row width lets the fields share one allocation. Bound the
+    // up-front work for a wide header followed by incomplete records.
+    val fixed = this.width > 0 && this.width <= 64
+    val fields: array<string> = if (fixed) filledArray(this.width, "") else []
+    var field = 0
     while (true) {
-        val field = fields.size + 1
+        field += 1
         val line = this.line
         val column = this.offset - this.lineStart + 1
         if (this.width > 0 && field > this.width) {
             return this.reject("csv.width", "Expected ${this.width} fields", field, line, column)
         }
         val start = this.offset
+        var value = ""
         if (start < text.size && text[start] == 34) {
-            this.offset = start + 1
-            var escaped = false
-            while (this.offset < text.size) {
-                val b = text[this.offset]
+            var cursor = start + 1
+            // Record the first doubled quote to avoid searching the field again.
+            var firstEscape = -1
+            var multiple = false
+            while (cursor < text.size) {
+                val b = text[cursor]
                 if (b == 34) {
-                    if (this.offset + 1 == text.size || text[this.offset + 1] != 34) break
-                    escaped = true
-                    this.offset = this.offset + 2
-                } else if (b == 13 || b == 10) this.newline()
-                else this.offset = this.offset + 1
+                    if (cursor + 1 == text.size || text[cursor + 1] != 34) break
+                    if (firstEscape < 0) firstEscape = cursor
+                    else multiple = true
+                    cursor = cursor + 2
+                } else if (b == 13 || b == 10) {
+                    this.offset = cursor
+                    this.newline()
+                    cursor = this.offset
+                } else cursor = cursor + 1
             }
+            this.offset = cursor
             if (this.offset == text.size && this.partial) return Ok<array<string>?>(null)
             if (this.offset == text.size) return this.reject("csv.unclosed", "Unclosed quote", field, line, column)
-            val contents = text.slice(start + 1, this.offset)
-            fields.append(if (escaped) contents.replace("\"\"", "\"") else contents)
+            if (firstEscape < 0) value = text.slice(start + 1, cursor)
+            else if (!multiple) value = text.slice(start + 1, firstEscape) + text.slice(firstEscape + 1, cursor)
+            else value = text.slice(start + 1, cursor).replace("\"\"", "\"")
             this.offset = this.offset + 1
         } else {
-            while (this.offset < text.size) {
-                val b = text[this.offset]
+            var cursor = start
+            while (cursor < text.size) {
+                val b = text[cursor]
                 if (b == 44 || b == 13 || b == 10) break
-                if (b == 34) return this.reject("csv.quote", "Quote in unquoted field", field, this.line, this.offset - this.lineStart + 1)
-                this.offset = this.offset + 1
+                if (b == 34) {
+                    this.offset = cursor
+                    return this.reject("csv.quote", "Quote in unquoted field", field, this.line, cursor - this.lineStart + 1)
+                }
+                cursor = cursor + 1
             }
-            fields.append(text.slice(start, this.offset))
+            this.offset = cursor
+            value = text.slice(start, this.offset)
         }
+        if (fixed) fields[field - 1] = value
+        else fields.append(value)
         val end = this.offset
         val delimiter = if (end < text.size) text[end] else -1
         if (delimiter == -1 && this.partial) return Ok<array<string>?>(null)
@@ -133,7 +153,7 @@ fun CsvReader.nextRow(): Result<array<string>?> {
         if (delimiter != -1 && delimiter != 13 && delimiter != 10) {
             return this.reject("csv.afterQuote", "Unexpected byte after closing quote", field, this.line, at)
         }
-        if (fields.size < this.width) {
+        if (field < this.width) {
             return this.reject("csv.width", "Expected ${this.width} fields", field + 1, this.line, at)
         }
         if (delimiter != -1) this.newline()
