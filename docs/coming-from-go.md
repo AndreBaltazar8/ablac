@@ -17,19 +17,16 @@ until you await it. See [Threads](concurrency.md#threads).
 import "abla/io"
 import "abla/channel"
 
-resource class Settings(val factor: int)
-
 fun main {
-    val settings = Shared(Settings(2))
+    val factor = 2
     val jobs = Channel<int>(4)
     val workers: array<Thread<int>> = []
     for (i in 0 until 2) {
-        val config = settings.clone()
         workers.append(thread {
             var total = 0
             while (true) {
                 val job = jobs.receive() ?? break
-                total += job * config.get().factor
+                total += job * factor
             }
             total
         })
@@ -102,15 +99,14 @@ milliseconds. They do not interrupt a blocking `accept()`.
 import "abla/net"
 import "abla/io"
 
-resource class Target(val port: int)
 resource class Peer(val socket: TcpConnection)
 
 fun main: int {
     val server = tcpListenAddress(ipv4Loopback(0))
     if (server.descriptor < 0) return 1
-    val target = Shared(Target(server.localPort()))
+    val port = server.localPort()
     val client = thread {
-        val conn = tcpConnect(ipv4Loopback(target.get().port), 5000)
+        val conn = tcpConnect(ipv4Loopback(port), 5000)
         conn.descriptor >= 0 && conn.writeNetwork("x", 5000).succeeded()
     }
     val socket = server.accept()

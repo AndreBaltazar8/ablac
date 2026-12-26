@@ -87,8 +87,8 @@ fun read(rows: Json) {
     val first = rows[0]
     row
 }
-fun watch(i: int) {
-    val job = thread { i }
+fun watch(i: Json) {
+   val job = thread { i }
     await job
 }
 fun check() {
@@ -496,7 +496,7 @@ checkHints(5, "arguments.ab", process.argv[4], [
 ]);
 checkHints(6, "loops.ab", process.argv[5], [
   ["for.source", 95, 96], ["call.target:unrelated", 132, 133, null, 141], ["index.receiver:Json", 171, 172],
-  ["identifier:row@178", 178, 181, "rows"], ["thread.capture-type:i:i64", 218, 219],
+  ["identifier:row@178", 178, 181, "rows"], ["thread.capture-type:i:Json", 218, 219],
   ["mutex.with.callback-mode", 319, 320], ["ownership.move-required:local.other:m", 345, 346],
   ["ownership.move-required:local.second:shared", 398, 399], ["ownership.move-required:local.third:weak", 455, 456],
 ]);

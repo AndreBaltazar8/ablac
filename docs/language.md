@@ -3124,7 +3124,8 @@ These have their own page, [concurrency.md](concurrency.md). In brief:
 - `task { ... }` is a cooperative coroutine (`Task<T>`); `await` runs it
   and returns its result ([details](concurrency.md#tasks)).
 - `thread { ... }` starts an OS thread (`Thread<T>`); `await` joins it. A
-  thread may capture only `Shared`, `Mutex` and `Weak` handles and `TVar`s
+  thread may capture a `val` holding a number, `bool`, `string` or enum,
+  `Shared`, `Mutex` and `Weak` handles, `TVar`s and channels
   ([details](concurrency.md#threads)).
 
 ## Transactions

@@ -68,12 +68,13 @@ for (const [ctor, advice] of [['WaitGroup()', 'move(workers)'], ['Channel<int>(2
 }
 compile('own', 'class WaitGroup()\nclass Channel<T>(val x: T)\nfun main { val w = WaitGroup()\n val c = Channel<int>(1) }')
 
-const captures = 'fun main {\n val input = 1\n val n = 2\n val t = thread { n + input }\n await t\n}'
-const notes = refused('captures', captures, 'thread.capture-type:n:', 'val input1 = Shared(Input1(n))', 2)
+const captures = 'fun main {\n var input = 1\n var n = 2\n val t = thread { n + input }\n await t\n}'
+const notes = refused('captures', captures, 'thread.capture-type:n:', 'declare `n` with `by TVar(...)`', 2)
 for (const word of ['n', 'input']) {
   const pos = captures.indexOf(word, captures.indexOf('n + input'))
   assert.ok(notes.includes('source[related]:captures.ab:' + pos + ':' + (pos + word.length)), notes)
 }
+compile('captures-fixed', captures.replace(/var/g, 'val'))
 
 const workers = 'fun main {\n val workers: array<Thread<int>> = []\n workers.append(thread { 1 })\n '
 refused('index', workers + 'val joined = await workers[0]\n}', 'ownership.await-borrow:workers', 'workers.takeAt(i)')

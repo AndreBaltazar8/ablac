@@ -18376,6 +18376,22 @@ class BootstrapAnalyzer(
             this.isTransactionalType(normalized) || this.isChannelType(normalized)
     }
 
+    /** Whether a thread may read the local `name` itself: a `val` or a loop variable holding a number, bool, string or enum.
+     *  Nothing can change the value or the binding, and the closure holds its own copy. A parameter can be assigned to. */
+    fun threadCaptureIsPlain(name: string, type: string): bool {
+        val index = this.visibleLocalIndex(name)
+        index >= 0 && this.locals[index].kind == "val" && !this.nameIsDelegated(name) && this.threadCaptureCanCopy(type)
+    }
+
+    /** A number, bool, string or enum: its value never changes, so a copy is as good. */
+    fun threadCaptureCanCopy(type: string): bool {
+        val normalized = bootstrapNormalizeType(type)
+        if (normalized == "string" || bootstrapScalarTypeUnderlyingValid(normalized)) return true
+        val declared = this.typeDeclarations.find(normalized)
+        declared >= 0 && this.declarations[declared].kind == "type" &&
+            bootstrapScalarTypeUnderlyingValid(bootstrapNormalizeType(this.declarations[declared].resultType))
+    }
+
     // Find a direct write without confusing a shadowing declaration in the
     // thread with the captured binding. Only used after a rejected mutation.
     fun threadWrittenLocal(node: BootstrapExpression, bound: array<string>): string {
@@ -18400,15 +18416,12 @@ class BootstrapAnalyzer(
     fun threadSharedExample(name: string, type: string): string {
         if (type == "LineReader" && bootstrapCliTypeFrom(this, type, "io/lines"))
             return "Keep the reader on the main thread and send each line to workers through a `Channel<string>`."
-        if (!bootstrapIsNumericScalarType(type) && type != "bool" && type != "string")
-            return "Put the data in a resource class before starting the thread. Use `Shared` for reading or `Mutex` for changes."
-        var suffix = ""
-        var n = 0
-        while (this.hasVisibleLocal("input$suffix") || this.typeDeclarations.find("Input$suffix") >= 0) {
-            n += 1
-            suffix = "$n"
+        if (this.threadCaptureCanCopy(type)) {
+            val copy = "Copy it first, as in `val copy = $name`, and use `copy` in the thread."
+            if (!this.localIsMutable(name)) return copy
+            return "$copy If the thread must see later changes, declare `$name` with `by TVar(...)`."
         }
-        return "Declare `resource class Input$suffix(val value: ${bootstrapShownCodeType(type)})`, create `val input$suffix = Shared(Input$suffix($name))` before starting the thread and read `input$suffix.get().value` inside it. Group settings in one resource and clone the handle before sharing it with another worker."
+        "Put the data in a resource class before starting the thread. Use `Shared` for reading or `Mutex` for changes."
     }
 
     // A reader method needs a mutable receiver. If an unsendable reader
@@ -18444,14 +18457,19 @@ class BootstrapAnalyzer(
                 captureType = this.delegateType(name)
             }
             if (name != written && this.hasVisibleLocal(name) &&
-                !this.threadCaptureTypeIsSend(captureType)) {
+                !this.threadCaptureTypeIsSend(captureType) &&
+                !this.threadCaptureIsPlain(name, captureType)) {
                 if ((bootstrapCollectSentences || this.display != null) && this.failedLocal(this.visibleLocalIndex(name))) {
                     capture += 1
                     continue
                 }
                 if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapThreadCaptureHelp(name, captureType)
                 val display = bootstrapCollectSentences || this.display != null
-                if (display) this.headline("A thread cannot capture `$name` of type `${bootstrapShownCodeType(captureType)}`.",
+                if (display && this.threadCaptureCanCopy(captureType) && !this.nameIsDelegated(name))
+                    this.headline("A thread cannot use `$name` directly, because ${if (this.localIsMutable(name)) "a `var`" else
+                        "a parameter"} can still be assigned to.",
+                        bootstrapThreadCaptureHelp(name, captureType), this.threadSharedExample(name, captureType))
+                else if (display) this.headline("A thread cannot capture `$name` of type `${bootstrapShownCodeType(captureType)}`.",
                     bootstrapThreadCaptureHelp(name, captureType), this.threadSharedExample(name, captureType))
                 this.fail("thread.capture-type:$name:$captureType")
                 if (display) {
@@ -25542,11 +25560,9 @@ private fun bootstrapThreadUse(expression: BootstrapExpression, name: string): i
 private fun bootstrapThreadCaptureHelp(name: string, type: string): string {
     val local = bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(name))
     val shown = bootstrapShownCodeType(type)
-    val why = "a thread cannot capture `$local` of type `$shown` even as a read-only local. It can take `Shared`, `Mutex`, `Weak` or `TVar`."
-    if (bootstrapIsNumericScalarType(type) || type == "bool" || type == "string") {
-        return "$why Declare `resource class Input(val value: $shown)`, create `val input = Shared(Input($local))` before starting the thread and read `input.get().value` inside it."
-    }
-    "$why Put the data in a resource class and use `Shared` for reading or `Mutex` for changes."
+    if (bootstrapIsNumericScalarType(type) || type == "bool" || type == "string")
+        return "a thread cannot use a `var` or a parameter directly, because it can still be assigned to. Copy it first, as in `val copy = $local`, and use `copy` in the thread. A `TVar` shares later changes."
+    "a thread can use a `val` or loop variable holding a number, `bool`, `string` or enum, and `Shared`, `Mutex`, `Weak`, `TVar` or `Channel`. `$local` is `$shown`. Put the data in a resource class and use `Shared` for reading or `Mutex` for changes."
 }
 
 private fun bootstrapMutexCallbackModeHelp(callback: BootstrapExpression, element: string): string {

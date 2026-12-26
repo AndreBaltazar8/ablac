@@ -5,8 +5,8 @@ and obtains its result. It does not imply another processor is running it.
 `thread { ... }` starts a concurrent job. On native targets it runs on an
 operating-system thread. Awaiting it joins the thread and gives its result.
 
-The example shares no mutable state. Even a read-only local string or integer
-cannot be captured by a thread. See [two workers sharing file jobs](../concurrency.md#two-workers-ordered-results)
+The example shares no mutable state. A thread may read a `val` around it that
+holds a number, `bool`, `string` or enum. See [two workers sharing file jobs](../concurrency.md#two-workers-ordered-results)
 for a complete example. To share state between threads, use
 `Shared`, `Mutex` and `Weak` according to the ownership rules; an ordinary
 mutable object cannot simply be captured and changed by several threads.

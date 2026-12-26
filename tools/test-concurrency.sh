@@ -42,6 +42,16 @@ if [[ $status -ne 42 ]]; then
     exit 1
 fi
 
+# A thread reads the vals around it: optimized, --fast, ablac run, and at compile time (the program compares that answer).
+plain=tests/cases/concurrency/thread-plain-capture
+for mode in "" --fast; do
+    "$compiler" build "$project_root/$plain.ab" -o "$output_directory/thread-plain-capture" $mode
+    "$project_root/tools/run-limited.sh" "$output_directory/thread-plain-capture" >"$output_directory/plain.out"
+    cmp "$project_root/$plain.txt" "$output_directory/plain.out"
+done
+"$compiler" run "$project_root/$plain.ab" >"$output_directory/plain.out"
+cmp "$project_root/$plain.txt" "$output_directory/plain.out"
+
 rm -f "$output_directory/invalid"
 set +e
 "$compiler" build \
@@ -68,9 +78,9 @@ diagnostics=(
 for diagnostic in "${diagnostics[@]}"; do
     grep -Fq "$diagnostic" "$output_directory/invalid.err"
 done
-grep -Fq 'A thread cannot capture `value` of type `int`.' "$output_directory/invalid.err"
+grep -Fq 'A thread cannot use `value` directly, because a `var` can still be assigned to.' "$output_directory/invalid.err"
 grep -Fq 'note: `value` is captured here' "$output_directory/invalid.err"
-grep -Fq '`resource class Input(val value: int)`, create `val input = Shared(Input(value))` before starting the thread and read `input.get().value` inside it' "$output_directory/invalid.err"
+grep -Fq 'Copy it first, as in `val copy = value`, and use `copy` in the thread.' "$output_directory/invalid.err"
 [[ ! -e $output_directory/invalid ]] || exit 1
 
 defer_fixtures=(invalid-defer-result invalid-defer-control)

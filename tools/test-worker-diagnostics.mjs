@@ -46,11 +46,11 @@ for (const global of [false, true]) {
     global ? 'thread.mutable-global' : 'thread.capture-mutation', 'TVar(false)')
   assert.doesNotMatch(log, /Shared/)
   refused(name + '-read', start + 'done' + end,
-    global ? 'thread.mutable-global' : 'thread.capture-type:done:', 'Shared')
+    global ? 'thread.mutable-global' : 'thread.capture-type:done:', global ? 'Shared' : 'by TVar')
   compile(name + '-fixed', start.replace(flag, 'var done: bool by TVar(false)') +
     'atomic { done = true }' + end)
 }
-refused('another-read', 'fun main {\n var done = false\n val x = true\n val t = thread { done = x }\n await t\n}',
+refused('another-read', 'fun main {\n var done = false\n var x = true\n val t = thread { done = x }\n await t\n}',
   'thread.capture-type:x:bool', 'TVar(false)', 2)
 
 const queue = 'var jobs: array<int> by TVar([])\nfun main { atomic {\n'

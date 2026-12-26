@@ -78,9 +78,11 @@ returns, see [My program never finishes](debugging.md#my-program-never-finishes)
 ## Sharing data
 
 A thread **captures** a local when it uses a name from the enclosing
-function. Even a read-only local string or integer cannot be captured
-directly. A thread can't assign to a captured variable either.
+function. It can't assign to a captured variable. What it may capture:
 
+- A `val` or a loop variable holding a number, `bool`, `string` or enum.
+  The thread gets its own copy. A `var` or a parameter can still be
+  assigned to, so copy it into a `val` first.
 - `Shared<T>`, `Mutex<T>` and `Weak<T>` handles move into the thread.
   Clone a handle first if the caller still needs it.
 - A [channel](#channels) or [TVar](language.md#transactions) can be used
@@ -89,6 +91,21 @@ directly. A thread can't assign to a captured variable either.
 A thread can read an immutable global string, but cannot use an ordinary
 global `var`, even indirectly. See [global access](#global-access) for the
 rules on variables delegated to a TVar.
+
+```abla
+import "abla/io"
+
+fun main {
+    val greeting = "hello"
+    val jobs: array<Thread<string>> = []
+    for (i in 1 until 4) jobs.append(thread { "$greeting $i" })
+    for (job in move(jobs)) println(await job)
+}
+// output:
+// hello 1
+// hello 2
+// hello 3
+```
 
 ### A counter with a Mutex
 
@@ -742,7 +759,7 @@ a yield keeps its locals on the stack.
 | `ownership.await-borrow` | `await` on a borrowed task, such as a loop element |
 | `task.affine-result`, `thread.affine-result` | a task or thread whose result is affine or borrowed |
 | `await.operation` | `await` without an operand |
-| `thread.capture-type` | a local capture must be a `Shared`, `Mutex` or `Weak` handle, a `TVar` or a `Channel` |
+| `thread.capture-type` | a local capture must be a `val` holding a number, `bool`, `string` or enum, a `Shared`, `Mutex` or `Weak` handle, a `TVar` or a `Channel` |
 | `channel.element:<type>` | a channel of a type whose values could change after they are sent |
 | `thread.capture-mutation` | a thread body assigns to a captured variable |
 | `thread.mutable-global` | a thread body names a mutable top-level `var` |
