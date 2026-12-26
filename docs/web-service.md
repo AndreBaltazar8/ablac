@@ -4,7 +4,14 @@ This loopback service stores a count for each item. A POST of
 `{"name": "red tea", "count": 0}` creates an entry. A GET of
 `/stock/red%20tea?label=a+b` should return a count of zero and the label
 `"a b"`. Save the first file as `api.ab` and the second as `stock.test.ab`
-in an empty directory on Linux.
+in an empty directory on Linux. After each edit, build and test together.
+
+```sh
+ablac build api.ab -o api && ablac test stock.test.ab
+```
+
+The test launches `./api`. Running the test alone can give you a passing
+result for yesterday's executable. The `&&` skips the test if the build fails.
 
 ## Decode and validate before changing state
 
@@ -15,8 +22,9 @@ The two parsers report failure differently.
 | JSON body | `if (!body.succeeded)` | Read fields from `body.value`. |
 | Query | `if (query is Err)` | Use `query.value.single("label")` to require exactly one label. Check that result too. |
 
-`intOrNull` rejects a quoted number. Falling back to zero would make a bad
-count indistinguishable from a genuine zero. The decoder also rejects a name
+`intOrNull` rejects a quoted number. `value.get("count").asInt()`
+returns zero for a missing field, a quoted number or a fraction. Here zero is
+a real stock count, so validate before saving. The decoder also rejects a name
 that cannot serve as one path segment. The router gives you the raw segment.
 Decode it once with `percentDecode`. In a path, a plus stays a plus. In a
 query, a plus means a space.
@@ -32,10 +40,19 @@ import "abla/io"
 import "abla/net"
 import "abla/json"
 import "abla/process/environment"
+import "abla/process/time"
 import "abla/integer"
 
 class Item(val name: string, val count: int)
 class State(val stock: Map<string, int>, val upstream: int)
+
+var stopping: bool by TVar(false)
+var ticks: int by TVar(0)
+
+fun health(req: HttpRequest, var state: State): HttpResponse {
+    val count = atomic { ticks }
+    httpJsonValue($json {"ticks": count})
+}
 
 fun bad(message: string): HttpResponse = httpJsonValue($json {"error": message}, 400)
 
@@ -97,6 +114,7 @@ fun main: int {
     val router = httpContextRouter<State>()
     router.post("/stock", save)
     router.get("/stock/:name", readStock)
+    router.get("/health", health)
     router.get("/check", checkStock)
     router.notFound(missing)
     val opts = httpEventServerOptions().copy(drainTimeoutMilliseconds = 500)
@@ -105,10 +123,25 @@ fun main: int {
         eprintln(jsonStringify($json {"event": "bind", "error": server.listenError()}))
         return 1
     }
+    val heartbeat = thread {
+        while (!atomic { stopping }) {
+            sleep(100)
+            atomic { ticks += 1 }
+        }
+    }
     println(jsonStringify($json {"event": "listen", "port": server.localPort()}))
-    server.run()
+    val status = server.run()
+    atomic { stopping = true }
+    await heartbeat
+    status
 }
 ```
+
+The heartbeat runs on a [thread](concurrency.md#threads) while the event loop
+serves requests. Read `/health` twice a second apart to see the counter advance.
+A [task](concurrency.md#tasks) first awaited after `server.run()` would only
+start at shutdown. When the loop returns, main sets the stop flag and waits
+for the thread to finish before returning the server status.
 
 The event loop accepts concurrent connections and runs one handler at a
 time. The router passes the same store to each handler. Use `var state`
@@ -121,7 +154,7 @@ cost before choosing to save on each write.
 A missing or unsupported Content-Type gets a JSON 415. Invalid JSON gets a
 JSON 400. An unmatched route reaches `missing`, which returns a JSON 404.
 The server can also reject a malformed request or an oversized body with a
-plain 400 **before dispatch**. A client should check the response type
+plain 400 **before dispatch**. For HTTP/1 the default `maximumBodyBytes` is 1 MiB. A client should check the response type
 before decoding an error as JSON.
 
 The optional `/check` route calls a second service on loopback. The first
@@ -150,7 +183,7 @@ Send SIGTERM to stop accepting connections and drain pending responses.
 
 ## Test on a free port
 
-Run `ablac test stock.test.ab` after building `./api`. The test starts the
+Use the combined command at the top of this page. The test starts the
 child with port zero and reads its first JSON log record. The child prints it
 only after binding. [The line reader](stdlib/system.md#read-lines-while-a-command-runs)
 bounds the wait and the record size. This short test produces just one
@@ -192,11 +225,15 @@ fun integration(): int {
     if (!record.succeeded || record.value.stringOrNull("event") != "listen") return 1
     val port = record.value.intOrNull("port") ?? return 1
     val client = httpIpv4Client("127.0.0.1:$port", "127.0.0.1", port, 4096, 250, 400)
+    val health = client.send(httpGet("/health")).response
+    expectEqual(health.status, 200)
+    expectEqual(health.parseJson().value.intOrNull("ticks") != null, true)
     val missing = client.send(httpGet("/nowhere")).response
     expectEqual(missing.status, 404)
     expectEqual(missing.parseJson().value.stringOrNull("error") ?? "", "no such route")
     expectEqual(client.send(httpGet("/stock/tea?label=x")).response.status, 404)
     expectEqual(client.send(httpPost("/stock", "{}")).response.status, 415)
+    expectEqual(client.send(httpPostJson("/stock", $json {"name": "tea"})).response.status, 400)
     expectEqual(client.send(httpPostJson("/stock", $json {"name": "tea", "count": "0"})).response.status, 400)
     expectEqual(client.send(httpPostJson("/stock", $json {"name": "red tea", "count": 0})).response.status, 201)
     val fetched = client.send(httpGet("/stock/red%20tea?label=a+b"))

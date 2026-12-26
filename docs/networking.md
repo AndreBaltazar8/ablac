@@ -197,6 +197,11 @@ path pattern to a handler, and `dispatch` runs it for one request. The
 same router serves `serveHttp(router, port)`, the event server below, or a
 test that builds requests by hand.
 
+For unversioned routes on both routers, the first registered match wins.
+Register a literal path like `/users/me` before `/users/:id`, or the latter
+will capture `me` as the ID. A colon introduces a parameter. Braces in
+`/users/{id}` are literal characters, and a trailing slash changes the match.
+
 For a direct `dispatch` test, `httpGet`, `httpPost` and `httpRequest` keep the
 path exactly as supplied. For example, `httpGet("/users?q=red")` leaves the
 query empty and the path includes `?q=red`, so a route for `/users` misses.
@@ -208,6 +213,8 @@ import "abla/io"
 import "abla/http"
 import "abla/json"
 
+fun currentUser(request: HttpRequest): HttpResponse = httpText("current user")
+
 fun showUser(request: HttpRequest): HttpResponse =
     httpText("user ${request.routeParameter("id")}, verbose=${request.queryParameter("verbose")}")
 
@@ -216,8 +223,10 @@ fun createUser(request: HttpRequest): HttpResponse =
 
 fun main {
     val router = httpRouter()
+    router.get("/users/me", currentUser)
     router.get("/users/:id", showUser)
     router.post("/users", createUser)
+    println(router.dispatch(httpGet("/users/me")).body)
     val literal = httpGet("/users/42?verbose=1")
     println("path=${literal.path} query=[${literal.query}]")
     val first = router.dispatch(httpParseRequest("GET /users/42?verbose=1 HTTP/1.1\r\nHost: example\r\n\r\n"))
@@ -228,6 +237,7 @@ fun main {
     println("${missing.status} ${httpStatusReason(missing.status)}")
 }
 // output:
+// current user
 // path=/users/42?verbose=1 query=[]
 // 200 user 42, verbose=1
 // 201 application/json {"created":"Ada \"Ace\""}
@@ -1031,7 +1041,10 @@ origin open (a CDN, a load balancer) moves to
 handlers; `options` sets the connection ceiling (1023), header and body
 limits (16 KiB, 1 MiB), the requests allowed on one connection (1000), the idle
 timeout (30 s), the gzip threshold (256 bytes; a huge value turns gzip off)
-and the drain time at SIGTERM. Handlers still run on the one loop thread, so
+and the drain time at SIGTERM. For HTTP/1, exceeding `maximumBodyBytes`
+(default 1 MiB) gives a plain 400 `bad request` before dispatch. The HTTP/2
+server returns 413 for an oversized buffered request.
+Handlers still run on the one loop thread, so
 a handler that blocks holds every connection, as it does in the blocking
 server.
 
