@@ -34,3 +34,26 @@ class ByteBuffer { fun appendByte(value: string) {} }
 fun main { ByteBuffer().appendByte(255) }
 AB
 has 'to make text of it'
+reject 1 <<'AB'
+import "abla/yaml"
+fun numeric(x: Yaml): bool = x.isNumber
+fun main {}
+AB
+has 'Use `.isNumber()`'
+reject 1 <<'AB'
+import "abla/yaml"
+fun count(x: Yaml): int = x.keys().size
+fun main {}
+AB
+has 'Use `.keys`'
+accept <<'AB'
+import "abla/yaml"
+fun numeric(x: Yaml): bool = x.isNumber()
+fun count(x: Yaml): int = x.keys.size
+fun main {}
+AB
+reject 1 <<'AB'
+class Counter { fun plus(n: int): int = n }
+fun main { val n = Counter().plus }
+AB
+if grep -F 'Use `.plus()`' "$tmp/errors"; then exit 1; fi

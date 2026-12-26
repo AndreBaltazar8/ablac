@@ -14219,7 +14219,29 @@ class BootstrapAnalyzer(
         bootstrapSuggestName(name, this.memberCandidates(owner, false, examples))
     }
 
+    // A readable field and a zero-argument method have different spellings.
+    // Prefer the exact name over a near miss, but never offer an inaccessible call.
+    fun canCallWithoutArguments(owner: string, name: string): bool {
+        val entry = this.methodDeclarations.find(owner, name)
+        if (entry < 0 || this.methodRequiredParameterCount(owner, name) != 0 ||
+            this.privateExtensionModule(owner, name) != "") return false
+        val method = this.methodDeclarations.declarations[entry]
+        if (method.kind != "fun" || method.typeParameters.size != 0 ||
+            (this.trustedDepth == 0 && bootstrapTrustedOnlySpec(method) != "")) return false
+        if (method.extensionOwner != "") return this.declarationReachable(method)
+        !method.isPrivate || bootstrapGenericSourceFile(method.sourceIdentity) == bootstrapGenericSourceFile(this.currentSourceIdentity)
+    }
+
+    fun canReadField(owner: string, name: string): bool {
+        val examples: array<string> = []
+        this.memberCandidates(owner, true, examples).contains(name)
+    }
+
     fun fieldHelp(owner: string, name: string): void {
+        if ((bootstrapCollectSentences || this.display != null) && this.canCallWithoutArguments(owner, name)) {
+            this.diagnostics = "${this.diagnostics}help: Use `.$name()` to call the method.\n"
+            return
+        }
         if (!this.suggestionAllowed()) return
         val examples: array<string> = []
         val near = bootstrapSuggestNames(name, this.memberCandidates(owner, true, examples))
@@ -23639,6 +23661,9 @@ fun bootstrapInferMemberCall(
             if (bootstrapIsNullableFunctionType(fieldType)) {
                 // A field holding a function that may be null: no method of that name, and the field is called after a check.
                 analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapNullableFunctionCallHelp("${bootstrapShownType(receiver)}.${expression.text}", fieldType, expression.text)}\n"
+            } else if (suppliedCount == 0 && fieldType != "unknown" && !bootstrapIsFunctionType(fieldType) &&
+                (bootstrapCollectSentences || analyzer.display != null) && analyzer.canReadField(receiver, expression.text)) {
+                analyzer.diagnostics = "${analyzer.diagnostics}help: Use `.${expression.text}` to read the field.\n"
             } else if (expression.text == "sameElements" && bootstrapIsArrayType(receiver) &&
                 !bootstrapEqualityByValueType(bootstrapArrayElementType(receiver))) {
                 analyzer.diagnostics = "${analyzer.diagnostics}help: Use `xs.sameElementsBy(ys) { x, y -> … }` from `abla/array/equality` to choose how to compare the elements.\n"
