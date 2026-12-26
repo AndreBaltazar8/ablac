@@ -239,3 +239,26 @@ fun first(row: array<string>?): string {
 }
 fun main {}
 AB
+
+reject 1 <<'AB'
+import "abla/csv"
+import "abla/result"
+fun main {
+    var r = csvReader("a,b").unwrap()
+    for (row in r) { val first = row[0] }
+}
+AB
+has 'Call `r.nextRow()` in a `while` loop'
+has 'Handle an error first'
+has 'end of file'
+reject 1 <<'AB'
+import "abla/io/lines"
+fun read(var lines: LineReader) { for (line in lines) {} }
+fun main {}
+AB
+has 'Call `lines.readLine` with a byte limit'
+reject 1 <<'AB'
+class CsvReader(val n: int)
+fun main { for (row in CsvReader(1)) {} }
+AB
+has 'Use an array, a string, a generator or a range'
