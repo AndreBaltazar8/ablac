@@ -1,0 +1,92 @@
+// Two big-endian words. The first eight bytes usually decide. On ties,
+// compare the next seven and the length capped at 16 (so "a" precedes
+// "a\0"), then the remaining bytes for strings longer than 15. Flip
+// the high bit so a signed int comparison gives unsigned byte order.
+private fun prefix(text: string, start: int): int {
+    var word = 0
+    for (i in start until start + 8) {
+        word = word << 8
+        if (i == 15) word = word | (if (text.size > 15) 16 else text.size)
+        else if (i < text.size) word = word | text[i]
+    }
+    word ^ -9223372036854775808
+}
+
+private @inline fun before(keys: array<string>, words: array<int>, tails: array<int>, ids: array<int>, a: int, b: int, descending: bool): bool {
+    if (words[a] != words[b]) return if (descending) words[a] > words[b] else words[a] < words[b]
+    val x = tails[ids[a]]
+    val y = tails[ids[b]]
+    if (x != y) return if (descending) x > y else x < y
+    if ((x & 255) < 16) return false
+    val left = keys[ids[if (descending) b else a]]
+    val right = keys[ids[if (descending) a else b]]
+    var i = 15
+    while (i < left.size && i < right.size) {
+        if (left[i] != right[i]) return left[i] < right[i]
+        i += 1
+    }
+    left.size < right.size
+}
+
+fun indices(keys: array<string>, descending: bool): array<int> {
+    if (keys.size < 32) {
+        val ids: array<int> = []
+        for (key in keys) {
+            val id = ids.size
+            ids.append(id)
+            var j = id
+            while (j > 0) {
+                val prev = ids[j - 1]
+                val earlier = if (descending) keys[prev] < key else key < keys[prev]
+                if (!earlier) break
+                ids[j] = prev
+                j -= 1
+            }
+            ids[j] = id
+        }
+        return ids
+    }
+    val size = keys.size
+    val words = filledArray(size, 0)
+    val tails = filledArray(size, 0)
+    val scratch = filledArray(size, 0)
+    val first = filledArray(size, 0)
+    val second = filledArray(size, 0)
+    for (i in 0 until size) {
+        words[i] = prefix(keys[i], 0)
+        tails[i] = prefix(keys[i], 8)
+        first[i] = i
+    }
+    // Merge the hot words alongside their indices. Read tails by original
+    // index only on ties. The left run wins when both keys compare equal.
+    var width = 1
+    var odd = false
+    while (width < size) {
+        val from = if (odd) scratch else words
+        val to = if (odd) words else scratch
+        val src = if (odd) second else first
+        val dst = if (odd) first else second
+        var start = 0
+        while (start < size) {
+            val mid = if (start + width < size) start + width else size
+            val end = if (mid + width < size) mid + width else size
+            var left = start
+            var right = mid
+            for (i in start until end) {
+                if (right < end && (left == mid || before(keys, from, tails, src, right, left, descending))) {
+                    dst[i] = src[right]
+                    to[i] = from[right]
+                    right += 1
+                } else {
+                    dst[i] = src[left]
+                    to[i] = from[left]
+                    left += 1
+                }
+            }
+            start = end
+        }
+        odd = !odd
+        width *= 2
+    }
+    if (odd) second else first
+}

@@ -21,6 +21,7 @@ run() {
 run checked-int checked
 run array-count 0
 run array-equality equal
+run string-sort sorted
 cat > "$out/objects.ab" <<'EOF'
 import "abla/array/equality"
 class Item(val id: int)
