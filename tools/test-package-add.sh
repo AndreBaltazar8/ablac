@@ -8,6 +8,7 @@ export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$work/gi
 export ABLA_PACKAGE_CACHE="$work/cache"
 export ABLA_PACKAGE_INDEX_URL="file://$work/index.toml"
 git config --global uploadpack.allowFilter true
+git config --global "url.file://$work/unlisted/.insteadOf" https://
 
 repo() {
     local name=$1
@@ -35,6 +36,7 @@ record() {
 mkdir -p "$work/no-manifest" "$work/app/src"
 if "$compiler" package add first --project "$work/no-manifest" > "$work/out" 2> "$work/err"; then exit 1; fi
 grep -F 'missing package manifest' "$work/err"
+grep -F 'ablac new my-app' "$work/err"
 [[ -z $(ls -A "$work/no-manifest") && ! -s "$work/out" ]]
 [[ ! -e "$work/cache" ]]
 
@@ -64,6 +66,7 @@ git -C "$work/second" branch v1.2.0 # A branch of the same name must not win.
 grep -Fx 'Repository: owner/second' "$work/out"
 grep -Fx 'Name: second' "$work/out"
 grep -Fx '  v1.2.0' "$work/out"
+grep -F 'ablac package add owner/second' "$work/out"
 "$compiler" package info first > "$work/out"
 grep -Fx 'Catalog description: First library' "$work/out"
 grep -Fx 'Description: First manifest' "$work/out"
@@ -75,7 +78,20 @@ printf 'name = "app"\nentry = "src/main.ab"\n' > "$app/abla.toml"
 printf 'import "deps.ab"\nfun main: int = 0\n' > "$app/src/main.ab"
 printf '// Keep this source.\n' > "$app/src/deps.ab"
 printf '// Outside the entry graph.\n' > "$app/src/unused.ab"
+# Updating the entry graph alone does not discover an import in a separate test.
+(
+    cd "$app"
+    mkdir tests
+    printf '%s\n' 'import github("owner/first")' 'fun main: int = firstValue() - 40' >tests/use.test.ab
+    for lock in missing empty; do
+        if [[ $lock == empty ]]; then "$compiler" package update; fi
+        if "$compiler" test tests >out 2>err; then exit 1; fi
+        grep -F 'ablac package add owner/first' err
+    done
+)
 (cd "$app" && "$compiler" package add FIRST) > "$work/out"
+grep -Fx 'Review abla.lock and commit it with src/main.ab.' "$work/out"
+(cd "$app" && "$compiler" test tests --offline)
 grep -Fx 'Name: first' "$work/out"
 grep -Fx 'import github("owner/first")' "$app/src/main.ab"
 diff -u <(printf '"HEAD"\n"%s"\n' "$first_pin") <(record first)

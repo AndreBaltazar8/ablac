@@ -44,6 +44,7 @@ grep -F 'Using the cached package index' "$work/error"
 # A separate index URL cannot borrow this fixture's cache.
 if ABLA_PACKAGE_INDEX_URL="file://$work/other" "$compiler" package search RESP --offline > "$work/output" 2> "$work/error"; then exit 1; fi
 grep -F 'no usable cached package index' "$work/error"
+grep -F 'ablac package search abla' "$work/error"
 [[ ! -s "$work/output" ]]
 
 "$compiler" package info --offline ReDiS > "$work/output" 2> "$work/error"
@@ -59,6 +60,7 @@ grep -F "package 'web' is ambiguous. Use owner/abla-web or another/abla-web." "$
 [[ ! -s "$work/output" ]]
 if "$compiler" package info missing --offline > "$work/output" 2> "$work/error"; then exit 1; fi
 grep -F "package 'missing' is not in the index" "$work/error"
+grep -F 'ablac package search abla' "$work/error"
 [[ ! -s "$work/output" ]]
 
 # A malformed record after a match must neither replace the cache nor

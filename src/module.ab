@@ -1,4 +1,5 @@
 import "package_help.ab"
+import "package_catalog.ab"
 import "abla/unsafe/memory/raw"
 import "source_rewrite.ab"
 import "json_construction.ab"
@@ -1758,6 +1759,24 @@ fun bootstrapLiteralImportCurrent(rootManifest: string, dependency: BootstrapPac
         Path(vendor).child(".abla-digest").readText() == package.digest
 }
 
+// A test can import a package outside the graph that package update visits.
+// Only print a command when it would add the same GitHub entry and selector.
+private fun bootstrapTestDependencyHelp(dependency: BootstrapPackageDependency): string {
+    val name = dependency.name
+    if (dependency.provider == "git" && dependency.selectorKind != "head") {
+        return " For a test-only dependency, add `$name` with the same git and ${dependency.selectorKind} under `[dependencies]` in abla.toml."
+    }
+    if (dependency.provider == "git" && dependency.identity.startsWith("github:") &&
+        dependency.selectorKind == "head" && dependency.subpaths.size == 0) {
+        val repo = dependency.identity.slice(7, dependency.identity.size)
+        if (packageCatalogRepositoryValid(repo) && repo.endsWith("/$name") &&
+            dependency.source == "https://github.com/$repo.git") {
+            return " If only tests import it, `ablac package add $repo` in the project directory adds it to the project entry and writes abla.lock."
+        }
+    }
+    ""
+}
+
 // Only diagnose an absent row when a valid lock proves it. A package
 // that is locked but unavailable needs a different remedy.
 private fun bootstrapUnresolvedProvider(rootManifest: string, entry: string, dependency: BootstrapPackageDependency,
@@ -1768,14 +1787,13 @@ private fun bootstrapUnresolvedProvider(rootManifest: string, entry: string, dep
     } else {
         val lock = bootstrapPackageReadLock(Path(rootManifest).parent().child("abla.lock").text)
         if (!lock.valid && lock.diagnostic.startsWith("error[E_PACKAGE_LOCK_MISSING]:")) {
-            return "error[E_PACKAGE_IMPORT]: `$name` has no abla.lock. Run `ablac package update` in the project directory and review abla.lock.\n$site"
+            return "error[E_PACKAGE_IMPORT]: `$name` has no abla.lock.\n$site" +
+                "help: Run `ablac package update` in the project directory for imports reachable from the project entry or listed in the manifest.${bootstrapTestDependencyHelp(dependency)} Review abla.lock.\n"
         }
         if (lock.valid && bootstrapPackageLockIndex(lock.packages, name) < 0) {
-            val manifest = if (dependency.provider == "git" && dependency.selectorKind != "head")
-                " For a test-only dependency, add `$name` with the same git and ${dependency.selectorKind} under `[dependencies]` in abla.toml."
-                else ""
+            val manifest = bootstrapTestDependencyHelp(dependency)
             return "error[E_PACKAGE_IMPORT]: package `$name` imported by `$identity` has no entry in abla.lock\n$site" +
-                "help: `ablac package update` follows imports from the project entry and reads manifest dependencies.$manifest Run it after updating the project.\n"
+                "help: Run `ablac package update` in the project directory for imports reachable from the project entry or listed in the manifest.$manifest Review abla.lock.\n"
         }
     }
     "error[E_PACKAGE_IMPORT]: locked package `$name` could not be resolved from module `$identity`. Restore the matching vendor directory or run `ablac package install` when the source is available.\n$site"
@@ -2798,6 +2816,9 @@ fun bootstrapProjectDescriptor(root: string): BootstrapProjectDescriptor {
     if (!valid) {
         val example = if (projectRoot.child("main.ab").exists()) "`entry = \"main.ab\"`" else "`entry = \"src/main.ab\"` for src/main.ab"
         diagnostic = "missing package manifest: ${manifest.text}\nhelp: create it with a project name and relative entry on separate lines, for example `name = \"app\"` and $example"
+        if (!projectRoot.child("main.ab").exists() && !entry.exists()) {
+            diagnostic = "$diagnostic\nFor a new project, run `ablac new my-app` in its parent directory, then `cd my-app`."
+        }
     }
     val grammar = bootstrapManifestProblem(manifest.text, false)
     if (valid && grammar != "") {
