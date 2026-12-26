@@ -478,11 +478,11 @@ const checkHints = (id, file, log, expected) => {
     } else if (d.fixes?.length) fail("unexpected correction for " + message);
   }
 };
-// Both views start at the same byte. For an unknown call the CLI keeps its
+// Both views start at the same byte. For an unknown call or method the CLI keeps its
 // point and the editor covers the entire written name (optional fifth field).
 checkHints(4, "fallback.ab", process.argv[3], [
   ["identifier:absentValue@53", 53, 64], ["call.target:absentFunction", 90, 91, null, 104],
-  ["method.unknown:Box<i64>.absentMethod@151", 151, 152],
+  ["method.unknown:Box<i64>.absentMethod@151", 151, 152, null, 163],
   ["comparison.type:nullable:i64:string", 200, 201], ["comparison.type:Box<i64>:Box<i64>", 255, 256],
   ["if.condition", 287, 288], ["logical.type", 325, 326], ["logical.type", 372, 373],
 ]);
