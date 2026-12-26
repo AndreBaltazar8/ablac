@@ -224,3 +224,18 @@ AB
 has 'does not declare a `Result`'
 has 'if (next is Err)'
 has 'identifier:missing'
+
+reject 1 <<'AB'
+fun first(row: array<string>?): string = row[0]
+fun main {}
+AB
+has '`row` is `array<string>?` and may be null'
+has 'Handle `null` before indexing'
+has 'index.receiver:nullable:array:string'
+accept <<'AB'
+fun first(row: array<string>?): string {
+    if (row == null) return ""
+    row[0]
+}
+fun main {}
+AB
