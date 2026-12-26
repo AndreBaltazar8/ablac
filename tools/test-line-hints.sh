@@ -16,7 +16,7 @@ fun main {
 }
 EOF
     reject
-    grep -F 'fileLines(path)' "$out/error" >/dev/null
+    grep -F 'use `fileLines` on the path' "$out/error" >/dev/null
     grep -F 'abla/io/lines' "$out/error" >/dev/null
     sed -i '1cclass Path(val name: string)' "$out/main.ab"
     reject
