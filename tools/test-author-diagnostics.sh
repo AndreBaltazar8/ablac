@@ -147,3 +147,13 @@ has 'Restore the vendor tree for the reviewed lock'
 lacks 'package update'
 mv vendor old-vendor
 mv "$dir/saved-cache" "$dir/cache"
+
+echo "import importSubpath($(provider kit), \"src/math.ab\") as p
+fun main: int = p.boxes(0)" >main.ab
+refuse 1 package update
+has E_PACKAGE_SUBPATH_MISSING
+has 'Use "math"'
+sed 's,src/math.ab,math,' main.ab >fixed
+mv fixed main.ab
+"$cc" package update
+"$cc" --emit-llvm --offline main.ab >/dev/null
