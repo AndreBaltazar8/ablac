@@ -20043,14 +20043,12 @@ class BootstrapAnalyzer(
     fun budgetStopped(): BootstrapSemanticResult =
         BootstrapSemanticResult([], 1, 0, "", this.mutableReceivers, this.compileEffects, [], [], [], [], [], [])
 
-    fun analyze(parsed: BootstrapParseResult): BootstrapSemanticResult {
-        this.stackDepthStoppedSources = parsed.stackDepthStoppedSources
-        this.errors = this.errors + parsed.errors
-        this.enumsPresent = bootstrapProgramHasEnums(parsed.declarations)
-        this.prepareSymbolIndex(parsed.declarations.size)
+    // analyze's passes, each a function of its own: as one, it was past the size where LLVM's register allocator orders spills
+    // by address, and the compiler built from the same source came out in two forms. Each answers true when the analysis budget ran out.
+    fun checkCapabilityGrants(parsed: BootstrapParseResult): bool {
         var capabilityAction = 0
         while (capabilityAction < parsed.actions.size) {
-            if ((capabilityAction & 63) == 0 && bootstrapAnalysisBudgetExpired()) return this.budgetStopped()
+            if ((capabilityAction & 63) == 0 && bootstrapAnalysisBudgetExpired()) return true
             val staged = parsed.actions[capabilityAction]
             if (staged.kind == "compile" && staged.children.size == 1) {
                 val request = staged.children[0]
@@ -20086,6 +20084,599 @@ class BootstrapAnalyzer(
             }
             capabilityAction = capabilityAction + 1
         }
+        false
+    }
+
+    // `selectedExtensions`: the file whose extensions the passes before selected last.
+    fun checkFunctionBodies(parsed: BootstrapParseResult, extensionClashes: array<BootstrapExtensionClash>, selectedExtensions: string): bool {
+        var extensionSource = selectedExtensions
+        var index = 0
+        while (index < parsed.declarations.size) {
+            if ((index & 63) == 0 && bootstrapAnalysisBudgetExpired()) return true
+            val declaration = parsed.declarations[index]
+            this.currentSourceIdentity = declaration.sourceIdentity
+            bootstrapFloatDemandSource = this.currentSourceIdentity
+            if (extensionClashes.size > 0 && extensionSource != declaration.sourceIdentity) {
+                extensionSource = declaration.sourceIdentity
+                this.methodDeclarations.selectLocalExtensions(extensionClashes, extensionSource)
+            }
+            this.currentGeneratedNamespace = declaration.generatedNamespace
+            this.currentGeneratedOriginBegin = declaration.generatedOriginBegin
+            this.currentGeneratedOriginEnd = declaration.generatedOriginEnd
+            this.overloadBodyBegin = declaration.begin
+            this.overloadBodyEnd = declaration.end
+            this.initEdges.owner = index
+            this.initEdges.declaration = index
+            var nakedAnnotation = -1
+            var inlineAnnotation = -1
+            var noinlineAnnotation = -1
+            var annotation = 0
+            if ((declaration.kind == "class" || declaration.kind == "type" ||
+                declaration.kind == "interface") && bootstrapIsMachineValueType(declaration.name)) {
+                this.fail("simd.type-name:${declaration.name} is a type of the language")
+            }
+            while (annotation < declaration.annotations.size) {
+                if (declaration.annotations[annotation] == "export" ||
+                    declaration.annotations[annotation] == "exportChecked" ||
+                    declaration.annotations[annotation] == "exportLocal") {
+                    var vectorSignature =
+                        bootstrapIsMachineValueType(bootstrapNormalizeType(declaration.resultType))
+                    for (parameter in declaration.parameterTypes) {
+                        if (bootstrapIsMachineValueType(bootstrapNormalizeType(parameter))) vectorSignature =
+                            true
+                    }
+                    if (vectorSignature) {
+                        this
+                            .fail("simd.export:${declaration.name}: a vector, secret or uint256 can't cross an export")
+                    }
+                }
+                if (declaration.annotations[annotation] == "naked") {
+                    nakedAnnotation = annotation
+                }
+                if (declaration.annotations[annotation] == "inline") {
+                    inlineAnnotation = annotation
+                }
+                if (declaration.annotations[annotation] == "noinline") {
+                    noinlineAnnotation = annotation
+                }
+                // A library's reviewed promise that a global never changes
+                // once built, which threads may then share (ct_init.ab).
+                if (declaration.annotations[annotation] == "threadShared") {
+                    if (declaration.kind != "val") {
+                        this.fail("threadShared.val:${declaration.name}")
+                    } else if (!bootstrapStandardLibraryModuleSource(
+                        declaration.sourceIdentity
+                    )) this.fail("threadShared.library:${declaration.name}")
+                }
+                if (declaration.annotations[annotation] == "section") {
+                    if (declaration.kind != "fun" ||
+                        declaration.extensionOwner != "") {
+                        this.fail("section.function:${declaration.name}")
+                    }
+                    if (annotation >= declaration.annotationArguments.size ||
+                        declaration.annotationArguments[annotation].kind !=
+                            "string" ||
+                        declaration.annotationArguments[annotation].text ==
+                            "") {
+                        this.fail("section.arguments:${declaration.name}")
+                    }
+                }
+                if (declaration.annotations[annotation] == "target") {
+                    this.validateTargetAnnotation(declaration, annotation)
+                }
+                if (declaration.annotations[annotation] == "hostImport" &&
+                    (declaration.kind != "extern" || declaration.externalLibrary != "c")) {
+                    this.fail("hostImport.extern:${declaration.name}")
+                }
+                if (declaration.annotations[annotation] == "wasmImport") {
+                    if (declaration.kind != "extern" ||
+                        declaration.externalLibrary != "c") {
+                        this.fail("wasmImport.extern:${declaration.name}")
+                    }
+                    var wasmImportValid = false
+                    if (annotation < declaration.annotationArguments.size) {
+                        val wasmImport =
+                            declaration.annotationArguments[annotation]
+                        if (wasmImport.kind == "string") {
+                            wasmImportValid = wasmImport.text != ""
+                        }
+                        if (wasmImport.kind == "array" &&
+                            wasmImport.children.size >= 1 &&
+                            wasmImport.children.size <= 2) {
+                            wasmImportValid = true
+                            var part = 0
+                            while (part < wasmImport.children.size) {
+                                if (wasmImport.children[part].kind !=
+                                        "string" ||
+                                    wasmImport.children[part].text == "") {
+                                    wasmImportValid = false
+                                }
+                                part = part + 1
+                            }
+                        }
+                    }
+                    if (!wasmImportValid) {
+                        this.fail("wasmImport.arguments:${declaration.name}")
+                    }
+                }
+                annotation = annotation + 1
+            }
+            if (noinlineAnnotation >= 0) {
+                if (declaration.kind != "fun" ||
+                    declaration.extensionOwner != "") {
+                    this.fail("noinline.function:${declaration.name}")
+                }
+                if (noinlineAnnotation >=
+                    declaration.annotationArguments.size ||
+                    declaration.annotationArguments[noinlineAnnotation].kind !=
+                        "missing") {
+                    this.fail("noinline.arguments:${declaration.name}")
+                }
+                if (inlineAnnotation >= 0) {
+                    this.fail("noinline.inline:${declaration.name}")
+                }
+            }
+            if (nakedAnnotation >= 0) {
+                if (declaration.kind != "fun" ||
+                    declaration.extensionOwner != "") {
+                    this.fail("naked.function:${declaration.name}")
+                }
+                if (nakedAnnotation >=
+                    declaration.annotationArguments.size ||
+                    declaration.annotationArguments[nakedAnnotation].kind !=
+                        "missing") {
+                    this.fail("naked.arguments:${declaration.name}")
+                }
+                if (!declaration.isTrusted) {
+                    this.fail("naked.trusted:${declaration.name}")
+                }
+                if (inlineAnnotation >= 0) {
+                    this.fail("naked.inline:${declaration.name}")
+                }
+                var nakedBody = declaration.expression
+                if (nakedBody.kind == "block" &&
+                    nakedBody.children.size == 1) {
+                    nakedBody = nakedBody.children[0]
+                }
+                if (nakedBody.kind != "call" ||
+                    this.functionExternalLibrary(
+                        nakedBody.text
+                    ) != "inline-assembly" ||
+                    nakedBody.children.size != 2) {
+                    this.fail("naked.inline-assembly-body:${declaration.name}")
+                }
+            }
+            // The probe (overload.ab) types only the bodies it may resolve in.
+            if (
+                (declaration.kind == "fun" ||
+                 declaration.kind == "compile.fun") &&
+                declaration.expression.kind != "missing" &&
+                (this.overloads.keys.size == 0 || this.overloads.probes(declaration)) &&
+                (!this.generics.probing || this.generics.probes(declaration))
+            ) {
+                val functionLocals: array<BootstrapSymbol> = []
+                if (declaration.extensionOwner != "") {
+                    var receiverKind = "parameter"
+                    if (this.methodReceiverKind(
+                            bootstrapNormalizeType(declaration.extensionOwner),
+                            declaration.name
+                        ) == "var") {
+                        receiverKind = "mutable.parameter"
+                    }
+                    functionLocals.append(BootstrapSymbol(
+                        "this",
+                        receiverKind,
+                        bootstrapNormalizeType(declaration.extensionOwner),
+                        0,
+                        "",
+                        ""
+                    ))
+                }
+                // A program's `main` takes no parameters (docs/language.md, Programs): the platform's entry calls it with none, so
+                // `fun main(args: array<string>)` built and then trapped at start.
+                if (declaration.name == "main" && declaration.kind == "fun" && declaration.extensionOwner == "" &&
+                    declaration.externalLibrary == "" && declaration.parameters.size > 0) {
+                    bootstrapPendingTypedHelp = "read the program's arguments with processArgument(index), index 0 the first, and processArgumentCount() (abla/process/arguments)"
+                    this.headline("`main` takes no parameters.")
+                    this.fail("main.parameters")
+                }
+                var parameter = 0
+                while (parameter < declaration.parameters.size) {
+                    var parameterType = "unknown"
+                    var parameterKind = "parameter"
+                    if (parameter < declaration.parameterTypes.size) {
+                        parameterType = bootstrapNormalizeType(
+                            declaration.parameterTypes[parameter]
+                        )
+                    }
+                    if (parameter < declaration.parameterKinds.size &&
+                        declaration.parameterKinds[parameter] == "own") {
+                        parameterKind = "owned.parameter"
+                    }
+                    if (parameter < declaration.parameterKinds.size &&
+                        declaration.parameterKinds[parameter] == "var") {
+                        parameterKind = "mutable.parameter"
+                        if (!this.typeIsBorrowTracked(parameterType)) {
+                            this.fail("ownership.mutable-borrow-type:${declaration.name}")
+                        }
+                        if (parameter < declaration.parameterDefaults.size &&
+                            declaration.parameterDefaults[parameter].kind !=
+                                "missing") {
+                            this.fail("ownership.mutable-borrow-default:${declaration.name}")
+                        }
+                    }
+                    functionLocals.append(BootstrapSymbol(
+                        declaration.parameters[parameter],
+                        parameterKind,
+                        parameterType,
+                        0,
+                        "",
+                        "abla:${bootstrapSourceKey(declaration.sourceIdentity)}:${declaration.begin}:parameter:$parameter:${declaration.parameters[parameter]}"
+                    ))
+                    this.noteParameterDeclared(declaration, false, false, parameter)
+                    parameter = parameter + 1
+                }
+                this.locals = functionLocals
+                if (this.failedInferences.size > 0) this.failedInferences = Map()
+                this.resetLocalIndex()
+                this.refinementNames = []
+                this.refinementTypes = []
+                this.refinementScopes = []
+                this.excludedBindings = []
+                this.excludedTypes = []
+                this.excludedScopes = []
+                this.regionOwnedNames = []
+                this.regionOwnedScopes = []
+                this.scopeParents = [-1]
+                this.currentScope = 0
+                this.currentOwner = ""
+                this.currentBody = declaration.expression
+                this.currentResultType = "inferred"
+                this.currentBorrowResultSource = bootstrapBorrowResultSource(
+                    declaration.resultType
+                )
+                if (declaration.resultType != "inferred" && declaration.resultType != "") {
+                    this.currentResultType = bootstrapNormalizeType(
+                        declaration.resultType
+                    )
+                }
+                this.returnedType = "unknown"
+                this.loopDepth = 0
+                this.trustedDepth = 0
+                this.trustedBlocks = 0
+                this.regionDepth = 0
+                this.regionScope = -1
+                if (declaration.isTrusted) this.trustedDepth = 1
+                bootstrapSimdCurrentFeatures = bootstrapDeclarationStringAnnotation(declaration,
+                    "target")
+                if (declaration.kind == "compile.fun") {
+                    this.compileDepth = 1
+                } else this.compileDepth = 0
+                this.trustNeeded = false
+                this.trustLeaked = false
+                parameter = 0
+                while (parameter < declaration.parameterDefaults.size) {
+                    val defaultValue = declaration.parameterDefaults[parameter]
+                    if (defaultValue.kind != "missing") {
+                        val defaultType = this.infer(defaultValue)
+                        val parameterType = bootstrapNormalizeType(
+                            declaration.parameterTypes[parameter]
+                        )
+                        if (bootstrapImplicitIntegerNarrowing(parameterType, this.scalarValueType(defaultType), defaultValue)) {
+                            this.fail("integer.narrowing:${declaration.name}@${defaultValue.begin}:$parameterType:$defaultType")
+                        } else if (!this.typesCompatible(
+                            parameterType,
+                            defaultType
+                        )) {
+                            if ((bootstrapCollectSentences || this.display != null) &&
+                                !bootstrapDiagnosticTypeUnavailable(parameterType) && !bootstrapDiagnosticTypeUnavailable(defaultType)) {
+                                val origin = bootstrapDefaultPackageOrigin(declaration.sourceIdentity)
+                                this.headline("${origin}The default for parameter `${declaration.parameters[parameter]}` of `${declaration.name}` must be `${bootstrapShownCodeType(parameterType)}`, but is `${bootstrapShownCodeType(defaultType)}`.")
+                            }
+                            this.fail("function.default:${declaration.name}")
+                        }
+                    }
+                    parameter = parameter + 1
+                }
+                bootstrapEndVoidBodyAfterAssignment(declaration.resultType, declaration.expression)
+                this.usedAssignments = []
+                bootstrapCollectUsedAssignments(
+                    declaration.expression,
+                    bootstrapResultIsUsed(declaration),
+                    this.usedAssignments
+                )
+                bootstrapGenericExpect(this, this.currentResultType, declaration.expression)
+                this.contextualizeLambdaParameters(declaration.expression, this.currentResultType)
+                if (declaration.resultType == "inferred") bootstrapCheckInferredLambda(this, declaration.expression)
+                val actual = this.infer(declaration.expression)
+                if (bootstrapPossibleDiscard(actual) && declaration.name == "main" && declaration.resultType == "inferred")
+                    bootstrapDiscardResult(this, declaration.expression, actual)
+                this.noteTrustedUnused(declaration, "")
+                bootstrapRecordBodyResult(this, declaration, index, actual)
+                this.validateBorrowReturn(
+                    declaration.expression,
+                    actual,
+                    "function.${declaration.name}"
+                )
+                if (declaration.resultType != "inferred" &&
+                    !this.typesCompatible(
+                        bootstrapNormalizeType(declaration.resultType),
+                        actual
+                    ) && !this.borrowResultAccepts(
+                        bootstrapNormalizeType(declaration.resultType),
+                        actual,
+                        declaration.expression
+                    )) {
+                    val defaultPrefix = bootstrapExtensionFieldDefaultName("")
+                    var binding = -1
+                    if (actual == "void") {
+                        val body = declaration.expression
+                        val last = if (body.kind == "block" && body.children.size > 0) body.children[body.children.size - 1] else body
+                        // The initializer has a value. It is the binding itself that gives none.
+                        if (last.kind == "local.val" || last.kind == "local.var") binding = last.begin
+                        bootstrapPendingTypedHelp = bootstrapMissingReturnHelp(declaration.name,
+                            bootstrapNormalizeType(declaration.resultType), last)
+                    } else if (declaration.extensionOwner == "" || !declaration.name.startsWith(defaultPrefix)) {
+                        bootstrapPendingTypedHelp = bootstrapResultHelp(declaration.name, bootstrapNormalizeType(declaration.resultType), actual)
+                    }
+                    val code = if (declaration.extensionOwner != "" && declaration.name.startsWith(defaultPrefix)) {
+                        // An extension field's default (its default function).
+                        "field.extension-type:${declaration.extensionOwner}.${declaration.name.slice(defaultPrefix.size, declaration.name.size)}:${bootstrapNormalizeType(declaration.resultType)}:$actual"
+                    } else "function.result:${declaration.name}:${bootstrapNormalizeType(declaration.resultType)}:$actual"
+                    if (code.startsWith("function.result:")) {
+                        val declared = bootstrapNormalizeType(declaration.resultType)
+                        val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
+                        this.headline("`${declaration.name}` must return `${bootstrapShownCodeType(declared)}`, but $result.",
+                            bootstrapResultHelp(declaration.name, declared, actual), bootstrapConversionRepair(declared, actual))
+                    }
+                    if (binding >= 0) this.failAtOffset(code, binding) else this.fail(code)
+                }
+                if (declaration.resultType != "inferred" && bootstrapImplicitIntegerNarrowing(
+                    bootstrapNormalizeType(declaration.resultType), this.scalarValueType(actual),
+                    declaration.expression)) {
+                    this.fail("integer.narrowing:${declaration.name}@${declaration.expression.begin}:${bootstrapNormalizeType(declaration.resultType)}:$actual")
+                }
+                val transferResult = if (declaration.resultType == "inferred") actual
+                    else bootstrapNormalizeType(declaration.resultType)
+                if (!bootstrapIsBorrowType(transferResult)) {
+                    this.validateOwnershipTransfer(
+                        transferResult,
+                        declaration.expression,
+                        "function.${declaration.name}"
+                    )
+                }
+            }
+            index = index + 1
+        }
+        false
+    }
+
+    fun checkMethodBodies(parsed: BootstrapParseResult): bool {
+        var index = 0
+        while (index < parsed.declarations.size) {
+            if ((index & 63) == 0 && bootstrapAnalysisBudgetExpired()) return true
+            val owner = parsed.declarations[index]
+            if (owner.isResource) {
+                var dropCount = 0
+                var dropIndex = 0
+                while (dropIndex < owner.methods.size) {
+                    val drop = owner.methods[dropIndex]
+                    if (drop.name == "drop") {
+                        dropCount = dropCount + 1
+                        if (drop.parameters.size != 0 ||
+                            bootstrapNormalizeType(drop.resultType) != "void") {
+                            this.fail("resource.drop-signature:${owner.name}")
+                        }
+                    }
+                    dropIndex = dropIndex + 1
+                }
+                if (dropCount > 1) {
+                    this.fail("resource.drop-duplicate:${owner.name}")
+                }
+            }
+            var methodIndex = 0
+            while (methodIndex < owner.methods.size) {
+                val method = owner.methods[methodIndex]
+                this.currentSourceIdentity = method.sourceIdentity
+                bootstrapFloatDemandSource = this.currentSourceIdentity
+                this.currentGeneratedNamespace = method.generatedNamespace
+                this.currentGeneratedOriginBegin = method.generatedOriginBegin
+                this.currentGeneratedOriginEnd = method.generatedOriginEnd
+                this.overloadBodyBegin = owner.begin
+                this.overloadBodyEnd = owner.end
+                this.initEdges.owner = this.selectedMethodHandle(owner.name, method.name)
+                this.initEdges.declaration = index
+                var methodAnnotation = 0
+                while (methodAnnotation < method.annotations.size) {
+                    if (method.annotations[methodAnnotation] == "naked") {
+                        this.fail("naked.function:${owner.name}.${method.name}")
+                    }
+                    methodAnnotation = methodAnnotation + 1
+                }
+                if ((this.overloads.keys.size > 0 && !this.overloads.probes(method)) ||
+                    (this.generics.probing && !this.generics.probes(method))) {
+                    methodIndex = methodIndex + 1
+                    continue
+                }
+                val methodLocals: array<BootstrapSymbol> = []
+                var receiverKind = "parameter"
+                if (this.methodReceiverKind(owner.name, method.name) == "var") {
+                    receiverKind = "mutable.parameter"
+                }
+                methodLocals.append(BootstrapSymbol(
+                    "this",
+                    receiverKind,
+                    owner.name,
+                    0,
+                    "",
+                    ""
+                ))
+                var parameter = 0
+                while (parameter < method.parameters.size) {
+                    var parameterType = "unknown"
+                    var parameterKind = "parameter"
+                    if (parameter < method.parameterTypes.size) {
+                        parameterType = bootstrapNormalizeType(
+                            method.parameterTypes[parameter]
+                        )
+                    }
+                    if (parameter < method.parameterKinds.size &&
+                        method.parameterKinds[parameter] == "own") {
+                        parameterKind = "owned.parameter"
+                    }
+                    if (parameter < method.parameterKinds.size &&
+                        method.parameterKinds[parameter] == "var") {
+                        parameterKind = "mutable.parameter"
+                        if (!this.typeIsBorrowTracked(parameterType)) {
+                            this.fail("ownership.mutable-borrow-type:${owner.name}.${method.name}")
+                        }
+                        if (parameter < method.parameterDefaults.size &&
+                            method.parameterDefaults[parameter].kind !=
+                                "missing") {
+                            this
+                                .fail("ownership.mutable-borrow-default:${owner.name}.${method.name}")
+                        }
+                    }
+                    methodLocals.append(BootstrapSymbol(
+                        method.parameters[parameter],
+                        parameterKind,
+                        parameterType,
+                        0,
+                        "",
+                        "abla:${bootstrapSourceKey(method.sourceIdentity)}:${method.begin}:parameter:$parameter:${method.parameters[parameter]}"
+                    ))
+                    this.noteParameterDeclared(method, true, owner.conformances.size > 0 || owner.kind == "interface", parameter)
+                    parameter = parameter + 1
+                }
+                this.locals = methodLocals
+                if (this.failedInferences.size > 0) this.failedInferences = Map()
+                this.resetLocalIndex()
+                this.refinementNames = []
+                this.refinementTypes = []
+                this.refinementScopes = []
+                this.excludedBindings = []
+                this.excludedTypes = []
+                this.excludedScopes = []
+                this.regionOwnedNames = []
+                this.regionOwnedScopes = []
+                this.scopeParents = [-1]
+                this.currentScope = 0
+                this.currentOwner = owner.name
+                this.currentBody = method.expression
+                this.currentResultType = "inferred"
+                this.currentBorrowResultSource = bootstrapBorrowResultSource(
+                    method.resultType
+                )
+                if (method.resultType != "inferred" && method.resultType != "") {
+                    this.currentResultType = bootstrapNormalizeType(
+                        method.resultType
+                    )
+                }
+                this.returnedType = "unknown"
+                this.loopDepth = 0
+                this.trustedDepth = 0
+                this.trustedBlocks = 0
+                this.regionDepth = 0
+                this.regionScope = -1
+                if (method.isTrusted) this.trustedDepth = 1
+                bootstrapSimdCurrentFeatures = bootstrapDeclarationStringAnnotation(method,
+                    "target")
+                if (method.kind == "compile.fun") {
+                    this.compileDepth = 1
+                } else this.compileDepth = 0
+                this.trustNeeded = false
+                this.trustLeaked = false
+                parameter = 0
+                while (parameter < method.parameterDefaults.size) {
+                    val defaultValue = method.parameterDefaults[parameter]
+                    if (defaultValue.kind != "missing") {
+                        val defaultType = this.infer(defaultValue)
+                        val parameterType = bootstrapNormalizeType(
+                            method.parameterTypes[parameter]
+                        )
+                        if (bootstrapImplicitIntegerNarrowing(parameterType, this.scalarValueType(defaultType), defaultValue)) {
+                            this.fail("integer.narrowing:${owner.name}.${method.name}@${defaultValue.begin}:$parameterType:$defaultType")
+                        } else if (!this.typesCompatible(
+                            parameterType,
+                            defaultType
+                        )) this.fail(
+                            "method.default:${owner.name}.${method.name}"
+                        )
+                    }
+                    parameter = parameter + 1
+                }
+                bootstrapEndVoidBodyAfterAssignment(method.resultType, method.expression)
+                this.usedAssignments = []
+                bootstrapCollectUsedAssignments(
+                    method.expression,
+                    bootstrapResultIsUsed(method),
+                    this.usedAssignments
+                )
+                bootstrapGenericExpect(this, this.currentResultType, method.expression)
+                this.contextualizeLambdaParameters(method.expression, this.currentResultType)
+                if (method.resultType == "inferred") bootstrapCheckInferredLambda(this, method.expression)
+                val actual = this.infer(method.expression)
+                this.noteTrustedUnused(method, owner.name)
+                bootstrapRecordBodyResult(
+                    this, method, this.selectedMethodHandle(owner.name, method.name), actual
+                )
+                val methodName = "${owner.name}.${method.name}"
+                if (method.isNoEscape &&
+                    (bootstrapRegionCallIsUnsafe(
+                        this.regionCalls,
+                        methodName
+                    ) || bootstrapRegionReceiverCallIsRetaining(
+                        this.regionCalls,
+                        owner.name,
+                        method.name
+                    ) || bootstrapRegionFunctionRetainsAnyParameter(
+                        this.regionCalls,
+                        methodName,
+                        method.parameters.size
+                    ))) {
+                    this.fail("region.noescape-effect:$methodName")
+                }
+                this.validateBorrowReturn(
+                    method.expression,
+                    actual,
+                    "method.${owner.name}.${method.name}"
+                )
+                if (method.resultType != "inferred" &&
+                    !this.typesCompatible(
+                        bootstrapNormalizeType(method.resultType),
+                        actual
+                    ) && !this.borrowResultAccepts(
+                        bootstrapNormalizeType(method.resultType),
+                        actual,
+                        method.expression
+                    )) {
+                    val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
+                    if (!bootstrapDiagnosticTypeUnavailable(actual))
+                        this.headline("`${bootstrapShownCodeType(owner.name)}.${method.name}` must return `${bootstrapShownCodeType(bootstrapNormalizeType(method.resultType))}`, but $result.")
+                    this.fail("method.result:${owner.name}.${method.name}")
+                }
+                val transferResult = if (method.resultType == "inferred") actual
+                    else bootstrapNormalizeType(method.resultType)
+                if (!bootstrapIsBorrowType(transferResult)) {
+                    this.validateOwnershipTransfer(
+                        transferResult,
+                        method.expression,
+                        "method.${owner.name}.${method.name}"
+                    )
+                }
+                methodIndex = methodIndex + 1
+            }
+            index = index + 1
+        }
+        false
+    }
+
+    fun analyze(parsed: BootstrapParseResult): BootstrapSemanticResult {
+        this.stackDepthStoppedSources = parsed.stackDepthStoppedSources
+        this.errors = this.errors + parsed.errors
+        this.enumsPresent = bootstrapProgramHasEnums(parsed.declarations)
+        this.prepareSymbolIndex(parsed.declarations.size)
+        if (bootstrapCheckCapabilityGrants(this, parsed)) return this.budgetStopped()
         val extensionClashes: array<BootstrapExtensionClash> = []
         // Publish declaration signatures before inferring any initializer or
         // body. Module flattening order must not make a later imported
@@ -20558,580 +21149,8 @@ class BootstrapAnalyzer(
             bootstrapLiftDiscardedAction = 0
             actionIndex = actionIndex + 1
         }
-        index = 0
-        while (index < parsed.declarations.size) {
-            if ((index & 63) == 0 && bootstrapAnalysisBudgetExpired()) return this.budgetStopped()
-            val declaration = parsed.declarations[index]
-            this.currentSourceIdentity = declaration.sourceIdentity
-            bootstrapFloatDemandSource = this.currentSourceIdentity
-            if (extensionClashes.size > 0 && extensionSource != declaration.sourceIdentity) {
-                extensionSource = declaration.sourceIdentity
-                this.methodDeclarations.selectLocalExtensions(extensionClashes, extensionSource)
-            }
-            this.currentGeneratedNamespace = declaration.generatedNamespace
-            this.currentGeneratedOriginBegin = declaration.generatedOriginBegin
-            this.currentGeneratedOriginEnd = declaration.generatedOriginEnd
-            this.overloadBodyBegin = declaration.begin
-            this.overloadBodyEnd = declaration.end
-            this.initEdges.owner = index
-            this.initEdges.declaration = index
-            var nakedAnnotation = -1
-            var inlineAnnotation = -1
-            var noinlineAnnotation = -1
-            var annotation = 0
-            if ((declaration.kind == "class" || declaration.kind == "type" ||
-                declaration.kind == "interface") && bootstrapIsMachineValueType(declaration.name)) {
-                this.fail("simd.type-name:${declaration.name} is a type of the language")
-            }
-            while (annotation < declaration.annotations.size) {
-                if (declaration.annotations[annotation] == "export" ||
-                    declaration.annotations[annotation] == "exportChecked" ||
-                    declaration.annotations[annotation] == "exportLocal") {
-                    var vectorSignature =
-                        bootstrapIsMachineValueType(bootstrapNormalizeType(declaration.resultType))
-                    for (parameter in declaration.parameterTypes) {
-                        if (bootstrapIsMachineValueType(bootstrapNormalizeType(parameter))) vectorSignature =
-                            true
-                    }
-                    if (vectorSignature) {
-                        this
-                            .fail("simd.export:${declaration.name}: a vector, secret or uint256 can't cross an export")
-                    }
-                }
-                if (declaration.annotations[annotation] == "naked") {
-                    nakedAnnotation = annotation
-                }
-                if (declaration.annotations[annotation] == "inline") {
-                    inlineAnnotation = annotation
-                }
-                if (declaration.annotations[annotation] == "noinline") {
-                    noinlineAnnotation = annotation
-                }
-                // A library's reviewed promise that a global never changes
-                // once built, which threads may then share (ct_init.ab).
-                if (declaration.annotations[annotation] == "threadShared") {
-                    if (declaration.kind != "val") {
-                        this.fail("threadShared.val:${declaration.name}")
-                    } else if (!bootstrapStandardLibraryModuleSource(
-                        declaration.sourceIdentity
-                    )) this.fail("threadShared.library:${declaration.name}")
-                }
-                if (declaration.annotations[annotation] == "section") {
-                    if (declaration.kind != "fun" ||
-                        declaration.extensionOwner != "") {
-                        this.fail("section.function:${declaration.name}")
-                    }
-                    if (annotation >= declaration.annotationArguments.size ||
-                        declaration.annotationArguments[annotation].kind !=
-                            "string" ||
-                        declaration.annotationArguments[annotation].text ==
-                            "") {
-                        this.fail("section.arguments:${declaration.name}")
-                    }
-                }
-                if (declaration.annotations[annotation] == "target") {
-                    this.validateTargetAnnotation(declaration, annotation)
-                }
-                if (declaration.annotations[annotation] == "hostImport" &&
-                    (declaration.kind != "extern" || declaration.externalLibrary != "c")) {
-                    this.fail("hostImport.extern:${declaration.name}")
-                }
-                if (declaration.annotations[annotation] == "wasmImport") {
-                    if (declaration.kind != "extern" ||
-                        declaration.externalLibrary != "c") {
-                        this.fail("wasmImport.extern:${declaration.name}")
-                    }
-                    var wasmImportValid = false
-                    if (annotation < declaration.annotationArguments.size) {
-                        val wasmImport =
-                            declaration.annotationArguments[annotation]
-                        if (wasmImport.kind == "string") {
-                            wasmImportValid = wasmImport.text != ""
-                        }
-                        if (wasmImport.kind == "array" &&
-                            wasmImport.children.size >= 1 &&
-                            wasmImport.children.size <= 2) {
-                            wasmImportValid = true
-                            var part = 0
-                            while (part < wasmImport.children.size) {
-                                if (wasmImport.children[part].kind !=
-                                        "string" ||
-                                    wasmImport.children[part].text == "") {
-                                    wasmImportValid = false
-                                }
-                                part = part + 1
-                            }
-                        }
-                    }
-                    if (!wasmImportValid) {
-                        this.fail("wasmImport.arguments:${declaration.name}")
-                    }
-                }
-                annotation = annotation + 1
-            }
-            if (noinlineAnnotation >= 0) {
-                if (declaration.kind != "fun" ||
-                    declaration.extensionOwner != "") {
-                    this.fail("noinline.function:${declaration.name}")
-                }
-                if (noinlineAnnotation >=
-                    declaration.annotationArguments.size ||
-                    declaration.annotationArguments[noinlineAnnotation].kind !=
-                        "missing") {
-                    this.fail("noinline.arguments:${declaration.name}")
-                }
-                if (inlineAnnotation >= 0) {
-                    this.fail("noinline.inline:${declaration.name}")
-                }
-            }
-            if (nakedAnnotation >= 0) {
-                if (declaration.kind != "fun" ||
-                    declaration.extensionOwner != "") {
-                    this.fail("naked.function:${declaration.name}")
-                }
-                if (nakedAnnotation >=
-                    declaration.annotationArguments.size ||
-                    declaration.annotationArguments[nakedAnnotation].kind !=
-                        "missing") {
-                    this.fail("naked.arguments:${declaration.name}")
-                }
-                if (!declaration.isTrusted) {
-                    this.fail("naked.trusted:${declaration.name}")
-                }
-                if (inlineAnnotation >= 0) {
-                    this.fail("naked.inline:${declaration.name}")
-                }
-                var nakedBody = declaration.expression
-                if (nakedBody.kind == "block" &&
-                    nakedBody.children.size == 1) {
-                    nakedBody = nakedBody.children[0]
-                }
-                if (nakedBody.kind != "call" ||
-                    this.functionExternalLibrary(
-                        nakedBody.text
-                    ) != "inline-assembly" ||
-                    nakedBody.children.size != 2) {
-                    this.fail("naked.inline-assembly-body:${declaration.name}")
-                }
-            }
-            // The probe (overload.ab) types only the bodies it may resolve in.
-            if (
-                (declaration.kind == "fun" ||
-                 declaration.kind == "compile.fun") &&
-                declaration.expression.kind != "missing" &&
-                (this.overloads.keys.size == 0 || this.overloads.probes(declaration)) &&
-                (!this.generics.probing || this.generics.probes(declaration))
-            ) {
-                val functionLocals: array<BootstrapSymbol> = []
-                if (declaration.extensionOwner != "") {
-                    var receiverKind = "parameter"
-                    if (this.methodReceiverKind(
-                            bootstrapNormalizeType(declaration.extensionOwner),
-                            declaration.name
-                        ) == "var") {
-                        receiverKind = "mutable.parameter"
-                    }
-                    functionLocals.append(BootstrapSymbol(
-                        "this",
-                        receiverKind,
-                        bootstrapNormalizeType(declaration.extensionOwner),
-                        0,
-                        "",
-                        ""
-                    ))
-                }
-                // A program's `main` takes no parameters (docs/language.md, Programs): the platform's entry calls it with none, so
-                // `fun main(args: array<string>)` built and then trapped at start.
-                if (declaration.name == "main" && declaration.kind == "fun" && declaration.extensionOwner == "" &&
-                    declaration.externalLibrary == "" && declaration.parameters.size > 0) {
-                    bootstrapPendingTypedHelp = "read the program's arguments with processArgument(index), index 0 the first, and processArgumentCount() (abla/process/arguments)"
-                    this.headline("`main` takes no parameters.")
-                    this.fail("main.parameters")
-                }
-                var parameter = 0
-                while (parameter < declaration.parameters.size) {
-                    var parameterType = "unknown"
-                    var parameterKind = "parameter"
-                    if (parameter < declaration.parameterTypes.size) {
-                        parameterType = bootstrapNormalizeType(
-                            declaration.parameterTypes[parameter]
-                        )
-                    }
-                    if (parameter < declaration.parameterKinds.size &&
-                        declaration.parameterKinds[parameter] == "own") {
-                        parameterKind = "owned.parameter"
-                    }
-                    if (parameter < declaration.parameterKinds.size &&
-                        declaration.parameterKinds[parameter] == "var") {
-                        parameterKind = "mutable.parameter"
-                        if (!this.typeIsBorrowTracked(parameterType)) {
-                            this.fail("ownership.mutable-borrow-type:${declaration.name}")
-                        }
-                        if (parameter < declaration.parameterDefaults.size &&
-                            declaration.parameterDefaults[parameter].kind !=
-                                "missing") {
-                            this.fail("ownership.mutable-borrow-default:${declaration.name}")
-                        }
-                    }
-                    functionLocals.append(BootstrapSymbol(
-                        declaration.parameters[parameter],
-                        parameterKind,
-                        parameterType,
-                        0,
-                        "",
-                        "abla:${bootstrapSourceKey(declaration.sourceIdentity)}:${declaration.begin}:parameter:$parameter:${declaration.parameters[parameter]}"
-                    ))
-                    this.noteParameterDeclared(declaration, false, false, parameter)
-                    parameter = parameter + 1
-                }
-                this.locals = functionLocals
-                if (this.failedInferences.size > 0) this.failedInferences = Map()
-                this.resetLocalIndex()
-                this.refinementNames = []
-                this.refinementTypes = []
-                this.refinementScopes = []
-                this.excludedBindings = []
-                this.excludedTypes = []
-                this.excludedScopes = []
-                this.regionOwnedNames = []
-                this.regionOwnedScopes = []
-                this.scopeParents = [-1]
-                this.currentScope = 0
-                this.currentOwner = ""
-                this.currentBody = declaration.expression
-                this.currentResultType = "inferred"
-                this.currentBorrowResultSource = bootstrapBorrowResultSource(
-                    declaration.resultType
-                )
-                if (declaration.resultType != "inferred" && declaration.resultType != "") {
-                    this.currentResultType = bootstrapNormalizeType(
-                        declaration.resultType
-                    )
-                }
-                this.returnedType = "unknown"
-                this.loopDepth = 0
-                this.trustedDepth = 0
-                this.trustedBlocks = 0
-                this.regionDepth = 0
-                this.regionScope = -1
-                if (declaration.isTrusted) this.trustedDepth = 1
-                bootstrapSimdCurrentFeatures = bootstrapDeclarationStringAnnotation(declaration,
-                    "target")
-                if (declaration.kind == "compile.fun") {
-                    this.compileDepth = 1
-                } else this.compileDepth = 0
-                this.trustNeeded = false
-                this.trustLeaked = false
-                parameter = 0
-                while (parameter < declaration.parameterDefaults.size) {
-                    val defaultValue = declaration.parameterDefaults[parameter]
-                    if (defaultValue.kind != "missing") {
-                        val defaultType = this.infer(defaultValue)
-                        val parameterType = bootstrapNormalizeType(
-                            declaration.parameterTypes[parameter]
-                        )
-                        if (bootstrapImplicitIntegerNarrowing(parameterType, this.scalarValueType(defaultType), defaultValue)) {
-                            this.fail("integer.narrowing:${declaration.name}@${defaultValue.begin}:$parameterType:$defaultType")
-                        } else if (!this.typesCompatible(
-                            parameterType,
-                            defaultType
-                        )) {
-                            if ((bootstrapCollectSentences || this.display != null) &&
-                                !bootstrapDiagnosticTypeUnavailable(parameterType) && !bootstrapDiagnosticTypeUnavailable(defaultType)) {
-                                val origin = bootstrapDefaultPackageOrigin(declaration.sourceIdentity)
-                                this.headline("${origin}The default for parameter `${declaration.parameters[parameter]}` of `${declaration.name}` must be `${bootstrapShownCodeType(parameterType)}`, but is `${bootstrapShownCodeType(defaultType)}`.")
-                            }
-                            this.fail("function.default:${declaration.name}")
-                        }
-                    }
-                    parameter = parameter + 1
-                }
-                bootstrapEndVoidBodyAfterAssignment(declaration.resultType, declaration.expression)
-                this.usedAssignments = []
-                bootstrapCollectUsedAssignments(
-                    declaration.expression,
-                    bootstrapResultIsUsed(declaration),
-                    this.usedAssignments
-                )
-                bootstrapGenericExpect(this, this.currentResultType, declaration.expression)
-                this.contextualizeLambdaParameters(declaration.expression, this.currentResultType)
-                if (declaration.resultType == "inferred") bootstrapCheckInferredLambda(this, declaration.expression)
-                val actual = this.infer(declaration.expression)
-                if (bootstrapPossibleDiscard(actual) && declaration.name == "main" && declaration.resultType == "inferred")
-                    bootstrapDiscardResult(this, declaration.expression, actual)
-                this.noteTrustedUnused(declaration, "")
-                bootstrapRecordBodyResult(this, declaration, index, actual)
-                this.validateBorrowReturn(
-                    declaration.expression,
-                    actual,
-                    "function.${declaration.name}"
-                )
-                if (declaration.resultType != "inferred" &&
-                    !this.typesCompatible(
-                        bootstrapNormalizeType(declaration.resultType),
-                        actual
-                    ) && !this.borrowResultAccepts(
-                        bootstrapNormalizeType(declaration.resultType),
-                        actual,
-                        declaration.expression
-                    )) {
-                    val defaultPrefix = bootstrapExtensionFieldDefaultName("")
-                    var binding = -1
-                    if (actual == "void") {
-                        val body = declaration.expression
-                        val last = if (body.kind == "block" && body.children.size > 0) body.children[body.children.size - 1] else body
-                        // The initializer has a value. It is the binding itself that gives none.
-                        if (last.kind == "local.val" || last.kind == "local.var") binding = last.begin
-                        bootstrapPendingTypedHelp = bootstrapMissingReturnHelp(declaration.name,
-                            bootstrapNormalizeType(declaration.resultType), last)
-                    } else if (declaration.extensionOwner == "" || !declaration.name.startsWith(defaultPrefix)) {
-                        bootstrapPendingTypedHelp = bootstrapResultHelp(declaration.name, bootstrapNormalizeType(declaration.resultType), actual)
-                    }
-                    val code = if (declaration.extensionOwner != "" && declaration.name.startsWith(defaultPrefix)) {
-                        // An extension field's default (its default function).
-                        "field.extension-type:${declaration.extensionOwner}.${declaration.name.slice(defaultPrefix.size, declaration.name.size)}:${bootstrapNormalizeType(declaration.resultType)}:$actual"
-                    } else "function.result:${declaration.name}:${bootstrapNormalizeType(declaration.resultType)}:$actual"
-                    if (code.startsWith("function.result:")) {
-                        val declared = bootstrapNormalizeType(declaration.resultType)
-                        val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
-                        this.headline("`${declaration.name}` must return `${bootstrapShownCodeType(declared)}`, but $result.",
-                            bootstrapResultHelp(declaration.name, declared, actual), bootstrapConversionRepair(declared, actual))
-                    }
-                    if (binding >= 0) this.failAtOffset(code, binding) else this.fail(code)
-                }
-                if (declaration.resultType != "inferred" && bootstrapImplicitIntegerNarrowing(
-                    bootstrapNormalizeType(declaration.resultType), this.scalarValueType(actual),
-                    declaration.expression)) {
-                    this.fail("integer.narrowing:${declaration.name}@${declaration.expression.begin}:${bootstrapNormalizeType(declaration.resultType)}:$actual")
-                }
-                val transferResult = if (declaration.resultType == "inferred") actual
-                    else bootstrapNormalizeType(declaration.resultType)
-                if (!bootstrapIsBorrowType(transferResult)) {
-                    this.validateOwnershipTransfer(
-                        transferResult,
-                        declaration.expression,
-                        "function.${declaration.name}"
-                    )
-                }
-            }
-            index = index + 1
-        }
-        index = 0
-        while (index < parsed.declarations.size) {
-            if ((index & 63) == 0 && bootstrapAnalysisBudgetExpired()) return this.budgetStopped()
-            val owner = parsed.declarations[index]
-            if (owner.isResource) {
-                var dropCount = 0
-                var dropIndex = 0
-                while (dropIndex < owner.methods.size) {
-                    val drop = owner.methods[dropIndex]
-                    if (drop.name == "drop") {
-                        dropCount = dropCount + 1
-                        if (drop.parameters.size != 0 ||
-                            bootstrapNormalizeType(drop.resultType) != "void") {
-                            this.fail("resource.drop-signature:${owner.name}")
-                        }
-                    }
-                    dropIndex = dropIndex + 1
-                }
-                if (dropCount > 1) {
-                    this.fail("resource.drop-duplicate:${owner.name}")
-                }
-            }
-            var methodIndex = 0
-            while (methodIndex < owner.methods.size) {
-                val method = owner.methods[methodIndex]
-                this.currentSourceIdentity = method.sourceIdentity
-                bootstrapFloatDemandSource = this.currentSourceIdentity
-                this.currentGeneratedNamespace = method.generatedNamespace
-                this.currentGeneratedOriginBegin = method.generatedOriginBegin
-                this.currentGeneratedOriginEnd = method.generatedOriginEnd
-                this.overloadBodyBegin = owner.begin
-                this.overloadBodyEnd = owner.end
-                this.initEdges.owner = this.selectedMethodHandle(owner.name, method.name)
-                this.initEdges.declaration = index
-                var methodAnnotation = 0
-                while (methodAnnotation < method.annotations.size) {
-                    if (method.annotations[methodAnnotation] == "naked") {
-                        this.fail("naked.function:${owner.name}.${method.name}")
-                    }
-                    methodAnnotation = methodAnnotation + 1
-                }
-                if ((this.overloads.keys.size > 0 && !this.overloads.probes(method)) ||
-                    (this.generics.probing && !this.generics.probes(method))) {
-                    methodIndex = methodIndex + 1
-                    continue
-                }
-                val methodLocals: array<BootstrapSymbol> = []
-                var receiverKind = "parameter"
-                if (this.methodReceiverKind(owner.name, method.name) == "var") {
-                    receiverKind = "mutable.parameter"
-                }
-                methodLocals.append(BootstrapSymbol(
-                    "this",
-                    receiverKind,
-                    owner.name,
-                    0,
-                    "",
-                    ""
-                ))
-                var parameter = 0
-                while (parameter < method.parameters.size) {
-                    var parameterType = "unknown"
-                    var parameterKind = "parameter"
-                    if (parameter < method.parameterTypes.size) {
-                        parameterType = bootstrapNormalizeType(
-                            method.parameterTypes[parameter]
-                        )
-                    }
-                    if (parameter < method.parameterKinds.size &&
-                        method.parameterKinds[parameter] == "own") {
-                        parameterKind = "owned.parameter"
-                    }
-                    if (parameter < method.parameterKinds.size &&
-                        method.parameterKinds[parameter] == "var") {
-                        parameterKind = "mutable.parameter"
-                        if (!this.typeIsBorrowTracked(parameterType)) {
-                            this.fail("ownership.mutable-borrow-type:${owner.name}.${method.name}")
-                        }
-                        if (parameter < method.parameterDefaults.size &&
-                            method.parameterDefaults[parameter].kind !=
-                                "missing") {
-                            this
-                                .fail("ownership.mutable-borrow-default:${owner.name}.${method.name}")
-                        }
-                    }
-                    methodLocals.append(BootstrapSymbol(
-                        method.parameters[parameter],
-                        parameterKind,
-                        parameterType,
-                        0,
-                        "",
-                        "abla:${bootstrapSourceKey(method.sourceIdentity)}:${method.begin}:parameter:$parameter:${method.parameters[parameter]}"
-                    ))
-                    this.noteParameterDeclared(method, true, owner.conformances.size > 0 || owner.kind == "interface", parameter)
-                    parameter = parameter + 1
-                }
-                this.locals = methodLocals
-                if (this.failedInferences.size > 0) this.failedInferences = Map()
-                this.resetLocalIndex()
-                this.refinementNames = []
-                this.refinementTypes = []
-                this.refinementScopes = []
-                this.excludedBindings = []
-                this.excludedTypes = []
-                this.excludedScopes = []
-                this.regionOwnedNames = []
-                this.regionOwnedScopes = []
-                this.scopeParents = [-1]
-                this.currentScope = 0
-                this.currentOwner = owner.name
-                this.currentBody = method.expression
-                this.currentResultType = "inferred"
-                this.currentBorrowResultSource = bootstrapBorrowResultSource(
-                    method.resultType
-                )
-                if (method.resultType != "inferred" && method.resultType != "") {
-                    this.currentResultType = bootstrapNormalizeType(
-                        method.resultType
-                    )
-                }
-                this.returnedType = "unknown"
-                this.loopDepth = 0
-                this.trustedDepth = 0
-                this.trustedBlocks = 0
-                this.regionDepth = 0
-                this.regionScope = -1
-                if (method.isTrusted) this.trustedDepth = 1
-                bootstrapSimdCurrentFeatures = bootstrapDeclarationStringAnnotation(method,
-                    "target")
-                if (method.kind == "compile.fun") {
-                    this.compileDepth = 1
-                } else this.compileDepth = 0
-                this.trustNeeded = false
-                this.trustLeaked = false
-                parameter = 0
-                while (parameter < method.parameterDefaults.size) {
-                    val defaultValue = method.parameterDefaults[parameter]
-                    if (defaultValue.kind != "missing") {
-                        val defaultType = this.infer(defaultValue)
-                        val parameterType = bootstrapNormalizeType(
-                            method.parameterTypes[parameter]
-                        )
-                        if (bootstrapImplicitIntegerNarrowing(parameterType, this.scalarValueType(defaultType), defaultValue)) {
-                            this.fail("integer.narrowing:${owner.name}.${method.name}@${defaultValue.begin}:$parameterType:$defaultType")
-                        } else if (!this.typesCompatible(
-                            parameterType,
-                            defaultType
-                        )) this.fail(
-                            "method.default:${owner.name}.${method.name}"
-                        )
-                    }
-                    parameter = parameter + 1
-                }
-                bootstrapEndVoidBodyAfterAssignment(method.resultType, method.expression)
-                this.usedAssignments = []
-                bootstrapCollectUsedAssignments(
-                    method.expression,
-                    bootstrapResultIsUsed(method),
-                    this.usedAssignments
-                )
-                bootstrapGenericExpect(this, this.currentResultType, method.expression)
-                this.contextualizeLambdaParameters(method.expression, this.currentResultType)
-                if (method.resultType == "inferred") bootstrapCheckInferredLambda(this, method.expression)
-                val actual = this.infer(method.expression)
-                this.noteTrustedUnused(method, owner.name)
-                bootstrapRecordBodyResult(
-                    this, method, this.selectedMethodHandle(owner.name, method.name), actual
-                )
-                val methodName = "${owner.name}.${method.name}"
-                if (method.isNoEscape &&
-                    (bootstrapRegionCallIsUnsafe(
-                        this.regionCalls,
-                        methodName
-                    ) || bootstrapRegionReceiverCallIsRetaining(
-                        this.regionCalls,
-                        owner.name,
-                        method.name
-                    ) || bootstrapRegionFunctionRetainsAnyParameter(
-                        this.regionCalls,
-                        methodName,
-                        method.parameters.size
-                    ))) {
-                    this.fail("region.noescape-effect:$methodName")
-                }
-                this.validateBorrowReturn(
-                    method.expression,
-                    actual,
-                    "method.${owner.name}.${method.name}"
-                )
-                if (method.resultType != "inferred" &&
-                    !this.typesCompatible(
-                        bootstrapNormalizeType(method.resultType),
-                        actual
-                    ) && !this.borrowResultAccepts(
-                        bootstrapNormalizeType(method.resultType),
-                        actual,
-                        method.expression
-                    )) {
-                    val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
-                    if (!bootstrapDiagnosticTypeUnavailable(actual))
-                        this.headline("`${bootstrapShownCodeType(owner.name)}.${method.name}` must return `${bootstrapShownCodeType(bootstrapNormalizeType(method.resultType))}`, but $result.")
-                    this.fail("method.result:${owner.name}.${method.name}")
-                }
-                val transferResult = if (method.resultType == "inferred") actual
-                    else bootstrapNormalizeType(method.resultType)
-                if (!bootstrapIsBorrowType(transferResult)) {
-                    this.validateOwnershipTransfer(
-                        transferResult,
-                        method.expression,
-                        "method.${owner.name}.${method.name}"
-                    )
-                }
-                methodIndex = methodIndex + 1
-            }
-            index = index + 1
-        }
+        if (bootstrapCheckFunctionBodies(this, parsed, extensionClashes, extensionSource)) return this.budgetStopped()
+        if (bootstrapCheckMethodBodies(this, parsed)) return this.budgetStopped()
         this.initEdges.owner = -1
         this.initEdges.declaration = -1
         // The overload probe types only some bodies: the build's analysis checks.
@@ -27906,3 +27925,14 @@ fun bootstrapStrictShownName(name: string): string {
     val mark = name.indexOf("__", 1)
     if (mark > 0) name.slice(0, mark) else name
 }
+
+// Methods cannot be @noinline, and each pass has one caller: without these, LLVM folds the passes back into analyze.
+private @noinline fun bootstrapCheckCapabilityGrants(var analyzer: BootstrapAnalyzer, parsed: BootstrapParseResult): bool =
+    analyzer.checkCapabilityGrants(parsed)
+
+private @noinline fun bootstrapCheckFunctionBodies(var analyzer: BootstrapAnalyzer, parsed: BootstrapParseResult,
+    extensionClashes: array<BootstrapExtensionClash>, selectedExtensions: string): bool =
+    analyzer.checkFunctionBodies(parsed, extensionClashes, selectedExtensions)
+
+private @noinline fun bootstrapCheckMethodBodies(var analyzer: BootstrapAnalyzer, parsed: BootstrapParseResult): bool =
+    analyzer.checkMethodBodies(parsed)
