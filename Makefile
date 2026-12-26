@@ -482,6 +482,7 @@ test-serial: ablac
 	tools/test-library-diagnostics.sh $(COMPILER)
 	tools/test-port-diagnostics.sh $(COMPILER)
 	tools/test-service-diagnostics.sh $(COMPILER)
+	tools/test-tool-diagnostics.sh $(COMPILER)
 	node tools/test-diagnostic-format.mjs $(COMPILER)
 	node tools/test-more-sentences.mjs $(COMPILER)
 	node tools/test-analysis-display.mjs $(COMPILER)

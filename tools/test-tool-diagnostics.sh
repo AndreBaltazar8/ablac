@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+compiler=${1:-build/ablac}
+[[ $compiler == /* ]] || compiler="$PWD/$compiler"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+reject() {
+    cat >"$tmp/main.ab"
+    status=0
+    "$compiler" --emit-llvm "$tmp/main.ab" >/dev/null 2>"$tmp/errors" || status=$?
+    if [[ $status != 1 || $(grep -c '^error\[' "$tmp/errors") != "$1" ]]; then
+        cat "$tmp/errors" >&2
+        exit 1
+    fi
+}
+has() { grep -F -- "$1" "$tmp/errors" >/dev/null || { cat "$tmp/errors" >&2; exit 1; }; }
+accept() {
+    cat >"$tmp/main.ab"
+    "$compiler" --emit-llvm "$tmp/main.ab" >/dev/null
+}
+
+reject 1 <<'AB'
+import "abla/bytes"
+fun main { val b = byteBuffer(); b.appendByte(255) }
+AB
+has 'Use `appendByteValue(value)`'
+accept <<'AB'
+import "abla/bytes"
+fun main { val b = byteBuffer(); b.appendByteValue(255) }
+AB
+reject 1 <<'AB'
+class ByteBuffer { fun appendByte(value: string) {} }
+fun main { ByteBuffer().appendByte(255) }
+AB
+has 'to make text of it'
