@@ -1,7 +1,7 @@
 # Coming from JavaScript
 
-A few habits matter when porting a script. These examples come from an
-inventory, a log report and a game loop.
+Porting JavaScript or TypeScript from Node? These examples come from an
+inventory, a deployment report and a game loop.
 
 ## Check the value you mean
 
@@ -66,6 +66,77 @@ fun main {
 // first 2, original 10
 ```
 
+## Fetch two feeds in parallel
+
+A TypeScript field `team?: string` can become `val team: string? = null`
+in a constructor. Callers may omit it. To distinguish an absent JSON key
+from an explicit `null`, check `row.has("team")` before applying a default.
+`intOrNull` also returns `null` for the wrong type. If the default is
+only for missing or null values, reject a quoted number separately.
+
+```abla
+import "abla/io"
+import "abla/json"
+
+fun main {
+    val parsed = jsonParse("""[{}, {"minutes":0}, {"minutes":"123"}]""")
+    if (!parsed.succeeded) {
+        eprintln("Invalid JSON")
+        return
+    }
+    for (row in parsed.value.values) {
+        if (row.get("minutes").isNull()) println("5")
+        else {
+            val minutes = row.intOrNull("minutes")
+            if (minutes == null) println("bad minutes")
+            else println("$minutes")
+        }
+    }
+}
+// output:
+// 5
+// 0
+// bad minutes
+```
+
+`Promise.all` can wait for requests already in flight. An Abla `task`
+starts when awaited, so awaiting two blocking calls in sequence runs
+one at a time. For two independent feeds, start both [threads](concurrency.md)
+before joining either. This test substitutes a fixed HTTP response and
+prints results in input order even if the second thread finishes first.
+
+```abla
+import "abla/http"
+import "abla/io"
+
+fun load(path: string): string {
+    val client = httpClient("localhost", { request: string, limit: int, timeout: int ->
+        HttpTransportResult("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true)
+    })
+    val reply = client.send(httpGet(path))
+    if (!reply.succeeded || !reply.complete) return "network failure"
+    if (reply.response.status != 200) return "HTTP ${reply.response.status}"
+    "$path ${reply.response.body}"
+}
+
+fun main {
+    val eu = thread { load("/eu") }
+    val us = thread { load("/us") }
+    val feeds = [await eu, await us]
+    for (feed in feeds) println(feed)
+}
+// output:
+// /eu ok
+// /us ok
+```
+
+For a local [HTTP server](networking.md) replace the client with
+`httpIpv4Client("127.0.0.1:8080", "127.0.0.1", 8080, deadlineMilliseconds = 2000)`.
+Pass just the path and query to `httpGet`. For many feeds, bound the
+number of workers. Merge the responses on the calling thread. To print
+a map of mutable groups in key order, sort `groups.keys()` with
+`.sortedBy { a, b -> a < b }` and look up each group.
+
 ## Handle failures where they happen
 
 Use [Result](stdlib/result.md) for recoverable failures. Handle the two
@@ -100,13 +171,20 @@ fun main {
 // log.date
 ```
 
+Use `utcIso8601` to format UTC milliseconds. Invalid dates such as
+2026-02-29 are rejected even when JavaScript rolls them into March.
+
 ## Count bytes and divide deliberately
 
-String size and indexing use UTF-8 bytes. Ordering compares bytes, so it
-can differ from JavaScript's UTF-16 order. For Unicode scalars use
+String size and indexing use UTF-8 bytes. `slice` needs two byte offsets,
+so use `text.slice(start, text.size)` for a suffix at a character boundary.
+`uppercase()` changes ASCII letters only and `trim()` leaves nonbreaking
+spaces in place. Ordering compares bytes, so it can differ from
+JavaScript's UTF-16 order. For Unicode scalars use
 `abla/text`. A displayed character may contain several scalars.
 Dividing two integers truncates towards zero. Convert before dividing
-for a fractional average.
+for a fractional average. For `mean.toFixed(1)` use `f64Fixed(mean, 1)`
+from `abla/float/fixed`.
 
 ```abla
 import "abla/io"

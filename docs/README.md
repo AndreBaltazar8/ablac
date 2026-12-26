@@ -17,7 +17,7 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | [Coming from Kotlin](coming-from-kotlin.md) | Identity, lambda returns, text indexing, integer widths and mutable arrays |
 | [Coming from Go](coming-from-go.md) | Channels, worker pools, cancellation and TCP shutdown |
 | [Coming from Python](coming-from-python.md) | CSV grouping, columns, division, rounding, slices and a recursive directory walk |
-| [Coming from JavaScript](coming-from-javascript.md) | Conditions, arrays, classes, JSON, errors, dates, strings and arithmetic |
+| [Coming from JavaScript](coming-from-javascript.md) | TypeScript and Node, optional JSON fields, parallel requests, sorting, dates and strings |
 | [ownership.md](ownership.md) | Who may change a value and who cleans it up: `var`/`own` parameters, `move`, resources, borrows, `Shared`/`Mutex`, closures |
 | [concurrency.md](concurrency.md) | `defer`, generators, tasks and threads |
 | [regions.md](regions.md) | `region { ... }`: scoped allocation and its escape rules |

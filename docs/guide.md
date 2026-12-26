@@ -6,6 +6,8 @@ TypeScript. Each section ends with a link to the reference that covers the
 details. Every program here is compiled and run by the documentation tests,
 and the output shown is what it prints.
 
+Porting a Node script? See [Coming from JavaScript and TypeScript](coming-from-javascript.md).
+
 ## 1. Hello, world
 
 ```abla
