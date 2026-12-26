@@ -54,7 +54,10 @@ a thread, so move the array into the loop or take one handle out with
 To stop a pipeline, `cancel` its channels: every blocked `send` and
 `receive` returns. Check a stop flag, a `TVar<bool>`, between CPU-bound steps.
 
-`select` over several channels has no equivalent yet. Waiting on `TVar`s does.
+For Go's `select` over several channels, try
+[one inbox with tagged messages](concurrency.md#serving-more-than-one-source)
+when you control the senders. Abla has no direct equivalent across independent
+channels. With `TVar`s you can wait on several conditions.
 
 `orElse` tries the next arm when the first retries. Unlike Go's `select`,
 the first ready arm wins. Here a timer changes a TVar after 20 ms. The

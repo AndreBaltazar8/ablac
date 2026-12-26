@@ -323,39 +323,9 @@ To share a mutable counter, define a resource class for it and wrap an instance 
 
 ## Channels
 
-A `Channel<T>` from `abla/channel` hands values from one thread to another,
-oldest first. It holds up to the number of values given when it is made, and
-any number of threads may send and receive. A thread may capture one.
-
-```abla
-import "abla/io"
-import "abla/channel"
-
-fun main {
-    val jobs = Channel<int>(4)
-    val results = Channel<int>(4)
-    val workers: array<Thread<void>> = []
-    for (i in 0 until 2) {
-        workers.append(thread {
-            while (true) {
-                val job = jobs.receive() ?? break
-                results.send(job * job)
-            }
-        })
-    }
-    val sender = thread {
-        for (n in 1 until 11) jobs.send(n)
-        jobs.close()
-    }
-    var sum = 0
-    for (n in 1 until 11) sum += results.receive() ?? 0
-    await sender
-    for (worker in move(workers)) { await worker }
-    println("$sum")
-}
-// output:
-// 385
-```
+A `Channel<T>` from `abla/channel` hands values to receivers oldest first.
+Pass its capacity when creating it. Any number of threads can use the same
+channel directly, without cloning it.
 
 | Call | What it does |
 |---|---|
@@ -366,14 +336,117 @@ fun main {
 | `close()` | refuses further sends; what is queued can still be received |
 | `cancel()` | refuses further sends and drops what is queued, so every waiting thread returns |
 
-The capacity is at least 1: `Channel<int>(0)` panics. `tryReceive` returns
-`null` both for an empty channel and for a finished one, and `trySend`
-`false` both for a full and for a closed one, so end a loop on what `receive`
-or `send` returns.
+Choose a capacity of at least 1. `Channel<int>(0)` panics. A send or receive
+that no other thread could ever complete also panics. A failed `trySend`
+can mean full or closed, and `tryReceive()` can return `null` for either
+an empty or a finished channel.
 
-Close a channel when its last sender is done: a receiver's loop ends at the
-`null`. To stop early, `cancel` it. A `send` or `receive` that no other thread
-could ever complete panics instead of waiting forever.
+Both threads keep what is sent, so a channel carries only values no thread
+can change: numbers, `bool`, `string`, enums, a `TVar` or another channel,
+and classes whose fields are all `val`s of such types. An array, a map, a
+function, a resource or an optional value is `channel.element:<type>`.
+
+A transaction can't use a channel, because an abandoned attempt couldn't
+take back what it sent (`stm.effect:thread`), and neither can code that runs
+at compile time.
+
+### Closing a results queue
+
+The last sender closes the queue. Then `receive()` returns the remaining
+values followed by `null`. The collector can stop without knowing how many
+results to expect.
+
+If the collector waits for that `null` before closing the queue itself,
+it waits for its own next step. Joining the workers before draining the
+queue can also deadlock when a worker is blocked on a full queue.
+
+Here each worker subtracts one from a shared count after its last send.
+Only the one that sees zero closes the queue, outside the transaction.
+
+```abla
+import "abla/io"
+import "abla/channel"
+
+fun main {
+    val jobs = Channel<int>(4)
+    val results = Channel<int>(4)
+    val left = TVar(2)
+    val workers: array<Thread<void>> = []
+    for (i in 0 until 2) {
+        workers.append(thread {
+            while (true) {
+                val job = jobs.receive() ?? break
+                results.send(job * job)
+            }
+            val last = atomic {
+                left.setValue(left.getValue() - 1)
+                left.getValue() == 0
+            }
+            if (last) results.close()
+        })
+    }
+    val sender = thread {
+        for (n in 1 until 11) jobs.send(n)
+        jobs.close()
+    }
+    var sum = 0
+    while (true) {
+        val n = results.receive() ?? break
+        sum += n
+    }
+    await sender
+    for (worker in move(workers)) { await worker }
+    println("$sum")
+}
+// output:
+// 385
+```
+
+### Serving more than one source
+
+Give progress updates and commands one inbox so the main loop can sleep
+until either arrives. Each sender posts a final message. Only the receiver
+closes this inbox, after it has seen both final messages.
+
+```abla
+import "abla/io"
+import "abla/channel"
+
+class Event(val progress: bool, val value: int, val finished: bool)
+
+fun main {
+    val inbox = Channel<Event>(2)
+    val stream = thread {
+        for (i in 1 until 21) inbox.send(Event(true, i, false))
+        inbox.send(Event(true, 0, true))
+    }
+    val commands = thread {
+        for (i in 1 until 11) inbox.send(Event(false, i, false))
+        inbox.send(Event(false, 0, true))
+    }
+    var progress = 0
+    var work = 0
+    var done = 0
+    while (done != 2) {
+        val msg = inbox.receive() ?? break
+        if (msg.finished) done += 1
+        else if (msg.progress) progress += msg.value
+        else work += msg.value
+    }
+    await stream
+    await commands
+    inbox.close()
+    println("progress $progress work $work")
+}
+// output:
+// progress 210 work 55
+```
+
+### Cancelling a stream
+
+`cancel()` immediately discards queued values for **every** receiver.
+On failure, cancel the input to wake blocked producers and close the output
+normally if earlier results still matter.
 
 To give up at a deadline, let a timer cancel the channel. It looks at a
 `TVar` between short sleeps, so finished work doesn't wait for it:
@@ -405,14 +478,52 @@ fun main {
 // too late
 ```
 
-Both threads keep what is sent, so a channel carries only values no thread
-can change: numbers, `bool`, `string`, enums, a `TVar` or another channel,
-and classes whose fields are all `val`s of such types. An array, a map, a
-function, a resource or an optional value is `channel.element:<type>`.
+### Ctrl-C while waiting for input
 
-A transaction can't use a channel, because an abandoned attempt couldn't
-take back what it sent (`stm.effect:thread`), and neither can code that runs
-at compile time.
+On Linux, keep the reader and signal watch on the main thread. A Ctrl-C
+wakes [the watched read](stdlib/system.md#interruptible-standard-input).
+The worker finishes the lines already accepted. A watch cannot wake a
+blocked `send`, so the worker must keep draining the queue.
+
+```abla build
+import "abla/channel"
+import "abla/io"
+import "abla/io/lines"
+import "abla/io/lines/signal"
+import "abla/process/signal"
+import "abla/result"
+
+fun main: int {
+    val watch = watchSignals([signalInterrupt])
+    if (!watch.started) return 1
+    defer { watch.close() }
+    val lines = Channel<string>(4)
+    val worker = thread {
+        while (true) {
+            val line = lines.receive() ?? break
+            println(line)
+        }
+    }
+    val input = stdinLines()
+    var status = 0
+    while (true) {
+        val next = input.readLineWatching(watch, 65536)
+        if (next is Err) {
+            if (next.error.code == "io.signal") status = 130
+            else {
+                eprintln(next.error.message)
+                status = 1
+            }
+            break
+        }
+        val line = next.value ?? break
+        lines.send(line)
+    }
+    lines.close()
+    await worker
+    status
+}
+```
 
 ## Cooperative cancellation
 
