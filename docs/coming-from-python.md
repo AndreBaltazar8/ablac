@@ -86,8 +86,9 @@ fun main {
 For a comprehension such as `[x * 2 for x in xs if x > 0]`, use
 `xs.filter { x -> x > 0 }.mapped { x -> x * 2 }`. A single loop avoids
 building the intermediate array. Indices start at zero. Check for an empty
-array before reading `xs[xs.size - 1]`. A negative index panics. To visit
-the elements of `xs[1:3]`, loop over `1 until 3` after checking the bounds.
+array before reading `xs[xs.size - 1]`. A negative index panics. Import `abla/array/slice` to
+copy `xs[1:3]` with `xs.slice(1, 3)` or `xs[1:]` with `xs.slice(1)`.
+Out-of-range offsets panic instead of being clipped.
 For [text](stdlib/text.md), `slice(1)` copies the bytes from offset 1 to the end,
 `slice(1, 3)` copies bytes 1 and 2, and
 `codePointSlice(1, 3)` copies Unicode code points.

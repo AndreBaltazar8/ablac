@@ -10,6 +10,7 @@ Import `abla/array` for `removeLastOrNull` and `getOrNull`.
 |---|---|---|
 | [Read either end](#read-the-ends-when-present), or use a fallback | `values.first() ?? 0` or `values.last() ?? 0` | None |
 | [Read an index](#read-a-possibly-missing-index) that might be out of range | `values.getOrNull(i)` | `abla/array` |
+| [Copy a range](#copy-a-range) or a suffix | `values.slice(1, 3)` or `values.slice(1)` | `abla/array/slice` |
 | [Append another array](#appending-another-array) of copyable elements | `values.appendAll(more)` | None |
 | [Check for a value](#looking-for-an-element) | `values.contains(5)` | None |
 | [Compare contents in order](#comparing-array-contents) | `xs.sameElements(ys)` | `abla/array/equality` |
@@ -100,6 +101,29 @@ It borrows the element when the index is in range. A missing position
 and a stored null both return `null`. The
 [checked indexing example](../tour/07-collections.md#look-up-an-index-that-may-be-missing)
 shows how to choose a fallback.
+
+## Copy a range
+
+`items.slice(begin, end)` returns a new array from `begin` up to but
+excluding `end`. `items.slice(begin)` goes to the end. Both forms panic
+unless `0 <= begin <= end <= items.size`. An empty range is valid.
+The copy is shallow. Replacing an element does not change the original
+array, but objects in both arrays still refer to the same instances.
+Resource elements cannot be copied.
+
+```abla
+import "abla/array/slice"
+import "abla/io"
+
+fun main {
+    val items = [10, 20, 30]
+    val tail = items.slice(1)
+    tail[0] = 99
+    println("${items[1]} ${tail[0]} ${tail.size} ${items.slice(1, 2).size}")
+}
+// output:
+// 20 99 2 1
+```
 
 ## Looking for an element
 

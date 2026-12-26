@@ -254,8 +254,8 @@ fun main { val d = Map<string, int>(); for ((k,v) in d.entries()) { } }' >main.a
 one 'val s = "hello"; val x = s[1:3]' 'codePointSlice'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 expect 'expected token `]`, found `:`'
-one 'val a = [1,2]; val x = a[1:]' 'begin until end'
-one 'val a = [1,2]; val x = a[:1]' 'begin until end'
+one 'val a = [1,2]; val x = a[1:]' 'import `abla/array/slice`'
+one 'val a = [1,2]; val x = a[:1]' 'import `abla/array/slice`'
 
 one 'val n: int? = null; if (n is None) return' '== null'
 reject --diagnostic-format=legacy --emit-llvm main.ab

@@ -42,3 +42,26 @@ trap_case() {
 check text 'Zoë [] none oë 122 true'
 trap_case '"abc".slice(-1)' 'slice -1..3 out of bounds for string of size 3'
 trap_case '"abc".slice(4)' 'slice 4..3 out of bounds for string of size 3'
+
+check items '5 6 -1 1 122 true 5 9 0'
+trap_case '[1, 2].slice(-1)' 'slice -1..2 out of bounds for array of size 2' 'import "abla/array/slice"'
+trap_case '[1, 2].slice(3)' 'slice 3..2 out of bounds for array of size 2' 'import "abla/array/slice"'
+trap_case '[1, 2].slice(2, 1)' 'slice 2..1 out of bounds for array of size 2' 'import "abla/array/slice"'
+trap_case '[1, 2].slice(1, 3)' 'slice 1..3 out of bounds for array of size 2' 'import "abla/array/slice"'
+
+cat >"$out/resource.ab" <<'AB'
+import "abla/array/slice"
+resource class Ticket(val value: int)
+fun main: int {
+    val tickets = [Ticket(1)]
+    tickets.slice(0).size
+}
+AB
+if "$compiler" --emit-llvm "$out/resource.ab" >"$out/resource.log" 2>&1; then exit 1; fi
+grep -F 'array.slice requires copyable elements' "$out/resource.log"
+
+# A built-in string member does not make the array extension automatic.
+echo 'fun main: int { val items = [1, 2]; items.slice(1).size }' >"$out/plain.ab"
+if "$compiler" --emit-llvm "$out/plain.ab" >"$out/plain.log" 2>&1; then exit 1; fi
+grep -F 'method.unknown:array:i64.slice' "$out/plain.log"
+grep -F 'import "abla/array/slice"' "$out/plain.log"
