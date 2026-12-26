@@ -560,7 +560,9 @@ These operations return a result with `statuses` in stage order, `status` for
 the last stage, `output`, `errors`, and `launchError` (empty on successful
 launch). `allSucceeded()` requires successful launch and a zero status for
 every stage. A failed exec has status 127 and a nonempty `launchError`; a
-program that itself exits 127 has an empty `launchError`. Signal exits use
+program that itself exits 127 has an empty `launchError`. On Windows a failed
+spawn now records 127 at the failed stage. Later stages are left unstarted
+and have status -1. Signal exits use
 128 plus the signal number. For example, an upstream writer terminated by
 SIGPIPE after a consumer exits has status 141.
 

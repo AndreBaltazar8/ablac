@@ -1553,6 +1553,7 @@ trusted fun linuxPipelineStart(commands: array<LinuxCommand>, grouped: bool, cap
     val unblockSet = nativeByteBuffer(8)
     unblockSet.storeI64(0, 4096)
     val barrierRead = nativeByteBuffer(8)
+    var spawnFailed = false
     index = 0
     while (problem == "" && index < commands.size) {
         val command = commands[index]
@@ -1576,6 +1577,7 @@ trusted fun linuxPipelineStart(commands: array<LinuxCommand>, grouped: bool, cap
             else process = linuxWindowsSpawn(addresses, vector, environment, inputEnd, outputEnd, errorEnd, 2)
             if (process < 0) {
                 val record = if (process <= -65536) 0 - process else linuxLaunchRecord(4, process)
+                spawnFailed = true
                 problem = linuxLaunchProblem(command, index, record)
             }
         } else process = linuxFork()
@@ -1648,12 +1650,21 @@ trusted fun linuxPipelineStart(commands: array<LinuxCommand>, grouped: bool, cap
     for (report in reports) linuxPipelineClose(report.output)
     if (problem != "") {
         for (process in processes) linuxSyscall2(62, process, 9)
-        for (process in processes) linuxPipelineWait(process)
+        val statuses: array<int> = []
+        for (process in processes) statuses.append(linuxPipelineWait(process))
         barrierRead.close()
         for (report in reports) linuxPipelineClose(report.input)
         linuxPipelineClose(stdout.input)
         linuxPipelineClose(stderr.input)
-        return LinuxRunningPipeline([], -1, -1, -1, problem)
+        val failed = LinuxRunningPipeline([], -1, -1, -1, problem)
+        // Windows detects a failed spawn in the parent. Keep the same slot
+        // as a child exiting 127, without starting any subsequent stage.
+        if (spawnFailed) {
+            statuses.append(127)
+            while (statuses.size < commands.size) statuses.append(-1)
+            failed.result = LinuxPipelineResult(statuses, "", "", problem, statuses[statuses.size - 1])
+        }
+        return failed
     }
     val failedStages: array<int> = []
     index = 0
