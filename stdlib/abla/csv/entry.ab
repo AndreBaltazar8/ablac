@@ -101,18 +101,36 @@ private @noinline fun csvQuotedStop(text: string, start: int): int {
     text.size
 }
 
-// Every interior quote was checked as a doubled pair. Keep the first
-// byte in each pair and skip the second, so no separate append is needed.
-private @noinline fun csvUnescape(text: string, start: int, end: int, first: int): string {
+// From the third doubled quote on, decode each run as we find it.
+// Count physical lines separately so a short run costs only one search.
+private fun CsvReader.csvUnescape(start: int, first: int, second: int, third: int): string {
+    val text = this.text
     val result = byteBuffer()
-    var begin = start
-    var quote = first
-    while (quote >= 0) {
+    result.appendText(text.slice(start, first + 1))
+    result.appendText(text.slice(first + 2, second + 1))
+    var begin = second + 2
+    var quote = third
+    while (true) {
         result.appendText(text.slice(begin, quote + 1))
         begin = quote + 2
-        quote = textFindByte(text, 34, begin, end)
+        quote = textFindByte(text, 34, begin, text.size)
+        if (quote < 0) {
+            quote = text.size
+            break
+        }
+        if (quote + 1 == text.size || text[quote + 1] != 34) break
     }
-    result.appendText(text.slice(begin, end))
+    for (b in [13, 10]) {
+        var at = textFindByte(text, b, third + 2, quote)
+        while (at >= 0) {
+            if (b == 13 || text[at - 1] != 13) this.line = this.line + 1
+            if (at >= this.lineStart) this.lineStart = at + 1
+            at = textFindByte(text, b, at + 1, quote)
+        }
+    }
+    this.offset = quote
+    if (quote == text.size) return "" // Incomplete window or unclosed field.
+    result.appendText(text.slice(begin, quote))
     result.toText()
 }
 
@@ -139,25 +157,30 @@ fun CsvReader.nextRow(): Result<array<string>?> {
         var value = ""
         if (start < text.size && text[start] == 34) {
             var cursor = start + 1
-            // Record the first doubled quote to avoid searching the field again.
+            // Remember up to two pairs so short fields need no decoding buffer.
             var firstEscape = -1
-            var multiple = false
-            // Check two ordinary bytes per iteration on short runs. Only
-            // enter the wider search after 32 bytes without a quote or newline.
+            var secondEscape = -1
+            // Check two ordinary bytes per iteration. After a newline,
+            // expect multiline text and switch to the wide search sooner.
             var scanAt = cursor + 32
             while (cursor < text.size) {
                 val b = text[cursor]
                 if (b == 34) {
                     if (cursor + 1 == text.size || text[cursor + 1] != 34) break
                     if (firstEscape < 0) firstEscape = cursor
-                    else multiple = true
+                    else if (secondEscape < 0) secondEscape = cursor
+                    else {
+                        value = this.csvUnescape(start + 1, firstEscape, secondEscape, cursor)
+                        cursor = this.offset
+                        break
+                    }
                     cursor = cursor + 2
                     scanAt = cursor + 32
                 } else if (b == 13 || b == 10) {
                     this.offset = cursor
                     this.newline()
                     cursor = this.offset
-                    scanAt = cursor + 32
+                    scanAt = cursor + 14
                 } else {
                     cursor += 1
                     if (cursor < text.size) {
@@ -171,8 +194,12 @@ fun CsvReader.nextRow(): Result<array<string>?> {
             if (this.offset == text.size && this.partial) return Ok<array<string>?>(null)
             if (this.offset == text.size) return this.reject("csv.unclosed", "Unclosed quote", field, line, column)
             if (firstEscape < 0) value = text.slice(start + 1, cursor)
-            else if (!multiple) value = text.slice(start + 1, firstEscape) + text.slice(firstEscape + 1, cursor)
-            else value = csvUnescape(text, start + 1, cursor, firstEscape)
+            else if (secondEscape < 0) value = text.slice(start + 1, firstEscape) + text.slice(firstEscape + 1, cursor)
+            else if (value == "") {
+                // Exactly two pairs. A completed csvUnescape always contains at least three quotes.
+                value = text.slice(start + 1, firstEscape + 1) + text.slice(firstEscape + 2, secondEscape + 1) +
+                    text.slice(secondEscape + 2, cursor)
+            }
             this.offset = this.offset + 1
         } else {
             var cursor = start
