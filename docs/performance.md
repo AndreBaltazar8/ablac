@@ -85,6 +85,14 @@ fun main {
 // 3
 ```
 
+A region can reduce collection work when `split` builds an array and
+many temporary strings. It still has to find every separator and build
+every piece. If you need only two fields, try `line.indexOf(" ", from)`
+and slice just those fields. Check for `-1` before advancing. With so few
+temporaries a region may cost more than it saves. [Profile with
+`-g`](debugging.md#cpu-profiling-with-perf) and measure again with the
+default build.
+
 - **Large request bodies.** The event servers buffer a request body whole, up to
   `maximumBodyBytes` (1 MiB by default). For uploads, a streaming route
   (`server.streamRoute`, [networking.md](networking.md)) hands the body over in

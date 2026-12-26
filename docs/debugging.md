@@ -573,13 +573,14 @@ the number of a performance core. Linux lists those CPUs in
 
 ### CPU profiling with perf
 
-Use a debug build (`--fast` or `-g`) and keep the executable with its
-symbols. A user-space event records application and runtime call stacks
+Use `-g` to profile optimized code. A development build with `--fast`
+can spend most of its time in helpers that disappear under optimization.
+Keep the executable with its symbols. A user-space event records application and runtime call stacks
 through their frame pointers. Give the program enough work for samples
 to reach the functions you want to measure.
 
 ```sh
-ablac build app.ab -o app --fast
+ablac build app.ab -o app -g
 perf record -e cpu-clock:u --call-graph fp -- ./app
 perf report --stdio
 perf script
@@ -590,6 +591,35 @@ stacks with module-qualified names such as `app.update`. Keep the matching
 executable available when reading the capture later. If a native library
 omits frame pointers but provides unwind tables, record with
 `--call-graph dwarf`. Use `perf script -F +srcline` to include source lines.
+
+Inlining can put a helper's work under its caller, even `main`. Look at
+source lines and callers together. To see the samples in each function
+itself, use `perf report --stdio --no-children`.
+
+| Frame name or suffix | What to look for |
+|---|---|
+| `ablaTextFindSequence` | Repeated searches, including splitting a string |
+| `__ablaRuntimeArrayTakeShift` | Removing an item near the front of an array |
+| `__ablaRuntimeArrayAppendGrowing` | Growing an array beyond its capacity |
+| `__ablaRuntimeHostHeapAllocate` | Allocating managed objects |
+| `__ablaRuntimeHostLazyStep` | Deferred collector work during allocation |
+
+GNU `addr2line` and `perf` can miss a function inlined into `main`.
+For a frame such as `main+0x70b`, find the address of `main` in the
+executable with `nm -n app` and add the offset. For example, if `main`
+starts at `0xf960`, ask LLVM for the inline chain at `0x1006b`:
+
+```sh
+llvm-symbolizer --obj=app 0x1006b
+```
+
+Use the address in the ELF file. A live process may have loaded the
+executable at a different base address.
+
+Rebuild both versions with the default `ablac build app.ab -o app` and
+[compare them](performance.md#measuring) on the same input. Debug information
+and frame pointers can change the timings.
+
 [perf record reference](https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf-record.txt)
 
 ### Allocation profiling with heaptrack
@@ -639,6 +669,12 @@ to 8,072), 653 on binary-trees, about 100 KB for 6,900 functions.
 
 `ABLA_GC_TRACE=1` writes one line to standard error for each collection, `gc: live <bytes> bytes before, <bytes> after, <n> ms, mapped <bytes> parked <bytes>` (live bytes by the heap's own count, the heap's chunks mapped and the freed bytes parked on its lists),
 and a line for each stop that parked threads (`gc: stopped <n> thread(s)`) or was abandoned and why, and one for each freeze (`gc: freeze <n> ms`, the copy into a frozen group, the page directory build included).
+
+A reported `0 ms` means the measured interval was below the timer's
+millisecond resolution. A `gc: lazy sweep` line means the collector left
+work for later allocations. Adding up the times on the `gc: live` lines
+misses that work. Look for `__ablaRuntimeHostLazyStep` in the
+[CPU profile](#cpu-profiling-with-perf) too.
 
 Every collection, foreground or with background freeing, also prints a line `gc: directory reason <n>` before its live line.
 It says how the collection found the allocation each pointer names: 0 from the registry alone, read only inside the mapped

@@ -52,6 +52,8 @@ A discarded resource result is also dropped normally.
 An invalid index panics before changing the array. An empty `removeLast()` panics
 with `index -1 out of bounds for array of size 0`. Removing the last element is
 O(1); removing an earlier element shifts the following elements and takes O(n).
+For a FIFO queue use [a deque](#double-ended-queues) with `removeFirstOrNull()`
+instead of repeatedly calling `takeAt(0)`.
 Successful removals keep capacity and do not allocate storage. Mutating a shared receiver,
 or removing while its resource element is borrowed, is rejected.
 
