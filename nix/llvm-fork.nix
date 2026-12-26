@@ -10,7 +10,7 @@ let
     name = "llvm-project-${commit}";
     url = "https://github.com/AndreBaltazar8/llvm-project/archive/${commit}.tar.gz";
     # GitHub writes an abbreviated commit id into this file, and its length changes over time.
-    postFetch = "rm $out/clang/bindings/python/.git_archival.txt";
+    postFetch = "find $out -name .git_archival.txt -delete";
     sha256 = "1vjvkpfrvbrv5xy3ws1kd9n95ldbv1yqxr9fi0hz9msm5rnfsg3j";
   };
 in
