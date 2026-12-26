@@ -73,7 +73,7 @@ steps:
   - uses: actions/checkout@v6
   - uses: AndreBaltazar8/setup-abla@v1
     with:
-      version: '0.2.99'
+      version: '0.2.100'
   - run: ablac build app.ab -o build/app
 ```
 
