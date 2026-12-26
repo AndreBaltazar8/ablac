@@ -454,6 +454,91 @@ fun main {
 
 All of these are resources: they close when their owner goes away.
 
+### Send file names to a JSON API
+
+`httpGet` and `httpPostJson` build requests. The client sends them. Pass
+the path and query, such as `/index?mode=add`, to the request builder.
+For a loopback API on port 8080, the first three arguments to
+`httpIpv4Client("127.0.0.1:8080", "127.0.0.1", 8080)` are the HTTP Host
+header, the numeric address as a string and the port as an integer.
+An `ipv4Loopback(8080)` socket address works for the listener, but the client
+needs the address and port separately.
+
+This Linux and macOS example reads a config file and sends the names of
+text files in a [directory tree](stdlib/system.md#walking-a-directory-tree).
+The test transport replies locally. To connect to an API, replace the
+`httpClient` call with the `httpIpv4Client` call above. The root is relative
+to the working directory. Supply a tree you control.
+
+```text file=config.json
+{"root":"notes"}
+```
+
+```text file=notes/today.txt
+First note
+```
+
+```abla
+import "abla/fs"
+import "abla/fs/walk"
+import "abla/http"
+import "abla/http/json"
+import "abla/io"
+import "abla/json"
+import "abla/result"
+import "abla/text"
+
+fun sendFiles(client: HttpClient): int {
+    val file = Path("config.json").readTextResult()
+    if (!file.succeeded) {
+        eprintln("config.json: read failed (${file.errorCode})")
+        return 1
+    }
+    val config = jsonParse(file.text)
+    if (!config.succeeded) {
+        eprintln("config.json:${config.error.line}: ${config.error.message}")
+        return 1
+    }
+    val root = config.value.stringOrNull("root") ?? ""
+    if (root == "") {
+        eprintln("config.json: expected a nonempty root")
+        return 1
+    }
+    val walk = Path(root).walk()
+    while (true) {
+        val step = walk.next()
+        if (step is Err) {
+            eprintln("${step.error.detail}: ${step.error.message}")
+            return 1
+        }
+        val entry = step.value
+        if (entry == null) break
+        if (!entry.isFile() || !entry.path.name().endsWith(".txt")) continue
+        val path = entry.path.text
+        val sent = client.send(httpPostJson("/index", $json {"name": path}))
+        if (!sent.succeeded || !sent.complete) {
+            eprintln("$path: request failed or incomplete")
+            return 1
+        }
+        if (sent.response.status != 200) {
+            eprintln("$path: HTTP ${sent.response.status}")
+            return 1
+        }
+        println(path)
+    }
+    0
+}
+
+fun main: int {
+    val client = httpClient("localhost", { request: string, limit: int, timeout: int ->
+        HttpTransportResult("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true)
+    })
+    sendFiles(client)
+}
+// output:
+// notes/today.txt
+```
+
 ### Check a JSON response before reading it
 
 After `client.send`, check both `succeeded` and `complete`. A status line can

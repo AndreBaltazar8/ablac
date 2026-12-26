@@ -418,9 +418,16 @@ fun main: int {
 ### Walking a directory tree
 
 On Linux and macOS, import `abla/fs/walk` for `Path.walk(maxDepth = -1, maxPending = 100000)`.
+A walk does not support `for`. Keep it in a local and call `next()` in a
+`while` loop so you can handle a failed listing separately from the end of
+the walk. See [Send file names to a JSON API](../networking.md#send-file-names-to-a-json-api)
+for a complete client.
+
 The first `next()` opens the root. Each call returns a `Result<FileInfo?>`.
 `Ok(null)` means the walk is finished. Every skipped subtree due to an error
 has already been reported. `close()` or dropping the walk releases its handles.
+Avoid `walk.next().valueOrNull()` here. It returns `null` for both a failed
+listing and the end of the walk, so a tool can silently miss files.
 
 The walk excludes the root itself and includes hidden names. It visits siblings
 in byte order, entering each directory before its next sibling. For example,

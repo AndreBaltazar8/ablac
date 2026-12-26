@@ -961,6 +961,13 @@ read runtime locals.
 
 ## HTTP adapter
 
+See [Send file names to a JSON API](networking.md#send-file-names-to-a-json-api) for
+a command-line client. The second argument to `httpPostJson` is a `Json`
+value. For a file containing JSON, check the read result, call
+`jsonParse` on its text and check the parse result before sending its
+`.value`. Wrapping the text in `jsonString` sends a quoted string instead
+of the object it describes.
+
 For a real request, [serve JSON on loopback](#serve-json-on-loopback) and try it with curl.
 
 JSON policy is separate from the base HTTP transport:
