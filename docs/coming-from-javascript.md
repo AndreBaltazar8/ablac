@@ -176,8 +176,9 @@ Use `utcIso8601` to format UTC milliseconds. Invalid dates such as
 
 ## Count bytes and divide deliberately
 
-String size and indexing use UTF-8 bytes. `slice` needs two byte offsets,
-so use `text.slice(start, text.size)` for a suffix at a character boundary.
+String size and indexing use UTF-8 bytes. `text.slice(start)` copies
+the suffix from that byte offset. Choose a character boundary. An explicit
+end offset is exclusive. Negative offsets panic.
 `uppercase()` changes ASCII letters only and `trim()` leaves nonbreaking
 spaces in place. Ordering compares bytes, so it can differ from
 JavaScript's UTF-16 order. For Unicode scalars use

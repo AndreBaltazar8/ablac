@@ -54,7 +54,7 @@ for (const c of classes) {
         if (s.kind === 'function') {
             const source = text.slice(s.range.start, s.range.end).toString();
             const match = /\(([^)]*)\)/.exec(source.replace(/\(T\) -> R/g, 'FN'));
-            const parameters = match && match[1].trim() !== '' ? match[1].split(',').map((p) => p.split(':')[1].trim()) : [];
+            const parameters = match && match[1].trim() !== '' ? match[1].split(',').map((p) => p.split(':')[1].split('=')[0].trim()) : [];
             members.push({ name: s.name, property: false, parameters });
         } else if (s.kind === 'property') {
             members.push({ name: s.name, property: true, parameters: [] });

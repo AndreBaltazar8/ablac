@@ -110,7 +110,7 @@ fun main {
     println("[$trimmed]")
     for (field in trimmed.split("; ")) {
         val eq = field.indexOf("=")
-        println("${field.slice(0, eq).uppercase()} -> ${field.slice(eq + 1, field.size)}")
+        println("${field.slice(0, eq).uppercase()} -> ${field.slice(eq + 1)}")
     }
     println("${trimmed.startsWith("name")} ${trimmed.contains("Ada")} ${trimmed.lastIndexOf("a")}")
     println(textJoin(["a", "b", "c"], ", "))

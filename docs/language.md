@@ -536,8 +536,9 @@ are unspecified and may differ between compile time and run time.
 ### Strings
 
 A `string` is immutable UTF-8. `size` is its length in bytes; `text[i]` is
-the byte at `i` as an `int`; `slice(begin, end)` copies a byte range; `+`
-concatenates two strings. `for (b in text)` iterates over the bytes. An
+the byte at `i` as an `int`. `text.slice(begin, end)` copies bytes up to
+but excluding `end`. `text.slice(begin)` uses the string's size as the end
+and evaluates the receiver and start once each. `+` concatenates two strings. `for (b in text)` iterates over the bytes. An
 index or a range outside the string panics, like an array index
 (`slice 3..10 out of bounds for string of size 5`).
 `text.getOrNull(i)` from `abla/text` returns `null` on an invalid byte index.

@@ -53,7 +53,7 @@ fun main {
     val title = "Zürich📦"
     val box = title.indexOf("📦")
     println("${title.size} $box ${title.codePointCount()}")
-    println(title.slice(box, title.size))
+    println(title.slice(box))
 }
 // output:
 // 11 7 7

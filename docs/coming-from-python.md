@@ -88,7 +88,8 @@ For a comprehension such as `[x * 2 for x in xs if x > 0]`, use
 building the intermediate array. Indices start at zero. Check for an empty
 array before reading `xs[xs.size - 1]`. A negative index panics. To visit
 the elements of `xs[1:3]`, loop over `1 until 3` after checking the bounds.
-For [text](stdlib/text.md), `slice(1, 3)` copies bytes and
+For [text](stdlib/text.md), `slice(1)` copies the bytes from offset 1 to the end,
+`slice(1, 3)` copies bytes 1 and 2, and
 `codePointSlice(1, 3)` copies Unicode code points.
 
 ## Find TODO lines in a directory tree
