@@ -71,9 +71,10 @@ The runner accepts `--no-cache` and `--cache-dir <dir>` like `ablac build`.
 For a directory, the runner selects only direct children whose names end in `test.ab`.
 It warns about nested tests and shows how to run them. To include a second
 directory, pass both explicitly, as in `ablac test tests tests/integration`.
-It warns when it skips other regular `.ab` files that
-directly import `abla/test` and call `expect` or `expectEqual`. Pass those
-files by name or rename them to end in `.test.ab`.
+It lists up to five other regular `.ab` files in that directory with a
+top-level `fun main`, even if they just return an exit code. This note
+doesn't affect the result. Run a skipped file by name, e.g.
+`ablac test tests/greeting.ab`, or rename it to `greeting.test.ab`.
 
 Test programs are built with the `--o1` profile (inlining and local
 cleanup), since a suite's time is mostly its tests running; `--fast` builds them

@@ -30,7 +30,7 @@ function record(kind, why,    key) {
     gsub(/(^|[^0-9])0 skipped|runtime-skipped 0|skipped 0([^0-9]|$)/, "", line)
     if (line !~ /(^|[^[:alnum:]_])(skip|skipped|skipping|not run)([^[:alnum:]_]|$)/) next
     # Successful assertions about skipping, rather than omitted work.
-    if (test == "test-new-project.sh" && /^ablac test: skipped [0-9]+ .ab files? with abla\/test checks/) next
+    if (test == "test-new-project.sh" && /^ablac test: skipped [0-9]+ .ab files? with fun main\./) next
     if (test == "test-lexer-oddities.sh" && /a BOM is skipped/) next
     if (test == "test-siblings-tool.sh" && /a missing sibling is skipped/) next
     if (test == "test-math-v8-no-node.sh" && /skipped, and says why/) next

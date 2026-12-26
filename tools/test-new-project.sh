@@ -117,27 +117,30 @@ done
 (
     cd hello-app
     cp tests/greeting.test.ab tests/legacy.ab
-    cp tests/legacy.ab tests/another.ab
+    echo 'fun main: int = 1' >tests/another.ab
     cat > tests/helper.ab <<'AB'
 import "abla/test"
-// expect(false)
-fun helper(): string = "expectEqual(2, 1)"
+// fun main { expect(false) }
+fun helper(): string = "fun main"
+fun check() { expect(false) }
+class Helper { fun main(): int = 0 }
 AB
     "$compiler" test --fast tests >out 2>err
     grep -Fx 'PASS tests/greeting.test.ab' out
     grep -Fx '1 passed, 0 failed' out
-    grep -F 'skipped 2 .ab files with abla/test checks' err
+    grep -F 'skipped 2 .ab files with fun main' err
+    if grep -F 'helper.ab' err; then exit 1; fi
     grep -F 'names ending in test.ab' err
     grep -Fx '  tests/another.ab' err
     grep -Fx '  tests/legacy.ab' err
     "$compiler" test --fast tests ./tests/legacy.ab >out 2>err
     grep -Fx '2 passed, 0 failed' out
-    grep -F 'skipped 1 .ab file with abla/test checks' err
+    grep -F 'skipped 1 .ab file with fun main' err
     mv tests/greeting.test.ab tests/greeting.ab
     status=0
     "$compiler" test tests >out 2>err || status=$?
     [[ $status == 2 ]]
-    grep -F 'skipped 3 .ab files with abla/test checks' err
+    grep -F 'skipped 3 .ab files with fun main' err
     [[ $(grep -c 'names ending in test.ab' err) == 1 ]]
     for i in {1..9}; do cp tests/legacy.ab "tests/copy$i.ab"; done
     status=0
