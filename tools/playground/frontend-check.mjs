@@ -69,6 +69,14 @@ for (const name of ["parameter.ab", "default.ab"]) {
         warning?.severity === "warning" && warning.file === "main.ab" && warning.line === 3 &&
         warning.column === 5 && evaluated.diagnostics.includes("Handle the result"), warning ? "" : checked.stderr.slice(-400));
 }
+// Check a dropped save without running any filesystem operation.
+{
+    const source = 'import "abla/fs"\nfun save(): void { Path("notes").writeTextAtomic("hello") }\nfun main: int = 0\n';
+    const checked = await compile(module, base, new Map([["main.ab", source]]));
+    check("discarded file save in Check", checked.status === 0 &&
+        checked.stderr.includes("warning[W_DISCARDED_FILE_WRITE]") &&
+        checked.stderr.includes("if (!path.writeTextAtomic(text))"), checked.stderr.slice(-400));
+}
 // Check and Run must catch invalid bodies before evaluating main, including
 // a function that main never calls. A runtime trap is not an ownership error.
 {

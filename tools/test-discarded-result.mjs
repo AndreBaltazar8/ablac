@@ -265,14 +265,62 @@ for (const args of [['--emit-llvm', 'copies.ab'], ['fix', '--check', 'copies.ab'
   assert.match(log, /val _ignored =/)
   assert.doesNotMatch(log, /__abla_/)
 }
+const saveCode = 'W_DISCARDED_FILE_WRITE'
+write('save.ab', `import "abla/fs"
+import "abla/sys/linux/net"
+class Log { fun writeText(s: string): bool = true }
+fun save(): FileWriteResult = Path("notes").writeTextAtomicResult("ok")
+fun kept(): bool = Path("notes").writeTextAtomic("hello")
+fun tail(): void { Path("other").writeText("bye") }
+fun main {
+    val p = Path("notes")
+    p.writeText("a")
+    if (true) p.appendText("b")
+    p.writeTextAtomic("c")
+    p.writeTextAtomicResult("d")
+    val anchored = AnchoredPath("notes")
+    anchored.writeText("a")
+    anchored.appendText("b")
+    anchored.writeTextAtomic("c")
+    anchored.writeTextAtomicResult("d")
+    save()
+    val _ignored = p.writeText("e")
+    val _ignoredSave = save()
+    if (!p.writeTextAtomic("f")) return
+    if (!save().succeeded) return
+    Log().writeText("user method")
+    SocketWriteResult(0, "closed", 0)
+    for (n in [1]) p.appendText("line")
+    tail()
+}
+`)
+for (const args of [['--emit-llvm', 'save.ab'], ['fix', '--check', 'save.ab']]) {
+  const log = invoke(args).stderr
+  assert.equal(log.split(saveCode).length - 1, 11, log)
+  for (const name of ['writeText', 'appendText', 'writeTextAtomic'])
+    assert.ok(log.includes('if (!path.' + name + '(text))'), log)
+  assert.equal(log.split('This statement discards a FileWriteResult').length - 1, 3, log)
+  assert.match(log, /saved\.errorCode/)
+  assert.match(log, /val _ignored =/)
+}
+write('user-type.ab', 'class FileWriteResult {}\nfun main { FileWriteResult() }')
+assert.doesNotMatch(invoke(['--emit-llvm', 'user-type.ab']).stderr, /W_DISCARDED_FILE_WRITE/)
 const copyVersion = calls.length
 for (const [i, prefix] of ['', 'val sorted = '].entries()) {
   edit(uri, 12 + i, 'fun main: void { val a = [2, 1]; ' + prefix + 'a.sortedBy { x, y -> x < y } }\n')
   calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')], fields: ['diagnostics'] }])
 }
+const saveVersion = calls.length
+for (const [i, prefix] of ['', 'val _ignored = '].entries()) {
+  edit(uri, 14 + i, 'import "abla/fs"\nfun main: void { ' + prefix + 'Path("notes").writeText("a") }\n')
+  calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')], fields: ['diagnostics'] }])
+}
 const input = calls.map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
 const replies = invoke(['analyze', '--stdio'], input).stdout.trim().split('\n').map(s => JSON.parse(s))
 for (const i of [0, 1]) {
+  const saveDoc = replies[saveVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
+  assert.deepEqual(saveDoc.diagnostics.filter(d => d.severity !== 'warning'), [])
+  assert.equal(saveDoc.diagnostics.filter(d => d.code === saveCode).length, 1 - i)
   const copyDoc = replies[copyVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
   assert.deepEqual(copyDoc.diagnostics.filter(d => d.severity !== 'warning'), [])
   assert.equal(copyDoc.diagnostics.filter(d => d.code === copyCode).length, 1 - i)

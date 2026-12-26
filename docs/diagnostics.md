@@ -604,6 +604,7 @@ Warnings do not by themselves refuse a build. These categories are separate:
 
 | Code | Control and scope |
 |---|---|
+| `W_DISCARDED_FILE_WRITE` | `writeText`, `appendText` and `writeTextAtomic` return false on failure. Check the boolean or a `FileWriteResult` before reporting success. Use `val _ignored = …` to discard the result deliberately. This default warning leaves the exit status unchanged. |
 | `W_DISCARDED_ARRAY_COPY` | `sorted`, `sortedBy`, `filter` and `mapped` return new arrays. Bind the result or use `val _ignored = …` if only callback effects matter. This default warning leaves the exit status unchanged. |
 | `W_LOOP_SHRINKS_ARRAY` | Removing elements from the array a `for` loop is walking can skip values or cause an out-of-bounds read. Use `filter` or walk the indices backwards. The warning checks direct calls on the iterated name and leaves the exit status unchanged. |
 | `W_DISCARDED_TASK` | A statement drops a [task](concurrency.md#tasks) or a local `val` creates one and is never used. Use `await` to run it. An explicit `val _ignored = …` suppresses the warning. A bare task expression returning a `Result` gets only `W_DISCARDED_RESULT`. Neither warning changes the exit status. |

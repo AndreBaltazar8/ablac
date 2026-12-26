@@ -1708,7 +1708,7 @@ fun bootstrapPackagePreparedValid(packageRoot: string, package: BootstrapLockedP
     val fingerprint = bootstrapPackageTreeFingerprint(source)
     if (fingerprint != "" && record.readText() == fingerprint) return BootstrapPackageCheck(true)
     val checked = bootstrapPackageDirectoryDigest(source, fromVendor, package.digest)
-    if (checked.valid && fingerprint != "" && record.parent().createDirectories()) record.writeTextAtomic(fingerprint)
+    if (checked.valid && fingerprint != "" && record.parent().createDirectories()) { val _ignoredCache = record.writeTextAtomic(fingerprint) }
     checked
 }
 
@@ -2067,13 +2067,17 @@ fun bootstrapPackageResolveOne(
                 dependency.selector, revision, digest, entry
             )
             val cacheRoot = bootstrapPackageCachePath(locked)
-            Path("$cacheRoot/provider").writeText(dependency.provider)
-            Path("$cacheRoot/identity").writeText(dependency.identity)
-            Path("$cacheRoot/revision").writeText(revision)
-            if (dependency.provider == "git") {
-                Path("$cacheRoot/source-url").writeText(dependency.source)
+            if (!Path("$cacheRoot/provider").writeText(dependency.provider) ||
+                !Path("$cacheRoot/identity").writeText(dependency.identity) ||
+                !Path("$cacheRoot/revision").writeText(revision) ||
+                (dependency.provider == "git" && !Path("$cacheRoot/source-url").writeText(dependency.source)) ||
+                !Path("$cacheRoot/digest").writeText(digest)) {
+                // A shared read-only cache can already have all the right markers.
+                if (!bootstrapPackageMarkers(cacheRoot, ["provider", "identity", "revision", "digest"],
+                    [dependency.provider, dependency.identity, revision, digest]).valid ||
+                    (dependency.provider == "git" && !bootstrapPackageMarkers(cacheRoot, ["source-url"], [dependency.source]).valid))
+                    return BootstrapPackageResult(1, "error[E_PACKAGE_MATERIALIZE]: cannot write package metadata in $cacheRoot\n")
             }
-            Path("$cacheRoot/digest").writeText(digest)
             val declared = bootstrapPackageManifestDependencies(manifest)
             val imported = bootstrapPackageDiscoverImportProviders(
                 "$cacheSource/$entry", true, bootstrapPackageDependencyResolveEffects(cacheSource, resolveEffects), "", "", cacheSource, dependency

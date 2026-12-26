@@ -168,8 +168,10 @@ fun main {
     val dir = path("notes")
     dir.createDirectories()
     val file = dir.child("todo.txt")
-    file.writeText("buy milk\n")
-    file.appendText("write docs\n")
+    if (!file.writeText("buy milk\n") || !file.appendText("write docs\n")) {
+        println("could not write ${file.text}")
+        return
+    }
     println("${file.name()} ${file.extension()} exists=${file.exists()} size=${file.info().size}")
     val read = file.readTextResult()
     if (!read.succeeded) {
@@ -179,7 +181,10 @@ fun main {
     for (line in read.text.lines()) println("- $line")
     // For a complete listing, use entriesResult() as shown below.
     for (entry in dir.entries()) println("entry ${entry.name()}")
-    file.writeTextAtomic("done\n")
+    if (!file.writeTextAtomic("done\n")) {
+        println("could not replace ${file.text}")
+        return
+    }
     print(file.readText())
     println("removed ${dir.removeTree()}, exists=${dir.exists()}")
 }
@@ -574,7 +579,10 @@ import "abla/process"
 fun main: int {
     val file = Path("/tmp/abla-signal-example")
     val watch = watchSignals([signalInterrupt, signalTerminate])
-    file.writeText("edited for a moment")
+    if (!file.writeText("edited for a moment")) {
+        watch.close()
+        return 1
+    }
     // The command's status, or 128 + the signal, once the command has been stopped.
     val status = command("true").runWatching(watch)
     file.remove()

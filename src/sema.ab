@@ -17859,7 +17859,7 @@ class BootstrapAnalyzer(
         // A statement is examined just after inference, before typing
         // another call. Keep the selected declaration for that node only.
         if (bootstrapPossibleDiscard(resultType) && (resultType[0] == 82 || resultType[0] == 116 ||
-            (resultType[0] == 97 && expression.kind == "member.call"))) {
+            ((resultType[0] == 97 || resultType[0] == 98) && expression.kind == "member.call"))) {
             this.resultCall = expression
             this.resultTarget = target
         }
@@ -23967,9 +23967,10 @@ fun bootstrapComparisonHasEffect(expression: BootstrapExpression): bool {
     false
 }
 
-// A Task can have a one-letter result type. Keep short scalar types off the warning path.
+// A Task can have a one-letter result type. Skip short scalars except bool (a file save can fail).
 private @inline fun bootstrapPossibleDiscard(type: string): bool =
-    type.size >= 21 || (type.size >= 6 && (type[0] == 97 || (type[0] == 116 && type[1] == 97)))
+    type.size >= 21 || (type.size == 4 && type[0] == 98) || (type.size == 15 && type[0] == 70) ||
+        (type.size >= 6 && (type[0] == 97 || (type[0] == 116 && type[1] == 97)))
 
 // Only walk a body for a task binding. Look from the declaration to the
 // end of its block, including uses in closures and moves into other values.
@@ -24005,13 +24006,32 @@ private fun bootstrapWarnUnusedTask(analyzer: BootstrapAnalyzer, binding: Bootst
 // Only value-discarding edges call this. A block used for its value hands
 // its tail to the parent, including an inferred function or lambda result.
 private fun bootstrapDiscardResult(analyzer: BootstrapAnalyzer, value: BootstrapExpression, type: string): void {
-    if (type[0] != 82 && type[0] != 116 && type[0] != 97) return // Result, task or array
+    if (type[0] != 82 && type[0] != 116 && type[0] != 97 && type != "bool" && type != "FileWriteResult") return
     val sites = bootstrapStatementWarnings
     if (sites == null || analyzer.generics.probing || analyzer.inferredResults.quietDepth > 0 ||
         analyzer.currentGeneratedNamespace != "" || value.begin < 0 || value.end <= value.begin) return
     var statement = value
     while (statement.kind == "block" && statement.children.size > 0) statement = statement.children[statement.children.size - 1]
     if (bootstrapIsAssignment(statement) || statement.kind == "delegate.assign") return
+    if (type == "bool" || type == "FileWriteResult") {
+        var method = ""
+        var target = -1
+        if (type == "bool") {
+            if (statement.kind != "member.call" || statement != analyzer.resultCall) return
+            method = bootstrapStrictShownName(statement.text)
+            if (method != "writeText" && method != "appendText" && method != "writeTextAtomic") return
+            target = analyzer.resultTarget
+        } else {
+            // A helper returning the checked result carries the same obligation.
+            target = analyzer.typeDeclarations.find(type)
+        }
+        if (target < 0 || target >= analyzer.declarations.size) return
+        val file = bootstrapGenericSourceFile(analyzer.declarations[target].sourceIdentity)
+        if (file.endsWith("/abla/sys/linux/fs/entry.ab") && bootstrapStandardLibraryModuleSource(file))
+            sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, statement.begin, statement.end,
+                "W_DISCARDED_FILE_WRITE", method = method))
+        return
+    }
     if (type[0] == 97) {
         // A same-named method on a user type can have different effects.
         val target = analyzer.resultTarget
@@ -26474,7 +26494,7 @@ fun bootstrapInferIf(
     var elseNever = false
     if (expression.children[2].kind == "missing") {
         if (thenType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[1])
-        else if (bootstrapPossibleDiscard(thenType)) bootstrapDiscardResult(analyzer, expression.children[1], thenType)
+        if (bootstrapPossibleDiscard(thenType)) bootstrapDiscardResult(analyzer, expression.children[1], thenType)
         result = "void"
     } else {
         val previousElseScope = analyzer.enterScope()
@@ -26542,7 +26562,7 @@ fun bootstrapInferWhile(
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[1])
     if (bodyType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[1])
-    else if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
+    if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     result = "void"
     if (expression.children[0].kind == "true" &&
@@ -26654,7 +26674,7 @@ fun bootstrapInferDoWhile(
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[0])
     if (bodyType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[0])
-    else if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[0], bodyType)
+    if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[0], bodyType)
     bootstrapLeaveLoop(analyzer)
     val condition = analyzer.infer(expression.children[1])
     if (condition != "bool") analyzer.fail("do-while.condition")
@@ -26807,7 +26827,7 @@ fun bootstrapInferFor(
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[1])
     if (bodyType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[1])
-    else if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
+    if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     analyzer.leaveScope(previousScope)
     result = "void"

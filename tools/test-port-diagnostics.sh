@@ -145,6 +145,19 @@ expect 'detail: ownership.managed-return-borrow-contract:function.main:nonfresh'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 absent 'The last expression'
 expect 'a returned reference must be a new value'
+cat >main.ab <<'AB'
+import "abla/fs"
+fun main {
+    Path("notes").writeTextAtomic("hello")
+    Path("other").writeTextAtomicResult("ok")
+}
+AB
+"$compiler" --emit-llvm main.ab >/dev/null 2>log
+expect 'W_DISCARDED_FILE_WRITE'
+expect '`writeTextAtomic` returns false on failure.'
+expect '`if (!path.writeTextAtomic(text)) …`'
+expect 'Check `saved.succeeded`'
+expect 'val _ignored ='
 # A sorted copy is new, so main may end in one. It is dropped there: someone expected it to sort in place.
 echo 'fun main { val a = [2, 1]; a.sortedBy { x, y -> x < y } }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null 2>log

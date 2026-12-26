@@ -502,7 +502,7 @@ fun bootstrapRunHostLink(link: LinuxCommand, objectPath: string, outputPath: str
     var kept = probe.readText()
     if (kept == "" && directory.createDirectories()) {
         kept = bootstrapProbeHostLink(link, objectPath, outputPath)
-        if (kept != "") probe.writeTextAtomic(kept)
+        if (kept != "") { val _ignoredCache = probe.writeTextAtomic(kept) }
     }
     if (kept != "") {
         val lines = kept.split("\n")
@@ -566,7 +566,7 @@ fun bootstrapLibcFreeRuntimeLibrary(): string {
         query.argument("-print-libgcc-file-name")
         val path = query.captureText().trim()
         if (path.startsWith("/") && Path(path).info().isFile()) {
-            if (directory.createDirectories()) kept.writeTextAtomic(path)
+            if (directory.createDirectories()) { val _ignoredCache = kept.writeTextAtomic(path) }
             return path
         }
     }
@@ -3732,7 +3732,7 @@ trusted fun bootstrapOptimizeHeldWholeProgram(
     // program's own link then fails, without `main`: its object is the producer's output, not a program.)
     if (status == 0 && produced != "" &&
         bootstrapCopyNativeObject(objectPath, Path(producing).child("runtime.o").text) == 0) {
-        Path(producing).child("record").writeText(produced)
+        if (!Path(producing).child("record").writeText(produced)) return 145
     }
     status
 }
@@ -7173,15 +7173,18 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                     else ".text\n.globl abla_lld_main\n.type abla_lld_main,@function\nabla_lld_main:\nxorq %rax, %rax\ndecq %rax\nret\n.globl abla_archive_gnu\n.type abla_archive_gnu,@function\nabla_archive_gnu:\nxorq %rax, %rax\ndecq %rax\nret\n.globl abla_emit_object\n.type abla_emit_object,@function\nabla_emit_object:\nxorq %rax, %rax\ndecq %rax\nret\n.globl abla_tool_main\n.type abla_tool_main,@function\nabla_tool_main:\nxorq %rax, %rax\ndecq %rax\nret\n.globl abla_shim_version\n.type abla_shim_version,@function\nabla_shim_version:\nxorq %rax, %rax\nret\n"
                 val libcData = if (riscv64Linux) bootstrapStaticLibcDataRiscv64()
                     else if (aarch64Linux) bootstrapStaticLibcDataAarch64() else bootstrapStaticLibcData()
-                Path(dataPath).writeText(libcData + lldStub +
+                if (!Path(dataPath).writeText(libcData + lldStub +
                     (if (lldObject != "" || riscv64Linux) "" else if (aarch64Linux)
                         ".text\n.globl abla_release_collector\n.type abla_release_collector,%function\nabla_release_collector:\nmov x0, #0\nret\n"
-                    else ".text\n.globl abla_release_collector\n.type abla_release_collector,@function\nabla_release_collector:\nxorq %rax, %rax\nret\n"))
+                    else ".text\n.globl abla_release_collector\n.type abla_release_collector,@function\nabla_release_collector:\nxorq %rax, %rax\nret\n"))) {
+                    linuxPrintStandardError("cannot write $dataPath\n")
+                    status = 145
+                }
                 if (lldObject != "") link.argument(lldObject)
                 // The compiler assembles the file itself (LLVM MC in the shim, `--llvm-tool llvm-mc`), so no clang or assembler is needed on the machine;
                 // without the shim the linker driver takes the .s.
                 var dataInput = dataPath
-                if (lldObject != "" && bootstrapInProcessToolInstalled && bootstrapInProcessEmitterOn()) {
+                if (status == 0 && lldObject != "" && bootstrapInProcessToolInstalled && bootstrapInProcessEmitterOn()) {
                     val dataObject = "$publishPath.libc-data.o"
                     val mcFeatures = if (riscv64Linux) "\n$BOOTSTRAP_RISCV64_LINUX_FEATURES\n-target-abi=lp64d" else ""
                     if (bootstrapInProcessTool("llvm-mc", "-triple=${target.llvmTriple}$mcFeatures\n-filetype=obj\n-o\n$dataObject\n$dataPath") == 0) dataInput = dataObject
@@ -7259,8 +7262,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             if (libcFree) link.errors(failures)
             else if (explainHosted) link.errors(hostedFailures)
             else if (explainCross) link.errors(crossFailures)
-            status = if (macTarget) bootstrapRunTool(link)
-            else bootstrapRunHostLink(link, linkedObject, publishPath)
+            if (status == 0) status = if (macTarget) bootstrapRunTool(link)
+                else bootstrapRunHostLink(link, linkedObject, publishPath)
             if (explainCross) {
                 val reported = Path(crossFailures).readText()
                 if (reported != "") linuxPrintStandardError(reported)
