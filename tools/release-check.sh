@@ -29,6 +29,7 @@
 #               for each Windows zip, its native fixpoint job in <run-id> passed with equal stage 2 and 3 PE hashes
 #   siblings    (with --siblings) the downstream repositories build and pass their tests with the candidate
 #               (tools/test-siblings.sh over tools/siblings.txt)
+#               Also run tools/test-sibling-readmes.sh COMPILER separately on the sibling host.
 #
 # Options:
 #   --repo OWNER/REPO     (default AndreBaltazar8/ablac)
