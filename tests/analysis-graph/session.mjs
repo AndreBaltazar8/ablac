@@ -6785,6 +6785,17 @@ async function portRecovery() {
         return ds;
     }
     try {
+        const boxSource = 'class Box(val count: int)\nfun Box.doubleCount(): int = this.count * 2\n' +
+            'fun main { val b = Box(1)\n    ';
+        for (const [wrong, right, suffix] of [['doubleCont', 'doubleCount', '()'], ['cont', 'count', '']]) {
+            const input = boxSource + 'b.' + wrong + suffix + '\n}\n';
+            const ds = await check(input);
+            assert.equal(ds.length, 1, JSON.stringify(ds));
+            const start = input.lastIndexOf(wrong);
+            assert.deepEqual(ds[0].range, {start, end: start + wrong.length}, wrong);
+            assert.deepEqual(ds[0].fixes[0].edits, [{ range: ds[0].range, newText: right }]);
+            assert.deepEqual(await check(input.replace(wrong, right)), []);
+        }
         // A failed binding has one cause, but a bad argument or index still matters.
         for (const use of ['x(0)', 'x[0]', 'x[0] = 1', 'x[0][1]', 'x()[0]', 'x(other)', 'x[other]']) {
             const input = wrap('var x = missing\n    ' + use);
