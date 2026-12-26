@@ -456,6 +456,28 @@ async function packages() {
             const repaired = await next(broken);
             assert.deepEqual(repaired.issues ?? [], []);
             noErrors(await session.analyze());
+            const file = path.join(pkg, 'entry.ab');
+            const manifest = path.join(p, 'abla.toml');
+            const original = fs.readFileSync(manifest, 'utf8');
+            const source = fs.readFileSync(file, 'utf8');
+            fs.writeFileSync(file, source + 'private trusted fun nativeCall(): int = 1\n');
+            const refused = await next(repaired);
+            assert.equal(refused.complete, false);
+            const [grant] = refused.issues;
+            assert.equal(grant.code, 'E_PACKAGE_TRUSTED_DENIED');
+            assert.equal(grant.uri, uri(manifest));
+            assert.match(grant.message, /outside Abla's safety checks/);
+            assert.equal(grant.fixes, undefined);
+            const lines = grant.message.split('\n').slice(1);
+            assert.deepEqual(lines.map(line => line.trim()), ['[dependencyCompileCapabilities]', 'locked = ["trusted.native"]']);
+            assert.deepEqual((await session.analyze()).issues, refused.issues);
+            fs.writeFileSync(manifest, original + '\n' + lines.join('\n') + '\n');
+            const resolved = await next(refused);
+            assert.deepEqual(resolved.issues ?? [], []);
+            assert.equal(resolved.complete, true);
+            assert.deepEqual((await session.analyze()).issues ?? [], []);
+            fs.writeFileSync(manifest, original);
+            fs.writeFileSync(file, source);
         } finally { fs.writeFileSync(lock, valid); await session.close(); }
     }
     let s = await start(p);

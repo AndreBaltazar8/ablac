@@ -1,3 +1,4 @@
+import "package_help.ab"
 import "diagnostic_positions.ab"
 import "generic_types.ab"
 import "ir.ab"
@@ -258,13 +259,29 @@ private fun bootstrapAnalysisManifestIssue(path: string, text: string): Json? {
 private fun BootstrapAnalysisService.graphProjectIssues(entry: string, diagnostics: string): array<Json> {
     val issues: array<Json> = []
     val missing = "error[E_PACKAGE_LOCK_MISSING]: "
-    if (!diagnostics.contains("error[E_PACKAGE_MANIFEST]") && !diagnostics.contains(missing)) return issues
+    val denied = diagnostics.contains("error[E_PACKAGE_TRUSTED_DENIED]")
+    if (!denied && !diagnostics.contains("error[E_PACKAGE_MANIFEST]") && !diagnostics.contains(missing)) return issues
     val path = Path(bootstrapModuleIdentityProjectRoot(entry)).child("abla.toml").text
     for (index in 0 until this.graphInputPaths.size) {
         if (this.graphInputPaths[index] != "metadata:$path") continue
         val issue = bootstrapAnalysisManifestIssue(path, this.graphInputValues[index])
         if (issue != null) issues.append(issue)
-        else for (line in diagnostics.split("\n")) {
+        if (issue == null && denied && diagnostics.contains(bootstrapNativeGrantPrefix())) {
+            // Keep the explanation and its indented TOML together, without
+            // manufacturing document diagnostics or a grant quick fix.
+            var message = ""
+            for (line in diagnostics.split("\n")) {
+                if (message != "") {
+                    if (!line.startsWith("    ")) break
+                    message = "$message\n$line"
+                } else if (line.startsWith(bootstrapNativeGrantPrefix())) message = line.slice(6, line.size)
+            }
+            if (message != "") issues.append($json {
+                "code": "E_PACKAGE_TRUSTED_DENIED", "message": message,
+                "uri": bootstrapAnalysisGraphUri(path), "range": { "start": 0, "end": 0 }
+            })
+        }
+        if (issue == null) for (line in diagnostics.split("\n")) {
             if (!line.startsWith(missing)) continue
             issues.append($json {
                 "code": "E_PACKAGE_LOCK_MISSING", "message": line.slice(missing.size, line.size),

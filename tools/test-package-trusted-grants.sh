@@ -108,6 +108,9 @@ for kind in trusted extern block; do
     grep -q "src/dep.ab:" "$out/$kind.log" || fail "$kind: the refusal doesn't give the file and line"
     ! grep -q "__abla_module_" "$out/$kind.log" || fail "$kind: the refusal shows a mangled name"
     grep -q 'dep = \["trusted.native"\]' "$out/$kind.log" || fail "$kind: the refusal doesn't give the line to add"
+    grep -Fq "outside Abla's safety checks" "$out/$kind.log"
+    [[ $(grep -Fc 'dep = ["trusted.native"]' "$out/$kind.log") == 1 ]]
+    [[ $(grep -Fc '    [dependencyCompileCapabilities]' "$out/$kind.log") == 1 ]]
     # The same, named by the root (which holds no compileCapabilities).
     cp -r "$out/$kind" "$out/$kind-named"
     rm -rf "$out/$kind-named/application/.abla" "$out/$kind-named/application/abla.lock"
@@ -151,6 +154,14 @@ cp -r "$out/transitive" "$out/transitive-middle"
 rm -rf "$out/transitive-middle/application/.abla" "$out/transitive-middle/application/abla.lock"
 application transitive-middle middle "$(named middle)"
 refused transitive-middle
+grep -Fq 'existing [dependencyCompileCapabilities] table' "$out/transitive-middle.log"
+! grep -Fq '    [dependencyCompileCapabilities]' "$out/transitive-middle.log" || fail 'duplicate table'
+! grep -Fq 'middle = ["trusted.native"]' "$out/transitive-middle.log" || fail 'unnecessary grant'
+grep -Fq 'leaf = ["trusted.native"]' "$out/transitive-middle.log"
+printf 'leaf = []\n' >>"$out/transitive-middle/application/abla.toml"
+refused transitive-middle
+grep -Fq 'Add "trusted.native" to the existing list for `leaf`' "$out/transitive-middle.log"
+! grep -Fq 'leaf = ["trusted.native"]' "$out/transitive-middle.log" || fail 'duplicate key'
 grep -q "dependency 'leaf'" "$out/transitive-middle.log" || fail "transitive-middle: the middle's line stood in for the leaf's"
 cp -r "$out/transitive" "$out/transitive-both"
 rm -rf "$out/transitive-both/application/.abla" "$out/transitive-both/application/abla.lock"
