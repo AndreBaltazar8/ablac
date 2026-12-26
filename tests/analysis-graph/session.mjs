@@ -461,7 +461,16 @@ async function packages() {
             const original = fs.readFileSync(manifest, 'utf8');
             const source = fs.readFileSync(file, 'utf8');
             fs.writeFileSync(file, source + 'private trusted fun nativeCall(): int = 1\n');
-            const refused = await next(repaired);
+            // The server runs outside this project. A manifest without a name
+            // does not establish a capability root, even if a lock is beside it.
+            fs.writeFileSync(manifest, 'entry = "main.ab"\n');
+            const unnamed = await next(repaired);
+            assert.equal(unnamed.complete, false);
+            assert.equal(unnamed.issues[0].code, 'E_PACKAGE_TRUSTED_DENIED');
+            assert.match(unnamed.issues[0].message, /name = "app"/);
+            assert.doesNotMatch(unnamed.issues[0].message, /trusted.native/);
+            fs.writeFileSync(manifest, original);
+            const refused = await next(unnamed);
             assert.equal(refused.complete, false);
             const [grant] = refused.issues;
             assert.equal(grant.code, 'E_PACKAGE_TRUSTED_DENIED');
@@ -489,8 +498,7 @@ async function packages() {
     assert.ok(errors(b).some((e) => e[1].includes('PACKAGE')), JSON.stringify(errors(b)));
     assert.ok(!b.complete);
     await s.close();
-    const hidden = path.join(p, '.abla/packages/away');
-    fs.renameSync(pkg, hidden);
+    fs.rmSync(pkg, { recursive: true });
     s = await start(p);
     const unavailable = await s.analyze();
     const missingCopy = doc(unavailable, path.join(p, 'main.ab')).diagnostics.find(d => d.code === 'E_PACKAGE_IMPORT');

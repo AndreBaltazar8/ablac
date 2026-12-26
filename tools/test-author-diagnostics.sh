@@ -136,6 +136,7 @@ export GIT_CONFIG_GLOBAL=$dir/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL
     echo 'import github("fixture/misspelled")
 fun main {}' >main.ab
     refuse 1 build main.ab
+    has 'name = "app"'
     has 'entry = "main.ab"'
     has 'ablac package update'
     lacks 'locked package'
