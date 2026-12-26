@@ -164,6 +164,7 @@ prints the summary.
 // exit: 0
 import "abla/process"
 import "abla/process/lines"
+import "abla/io"
 import "abla/result"
 import "abla/test"
 import "abla/http"
@@ -173,14 +174,20 @@ import "abla/json"
 fun integration(): int {
     val launched = command("./api").environment("PORT", "0")
         .environment("UPSTREAM", "9001").startLines()
-    if (launched is Err) return 1
+    if (launched is Err) {
+        eprintln(launched.error.message)
+        return 1
+    }
     val server = launched.value
     defer {
         val status = server.stop()
         val checked = expectEqual(status, 0, "graceful SIGTERM")
     }
     val line = server.readLine(5000, 4096)
-    if (line is Err) return 1
+    if (line is Err) {
+        eprintln(line.error.message)
+        return 1
+    }
     val record = jsonParse(line.value ?? return 1)
     if (!record.succeeded || record.value.stringOrNull("event") != "listen") return 1
     val port = record.value.intOrNull("port") ?? return 1

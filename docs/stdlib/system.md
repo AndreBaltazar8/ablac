@@ -632,7 +632,8 @@ also ends remaining descendants after a successful capture.
 On Linux, macOS and Windows, import `abla/process/lines` and `abla/result` alongside
 `abla/process`. Use `cmd.startLines()` for a `Result<LineChild>`. It pipes
 standard output and leaves standard error alone. A failed launch or a command
-that already redirects standard output gives `process.launch`.
+that already redirects standard output gives `process.launch`. Its `message`
+and `detail` both carry the launch report from `captureBoth()`.
 
 Have one reader and always call `child.stop()`, even after end of file.
 Like `ChildProcess`, this handle has no automatic shutdown. A child blocks
