@@ -12,6 +12,11 @@ optimized panic trace lost the line you need. For a failure that only
 appears with optimization, or to profile the program, use
 `ablac build app.ab -g -o app` and expect line tables only.
 
+An optimized native `-g` build keeps separate calls for panic sites and
+array bounds failures so the stack can identify the failing line. Its
+machine code can differ slightly from the default build. Check performance
+changes again with the default build.
+
 ## When a build has debug information
 
 | Build | Debug information |

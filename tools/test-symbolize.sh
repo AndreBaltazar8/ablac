@@ -156,3 +156,59 @@ replay
 [[ $(grep -c 'no application source line.*--fast -g' "$out/err") == 1 ]]
 replay --raw
 [[ ! -s $out/err ]]
+# The optimizer can inline these down to identical machine call sequences.
+# Each failure must retain the source line of its own call.
+cat >"$out/pair.ab" <<'AB'
+import "abla/result"
+import "abla/process"
+import "abla/io"
+fun load(x: string): Result<int> {
+    if (x == "bad") return failed<int>("input", "bad input")
+    Ok(1)
+}
+fun sell(x: int): Result<string> {
+    if (x == 1) return failed<string>("sale", "invalid sale")
+    Ok("done")
+}
+fun main {
+    val n = load(processArgument(0)).unwrap()
+    val text = sell(n).unwrap()
+    println(text)
+}
+AB
+cat >"$out/two-index.ab" <<'AB'
+import "abla/io"
+import "abla/process"
+
+fun pick(words: array<string>, flag: string): string {
+    if (flag == "a") return words[words.size]
+    words[words.size + 1]
+}
+fun main {
+    val words = processArguments()
+    println(pick(words, words[0]))
+}
+AB
+fault_line() {
+    local program=$1 input=$2 line=$3 other=$4 status=0
+    "$out/$program" "$input" 2>"$out/fault" || status=$?
+    [[ $status == 101 ]] || { cat "$out/fault" >&2; exit 1; }
+    "$compiler" symbolize "$out/$program" "$out/fault" >"$out/locations"
+    if ! grep -E "$program\.ab:$line([^0-9]|$)" "$out/locations" >/dev/null ||
+        grep -E "$program\.ab:$other([^0-9]|$)" "$out/locations" >/dev/null; then
+        echo "symbolize: expected $program.ab:$line for $input" >&2
+        cat "$out/fault" "$out/locations" >&2
+        exit 1
+    fi
+}
+for example in pair two-index; do
+    "$compiler" build "$out/$example.ab" -g --no-cache -o "$out/$example"
+done
+fault_line pair bad 13 14
+fault_line pair a 14 13
+fault_line two-index a 5 6
+fault_line two-index bad 6 5
+# Check the protection even on targets where instruction selection happens
+# to keep the two calls distinct. The attributes belong to the cold callees.
+ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$out/two-index.ab" -g --no-cache -o "$out/protected"
+grep -E 'nomerge .*"abla.source"="__ablaRuntimeArrayGetBoxedOther"' "$out/protected.ll" >/dev/null
