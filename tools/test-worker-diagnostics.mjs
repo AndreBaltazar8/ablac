@@ -84,3 +84,55 @@ for (const kind of ['thread', 'task']) {
   assert.doesNotMatch(twice, /move a copy/)
   compile(kind + '-once', start + 'val y = x\n}')
 }
+
+const channel = 'import "abla/channel"\n'
+const jobQueue = channel + 'fun main { val q = Channel<int>(1)\n'
+const clone = refused('channel-clone', jobQueue + 'val peer = q.clone() }', 'method.unknown:', 'Several threads')
+assert.doesNotMatch(clone, /Did you mean `close`/)
+compile('channel-reuse', jobQueue + 'val peer = q\nval t = thread { peer.send(3) }\nq.receive()\nawait t }')
+// Member lookup uses the single best match, free calls use all nearest names.
+const typos = [
+  ['clsoe', 'close', true], ['remve', 'remove', true], ['cancell', 'cancel', true],
+  ['Clear', 'clear', true], ['clone', 'close', false], ['remote', 'remove', false],
+  ['train', 'drain', false], ['rest', 'reset', false], ['remotAt', 'removeAt', false],
+  ['delate', 'delete', false], ['shutdo', 'shutdown', false]
+]
+for (const member of [true, false]) {
+  const definitions = [...new Set(typos.map(([, target]) => target))].map(name => 'fun ' + name + '() {}').join('\n')
+  const calls = typos.map(([name]) => (member ? 'A().' : '') + name + '()').join('\n')
+  const decl = member ? 'class A {\n'+definitions+'\n}' : definitions
+  const log = compile('near-' + member, decl+'\nfun main {\n'+calls+'\n}', 1)
+  const errors = log.split(/^error\[/m).slice(1)
+  assert.equal(errors.length, typos.length, log)
+  for (const [i, [name, target, suggest]] of typos.entries()) {
+    assert.ok(errors[i].includes(name), errors[i])
+    assert.equal(errors[i].includes('Did you mean `'+target+'`?'), suggest, errors[i])
+  }
+}
+for (const handle of ['Mutex','Shared']) {
+  const head = 'resource class Box(val n: int)\nfun main { val m = ' + handle + '(Box(1))\n'
+  const read = handle === 'Mutex' ? '.with { var b -> b.n }' : '.get().n'
+  const body = 'val t = thread { m' + read + ' }\nval a = await t\nval b = m' + read + ' }'
+  refused(handle+'-capture', head+body, 'ownership.use-after-move', 'val other = m.clone()')
+  compile(handle+'-clone', head+'val other = m.clone()\n'+body.replace('{ m','{ other'))
+}
+for (const [label, arg, code] of [['named','timeoutMilliseconds = 20','E_NAMED_ARGUMENT_TARGET'],['positional','20','method.arity:']]) {
+  const err = refused('deadline-'+label, jobQueue+'q.receive('+arg+') }', code, 'ends the whole stream')
+  assert.match(err, /tryReceive/)
+}
+refused('channels-select', jobQueue+'select(q, Channel<string>(2)) }', 'call.target:select', 'tagged messages')
+assert.doesNotMatch(compile('mixed-select', jobQueue+'select(q, 3) }',1), /tagged messages/)
+refused('capacity', channel+'fun main { Channel<int>() }', 'E_NAMED_ARGUMENT_REQUIRED', 'at least 1')
+refused('send-array', channel+'fun main { Channel<array<int>>(2) }','channel.element:', 'Channel<int>(1)')
+refused('send-var', channel+'class Work(var n: int)\nfun main { Channel<Work>(2) }','channel.element:', 'class Work(val n: int)')
+compile('send-val', channel+'class Work(val n: int)\nfun main { Channel<Work>(2) }')
+assert.doesNotMatch(compile('send-mixed',channel+'class Work(var n: int, val v: array<int>)\nfun main { Channel<Work>(2) }',1), /immutable message/)
+const readHead = 'import "abla/io/lines"\nimport "abla/io/lines/signal"\nimport "abla/process/signal"\nfun main { val reader = stdinLines()\n'
+const watch = 'val watch = watchSignals([signalInterrupt])\n'
+const readTail = 'val r = reader.readLineWatching(watch, 128) }\nawait t }'
+for (const both of [false,true]) {
+  const input = readHead + (both ? watch : '') + 'val t = thread {\n' + (both ? '' : watch) + readTail
+  const log = refused('reader-'+both,input,'thread.capture-type:reader:', 'Keep the reader', both ? 2 : 1)
+  assert.equal(log.includes('thread.capture-type:watch:'),both)
+  assert.doesNotMatch(log, /thread.capture-mutation/)
+}

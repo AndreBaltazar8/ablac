@@ -14450,7 +14450,7 @@ fun bootstrapIrBodyOwnership(
         }
         for (function in functions) if (function.verificationErrors > 0) {
             for (finding in bootstrapIrOwnershipFindings(function)) if (finding.code != "assignment.unassigned") {
-                diagnostics.append(bootstrapIrFindingDiagnostic(finding, bootstrapIrReadableFunctionName(function)))
+                diagnostics.append(bootstrapIrFindingDiagnostic(function, finding, bootstrapIrReadableFunctionName(function)))
             }
         }
         functions.truncate(0)
@@ -14635,9 +14635,39 @@ fun bootstrapIrPositionRecord(position: int): string {
     "source[ownership]:${bootstrapIrSourceFiles[file]}:$offset:${offset + 1}\n"
 }
 
+// A moved handle can be cloned before capture. Match the exact move and
+// the thread created at its source position, not a task or ordinary move.
+private fun bootstrapIrThreadMoveHelp(function: BootstrapIrFunction, finding: BootstrapIrOwnershipFinding): string {
+    if (finding.cause < 0 || finding.place != finding.moved || finding.place.contains("__")) return ""
+    var storage = ""
+    var threadCapture = false
+    for (op in function.instructions) {
+        if (op.position != finding.cause) continue
+        if (op.opcode == "thread.create") threadCapture = true
+        if (op.opcode == "local.move" && bootstrapIrFindingPlace(op.text) == finding.place) storage = op.text
+    }
+    if (!threadCapture || storage == "") return ""
+    var type = ""
+    var other = "other"
+    for (i in 0 until function.locals.size) {
+        val name = function.locals[i].name
+        if (name == storage && i < function.localTypes.size) type = function.localTypes[i]
+        if (bootstrapIrFindingPlace(name) == other) other = ""
+    }
+    for (i in 0 until function.parameters.size) {
+        if (function.parameters[i] == storage) type = function.parameterTypes[i]
+        if (function.parameters[i] == other) other = ""
+    }
+    if (!bootstrapIsSharedType(type) && !bootstrapIsMutexType(type)) return ""
+    val name = finding.place
+    if (other == "" || name == other) return "Clone `$name` before starting the thread and use the clone inside it."
+    "Before starting the thread, write `val other = $name.clone()` and use `other` inside the thread."
+}
+
 // The diagnostic of a finding: what is wrong, where (the read), where the
 // value went (the move or the unassigned declaration), and the usual fix.
 fun bootstrapIrFindingDiagnostic(
+    function: BootstrapIrFunction,
     finding: BootstrapIrOwnershipFinding,
     where: string
 ): string {
@@ -14673,7 +14703,9 @@ fun bootstrapIrFindingDiagnostic(
         "error[$kind]: ${finding.code}:$place: $message\n${bootstrapIrPositionRecord(finding.use)}"
     val cause = bootstrapIrPositionRecord(finding.cause)
     if (cause != "") diagnostic = "${diagnostic}note: $note\n$cause"
-    val help = if (finding.awaited && !bootstrapLegacyDiagnostics)
+    val cloneHelp = if (!bootstrapLegacyDiagnostics && finding.code == "ownership.use-after-move")
+        bootstrapIrThreadMoveHelp(function, finding) else ""
+    val help = if (cloneHelp != "") cloneHelp else if (finding.awaited && !bootstrapLegacyDiagnostics)
         "`await` consumes the handle. Await it once and save the result to use it again."
         else bootstrapSemanticHelp(finding.code)
     if (help != "") diagnostic = "${diagnostic}help: $help\n"
@@ -14742,7 +14774,7 @@ fun bootstrapIrNamedVerificationErrors(
         named.append("${diagnostic}help: finish using the borrower before changing its owner; save a separate value first if you need it after the change\n")
     }
     for (finding in bootstrapIrOwnershipFindings(function)) {
-        named.append(bootstrapIrFindingDiagnostic(finding, where))
+        named.append(bootstrapIrFindingDiagnostic(function, finding, where))
     }
     named
 }

@@ -11973,6 +11973,8 @@ class BootstrapAnalyzer(
     var failedInferences: Map<string, bool> = Map(),
     // Recovery detects a new failure by the change in errors. Deduct
     // redundant target reports only when returning the final count.
+    // Positive counts remove duplicate reports, negative counts attach
+    // channel deadline advice while retaining the original named error.
     var explainedNamedTargets: Map<string, int>? = null,
     var aliasCallNames: Map<string, Map<string, bool>>? = null,
     // The typed-expression requests by their begin offset (typedRequestIndex), built as far as the request arrays reach, and the
@@ -18396,6 +18398,8 @@ class BootstrapAnalyzer(
     }
 
     fun threadSharedExample(name: string, type: string): string {
+        if (type == "LineReader" && bootstrapCliTypeFrom(this, type, "io/lines"))
+            return "Keep the reader on the main thread and send each line to workers through a `Channel<string>`."
         if (!bootstrapIsNumericScalarType(type) && type != "bool" && type != "string")
             return "Put the data in a resource class before starting the thread. Use `Shared` for reading or `Mutex` for changes."
         var suffix = ""
@@ -18407,18 +18411,31 @@ class BootstrapAnalyzer(
         return "Declare `resource class Input$suffix(val value: ${bootstrapShownCodeType(type)})`, create `val input$suffix = Shared(Input$suffix($name))` before starting the thread and read `input$suffix.get().value` inside it. Group settings in one resource and clone the handle before sharing it with another worker."
     }
 
+    // A reader method needs a mutable receiver. If an unsendable reader
+    // accounts for the mutation, the capture error already explains it.
+    fun onlyReaderMutation(body: BootstrapExpression, captures: array<string>): bool {
+        val readers: array<string> = []
+        for (name in captures) {
+            if (this.hasVisibleLocal(name) && this.findType(name) == "LineReader" &&
+                !this.nameIsDelegated(name) && !this.failedLocal(this.visibleLocalIndex(name)) &&
+                bootstrapCliTypeFrom(this, "LineReader", "io/lines")) readers.append(name)
+        }
+        readers.size > 0 && !this.lambdaMutatesCapturedPlace(body, readers)
+    }
+
     fun validateThreadCaptures(body: BootstrapExpression): void {
         val bound: array<string> = []
+        val captures: array<string> = []
+        this.collectLambdaCaptureNames(body, bound, captures)
         var written = ""
-        if (this.lambdaMutatesCapturedPlace(body, bound)) {
+        if (this.lambdaMutatesCapturedPlace(body, bound) &&
+            !((bootstrapCollectSentences || this.display != null) && this.onlyReaderMutation(body, captures))) {
             if (bootstrapCollectSentences || this.display != null) {
                 written = this.threadWrittenLocal(body, bound)
                 if (written != "") this.threadWriteSentence(written)
             }
             this.fail("thread.capture-mutation")
         }
-        val captures: array<string> = []
-        this.collectLambdaCaptureNames(body, bound, captures)
         var capture = 0
         while (capture < captures.size) {
             val name = captures[capture]
@@ -22831,9 +22848,12 @@ fun bootstrapInferCall(
                     else bootstrapChannelValueReason(analyzer, element, seen)
                 if (reason == "") continue
                 val shown = bootstrapShownCodeType(element)
-                analyzer.headline("A channel cannot carry `$shown`: $reason.",
-                    "", "Send numbers, text or a class whose fields are all `val`s of such types.")
+                analyzer.headline("A channel cannot carry `$shown`: $reason.")
                 analyzer.fail("channel.element:$shown")
+                if (bootstrapCollectSentences || analyzer.display != null) {
+                    val repair = bootstrapChannelElementRepair(analyzer, element)
+                    if (repair != "") analyzer.diagnostics += "help: $repair\n"
+                }
             }
         }
         var parameter = 0
@@ -23869,6 +23889,13 @@ fun bootstrapInferMemberCall(
             (bootstrapCollectSentences || analyzer.display != null)) {
             // A label still here failed named-argument normalization. The target
             // error already covers the extra argument, even if its value fits.
+            if (expression.text == "receive" && suppliedCount == 1 && analyzer.isChannelType(receiver)) {
+                val targets = analyzer.explainedNamedTargets
+                if (targets != null) {
+                    val record = "error[E_NAMED_ARGUMENT_TARGET]: named call `receive` has no method or extension with those parameters\nsource[named-argument]:${analyzer.currentSourceIdentity}:${expression.begin}:${expression.end}\n"
+                    targets.set(record, (targets.get(record) ?? 0) - 1)
+                }
+            }
         } else if (suppliedCount > parameterCount ||
                    suppliedCount < requiredCount) {
             if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
@@ -23891,6 +23918,9 @@ fun bootstrapInferMemberCall(
                 }
             }
             analyzer.fail("method.arity:${receiver}.${expression.text}@${expression.begin}")
+            if (expression.text == "receive" && suppliedCount == 1 && analyzer.isChannelType(receiver) &&
+                (bootstrapCollectSentences || analyzer.display != null))
+                analyzer.diagnostics += "help: ${bootstrapChannelDeadlineHelp()}\n"
         }
         var argument = 1
         val resolvedArgumentTypes: array<string> = []
@@ -24933,6 +24963,26 @@ fun bootstrapEditDistance(a: string, b: string, limit: int): int {
     if (previous[b.size] > limit) limit + 1 else previous[b.size]
 }
 
+// Avoid recommending a destructive call on a substitution (clone/close,
+// remote/remove, train/drain). At distance one, unequal lengths mean
+// insertion/deletion and two different positions mean a neighbour swap.
+private fun bootstrapSafeSuggestion(name: string, candidate: string, distance: int): bool {
+    for (verb in ["close", "cancel", "shutdown", "stop", "kill", "exit", "abort", "terminate",
+                  "dispose", "release", "destroy", "free", "unlink", "takeAt", "drain",
+                  "clear", "remove", "delete", "drop", "discard", "erase", "truncate", "reset", "pop"]) {
+        if (candidate == verb || (candidate.size > verb.size && candidate.startsWith(verb) &&
+            candidate[verb.size] >= 65 && candidate[verb.size] <= 90)) {
+            if (name.lowercase() == candidate.lowercase()) return true
+            if (distance != 1 || (name == "rest" && candidate == "reset")) return false
+            if (name.size != candidate.size) return true
+            var different = 0
+            for (i in 0 until name.size) if (name[i] != candidate[i]) different += 1
+            return different == 2
+        }
+    }
+    true
+}
+
 /** The one candidate close to `name`, or "": within 1 edit of a name of up to 4 characters, else 2, and no other
  *  candidate as close (a tie suggests nothing). A did-you-mean that guesses wrong is worse than none. */
 fun bootstrapSuggestName(name: string, candidates: array<string>): string {
@@ -24949,7 +24999,7 @@ fun bootstrapSuggestName(name: string, candidates: array<string>): string {
             tied = false
         } else if (distance == bestDistance && distance <= limit) tied = true
     }
-    if (bestDistance <= limit && !tied) best else ""
+    if (bestDistance <= limit && !tied && bootstrapSafeSuggestion(name, best, bestDistance)) best else ""
 }
 
 /** Every name in `candidates` at the smallest edit distance from `name` within the misspelling limit, at most three, in
@@ -24972,6 +25022,7 @@ fun bootstrapSuggestNames(name: string, candidates: array<string>): array<string
     }
     val sorted: array<string> = []
     for (candidate in best) {
+        if (!bootstrapSafeSuggestion(name, candidate, bestDistance)) continue
         sorted.append(candidate)
         var at = sorted.size - 1
         while (at > 0 && bootstrapStandardIndexBefore(sorted[at], sorted[at - 1])) {
@@ -25304,8 +25355,34 @@ private fun bootstrapIdentifierRepair(analyzer: BootstrapAnalyzer, expression: B
     "Check its spelling or declare it before use."
 }
 
+// Limit the example to a scalar payload or a plain single-field record.
+// More fields, methods or extension state can make a val rewrite invalid.
+private fun bootstrapChannelElementRepair(analyzer: BootstrapAnalyzer, element: string): string {
+    val type = bootstrapNormalizeType(element)
+    if (bootstrapIsArrayType(type)) {
+        val item = bootstrapArrayElementType(type)
+        if (bootstrapIsNumericScalarType(item) || item == "string" || item == "bool")
+            return "Send one element at a time through `Channel<${bootstrapShownCodeType(item)}>(1)`."
+    }
+    val index = analyzer.typeDeclarations.find(type)
+    if (index < 0) return ""
+    val d = analyzer.declarations[index]
+    if (d.kind != "class" || d.isResource || d.parameters.size != 1 || d.parameterKinds[0] != "var" ||
+        d.methods.size != 0 || d.conformances.size != 0 || d.annotations.size != 0 ||
+        d.name.contains("<") || d.name.contains("__") || d.parameters[0].contains("__")) return ""
+    val field = bootstrapNormalizeType(d.parameterTypes[0])
+    if (!bootstrapIsNumericScalarType(field) && field != "string" && field != "bool") return ""
+    for (other in analyzer.declarations) {
+        if (bootstrapIsExtensionFieldKind(other.kind) && bootstrapNormalizeType(other.extensionOwner) == type) return ""
+    }
+    "For an immutable message, use `class ${d.name}(val ${d.parameters[0]}: ${bootstrapShownCodeType(field)})`."
+}
+
 private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: BootstrapExpression, arguments: array<string>): string {
     val name = call.text
+    if (name == "select" && arguments.size == 2 &&
+        analyzer.isChannelType(arguments[0]) && analyzer.isChannelType(arguments[1]))
+        return "There is no `select` across channels. Send tagged messages to one channel or try `tryReceive()` on each."
     if (name == "match" && call.children.size == 2 && call.children[1].kind == "lambda")
         return "Use `when (n) { 1 -> … else -> … }` to match a value."
     if (arguments.size == 0) {
@@ -25371,6 +25448,8 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
         if (method == "unwrapOr" && call.children.size == 2)
             return if (base == "" || arg == "") "Supply a default with `??`." else "Use `$base ?? $arg` for a default when the value is null."
     }
+    if (method == "clone" && analyzer.isChannelType(receiver))
+        return "Several threads can use the same channel directly. Capture it without calling `clone()`."
     if (method == "isClosed" && analyzer.isChannelType(receiver))
         return "Use `receive()` to drain the channel until it returns `null` after closing."
     if (bootstrapIsArrayType(receiver)) {
