@@ -707,6 +707,14 @@ conflict is reported in `launchError` before starting any stage.
 
 ### Signals: `abla/process/signal`
 
+On Linux a downstream command such as `head` can close its pipe while
+the producer is writing. The default SIGPIPE action terminates the producer
+before deferred cleanup. In a single-writer filter, watch `signalPipe` before
+writing. If a checked write or flush fails, consume the pending signal with
+`watch.received(0)` before closing the watch. Treat SIGPIPE as an early
+end only if that is normal for the command. Report other failures. This
+recipe requires a started Linux watch and no other writer or signal consumer.
+
 A signal doesn't interrupt anything here: `watchSignals` blocks those named, and `received` reads them when the program
 looks, so cleaning up is ordinary code. A watched signal wakes a waiting
 `received` call. It does not wake a blocking `stdinLines().readLine`.
@@ -736,8 +744,9 @@ fun main: int {
 }
 ```
 
-`received(timeoutMilliseconds)` gives the next signal or 0; -1 waits as long as it takes. It uses `signalfd`, so it is
-Linux only: elsewhere the watch's `started` is false and nothing is blocked.
+`received(timeoutMilliseconds)` gives the next signal or 0; -1 waits as long as it takes. Linux uses
+`signalfd` and macOS uses a kqueue adapter. Elsewhere the watch's
+`started` is false and nothing is blocked.
 Closing a watch restores the calling thread's previously blocked signals. Overlapping watches may close in any order;
 each signal stays blocked until its last watch closes. Start and close each watch on the same thread. Watches for the
 same signal compete to receive it.
