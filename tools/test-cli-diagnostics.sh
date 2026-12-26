@@ -23,3 +23,12 @@ refuse 'Remove `??`' <<'AB'
 class Path { fun readText(): string = "" }
 fun main { val v = Path().readText() ?? "default" }
 AB
+refuse 'pass `processArguments()`' <<'AB'
+import "abla/args"
+fun main { val parsed = Cli("tool", "summary").parse() }
+AB
+refuse 'expects one argument' <<'AB'
+class Cli { fun parse(n: int): int = n }
+fun main { val v = Cli().parse() }
+AB
+! grep -F 'processArguments' err || exit 1
