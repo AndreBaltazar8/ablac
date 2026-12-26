@@ -21,12 +21,31 @@ listed=$(grep -E '^trusted fun __ablaRuntimeWindowsTranslated' "$file" | grep -o
 for tool in lld-link llvm-readobj; do
     command -v "$tool" > /dev/null || { echo "windows-syscalls: the list matches ($tested); the refusal is skipped ($tool is not installed)"; exit 0; }
 done
+# The vectored handler runs on the faulting thread's stack, an overflowed one included, so what it reaches there is held small:
+# its entry (call 4005, as the watchdog's 4003) goes to __ablaRuntimeWindowsGuardSyscall, not to the system call dispatcher
+# whose frame grows with every call it translates (under Wine it outgrew the overflowed stack once), and that function's frame
+# (its x64 unwind codes: the allocation and the registers it pushes, with the handler inlined into it) stays within 128 bytes.
+# Built -g, so the object names the function.
+"$compiler" build tests/cases/windows/fault-guard.ab --target x86_64-windows -g -o "$out/fault-guard-named.exe" --no-cache \
+    > "$out/fault-guard-named.log" 2>&1 || { cat "$out/fault-guard-named.log" >&2; fail "fault-guard.ab did not build with -g"; }
+grep -q '@windows.__ablaRuntimeWindowsGuardSyscall(i64 4005,' "$out/fault-guard-named.exe.ll" ||
+    fail "the vectored handler's entry does not call __ablaRuntimeWindowsGuardSyscall"
+# The inliner may fold the fault handler into __ablaRuntimeWindowsGuardSyscall or the other way round (GuardSyscall into the
+# entry, the handler kept on its own), so the frames on the path, entry, GuardSyscall and handler, are summed, whichever exist.
+frame=$(llvm-readobj --unwind "$out/fault-guard-named.exe.o" | awk '
+    /StartAddress: windows\.__ablaRuntimeWindows(FaultEntry|GuardSyscall|Fault) / { found = 1; inside = 1; next }
+    /StartAddress:/ { inside = 0 }
+    inside && /ALLOC_(SMALL|LARGE) size=/ { match($0, /size=[0-9]+/); size += substr($0, RSTART + 5, RLENGTH - 5) }
+    inside && /PUSH_NONVOL/ { size += 8 }
+    END { print found ? size : -1 }')
+(( frame >= 0 )) || fail "no unwind data for the fault path (FaultEntry, GuardSyscall, Fault) in the -g object"
+(( frame <= 128 )) || fail "the fault path's frames are $frame bytes, over the 128 the vectored handler may take"
 "$compiler" build tests/cases/windows/refuse.ab --target x86_64-windows -o "$out/refuse.exe" --fast --no-cache > "$out/refuse.log" 2>&1 ||
     { cat "$out/refuse.log" >&2; fail "refuse.ab did not build for Windows"; }
 status=0
 tools/windows/wine-run.sh "$out/refuse.exe" > "$out/refuse.out" 2> "$out/refuse.err" || status=$?
 if [[ $status == 125 ]]; then
-    echo "windows-syscalls: the list matches ($tested); the refusal is skipped (Wine is not installed)"
+    echo "windows-syscalls: the list matches ($tested); the fault path takes $frame bytes; Windows runs skipped (Wine is not installed)"
     exit 0
 fi
 [[ $status == 70 ]] || fail "an untranslated call ended with status $status under Wine, not 70"
@@ -87,25 +106,6 @@ status=0
 timeout 60 tools/windows/wine-run.sh "$out/fault-guard.exe" > "$out/fault-guard.out" 2> "$out/fault-guard.err" || status=$?
 [[ $status == 0 ]] || fail "fault-guard.exe exited $status: $(head -5 "$out/fault-guard.out" "$out/fault-guard.err")"
 [[ "$(cat "$out/fault-guard.out")" == $'armed 0, JIT fault back with 4, signal 11, address 16\nown fault back with 4, address 24\noverflow back with 4, signal 11\nsecond overflow back with 4, signal 11\nworker overflow back with 4, signal 11\nworker second overflow back with 4, signal 11' ]] || fail "fault-guard.exe printed: $(cat "$out/fault-guard.out" "$out/fault-guard.err")"
-# The vectored handler runs on the faulting thread's stack, an overflowed one included, so what it reaches there is held small:
-# its entry (call 4005, as the watchdog's 4003) goes to __ablaRuntimeWindowsGuardSyscall, not to the system call dispatcher
-# whose frame grows with every call it translates (under Wine it outgrew the overflowed stack once), and that function's frame
-# (its x64 unwind codes: the allocation and the registers it pushes, with the handler inlined into it) stays within 128 bytes.
-# Built -g, so the object names the function.
-"$compiler" build tests/cases/windows/fault-guard.ab --target x86_64-windows -g -o "$out/fault-guard-named.exe" --no-cache \
-    > "$out/fault-guard-named.log" 2>&1 || { cat "$out/fault-guard-named.log" >&2; fail "fault-guard.ab did not build with -g"; }
-grep -q '@windows.__ablaRuntimeWindowsGuardSyscall(i64 4005,' "$out/fault-guard-named.exe.ll" ||
-    fail "the vectored handler's entry does not call __ablaRuntimeWindowsGuardSyscall"
-# The inliner may fold the fault handler into __ablaRuntimeWindowsGuardSyscall or the other way round (GuardSyscall into the
-# entry, the handler kept on its own), so the frames on the path, entry, GuardSyscall and handler, are summed, whichever exist.
-frame=$(llvm-readobj --unwind "$out/fault-guard-named.exe.o" | awk '
-    /StartAddress: windows\.__ablaRuntimeWindows(FaultEntry|GuardSyscall|Fault) / { found = 1; inside = 1; next }
-    /StartAddress:/ { inside = 0 }
-    inside && /ALLOC_(SMALL|LARGE) size=/ { match($0, /size=[0-9]+/); size += substr($0, RSTART + 5, RLENGTH - 5) }
-    inside && /PUSH_NONVOL/ { size += 8 }
-    END { print found ? size : -1 }')
-(( frame >= 0 )) || fail "no unwind data for the fault path (FaultEntry, GuardSyscall, Fault) in the -g object"
-(( frame <= 128 )) || fail "the fault path's frames are $frame bytes, over the 128 the vectored handler may take"
 # The runtime's watchdog (watchdog.ab, call 4002): armed for the calling thread, it redirects it out of executable memory from
 # VirtualAlloc, never out of a loaded image (a runtime sleep gets EINTR instead), interrupts a deferred stop's sleep and an
 # interpreted site's pipe read with EINTR, and does nothing once disarmed. The whole program takes seconds, not the 30-second

@@ -42,6 +42,11 @@ done
 ! grep -qE '^Rtl(CaptureContext|LookupFunctionEntry|VirtualUnwind)$' <<< "$release_imports" ||
     fail "a release build imports the unwinder: $(grep '^Rtl' <<< "$release_imports" | tr '\n' ' ')"
 grep -qx RtlVirtualUnwind <<< "$(imports "$out/crash-backtrace.exe")" || fail "a --backtrace build does not import RtlVirtualUnwind"
+[[ -s $out/crash-backtrace.exe.debug ]] || fail "--backtrace wrote no crash-backtrace.exe.debug"
+! llvm-readobj --sections "$out/crash-backtrace.exe" | grep -E 'Name: \.debug_(info|line)' > /dev/null ||
+    fail "the --backtrace program kept its DWARF"
+[[ $(llvm-readobj --file-headers "$out/crash-backtrace.exe" | awk '/SymbolCount:/ { print $2 }') == 0 ]] ||
+    fail "the --backtrace program kept a symbol table"
 
 # run <mode> <argument>: the program's standard error in $out/<mode>-<argument>.err, its status in $status.
 run() {
@@ -97,11 +102,6 @@ stack_of backtrace copy | sed -n 3p | grep '^0x[0-9a-f]* in [^ ]*badCopy$' > /de
 # file:line: a --backtrace program ships without its DWARF or a symbol table, which are in crash-backtrace.exe.debug beside
 # it (its debug link); `ablac symbolize` reads that for the stack the program printed, and without it has no file:line.
 # A --fast -g program keeps its DWARF.
-[[ -s $out/crash-backtrace.exe.debug ]] || fail "--backtrace wrote no crash-backtrace.exe.debug"
-! llvm-readobj --sections "$out/crash-backtrace.exe" | grep -E 'Name: \.debug_(info|line)' > /dev/null ||
-    fail "the --backtrace program kept its DWARF"
-[[ $(llvm-readobj --file-headers "$out/crash-backtrace.exe" | awk '/SymbolCount:/ { print $2 }') == 0 ]] ||
-    fail "the --backtrace program kept a symbol table"
 symbolized() { "$compiler" symbolize "$out/crash-$1.exe" "$out/$1-$2.err" > "$out/$1-$2.symbolized" 2>&1 || true; }
 for mode in backtrace fast; do
     symbolized "$mode" store
