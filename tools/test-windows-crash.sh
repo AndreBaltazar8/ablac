@@ -36,7 +36,8 @@ for mode in release backtrace fast; do
 done
 imports() { llvm-readobj --coff-imports "$1" | awk '/^ *Symbol:/ { print $2 }'; }
 release_imports=$(imports "$out/crash-release.exe")
-for function in AddVectoredExceptionHandler TerminateProcess; do
+# (Wine dispatches a stack overflow without the reserve SetThreadStackGuarantee makes; Windows ends the program silently.)
+for function in AddVectoredExceptionHandler SetThreadStackGuarantee TerminateProcess; do
     grep -qx "$function" <<< "$release_imports" || fail "a release build does not import $function"
 done
 ! grep -qE '^Rtl(CaptureContext|LookupFunctionEntry|VirtualUnwind)$' <<< "$release_imports" ||
@@ -69,9 +70,11 @@ for mode in release backtrace fast; do
     [[ $status == 5 ]] || fail "a bad store ($mode) exited $status, not the access violation's 5"
     grep -qx 'fatal signal: a bad memory access at 0x0000000000000010' "$out/$mode-store.err" ||
         fail "a bad store ($mode): $(head -3 "$out/$mode-store.err")"
-    run "$mode" overflow
-    [[ $status == 101 ]] || fail "unbounded recursion ($mode) exited $status"
-    grep -qx 'panic: stack overflow' "$out/$mode-overflow.err" || fail "unbounded recursion ($mode): $(head -3 "$out/$mode-overflow.err")"
+    for argument in overflow thread-overflow; do
+        run "$mode" "$argument"
+        [[ $status == 101 ]] || fail "unbounded recursion ($mode $argument) exited $status"
+        grep -qx 'panic: stack overflow' "$out/$mode-$argument.err" || fail "unbounded recursion ($mode $argument): $(head -3 "$out/$mode-$argument.err")"
+    done
 done
 ! grep -q '^stack ' "$out/release-panic.err" "$out/release-store.err" || fail "a release build printed a stack"
 for argument in panic store; do

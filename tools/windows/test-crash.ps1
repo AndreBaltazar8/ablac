@@ -39,6 +39,10 @@ foreach ($image in 'crash', 'crash-backtrace', 'crash-fast') {
 }
 $thread = (Invoke-TestProgram crash-backtrace.exe thread-panic 101).Err
 if ($thread -cnotmatch '(?m)^0x[0-9a-f]+ in abla_runtime_thread_entry$') { throw $thread }
+foreach ($image in 'crash', 'crash-backtrace', 'crash-fast') {
+    $overflow = (Invoke-TestProgram "$image.exe" thread-overflow 101).Err
+    if (($overflow -split "`n") -cnotcontains 'panic: stack overflow') { throw "no thread overflow report in $overflow" }
+}
 $copy = (Invoke-TestProgram crash-backtrace.exe copy $av).Err
 if ($copy -cnotmatch '(?m)the faulting instruction\)\n0x[0-9a-f]+ in \S*badCopy$') { throw $copy }
 Move-Item crash-backtrace.exe.debug crash-backtrace.exe.moved

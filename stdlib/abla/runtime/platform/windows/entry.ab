@@ -3057,6 +3057,14 @@ private trusted fun __ablaRuntimeWindowsRestoreStackGuard(): void {
     return
 }
 
+// 64 KiB kept for the handler on an overflowed stack of the calling thread (a guarantee is never lowered: a larger one set before stays).
+private trusted fun __ablaRuntimeWindowsReserveStack(): void {
+    val scratch = __ablaRuntimeWindowsScratch()
+    ablaRuntimeStoreI64(scratch, 65536)
+    int(SetThreadStackGuarantee(scratch))
+    return
+}
+
 // faults(request): request = {the target (0: disarm), its info block (24 bytes or more)}, for the calling thread; a stack
 // overflow taken since the last call has its guard put back first. Returns 0, or -errno.
 private trusted fun __ablaRuntimeWindowsFaults(request: int): int {
@@ -3073,10 +3081,7 @@ private trusted fun __ablaRuntimeWindowsFaults(request: int): int {
         if (AddVectoredExceptionHandler(1, nativeFunctionAddress(__ablaRuntimeWindowsFaultEntry)) == 0) return __ablaRuntimeWindowsErrno()
         ablaRuntimeAtomicStoreI64(installed, 1)
     }
-    // 64 KiB kept for the handler on an overflowed stack (a guarantee is never lowered: a larger one set before stays).
-    val scratch = __ablaRuntimeWindowsScratch()
-    ablaRuntimeStoreI64(scratch, 65536)
-    int(SetThreadStackGuarantee(scratch))
+    __ablaRuntimeWindowsReserveStack()
     ablaRuntimeStoreI64(cell + 8, ablaRuntimeLoadI64(request + 8))
     ablaRuntimeStoreI64(cell, target)
     0
@@ -3423,8 +3428,12 @@ trusted fun __ablaRuntimeWindowsSyscall(number: int, a0: int, a1: int, a2: int, 
     // getpid, gettid
     if (number == 39) return int(GetCurrentProcessId()) & 4294967295
     if (number == 186) return int(GetCurrentThreadId()) & 4294967295
-    // sigaltstack(new, old): a Windows thread has no alternate signal stack to install; the old one is left as zeroes, "none"
-    if (number == 131) return 0
+    // sigaltstack(new, old): a Windows thread has no alternate signal stack to install; the old one is left as zeroes, "none".
+    // Every thread makes this call as it starts, and its crash handler needs room on the thread's own stack instead.
+    if (number == 131) {
+        __ablaRuntimeWindowsReserveStack()
+        return 0
+    }
     // getrlimit(resource, limits): the stack (RLIMIT_STACK, 3) is what the calling thread has reserved (GetCurrentThreadStackLimits:
     // the image's /stack, 8 MiB for a program, 128 MiB for the compiler), the descriptors (RLIMIT_NOFILE, 7) the table's size, both
     // soft and hard; any other resource is unlimited (all ones).
