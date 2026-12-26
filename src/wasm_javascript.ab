@@ -1,0 +1,212 @@
+import "abla/bytes"
+import "abla/json"
+import "abla/text"
+
+// Abla parameter names are identifiers, but some are reserved in strict
+// JavaScript. A dollar prefix cannot collide with an Abla parameter.
+private fun javascriptParameter(name: string, index: int): string {
+    val fallback = "\$arg$index"
+    if (name == "") return fallback
+    for (i in 0 until name.size) {
+        val c = name[i]
+        if (!(c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            (i > 0 && c >= 48 && c <= 57))) return fallback
+    }
+    val reserved = " arguments await break case catch class const continue debugger default delete do else enum eval " +
+        "export extends false finally for function if implements import in instanceof interface let new null " +
+        "package private protected public return static super switch this throw true try typeof var void while with yield "
+    if (reserved.contains(" $name ")) fallback else name
+}
+
+// Only JSON strings and arrays enter the generated source. Export symbols
+// are keys on the returned object, never bindings in the module scope.
+class BootstrapJavascriptModule(val source: string, val types: string, val error: string)
+
+private fun javascriptType(abi: string): string {
+    if (abi == "i64" || abi == "u64") return "number | bigint"
+    if (abi == "bytes" || abi == "owned-bytes-handle") return "string"
+    if (abi == "u8-bool") return "boolean"
+    if (abi == "void") return "void"
+    if (abi == "f32" || abi == "f64" || abi == "i8" || abi == "u8" ||
+        abi == "i16" || abi == "u16" || abi == "i32" || abi == "u32") return "number"
+    ""
+}
+
+fun bootstrapJavascriptModule(file: string, manifest: string, imports: array<string>): BootstrapJavascriptModule {
+    for (name in imports) {
+        if (name != "abla_host.panic" && name != "abla_host.write") {
+            return BootstrapJavascriptModule("", "", "unsupported host import '$name'")
+        }
+    }
+    val parsed = jsonParse(manifest)
+    if (!parsed.succeeded) return BootstrapJavascriptModule("", "", "cannot read the module ABI")
+    val signatures = byteBuffer()
+    val types = byteBuffer()
+    types.appendText("export interface Guest {\n")
+    for (entry in parsed.value.get("exports").values) {
+        val symbol = entry.getString("symbol")
+        if (symbol == "abla_js_alloc" || symbol == "abla_js_free") continue
+        // A Promise resolving to an object with a callable 'then' would
+        // invoke it instead of delivering the object to the loader's caller.
+        if (symbol == "then") return BootstrapJavascriptModule("", "", "export 'then' conflicts with Promise resolution")
+        val key = jsonStringify(jsonString(symbol))
+        val result = entry.get("result").getString("abi")
+        if (entry.get("failure").getString("panic") != "not-contained" || javascriptType(result) == "") {
+            return BootstrapJavascriptModule("", "", "unsupported result or calling convention for '$symbol'")
+        }
+        signatures.appendText("  [$key, \"$result\", [")
+        types.appendText("  $key(")
+        var index = 0
+        for (parameter in entry.get("parameters").values) {
+            val abi = parameter.getString("abi")
+            if (javascriptType(abi) == "") return BootstrapJavascriptModule("", "", "unsupported '$abi' parameter of '$symbol'")
+            if (index != 0) {
+                types.appendText(", ")
+                signatures.appendText(", ")
+            }
+            signatures.appendText("\"$abi\"")
+            val name = javascriptParameter(parameter.getString("name"), index)
+            types.appendText("$name: ${javascriptType(abi)}")
+            index = index + 1
+        }
+        signatures.appendText("]],\n")
+        types.appendText("): ${javascriptType(result)};\n")
+    }
+    if (signatures.size() == 0) return BootstrapJavascriptModule("", "", "add a callable @export to the module")
+    types.appendText("}\nexport declare function load(bytes?: Uint8Array): Promise<Guest>;\n")
+    val url = jsonStringify(jsonString(file))
+    val source = "const file = $url;\nconst signatures = [\n${signatures.toText()}];\n" + javascriptLoader()
+    BootstrapJavascriptModule(source, types.toText(), "")
+}
+
+private fun javascriptLoader(): string = """
+const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+function output(log) {
+  const stream = new TextDecoder('utf-8', { ignoreBOM: true });
+  const newline = String.fromCharCode(10);
+  let pending = '';
+  return bytes => {
+    const lines = stream.decode(bytes, { stream: bytes !== undefined }).split(newline);
+    lines[0] = pending + lines[0];
+    pending = lines.pop();
+    for (const line of lines) log(line);
+    if (bytes === undefined && pending) {
+      const last = pending;
+      pending = '';
+      log(last);
+    }
+  };
+}
+function view(memory, address, length) {
+  return new Uint8Array(memory.buffer, Number(address) >>> 0, Number(length) >>> 0);
+}
+function scalar(kind, value) {
+  if (kind === 'u8-bool') {
+    if (typeof value !== 'boolean') throw new TypeError('Expected a boolean');
+    return Number(value);
+  }
+  if (kind === 'f32' || kind === 'f64') {
+    if (typeof value !== 'number') throw new TypeError('Expected a number');
+    return value;
+  }
+  const bits = Number(kind.slice(1));
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value)) throw new TypeError('Expected an integer');
+    if (!Number.isSafeInteger(value)) throw new RangeError('Use a bigint for large integers');
+  } else if (bits !== 64 || typeof value !== 'bigint') {
+    throw new TypeError('Expected an integer for ' + kind);
+  }
+  const integer = BigInt(value);
+  const narrow = kind[0] === 'u' ? BigInt.asUintN : BigInt.asIntN;
+  if (narrow(bits, integer) !== integer) throw new RangeError('Outside the range of ' + kind);
+  return bits === 64 ? integer : value;
+}
+
+export async function load(bytes) {
+  if (bytes === undefined) {
+    const response = await fetch(new URL(encodeURIComponent(file), import.meta.url));
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    bytes = new Uint8Array(await response.arrayBuffer());
+  }
+  let busy = false, failure;
+  const stdout = output(line => console.log(line)), stderr = output(line => console.error(line));
+  const { instance } = await WebAssembly.instantiate(bytes, { abla_host: {
+    panic(p, n) {
+      failure = new Error('Abla panic');
+      failure.message = new TextDecoder().decode(view(w.memory, p, n)) || 'Abla panic';
+    },
+    write(fd, p, n) {
+      (fd === 2 ? stderr : stdout)(view(w.memory, p, n));
+      return n >>> 0;
+    }
+  }});
+  const w = instance.exports;
+  function result(kind, value) {
+    if (kind === 'owned-bytes-handle') {
+      try {
+        return decoder.decode(view(w.memory, w.abla_owned_bytes_data(value), w.abla_owned_bytes_length(value)));
+      } finally {
+        if (!failure) w.abla_owned_bytes_release(value);
+      }
+    }
+    if (kind === 'u8-bool') return Boolean(value);
+    if (kind === 'u32') return value >>> 0;
+    if (kind === 'u64') value = BigInt.asUintN(64, value);
+    if (typeof value === 'bigint' && Number.isSafeInteger(Number(value))) return Number(value);
+    return value;
+  }
+  const guest = Object.create(null);
+  for (const [name, returns, kinds] of signatures) {
+    guest[name] = (...args) => {
+      if (failure) throw failure;
+      if (busy) throw new Error('Cannot re-enter an active Abla call');
+      if (args.length !== kinds.length) throw new TypeError('Wrong argument count for ' + name);
+      busy = true;
+      const inputs = [], params = [];
+      try {
+        for (const [i, kind] of kinds.entries()) {
+          if (kind !== 'bytes') {
+            params.push(scalar(kind, args[i]));
+            continue;
+          }
+          if (typeof args[i] !== 'string') throw new TypeError('Expected a string');
+          const data = encoder.encode(args[i]);
+          const length = BigInt(data.length);
+          const address = length ? w.abla_js_alloc(length) : 0n;
+          if (address) {
+            inputs.push(address);
+            view(w.memory, address, length).set(data);
+          }
+          params.push(Number(address) >>> 0, length);
+        }
+        let value;
+        try {
+          value = w[name](...params);
+        } catch (error) {
+          // A host exception or stack overflow can unwind the guest just
+          // like a trap. Never enter that instance again, even for cleanup.
+          failure ??= error instanceof Error ? error : new Error('Abla call failed', { cause: error });
+          throw failure;
+        }
+        return result(returns, value);
+      } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError && !failure)
+          failure = new Error('Abla module trapped. Reload it to continue.', { cause: error });
+        throw failure || error;
+      } finally {
+        try {
+          if (!failure) for (const address of inputs) w.abla_js_free(address);
+          stdout();
+          stderr();
+        } catch (error) {
+          throw failure || error;
+        } finally {
+          busy = false;
+        }
+      }
+    };
+  }
+  return guest;
+}
+"""

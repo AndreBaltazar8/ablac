@@ -1,3 +1,4 @@
+import "wasm_javascript.ab"
 import "cli_arguments.ab"
 import "source_rewrite.ab"
 import "symbolize.ab"
@@ -7774,6 +7775,26 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             failureKind = "reported"
         }
     }
+    // Generate from the same manifest on fresh builds and cache hits.
+    val jsBase = if (javascript && outputPath.endsWith(".wasm"))
+        outputPath.slice(0, outputPath.size - 5) else outputPath
+    val bindings = if (javascript && status == 0) bootstrapJavascriptModule(
+        Path(outputPath).name(), abiManifest, bootstrapWasmImportList(publishPath)
+    ) else null
+    if (bindings != null) {
+        if (bindings.error != "") {
+            linuxPrintStandardError("error[E_EXPORT_TARGET_CAPABILITY]: JavaScript bindings for $outputPath: ${bindings.error}\n")
+            status = 154
+            failureKind = "reported"
+        } else if (if (keepAbiManifestInMemory)
+            !bootstrapToolchainOutputValid("$jsBase.js", bindings.source) ||
+            !bootstrapToolchainOutputValid("$jsBase.d.ts", bindings.types)
+        else !bootstrapStageToolchainOutput("$jsBase.js", bindings.source) ||
+            !bootstrapStageToolchainOutput("$jsBase.d.ts", bindings.types)) {
+            status = 153
+            failureKind = "io"
+        }
+    }
     // The build is done: each file it made is renamed over its published name, the artifact last. (No object beside a
     // module that emits none, or with a declined sidecar. A program that links LLVM keeps its object: it is the one this
     // build linked, and a macOS compiler's self-rebuild reads it.)
@@ -7812,6 +7833,10 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         var committed = bootstrapCommitCompileOutputs()
         if (committed && keepAbiManifestInMemory) {
             committed = bootstrapWriteBuildFile(Path(abiManifestPath), abiManifest, 0o666, false, false)
+            if (committed && bindings != null) {
+                committed = bootstrapWriteBuildFile(Path("$jsBase.js"), bindings.source, 0o666, false, false) &&
+                    bootstrapWriteBuildFile(Path("$jsBase.d.ts"), bindings.types, 0o666, false, false)
+            }
         }
         if (!committed) {
             status = 144

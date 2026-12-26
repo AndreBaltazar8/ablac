@@ -11,5 +11,5 @@ export default async function check() {
     while (!find("output").textContent) await new Promise(resolve => setTimeout(resolve, 20));
     const label = find("pre").textContent;
     const next = find("output").textContent;
-    if (label !== "Zoë 🎈: 41\n" || next !== "42") throw Error(JSON.stringify({ label, next }));
+    if (label !== "Zoë 🎈: 41" || next !== "42") throw Error(JSON.stringify({ label, next }));
 }

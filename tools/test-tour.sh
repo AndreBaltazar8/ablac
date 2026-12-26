@@ -77,7 +77,7 @@ esac
 badge="$out/badge"
 rm -rf "$badge"
 mkdir -p "$badge"
-for file in badge.ab build.ab score.json index.html badge.mjs check.mjs; do
+for file in badge.ab build.ab score.json index.html page.js check.mjs; do
     awk -v file="$file" '
         inside && /^```$/ {exit}
         inside {print}
@@ -86,6 +86,7 @@ for file in badge.ab build.ab score.json index.html badge.mjs check.mjs; do
 done
 (
     cd "$badge"
+    echo '{"type":"module"}' >package.json
     "$compiler" build build.ab --fast -o build-badge --wasm-imports
     node check.mjs >actual
     printf 'Zoë 🎈: 41\n42\n' >expected
