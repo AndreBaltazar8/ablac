@@ -851,6 +851,17 @@ records_mark() {
     done
 }
 
+# Advisory only. A partial run has its own error report.
+if ((records_bad_count == 0)) && [[ -f $project_root/tools/suite-skips.awk ]]; then
+    logs=()
+    for n in "${records_selected[@]}"; do
+        file=$output/$n.log
+        [[ -f $file && ! -L $file ]] && logs+=("$file")
+    done
+    LC_ALL=C awk -f "$project_root/tools/suite-skips.awk" "$project_root/tools/expected-skips.tsv" \
+        "$output/results.tsv" "${logs[@]}" >&2 || echo "WARNING: cannot summarize gate skips" >&2 || :
+fi
+
 # The total is printed after the checks above and any update of the history. In a complete run, details of failures follow it.
 # Printing the total can fail too, so a total without exit status 0 is no pass.
 if ((records_bad_count == 0)); then

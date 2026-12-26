@@ -85,6 +85,8 @@ if command -v lld-link > /dev/null; then
         done
         stressed=$(ABLA_GC_STRESS=1 ABLA_GC_GROWTH=2097152 "$project_root/tools/windows/wine-run.sh" "$out/exact.exe" 2>>"$out/wine.err" | tr -d '\r')
         [[ $stressed == "$result"$'\n'"lazy false directory true" ]] || fail "Windows, under ABLA_GC_STRESS=1: '$stressed'"
+    else
+        echo "gc lookup: Windows default, openfail, nomaps and stress skipped (Wine is not installed)"
     fi
 fi
 # The x86-64 native heap can carry both formats in one registry.

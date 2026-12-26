@@ -29,6 +29,22 @@ for n in 1 2; do
 done
 echo 'run-tests bookkeeping: a CPU file that cannot be written is named in the log and leaves the command its status'
 
+cat > "$work/skips" <<'CASES'
+echo '0 skipped'
+echo 'skipped (no static LLVM: optional)' # tools/test-static-compiler.sh
+echo 'skipped (new reason)' # tools/test-static-compiler.sh
+echo 'runs skipped (Wine is not installed)' # tools/test-windows-programs.sh
+CASES
+JOBS=1 RUN_TESTS_MIN_FREE=0 RUN_TESTS_LIST= RUN_TESTS_SHARD= RUN_TESTS_FILTER= RUN_TESTS_EXCLUDE= \
+    RUN_TESTS_OUTPUT=$work/summary RUN_TESTS_COMMANDS=$work/skips RUN_TESTS_HISTORY=$work/none \
+    timeout 120 tools/run-tests.sh "$compiler" > "$work/summary.log" 2>&1 || fail 'a warning changed the verdict' "$work/summary.log"
+for match in 'expected skips (static LLVM inputs absent, 1 command): test-static-compiler.sh(2.log:1)' \
+    'WARNING: unexpected skips (unlisted reason, 1 command): test-static-compiler.sh(3.log:1)' \
+    'WARNING: unexpected skips (Wine unavailable, 1 command): test-windows-programs.sh(4.log:1)' '4 passed, 0 failed'; do
+    grep -F "$match" "$work/summary.log" >/dev/null || fail "missing $match" "$work/summary.log"
+done
+! grep -F '(1.log:' "$work/summary.log" >/dev/null || fail 'counted zero as an omission'
+
 # The cases below run a copy of run-tests.sh, in this test's own directory, on made-up commands, so its results, cache stamp and
 # history are there too. Fake tools on a case's own PATH make some of the errors. Only exit status 0 from this whole file means
 # that everything passed: the line above is only about the checks before it.
