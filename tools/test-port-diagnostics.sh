@@ -22,8 +22,8 @@ fun main {
 }
 AB
 reject --emit-llvm main.ab
-expect 'intOrNull(key)'
-expect 'stringOrNull(key)'
+expect 'intOrNull("limit")'
+expect 'stringOrNull("name")'
 absent 'Remove `??`'
 sed -i 's/getInt/intOrNull/;s/getString/stringOrNull/' main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
@@ -185,19 +185,19 @@ one() {
     expect "$2"
     expect '1 total error'
 }
-one 'val n = len([1])' 'values.size'
-one 'val a = sorted([1])[0]' 'values.sorted()'
+one 'val n = len([1])' '[1].size'
+one 'val a = sorted([1])[0]' '[1].sorted()'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 expect 'index.receiver:unknown'
 for use in 'x(1)' 'x[0]' 'x[0] = 1' 'x[0][1]' 'x()[0]'; do
     one "var x = absentName; $use" 'absentName'
 done
-one 'val n = sum([1])' 'values.sum()'
-one 'val a = enumerate(["x"])' 'for (i, x in values)'
-one 'val s = " x ".strip()' 'text.trim()'
-one 'val a = "x".splitlines()' 'text.lines()'
+one 'val n = sum([1])' '[1].sum()'
+one 'val a = enumerate(["x"])' 'for (i, x in ["x"])'
+one 'val s = " x ".strip()' '" x ".trim()'
+one 'val a = "x".splitlines()' '"x".lines()'
 one 'val n = sum(["hi"])' 'Check the spelling'
-absent 'values.sum()'
+absent '[1].sum()'
 echo 'fun len(x: int): int = x
 fun string.strip(): string = this
 fun main { val n = len(1); val s = "a".strip() }' >main.ab
@@ -212,24 +212,24 @@ echo 'fun f(s: string): string = s
 fun main { val s = f("hello") }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
 
-one 'val d = Map<string, int>(); val qty = d.get("k", 0)' 'map.get(key) ?? fallback'
-one 'val d = Map<string, int>(); d["tea"] = 1' 'map.set(key, value)'
-one 'val d = Map<string, int>(); d["tea"] += 1' 'map.get(key) ?? 0'
+one 'val d = Map<string, int>(); val qty = d.get("k", 0)' 'd.get("k") ?? 0'
+one 'val d = Map<string, int>(); d["tea"] = 1' 'd.set("tea", 1)'
+one 'val d = Map<string, int>(); d["tea"] += 1' '`?? 0`'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 expect '3 total error'
 echo 'fun main { val d = Map<string, int>(); d["tea"] += missing }' >main.ab
 reject --emit-llvm main.ab
 expect 'missing'
-expect 'map.set(key, value)'
+expect 'Update a map with `.set`'
 
-one 'if (1 in [1,2]) return' 'values.contains(x)'
-one 'val d = Map<string, int>(); if ("a" in d) return' 'map.has(key)'
+one 'if (1 in [1,2]) return' '.contains'
+one 'val d = Map<string, int>(); if ("a" in d) return' '.has'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 expect '3 total error'
 echo 'fun main { for (x in [1]) { if ([1].contains(x)) return } }' >main.ab
 "$compiler" --emit-llvm main.ab >/dev/null
 
-one 'val a = [1]; val b = [x * 2 for x in a if x > 0]' 'values.mapped'
+one 'val a = [1]; val b = [x * 2 for x in a if x > 0]' '.mapped'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 expect 'insert `,`'
 echo 'fun main {
@@ -241,11 +241,11 @@ expect 'comprehension'
 expect 'main.ab:4:'
 expect '2 total error'
 
-one 'val d = Map<string, int>(); for ((k,v) in d.items()) { }' 'in map.entries()'
+one 'val d = Map<string, int>(); for ((k,v) in d.items()) { }' 'loop over `.entries()`'
 absent 'E_DESTRUCTURE'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 expect 'E_DESTRUCTURE'
-one 'val d = Map<string, int>(); for (k,v in d) { }' 'map.keys()'
+one 'val d = Map<string, int>(); for (k,v in d) { }' '.keys()'
 one 'for ((a,b) in [1]) { }' 'E_DESTRUCTURE'
 echo 'import "abla/map"
 fun main { val d = Map<string, int>(); for ((k,v) in d.entries()) { } }' >main.ab
@@ -257,10 +257,10 @@ expect 'expected token `]`, found `:`'
 one 'val a = [1,2]; val x = a[1:]' 'begin until end'
 one 'val a = [1,2]; val x = a[:1]' 'begin until end'
 
-one 'val n: int? = null; if (n is None) return' 'value == null'
+one 'val n: int? = null; if (n is None) return' '== null'
 reject --diagnostic-format=legacy --emit-llvm main.ab
 expect 'interface.cast@'
-one 'val n: int? = null; if (n is not None) return' 'value != null'
+one 'val n: int? = null; if (n is not None) return' '!= null'
 one 'val n: int? = None' 'Use `null`'
 echo 'class None(val n: int)
 fun main { val n: None? = None(1); if (n is None) return }' >main.ab
@@ -325,15 +325,15 @@ expect 'named `copy` arguments and destructuring'
 expect 'compares object identity'
 expect '1 total error'
 one 'val x = when (3) { in 1..5 -> 1 else -> 0 }' 'if (x >= 1 && x <= 5)'
-one 'val x: int? = null; val n = x!!' 'value ?? fallback'
+one 'val x: int? = null; val n = x!!' 'supply a default with `??`'
 one 'val x = [1]; val ok = x === x' 'use `==` to compare object identity'
 one 'try { val n = 1 } catch (e: Exception) { if (true) { val m = 2 } }' 'recoverable errors'
 one 'val ys = [1,2].mapped { it + 1 }' 'Name the lambda parameter'
 one 'val name: string? = null; name?.let { 1 }' 'if (name != null)'
-one 'val xs = [1]; xs.add(2)' 'append(value)'
-one 'val xs = [1]; val ys = xs.sortedByDescending { n -> n }' 'a.sortedBy'
+one 'val xs = [1]; xs.add(2)' 'xs.append(2)'
+one 'val xs = [1]; val ys = xs.sortedByDescending { n -> n }' 'xs.sortedBy'
 one 'val xs = [1]; val ys = xs.groupBy { n -> n }' 'Map'
-one 'val joined = ["x"].joinToString(",")' 'parts.join'
+one 'val joined = ["x"].joinToString(",")' '["x"].join'
 one 'val xs = [1]; val alias = xs; alias.append(2)' 'original binding'
 absent 'declare the parameter'
 reject --diagnostic-format=legacy --emit-llvm main.ab
@@ -388,9 +388,9 @@ one 'val xs = Vec<int>()' 'growable array'
 one 'val a = [1]; a.iter().collect()' 'Loop directly'
 one 'val a = [1]; a.collect()' 'already an array'
 one 'val n: int? = null; n.unwrap()' 'Check for `null`'
-one 'val n: int? = null; n.unwrapOr(5)' 'value ?? fallback'
-one 'val m = Map<string, int>(); m.entry("x")' 'map.set(key, value)'
-one 'val a = [1]; a.sortByKey { x -> x }' 'key(x) < key(y)'
+one 'val n: int? = null; n.unwrapOr(5)' 'n ?? 5'
+one 'val m = Map<string, int>(); m.entry("x")' '`.set` with the key'
+one 'val a = [1]; a.sortByKey { x -> x }' 'comparing the keys with `<`'
 one 'val a = [1]; a.map { x -> x }' 'runs now for every element'
 echo 'resource class Jobs(var n: int)
 fun main { val q = Mutex(Jobs(1)); q.lock().unwrap() }' >main.ab
@@ -481,7 +481,7 @@ csharp 'val jobs = [task { 1 }]; val x = await Task.WhenAll(jobs)' 'one by one'
 csharp 'val job = task { 1 }; val x = job.Result' 'await'
 csharp 'val x = File.ReadAllText("x")' 'readTextResult'
 csharp 'val x = File.ReadLines("x")' 'fileLines'
-csharp 'val x = Json.parse("{}")' 'jsonParse(text)'
+csharp 'val x = Json.parse("{}")' 'jsonParse("{}")'
 csharp 'val x = jsonParse("{}").value.keys()' 'Use `.keys` to read the field'
 csharp 'val x = jsonParse("{}").value.keyAt(0)' 'JsonNode'
 csharp 'val x = Dictionary<string,int>()' 'Map<string, int>()'
@@ -491,7 +491,7 @@ csharp 'val x = [1].Count' '.size'
 csharp 'val x = [1].Count()' '.size'
 csharp 'val x = "é".Length' 'bytes'
 csharp 'val m = Map<string,int>(); val keys = m.Keys' 'keys()'
-csharp 'val m = Map<string,int>(); val v = m.GetValueOrDefault("a")' 'get(key) ??'
+csharp 'val m = Map<string,int>(); val v = m.GetValueOrDefault("a")' 'supply a default with `??`'
 csharp 'val x = [1].Sum()' 'abla/array/query'
 csharp 'val x = Int32.Parse("1")' 'parseInt()'
 csharp 'val x = int.Parse("1")' 'parseInt()'

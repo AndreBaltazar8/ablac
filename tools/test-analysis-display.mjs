@@ -65,7 +65,7 @@ const [[parse], [typo], [overload], [bound], [shadow], [write]] = snapshots([
 assert.equal(shadow[0].display.detail, 'local.shadows-parameter:x')
 assert.equal(shadow[0].related.length, 1)
 assert.equal(write.length, 1)
-assert.equal(write[0].display.sentence, 'A map is updated with `map.set(key, value)`.')
+assert.equal(write[0].display.sentence, 'A map is updated with `m.set("k", 1)`.')
 assert.equal(write[0].display.detail, 'index.assign-index')
 assert.deepEqual(write[0].range, { start: 52, end: 53 })
 const head = 'fun main { val m: Map<string, int> = Map()\n'
@@ -73,7 +73,7 @@ const [[update]] = snapshots([[head + 'm["k"] += 1 }\n']])
 assert.equal(update.length, 1)
 assert.equal(update[0].message, 'error[E_SEMANTIC]: index.receiver:map:string:i64')
 assert.deepEqual(update[0].range, { start: 45, end: 46 })
-assert.match(update[0].display.sentence, /map\.get\(key\) \?\? 0/)
+assert.match(update[0].display.sentence, /read the old count with `\.get` and use `\?\? 0`/)
 const [[items], [sorted]] = snapshots([
   [head + 'for ((k, v) in m.items()) {} }\n'],
   [head + 'val x = sorted([1])[0] }\n'],

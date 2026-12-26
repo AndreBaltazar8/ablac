@@ -9,7 +9,7 @@ codes with what they mean and where the rule is explained.
 error[E_SEMANTIC]: The first argument to `f` must be `int`, but this value is `string`.
 source[semantic]:main.ab:53:54
   --> main.ab:3:15
-help: To read a number from text, use `value.parseInt()` from `abla/integer` and handle `null`.
+help: To read a number from text, use `count.parseInt()` from `abla/integer` and handle `null`.
 detail: function.argument:f@53:i64:string
 ```
 

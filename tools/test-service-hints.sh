@@ -62,17 +62,17 @@ class User(val age: int) {
 fun main: int = User(3).copy(age = 5)
 AB
 for f in read write read-imported write-imported; do
-    grep -F 'result.succeeded' "$out/$f.log"
-    grep -F 'result.errorCode' "$out/$f.log"
+    grep -F '.succeeded' "$out/$f.log"
+    grep -F '.errorCode' "$out/$f.log"
 done
-grep -F 'parsed.succeeded' "$out/propagate.log"
+grep -F '.succeeded' "$out/propagate.log"
 grep -F 'parsed.succeeded' "$out/json.log"
 grep -F 'parsed.value' "$out/json.log"
 grep -F 'HttpEventServerOptions' "$out/copy.log"
 grep -F 'maximumBodyBytes' "$out/copy.log"
 grep -F 'Point' "$out/typo.log"
 grep -F 'did you mean `right`' "$out/typo.log"
-if grep -F 'result.succeeded' "$out/local.log" || grep -F 'field called' "$out/written.log"; then exit 1; fi
+if grep -F '`.succeeded`' "$out/local.log" || grep -F 'field called' "$out/written.log"; then exit 1; fi
 
 # A failed lookup can flow through ?? return as never. The JSON conversion
 # must not outrank the lookup, including when it happened in an earlier local.

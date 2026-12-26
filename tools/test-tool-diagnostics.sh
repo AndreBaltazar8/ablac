@@ -24,7 +24,7 @@ reject 1 <<'AB'
 import "abla/bytes"
 fun main { val b = byteBuffer(); b.appendByte(255) }
 AB
-has 'Use `appendByteValue(value)`'
+has 'Use `appendByteValue(255)`'
 accept <<'AB'
 import "abla/bytes"
 fun main { val b = byteBuffer(); b.appendByteValue(255) }
@@ -101,3 +101,59 @@ import "abla/process"
 fun main: int = command("true").run(timeoutMilliseconds = 1)
 AB
 has 'E_NAMED_ARGUMENT_TARGET'
+
+# Apply the snippets from the actual diagnostics. A compilable replacement
+# that captures one of the decoys here must still fail on output.
+reject 10 <<'AB'
+import "abla/io"
+import "abla/csv"
+import "abla/integer"
+fun number(): int = 2
+fun main {
+    val value = 999
+    val x = 33
+    val y = 44
+    val count = 2
+    val text = "99"
+    val raw = "17"
+    val a = [0]
+    val xs = [1]
+    println(csvRecord(["units", count]))
+    println("units " + count)
+    println((count+1)*2)
+    println(count + number())
+    println(2 + " guests")
+    val price: int = raw
+    val units: int = 1.5
+    xs.push(count)
+    val d = Map<string, int>()
+    d["tea"] = count
+    val total = d.get("tea", 0)
+    println("$price/$units/${xs.size}/$total")
+}
+AB
+has 'to make text of it: `"$count"`'
+has 'Use `"$count"` for the right operand'
+has 'Use `"${2}"` for the left operand'
+has 'int(1.5)'
+has 'raw.parseInt()'
+has 'xs.append(count)'
+has 'd.set("tea", count)'
+has 'd.get("tea") ?? 0'
+has '`"${(count+1)*2}"`'
+has '`"${count + number()}"`'
+sed -i '
+    s/"units", count/"units", "$count"/
+    s/"units " + count/"units " + "$count"/
+    s/println((count+1)\*2)/println("${(count+1)*2}")/
+    s/println(count + number())/println("${count + number()}")/
+    s/println(2 +/println("${2}" +/
+    s/= raw$/= raw.parseInt() ?? 0/
+    s/= 1.5$/= int(1.5)/
+    s/xs.push(count)/xs.append(count)/
+    s/d\["tea"\] = count/d.set("tea", count)/
+    s/d.get("tea", 0)/d.get("tea") ?? 0/
+' "$tmp/main.ab"
+"$compiler" build --fast "$tmp/main.ab" -o "$tmp/repaired"
+"$tmp/repaired" >"$tmp/out"
+printf 'units,2\nunits 2\n6\n4\n2 guests\n17/1/2/2\n' | diff -u - "$tmp/out"

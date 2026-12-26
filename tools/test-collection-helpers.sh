@@ -37,7 +37,7 @@ done
 # fixture|the error code each must give|a phrase its help must carry ("" for none)
 refused=(
     'contains-object|method.unknown:array:Point.contains|xs.any'
-    'get-or-default-object|map.member:getOrDefault|m.get(key) ?? fallback'
+    'get-or-default-object|map.member:getOrDefault|use `.get` with `??` for a default'
     'first-moved|ownership.borrow-move:first|'
     'last-held-over-append|E_BORROW_CONFLICT|'
     'first-returned|ownership.borrow-escape:function.keep|'

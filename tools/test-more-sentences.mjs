@@ -9,7 +9,7 @@ const dir = 'build/more-sentences'
 mkdirSync(dir, { recursive: true })
 const map = 'fun main {\n    val m: Map<string, int> = Map()\n    '
 const result = 'import "abla/result"\nfun get(): Result<int> = Ok<int>(1)\n'
-const update = 'A map is updated with @map.set(key, value)@.'
+const update = 'A map is updated with @m.set("key", 1)@.'
 const cases = [
   ['when.non-exhaustive', 'enum Button { Sm, Md }\nfun f(b: Button): int = when (b) { Button.Sm -> 1 }', 'This @when@ does not cover every value of @Button@.', 'no arm for Md'],
   ['type.constructor-argument', 'fun main: int = int("12")', "@int(…)@ can't convert a @string@.", 'parseInt'],

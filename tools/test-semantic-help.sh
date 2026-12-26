@@ -282,15 +282,15 @@ for line in 'method.unknown:Point.lenght@' 'member:Point.lenght' 'function.argum
 done
 expect everyday 'help: `Point` has no method `lenght`; did you mean `length`?'
 expect everyday 'help: `Point` has no field `lenght`; did you mean `length`?'
-expect everyday 'help: `area` takes `int` there, and this argument is `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
-expect everyday 'help: `d` is declared `int`, and the value is `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
+expect everyday 'help: `area` takes `int` there, and this argument is `string`; use `.parseInt()` on the text and handle `null` for invalid input or overflow'
+expect everyday 'help: `d` is declared `int`, and the value is `string`; use `.parseInt()` on the text and handle `null` for invalid input or overflow'
 expect everyday 'help: no function or class named `aera` is visible here; did you mean `area`?'
 expect everyday 'help: nothing named `widht` is visible here; did you mean `width`?'
 expect everyday 'help: `area` expects 2 arguments, but this call gives 1'
-expect everyday 'help: parameter `x` of `Point` expects `int`, but got `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
+expect everyday 'help: parameter `x` of `Point` expects `int`, but got `string`; use `.parseInt()` on the text and handle `null` for invalid input or overflow'
 expect everyday 'help: an array literal'"'"'s elements all have the array'"'"'s element type, and one of these doesn'"'"'t'
-expect everyday 'help: `n` is declared `string`, and the initializer is `int`; to make text of it: `"$value"`'
-expect everyday 'help: `half` is declared to return `int`, and this value is `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
+expect everyday 'help: `n` is declared `string`, and the initializer is `int`; to make text of it, put the expression inside a string template'
+expect everyday 'help: `half` is declared to return `int`, and this value is `string`; use `.parseInt()` on the text and handle `null` for invalid input or overflow'
 absent everyday 'named `completelyUnrelatedName`'
 absent everyday 'called `aera`'
 absent everyday 'called `widht`'
@@ -377,14 +377,14 @@ build nullable
 [[ $(grep -c '^error\[' "$output_directory/nullable.log") -eq 2 ]] ||
     { echo "semantic-help: nullable: not two errors (the sum with a nullable, and the text plus a number)" >&2; cat "$output_directory/nullable.log" >&2; exit 1; }
 expect nullable 'help: `width` is `int?`, which can be null, so `+` can'"'"'t use it yet: check `if (width != null)` first, or give it a default: `(width ?? 0)`'
-expect nullable 'help: `+` joins two strings; it doesn'"'"'t turn a number into text: build the text with a template, `"text$value"`'
+expect nullable 'help: `+` joins two strings. Use `"${1}"` for the right operand.'
 absent nullable 'string.interpolation'
 build nullable-print
 expect nullable-print 'error[E_SEMANTIC]: string.interpolation:nullable:i64'
-expect nullable-print 'help: `${...}` puts a value into text, and this one is `int?`, which can be null: give it a default, `${value ?? ...}`, or check it first'
+expect nullable-print 'help: `${...}` puts a value into text, and this one is `int?`, which can be null: give it a default with `??` or check it first'
 build class-print
 expect class-print 'error[E_SEMANTIC]: string.interpolation:Point'
-expect class-print 'help: a class has no text in a template unless it implements `Text` (`import "abla/text/render"`, then `class Point(...) : Text` with a `fun text(): string`): or write its fields (`${value.field}`)'
+expect class-print 'help: a class has no text in a template unless it implements `Text` (`import "abla/text/render"`, then `class Point(...) : Text` with a `fun text(): string`): or interpolate one of its fields'
 build arith-function
 expect arith-function 'help: `+` takes two numbers of one type, and these are `(int) -> int` and `int`'
 absent arith-function 'these are `function:'
@@ -403,7 +403,7 @@ absent repeated 'called `println`'
     { echo "semantic-help: repeated: not five errors" >&2; cat "$output_directory/repeated.log" >&2; exit 1; }
 [[ $(grep -c '^help: `println` is declared in abla/io' "$output_directory/repeated.log") -eq 1 ]] ||
     { echo "semantic-help: repeated: the command line repeats the help line" >&2; cat "$output_directory/repeated.log" >&2; exit 1; }
-expect repeated 'help: `count` is declared `int`, and the value is `string`; to read a number from text: `value.parseInt()` (abla/integer), `null` when the text isn'"'"'t one'
+expect repeated 'help: `count` is declared `int`, and the value is `string`; use `.parseInt()` on the text and handle `null` for invalid input or overflow'
 # The editor's analysis keeps the help on each of the five (a `help` field per diagnostic).
 node -e '
 const lines = [
