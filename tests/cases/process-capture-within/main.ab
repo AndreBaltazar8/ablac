@@ -1,0 +1,31 @@
+import "abla/process"
+import "abla/process/capture"
+import "abla/result"
+
+fun shell(script: string): Command = command("sh").argument("-c").argument(script)
+
+fun expires(cmd: Command): bool {
+    val start = monotonicMilliseconds()
+    val result = cmd.captureBothWithin(300, 128)
+    val elapsed = monotonicMilliseconds() - start
+    if (result is Ok || result.error.code != "process.timeout") return false
+    elapsed >= 300 && elapsed < 5000
+}
+
+fun main: int {
+    // All four waits have the same bound, even the open before exec.
+    if (!expires(shell("cat").input("blocked"))) return 1
+    if (!expires(shell("trap '' TERM; sleep 12"))) return 2
+    if (!expires(shell("exec 1>&- 2>&-; sleep 12"))) return 3
+    if (!expires(shell("sleep 12 & exit 0"))) return 4
+    val later = shell("(sleep 0.1; printf out; printf err >&2) & exit 6")
+        .captureBothWithin(5000, 6).unwrap()
+    if (later.output != "out" || later.errors != "err" || later.status != 6) return 5
+    val redirected = shell("cat").input("source").captureBothWithin(5000, 3).unwrap()
+    if (redirected.status != 0 || redirected.output != "abc") return 6
+    val immediate = shell("touch started").captureBothWithin(0, 50)
+    if (immediate is Ok || immediate.error.code != "process.timeout") return 7
+    val negative = shell("touch started").captureBothWithin(-1, 50)
+    if (negative is Ok || negative.error.code != "process.limit") return 8
+    0
+}

@@ -1,0 +1,53 @@
+// Run on Unix as well as both Windows hosts. No shell is required.
+import "abla/process"
+import "abla/process/capture"
+import "abla/result"
+import "abla/text"
+import "abla/io"
+
+fun runChild(mode: string): int {
+    if (mode == "empty") return if (readInputLine().available) 3 else 0
+    if (mode == "quiet") { sleep(15000); return 0 }
+    if (mode == "parent") {
+        val writer = child("later").start()
+        if (writer.native.process <= 0) return 1
+        return 23
+    }
+    if (mode == "later") { sleep(150); eprint("late"); return 0 }
+    if (mode == "large") {
+        // Either stream alone is enough to fill a pipe.
+        eprint("e".repeat(262144))
+        print("o".repeat(262144))
+        return 9
+    }
+    print("secret-output")
+    eprint("xyz")
+    0
+}
+
+fun child(mode: string): Command = command(processExecutable()).argument(mode)
+
+fun main: int {
+    if (processArgumentCount() > 0) return runChild(processArgument(0))
+    val large = child("large").captureBothWithin(10000, 524288).unwrap()
+    if (large.output != "o".repeat(262144) || large.errors != "e".repeat(262144) ||
+        large.status != 9 || large.statuses.size != 1 || large.statuses[0] != 9) return 1
+    val over = child("secret-argument").captureBothWithin(5000, 15)
+    if (over is Ok || over.error.code != "process.too_large" ||
+        !over.error.message.contains("15 bytes") || over.error.message.contains("secret")) return 2
+    val zero = child("empty").captureBothWithin(5000, 0).unwrap()
+    if (!zero.allSucceeded() || zero.output != "" || zero.errors != "") return 3
+    val extra = child("one").captureBothWithin(5000, 0)
+    if (extra is Ok || extra.error.code != "process.too_large") return 4
+    val late = child("quiet").captureBothWithin(300, 10)
+    if (late is Ok || late.error.code != "process.timeout" || !late.error.message.contains("300 ms")) return 5
+    val none = child("empty").captureBothWithin(0, 0)
+    if (none is Ok || none.error.code != "process.timeout") return 6
+    val invalid = child("empty").captureBothWithin(10, -1)
+    if (invalid is Ok || invalid.error.code != "process.limit") return 7
+    val missing = command("no-such-abla-command-098").captureBothWithin(5000, 0).unwrap()
+    if (missing.launchError == "" || missing.status != 127) return 8
+    val parent = child("parent").captureBothWithin(5000, 4).unwrap()
+    if (parent.status != 23 || parent.errors != "late") return 9
+    42
+}

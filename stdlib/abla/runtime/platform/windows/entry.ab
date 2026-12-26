@@ -2069,19 +2069,21 @@ private @noinline trusted fun __ablaRuntimeWindowsSocketCall(number: int, a0: in
 // Windows has no fork, so the standard library asks for the whole launch at once (the Windows-only system call 4001, `spawn`, with a
 // block of nine words: executable, argument vector, environment vector, working directory, the paths standard input, output and
 // error are redirected from and to (0: none), the descriptors they come from (packed, each plus one in 16 bits; 0: inherit), and
-// flags (1: standard error is standard output, 2: include failure step)). The result is the process id, kept with its handle in a table for wait4 and kill, or
+// flags (1: standard error is standard output, 2: include failure step, 4: a kill-on-close job)). The result is the process id, kept with its handle in a table for wait4 and kill, or
 // -errno. A pipe is two descriptors over CreatePipe; the standard library closes the ends it does not use, as on Linux.
 
-private trusted fun __ablaRuntimeWindowsProcessTable(): int = nativeStaticAllocate(6144)
+// One entry per child: pid, process handle, process group, optional job handle.
+private trusted fun __ablaRuntimeWindowsProcessTable(): int = nativeStaticAllocate(8192)
 
-private trusted fun __ablaRuntimeWindowsRememberProcess(pid: int, handle: int): bool {
+private trusted fun __ablaRuntimeWindowsRememberProcess(pid: int, handle: int, job: int): bool {
     val table = __ablaRuntimeWindowsProcessTable()
     var index = 0
     while (index < 256) {
-        val entry = table + index * 24
+        val entry = table + index * 32
         if (ablaRuntimeAtomicLoadI64(entry) == 0 && ablaRuntimeAtomicCompareExchangeI64(entry, 0, pid) == 0) {
             ablaRuntimeStoreI64(entry + 8, handle)
             ablaRuntimeStoreI64(entry + 16, pid)
+            ablaRuntimeStoreI64(entry + 24, job)
             return true
         }
         index = index + 1
@@ -2094,7 +2096,7 @@ private trusted fun __ablaRuntimeWindowsProcessEntry(pid: int): int {
     val table = __ablaRuntimeWindowsProcessTable()
     var index = 0
     while (index < 256) {
-        if (ablaRuntimeAtomicLoadI64(table + index * 24) == pid) return table + index * 24
+        if (ablaRuntimeAtomicLoadI64(table + index * 32) == pid) return table + index * 32
         index = index + 1
     }
     0
@@ -2353,6 +2355,24 @@ private trusted fun __ablaRuntimeWindowsApplication(program: int, wide: int): in
     wide
 }
 
+private trusted noescape extern:"c" fun CreateJobObjectW(attributes: int, name: int): int
+private trusted noescape extern:"c" fun SetInformationJobObject(job: int, kind: i32, info: int, size: i32): i32
+private trusted noescape extern:"c" fun AssignProcessToJobObject(job: int, process: int): i32
+
+// Attach before the first instruction. The limit buffer is a separate,
+// initially zeroed slice of the spawn allocation on both Win64 targets.
+private trusted fun __ablaRuntimeWindowsAttachJob(process: int, primary: int, limits: int): int {
+    val job = CreateJobObjectW(0, 0)
+    if (job == 0) return __ablaRuntimeWindowsErrno()
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION.BasicLimitInformation.LimitFlags
+    ablaRuntimeStoreI32(limits + 16, 8192)
+    if (SetInformationJobObject(job, 9, limits, 144) != 0 &&
+        AssignProcessToJobObject(job, process) != 0 && ResumeThread(primary) != -1) return job
+    val error = __ablaRuntimeWindowsErrno()
+    int(CloseHandle(job))
+    error
+}
+
 // With flag 2 the pipeline reader also needs the step (linuxLaunchRecord).
 // The other callers of spawn continue to receive just -errno.
 private fun __ablaRuntimeWindowsLaunchError(flags: int, step: int, error: int): int =
@@ -2540,6 +2560,7 @@ private trusted fun __ablaRuntimeWindowsSpawn(block: int): int {
     var created = 0
     var failure = 0
     var creationFlags = 1024 + 512
+    if ((flags & 4) != 0) creationFlags += 4 // CREATE_SUSPENDED
     var inherit = 0
     var prepared = inheritedCount == 0
     if (streamError != 0) prepared = false
@@ -2589,11 +2610,16 @@ private trusted fun __ablaRuntimeWindowsSpawn(block: int): int {
     var result = failure
     if (created != 0) {
         val pid = ablaRuntimeLoadI32(information + 16) & 4294967295
-        int(CloseHandle(ablaRuntimeLoadI64(information + 8)))
-        if (__ablaRuntimeWindowsRememberProcess(pid, ablaRuntimeLoadI64(information))) result = pid
+        val process = ablaRuntimeLoadI64(information)
+        val primary = ablaRuntimeLoadI64(information + 8)
+        val job = if ((flags & 4) != 0) __ablaRuntimeWindowsAttachJob(process, primary, startup + 256) else 0
+        int(CloseHandle(primary))
+        if (job >= 0 && __ablaRuntimeWindowsRememberProcess(pid, process, job)) result = pid
         else {
-            int(CloseHandle(ablaRuntimeLoadI64(information)))
-            result = -12
+            if (job < 0) int(TerminateProcess(process, 1))
+            if (job > 0) int(CloseHandle(job))
+            int(CloseHandle(process))
+            result = if (job < 0) job else -12
         }
     }
     int(VirtualFree(region, 0, 32768))
@@ -2622,6 +2648,8 @@ private trusted fun __ablaRuntimeWindowsWait(pid: int, status: int, options: int
         if (code >= 3221225472) ablaRuntimeStoreI32(status, 11)
         else ablaRuntimeStoreI32(status, (code & 255) * 256)
     }
+    val job = ablaRuntimeLoadI64(entry + 24)
+    if (job != 0) int(CloseHandle(job))
     int(CloseHandle(handle))
     ablaRuntimeAtomicStoreI64(entry, 0)
     pid
@@ -2636,7 +2664,7 @@ private trusted fun __ablaRuntimeWindowsKill(target: int, signal: int): int {
         var ended = 0
         var slot = 0
         while (slot < 256) {
-            val member = table + slot * 24
+            val member = table + slot * 32
             if (ablaRuntimeAtomicLoadI64(member) != 0 && ablaRuntimeLoadI64(member + 16) == pid) {
                 int(TerminateProcess(ablaRuntimeLoadI64(member + 8), 1))
                 ended = ended + 1

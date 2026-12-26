@@ -1516,10 +1516,38 @@ private trusted fun linuxReadLaunchReport(fd: int, word: NativeByteBuffer): int 
     if (record < 0) 0 else record
 }
 
+private trusted fun linuxBoundedReport(fd: int, var word: NativeByteBuffer, start: int, timeout: int): int {
+    val address = nativePointerAddress(word.address)
+    while (true) {
+        val elapsed = linuxMonotonicMilliseconds() - start
+        if (elapsed < 0) return -3
+        if (elapsed >= timeout) return -2
+        val left = timeout - elapsed
+        word.storeI64(0, fd + 4294967296)
+        val ready = linuxSyscall3(7, address, 1, if (left > 2147483647) 2147483647 else left)
+        if (ready > 0) return linuxReadLaunchReport(fd, word)
+        if (ready < 0 && ready != -4) return -3
+    }
+    -3
+}
+
 // The parent and each child close every unused pipe end. The barrier keeps the
 // first child alive until all stages have joined its process group.
 trusted fun linuxPipelineStart(commands: array<LinuxCommand>, grouped: bool, capture: bool,
-    captureErrors: bool): LinuxRunningPipeline {
+    captureErrors: bool): LinuxRunningPipeline =
+    linuxLaunchPipeline(commands, grouped, capture, captureErrors, 0, 0)
+
+// Single-stage launch for abla/process/capture. Fence terminal input and
+// bound the report wait too: a FIFO redirect can block before exec.
+@__abla_trusted_only("error: use captureBothWithin from abla/process/capture")
+trusted fun LinuxCommand.startBoundedCapture(start: int, timeout: int): LinuxRunningPipeline {
+    val child = this.snapshot()
+    if (child.inputPath == "") child.input("/dev/null")
+    linuxLaunchPipeline([child], true, true, true, start, timeout)
+}
+
+private trusted fun linuxLaunchPipeline(commands: array<LinuxCommand>, grouped: bool, capture: bool,
+    captureErrors: bool, start: int, timeout: int): LinuxRunningPipeline {
     val processes: array<int> = []
     val pipes: array<LinuxPipelinePipe> = []
     val reports: array<LinuxPipelinePipe> = []
@@ -1574,7 +1602,7 @@ trusted fun linuxPipelineStart(commands: array<LinuxCommand>, grouped: bool, cap
             val outputEnd = if (index + 1 < commands.size) pipes[index].output else if (capture) stdout.output else -1
             val errorEnd = if (captureErrors) stderr.output else -1
             if (addresses.executable == 0) process = -2
-            else process = linuxWindowsSpawn(addresses, vector, environment, inputEnd, outputEnd, errorEnd, 2)
+            else process = linuxWindowsSpawn(addresses, vector, environment, inputEnd, outputEnd, errorEnd, if (timeout > 0) 6 else 2)
             if (process < 0) {
                 val record = if (process <= -65536) 0 - process else linuxLaunchRecord(4, process)
                 spawnFailed = true
@@ -1669,8 +1697,22 @@ trusted fun linuxPipelineStart(commands: array<LinuxCommand>, grouped: bool, cap
     val failedStages: array<int> = []
     index = 0
     while (index < reports.size) {
-        val report = linuxReadLaunchReport(reports[index].input, barrierRead)
+        val readEnd = reports[index].input
+        val report = if (timeout > 0 && !linuxIsWindows())
+            linuxBoundedReport(readEnd, barrierRead, start, timeout)
+            else linuxReadLaunchReport(readEnd, barrierRead)
         linuxPipelineClose(reports[index].input)
+        if (report == -2 || report == -3) {
+            // Bounded capture always owns exactly one process group. Kill
+            // before reaping so a blocked child cannot outlive the deadline.
+            linuxSyscall2(62, 0 - group, 9)
+            linuxSyscall2(62, group, 9)
+            linuxPipelineWait(group)
+            linuxPipelineClose(stdout.input)
+            linuxPipelineClose(stderr.input)
+            barrierRead.close()
+            return LinuxRunningPipeline([], -1, -1, -1, if (report == -2) "process.timeout" else "process.read")
+        }
         if (report >= 0) {
             failedStages.append(index)
             if (problem == "") problem = linuxLaunchProblem(commands[index], index, report)

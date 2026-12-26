@@ -1,0 +1,136 @@
+import "abla/process/command"
+import "abla/result"
+import "abla/sys/linux/process"
+import "abla/sys/linux"
+import "abla/bytes"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+/** Capture stdout and stderr separately, sharing a byte limit and a single
+ *  deadline through launch, both EOFs and exit. Stdin is empty unless redirected.
+ *  Normal exits (including nonzero) and launch errors use captureBoth's fields.
+ *  Negative bounds give process.limit. A zero timeout never starts a command.
+ *  process.timeout, process.too_large and process.read discard partial output.
+ *  Descendants holding either pipe keep the capture open until EOF or timeout. */
+trusted fun Command.captureBothWithin(timeoutMilliseconds: int, maximumBytes: int): Result<LinuxPipelineResult> {
+    if (timeoutMilliseconds < 0 || maximumBytes < 0)
+        return Err<LinuxPipelineResult>(Failure("process.limit", "Use non-negative time and byte limits."))
+    if (timeoutMilliseconds == 0) return captureTimeout(0)
+    val start = linuxMonotonicMilliseconds()
+    if (start <= 0) return captureReadError()
+    val child = this.native.startBoundedCapture(start, timeoutMilliseconds)
+    if (child.launchError == "process.timeout") return captureTimeout(timeoutMilliseconds)
+    if (child.launchError == "process.read") return captureReadError()
+    if (child.launchError != "") {
+        val failed = child.wait()
+        if (linuxMonotonicMilliseconds() - start >= timeoutMilliseconds) return captureTimeout(timeoutMilliseconds)
+        return Ok<LinuxPipelineResult>(failed)
+    }
+    val streams = CaptureStreams(child.outputDescriptor, child.errorDescriptor)
+    val poll = nativeByteBuffer(16)
+    val result = streams.collect(child.processes[0], start, timeoutMilliseconds, maximumBytes, poll)
+    poll.close()
+    if (result is Err && !streams.reaped) {
+        // Keep the leader unreaped until both streams reach EOF. Its group
+        // cannot be reused under us. On Windows reaping closes the job.
+        linuxSyscall2(62, 0 - child.group, 9)
+        linuxWaitProcess(child.processes[0])
+    }
+    linuxSyscall1(3, child.outputDescriptor)
+    linuxSyscall1(3, child.errorDescriptor)
+    result
+}
+
+private fun captureTimeout(ms: int): Result<LinuxPipelineResult> =
+    Err<LinuxPipelineResult>(Failure("process.timeout", "Command reached the time limit of $ms ms."))
+
+private fun captureReadError(): Result<LinuxPipelineResult> =
+    Err<LinuxPipelineResult>(Failure("process.read", "Could not collect the command's output and status."))
+
+private class CaptureStreams(
+    var out: int,
+    var err: int,
+    var reaped: bool = false,
+    val stdout: ByteBuffer = byteBuffer(),
+    val stderr: ByteBuffer = byteBuffer()
+)
+
+// One bounded read per ready stream per round. Read one byte past the
+// remaining allowance at most, even at zero. Never append that extra byte.
+private trusted fun CaptureStreams.take(errorStream: bool, cap: int): int {
+    val fd = if (errorStream) err else out
+    val left = cap - stdout.size() - stderr.size()
+    val size = if (left >= 16384) 16384 else left + 1
+    val chunk = nativeByteBuffer(size + 1)
+    val n = linuxSyscall3(0, fd, nativePointerAddress(chunk.address), size)
+    if (n > 0 && n <= left) {
+        val text = linuxExactString(chunk, n, size + 1)
+        if (errorStream) stderr.appendText(text) else stdout.appendText(text)
+        return 0
+    }
+    chunk.close()
+    if (n > left) return 1
+    if (n == 0) {
+        if (errorStream) err = -1 else out = -1
+    } else if (n != -4) return -1
+    return 0
+}
+
+private trusted fun CaptureStreams.windowsReady(): int {
+    val a = if (out < 0) 0 else linuxSyscall1(4012, out)
+    val b = if (err < 0) 0 else linuxSyscall1(4012, err)
+    if (a == -32) out = -1
+    else if (a < 0) return -1
+    if (b == -32) err = -1
+    else if (b < 0) return -1
+    (if (a > 0) 1 else 0) + (if (b > 0) 2 else 0)
+}
+
+private trusted fun CaptureStreams.ready(left: int, var poll: NativeByteBuffer): int {
+    poll.storeI64(0, if (out < 0) -1 else out + 4294967296)
+    poll.storeI64(8, if (err < 0) -1 else err + 4294967296)
+    val n = linuxSyscall3(7, nativePointerAddress(poll.address), 2, if (left > 2147483647) 2147483647 else left)
+    if (n == -4 || n == 0) return 0
+    if (n < 0) return -1
+    (if (out >= 0 && (poll.load(6) != 0 || poll.load(7) != 0)) 1 else 0) +
+        (if (err >= 0 && (poll.load(14) != 0 || poll.load(15) != 0)) 2 else 0)
+}
+
+private trusted fun CaptureStreams.collect(pid: int, start: int, timeout: int, cap: int, var poll: NativeByteBuffer): Result<LinuxPipelineResult> {
+    val windows = linuxHostIsWindows()
+    var delay = 1
+    while (true) {
+        val elapsed = linuxMonotonicMilliseconds() - start
+        if (elapsed < 0) return captureReadError()
+        if (elapsed >= timeout) return captureTimeout(timeout)
+        val left = timeout - elapsed
+        if (out < 0 && err < 0) {
+            val state = linuxWaitProcess(pid, true)
+            if (state.output != "pending") {
+                reaped = true
+                if (state.status < 0) return captureReadError()
+                if (linuxMonotonicMilliseconds() - start >= timeout) return captureTimeout(timeout)
+                return Ok<LinuxPipelineResult>(LinuxPipelineResult([state.status],
+                    stdout.toText(), stderr.toText(), "", state.status))
+            }
+        } else {
+            val mask = if (windows) windowsReady() else ready(left, poll)
+            if (mask < 0) return captureReadError()
+            if (linuxMonotonicMilliseconds() - start >= timeout) return captureTimeout(timeout)
+            if (mask != 0) {
+                var code = if ((mask & 1) != 0) take(false, cap) else 0
+                if (code == 0 && (mask & 2) != 0) code = take(true, cap)
+                if (code < 0) return captureReadError()
+                if (code > 0) return Err<LinuxPipelineResult>(Failure("process.too_large",
+                    "Combined output exceeds the limit of $cap bytes."))
+                delay = 1
+                continue
+            }
+            if (!windows || (out < 0 && err < 0)) continue
+        }
+        val remaining = timeout - (linuxMonotonicMilliseconds() - start)
+        if (remaining > 0) linuxSleep(if (remaining < delay) remaining else delay)
+        if (delay < 5) delay += 1
+    }
+    captureReadError()
+}

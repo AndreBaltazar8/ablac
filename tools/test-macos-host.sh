@@ -121,6 +121,18 @@ ABLA_GROUP_TEST_FILE="$output_directory/pipeline-group.txt" "$output_directory/p
 "$compiler" build "$project_root/tests/cases/modules/process-capture.ab" \
     --fast -o "$output_directory/process-capture"
 expect_status_42 "$output_directory/process-capture"
+"$compiler" build "$project_root/tests/cases/windows/capture-within.ab" --fast -o "$output_directory/both"
+expect_status_42 "$output_directory/both"
+"$compiler" build "$project_root/tests/cases/process-capture-within/main.ab" --fast -o "$output_directory/within"
+(
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    cd "$work"
+    mkfifo blocked
+    printf abc >source
+    "$output_directory/within"
+    test ! -e started
+)
 
 expect_status_42 \
     "$compiler" run --jit "$project_root/tests/cases/bootstrap/block.ab"

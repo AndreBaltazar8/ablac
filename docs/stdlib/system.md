@@ -11,6 +11,7 @@
 | `abla/process/arguments` | command-line arguments |
 | `abla/process/environment` | environment variables |
 | `abla/process/command` | running child processes |
+| `abla/process/capture` | capturing both streams with a deadline and combined byte limit |
 | `abla/process/lines` | reading bounded lines from a running command on Linux, macOS and Windows |
 | `abla/process/exit` | `exit` and `panic` |
 | `abla/process/signal` | handling a signal: cleaning up on Ctrl-C or TERM (Linux) |
@@ -527,6 +528,7 @@ fun main {
 | `cmd.run()` | run it and wait; its exit status |
 | `cmd.captureText()` | run it and wait; its standard output |
 | `cmd.captureBoth()` | run it and capture standard output and standard error separately |
+| `cmd.captureBothWithin(timeoutMilliseconds, maximumBytes)` | bound time and total captured bytes (import `abla/process/capture`) |
 | `cmd.pipe(next)` | a pipeline made from snapshots of the two commands |
 | `cmd.start()` | start it; a `ChildProcess`, with `stop(graceMilliseconds = 5000)` |
 | `exit(code)` | end the program now (from `abla/process/exit`) |
@@ -573,6 +575,57 @@ fun main: int {
 // output:
 // ready
 ```
+
+### Bound both output streams
+
+On Linux, macOS and Windows, add `abla/process/capture` and `abla/result`.
+`captureBothWithin` drains stdout and stderr together. The limit covers
+their combined byte count. Exactly that many bytes fit. The command gets
+empty standard input unless you supply `.input(path)`.
+
+```abla
+import "abla/process"
+import "abla/process/capture"
+import "abla/result"
+import "abla/io"
+
+fun main: int {
+    val result = command("echo").argument("ok").captureBothWithin(5000, 1024)
+    if (result is Err) {
+        eprintln(result.error.message)
+        return 1
+    }
+    val r = result.value
+    if (r.launchError != "") {
+        eprintln(r.launchError)
+        return 1
+    }
+    print(r.output)
+    return r.status
+}
+// output:
+// ok
+```
+
+An `Ok` has the same fields as `captureBoth()`, including a launch error
+or a nonzero exit status. An `Err` never returns a partial transcript.
+Negative limits give `process.limit`. A zero timeout gives `process.timeout`
+without starting the command. Exceeding the byte limit gives
+`process.too_large`, and a capture failure gives `process.read`.
+
+One deadline covers launch, both streams reaching EOF and the command
+exiting. A descendant that keeps a pipe open can still write after its
+parent exits. We wait for that output up to the deadline, then return
+`process.timeout`. Synchronous OS operations such as Windows process
+creation can delay the return beyond the deadline.
+
+On timeout or overflow the caller kills the Unix process group or closes
+the Windows job and collects the direct child. A Unix descendant that
+leaves the group can survive. As with timed capture, Ctrl-C at the terminal
+can interrupt the Unix caller without interrupting the separate child
+group. On Windows the child starts suspended and joins a kill-on-close
+job before running. A job setup failure is a launch error. Closing the job
+also ends remaining descendants after a successful capture.
 
 ### Read lines while a command runs
 

@@ -113,6 +113,7 @@ Built into the language rather than imported: `string`, arrays, `Map`,
 | `abla/fs/path` | Lexical path syntax for POSIX and Windows paths (root, parent, name, extension, join, normalize, components, canonical `/` form), with no file system access |
 | `abla/process` | arguments, environment, commands, exit, time: everything below |
 | `abla/process/arguments`, `/environment`, `/command`, `/exit`, `/time` | the same, one capability per import, including an affine allocation-free clock |
+| `abla/process/capture` | bounded standard output and error under one command deadline |
 | `abla/process/supervisor` | hosted child-process launch, isolated logs, polling, process-tree termination, monotonic timing, and processor discovery |
 | `abla/process/metrics` | the process's CPU time, resident/virtual memory, open descriptors and their limit, start time and tracked heap bytes |
 | `abla/random` | bounded cryptographic entropy (`getrandom`) |
