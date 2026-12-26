@@ -164,7 +164,7 @@ event_call context-options 'Desk(0), ipv4Loopback(0), true' ''
 event_call context-local 'Desk(0), ipv4Loopback(0)' 'val httpEventServerContext = 1'
 if grep -F 'Use `httpEventServerContext`' "$out"/context-{type,address,options,local}.log; then exit 1; fi
 
-# A context owned by the event server goes behind a plain interface in
+# The copyable dispatcher puts a context behind a plain interface in
 # abla/http. The author cannot change the interface or move a borrowed field.
 refuse resource-context <<'AB'
 import "abla/http"
@@ -177,8 +177,27 @@ fun main: int {
     httpEventServerContext(r, State(Connection(1)), ipv4Loopback(0)).run()
 }
 AB
-grep -F 'An HTTP router context cannot be a resource or contain one.' "$out/resource-context.log"
-grep -F 'Keep configuration in the context' "$out/resource-context.log"
+grep -F 'This dispatcher needs a copyable context.' "$out/resource-context.log"
+grep -F 'import "abla/http/event/owned" and use `httpEventServerOwned`' "$out/resource-context.log"
+sed 's/httpEventServerContext(/httpEventServer(/' "$out/resource-context.ab" | refuse resource-plain
+grep -F 'use `httpEventServerOwned`' "$out/resource-plain.log"
+if grep -F 'Use `httpEventServerContext`' "$out/resource-plain.log"; then exit 1; fi
+{
+    echo 'import "abla/http/event/owned"'
+    sed 's/httpEventServerContext(/httpEventServerOwned(/' "$out/resource-context.ab"
+} > "$out/resource-owned.ab"
+"$compiler" --emit-llvm "$out/resource-owned.ab" >/dev/null
+
+refuse route-parameter <<'AB'
+import "abla/http"
+fun read(req: HttpRequest): string = req.pathParameter("id")
+fun main {}
+AB
+grep -F 'Use `req.routeParameter("id")` for the raw route value.' "$out/route-parameter.log"
+sed 's/pathParameter/routeParameter/' "$out/route-parameter.ab" > "$out/route-ok.ab"
+"$compiler" --emit-llvm "$out/route-ok.ab" >/dev/null
+sed 's/import "abla\/http"/class HttpRequest(val path: string)/' "$out/route-parameter.ab" | refuse route-local
+if grep -F 'routeParameter' "$out/route-local.log"; then exit 1; fi
 if grep -E '^help: .*resource interface|^help: .*move\(name\)|^help: .*borrow\(name\)' "$out/resource-context.log"; then exit 1; fi
 sed 's/class State(val client: Connection)/class State(val port: int)/;s/State(Connection(1))/State(1)/' \
     "$out/resource-context.ab" >"$out/plain-context.ab"
@@ -203,7 +222,7 @@ resource class Connection(val n: int)
 fun main: int = HttpContextHeld<Connection>(Connection(1)).n()
 AB
 grep -F 'interface.affine-into-plain:' "$out/unrelated-context.log"
-if grep -F 'HTTP router context' "$out/unrelated-context.log"; then exit 1; fi
+if grep -F 'httpEventServerOwned' "$out/unrelated-context.log"; then exit 1; fi
 
 # A command-line client reading JSON configuration and sending files. The error
 # for a missing import already suggests abla/fs/walk. Check the next steps too.
