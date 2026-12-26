@@ -1,7 +1,7 @@
 # The windows-programs artifact is extracted in the working directory. Keep both
 # streams separate, including the final newline, and check Windows' full status.
 function Invoke-TestProgram {
-    param([string]$Image, [string[]]$Arguments = @(), [int]$Status = 0, [int]$Seconds = 60)
+    param([string]$Image, [string[]]$Arguments = @(), [int[]]$Status = @(0), [int]$Seconds = 60)
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = (Resolve-Path -LiteralPath $Image).Path
     $start.WorkingDirectory = $PWD.Path
@@ -25,7 +25,7 @@ function Invoke-TestProgram {
         $out = $stdout.Result.Replace("`r`n", "`n")
         $err = $stderr.Result.Replace("`r`n", "`n")
         Write-Host "$Image $Arguments exited $($process.ExitCode) in $($timer.ElapsedMilliseconds) ms"
-        if ($process.ExitCode -ne $Status) { throw "expected $Status, got $($process.ExitCode): $out $err" }
+        if ($Status -notcontains $process.ExitCode) { throw "expected $Status, got $($process.ExitCode): $out $err" }
         return @{ Out = $out; Err = $err }
     } finally {
         $process.Dispose()

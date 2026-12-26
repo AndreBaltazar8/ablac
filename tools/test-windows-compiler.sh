@@ -117,24 +117,7 @@ grep -q 'E_LLVM' "$out/build.out" || fail "build did not reach LLVM ($status): $
 # first LLVM call: the compiler's own --version, its output past a 3-byte limit, and a program that does not exist.
 mkdir -p "$out/work/capture"
 printf 'compileCapabilities = ["process.io"]\n' > "$out/work/capture/abla.toml"
-cat > "$out/work/capture/main.ab" <<'EOF'
-import "abla/compiler"
-import "abla/text"
-import "abla/io"
-#compilerGrant("process.io")
-compile fun show(label: string, result: CompilerProcessResult): string {
-    println("capture $label: failure='${result.failure}' exit=${result.exitCode} read=${result.bytesRead} ${result.stdout.trim()}")
-    label
-}
-compile fun captures(): string {
-    show("version", compilerCaptureProcess(["/proc/self/exe", "--version"]))
-    show("limit", compilerCaptureProcess(["/proc/self/exe", "--version"], 3, 10000))
-    show("missing", compilerCaptureProcess(["Z:/abla-capture-nonexistent.exe"]))
-    "done"
-}
-val DONE = #captures()
-fun main { println(DONE) }
-EOF
+cp tests/cases/windows/capture.ab "$out/work/capture/main.ab"
 ABLA_COMPILE_EVAL=interp run capture build capture/main.ab -o capture.exe
 grep -q "capture version: failure='' exit=0 read=[0-9]* ablac [0-9]" "$out/capture.out" ||
     fail "a compile-time capture of ablac --version: $(grep -m3 'capture\|error' "$out/capture.out")"
