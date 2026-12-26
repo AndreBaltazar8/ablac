@@ -93,7 +93,7 @@ For [text](stdlib/text.md), `slice(1, 3)` copies bytes and
 
 ## Find TODO lines in a directory tree
 
-On Linux, use [`Path.walk()`](stdlib/system.md#walking-a-directory-tree)
+On Linux and macOS, use [`Path.walk()`](stdlib/system.md#walking-a-directory-tree)
 for the recursive part of `Path.rglob("*.md")`. This example visits siblings
 in byte order, skips links and stops on a failed listing or read. It creates
 a sample tree in the current directory. For an existing tree call `report`

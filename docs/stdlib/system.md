@@ -305,7 +305,7 @@ journaled like a successful one, so creating the file later rebuilds.
 
 ### Walking a directory tree
 
-On Linux, import `abla/fs/walk` for `Path.walk(maxDepth = -1, maxPending = 100000)`.
+On Linux and macOS, import `abla/fs/walk` for `Path.walk(maxDepth = -1, maxPending = 100000)`.
 The first `next()` opens the root. Each call returns a `Result<FileInfo?>`.
 `Ok(null)` means the walk is finished. Every skipped subtree due to an error
 has already been reported. `close()` or dropping the walk releases its handles.
