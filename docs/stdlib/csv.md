@@ -40,6 +40,24 @@ default every record is data and the header is null. With `header = true`
 the first record goes into `header`, preserving order, empty names and
 duplicates. A header alone gives an empty data array.
 
+CSV preserves bytes that are invalid UTF-8. When converting a field to
+[JSON](../json.md), validate it first. An invalid string value would
+otherwise be written as `null`.
+
+```abla
+import "abla/csv"
+import "abla/io"
+import "abla/result"
+import "abla/text"
+
+fun main {
+    val row = csvRows("1,\xff").unwrap().rows[0]
+    if (!row[1].isValidUtf8()) println("Invalid UTF-8 in field 2")
+}
+// output:
+// Invalid UTF-8 in field 2
+```
+
 ## Write one record
 
 `csvRecord(fields)` returns one record without a line ending. Use `println`

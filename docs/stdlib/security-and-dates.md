@@ -363,6 +363,28 @@ fun main {
 | `httpDateParseAt(text, now)` | `httpDateParse`, and also the RFC 850 form (`Thursday, 29-Feb-24 13:05:09 GMT`): its two-digit year is the latest year with those digits that isn't more than 50 years after the time `now`, as RFC 9110 says |
 | `dateLeapYear(year)`, `dateDaysInMonth(year, month)`, `dateWeekdayName(weekday)`, `dateMonthName(month)` | calendar facts |
 
+Use `utcIso8601Parse` to validate dates from a file. It accepts a bare date.
+If you add a time, include the trailing `Z`. The numeric constructor
+`utcMilliseconds` can carry an extra day into the following month.
+
+```abla
+import "abla/date"
+import "abla/io"
+
+fun main {
+    for (date in ["2023-02-29", "2024-02-29", "2024-02-29T00:00:00", "2024-02-29T00:00:00Z"]) {
+        println("$date ${utcIso8601Parse(date) != null}")
+    }
+    println(utcDate(utcMilliseconds(2023, 2, 29)).isoDate())
+}
+// output:
+// 2023-02-29 false
+// 2024-02-29 true
+// 2024-02-29T00:00:00 false
+// 2024-02-29T00:00:00Z true
+// 2023-03-01
+```
+
 The current time comes from `utcNow()` in `abla/process/time`
 ([system.md](system.md#time-ablaprocesstime)).
 

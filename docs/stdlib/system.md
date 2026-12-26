@@ -265,6 +265,12 @@ the size or swaps in a new file, as `writeTextAtomic` does. The modification tim
 repeat there: kernels before 6.13 stamp a file nobody has read yet from a clock that ticks every few
 milliseconds.
 
+Both `writeTextAtomic` and `writeTextAtomicResult` create missing parent
+directories. Each call replaces one file. If you save a JSON report, then
+a CSV report, a failure writing the CSV leaves the new JSON in place.
+To publish the pair together, write both under new names and check both
+results before atomically replacing one manifest that names them.
+
 `writeTextAtomicResult` returns an empty operation and zero error code on success.
 On failure it gives the first failed step and a positive system error number.
 The steps are `mode` (invalid creation mode), `parent` (prepare the directory),
