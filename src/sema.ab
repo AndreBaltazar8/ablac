@@ -13303,6 +13303,7 @@ class BootstrapAnalyzer(
     fun failedReceiver(expression: BootstrapExpression): bool {
         var base = expression
         while ((base.kind == "member" || base.kind == "member.call") && base.children.size > 0) {
+            if (bootstrapMissingMember(base)) return true
             base = base.children[0]
         }
         base.kind == "identifier" && this.failedLocal(this.visibleLocalIndex(base.text))
@@ -19544,6 +19545,7 @@ class BootstrapAnalyzer(
     }
 
     fun failLogicalOperand(expression: BootstrapExpression, operand: BootstrapExpression, type: string, role: string) {
+        if (type == "unknown" && bootstrapMissingMember(operand)) return
         if (bootstrapLogicalLocalRhs(expression)) this.fail("logical.assignment.bool:$role@${operand.begin}")
         else {
             if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapLogicalHelp(expression.kind, type)
@@ -21638,6 +21640,8 @@ fun bootstrapInferRange(
     val beginType = analyzer.infer(expression.children[0])
     val endType = analyzer.infer(expression.children[1])
     if (beginType != "i64" || endType != "i64") {
+        if ((beginType == "i64" || bootstrapMissingMember(expression.children[0])) &&
+            (endType == "i64" || bootstrapMissingMember(expression.children[1]))) return "array:i64"
         if (beginType != "i64" && endType != "i64") analyzer.headline("Both ends of a range must be `int`.")
         else {
             val side = if (beginType != "i64") "start" else "end"
@@ -22947,6 +22951,12 @@ fun bootstrapConstructorArgumentError(var analyzer: BootstrapAnalyzer, call: Boo
     return
 }
 
+// The parser already reported the absent name, but kept the receiver for completion.
+private fun bootstrapMissingMember(expression: BootstrapExpression): bool {
+    val member = if (expression.kind == "call.value" && expression.children.size > 0) expression.children[0] else expression
+    member.kind == "member" && member.text == ""
+}
+
 @noinline
 fun bootstrapInferMember(
     var analyzer: BootstrapAnalyzer,
@@ -23117,7 +23127,9 @@ fun bootstrapInferIndex(
     val beforeReceiver = analyzer.errors
     val rawReceiver = analyzer.infer(expression.children[0])
     val receiver = bootstrapBorrowElementType(rawReceiver)
-    val failed = receiver == "unknown" && analyzer.errors > beforeReceiver && (bootstrapCollectSentences || analyzer.display != null)
+    val failed = receiver == "unknown" && (analyzer.errors > beforeReceiver ||
+        bootstrapMissingMember(expression.children[0])) &&
+        (bootstrapCollectSentences || analyzer.display != null)
     val index = analyzer.infer(expression.children[1])
     if (failed) return "unknown"
     if (receiver == "opaque") return "opaque"
@@ -23896,6 +23908,12 @@ fun bootstrapInferMemberAssign(
     initial: string
 ): string {
     var result = initial
+    if (expression.text == "") {
+        // An assignment to an unfinished member still needs both operands checked.
+        analyzer.infer(expression.children[0])
+        analyzer.infer(expression.children[1])
+        return "unknown"
+    }
     analyzer.validateBorrowMutation(
         expression.children[0],
         "member.assign.${expression.text}"
@@ -25916,7 +25934,7 @@ fun bootstrapInferLocal(
             initializerType = analyzer.infer(expression.children[0])
             // A dangling dot already has a parser error, so inferring its receiver adds no semantic error.
             initializerFailed = initializerType == "unknown" && (analyzer.errors > beforeInitializer ||
-                (expression.children[0].kind == "member" && expression.children[0].text == ""))
+                bootstrapMissingMember(expression.children[0]))
             bootstrapRegionLambdaDeclaring = previousDeclaring
             bootstrapRegionLambdaDeclaringScope = previousDeclaringScope
             bootstrapRegionLambdaDeclaringParameters = previousDeclaringParameters
@@ -26569,7 +26587,8 @@ fun bootstrapInferIf(
         bootstrapResultRefusedAt = -1
         return payload
     }
-    val failedCondition = condition == "unknown" && analyzer.errors > beforeCondition &&
+    val failedCondition = condition == "unknown" && (analyzer.errors > beforeCondition ||
+        bootstrapMissingMember(expression.children[0])) &&
         (bootstrapCollectSentences || analyzer.display != null)
     if (condition != "bool" && !failedCondition) {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapIfConditionHelp(condition)

@@ -1566,6 +1566,16 @@ async function ownMembers(mode) {
         await succeeded(t, 'document/change', { uri: uri(file), version: 5 + i, text: input });
         await check(input, [parse], input.indexOf('?.') + 2);
     }
+    // The operator, argument list, bracket and interpolation still own their delimiters.
+    let version = 9;
+    for (const expr of ['rate. ?? 0', 'rate. > 0', 'use(rate., 2)', '[rate.]', 'rate.[0]',
+        '"cost ${rate.} now"', 'rate.()', 'rate.(1)', 'if (rate.()) return 1', 'true || rate.(1)',
+        '0 until rate.', 'rate. == 1', '!rate.', 'rate.', 'rate. += 1', 'rate. = 2']) {
+        const input = call.replace('value: int', 'value: int, n: int = 0')
+            .replace('return use(rate.)', expr + '\n    return 0');
+        await succeeded(t, 'document/change', { uri: uri(file), version: version++, text: input });
+        await check(input, [parse], input.indexOf('rate.') + 5);
+    }
     await t.close();
 }
 
