@@ -537,6 +537,22 @@ private @inline trusted fun sha512CoreBlocks(state: int, input: int, blocks: int
         sha2Store64(state + 56, sha2Load64(state + 56) + h)
     }
 }
+
+/** The `rounds` PBKDF2-HMAC-SHA-256 steps after the first. `base` is 448 bytes: the state (32), the schedule (256), the
+ *  states after the inner and the outer pad (32 each), one padded block that starts with the last digest (64), and the
+ *  xor of every digest so far (32). A step is two compressions, and only `rounds`, which is public, decides a branch. */
+private @inline trusted fun sha256Pbkdf2Rounds(base: int, rounds: int): void {
+    val block = base + 352
+    val total = base + 416
+    for (round in 0 until rounds) {
+        for (half in 0 until 2) {
+            for (k in 0 until 8) sha2Store(base + k * 4, sha2Load(base + 288 + half * 32 + k * 4))
+            sha256CoreBlocks(base, block, 1, base + 32)
+            for (k in 0 until 8) sha2Store(block + k * 4, sha2Big(base + k * 4))
+        }
+        for (k in 0 until 8) sha2Store(total + k * 4, sha2Load(total + k * 4) ^ sha2Load(block + k * 4))
+    }
+}
 // END SHA2 SECRET CORES
 
 
@@ -863,6 +879,46 @@ fun hmacSha384(key: string, message: string): string = cryptoHmacLong(key, messa
 // Returns the 64 raw HMAC-SHA-512 bytes for `message` with `key`.
 fun hmacSha512(key: string, message: string): string = cryptoHmacLong(key, message, 512)
 
+// PBKDF2 after its first digest: the two pads are hashed once, and each round starts from their states.
+private trusted fun cryptoPbkdf2Rest(password: string, first: string, rounds: int): string {
+    val hashedKey = password.size > 64
+    var normalized = password
+    if (hashedKey) {
+        val keyHash = sha256Stream(true)
+        keyHash.update(password)
+        normalized = keyHash.finish()
+    }
+    val memory = ablaUnsafeAllocate(448)
+    val base = ablaUnsafePointerAddress(memory)
+    val start = sha256Stream().state
+    for (half in 0 until 2) {
+        val state = base + 288 + half * 32
+        for (k in 0 until 8) sha2Store(state + k * 4, secretU32(u32(start[k])))
+        val pad = cryptoHmacPad(normalized, 64, if (half == 0) 54 else 92)
+        sha256CoreBlocks(state, ablaUnsafeStringAddress(pad), 1, base + 32)
+        cryptoWipeOwned(pad)
+    }
+    if (hashedKey) cryptoWipeOwned(normalized)
+    // The block after a pad is always a digest, the 1 bit, zeros and the length of both: 96 bytes, 768 bits.
+    for (k in 0 until 64) ablaUnsafeStoreU8(nativePointerFromAddress(base + 352 + k), 0)
+    ablaUnsafeStoreU8(nativePointerFromAddress(base + 384), 128)
+    ablaUnsafeStoreU8(nativePointerFromAddress(base + 414), 3)
+    val from = ablaUnsafeStringAddress(first)
+    for (k in 0 until 8) {
+        val word = sha2Load(from + k * 4)
+        sha2Store(base + 352 + k * 4, word)
+        sha2Store(base + 416 + k * 4, word)
+    }
+    cryptoWipeOwned(first)
+    sha256Pbkdf2Rounds(base, rounds)
+    val output = nativeByteBuffer(33)
+    for (k in 0 until 32) ablaUnsafeStoreU8(output.pointerAt(k), ablaUnsafeLoadU8(nativePointerFromAddress(base + 416 + k)))
+    ablaUnsafeStoreU8(output.pointerAt(32), 0)
+    cryptoWipe(base, 448)
+    ablaUnsafeFree(memory)
+    output.adoptString(32)
+}
+
 // Derives a 32-byte key from `password` and `salt` with PBKDF2-HMAC-SHA-256. Returns an empty string if `iterations` is outside 1–1000000.
 fun pbkdf2Sha256(password: string, salt: string, iterations: int): string {
     var result = ""
@@ -871,6 +927,7 @@ fun pbkdf2Sha256(password: string, salt: string, iterations: int): string {
         cryptoAppendText(firstInput, salt)
         cryptoAppendU32Big(firstInput, 1)
         var current = hmacSha256(password, cryptoByteString(firstInput))
+        if (!ablaAtCompileTime()) return cryptoPbkdf2Rest(password, current, iterations - 1)
         result = current
         var iteration = 1
         while (iteration < iterations) {

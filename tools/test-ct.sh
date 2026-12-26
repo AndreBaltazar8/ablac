@@ -89,7 +89,7 @@ fixtures=(
     ct_fix_x25519_mul_constant:@0,@1 ct_fix_x25519_swap:0,@1,@2
     ct_fix_x25519f_add:@0,@1,@2 ct_fix_x25519f_sub:@0,@1,@2 ct_fix_x25519f_swap:0,@1,@2
     ct_fix_ed25519_store_le:@0,@1
-    ct_fix_sha256:@0,@1,@2 ct_fix_sha512:@0,@1,@2
+    ct_fix_sha256:@0,@1,@2 ct_fix_sha512:@0,@1,@2 ct_fix_pbkdf2_sha256:@0
 )
 for width in 1 3 128; do
     fixtures+=("ct_fix_inverse_$width:@0,@1" "ct_fix_gcd_$width:@0,@1"
@@ -99,7 +99,7 @@ while IFS= read -r spec; do fixtures+=("$spec"); done < "$cases/crypto-generated
 # Xtensa passes later pointer parameters on the stack; its checker cannot yet
 # taint those parameters, so this separate-pointer shape is read on these ABIs.
 host_fixtures=(ct_fix_big_add:@0,@1,@2,@3,@5 ct_fix_big_sub:@0,@1,@2,@3 ct_fix_big_select:0,@1,@2,@3 ct_fix_wide_separate:@0,@1,@2,@3,@5 ct_fix_montgomery64:@0,@1,@2,@3 ct_fix_lookup64:0,@1,@2 ct_fix_residue64:@0,@1,@3 ct_fix_chacha_xor_vector:@0,@1)
-leaks=(ct_leak_branch:0 ct_leak_callee:0 ct_leak_callee_store:0 ct_leak_index:0 ct_leak_trap:0 ct_leak_compare:@0,@1 ct_leak_divide:0,1 ct_pbe_leak:@0 ct_x25519_leak_branch:0,@1,@2 ct_x25519_leak_index:@0,@1 ct_ed25519_leak_branch:0,@1,@2 ct_ed25519_leak_index:@0,@1 ct_leak_chacha_index:@0,@1 ct_leak_poly_branch:@0,@1 ct_leak_sha256:@0,@1,@2 ct_leak_sha512:@0,@1,@2 ct_leak_rsa_miller_rabin:@0,@1,@2,@3)
+leaks=(ct_leak_branch:0 ct_leak_callee:0 ct_leak_callee_store:0 ct_leak_index:0 ct_leak_trap:0 ct_leak_compare:@0,@1 ct_leak_divide:0,1 ct_pbe_leak:@0 ct_x25519_leak_branch:0,@1,@2 ct_x25519_leak_index:@0,@1 ct_ed25519_leak_branch:0,@1,@2 ct_ed25519_leak_index:@0,@1 ct_leak_chacha_index:@0,@1 ct_leak_poly_branch:@0,@1 ct_leak_sha256:@0,@1,@2 ct_leak_sha512:@0,@1,@2 ct_leak_pbkdf2_sha256:@0 ct_leak_rsa_miller_rabin:@0,@1,@2,@3)
 while IFS= read -r spec; do leaks+=("$spec"); done < "$cases/crypto-generated.leaks"
 
 # Hand-written spill regressions ensure the test includes the actual assembly pattern.
