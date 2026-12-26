@@ -1030,7 +1030,13 @@ fun bootstrapPackageResolveRevision(
     if (resolved.timedOut) return BootstrapPackageRevision(
         "", bootstrapPackageGitTimeout(dependency, "ls-remote", seconds)
     )
-    BootstrapPackageRevision(if (resolved.status == 0) bootstrapPackageFirstRevision(resolved.output) else "")
+    val revision = if (resolved.status == 0) bootstrapPackageFirstRevision(resolved.output) else ""
+    if (revision == "" && dependency.selectorKind == "tag") {
+        val help = if (resolved.status != 0) "Check that Git can read this repository."
+            else "Check the exact tag spelling, including any leading v. In the source checkout, run `git tag --list`."
+        return BootstrapPackageRevision("", "error[E_PACKAGE_RESOLVE]: dependency '${dependency.name}', selector tag='${dependency.selector}', source '${dependency.source}' did not resolve to an immutable revision\nhelp: $help\n")
+    }
+    BootstrapPackageRevision(revision)
 }
 
 // A checkout's own bytes: a symbolic link counts as itself and is not followed,
@@ -1098,7 +1104,7 @@ fun bootstrapPackageGitWriteTree(directory: string): string {
 
 // Only a completed check can establish a mismatch. A diagnostic stops the
 // operation before it tries another copy, fetches or replaces anything.
-class BootstrapPackageCheck(val valid: bool, val diagnostic: string = "")
+class BootstrapPackageCheck(val valid: bool, val diagnostic: string = "", val mismatch: bool = false)
 
 private fun bootstrapPackageCheckFailure(path: string, reason: string): BootstrapPackageCheck =
     BootstrapPackageCheck(false, "error[E_PACKAGE_DIGEST_CHECK]: cannot verify '$path': $reason\n")
@@ -1122,7 +1128,7 @@ private fun bootstrapPackageMarkers(root: string, names: array<string>, expected
         if (!file.valid) return file
         val read = Path(path).readTextResult()
         if (!read.succeeded) return bootstrapPackageCheckFailure(path, "cannot read marker (errno ${read.errorCode})")
-        if (read.text != expected[index]) return BootstrapPackageCheck(false)
+        if (read.text != expected[index]) return BootstrapPackageCheck(false, "", names[index] == "digest" || names[index] == ".abla-digest")
     }
     BootstrapPackageCheck(true)
 }
@@ -1144,7 +1150,7 @@ fun bootstrapPackageCacheValid(package: BootstrapLockedPackage, root: string, sc
     bootstrapPackageDirectoryDigest(source, false, package.digest)
 }
 
-class BootstrapPackageCacheLookup(val root: string, val diagnostic: string = "")
+class BootstrapPackageCacheLookup(val root: string, val diagnostic: string = "", val mismatch: bool = false)
 
 // Only locked readers may fall back to the old revision-only path. Writers
 // and concurrent publishers must always validate their exact destination.
@@ -1157,8 +1163,9 @@ fun bootstrapPackageReadableCache(package: BootstrapLockedPackage, root: string,
         val previous = bootstrapPackageCacheValid(package, legacy, scratch)
         if (previous.valid) return BootstrapPackageCacheLookup(legacy)
         if (previous.diagnostic != "") return BootstrapPackageCacheLookup("", previous.diagnostic)
+        if (previous.mismatch) return BootstrapPackageCacheLookup("", "", true)
     }
-    BootstrapPackageCacheLookup("")
+    BootstrapPackageCacheLookup("", "", current.mismatch)
 }
 
 // The root of the dependency copy (`.../.abla/packages/<name>/source` or a checked-in `.../vendor/<name>`) a module path
@@ -2314,7 +2321,7 @@ private fun bootstrapPackageDigestGit(command: LinuxCommand, step: string, direc
     if (step == "write-tree" && !bootstrapPackageHexRevision(output)) {
         return bootstrapPackageCheckFailure(directory, "git write-tree returned an invalid tree ID$detail")
     }
-    BootstrapPackageCheck(output == expected)
+    BootstrapPackageCheck(output == expected, "", output != expected)
 }
 
 // Never trust the index, config or objects in the directory being checked.
@@ -2599,10 +2606,12 @@ fun bootstrapPackageMaterialize(
     // Offline build and run only need the locked local copy. Vendor still
     // needs a source to publish, and a marked vendor tree takes precedence.
     val triedPrepared = offline && allowPrepared && !vendorValid
+    var mismatch = vendor.mismatch
     if (triedPrepared) {
         val prepared = bootstrapPackagePreparedValid(packageRoot, package, false)
         if (prepared.diagnostic != "") return BootstrapPackageResult(1, prepared.diagnostic)
         if (prepared.valid) return BootstrapPackageResult(0, "")
+        mismatch = mismatch || prepared.mismatch
     }
     val cache = if (vendorValid) BootstrapPackageCacheLookup("") else bootstrapPackageReadableCache(package, cacheRoot)
     if (cache.diagnostic != "") return BootstrapPackageResult(1, cache.diagnostic)
@@ -2610,8 +2619,12 @@ fun bootstrapPackageMaterialize(
     if (!vendorValid && readable == "") {
         if (offline) {
             status = 1
+            val reason = if (mismatch || cache.mismatch)
+                "has a local digest mismatch with abla.lock\nhelp: Restore the reviewed lock or matching content."
+                else "has no usable offline copy in cache '$cacheRoot'\nhelp: Restore a verified cache or vendor directory, or run `ablac package install` when the source is available." +
+                    (if (!allowPrepared) " A prepared .abla/packages copy alone cannot seed the cache or vendor directory." else "")
             diagnostic =
-                "error[E_PACKAGE_OFFLINE_MISS]: dependency '${package.name}', ImportSource '${package.identity}', selector '${package.selector}', locked revision '${package.revision}' is unavailable or invalid in cache '$cacheRoot'\n"
+                "error[E_PACKAGE_OFFLINE_MISS]: dependency '${package.name}', ImportSource '${package.identity}', selector '${package.selector}', locked revision '${package.revision}' $reason\n"
         } else if (package.provider == "content") {
             status = 1
             diagnostic =
@@ -2630,7 +2643,7 @@ fun bootstrapPackageMaterialize(
                 val checked = bootstrapPackageCacheValid(package, cacheRoot)
                 if (checked.diagnostic != "") return BootstrapPackageResult(1, checked.diagnostic)
                 if (!checked.valid) return BootstrapPackageResult(1,
-                    "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${package.name}', ImportSource '${package.identity}', locked revision '${package.revision}' does not match digest '${package.digest}'\n")
+                    "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${package.name}', ImportSource '${package.identity}', locked revision '${package.revision}' does not match digest '${package.digest}'\nhelp: Restore the reviewed lock or matching content.\n")
             }
         }
     }
@@ -2652,7 +2665,7 @@ fun bootstrapPackageMaterialize(
             if (!copied.valid) {
                 status = 1
                 diagnostic = if (copied.diagnostic != "") copied.diagnostic else
-                    "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${package.name}', locked revision '${package.revision}': the files copied for this build are not the locked tree (the cache entry or the vendored copy changed while it was copied)\n"
+                    "error[E_PACKAGE_DIGEST_MISMATCH]: dependency '${package.name}', locked revision '${package.revision}': the files copied for this build are not the locked tree (the cache entry or the vendored copy changed while it was copied)\nhelp: Restore the reviewed lock or matching content.\n"
             }
         }
         if (status == 0) {

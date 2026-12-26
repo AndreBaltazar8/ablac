@@ -37,6 +37,32 @@ ABLA_PACKAGE_CACHE=$test_root/cache-update "$compiler" package update --project 
 grep -q "revision = \"$locked\"" "$app/abla.lock" || fail 'the lock does not name the first revision' "$app/abla.lock"
 cp "$app/abla.lock" "$test_root/lock.before"
 
+# The same refusal has different repairs for a missing source and a digest mismatch.
+(
+    export ABLA_PACKAGE_CACHE=$test_root/cache-update
+    cp -R "$app" "$test_root/bad"
+    cd "$test_root/bad"
+    sed 's/^digest = .*/digest = "1111111111111111111111111111111111111111"/' abla.lock >bad.lock
+    mv bad.lock abla.lock
+    for operation in 'package install' 'package vendor' 'build'; do
+        # shellcheck disable=SC2086
+        if "$compiler" $operation --project . --offline >log 2>&1; then fail "accepted the wrong digest"; fi
+        grep -F 'digest mismatch' log || fail "$operation did not identify a mismatch" log
+        grep -F 'Restore the reviewed lock or matching content' log || fail "wrong mismatch advice" log
+        if grep -F 'package update' log; then fail 'suggested repinning'; fi
+    done
+    if "$compiler" package install --project . >log 2>&1; then fail 'accepted the wrong digest online'; fi
+    grep -F 'E_PACKAGE_DIGEST_MISMATCH' log
+    grep -F 'Restore the reviewed lock or matching content' log
+    printf 'import gitImportSource("dep", "%s", "tag", "v9.9.9")\nfun main {}\n' "$dep" >main.ab
+    if "$compiler" package update --project . >log 2>&1; then fail 'accepted a missing tag'; fi
+    grep -F 'leading v' log
+    grep -F 'git tag --list' log
+    if "$compiler" package add "file://$dep" --tag v1 >log 2>&1; then fail 'accepted local add'; fi
+    grep -F 'gitImportSource' log
+    grep -F 'ablac package update' log
+)
+
 # The dependency moves on: its head now gives 2, the lock still says 1.
 echo 'fun depValue(): int = 2' > "$dep/src/dep.ab"
 commit "$dep"
@@ -64,6 +90,8 @@ if ABLA_PACKAGE_CACHE=$test_root/cache-3 "$compiler" package install --project "
 fi
 grep -q 'E_PACKAGE_OFFLINE_MISS' "$test_root/offline.log" || fail 'the offline refusal is not E_PACKAGE_OFFLINE_MISS' "$test_root/offline.log"
 
+grep -F 'no usable offline copy' "$test_root/offline.log"
+grep -F 'ablac package install' "$test_root/offline.log"
 # `--emit-llvm --offline` too: an empty cache is refused by name, with nothing fetched into it; the cache the build
 # filled installs the locked revision, offline, in either order of the flag and the file.
 rm -rf "$app/.abla"

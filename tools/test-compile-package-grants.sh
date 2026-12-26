@@ -154,6 +154,7 @@ granted native-named 4
 application unpinned '"trusted.native"' native-dep "$(printf '[dependencyCompileCapabilities]\nother-dep = ["trusted.native"]')"
 cp -r "$out/native/native-dep" "$out/unpinned/native-dep"
 refused unpinned E_PACKAGE_CAPABILITY_UNPINNED
+grep -F 'remove the grant or declare the dependency' "$out/unpinned.log"
 
 # A sibling checkout the project imports by path (outside its tree, no package's copy) is the project's own code: its
 # #compilerGrant counts as the root's, and its sites get the root's grants (as abla-mobile's android_build.ab, imported
