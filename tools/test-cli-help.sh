@@ -27,6 +27,13 @@ for flag in -h --help; do
     done
 done
 "$compiler" --diagnostic-format=legacy fix --help | grep 'incomplete' >/dev/null
+"$compiler" run --help | grep -F 'Watching ends when it exits' >/dev/null
+for flag in '' '--check'; do
+    status=0
+    "$compiler" fmt $flag >out 2>err || status=$?
+    [[ $status == 2 && ! -s out ]]
+    grep -F "ablac fmt ${flag:+$flag }." err >/dev/null
+done
 status=0
 "$compiler" nonsense --help >out 2>err || status=$?
 test "$status" = 2 && test ! -s out || exit 1

@@ -48,6 +48,7 @@ grep -Fx '      - run: ablac build --project . --emit object -o build/lib.o' hel
 for project in ci-app hello-lib; do
     (
         cd "$project"
+        "$compiler" fmt --check .
         grep -Fx '      - run: ablac test tests' .github/workflows/ci.yml
         echo 'fun main: int = 1' >tests/second.test.ab
         if "$builder" test tests >out 2>&1; then exit 1; fi
@@ -141,6 +142,7 @@ AB
     "$compiler" test tests >out 2>err || status=$?
     [[ $status == 2 ]]
     grep -F 'skipped 3 .ab files with fun main' err
+    grep -F 'greeting.test.ab in the selected directory' err
     [[ $(grep -c 'names ending in test.ab' err) == 1 ]]
     for i in {1..9}; do cp tests/legacy.ab "tests/copy$i.ab"; done
     status=0
