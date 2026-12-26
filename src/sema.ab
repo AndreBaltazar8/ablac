@@ -25470,6 +25470,21 @@ private fun bootstrapIsLibraryJson(analyzer: BootstrapAnalyzer, type: string): b
     source.endsWith("/abla/json/entry.ab") && bootstrapStandardLibraryModuleSource(source)
 }
 
+private fun bootstrapReaderSteps(analyzer: BootstrapAnalyzer, read: string): string {
+    val loop = analyzer.loopDepth > 0
+    val propagation = bootstrapGenericInstanceGeneric(analyzer.currentResultType) == "Result" &&
+        !analyzer.currentBody.kind.startsWith("lambda")
+    if (propagation) {
+        if (read == "") return "Propagate the failure with `?? return`, then check the returned value for `null`."
+        val second = if (loop) "then `val row = next ?? break` to stop at end of input." else "then check `next` for `null`."
+        return "Use `val next = $read ?? return`, $second"
+    }
+    val start = if (read == "") "Bind the result to `next`." else "Use `val next = $read`."
+    val second = if (loop) "`val row = next.value ?? break`" else "checking `next.value` for `null`"
+    val reason = if (analyzer.currentBody.kind.startsWith("lambda")) "A lambda cannot propagate this failure." else "This function does not declare a `Result` return type."
+    "$reason $start Handle `if (next is Err) { … }` before $second."
+}
+
 private fun bootstrapForSourceHelp(analyzer: BootstrapAnalyzer, source: BootstrapExpression, type: string): string {
     if (bootstrapIsLibraryJson(analyzer, type)) {
         val rows = bootstrapRepairSource(analyzer, source)
@@ -26776,7 +26791,21 @@ fun bootstrapInferIf(
         analyzer.resultRecord = ""
         if (record != "" && expression.children.size == 3) {
             val other = expression.children[2]
-            if (other.kind == "return" && other.children.size == 1 && other.children[0].kind == "missing")
+            if (bootstrapIsNullableType(payload) && analyzer.errors > beforeCondition) {
+                val held = expression.children[0].children[0]
+                val subject = bootstrapDefaultSubject(analyzer.currentBody, held.text)
+                val read = if (subject == null) "" else bootstrapRepairSource(analyzer, subject).trim()
+                val repair = bootstrapReaderSteps(analyzer, read)
+                bootstrapRememberSentence(record, BootstrapDiagnosticSentence(
+                    "Handle the failure of `Result<${bootstrapShownCodeType(payload)}>` before checking for `null`.",
+                    bootstrapSemanticHelp("result.propagate-type"), repair), analyzer.display)
+                // Only a refused guard that would leave the loop on null
+                // establishes the non-null payload for the following code.
+                if (other.kind == "break" && analyzer.loopDepth > 0) {
+                    bootstrapResultRefusedAt = -1
+                    return bootstrapNullableElementType(payload)
+                }
+            } else if (other.kind == "return" && other.children.size == 1 && other.children[0].kind == "missing")
                 bootstrapRememberSentence(record, BootstrapDiagnosticSentence("`?? return` needs a function that returns a `Result`."), analyzer.display)
             else if (other.kind != "return" && other.kind != "break" && other.kind != "continue" &&
                 !bootstrapDiagnosticTypeUnavailable(payload))

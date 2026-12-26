@@ -188,3 +188,39 @@ reject 1 <<'AB'
 fun main { val words = ["b", "a"]; words.sort() }
 AB
 has 'val sorted = words.sortedBy { x, y -> x < y }'
+
+# A nullable payload has two independent exits, failure and EOF.
+reject 1 <<'AB'
+import "abla/csv"
+import "abla/result"
+fun rows(): Result<int> {
+    var r = csvReader("a,b") ?? return
+    while (true) {
+        val row = r.nextRow() ?? break
+        val s = row[0] + row[1]
+    }
+    Ok(0)
+}
+fun main {}
+AB
+has 'result.propagate-type:Result<array<string>?>'
+has 'val next = r.nextRow() ?? return'
+has 'val row = next ?? break'
+if grep -F 'valueOrNull' "$tmp/errors"; then exit 1; fi
+sed 's/val row = r.nextRow() ?? break/val next = r.nextRow() ?? return; val row = next ?? break/' "$tmp/main.ab" >"$tmp/fixed.ab"
+"$compiler" --emit-llvm "$tmp/fixed.ab" >/dev/null
+reject 2 <<'AB'
+import "abla/csv"
+import "abla/result"
+fun main {
+    var r = csvReader("a,b").unwrap()
+    while (true) {
+        val row = r.nextRow() ?? break
+        val s = row[0]
+        val other = missing
+    }
+}
+AB
+has 'does not declare a `Result`'
+has 'if (next is Err)'
+has 'identifier:missing'
