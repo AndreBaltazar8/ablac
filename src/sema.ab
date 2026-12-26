@@ -22791,6 +22791,13 @@ fun bootstrapInferCall(
                     bootstrapArgumentHelp(shown, expected, actual)
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument)
                 analyzer.argumentSentence(expression.children[argument], shown, argument + 1, expected, actual)
+                if (!localCallable && (shown == "jsonParse" || shown == "httpIpv4Client" || shown == "httpPostJson")) {
+                    val sentence = analyzer.nextSentence
+                    if (sentence != null) {
+                        val repair = bootstrapClientArgumentRepair(analyzer, expression.text, shown, argument, actual)
+                        if (repair != "") analyzer.headline(sentence.text, sentence.replaces, repair)
+                    }
+                }
                 if (shown == "httpEventServer" && argument == 0 && !localCallable &&
                     expected == "HttpRouter" && bootstrapContextServerRepair(analyzer, expression, resolvedArgumentTypes))
                     analyzer.headline("`httpEventServer` takes a plain router, but this router needs a context.",
@@ -23194,6 +23201,16 @@ fun bootstrapInferMember(
                 val errorType = analyzer.fieldType(receiver, "error")
                 if (errorType != "unknown" && analyzer.fieldType(errorType, "message") != "unknown") {
                     bootstrapPendingTypedHelp = "read `error.message` on `${bootstrapShownType(receiver)}` to get the message"
+                }
+            }
+            if (bootstrapPendingTypedHelp == "" && privateField == "" &&
+                (bootstrapCollectSentences || analyzer.display != null)) {
+                if (expression.text == "ok" && receiver == "HttpClientResult" && bootstrapCliTypeFrom(analyzer, receiver, "http"))
+                    bootstrapPendingTypedHelp = "Check `.succeeded` and `.complete` first, then check `.response.status` for the HTTP status."
+                if (expression.text == "value") {
+                    if (receiver == "FileReadResult" && bootstrapCliTypeFrom(analyzer, receiver, "sys/linux/fs"))
+                        bootstrapPendingTypedHelp = bootstrapFileTextRepair()
+                    else if (bootstrapWalkResult(analyzer, receiver)) bootstrapPendingTypedHelp = bootstrapWalkStepRepair()
                 }
             }
             val specific = bootstrapPendingTypedHelp != ""
@@ -25512,6 +25529,11 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
     val target = call.children[0]
     val base = bootstrapRepairReceiver(analyzer, target)
     val arg = if (call.children.size == 2) bootstrapRepairSource(analyzer, call.children[1]) else ""
+    if (method == "send" && call.children.size == 1 && receiver == "HttpRequest" &&
+        bootstrapCliTypeFrom(analyzer, receiver, "http"))
+        return "Send the request with an HTTP client's `.send(request)`. Pass a path such as `/index` to `httpGet` and set the host on the client."
+    if ((method == "isFile" || method == "isDirectory") && call.children.size == 1 && bootstrapWalkResult(analyzer, receiver))
+        return bootstrapWalkStepRepair()
     // A safe call reads its narrowed receiver at the dot (parser.nullGuard).
     if (method == "let" && target.kind == "identifier" && target.begin > call.begin &&
         call.children.size == 2 && call.children[1].kind == "lambda") {
@@ -25753,7 +25775,40 @@ private fun bootstrapReaderSteps(analyzer: BootstrapAnalyzer, read: string): str
     "$reason $start Handle `if (next is Err) { … }` before $second."
 }
 
+private fun bootstrapFileTextRepair(): string =
+    "Keep the read result. Check `.succeeded` before using `.text`, and read `.errorCode` on failure."
+
+private fun bootstrapClientArgumentRepair(var analyzer: BootstrapAnalyzer, target: string, name: string, index: int, actual: string): string {
+    val function = analyzer.functionIndexOf(target)
+    if (function < 0) return ""
+    val source = analyzer.declarations[function].sourceIdentity
+    if (!bootstrapStandardLibraryModuleSource(source)) return ""
+    if (name == "jsonParse" && index == 0 && actual == "FileReadResult" &&
+        source.endsWith("/abla/json/entry.ab") && bootstrapCliTypeFrom(analyzer, actual, "sys/linux/fs"))
+        return bootstrapFileTextRepair()
+    if (name == "httpIpv4Client" && source.endsWith("/abla/http/entry.ab")) {
+        if (index == 1 && actual == "Ipv4SocketAddress")
+            return "Pass the Host header, IPv4 address string and port separately, for example `httpIpv4Client(\"127.0.0.1:8080\", \"127.0.0.1\", 8080)`."
+        if (index == 2 && actual == "nullable:i64")
+            return "Check for a missing port and require an integer from 1 to 65535 before connecting."
+    }
+    if (name == "httpPostJson" && index == 1 && actual == "string" && source.endsWith("/abla/http/json/entry.ab"))
+        return "For JSON text, parse it with `jsonParse` from `abla/json` and check `.succeeded` before passing `.value`. For a JSON string value, use `jsonString`."
+    ""
+}
+
+private fun bootstrapWalkResult(analyzer: BootstrapAnalyzer, receiver: string): bool {
+    if (!bootstrapStandardResult(analyzer, receiver)) return false
+    val args = bootstrapGenericInstanceArguments(receiver)
+    args.size == 1 && args[0] == "nullable:FileInfo" && bootstrapCliTypeFrom(analyzer, "FileInfo", "sys/linux/fs")
+}
+
+private fun bootstrapWalkStepRepair(): string =
+    "Bind the result once. Handle `is Err` first, then check `.value` for `null` before using the file information."
+
 private fun bootstrapIterationRepair(analyzer: BootstrapAnalyzer, type: string, source: BootstrapExpression): string {
+    if (type == "FileWalk" && bootstrapCliTypeFrom(analyzer, type, "fs/walk"))
+        return "Keep the walk and call `.next()` in a `while` loop. Handle `is Err` first. A successful `null` ends the walk."
     if (bootstrapIsMapType(type)) return "Use `.keys()` for keys, or import `abla/map` and loop over `.entries()`."
     if (analyzer.isChannelType(type)) {
         val name = if (source.kind == "identifier") bootstrapRepairSource(analyzer, source) else ""

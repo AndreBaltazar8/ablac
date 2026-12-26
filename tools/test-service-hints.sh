@@ -204,3 +204,74 @@ fun main: int = HttpContextHeld<Connection>(Connection(1)).n()
 AB
 grep -F 'interface.affine-into-plain:' "$out/unrelated-context.log"
 if grep -F 'HTTP router context' "$out/unrelated-context.log"; then exit 1; fi
+
+# A command-line client reading JSON configuration and sending files. The error
+# for a missing import already suggests abla/fs/walk. Check the next steps too.
+refuse file-client <<'AB'
+import "abla/fs"
+import "abla/fs/walk"
+import "abla/http"
+import "abla/http/json"
+import "abla/json"
+import "abla/net"
+import "abla/result"
+fun main {
+    val read = Path("config.json").readTextResult()
+    val value = read.value
+    val address = httpIpv4Client("localhost", ipv4Loopback(8000))
+    val port = jsonParse("{}").value.intOrNull("port")
+    val missing = httpIpv4Client("localhost", "127.0.0.1", port)
+    val client = httpIpv4Client("localhost", "127.0.0.1", 8000)
+    val req = httpPostJson("/", "{}")
+    val sent = httpGet("/").send()
+    val ok = client.send(httpGet("/")).ok
+    val walk = Path(".").walk()
+    for (entry in walk) {}
+    val path = walk.next().value.path
+}
+AB
+log=$out/file-client.log
+grep -F 'Keep the read result.' "$log"
+grep -F 'httpIpv4Client("127.0.0.1:8080", "127.0.0.1", 8080)' "$log"
+grep -F 'require an integer from 1 to 65535' "$log"
+grep -F 'For JSON text, parse it with `jsonParse`' "$log"
+grep -F 'Pass a path such as `/index`' "$log"
+grep -F 'Check `.succeeded` and `.complete` first' "$log"
+grep -F 'Keep the walk and call `.next()`' "$log"
+grep -F 'before using the file information' "$log"
+
+# The CLI folds repeated help. Exercise the other two sites in their own file.
+refuse file-client-calls <<'AB'
+import "abla/fs"
+import "abla/fs/walk"
+import "abla/json"
+fun main {
+    val config = jsonParse(Path("config.json").readTextResult())
+    val walk = Path(".").walk()
+    val file = walk.next().isFile()
+}
+AB
+grep -F 'Keep the read result.' "$out/file-client-calls.log"
+grep -F 'before using the file information' "$out/file-client-calls.log"
+
+refuse local-client <<'AB'
+class FileWalk(val number: int)
+class FileReadResult(val number: int)
+class HttpClientResult(val number: int)
+class HttpRequest(val number: int)
+fun jsonParse(text: string): string = text
+fun httpPostJson(path: string, value: int): int = value
+fun httpIpv4Client(name: string, host: string, port: int): int = port
+fun main {
+    val read = FileReadResult(1)
+    val value = read.value
+    val config = jsonParse(read)
+    val port: int? = null
+    val client = httpIpv4Client("localhost", "127.0.0.1", port)
+    val req = httpPostJson("/", "{}")
+    val ok = HttpClientResult(1).ok
+    val sent = HttpRequest(1).send()
+    for (entry in FileWalk(0)) {}
+}
+AB
+if grep -E 'Keep the read result|Keep the walk|1 to 65535|For JSON text|HTTP client|response.status' "$out/local-client.log"; then exit 1; fi
