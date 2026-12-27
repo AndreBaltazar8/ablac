@@ -4038,6 +4038,27 @@ async function outsideTypes(mode) {
     const codes = (result) => result.documents.find((d) => d.uri === other)?.diagnostics.map((x) => x.code);
     const wrong = 'import "dep.ab"\nfun other: string = answer()\n';
     const right = 'import "dep.ab"\nfun other: int = answer() + 1\n';
+    if (mode === 'graph-v2') {
+        // The editor asks for a delta when following outside-types. Both
+        // answers can have the same revision even though typing added errors.
+        const { s } = await run('outside-types-since.stderr');
+        const fields = ['diagnostics', 'symbols'];
+        await s.analyze();
+        await succeeded(s, 'document/open', { uri: other, version: 1, text: wrong });
+        const first = await succeeded(s, 'analyze', { fields });
+        assert.deepEqual(first.deferred, ['outside-types']);
+        for (let i = 0; i < 2; i++) {
+            const typed = await succeeded(s, 'analyze', { fields, since: first.revision });
+            assert.ok(codes(typed)?.includes('E_SEMANTIC'), 'the delta must replace the parse-only document');
+            assert.ok(!typed.unchanged?.includes(other));
+        }
+        await succeeded(s, 'document/change', { uri: other, version: 2, text: right });
+        const edit = await succeeded(s, 'analyze', { fields, since: first.revision });
+        assert.deepEqual(codes(edit), []);
+        const repaired = await succeeded(s, 'analyze', { fields, since: edit.revision });
+        assert.deepEqual(codes(repaired), []);
+        await s.close();
+    }
     {
         // A new client: it analyzes again when the answer defers.
         const { s, typings } = await run('outside-types-new.stderr');
