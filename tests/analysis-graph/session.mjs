@@ -7042,6 +7042,13 @@ tests.invalid_import_alias = () => badAlias('invalid-alias', {
     'dep.ab': 'fun f = 1',
 }, 'E_IMPORT_ALIAS_INVALID', 'import "dep.ab" as 9dep');
 
+tests.ambiguous_import_alias = () => badAlias('ambiguous-alias', {
+    'main.ab': '// 🍋\nimport "facade.ab" as c\nfun main: int = c.shared()',
+    'facade.ab': 'export import "left.ab"\nexport import "right.ab"',
+    'left.ab': 'fun shared(): int = 1',
+    'right.ab': 'fun shared(): int = 2',
+}, 'E_IMPORT_ALIAS_MEMBER_AMBIGUOUS', 'c.shared');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
