@@ -103,3 +103,12 @@ const mapThread = 'fun main { val m = Map<int,int>(); var stop = false; val t = 
 check('port-capture', mapThread + 'm.set(1,2) }; await t }', ['cannot capture', 'Mutex'], 'thread.capture-mutation');
 check('port-index', mapThread + 'm[0] = 2 }; await t }', ['cannot capture', 'm.set(0, 2)'], 'thread.capture-mutation', 2);
 check('port-write', mapThread + 'm.set(1,2); stop = true }; await t }', ['cannot assign', 'cannot capture'], '', 2);
+
+// Ownership after loop backedges is checked in IR, after editor analysis.
+const moveFile = resolve(directory, 'port-move.ab');
+for (const [type, action] of [['Mutex(Box())', 'm.with { var b -> b.n = i }'], ['thread { 1 }', 'await m']]) {
+    writeFileSync(moveFile, 'resource class Box(var n: int = 0)\nfun main { val m = ' + type + '; for (i in 1..3) { val t = thread { ' + action + ' }; await t } }\n');
+    const move = spawnSync(compiler, ['--emit-llvm', moveFile], {encoding:'utf8'});
+    assert.equal(move.status, 1, move.stderr);
+    assert.equal(move.stderr.includes('val other = m.clone()'), type.startsWith('Mutex'), move.stderr);
+}
