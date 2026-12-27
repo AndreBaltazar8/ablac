@@ -83,7 +83,10 @@ buffer fills.
 
 ## Buffered lines
 
-Use `fileLines(path)` for a regular file or `stdinLines()` for standard input.
+Use `fileLines(Path("events.log"))` for a file or `stdinLines()` for standard
+input. Opening a file returns a [`ResourceResult`](result.md#a-resource-as-the-value).
+Use `when` and move the reader out of the success arm. Only the subsequent
+reads return ordinary `Result` values.
 Read until `Ok(null)`. A blank line gives `Ok("")`. Check the result of
 each read so an error cannot look like the end of the file.
 

@@ -225,6 +225,25 @@ fun main {
 // 2 2
 ```
 
+To remove the first matching value, find its index first. `removeAt` expects
+an index, even on an array of integers. Guard against `-1` when there is no
+match.
+
+```abla
+import "abla/array/query"
+import "abla/io"
+
+fun main {
+    val recent = ["tea", "coffee", "tea"]
+    val index = recent.indexOfFirst { item -> item == "tea" }
+    if (index >= 0) recent.removeAt(index)
+    for (item in recent) println(item)
+}
+// output:
+// coffee
+// tea
+```
+
 ## Counting occurrences
 
 Import `abla/array/count` to count how often each string or integer occurs.
