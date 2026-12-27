@@ -552,7 +552,7 @@ fun main {
 
 A clock read inside a transaction cannot wake `retry`. Give the timer a
 flag to change and read it alongside the
-[queue](language.md#transactions). Here no item arrives, so the timer
+[slot](language.md#transactions) in the same transaction. Here no item arrives, so the timer
 wakes the waiting reader. If the timer fires first, the reader sees the
 flag on its first attempt.
 

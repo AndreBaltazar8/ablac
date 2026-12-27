@@ -92,15 +92,19 @@ for (const op of ['timeout(10)', 'cancel()']) {
   refused('thread-' + op.split('(')[0], 'fun main {\n val worker = thread { 1 }\n worker.' + op + '\n await worker\n}',
     'method.unknown:', 'shared stop flag')
 }
-refused('selection', 'fun main {\n select {\n case n = <-jobs: return\n }\n}', 'E_PARSE_STATEMENT_SEPARATOR', 'orElse')
+refused('selection', 'fun main {\n select {\n case n = <-jobs: return\n }\n}', 'E_PARSE_STATEMENT_SEPARATOR', 'tagged messages to one shared')
 
 const net = 'import "abla/net"\nfun main {\n val server = tcpListenAddress(ipv4Loopback(0))\n '
 refused('dial', net + 'tcpConnectAddress(ipv4Loopback(1), 5000)\n}', 'call.target:tcpConnectAddress', 'tcpConnect(ipv4Loopback')
 for (const op of ['shutdown()', 'acceptWithTimeout(50)'])
   refused(op.split('(')[0], net + 'server.' + op + '\n}', 'method.unknown:', 'await the workers')
 
-refused('receive', 'fun main {\n val next = <-incoming\n}', 'E_PARSE_EXPRESSION', 'cannot receive')
-refused('send', 'fun main {\n val incoming = TVar(0)\n incoming <- 42\n}', 'comparison.type:', 'negative value')
+refused('receive', 'fun main {\n val next = <-incoming\n}', 'E_PARSE_EXPRESSION', 'jobs.receive()')
+refused('send', 'fun main {\n val incoming = TVar(0)\n incoming <- 42\n}', 'comparison.type:', 'jobs.send(42)')
+const channel = 'import "abla/channel"\nfun main {\n val jobs = Channel<int>(1)\n '
+const send = refused('channel-send', channel + 'jobs <- 42\n}', 'comparison.type:', 'jobs.send(42)')
+assert.match(send, /negative value.*import "abla\/channel"/)
+compile('channel-repair', channel + 'jobs.send(42)\n val next = jobs.receive()\n}')
 const start = 'var slot: int by TVar(0)\nfun main {\n '
 for (const [name, body, count] of [
   ['tail', 'atomic { slot <- 42 }', 1],
@@ -113,7 +117,10 @@ for (const [name, body, count] of [
 ]) {
   const log = compile(name, start + body + '\n return\n}')
   assert.equal(log.match(/warning\[W_DISCARDED_COMPARISON\]/g)?.length ?? 0, count, log)
-  if (count) assert.match(log, /negative value/)
+  if (count) {
+    assert.match(log, /negative value/)
+    assert.match(log, /delegated TVar.*jobs\.send\(42\)/)
+  }
   const ds = analyze(name, start + body + '\n return\n}')
   assert.equal(ds.filter(d => d.code === 'W_DISCARDED_COMPARISON').length, count, JSON.stringify(ds))
 }

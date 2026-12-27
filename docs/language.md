@@ -3236,8 +3236,10 @@ fun main {
 
 Threads share TVars like `Shared` handles: a thread may capture one, and a
 global `TVar` or a global delegated to one is a global threads may reach
-([concurrency.md](concurrency.md#threads)). Two producers retry while the
-slot is full; the consumer retries while it is empty:
+([concurrency.md](concurrency.md#threads)). To pass jobs between threads,
+use a [Channel](concurrency.md#channels). This example shows how `retry`
+works with a single slot. Two producers retry while the slot is full and
+the consumer retries while it is empty.
 
 ```abla
 import "abla/io"

@@ -6,9 +6,10 @@ until you await it. See [Threads](concurrency.md#threads).
 
 ## Channels and a bounded pool
 
-`Channel<T>` is Go's buffered channel, with methods in place of the arrow:
+Import `abla/channel` for `Channel<T>`, like a buffered channel in Go. Use
 `jobs.send(42)` for `jobs <- 42` and `jobs.receive()` for `<-jobs`. (In Abla
 `slot <- 42` compares `slot` with negative 42.) The capacity is at least 1.
+`send` waits for space and returns `false` if the channel closes.
 `receive` returns `null` once the channel is closed and empty, so
 `receive() ?? break` does what `range` does. See
 [Channels](concurrency.md#channels) for what a channel can carry.
