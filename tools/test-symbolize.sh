@@ -155,10 +155,15 @@ replay() {
 }
 replay
 [[ ! -s $out/err ]]
-printf '#0 app.main at ./app.ab:58:5\n    (inlined by) other.run at ./other.ab:9:1\n' | diff -u - "$out/out"
+printf 'First application frame: app.main at ./app.ab:58:5\n#0 app.main at ./app.ab:58:5\n    (inlined by) other.run at ./other.ab:9:1\n' | diff -u - "$out/out"
 replay --raw
+[[ $(head -1 "$out/out") == '#0 __abla_unit.app.dispatch at ./app.ab:0:0' ]]
 grep -Fx '#0 __abla_unit.app.dispatch at ./app.ab:0:0' "$out/out"
 grep -F '(inlined by) __abla_unit.app.main' "$out/out"
+printf 'host.trap at /other/stdlib/abla/runtime/entry.ab:3:1\n (inlined by) app.price at ./app.ab:6:9\n\nmain at ./app.ab:12:8\n' >"$FRAMES"
+replay
+[[ $(head -1 "$out/out") == 'First application frame: app.price at ./app.ab:6:9' ]]
+grep -Fx '#0 host.trap at /other/stdlib/abla/runtime/entry.ab:3:1' "$out/out"
 printf 'exit.panic at /other/stdlib/abla/process/exit/entry.ab:30:5\n\napp.main at ./app.ab:0:0\n' >"$FRAMES"
 replay
 [[ $(grep -c 'no application source line.*exact build.*[.]debug.*--fast -g' "$out/err") == 1 ]]

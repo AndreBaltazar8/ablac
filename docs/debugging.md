@@ -250,6 +250,10 @@ names). The program must be the very one that crashed. On macOS a release
 DWARF, since the objects its debug map names are gone after the build); keep
 it with the program, where atos and lldb find it.
 
+The first application frame is shown above the full trace. It may be an
+inlined caller. If no application line survives, check that you have the exact
+executable and its matching debug file before trying to reproduce the crash.
+
 By default, generic methods read as `Result<Stock>.unwrap` and frames at
 line zero are skipped. Use `ablac symbolize --raw build/app crash.txt` to
 see the tool's original names and all frames.
@@ -260,6 +264,8 @@ ablac symbolize build/app crash.txt
 ```
 
 ```text
+First application frame: app.inner at app.ab:7:12
+…
 #2 self.__ablaRuntimePanicArrayIndex at …/stdlib/abla/runtime/self/entry.ab:1912:5
 #3 self.__ablaRuntimeArrayIndex at …/stdlib/abla/runtime/self/entry.ab:2928:37
     (inlined by) self.__ablaRuntimeArrayGetWordOther at …/entry.ab:3172:19
