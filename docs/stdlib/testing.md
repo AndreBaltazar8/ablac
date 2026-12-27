@@ -4,6 +4,12 @@ A test is an ordinary program. `ablac test` builds and runs each test and
 summarizes the results. A program passes if it exits successfully and no
 `abla/test` check failed. Programs that use only exit codes work too.
 
+Save this as `first.test.ab` in an empty directory and run
+`ablac test first.test.ab`. After the three checks you should see
+`PASS first.test.ab` and `1 passed, 0 failed`. To run all the tests in
+that directory, use `ablac test .`. It selects direct children ending
+in `test.ab`. A file named `checks.ab` runs only when you name it.
+
 ```abla
 import "abla/test"
 import "abla/text"
@@ -27,7 +33,8 @@ fun main: int {
 Each check returns whether it held. A failing check lets the program
 continue so one run reports every failure. `ablac test` fails the file once
 if any check failed, even when `main` returns zero or omits `testsPassed()`.
-It preserves an explicit nonzero exit status. Return `testsPassed()` for the
+The runner shows the program's own nonzero status in the `FAIL` line and
+exits 1 for a failed suite. Return `testsPassed()` for the
 check summary and to signal failure when running the program directly.
 
 ## Read a failure location
@@ -110,8 +117,8 @@ takes.
 Several files build as few programs as possible, so the modules they share
 are compiled once rather than once per test. A generated program imports each
 file under an alias (so files may reuse names such as `main` or a helper's)
-and runs the test its argument numbers, each test in a process of its own:
-its globals start fresh and its crash or exit status is its own, exactly as
+and uses a numeric argument to select one test per process. Each test's
+globals start fresh and its crash or exit status is its own, exactly as
 when it is built alone. Files that declare the same extension member,
 `extend` conformance or extern go to separate programs, and so do files whose
 imports would bring two declarations of one name into a program: two modules

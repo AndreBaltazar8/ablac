@@ -34,7 +34,10 @@ for mode in bundled each; do
     options=()
     if [[ $mode == each ]]; then options+=(--each); fi
     "$compiler" test -v "${options[@]}" "$work/progress" >"$work/progress.out"
-    if [[ $mode == bundled ]]; then grep '^bundle 0 (2 files' "$work/progress.out" >/dev/null; fi
+    if [[ $mode == bundled ]]; then
+        grep -q "^2 files, 1 bundle (" "$work/progress.out" || fail "expected a single bundle"
+        grep "^bundle 0 (2 files" "$work/progress.out" >/dev/null
+    fi
     for name in first second; do
         grep -B1 -Fx "body $name" "$work/progress.out" | grep -Fx "RUN $work/progress/$name.test.ab" >/dev/null ||
             fail "no progress line before $name ($mode)"

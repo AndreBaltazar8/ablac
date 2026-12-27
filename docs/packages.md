@@ -33,6 +33,14 @@ The alias affects source lookup only. Lock identity, vendoring, offline cache
 keys, and canonical declarations continue to use the resolved package and
 module identity.
 
+In an existing application, put the import in the entry file named by
+`abla.toml`, then run `ablac package update` from the project root.
+Review `abla.lock` and any [native code grants](#trusted-and-extern-code-in-a-dependency)
+before building. If you haven't written the import yet,
+[`ablac package add`](#inspecting-a-package) can write it and lock the
+package in one step. To try a path import and a locked Git import offline,
+use a [sibling checkout](#trying-a-sibling-checkout).
+
 ## Inspecting a package
 Run `ablac package search <words>` to find public libraries. Each word must
 occur in the repository name, description, or keywords. Search can run
@@ -516,8 +524,14 @@ ablac build --project . --offline
 ablac run --project . --offline
 ```
 
-An absent or corrupt locked checkout produces `E_PACKAGE_OFFLINE_MISS`. A
-non-Git cache miss in an online ordinary build produces `E_PACKAGE_CACHE_MISS`
+With no usable copy, an offline build reports `E_PACKAGE_OFFLINE_MISS`.
+If a vendored package has the locked revision but its files have changed,
+the build stops with `E_PACKAGE_VENDOR_DIGEST_MISMATCH`. Move the edited
+directory outside `vendor/` to keep your changes. Restore the matching
+directory from version control, or run `ablac package vendor --offline`
+if the locked sources are cached.
+
+A non-Git cache miss in an online ordinary build produces `E_PACKAGE_CACHE_MISS`
 and instructs the user to run `package update`; ordinary builds never invoke a
 custom resolver as an implicit cache-recovery mechanism.
 

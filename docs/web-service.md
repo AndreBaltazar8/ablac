@@ -1,7 +1,7 @@
 # A small web service
 
 This loopback service stores a count for each item. A POST of
-`{"name": "red tea", "count": 0}` creates an entry. A GET of
+`{"name": "red tea", "count": 0}` to `/stock` creates an entry. A GET of
 `/stock/red%20tea?label=a+b` should return a count of zero and the label
 `"a b"`. Save the first file as `api.ab` and the second as `stock.test.ab`
 in an empty directory on Linux. After each edit, build and test together.
@@ -180,8 +180,24 @@ For a shutdown test, build and signal the service process directly.
 
 ```sh
 ablac build api.ab -o api
-PORT=8080 UPSTREAM=9001 ./api
+PORT=8080 UPSTREAM=9001 ./api &
+api_pid=$!
 ```
+
+Once the server prints its listening port, send JSON and read it back
+in the same terminal. Quote the URL so the shell passes the query through.
+
+```sh
+curl -i -H 'Content-Type: application/json' -d '{"name":"red tea","count":0}' http://127.0.0.1:8080/stock
+curl -i 'http://127.0.0.1:8080/stock/red%20tea?label=a+b'
+```
+
+Expect 201 and then 200 with `{"name":"red tea","count":0,"label":"a b"}`.
+Only `/check` needs the upstream. With nothing listening on port 9001,
+it returns 504. To try it, run `PORT=9001 ./api` in another terminal
+and visit `http://127.0.0.1:8080/check` to see the second copy's ticks.
+Stop that copy with Ctrl-C. In the first terminal, run
+`kill -TERM "$api_pid"` and then `wait "$api_pid"` before reusing the port.
 
 The default build is optimized. Set `PORT=0` to let the kernel choose a
 free port. After checking `listenError()`, the service prints one JSON
@@ -270,9 +286,14 @@ on its first query. Give the two checks different jobs.
   such as `SELECT id, item FROM orders LIMIT 0`. Return 200 on success
   and 503 on failure. A plain `SELECT 1` also succeeds on an empty database.
 
-Try stopping the database while the server is running. Outside a transaction
-the next query can reconnect. Check that readiness recovers and an earlier
-order is still there. A failed insert may already have committed. Return an
+Restart the database while the server is running. Keep its address and
+port fixed. Docker can assign a different host port on restart if you
+let it choose one. The first `/ready` after restart may still return 503
+when the client discovers the old connection is gone. Outside a transaction
+a later query can reconnect. Poll `/ready` with a deadline until it returns
+200, then check that an earlier order is still there.
+
+A failed insert may already have committed. Return an
 error instead of replaying the write. Log the route, status and elapsed time
 without the request body, credentials or query string.
 
