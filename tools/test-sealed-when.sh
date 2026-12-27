@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A `when` whose arms are all `is` over a sealed subject (tests/cases/sealed-when): its last arm has no type
-# test and the `when` no non-exhaustive panic, and the `when`s that keep the panic share one message global.
+# test and the `when` no non-exhaustive panic. A `when` that keeps the panic names its own place in a plain program,
+# and those without a place (the library's) share one message global.
 # The same score natively (release and --fast), at compile time in the interpreter and the JIT, and on
 # wasm32-wasi when wasmtime is present. A class of the sealed interface in another module is refused.
 set -euo pipefail
@@ -27,8 +28,11 @@ added=$(( $(tests "$out/ir-sealed.ll") - $(tests "$out/ir-base.ll") ))
     fail "the sealed when added a non-exhaustive panic"
 for name in ir-base ir-bool; do
     [[ $(globals "$out/$name.ll" nonexhaustive) == 1 ]] || fail "$name.ll has $(globals "$out/$name.ll" nonexhaustive) non-exhaustive messages, wanted 1"
-    [[ $(globals "$out/$name.ll" error) == 0 ]] || fail "$name.ll still has a message global per site"
 done
+places() { sed -n 's/^@abla\.when\.error[.0-9]* = .* c"non-exhaustive when\\0Aat \([^"\\]*\)\\00".*/\1/p' "$1" | tr '\n' ' '; }
+[[ $(globals "$out/ir-base.ll" error) == 0 ]] || fail "ir-base.ll has a message of its own for a library's when"
+[[ $(globals "$out/ir-bool.ll" error) == 3 && $(places "$out/ir-bool.ll") == 'ir-bool.ab:3:23 ir-bool.ab:9:23 ir-bool.ab:15:23 ' ]] ||
+    fail "ir-bool.ll has $(globals "$out/ir-bool.ll" error) located messages, at $(places "$out/ir-bool.ll")"
 
 # The same answers everywhere. main exits 0 when the run-time score equals the compile-time one.
 expected=$("$compiler" run "$cases/main.ab" 2> "$out/run.err") || { cat "$out/run.err" >&2; fail "ablac run failed"; }
@@ -59,4 +63,4 @@ if "$compiler" build "$cases/foreign.ab" -o "$out/foreign" --no-cache > "$out/fo
 fi
 grep -F 'interface.sealed-foreign:Shape:Hexagon' "$out/foreign.out" > /dev/null ||
     { cat "$out/foreign.out" >&2; fail "foreign.ab was not refused with interface.sealed-foreign"; }
-echo "ok   sealed when: no test on the last arm, one shared panic message, the same score $wasm"
+echo "ok   sealed when: no test on the last arm, each panic at its place, the same score $wasm"
