@@ -3775,7 +3775,7 @@ trusted fun bootstrapReleasePartPlan(module: i64*, parts: int): array<int> {
 // Writes the parts of `module` as `<optimizedPath>.<unit>` (units 0 to `parts`).
 trusted fun bootstrapWriteReleaseParts(module: i64*, optimizedPath: string, parts: int): int {
     bootstrapCodegenUnitPromote(module)
-    val plan = bootstrapReleasePartPlan(module, parts)
+    var plan = bootstrapReleasePartPlan(module, parts)
     var status = 0
     // Clone only the code units. The caller disposes the module immediately
     // afterwards, so strip its bodies in place for the data unit last.
@@ -3785,6 +3785,23 @@ trusted fun bootstrapWriteReleaseParts(module: i64*, optimizedPath: string, part
         if (pointerIsNull(part) || !bootstrapCodegenUnitStrip(part, plan, unit)) status = 164
         else if (LLVMWriteBitcodeToFile(part, "$optimizedPath.$unit") != 0) status = 164
         if (!pointerIsNull(part)) LLVMDisposeModule(part)
+        // Once a unit has been written, later clones only need declarations
+        // for its functions. Keep the original order, including for the data
+        // unit. The erase-and-replace fallback would reorder declarations.
+        if (status == 0 && unit < parts && bootstrapCodegenDeleteBodyAddress > 0 && !bootstrapLlvmDebugInfo) {
+            val remaining: array<int> = []
+            var defined = 0
+            var function = LLVMGetFirstFunction(module)
+            while (!pointerIsNull(function)) {
+                if (LLVMIsDeclaration(function) == i32(0)) {
+                    if (plan[defined] == unit) bootstrapCodegenDeclareFunction(module, function)
+                    else remaining.append(plan[defined])
+                    defined += 1
+                }
+                function = LLVMGetNextFunction(function)
+            }
+            plan = remaining
+        }
         unit = unit + 1
     }
     if (status == 0 && (!bootstrapCodegenUnitStrip(module, plan, 0) ||
