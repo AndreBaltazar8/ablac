@@ -164,3 +164,33 @@ AB
 "$compiler" build "$out/widths.ab" -o "$out/widths"
 "$out/widths"
 echo 'extern calls: distinct adapters and incompatible prototypes'
+
+# No call is necessary to diagnose a cstring result.
+reject() {
+    if "$compiler" --emit-llvm "$out/help.ab" >"$out/log" 2>&1; then
+        echo 'accepted an invalid C boundary'; exit 1
+    fi
+    grep -qF "$1" "$out/log" || { cat "$out/log"; exit 1; }
+}
+printf '%s\n' 'extern:"c" fun sqlite3_libversion(): cstring' 'fun main {}' >"$out/help.ab"
+reject 'extern.cstring-result:sqlite3_libversion'
+grep -qF 'help.ab:1:1' "$out/log"
+grep -qF 'nativeCString' "$out/log"
+printf '%s\n' 'import "abla/unsafe/memory"' 'trusted fun main { val cell = nativePointerCell() }' >"$out/help.ab"
+reject 'nativePointerCell(nativeNullPointer())'
+grep -qF 'value: i64*' "$out/log"
+cat >"$out/slot.ab" <<'AB'
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+trusted fun main: int {
+    val cell = nativePointerCell(nativeNullPointer())
+    if (pointerIsNull(cell.load())) 0 else 1
+}
+AB
+"$compiler" build "$out/slot.ab" -o "$out/slot"
+"$out/slot"
+printf '%s\n' 'fun nativePointerCell(value: int): int = value' 'fun main: int = nativePointerCell()' >"$out/help.ab"
+reject 'error[E_SEMANTIC]'
+if grep -qF 'nativeNullPointer' "$out/log"; then exit 1; fi
+printf '%s\n' '@export("receive")' 'trusted fun receive(ctx: i64*): i32 = 0' 'fun main {}' >"$out/help.ab"
+reject 'packages.md#call-sqlite-and-receive-a-row'

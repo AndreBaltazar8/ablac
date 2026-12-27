@@ -4441,8 +4441,11 @@ process hooks through a target runtime.
 The current native ABI maps Abla `int` to C `int64_t`, `bool` to C `_Bool`,
 `cstring` inputs to `const char*`, explicit `T*` to opaque native pointers, and
 `void` directly. A `string` supplied to a declared `cstring` parameter receives
-a generated NUL-terminated input adapter. Native `cstring` results are rejected
-until ownership is declared. Other types require an explicit adapter rather
+a generated NUL-terminated input adapter. A `cstring` result is rejected
+at the declaration. For borrowed NUL-terminated text, declare a pointer
+result, check for null and copy it with `nativeCString` from
+`abla/unsafe/memory` while the pointer is valid.
+Other types require an explicit adapter rather
 than an unchecked cast. Native libraries are registered explicitly in the VM
 and linked explicitly for generated code.
 

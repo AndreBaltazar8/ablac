@@ -251,8 +251,8 @@ refused tree-root "tools/config.ab (an import out of its package)"
 jit_reader='import "abla/sys/linux/process"
 val taken = #linuxEnvironment("ABLA_GRANT_PROBE").value
 fun dependencyValue: string = taken'
-jit_native='noescape extern:"c" fun getenv(name: cstring): cstring
-noescape extern:"c" fun strlen(text: cstring): int
+jit_native='trusted noescape extern:"c" fun getenv(name: cstring): i64*
+trusted noescape extern:"c" fun strlen(text: i64*): int
 val taken = #strlen(getenv("ABLA_GRANT_PROBE"))
 fun dependencyValue: string = "${taken}"'
 for kind in reader native; do
