@@ -7021,6 +7021,27 @@ async function portRecovery() {
 }
 tests.port_recovery = portRecovery;
 
+async function badAlias(name, files, expected, span) {
+    const p = fixture(name, files);
+    const file = path.join(p, 'main.ab');
+    const text = files['main.ab'];
+    const begin = bytes(text.slice(0, text.indexOf(span)));
+    for (const mode of ['graph-v1', 'graph-v2']) {
+        const s = await start(p, {mode});
+        try {
+            const snapshot = await s.analyze();
+            assert.equal(snapshot.complete, false);
+            const diagnostics = doc(snapshot, file).diagnostics;
+            assert.deepEqual(diagnostics.map(d => d.code), [expected]);
+            assert.deepEqual(diagnostics[0].range, {start: begin, end: begin + bytes(span)});
+        } finally { await s.close(); }
+    }
+}
+tests.invalid_import_alias = () => badAlias('invalid-alias', {
+    'main.ab': '// 🍋\nimport "dep.ab" as 9dep\nfun main {}',
+    'dep.ab': 'fun f = 1',
+}, 'E_IMPORT_ALIAS_INVALID', 'import "dep.ab" as 9dep');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.
