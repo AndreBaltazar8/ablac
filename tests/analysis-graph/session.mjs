@@ -7097,6 +7097,147 @@ tests.ambiguous_import_alias = () => badAlias('ambiguous-alias', {
     'right.ab': 'fun shared(): int = 2',
 }, 'E_IMPORT_ALIAS_MEMBER_AMBIGUOUS', 'c.shared');
 
+async function finalCallNavigation(mode) {
+    const dep = 'class Grid { fun dark(x: int): bool = x == 0 }\nclass Other { fun dark(x: int): int = x }\n';
+    const base = 'import "dep.ab"\nimport "abla/io"\nfun main {\n    val r = Grid()\n    println("${r.dark(1)}")\n    println(\n}\n';
+    const p = fixture('final-call-' + mode, { 'main.ab': base, 'dep.ab': dep });
+    const target = uri(path.join(p, 'main.ab'));
+    const s = await start(p, { mode });
+    let version = 0;
+    const change = text => succeeded(s, version ? 'document/change' : 'document/open', { uri: target, version: ++version, text });
+    async function check(text) {
+        await change(text);
+        const before = await s.analyze();
+        assert.equal(before.complete, false);
+        const clean = await start(p, { mode, log: 'clean.log' });
+        try {
+            await succeeded(clean, 'document/open', { uri: target, version: 1, text: text.replace('println(\n}', '        \n}') });
+            const full = await clean.analyze();
+            assert.equal(full.complete, true, JSON.stringify(errors(full)));
+            const at = { uri: target, offset: bytes(text.slice(0, text.indexOf('dark('))) };
+            for (const method of ['query/definition', 'query/hover']) {
+                const expected = await succeeded(clean, method, at);
+                assert.ok(expected.value);
+                const actual = await succeeded(s, method, { ...at, revision: before.revision });
+                assert.equal(actual.complete, false);
+                sameReply(actual.value, expected.value);
+            }
+            assert.equal((await succeeded(s, 'query/definition', { uri: target, offset: text.lastIndexOf('println(') })).value, null);
+            assert.deepEqual((await succeeded(s, 'query/references', at)).value, []);
+            sameReply(await s.analyze(), before);
+            const validation = await succeeded(s, 'refactor/validate', { baseRevision: before.revision,
+                edits: [{ uri: target, start: at.offset, end: at.offset + 4, newText: 'isDark' }] });
+            assert.equal(validation.valid, false);
+            assert.match(validation.reason, /incomplete/);
+        } finally { await clean.close(); }
+    }
+    try {
+        await check(base);
+        if (mode === 'graph-v1') return;
+        await check(base.replace('fun main {', 'fun main { render() }\nfun render(): void {').replace('val r', '// café\n    val r'));
+        const entry = path.join(p, 'dep.ab');
+        const clean = base.replace('println(\n}', 'println(2)\n}');
+        await change(clean);
+        assert.equal((await s.analyze()).complete, true);
+        await check(base.replace('Grid()', 'Other()'));
+        await check(base.replace('"dep.ab"', '"dep.ab" as alias').replace('Grid()', 'alias.Grid()'));
+        await check(base.replace('    println("', '    if (true) {\n        val r = Other()\n        println("')
+            .replace('    println(\n}', '    }\n    println(\n}'));
+        const revision = (await s.analyze()).revision;
+        fs.writeFileSync(entry, dep.replace('class Grid {', 'class Grid { fun dark(x: string): int = x.size\n'));
+        assert.equal(code(await s.rpc('query/hover', { uri: target, revision, offset: 1 })), 'stale_revision');
+        await check(base.replace('dark(1)', 'dark("hello")'));
+        const repaired = base.replace('println(\n}', 'println(1)\n}');
+        await change(repaired);
+        const ok = await s.analyze();
+        assert.equal(ok.complete, true);
+        assert.ok((await succeeded(s, 'query/definition', { uri: target, offset: repaired.indexOf('dark') })).value);
+        for (const broken of [
+            base.replace('println(\n}', 'println(2,\n}'),
+            base.replace('println(\n}', 'val n = println(\n}'),
+            base.replace('Grid()', 'Absent()'),
+            base.replace('Grid()', 'Grid('),
+            base.replace('fun main', 'fun ct: int = 1\nfun main').replace('    val r', '    val n = #ct()\n    val r'),
+        ]) {
+            await change(broken);
+            assert.equal((await s.analyze()).complete, false);
+            const query = await succeeded(s, 'query/definition', { uri: target, offset: broken.indexOf('dark') });
+            assert.equal(query.value, null, broken);
+        }
+    } finally { await s.close(); }
+}
+tests.final_call = () => finalCallNavigation('graph-v1');
+tests.final_call_v2 = () => finalCallNavigation('graph-v2');
+
+// Both sessions start with the same broken overlay. Only the first gets to
+// finish its probe. Use its definition as the control, not a timing bound.
+async function finalCallState(mode) {
+    const source = 'import "dep.ab"\nfun main {\n    val r = Grid()\n    val b = r.dark()\n    val c = label()\n    print(\n}\n';
+    const dep = 'class Grid { fun dark(): bool = true }\nfun label() = "value"\n';
+    const p = fixture('final-call-state-' + mode, { 'main.ab': source, 'dep.ab': dep });
+    const main = path.join(p, 'main.ab'), file = path.join(p, 'dep.ab');
+    const target = uri(main);
+    const options = { mode, unusedImports: true };
+    const env = { ...process.env, ABLA_ANALYSIS_ALLOCATION_TRACE: '1', ABLA_ANALYSIS_CHECK: '1' };
+    const params = { uri: target, offset: source.indexOf('r.dark') + 2 };
+    const edit = { uri: target, version: 2, text: source.replace('val b', 'val changed') };
+    const dependency = { uri: uri(file), version: 1, text: dep.replace('"value"', '42') };
+    for (const cancel of [false, true]) {
+        const s = await start(p, { ...options, env });
+        async function compare(overlay, changed = false) {
+            const actual = await s.analyze();
+            const fresh = await start(p, { ...options, log: 'fresh.stderr' });
+            try {
+                await succeeded(fresh, 'document/open', overlay);
+                if (changed) await succeeded(fresh, 'document/open', dependency);
+                const expected = await fresh.analyze();
+                sameReply(doc(actual, file).symbols, doc(expected, file).symbols);
+                sameReply(doc(actual, main).symbols, doc(expected, main).symbols);
+                const at = { uri: target, offset: overlay.text.indexOf('label()') };
+                const hover = await succeeded(s, 'query/hover', at);
+                sameReply(hover.value, (await succeeded(fresh, 'query/hover', at)).value);
+                assert.equal(actual.complete, expected.complete);
+                if (actual.complete) assert.equal(hover.value.type, 'int');
+                assert.ok(traced(s, 'abla-analysis-check ok revision ' + actual.revision + ' '));
+            } finally { await fresh.close(); }
+        }
+        try {
+            const initial = { uri: target, version: 1, text: source };
+            await succeeded(s, 'document/open', initial);
+            const before = await s.analyze();
+            assert.equal(before.complete, false);
+            const probe = s.rpc('query/definition', { ...params, revision: before.revision });
+            if (cancel) {
+                while (!traced(s, 'abla-analysis-allocation navigation probe ')) {
+                    await Promise.race([probe.then(() => assert.fail('probe ended before cancellation')),
+                        new Promise(resolve => setTimeout(resolve, 2))]);
+                }
+                const id = s.id + 1;
+                s.process.stdin.write(JSON.stringify({ schema: 1, id, method: 'document/change', params: edit }) + '\n');
+                assert.equal((await probe).result.value, null);
+                const reply = JSON.parse((await s.lines.next()).value);
+                s.id = id;
+                assert.equal(reply.id, id);
+                assert.equal(reply.error, undefined);
+            } else {
+                assert.equal((await probe).result.value.name, 'dark');
+                await compare(initial);
+                await succeeded(s, 'document/change', edit);
+            }
+            assert.equal(code(await s.rpc('query/definition', { ...params, revision: before.revision })), 'stale_revision');
+            await compare(edit);
+            await succeeded(s, 'document/open', dependency);
+            await compare(edit, true);
+            const repair = { uri: target, version: 3, text: edit.text.replace('print(\n}', 'r.dark()\n}') };
+            await succeeded(s, 'document/change', repair);
+            await compare(repair, true);
+            assert.equal((await s.analyze()).complete, true);
+        } finally { await s.close(); }
+    }
+}
+tests.final_call_cancel = () => finalCallState('graph-v1');
+tests.final_call_cancel_v2 = () => finalCallState('graph-v2');
+
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
 // exactly one part and a new one lands in one of them without anyone listing it.

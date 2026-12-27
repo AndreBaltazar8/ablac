@@ -9,6 +9,8 @@ import "analysis_body_edit.ab"
 import "frontend.ab"
 import "frontend_diagnostics.ab"
 import "module.ab"
+import "import_remap.ab"
+import "auto_copy.ab"
 import "manifest_grammar.ab"
 import "module_paths.ab"
 import "lexer.ab"
@@ -612,7 +614,8 @@ fun bootstrapAnalysisConvertTyped(documents: array<BootstrapAnalysisGraphDocumen
     var lookup: BootstrapAnalysisGraphLookup, aliases: Map<string, string>, builtins: Map<string, string>): string? {
     val held = bootstrapAnalysisTypedProgram
     if (held == null) return null
-    val converted = bootstrapAnalysisGraphSemantic(held.semantic, documents, names, lookup, aliases, builtins)
+    val converted = bootstrapAnalysisGraphSemantic(held.semantic, documents, names, lookup, aliases, builtins) ?? return null
+    if (bootstrapAnalysisBudgetExpired()) return null
     bootstrapAnalysisTypedProgram = null
     bootstrapAnalysisConvertedSemantic = converted
     converted.diagnostics
@@ -792,9 +795,10 @@ fun bootstrapAnalysisGraphSemantic(
     var lookup: BootstrapAnalysisGraphLookup,
     aliases: Map<string, string>,
     builtins: Map<string, string>
-): BootstrapSemanticResult {
+): BootstrapSemanticResult? {
     val resolved: array<BootstrapResolvedName> = []
     for (name in semantic.resolvedNames) {
+        if ((resolved.size & 511) == 0 && bootstrapNavigationInput != null && bootstrapAnalysisBudgetExpired()) return null
         val index = bootstrapAnalysisGraphDocumentIndex(documents, name.sourceIdentity, lookup)
         if (index >= 0) {
             val document = documents[index]
@@ -2059,7 +2063,7 @@ fun bootstrapAnalysisCheckInterface(previous: BootstrapAnalysisGraphQueryIndex,
             if (document.document.path == builtinPath) bootstrapAnalysisGraphLocalAliases(document, aliases)
         }
         val lookup = BootstrapAnalysisGraphLookup()
-        val mapped = bootstrapAnalysisGraphSemantic(semantic, documents, names, lookup, aliases, builtins)
+        val mapped = bootstrapAnalysisGraphSemantic(semantic, documents, names, lookup, aliases, builtins) ?? return null
         if (mapped.typedCalls.size != reads) return null
         for (call in mapped.typedCalls) if (call.canonicalTargetId != target) return null
         val occurrences = bootstrapAnalysisOccurrenceIndex(declarations, mapped, builtins)
@@ -2415,6 +2419,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             return held.snapshot
         }
     }
+    this.graphNavigation = null
     // A replay can prove the semantic reply, but it does not produce typed bodies.
     if (this.graphEntryOverride == "") this.graphOwnershipInput = null
     val outside = if (reuseTyping) this.graphHeldOutsideEdits(entry) else null
@@ -2659,6 +2664,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         }
         typedWritten = bootstrapSubparserApplyRecorded(project.written, entry, recordFile, heldPaths, heldTexts)
     } else bootstrapSubparserAppliedReset()
+    if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     val display = BootstrapSentenceSink()
     val analyzed = bootstrapAnalysisTypeProject(typedWritten, begins, ends, kinds, sources, display)
     val typedDeclarations = analyzed.declarations
@@ -2676,6 +2682,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     bootstrapAnalysisSampleMemory("typed")
     val aliases: Map<string, string> = Map()
     for (document in documents) bootstrapAnalysisGraphLocalAliases(document, aliases)
+    if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     val lookup = BootstrapAnalysisGraphLookup()
     val generatedFields: Map<string, Json> = Map()
     val values: array<Json> = []
@@ -2694,12 +2701,14 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         for (declaration in builtinDeclarations) {
             bootstrapAnalysisGraphDeclarationAliases(declaration, documents, aliases, lookup)
         }
+        if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
         val names = bootstrapAnalysisGraphNames(documents, nameDocuments)
         // Save the lowering inputs before conversion releases the typed program.
         if (this.graphOwnershipEnabled && this.graphEntryOverride == "" && analyzed.clean &&
             bootstrapSubparserAppliedSources.size == 0) {
             this.graphOwnershipInput = bootstrapAnalysisOwnershipInput(this.revision)
         }
+        if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
         val converted = bootstrapAnalysisConvertTyped(documents, names, lookup, aliases, builtinIds) ?? return this.graphBudgetIncomplete()
         semanticDiagnostics = converted
         // Only after a front end without errors: one that stopped early never recorded every use (orc_main.ab does the same).
@@ -3353,7 +3362,7 @@ fun BootstrapAnalysisService.graphOwnership(id: int, params: Json): string {
     // Windows poll reports pipes ready unconditionally. Buffered requests
     // are still visible there through the service reader.
     val input = if (linuxHostIsWindows()) null else linuxStandardInput()
-    val check = BootstrapBodyCheck(true, input, this.ownershipInputPending)
+    val check = BootstrapBodyCheck(true, input, this.queryInputPending)
     val surface = this.graphParsed.get(path)
     if (surface != null) bootstrapCountSkippedTemplates(surface.parsed, held.parsed, path, check)
     val findings = bootstrapIrCheckBodies(held.parsed, held.semantic, path, "", check)
@@ -3512,6 +3521,167 @@ fun bootstrapAnalysisTrustedReason(text: string, begin: int): string {
     if (at >= text.size) "" else text.slice(start, at)
 }
 
+// The surface parser already gives a bare final 'name(' a single invalid
+// argument spanning the closing brace. Inspect that evidence only on a miss.
+// Nothing in the normal parse, even its diagnostics, needs to change.
+private fun bootstrapNavigationSpan(source: string, parsed: BootstrapParseResult, offset: int): BootstrapExpression? {
+    if (parsed.errors != 2 || parsed.extensionErrors != 0) return null
+    for (d in parsed.declarations) {
+        val body = d.expression
+        if (d.kind != "fun" || d.extensionOwner != "" || d.typeParameters.size != 0 ||
+            (d.resultType != "void" && !(d.name == "main" && d.resultType == "inferred")) ||
+            body.kind != "block" || body.children.size < 2 || offset <= body.begin || offset >= body.end) continue
+        val call = body.children[body.children.size - 1]
+        if (call.kind != "call" || call.children.size != 1 || offset >= call.begin || call.begin <= 0 ||
+            body.end > source.size || body.end <= call.begin || body.end - call.begin > 4096) return null
+        val hole = call.children[0]
+        if (hole.kind != "invalid" || hole.begin != body.end - 1 || hole.end != body.end ||
+            source[hole.begin] != 125 || source.slice(call.begin, hole.begin).trim() != "${call.text}(") return null
+        var start = call.begin
+        while (start > 0 && (source[start - 1] == 32 || source[start - 1] == 9)) start -= 1
+        if (start == 0 || source[start - 1] != 10) return null
+        if (call.text.size > 256 || call.text.contains("<")) return null
+        return call
+    }
+    null
+}
+
+// Never publish these rows in the ordinary index. In particular references,
+// validation and rename must still see the original incomplete graph.
+class BootstrapNavigationRows(val revision: int, val uri: string, val rows: BootstrapAnalysisOccurrenceSet)
+
+private fun BootstrapAnalysisService.navigationRows(index: BootstrapAnalysisGraphQueryIndex,
+    uri: string, offset: int): BootstrapAnalysisOccurrenceSet? {
+    val path = bootstrapAnalysisGraphPath(uri)
+    val surface = this.graphParsed.get(path) ?? return null
+    if (!surface.full || surface.hostSource != "" || surface.uri != uri || this.queryInputPending ||
+        linuxHostIsWindows() || index.snapshot.get("pending").size() != 0 || bootstrapSubparserAppliedSources.size != 0) return null
+    val key = this.graphLoadKey ?? return null
+    val call = bootstrapNavigationSpan(surface.source, surface.parsed, offset) ?? return null
+    val held = this.graphNavigation
+    if (held != null && held.revision == this.revision && held.uri == uri) return held.rows
+    bootstrapNavigationInput = linuxStandardInput()
+    defer { bootstrapNavigationInput = null }
+    if (bootstrapAnalysisBudgetExpired() || !this.ownershipInputsCurrent(key.entry)) return null
+    var blanks = ""
+    for (i in 0 until call.text.size + 1) blanks = "$blanks "
+    val source = surface.source
+    val repaired = "${source.slice(0, call.begin)}$blanks${source.slice(call.begin + blanks.size, source.size)}"
+    val probe = BootstrapAnalysisService([], [], this.revision, true, true)
+    probe.graphStableIds = this.graphStableIds
+    // Warning collection is configured process-wide, but each graph clears
+    // its collectors according to these options. Never append to the live run.
+    probe.graphUnusedImports = this.graphUnusedImports
+    probe.graphUnusedLocals = this.graphUnusedLocals
+    probe.graphUnusedParameters = this.graphUnusedParameters
+    probe.graphUnusedDeclarations = this.graphUnusedDeclarations
+    probe.graphRedundantConversions = this.graphRedundantConversions
+    probe.graphUnusedTrusted = this.graphUnusedTrusted
+    probe.graphJsonConstruction = this.graphJsonConstruction
+    probe.graphEntries.append(key.entry)
+    for (root in this.roots) probe.roots.append(root)
+    var replaced = false
+    for (doc in this.overlays) {
+        if (!doc.active) continue
+        if (doc.uri == uri) {
+            if (doc.text != surface.source) return null
+            probe.overlays.append(BootstrapAnalysisDocument(uri, doc.path, doc.version, repaired, true))
+            replaced = true
+        } else probe.overlays.append(doc)
+    }
+    if (!replaced) return null
+    val result = bootstrapNavigationProbe(probe)
+    if (result == null || result.documents.size != index.documents.size) return null
+    for (doc in result.snapshot.get("documents").values) {
+        if (bootstrapAnalysisBudgetExpired()) return null
+        val other = bootstrapAnalysisGraphPath(doc.getString("uri"))
+        val live = index.documents.get(other) ?? return null
+        if (doc.getString("text") != (if (other == path) repaired else live.getString("text"))) return null
+        for (diagnostic in doc.get("diagnostics").values) {
+            if (diagnostic.getString("severity") != "warning") return null
+        }
+    }
+    val rows = result.occurrences.get(path) ?? return null
+    val kept = BootstrapAnalysisOccurrenceSet([], [], [], [])
+    for (i in 0 until rows.ids.size) {
+        if (rows.ends[i] > call.begin) break
+        if ((i & 63) == 0 && bootstrapAnalysisBudgetExpired()) return null
+        val id = rows.ids[i]
+        val target = result.symbols.get(id) ?? continue
+        val original = index.symbols.get(id) ?? continue
+        if (jsonStringify(original) != jsonStringify(target)) continue
+        kept.begins.append(rows.begins[i])
+        kept.ends.append(rows.ends[i])
+        kept.ids.append(id)
+        kept.types.append(rows.types[i])
+    }
+    if (!this.ownershipInputsCurrent(key.entry)) return null
+    if (bootstrapAnalysisBudgetExpired()) return null
+    this.graphNavigation = BootstrapNavigationRows(this.revision, uri, kept)
+    kept
+}
+
+private fun bootstrapNavigationProbe(var probe: BootstrapAnalysisService): BootstrapAnalysisGraphQueryIndex? {
+    val modules = bootstrapAnalysisGraphModules
+    val entry = bootstrapAnalysisGraphActiveEntry
+    val rewrites = bootstrapSourceRewrites
+    // The primary graph can replay import checks without loading modules
+    // again. Restore the entire lookup and use set, even on cancellation.
+    val savedImportRemapSources = bootstrapImportRemapSources
+    val savedImportRemapEntries = bootstrapImportRemapEntries
+    val savedAutoCopyImports = bootstrapAutoCopyImports
+    val savedExtensionCallOwners = bootstrapExtensionCallOwners
+    val savedStoreTypes = bootstrapStoreTypes
+    val savedIdentityInterned = bootstrapIdentityInterned
+    val savedModuleFreezeSnapshots = bootstrapModuleFreezeSnapshots
+    val savedModuleSharedHeld = bootstrapModuleSharedHeld
+    val savedModuleImportsCurrent = bootstrapModuleImportsCurrent
+    val savedStrictVisibilityTable = bootstrapStrictVisibilityTable
+    val savedStrictIdentityModules = bootstrapStrictIdentityModules
+    val savedStrictOptOutModules = bootstrapStrictOptOutModules
+    val savedStrictDeferredFindings = bootstrapStrictDeferredFindings
+    val savedUnusedImportEntry = bootstrapUnusedImportEntry
+    val savedUnusedImportEdges = bootstrapUnusedImportEdges
+    val savedUnusedImportChecked = bootstrapUnusedImportChecked
+    val savedImportUses = bootstrapImportUses
+    val savedImportUnnamedProviders = bootstrapImportUnnamedProviders
+    bootstrapModuleSharedHeld = null
+    bootstrapAnalysisGraphActiveEntry = ""
+    defer {
+        // A probe starts between requests, with no typed program in flight.
+        // Discard partial conversion and inferred-result records on every exit.
+        bootstrapAnalysisReleaseHeld()
+        bootstrapImportRemapSources = savedImportRemapSources
+        bootstrapImportRemapEntries = savedImportRemapEntries
+        bootstrapAutoCopyImports = savedAutoCopyImports
+        bootstrapExtensionCallOwners = savedExtensionCallOwners
+        bootstrapStoreTypes = savedStoreTypes
+        bootstrapIdentityInterned = savedIdentityInterned
+        bootstrapModuleFreezeSnapshots = savedModuleFreezeSnapshots
+        bootstrapModuleSharedHeld = savedModuleSharedHeld
+        bootstrapModuleImportsCurrent = savedModuleImportsCurrent
+        bootstrapStrictVisibilityTable = savedStrictVisibilityTable
+        bootstrapStrictIdentityModules = savedStrictIdentityModules
+        bootstrapStrictOptOutModules = savedStrictOptOutModules
+        bootstrapStrictDeferredFindings = savedStrictDeferredFindings
+        bootstrapUnusedImportEntry = savedUnusedImportEntry
+        bootstrapUnusedImportEdges = savedUnusedImportEdges
+        bootstrapUnusedImportChecked = savedUnusedImportChecked
+        bootstrapImportUses = savedImportUses
+        bootstrapImportUnnamedProviders = savedImportUnnamedProviders
+        bootstrapSubparserAppliedReset()
+        bootstrapAnalysisGraphActiveEntry = entry
+        bootstrapAnalysisGraphModules = modules
+        bootstrapSourceRewrites = rewrites
+    }
+    if (bootstrapAnalysisBudgetExpired()) return null
+    bootstrapAnalysisSampleAllocation("navigation probe")
+    val answer = probe.graphSnapshotRun(false)
+    if (!answer.get("complete").asBoolean() || bootstrapSubparserAppliedSources.size != 0 ||
+        answer.has("issues") || bootstrapAnalysisBudgetExpired()) return null
+    probe.graphQueryIndex
+}
+
 fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): string {
     val uri = params.getString("uri")
     if (!bootstrapAnalysisGraphUriValid(uri) || !params.get("offset").intAvailable() ||
@@ -3547,8 +3717,10 @@ fun BootstrapAnalysisService.graphQuery(id: int, method: string, params: Json): 
     if (offset > document.getString("text").size) return bootstrapAnalysisError(id,
         "invalid_params",
         "offset is outside the document")
-    val known = index.occurrences.get(bootstrapAnalysisGraphPath(uri))
-    val occurrences = if (known != null) known else BootstrapAnalysisOccurrenceSet([], [], [], [])
+    var known = index.occurrences.get(bootstrapAnalysisGraphPath(uri))
+    if (known == null && !outside && (method == "query/definition" || method == "query/hover") &&
+        !snapshot.get("complete").asBoolean()) known = this.navigationRows(index, uri, offset)
+    val occurrences = known ?? BootstrapAnalysisOccurrenceSet([], [], [], [])
     var low = 0
     var high = occurrences.begins.size
     while (low < high) {
