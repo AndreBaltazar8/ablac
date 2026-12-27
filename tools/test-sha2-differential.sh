@@ -13,7 +13,7 @@ mkdir -p "$out"
 seeds=${SHA2_SEEDS:-60}
 command -v node > /dev/null || { echo "sha2-differential: needs node (the oracle)" >&2; exit 1; }
 for mode in release fast; do
-    flags=(--no-cache)
+    flags=(--no-cache --stdlib-internals)
     [[ $mode == fast ]] && flags+=(--fast)
     "$compiler" build tests/cases/sha2-differential/streams.ab -o "$out/streams-$mode" "${flags[@]}" > "$out/build-$mode.log" 2>&1 ||
         { cat "$out/build-$mode.log" >&2; exit 1; }
@@ -22,5 +22,11 @@ for mode in release fast; do
     result=$(node tests/cases/sha2-differential/check.mjs "$out/digests-$mode.txt" 524288) ||
         { echo "sha2-differential ($mode): $result" >&2; exit 1; }
     echo "ok   $mode: $result"
+    # On a CPU with SHA-256 instructions the run above used them: the portable code must give the same digests.
+    "$root/tools/run-limited.sh" "$out/streams-$mode" 1 "$seeds" 524288 portable > "$out/portable-$mode.txt" ||
+        { echo "sha2-differential ($mode): the portable run failed" >&2; exit 1; }
+    cmp "$out/digests-$mode.txt" "$out/portable-$mode.txt" ||
+        { echo "sha2-differential ($mode): the portable code disagrees with the CPU's instructions" >&2; exit 1; }
+    echo "ok   $mode: the portable code agrees"
 done
 echo "sha2-differential ok"

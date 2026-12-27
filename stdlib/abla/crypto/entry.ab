@@ -3,6 +3,7 @@
 // only for compatibility with legacy protocols; use SHA-256 for new designs.
 // AES and RSA live in abla/crypto/aes and abla/crypto/rsa.
 
+import "sha256.ab"
 import "abla/bytes"
 import "abla/ct"
 import "abla/unsafe/memory"
@@ -97,7 +98,13 @@ private fun cryptoSha256Constants(): array<int> = [
 private val CRYPTO_ZERO_BYTES = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 
 // Returns the 32 raw SHA-256 digest bytes of `value`.
-fun sha256(value: string): string {
+fun sha256(value: string): string =
+    if (ablaCompileTimeNativeHost()) cryptoSha256Whole(value)
+    else if (ablaAtCompileTime()) cryptoSha256Portable(value)
+    else cryptoSha256Whole(value)
+
+// The evaluator has no native memory: the same digests through a stream.
+private fun cryptoSha256Portable(value: string): string {
     val stream = sha256Stream()
     stream.update(value)
     stream.finish()
@@ -555,6 +562,15 @@ private @inline trusted fun sha256Pbkdf2Rounds(base: int, rounds: int): void {
 }
 // END SHA2 SECRET CORES
 
+// The eight words a SHA-256 starts from, in native order.
+private @inline trusted fun sha256InitialState(): int =
+    nativeStaticBytes("\x67\xe6\x09\x6a\x85\xae\x67\xbb\x72\xf3\x6e\x3c\x3a\xf5\x4f\xa5\x7f\x52\x0e\x51\x8c\x68\x05\x9b\xab\xd9\x83\x1f\x19\xcd\xe0\x5b")
+
+private @inline trusted fun sha256Blocks(state: int, input: int, blocks: int, words: int): void {
+    if (sha256Hardware()) sha256HardwareBlocks(state, input, blocks, sha256Constants())
+    else sha256CoreBlocks(state, input, blocks, words)
+}
+
 
 // ---- Secrets held in strings ----
 // A string is immutable memory shared freely: `slice` is a view of its parent (the same bytes, no copy), `+` of strings
@@ -620,7 +636,10 @@ trusted fun cryptoStringEndsItsBuffer(value: string): bool {
 }
 // The cores' scratch is wiped before it is freed (it held a key's state and schedule).
 private trusted fun cryptoWipe(address: int, size: int): void {
-    for (i in 0 until size) ablaUnsafeVolatileStoreU8(address + i, 0)
+    // Whole words where the address allows them: a short hash spends as long on a wipe by bytes as on its block.
+    val words = if ((address & 7) == 0) size / 8 else 0
+    for (i in 0 until words) ablaUnsafeVolatileStoreU64(address + i * 8, 0)
+    for (i in words * 8 until size) ablaUnsafeVolatileStoreU8(address + i, 0)
     return
 }
 
@@ -641,12 +660,78 @@ private fun Sha256Stream.runBlocks(input: string, offset: int, blocks: int): voi
     return
 }
 
+// SHA-256 of whole texts in one scratch at `base`: the state (32 bytes), the schedule (256) and the last one or two blocks (128).
+private @inline trusted fun cryptoSha256Begin(base: int): void {
+    val start = sha256InitialState()
+    for (k in 0 until 8) sha2Store(base + k * 4, sha2Load(start + k * 4))
+}
+
+// Hashes the last `size` bytes, at `from`, after `before` bytes (whole blocks) that the state already holds. `from` is not in the scratch.
+private trusted fun cryptoSha256End(base: int, from: int, size: int, before: int): void {
+    val tail = base + 288
+    val whole = size / 64
+    if (whole > 0) sha256Blocks(base, from, whole, base + 32)
+    // What is left, the 1 bit, zeros up to 56 mod 64 and the length in bits.
+    val left = size - whole * 64
+    val end = if (left < 56) 64 else 128
+    val bits = (before + size) * 8
+    if (left > 0) ablaUnsafeCopyMemory(tail, from + whole * 64, left)
+    ablaUnsafeStoreU8(nativePointerFromAddress(tail + left), 128)
+    for (at in left + 1 until end - 8) ablaUnsafeStoreU8(nativePointerFromAddress(tail + at), 0)
+    for (k in 0 until 8) ablaUnsafeStoreU8(nativePointerFromAddress(tail + end - 8 + k), (bits >>> (56 - k * 8)) & 255)
+    sha256Blocks(base, tail, end / 64, base + 32)
+}
+
+private trusted fun cryptoSha256Digest(base: int): string {
+    val output = nativeByteBuffer(33)
+    val to = ablaUnsafePointerAddress(output.pointerAt(0))
+    for (k in 0 until 8) sha2Store(to + k * 4, sha2Big(base + k * 4))
+    ablaUnsafeStoreU8(output.pointerAt(32), 0)
+    output.adoptString(32)
+}
+
+private trusted fun cryptoSha256Whole(value: string): string {
+    val memory = ablaUnsafeAllocate(416)
+    val base = ablaUnsafePointerAddress(memory)
+    cryptoSha256Begin(base)
+    cryptoSha256End(base, ablaUnsafeStringAddress(value), value.size, 0)
+    val digest = cryptoSha256Digest(base)
+    cryptoWipe(base, 416)
+    ablaUnsafeFree(memory)
+    digest
+}
+
+// HMAC-SHA-256. The scratch also holds the inner digest (32 bytes at 416); all of it is wiped, and so is the digest of a long key.
+private trusted fun cryptoHmacSha256Whole(key: string, message: string): string {
+    val short = if (key.size > 64) cryptoSha256Whole(key) else key
+    val memory = ablaUnsafeAllocate(448)
+    val base = ablaUnsafePointerAddress(memory)
+    val keyAt = ablaUnsafeStringAddress(short)
+    val inner = base + 416
+    for (half in 0 until 2) {
+        val mask = if (half == 0) 54 else 92
+        for (i in 0 until 64) ablaUnsafeStoreU8(nativePointerFromAddress(base + 288 + i),
+            if (i < short.size) ablaUnsafeLoadU8(nativePointerFromAddress(keyAt + i)) ^ mask else mask)
+        cryptoSha256Begin(base)
+        sha256Blocks(base, base + 288, 1, base + 32)
+        if (half == 0) {
+            cryptoSha256End(base, ablaUnsafeStringAddress(message), message.size, 64)
+            for (k in 0 until 8) sha2Store(inner + k * 4, sha2Big(base + k * 4))
+        } else cryptoSha256End(base, inner, 32, 64)
+    }
+    val digest = cryptoSha256Digest(base)
+    cryptoWipe(base, 448)
+    ablaUnsafeFree(memory)
+    if (key.size > 64) cryptoWipeOwned(short)
+    digest
+}
+
 private trusted fun cryptoSha256Run(var state: array<int>, input: string, offset: int,
     blocks: int): void {
     val memory = ablaUnsafeAllocate(288)
     val base = ablaUnsafePointerAddress(memory)
     for (k in 0 until 8) sha2Store(base + k * 4, secretU32(u32(state[k])))
-    sha256CoreBlocks(base, ablaUnsafeStringAddress(input) + offset, blocks, base + 32)
+    sha256Blocks(base, ablaUnsafeStringAddress(input) + offset, blocks, base + 32)
     for (k in 0 until 8) state[k] = int(sha2Load(base + k * 4).declassify())
     cryptoWipe(base, 288)
     ablaUnsafeFree(memory)
@@ -795,7 +880,12 @@ trusted fun Sha256Stream.finish(): string {
 }
 
 // Returns the 32 raw HMAC-SHA-256 bytes for `message` with `key`.
-fun hmacSha256(key: string, message: string): string {
+fun hmacSha256(key: string, message: string): string =
+    if (ablaCompileTimeNativeHost()) cryptoHmacSha256Whole(key, message)
+    else if (ablaAtCompileTime()) cryptoHmacSha256Portable(key, message)
+    else cryptoHmacSha256Whole(key, message)
+
+private fun cryptoHmacSha256Portable(key: string, message: string): string {
     var normalized = key
     val hashedKey = key.size > 64
     if (hashedKey) {
@@ -895,7 +985,7 @@ private trusted fun cryptoPbkdf2Rest(password: string, first: string, rounds: in
         val state = base + 288 + half * 32
         for (k in 0 until 8) sha2Store(state + k * 4, secretU32(u32(start[k])))
         val pad = cryptoHmacPad(normalized, 64, if (half == 0) 54 else 92)
-        sha256CoreBlocks(state, ablaUnsafeStringAddress(pad), 1, base + 32)
+        sha256Blocks(state, ablaUnsafeStringAddress(pad), 1, base + 32)
         cryptoWipeOwned(pad)
     }
     if (hashedKey) cryptoWipeOwned(normalized)
@@ -910,7 +1000,8 @@ private trusted fun cryptoPbkdf2Rest(password: string, first: string, rounds: in
         sha2Store(base + 416 + k * 4, word)
     }
     cryptoWipeOwned(first)
-    sha256Pbkdf2Rounds(base, rounds)
+    if (sha256Hardware()) sha256HardwarePbkdf2(base, rounds, sha256Constants())
+    else sha256Pbkdf2Rounds(base, rounds)
     val output = nativeByteBuffer(33)
     for (k in 0 until 32) ablaUnsafeStoreU8(output.pointerAt(k), ablaUnsafeLoadU8(nativePointerFromAddress(base + 416 + k)))
     ablaUnsafeStoreU8(output.pointerAt(32), 0)

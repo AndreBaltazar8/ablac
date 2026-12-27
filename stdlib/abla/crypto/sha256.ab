@@ -1,0 +1,110 @@
+// public: none
+// SHA-256 with the CPU's own instructions. abla/crypto takes these where the CPU has them and its portable core elsewhere;
+// the standard library's tests import this file (--stdlib-internals), no program does.
+import "abla/simd/target"
+import "../simd/raw.ab"
+import "../simd/byte-lanes.ab"
+import "../simd/sha256.ab"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+// One static word, not a `var` (a thread could not reach a `var`): 1 takes the portable core.
+private trusted fun sha256PortableCell(): i64* = nativePointerFromAddress(nativeStaticAllocate(4))
+
+// For tests: false takes the portable core on every CPU.
+trusted fun sha256SetHardware(enabled: bool): void {
+    ablaUnsafeStoreU32(sha256PortableCell(), if (enabled) 0 else 1)
+    return
+}
+
+// Whether to use the instructions: they are here and no test has turned them off. False at once on a target that never has them.
+@inline trusted fun sha256Hardware(): bool {
+    val arch = ablaSimdTargetArch()
+    if (arch != SIMD_ARCH_X86_64 && arch != SIMD_ARCH_AARCH64) return false
+    cpuHas("sha256") && ablaUnsafeLoadU32(sha256PortableCell()) == 0
+}
+
+// Swaps the bytes of each word.
+private @inline fun sha256Swap(v: u8x16): u8x16 =
+    u8x16Shuffle(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)
+
+/** SHA-256 over `blocks` 64-byte blocks at `input`, updating the eight words at `state`; `constants` is the 64 round
+ *  constants. No branch or address depends on the state or the input. */
+@target("sha256") @noinline trusted fun sha256HardwareBlocks(state: int, input: int, blocks: int, constants: int): void {
+    var abcd = ablaSimd_load_u32x4(state)
+    var efgh = ablaSimd_load_u32x4(state + 16)
+    for (block in 0 until blocks) {
+        val at = input + block * 64
+        var a = sha256Swap(u8x16LoadAddress(at)).asU32x4()
+        var b = sha256Swap(u8x16LoadAddress(at + 16)).asU32x4()
+        var c = sha256Swap(u8x16LoadAddress(at + 32)).asU32x4()
+        var d = sha256Swap(u8x16LoadAddress(at + 48)).asU32x4()
+        val abcdBefore = abcd
+        val efghBefore = efgh
+        var words = a
+        var next = abcd
+        // Four groups a turn: each names its words directly, and the state changes order only between turns.
+        for (turn in 0 until 3) {
+            val keys = constants + turn * 64
+            words = ablaSimd_add_u32x4(a, ablaSimd_load_u32x4(keys))
+            next = sha256Rounds(abcd, efgh, words)
+            efgh = sha256RoundsHigh(efgh, abcd, words)
+            abcd = next
+            a = sha256Schedule(a, b, c, d)
+            words = ablaSimd_add_u32x4(b, ablaSimd_load_u32x4(keys + 16))
+            next = sha256Rounds(abcd, efgh, words)
+            efgh = sha256RoundsHigh(efgh, abcd, words)
+            abcd = next
+            b = sha256Schedule(b, c, d, a)
+            words = ablaSimd_add_u32x4(c, ablaSimd_load_u32x4(keys + 32))
+            next = sha256Rounds(abcd, efgh, words)
+            efgh = sha256RoundsHigh(efgh, abcd, words)
+            abcd = next
+            c = sha256Schedule(c, d, a, b)
+            words = ablaSimd_add_u32x4(d, ablaSimd_load_u32x4(keys + 48))
+            next = sha256Rounds(abcd, efgh, words)
+            efgh = sha256RoundsHigh(efgh, abcd, words)
+            abcd = next
+            d = sha256Schedule(d, a, b, c)
+        }
+        words = ablaSimd_add_u32x4(a, ablaSimd_load_u32x4(constants + 192))
+        next = sha256Rounds(abcd, efgh, words)
+        efgh = sha256RoundsHigh(efgh, abcd, words)
+        abcd = next
+        words = ablaSimd_add_u32x4(b, ablaSimd_load_u32x4(constants + 208))
+        next = sha256Rounds(abcd, efgh, words)
+        efgh = sha256RoundsHigh(efgh, abcd, words)
+        abcd = next
+        words = ablaSimd_add_u32x4(c, ablaSimd_load_u32x4(constants + 224))
+        next = sha256Rounds(abcd, efgh, words)
+        efgh = sha256RoundsHigh(efgh, abcd, words)
+        abcd = next
+        words = ablaSimd_add_u32x4(d, ablaSimd_load_u32x4(constants + 240))
+        next = sha256Rounds(abcd, efgh, words)
+        efgh = sha256RoundsHigh(efgh, abcd, words)
+        abcd = next
+        abcd = ablaSimd_add_u32x4(abcd, abcdBefore)
+        efgh = ablaSimd_add_u32x4(efgh, efghBefore)
+    }
+    ablaSimd_store_u32x4(state, abcd)
+    ablaSimd_store_u32x4(state + 16, efgh)
+}
+
+/** The PBKDF2 rounds after the first, on the 448 bytes that abla/crypto lays out: state, scratch, the two pad states at
+ *  288, the block at 352 and the running xor at 416. Only `rounds`, which is public, decides a branch. */
+@target("sha256") @noinline trusted fun sha256HardwarePbkdf2(base: int, rounds: int, constants: int): void {
+    val block = base + 352
+    val total = base + 416
+    for (round in 0 until rounds) {
+        for (half in 0 until 2) {
+            val pad = base + 288 + half * 32
+            u8x16LoadAddress(pad).storeAddress(base)
+            u8x16LoadAddress(pad + 16).storeAddress(base + 16)
+            sha256HardwareBlocks(base, block, 1, constants)
+            sha256Swap(u8x16LoadAddress(base)).storeAddress(block)
+            sha256Swap(u8x16LoadAddress(base + 16)).storeAddress(block + 16)
+        }
+        ablaSimd_xor_u8x16(u8x16LoadAddress(total), u8x16LoadAddress(block)).storeAddress(total)
+        ablaSimd_xor_u8x16(u8x16LoadAddress(total + 16), u8x16LoadAddress(block + 16)).storeAddress(total + 16)
+    }
+}
