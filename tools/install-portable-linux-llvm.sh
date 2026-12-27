@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the checksum-pinned cohort into a release job's scratch directory.
 set -euo pipefail
-[[ $# == 1 ]] || { echo "usage: $0 <scratch-directory>" >&2; exit 2; }
+[[ $# == 1 || $# == 2 ]] || { echo "usage: $0 <scratch-directory> [local-archive]" >&2; exit 2; }
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=tools/llvm-linux-portable-pins.sh
 source "$root/tools/llvm-linux-portable-pins.sh"
@@ -16,7 +16,11 @@ work=$(realpath -- "$1")
 name=$LLVM_LINUX_PORTABLE_NAME
 archive="$work/$name.tar.xz"
 url="https://github.com/AndreBaltazar8/llvm-project/releases/download/$LLVM_LINUX_PORTABLE_TAG/$name.tar.xz"
-curl -fsSL --retry 3 "$url" -o "$archive"
+if [[ $# == 2 ]]; then
+    archive=$2
+else
+    curl -fsSL --retry 3 "$url" -o "$archive"
+fi
 printf '%s  %s\n' "$LLVM_LINUX_PORTABLE_SHA256" "$archive" | sha256sum --check --strict >&2
 tar -xJf "$archive" -C "$work"
 prefix="$work/$name"

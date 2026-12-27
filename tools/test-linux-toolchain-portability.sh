@@ -48,10 +48,10 @@ while IFS= read -r -d '' file; do
 done < <(find "$root" -type f -print0)
 [[ $checked -gt 0 ]] || { echo 'toolchain portability: no ELF file found' >&2; exit 1; }
 [[ $failures -eq 0 ]] || exit 1
-for image in \
-    ubuntu:22.04@sha256:3b06811b2afd352be909dd088a004166d665dc76d38b13eada33522a9d915c6f \
-    almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047; do
-    docker run --rm --network none -v "$root:/opt/abla:ro" "$image" bash -ceu '
+# shellcheck source=tools/linux-smoke-images.sh
+source "$(dirname "$0")/linux-smoke-images.sh"
+for image in "${portability_images[@]}"; do
+    "${smoke_docker[@]}" -v "$root:/opt/abla:ro" "$image" bash -ceu '
         export PATH=/opt/abla/bin:/usr/bin:/bin
         test "$(ablac --version | cut -d" " -f1)" = ablac
         mkdir -p /tmp/smoke && cd /tmp/smoke

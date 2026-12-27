@@ -12,8 +12,9 @@ if [[ $# -ne 1 || ! -x $1/bin/ablac ]]; then
     exit 2
 fi
 root=$(realpath "$1")
-image=ubuntu:24.04@sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5
-docker run --rm --network none -v "$root:/opt/abla:ro" "$image" bash -ceu '
+# shellcheck source=tools/linux-smoke-images.sh
+source "$(dirname "$0")/linux-smoke-images.sh"
+"${smoke_docker[@]}" -v "$root:/opt/abla:ro" "$bare_image" bash -ceu '
     for development in gcc cc ld /usr/lib/x86_64-linux-gnu/crti.o \
         /usr/lib/x86_64-linux-gnu/libc.so; do
         if command -v "$development" >/dev/null 2>&1 || [[ -e $development ]]; then

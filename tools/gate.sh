@@ -67,6 +67,8 @@ common=$(git -C "$tree" rev-parse --path-format=absolute --git-common-dir 2> /de
 slot=${FAIR_FLOCK:-$(dirname -- "$(dirname -- "$common")")/novakind/tools/fair-flock}
 [[ -x $slot || $dry == 1 ]] || { echo "gate: no fair-flock at $slot (set FAIR_FLOCK)" >&2; exit 2; }
 log=$tree/build/gate/gate.log
+package=false
+if ((release)) && [[ $(uname -s)/$(uname -m) == Linux/x86_64 ]]; then package=true; fi
 android_tests=false
 if [[ $(uname -s)/$(uname -m) == Linux/x86_64 && ${ABLA_NIX_ANDROID_TESTS:-1} != 0 &&
       -f $tree/nix/android-tests.nix ]]; then
@@ -78,6 +80,10 @@ else
     mkdir -p "$tree/build/gate"
     [[ -e $tree/build/ablac ]] || ln -s ../tools/run-limited-compiler.sh "$tree/build/ablac"
     echo "queued $(date -u +%FT%TZ) slot $n cpus $cpus jobs $jobs" > "$log"
+    if [[ $package == true ]]; then
+        "$tree/tools/gate-linux-package.sh" --preflight >> "$log" 2>&1 ||
+            { tail -10 "$log" >&2; echo "exit=1" >> "$log"; exit 1; }
+    fi
     if [[ $android_tests == true ]]; then
         # Realize the large inputs before taking a shared test/build slot.
         echo "Preparing pinned Android test inputs" >> "$log"
@@ -198,11 +204,18 @@ repeat_codegen() {
     fi
 }
 
+linux_package() {
+    if [[ $package == true ]]; then
+        step package "time taskset -c $cpus tools/gate-linux-package.sh --check $cpus"
+    fi
+}
+
 step builds "$seed_step
         $stages
         cp build/gate/stage2 build/ablac.bin
         $self_rebuild" &&
     repeat_codegen &&
+    linux_package &&
     step suite "rm -f build/test-logs/*.log 2>/dev/null || true
         $suite" &&
     if ((release)); then
