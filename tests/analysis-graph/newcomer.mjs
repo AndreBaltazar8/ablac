@@ -37,3 +37,11 @@ function check(name, source, expected, absent, count = 1) {
 const http = 'import "abla/http"\nfun main { val c = httpIpv4Client("localhost", "127.0.0.1", 80)\n';
 check('http-get', http + 'c.get("/x?q=2") }', ['c.send(httpGet("/x?q=2"))']);
 check('http-get-number', http + 'c.get(2) }', [], 'httpGet');
+
+const print = 'import "abla/io"\nclass Problem(val reason: string, val message: string)\nfun main { val p = Problem("a", "b")\n';
+check('print-field', print + 'println(p) }', ['${p.message}', 'Text'], 'p.reason');
+check('template-field', print + 'println("${p}") }', ['${p.message}', 'Text']);
+check('json-failure', 'import "abla/io"\nimport "abla/json"\nfun main { val parsed = jsonParse("{"); println("${parsed.error}") }', ['${parsed.error.message}', 'Text']);
+check('reason-first', 'import "abla/io"\nclass Fault(val reason: string, val error: string)\nfun f(p: Fault) { println(p) }\nfun main {}', ['${p.reason}'], 'p.error');
+check('error-last', 'import "abla/io"\nclass Fault(val message: int, val error: string)\nfun f(p: Fault) { println(p) }\nfun main {}', ['${p.error}'], 'p.message');
+check('template-number', 'import "abla/io"\nclass Code(val message: int)\nfun main { val p = Code(2); println("$p") }', [], 'p.message');
