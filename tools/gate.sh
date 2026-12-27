@@ -168,7 +168,7 @@ else
     self_rebuild='make self-rebuild'
 fi
 if ((release)); then
-    suite_env='RUN_TESTS_FULL=1 '
+    suite_env='RUN_TESTS_FULL=1 ABLA_TEST_GC_LAZY_MUTANTS=1 '
 else
     suite_env=
 fi

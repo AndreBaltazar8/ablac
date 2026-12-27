@@ -18,14 +18,18 @@ node "$cases/check.mjs" "$output_directory/browser-frontend.wasm" 20
 # Force baseline Wasm frames for the development module's first compile.
 node --liftoff-only --stack-size=984 "$project_root/tools/playground/frontend-check.mjs" --cold-hello \
     "$output_directory/browser-frontend.wasm" "$project_root"
+set --
 if command -v wasmtime >/dev/null; then
+    set -- "$compiler" 4
     for program in compiled-hello compiled-plain compiled-answer compiled-template compiled-loop \
         compiled-u64 compiled-named-u64 compiled-named-int compiled-u8 compiled-u16 compiled-u32; do
         (cd "$project_root" && "$compiler" build "$cases/$program.ab" --target wasm32-wasi \
             --fast --no-cache -o "$output_directory/$program.wasm")
     done
+else
+    echo "guest fuzz: CLI comparison skipped (wasmtime is missing)"
 fi
 node "$project_root/tools/playground/frontend-check.mjs" \
     "$output_directory/browser-frontend.wasm" "$project_root" "$output_directory"
 node "$project_root/tools/playground/guest-check.mjs"
-node "$project_root/tools/playground/guest-fuzz.mjs" "$output_directory/browser-frontend.wasm" "$project_root" 40 1
+node "$project_root/tools/playground/guest-fuzz.mjs" "$output_directory/browser-frontend.wasm" "$project_root" 40 1 "$@"

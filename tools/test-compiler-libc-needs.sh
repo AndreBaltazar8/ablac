@@ -9,7 +9,7 @@
 #
 # Needs LLVM's static archives, which the pinned shell's LLVM does not carry: ABLA_STATIC_LLVM_LIB names a directory with
 # libLLVM*.a (and ABLA_STATIC_ZLIB one with libz.a when the C compiler finds none). Without them the test says so and
-# passes (CI gets them once the LLVM release publishes them).
+# passes. The Linux static job requires these archives.
 # Usage: tools/test-compiler-libc-needs.sh [compiler]
 set -euo pipefail
 export LC_ALL=C

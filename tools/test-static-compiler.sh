@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # #806 step C: the statically linked compiler (src/orc_main_static.ab on LLVM's static archives and Abla's own C library, no libc) is a static-pie executable
-# with no needed library, and it builds programs byte for byte as the ordinary compiler does. Builds build/ablac-static, then builds each program of
+# with no needed library, and it builds programs byte for byte as the ordinary compiler does. Builds the static compiler unless supplied, then builds each program of
 # tests/cases/libc-imports with both and compares the executables. With several workers (the C library's pthread family is futex locks over the runtime's threads).
 # Needs the static archives, which the pinned shell's LLVM does not carry (ABLA_STATIC_LLVM_LIB, and ABLA_STATIC_ZLIB when the C compiler finds no libz.a);
-# without them it says so and passes (CI gets them once the LLVM release publishes them).
-# Usage: tools/test-static-compiler.sh [compiler]
+# without them it says so and passes. The Linux static job requires these archives.
+# Usage: tools/test-static-compiler.sh [compiler [existing-static-compiler]]
 set -euo pipefail
 export LC_ALL=C
 compiler=${1:-build/ablac}
@@ -20,8 +20,13 @@ fi
 out=build/static-compiler
 rm -rf "$out"
 mkdir -p "$out"
-tools/build-static-compiler.sh "$compiler" "$out/ablac-static" > "$out/build.log" 2>&1 ||
-    { echo 'static compiler: the build failed' >&2; tail -8 "$out/build.log" >&2; exit 1; }
+if [[ -n ${2:-} ]]; then
+    # CI already built the exact image used by the rest of the static job.
+    cp --reflink=auto "$2" "$out/ablac-static"
+else
+    tools/build-static-compiler.sh "$compiler" "$out/ablac-static" > "$out/build.log" 2>&1 ||
+        { echo 'static compiler: the build failed' >&2; tail -8 "$out/build.log" >&2; exit 1; }
+fi
 needed=$(readelf -d "$out/ablac-static" | grep -c '(NEEDED)' || true)
 [[ $needed == 0 ]] || { echo "static compiler: $needed needed libraries" >&2; readelf -d "$out/ablac-static" >&2; exit 1; }
 file -b "$out/ablac-static" | grep 'static-pie linked' >/dev/null || { echo 'static compiler: not a static-pie image' >&2; exit 1; }
