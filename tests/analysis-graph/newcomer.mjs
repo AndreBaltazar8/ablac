@@ -88,3 +88,7 @@ check('port-dict', 'fun main { val vars = {"a": 5, "b": 3} }', ['Map<string,int>
 check('port-mixed', 'fun main { val vars = {"a": 5, "b": true} }', ['.set(key, value)'], 'Map<string,int>');
 check('port-unknown', 'fun main { val vars = {"a": x} }', ['.set(key, value)'], 'Map<string');
 check('port-other', 'fun main { val x = 1 2 }', [], 'create a map');
+
+const pathStart = 'import "abla/fs"\nfun main { val root = Path("."); val files = root.';
+check('port-glob', pathStart + 'rglob("*") }', ['abla/fs/walk', 'root.walk()', 'next()']);
+check('port-glob-other', 'class Root\nfun main { Root().rglob("*") }', [], 'abla/fs/walk');
