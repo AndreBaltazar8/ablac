@@ -220,7 +220,19 @@ total = 5
 ratio = 3.75
 ```
 
-For a nonempty string with non-null `data`, the print above reads exactly
+For a wrong total, break on the line that uses the quantity and unit price.
+With a string `label`, an integer array `items` and an object `item`, inspect
+the inputs together before stepping past the calculation.
+
+```text
+(gdb) info locals
+(gdb) print *label.data@label.length
+(gdb) print *items.data@items.length
+(gdb) print item.cents
+(gdb) next
+```
+
+For a nonempty string with non-null `data`, the bounded string print reads exactly
 `label.length` bytes. A plain `print label` can show neighbouring data in
 a shared buffer. Check the preview before sharing a debugger transcript.
 
@@ -446,6 +458,38 @@ module's `sourceMappingURL` section (`WebAssembly.Module.customSections`), fetch
 the map, decode its mappings (one generated line; the column is the module
 byte offset that stack frames print as `:0x…`), and look up each frame's
 offset — the greatest mapped offset at or below it.
+
+## When a map keeps growing
+
+A rising heap can mean the program still needs every value it has stored.
+Run with `ABLA_GC_TRACE=1` and compare the live bytes **after** successive
+collections. If they keep increasing, print the sizes of long-lived maps at
+the same points. A [memory census](make-a-program-faster.md#count-what-the-loop-creates)
+can show what kinds of objects accumulate.
+
+This cache is meant to keep one record per user. Try changing the key to
+`"$user"` and run it again. With a request number in the key it adds 10,000
+entries per batch. With the user alone it stays at 100.
+
+```abla
+import "abla/memory"
+import "abla/io"
+
+fun main {
+    val cache = Map<string, string>()
+    for (batch in 0 until 8) {
+        for (i in 0 until 10000) {
+            val user = i % 100
+            cache.set("$user/$batch/$i", "cached record $user/$i")
+        }
+        memoryCollect()
+        println("$batch ${cache.size} ${memoryLiveBytes()}")
+    }
+}
+```
+
+The collection here makes checkpoints comparable. Remove it after the
+experiment. Collection cannot free entries still reachable through the map.
 
 ## Collector stress: `ABLA_GC_STRESS=1`
 
