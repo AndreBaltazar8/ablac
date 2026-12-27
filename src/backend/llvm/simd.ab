@@ -43,11 +43,13 @@ fun bootstrapLlvmSimdTargetFeatures(triple: string, features: string): string {
             else if (feature == "avx512bw") "+avx512f,+avx512bw"
             else if (feature == "sse41") "+sse4.1"
             else if (feature == "ssse3") "+ssse3"
+            else if (feature == "sha256") "+sha,+sse4.1,+ssse3"
             else ""
         } else if (arch == BOOTSTRAP_SIMD_ARCH_AARCH64 && (feature == "aes" || feature ==
             "clmul")) {
             "+aes"
-        } else ""
+        } else if (arch == BOOTSTRAP_SIMD_ARCH_AARCH64 && feature == "sha256") "+sha2"
+        else ""
         if (llvm != "") result = if (result == "") llvm else "$result,$llvm"
     }
     result
@@ -187,7 +189,7 @@ fun bootstrapLlvmEmitSimdTrap(
 // ID_AA64ISAR0_EL1, which Linux emulates for user code, and fixed on Apple's chips and on Windows, whose
 // systems forbid reading it (Windows ends the program with STATUS_ILLEGAL_INSTRUCTION, 0xc000001d: the
 // ARM64 TLS server of tests/cases/windows/https-loopback.ab died of it in aesGcmKeyOwner) and whose chips
-// all have AES and PMULL (Windows 11 on ARM requires the Armv8 cryptographic extension).
+// all have AES, PMULL and SHA-256 (Windows 11 on ARM requires the Armv8 cryptographic extension).
 fun bootstrapLlvmEmitCpuProbe(
     backend: BootstrapLlvmBackend,
     leaf: i64*,
@@ -197,7 +199,7 @@ fun bootstrapLlvmEmitCpuProbe(
     val arch = bootstrapLlvmSimdArch(backend.targetTriple)
     if (arch == BOOTSTRAP_SIMD_ARCH_AARCH64) {
         if (bootstrapTextContains(backend.targetTriple, "apple") ||
-            bootstrapTextContains(backend.targetTriple, "windows")) return LLVMConstInt(backend.i64Type, 32, 0)
+            bootstrapTextContains(backend.targetTriple, "windows")) return LLVMConstInt(backend.i64Type, 32 | 4096, 0)
         val type = bootstrapLlvmFunctionType(backend, backend.i64Type, [])
         val assembly = "mrs $0, ID_AA64ISAR0_EL1"
         val constraints = "=r"
@@ -297,6 +299,7 @@ fun bootstrapLlvmEmitSimdHardware(
         } else bootstrapLlvmEmitSimdTrap(backend, storage, instruction, quads)
         return true
     }
+    if (name.startsWith("sha256")) return bootstrapLlvmEmitSimdSha256(backend, storage, instruction, arch)
     val unary = name == "aesInvMixColumns"
     if (instruction.operands.size != (if (unary) 1 else 2)) return false
     val state = bootstrapLlvmScalarOperand(backend, storage, instruction.operands[0], "u8x16")
@@ -345,6 +348,65 @@ fun bootstrapLlvmEmitSimdHardware(
         bootstrapLlvmSetNativeValue(backend, storage, instruction.result, done)
     } else bootstrapLlvmEmitSimdTrap(backend, storage, instruction, bytes)
     true
+}
+
+// Four SHA-256 rounds, or the next four message words. The names mean what AArch64's instructions do:
+// state as (a, b, c, d) and (e, f, g, h). x86's SHA256RNDS2 does two rounds on (f, e, b, a) and
+// (h, g, d, c), so each half of the state asks for the same two and LLVM keeps one copy; between
+// consecutive calls the reorderings cancel.
+private fun bootstrapLlvmEmitSimdSha256(
+    backend: BootstrapLlvmBackend,
+    var storage: BootstrapLlvmFunctionStorage,
+    instruction: BootstrapInstruction,
+    arch: int
+): bool {
+    val name = instruction.text
+    val words = backend.type("u32x4")
+    if (instruction.operands.size != (if (name == "sha256Schedule") 4 else 3)) return false
+    if (arch != BOOTSTRAP_SIMD_ARCH_X86_64 && arch != BOOTSTRAP_SIMD_ARCH_AARCH64) {
+        bootstrapLlvmEmitSimdTrap(backend, storage, instruction, words)
+        return true
+    }
+    val inputs: array<i64*> = []
+    for (operand in instruction.operands) {
+        inputs.append(bootstrapLlvmScalarOperand(backend, storage, operand, "u32x4"))
+    }
+    val x86 = arch == BOOTSTRAP_SIMD_ARCH_X86_64
+    val prefix = if (x86) "llvm.x86.sha256" else "llvm.aarch64.crypto.sha256"
+    val result = if (name == "sha256Schedule") {
+        if (x86) {
+            val first = bootstrapLlvmSimdCall(backend, "${prefix}msg1", words, [inputs[0], inputs[1]])
+            val middle = bootstrapLlvmSimdWords(backend, inputs[2], inputs[3], [1, 2, 3, 4])
+            bootstrapLlvmSimdCall(backend, "${prefix}msg2", words,
+                [LLVMBuildAdd(backend.builder, first, middle, "sha256.words"), inputs[3]])
+        } else {
+            val first = bootstrapLlvmSimdCall(backend, "${prefix}su0", words, [inputs[0], inputs[1]])
+            bootstrapLlvmSimdCall(backend, "${prefix}su1", words, [first, inputs[2], inputs[3]])
+        }
+    } else if (!x86) {
+        bootstrapLlvmSimdCall(backend, if (name == "sha256Rounds") "${prefix}h" else "${prefix}h2", words, inputs)
+    } else {
+        val high = name == "sha256RoundsHigh"
+        val abcd = inputs[if (high) 1 else 0]
+        val efgh = inputs[if (high) 0 else 1]
+        val abef = bootstrapLlvmSimdWords(backend, abcd, efgh, [5, 4, 1, 0])
+        val cdgh = bootstrapLlvmSimdWords(backend, abcd, efgh, [7, 6, 3, 2])
+        val later = bootstrapLlvmSimdWords(backend, inputs[2], inputs[2], [2, 3, 2, 3])
+        val two = bootstrapLlvmSimdCall(backend, "${prefix}rnds2", words, [cdgh, abef, inputs[2]])
+        val four = bootstrapLlvmSimdCall(backend, "${prefix}rnds2", words, [abef, two, later])
+        bootstrapLlvmSimdWords(backend, four, two, if (high) [1, 0, 5, 4] else [3, 2, 7, 6])
+    }
+    bootstrapLlvmSetNativeValue(backend, storage, instruction.result, result)
+    true
+}
+
+// Lanes of two u32x4, by index into both.
+private fun bootstrapLlvmSimdWords(
+    backend: BootstrapLlvmBackend, left: i64*, right: i64*, lanes: array<int>
+): i64* {
+    val mask: array<i64*> = []
+    for (lane in lanes) mask.append(LLVMConstInt(backend.i32Type, lane, 0))
+    LLVMBuildShuffleVector(backend.builder, left, right, bootstrapLlvmConstVector(mask), "simd.words")
 }
 
 fun bootstrapLlvmSimdCompare(

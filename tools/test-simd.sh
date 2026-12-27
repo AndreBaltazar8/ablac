@@ -46,6 +46,7 @@ echo "ok   x86-64: release and --fast, cpu has aes/clmul/avx2 where /proc/cpuinf
 llvm-objdump -d "$out/native" > "$out/native.s"
 llvm-objdump -d "$out/native-release" > "$out/native-release.s"
 grep -q aesenc "$out/native.s" || { echo "no aesenc in the program" >&2; exit 1; }
+grep -q sha256rnds2 "$out/native.s" || { echo "no sha256rnds2 in the program" >&2; exit 1; }
 grep -q 'pshufb' "$out/native.s" || { echo "no SSSE3 byte shuffle in the program" >&2; exit 1; }
 grep -qE 'roundps|roundpd' "$out/native.s" || { echo "no SSE4.1 lane rounding in the program" >&2; exit 1; }
 grep -q 'vpgatherqq' "$out/native.s" || { echo "no AVX2 array gather in the program" >&2; exit 1; }
@@ -98,6 +99,7 @@ if aarch64_runner_available; then
     "$compiler" build "$cases/gather-bounds.ab" --target aarch64-linux -o "$out/aarch64-gather-bounds" --no-cache
     llvm-objdump -d "$out/aarch64" > "$out/aarch64.s"
     grep -q 'aese' "$out/aarch64.s" || { echo "no AESE in the AArch64 program" >&2; exit 1; }
+    grep -q 'sha256h2' "$out/aarch64.s" || { echo "no SHA256H2 in the AArch64 program" >&2; exit 1; }
     grep -q 'pmull' "$out/aarch64.s" || { echo "no PMULL in the AArch64 program" >&2; exit 1; }
     grep -qE '[[:space:]]tbl[[:space:]]' "$out/aarch64.s" || { echo "no NEON table lookup in the program" >&2; exit 1; }
     grep -q 'frintn' "$out/aarch64.s" || { echo "no NEON ties-to-even rounding in the program" >&2; exit 1; }

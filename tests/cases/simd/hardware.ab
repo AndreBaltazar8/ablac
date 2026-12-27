@@ -90,6 +90,28 @@ fun roundKeys(key: string): array<string> {
     clmul(a, b, 0).bytes() + clmul(a, b, 1).bytes() + clmul(a, b, 16).bytes() + clmul(a, b, 17).bytes()
 }
 
+// One block, "abc" padded, with the round constants spelled out.
+@target("sha256")
+@noinline fun digestOfAbc(): string {
+    val keys = fromHex("428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2")
+    val words: array<u32x4> = [u32x4(u32(1633837952), u32(0), u32(0), u32(0)), u32x4Splat(u32(0)), u32x4Splat(u32(0)),
+        u32x4(u32(0), u32(0), u32(0), u32(24))]
+    val first = u32x4(u32(1779033703), u32(3144134277), u32(1013904242), u32(2773480762))
+    val second = u32x4(u32(1359893119), u32(2600822924), u32(528734635), u32(1541459225))
+    var abcd = first
+    var efgh = second
+    for (group in 0 until 16) {
+        if (group >= 4) words.append(sha256Schedule(words[group - 4], words[group - 3], words[group - 2], words[group - 1]))
+        val key = bigEndian(u8x16Load(keys, group * 16))
+        val before = abcd
+        abcd = sha256Rounds(abcd, efgh, words[group] + key)
+        efgh = sha256RoundsHigh(efgh, before, words[group] + key)
+    }
+    bigEndian((abcd + first).asU8x16()).bytes() + bigEndian((efgh + second).asU8x16()).bytes()
+}
+
+fun bigEndian(v: u8x16): u32x4 = u8x16Shuffle(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12).asU32x4()
+
 @target("avx2")
 @noinline fun wide(a: u32x8, b: f64x4): u32x8 = (a + a) ^ b.asU32x8()
 
@@ -109,6 +131,9 @@ fun simdHardwareChecks(): int {
             "0000000000000080" + "0200000000000000"
         if (toHex(products()) != expected) return 3
     }
+    if (cpuHas("sha256")) {
+        if (toHex(digestOfAbc()) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") return 5
+    }
     if (cpuHas("avx2")) {
         val a = u32x8Splat(u32(3))
         if (wide(a, f64x4Splat(0.0)).get(7) != u32(6)) return 4
@@ -120,7 +145,7 @@ fun simdHardwareChecks(): int {
     if (targetHas("simd128") != (arch == SIMD_ARCH_WASM)) return 7
     if (targetHas("aes")) return 8
     if (arch == SIMD_ARCH_WASM || arch == SIMD_ARCH_XTENSA) {
-        if (cpuHas("aes") || cpuHas("clmul") || cpuHas("avx2")) return 9
+        if (cpuHas("aes") || cpuHas("clmul") || cpuHas("avx2") || cpuHas("sha256")) return 9
     }
     0
 }

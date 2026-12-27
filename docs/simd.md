@@ -105,7 +105,8 @@ targets the operation traps, which code behind `cpuHas` never reaches.
 
 **Target-specific operations** have one meaning everywhere: `aesEncRound` is x86's `AESENC`, and
 on AArch64 `AESMC(AESE(state, 0)) ^ key`, since AESE adds the key first. `clmul`'s selector is
-PCLMULQDQ's. Key expansion has no operation: `AESKEYGENASSIST` has no ARM counterpart.
+PCLMULQDQ's. The SHA-256 rounds take the state as AArch64's `SHA256H` does, (a, b, c, d) and (e, f, g, h); on
+x86-64 the compiler reorders it for `SHA256RNDS2`. Key expansion has no operation: `AESKEYGENASSIST` has no ARM counterpart.
 
 ## Targets
 

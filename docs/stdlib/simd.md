@@ -77,7 +77,7 @@ conversions truncate and saturate, with NaN giving zero.
 | | |
 |---|---|
 | `targetHas(feature)` | every CPU of the build's target has it; constant in the code: `sse2` on x86-64, `neon` on AArch64, `simd128` on Wasm |
-| `cpuHas(feature)` | this CPU has it: `aes`, `clmul`, `avx2`, `sse41`, `ssse3`, `avx512f`, `avx512bw`, or what `targetHas` answers for |
+| `cpuHas(feature)` | this CPU has it: `aes`, `clmul`, `avx2`, `sse41`, `ssse3`, `avx512f`, `avx512bw`, `sha256`, or what `targetHas` answers for |
 | `simdTargetArch()` | `SIMD_ARCH_X86_64`, `SIMD_ARCH_AARCH64`, `SIMD_ARCH_WASM`, `SIMD_ARCH_XTENSA` or `SIMD_ARCH_OTHER`; constant in the code |
 
 A feature's name that neither function knows panics.
@@ -90,8 +90,10 @@ A feature's name that neither function knows panics.
 | `aesDecRound(state, key)`, `aesDecLastRound(state, key)` | decryption, keys as the equivalent inverse cipher has them |
 | `aesInvMixColumns(state)` | to turn an encryption key into a decryption one |
 | `clmul(a, b, selector)` | carry-less product of a 64-bit lane of each `u64x2`; a literal: bit 0 picks `a`'s, bit 4 `b`'s |
+| `sha256Rounds(abcd, efgh, words)`, `sha256RoundsHigh(efgh, abcd, words)` | four SHA-256 rounds on `u32x4`: the new (a, b, c, d), and the new (e, f, g, h). `words` are message words plus round constants |
+| `sha256Schedule(a, b, c, d)` | the four message words after those sixteen |
 
-These need a function marked `@target("aes")` or `@target("clmul")`, and `@target` code must be
+These need a function marked `@target("aes")`, `@target("clmul")` or `@target("sha256")`, and `@target` code must be
 reached only past a `cpuHas`: nothing checks that for you, and without the instruction the program
 dies with an illegal instruction. On targets without them they trap.
 
