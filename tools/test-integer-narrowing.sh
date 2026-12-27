@@ -28,7 +28,7 @@ err=$output_directory/invalid.err
 grep -q 'integer.narrowing:Pixel@[0-9]*:u8:i64' "$err"
 grep -q 'integer.narrowing:take@[0-9]*:u8:i64' "$err"
 grep -q 'integer.narrowing:Counter.add@[0-9]*:u16:i64' "$err"
-grep -q '^help: .*u8(value)' "$err"
+grep -q '^help: .*u8(…)' "$err"
 ! grep -q 'E_LLVM\|E_IR' "$err"
 
 # Omitted positional defaults used to silently truncate 256 to 0 and -1

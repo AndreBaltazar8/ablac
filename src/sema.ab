@@ -13026,6 +13026,17 @@ class BootstrapAnalyzer(
     }
 
     fun fail(code: string) {
+        if ((bootstrapCollectSentences || this.display != null) && code.startsWith("integer.narrowing:")) {
+            val offset = bootstrapDiagnosticCodeOffset(code)
+            if (offset >= 0) {
+                val parts = code.slice(offset, code.size).split(":")
+                if (parts.size == 3) {
+                    val target = bootstrapShownCodeType(parts[1])
+                    this.headline("This value is an `int`, but `$target` is required here.", bootstrapSemanticHelp(code),
+                        "Check the range before converting with `$target(…)`. A literal that fits needs no conversion.")
+                }
+            }
+        }
         val sentence = this.nextSentence
         if ((bootstrapCollectSentences || this.display != null) &&
             (code.startsWith("interface.affine-into-plain:HttpContextDispatcher:") ||
@@ -14173,8 +14184,13 @@ class BootstrapAnalyzer(
         reported.add(word)
         val mark = word.indexOf("__abla_generic_")
         val name = if (mark > 0) word.slice(0, mark) else word
-        this.headline("No type called `$name` is visible here.", bootstrapSemanticHelp("type.unknown:$name"),
-            "Check the spelling or import the module that declares this type.")
+        val help = when (name) {
+            "List" -> "For a list, use `array<T>`, for example `array<string>`."
+            "Promise" -> "A `task` produces a `Task<T>`, for example `Task<string>`. It starts when awaited."
+            "boolean" -> "Use `bool` for true or false."
+            else -> "Check the spelling or import the module that declares this type."
+        }
+        this.headline("No type called `$name` is visible here.", bootstrapSemanticHelp("type.unknown:$name"), help)
         this.failAtOffset("type.unknown:$name", owner.begin)
     }
 
@@ -25628,7 +25644,7 @@ private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: Bo
     if (name == "WaitGroup" && arguments.size == 0)
         return "Keep the thread handles in an array and join them with `for (worker in move(workers)) { await worker }`."
     if (name == "Channel" || name.startsWith("Channel<"))
-        return "For a bounded queue with `TVar` and `atomic`, see Coming from Go."
+        return "For a bounded queue, add `import \"abla/channel\"` and give the channel a capacity of at least 1, for example `Channel<int>(1)`."
     if (arguments.size == 1) {
         val type = bootstrapBorrowElementType(arguments[0])
         val array = bootstrapIsArrayType(type)
@@ -26144,6 +26160,21 @@ private fun bootstrapAsTemplate(expr: BootstrapExpression, text: string): string
 
 private fun bootstrapConversionRepair(var analyzer: BootstrapAnalyzer, expr: BootstrapExpression,
     expected: string, actual: string): string {
+    if (bootstrapIsTaskType(actual) && bootstrapTaskResultType(actual) == expected) {
+        val name = if (expr.kind == "identifier") bootstrapRepairSource(analyzer, expr) else ""
+        if (name != "") return "Use `await $name` to run the task and get its result."
+        return "Use `await` to run the task and get its result."
+    }
+    if (expected == "i64" && actual == "nullable:i64" && expr.kind == "call" &&
+        expr.text == "terminalColumns" && !analyzer.hasVisibleLocal(expr.text) &&
+        analyzer.standardModuleDeclaring(expr.text) == "abla/io/terminal")
+        return "The terminal width may be unknown. Handle null or add `?? 80` after the call for a fallback width."
+    if (expected == "f64" && actual == "i64" && expr.kind == "/" && expr.children.size == 2) {
+        val left = bootstrapRepairSource(analyzer, expr.children[0])
+        val right = bootstrapRepairSource(analyzer, expr.children[1])
+        val example = if (left == "" || right == "") "" else " Try `f64($left) / f64($right)`."
+        return "Integer division drops the fraction. For a fractional result, convert the operands before dividing.$example"
+    }
     if (expected == "string" && actual == "nullable:string" && expr.kind == "call" &&
         expr.text == "processEnvironment" && !analyzer.hasVisibleLocal(expr.text)) {
         val index = analyzer.functionDeclarations.find(expr.text)

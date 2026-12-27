@@ -674,3 +674,65 @@ AB
 reject --emit-llvm main.ab
 expect 'Json.intOrNull'
 absent 'box.intOrNull'
+
+# First repairs for familiar spellings. Keep unrelated names in scope and
+# run the repairs together, including a quotient with a fractional part.
+cat >main.ab <<'AB'
+import "abla/io/terminal"
+fun count(names: List<string>): int = names.size
+fun fetch(): Promise<string> = task { "ok" }
+fun invert(value: boolean): boolean = !value
+fun ratio(n: int): f64 = n / 2
+fun toCount(n: int): i32 = n
+fun width(): int = terminalColumns(1)
+fun main: int {
+    val answer = task { 42 }
+    return answer
+}
+AB
+reject --emit-llvm main.ab
+expect 'use `array<T>`'
+expect 'produces a `Task<T>`'
+expect 'Use `bool`'
+expect '`f64(n) / f64(2)`'
+expect 'converting with `i32(…)`'
+absent 'u8(value)'
+expect 'add `?? 80`'
+expect 'Use `await answer`'
+
+echo 'fun main { for i := range 3 {} }' >main.ab
+reject --emit-llvm main.ab
+expect 'for (i in 0 until 3)'
+echo 'fun main { for (;;) { break } }' >main.ab
+reject --emit-llvm main.ab
+expect 'while (true)'
+echo 'fun main { val queue = Channel<int>() }' >main.ab
+reject --emit-llvm main.ab
+expect 'import "abla/channel"'
+expect 'Channel<int>(1)'
+absent 'TVar'
+
+cat >main.ab <<'AB'
+import "abla/channel"
+import "abla/io/terminal"
+fun count(names: array<string>): int = names.size
+fun fetch(): Task<string> = task { "ok" }
+fun invert(value: bool): bool = !value
+fun ratio(n: int): f64 = f64(n) / f64(2)
+fun toCount(n: int): i32 = i32(n)
+fun width(): int = terminalColumns(1) ?? 80
+fun main: int {
+    val answer = task { 42 }
+    val queue = Channel<int>(1)
+    val items = ["a", "b"]
+    var sum = 0
+    for (i in 0 until 3) sum += i
+    for (i, item in items) sum += i
+    while (true) { break }
+    if (sum != 4 || width() < 1 || ratio(3) != 1.5 || int(toCount(300)) != 300) return 1
+    if (await answer != 42 || await fetch() != "ok") return 2
+    return 0
+}
+AB
+"$compiler" build --fast main.ab -o repairs
+./repairs >out

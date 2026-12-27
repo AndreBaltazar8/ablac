@@ -95,9 +95,11 @@ assert.equal(payloads(repeated, 'detail: call.target:println').length, 5);
 assert.equal(payloads(repeated, 'help: `println`').length, 1);
 const mixed = fixture('mixed', 'fun take(x: u8) {}\nfun main: int {\n    foo()\n    take(256)\n    0\n}\n');
 const output = invoke(1, emit, mixed);
-assert.match(output, /detail: call.target:foo\nerror\[E_SEMANTIC\]: integer.narrowing:/);
+assert.match(output, /detail: call.target:foo\nerror\[E_SEMANTIC\]: This value is an `int`, but `u8` is required here\./);
 const original = invoke(1, old, emit, mixed);
-assert.equal(output.slice(output.indexOf('integer.narrowing:')), original.slice(original.indexOf('integer.narrowing:')));
+assert.match(original, /error\[E_SEMANTIC\]: integer.narrowing:take@\d+:u8:i64/);
+assert.ok(output.includes('detail: ' + original.match(/integer\.narrowing:take@\d+:u8:i64/)[0]));
+assert.deepEqual(payloads(output, 'source[semantic]:'), payloads(original, 'source[semantic]:'));
 
 const extra = fixture('extra', `class Item(val price: int) {
     fun total(): int = price
