@@ -91,7 +91,7 @@ check() {
 }
 
 entries() {
-    find build/.abla-cache -name "*-$1-*.inputs" 2>/dev/null | sort
+    find build/.abla-cache -name "*-$1-*.source" 2>/dev/null | sort
 }
 
 rm -f "$executable"

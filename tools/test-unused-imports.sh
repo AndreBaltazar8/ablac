@@ -54,7 +54,7 @@ cache="$work/cache"
 (cd "$work" && ABLA_CACHE_DIR="$cache" "$compiler" build main.ab -o program --fast) > "$work/cold.log" 2>&1 ||
     fail "cold cached build failed" "$work/cold.log"
 marker=$(find "$cache" -name 'native-*.source' -print -quit 2>/dev/null)
-[ -n "$marker" ] && [ -f "${marker%.source}.unused" ] || fail "the cache entry kept no warnings" "$work/cold.log"
+[ -n "$marker" ] && grep -aqF W_UNUSED_IMPORT "$marker" || fail "the cache entry kept no warnings" "$work/cold.log"
 before=$(stat -c %Y "$marker")
 sleep 1
 (cd "$work" && ABLA_CACHE_DIR="$cache" "$compiler" build main.ab -o program --fast) > "$work/warm.log" 2>&1 ||

@@ -36,7 +36,7 @@ apply_state() {
 # single file across states, is reused as is by a warm build and changes otherwise.
 check_journal() {
     local state=$1 mode=$2 journals previous tag="$out/$1-$2-journal"
-    journals=$(find "$out/cache-$mode" -name 'native-wasm32-module-*.inputs')
+    journals=$(find "$out/cache-$mode" -name 'native-wasm32-module-*.source')
     [[ -n $journals && $(printf '%s\n' "$journals" | wc -l) -eq 1 ]] || fail "$tag: expected one journal, found: $journals"
     grep -qaF 'abla-input:entries:build/compile-eval-directory/input' "$journals" || fail "$tag: no directory input"
     grep -qaF 'build/compile-eval-directory/input/a.txt' "$journals" || fail "$tag: no entry input"

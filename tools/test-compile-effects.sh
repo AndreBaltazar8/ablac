@@ -165,7 +165,7 @@ if [[ -d $cache_directory ]]; then
         if grep -q 'tests/cases/capabilities/input.txt' "$input_record"; then
             rm -f -- "$input_record"
         fi
-    done < <(find "$cache_directory" -type f -name '*.inputs' -print0)
+    done < <(find "$cache_directory" -type f -name 'native-*.source' -print0)
 fi
 
 "$compiler" build \
@@ -190,7 +190,7 @@ while IFS= read -r -d '' input_record; do
         break
     fi
 done < <(find "$work/build/.abla-cache" -type f \
-    -name '*.inputs' -print0)
+    -name 'native-*.source' -print0)
 [[ -n $input_cache ]] || exit 1
 printf '%s\n' 'corrupt-input-record' > "$input_cache"
 "$compiler" build \

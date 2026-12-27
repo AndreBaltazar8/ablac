@@ -59,7 +59,7 @@ for pass in cold warm; do
     grep -Fxq "  --> $out/compare.ab:3:5" "$out/$pass.log"
     grep -F 'use `=`' "$out/$pass.log" >/dev/null
 done
-grep -F 'W_DISCARDED_COMPARISON' "$cache"/native-*.unused >/dev/null
+grep -F 'W_DISCARDED_COMPARISON' "$cache"/native-*.source >/dev/null
 sed 's/x == 2/x = 2/' "$out/compare.ab" >"$out/update.ab"
 "$compiler" --emit-llvm "$out/update.ab" >/dev/null 2>"$out/update.log"
 if grep -F 'W_DISCARDED_COMPARISON' "$out/update.log"; then exit 1; fi

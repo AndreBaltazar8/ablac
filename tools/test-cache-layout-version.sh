@@ -2,7 +2,7 @@
 # Boxed float identity and compile-time lifting changed: every cache that keeps
 # compiled code names the layout's version, so no entry an older compiler left
 # (keyed by the older version) is reused, even by a compiler whose image hash
-# matched. The native build's entries name v17 (and its partitions v5); the
+# matched. The native build's entries name v18 (and its partitions v5); the
 # `ablac run` record names abla-run-object-v8, and a record with the older
 # header is a miss.
 set -euo pipefail
@@ -23,8 +23,8 @@ unset ABLA_CACHE_DIR
 (cd "$work/copy" && "$compiler" build main.ab -o out/main --fast --cache-dir "$work/cache" \
     > build.log 2>&1) || { cat "$work/copy/build.log" >&2; fail "the build failed"; }
 entries=$(ls "$work/cache")
-grep -q -- '-llvm21-v17-' <<<"$entries" || fail "no native entry names v17: $entries"
-if grep -q -- '-llvm21-v16-' <<<"$entries"; then fail "a native entry names v16"; fi
+grep -q -- '-llvm21-v18-' <<<"$entries" || fail "no native entry names v18: $entries"
+if grep -q -- '-llvm21-v17-' <<<"$entries"; then fail "a native entry names v17"; fi
 
 run() { # the run's cache decision, as ABLA_JIT_CACHE_TRACE reports it
     (cd "$work/copy" && ABLA_JIT_CACHE_TRACE=1 "$compiler" run --cache-dir "$work/cache" main.ab \
@@ -39,4 +39,125 @@ record=$(ls "$work/cache"/run-*.record 2>/dev/null | head -1)
 { echo abla-run-object-v7; tail -n +2 "$record"; } > "$record.older"
 mv "$record.older" "$record"
 [[ $(run) == miss ]] || fail "a record with the older header was reused"
-echo "cache layout version: native entries name v17, run records abla-run-object-v8; an older record is a miss"
+
+# A writer may die after the temporary is synced but before the rename.
+# On Linux with strace, inject SIGKILL at that exact rename. The remaining
+# temporary cannot satisfy another build.
+(
+    cd "$work/copy"
+    cache="$work/cache"
+    marker=$(find "$cache" -name 'native-*-llvm21-v18-*.source' -print -quit)
+    [[ -s $marker ]] || fail 'missing native metadata'
+    node --input-type=module - "$compiler" "$cache" "$marker" <<'JS'
+// The native metadata commit marker is a checksum line followed by seven
+// byte-counted fields. Break each field, even when its contents aren't used
+// in this program. Check a real miss, the repaired bytes and a warm hit.
+import assert from 'node:assert/strict'
+import {spawnSync} from 'node:child_process'
+import {readFileSync, writeFileSync} from 'node:fs'
+
+const [compiler, cache, path] = process.argv.slice(2)
+const original = readFileSync(path)
+function build(miss) {
+    const p = spawnSync(compiler, ['build','main.ab','--fast','-o','out/main','--cache-dir',cache],
+        {encoding:'utf8', env:{...process.env, ABLA_COMPILER_MEMORY_TRACE:'1'}})
+    assert.equal(p.status, 0, p.stderr)
+    assert.equal(p.stderr.includes('frontend.parse.begin'), miss, p.stderr)
+    assert.deepEqual(readFileSync(path), original)
+}
+function damaged(bytes) {
+    writeFileSync(path, bytes)
+    build(true)
+}
+build(false)
+let cursor = original.indexOf(10) + 1
+damaged(original.subarray(0,0))
+for (let i=0; i<7; i++) {
+    damaged(original.subarray(0,cursor))
+    const start = original.indexOf(10,cursor) + 1
+    const length = Number(original.toString('ascii',cursor,start-1))
+    const flipped = Buffer.from(original)
+    // An empty field's only byte besides its separator is its length.
+    flipped[length ? start : cursor] ^= 1
+    damaged(flipped)
+    cursor = start + length
+}
+assert.equal(cursor, original.length)
+damaged(Buffer.concat([original,Buffer.from('x')]))
+// Recompute the digest so these exercise the framing checks themselves.
+function checked(data) {
+    function hash(seed, factor, modulus) {
+        let i=0, h=seed
+        for (; i+4<=data.length; i+=4) h=(h*factor+data.readUInt32LE(i)+1)%modulus
+        for (; i<data.length; i++) h=(h*factor+data[i]+1)%modulus
+        return h
+    }
+    const header = [data.length,hash(17,257,1000000007),hash(31,263,1000000009)].join('-')
+    return Buffer.concat([Buffer.from(header+'\n'),data])
+}
+const payload=original.subarray(original.indexOf(10)+1)
+assert.deepEqual(checked(payload),original)
+damaged(checked(Buffer.concat([payload,Buffer.from('x')])))
+// A wrapping parser would read the original length and accept the entry.
+const firstEnd = payload.indexOf(10)
+const overflow = (1n << 64n) + BigInt(payload.subarray(0, firstEnd).toString())
+damaged(checked(Buffer.concat([Buffer.from(String(overflow)),payload.subarray(firstEnd)])))
+build(false)
+JS
+    cp "$marker" expected
+    build() { "$compiler" build main.ab --fast -o "$1" --cache-dir "$cache"; }
+    if [[ $(uname) = Linux ]] && command -v strace >/dev/null && strace -o probe -e inject=rename:error=EIO true 2>/dev/null; then
+        rm "$marker"
+        trace=(strace -s 1024 -e trace=rename -o renames)
+        # Trace the compiler itself, not the development launcher's supervisors.
+        payload=$compiler
+        if [[ -x $compiler.bin ]]; then payload=$compiler.bin; fi
+        args=("$payload" build main.ab --fast -o out/main --cache-dir "$cache")
+        "${trace[@]}" "${args[@]}"
+        count=$(awk -v path="$marker" '/^rename\(/ {n++; if (index($0, ", \"" path "\"")) print n}' renames)
+        [[ $count =~ ^[0-9]+$ ]] || fail 'missing commit rename'
+        rm "$marker"
+        status=0
+        { "${trace[@]}" -e "inject=rename:error=EIO:signal=SIGKILL:when=$count" "${args[@]}" || status=$?; } 2>killed.log
+        [[ $status == 137 && ! -e $marker ]] || fail "killed publish returned $status"
+        cmp expected "$marker".tmp.*
+        build out/main
+        cmp expected "$marker"
+    else
+        echo 'cache layout version: kill at rename skipped (needs Linux strace injection)'
+    fi
+
+    rm "$marker"
+    build out/first & first=$!
+    build out/second & second=$!
+    wait "$first"
+    wait "$second"
+    cmp expected "$marker"
+    cmp out/first out/main
+    cmp out/second out/main
+
+    cat >main.ab <<'AB'
+import "lib/answer.ab"
+fun main: int = amount(Entry(10)) + bonus + #extra()
+AB
+    cat >baseline <<'AB'
+class Entry(val n: int, val tax: int = 1)
+fun amount(item: Entry, rate: int = 1): int = item.n * rate + item.tax
+val bonus = 2
+compile fun extra(): int = 3
+AB
+    check_edit() {
+        sed "$1" baseline >lib/answer.ab
+        build out/main
+        code=0
+        out/main || code=$?
+        [[ $code == "$2" ]] || fail "$1 produced $code instead of $2"
+    }
+    check_edit '' 16
+    check_edit 's/val tax: int = 1/val padding: int = 5, val tax: int = 6/' 21
+    check_edit 's/rate: int = 1/rate: int = 1, fee: int = 10/;s/+ item.tax/+ item.tax + fee/' 26
+    check_edit 's/bonus = 2/bonus = 4/' 18
+    check_edit 's/int = 3$/int = 6/' 19
+    check_edit '' 16
+)
+echo "cache layout version: native v18 and run v8, corruption, concurrent writes and changed imports passed"

@@ -13,7 +13,7 @@ fail() { echo "compile-eval-environment: $1" >&2; exit 1; }
 check_environment_trace() {
     local shape=$1 state=$2 tier=$3 sidecars pos native fallback expression_pos
     local tag="$out/$shape-$state-$tier" first="$out/$shape-first-$tier.snap"
-    sidecars=$(find "$out/cache-$tier" -name 'native-wasm32-module-*.inputs')
+    sidecars=$(find "$out/cache-$tier" -name 'native-wasm32-module-*.source')
     [[ -n $sidecars && $(printf '%s\n' "$sidecars" | wc -l) -eq 1 ]] || fail "$tag: expected one input sidecar, found: $sidecars"
     grep -qaF 'abla-input:environment:ABLA_CT_ENV_TEST' "$sidecars" || fail "$tag: sidecar lacks the environment input"
     { printf '%s\n' "$sidecars"; stat -c %y "$sidecars"; sha256sum "$sidecars" | cut -d' ' -f1; } > "$tag.snap"
