@@ -258,3 +258,90 @@ fun main: int {
     testsPassed()
 }
 ```
+
+## Keep serving through a database restart
+
+When you [give the server a PostgreSQL connection](networking.md#share-one-postgresql-connection),
+listening on a port doesn't mean the database is ready. The client connects
+on its first query. Give the two checks different jobs.
+
+- `GET /live` returns 200 without touching the database.
+- `GET /ready` runs a cheap query against the schema the handler needs,
+  such as `SELECT id, item FROM orders LIMIT 0`. Return 200 on success
+  and 503 on failure. A plain `SELECT 1` also succeeds on an empty database.
+
+Try stopping the database while the server is running. Outside a transaction
+the next query can reconnect. Check that readiness recovers and an earlier
+order is still there. A failed insert may already have committed. Return an
+error instead of replaying the write. Log the route, status and elapsed time
+without the request body, credentials or query string.
+
+Both probes share the event loop. A synchronous query can delay even
+`/live`. Bound connection and read waits with `POSTGRES_CONNECT_TIMEOUT_MS`
+and `POSTGRES_READ_TIMEOUT_MS`, and limit the query itself with PostgreSQL's
+`statement_timeout`. The drain timeout limits flushing replies. It cannot
+interrupt a handler blocked in a database call. Give the supervisor time for
+the handler to return **and** for the drain before it sends SIGKILL.
+
+### Change a live table
+
+Suppose the old service inserts into `orders(item)` and reads `id, item`.
+Run this migration once, separately from application startup, before
+deploying a version that also reads `state`.
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '500ms';
+ALTER TABLE orders ADD COLUMN state text NOT NULL DEFAULT 'open';
+COMMIT;
+```
+
+The default covers existing orders and inserts from old workers. The
+change still needs a table lock. If the lock wait times out, roll back
+and retry the migration later. Check a read and a write with the old
+service, then include `state` in the new readiness query. Keep the old
+columns until you no longer need to roll back to the old executable.
+
+## Ship the service on Linux
+
+For the stock example above, build for the host and for Linux ARM64.
+Use a fresh build directory so the image contains just the executable.
+
+```sh
+mkdir -p build/image
+ablac build api.ab --backtrace -o build/api
+ablac build api.ab --target aarch64-linux -o build/api-arm64
+cp build/api build/image/api
+```
+
+The default build is optimized. Add `--backtrace` when you need function
+names in a production panic. Keep the matching executable and `api.debug`
+together outside the image. Save the complete stderr log and run
+`ablac symbolize build/api crash.txt` to get source lines. Rebuilding after
+a crash can't recover a stack the program never printed.
+
+This example has [no dynamic library dependencies](toolchain.md).
+Check other programs with `readelf -l` for an interpreter and `readelf -d`
+for needed libraries. A scratch image has no loader, shell or CA bundle.
+Supply any runtime files your own service needs separately.
+
+Save this as `build/image/Dockerfile`.
+
+```dockerfile
+FROM scratch
+COPY api /api
+USER 65532:65532
+ENTRYPOINT ["/api"]
+```
+
+```sh
+docker build -t stock-local build/image
+docker run --rm --name stock-local --network host -e PORT=8080 stock-local
+```
+
+This Linux example uses the host network because the server binds to
+loopback. From another terminal, try `curl http://127.0.0.1:8080/health`,
+then `docker stop stock-local`. The executable receives SIGTERM directly.
+With bridge networking, loopback is private to the container. To publish
+a port, bind the server to `ipv4Any(port)` inside the container and limit
+the host binding with `-p 127.0.0.1:8080:8080`.
