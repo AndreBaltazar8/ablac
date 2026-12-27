@@ -152,3 +152,6 @@ for (const [call, text] of [['takeAt()', 'needs the index'], ['takeAt("a")', 'in
     check('raw-array-' + call.split('(')[0], 'fun main { val a = [1]; a.' + call + ' }', [text]);
 check('raw-append', "fun main { val a = [1]; a.append(2, 3) }", ["`append` expects one argument"]);
 check('near-append', "fun main { val a = [1]; a.append(2); a.truncate(1); a.clear() }", [], "`append` expects one argument", 0);
+check('raw-global', 'val x = 1\nval x = 2\nfun main {}', ['`x` is already declared']);
+check('raw-duplicate', "class A\nclass A\nfun main {}", ["`A` is already declared"]);
+check('near-duplicate', "class A\nclass B\nfun main {}", [], "`A` is already declared", 0);

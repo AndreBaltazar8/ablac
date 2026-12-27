@@ -68,7 +68,7 @@ printf 'fun string.parseDigits(): bool = true\nfun mine(): bool = "1".parseDigit
 for order in 'a.ab b.ab' 'b.ab a.ab' 'mine.ab abla/integer' 'abla/integer mine.ab'; do
     printf 'import "%s"\nimport "%s"\nfun main: int = 0\n' "${order% *}" "${order#* }" > "$out/order.ab"
     build order "$out/order.ab"
-    [[ $(grep '^error\[' "$out/order.log") == 'error[E_SEMANTIC]: symbol.duplicate:string.'* ]] &&
+    [[ $(grep '^detail: symbol.duplicate:' "$out/order.log") == 'detail: symbol.duplicate:string.'* ]] &&
         [[ $(grep -c '^error\[' "$out/order.log") == 1 ]] || fail "$order: $(grep '^error' "$out/order.log")"
     if [[ $order == *mine.ab* ]]; then
         grep -qFx "  --> $out/mine.ab:1:1" "$out/order.log" &&
