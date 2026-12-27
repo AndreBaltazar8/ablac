@@ -7,11 +7,13 @@ This loopback service stores a count for each item. A POST of
 in an empty directory on Linux. After each edit, build and test together.
 
 ```sh
-ablac build api.ab -o api && ablac test stock.test.ab
+ablac build api.ab --fast -o api && ablac test --fast stock.test.ab
 ```
 
 The test launches `./api`. Running the test alone can give you a passing
 result for yesterday's executable. The `&&` skips the test if the build fails.
+Here `--fast` shortens the build of both programs. Before shipping, run
+`ablac build api.ab -o api && ablac test stock.test.ab` to test the optimized service.
 
 For a [browser client](browser.md) use the same origin for the API and
 the generated files. For persistent state, see [a PostgreSQL context](networking.md#share-one-postgresql-connection).

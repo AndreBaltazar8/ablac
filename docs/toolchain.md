@@ -52,6 +52,13 @@ ablac repl
 ablac serve app.ab
 ```
 
+For a short program you edit between runs, try `ablac run --built --fast app.ab`.
+It builds a development executable and starts it in one command. For a server
+that should keep running across edits, use `ablac run --watch --fast app.ab`
+on x86-64 Linux or macOS.
+For quick tests, use `ablac test --fast tests`. Use the default build to
+measure the speed of the program itself.
+
 Native x86-64 Linux `ablac build --fast` executables use a prebuilt runtime.
 Set `ABLA_FAST_RUNTIME_OBJECT=0` to use the ordinary runtime build. The compiler
 builds and caches the runtime object for the installed compiler, runtime sources
@@ -79,6 +86,8 @@ cache instead and execs it in its place (`--release` does that with the release
 profile): an unchanged program starts without compiling, it gets a process of
 its own, and none of the compiler's memory stays behind, which suits a
 long-running program. The executable is kept as `build/.abla-run/<source path>`.
+The two modes have separate caches. On an unchanged run, plain `ablac run`
+can load its object directly. A cached native build still links the executable.
 Either way the program keeps the standard streams, the working directory and
 the environment.
 
