@@ -1561,8 +1561,8 @@ trusted fun __ablaRuntimeExportInitEnd(): int {
 //   `parked` holds the stop's token while the thread waits at a safe point, -1 while it is in native code that blocks
 //   (a join), where the collector may claim it (its token) and the thread, coming back, waits for the stop to end.
 //   The stop's word: even when no collection is under way, odd (its token) from the moment a thread wins it.
-// A thread in a region, or one that never reaches a safe point (blocked in the system, a loop that does not allocate),
-// cannot park: the stop is abandoned after __ablaRuntimeHostStwWaitMilliseconds (counted, and ABLA_GC_TRACE=1 says
+// A thread that stays in a region (more than __ablaRuntimeHostStwRegionMilliseconds), or one that never reaches a safe point
+// (blocked in the system, a loop that does not allocate), cannot park: the stop is abandoned after __ablaRuntimeHostStwWaitMilliseconds (counted, and ABLA_GC_TRACE=1 says
 // which thread) and the collection does not run; no stop starts for ten times that long afterwards. (A poll that found this
 // thread off the CPU for 2 ms or more moves the deadline by that time, up to ten times the wait. At the deadline a thread the system
 // reports as R with almost no processor time since the last look has not been scheduled: the wait goes on, up to a second.)
@@ -1848,6 +1848,34 @@ private trusted fun __ablaRuntimeHostStwUnclaim(token: int): void {
     return
 }
 
+// How long a stop waits for a thread to leave its region (a request a server is answering): it parks at the first safe point after.
+private trusted fun __ablaRuntimeHostStwRegionMilliseconds(): int = 2
+
+// The threshold that lets another 1 MiB be allocated before a safe point asks for a collection again, or `threshold` when that
+// already does or the heap is near its limit.
+private trusted fun __ablaRuntimeHostStwPostponed(threshold: int): int {
+    val live = __ablaRuntimeHostLiveBytes
+    val more = 1048576
+    if (threshold == 0 || (__ablaRuntimeHostLimit != 0 && __ablaRuntimeHostLimit - live < 64 * more)) return threshold
+    if (threshold > 0) return if (live + more > threshold) live + more else threshold
+    val tracked = __ablaRuntimeHostTrackedPressure() + ablaRuntimeAtomicLoadI64(__ablaRuntimeHostNativePressure()) + more
+    if (tracked > -threshold) -tracked else threshold
+}
+
+// No stop can start for a while. Without this every safe point of every thread would ask, and be refused, until one can.
+private @noinline trusted fun __ablaRuntimeHostStwPostpone(): void {
+    if (__ablaRuntimeHostGcStress) return
+    val stw = __ablaRuntimeHostStwAddress()
+    // With the lock a stop takes to set its zero: a stop under way keeps it.
+    __ablaRuntimeFutexLock(stw + 72)
+    if ((ablaRuntimeAtomicLoadI64(stw) & 1) == 0) {
+        val threshold = __ablaRuntimeHostCollectionThreshold
+        val next = __ablaRuntimeHostStwPostponed(threshold)
+        if (next != threshold) __ablaRuntimeHostSetThreshold(next)
+    }
+    __ablaRuntimeFutexUnlock(stw + 72)
+}
+
 // 0: the thread was parked for another's collection, or the stop was abandoned, or it may not collect: it does not
 // collect. 1: every other thread is parked, the registry stays locked until __ablaRuntimeHostStwRelease. 2: no
 // other thread can exist (the runtime never shared), no stop is needed.
@@ -1865,7 +1893,10 @@ trusted fun __ablaRuntimeHostStwStop(): int {
             return 0
         }
         // After an abandoned stop the next attempt waits (a thread blocked in the system would stall each collection).
-        if (ablaRuntimeLoadI64(stw + 128) != 0 && __ablaRuntimeHostStwMilliseconds() < ablaRuntimeLoadI64(stw + 128)) return 0
+        if (ablaRuntimeLoadI64(stw + 128) != 0 && __ablaRuntimeHostStwMilliseconds() < ablaRuntimeLoadI64(stw + 128)) {
+            __ablaRuntimeHostStwPostpone()
+            return 0
+        }
         val seen = ablaRuntimeAtomicCompareExchangeI64(stw, token, token + 1)
         if (seen == token) break
         token = seen
@@ -1904,7 +1935,7 @@ trusted fun __ablaRuntimeHostStwStop(): int {
                     isParked = ablaRuntimeAtomicCompareExchangeI64(other + 24, -1, -2 - token) == -1
                 }
                 if (ablaRuntimeLoadI64(ablaRuntimeLoadI64(other + 8) + 8) != 0) {
-                    // A thread in a region never parks.
+                    // A thread does not park inside a region. Most are short: it has a moment to leave.
                     blocker = other
                     reason = 2
                 } else if (!isParked && blocker == 0) {
@@ -1929,7 +1960,7 @@ trusted fun __ablaRuntimeHostStwStop(): int {
                 if (deadline > limit) deadline = limit
             }
             lastPoll = now
-            var giveUp = reason == 2
+            var giveUp = reason == 2 && now - started > __ablaRuntimeHostStwRegionMilliseconds()
             if (!giveUp && now >= deadline) {
                 giveUp = true
                 // Only here, once the wait is over, is the thread's state read (a thread that just has not been scheduled yet is
@@ -1967,7 +1998,7 @@ trusted fun __ablaRuntimeHostStwStop(): int {
                 }
                 ablaRuntimeStoreI64(stw + 48, 0)
                 ablaRuntimeStoreI64(stw + 128, __ablaRuntimeHostStwMilliseconds() + 10 * __ablaRuntimeHostStwWaitMilliseconds())
-                __ablaRuntimeHostSetThreshold(ablaRuntimeLoadI64(stw + 56))
+                __ablaRuntimeHostSetThreshold(__ablaRuntimeHostStwPostponed(ablaRuntimeLoadI64(stw + 56)))
                 ablaRuntimeAtomicStoreI64(stw, token + 1)
                 __ablaRuntimeFutexWake(stw, 2147483647)
                 return 0

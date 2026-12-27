@@ -5,6 +5,7 @@
 # have stopped threads (ABLA_GC_TRACE=1 says so on standard error). `blocked` keeps a thread in a sleep while another
 # collects twenty times: none may be abandoned. `waiting` does the same with a thread waiting on the runtime's own
 # condition (a transaction's retry) and `lock-wait` with one waiting for a Mutex another holds; both used to count as running.
+# `regions` has threads that are mostly in short regions: collections wait for them instead of giving up.
 # `manual-bare` is a manual program with threads and no growth call.
 set -euo pipefail
 
@@ -23,7 +24,7 @@ limited() {
 
 fail() { echo "gc threads: $*" >&2; exit 1; }
 
-for name in churn hold stale-claim manual manual-bare blocked waiting lock-wait hammer echo; do
+for name in churn hold stale-claim manual manual-bare blocked waiting lock-wait hammer echo regions; do
     "$compiler" build "tests/cases/gc-threads/$name.ab" -o "$output_directory/$name" --fast --no-cache \
         || fail "$name did not build"
 done
@@ -43,5 +44,12 @@ for name in churn hold stale-claim manual manual-bare blocked waiting lock-wait 
         fi
       done
     done
+done
+# Not under stress, where each of its safe points would collect.
+for growth in "" 1048576; do
+    status=0
+    ( [[ -z $growth ]] || export ABLA_GC_GROWTH=$growth; limited "$output_directory/regions" ) \
+        > "$output_directory/regions.out" 2>&1 < /dev/null || status=$?
+    [[ $status -eq 42 ]] || { cat "$output_directory/regions.out" >&2; fail "regions with growth '${growth:-default}': status $status"; }
 done
 echo "gc threads: threads stop at safe points for a collection, a held thread's roots survive it, under growth and stress"
