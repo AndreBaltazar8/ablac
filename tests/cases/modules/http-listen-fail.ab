@@ -1,5 +1,6 @@
 import "abla/http"
 import "abla/http/event"
+import "abla/http/event/owned"
 import "abla/http/event/tls"
 import "abla/io"
 import "abla/sys/linux/net"
@@ -12,6 +13,26 @@ import "abla/websocket/event"
 // another connection held). A server that listens answers 0 and stays up until stopped.
 
 fun listenFailureHandler(request: HttpRequest): HttpResponse = httpText("ok")
+
+var lentReleased = 0
+resource class Lent(var uses: int) {
+    fun drop(): void { lentReleased = lentReleased + 1 }
+}
+fun lentHandler(request: HttpRequest, var lent: Lent): HttpResponse {
+    lent.uses += 1
+    httpText("${lent.uses}")
+}
+
+// The server owns the resource it was given even when it cannot listen, and releases it once.
+fun lentToServer(port: int): int {
+    val router = httpContextRouter<Lent>()
+    router.get("/", lentHandler)
+    var lent = Lent(0)
+    if (router.dispatch(httpGet("/"), lent).body != "1") return 0
+    val server = httpEventServerOwned(router, move(lent), ipv4Loopback(port))
+    if (lentReleased != 0) return 0
+    server.listenError()
+}
 
 fun main: int {
     val first = httpEventServerHandler(listenFailureHandler, ipv4Loopback(0))
@@ -43,6 +64,11 @@ fun main: int {
     if (secure.listenError() != 98 || secureStatus != 1 || linuxMonotonicMilliseconds() - secureStarted > 500) {
         println("FAIL: the HTTPS event server on a taken port: ${secure.listenError()}, run() $secureStatus")
         return 5
+    }
+    val lentError = lentToServer(port)
+    if (lentError != 98 || lentReleased != 1) {
+        println("FAIL: a server that owns a resource on a taken port: $lentError, released $lentReleased times")
+        return 6
     }
     first.stop()
     println("http listen failure ok")
