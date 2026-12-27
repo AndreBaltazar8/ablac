@@ -86,6 +86,34 @@ fun ByteBuffer.size(): int = this.byteCount
 
 // Appends the bytes of `text` in order. An empty string has no effect.
 fun ByteBuffer.appendText(text: string): void {
+    if (!ablaAtCompileTime() && this.tryStageText(text)) return
+    this.appendSlow(text)
+}
+
+// Finish a small copy before the growth path has to root the buffer and text.
+private @inline trusted fun ByteBuffer.tryStageText(text: string): bool {
+    val length = text.size
+    val offset = this.staged
+    val stage = this.stage
+    if (length < 1 || length >= BYTE_BUFFER_LARGE || offset < 0 || offset > stage.size - length) return false
+    val source = ablaUnsafeStringAddress(text)
+    val destination = ablaUnsafeStringAddress(stage) + offset
+    // Constant-size copies allow unaligned string slices on every
+    // target. Both overlapping first/last writes stay in bounds.
+    if (length > 8) ablaUnsafeCopyMemory(destination, source, length)
+    else if (length >= 4) {
+        ablaUnsafeCopyMemory(destination, source, 4)
+        ablaUnsafeCopyMemory(destination + length - 4, source + length - 4, 4)
+    } else if (length >= 2) {
+        ablaUnsafeCopyMemory(destination, source, 2)
+        ablaUnsafeCopyMemory(destination + length - 2, source + length - 2, 2)
+    } else ablaUnsafeCopyMemory(destination, source, 1)
+    this.staged = offset + length
+    this.byteCount = this.byteCount + length
+    true
+}
+
+private fun ByteBuffer.appendSlow(text: string): void {
     if (ablaCompileTimeNativeHost()) this.stageText(text)
     else if (ablaAtCompileTime()) this.appendChunk(text)
     else this.stageText(text)
@@ -114,30 +142,11 @@ trusted fun ByteBuffer.stageText(text: string): void {
     val length = text.size
     if (length >= BYTE_BUFFER_LARGE) this.appendChunk(text)
     else if (length > 0) {
-        val staged = this.staged
-        val stage = this.stage
-        var offset = staged
-        var destination = 0
-        if (staged >= 0 && staged <= stage.size - length) {
-            destination = ablaUnsafeStringAddress(stage) + staged
-        } else {
-            destination = this.stageReserve(length)
-            // Growth may seal the old stage and start a new one at zero.
-            offset = this.staged
-        }
-        // Reserve first: text must remain rooted until any growth is done.
+        // Growth can seal the stage. Read both the offset and source afterwards.
+        val destination = this.stageReserve(length)
+        val offset = this.staged
         val source = ablaUnsafeStringAddress(text)
-        if (length <= 8) {
-            // Constant-size copies allow unaligned string slices on every
-            // target. Both overlapping first/last writes stay in bounds.
-            if (length >= 4) {
-                ablaUnsafeCopyMemory(destination, source, 4)
-                ablaUnsafeCopyMemory(destination + length - 4, source + length - 4, 4)
-            } else if (length >= 2) {
-                ablaUnsafeCopyMemory(destination, source, 2)
-                ablaUnsafeCopyMemory(destination + length - 2, source + length - 2, 2)
-            } else ablaUnsafeCopyMemory(destination, source, 1)
-        } else ablaUnsafeCopyMemory(destination, source, length)
+        ablaUnsafeCopyMemory(destination, source, length)
         this.staged = offset + length
         this.byteCount = this.byteCount + length
     }
