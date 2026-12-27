@@ -9,8 +9,8 @@ const [, , compiler, directory] = process.argv;
 function check(name, source, expected, absent, count = 1) {
     const file = resolve(directory, name + '.ab');
     writeFileSync(file, source + '\n');
-    const cli = spawnSync(compiler, ['--emit-llvm', file], {encoding: 'utf8'});
-    assert.equal(cli.status, 1, name + cli.stderr);
+    const cli = spawnSync(compiler, ['--emit-llvm', file], {encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe']});
+    assert.equal(cli.status, count ? 1 : 0, name + cli.stderr);
     const input = [
         ['initialize', {workspaceRoots: [resolve(directory)], clientName: 'hints', clientVersion: '1', analysisMode: 'graph-v2'}],
         ['analyze', {roots: [file], fields: ['diagnostics']}], ['shutdown', {}],
@@ -137,3 +137,5 @@ check('port-buffer-existing', 'import "abla/bytes"\nfun main { val m = Map<int,B
 const boxThread = 'class B(var n: int)\nfun main { val b = B(0); var stop = false; val t = thread { ';
 check('class-capture', boxThread + 'b.n = 2 }; await t }', ['cannot capture `b` of type `B`', 'Mutex'], 'thread.capture-mutation');
 check('class-other-write', boxThread + 'b.n = 2; stop = true }; await t }', ['cannot assign', 'cannot capture'], '', 2);
+check('raw-borrow', "fun f(xs: array<int>) { xs.append(1) }\nfun main {}", ["parameter `xs` is borrowed for reading"]);
+check('near-borrow', "fun f(var xs: array<int>) { xs.append(1) }\nfun main {}", [], "parameter `xs` is borrowed for reading", 0);
