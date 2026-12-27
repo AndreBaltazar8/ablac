@@ -38,33 +38,38 @@ for run in 1 2 3 4 5 6 7 8; do
     cmp "$work/expected" "$work/out" || { cat "$work/out" >&2; fail "stress run $run lost or changed a value"; }
 done
 
-# panics <message> <body>: the program stops with it.
+# panics <message> <body>: the program stops with it. An "A|B" message allows either.
 panics() {
     printf 'import "abla/channel"\nimport "abla/process/time"\nfun main {\n    val c = Channel<int>(%s)\n    %s\n}\n' "$2" "$3" >"$work/panic.ab"
     "$compiler" build "$work/panic.ab" -o "$work/panic"
     local status=0
     "$root/tools/run-limited.sh" "$work/panic" >"$work/out" 2>&1 || status=$?
     [[ $status == 101 ]] || fail "expected exit 101, got $status: $3"
-    grep -Fq "$1" "$work/out" || { cat "$work/out" >&2; fail "no '$1'"; }
+    grep -Eq "$1" "$work/out" || { cat "$work/out" >&2; fail "no '$1'"; }
 }
 panics "a channel's capacity must be at least 1" 0 'c.close()'
 panics 'receive can never finish' 1 'c.receive()'
 panics 'send can never finish' 1 'for (i in 0 until 2) c.send(i)'
-# Every thread waits, and the program stops instead of hanging (Linux, where the threads can be counted).
+# Every thread waits, and the program stops instead of hanging (Linux, where the threads can be counted). The thread
+# that is last to wait or to finish says so. Where any of them can be last, each one's message is right.
 if [[ $(uname -s) == Linux ]]; then
-    panics 'receive can never finish: the channel is empty and every other thread' 1 'val t = thread { c.send(1) }
+    panics 'receive can never finish: the channel is empty and every other thread|the program can never finish: this was the last thread' 1 'val t = thread { c.send(1) }
     while (true) { val x = c.receive() ?? break }
     await t'
     panics 'receive can never finish: the channel is empty and every other thread' 1 'val d = Channel<int>(1)
     val t = thread { val x = c.receive(); d.send(1) }
     val y = d.receive()
     await t'
-    panics 'send can never finish: the channel is full and every other thread' 1 'val t = thread { for (i in 0 until 3) c.send(i) }
+    panics 'send can never finish: the channel is full and every other thread' 1 'val d = Channel<int>(1)
+    val t = thread { for (i in 0 until 3) c.send(i) }
+    for (i in 0 until 3) d.send(i)
     await t'
-    panics 'waiting for a thread that can never finish' 1 'val t = thread { val x = c.receive() }
+    panics 'send can never finish: the channel is full and every other thread|waiting for a thread that can never finish' 1 'val t = thread { for (i in 0 until 3) c.send(i) }
+    await t'
+    panics 'waiting for a thread that can never finish|receive can never finish: the channel is empty and every other thread' 1 'val t = thread { val x = c.receive() }
     sleep(50)
     await t'
-    panics 'the program can never finish: this was the last thread running' 1 'val t = thread { sleep(50) }
+    panics 'the program can never finish: this was the last thread running|receive can never finish: the channel is empty and no other thread' 1 'val t = thread { sleep(50) }
     val x = c.receive()
     await t'
 fi
