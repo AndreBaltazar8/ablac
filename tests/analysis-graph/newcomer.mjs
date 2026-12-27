@@ -20,6 +20,10 @@ function check(name, source, expected, absent, count = 1) {
     const doc = JSON.parse(editor.stdout.split('\n')[1]).result.documents.find(d => d.uri === pathToFileURL(file).href);
     if (absent === 'thread.capture-mutation') assert.ok(!JSON.stringify(doc.diagnostics).includes(absent));
     const errors = doc.diagnostics.filter(d => d.code.startsWith('E_'));
+    if (name === 'port-alias') {
+        assert.match(cli.stderr, /port-alias\.ab:3:1/);
+        assert.equal(errors[0].range.start, source.indexOf('type Expr'));
+    }
     for (const error of errors) {
         const advice = error.display?.help ?? error.help ?? [];
         for (const line of advice) {
@@ -111,4 +115,9 @@ for (const [type, action] of [['Mutex(Box())', 'm.with { var b -> b.n = i }'], [
     const move = spawnSync(compiler, ['--emit-llvm', moveFile], {encoding:'utf8'});
     assert.equal(move.status, 1, move.stderr);
     assert.equal(move.stderr.includes('val other = m.clone()'), type.startsWith('Mutex'), move.stderr);
+}
+
+for (const type of ['Lit | Name', 'Lit']) {
+    check('port-alias', 'class Lit(val n: int)\nclass Name(val s: string)\ntype Expr = ' + type + '\nfun main {}',
+        type === 'Lit' ? ['scalar underlying'] : ['sealed interface', '`when`'], type === 'Lit' ? 'sealed interface' : '');
 }
