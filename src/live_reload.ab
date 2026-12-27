@@ -134,13 +134,17 @@ trusted fun bootstrapLiveDisposeHeld(): void {
 // loses emulated TLS and JITLink cannot load the resulting TLS relocations.
 // For explicit --fast only, request fast instruction selection per definition
 // after mem2reg and simplifycfg, so optnone does not disable those passes.
-trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string): LlvmOrcGeneration {
+trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string, reload: bool = false): LlvmOrcGeneration {
     val context = bootstrapLlvmHeldContext
     val module = bootstrapLlvmHeldModule
     val fast = passes == llvmPassesFast()
     if (fast) {
         val options = LLVMCreatePassBuilderOptions()
-        val status = llvmConsumeError(LLVMRunPasses(module, passes, nativeNullPointer(), options), 129)
+        // LiveCut removed unchanged user bodies, leaving their internal helpers.
+        // ORC materializes the whole module at first lookup. Keep only the helpers
+        // reachable from this generation's external definitions, after the dump.
+        val pipeline = if (reload) "globaldce,$passes" else passes
+        val status = llvmConsumeError(LLVMRunPasses(module, pipeline, nativeNullPointer(), options), 129)
         LLVMDisposePassBuilderOptions(options)
         if (status != 0) {
             bootstrapLiveDisposeHeld()
@@ -201,7 +205,7 @@ trusted fun bootstrapLiveReload(buffer: int, capacity: int): int {
         return 0
     }
     bootstrapLiveDumpDispatcher(bootstrapLlvmHeldModule, generation)
-    val added = bootstrapRunAddHeld(bootstrapLiveSession, bootstrapLivePasses)
+    val added = bootstrapRunAddHeld(bootstrapLiveSession, bootstrapLivePasses, true)
     if (added.status != 0) {
         bootstrapLlvmLiveGeneration = generation - 1
         bootstrapLiveReply(buffer, capacity,
