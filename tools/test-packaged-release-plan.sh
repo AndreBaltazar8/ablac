@@ -6,7 +6,14 @@ toolchain=$(realpath "$1")
 source=$(realpath "$2")
 bin="$toolchain/bin"
 plugin="$bin/abla-release-plan.so"
-if [[ ! -e $plugin ]]; then
+if [[ ${ABLA_REQUIRE_PACKAGED_PLANNER:-0} == 1 ]]; then
+    for part in "$plugin" "$plugin.llvm" "$bin/abla-release-plan-driver"; do
+        if [[ ! -s $part ]]; then
+            echo "release planner: missing or empty required file: $part" >&2
+            exit 1
+        fi
+    done
+elif [[ ! -e $plugin ]]; then
     test ! -e "$plugin.llvm"
     test ! -e "$bin/abla-release-plan-driver"
     echo 'release planner: pinned toolchain has no companion; normal smoke uses the fallback'
@@ -40,4 +47,4 @@ mv "$plugin" "$work/abla-release-plan.so"
 cmp "$work/with.o" "$work/without.o"
 cmp "$work/with" "$work/without"
 test "$(grep -Fxc run "$ABLA_TEST_PLAN_USE")" = 1
-echo 'release planner: removing the packaged plugin preserved the object and executable bytes'
+echo 'release planner: one plugin run, verified cache, identical object and executable with the plugin removed'
