@@ -85,12 +85,12 @@ private fun CsvReader.reject(code: string, reason: string, field: int, line: int
 }
 
 // Count a CRLF pair once, even inside quotes. Retain the original bytes in the field.
-private @inline fun CsvReader.newline(): void {
-    val cr = this.text[this.offset] == 13
-    this.offset = this.offset + 1
-    if (cr && this.offset < this.text.size && this.text[this.offset] == 10) this.offset = this.offset + 1
+private @inline fun CsvReader.newline(at: int, byte: int): void {
+    var after = at + 1
+    if (byte == 13 && after < this.text.size && this.text[after] == 10) after += 1
+    this.offset = after
     this.line = this.line + 1
-    this.lineStart = this.offset
+    this.lineStart = after
 }
 
 /** First physical line of the last data row returned by nextRow, or 0 before the first. */
@@ -102,9 +102,18 @@ fun CsvReader.errorLine(): int = this.failureLine
 /** One-based byte column of the parse failure, or zero without a located failure. */
 fun CsvReader.errorColumn(): int = this.failureColumn
 
-// Start small on multiline prose and double the window on long lines.
-// Each hit bounds the next search so the earliest special byte wins.
-private @noinline fun csvQuotedStop(text: string, start: int): int {
+// The byte loop already handles closely spaced newlines. Once a field
+// spans lines and has a long run, find the next quote once rather than
+// restarting three searches at every physical line.
+private @noinline fun csvQuotedStop(var reader: CsvReader, start: int, line: int): int {
+    val text = reader.text
+    if (reader.line != line) {
+        val found = textFindByte(text, 34, start, text.size)
+        val end = if (found < 0) text.size else found
+        reader.csvCountLines(start, end)
+        return end
+    }
+    // On the first line bound each search by the previous hit.
     var begin = start
     if (begin < text.size) {
         val first = text[begin]
@@ -126,10 +135,24 @@ private @noinline fun csvQuotedStop(text: string, start: int): int {
     text.size
 }
 
+// Count CR and LF independently, counting CRLF only once. Both callers
+// start after ordinary text or an escape, never in the middle of CRLF.
+private fun CsvReader.csvCountLines(begin: int, quote: int): void {
+    val text = this.text
+    for (b in [13, 10]) {
+        var at = textFindByte(text, b, begin, quote)
+        while (at >= 0) {
+            if (b == 13 || text[at - 1] != 13) this.line = this.line + 1
+            if (at >= this.lineStart) this.lineStart = at + 1
+            at = textFindByte(text, b, at + 1, quote)
+        }
+    }
+}
+
 // From the third doubled quote on, decode each run as we find it.
 // Count physical lines separately so a short run costs only one search.
-private fun CsvReader.csvUnescape(start: int, first: int, second: int, third: int): string {
-    val text = this.text
+private @noinline fun csvUnescape(var reader: CsvReader, start: int, first: int, second: int, third: int): string {
+    val text = reader.text
     val result = byteBuffer()
     result.appendText(text.slice(start, first + 1))
     result.appendText(text.slice(first + 2, second + 1))
@@ -145,15 +168,8 @@ private fun CsvReader.csvUnescape(start: int, first: int, second: int, third: in
         }
         if (quote + 1 == text.size || text[quote + 1] != 34) break
     }
-    for (b in [13, 10]) {
-        var at = textFindByte(text, b, third + 2, quote)
-        while (at >= 0) {
-            if (b == 13 || text[at - 1] != 13) this.line = this.line + 1
-            if (at >= this.lineStart) this.lineStart = at + 1
-            at = textFindByte(text, b, at + 1, quote)
-        }
-    }
-    this.offset = quote
+    reader.csvCountLines(third + 2, quote)
+    reader.offset = quote
     if (quote == text.size) return "" // Incomplete window or unclosed field.
     result.appendText(text.slice(begin, quote))
     result.toText()
@@ -180,6 +196,7 @@ fun CsvReader.nextRow(): Result<array<string>?> {
         }
         val start = this.offset
         var value = ""
+        var delimiter = -1
         if (start < text.size && text[start] == 34) {
             var cursor = start + 1
             // Remember up to two pairs so short fields need no decoding buffer.
@@ -195,15 +212,14 @@ fun CsvReader.nextRow(): Result<array<string>?> {
                     if (firstEscape < 0) firstEscape = cursor
                     else if (secondEscape < 0) secondEscape = cursor
                     else {
-                        value = this.csvUnescape(start + 1, firstEscape, secondEscape, cursor)
+                        value = csvUnescape(this, start + 1, firstEscape, secondEscape, cursor)
                         cursor = this.offset
                         break
                     }
                     cursor = cursor + 2
                     scanAt = cursor + 32
                 } else if (b == 13 || b == 10) {
-                    this.offset = cursor
-                    this.newline()
+                    this.newline(cursor, b)
                     cursor = this.offset
                     scanAt = cursor + 14
                 } else {
@@ -212,7 +228,7 @@ fun CsvReader.nextRow(): Result<array<string>?> {
                         val next = text[cursor]
                         if (next != 34 && next != 13 && next != 10) cursor += 1
                     }
-                    if (cursor >= scanAt) cursor = csvQuotedStop(text, cursor)
+                    if (cursor >= scanAt) cursor = csvQuotedStop(this, cursor, line)
                 }
             }
             this.offset = cursor
@@ -226,11 +242,15 @@ fun CsvReader.nextRow(): Result<array<string>?> {
                     text.slice(secondEscape + 2, cursor)
             }
             this.offset = this.offset + 1
+            if (this.offset < text.size) delimiter = text[this.offset]
         } else {
             var cursor = start
             while (cursor < text.size) {
                 val b = text[cursor]
-                if (b == 44 || b == 13 || b == 10) break
+                if (b == 44 || b == 13 || b == 10) {
+                    delimiter = b
+                    break
+                }
                 if (b == 34) {
                     this.offset = cursor
                     return this.reject("csv.quote", "Quote in unquoted field", field, this.line, cursor - this.lineStart + 1)
@@ -243,7 +263,6 @@ fun CsvReader.nextRow(): Result<array<string>?> {
         if (fixed) fields[field - 1] = value
         else fields.append(value)
         val end = this.offset
-        val delimiter = if (end < text.size) text[end] else -1
         if (delimiter == -1 && this.partial) return Ok<array<string>?>(null)
         if (delimiter == 44) {
             this.offset = end + 1
@@ -260,7 +279,7 @@ fun CsvReader.nextRow(): Result<array<string>?> {
         if (field < this.width) {
             return this.reject("csv.width", "Expected ${this.width} fields", field + 1, this.line, at)
         }
-        if (delimiter != -1) this.newline()
+        if (delimiter != -1) this.newline(end, delimiter)
         break
     }
     if (this.width == 0) this.width = fields.size
