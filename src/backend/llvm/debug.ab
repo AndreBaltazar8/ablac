@@ -3138,3 +3138,31 @@ fun bootstrapLlvmEmitDebugRuntime(backend: BootstrapLlvmBackend): void {
     if (hosted && bootstrapLlvmFaultWindows(backend)) bootstrapLlvmWindowsUnwindTables(backend)
     return
 }
+
+// One entry per source, including empty slots, so the existing file
+// number indexes the table. Only the failure path scans for its name.
+fun bootstrapLlvmPrepareBounds() {
+    var files = ""
+    for (path in bootstrapIrSourceFiles) {
+        val fixed = path.replace("\\", "/")
+        val name = fixed.slice(fixed.lastIndexOf("/") + 1)
+        files = files + (if (name.contains("\n") || name.contains("\r")) "" else name) + "\n"
+    }
+    bootstrapLlvmBoundsFiles = files
+}
+
+fun bootstrapLlvmBoundsId(debug: BootstrapLlvmDebug, position: int): int {
+    val file = bootstrapIrSourcePositionFile(position)
+    if (file < 0 || file >= debug.lineStarts.size) return 0
+    val starts = debug.lineStarts[file]
+    if (starts.size == 0) return 0
+    val offset = debug.rewrites[file].original(bootstrapIrSourcePositionOffset(position))
+    if (offset < 0 || offset >= starts[starts.size - 1]) return 0
+    val line = bootstrapLlvmDebugLine(starts, offset)
+    val column = offset - starts[line - 1] + 1
+    if (column > 1048575 || line > 16777215 || file > 65535) return 0
+    // Low 32 bits: file:8, line:16, column:8. Put the remaining
+    // column:12, line:8 and file:8 above them. Never truncate a position.
+    ((file & 255) << 24) | ((line & 65535) << 8) | (column & 255) |
+        ((column >> 8) << 32) | ((line >> 16) << 44) | ((file >> 8) << 52)
+}

@@ -46,7 +46,7 @@ for which in int rem u8 i32 u64; do
         fail "$which / 0: $(cat "$out/widths-$which.err")"
 done
 
-"$compiler" build "$cases/bounds.ab" -o "$out/bounds"
+ABLA_TEST_FAST_BUILDS=0 "$compiler" build "$cases/bounds.ab" -o "$out/bounds"
 expect_panic() {
     local which=$1 message=$2 status
     set +e
@@ -56,19 +56,33 @@ expect_panic() {
     [[ $status -eq 101 ]] || fail "$which exited $status"
     grep -qxF "panic: $message" "$out/bounds-$which.err" ||
         fail "$which: $(cat "$out/bounds-$which.err")"
+    if [[ -n ${3:-} ]]; then
+        printf 'panic: %s\nat bounds.ab:%s\n' "$message" "$3" |
+            cmp - "$out/bounds-$which.err" || fail "$which location"
+    fi
 }
-expect_panic array-read "index 5 out of bounds for array of size 3"
-expect_panic array-write "index 5 out of bounds for array of size 3"
-expect_panic array-negative "index -5 out of bounds for array of size 3"
-expect_panic string-array "index 5 out of bounds for array of size 2"
-expect_panic string-array-write "index -1 out of bounds for array of size 2"
-expect_panic bool-array "index 5 out of bounds for array of size 1"
-expect_panic string-index "index 6 out of bounds for string of size 5"
+expect_panic array-read "index 5 out of bounds for array of size 3" 12:43
+expect_panic array-write "index 5 out of bounds for array of size 3" 13:33
+expect_panic array-negative "index -5 out of bounds for array of size 3" 14:47
+expect_panic string-array "index 5 out of bounds for array of size 2" 15:42
+expect_panic string-array-write "index -1 out of bounds for array of size 2" 16:40
+expect_panic bool-array "index 5 out of bounds for array of size 1" 17:43
+expect_panic string-index "index 6 out of bounds for string of size 5" 18:45
 expect_panic slice "slice 3..10 out of bounds for string of size 5"
 expect_panic slice-reversed "slice 4..2 out of bounds for string of size 5"
 expect_panic truncate "truncate to a negative size (-1)"
 expect_panic filled "filledArray with a negative size (-4)"
 [[ $("$out/bounds") == ok ]] || fail "bounds without a panic"
+
+# A second file and a byte column too large for the low byte of the site.
+printf 'fun far(xs: array<int>, i: int): int =\n%300sxs[i]\n' '' > "$out/wide.ab"
+printf 'import "wide.ab"\nfun main: int = far([0], 1)\n' > "$out/caller.ab"
+ABLA_TEST_FAST_BUILDS=0 "$compiler" build "$out/caller.ab" -o "$out/caller"
+status=0
+"$out/caller" 2> "$out/caller.err" || status=$?
+[[ $status == 101 ]] || fail "wide column exited $status"
+printf 'panic: index 1 out of bounds for array of size 1\nat wide.ab:2:301\n' |
+    cmp - "$out/caller.err" || fail "wide column"
 
 # A panic on any thread or coroutine ends the whole process at once, built and
 # under `ablac run`.
@@ -100,6 +114,7 @@ set +e
 status=$?
 set -e
 [[ $status -eq 101 ]] || fail "debug build exited $status"
+if grep -q "^at " "$out/bounds-debug.err"; then fail "unexpected location before stack"; fi
 grep -qx 'panic: index 5 out of bounds for array of size 3' "$out/bounds-debug.err" ||
     fail "debug build message"
 grep -q '^stack ' "$out/bounds-debug.err" || fail "debug build printed no stack"
@@ -111,6 +126,7 @@ set +e
 status=$?
 set -e
 [[ $status -eq 101 ]] || fail "--backtrace build exited $status"
+if grep -q "^at " "$out/bounds-backtrace.err"; then fail "unexpected location before stack"; fi
 grep -qx 'panic: index 5 out of bounds for array of size 3' "$out/bounds-backtrace.err" ||
     fail "--backtrace build message"
 grep -q '^0x[0-9a-f]* in main$' "$out/bounds-backtrace.err" ||

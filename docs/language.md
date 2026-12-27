@@ -609,7 +609,9 @@ fun main {
   negative count to `truncate` (`truncate to a negative size (-1)`) and to
   `filledArray` (`filledArray with a negative size (-2)`). Under `#`
   the same text is a compile-time error (`E_EVAL_OUT_OF_BOUNDS`). The same
-  holds for a string index or slice.
+  holds for a string index or slice. Default native executables also print
+  the source location of an out-of-bounds array access or string index
+  when available (for example, `at app.ab:5:17`).
 - Changing an array you received as a parameter needs a `var` parameter
   ([ownership.md](ownership.md#parameters-borrow-var-and-own)). An array of
   resources owns its elements.

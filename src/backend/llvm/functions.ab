@@ -214,6 +214,8 @@ fun bootstrapLlvmDeclareDirectFunction(
         )
         parameter = parameter + 1
     }
+    val site = bootstrapLlvmBoundsFiles != "" && bootstrapLlvmForwardsBounds(function.name)
+    if (site) parameters.append(backend.i64Type)
     val declared = bootstrapLlvmDeclare(
         backend, bootstrapLlvmDirectFunctionSymbol(name),
         if (scalarResult == "") backend.voidType
@@ -227,7 +229,7 @@ fun bootstrapLlvmDeclareDirectFunction(
     // and library implementations which are not reachable from the artifact.
     LLVMSetLinkage(declared, llvmInternalLinkage())
     if (bootstrapLlvmDirectValuesNoAlias(function)) {
-        val first = parameters.size - parameterCount
+        val first = parameters.size - parameterCount - (if (site) 1 else 0)
         parameter = 0
         while (parameter < parameterCount) {
             if (bootstrapLlvmDirectParameterScalarType(function, parameter) == "") {
@@ -2255,8 +2257,18 @@ private @inline fun bootstrapLlvmDenseArraySlot(
     LLVMBuildIntToPtr(backend.builder, slot, backend.pointerType, "dense.array.element")
 }
 
+// Only emitted index operations need a position. Extend the argument list
+// in place, keeping take operations and the development ABI unchanged.
+private fun bootstrapLlvmAddBounds(
+    backend: BootstrapLlvmBackend, debug: BootstrapLlvmDebug, position: int, var args: array<i64*>
+) {
+    if (bootstrapLlvmBoundsFiles != "")
+        args.append(LLVMConstInt(backend.i64Type, bootstrapLlvmBoundsId(debug, position), 0))
+}
+
 private fun bootstrapLlvmDenseArrayElement(
-    backend: BootstrapLlvmBackend, function: i64*, array: i64*, index: i64*, word: i64*
+    backend: BootstrapLlvmBackend, function: i64*, array: i64*, index: i64*, word: i64*,
+    debug: BootstrapLlvmDebug, position: int
 ): i64* {
     val address = bootstrapLlvmDenseArrayAddress(backend, array)
     val length = bootstrapLlvmDenseArrayLength(backend, address)
@@ -2271,10 +2283,13 @@ private fun bootstrapLlvmDenseArrayElement(
     LLVMPositionBuilderAtEnd(backend.builder, invalid)
     // Use the original runtime operation to diagnose the bounds error.
     if (pointerIsNull(word)) {
-        bootstrapLlvmCallNamed(backend, "abla_array_get_i64", [array, index], "", false, [true, false])
+        val args = [array, index]
+        bootstrapLlvmAddBounds(backend, debug, position, args)
+        bootstrapLlvmCallNamed(backend, "abla_array_get_i64", args, "", false, [true, false])
     } else {
-        bootstrapLlvmCallNamed(backend, "abla_array_set_word",
-            [address, index, word, LLVMConstInt(backend.i64Type, 1, 0)], "", false, [false, false, false, false])
+        val args = [address, index, word, LLVMConstInt(backend.i64Type, 1, 0)]
+        bootstrapLlvmAddBounds(backend, debug, position, args)
+        bootstrapLlvmCallNamed(backend, "abla_array_set_word", args, "", false, [false, false, false, false])
     }
     LLVMBuildUnreachable(backend.builder)
     LLVMPositionBuilderAtEnd(backend.builder, ready)
@@ -2532,12 +2547,11 @@ fun bootstrapLlvmEmitScalarOperation(
             )
         }
         if (instruction.opcode == "string.get") {
+            val args = [storage.values[instruction.left],
+                bootstrapLlvmScalarOperand(backend, storage, instruction.right, "i64")]
+            bootstrapLlvmAddBounds(backend, debug, instruction.position, args)
             native = bootstrapLlvmCallNamed(
-                backend, "abla_string_get_i64",
-                [storage.values[instruction.left],
-                 bootstrapLlvmScalarOperand(
-                    backend, storage, instruction.right, "i64"
-                 )],
+                backend, "abla_string_get_i64", args,
                 "scalar.string.get", false, [true, false]
             )
         }
@@ -2554,7 +2568,7 @@ fun bootstrapLlvmEmitScalarOperation(
             if ((instruction.opcode == "array.get.i64" || instruction.opcode == "array.get.f64") &&
                 arrayValue < storage.denseWords.size && storage.denseWords[arrayValue] >= 0) {
                 val element = bootstrapLlvmDenseArrayElement(
-                    backend, llvmFunction, array, index, nativeNullPointer()
+                    backend, llvmFunction, array, index, nativeNullPointer(), debug, instruction.position
                 )
                 native = LLVMBuildLoad2(backend.builder, backend.i64Type, element, "dense.array.word")
                 LLVMSetMetadata(native, backend.aliasKind, backend.aliasArrayElement)
@@ -2564,9 +2578,10 @@ fun bootstrapLlvmEmitScalarOperation(
                     else if (instruction.opcode == "array.get.bool") {
                         "abla_array_get_bool"
                     } else "abla_array_get_i64"
+                val args = [array, index]
+                if (arrayTake == "") bootstrapLlvmAddBounds(backend, debug, instruction.position, args)
                 native = bootstrapLlvmCallNamed(
-                    backend, getter,
-                    [array, index], "scalar.array.get", false, [true, false]
+                    backend, getter, args, "scalar.array.get", false, [true, false]
                 )
                 // Inlining repeated checked word reads into a wide frame grows
                 // the CFG around many live values. Jump threading can then spend
@@ -2623,7 +2638,7 @@ fun bootstrapLlvmEmitScalarOperation(
                 storage.denseWords[arrayValue] >= 0) {
                 val index = bootstrapLlvmScalarOperand(backend, storage, instruction.operands[1], "i64")
                 val element = bootstrapLlvmDenseArrayElement(
-                    backend, llvmFunction, storage.values[arrayValue], index, word
+                    backend, llvmFunction, storage.values[arrayValue], index, word, debug, instruction.position
                 )
                 val store = LLVMBuildStore(backend.builder, word, element)
                 LLVMSetMetadata(store, backend.aliasKind, backend.aliasArrayElement)
@@ -2635,12 +2650,14 @@ fun bootstrapLlvmEmitScalarOperation(
                 val address = LLVMBuildStructGEP2(
                     backend.builder, backend.payloadType, payload, 0, "scalar.array.set.address"
                 )
-                bootstrapLlvmCallNamed(
-                    backend, "abla_array_set_word",
-                    [LLVMBuildLoad2(backend.builder, backend.i64Type, address,
+                val args = [LLVMBuildLoad2(backend.builder, backend.i64Type, address,
                         "scalar.array.set.array"),
                      bootstrapLlvmScalarOperand(backend, storage, instruction.operands[1], "i64"),
-                     word, LLVMConstInt(backend.i64Type, if (arraySetScalar == "bool") 2 else 1, 0)],
+                     word, LLVMConstInt(backend.i64Type, if (arraySetScalar == "bool") 2 else 1, 0)]
+                bootstrapLlvmAddBounds(backend, debug, instruction.position, args)
+                bootstrapLlvmCallNamed(
+                    backend, "abla_array_set_word",
+                    args,
                     "", false, [false, false, false, false]
                 )
             }
@@ -8648,6 +8665,10 @@ fun bootstrapLlvmEmitFunction(
     )
     var errors = 0
     var terminated = false
+    val locating = bootstrapLlvmBoundsFiles != ""
+    val forwarded = if (locating && bootstrapLlvmForwardsBounds(function.name))
+        LLVMGetParam(llvmFunction, i32(int(LLVMCountParams(llvmFunction)) - 1)) else nativeNullPointer()
+    val unlocated = LLVMConstInt(backend.i64Type, 0, 0)
     val chunk = bootstrapLlvmInitializerChunkFor(backend, function)
     var instructionIndex = 0
     while (instructionIndex < function.instructions.size) {
@@ -8760,8 +8781,10 @@ fun bootstrapLlvmEmitFunction(
             val name = bootstrapLlvmStringSymbolFrom(
                 identities.symbols[functionId], instruction.result
             )
+            val literal = if (locating && instruction.text == "" && bootstrapLlvmDeclaredName(function.name) == "__ablaRuntimeIndexFiles")
+                bootstrapLlvmBoundsFiles else instruction.text
             val pointer = bootstrapLlvmConstStringPointer(
-                backend, instruction.text, name
+                backend, literal, name
             )
             // A string only a constant table holds is made there, from this address.
             if (instruction.result < tables.elided.size &&
@@ -8770,7 +8793,7 @@ fun bootstrapLlvmEmitFunction(
             } else bootstrapLlvmCallNamed(
                 backend, "abla_string_static",
                 [storage.values[instruction.result], pointer,
-                 LLVMConstInt(backend.i64Type, instruction.text.size, 0)],
+                 LLVMConstInt(backend.i64Type, literal.size, 0)],
                 "", true, [false, false, false]
             )
         }
@@ -9320,7 +9343,18 @@ fun bootstrapLlvmEmitFunction(
             opcode != "&&" && opcode != "||" &&
             !scalarOperation) {
             matched = true
-            bootstrapLlvmRuntimeCall(
+            if (locating && (opcode == "index.get" || opcode == "string.get" ||
+                opcode == "array.get" || opcode == "array.get.boxed")) {
+                val args = [storage.values[instruction.result]]
+                if (instruction.operands.size > 0) {
+                    for (id in instruction.operands) args.append(storage.values[id])
+                } else {
+                    args.append(storage.values[instruction.left])
+                    args.append(storage.values[instruction.right])
+                }
+                bootstrapLlvmAddBounds(backend, debug, instruction.position, args)
+                bootstrapLlvmCallNamed(backend, runtime, args, "", true, [false, true, true])
+            } else bootstrapLlvmRuntimeCall(
                 backend, runtime, storage.values[instruction.result],
                 bootstrapLlvmInstructionInputs(storage, instruction)
             )
@@ -9434,7 +9468,9 @@ fun bootstrapLlvmEmitFunction(
                 }
             }
             if (called < 0) supported = false
-            if (called >= 0 && instruction.text == "ablaRuntimeFloatReflectionEnabled") {
+            if (called >= 0 && locating && !pointerIsNull(forwarded) && bootstrapLlvmDeclaredName(instruction.text) == "__ablaRuntimeIndexSite") {
+                bootstrapLlvmSetNativeValue(backend, storage, instruction.result, forwarded)
+            } else if (called >= 0 && instruction.text == "ablaRuntimeFloatReflectionEnabled") {
                 bootstrapLlvmSetNativeValue(backend, storage, instruction.result,
                     LLVMBuildLoad2(backend.builder, backend.i1Type,
                         bootstrapLlvmFloatReflectionFlag(backend), "float.reflection.enabled"))
@@ -9453,6 +9489,8 @@ fun bootstrapLlvmEmitFunction(
                     instruction.operands, callOutput,
                     storage.scratch[instructionIndex]
                 )
+                if (locating && instruction.text.startsWith("__ablaRuntime") && bootstrapLlvmForwardsBounds(instruction.text))
+                    arguments.append(if (pointerIsNull(forwarded)) unlocated else forwarded)
                 var destination = called
                 if (instruction.text == "panic" && arguments.size > 0) {
                     val site = bootstrapLlvmPanicSite(debug, instruction.position)
@@ -9691,13 +9729,10 @@ fun bootstrapLlvmEmitFunction(
             matched = true
             if (instruction.operands.size != 3) supported = false
             if (instruction.operands.size == 3) {
-                bootstrapLlvmCallNamed(
-                    backend, "abla_array_set",
-                    [storage.values[instruction.operands[0]],
-                     storage.values[instruction.operands[1]],
-                     storage.values[instruction.operands[2]]],
-                    "", false, [true, true, true]
-                )
+                val args = [storage.values[instruction.operands[0]],
+                    storage.values[instruction.operands[1]], storage.values[instruction.operands[2]]]
+                bootstrapLlvmAddBounds(backend, debug, instruction.position, args)
+                bootstrapLlvmCallNamed(backend, "abla_array_set", args, "", false, [true, true, true])
                 bootstrapLlvmCopyValue(
                     backend, storage.values[instruction.operands[2]],
                     storage.values[instruction.result], "index.set"

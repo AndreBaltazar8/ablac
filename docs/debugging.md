@@ -333,11 +333,11 @@ load address 0x000055718b500000
 ```
 
 A plain native executable prints no stack. A direct call to `panic` in
-your code, or a compiler check such as integer division by zero, can still
+your code or a compiler check such as integer division by zero can still
 give you a line like `at packet.ab:3:17` after the message. Only the file
-name is included. A check inside a shared runtime helper, such as an array
-bounds check, has no caller location. Use `-g` or `--backtrace` to see the
-stack in those cases.
+name is included. Default native builds also point to an out-of-bounds
+array read or write or a string index. For a slice, a development build
+or a check inside a library, use `-g` or `--backtrace` to see the stack.
 
 Asking for `--backtrace` costs about 9 KB
 on a small program, up to 7% in speed from its frame pointers, and a
