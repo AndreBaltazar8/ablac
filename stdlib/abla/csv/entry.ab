@@ -5,15 +5,40 @@ import "abla/text"
 /** Encode one CSV record without a line ending. An empty array gives no record. Pass [""] for one empty field.
  *  Quotes fields with commas, double quotes, CR or LF and preserves an initial UTF-8 BOM as data. */
 fun csvRecord(fields: array<string>): string {
-    val encoded: array<string> = []
-    for (field in fields) {
-        val quote = (fields.size == 1 && field == "") ||
-            (encoded.size == 0 && field.startsWith("\xef\xbb\xbf")) ||
-            field.contains(",") || field.contains("\"") || field.contains("\r") || field.contains("\n")
-        if (quote) {
+    val encoded = filledArray(fields.size, "")
+    for (i in 0 until fields.size) {
+        val field = fields[i]
+        val special = (fields.size == 1 && field == "") ||
+            (i == 0 && field.startsWith("\xef\xbb\xbf"))
+        // Inspect a short field once. Overlap adjacent slices at a quote
+        // to write it twice, avoiding a replacement buffer for up to two.
+        if (field.size <= 64) {
+            var quote = special
+            var first = -1
+            var second = -1
+            var many = false
+            for (j in 0 until field.size) {
+                val b = field[j]
+                if (b == 34) {
+                    if (first < 0) first = j
+                    else if (second < 0) second = j
+                    else {
+                        many = true
+                        break
+                    }
+                } else if (b == 44 || b == 13 || b == 10) quote = true
+            }
+            if (!many) {
+                if (first < 0) encoded[i] = if (quote) "\"$field\"" else field
+                else if (second < 0) encoded[i] = "\"${field.slice(0, first + 1)}${field.slice(first)}\""
+                else encoded[i] = "\"${field.slice(0, first + 1)}${field.slice(first, second + 1)}${field.slice(second)}\""
+                continue
+            }
+        }
+        if (special || field.contains(",") || field.contains("\"") || field.contains("\r") || field.contains("\n")) {
             val escaped = field.replace("\"", "\"\"")
-            encoded.append("\"$escaped\"")
-        } else encoded.append(field)
+            encoded[i] = "\"$escaped\""
+        } else encoded[i] = field
     }
     encoded.join(",")
 }
