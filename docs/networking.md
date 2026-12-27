@@ -1430,9 +1430,10 @@ ablac build worker.ab -o worker
 `run()` watches SIGTERM for the process and drains that worker on shutdown.
 Send it to **each** worker with `kill -TERM "$first" "$second"`, then
 `wait "$first" "$second"`. Calling `run()` inside `thread` fails the compiler's
-shared-global check on the shutdown state. Driving separate loops with
-`step()` in four threads also spent more time in allocation and collection
-and handled fewer requests than one loop in this test.
+shared-global check on the shutdown state. Separate loops driven with
+`step()` in threads do work, but they share one heap, so four threads handled
+about 1.6 times the requests of one, where four processes handled about 3.5
+times.
 
 On a Core i9-13900K with four CPUs for the workers and four for the loopback
 client, the default build served 120,613, 234,020 and 419,577 requests/s
