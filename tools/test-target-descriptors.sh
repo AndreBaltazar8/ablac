@@ -25,8 +25,15 @@ set -e
 grep -q "unsupported target 'imaginary-none'" "$directory/invalid.err"
 [[ ! -e "$directory/invalid" ]] || exit 1
 
-# This name belongs to the build library. A list of built-in targets cannot help here.
 status=0
+"$compiler" build "$project_root/tests/cases/bootstrap/block.ab" --target arm64-linux \
+    -o "$directory/arm" >"$directory/arm.out" 2>"$directory/arm.err" || status=$?
+[[ $status == 2 && ! -s "$directory/arm.out" && ! -e "$directory/arm" ]]
+grep -Fq -- '--target aarch64-linux' "$directory/arm.err"
+! grep -Fq 'usage:' "$directory/arm.err" || exit 1
+
+status=0
+# This name belongs to the build library.
 "$compiler" build "$project_root/tests/cases/bootstrap/block.ab" --target wasm32-module \
     -o "$directory/browser.wasm" >"$directory/browser.out" 2>"$directory/browser.err" || status=$?
 [[ $status == 2 && ! -s "$directory/browser.out" && ! -e "$directory/browser.wasm" ]]

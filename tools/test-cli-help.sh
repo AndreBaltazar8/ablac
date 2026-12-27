@@ -51,4 +51,10 @@ for args in '--wasm-imports missing.ab' 'missing.ab --wasm-imports'; do
 done
 "$compiler" run ./--help -- --wasm-imports >out
 grep -Fx -- --wasm-imports out >/dev/null
+for args in 'main.ab -o main.ll' '-o main.ll main.ab'; do
+    status=0
+    "$compiler" --emit-llvm $args >out 2>err || status=$?
+    [[ $status == 2 && ! -s out && ! -e main.ll ]]
+    grep -F 'ablac --emit-llvm src/main.ab > main.ll' err >/dev/null
+done
 echo 'CLI help passed'
