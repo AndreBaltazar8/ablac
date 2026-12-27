@@ -232,14 +232,51 @@ private fun memberConstraint(index: BootstrapAnalysisGraphQueryIndex, set: Boots
     written
 }
 
+// A completion can race the background analyze. Accept only one overlay edit,
+// inserting a dot or deleting the member after it (possibly an empty call).
+// Check both sides byte for byte, and every other input to the held graph.
+// This never restamps the snapshot or supplies facts to any other query.
+private fun BootstrapAnalysisService.memberEditText(index: BootstrapAnalysisGraphQueryIndex,
+    uri: string, path: string, params: Json): string? {
+    if (!this.graphStableIds || this.graphIndexRevision != index.revision ||
+        this.overlayEditsFrom != index.revision || this.overlayEdits.size != 1 ||
+        this.revision != index.revision + 1 || bootstrapAnalysisGraphPath(this.overlayEdits[0]) != path) return null
+    val before = index.documents.get(path) ?? return null
+    val position = this.overlayIndex(uri)
+    if (position < 0) return null
+    val overlay = this.overlays[position]
+    if (!overlay.active || overlay.version != params.getInt("pendingVersion")) return null
+    val old = before.getString("text")
+    val text = overlay.text
+    val cursor = params.getInt("offset")
+    if (cursor < 2 || cursor > text.size || text[cursor - 1] != 46 || !memberWord(text[cursor - 2])) return null
+    val dot = cursor - 1
+    if (old.size < dot || old.slice(0, dot) != text.slice(0, dot)) return null
+    var end = dot
+    if (dot < old.size && old[dot] == 46) {
+        end += 1
+        while (end < old.size && memberWord(old[end])) end += 1
+        if (end + 1 < old.size && old[end] == 40 && old[end + 1] == 41 && text.size + end + 2 == old.size + cursor) end += 2
+    }
+    if (end < old.size && memberWord(old[end])) return null
+    if (old.slice(end, old.size) != text.slice(cursor, text.size)) return null
+    val key = this.graphLoadKey ?? return null
+    if (!this.graphUnchangedSinceLoad(key.entry)) return null
+    text
+}
+
 fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     val uri = params.getString("uri")
     if (!bootstrapAnalysisGraphUriValid(uri)) return bootstrapAnalysisError(id, "invalid_params", "members requires a local absolute file URI")
     val mainIndex = this.graphQueryIndex
-    if (params.getString("revision") != "${this.revision}" || mainIndex == null || mainIndex.revision != this.revision) {
+    val pending = params.has("pendingVersion")
+    if (mainIndex == null || params.getString("revision") != "${mainIndex.revision}" ||
+        (!pending && mainIndex.revision != this.revision)) {
         return bootstrapAnalysisError(id, "stale_revision", "analysis revision is stale")
     }
     val path = bootstrapAnalysisGraphPath(uri)
+    val edited = if (pending) this.memberEditText(mainIndex, uri, path, params) else null
+    if (pending && edited == null) return bootstrapAnalysisResponse(id, jsonNull())
     // An open document the entry does not import is answered from its own analysis (graphSideIndexFor).
     val sideIndex = if (mainIndex.documents.get(path) == null) this.graphSideIndexFor(path) else null
     val index = if (sideIndex != null) sideIndex else mainIndex
@@ -248,7 +285,7 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     val found = index.occurrences.get(path)
     val set = if (found != null) found else BootstrapAnalysisOccurrenceSet([], [], [], [])
     if (document == null || (found == null && !params.get("type").isString())) return bootstrapAnalysisResponse(id, jsonNull())
-    val text = document.getString("text")
+    val text = edited ?? document.getString("text")
     val cursor = params.getInt("offset")
     if (cursor < 0 || cursor > text.size) return bootstrapAnalysisError(id, "invalid_params", "offset is outside the document")
     var begin = cursor
@@ -267,7 +304,7 @@ fun BootstrapAnalysisService.graphMembers(id: int, params: Json): string {
     }
     var type = bootstrapMemberReceiverType(set, text, begin - 1, 0)
     // (Text being typed does not parse and has no type of its own: the editor names the receiver's type from an earlier analysis.)
-    if (type == "" && params.get("type").isString()) type = params.getString("type")
+    if (!pending && type == "" && params.get("type").isString()) type = params.getString("type")
     val internal = bootstrapAnalysisMemberOwner(type)
     val owner = bootstrapCanonicalDeclarationSourceName(internal)
     val origin = set.origins?.get(internal) ?? ""

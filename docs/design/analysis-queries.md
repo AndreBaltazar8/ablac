@@ -1,10 +1,25 @@
 # Indexed analysis and positional queries
 
 This extends [graph-v1](analysis-graph.md), without changing default protocol-1
-requests or snapshot bytes. The separate abla-lsp project has not been updated.
+requests or snapshot bytes.
 Clients opt in with `analysisMode: "graph-v1"` and check `analysis-queries-v1`.
 The [fields projection](analysis-fields.md) lets background refreshes omit
 occurrences from the reply while retaining the complete internal query index.
+
+## Completion before the next analysis
+
+With `analysisMode: "graph-v2"` and the `analysis-member-edit-v1` capability,
+a client can ask for `query/members` immediately after `document/change`.
+Send the last analyzed `revision`, the file `uri`, the new document version
+as `pendingVersion` and the UTF-8 byte `offset` just after the dot in the
+new text. Keep the usual background analysis scheduled for diagnostics.
+
+The service can reuse the typed receiver after a single edit that inserts a
+dot or removes a member name, optionally with empty parentheses. The rest of
+the source and the graph inputs must still match. The reply has the normal
+member shape. On `null` or `stale_revision`, analyze and query again. Discard
+answers overtaken by another edit. The query leaves the held revision alone.
+Without `pendingVersion`, the usual current-revision check still applies.
 
 ## Ownership on save
 

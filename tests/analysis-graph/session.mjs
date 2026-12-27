@@ -1481,7 +1481,48 @@ async function unfinishedLambdaMember(mode) {
     } finally { await s.close(); }
 }
 
+async function pendingMemberEdit() {
+    const classes = 'class Book(val title: string)\nclass Card(val rank: int)\n';
+    const source = 'import "types.ab"\nfun main {\n    val item = Book("abc")\n    val _seen = item.title\n}\n';
+    const p = fixture('pending-dot', { 'main.ab': source, 'types.ab': classes });
+    const main = uri(path.join(p, 'main.ab'));
+    const s = await start(p, { mode: 'graph-v2' });
+    let version = 0;
+    async function check(before, after, expectHit, changeOther = false) {
+        await succeeded(s, version ? 'document/change' : 'document/open', { uri: main, version: ++version, text: before });
+        const base = await s.analyze();
+        noErrors(base);
+        if (changeOther === 'disk') fs.writeFileSync(path.join(p, 'types.ab'), classes.replace('title', 'author'));
+        if (changeOther === 'tab') await succeeded(s, 'document/open', {
+            uri: uri(path.join(p, 'types.ab')), version: 1, text: classes.replace('title', 'author'),
+        });
+        await succeeded(s, 'document/change', { uri: main, version: ++version, text: after });
+        const params = { uri: main, offset: after.lastIndexOf('.') + 1, revision: base.revision };
+        assert.equal(code(await s.rpc('query/members', params)), 'stale_revision');
+        const result = await succeeded(s, 'query/members', { ...params, pendingVersion: version });
+        if (expectHit) assert.ok(result?.items.some(i => i.name === 'title'), JSON.stringify(result));
+        else assert.equal(result, null, after);
+        const typed = await s.analyze();
+        const current = await succeeded(s, 'query/members', { ...params, revision: typed.revision });
+        const expected = changeOther ? 'author' : after.includes('Card(') ? 'rank' : 'title';
+        assert.ok(current?.items.some(i => i.name === expected), JSON.stringify(current));
+        if (expected !== 'title') assert.ok(!current.items.some(i => i.name === 'title'));
+    }
+    const dot = source.replace('.title', '.');
+    try {
+        await check(source, dot, true);
+        await check(source.replace('.title', ''), dot, true);
+        await check(source, dot.replace('Book("abc")', 'Card(12345)'), false);
+        await check(source, dot.replaceAll('item', 'book'), false);
+        await check(source, dot.replace('val _seen = item.', 'if (true) {\n        val item = Card(1)\n        val _seen = item.\n    }'), false);
+        await check(source, dot, false, 'disk');
+        fs.writeFileSync(path.join(p, 'types.ab'), classes);
+        await check(source, dot, false, 'tab');
+    } finally { await s.close(); }
+}
+
 async function ownMembers(mode) {
+    if (mode === 'graph-v2') await pendingMemberEdit();
     await unfinishedLambdaMember(mode);
     const body = [
         'class Box<T>(val item: T) {',
