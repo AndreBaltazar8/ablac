@@ -121,3 +121,6 @@ for (const type of ['Lit | Name', 'Lit']) {
     check('port-alias', 'class Lit(val n: int)\nclass Name(val s: string)\ntype Expr = ' + type + '\nfun main {}',
         type === 'Lit' ? ['scalar underlying'] : ['sealed interface', '`when`'], type === 'Lit' ? 'sealed interface' : '');
 }
+
+check('port-close', 'import "abla/channel"\nfun main { val jobs = Channel<int>(4); close(jobs) }', ['jobs.close()', 'drain', 'discards']);
+check('port-close-other', 'fun main { close(1) }', [], 'drain');
