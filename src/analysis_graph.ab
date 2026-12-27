@@ -1321,7 +1321,7 @@ fun bootstrapAnalysisOutsideDiagnostics(path: string, text: string): Json {
 
 /** `snapshot` with a document for each open one it does not carry (BootstrapAnalysisOutsideDocument), which the generation of
  *  its revision fingerprints too, so that `since` answers say when one changed or closed. */
-fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
+fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json, delta: bool): Json {
     val carried = snapshot.get("documents")
     if (!snapshot.has("entry") || !carried.isArray()) return snapshot
     val present: Map<string, bool> = Map()
@@ -1381,8 +1381,28 @@ fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
     val keys: array<string> = []
     for (key in snapshot.keys) keys.append(key)
     if (sideStale) keys.append("deferred")
-    val revision = snapshot.getString("revision")
+    var revision = snapshot.getString("revision")
     if (this.graphStableIds) {
+        // A full answer establishes a baseline. A delta needs two distinct
+        // baselines so retrying the syntax revision returns the typed file,
+        // while citing the typed revision immediately gives unchanged.
+        val main = this.graphQueryIndex
+        if (delta && main != null && main.revision == this.revision && this.graphAnsweredRevision == this.revision) {
+            for (uri in fingerprints.keys()) {
+                val previous = this.graphFingerprint(revision, uri)
+                if (previous == "" || previous == fingerprints.get(uri)) continue
+                val side = this.graphSideQueryIndex
+                this.revision += 1
+                this.graphRestampHeld(main)
+                if (side != null && side.revision == main.revision) {
+                    this.graphSwapSide()
+                    this.graphRestampHeld(side)
+                    this.graphSwapSide()
+                }
+                revision = "${this.revision}"
+                break
+            }
+        }
         for (generation in this.graphGenerations) {
             if (generation.revision != revision) continue
             // A new generation: another revision may share this one's fingerprints (graphHeldOutsideEdits).
@@ -1396,12 +1416,7 @@ fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
             }
             for (uri in fingerprints.keys()) {
                 val fingerprint = fingerprints.get(uri)
-                // The idle reply can replace syntax with types at the same
-                // revision. A client citing it may have either answer. Keep
-                // this URI uncacheable for that revision, even on a retry.
-                val previous = generation.fingerprints.get(uri)
-                if (fingerprint != null) joined.set(uri,
-                    if (previous != null && previous != fingerprint) "" else fingerprint)
+                if (fingerprint != null) joined.set(uri, fingerprint)
                 uris.append(uri)
             }
             this.graphRememberGeneration(BootstrapAnalysisGraphGeneration(revision, joined, uris))
@@ -1413,7 +1428,8 @@ fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json): Json {
     for (document in added) documents.append(document)
     val values: array<Json> = []
     for (position in 0 until snapshot.keys.size) {
-        values.append(if (snapshot.keys[position] == "documents") jsonArray(documents) else snapshot.values[position])
+        values.append(if (snapshot.keys[position] == "documents") jsonArray(documents)
+            else if (snapshot.keys[position] == "revision") jsonString(revision) else snapshot.values[position])
     }
     if (sideStale) values.append(jsonArray([jsonString("outside-types")]))
     jsonObject(keys, values)

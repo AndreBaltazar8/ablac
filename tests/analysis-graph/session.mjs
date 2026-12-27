@@ -4063,24 +4063,33 @@ async function outsideTypes(mode) {
     const wrong = 'import "dep.ab"\nfun other: string = answer()\n';
     const right = 'import "dep.ab"\nfun other: int = answer() + 1\n';
     if (mode === 'graph-v2') {
-        // The editor asks for a delta when following outside-types. Both
-        // answers can have the same revision even though typing added errors.
+        // A lost delta may be requested again from the syntax baseline. Once
+        // acknowledged, the typed answer must not keep resending the file.
         const { s } = await run('outside-types-since.stderr');
         const fields = ['diagnostics', 'symbols'];
         await s.analyze();
         await succeeded(s, 'document/open', { uri: other, version: 1, text: wrong });
         const first = await succeeded(s, 'analyze', { fields });
         assert.deepEqual(first.deferred, ['outside-types']);
+        let baseline;
         for (let i = 0; i < 2; i++) {
             const typed = await succeeded(s, 'analyze', { fields, since: first.revision });
             assert.ok(codes(typed)?.includes('E_SEMANTIC'), 'the delta must replace the parse-only document');
             assert.ok(!typed.unchanged?.includes(other));
+            if (i) assert.equal(typed.revision, baseline);
+            baseline = typed.revision;
+            const same = await succeeded(s, 'analyze', { fields, since: baseline });
+            assert.equal(same.full, false);
+            assert.ok(same.unchanged.includes(other));
+            assert.equal(codes(same), undefined);
         }
         await succeeded(s, 'document/change', { uri: other, version: 2, text: right });
         const edit = await succeeded(s, 'analyze', { fields, since: first.revision });
         assert.deepEqual(codes(edit), []);
         const repaired = await succeeded(s, 'analyze', { fields, since: edit.revision });
         assert.deepEqual(codes(repaired), []);
+        const settled = await succeeded(s, 'analyze', { fields, since: repaired.revision });
+        assert.ok(settled.unchanged.includes(other));
         await s.close();
     }
     {
