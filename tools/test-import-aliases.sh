@@ -107,6 +107,20 @@ set -e
 [[ $transitive_status -ne 0 ]] || exit 1
 grep -q 'identifier:privateLeft' "$output/transitive.err"
 
+# A compile fun can call through an alias spelled like a library function.
+echo 'fun number(): int = 6' >"$output/lib.ab"
+cat >"$output/compile-alias.ab" <<'AB'
+import "lib.ab" as bytes
+compile fun size(): int = bytes.number()
+val n = #size()
+fun main: int = if (n == 6) 0 else 1
+AB
+"$compiler" build "$output/compile-alias.ab" -o "$output/compile-alias"
+"$output/compile-alias"
+sed 's/bytes.number()/bytes.missing()/' "$output/compile-alias.ab" >"$output/missing.ab"
+if "$compiler" --emit-llvm "$output/missing.ab" >"$output/bad.ll" 2>"$output/bad.err"; then exit 1; fi
+grep -qF 'E_IMPORT_ALIAS_MEMBER_UNKNOWN' "$output/bad.err"
+
 "$project_root/tools/test-generated-cross-module-diagnostics.sh" "$compiler"
 
 printf '%s\n' \
