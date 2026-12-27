@@ -218,12 +218,20 @@ fun bootstrapCompileHostEmit(
     compilation
 }
 
+// Clang wrappers can need their own temporary files even for a library lookup.
+// Pass a working directory only to the tools, never to the program or its compile-time code.
+private fun bootstrapLinkTool(program: string): LinuxCommand {
+    val command = linuxCommand(program)
+    if (bootstrapProcessScratchBase != "build") command.environment("TMPDIR", bootstrapProcessScratchBase)
+    command
+}
+
 // A link run so that the same inputs give the same bytes: Darwin's linkers record
 // each object's modification time in the debug map (N_OSO), which feeds the
 // image's LC_UUID and so its code signature; ZERO_AR_DATE=1 records 0 instead.
 // (ELF links record no times.)
 fun bootstrapLinkCommand(linker: string): LinuxCommand {
-    val command = linuxCommand("env")
+    val command = bootstrapLinkTool("env")
     command.argument("ZERO_AR_DATE=1")
     command.argument(linker)
     command
@@ -231,7 +239,7 @@ fun bootstrapLinkCommand(linker: string): LinuxCommand {
 
 // Whether clang's library search finds `name` (a bare name comes back when it does not).
 fun bootstrapClangHasFile(name: string): bool {
-    val finder = linuxCommand("clang")
+    val finder = bootstrapLinkTool("clang")
     finder.argument("-print-file-name=$name")
     val text = finder.captureText()
     text.size > 0 && text[0] == 47
@@ -566,7 +574,7 @@ fun bootstrapLibcFreeRuntimeLibrary(): string {
     val remembered = kept.readText().trim()
     if (remembered.startsWith("/") && Path(remembered).info().isFile()) return remembered
     for (runtime in ["compiler-rt", "libgcc"]) {
-        val query = linuxCommand("clang")
+        val query = bootstrapLinkTool("clang")
         query.argument("--rtlib=$runtime")
         query.argument("-print-libgcc-file-name")
         val path = query.captureText().trim()
@@ -928,7 +936,7 @@ fun bootstrapLinkReadsEnvironment(entry: string): bool =
 // The command clang runs for `link`, one argument a line with the object and the output as
 // placeholders; "" unless clang prints exactly one command, an `ld.lld`, holding each once.
 fun bootstrapProbeHostLink(link: LinuxCommand, objectPath: string, outputPath: string): string {
-    val probe = linuxCommand(link.arguments[0])
+    val probe = bootstrapLinkTool(link.arguments[0])
     var index = 1
     while (index < link.arguments.size) {
         probe.argument(link.arguments[index])
@@ -7906,12 +7914,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // prebuilt runtime that name has `.tmp.<pid>` in it.
     bootstrapRemoveBuildTemporaries(outputPath)
     if (status != 0 && failureKind == "io") {
-        // A regular file named "build" blocks staging the ABI manifest,
-        // even if the user chose an output path outside that directory.
-        val base = Path(bootstrapProcessScratchBase).info()
-        if (status == 153 && !linuxHostIsWindows() && base.exists() && !base.isDirectory())
-            linuxPrintStandardError("error[E_BUILD_IO]: expected a directory at '$bootstrapProcessScratchBase' to stage build outputs (status $status)\n")
-        else linuxPrintStandardError(
+        linuxPrintStandardError(
             "error[E_BUILD_IO]: native build could not publish an intermediate or output artifact (status $status)\n"
         )
     }

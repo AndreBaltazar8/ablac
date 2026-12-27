@@ -107,7 +107,126 @@ fun bootstrapCompilerCollectionGrowth(): int {
     megabytes * 1048576
 }
 
+// The compile-time stores must agree on one base before the first graph is read. Keep the
+// usual PID names in build/ (including the abandoned-build sweep), never directly in /tmp.
+// Final link and publication still use bootstrapOpenBuildScratch beside the destination.
+private class CommandScratch(
+    val directory: string = "", val lock: FileLock? = null, val helper: int = -1,
+    val error: int = 0, val madeBuild: string = ""
+)
+private val scratchPrefix = ".abla-scratch-"
+
+private fun scratchReason(status: int): string = when (status) {
+    -2 -> "no such file or directory"
+    -13 -> "permission denied"
+    -17 -> "already exists"
+    -20 -> "not a directory"
+    -28 -> "no space left on device"
+    -30 -> "read-only file system"
+    else -> "OS error ${0 - status}"
+}
+
+// A fallback has no next build to sweep it. Wait outside the terminal's process group,
+// so even Ctrl-C releases the lock and lets us remove the directory. Only accept the
+// private working directory and lock created by the parent.
+private trusted fun scratchCleanup(inode: string): int {
+    val directory = currentDirectory()
+    val path = directory.child(".lock")
+    if (!directory.name().startsWith(scratchPrefix) || !path.exists() ||
+        "${path.info().inode}" != inode) return 1
+    // run calls the user's main in this process and may need scratch again on reload.
+    // Reparent the waiter before entering main, so waitpid(-1, ...) sees only the user's children.
+    if (linuxArgument(2) == "detach") {
+        val waiter = linuxStartConfiguredProcess("", ["/proc/self/exe", "--scratch-cleanup", inode])
+        return if (waiter.process > 0) 0 else 1
+    }
+    // No O_CREAT: the compiler may already have removed the marker on normal exit.
+    val lock = FileLock(linuxOpen(path.text, 1 | 131072 | 524288).descriptor)
+    val held = lock.hold()
+    lock.close()
+    if (held && "${path.info().inode}" == inode && directory.removeTree()) 0 else 1
+}
+
+private trusted fun CommandScratch.finish(): void {
+    // rmdir only, and only the directory we made. A running program can change cwd.
+    if (this.madeBuild != "") linuxSyscall1(84, nativeCStringAddress(this.madeBuild))
+    if (this.directory == "") return
+    val held = this.lock
+    Path(this.directory).removeTree()
+    if (held != null) held.close()
+    if (this.helper > 0) linuxWaitProcess(this.helper)
+    bootstrapProcessScratchBase = "build"
+}
+
+private trusted fun tryScratch(base: string, detach: bool = false): CommandScratch {
+    val name = "$scratchPrefix${linuxProcessId()}"
+    var index = 0
+    while (index < 1000) {
+        val path = Path(base).child("$name-$index")
+        val status = linuxSyscall2(83, nativeCStringAddress(path.text), 0o700)
+        if (status != -17) {
+            if (status != 0) return CommandScratch(error = status)
+            if (base == "build") {
+                path.remove()
+                return CommandScratch()
+            }
+            val directory = if (path.isAbsolute()) path else currentDirectory().child(path.text)
+            // A PID namespace's init would adopt the detached waiter itself. Nothing in
+            // the namespace survives its exit, so only normal cleanup can work there.
+            if (!linuxHostIsWindows() && linuxProcessId() != 1) {
+                val marker = directory.child(".lock")
+                val lock = marker.fileLock()
+                val helper = if (lock.tryHold()) linuxStartConfiguredProcess(
+                    directory.text, ["/proc/self/exe", "--scratch-cleanup", "${marker.info().inode}", if (detach) "detach" else ""]
+                ).process else -1
+                if (helper < 0 || (detach && linuxWaitProcess(helper).status != 0)) {
+                    lock.close()
+                    directory.removeTree()
+                    return CommandScratch(error = if (lock.descriptor < 0) lock.descriptor else -5)
+                }
+                bootstrapProcessScratchBase = directory.text
+                return CommandScratch(directory.text, lock, if (detach) -1 else helper)
+            }
+            bootstrapProcessScratchBase = directory.text
+            return CommandScratch(directory.text)
+        }
+        index += 1
+    }
+    CommandScratch(error = -17)
+}
+
+private trusted fun prepareScratch(output: string, detach: bool = false): CommandScratch? {
+    if (bootstrapProcessScratchBase != "build") return CommandScratch()
+    val made = linuxSyscall2(83, nativeCStringAddress("build"), 0o777)
+    if (made == 0) return CommandScratch(madeBuild = currentDirectory().child("build").text)
+    val failed = if (made == -17) tryScratch("build").error else made
+    if (failed == 0) return CommandScratch()
+    if (output == "build/abla-out") {
+        linuxPrintStandardError("error[E_BUILD_IO]: cannot write output '$output': ${scratchReason(failed)} at 'build'. Choose a writable path with -o.\n")
+        return null
+    }
+    var temp = "/tmp"
+    for (name in ["TMP", "TEMP", "TMPDIR"]) {
+        val value = linuxEnvironment(name).value
+        if (value != "") temp = value
+    }
+    val temporary = tryScratch(temp, detach)
+    if (temporary.error == 0) return temporary
+    var failures = "'build' (${scratchReason(failed)}), '$temp' (${scratchReason(temporary.error)})"
+    if (output != "") {
+        val parent = Path(output).parent()
+        parent.createDirectories()
+        val beside = tryScratch(parent.text)
+        if (beside.error == 0) return beside
+        failures = "$failures, '${parent.text}' (${scratchReason(beside.error)})"
+    }
+    linuxPrintStandardError("error[E_BUILD_IO]: cannot create a compiler scratch directory in $failures\n")
+    null
+}
+
 fun bootstrapOrcEmit(sourcePath: string): int {
+    val commandScratch = prepareScratch("") ?? return 153
+    defer { commandScratch.finish() }
     val spans = linuxEnvironment("ABLA_FUZZ_RAW_SPANS").value
     if (spans != "" && Path(spans).writeText("")) {
         bootstrapRawSpanTrace = spans
@@ -213,6 +332,8 @@ trusted fun bootstrapRunInProcess(
     watch: bool = false,
     repl: bool = false
 ): int {
+    val commandScratch = prepareScratch("", detach = true) ?? return 153
+    defer { commandScratch.finish() }
     // A live run (`--live`, live.ab) is another object (its calls go through the table), and a reload
     // needs the compiler's record of the program as built: a cached one keeps it beside the object.
     val fast = passes == bootstrapLlvmPassesFast()
@@ -1278,6 +1399,8 @@ fun bootstrapOrcBuildModuleState(
     var moduleState: BootstrapModuleState,
     testProgram: bool = false
 ): int {
+    val commandScratch = prepareScratch(outputPath) ?? return 153
+    defer { commandScratch.finish() }
     bootstrapIndependentModules = []
     bootstrapTakeApplePackages()
     bootstrapTakeCompileProgramRequests()
@@ -1783,6 +1906,7 @@ fun bootstrapCompilerSharesOneHeap: void {}
 fun main: int {
     bootstrapCompilerSharesOneHeap()
     bootstrapNativeInstall()
+    if (linuxArgument(0) == "--scratch-cleanup") return scratchCleanup(linuxArgument(1))
     if (linuxArgument(0) == "--test-supervisor") return testSupervisor()
     bootstrapEnsureCompilerStack()
     // This image runs `--codegen-unit`: a fast build may start it for units.

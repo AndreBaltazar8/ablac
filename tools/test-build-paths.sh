@@ -83,17 +83,121 @@ rm -f "$out/named/made"
 [[ -x $out/named/made ]] || fail "no named/made" "$out/named.log"
 echo "build paths: read against the build file from the root, its directory and a decoy's; an entry spelled from the working directory fails; paths stay inside the build file's project (an escape, an absolute path outside, a dependency into its consumer: refused)"
 
-# Native staging needs a directory even when the binary goes elsewhere.
-mkdir "$out/blocked"
-echo 'fun main: int = 0' >"$out/blocked/main.ab"
-echo keep >"$out/blocked/build"
+# A regex literal needs the compile-time globals store, even with no build outputs.
+# A file in place of build/ blocks it as reliably as a read-only cwd, including as root.
+mkdir "$out/blocked" "$out/temp"
+cd "$out/blocked"
+export TMPDIR="$out/temp" ABLA_JIT_CACHE=0
+echo 'fun main {}' >hello.ab
+"$compiler" --emit-llvm hello.ab >/dev/null
+[[ ! -e build ]] || fail "emit left build/ behind"
+echo 'fun main = missing()' >bad.ab
+if "$compiler" build bad.ab -o demo --no-cache >bad.log 2>&1; then fail "accepted bad program"; fi
+[[ ! -e build ]] || fail "failed compile left build/ behind"
+mkdir build
+"$compiler" --emit-llvm hello.ab >/dev/null
+[[ -d build ]] || fail "removed an existing build/"
+cat >main.ab <<'PROGRAM'
+import "abla/io"
+import "abla/regex"
+
+val pattern = #$regex("a+")
+fun main { println("ready") }
+PROGRAM
 for mode in fast optimized; do
-    flags=()
-    if [[ $mode == fast ]]; then flags+=(--fast); fi
-    status=0
-    (cd "$out/blocked" && "$compiler" build "${flags[@]}" main.ab -o demo) >"$out/$mode.log" 2>&1 || status=$?
-    [[ $status == 153 ]] || fail "blocked $mode build exited $status" "$out/$mode.log"
-    grep -F "error[E_BUILD_IO]: expected a directory at 'build'" "$out/$mode.log" >/dev/null ||
-        fail "missing staging path in $mode build" "$out/$mode.log"
-    [[ $(cat "$out/blocked/build") == keep ]] || fail "overwrote the blocking file"
+    set -- --no-cache --sidecar
+    if [[ $mode == fast ]]; then set -- "$@" --fast; fi
+    for debug in --debug --no-debug; do
+        "$compiler" build "$@" "$debug" main.ab -o demo
+        for file in demo demo.o demo.abi.json; do cp "$file" "$file.ref"; done
+        mv build normal
+        echo keep >build
+        "$compiler" build "$@" "$debug" main.ab -o demo
+        for file in demo demo.o demo.abi.json; do cmp "$file.ref" "$file"; done
+        [[ $(cat build) == keep ]] || fail "overwrote the blocking file"
+        rm build
+        mv normal build
+    done
 done
+"$compiler" --emit-llvm main.ab >normal.ll
+mv build normal
+echo keep >build
+"$compiler" --emit-llvm main.ab >fallback.ll
+cmp normal.ll fallback.ll
+[[ $("$compiler" run main.ab) == ready ]]
+[[ $("$compiler" run --fast main.ab) == ready ]]
+if "$compiler" build bad.ab -o demo >bad.log 2>&1; then fail "accepted bad program"; fi
+grep -F missing bad.log >/dev/null || fail "lost source diagnostic" bad.log
+[[ -z $(ls -A "$TMPDIR") ]] || fail "compiler left scratch under TMPDIR"
+# Stop the compiler while it writes IR to a full pipe. The cleanup process
+# must survive a terminal interrupt sent to the whole foreground group.
+if [[ $(uname -s) == Linux ]]; then
+    raw=$compiler
+    export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
+    if [[ -x $compiler.bin ]]; then raw=$compiler.bin; fi
+    # WNOHANG keeps the regression bounded. A live helper gives 0, no children gives -ECHILD.
+    cat >wait.ab <<'PROGRAM'
+import "abla/io"
+import "abla/sys/linux"
+
+trusted fun waitAny(): int = linuxSyscall4(61, -1, 0, 1, 0)
+fun main { println("${waitAny()}") }
+PROGRAM
+    [[ $("$raw" run wait.ab) == -10 ]] || fail "run exposed a scratch child"
+    [[ $("$raw" run --fast wait.ab) == -10 ]] || fail "fast run exposed a scratch child"
+    # As a container's PID 1 the compiler would adopt even a detached waiter.
+    if unshare -Urpf true 2>/dev/null; then
+        [[ $(unshare -Urpf "$raw" run --fast wait.ab) == -10 ]] || fail "PID 1 adopted a scratch child"
+    else
+        echo "build paths: PID 1 check skipped (unprivileged PID namespace unavailable)"
+    fi
+    [[ -z $(ls -A "$TMPDIR") ]] || fail "run left scratch under TMPDIR"
+    node - "$raw" <<'NODE'
+const {spawn} = require("node:child_process")
+const {readdirSync, statSync} = require("node:fs")
+const assert = require("node:assert/strict")
+const child = spawn(process.argv[2], ["--emit-llvm", "main.ab"],
+                    {detached: true, stdio: ["ignore", "pipe", "inherit"]})
+const tmp = process.env.TMPDIR
+const limit = setTimeout(() => {
+    process.kill(-child.pid, "SIGKILL")
+    throw Error("waiting for compiler output")
+}, 60000)
+child.stdout.once("readable", () => {
+    const dirs = readdirSync(tmp)
+    assert.equal(dirs.length, 1)
+    assert.equal(statSync(tmp + "/" + dirs[0]).mode & 0o777, 0o700)
+    process.kill(-child.pid, "SIGINT")
+})
+child.on("exit", (code, signal) => {
+    clearTimeout(limit)
+    assert.equal(signal, "SIGINT")
+    const deadline = Date.now() + 5000
+    const poll = setInterval(() => {
+        if (readdirSync(tmp).length === 0) clearInterval(poll)
+        else assert(Date.now() < deadline, "scratch left after SIGINT")
+    }, 20)
+})
+NODE
+fi
+
+# Block temp too. Builds can still stage beside -o. No directory works for
+# run, emit, or an output with a regular file as its parent.
+export TMPDIR="$PWD/build"
+"$compiler" build main.ab -o sub/demo --no-cache
+[[ $(sub/demo) == ready ]]
+[[ -z $(find sub -name '.abla-scratch-*' -print) ]] || fail "scratch beside output"
+blocked() {
+    local status=0
+    "$compiler" "$@" >log 2>&1 || status=$?
+    [[ $status == 153 ]] || fail "$* exited $status" log
+    [[ $(wc -l <log) == 1 ]] && grep -F 'error[E_BUILD_IO]' log | grep -F 'not a directory' >/dev/null ||
+        fail "$* missing staging path and reason" log
+}
+blocked build main.ab
+grep -F 'build/abla-out' log >/dev/null || fail "missing default output path" log
+blocked build main.ab -o demo/app
+blocked build --fast main.ab -o demo/app
+blocked run main.ab
+blocked --emit-llvm main.ab
+[[ $(cat build) == keep ]] || fail "overwrote the blocking file"
