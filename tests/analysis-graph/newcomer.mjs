@@ -1,7 +1,7 @@
 // Each failing source must get the same actionable advice in both clients.
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {writeFileSync} from 'node:fs';
+import {mkdirSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
@@ -66,3 +66,10 @@ check('nested-choice', nested + 'fun f(r: Pair) { r.done() }\nfun main {}', ['r.
 check('nested-depth', nested + 'class Box(val pair: Pair)\nfun f(r: Box) { val c = r.count }\nfun main {}', [], 'r.pair.first');
 
 check('nested-message', 'class FailureInfo(val message: string)\nclass Errors(val error: FailureInfo, val cause: FailureInfo)\nfun f(r: Errors) { val m = r.message }\nfun main {}', ['r.error.message', 'r.cause.message']);
+
+writeFileSync(resolve(directory, 'port-lib.ab'), 'fun portValue(): int = 1\n');
+check('port-import', 'import "./port-lib"\nfun main {}', ['import "./port-lib.ab"']);
+check('port-missing', 'import "./port-absent"\nfun main {}', [], 'Include the file extension');
+mkdirSync(resolve(directory, 'port-sub'), {recursive: true});
+writeFileSync(resolve(directory, 'port-sub/part.ab'), 'fun nested(): int = 2\n');
+check('port-dir', 'import "port-sub/part"\nfun main {}', ['import "port-sub/part.ab"']);
