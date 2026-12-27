@@ -728,13 +728,11 @@ private trusted fun cryptoHmacSha256Whole(key: string, message: string): string 
 
 private trusted fun cryptoSha256Run(var state: array<int>, input: string, offset: int,
     blocks: int): void {
-    val memory = ablaUnsafeAllocate(288)
-    val base = ablaUnsafePointerAddress(memory)
+    val base = nativeStackAllocate(288)
     for (k in 0 until 8) sha2Store(base + k * 4, secretU32(u32(state[k])))
     sha256Blocks(base, ablaUnsafeStringAddress(input) + offset, blocks, base + 32)
     for (k in 0 until 8) state[k] = int(sha2Load(base + k * 4).declassify())
     cryptoWipe(base, 288)
-    ablaUnsafeFree(memory)
     return
 }
 
@@ -862,7 +860,28 @@ private fun cryptoPendingWipe(value: string, secret: bool): void {
 }
 
 // Finalizes the state in place and returns the 32 raw digest bytes. Use a fresh stream for another digest.
-trusted fun Sha256Stream.finish(): string {
+trusted fun Sha256Stream.finish(): string =
+    if (ablaCompileTimeNativeHost()) this.finishNative()
+    else if (ablaAtCompileTime()) this.finishPortable()
+    else this.finishNative()
+
+private trusted fun Sha256Stream.finishNative(): string {
+    // Reuse the whole-message finalizer. The first 32 bytes hold the eight
+    // running words, then 256 bytes of schedule and up to two tail blocks.
+    // The pending string stays separate from the scratch throughout.
+    val base = nativeStackAllocate(416)
+    for (k in 0 until 8) sha2Store(base + k * 4, secretU32(u32(this.state[k])))
+    val size = this.pending.size
+    cryptoSha256End(base, ablaUnsafeStringAddress(this.pending), size, this.total - size)
+    for (k in 0 until 8) this.state[k] = int(sha2Load(base + k * 4).declassify())
+    val digest = cryptoSha256Digest(base)
+    cryptoWipe(base, 416)
+    cryptoPendingWipe(this.pending, this.secret)
+    this.pending = ""
+    digest
+}
+
+private trusted fun Sha256Stream.finishPortable(): string {
     val bitLength = this.total * 8
     // The last one or two blocks: what is pending, the 1 bit, zeros up to 56 mod 64, the length.
     val zeros = if (this.pending.size <= 55) 55 - this.pending.size else 119 - this.pending.size
