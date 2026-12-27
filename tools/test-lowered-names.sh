@@ -20,7 +20,7 @@ for refused in extension-free:symbol.lowered:extension_int_twice extension-split
     status=0
     "$compiler" build "$cases/$name.ab" -o "$out/$name" --fast --no-cache > "$out/$name.log" 2>&1 || status=$?
     [[ $status != 0 ]] || fail "$name built: $("$out/$name" 2>&1)"
-    grep "error\[E_SEMANTIC\]: $rule:[^ ]*$detail" "$out/$name.log" > /dev/null ||
+    grep -E "^(error\[E_SEMANTIC\]|detail): $rule:[^ ]*$detail" "$out/$name.log" > /dev/null ||
         fail "$name: no $rule naming $detail: $(grep -m3 error "$out/$name.log")"
 done
 
