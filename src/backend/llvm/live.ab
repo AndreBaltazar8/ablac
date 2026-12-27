@@ -101,14 +101,51 @@ fun bootstrapLlvmLiveFunction(function: BootstrapIrFunction, stdlibRoot: string)
 // new lambdas ids of their own).
 fun bootstrapLlvmLiveLambda(name: string): bool = name.contains("lambda_")
 
-// A body's code as a number: its printed IR with its own name (which has the generation in it) and
-// the metadata attachments (debug locations) left out. The constants it names are named after their
-// contents by then, and everything else it names by symbol, so two compiles of the same code agree.
-trusted fun bootstrapLlvmLiveBodyHash(body: i64*): int {
-    val name = bootstrapLlvmDebugValueName(body)
+// Printing each function separately makes LLVM number the whole module once
+// per body. For many live functions, take the same definitions from one print.
+// Ordinary small programs avoid printing the runtime and standard library.
+private trusted fun bootstrapLlvmLiveBodies(module: i64*, count: int): Map<string, string> {
+    val result: Map<string, string> = Map()
+    if (count < 128) return result
+    val printed = LLVMPrintModuleToString(module)
+    if (pointerIsNull(printed)) return result
+    val text = nativeCString(printed)
+    LLVMDisposeMessage(printed)
+    val suffix = "_live$bootstrapLlvmLiveGeneration"
+    var cursor = 0
+    while (true) {
+        val start = text.indexOf("\ndefine ", cursor)
+        if (start < 0) break
+        val end = text.indexOf("\n}\n", start)
+        if (end < 0) break
+        cursor = end + 2
+        val at = text.indexOf("@", start)
+        val paren = text.indexOf("(", at)
+        if (at < 0 || paren <= at || paren >= end) continue
+        val name = text.slice(at + 1, paren)
+        if (!name.endsWith(suffix)) continue
+        // LLVM includes the Function Attrs comment in a standalone print.
+        var previous = start
+        while (previous > 0 && text[previous - 1] != 10) previous = previous - 1
+        val begin = if (text.slice(previous, start).startsWith("; Function Attrs:")) previous else start + 1
+        result.set(name, text.slice(begin, end + 3))
+    }
+    result
+}
+
+private trusted fun bootstrapLlvmLivePrint(body: i64*): string {
     val printed = LLVMPrintValueToString(body)
     val text = nativeCString(printed)
     LLVMDisposeMessage(printed)
+    text
+}
+
+// A body's code as a number: its printed IR with its own name (which has the generation in it) and
+// the metadata attachments (debug locations) left out. The constants it names are named after their
+// contents by then, and everything else it names by symbol, so two compiles of the same code agree.
+trusted fun bootstrapLlvmLiveBodyHash(body: i64*, texts: Map<string, string>): int {
+    val name = bootstrapLlvmDebugValueName(body)
+    val text = texts.get(name) ?? bootstrapLlvmLivePrint(body)
     // ABLA_LIVE_DUMP=<directory>: each hashed body as printed, per generation, to compare two compiles.
     val dump = linuxEnvironment("ABLA_LIVE_DUMP")
     if (dump.found && dump.value != "") {
@@ -399,12 +436,13 @@ trusted fun bootstrapLlvmLiveIndirect(
     }
     // A reload's entries whose code changed though their source did not (E_LIVE_CALLER, below), and the
     // functions whose source the edit changed.
+    val texts = bootstrapLlvmLiveBodies(backend.module, count)
     val callers: array<int> = []
     val edited: Map<string, int> = Map()
     entry = 0
     while (entry < count) {
         val body = bodies[entry]
-        val hash = bootstrapLlvmLiveBodyHash(body)
+        val hash = bootstrapLlvmLiveBodyHash(body, texts)
         val function = program.functions[functions[entry]]
         val label = function.label
         val shown = if (label != "") label else function.name

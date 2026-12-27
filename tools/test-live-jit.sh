@@ -236,6 +236,29 @@ for round in compile cached fast-compile fast-cached; do
         exit 1
     fi
 done
+# The first function and its hash must survive crossing the batch-print
+# threshold. Keep the same path, name and slot in both modules. The function
+# has no references to the extra code.
+for n in 1 160; do
+    mkdir -p "$out/hash-$n"
+    awk -v n="$n" 'BEGIN {
+        print "fun hashAnchor(x: int): int = x + 17"
+        for (i=1;i<=n;i++) print "fun step" i "(x: int): int = x + " i
+        print "fun main: int {"
+        print "    var x = hashAnchor(1)"
+        for (i=1;i<=n;i++) print "    x = step" i "(x)"
+        print "    x - " (18+n*(n+1)/2)
+        print "}"
+    }' > "$out/hash.ab"
+    ABLA_JIT_CACHE=1 ABLA_CACHE_DIR=$PWD/$out/hash-$n ABLA_LIVE_DUMP=$PWD/$out/hash-$n \
+        limited "$compiler" run --fast --live "$out/hash.ab" 2>"$out/hash-$n/run.err" || { cat "$out/hash-$n/run.err" >&2; exit 1; }
+    awk -F '\t' '$1=="entry" && $5=="hashAnchor" {print $3}' "$out/hash-$n"/*.o.live > "$out/hash-$n/hash"
+    test -s "$out/hash-$n/hash"
+done
+cmp "$out/hash-1/hash" "$out/hash-160/hash"
+# Locate the body by its constant, independent of symbol mangling.
+anchor=$(grep -l 'add i64 .*[,] 17$' "$out"/hash-1/*.ll)
+cmp "$anchor" "$out/hash-160/${anchor##*/}"
 # The refusals (stage 2b): tests/cases/live-jit/refuse.ab, see its header.
 refuse=$PWD/$out/reload/refuse.ab
 cp tests/cases/live-jit/refuse.ab "$refuse"
