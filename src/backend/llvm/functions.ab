@@ -320,6 +320,10 @@ class BootstrapLlvmFunctionStorage(
     val scratch: array<i64*>,
     val scratchTypes: array<i64*>,
     val auxiliary: array<i64*>,
+    // By instruction, in a function that may collect: the rooted slots of the C-string copies it makes
+    // (bootstrapLlvmCStringCopies), and how many; null and 0 for the others.
+    val copies: array<i64*>,
+    val copyCounts: array<int>,
     val rootValues: array<bool>,
     // Which locals (by declaring instruction) the frame holds.
     val rootLocals: array<bool>,
@@ -777,7 +781,9 @@ fun bootstrapLlvmCreateFunctionStorage(
     localIndex: BootstrapLlvmNameIndex,
     scalarPlan: BootstrapLlvmScalarPlan,
     tables: BootstrapLlvmConstantTables,
-    packedFloatReads: array<bool>
+    packedFloatReads: array<bool>,
+    program: BootstrapIrProgram,
+    nativeIndex: BootstrapLlvmNameIndex
 ): BootstrapLlvmFunctionStorage {
     val values: array<i64*> = []
     val nativeValues: array<i64*> = []
@@ -787,6 +793,9 @@ fun bootstrapLlvmCreateFunctionStorage(
     val scratch: array<i64*> = []
     val scratchTypes: array<i64*> = []
     val auxiliary: array<i64*> = []
+    val copies: array<i64*> = []
+    val copyCounts: array<int> = []
+    var copyRoots = 0
     val labels: array<int> = []
     val blocks: array<i64*> = []
     val nullPointer = nativeNullPointer()
@@ -939,6 +948,17 @@ fun bootstrapLlvmCreateFunctionStorage(
             LLVMSetAlignment(extra, 8)
         }
         auxiliary.append(extra)
+        val copyCount = if (collecting) bootstrapLlvmCStringCopies(program, nativeIndex, instruction) else 0
+        var copy: i64* = nullPointer
+        if (copyCount > 0) {
+            val copyType = LLVMArrayType2(backend.valueType, copyCount)
+            copy = LLVMBuildAlloca(backend.builder, copyType, "cstring.copies")
+            LLVMSetAlignment(copy, 8)
+            LLVMSetAlignment(LLVMBuildStore(backend.builder, LLVMConstNull(copyType), copy), 8)
+            copyRoots = copyRoots + copyCount
+        }
+        copies.append(copy)
+        copyCounts.append(copyCount)
         if (instruction.opcode == "label") {
             labels.append(instruction.target)
             blocks.append(LLVMAppendBasicBlockInContext(
@@ -1034,7 +1054,7 @@ fun bootstrapLlvmCreateFunctionStorage(
         }
         index = index + 1
     }
-    var rootCount = closureRoots
+    var rootCount = closureRoots + copyRoots
     if (collecting) {
         index = 0
         while (index < parameters.size) {
@@ -1086,7 +1106,7 @@ fun bootstrapLlvmCreateFunctionStorage(
     BootstrapLlvmFunctionStorage(
         values, nativeValues, scalarPlan.valueTypes,
         locals, nativeLocals, scalarPlan.localTypes,
-        parameters, scratch, scratchTypes, auxiliary,
+        parameters, scratch, scratchTypes, auxiliary, copies, copyCounts,
         rootValues, rootLocals,
         denseWords, localIndex,
         labels, blocks, blockIndices, gcFrame, gcRoots, gcRootsType, rootCount, rootBlock, rootBlockCount
@@ -1271,6 +1291,53 @@ fun bootstrapLlvmParameterHasDefault(
 fun bootstrapLlvmLocalRooted(rootLocals: array<bool>, index: int): bool =
     index >= rootLocals.size || rootLocals[index]
 
+// How many C-string copies an instruction makes. A copy is on the collected heap and the program holds only its
+// address, a number: while the thread is in the call that reads it, another thread may collect. So the function that
+// makes a copy roots it until it returns, or until the same instruction makes the next one.
+fun bootstrapLlvmCStringCopies(
+    program: BootstrapIrProgram,
+    nativeIndex: BootstrapLlvmNameIndex,
+    instruction: BootstrapInstruction
+): int {
+    if (instruction.opcode == "extern.intrinsic" && instruction.text == "ablaUnsafeCStringAddress" ||
+        instruction.opcode == "call" && instruction.text == "nativeCStringAddress") return 1
+    var count = 0
+    if (instruction.opcode == "extern.c" && !bootstrapLlvmIsLlvmCall(instruction)) {
+        for (operand in 0 until instruction.operands.size) {
+            if (bootstrapLlvmNativeParameterType(program, nativeIndex, instruction.text, operand) == "cstring") {
+                count = count + 1
+            }
+        }
+    }
+    count
+}
+
+fun bootstrapLlvmCStringCopySlot(
+    backend: BootstrapLlvmBackend,
+    storage: BootstrapLlvmFunctionStorage,
+    instruction: int,
+    copy: int
+): i64* =
+    bootstrapLlvmArrayElement(
+        backend, LLVMArrayType2(backend.valueType, storage.copyCounts[instruction]), storage.copies[instruction],
+        copy, "cstring.copy"
+    )
+
+// Roots the copy at `address` (0: roots nothing any more), as a string of its first byte.
+fun bootstrapLlvmRootCStringCopy(
+    backend: BootstrapLlvmBackend,
+    storage: BootstrapLlvmFunctionStorage,
+    instruction: int,
+    copy: int,
+    address: i64*
+): void {
+    if (copy >= storage.copyCounts[instruction] || LLVMTypeOf(address) != backend.i64Type) return
+    bootstrapLlvmStoreValueWords(
+        backend, bootstrapLlvmCStringCopySlot(backend, storage, instruction, copy), 4, address,
+        LLVMConstInt(backend.i64Type, 1, 0)
+    )
+}
+
 fun bootstrapLlvmPushRoots(
     backend: BootstrapLlvmBackend,
     storage: BootstrapLlvmFunctionStorage
@@ -1356,6 +1423,15 @@ fun bootstrapLlvmPushRoots(
                 }
             }
             index = index + 1
+        }
+        for (made in 0 until storage.copies.size) {
+            for (copy in 0 until storage.copyCounts[made]) {
+                LLVMBuildStore(
+                    backend.builder, bootstrapLlvmCStringCopySlot(backend, storage, made, copy),
+                    bootstrapLlvmArrayElement(backend, storage.gcRootsType, storage.gcRoots, root, "gc.root")
+                )
+                root = root + 1
+            }
         }
         if (!storage.gcLazy) bootstrapLlvmEmitRootsPush(backend, storage)
     }
@@ -2923,6 +2999,7 @@ fun bootstrapLlvmEmitNativeCall(
     nativeIndex: BootstrapLlvmNameIndex,
     var storage: BootstrapLlvmFunctionStorage,
     instruction: BootstrapInstruction,
+    instructionIndex: int,
     runtime: bool
 ): bool {
     var supported = true
@@ -2941,7 +3018,13 @@ fun bootstrapLlvmEmitNativeCall(
             backend, storage, instruction.operands[operand], type
         )
         arguments.append(argument)
-        if (type == "cstring") temporaryCStrings.append(argument)
+        if (type == "cstring") {
+            bootstrapLlvmRootCStringCopy(
+                backend, storage, instructionIndex, temporaryCStrings.size,
+                LLVMBuildPtrToInt(backend.builder, argument, backend.i64Type, "native.cstring.address")
+            )
+            temporaryCStrings.append(argument)
+        }
         parameterTypes.append(backend.type(nativeType))
         byval.append(false)
         operand = operand + 1
@@ -2958,6 +3041,8 @@ fun bootstrapLlvmEmitNativeCall(
         // x86-64 Linux and an aarch64 Android or Linux library, release or debug (--fast): the system call, not libc's.
         val compact = runtime && bootstrapLlvmRuntimeKernelIo(instruction.text) &&
             (bootstrapLlvmStackGuardKernel(backend) || bootstrapLlvmAarch64OwnLibrary(backend))
+        // Only the call itself: the arguments' C-string copies are allocated before the thread counts as stopped.
+        bootstrapLlvmNativeBracket(backend, instruction, runtime, true)
         if (compact) {
             result = bootstrapLlvmLinuxX64Syscall(
                 backend, if (instruction.text == "write") 1 else 231, arguments
@@ -2990,6 +3075,7 @@ fun bootstrapLlvmEmitNativeCall(
                 false, byval
             )
         }
+        bootstrapLlvmNativeBracket(backend, instruction, runtime, false)
         if (instruction.result >= 0 &&
             instruction.result < storage.valueTypes.size &&
             storage.valueTypes[instruction.result] != "") {
@@ -3010,6 +3096,9 @@ fun bootstrapLlvmEmitNativeCall(
             )
             var temporary = 0
             while (temporary < temporaryCStrings.size) {
+                bootstrapLlvmRootCStringCopy(
+                    backend, storage, instructionIndex, temporary, LLVMConstInt(backend.i64Type, 0, 0)
+                )
                 bootstrapLlvmCall(
                     backend, release, [temporaryCStrings[temporary]],
                     "", false, [false]
@@ -8475,7 +8564,7 @@ fun bootstrapLlvmEmitFunction(
         bootstrapLlvmPackedFloatReads(program, function, scalarPlan.valueTypes.size) else []
     var storage = bootstrapLlvmCreateFunctionStorage(
         backend, function, llvmFunction, collecting, rootValues,
-        rootLocals, localIndex, scalarPlan, tables, packedFloatReads
+        rootLocals, localIndex, scalarPlan, tables, packedFloatReads, program, nativeIndex
     )
     // The slot is local to this invocation. Every ordinary exit publishes
     // the final scalar, and a closed executable has no recoverable panic.
@@ -9373,9 +9462,10 @@ fun bootstrapLlvmEmitFunction(
                     arguments,
                     callOutput
                 )
-                if (calledIsScalar) bootstrapLlvmSetNativeValue(
-                        backend, storage, instruction.result, directResult
-                    )
+                if (calledIsScalar) {
+                    bootstrapLlvmSetNativeValue(backend, storage, instruction.result, directResult)
+                    bootstrapLlvmRootCStringCopy(backend, storage, instructionIndex, 0, directResult)
+                }
                 else if (bootstrapLlvmDirectResultIsVoid(program.functions[called]) &&
                     instruction.result >= 0 && instruction.result < storage.values.size &&
                     !pointerIsNull(storage.values[instruction.result])) {
@@ -9468,12 +9558,10 @@ fun bootstrapLlvmEmitFunction(
         }
         if (reachable && (opcodeHead == 101 && opcode == "extern.c")) {
             matched = true
-            bootstrapLlvmNativeBracket(backend, instruction, bootstrapLlvmRuntimeFunction(function), true)
             supported = bootstrapLlvmEmitNativeCall(
-                backend, program, nativeIndex, storage, instruction,
+                backend, program, nativeIndex, storage, instruction, instructionIndex,
                 bootstrapLlvmRuntimeFunction(function)
             )
-            bootstrapLlvmNativeBracket(backend, instruction, bootstrapLlvmRuntimeFunction(function), false)
         }
         if (reachable && (opcodeHead == 105 && opcode == "inline.assembly")) {
             matched = true
@@ -9490,6 +9578,10 @@ fun bootstrapLlvmEmitFunction(
                     function, instruction
                 )
                 bootstrapLlvmNativeBracket(backend, instruction, bootstrapLlvmRuntimeFunction(function), false)
+                if (supported && storage.copyCounts[instructionIndex] > 0) bootstrapLlvmRootCStringCopy(
+                    backend, storage, instructionIndex, 0,
+                    bootstrapLlvmCoreIntrinsicInteger(backend, storage, instruction.result)
+                )
             } else {
                 val operation = bootstrapLlvmWasmAtomicOperation(instruction.text)
                 if (operation != WASM_ATOMIC_NONE) {

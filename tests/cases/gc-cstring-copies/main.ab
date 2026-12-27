@@ -1,0 +1,110 @@
+// A system call can wait before it reads its C-string argument: a write to a full pipe takes the bytes only when there is room. The copy that
+// nativeCStringAddress made is on the collected heap and the program holds only its address, so the function that made it must root it: here
+// the main thread collects, reuses freed memory and only then makes the room. The same for the copy a C call's
+// `cstring` parameter takes, while the C function calls back into Abla code that collects.
+import "abla/io"
+import "abla/runtime/memory"
+import "abla/process/time"
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native"
+
+val ROUNDS: int = 40
+val PIPE_SIZE: int = 4096
+val TEXT_SIZE: int = 60
+
+extern:"c" fun bsearch(key: cstring, base: i64*, count: int, size: int, compare: int): int
+
+fun expected(round: int): string = "path-${1000 + round}-${"abcde".repeat(10)}"
+
+trusted fun systemCall(descriptor: int, text: string): int =
+    linuxSyscall3(1, descriptor, nativeCStringAddress(text), text.size)
+
+trusted fun systemCallOfLocal(descriptor: int, text: string): int {
+    val address = nativeCStringAddress(text)
+    val written = linuxSyscall3(1, descriptor, address, text.size)
+    written
+}
+
+fun writeText(way: int, descriptor: int, text: string): int =
+    if (way == 0) systemCall(descriptor, text) else systemCallOfLocal(descriptor, text)
+
+fun reuse(): array<string> {
+    val reused: array<string> = []
+    for (index in 0 until 4000) reused.append("other-${100000 + index}-${"z".repeat(48)}")
+    reused
+}
+
+/** The comparison C asks for: collects, reuses what was freed, then reads the key. */
+trusted fun compare(key: int, element: int): int {
+    runtimeMemoryCollect()
+    val reused = reuse()
+    val text = expected(0)
+    var same = reused.size == 4000 && element != 0
+    for (index in 0 until TEXT_SIZE) if (ablaUnsafeLoadU8(nativePointerFromAddress(key + index)) != text[index]) same = false
+    if (same) 0 else 1
+}
+
+trusted fun cCall(text: string, element: NativeByteBuffer): bool =
+    bsearch(text, element.address, 1, 8, nativeFunctionAddress(compare)) != 0
+
+trusted fun checkCCall(): int {
+    val element = nativeByteBuffer(8)
+    var wrong = 0
+    for (round in 0 until ROUNDS) if (!cCall(expected(0), element)) wrong = wrong + 1
+    element.close()
+    wrong
+}
+
+trusted fun check(kind: int): int {
+    val way = kind
+    val ends = nativeByteBuffer(8)
+    val bytes = nativeByteBuffer(PIPE_SIZE)
+    if (linuxSyscall2(293, nativePointerAddress(ends.address), 0) != 0) return ROUNDS
+    val input = ends.loadI32(0)
+    val output = ends.loadI32(4)
+    // One page, so that one page of bytes fills it.
+    if (linuxSyscall3(72, output, 1031, PIPE_SIZE) != PIPE_SIZE) return ROUNDS
+    var wrong = 0
+    for (round in 0 until ROUNDS) {
+        if (linuxSyscall3(1, output, nativePointerAddress(bytes.address), PIPE_SIZE) != PIPE_SIZE) return ROUNDS
+        val text = expected(round)
+        val writer = thread { writeText(way, output, text) }
+        // Long enough for the writer to be waiting; a round where it is not checks nothing, and cannot fail.
+        sleepNanoseconds(3000000)
+        runtimeMemoryCollect()
+        val reused = reuse()
+        var taken = 0
+        while (taken < PIPE_SIZE) {
+            val read = linuxSyscall3(0, input, nativePointerAddress(bytes.address), PIPE_SIZE - taken)
+            if (read <= 0) return ROUNDS
+            taken = taken + read
+        }
+        val written = await writer
+        val read = linuxSyscall3(0, input, nativePointerAddress(bytes.address), PIPE_SIZE)
+        var same = written == TEXT_SIZE && read == TEXT_SIZE && reused.size == 4000
+        if (same) for (index in 0 until TEXT_SIZE) if (bytes.load(index) != text[index]) same = false
+        if (!same) wrong = wrong + 1
+    }
+    linuxSyscall1(3, input)
+    linuxSyscall1(3, output)
+    bytes.close()
+    ends.close()
+    wrong
+}
+
+fun main: int {
+    var failed = false
+    val names = ["a system call", "a system call of a kept address", "a C call"]
+    for (way in 0 until 3) {
+        val wrong = if (way < 2) check(way) else checkCCall()
+        if (wrong != 0) {
+            println("FAIL: ${names[way]} read other bytes in $wrong of $ROUNDS rounds")
+            failed = true
+        }
+    }
+    if (failed) return 1
+    println("gc cstring copies ok")
+    0
+}

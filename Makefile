@@ -787,6 +787,7 @@ test-serial: ablac
 	tools/test-gc-trace-text.sh $(COMPILER)
 	tools/test-gc-callback-roots.sh $(COMPILER)
 	tools/test-gc-blocking-roots.sh $(COMPILER)
+	tools/test-gc-cstring-copies.sh $(COMPILER)
 	tools/test-emutls.sh $(COMPILER)
 	@if test "$$(uname -s)" = Darwin; then tools/test-macos-host.sh $(COMPILER); else echo "macOS host: skipped on $$(uname -s)"; fi
 	tools/test-portable-io.sh $(COMPILER)
