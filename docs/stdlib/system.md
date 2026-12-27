@@ -374,7 +374,7 @@ fun main: int {
 |---|---|
 | `path(text)`, `Path(text)`, `currentDirectory()` | a `Path` |
 | `homePath()` | a `Path?`: nonempty `HOME`, then on Linux the effective uid's home in `/etc/passwd`, or `null` |
-| `p.child(name)`, `p.parent()`, `p.name()`, `p.extension()`, `p.text` | path arithmetic |
+| `p.child(name)`, `p.parent()`, `p.name()`, `p.extension()`, `p.text` | `extension()` omits the dot. It gives `"gz"` for `a.tar.gz` and `""` for `.env`, `last.` or `README`. |
 | `p.exists()`, `p.info()`, `p.revision()`, `p.isSymbolicLink()` | metadata. `FileInfo` has `size`, `kind`, `revision`, `exists()`, `isFile()`, `isDirectory()`, `modifiedMilliseconds()` |
 | `p.linkInfo()` | `p.info()` without following a symbolic link: a link is `kind` 4, its `size` the length of its target |
 | `p.readTextResult()` | a `FileReadResult`: `text`, `succeeded`, `errorCode` |

@@ -92,3 +92,8 @@ check('port-other', 'fun main { val x = 1 2 }', [], 'create a map');
 const pathStart = 'import "abla/fs"\nfun main { val root = Path("."); val files = root.';
 check('port-glob', pathStart + 'rglob("*") }', ['abla/fs/walk', 'root.walk()', 'next()']);
 check('port-glob-other', 'class Root\nfun main { Root().rglob("*") }', [], 'abla/fs/walk');
+
+check('port-read', pathStart + 'readBytes() }', ['root.readTextResult()', '.succeeded']);
+check('port-suffix', pathStart + 'suffix }', ['root.extension()', 'without the dot']);
+check('port-read-other', 'class Root\nfun main { Root().readBytes() }', [], 'readTextResult');
+check('port-suffix-other', 'class Root\nfun main { val s = Root().suffix }', [], 'extension()');
