@@ -135,3 +135,26 @@ for (const both of [false,true]) {
   assert.equal(log.includes('thread.capture-type:watch:'),both)
   assert.doesNotMatch(log, /thread.capture-mutation/)
 }
+
+// A misspelled type can first appear inside an otherwise valid empty array.
+// Report the annotation itself, not the later append and await.
+const workers = 'fun main {\n    val workers: array<thread<void>> = []\n    workers.append(thread { })\n    for (worker in move(workers)) { await worker }\n}'
+for (const [wrong, right, source] of [
+  ['thread', 'Thread', workers],
+  ['thread', 'Thread', 'fun consume(xs: array<thread<void>>) {}\nfun main {}'],
+  ['map', 'Map', 'fun main { val m: map<string, int> = Map() }'],
+  ['channel', 'Channel', 'import "abla/channel"\nfun main { val c: channel<int> = Channel<int>(1) }'],
+  ['Array', 'array', 'fun main { val xs: Array<int> = [1] }'],
+  ['String', 'string', 'fun main { val s: String = "ok" }'],
+  ['Int', 'int', 'fun main { val n: Int = 1 }']
+]) {
+  const name = 'case-' + wrong
+  const hint = 'Did you mean `' + right + '`'
+  const log = refused(name, source, 'type.unknown:' + wrong, hint)
+  const offset = source.indexOf(wrong, source.indexOf(':'))
+  assert.ok(log.includes(name + '.ab:' + offset + ':' + (offset + wrong.length)), log)
+  compile(name + '-fixed', source.slice(0, offset) + right + source.slice(offset + wrong.length))
+}
+compile('own-string', 'class String(val n: int)\nfun main { val x: String = String(2) }')
+const badAwait = refused('failed-operation', 'fun main { val job = missing(); await job }', 'call.target:missing', 'missing')
+assert.doesNotMatch(badAwait, /await.type/)

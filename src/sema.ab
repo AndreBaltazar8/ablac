@@ -2205,6 +2205,15 @@ fun bootstrapCouldNameScalarType(name: string): bool {
 fun bootstrapTypeWordByte(byte: int): bool =
     (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
 
+private fun bootstrapTypeCaseSpelling(word: string): string = when (word) {
+    "Int" -> "int"
+    "String" -> "string"
+    "thread" -> "Thread"
+    "map" -> "Map"
+    "channel" -> "Channel"
+    else -> "array"
+}
+
 /** The words of a type string that are not names: the constructors and the types the language itself has. */
 fun bootstrapTypeConstructorWord(word: string): bool =
     word == "array" || word == "nullable" || word == "shared" || word == "weak" || word == "mutex" || word == "cell" ||
@@ -14039,6 +14048,57 @@ class BootstrapAnalyzer(
 
     fun hasVisibleLocal(name: string): bool = this.visibleLocalIndex(name) >= 0
 
+    // Internal types use e.g. thread:void and map:string:i64. A literal
+    // thread<...> or map<...> survived normalization because it was not
+    // a source constructor. Never correct a declared type of that name.
+    fun wrongCaseType(type: string): string {
+        if (type == "Int" || type == "String") {
+            if (this.typeDeclarations.find(type) < 0) return type
+            return ""
+        }
+        if (!type.contains("<") && !type.contains("String") && !type.contains("Int")) return ""
+        var start = 0
+        while (start < type.size) {
+            if (!bootstrapTypeWordByte(type[start])) {
+                start += 1
+                continue
+            }
+            var end = start + 1
+            while (end < type.size && bootstrapTypeWordByte(type[end])) end += 1
+            val word = type.slice(start, end)
+            if ((word == "String" || word == "Int" || (end < type.size && type[end] == 60 &&
+                (word == "thread" || word == "map" || word == "channel" || word == "Array"))) &&
+                this.typeDeclarations.find(word) < 0) return word
+            start = end
+        }
+        ""
+    }
+
+    fun reportTypeCase(word: string, start: int, finish: int) {
+        val fixed = bootstrapTypeCaseSpelling(word)
+        val help = if (word == "channel") "Did you mean `Channel` from `abla/channel`?" else "Did you mean `$fixed`?"
+        val file = bootstrapGenericSourceFile(this.currentSourceIdentity)
+        val source = this.moduleImports.sources.get(file) ?? ""
+        val rewrite = bootstrapSourceRewriteOf(file)
+        val begin = rewrite.original(start)
+        val end = rewrite.originalEnd(finish)
+        var at = start
+        if (begin >= 0 && end > begin && end <= source.size) {
+            val text = source.slice(begin, end)
+            var annotation = false
+            for (token in bootstrapLex(text)) {
+                if (token.kind() == BOOTSTRAP_TOKEN_COLON) annotation = true
+                if (annotation && bootstrapTokenText(text, token) == word) {
+                    at = rewrite.rewritten(begin + token.begin())
+                    this.pendingLocation = "source[semantic]:${this.currentSourceIdentity}:$at:${at + word.size}\n"
+                    break
+                }
+            }
+        }
+        this.headline("No type called `$word` is visible here.", bootstrapSemanticHelp("type.unknown:$word"), help)
+        this.failAtOffset("type.unknown:$word", at)
+    }
+
     /** The first word of the type string `type` that names no type: not a class, interface or alias, not one of the language's own
      *  (a scalar, `string`, the constructors `array`, `map`, `function`...), not a type parameter's stand-in. "" when each is known. */
     fun firstUnknownTypeName(type: string): string {
@@ -14212,6 +14272,12 @@ class BootstrapAnalyzer(
         val normalized = bootstrapNormalizeType(type)
         // (A type the stages before left as written, as a function type's `(own: Shared<T>) -> int`, is spelled with spaces: not read here.)
         if (normalized.indexOf(" ") >= 0) return
+        val mistaken = this.wrongCaseType(normalized)
+        if (mistaken != "") {
+            if (!reported.contains(mistaken)) this.reportTypeCase(mistaken, owner.begin, owner.end)
+            reported.add(mistaken)
+            return
+        }
         val word = this.firstUnknownTypeName(normalized)
         if (word == "" || reported.contains(word)) return
         reported.add(word)
@@ -24969,7 +25035,7 @@ fun bootstrapInferAwait(
     if (expression.children.size == 1) {
         val before = analyzer.errors
         operation = analyzer.infer(expression.children[0])
-        if (operation == "unknown" && analyzer.errors > before &&
+        if (operation == "unknown" && (analyzer.errors > before || analyzer.failedReceiver(expression.children[0])) &&
             (bootstrapCollectSentences || analyzer.display != null)) return "unknown"
         // `await` consumes its task or thread: a borrowed one (a parameter, a loop's
         // element of an array, an element or field read in place) would be dropped again
@@ -27088,10 +27154,15 @@ fun bootstrapInferLocal(
         var type = initializerType
         if (expression.children.size > 1 &&
             expression.children[1].text != "inferred") {
-            val declaredType = bootstrapNormalizeType(
-                expression.children[1].text
-            )
-            if (bootstrapIsBorrowType(initializerType)) {
+            val annotation = expression.children[1]
+            val declaredType = bootstrapNormalizeType(annotation.text)
+            val mistaken = analyzer.wrongCaseType(declaredType)
+            if (mistaken != "") {
+                analyzer.reportTypeCase(mistaken, annotation.begin, annotation.end)
+                // Recover a typed empty container for subsequent append/await.
+                type = if (mistaken == "channel" && hasInitializer) initializerType else
+                    bootstrapNormalizeType(annotation.text.replace(mistaken, bootstrapTypeCaseSpelling(mistaken)))
+            } else if (bootstrapIsBorrowType(initializerType)) {
                 if (declaredType != initializerType &&
                     declaredType != bootstrapBorrowElementType(
                         initializerType

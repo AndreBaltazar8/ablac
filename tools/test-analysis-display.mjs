@@ -108,3 +108,14 @@ assert.equal(readOK.length, 0)
 assert.equal(failedWrite.length, 1)
 assert.match(failedWrite[0].display.sentence, /writeTextAtomicResult/)
 assert.equal(saveOK.length, 0)
+
+const typed = 'fun main { val jobs: array<thread<void>> = []\njobs.append(thread { })\nfor (job in move(jobs)) { await job } }'
+const [[badCase], [badAwait], [fixedCase]] = snapshots([
+  [typed], ['fun main { val t = missing(); await t }'], [typed.replace('thread<void>', 'Thread<void>')]
+])
+assert.equal(badCase.length, 1)
+assert.deepEqual(badCase[0].range, { start: typed.indexOf('thread'), end: typed.indexOf('thread') + 6 })
+assert.match(badCase[0].display.help.join(' '), /Did you mean `Thread`/)
+assert.equal(badAwait.length, 1)
+assert.match(badAwait[0].message, /missing/)
+assert.equal(fixedCase.length, 0)
