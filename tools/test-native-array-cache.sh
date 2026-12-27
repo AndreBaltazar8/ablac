@@ -72,6 +72,11 @@ if grep -F '"__ablaRuntimeHostCacheRefill"' "$out/none.ll" > /dev/null; then
     echo 'native array cache: --emit-llvm gave a program without threads their blocks' >&2
     exit 1
 fi
+# The same for waits.ab, which finds threads that wait for each other for ever.
+if grep -F '__ablaRuntimeHostWaitRemove' "$out/none.ll" > /dev/null || ! grep -F '__ablaRuntimeHostWaitRemove' "$out/one.ll" > /dev/null; then
+    echo 'native array cache: only a program with a thread should load waits.ab' >&2
+    exit 1
+fi
 if ! grep -F '"__ablaRuntimeHostCacheRefill"' "$out/one.ll" > /dev/null; then
     echo 'native array cache: --emit-llvm gave a program with a thread no blocks' >&2
     exit 1

@@ -7,6 +7,7 @@ import "./host_os.ab"
 import "../self/stm.ab"
 import "./frozen.ab"
 import "./thread-blocks.ab"
+import "./waits.ab"
 
 /// Returns a native allocation or null on failure.
 trusted noescape extern:"c" fun malloc(size: int): i64*
@@ -1509,6 +1510,9 @@ private trusted fun __ablaRuntimeHostExportInitThreadAddress(): int = nativeStat
 trusted fun __ablaRuntimeHostExportInside(): int =
     ablaRuntimeAtomicLoadI64(__ablaRuntimeHostExportInsideAddress())
 
+/// Whether a library's export was entered: its callers are threads nobody counts.
+trusted fun __ablaRuntimeHostLibraryEntered(): bool = __ablaRuntimeHostExportsEntered != 0
+
 /// Enters a runtime call from outside and returns zero.
 trusted fun __ablaRuntimeExportEnter(): int {
     // Before the body runs: from the first call on, other host threads may be inside at the same time.
@@ -1772,7 +1776,8 @@ private trusted fun __ablaRuntimeHostStwMicroseconds(): int {
     ablaRuntimeLoadI64(scratch) * 1000000 + ablaRuntimeLoadI64(scratch + 8) / 1000
 }
 
-private trusted fun __ablaRuntimeHostStwSleep(): void {
+/// Sleeps for 20 microseconds.
+trusted fun __ablaRuntimeHostStwSleep(): void {
     val scratch = __ablaRuntimeHostStwClockScratch()
     ablaRuntimeStoreI64(scratch, 0)
     ablaRuntimeStoreI64(scratch + 8, 20000)
@@ -2178,201 +2183,7 @@ trusted fun __ablaRuntimePlatformWorkerSignals(): int =
 /// Install the inherited exec mask before dispatching the closure.
 trusted fun __ablaRuntimePlatformWorkerEnter(control: int): void {
     ablaRuntimeStoreI64(__ablaRuntimePlatformWorkerSignals(), ablaRuntimeLoadI64(control + 88))
-    ablaRuntimeStoreI64(__ablaRuntimeHostWaitNode() + 24, 1)
-}
-
-// ---- Threads that wait for each other for ever ----------------------------------------------------------------
-// A thread about to sleep in a channel or a join adds its node to a list, and takes it off when it wakes, before it
-// changes anything. So when every thread of the program is on the list, under the list's lock, nothing can change what
-// they wait for, and when none of them has it already, none ever will. A thread that waits for anything else (a lock,
-// a file, a sleep, a transaction's retry) is not on the list, so then nothing is concluded.
-//   Threads that hand values to each other are often all on the list for a moment, one of them being woken. So the last
-// one to go to sleep in a channel only looks when it has slept for a while and nothing came.
-//   A thread C code started may still call back into the program. The system's count of threads tells: with one too
-// many, or with no count to read (only Linux has /proc), the check is off for good.
-//   The block: 0 the lock  8 the list  16 threads started and not finished  24 nodes on the list  32 1 when off, 2 when
-// the count of threads can be read
-//   A node (thread-local): 0 the next  8 what for: 0 a receive, 8 a send, 1 a join  16 the channel, or the control
-//   24 1 in the thread that started the first one and in those the program started  32 the word that points at the node  40 a timespec
-private @noinline trusted fun __ablaRuntimeHostWaits(): int = nativeStaticAllocate(40)
-
-private @noinline trusted fun __ablaRuntimeHostWaitNode(): int =
-    nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
-
-// How many threads the process has (field 20 of /proc/self/stat), or -1.
-private trusted fun __ablaRuntimeHostKernelThreads(): int {
-    val descriptor = __ablaRuntimeOsOpenRead(__ablaRuntimeWord0("/proc/self/stat"))
-    if (descriptor < 0) return -1
-    val buffer = nativeStaticAllocate(512)
-    val got = __ablaRuntimeOsRead(descriptor, buffer, 511)
-    __ablaRuntimeOsClose(descriptor)
-    // The name, field 2, may hold spaces and parentheses.
-    var position = got - 1
-    while (position >= 0 && ablaRuntimeLoadU8(buffer + position) != 41) position = position - 1
-    if (position < 0) return -1
-    var spaces = 0
-    while (spaces < 18 && position < got) {
-        position = position + 1
-        if (ablaRuntimeLoadU8(buffer + position) == 32) spaces = spaces + 1
-    }
-    position = position + 1
-    var count = 0
-    while (position < got && ablaRuntimeLoadU8(buffer + position) >= 48 && ablaRuntimeLoadU8(buffer + position) <= 57) {
-        count = count * 10 + ablaRuntimeLoadU8(buffer + position) - 48
-        position = position + 1
-    }
-    if (count == 0) -1 else count
-}
-
-// Whether nothing on the list has what it waits for.
-private trusted fun __ablaRuntimeHostWaitsUnmet(waits: int): bool {
-    var node = ablaRuntimeLoadI64(waits + 8)
-    while (node != 0) {
-        val reason = ablaRuntimeLoadI64(node + 8)
-        val object = ablaRuntimeLoadI64(node + 16)
-        if (reason == 1) {
-            if (ablaRuntimeAtomicLoadI64(object + 48) == 0) return false
-        } else {
-            val queued = ablaRuntimeAtomicLoadI64(object + 48)
-            if (ablaRuntimeAtomicLoadI64(object) != 0) return false
-            if (queued != (if (reason == 0) 0 else ablaRuntimeLoadI64(object + 8))) return false
-        }
-        node = ablaRuntimeLoadI64(node)
-    }
-    true
-}
-
-// Whether every thread of the program waits for ever; `leaving` is 1 in a thread that has just finished. The lock is held.
-private @noinline trusted fun __ablaRuntimeHostWaitsForEver(waits: int, leaving: int): bool {
-    if (ablaRuntimeLoadI64(waits + 32) == 1 || !__ablaRuntimeHostWaitsUnmet(waits)) return false
-    if (__ablaRuntimeHostLibraryEntered()) return false
-    // A thread that finished takes a moment to go.
-    val expected = ablaRuntimeLoadI64(waits + 16) + 1 + leaving
-    val deadline = __ablaRuntimeHostStwMilliseconds() + 100
-    var threads = __ablaRuntimeHostKernelThreads()
-    while (threads > expected && __ablaRuntimeHostStwMilliseconds() < deadline) {
-        __ablaRuntimeHostStwSleep()
-        threads = __ablaRuntimeHostKernelThreads()
-    }
-    if (threads < 0 || threads > expected) {
-        ablaRuntimeStoreI64(waits + 32, 1)
-        return false
-    }
-    // What a thread that is gone by now did first.
-    __ablaRuntimeHostWaitsUnmet(waits)
-}
-
-// Whether a library's export was entered: its callers are threads nobody counts.
-private trusted fun __ablaRuntimeHostLibraryEntered(): bool = __ablaRuntimeHostExportsEntered != 0
-
-/// Counts a thread about to start.
-private trusted fun __ablaRuntimeHostWaitsStarting(): void {
-    val waits = __ablaRuntimeHostWaits()
-    if (__ablaRuntimePlatformOnlyTransactor()) {
-        // Nobody else runs: start afresh (in a forked child the lock may be that of a thread that is not there).
-        ablaRuntimeStoreI64(waits + 8, 0)
-        ablaRuntimeStoreI64(waits + 16, 0)
-        ablaRuntimeStoreI64(waits + 24, 0)
-        ablaRuntimeAtomicStoreI64(waits, 0)
-        ablaRuntimeStoreI64(__ablaRuntimeHostWaitNode() + 24, 1)
-    }
-    __ablaRuntimeFutexLock(waits)
-    ablaRuntimeStoreI64(waits + 16, ablaRuntimeLoadI64(waits + 16) + 1)
-    __ablaRuntimeFutexUnlock(waits)
-}
-
-private trusted fun __ablaRuntimeHostWaitRemove(waits: int, node: int): void {
-    val next = ablaRuntimeLoadI64(node)
-    val before = ablaRuntimeLoadI64(node + 32)
-    ablaRuntimeStoreI64(before, next)
-    if (next != 0) ablaRuntimeStoreI64(next + 32, before)
-    ablaRuntimeStoreI64(waits + 24, ablaRuntimeLoadI64(waits + 24) - 1)
-}
-
-/// Called before sleeping: `reason` is 0 for a receive and 8 for a send on the channel `object` (its lock held), 1 for a join of the
-/// thread control `object`. Returns 0 to go ahead, 2 when the sleep is to be a ConditionPause first, and 1 when neither this
-/// thread nor any other can ever go on; then there is no WaitEnd.
-@noinline
-trusted fun __ablaRuntimePlatformWaitBegin(reason: int, object: int): int {
-    if (!ablaHostOwnsRuntime()) return 0
-    val waits = __ablaRuntimeHostWaits()
-    val node = __ablaRuntimeHostWaitNode()
-    if (ablaRuntimeLoadI64(node + 24) == 0) {
-        ablaRuntimeAtomicStoreI64(waits + 32, 1)
-        return 0
-    }
-    __ablaRuntimeFutexLock(waits)
-    ablaRuntimeStoreI64(node + 8, reason)
-    ablaRuntimeStoreI64(node + 16, object)
-    val next = ablaRuntimeLoadI64(waits + 8)
-    ablaRuntimeStoreI64(node, next)
-    ablaRuntimeStoreI64(node + 32, waits + 8)
-    if (next != 0) ablaRuntimeStoreI64(next + 32, node)
-    ablaRuntimeStoreI64(waits + 8, node)
-    val waiting = ablaRuntimeLoadI64(waits + 24) + 1
-    ablaRuntimeStoreI64(waits + 24, waiting)
-    var result = 0
-    if (waiting == ablaRuntimeLoadI64(waits + 16) + 1 && ablaRuntimeLoadI64(waits + 32) != 1) {
-        if (reason == 1) {
-            if (__ablaRuntimeHostWaitsForEver(waits, 0)) result = 1
-        } else {
-            if (ablaRuntimeLoadI64(waits + 32) == 0) {
-                ablaRuntimeStoreI64(waits + 32, if (__ablaRuntimeHostKernelThreads() < 0) 1 else 2)
-            }
-            if (ablaRuntimeLoadI64(waits + 32) == 2) result = 2
-        }
-    }
-    if (result == 1) __ablaRuntimeHostWaitRemove(waits, node)
-    __ablaRuntimeFutexUnlock(waits)
-    result
-}
-
-/// ConditionWait for 20 ms at most, and whether neither this thread nor any other can ever go on (as WaitBegin's 1).
-@noinline
-trusted fun __ablaRuntimePlatformConditionPause(condition: int, mutex: int): bool {
-    val waits = __ablaRuntimeHostWaits()
-    val node = __ablaRuntimeHostWaitNode()
-    val sequence = ablaRuntimeAtomicLoadI64(condition)
-    ablaRuntimeStoreI64(node + 40, 0)
-    ablaRuntimeStoreI64(node + 48, 20000000)
-    __ablaRuntimeFutexUnlock(mutex)
-    __ablaRuntimePlatformNativeEnter()
-    __ablaRuntimeFutexWaitFor(condition, sequence, node + 40)
-    __ablaRuntimePlatformNativeLeave()
-    __ablaRuntimePlatformMutexLockBlocking(mutex)
-    // Woken: most pauses end here.
-    if (ablaRuntimeAtomicLoadI64(condition) != sequence) return false
-    __ablaRuntimeFutexLock(waits)
-    val stuck = ablaRuntimeLoadI64(waits + 24) == ablaRuntimeLoadI64(waits + 16) + 1 && __ablaRuntimeHostWaitsForEver(waits, 0)
-    if (stuck) __ablaRuntimeHostWaitRemove(waits, node)
-    __ablaRuntimeFutexUnlock(waits)
-    stuck
-}
-
-/// Called after waking, before the thread changes anything another one can wait for.
-@noinline
-trusted fun __ablaRuntimePlatformWaitEnd(): void {
-    if (!ablaHostOwnsRuntime()) return
-    val waits = __ablaRuntimeHostWaits()
-    val node = __ablaRuntimeHostWaitNode()
-    if (ablaRuntimeLoadI64(node + 24) == 0) return
-    __ablaRuntimeFutexLock(waits)
-    __ablaRuntimeHostWaitRemove(waits, node)
-    __ablaRuntimeFutexUnlock(waits)
-}
-
-/// Called when the closure of a thread has returned and been released: the word at +48 of its control is 0 from then on.
-/// True when every thread left waits for ever.
-trusted fun __ablaRuntimePlatformWaitFinished(control: int): bool {
-    if (!ablaHostOwnsRuntime()) return false
-    val waits = __ablaRuntimeHostWaits()
-    __ablaRuntimeFutexLock(waits)
-    ablaRuntimeAtomicStoreI64(control + 48, 0)
-    val unfinished = ablaRuntimeLoadI64(waits + 16) - 1
-    ablaRuntimeStoreI64(waits + 16, unfinished)
-    val stuck = ablaRuntimeLoadI64(waits + 24) == unfinished + 1 && __ablaRuntimeHostWaitsForEver(waits, 1)
-    __ablaRuntimeFutexUnlock(waits)
-    stuck
+    __ablaRuntimeHostWaitsEnter()
 }
 
 // Block before pthread_create so even a worker that hasn't run yet cannot
@@ -2387,14 +2198,9 @@ trusted fun __ablaRuntimePlatformStartWorker(control: int, entry: int): bool {
     val added = if (masked) 16387 & ~ablaRuntimeLoadI64(previous) else 0
     val inherited = ablaRuntimeLoadI64(state) | (ablaRuntimeLoadI64(state + 24) & 16387)
     ablaRuntimeStoreI64(control + 88, inherited | added)
-    if (ablaHostOwnsRuntime()) __ablaRuntimeHostWaitsStarting()
+    __ablaRuntimeHostWaitsStarting(1)
     val created = __ablaRuntimePlatformThreadCreate(control + 72, entry, control)
-    if (!created && ablaHostOwnsRuntime()) {
-        val waits = __ablaRuntimeHostWaits()
-        __ablaRuntimeFutexLock(waits)
-        ablaRuntimeStoreI64(waits + 16, ablaRuntimeLoadI64(waits + 16) - 1)
-        __ablaRuntimeFutexUnlock(waits)
-    }
+    if (!created) __ablaRuntimeHostWaitsStarting(-1)
     if (added != 0) {
         ablaRuntimeStoreI64(set, added)
         if (!__ablaRuntimeOsWorkerMask(1, set, 0)) ablaRuntimeTrap()
@@ -2445,6 +2251,24 @@ trusted fun __ablaRuntimePlatformThreadJoin(handle: int): bool {
     }
     joined
 }
+// Threads that wait for each other for ever (waits.ab).
+
+/// Notes a thread about to sleep in a channel or a join: 0 to go ahead, 1 when nothing could end it, 2 to pause first.
+@inline
+trusted fun __ablaRuntimePlatformWaitBegin(reason: int, object: int): int = __ablaRuntimeHostWaitBegin(reason, object)
+
+/// ConditionWait for a short while, then true when nothing could end the wait.
+@inline
+trusted fun __ablaRuntimePlatformConditionPause(condition: int, mutex: int): bool = __ablaRuntimeHostWaitPause(condition, mutex)
+
+/// Notes that the thread woke.
+@inline
+trusted fun __ablaRuntimePlatformWaitEnd(): void = __ablaRuntimeHostWaitEnd()
+
+/// Notes that a thread's closure returned: true when every other thread waits for ever.
+@inline
+trusted fun __ablaRuntimePlatformWaitFinished(control: int): bool = __ablaRuntimeHostWaitFinished(control)
+
 // What the runtime's transactions (self/entry.ab) need from the platform.
 
 // Bytes reserved for one pthread_cond_t: 48 on Linux and Darwin.
