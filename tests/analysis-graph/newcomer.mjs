@@ -148,3 +148,7 @@ check('near-escape', "resource class Ticket(val n: int)\nfun f(t: Ticket): Ticke
 check('raw-map-constructor', 'fun main { val m = Map("id",1) }', ['no initial entries']);
 check('raw-map', "fun main { val m = Map<string,int>(); m.set(\"x\") }", ["`Map.set` expects 2 arguments"]);
 check('near-map', "fun main { val m = Map<string,int>(); m.set(\"x\", 1) }", [], "`Map.set` expects 2 arguments", 0);
+for (const [call, text] of [['takeAt()', 'needs the index'], ['takeAt("a")', 'index passed'], ['clear(1)', 'takes no arguments'], ['truncate()', 'needs the number'], ['truncate("a")', 'number of elements']])
+    check('raw-array-' + call.split('(')[0], 'fun main { val a = [1]; a.' + call + ' }', [text]);
+check('raw-append', "fun main { val a = [1]; a.append(2, 3) }", ["`append` expects one argument"]);
+check('near-append', "fun main { val a = [1]; a.append(2); a.truncate(1); a.clear() }", [], "`append` expects one argument", 0);
