@@ -95,7 +95,12 @@ fun checkStock(req: HttpRequest, var state: State): HttpResponse {
     val port = state.upstream
     val client = httpIpv4Client("127.0.0.1:$port", "127.0.0.1", port, 4096, 250, 400)
     val result = client.send(httpGet("/health"))
-    if (!result.succeeded || !result.complete) return httpJsonValue($json {"error": result.transportReason}, 504)
+    if (!result.succeeded || !result.complete) {
+        val reason = if (result.error != "") result.error
+            else if (result.transportReason != "") result.transportReason
+            else "incomplete response"
+        return httpJsonValue($json {"error": reason}, 504)
+    }
     if (result.response.status != 200) return httpJsonValue($json {"error": "bad status"}, 502)
     val body = result.response.parseJson()
     if (!body.succeeded) return httpJsonValue($json {"error": "invalid response"}, 502)
@@ -173,6 +178,24 @@ two supply the connection address and port. The limits are 4096 bytes,
 250 ms per operation and 400 ms overall. A synchronous call holds up other
 handlers, so keep its deadline short. A complete exchange can still carry
 an HTTP error. Check the status before trusting the body.
+
+A request rejected before sending has an `error` but no `transportReason`.
+Try this with a space in the path. No server is needed.
+
+```abla
+import "abla/http"
+import "abla/io"
+
+fun main {
+    val client = httpIpv4Client("localhost", "127.0.0.1", 1)
+    val result = client.send(httpGet("/bad path"))
+    println(result.error)
+    println("${result.transportReason == ""}")
+}
+// output:
+// the target has a space or a control byte
+// true
+```
 
 ## Run and stop
 
