@@ -55,3 +55,7 @@ check('wrapped-null', 'fun f(s: string?) { val x = s.slice(1) }\nfun main {}', [
 check('send-timeout', http + 'c.send(httpGet("/"), timeoutMilliseconds = 20) }', ['each wait', 'httpIpv4Client']);
 check('send-deadline', http + 'c.send(httpGet("/"), deadlineMilliseconds = 20)\nmissing() }', ['whole exchange', 'missing'], null, 2);
 check('send-other', http + 'c.send(httpGet("/"), nonsense = 20) }', [], 'each wait', 2);
+
+for (const exit of ['return', 'continue', 'break', 'panic("bad")'])
+    check('chain-' + exit.slice(0, 3), 'import "abla/process/exit"\nfun main { while (true) { val a: int? = null; val n = a ?? ' + exit + ' ?? 1 } }', ['two statements']);
+check('single-exit', 'fun main { val a = 1; val b = a ?? return }', [], 'two statements');
