@@ -145,3 +145,6 @@ check('near-move', "resource class Box\nfun take(own b: Box) {}\nfun main { val 
 check('raw-escape', "resource class Ticket(val n: int)\nfun f(t: Ticket): Ticket = t\nfun main {}", ["`t` is borrowed here"]);
 check('raw-generic-escape', 'resource class Ticket(val n: int)\nclass Box<T>(val value: T)\nfun <T> box(value: T): Box<T> = Box(value)\nfun main { val b = box(Ticket(1)) }', ['generic helper lets a borrowed value escape']);
 check('near-escape', "resource class Ticket(val n: int)\nfun f(t: Ticket): Ticket = Ticket(t.n)\nfun main {}", [], "`t` is borrowed here", 0);
+check('raw-map-constructor', 'fun main { val m = Map("id",1) }', ['no initial entries']);
+check('raw-map', "fun main { val m = Map<string,int>(); m.set(\"x\") }", ["`Map.set` expects 2 arguments"]);
+check('near-map', "fun main { val m = Map<string,int>(); m.set(\"x\", 1) }", [], "`Map.set` expects 2 arguments", 0);
