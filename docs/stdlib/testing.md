@@ -181,6 +181,45 @@ fun main: int {
 // 2 checks, 0 failed
 ```
 
+## Give a test a private directory
+
+For a test that writes files, create a fresh directory per run. Save this
+as `tests/save.test.ab`. Refuse an unset or empty path before writing.
+
+```abla run driver=private-dir
+import "abla/fs"
+import "abla/process/environment"
+import "abla/test"
+
+fun main: int {
+    val dir = processEnvironment("TEST_DIR")
+    if (dir == null || dir == "") return 2
+    val file = Path("$dir/note.txt")
+    val saved = file.writeTextAtomicResult("Ada")
+    if (expect(saved.succeeded, saved.errorMessage())) {
+        expectEqual(file.readText(), "Ada", "saved name")
+    }
+    testsPassed()
+}
+// output:
+// 2 checks, 0 failed
+```
+
+Run from the project root with `sh test.sh` on Linux or macOS. If the test
+starts your service, build it first so a failed build stops the script.
+The shell removes the known file and then the directory even if the test
+fails. An unexpected file makes `rmdir` complain instead of deleting it.
+
+```sh
+# test.sh
+set -eu
+# For a service, put ablac build api.ab --fast -o api here.
+TEST_DIR=$(mktemp -d)
+export TEST_DIR
+trap 'rm -f "$TEST_DIR/note.txt"; rmdir "$TEST_DIR"' EXIT
+ablac test tests
+```
+
 ## Test across files
 
 Each test imports the declarations it names. Here the test can pass the

@@ -147,7 +147,13 @@ check_program() { # $1 = mode, $2 = source, $3 = location, $4 = directory
         return
     fi
     set +e
-    (cd "$dir" && "$project_root/tools/run-limited.sh" "$binary") \
+    (cd "$dir" || exit 1
+        if [[ $mode == private-dir ]]; then
+            TEST_DIR=$(mktemp -d) || exit 1
+            export TEST_DIR
+            trap 'rm -f "$TEST_DIR/note.txt"; rmdir "$TEST_DIR"' EXIT
+        fi
+        "$project_root/tools/run-limited.sh" "$binary") \
         >"$dir/stdout" 2>"$dir/stderr" </dev/null
     status=$?
     set -e
@@ -283,6 +289,7 @@ for doc in "$@"; do
             run | build | error) ;;
             *) fail "$location" "unknown example mode '$mode'"; continue ;;
         esac
+        if [[ $info == "abla run driver=private-dir" ]]; then mode=private-dir; fi
         if [[ $info == "abla run driver=web-service" ]]; then mode=web-service; fi
         if [[ $info == "abla run driver=tcp-lines" ]]; then mode=tcp-lines; fi
         if [[ $info == "abla run driver=http-workers" ]]; then
