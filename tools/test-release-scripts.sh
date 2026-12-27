@@ -546,6 +546,7 @@ grep -q "cmp build/gate/stage2 build/gate/stage3 && echo 'stage2 == stage3'" <<<
 grep -q 'bootstrap-stages' <<<"$out" && fail "a tree without bootstrap-stages.sh was given it"
 grep -q ' JOBS=9 taskset -c 16-23 tools/run-tests.sh' <<<"$out" || fail "the suite is not on slot 3's cores"
 grep -q 'RUN_TESTS_FULL' <<<"$out" && fail "the regular gate runs the full suite"
+grep -q 'gate-linux-package' <<<"$out" && fail "the regular gate rehearses the Linux package"
 grep -q 'reproducible-elsewhere' <<<"$out" && fail "the regular gate checks reproducibility"
 grep -q 'make self-rebuild' <<<"$out" || fail "make self-rebuild is missing"
 grep -q 'taskset -c 8-15' <<<"$out" && fail "slot 3's gate touches slot 2's cores"
@@ -564,7 +565,10 @@ grep -q ' JOBS=9 taskset -c 20-27 tools/run-tests.sh' <<<"$out5" || fail "slot 5
 # The release gate: --full stages, the full suite, reproducibility; gate-release.sh is gate.sh --release.
 out=$("$release_gate" "$new_tree" 1 --dry-run 2>&1) || fail "gate-release --dry-run failed"
 grep -q 'tools/bootstrap-stages.sh build/gate/seed.bin build/gate --full' <<<"$out" || fail "the release gate does not build stage 3 whole"
-grep -q 'RUN_TESTS_FULL=1 JOBS=9 taskset -c 0-7 tools/run-tests.sh' <<<"$out" || fail "the release gate's suite is not the full one"
+grep -q 'RUN_TESTS_FULL=1 ABLA_TEST_GC_LAZY_MUTANTS=1 JOBS=9 taskset -c 0-7 tools/run-tests.sh' <<<"$out" || fail "the release gate's suite is not the full one"
+if [[ $(uname -s)/$(uname -m) == Linux/x86_64 ]]; then
+    grep -q 'taskset -c 0-7 tools/gate-linux-package.sh --check 0-7$' <<<"$out" || fail "the release gate does not rehearse the Linux package"
+fi
 grep -q 'test-reproducible-elsewhere.sh --self build/ablac.bin' <<<"$out" || fail "the reproducibility check is missing"
 grep -q 'taskset -c 0-7 tools/test-repeat-codegen.sh build/gate/stage2 build/gate/stage2.bc$' <<<"$out" ||
     fail "the release gate does not repeat code generation on stage 2's bitcode"
