@@ -55,6 +55,48 @@ and keep the copy from `rows.sortedByKey { r -> r.id }`.
 To stop a pipeline, `cancel` its channels: every blocked `send` and
 `receive` returns. Check a stop flag, a `TVar<bool>`, between CPU-bound steps.
 
+On Linux, a producer blocked in `send` can't poll for Ctrl-C. Submit a
+bounded batch with `trySend`, then give `received` up to two milliseconds
+to wait for a signal. Keep polling while the workers finish. Here the
+producer owns the queue, so no other thread can close it during submission.
+
+```abla
+import "abla/channel"
+import "abla/process/signal"
+
+fun main: int {
+    val watch = watchSignals([signalInterrupt])
+    if (!watch.started) return 1
+    defer { watch.close() }
+    val jobs = Channel<int>(2)
+    val done = TVar(0)
+    val worker = thread {
+        var sum = 0
+        while (true) {
+            val job = jobs.receive() ?? break
+            sum += job
+            atomic { done.setValue(done.getValue() + 1) }
+        }
+        sum
+    }
+    var sent = 0
+    var signal = 0
+    while (atomic { done.getValue() } < 100) {
+        val stop = sent + 8
+        while (sent < 100 && sent < stop && jobs.trySend(sent)) sent += 1
+        signal = watch.received(2)
+        if (signal != 0) break
+    }
+    if (signal == 0) jobs.close() else jobs.cancel()
+    val total = await worker
+    if (signal != 0) return 128 + signal
+    if (total == 4950) 0 else 1
+}
+```
+
+`cancel` drops queued work. The worker still finishes its current job.
+Always join it before returning.
+
 For Go's `select` over several channels, try
 [one inbox with tagged messages](concurrency.md#serving-more-than-one-source)
 when you control the senders. Abla has no direct equivalent across independent
