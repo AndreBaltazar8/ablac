@@ -51,3 +51,7 @@ check('wrapped-reader', reader + 'val row = input.nextRow() }', ['is ResourceOk<
 check('wrapped-miss', reader + 'input.unknown() }', [], 'move(input.value)');
 check('wrapped-result', 'import "abla/result"\nclass Box(val count: int)\nfun f(r: Result<Box>) { val n = r.count }\nfun main {}', ['r is Err', 'r.value']);
 check('wrapped-null', 'fun f(s: string?) { val x = s.slice(1) }\nfun main {}', ['?.slice']);
+
+check('send-timeout', http + 'c.send(httpGet("/"), timeoutMilliseconds = 20) }', ['each wait', 'httpIpv4Client']);
+check('send-deadline', http + 'c.send(httpGet("/"), deadlineMilliseconds = 20)\nmissing() }', ['whole exchange', 'missing'], null, 2);
+check('send-other', http + 'c.send(httpGet("/"), nonsense = 20) }', [], 'each wait', 2);
