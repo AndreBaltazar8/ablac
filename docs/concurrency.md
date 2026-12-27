@@ -274,6 +274,31 @@ A transaction can't use a channel, because an abandoned attempt couldn't
 take back what it sent (`stm.effect:thread`), and neither can code that runs
 at compile time.
 
+### Two receivers waiting for each other
+
+Here each worker waits for the other to send first. The main thread waits
+for the left worker. Neither worker reaches its send.
+
+```abla build
+import "abla/channel"
+
+fun main: int {
+    val a = Channel<int>(1)
+    val b = Channel<int>(1)
+    val left = thread { val n = b.receive() ?? 0; a.send(n); n }
+    val right = thread { val n = a.receive() ?? 0; b.send(n); n }
+    val x = await left
+    x + await right
+}
+```
+
+Save as `cycle.ab`, build with `ablac build cycle.ab --fast -o cycle`,
+then start `gdb ./cycle`. Type `run`, press Ctrl-C once the program is
+waiting and use `thread apply all bt`. Find the first `cycle.ab` line in
+each stack. The two workers are in `receive` on different queues.
+Send an initial value into `a` before starting the workers to let the right
+worker go first. See [debugging a wait](debugging.md#my-program-never-finishes).
+
 ### Closing a results queue
 
 The last sender closes the queue. The collector can read until `null`
