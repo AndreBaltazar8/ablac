@@ -109,10 +109,11 @@ JS
     if [[ $(uname) = Linux ]] && command -v strace >/dev/null && strace -o probe -e inject=rename:error=EIO true 2>/dev/null; then
         rm "$marker"
         trace=(strace -s 1024 -e trace=rename -o renames)
-        # Trace the compiler itself, not the development launcher's supervisors.
-        payload=$compiler
-        if [[ -x $compiler.bin ]]; then payload=$compiler.bin; fi
-        args=("$payload" build main.ab --fast -o out/main --cache-dir "$cache")
+        # Trace the compiler itself, not the development launcher's supervisors. The launcher
+        # is what names the toolchain's directory, so do it here.
+        payload=("$compiler")
+        if [[ -x $compiler.bin ]]; then payload=(env ABLA_SYSROOT="${ABLA_SYSROOT:-$project_root}" "$compiler.bin"); fi
+        args=("${payload[@]}" build main.ab --fast -o out/main --cache-dir "$cache")
         "${trace[@]}" "${args[@]}"
         count=$(awk -v path="$marker" '/^rename\(/ {n++; if (index($0, ", \"" path "\"")) print n}' renames)
         [[ $count =~ ^[0-9]+$ ]] || fail 'missing commit rename'
