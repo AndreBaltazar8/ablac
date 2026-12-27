@@ -59,3 +59,10 @@ check('send-other', http + 'c.send(httpGet("/"), nonsense = 20) }', [], 'each wa
 for (const exit of ['return', 'continue', 'break', 'panic("bad")'])
     check('chain-' + exit.slice(0, 3), 'import "abla/process/exit"\nfun main { while (true) { val a: int? = null; val n = a ?? ' + exit + ' ?? 1 } }', ['two statements']);
 check('single-exit', 'fun main { val a = 1; val b = a ?? return }', [], 'two statements');
+
+check('nested-http', http + 'val r = c.send(httpGet("/")); val s = r.body }', ['r.succeeded && r.complete', 'r.response.body']);
+const nested = 'class P(val count: int) { fun done(): bool = true }\nclass Pair(val first: P, val last: P)\n';
+check('nested-choice', nested + 'fun f(r: Pair) { r.done() }\nfun main {}', ['r.first.done', 'r.last.done'], 'succeeded');
+check('nested-depth', nested + 'class Box(val pair: Pair)\nfun f(r: Box) { val c = r.count }\nfun main {}', [], 'r.pair.first');
+
+check('nested-message', 'class FailureInfo(val message: string)\nclass Errors(val error: FailureInfo, val cause: FailureInfo)\nfun f(r: Errors) { val m = r.message }\nfun main {}', ['r.error.message', 'r.cause.message']);

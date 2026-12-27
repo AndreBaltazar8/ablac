@@ -23335,7 +23335,8 @@ fun bootstrapInferMember(
         result = analyzer.fieldType(receiver, expression.text)
         if (result == "unknown" && !(receiver == "unknown" &&
             (analyzer.errors > 0 || analyzer.failedReceiver(expression.children[0])))) {
-            if (expression.text == "message") {
+            // Keep the historical raw help. Display diagnostics consider every public path below.
+            if (expression.text == "message" && !bootstrapCollectSentences && analyzer.display == null) {
                 val errorType = analyzer.fieldType(receiver, "error")
                 if (errorType != "unknown" && analyzer.fieldType(errorType, "message") != "unknown") {
                     bootstrapPendingTypedHelp = "read `error.message` on `${bootstrapShownType(receiver)}` to get the message"
@@ -23352,6 +23353,9 @@ fun bootstrapInferMember(
                     else if (bootstrapWalkResult(analyzer, receiver)) bootstrapPendingTypedHelp = bootstrapWalkStepRepair()
                 }
             }
+            if (bootstrapPendingTypedHelp == "" && privateField == "" &&
+                (bootstrapCollectSentences || analyzer.display != null))
+                bootstrapPendingTypedHelp = bootstrapNestedMember(analyzer, receiver, expression, false)
             val specific = bootstrapPendingTypedHelp != ""
             if (receiver == "bool" && !specific && privateField == "" &&
                 (bootstrapCollectSentences || analyzer.display != null) &&
@@ -25776,6 +25780,27 @@ private fun bootstrapWrappedMember(var analyzer: BootstrapAnalyzer, owner: strin
     "`$shown` wraps the value. ${bind}Handle `$name is Err` before using `$name.value`, or use `?? return` in a function returning a `Result`."
 }
 
+private fun bootstrapNestedMember(var analyzer: BootstrapAnalyzer, owner: string, expr: BootstrapExpression, call: bool): string {
+    val fields: array<string> = []
+    analyzer.memberCandidates(owner, true, fields, true)
+    if (fields.size == 0) return ""
+    val base = bootstrapRepairReceiver(analyzer, expr.children[0])
+    if (base == "") return ""
+    var paths = ""
+    var http = false
+    for (field in fields) {
+        val inner = analyzer.fieldType(owner, field)
+        if (inner != "unknown" && bootstrapOffersMember(analyzer, inner, expr.text, call)) {
+            if (paths != "") paths += " or "
+            paths += "`$base.$field.${expr.text}`"
+            if (field == "response" && owner == "HttpClientResult" && bootstrapCliTypeFrom(analyzer, owner, "http")) http = true
+        }
+    }
+    if (paths == "") return ""
+    val check = if (http) "Check `$base.succeeded && $base.complete` first. " else ""
+    "${check}Use $paths."
+}
+
 private fun bootstrapTextFieldHelp(var analyzer: BootstrapAnalyzer, owner: string, value: BootstrapExpression): string {
     if (analyzer.findKind(owner) != "class") return ""
     val base = bootstrapRepairReceiver(analyzer, value)
@@ -25902,6 +25927,8 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
         return "Have the worker check a shared stop flag between steps. A thread still joins at scope exit. See Cooperative cancellation in the concurrency guide."
     if (bootstrapIsTaskType(receiver) && (method == "timeout" || method == "cancel"))
         return "Have the task check a stop flag between steps. See Cooperative cancellation in the concurrency guide."
+    val nested = bootstrapNestedMember(analyzer, receiver, call, true)
+    if (nested != "") return nested
     "Check its spelling and any extension imports."
 }
 
