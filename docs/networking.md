@@ -779,6 +779,50 @@ and `complete` is false. Use the flags to decide whether to read the body.
 A custom transport can pass `transportReason` when returning an unsuccessful
 `HttpTransportResult`. It defaults to `""`.
 
+### Limit concurrent GETs and retry once
+
+Feed paths to a fixed number of [workers](concurrency.md#closing-a-results-queue).
+Create the client inside the worker and retry there. Sending a failed job
+back to a full input queue can block every worker. Each `send` gets its own
+deadline, so allow for both attempts in your time budget. A timed-out
+request can still be running on the server.
+
+Here a local transport simulates two failures. Retry a read on timeout,
+an early close or a 503. Return a 404 immediately. Use this policy only
+for operations that are safe to repeat.
+
+```abla
+import "abla/http"
+import "abla/io"
+
+fun fetch(client: HttpClient, path: string): string {
+    for (attempt in 1..2) {
+        val result = client.send(httpGet(path))
+        if (result.succeeded && result.complete) {
+            val status = result.response.status
+            if (status == 200) return result.response.body
+            if (status != 503 || attempt == 2) return "HTTP $status after $attempt"
+        } else {
+            val reason = result.transportReason
+            if (reason != "timeout" && reason != "closed_early") return "request failed"
+        }
+    }
+    "two attempts failed"
+}
+
+fun main {
+    for (status in [503, 404]) {
+        val client = httpClient("example.test", { request: string, limit: int, timeout: int ->
+            HttpTransportResult("HTTP/1.1 $status Error\r\nContent-Length: 0\r\n\r\n", true)
+        })
+        println(fetch(client, "/notes"))
+    }
+}
+// output:
+// HTTP 503 after 2
+// HTTP 404 after 1
+```
+
 ## WebSockets
 
 `abla/websocket` contains a transport-independent RFC 6455 frame codec and an

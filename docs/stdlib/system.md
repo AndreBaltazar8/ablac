@@ -579,6 +579,53 @@ other lookup failure. The child can change after the check. Open it through
 `dir.openRegularFile(name)` or `dir.openDirectory(name)` and check the new
 handle before using it.
 
+### Hash a file in chunks
+
+For a large file use `file.readChunk(maxBytes)` with a positive limit.
+Each read returns at most 65,536 bytes, possibly fewer even before EOF.
+Check `error` first. Only `eof` means the digest is complete. A failed
+read must never produce a hash of just the prefix.
+
+This example reads [the file above](#listing-a-directory-with-ablafssecure)
+in three-byte chunks so it takes several reads. Save `note.txt` with
+one LF after `buy milk`. For a real scan use `readChunk(65536)`.
+
+```abla
+import "abla/crypto"
+import "abla/fs/secure"
+import "abla/io"
+
+fun fileHash(name: string): string? {
+    val dir = secureDirectory(".")
+    if (dir.descriptor < 0) return null
+    val file = dir.openRegularFile(name)
+    if (file.descriptor < 0) return null
+    val hash = sha256Stream()
+    while (true) {
+        val chunk = file.readChunk(3)
+        if (chunk.error != "") return null
+        if (chunk.eof) break
+        hash.update(chunk.data)
+    }
+    hexEncode(hash.finish())
+}
+
+fun main {
+    println("${fileHash("note.txt") == hexEncode(sha256("buy milk\n"))}")
+    println("${fileHash(".") == null}")
+}
+// output:
+// true
+// true
+```
+
+For a [worker pool](../concurrency.md#closing-a-results-queue), send paths
+through a bounded channel. Open the handles and start a fresh hash inside
+each worker for each file. A file can be replaced between walking and
+opening it. Only reopen by path in a tree whose parent directories you
+trust. Bound the [walk's pending entries](#walking-a-directory-tree)
+as well as the queue when scanning wide trees.
+
 ## Processes: `abla/process`
 
 ```abla

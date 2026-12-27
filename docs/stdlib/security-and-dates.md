@@ -54,6 +54,10 @@ fun main {
 | `constantTimeEquals(a, b)` | equality that takes the same time wherever the inputs differ; use it to compare secrets |
 | `binaryXor(a, b)` | bytewise XOR of two equal-length strings |
 
+For input that arrives in pieces, start with `val hash = sha256Stream()`,
+call `hash.update(bytes)` for each piece in order and call `hash.finish()`
+once for the raw digest. See [Hash a file in chunks](system.md#hash-a-file-in-chunks).
+
 For password verification, reject a stored key whose decoded size is
 not 32 bytes. Check the iteration count before deriving a key. Otherwise
 an invalid count and an invalid stored value could compare equal as two

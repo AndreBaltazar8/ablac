@@ -448,6 +448,16 @@ wakes [the watched read](stdlib/system.md#interruptible-standard-input).
 The worker finishes the lines already accepted. A watch cannot wake a
 blocked `send`, so the worker must keep draining the queue.
 
+For a directory scan, put the producer and the result printer on separate
+threads. Keep the main thread free to call `watch.received(1)` while
+workers are active. On Ctrl-C set a shared stop flag in a TVar and close
+the jobs channel to wake a blocked sender. Have the producer stop when
+`send` returns `false` and workers check the flag between
+[file chunks](stdlib/system.md#hash-a-file-in-chunks). A read in progress
+can still block. Keep draining results until the workers finish, join all
+threads and return 130. Count processed files on the printer thread and
+send progress to stderr so stdout stays usable as data.
+
 ```abla build
 import "abla/channel"
 import "abla/io"
