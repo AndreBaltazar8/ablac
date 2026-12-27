@@ -183,6 +183,14 @@ fun UtcDate.httpDate(): string =
 // For years outside 0000 to 9999, the result isn't promised to be a valid HTTP date: see UtcDate.httpDate().
 fun httpDate(milliseconds: int): string = utcDate(milliseconds).httpDate()
 
+// Caller has checked that the two bytes are in the date prefix.
+private @inline fun dateReadPair(text: string, start: int): int {
+    val high = text[start] - 48
+    val low = text[start + 1] - 48
+    if (high < 0 || high > 9 || low < 0 || low > 9) return -1
+    high * 10 + low
+}
+
 // The decimal number in text[begin, begin + width), or -1.
 private fun dateNumber(text: string, begin: int, width: int): int {
     var value = 0
@@ -214,24 +222,38 @@ private fun dateValid(
 // digits, as iso8601() writes it ("-000001-12-31T23:59:59.999Z", "+010000-01-01T00:00:00.000Z"); "-000000" is not a year.
 // As in ES2015, any year can be written that way: "+002026-10-06" is the same time as "2026-10-06".
 fun utcIso8601Parse(text: string): int? {
-    val expanded = dateByteIs(text, 0, 43) || dateByteIs(text, 0, 45)
+    if (text.size < 10) return null
+    val expanded = text[0] == 43 || text[0] == 45
     val shift = if (expanded) 3 else 0
-    val magnitude = if (expanded) dateNumber(text, 1, 6) else dateNumber(text, 0, 4)
-    if (magnitude < 0 || (expanded && magnitude == 0 && text[0] == 45)) return null
-    val year = if (expanded && text[0] == 45) -magnitude else magnitude
-    val month = dateNumber(text, 5 + shift, 2)
-    val day = dateNumber(text, 8 + shift, 2)
-    if (!dateByteIs(text, 4 + shift, 45) || !dateByteIs(text, 7 + shift, 45)) return null
+    var year = 0
+    var month = 0
+    var day = 0
+    if (expanded) {
+        if (text.size < 13 || text[7] != 45 || text[10] != 45) return null
+        val magnitude = dateNumber(text, 1, 6)
+        if (magnitude < 0 || (magnitude == 0 && text[0] == 45)) return null
+        year = if (text[0] == 45) -magnitude else magnitude
+        month = dateReadPair(text, 8)
+        day = dateReadPair(text, 11)
+    } else {
+        if (text[4] != 45 || text[7] != 45) return null
+        val century = dateReadPair(text, 0)
+        val suffix = dateReadPair(text, 2)
+        if (century < 0 || suffix < 0) return null
+        year = century * 100 + suffix
+        month = dateReadPair(text, 5)
+        day = dateReadPair(text, 8)
+    }
     if (text.size == 10 + shift) {
         return if (dateValid(year, month, day, 0, 0, 0)) {
             utcMilliseconds(year, month, day)
         } else null
     }
-    val hour = dateNumber(text, 11 + shift, 2)
-    val minute = dateNumber(text, 14 + shift, 2)
-    val second = dateNumber(text, 17 + shift, 2)
-    if (!dateByteIs(text, 10 + shift, 84) || !dateByteIs(text, 13 + shift, 58) ||
-        !dateByteIs(text, 16 + shift, 58)) return null
+    if (text.size < 20 + shift || text[10 + shift] != 84 || text[13 + shift] != 58 ||
+        text[16 + shift] != 58) return null
+    val hour = dateReadPair(text, 11 + shift)
+    val minute = dateReadPair(text, 14 + shift)
+    val second = dateReadPair(text, 17 + shift)
     var millisecond = 0
     var end = 19 + shift
     if (dateByteIs(text, 19 + shift, 46)) {
