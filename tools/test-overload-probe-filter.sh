@@ -22,6 +22,30 @@ for program in overload-probe-filter overloads compound-assignment; do
     test "$status" -eq 42
 done
 
+# A region outside the probe is still checked by the final pass. Also put
+# the overloaded call inside the region to exercise the other selection.
+for value in 'pick(40)' '40'; do
+    cat > "$output_root/region.ab" <<EOF
+fun pick(n: int): int = n + 2
+fun pick(s: string): int = s.size
+fun answer(): int = region { $value }
+fun main: int = if (answer() == 40) pick(40) else answer()
+EOF
+    "$compiler" --emit-llvm "$output_root/region.ab" > /dev/null
+done
+cat >> "$output_root/region.ab" <<'EOF'
+fun escape(n: int): int {
+    var saved = ""
+    val size = region {
+        saved = "$n!"
+        0
+    }
+    saved.size + size
+}
+EOF
+if "$compiler" --emit-llvm "$output_root/region.ab" > /dev/null 2>"$output_root/escape.log"; then exit 1; fi
+grep -q 'region.escape' "$output_root/escape.log"
+
 set +e
 "$compiler" build \
     "$project_root/tests/cases/modules/overload-ambiguous.ab" \
