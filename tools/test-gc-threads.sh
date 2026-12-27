@@ -45,11 +45,16 @@ for name in churn hold stale-claim manual manual-bare blocked waiting lock-wait 
       done
     done
 done
-# Not under stress, where each of its safe points would collect.
+# Not under stress, where each of its safe points would collect. A thread the system pauses inside a region is given up on, so
+# on an overloaded machine a run can have more stops given up than collections (exit 1): one of five must do better. Without
+# the wait none does, loaded or idle. Any other status is a failure at once.
 for growth in "" 1048576; do
-    status=0
-    ( [[ -z $growth ]] || export ABLA_GC_GROWTH=$growth; limited "$output_directory/regions" ) \
-        > "$output_directory/regions.out" 2>&1 < /dev/null || status=$?
+    for attempt in 1 2 3 4 5; do
+        status=0
+        ( [[ -z $growth ]] || export ABLA_GC_GROWTH=$growth; limited "$output_directory/regions" ) \
+            > "$output_directory/regions.out" 2>&1 < /dev/null || status=$?
+        [[ $status -eq 1 ]] || break
+    done
     [[ $status -eq 42 ]] || { cat "$output_directory/regions.out" >&2; fail "regions with growth '${growth:-default}': status $status"; }
 done
 echo "gc threads: threads stop at safe points for a collection, a held thread's roots survive it, under growth and stress"
