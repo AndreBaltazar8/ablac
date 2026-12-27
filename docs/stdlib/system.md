@@ -450,6 +450,32 @@ system's `errorCode` when the read failed (2 for a file that doesn't exist, 13
 for permission denied, 21 for a directory). Under `#`, a failed read is
 journaled like a successful one, so creating the file later rebuilds.
 
+On both `FileReadResult` and `FileWriteResult`, `errorMessage()` gives a short
+reason on failure, including the number for an unknown code. It returns an
+empty string on success. Use `succeeded` for the check and `errorCode` for
+decisions that depend on the cause.
+
+```abla
+import "abla/fs"
+import "abla/io"
+
+fun main {
+    val read = Path("missing-input.txt").readTextResult()
+    if (!read.succeeded) println(read.errorMessage())
+    println(FileReadResult("", false, 21).errorMessage())
+    println(FileWriteResult(false, "write", 28).errorMessage())
+    println(FileWriteResult(false, "open", 12345).errorMessage())
+    val ok = FileReadResult("", true, 0)
+    println("${ok.errorMessage() == ""}")
+}
+// output:
+// no such file or directory
+// is a directory
+// no space left on device
+// OS error 12345
+// true
+```
+
 ### Copy binary data
 
 A string holds bytes. `readTextResult()` and `writeTextAtomicResult()` preserve
