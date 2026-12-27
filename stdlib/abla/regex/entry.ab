@@ -12,7 +12,6 @@
 // Text is UTF-8: `.`, classes and literals match whole code points, and every
 // span is a byte offset into the text. A byte that is not part of valid UTF-8
 // reads as U+FFFD, one byte wide. `\d`, `\w`, `\s` and `\b` are ASCII only.
-import "abla/array"
 import "abla/bytes"
 import "abla/text"
 import "abla/compiler/parser"
@@ -34,8 +33,8 @@ class Regex(
     // 256 bytes, one per byte value: 1 when a match can start with that byte (every byte of 128 and over is 1),
     // or "" when a match can start anywhere (an empty match, an assertion or `.` is reachable at the start).
     val first: string,
-    // Optional frozen plans for small capture-free literals. The public
-    // program and classes retain their normal representation.
+    // Literal choices, or a byte plan for matches (a frozen DFA or
+    // deterministic ASCII runs). The VM program and classes stay intact.
     val literalChoices: array<string>? = null,
     val literalDfa: string = "",
     // Runtime search plan, or null when the pattern has no fixed-width ASCII fast path.
@@ -46,11 +45,18 @@ class Regex(
         val choices = this.literalChoices
         if (choices != null) return regexLiteralWhole(choices, text)
         if (this.literalDfa != "") return regexLiteralEnd(this.literalDfa, text, true) >= 0
-        regexSearch(this, text).next(0, true, true, false).size > 0
+        if (this.program.size == 0) return false
+        // Same anchored path as next, without copying spans for a yes/no
+        // answer. Only an undecided path needs the full VM.
+        val search = regexSearch(this, text)
+        val matched = search.follow(0, true, false)
+        if (matched >= 0) return matched != 0
+        var vm = regexVm(this, text)
+        regexRun(this, vm, 0, true, true, false).size > 0
     }
     /** The match of the whole text with its groups, or null. */
     fun matchFull(text: string): RegexMatch? {
-        if (this.literalChoices != null || this.literalDfa != "") {
+        if (this.literalChoices != null || (this.literalDfa != "" && this.groupCount == 0)) {
             return if (this.matches(text)) RegexMatch(text, [0, text.size]) else null
         }
         val spans = regexSearch(this, text).next(0, true, true, false)
@@ -407,7 +413,30 @@ private fun regexNormalizeRanges(ranges: array<int>): array<int> {
         i += 2
     }
     val out: array<int> = []
-    for (key in keys.sorted()) {
+    // These packed keys need no stable ordering. Heap sort keeps the
+    // worst case bounded without materializing another copy of the keys.
+    var end = keys.size
+    var parent = end / 2
+    while (end > 1) {
+        if (parent > 0) parent -= 1
+        else {
+            end -= 1
+            val top = keys[0]
+            keys[0] = keys[end]
+            keys[end] = top
+        }
+        var k = parent
+        val value = keys[k]
+        while (2 * k + 1 < end) {
+            var c = 2 * k + 1
+            if (c + 1 < end && keys[c + 1] > keys[c]) c += 1
+            if (keys[c] <= value) break
+            keys[k] = keys[c]
+            k = c
+        }
+        keys[k] = value
+    }
+    for (key in keys) {
         val low = key / 2097152
         val high = key % 2097152
         val last = out.size - 1
@@ -905,7 +934,7 @@ fun regexCompileWithin(pattern: string, maximumInstructions: int): RegexCompileR
     }
     val fixed = if (parser.groups == 0 && !ablaAtCompileTime()) regexFixedPlan(emitter.program, parser.classes) else null
     RegexCompileResult(Regex(pattern, parser.groups, emitter.program, parser.classes,
-        regexFirstBytes(emitter.program, parser.classes), null, "", fixed), true, RegexError("", 0),
+        regexFirstBytes(emitter.program, parser.classes), null, regexWholePlan(tree, parser.classes), fixed), true, RegexError("", 0),
         parser.captureNames, required)
 }
 
@@ -963,15 +992,75 @@ private fun regexFirstBytes(program: array<int>, classes: array<array<int>>): st
     if (any) "" else regexByteTable(set)
 }
 
+// Only matches needs no capture spans. Flatten groups in a sequence,
+// but never split a quantifier over a group into separate repetitions.
+private fun regexWholeSteps(node: RegexNode, var steps: array<RegexNode>): bool {
+    if (node.kind == 4 || node.kind == 7) {
+        for (kid in node.kids) if (!regexWholeSteps(kid, steps)) return false
+    } else if (node.kind == 1 || node.kind == 3 || node.kind == 6) steps.append(node)
+    else return false
+    true
+}
+
+// A zero initial state distinguishes a whole-only plan from a literal DFA.
+// Byte 1 is zero too: prefix and search operations must still use the VM.
+// Each step holds min and max+1 (little endian, zero for unbounded), then
+// a 128-bit set. Only variable counts need a disjoint following set.
+private @noinline fun regexWholePlan(root: RegexNode, classes: array<array<int>>): string {
+    val steps: array<RegexNode> = []
+    if (!regexWholeSteps(root, steps)) return ""
+    val table = filledArray(2 + steps.size * 20, 0)
+    val next = filledArray(16, 0)
+    var i = steps.size
+    while (i > 0) {
+        i -= 1
+        val p = 2 + i * 20
+        val step = steps[i]
+        val repeat = step.kind == 6
+        val low = if (repeat) step.a else 1
+        val high = if (repeat) step.b else 1
+        val item = if (repeat) step.kids[0] else step
+        table[p] = low & 255
+        table[p + 1] = low >> 8
+        table[p + 2] = (high + 1) & 255
+        table[p + 3] = (high + 1) >> 8
+        if (item.kind == 1) {
+            if (item.a >= 128) return ""
+            table[p + 4 + (item.a >> 3)] = 1 << (item.a & 7)
+        } else if (item.kind == 3 && item.b == 0) {
+            val ranges = classes[item.a]
+            var j = 0
+            while (j < ranges.size) {
+                if (ranges[j + 1] >= 128) return ""
+                for (b in ranges[j]..ranges[j + 1]) {
+                    val k = p + 4 + (b >> 3)
+                    table[k] = table[k] | (1 << (b & 7))
+                }
+                j += 2
+            }
+        } else return ""
+        // next is FIRST of the suffix. Optional steps add their bytes
+        // without hiding any later required step. {0} contributes nothing.
+        if (high != 0) {
+            for (j in 0 until 16) {
+                val mask = table[p + 4 + j]
+                if (low != high && (mask & next[j]) != 0) return ""
+                next[j] = if (low == 0) mask | next[j] else mask
+            }
+        }
+    }
+    regexByteTable(table)
+}
+
 private trusted fun regexByteTable(set: array<int>): string {
-    val buffer = nativeByteBuffer(257)
+    val buffer = nativeByteBuffer(set.size + 1)
     val address = nativePointerAddress(buffer.address)
     var i = 0
-    while (i < 256) {
+    while (i < set.size) {
         ablaUnsafeStoreU8(nativePointerFromAddress(address + i), set[i])
         i += 1
     }
-    buffer.adoptString(256)
+    buffer.adoptString(set.size)
 }
 
 // Whether a match can start at `i`: inside the text (a forged Regex can give a negative `i`), and not an ASCII byte outside `first`.
@@ -1004,11 +1093,11 @@ private fun regexAssertionHolds(text: string, kind: int, position: int): bool {
     if (kind == 2) before != after else before == after
 }
 
-private fun regexClassHas(ranges: array<int>, c: int): bool {
+private @inline fun regexClassHas(ranges: array<int>, c: int): bool {
     var low = 0
-    var high = ranges.size / 2
+    var high = ranges.size >> 1
     while (low < high) {
-        val middle = (low + high) / 2
+        val middle = (low + high) >> 1
         if (c < ranges[middle * 2]) high = middle
         else if (c > ranges[middle * 2 + 1]) low = middle + 1
         else return true
@@ -1350,13 +1439,12 @@ private class RegexSearch(
             }
             var next = -1
             var takenCount = 0
-            var sp = 1
-            this.work[stack] = entry
-            this.work[stack + 1] = 0
-            while (sp > 0) {
-                sp -= 1
-                var pc = this.work[stack + sp * 2]
-                var count = this.work[stack + sp * 2 + 1]
+            // The first path is always the entry with no pending captures.
+            // Only alternatives need to be pushed and popped.
+            var sp = 0
+            var pc = entry
+            var count = 0
+            while (true) {
                 var on = true
                 while (on && this.work[pc] != generation) {
                     this.work[pc] = generation
@@ -1392,6 +1480,10 @@ private class RegexSearch(
                         }
                     }
                 }
+                if (sp == 0) break
+                sp -= 1
+                pc = this.work[stack + sp * 2]
+                count = this.work[stack + sp * 2 + 1]
             }
             if (next < 0) return matched
             for (k in 0 until takenCount) this.work[spans + this.work[taken + k]] = i
@@ -1897,6 +1989,28 @@ private @inline trusted fun regexLiteralNativeEnd(table: string, text: string, n
     val length = text.size
     var state = ablaUnsafeLoadU8(nativePointerFromAddress(transitions))
     var cursor = 0
+    if (needEnd && state == 0) {
+        // Each record has four count bytes and 16 mask bytes. Reject
+        // a partial record even if the caller constructed the Regex.
+        if ((tableSize - 2) % 20 != 0) return -1
+        var p = 2
+        while (p < tableSize) {
+            val step = transitions + p
+            val begin = cursor
+            val counts = regexFixedMask(step)
+            val limit = counts >> 16
+            while (cursor < length && (limit == 0 || cursor - begin < limit - 1)) {
+                val b = ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor))
+                if (b >= 128) return -1
+                val mask = ablaUnsafeLoadU8(nativePointerFromAddress(step + 4 + (b >> 3)))
+                if ((mask & (1 << (b & 7))) == 0) break
+                cursor += 1
+            }
+            if (cursor - begin < (counts & 65535)) return -1
+            p += 20
+        }
+        return if (cursor == length) cursor else -1
+    }
     while (cursor < length && (needEnd || state < 64)) {
         val byte = ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor))
         val column = if (byte < 128) byte else 128
@@ -1912,6 +2026,22 @@ private @inline trusted fun regexLiteralNativeEnd(table: string, text: string, n
 private fun regexLiteralInterpretedEnd(table: string, text: string, needEnd: bool): int {
     var state = table[0]
     var cursor = 0
+    if (needEnd && state == 0) {
+        if (table.size < 2 || (table.size - 2) % 20 != 0) return -1
+        var p = 2
+        while (p < table.size) {
+            val begin = cursor
+            val limit = table[p + 2] + (table[p + 3] << 8)
+            while (cursor < text.size && (limit == 0 || cursor - begin < limit - 1)) {
+                val b = text[cursor]
+                if (b >= 128 || (table[p + 4 + (b >> 3)] & (1 << (b & 7))) == 0) break
+                cursor += 1
+            }
+            if (cursor - begin < table[p] + (table[p + 1] << 8)) return -1
+            p += 20
+        }
+        return if (cursor == text.size) cursor else -1
+    }
     while (cursor < text.size && (needEnd || state < 64)) {
         val byte = text[cursor]
         val column = if (byte < 128) byte else 128
@@ -2028,7 +2158,11 @@ compile fun ablaRegexParseLiteral(cursor: ParserCursor): SyntaxExpression {
         val expressions: array<SyntaxExpression> = []
         for (choice in choices) expressions.append(syntaxString(choice))
         arguments.append(if (choices.size == 0) syntaxNull() else syntaxArray(expressions))
-        arguments.append(syntaxString(if (choices.size == 0) regexLiteralDfa(re) else ""))
+        val plan = if (choices.size > 0) "" else if (re.literalDfa != "") re.literalDfa else regexLiteralDfa(re)
+        arguments.append(syntaxString(plan))
+    } else if (re.literalDfa != "") {
+        arguments.append(syntaxNull())
+        arguments.append(syntaxString(re.literalDfa))
     }
     val constructor = syntaxCall("Regex", arguments)
     if (compiled.captureNames.size == 0) syntaxCompile(constructor, pattern)

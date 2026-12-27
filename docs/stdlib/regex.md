@@ -131,6 +131,13 @@ fields and reject misspellings.
 
 ## Cost
 
+When validating many short strings, compile the pattern once and use
+`matches` if you only need a yes or no. For example, `[a-z]+-?[0-9]{2,4}`
+can scan once without allocating capture slots. Both `regexCompile` and
+`$regex` recognize sequences of ASCII literals and classes where the next
+byte settles each choice. In `a+b?a` the final `a` could also belong to
+`a+` when `b` is absent, so the general matcher handles it.
+
 There is no backtracking, so no pattern takes exponential time: `(a+)+$`, `(a|a)*b`,
 `(a|aa)*c`, `(a*)*b`, `(x+x+)+y` and `(a|b|ab)*c` over a hundred thousand `a`s and a
 non-matching end take 4 to 21 ms. A single search (`matches`, `matchFull`, `find`)

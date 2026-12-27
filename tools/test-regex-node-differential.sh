@@ -18,3 +18,4 @@ out=$(mktemp -d "$root/build/regex-node.XXXXXXXX")
 trap 'rm -rf "$out"' EXIT
 "$compiler" build tools/regex-node/run.ab -o "$out/run" --no-cache > "$out/build.log" 2>&1 || { cat "$out/build.log" >&2; exit 1; }
 REGEX_NODE_TMP=$out timeout 900 node tools/regex-node/differential.mjs "$out/run" "$patterns" "$seed"
+timeout 90 node tools/regex-node/whole.mjs "$out/run" "$out/whole" "$seed"
