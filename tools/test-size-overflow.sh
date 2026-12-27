@@ -26,6 +26,8 @@ expect_panic() { # case message-fragment
 expect_panic concat 'string too long'
 expect_panic concat-sum 'string too long'
 expect_panic concat4 'string too long'
+expect_panic join 'string too long'
+expect_panic join-separator 'string too long'
 expect_panic repeat 'string too long'
 expect_panic filled 'filledArray size too large \(2305843009213693952\)'
 expect_panic filled-string 'filledArray size too large'
