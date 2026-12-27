@@ -127,4 +127,27 @@ Edge cases, as they behave:
 - After the option terminator, another `--` is a positional word. A lone `-` is positional unless an option takes it as its value.
 - An unknown option within two edits of a known one suggests it, whatever the case (`--Quiet`); `--bogus` and `-x` get "(see --help)".
 
+In particular, `--config --quiet stock.csv` names a file called `--quiet`.
+The parser cannot tell that you forgot a filename. Give the option its
+value explicitly with `--config=stock.json --quiet stock.csv`.
+
+```abla
+import "abla/args"
+import "abla/io"
+
+fun main {
+    val cli = Cli("report", "Read a CSV file.")
+    val config = cli.text("--config", "FILE", "configuration", "default.json")
+    val quiet = cli.flag("--quiet", "omit progress")
+    val files = cli.positionals("FILE", 1, 1)
+    if (cli.parse(["--config", "--quiet", "stock.csv"]).ok)
+        println("${config.value} ${quiet.value}")
+    if (cli.parse(["--config=stock.json", "--quiet", "stock.csv"]).ok)
+        println("${config.value} ${quiet.value}")
+}
+// output:
+// --quiet false
+// stock.json true
+```
+
 `cli.usage()` is the usage line, and `cli.help()` the usage line, the summary and a table of every option (in the order declared) with its value name, help and default.
