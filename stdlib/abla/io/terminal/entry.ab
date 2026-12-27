@@ -1,0 +1,30 @@
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+private noescape extern:"intrinsic" fun ablaHostOwnsRuntime(): bool
+private noescape extern:"intrinsic" fun ablaHostIsMacOS(): bool
+
+// Reject values that would wrap to another descriptor in the kernel.
+// Darwin translates TCGETS and passes the native window request through.
+private fun terminalSupported(fd: int): bool =
+    fd >= 0 && fd <= 2147483647 && (ablaHostIsMacOS() || (ablaHostOwnsRuntime() && !linuxHostIsWindows()))
+
+/** True for a terminal descriptor on Linux and macOS. False on failure or an unsupported host. */
+trusted fun isTerminal(fd: int): bool {
+    if (!terminalSupported(fd)) return false
+    val settings = nativeStackAllocate(64)
+    linuxSyscall3(16, fd, 21505, settings) == 0
+}
+
+/** The terminal's current width in columns, or null for unknown width, a non-terminal or an unsupported host. */
+trusted fun terminalColumns(fd: int): int? {
+    if (!terminalSupported(fd)) return null
+    // TIOCGWINSZ writes four unsigned 16-bit words. Columns are the second.
+    val request = if (ablaHostIsMacOS()) 1074295912 else 21523
+    val size = nativeView(nativeStackAllocate(8), 8)
+    size.storeI64(0, 0)
+    if (linuxSyscall3(16, fd, request, nativePointerAddress(size.address)) != 0) return null
+    val columns = size.load(2) | (size.load(3) << 8)
+    if (columns > 0) columns else null
+}

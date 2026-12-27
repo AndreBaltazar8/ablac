@@ -3,6 +3,7 @@
 | Import | What it gives you |
 |---|---|
 | `abla/io` | `print`, `println`, `eprint`, `eprintln`, line input, buffered writers |
+| `abla/io/terminal` | [terminal detection and width](#prompts-colour-and-hidden-input) on Linux and macOS |
 | `abla/io/buffered` | a buffered file writer |
 | `abla/io/lines/signal` | [interruptible standard input](#interruptible-standard-input) on Linux |
 | `abla/io/lines` | [buffered lines](#buffered-lines) from a regular file or standard input |
@@ -81,44 +82,41 @@ For large files or pipelines use the [checked reader](#buffered-lines).
 A `BufferedTextWriter` is flushed when you call `flush()`, and when its
 buffer fills.
 
-### Prompts, colour and hidden input on Linux
+### Prompts, colour and hidden input
 
-Keep results on stdout and prompts on stderr. A pipe or file on either
-stream can make a prompt or a colour escape unwelcome. Abla has no
-built-in terminal query. With the external `test` and `stty` programs on
-a trusted PATH, you can check each descriptor once at startup. The
-child of `run()` inherits those descriptors.
+Import `abla/io/terminal` on Linux or macOS. Check each stream separately.
+For example, `isTerminal(0)` checks stdin, `isTerminal(1)` stdout and
+`isTerminal(2)` stderr. A redirected stream may be a file or pipe even
+when the other two are terminals.
 
-- For an interactive tool, use `eprint("Name: ")` before reading. In
-  filter mode, skip prompts and progress and write plain results.
-- For a progress line on a colour terminal, use
-  `eprint("\r\x1b[32mWorking\x1b[0m")`. The carriage return moves to
-  the start of the line. Pad over any longer previous message. Finish
-  with `eprintln()`. Skip escapes when `NO_COLOR` is set or `TERM` is
-  missing or `dumb` (see [environment variables](#processes-ablaprocess)).
-- To fit a table to the input terminal, use
-  `command("stty").argument("size").captureBoth()`. On success,
-  `output` contains rows then columns. Use a fallback width for zero
-  or a failed query. This assumes stdout goes to the same terminal.
-  A string's `.size` counts bytes. Only for printable ASCII does one
-  byte reliably occupy one column.
+- Fit a table to stdout with `val width = terminalColumns(1) ?? 80`.
+  Query again when redrawing after a resize. A terminal can report zero
+  columns. In that case `isTerminal` is true but `terminalColumns` returns
+  `null`. A string’s `.size` counts bytes. Use printable ASCII if you
+  need each byte to occupy one column.
+- Keep results on stdout and prompts on stderr. For interactive progress,
+  `eprint("\r\x1b[32mWorking\x1b[0m")` returns to the start of the line
+  and prints in green. Pad over any longer previous message. Finish with
+  `eprintln()`. Skip escapes when output is piped, when `NO_COLOR` is set
+  or when `TERM` is missing or `dumb`.
+- For a file, pipe, closed or invalid descriptor, the answers are
+  `false` and `null`. Windows and WebAssembly always return those answers.
 
-For a password-style prompt, refuse redirected input and save the exact
-terminal mode. Disable only echo so Ctrl-C still works. This example
-uses a practice value and discards it.
+For a password-style prompt on Linux, use the external `stty` program
+on a trusted PATH to save and restore the terminal mode. Disable only
+echo so Ctrl-C still works. This example discards a practice value.
 
 ```abla build
 import "abla/io"
 import "abla/io/lines"
 import "abla/io/lines/signal"
+import "abla/io/terminal"
 import "abla/process"
 import "abla/result"
 import "abla/text"
 
-fun terminal(fd: int): bool = command("test").argument("-t").argument("$fd").run() == 0
-
 fun main: int {
-    if (!terminal(0) || !terminal(1) || !terminal(2)) return 1
+    if (!isTerminal(0) || !isTerminal(1) || !isTerminal(2)) return 1
     val watch = watchSignals([signalInterrupt, signalTerminate])
     if (!watch.started) return 1
     defer { watch.close() }
