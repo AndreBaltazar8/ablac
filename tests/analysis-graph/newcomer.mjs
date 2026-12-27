@@ -130,3 +130,6 @@ check('port-inc-value', 'fun main { var i = 1; val n = i++ }', [], 'i += 1');
 
 check('port-received', 'import "abla/process/signal"\nfun main { val signals = watchSignals([signalInterrupt]); if (signals.received(0)) return }', ['signals.received(0) != 0']);
 check('port-received-other', 'class S { fun received(): int = 0 }\nfun main { if (S().received()) return }', [], 'signal number');
+
+check('port-buffer', 'import "abla/bytes"\nfun main { val m = Map<int,ByteBuffer>(); (m.get(1) ?? byteBuffer()).appendText("a") }', ['fallback buffer', '.set']);
+check('port-buffer-existing', 'import "abla/bytes"\nfun main { val m = Map<int,ByteBuffer>(); val buf = byteBuffer(); (m.get(1) ?? buf).appendText("a") }', [], 'fallback buffer');
