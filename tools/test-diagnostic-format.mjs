@@ -245,10 +245,18 @@ const generic = invoke(1, emit, cannot);
 assert.match(generic, /This call to `make` does not give enough information to infer the type of `T`\./);
 assert.deepEqual(payloads(generic, 'detail: '), ['generic.cannot-infer:make:T']);
 assert.deepEqual(payloads(invoke(1, old, emit, cannot), error), ['generic.cannot-infer:make:T']);
-const unchanged = 'tests/cases/generics/errors/instance-ownership.ab';
-const context = invoke(1, emit, unchanged);
+const ownership = 'tests/cases/generics/errors/instance-ownership.ab';
+const context = invoke(1, emit, ownership);
+const rawContext = invoke(1, old, emit, ownership);
 assert.match(context, /context\[generic-instance\]/);
-assert.equal(context, invoke(1, old, emit, unchanged));
+assert.deepEqual(payloads(context, error), [
+    'This operation takes ownership of `box`. Pass `move(box)` to give it up.',
+    'This generic helper lets a borrowed value escape its owner.',
+    'This generic helper lets a borrowed value escape its owner.',
+]);
+assert.deepEqual(payloads(context, 'detail: '), payloads(rawContext, error));
+for (const prefix of ['source[', '  --> ', 'note: ', 'context['])
+    assert.deepEqual(payloads(context, prefix), payloads(rawContext, prefix));
 const warn = fixture('warn', 'fun main: int {\n    var x = 1\n    x == 2\n    x\n}\n');
 const build = ['build', warn, '--fast', '--no-cache', '-o', dir + '/warn'];
 const warning = invoke(0, ...build);
