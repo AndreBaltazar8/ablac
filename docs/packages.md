@@ -332,6 +332,80 @@ loader. It does not compile foreign project source or introduce implicit
 libraries from source inspection. The root application chooses and audits its
 native dependencies; dependency manifests do not silently add linker inputs.
 
+### Call SQLite and receive a row
+
+On hosted x86-64 Linux, use the installed SQLite 3 library to query an
+in-memory database. This example needs the development library
+(`libsqlite3.so`). Put this in `abla.toml`.
+
+```toml
+name = "sqlite-demo"
+version = "0.1.0"
+entry = "main.ab"
+nativeLibraries = ["sqlite3"]
+```
+
+Save this as `main.ab`. The library's header is the authority for the
+argument and result types. C's `int` is `i32` here. Abla's `int` is 64 bits.
+The callback uses it for the three pointer-sized arguments on this target.
+
+```abla fragment
+import "abla/io"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native/function-address"
+
+trusted extern:"c" fun sqlite3_open(name: cstring, db: i64*): i32
+trusted extern:"c" fun sqlite3_close(db: i64*): i32
+trusted extern:"c" fun sqlite3_exec(db: i64*, sql: cstring, row: i64*, ctx: i64*, error: i64*): i32
+
+trusted fun readRow(ctx: int, count: i32, values: int, names: int): i32 {
+    if (count != 1 || values == 0) return 1
+    val first = nativeView(values, 8).loadI64(0)
+    if (first == 0) return 1
+    println(nativeCString(nativePointerFromAddress(first)))
+    0
+}
+
+trusted fun main: int {
+    val none = nativeNullPointer()
+    val cell = nativePointerCell(none)
+    val opened = sqlite3_open(":memory:", cell.address)
+    val db = cell.load()
+    if (pointerIsNull(db)) return 1
+    val row = nativePointerFromAddress(nativeFunctionAddress(readRow))
+    val rc = if (opened == 0) sqlite3_exec(db, "SELECT 'Zoë'", row, none, none) else opened
+    val closed = sqlite3_close(db)
+    if (rc == 0 && closed == 0) 0 else 1
+}
+```
+
+`nativePointerCell` owns the slot where SQLite writes the handle. Close
+the database separately, even if opening it returned an error with a
+non-null handle. The SQL here is fixed. For user input use prepared
+statements with bound parameters.
+
+`nativeFunctionAddress` gives SQLite a C entry for a named function.
+No `@export` is needed. SQLite calls it before `sqlite3_exec` returns.
+The column pointers belong to SQLite and expire when the callback
+returns. Check for SQL NULL before copying the first column with
+`nativeCString`. A `cstring` parameter converts text in the other direction,
+adding a NUL terminator. An embedded NUL ends the text seen by C.
+
+Both builds print `Zoë`.
+
+```sh
+ablac build --project . -o query
+./query
+ablac build --project . --fast -o query-fast
+./query-fast
+```
+
+For a library outside the system search path, set `LIBRARY_PATH` to its
+directory when building and `LD_LIBRARY_PATH` when running. The manifest
+takes the bare name `sqlite3`, without a directory, `lib` prefix or `.so`
+suffix.
+
 ### A local C archive
 
 On hosted x86-64 Linux with Clang, put these three files in an empty

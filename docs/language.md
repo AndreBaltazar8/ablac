@@ -4446,6 +4446,16 @@ until ownership is declared. Other types require an explicit adapter rather
 than an unchecked cast. Native libraries are registered explicitly in the VM
 and linked explicitly for generated code.
 
+Two modules can declare the same C symbol. Match the parameter count,
+the width of each integer and the kind of each argument and result.
+For instance, one module can pass a `cstring` and another an explicit
+pointer to the same function. The compiler uses each declaration's
+conversion rules. If the declarations conflict, check both locations
+against the C header. The compiler cannot check the header for you.
+
+For a working example with string input, a pointer out-parameter and a
+callback, see [Call SQLite and receive a row](packages.md#call-sqlite-and-receive-a-row).
+
 Export adapters are a separate, manifest-described boundary. Their current
 borrowed `string` input is length-delimited `(const uint8_t*, uint64_t)`, not a
 C string. The adapter validates the pair and copies it into Abla ownership, so
