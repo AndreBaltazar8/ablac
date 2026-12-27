@@ -680,7 +680,9 @@ class BootstrapIrNative(
     val wasmImportName: string,
     // `@hostImport`: the application that loads the library defines the symbol (a macOS dylib leaves it undefined,
     // -U; an ELF shared library leaves any symbol it does not define to the loader anyway).
-    val hostImport: bool = false
+    val hostImport: bool = false,
+    // Only the signature lookup sees this key. The linker and runtime always see name.
+    val callKey: string = ""
 )
 
 class BootstrapIrBlock(
@@ -5769,6 +5771,8 @@ class BootstrapLowerer(
     // that read it, since type queries are kept per function and scope: 13% of the client's compile-time lowering (#1022).
     val globalValueTypes: Map<string, string> = Map(),
     var smallWhileDepth: int = 0,
+    // Shared only by the lowerers of this program. Absent for calls with the ordinary symbol key.
+    val nativeKeys: Map<string, string> = Map(),
     // The managed aliases by source range (isManagedAlias, managedAliasSource), shared with the lowerers this one makes.
     val managedAliasIndex: BootstrapIrManagedAliasIndex = bootstrapIrManagedAliasIndex()
 ) {
@@ -9610,6 +9614,7 @@ class BootstrapLowerer(
             this.inferredResults,
             classFieldPlaces = this.classFieldPlaces,
             extensionFieldPlaces = this.extensionFieldPlaces,
+            nativeKeys = this.nativeKeys,
             managedAliasIndex = this.managedAliasIndex
         )
         functionLowerer.erasedReturnType = this.declarationResultType(declaration)
@@ -9854,6 +9859,7 @@ class BootstrapLowerer(
             this.inferredResults,
             classFieldPlaces = this.classFieldPlaces,
             extensionFieldPlaces = this.extensionFieldPlaces,
+            nativeKeys = this.nativeKeys,
             managedAliasIndex = this.managedAliasIndex
         )
         methodLowerer.erasedReturnType = this.declarationResultType(method)
@@ -10089,6 +10095,7 @@ class BootstrapLowerer(
     }
 
     fun prepareLayouts(parsed: BootstrapParseResult, var classes: array<BootstrapIrClass>, var natives: array<BootstrapIrNative>) {
+        val firstC: Map<string, int> = Map()
         val slotFields = bootstrapIrExtensionSlotFields(parsed.declarations, this.affineTypes)
         var index = 0
         while (index < parsed.declarations.size) {
@@ -10149,8 +10156,9 @@ class BootstrapLowerer(
                     nativeParameter = nativeParameter + 1
                 }
                 val wasmImport = bootstrapDeclarationWasmImport(declaration)
-                natives.append(BootstrapIrNative(
-                    bootstrapCanonicalDeclarationSourceName(declaration.name),
+                val symbol = bootstrapCanonicalDeclarationSourceName(declaration.name)
+                val native = BootstrapIrNative(
+                    symbol,
                     nativeParameters,
                     bootstrapIrRuntimeType(
                         parsed.declarations, this.scalarTypeDeclarations, declaration.resultType
@@ -10159,7 +10167,30 @@ class BootstrapLowerer(
                     wasmImport[0],
                     wasmImport[1],
                     bootstrapDeclarationHostImport(declaration)
-                ))
+                )
+                var key = ""
+                if (declaration.externalLibrary == "c") {
+                    val first = firstC.get(symbol)
+                    if (first == null) firstC.set(symbol, natives.size)
+                    else {
+                        // Only collisions need an alternate adapter. Keep the ordinary IR unchanged.
+                        val previous = natives[first]
+                        var same = previous.resultType == native.resultType &&
+                            previous.parameterTypes.size == nativeParameters.size &&
+                            previous.isNoEscape == native.isNoEscape &&
+                            previous.wasmImportName == native.wasmImportName &&
+                            previous.wasmImportModule == native.wasmImportModule
+                        if (same) for (i in 0 until nativeParameters.size) {
+                            if (previous.parameterTypes[i] != nativeParameters[i]) same = false
+                        }
+                        if (!same) {
+                            key = ":$symbol(${nativeParameters.join(",")}):${native.resultType}:" +
+                                "${native.isNoEscape}:${native.wasmImportModule}:${native.wasmImportName}"
+                            this.nativeKeys.set(declaration.name, key)
+                        }
+                    }
+                }
+                natives.append(if (key == "") native else native.copy(callKey = key))
             }
             index = index + 1
         }
@@ -10858,6 +10889,7 @@ fun bootstrapLowerOutlinedElement(
         lowerer.inferredResults,
         classFieldPlaces = lowerer.classFieldPlaces,
         extensionFieldPlaces = lowerer.extensionFieldPlaces,
+        nativeKeys = lowerer.nativeKeys,
         managedAliasIndex = lowerer.managedAliasIndex
     )
     val temporaryMark = elementLowerer.locals.size
@@ -11344,6 +11376,7 @@ fun bootstrapLowerLambdaFunction(
         lowerer.inferredResults,
         classFieldPlaces = lowerer.classFieldPlaces,
         extensionFieldPlaces = lowerer.extensionFieldPlaces,
+        nativeKeys = lowerer.nativeKeys,
         managedAliasIndex = lowerer.managedAliasIndex
     )
     val lambdaType = lowerer.lowerLambdaType(lowerer.managedAliasCurrentFile(), expression)
@@ -12411,6 +12444,11 @@ fun bootstrapLowerCall(
             -1,
             target
         )
+    } else if (opcode == "extern.c") {
+        val symbol = bootstrapCanonicalDeclarationSourceName(expression.text)
+        val key = lowerer.nativeKeys.get(expression.text)
+        result = if (key == null) lowerer.emitMany(opcode, arguments, symbol)
+            else lowerer.emitManyTexts(opcode, arguments, symbol, [key])
     } else result = lowerer.emitMany(
         opcode,
         arguments,

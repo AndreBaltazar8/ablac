@@ -88,3 +88,55 @@ fi
 grep -qF 'export.local-unbound:nobodyCalls' "$output_directory/local-unbound.err" ||
     { echo "extern-export: local-unbound lacks its error"; cat "$output_directory/local-unbound.err"; exit 1; }
 echo "extern export: ok (local exports: .text $local_text bytes, $plain_text as plain @export)"
+
+# One linker symbol can need different argument adapters. In particular,
+# the runtime has its own write(int, i64*, int), even for a one-line program.
+dups=$project_root/tests/cases/extern-calls
+out=$output_directory/calls
+mkdir "$out"
+export ABLA_CACHE_DIR=$out/cache
+for mode in release cold warm; do
+    set -- --no-cache
+    if [[ $mode != release ]]; then set -- --fast --no-cache; fi
+    "$compiler" build "$dups/write.ab" "$@" -o "$out/$mode"
+    actual=$("$out/$mode")
+    [[ $actual == hello ]]
+done
+actual=$("$compiler" run --jit "$dups/write.ab")
+[[ $actual == hello ]]
+for order in main reverse; do
+    "$compiler" build "$dups/$order.ab" -o "$out/$order"
+    "$out/$order"
+    "$compiler" build "$dups/$order.ab" --fast -o "$out/$order-fast"
+    "$out/$order-fast"
+    "$compiler" run --jit "$dups/$order.ab"
+done
+for tier in interp jit; do
+    ABLA_COMPILE_EVAL_TRACE=1 ABLA_COMPILE_EVAL=$tier "$compiler" build "$dups/stage.ab" --no-cache -o "$out/$tier" 2>"$out/$tier.log" ||
+        { cat "$out/$tier.log"; exit 1; }
+    "$out/$tier"
+    if [[ $tier == jit ]]; then grep -qF "note[ct-jit]: native at" "$out/$tier.log"; fi
+done
+
+# Both declarations are in the program, so incompatible prototypes must
+# fail at the second declaration even if neither function is ever called.
+printf '%s\n' 'import "one.ab" as first' 'import "two.ab" as second' 'fun main {}' >"$out/conflict.ab"
+echo 'extern:"c" fun seen(slot: i32): int' >"$out/one.ab"
+bad_pair() {
+    local signature=$1
+    shift
+    echo "extern:\"c\" fun $signature" >"$out/two.ab"
+    if "$compiler" build "$out/conflict.ab" "$@" -o "$out/bad" >"$out/log" 2>&1; then
+        echo "accepted mismatched declaration $signature"; exit 1
+    fi
+    grep -qF 'extern.conflict:seen' "$out/log"
+    grep -qF 'seen(i32): int' "$out/log"
+    grep -qF 'two.ab:1:1' "$out/log"
+    grep -qF 'one.ab:1:1' "$out/log"
+}
+bad_pair 'seen(slot: int): int'
+bad_pair 'seen(slot: f32): int'
+bad_pair 'seen(): int'
+bad_pair 'seen(slot: i32): i32'
+bad_pair 'seen(slot: int): int' --target wasm32-wasi
+echo 'extern calls: distinct adapters and incompatible prototypes'

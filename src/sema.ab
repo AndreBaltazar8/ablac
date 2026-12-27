@@ -1,3 +1,4 @@
+import "runtime_prune.ab"
 import "source_rewrite.ab"
 import "cli_arguments.ab"
 import "diagnostic_positions.ab"
@@ -12710,13 +12711,58 @@ class BootstrapAnalyzer(
         return
     }
 
+    // C pointer parameters share a machine type even when just one
+    // declaration needs an adapter. Signedness does not change a lane.
+    fun externLane(type: string): string {
+        val lane = this.scalarValueType(type)
+        if (lane == "cstring" || lane.endsWith("*")) return "ptr"
+        if (lane == "char" || lane == "u8") return "i8"
+        if (lane == "u16") return "i16"
+        if (lane == "u32") return "i32"
+        if (lane == "u64") return "i64"
+        lane
+    }
+
+    fun externPrototype(symbol: string, declaration: BootstrapDeclaration): string {
+        var text = "$symbol("
+        for (i in 0 until declaration.parameterTypes.size) {
+            if (i > 0) text = "$text, "
+            text += bootstrapShownCodeType(declaration.parameterTypes[i])
+        }
+        "$text): ${bootstrapShownCodeType(declaration.resultType)}"
+    }
+
+    fun checkExternPair(symbol: string, first: BootstrapDeclaration, second: BootstrapDeclaration): void {
+        var same = first.parameterTypes.size == second.parameterTypes.size &&
+            this.externLane(first.resultType) == this.externLane(second.resultType)
+        if (same) for (i in 0 until first.parameterTypes.size) {
+            if (this.externLane(first.parameterTypes[i]) != this.externLane(second.parameterTypes[i])) same = false
+        }
+        if (same) return
+        val before = this.externPrototype(symbol, first)
+        val after = this.externPrototype(symbol, second)
+        val saved = this.currentSourceIdentity
+        this.currentSourceIdentity = second.sourceIdentity
+        this.headline("The C declarations `$after` and `$before` have incompatible signatures.")
+        this.failAtOffset("extern.conflict:$symbol@${second.begin}:$before:$after", second.begin)
+        this.noteRelated("first declaration of `$symbol`", first.sourceIdentity, first.begin, -1)
+        this.currentSourceIdentity = saved
+    }
+
     fun checkExternExports(parsed: BootstrapParseResult): void {
         var externs = 0
+        val prototypes: Map<string, BootstrapDeclaration> = Map()
         for (declaration in parsed.declarations) {
-            if (declaration.kind == "extern" && declaration.externalLibrary == "c" && declaration.extensionOwner == "" &&
-                !bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))) {
-                externs = externs + 1
-            }
+            if (declaration.kind != "extern" || declaration.externalLibrary != "c" || declaration.extensionOwner != "") continue
+            val file = bootstrapGenericSourceFile(declaration.sourceIdentity)
+            val library = bootstrapStandardLibraryModuleSource(file)
+            if (!library) externs = externs + 1
+            // A native runtime can have its own prototype. Wasm links a single signature.
+            if (!bootstrapSemanticTargetsWasm && library && bootstrapRuntimeModuleIdentity(file)) continue
+            val symbol = bootstrapCanonicalDeclarationSourceName(declaration.name)
+            val first = prototypes.get(symbol)
+            if (first == null) prototypes.set(symbol, declaration)
+            else this.checkExternPair(symbol, first, declaration)
         }
         val exported: Map<string, int> = Map()
         // `@exportLocal` names: each must be bound by an extern:"c" declaration of this build (nothing else can call it).
