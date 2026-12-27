@@ -170,3 +170,9 @@ check('move-count', 'fun main { move() }', ['`move` expects one argument']);
 check('move-expression', 'fun main { move(2) }', ['`move` needs a local']);
 check('move-binding', 'resource class Token(val id: int)\nfun consume(own token: Token): int = token.id\nfun main { val tokens: Map<string, Token> = Map()\n for (token in tokens.values()) consume(move(token)) }', ['is not a local you can move from'], 'needs a local');
 check('store-borrow', 'class Name(var text: string)\nclass Couple(val a: Name, val b: Name)\nfun main { val out: array<Couple> = []\n val a = Name("x")\n for (i in 0 until 2) out.append(Couple(a, Name("y"))) }', ['Storing this borrowed value']);
+
+check('call-shadow', 'val double = { n: int -> n * 2 }\nfun main: int { val double = 40\n double(1) + double }', ['`double` does not name a function here']);
+check('call-result', 'fun main { val a = 1\n val x = (a+2)(4) }', ['an `int`, which cannot be called']);
+check('fill-count', 'fun main { val a = filledArray("a",1) }', ['an `int` count'], 'fill value');
+check('fill-arity', 'fun main { val a = filledArray(1) }', ['`filledArray` expects 2 arguments']);
+check('fill-element', 'fun main { val a = filledArray(0, []) }', ['needs a fill value'], 'count.');
