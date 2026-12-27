@@ -18,6 +18,7 @@ function check(name, source, expected, absent, count = 1) {
     const editor = spawnSync(compiler, ['analyze', '--stdio'], {input, encoding: 'utf8', maxBuffer: 64 << 20});
     assert.equal(editor.status, 0, editor.stderr);
     const doc = JSON.parse(editor.stdout.split('\n')[1]).result.documents.find(d => d.uri === pathToFileURL(file).href);
+    if (absent === 'thread.capture-mutation') assert.ok(!JSON.stringify(doc.diagnostics).includes(absent));
     const errors = doc.diagnostics.filter(d => d.code.startsWith('E_'));
     for (const error of errors) {
         const advice = error.display?.help ?? error.help ?? [];
@@ -97,3 +98,8 @@ check('port-read', pathStart + 'readBytes() }', ['root.readTextResult()', '.succ
 check('port-suffix', pathStart + 'suffix }', ['root.extension()', 'without the dot']);
 check('port-read-other', 'class Root\nfun main { Root().readBytes() }', [], 'readTextResult');
 check('port-suffix-other', 'class Root\nfun main { val s = Root().suffix }', [], 'extension()');
+
+const mapThread = 'fun main { val m = Map<int,int>(); var stop = false; val t = thread { ';
+check('port-capture', mapThread + 'm.set(1,2) }; await t }', ['cannot capture', 'Mutex'], 'thread.capture-mutation');
+check('port-index', mapThread + 'm[0] = 2 }; await t }', ['cannot capture', 'm.set(0, 2)'], 'thread.capture-mutation', 2);
+check('port-write', mapThread + 'm.set(1,2); stop = true }; await t }', ['cannot assign', 'cannot capture'], '', 2);

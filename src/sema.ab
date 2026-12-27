@@ -18544,16 +18544,18 @@ class BootstrapAnalyzer(
         "Put the data in a resource class before starting the thread. Use `Shared` for reading or `Mutex` for changes."
     }
 
-    // A reader method needs a mutable receiver. If an unsendable reader
-    // accounts for the mutation, the capture error already explains it.
-    fun onlyReaderMutation(body: BootstrapExpression, captures: array<string>): bool {
-        val readers: array<string> = []
+    // An unsendable receiver already gets a specific capture error. Keep
+    // separate assignments and mutations of other captures visible.
+    fun onlyUnsendableMutation(body: BootstrapExpression, captures: array<string>): bool {
+        val explained: array<string> = []
         for (name in captures) {
-            if (this.hasVisibleLocal(name) && this.findType(name) == "LineReader" &&
-                !this.nameIsDelegated(name) && !this.failedLocal(this.visibleLocalIndex(name)) &&
-                bootstrapCliTypeFrom(this, "LineReader", "io/lines")) readers.append(name)
+            if (!this.hasVisibleLocal(name) || this.nameIsDelegated(name) ||
+                this.failedLocal(this.visibleLocalIndex(name))) continue
+            val type = this.findType(name)
+            if (bootstrapIsMapType(type) || (type == "LineReader" && bootstrapCliTypeFrom(this, type, "io/lines")))
+                explained.append(name)
         }
-        readers.size > 0 && !this.lambdaMutatesCapturedPlace(body, readers)
+        explained.size > 0 && this.threadWrittenLocal(body, []) == "" && !this.lambdaMutatesCapturedPlace(body, explained)
     }
 
     fun validateThreadCaptures(body: BootstrapExpression): void {
@@ -18562,7 +18564,7 @@ class BootstrapAnalyzer(
         this.collectLambdaCaptureNames(body, bound, captures)
         var written = ""
         if (this.lambdaMutatesCapturedPlace(body, bound) &&
-            !((bootstrapCollectSentences || this.display != null) && this.onlyReaderMutation(body, captures))) {
+            !((bootstrapCollectSentences || this.display != null) && this.onlyUnsendableMutation(body, captures))) {
             if (bootstrapCollectSentences || this.display != null) {
                 written = this.threadWrittenLocal(body, bound)
                 if (written != "") this.threadWriteSentence(written)
