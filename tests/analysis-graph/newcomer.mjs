@@ -157,3 +157,5 @@ check('raw-duplicate', "class A\nclass A\nfun main {}", ["`A` is already declare
 check('near-duplicate', "class A\nclass B\nfun main {}", [], "`A` is already declared", 0);
 check('raw-match', "fun main { val x = when (1) { \"a\" -> 0; else -> 1 } }", ["matches `int`","type `string`"]);
 check('near-match', "fun main { val x = when (1) { 1 -> 0; else -> 1 } }", [], "matches `int`", 0);
+check('raw-duplicate-arm', "fun main { val x = when (1) { 1 -> 1; 1 -> 2; else -> 0 } }", ["already matches this value"]);
+check('near-duplicate-arm', "fun main { val x = when (1) { 1 -> 1; 2 -> 2; else -> 0 } }", [], "already matches this value", 0);

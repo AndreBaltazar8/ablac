@@ -224,7 +224,7 @@ generate when 256 1 > "$output/duplicate.ab"
 if "$compiler" build "$output/duplicate.ab" --fast --no-cache -o "$output/duplicate" \
     >"$output/duplicate.out" 2>"$output/duplicate.err"; then
     fail_check "duplicate arm compiled"
-elif [[ $(grep -cxF 'error[E_SEMANTIC]: when.duplicate:integer:1' "$output/duplicate.err" || true) != 1 ]]; then
+elif [[ $(grep -cxF 'detail: when.duplicate:integer:1' "$output/duplicate.err" || true) != 1 ]]; then
     cat "$output/duplicate.err" >&2
     fail_check "duplicate arm: not exactly one when.duplicate:integer:1 diagnostic"
 fi
