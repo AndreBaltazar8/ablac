@@ -482,6 +482,10 @@ csharp 'val job = task { 1 }; val x = job.Result' 'await'
 csharp 'val x = File.ReadAllText("x")' 'readTextResult'
 csharp 'val x = File.ReadLines("x")' 'fileLines'
 csharp 'val x = Json.parse("{}")' 'jsonParse("{}")'
+expect "jsonArrayReader"
+csharp 'val x = jsonParse("{}").get("id")' 'call `.get` on `.value`'
+expect "jsonArrayReader"
+csharp 'val rows = jsonParse("[]").value; for (row in rows) row' 'jsonArrayReader'
 csharp 'val x = jsonParse("{}").value.keys()' 'Use `.keys` to read the field'
 csharp 'val x = jsonParse("{}").value.keyAt(0)' 'JsonNode'
 csharp 'val x = Dictionary<string,int>()' 'Map<string, int>()'
@@ -532,7 +536,7 @@ node_case() {
 }
 node_case 'val items = [1]; val copy = [...items]' 'Array literals do not support'
 node_case 'val t = undefined' 'Use `null` with a nullable type'
-node_case 'val rows = JSON.parse("[]")' 'Use `jsonParse`'
+node_case 'val rows = JSON.parse("[]")' 'use `jsonArrayReader`'
 node_case 'val d = Date.parse("1970-01-01T00:00:00Z")' 'use `rfc3339Parse`'
 node_case 'val n = 0; val stamp = n.toISOString()' 'use `utcIso8601`'
 node_case 'val mean = 3.125; val text = mean.toFixed(1)' 'Use `f64Fixed`'

@@ -6,6 +6,61 @@ See [A small web service](web-service.md) for a complete JSON API and its integr
 compile-time evaluation, and `$json` literals. It has no HTTP or host-runtime
 dependency.
 
+## Read an array of records
+
+If you want one class instance per row, start with `jsonArrayReader`.
+It reads directly from the input string without building a tree of
+`Json` values. Use `nextExpectedRaw` only when the producer guarantees
+the field order and unescaped names. For other objects, read each key
+with [`next()`](#forward-only-reading-and-streaming-encoding) and decide
+which value to read or skip.
+
+```abla
+import "abla/io"
+import "abla/json"
+
+class Order(val id: int, val name: string, val price: int)
+
+fun orders(text: string): array<Order>? {
+    val rows = jsonArrayReader(text)
+    val result: array<Order> = []
+    while (rows.next()) {
+        val row = rows.readObject()
+        if (!row.nextExpectedRaw("id")) return null
+        val id = row.readInteger()
+        if (!row.nextExpectedRaw("name")) return null
+        val name = row.readString()
+        if (!row.nextExpectedRaw("price")) return null
+        val price = row.readInteger()
+        if (!row.finishNested()) return null
+        result.append(Order(id, name, price))
+    }
+    if (!rows.finish()) return null
+    result
+}
+
+fun main: int {
+    val items = orders("[{\"id\":1,\"name\":\"tea\",\"price\":250}]") ?? return 1
+    println("${items[0].name} ${items[0].price}")
+    if (orders("[{\"id\":1}]") != null || orders("[] extra") != null) return 1
+    0
+}
+// output:
+// tea 250
+```
+
+Check both the end of each object and the end of the array before
+using the result. This example returns `null` on any failure. A reader’s
+`state` also carries `errorCode`, `errorMessage` and `errorOffset` for
+parser errors.
+
+## Read a JSON tree
+
+Use `jsonParse` for random access or when the shape varies.
+`jsonDecode` builds the same tree with a [typed outcome](#decoding-with-a-typed-outcome).
+Neither one constructs a class for you. The [`$json` literal](#serialization-and-literals)
+builds a value from Abla expressions.
+
 ```abla
 import "abla/io"
 import "abla/json"
