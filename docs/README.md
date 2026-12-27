@@ -41,6 +41,7 @@ examples. The [compact guide](guide.md) is a single-page refresher.
 | [migrating-to-v0.2.92.md](migrating-to-v0.2.92.md) | Region values escaping through captured variables, bare top-level compile calls, and the incremental typing default |
 | [diagnostics.md](diagnostics.md) | How to read compiler errors, and what each code means |
 | [debugging.md](debugging.md) | Debug builds, stack traces, panics |
+| [Make a program faster](make-a-program-faster.md) | Profile a CSV report, count allocations and check the result |
 
 ## Compile time
 

@@ -6,6 +6,9 @@ in [measurements/](measurements/) hold the tables and their method. The dated
 sections after [Measurement log](#measurement-log) record how the compiler and
 runtime got where they are.
 
+For a worked example, [make a program faster](make-a-program-faster.md)
+by finding and removing temporary objects in a CSV report.
+
 ## `--fast` or release
 
 `ablac build` makes a release build (LLVM's optimizing pipeline).
