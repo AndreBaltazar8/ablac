@@ -24860,6 +24860,16 @@ var bootstrapStandardKeepNameLines = false
 // The editor scans these in index insertion order on each importable query.
 // Keep one reference per top-level name, regardless of overloads or providers.
 var bootstrapStandardTopLevelNames: array<string> = []
+var bootstrapStandardModuleNames: array<string> = []
+
+fun bootstrapMissingStandardModuleHelp(name: string): string {
+    if ((bootstrapCollectSentences || bootstrapEditorRecovery) && name.size >= 7 && name.size <= 128) {
+        bootstrapStandardIndexEnsure()
+        val near = bootstrapSuggestNames(name, bootstrapStandardModuleNames)
+        if (near.size == 1) return "Did you mean `import \"${near[0]}\"`?"
+    }
+    "check the standard module name and whether it ships with this compiler's toolchain"
+}
 
 fun bootstrapStandardIndexSkipped(module: string): bool =
     module.startsWith("abla/runtime") || module.startsWith("abla/builtins") || module.contains("/platform") ||
@@ -25053,6 +25063,7 @@ fun bootstrapStandardIndexWalk(directory: Path, module: string): void {
         if (entry.info().isDirectory()) {
             bootstrapStandardIndexWalk(entry, if (module == "") name else "$module/$name")
         } else if (name == "entry.ab" && module != "" && !bootstrapStandardIndexSkipped(module)) {
+            bootstrapStandardModuleNames.append(module)
             bootstrapStandardIndexModule(entry.readText(), module)
         }
     }
@@ -26184,6 +26195,11 @@ private fun bootstrapConversionRepair(var analyzer: BootstrapAnalyzer, expr: Boo
                 return "Use `processEnvironmentOr` with a fallback string, or handle null when the variable is unset."
         }
     }
+    if (expected == "string" && actual == "nullable:string") {
+        val name = if (expr.kind == "identifier") bootstrapRepairSource(analyzer, expr) else ""
+        if (name != "") return "Check `$name` for null first, or use `$name ?? \"\"` if empty text is a suitable default."
+        return "Check for null first, or use `?? \"\"` if empty text is a suitable default."
+    }
     val hint = bootstrapConversionHint(expected, actual)
     if (hint == "") return ""
     val text = bootstrapRepairSource(analyzer, expr)
@@ -26319,6 +26335,12 @@ fun bootstrapImmutableLocalHelp(name: string, identity: string): string {
 
 /** The help for `left op right` that isn't a sum of numbers of one type: a value that may be null, text with a number, or two types. */
 fun bootstrapArithmeticHelp(analyzer: BootstrapAnalyzer, op: string, leftOperand: BootstrapExpression, rightOperand: BootstrapExpression, left: string, right: string): string {
+    if ((bootstrapCollectSentences || analyzer.display != null) && op == "+" &&
+        ((left == "i64" && right == "f64") || (left == "f64" && right == "i64"))) {
+        val text = bootstrapRepairSource(analyzer, if (left == "i64") leftOperand else rightOperand)
+        val conversion = if (text == "") "`f64`" else "`f64($text)`"
+        return "Convert the integer with $conversion before adding. Converting the other way with `int` drops the fraction."
+    }
     val leftNull = left.startsWith("nullable:")
     val rightNull = right.startsWith("nullable:")
     if (leftNull || rightNull) {
@@ -26814,7 +26836,9 @@ fun bootstrapInferLocal(
                         analyzer.headline("The initial value of `${expression.text}` has a private type named `${bootstrapShownCodeType(initializerType)}` from another module.",
                             bootstrapPendingTypedHelp, "Omit the type annotation to let the compiler infer the private type.")
                     } else analyzer.headline("`${expression.text}` is declared as `${bootstrapShownCodeType(type)}`, but its initial value is `${bootstrapShownCodeType(initializerType)}`.",
-                        bootstrapTypedMismatchHelp(expression.text, type, initializerType, "initializer"), bootstrapConversionRepair(analyzer, expression.children[0], type, initializerType))
+                        bootstrapTypedMismatchHelp(expression.text, type, initializerType, "initializer"),
+                        if (type == "string" && initializerType == "null") "If this value can be null, write `string?` instead of `string` in its declaration."
+                        else bootstrapConversionRepair(analyzer, expression.children[0], type, initializerType))
                     analyzer.fail("local.initializer:${expression.text}")
                 } else if (hasInitializer && bootstrapImplicitIntegerNarrowing(
                     type, analyzer.scalarValueType(initializerType), expression.children[0])) {
@@ -28264,7 +28288,11 @@ fun bootstrapInferComparison(
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapComparisonHelp(expression.kind, left, right)
         val sentence = bootstrapComparisonHelp(expression.kind, left, right)
         analyzer.headline(bootstrapComparisonSentence(expression.kind, left, right), sentence,
-            if (bootstrapSendSpelling(analyzer, expression)) "`<-` compares with a negative value. To send a value, see the bounded queue in Coming from Go." else "")
+            if (bootstrapSendSpelling(analyzer, expression)) "`<-` compares with a negative value. To send a value, see the bounded queue in Coming from Go."
+            else if ((expression.kind == "==" || expression.kind == "!=") &&
+                ((left == "string" && right == "null") || (left == "null" && right == "string")))
+                "A `string` cannot be null. If the value can be missing, use `string?` in its declaration."
+            else "")
         analyzer.fail("comparison.type:$left:$right")
     } else if (!wideOrder && expression.kind != "==" && expression.kind != "!=" &&
                (!bootstrapOrderedComparisonType(analyzer.scalarValueType(left)) ||

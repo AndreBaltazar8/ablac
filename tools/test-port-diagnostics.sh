@@ -716,6 +716,10 @@ cat >main.ab <<'AB'
 import "abla/channel"
 import "abla/io/terminal"
 fun count(names: array<string>): int = names.size
+fun banner(s: string): string = s
+fun printName(s: string?): string = banner(s ?? "")
+fun tax(base: int): f64 = f64(base) + 1.5
+fun missing(name: string?): bool = name == null
 fun fetch(): Task<string> = task { "ok" }
 fun invert(value: bool): bool = !value
 fun ratio(n: int): f64 = f64(n) / f64(2)
@@ -731,8 +735,51 @@ fun main: int {
     while (true) { break }
     if (sum != 4 || width() < 1 || ratio(3) != 1.5 || int(toCount(300)) != 300) return 1
     if (await answer != 42 || await fetch() != "ok") return 2
+    val label: string? = null
+    if (!missing(label) || printName(label) != "" || printName("ok") != "ok" || tax(2) != 3.5) return 3
     return 0
 }
 AB
 "$compiler" build --fast main.ab -o repairs
 ./repairs >out
+
+# A fallback is optional. Don't turn an ambiguous comparison into a conversion.
+cat >main.ab <<'AB'
+fun banner(s: string): string = s
+fun printName(s: string?): string = banner(s)
+fun tax(base: int): f64 = base + 1.5
+fun reverse(n: int): f64 = 1.5 + n
+fun missing(name: string): bool = name == null
+fun main { val label: string = null }
+AB
+reject --emit-llvm main.ab
+expect 'Check `s` for null first, or use `s ?? ""`'
+expect 'Convert the integer with `f64(base)`'
+expect 'Convert the integer with `f64(n)`'
+expect 'write `string?` instead of `string` in its declaration'
+expect 'use `string?` in its declaration'
+
+# Identical help lines are printed only once per invocation.
+echo 'fun present(other: string): bool = null != other
+fun main {}' >main.ab
+reject --emit-llvm main.ab
+expect 'use `string?` in its declaration'
+
+echo 'fun matchId(id: string): bool = id == 42
+fun main {}' >main.ab
+reject --emit-llvm main.ab
+absent 'string?'
+absent 'f64('
+
+for module in abla/io/termnal abla/it abla/unknown-module; do
+    echo "import \"$module\"
+fun main {}" >main.ab
+    reject --emit-llvm main.ab
+    expect 'E_IMPORT_NOT_FOUND'
+    if [[ $module == abla/io/termnal ]]; then
+        expect 'Did you mean `import "abla/io/terminal"`?'
+    else
+        # abla/it is one edit from both abla/ct and abla/io.
+        absent 'Did you mean'
+    fi
+done
