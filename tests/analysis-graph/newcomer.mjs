@@ -155,3 +155,5 @@ check('near-append', "fun main { val a = [1]; a.append(2); a.truncate(1); a.clea
 check('raw-global', 'val x = 1\nval x = 2\nfun main {}', ['`x` is already declared']);
 check('raw-duplicate', "class A\nclass A\nfun main {}", ["`A` is already declared"]);
 check('near-duplicate', "class A\nclass B\nfun main {}", [], "`A` is already declared", 0);
+check('raw-match', "fun main { val x = when (1) { \"a\" -> 0; else -> 1 } }", ["matches `int`","type `string`"]);
+check('near-match', "fun main { val x = when (1) { 1 -> 0; else -> 1 } }", [], "matches `int`", 0);
