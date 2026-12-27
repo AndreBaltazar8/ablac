@@ -9453,27 +9453,35 @@ fun bootstrapLlvmEmitFunction(
                     instruction.operands, callOutput,
                     storage.scratch[instructionIndex]
                 )
+                var destination = called
                 if (instruction.text == "panic" && arguments.size > 0) {
                     val site = bootstrapLlvmPanicSite(debug, instruction.position)
                     val declaration = bootstrapIrSourcePositionFile(program.functions[called].position)
-                    if (site != "" && declaration >= 0 &&
+                    // Follow panic's own reference to the private writer. Its
+                    // module prefix can differ between a checkout and a package.
+                    var writer = -1
+                    for (op in program.functions[called].instructions) {
+                        if (op.opcode == "call" && bootstrapLlvmDeclaredName(op.text) == "__ablaPanicAt")
+                            writer = functionIndex.find(op.text)
+                    }
+                    if (site != "" && writer >= 0 && declaration >= 0 &&
+                        bootstrapIrSourcePositionFile(program.functions[writer].position) == declaration &&
                         bootstrapIrSourceFiles[declaration].endsWith("abla/process/exit/entry.ab")) {
                         // Only the never-returning edge builds the extra line.
                         val suffix = LLVMBuildAlloca(backend.builder, backend.valueType, "panic.site")
-                        val message = LLVMBuildAlloca(backend.builder, backend.valueType, "panic.located")
                         bootstrapLlvmCallNamed(backend, "abla_string_static",
                             [suffix, bootstrapLlvmConstStringPointer(backend, site, "abla.panic.site"),
                              LLVMConstInt(backend.i64Type, site.size, 0)], "", true, [false, false, false])
-                        bootstrapLlvmRuntimeCall(backend, "abla_string_concat", message, [arguments[arguments.size - 1], suffix])
-                        arguments[arguments.size - 1] = message
+                        arguments.append(suffix)
+                        destination = writer
                     }
                 }
                 val directResult = bootstrapLlvmEmitDirectCall(
                     backend,
-                    program.functions[called],
+                    program.functions[destination],
                     LLVMGetNamedFunction(
                         backend.module, bootstrapLlvmDirectFunctionSymbol(
-                            identities.symbols[called]
+                            identities.symbols[destination]
                         )
                     ),
                     arguments,

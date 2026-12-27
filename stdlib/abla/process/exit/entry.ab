@@ -4,6 +4,8 @@
 // main.
 
 import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
 
 /** Ends the process now, with `code` as its exit status. */
 trusted fun exit(code: int): never {
@@ -26,7 +28,31 @@ fun __ablaDebugPrintStack(): void {}
  */
 fun panic(message: string): never {
     __ablaPanicContain(message)
-    linuxWriteStandardError("panic: $message\n")
+    __ablaPanicAt(message, "")
+}
+
+// The native backend passes a static location here on a plain build.
+// Keep the original message printable even with no heap space left.
+private @noinline trusted fun __ablaPanicAt(message: string, site: string): never {
+    // One write for a complete pipe record. Check both lengths before
+    // adding them. Each copy stays inside this frame and no address escapes.
+    val prefix = "panic: "
+    val room = 4096 - prefix.size - 1
+    if (message.size <= room && site.size <= room - message.size) {
+        val data = nativeStackAllocate(4096)
+        ablaUnsafeCopyMemory(data, nativeStringDataAddress(prefix), prefix.size)
+        val start = data + prefix.size
+        if (message.size > 0) ablaUnsafeCopyMemory(start, nativeStringDataAddress(message), message.size)
+        if (site.size > 0) ablaUnsafeCopyMemory(start + message.size, nativeStringDataAddress(site), site.size)
+        ablaUnsafeCopyMemory(start + message.size + site.size, nativeStringDataAddress("\n"), 1)
+        // As with linuxWriteStandardError, a short write is final.
+        linuxSyscall3(1, 2, data, prefix.size + message.size + site.size + 1)
+    } else {
+        linuxWriteStandardError(prefix)
+        linuxWriteStandardError(message)
+        if (site != "") linuxWriteStandardError(site)
+        linuxWriteStandardError("\n")
+    }
     __ablaDebugPrintStack()
     exit(101)
 }

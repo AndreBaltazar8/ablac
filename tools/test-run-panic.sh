@@ -8,7 +8,7 @@ out="$PWD/build/run-panic"
 rm -rf "$out"
 mkdir -p "$out"
 cd "$out"
-unset ABLA_DEBUG
+unset ABLA_DEBUG ABLA_TEST_FAST_BUILDS
 export ABLA_CACHE_DIR="$out/cache"
 cat >"bad index.ab" <<'AB'
 fun pick(index: int): int {
@@ -64,6 +64,48 @@ check "$compiler" run ordinary.ab
 check "$compiler" run --built explicit.ab
 printf 'panic: expected\nat explicit.ab:2:12\n' >expected
 cmp expected err
+# Zero resets the limit. Leave one byte, too little for either a template or a suffix.
+cat >limit.ab <<'AB'
+import "abla/memory"
+import "abla/process/exit"
+fun main {
+    memorySetLimit(memoryLiveBytes() + 1)
+    panic("original message")
+}
+AB
+"$compiler" build limit.ab -o limited
+check ./limited
+printf 'panic: original message\nat limit.ab:5:5\n' >expected
+cmp expected err
+# A pipe shared with other writers must see the panic and its site together.
+cat >shared.ab <<'AB'
+import "abla/channel"
+import "abla/sys/linux"
+import "abla/process/exit"
+fun main {
+    val ready = Channel<int>(3)
+    val writers: array<Thread<void>> = []
+    for (n in 0 until 3) {
+        writers.append(thread {
+            linuxWriteStandardError("working\n")
+            ready.send(n)
+            for (i in 0 until 5000) linuxWriteStandardError("working\n")
+        })
+    }
+    for (i in 0 until 3) ready.receive() ?? break
+    panic("one record")
+}
+AB
+"$compiler" build shared.ab -o shared
+for ((i=0; i<20; i++)); do
+    status=0
+    ./shared 2>&1 | cat >err || status=$?
+    [[ $status == 101 ]]
+    awk '/^working$/ { next }
+         /^panic: one record$/ { if ((getline) > 0 && $0 == "at shared.ab:15:5") seen++; next }
+         { bad++ }
+         END { exit bad || seen != 1 }' err || { grep -v '^working$' err; exit 1; }
+done
 # The caller location belongs to the failing expression, even across a
 # thread boundary. Never embed the path from the build host.
 cat >packet.ab <<'AB'
