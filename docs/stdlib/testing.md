@@ -174,11 +174,56 @@ fun main: int {
 // 2 checks, 0 failed
 ```
 
+## Test across files
+
+Each test imports the declarations it names. Here the test can pass the
+result of `sample()` to `total` without spelling its type. To call `net`
+itself the test needs the second import, even though `bill.ab` already
+imports `prices.ab`. Save these files together and run `ablac test bill.test.ab`.
+
+```abla file=prices.ab
+// prices.ab
+class Item(val cents: int, val count: int)
+
+fun net(item: Item): int = item.cents * item.count
+```
+
+```abla file=bill.ab
+// bill.ab
+import "./prices.ab"
+
+fun sample(): Item = Item(105, 2)
+fun total(item: Item): int = net(item) + 10
+```
+
+```abla
+// bill.test.ab
+import "./bill.ab"
+import "./prices.ab"
+import "abla/test"
+
+fun main: int {
+    val item = sample()
+    expectEqual(total(item), 220, "with delivery")
+    expectEqual(net(item), 210, "before delivery")
+    testsPassed()
+}
+// output:
+// 2 checks, 0 failed
+```
+
+For a library's public API, [test through its entry](../library-author.md#test-the-public-entry)
+instead. Use `export import` there for modules that callers should see.
+
 ## Check the application as well as the tests
 
 `ablac test tests` builds the test files and their imports. If a test imports
 `booking.ab` directly, it can still pass after you accidentally remove the
 import from `src/main.ab`. Build the project entry in CI to catch that error.
+During development, run `ablac build --project . --fast && ablac test tests --fast`
+to check both after an edit. An unchanged build can reuse a cached executable.
+Even a one-line change to a return value can require optimizing the program
+again in the default build.
 
 For a project with a lock file and all dependencies already cached, run
 these commands from the project root and stop at the first failure.

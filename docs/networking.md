@@ -304,6 +304,39 @@ The context router has the same route methods (`addRoute(method, pattern, versio
 `...With(..., options, context)` forms match the context-free ones. A top-level `val` also works for shared state, but there is one per
 process, and a test can't start from a fresh one.
 
+When a context route works in the browser but the test gets a 404, check
+the query string. `httpGet("/messages?after=1")` keeps the whole path.
+In a dispatch test, parse the request as the server would and check the
+status before checking the body.
+
+```abla
+import "abla/http"
+import "abla/integer"
+import "abla/test"
+
+class Room(val messages: array<string>)
+
+fun messages(req: HttpRequest, var room: Room): HttpResponse {
+    val after = req.queryParameter("after").parseDigits() ?? return httpText("Need a cursor", 400)
+    val lines: array<string> = []
+    for (i in after until room.messages.size) lines.append(room.messages[i])
+    httpText(lines.join("\n"))
+}
+
+fun main: int {
+    val router = httpContextRouter<Room>()
+    router.get("/messages", messages)
+    val room = Room(["first", "second"])
+    val req = httpParseRequest("GET /messages?after=1 HTTP/1.1\r\nHost: local\r\n\r\n")
+    val reply = router.dispatch(req, room)
+    expectEqual(reply.status, 200)
+    expectEqual(reply.body, "second")
+    testsPassed()
+}
+// output:
+// 2 checks, 0 failed
+```
+
 Use `router.notFound(handler)` with a context handler to handle an unmatched request. Like other handlers on this router, it takes `(request: HttpRequest, var context: App)` and returns `HttpResponse`.
 
 The event and HTTPS servers take the same router and handlers, and keep the context themselves:
