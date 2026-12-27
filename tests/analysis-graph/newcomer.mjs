@@ -162,3 +162,6 @@ check('near-duplicate-arm', "fun main { val x = when (1) { 1 -> 1; 2 -> 2; else 
 check('raw-continue', 'fun main { continue }', ['`continue` inside a loop']);
 check('raw-break', "fun main { break }", ["`break` inside a loop"]);
 check('near-break', "fun main { while (true) break }", [], "`break` inside a loop", 0);
+check('raw-remainder', 'fun main { val x = 1 % 0 }', ['divisor of `%` is always zero']);
+check('raw-division', "fun main { val x = 10 / (2 - 2) }", ["divisor of `/` is always zero"]);
+check('near-division', "fun main { val x = 10 / 2 }", [], "divisor of `/` is always zero", 0);
