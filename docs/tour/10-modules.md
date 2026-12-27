@@ -38,14 +38,13 @@ for manifests, resolving the initial lock, vendoring and offline builds.
 
 [Runnable source](../../tests/cases/tour/10-modules.ab):
 
-Save this helper beside the main file as `pricing.ab`. Use the playground's project link where shown, or use `ablac run main.ab`
-from the directory containing both files.
+Save this helper as `pricing.ab`.
 
 ```abla file=pricing.ab source=../../tests/cases/tour/pricing.ab
 fun withTax(price: int, percent: int): int = price + price * percent / 100
 ```
 
-Then run the main file:
+Save the next block as `main.ab` beside `pricing.ab`.
 
 ```abla run source=../../tests/cases/tour/10-modules.ab
 import "abla/io"
@@ -57,6 +56,9 @@ fun main {
 // output:
 // 240
 ```
+
+Run `ablac run main.ab` from the directory containing both files, or use
+the playground's project link where shown.
 
 ## When imports share a name
 

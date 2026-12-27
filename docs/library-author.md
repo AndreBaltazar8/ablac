@@ -64,8 +64,24 @@ Add `- run: sh check-example.sh` after the test step in
 
 ## Tag a local revision
 
+In `hello-lib`, start a local repository.
+
 ```sh
 git init
+```
+
+If Git has no author identity on this machine,
+set one for this repository before committing. Replace the example name
+and email with your own.
+
+```sh
+git config user.name "Example Author"
+git config user.email "author@example.invalid"
+```
+
+Commit the library and create the app beside it.
+
+```sh
 git add .gitignore README.md abla.toml src tests examples .github/workflows/ci.yml check-example.sh
 git commit -m "First greeting library"
 git tag v0.1.0

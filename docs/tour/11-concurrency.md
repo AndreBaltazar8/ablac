@@ -12,9 +12,11 @@ for a complete example. To share state between threads, use
 mutable object cannot simply be captured and changed by several threads.
 Printing after each `await` gives this program a deterministic output order.
 
-To stop a worker, share a cancellation flag and check it before waiting
-for work. See [cooperative cancellation](../concurrency.md#cooperative-cancellation)
-for a runnable example with two workers and a `TVar`. See
+For a queue of jobs, use a [Channel](../concurrency.md#channels).
+Close it to let workers finish queued jobs, or
+[cancel it](../concurrency.md#cooperative-cancellation) to discard them.
+For workers waiting in a transaction, see
+[stopping workers with a TVar](../concurrency.md#stopping-workers-in-a-transaction). See
 [tasks and threads](../concurrency.md) for capture rules and synchronization
 and [ownership](../ownership.md) for shared handles.
 

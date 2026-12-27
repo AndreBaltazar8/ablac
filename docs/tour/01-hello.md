@@ -7,8 +7,9 @@ A final call that returns an `int` sets the exit status to that number.
 Write `fun main: void` to discard the result of that call.
 
 Save the example as `hello.ab`, then run `ablac run hello.ab`. Or build it with
-`ablac build hello.ab -o hello` and run `./hello`. In this repository, use
-`build/ablac` in place of an installed `ablac`.
+`ablac build hello.ab -o hello` and run `./hello` on Linux or macOS.
+On Windows, build with `ablac build hello.ab -o hello.exe` and run
+`.\hello.exe` in PowerShell.
 
 The `// output:` comments state exactly what the example prints. They are also
 the documentation tests' expected output, not extra instructions to execute.

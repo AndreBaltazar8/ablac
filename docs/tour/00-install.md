@@ -22,8 +22,9 @@ make ablac
 build/ablac --version
 ```
 
-For an installed toolchain, run `ablac --version` instead. Inside this repo,
-replace that command with `build/ablac` throughout the tour. A repository build
+For an installed toolchain, run `ablac --version` instead. To use a compiler
+you built from source, put the absolute path to its `build` directory on
+your `PATH` so `ablac` still works after you change directories. A repository build
 starts from the release pinned by the bootstrap tool; it does not require a
 different source language compiler for Abla's implementation.
 
@@ -34,27 +35,31 @@ first program.
 
 ## Start a project
 
-With the current compiler, create and run a starter app from a directory you own.
+Start in a directory you own. The first command creates `hello-app`.
+If that name is taken, use another name in both of the first two commands.
 
 ```sh
 ablac new hello-app
 cd hello-app
 ablac run --project .
-ablac test tests/greeting.test.ab
+ablac test tests
+cd ..
 ```
 
-The app prints `Hello, Abla!`. The scaffold includes a manifest, an entry
-at `src/main.ab` and a greeting test. If your project has the older
-`tests/greeting.ab`, pass that file by name or rename it to
-`tests/greeting.test.ab` so that `ablac test tests` finds it.
+The app prints `Hello, Abla!`. The test run ends with `1 passed, 0 failed`.
+The scaffold includes a manifest, an entry at `src/main.ab` and a greeting
+test. `ablac test tests` runs direct children whose names end in `test.ab`.
+If your project has the older `tests/greeting.ab`, pass it by name or rename it to
+`tests/greeting.test.ab`.
 
 The flags can go before or after the project name. Add `--github` to write
 a local CI workflow. It creates no remote repository.
-Use `ablac new --lib hello-lib` for
-a library skeleton: its entry `src/lib.ab` is an [index](../language.md#an-index-for-a-directory)
+To make a library beside the app, use `ablac new --lib hello-lib`.
+Its entry `src/lib.ab` is an [index](../language.md#an-index-for-a-directory)
 that passes on the library's modules. The [scaffold test](../../tools/test-new-project.sh)
 checks that both generated projects build, run and pass their tests.
-For a local tag and a second project that uses the library, follow the
-[library author checklist](../library-author.md).
+For a local tag and a second project that uses the library, start the
+[library author checklist](../library-author.md) in a fresh directory.
+It creates both projects again.
 
 [Tour](README.md) · [Next: Hello, Abla](01-hello.md)

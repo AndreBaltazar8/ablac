@@ -216,10 +216,15 @@ AB
 cp hello-app/abla.toml before
 mkdir existing
 ln -s absent symlink
-for occupied in hello-app existing symlink; do
-    if "$compiler" new "$occupied" > out 2> err; then exit 1; fi
+echo executable >hello
+for occupied in hello hello-app existing symlink; do
+    status=0
+    "$compiler" new "$occupied" > out 2> err || status=$?
+    [[ $status == 1 && ! -s out ]]
     grep -F "'$occupied' already exists" err
+    grep -F 'Choose an unused name or run the command in another folder.' err
 done
+grep -Fx executable hello
 cmp before hello-app/abla.toml
 [[ -z $(ls -A existing) && -L symlink && ! -e absent ]]
 if "$compiler" new './bad' > out 2> err; then exit 1; fi

@@ -205,10 +205,12 @@ compiler for the host from `v0.2.101`, then immediately recompiles the current
 No C++ compiler implementation or generated-C bootstrap is involved.
 
 ## Using the compiler
-Start a project with `ablac new hello`, then open `hello/README.md` for
-the build, run and test commands. Use `--lib` for a library with a runnable
-example and `--github` to include a GitHub Actions workflow. The command
-creates a new directory in the current working directory.
+Start a project with `ablac new hello-app`, then open `hello-app/README.md`
+for the build, run and test commands. The project name must be unused in
+the current directory. For example, `hello` is taken if you already built
+an executable with that name.
+Use `--lib` for a library with a runnable example and `--github` to include
+a GitHub Actions workflow.
 
 
 `make ablac` produces the single compiler interface:
