@@ -1881,7 +1881,7 @@ trusted fun bootstrapHeldElfFunctionSections(module: i64*): void {
 }
 
 // Writes the native object of the held development module: generic CPU, PIC,
-// the fast passes and FastISel, as the text emitter does. A fresh context drops
+// the fast passes and FastISel. A fresh context drops
 // frontend LLVM allocation history. An executable may use codegen units; the
 // caller loads their archive whole, with the host format's linker arguments.
 trusted fun bootstrapEmitHeldNativeObject(
@@ -1915,9 +1915,12 @@ trusted fun bootstrapEmitHeldNativeObject(
         layout = LLVMCreateTargetDataLayout(machine)
         LLVMSetModuleDataLayout(module, layout)
         options = LLVMCreatePassBuilderOptions()
-        status = llvmConsumeError(
-            LLVMRunPasses(module, llvmPassesFast(), machine, options), 167
-        )
+        // The reachability walk keeps whole bridge families. Drop unused
+        // private definitions before partitioning promotes them to globals.
+        // ABLA_FAST_PRUNE=0 keeps the full runtime for comparison.
+        val passes = llvmPassesFast()
+        val pipeline = if (bootstrapLlvmPruneRuntime) "globaldce,$passes" else passes
+        status = llvmConsumeError(LLVMRunPasses(module, pipeline, machine, options), 167)
     }
     // `--fast --backtrace`: the table, before the module is cut into units.
     if (status == 0) bootstrapLlvmDefineBacktraceTable(module, bootstrapLlvmHeldContext)
@@ -5340,6 +5343,7 @@ private fun bootstrapFastRuntimePrepare(
     identity = "$identity\n${target.name}:${target.llvmTriple}:${target.objectFormat}:${bootstrapLlvmLibraryVersion()}"
     // (Not the --path-prefix-map: the object's DWARF names the standard library under a fixed prefix, bootstrapFastRuntimeProduce.)
     identity = "$identity\n${bootstrapFastInlineThreshold()}:${bootstrapLlvmDebugInfo}:${bootstrapLlvmBacktrace}:${bootstrapLlvmOutOfProcess()}:${bootstrapKeepLlvmText()}"
+    if (!bootstrapLlvmPruneRuntime) identity = "$identity\nfull-runtime"
     if (bootstrapLlvmOutOfProcess() || bootstrapKeepLlvmText()) {
         identity = "$identity\n${bootstrapToolIdentity(bootstrapHostLlvmTool("opt"))}"
         identity = "$identity\n${bootstrapToolIdentity(bootstrapHostLlvmTool("llc"))}"

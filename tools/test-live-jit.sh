@@ -254,6 +254,15 @@ for n in 1 160; do
         limited "$compiler" run --fast --live "$out/hash.ab" 2>"$out/hash-$n/run.err" || { cat "$out/hash-$n/run.err" >&2; exit 1; }
     awk -F '\t' '$1=="entry" && $5=="hashAnchor" {print $3}' "$out/hash-$n"/*.o.live > "$out/hash-$n/hash"
     test -s "$out/hash-$n/hash"
+    # Check machine code for the initial generation, after the live record
+    # was made. These additions never need the boxed bitwise AND bridge.
+    if [[ $n == 1 && $(uname -s) == Linux ]]; then
+        nm --defined-only "$out/hash-$n"/*.o > "$out/hash-$n/symbols"
+        if grep -Eq '[[:space:]]ablaBitAnd$' "$out/hash-$n/symbols"; then
+            echo "live jit: unused bitwise bridge compiled in the initial object" >&2
+            exit 1
+        fi
+    fi
 done
 cmp "$out/hash-1/hash" "$out/hash-160/hash"
 # Locate the body by its constant, independent of symbol mangling.
