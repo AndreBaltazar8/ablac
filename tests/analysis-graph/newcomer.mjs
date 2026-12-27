@@ -186,3 +186,10 @@ check('enum-order', enumA + 'A.X < A.Y }', ['no implicit order'], 'Equality requ
 check('enum-compare', enumA + 'A.X == 1 }', ['variants of the same enum'], 'implicit order');
 check('parent-interface', 'interface I: Missing\nfun main {}', ['No interface named `Missing`'], 'more than once');
 check('repeat-interface', 'interface I\ninterface J: I, I\nfun main {}', ['interface `I` more than once'], 'No interface');
+
+check('defer-return', 'fun main { defer { return } }', ['A deferred block cannot use']);
+check('do-test', 'fun main { do { break } while (1) }', ['The condition after `do` must be a `bool`']);
+check('logical-value', 'fun main { var x = true\n x &&= 1 }', ['needs boolean values'], 'This target');
+check('logical-storage', 'var flag = true\nfun main { flag &&= true }', ['This target cannot be updated'], 'needs boolean');
+check('bitwise-bool', 'fun main { val a = 1 & true }', ['compatible integer operands'], 'complement');
+check('bitwise-unary', 'fun main { val a = ~true }', ['Bitwise complement'], 'compatible integer');
