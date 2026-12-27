@@ -6716,7 +6716,8 @@ async function ownershipOnSave(mode) {
             return result;
         };
         const conflict = await check(8, borrow);
-        assert(conflict.diagnostics.length > 0);
+        // Dropping the old owner and storing the new one are two steps at one place: one error.
+        assert.equal(conflict.diagnostics.length, 1);
         const first = conflict.diagnostics[0];
         assert.equal(first.code, 'E_BORROW_CONFLICT');
         assert.equal(first.range.start, borrow.indexOf('owner = Shared(Ticket(42))'));

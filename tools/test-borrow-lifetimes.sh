@@ -103,6 +103,27 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
     index=$((index + 1))
 done
 
+# Replacing an owner drops the old value and stores the new one: one error for each assignment, not two.
+cat > "$output_directory/replaced.ab" <<'AB'
+resource class Ticket(val value: int)
+fun main: int {
+    var owner = Shared(Ticket(41))
+    val view = owner.get()
+    owner = Shared(Ticket(42))
+    owner = Shared(Ticket(43))
+    view.value
+}
+AB
+status=0
+"$compiler" build "$output_directory/replaced.ab" -o "$output_directory/replaced" \
+    >"$output_directory/replaced.out" 2>"$output_directory/replaced.err" || status=$?
+places=$(grep -A2 -F 'error[E_BORROW_CONFLICT]' "$output_directory/replaced.err" | sed -n 's/^  --> .*replaced\.ab:\([0-9:]*\)$/\1/p' | sort | tr '\n' ' ')
+if [[ $status -ne 1 || $places != '5:5 6:5 ' ]]; then
+    echo "borrow lifetimes: two replaced owners were reported at '$places' (exit $status)" >&2
+    sed -n '1,40p' "$output_directory/replaced.err" >&2
+    exit 1
+fi
+
 # A compile fun nothing calls: `build` prunes it, but --emit-llvm checks every
 # body, and its conflict is named like a called one's.
 uncalled="$output_directory/invalid-compile-borrow-active-move-uncalled"
