@@ -316,6 +316,13 @@ export const LINEAGES = {
             b: ['v0.2.99', '5496abf5667b1f77a700ddb4563fada5b6b97ee351a8b4b11490df6973ff1e8a'],
         },
     },
+    'v0.2.101': {
+        historical: '3d9e76e0c1c56081e1ec14ad8701ff388d3c848d',
+        seeds: {
+            a: ['v0.2.101', '2f0a639fe4f598034e9fb9a290dd209268be772e8621a36466979b32ecc538d9'],
+            b: ['v0.2.100', '097900d4a187120a094ea79bf492d93223e1cd312fcf62bd13902932114f1af7'],
+        },
+    },
 };
 
 /** Select the pair of routes (the module-level HISTORICAL and SEEDS the rest of the gate reads), and where the candidate
