@@ -304,7 +304,7 @@ built into it. A fault's stack starts at the faulting instruction:
 
 ```text
 fatal signal: a trap, a bad memory access or an abort
-stack (return addresses: subtract the load address, then addr2line or gdb on the program gives file:line):
+stack (return addresses: ablac symbolize <binary> <log>):
 0x000055718bd589d9 in sema.BootstrapStringSet.slotOf (the faulting instruction)
 0x000055718b770b5e in sema.BootstrapStringSet.add
 0x000055718bb55645 in overload.bootstrapOverloadAddNames
@@ -369,7 +369,7 @@ or `--fast` build prints it unnamed:
 
 ```text
 fatal signal: a bad memory access at 0x0000000000000010
-stack (return addresses: subtract the load address, then llvm-symbolizer on the program gives file:line):
+stack (return addresses: ablac symbolize <binary> <log>):
 0x0000000140001f1e in crash.main.boxed (the faulting instruction)
 0x0000000140009b74 in main
 0x0000000140009eb5 in abla_windows_start

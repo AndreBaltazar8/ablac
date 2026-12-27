@@ -44,6 +44,7 @@ if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
     set +e
     "$out/fast" > /dev/null 2> "$out/fast.txt"
     set -e
+    grep -Fq "ablac symbolize <binary> <log>" "$out/fast.txt"
     "$compiler" symbolize "$out/fast" "$out/fast.txt" > "$out/fast-symbolized.txt"
     runtime_frame=$(grep -m 1 -o '[^ ]*/abla/runtime/self/entry\.ab' "$out/fast-symbolized.txt" || true)
     [[ -n $runtime_frame && -f $runtime_frame && $runtime_frame != /abla-toolchain/* ]] ||

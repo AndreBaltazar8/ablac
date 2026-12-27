@@ -76,8 +76,10 @@ fun main: int {
 - Command-line arguments come from `abla/process`
   (`processArgumentCount()`, `processArgument(i)`).
 - `exit(code)` from `abla/process/exit` ends the program immediately.
-  `panic(message)` prints the message and a stack trace and exits with
-  status 101. The runtime panics the same way, with the reason, on a division
+  `panic(message)` prints the message and exits with
+  status 101. A plain release build prints no stack. For a [stack trace](debugging.md),
+  build with `--backtrace` or debug information (`-g`, on by default for
+  `build --fast`). The runtime panics the same way, with the reason, on a division
   by zero, an index out of bounds or, in a native executable, a stack
   overflow (`panic: stack overflow`).
 
