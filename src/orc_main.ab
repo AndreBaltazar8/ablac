@@ -583,6 +583,7 @@ fun bootstrapOrcTest(argumentCount: int): int {
     var each = false
     var verbose = false
     var timeout = 0
+    var repetitions = 0
     var watch = false
     val forwarded: array<string> = []
     var option = 1
@@ -597,6 +598,13 @@ fun bootstrapOrcTest(argumentCount: int): int {
         else if (value == "--each") each = true
         else if (value == "-v" || value == "--verbose") verbose = true
         else if (value == "--watch") watch = true
+        else if (value == "--repeat") {
+            option += 1
+            val runs = bootstrapArgument(option)
+            repetitions = runs.parseDigits() ?? 0
+            if (repetitions <= 0) return bootstrapTestUsage("--repeat needs a positive whole number of runs")
+            forwarded.append(runs)
+        }
         else if (value == "--timeout") {
             option += 1
             val seconds = bootstrapArgument(option)
@@ -648,7 +656,10 @@ fun bootstrapOrcTest(argumentCount: int): int {
     var failed = 0
     if (each || sources.size == 1) {
         for (source in sources) {
-            if (!bootstrapOrcTestAlone(source, useCache, target, verbose, timeout)) failed = failed + 1
+            if (!bootstrapOrcTestAlone(source, useCache, target, verbose, timeout, repetitions)) {
+                if (repetitions > 0) return 1
+                failed += 1
+            }
         }
     } else {
         val started = linuxMonotonicMilliseconds()
@@ -677,8 +688,9 @@ fun bootstrapOrcTest(argumentCount: int): int {
                 index = index + 1
             }
             failed = failed + bootstrapOrcTestBundle(
-                bundle, members, useCache, target, verbose, timeout, partition.preparedStates
+                bundle, members, useCache, target, verbose, timeout, repetitions, partition.preparedStates
             )
+            if (repetitions > 0 && failed > 0) return 1
             bundle = bundle + 1
         }
     }
@@ -774,7 +786,22 @@ private trusted fun testSupervisor(): int {
     if (bootstrapOrcTestReport(source, true, status)) 0 else 1
 }
 
-private fun testRun(output: string, source: string, index: int, verbose: bool, timeout: int): bool {
+// Build once, but start a fresh test process (and timeout) on every attempt.
+private fun testRun(output: string, source: string, index: int, verbose: bool, timeout: int, repetitions: int): bool {
+    if (repetitions == 0) return testRunOnce(output, source, index, verbose, timeout)
+    var passed = 0
+    while (passed < repetitions) {
+        if (!testRunOnce(output, source, index, verbose, timeout)) {
+            linuxPrintStandardOutput("$source: run ${passed + 1} of $repetitions failed ($passed passed)\n")
+            return false
+        }
+        passed += 1
+    }
+    linuxPrintStandardOutput("$source: $passed of $repetitions runs passed\n")
+    true
+}
+
+private fun testRunOnce(output: string, source: string, index: int, verbose: bool, timeout: int): bool {
     if (verbose) linuxPrintStandardOutput("RUN $source\n")
     if (timeout == 0) return bootstrapOrcTestReport(source, true, testExecute(output, source, index, 0, null))
     val supervisor = linuxCommand("/proc/self/exe")
@@ -894,7 +921,8 @@ fun bootstrapOrcTestAlone(
     useCache: bool,
     target: BootstrapTargetDescriptor,
     verbose: bool,
-    timeout: int
+    timeout: int,
+    repetitions: int
 ): bool {
     val output = Path("build/abla-test").child(bootstrapTestAloneName(source)).text
     val result = bootstrapOrcBuild(
@@ -902,7 +930,7 @@ fun bootstrapOrcTestAlone(
         "executable", testProgram = true
     )
     if (result != 0) return bootstrapOrcTestReport(source, false, result)
-    testRun(output, source, -1, verbose, timeout)
+    testRun(output, source, -1, verbose, timeout, repetitions)
 }
 
 fun bootstrapOrcTestReport(source: string, built: bool, result: int): bool {
@@ -927,6 +955,7 @@ fun bootstrapOrcTestBundle(
     target: BootstrapTargetDescriptor,
     verbose: bool,
     timeout: int,
+    repetitions: int,
     var preparedStates: array<BootstrapModuleState>
 ): int {
     // Consume the handoff before any test body or failed-build retry can
@@ -1009,11 +1038,17 @@ fun bootstrapOrcTestBundle(
     var failed = 0
     var entry = 0
     while (entry < remaining.size) {
-        if (!testRun(output, remaining[entry], entry, verbose, timeout)) failed = failed + 1
+        if (!testRun(output, remaining[entry], entry, verbose, timeout, repetitions)) {
+            if (repetitions > 0) return 1
+            failed += 1
+        }
         entry = entry + 1
     }
     for (member in alone) {
-        if (!bootstrapOrcTestAlone(member, useCache, target, verbose, timeout)) failed = failed + 1
+        if (!bootstrapOrcTestAlone(member, useCache, target, verbose, timeout, repetitions)) {
+            if (repetitions > 0) return 1
+            failed += 1
+        }
     }
     failed
 }
@@ -1729,7 +1764,7 @@ private fun bootstrapUsageText(command: string): string {
         "package update [--project <dir>]",
         "package vendor [--project <dir>] [--offline]",
         "package install [--project <dir>] [--offline] # the lock's packages at their locked revisions (build, run and test do this themselves)",
-        "test <file.ab|directory>... [--fast | --o1] [--offline] [--no-cache] [--cache-dir <dir>] [--each] [--watch] [--timeout <seconds>] [-v | --verbose] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] # directories select direct children ending in test.ab. --timeout is for Linux and macOS, per file, off by default",
+        "test <file.ab|directory>... [--fast | --o1] [--offline] [--no-cache] [--cache-dir <dir>] [--each] [--watch] [--repeat N] [--timeout <seconds>] [-v | --verbose] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] # directories select direct children ending in test.ab. --timeout is for Linux and macOS, per file, off by default",
         "run [--o1 | --fast] [--built | --release] [--live | --no-live | --watch] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] [<file.ab> | --project <dir>] [--offline] [-- <program arguments>] # in-process LLVM ORC (--built: cached build, exec'd; live, its functions redefinable while it runs, by default on x86-64 Linux and macOS: --no-live opts out, --live asks elsewhere; --watch: reload changes while the program runs. Watching ends when it exits)",
         "repl                                # persistent definitions + expressions",
         "serve [<file.ab> | --project <dir>] # watched fast-build service",

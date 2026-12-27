@@ -37,6 +37,17 @@ The runner shows the program's own nonzero status in the `FAIL` line and
 exits 1 for a failed suite. Return `testsPassed()` for the
 check summary and to signal failure when running the program directly.
 
+## Reproduce an intermittent failure
+
+Run `ablac test first.test.ab --repeat 20`. Each selected file is built
+once and run in a fresh process up to 20 times before the next file. The
+first failed run stops the suite and reports its number and how many passed.
+A timeout applies separately to each run. Files on disk persist between runs.
+
+Include the input in the check label, for example
+`expectEqual(bucket(ms), expected, "bucket ms=$ms")`. When a clock or a
+random choice triggers a failure, try that exact input again in a fixed test.
+
 ## Read a failure location
 
 Direct calls include the caller's file and the

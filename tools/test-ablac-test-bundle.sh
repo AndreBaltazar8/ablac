@@ -316,3 +316,34 @@ grep -F "ablac test '$work/a test.ab'" "$work/err"
 selection_error "$work/no.ab:6"
 if grep -F 'Run the whole file' "$work/err"; then fail 'suggested a nonexistent file'; fi
 grep -F 'retrying the following files separately' "$work/bundled.out"
+
+# A fresh process for every run. Fail on the second and never start the third
+# or the next file, both for a shared executable and for --each.
+mkdir "$work/repeat"
+cat >"$work/repeat/a.test.ab" <<AB
+import "abla/fs"
+fun main: int {
+    val marker = Path("$work/marker")
+    if (marker.exists()) return 7
+    if (marker.writeTextAtomic("first")) 0 else 8
+}
+AB
+printf 'fun main: int = 0\n' >"$work/repeat/b.test.ab"
+for mode in '' --each; do
+    rm -f "$work/marker"
+    status=0
+    "$compiler" test $mode --repeat 3 "$work/repeat/a.test.ab" "$work/repeat/b.test.ab" >"$work/repeated" || status=$?
+    [[ $status == 1 ]]
+    grep -Fx "$work/repeat/a.test.ab: run 2 of 3 failed (1 passed)" "$work/repeated"
+    [[ $(grep -c '^FAIL ' "$work/repeated") == 1 ]]
+    ! grep -F 'PASS ' "$work/repeated" | grep -q 'b.test.ab' || fail 'continued after failure'
+done
+"$compiler" test "$work/repeat/b.test.ab" --repeat 3 >"$work/repeated"
+[[ $(grep -c '^PASS ' "$work/repeated") == 3 ]]
+grep -Fx "$work/repeat/b.test.ab: 3 of 3 runs passed" "$work/repeated"
+for n in 0 -1 word 9223372036854775808 ''; do
+    status=0
+    "$compiler" test "$work/repeat/b.test.ab" --repeat $n >"$work/repeated" 2>&1 || status=$?
+    [[ $status == 2 ]]
+    grep -Fq -- '--repeat needs a positive whole number' "$work/repeated"
+done
