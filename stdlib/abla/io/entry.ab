@@ -100,16 +100,33 @@ fun BufferedTextWriter.pendingBytes(): int = this.bufferedBytes
 // Returns true until the writer starts or becomes failed.
 fun BufferedTextWriter.isHealthy(): bool = !this.failed
 
+// Same intrinsic as abla/bytes, without pulling its API into console programs.
+private noescape extern:"intrinsic" fun ablaByteChunksJoin(chunks: array<string>, byteCount: int): string
+
+private fun writerOutput(chunks: array<string>): string {
+    if (chunks.size == 1) return chunks[0]
+    if (chunks.size == 2) return chunks[0] + chunks[1]
+    // Flatten batches of small writes, including a final line crossing
+    // the default file writer's 64 KiB threshold. Keep large ropes lazy.
+    // Count from the chunks since callers can set bufferedBytes directly.
+    if (chunks.size >= 4) {
+        var length = 0
+        for (chunk in chunks) {
+            length += chunk.size
+            if (length > 131072) break
+        }
+        if (length <= 131072) return ablaByteChunksJoin(chunks, length)
+    }
+    var output = ""
+    for (chunk in chunks) output = "$output$chunk"
+    output
+}
+
 // Passes all pending bytes to the sink in order. Returns true for an empty healthy buffer or a successful write. A false sink result retains the pending bytes, marks the writer failed, and returns false. A failed writer never calls the sink again.
 fun BufferedTextWriter.flush(): bool {
     var success = !this.failed
     if (success && this.bufferedBytes > 0) {
-        var output = ""
-        var index = 0
-        while (index < this.chunks.size) {
-            output = "$output${this.chunks[index]}"
-            index = index + 1
-        }
+        val output = writerOutput(this.chunks)
         val outputSink = this.sink
         success = outputSink(output)
         if (success) {
