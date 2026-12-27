@@ -16,6 +16,7 @@ import "abla/unsafe/memory"
 import "analysis.ab"
 import "../../sema.ab"
 import "abla/text"
+import "abla/bytes"
 
 // Set by the driver for one build (on by default for development builds).
 // A --fast hosted build emits only the runtime functions its program reaches (set by the build
@@ -3139,24 +3140,44 @@ fun bootstrapLlvmEmitDebugRuntime(backend: BootstrapLlvmBackend): void {
     return
 }
 
-// One entry per source, including empty slots, so the existing file
-// number indexes the table. Only the failure path scans for its name.
+// Each file name once, in order: the order the sources were loaded in is not the same in every build of a program
+// (compile-time code run by the JIT loads some earlier). Only the failure path scans for a name.
 fun bootstrapLlvmPrepareBounds() {
-    var files = ""
+    val names: array<string> = []
+    val places: Map<string, int> = Map()
+    val own: array<string> = []
     for (path in bootstrapIrSourceFiles) {
         val fixed = path.replace("\\", "/")
         val name = fixed.slice(fixed.lastIndexOf("/") + 1)
-        files = files + (if (name.contains("\n") || name.contains("\r")) "" else name) + "\n"
+        val kept = if (name.contains("\n") || name.contains("\r")) "" else name
+        own.append(kept)
+        if (kept != "" && !places.has(kept)) {
+            places.set(kept, 0)
+            names.append(kept)
+        }
     }
-    bootstrapLlvmBoundsFiles = files
+    val table = byteBuffer()
+    var place = 0
+    for (name in sortedStrings(names)) {
+        places.set(name, place)
+        table.appendText(name)
+        table.appendText("\n")
+        place += 1
+    }
+    val indexes: array<int> = []
+    for (name in own) indexes.append(places.get(name) ?? -1)
+    bootstrapLlvmBoundsPlaces = indexes
+    bootstrapLlvmBoundsFiles = table.toText()
 }
 
 fun bootstrapLlvmBoundsId(debug: BootstrapLlvmDebug, position: int): int {
-    val file = bootstrapIrSourcePositionFile(position)
-    if (file < 0 || file >= debug.lineStarts.size) return 0
-    val starts = debug.lineStarts[file]
+    val source = bootstrapIrSourcePositionFile(position)
+    if (source < 0 || source >= debug.lineStarts.size || source >= bootstrapLlvmBoundsPlaces.size) return 0
+    val file = bootstrapLlvmBoundsPlaces[source]
+    if (file < 0) return 0
+    val starts = debug.lineStarts[source]
     if (starts.size == 0) return 0
-    val offset = debug.rewrites[file].original(bootstrapIrSourcePositionOffset(position))
+    val offset = debug.rewrites[source].original(bootstrapIrSourcePositionOffset(position))
     if (offset < 0 || offset >= starts[starts.size - 1]) return 0
     val line = bootstrapLlvmDebugLine(starts, offset)
     val column = offset - starts[line - 1] + 1
