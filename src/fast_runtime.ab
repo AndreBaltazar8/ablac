@@ -358,6 +358,10 @@ class BootstrapFastRuntimeView(
     val error: string = ""
 )
 
+// What host.ab calls of the threads' blocks; the rest of them is only the object's.
+private fun bootstrapFastRuntimeBlocksEntry(short: string): bool =
+    short == "HostCacheTry" || short == "HostCacheRelabel" || short == "HostCacheSealAll" || short == "HostCacheRetire"
+
 class BootstrapFastRuntimePartition(
     val declarations: array<BootstrapDeclaration>,
     val objectGlobals: Map<string, bool>,
@@ -561,7 +565,21 @@ private fun bootstrapFastRuntimeUsesObjectGlobal(
     false
 }
 
+private val BOOTSTRAP_FAST_RUNTIME_BLOCKS_LINE = "\n// abla-fast-runtime-thread-blocks\n"
+
+/**
+ * host.ab with thread-blocks.ab after it, as one module: the partition moves the state the threads' blocks use, which must be
+ * rewritten in both. Every function of the second part goes into the object (bootstrapFastRuntimePartition).
+ */
+fun bootstrapFastRuntimeJoined(host: string, blocks: string): string {
+    val lines: array<string> = []
+    // Its imports are host.ab's.
+    for (line in blocks.split("\n")) if (!line.startsWith("import ")) lines.append(line)
+    host.replace("\nimport \"./thread-blocks.ab\"\n", "\n") + BOOTSTRAP_FAST_RUNTIME_BLOCKS_LINE + lines.join("\n")
+}
+
 fun bootstrapFastRuntimePartition(source: string): BootstrapFastRuntimePartition {
+    val blocksBegin = source.indexOf(BOOTSTRAP_FAST_RUNTIME_BLOCKS_LINE)
     val parsed = bootstrapParse(source)
     val objectGlobals: Map<string, bool> = Map()
     val dependentFunctions: Map<string, bool> = Map()
@@ -569,6 +587,9 @@ fun bootstrapFastRuntimePartition(source: string): BootstrapFastRuntimePartition
         dependentFunctions, "cannot parse host runtime")
     for (short in bootstrapFastRuntimeObjectGlobals) {
         objectGlobals.set(BOOTSTRAP_FAST_RUNTIME_PREFIX + short, true)
+    }
+    if (blocksBegin >= 0) for (declaration in parsed.declarations) {
+        if (declaration.kind == "fun" && declaration.begin > blocksBegin) dependentFunctions.set(declaration.name, true)
     }
     // An initializer that reads object-owned state must run with that state.
     // Close over these dependencies before choosing where function bodies go.
@@ -624,6 +645,7 @@ fun bootstrapFastRuntimeView(
 ): BootstrapFastRuntimeView {
     val text = byteBuffer()
     val exports: array<string> = []
+    val blocksBegin = source.indexOf(BOOTSTRAP_FAST_RUNTIME_BLOCKS_LINE)
     var limit = ""
     var cursor = 0
     for (declaration in partition.declarations) {
@@ -657,6 +679,7 @@ fun bootstrapFastRuntimeView(
             limit = source.slice(declaration.expression.begin, declaration.expression.end)
         }
         if (drop) continue
+        if (!producer && blocksBegin >= 0 && begin > blocksBegin && !bootstrapFastRuntimeBlocksEntry(short)) continue
         if (special != "") {
             text.appendText(special)
             continue

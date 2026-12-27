@@ -1,0 +1,295 @@
+// public: none
+// Each thread's own small blocks to allocate from. host.ab keeps the shared heap, the credit a bank draws on and the words both
+// sides read, and calls in here only behind __ablaRuntimeHostCachePlatform. A program that starts no thread loads
+// thread-blocks-idle.ab in its place (bootstrapNativeGraphStartsThreads, src/toolchain.ab), which saves every build of it
+// parsing and checking this file. Imported plainly from host.ab, so a compiler that predates the substitution loads this file.
+import "abla/unsafe/memory"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native/function-address"
+
+// Owner banks: per thread, one batch of blocks for each small size (whole words up to hostCacheWords) of each layout below.
+// A cursor is the publication point: the owner claims an initialized block
+// by advancing it. A reader with the heap lock can atomically seal it, so
+// even a thread stalled outside a safe point cannot race a limit or checkpoint.
+//
+// Until its bank is sealed, a claimed block is on no registry slot. Its header word is negative: the sign, a tag computed from
+// the payload's address and the layout (0 to 15; with 32 added, freed). Only a compare and exchange changes that word, by whoever
+// frees or retags the block (no lock) or by the sealer, so each of them either comes first or sees what the other did.
+private val hostCacheBatch: int = 32
+private val hostCacheWords: int = 16
+private val hostCacheKinds: int = 4 * hostCacheWords
+private val hostCacheBankBytes: int = 16 + hostCacheBatch * 8
+
+private @inline @runtimeImplementation trusted fun hostCacheOwnerCell(): int =
+    nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00")
+
+private @inline @runtimeImplementation trusted fun hostCacheBank(owner: int, kind: int): int =
+    owner + 8 + kind * hostCacheBankBytes
+
+// The bank of a block of `size` bytes, or -1. Arrays' numbers and text (1), array objects (4), instances (5), native buffers (10).
+private @inline @runtimeImplementation trusted fun hostCacheClass(size: int, layout: int): int {
+    if (size > hostCacheWords * 8) return -1
+    val group = if (layout == 1) 0 else if (layout == 4) 1 else if (layout == 5) 2 else if (layout == 10) 3 else return -1
+    group * hostCacheWords + (if (size <= 8) 0 else (size - 1) >>> 3)
+}
+
+private @inline @runtimeImplementation trusted fun hostCacheClassSize(kind: int): int = (kind % hostCacheWords + 1) * 8
+
+private @inline @runtimeImplementation trusted fun hostCacheClassLayout(kind: int): int {
+    val group = kind / hostCacheWords
+    if (group == 0) 1 else if (group == 1) 4 else if (group == 2) 5 else 10
+}
+
+// (These two are the runtime's own, as the globals they touch: a --fast program links them.)
+@noinline @runtimeImplementation trusted fun __ablaRuntimeHostCacheInstanceWidth(): int {
+    val width = __ablaRuntimeHostSmallClassHeaderWidth
+    if (width == 0) __ablaRuntimeHostConfigureSmallClassHeaderWidth() else width
+}
+
+@noinline @runtimeImplementation trusted fun __ablaRuntimeHostCacheReleaseRegistry(count: int): void {
+    __ablaRuntimeHostRegistryCapacity = __ablaRuntimeHostRegistryCapacity + count
+    __ablaRuntimeHostCacheRegistryHeld = __ablaRuntimeHostCacheRegistryHeld - count
+}
+
+private @inline @runtimeImplementation trusted fun hostCacheClassWidth(kind: int): int =
+    if (kind / hostCacheWords == 2) __ablaRuntimeHostCacheInstanceWidth() else 32
+
+private @inline @runtimeImplementation trusted fun hostCacheSlot(bank: int, index: int): int =
+    bank + 16 + index * 8
+
+// The header word of an unpublished block without its layout.
+private @inline @runtimeImplementation trusted fun hostCacheTag(payload: int): int =
+    (-9223372036854775807 - 1) | ((payload * 7046029254386353131) & 9223372036854775744)
+
+private @inline @runtimeImplementation trusted fun hostCacheHolds(payload: int, packed: int): bool =
+    packed < 0 && (packed & -64) == hostCacheTag(payload) && (packed & 63) < 16
+
+/// Frees (`free`) or retags (to `layout`) a block that is not published yet, without the
+/// heap lock. False when it is published: the caller takes the locked path.
+@inline @runtimeImplementation trusted fun __ablaRuntimeHostCacheRelabel(payload: int, free: bool, layout: int): bool {
+    var packed = ablaRuntimeAtomicLoadI64(payload - 8)
+    while (hostCacheHolds(payload, packed)) {
+        val next = (packed & -64) | (if (free) 32 | (packed & 15) else layout)
+        val seen = ablaRuntimeAtomicCompareExchangeI64(payload - 8, packed, next)
+        if (seen == packed) return true
+        packed = seen
+    }
+    false
+}
+
+// Gives a claimed block its registry slot, or its memory back when it was freed first. The bank held a slot for it.
+@runtimeImplementation trusted fun __ablaRuntimeHostCachePublishBlock(payload: int, size: int, width: int): void {
+    val slot = __ablaRuntimeHostRegistrySlots
+    if (slot == __ablaRuntimeHostRegistryCapacity) ablaRuntimeTrap()
+    var packed = ablaRuntimeAtomicLoadI64(payload - 8)
+    while (hostCacheHolds(payload, packed)) {
+        val seen = ablaRuntimeAtomicCompareExchangeI64(payload - 8, packed, (slot << 6) | (packed & 15))
+        if (seen == packed) {
+            ablaRuntimeStoreI64(__ablaRuntimeHostRegistry + slot * 8, payload | ((32 - width) >> 2))
+            __ablaRuntimeHostRegistrySlots = slot + 1
+            if (__ablaRuntimeHostLayoutPinned(packed & 15)) __ablaRuntimeHostAccountPinned(size, 1)
+            __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
+            return
+        }
+        packed = seen
+    }
+    if ((packed & 48) != 32 || (packed & -64) != hostCacheTag(payload)) ablaRuntimeTrap()
+    if ((packed & 15) == 10) {
+        __ablaRuntimeHostPollChangeBegin()
+        ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostNativePressure(), size)
+        __ablaRuntimeHostPollChangeEnd()
+    }
+    ablaRuntimeStoreI64(payload - 16, 0)
+    __ablaRuntimeHostBlockFree(payload - width, size, width)
+}
+
+// With the heap locked, either an owner wins its next claim or we seal
+// first. A winning claim is kept even if the owner has not returned yet.
+private @runtimeImplementation trusted fun hostCacheSeal(bank: int, kind: int): void {
+    if (ablaRuntimeLoadI64(bank + 8) == 0) return
+    val size = hostCacheClassSize(kind)
+    val width = hostCacheClassWidth(kind)
+    var issued = ablaRuntimeAtomicLoadI64(bank)
+    while (true) {
+        val seen = ablaRuntimeAtomicCompareExchangeI64(bank, issued, hostCacheBatch)
+        if (seen == issued) break
+        issued = seen
+    }
+    __ablaRuntimeHostCacheReleaseRegistry(hostCacheBatch)
+    var index = 0
+    while (index < hostCacheBatch) {
+        val payload = ablaRuntimeLoadI64(hostCacheSlot(bank, index))
+        if (index < issued) __ablaRuntimeHostCachePublishBlock(payload, size, width)
+        else __ablaRuntimeHostBlockFree(payload - width, size, width)
+        index = index + 1
+    }
+    ablaRuntimeStoreI64(bank + 8, 0)
+    __ablaRuntimeHostCacheReturnCredit(size * hostCacheBatch, hostCacheBatch, size * hostCacheBatch, size * issued)
+}
+
+private @runtimeImplementation trusted fun hostCacheSealOwner(owner: int): void {
+    var kind = 0
+    while (kind < hostCacheKinds) {
+        hostCacheSeal(hostCacheBank(owner, kind), kind)
+        kind = kind + 1
+    }
+}
+
+@runtimeImplementation trusted fun __ablaRuntimeHostCacheSealAll(): void {
+    var owner = __ablaRuntimeHostCacheOwners
+    while (owner != 0) {
+        hostCacheSealOwner(owner)
+        owner = ablaRuntimeLoadI64(owner)
+    }
+}
+
+@noinline @runtimeImplementation trusted fun __ablaRuntimeHostCacheRetire(): void {
+    if (!__ablaRuntimeHostCachePlatform() || __ablaRuntimeHostActiveThreads <= 0 ||
+        !__ablaRuntimeHostCacheForkReady()) return
+    val cell = hostCacheOwnerCell()
+    val owner = ablaRuntimeLoadI64(cell)
+    if (owner == 0) return
+    val mutex = __ablaRuntimeHostHeapLock()
+    hostCacheSealOwner(owner)
+    var before = 0
+    var current = __ablaRuntimeHostCacheOwners
+    while (current != owner) {
+        if (current == 0) ablaRuntimeTrap()
+        before = current
+        current = ablaRuntimeLoadI64(current)
+    }
+    val next = ablaRuntimeLoadI64(owner)
+    if (before == 0) __ablaRuntimeHostCacheOwners = next
+    else ablaRuntimeStoreI64(before, next)
+    ablaRuntimeStoreI64(cell, 0)
+    __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(owner))
+    __ablaRuntimeHostHeapUnlock(mutex)
+}
+
+private @inline @runtimeImplementation trusted fun hostCacheTake(bank: int): int {
+    val index = ablaRuntimeAtomicLoadI64(bank)
+    if (index >= hostCacheBatch) return 0
+    val payload = ablaRuntimeLoadI64(hostCacheSlot(bank, index))
+    if (ablaRuntimeAtomicCompareExchangeI64(bank, index, index + 1) == index) payload else 0
+}
+
+// All canonical writers preserve space for unpublished blocks. This avoids
+// allocation or failure while publishing a sealed bank.
+@noinline @runtimeImplementation trusted fun __ablaRuntimeHostCacheReserveRegistry(extra: int): void {
+    while (__ablaRuntimeHostRegistryCapacity - __ablaRuntimeHostRegistrySlots <
+        extra) __ablaRuntimeHostRegistryGrow()
+}
+
+// A failed speculative refill returns the blocks already taken. The
+// regular allocation path can then report exhaustion in its usual place.
+@runtimeImplementation trusted fun __ablaRuntimeHostCacheTryBlock(size: int, width: int): int {
+    val total = (size + width + 7) & -8
+    val list = __ablaRuntimeHostSmallLists() + total
+    val free = ablaRuntimeLoadI64(list)
+    if (free != 0) {
+        ablaRuntimeStoreI64(list, ablaRuntimeLoadI64(free))
+        __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes - total
+        return free
+    }
+    if (__ablaRuntimeHostLazyEnd != 0) {
+        val swept = __ablaRuntimeHostLazyRefill(list, total)
+        if (swept != 0) return swept
+    }
+    ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(total))
+}
+
+@noinline @runtimeImplementation trusted fun __ablaRuntimeHostCacheRefill(kind: int, cell: int): int {
+    val mutex = __ablaRuntimeHostHeapLock()
+    if (__ablaRuntimeHostMarkerCount != 0 || ablaRuntimeAtomicLoadI64(__ablaRuntimeHostCacheCohortAddress()) == 0) {
+        __ablaRuntimeHostHeapUnlock(mutex)
+        return 0
+    }
+    if (!__ablaRuntimeHostCacheForkArmed) {
+        // The kernel serializes the advice with fork's address-space copy.
+        // A child seeing a wiped page can have a mixed snapshot of cached
+        // headers and canonical slots, even if it reads zero outstanding credit.
+        __ablaRuntimeHostCacheForkArmed = __ablaRuntimeOsWipeOnFork(__ablaRuntimeHostCacheForkPage)
+        if (!__ablaRuntimeHostCacheForkArmed) {
+            __ablaRuntimeHostCacheForkEnabled = false
+            ablaRuntimeAtomicStoreI64(__ablaRuntimeHostCacheCohortAddress(), 0)
+            __ablaRuntimeHostHeapUnlock(mutex)
+            return 0
+        }
+    }
+    var owner = ablaRuntimeLoadI64(cell)
+    if (owner == 0) {
+        owner = ablaRuntimePointerAddress(__ablaRuntimeHostCalloc(1, 8 + hostCacheBankBytes * hostCacheKinds))
+        if (owner == 0) {
+            __ablaRuntimeHostHeapUnlock(mutex)
+            return 0
+        }
+        var initial = 0
+        while (initial < hostCacheKinds) {
+            ablaRuntimeAtomicStoreI64(hostCacheBank(owner, initial), hostCacheBatch)
+            initial = initial + 1
+        }
+        ablaRuntimeStoreI64(owner, __ablaRuntimeHostCacheOwners)
+        __ablaRuntimeHostCacheOwners = owner
+        ablaRuntimeStoreI64(cell, owner)
+    }
+    val size = hostCacheClassSize(kind)
+    val layout = hostCacheClassLayout(kind)
+    val width = hostCacheClassWidth(kind)
+    val bank = hostCacheBank(owner, kind)
+    hostCacheSeal(bank, kind)
+    __ablaRuntimeHostCacheReserveRegistry(hostCacheBatch)
+    val bytes = size * hostCacheBatch
+    if (!__ablaRuntimeHostCacheReserveCredit(bytes, hostCacheBatch, bytes)) {
+        __ablaRuntimeHostHeapUnlock(mutex)
+        return 0
+    }
+    var index = 0
+    while (index < hostCacheBatch) {
+        val header = __ablaRuntimeHostCacheTryBlock(size, width)
+        if (header == 0) {
+            var unused = 0
+            while (unused < index) {
+                __ablaRuntimeHostBlockFree(ablaRuntimeLoadI64(hostCacheSlot(bank, unused)) - width, size, width)
+                unused = unused + 1
+            }
+            __ablaRuntimeHostCacheReturnCredit(bytes, hostCacheBatch, bytes, 0)
+            __ablaRuntimeHostHeapUnlock(mutex)
+            return 0
+        }
+        val payload = header + width
+        ablaRuntimeStoreI64(payload - 16, size)
+        ablaRuntimeStoreI64(payload - 8, hostCacheTag(payload) | layout)
+        ablaRuntimeStoreI64(hostCacheSlot(bank, index), payload)
+        index = index + 1
+    }
+    __ablaRuntimeHostRegistryCapacity = __ablaRuntimeHostRegistryCapacity - hostCacheBatch
+    __ablaRuntimeHostCacheRegistryHeld = __ablaRuntimeHostCacheRegistryHeld + hostCacheBatch
+    ablaRuntimeStoreI64(bank + 8, 1)
+    ablaRuntimeAtomicStoreI64(bank, 1)
+    val result = ablaRuntimeLoadI64(hostCacheSlot(bank, 0))
+    __ablaRuntimeHostHeapUnlock(mutex)
+    result
+}
+
+private @noinline @runtimeImplementation trusted fun hostCacheAllocate(kind: int): int {
+    if (!__ablaRuntimeHostCacheForkReady() || __ablaRuntimeHostExportsEntered != 0 ||
+        __ablaRuntimeHostRegionLoad() != 0) return 0
+    val record = __ablaRuntimeHostStwRecord()
+    if (record == 0 || ablaRuntimeLoadI64(record + 16) <= 1) return 0
+    val cell = hostCacheOwnerCell()
+    val owner = ablaRuntimeLoadI64(cell)
+    if (owner != 0) {
+        val result = hostCacheTake(hostCacheBank(owner, kind))
+        if (result != 0) return result
+    }
+    __ablaRuntimeHostCacheRefill(kind, cell)
+}
+
+// Keep access to the child-thread count in the precompiled runtime's side
+// of a fast build; the program-owned inline allocator calls this helper.
+@inline @runtimeImplementation trusted fun __ablaRuntimeHostCacheTry(size: int, layout: int): int {
+    if (__ablaRuntimeHostActiveThreads < 2) return 0
+    val kind = hostCacheClass(size, layout)
+    if (kind < 0) 0 else hostCacheAllocate(kind)
+}

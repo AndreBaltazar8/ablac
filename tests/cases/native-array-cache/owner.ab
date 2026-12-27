@@ -1,0 +1,321 @@
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/sys/linux"
+import "abla/unsafe/memory/raw"
+
+private trusted fun doneAddress(): int = nativeStaticAllocate(8)
+private trusted fun modeAddress(): int = nativeStaticAllocate(8)
+
+private trusted fun standby(): int {
+    __ablaRuntimePlatformNativeEnter()
+    while (ablaRuntimeAtomicLoadI64(doneAddress()) == 0) {
+        linuxSyscall3(202, doneAddress(), 128, 0)
+    }
+    __ablaRuntimePlatformNativeLeave()
+    0
+}
+
+private trusted fun detached(payload: int): bool = ablaRuntimeLoadI64(payload - 8) < 0
+
+private trusted fun makeTree(): array<array<int>> {
+    val child = array<int>()
+    for (i in 0 until 8) child.append(70 + i)
+    val root = array<array<int>>()
+    root.append(child)
+    root
+}
+
+private trusted fun mark(): int {
+    val root = makeTree()
+    val address = nativeCacheTestArrayAddress(root)
+    if (!detached(address) || !detached(ablaRuntimeLoadI64(nativeCacheTestArrayAddress(root[0]) + 16))) return 3
+    memoryCollect()
+    if (detached(address)) return 4
+    if (root[0][7] != 77) return 5
+    42
+}
+
+private trusted fun retire(): array<array<int>> {
+    val root = makeTree()
+    if (!detached(nativeCacheTestArrayAddress(root))) ablaRuntimeTrap()
+    root
+}
+
+private trusted fun lazy(): int {
+    val before = makeTree()
+    memoryCollectLazily()
+    val snapshot = __ablaRuntimeHostLazyEnd
+    if (snapshot == 0) return 6
+    val later = makeTree()
+    val address = nativeCacheTestArrayAddress(later)
+    if (!detached(address)) return 7
+    val backing = ablaRuntimeLoadI64(nativeCacheTestArrayAddress(later[0]) + 16)
+    if (!detached(backing)) return 7
+    __ablaRuntimePlatformMemorySetLayout(backing, 1)
+    if (!detached(backing)) return 8
+    memoryHeapStat(142)
+    if (detached(backing) || (ablaRuntimeLoadI64(backing - 8) & 63) != 1 ||
+        (ablaRuntimeLoadI64(backing - 8) >>> 6) < snapshot) return 8
+    if (detached(address) || (ablaRuntimeLoadI64(address - 8) >>> 6) < snapshot) return 8
+    while (memorySweepStep(64) != 0) {}
+    if (later[0][7] != 77 || before[0][7] != 77) return 9
+    42
+}
+
+private trusted fun freeze(): int {
+    val root = makeTree()
+    val address = nativeCacheTestArrayAddress(root)
+    if (!detached(address)) return 36
+    val result = __ablaRuntimePlatformMemoryFreeze(root)
+    if (detached(address) || !__ablaRuntimeHostFrozenIn(nativeCacheTestArrayAddress(result))) return 37
+    if (root[0][7] != 77) return 38
+    42
+}
+
+// The coordinator recalls grants while the owner is parked in a native
+// call, then lets the owner attempt an allocation under the lower limit.
+private trusted fun queryState(): int = nativeStaticAllocate(32)
+
+private trusted fun signalQuery(phase: int): void {
+    val state = queryState()
+    ablaRuntimeAtomicStoreI64(state, phase)
+    linuxSyscall3(202, state, 129, 1)
+}
+
+private trusted fun waitQuery(phase: int): void {
+    val state = queryState()
+    var seen = ablaRuntimeAtomicLoadI64(state)
+    while (seen < phase) {
+        linuxSyscall3(202, state, 128, seen)
+        seen = ablaRuntimeAtomicLoadI64(state)
+    }
+}
+
+private trusted fun statsOwner(): int {
+    val state = queryState()
+    ablaRuntimeStoreI64(state + 8, memoryHeapStat(141))
+    ablaRuntimeStoreI64(state + 16, memoryHeapStat(142))
+    val first = __ablaRuntimePlatformAllocateLayout(24, 4)
+    ablaRuntimeStoreI64(state + 24, first)
+    __ablaRuntimePlatformNativeEnter()
+    signalQuery(1)
+    waitQuery(2)
+    __ablaRuntimePlatformNativeLeave()
+    val second = __ablaRuntimePlatformAllocateLayout(24, 4)
+    ablaRuntimeStoreI64(state + 24, second)
+    __ablaRuntimePlatformNativeEnter()
+    signalQuery(3)
+    waitQuery(4)
+    __ablaRuntimePlatformNativeLeave()
+    val third = __ablaRuntimePlatformAllocateLayout(24, 4)
+    val exhaustedGrant = !detached(third)
+    __ablaRuntimePlatformFree(first)
+    __ablaRuntimePlatformFree(second)
+    __ablaRuntimePlatformFree(third)
+    __ablaRuntimePlatformNativeEnter()
+    signalQuery(5)
+    waitQuery(6)
+    __ablaRuntimePlatformNativeLeave()
+    if (exhaustedGrant) 42 else 14
+}
+
+private trusted fun statsAndLimit(): int {
+    val worker = thread { statsOwner() }
+    __ablaRuntimePlatformNativeEnter()
+    waitQuery(1)
+    __ablaRuntimePlatformNativeLeave()
+    val state = queryState()
+    val live = ablaRuntimeLoadI64(state + 8)
+    val traffic = ablaRuntimeLoadI64(state + 16)
+    val first = ablaRuntimeLoadI64(state + 24)
+    val pending = detached(first)
+    val exact = memoryHeapStat(142) - traffic == 24 && memoryHeapStat(141) - live == 24 &&
+        !detached(first)
+    signalQuery(2)
+    __ablaRuntimePlatformNativeEnter()
+    waitQuery(3)
+    __ablaRuntimePlatformNativeLeave()
+    val second = ablaRuntimeLoadI64(state + 24)
+    val pendingBeforeLimit = detached(second)
+    val original = __ablaRuntimePlatformMemoryLimit()
+    __ablaRuntimePlatformMemorySetLimit(live + 72)
+    val recalled = !detached(second)
+    signalQuery(4)
+    __ablaRuntimePlatformNativeEnter()
+    waitQuery(5)
+    __ablaRuntimePlatformNativeLeave()
+    val bothFreed = memoryHeapStat(141) == live && memoryHeapStat(142) == traffic + 72
+    __ablaRuntimePlatformMemorySetLimit(original)
+    signalQuery(6)
+    val result = await worker
+    if (!pending || !exact) return 11
+    if (!pendingBeforeLimit || !recalled) return 13
+    if (!bothFreed) return 15
+    result
+}
+
+private trusted fun checkpoint(): int {
+    val before = __ablaRuntimePlatformAllocateLayout(24, 4)
+    if (!detached(before)) return 16
+    val checkpoint = __ablaRuntimePlatformMemoryCheckpoint()
+    val after = __ablaRuntimePlatformAllocateLayout(24, 4)
+    if (detached(before) || detached(after)) return 17
+    val slot = ablaRuntimeLoadI64(checkpoint - 8) >>> 6
+    if ((ablaRuntimeLoadI64(before - 8) >>> 6) >= slot ||
+        (ablaRuntimeLoadI64(after - 8) >>> 6) <= slot) return 18
+    __ablaRuntimePlatformMemoryReset(checkpoint)
+    if (__ablaRuntimeHostRegistryLast() != checkpoint) return 19
+    __ablaRuntimePlatformFree(before)
+    42
+}
+
+private trusted fun copiedProcess(array: array<int>, expectDetached: bool): int {
+    val address = nativeCacheTestArrayAddress(array)
+    if (detached(address) != expectDetached) return 20
+    val status = nativeStackAllocate(8)
+    ablaRuntimeStoreI64(status, 0)
+    val pid = linuxSyscall0(57)
+    if (pid == 0) {
+        if (array[7] != 107) linuxSyscall1(231, 32)
+        // The second child starts with a locked stat query, the first with allocation.
+        if (!expectDetached) memoryHeapStat(142)
+        val new = array<int>()
+        for (i in 0 until 10) new.append(i)
+        if (detached(nativeCacheTestArrayAddress(new)) || new[9] != 9) linuxSyscall1(231, 33)
+        if (__ablaRuntimeHostCacheForkReady()) linuxSyscall1(231, 30)
+        if (!__ablaRuntimeHostForkNoCollect) linuxSyscall1(231, 31)
+        if (expectDetached) __ablaRuntimePlatformFree(address)
+        linuxSyscall1(231, 0)
+    }
+    if (pid <= 0 || linuxSyscall4(61, pid, status, 0, 0) != pid) return 34
+    val code = ablaRuntimeLoadI64(status)
+    if ((code & 127) != 0) return 35
+    (code >>> 8) & 255
+}
+
+private trusted fun fork(): int {
+    val array = array<int>()
+    for (i in 0 until 8) array.append(100 + i)
+    val detachedChild = copiedProcess(array, true)
+    if (detachedChild != 0) return detachedChild
+    if (!__ablaRuntimeHostCacheForkReady() || array[7] != 107) return 21
+    memoryHeapStat(142)
+    val sealedChild = copiedProcess(array, false)
+    if (sealedChild != 0) return sealedChild + 40
+    if (array[7] != 107) return 23
+    42
+}
+
+// Blocks freed or retagged before their bank is sealed change only their own header. The seal then gives a freed block's memory
+// back and publishes a retagged one under its new layout.
+private trusted fun relabel(): int {
+    val live = memoryHeapStat(141)
+    val pinned = __ablaRuntimeHostPinnedBytes
+    val freed = __ablaRuntimePlatformAllocateLayout(40, 10)
+    val kept = __ablaRuntimePlatformAllocateLayout(40, 10)
+    val retagged = __ablaRuntimePlatformAllocateLayout(37, 10)
+    val text = __ablaRuntimePlatformAllocateLayout(5, 1)
+    val instance = __ablaRuntimePlatformAllocateLayout(48, 5)
+    if (!detached(freed) || !detached(kept) || !detached(retagged) || !detached(text) || !detached(instance)) return 50
+    __ablaRuntimePlatformFree(freed)
+    __ablaRuntimePlatformMemorySetLayout(retagged, 1)
+    __ablaRuntimePlatformFree(text)
+    if (!detached(retagged) || (ablaRuntimeLoadI64(retagged - 8) & 63) != 1) return 51
+    if (memoryHeapStat(141) - live != 40 + 40 + 48) return 52
+    if (detached(kept) || detached(retagged) || detached(instance)) return 53
+    if (__ablaRuntimeHostPinnedBytes - pinned != 40) return 54
+    if ((ablaRuntimeLoadI64(retagged - 8) & 63) != 1 || (ablaRuntimeLoadI64(instance - 8) & 63) != 5) return 55
+    for (block in [kept, retagged, instance]) {
+        val entry = ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + (ablaRuntimeLoadI64(block - 8) >>> 6) * 8)
+        if ((entry & -16) != block) return 56
+        val width = if (block == instance) __ablaRuntimeHostSmallClassHeaderWidth else 32
+        if (__ablaRuntimeHostEntryWidth(entry) != width) return 57
+        __ablaRuntimePlatformFree(block)
+    }
+    if (memoryHeapStat(141) != live || __ablaRuntimeHostPinnedBytes != pinned) return 58
+    // Other threads may free or retag a block too.
+    val shared = __ablaRuntimePlatformAllocateLayout(64, 10)
+    if (!detached(shared)) return 59
+    val other = thread {
+        __ablaRuntimePlatformFree(shared)
+        0
+    }
+    __ablaRuntimePlatformNativeEnter()
+    val done = await other
+    __ablaRuntimePlatformNativeLeave()
+    // Marked as freed, and still in this thread's bank until the seal takes its memory back.
+    if (done != 0 || ablaRuntimeLoadI64(shared - 8) >= 0 || (ablaRuntimeLoadI64(shared - 8) & 63) != 42) return 60
+    memoryHeapStat(141)
+    if (ablaRuntimeLoadI64(shared - 16) != 0) return 64
+    42
+}
+
+// Trap: a second free of an unpublished block, and a free of an address inside one.
+private trusted fun invalidFree(inside: bool): int {
+    val block = __ablaRuntimePlatformAllocateLayout(64, 10)
+    if (!detached(block)) return 61
+    var at = 0
+    while (at < 64) {
+        ablaRuntimeStoreI64(block + at, -64 | 10)
+        at = at + 8
+    }
+    if (inside) {
+        __ablaRuntimePlatformFree(block + 32)
+        return 62
+    }
+    __ablaRuntimePlatformFree(block)
+    __ablaRuntimePlatformFree(block)
+    63
+}
+
+private fun modeOf(name: string): int {
+    if (name == "mark") return 1
+    if (name == "retire") return 2
+    if (name == "lazy") return 3
+    if (name == "stats") return 4
+    if (name == "checkpoint") return 5
+    if (name == "fork") return 6
+    if (name == "freeze") return 7
+    if (name == "relabel") return 8
+    if (name == "double-free") return 9
+    if (name == "inside-free") return 10
+    0
+}
+
+private trusted fun runCase(mode: int): int {
+    if (mode == 1) return mark()
+    if (mode == 3) return lazy()
+    if (mode == 5) return checkpoint()
+    if (mode == 6) return fork()
+    if (mode == 7) return freeze()
+    if (mode == 8) return relabel()
+    if (mode == 9) return invalidFree(false)
+    if (mode == 10) return invalidFree(true)
+    2
+}
+
+trusted fun main: int {
+    val mode = modeOf(processArgument(0))
+    ablaRuntimeAtomicStoreI64(modeAddress(), mode)
+    memorySetManualCollection()
+    val waiting = thread { standby() }
+    var result = 77
+    if (__ablaRuntimeHostCacheForkReady() && mode == 2) {
+        result = 24
+        val worker = thread { retire() }
+        val returned = await worker
+        if (!detached(nativeCacheTestArrayAddress(returned)) && returned[0][7] == 77) result = 42
+    } else if (__ablaRuntimeHostCacheForkReady() && mode == 4) {
+        result = statsAndLimit()
+    } else if (__ablaRuntimeHostCacheForkReady()) {
+        val worker = thread { runCase(ablaRuntimeAtomicLoadI64(modeAddress())) }
+        result = await worker
+    }
+    ablaRuntimeAtomicStoreI64(doneAddress(), 1)
+    linuxSyscall3(202, doneAddress(), 129, 1)
+    await waiting
+    result
+}

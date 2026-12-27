@@ -165,7 +165,8 @@ cp "$scratch/shipped-object" "$shipped_object"
 host=$ABLA_SYSROOT/stdlib/abla/runtime/platform/host.ab
 grep -q '^var __ablaRuntimeHostLimit: int = 4611686018427387903$' "$host"
 sed -e 's/^var __ablaRuntimeHostLimit: int = 4611686018427387903$/var __ablaRuntimeHostLimit: int = 66846720/' \
-    -e 's/^    else __ablaRuntimeHostLimit$/    else __ablaRuntimeHostLimit + __ablaRuntimeHostFixtureReadSlots()/' \
+    -e 's/^private var __ablaRuntimeHostConfiguredLimit: int = 4611686018427387903$/private var __ablaRuntimeHostConfiguredLimit: int = 66846720/' \
+    -e 's/^    if (limit == 0) 4611686018427387903 else limit$/    (if (limit == 0) 4611686018427387903 else limit) + __ablaRuntimeHostFixtureReadSlots()/' \
     "$host" > "$host.next"
 cat >> "$host.next" <<'ABLA'
 

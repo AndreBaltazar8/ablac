@@ -137,7 +137,6 @@ fun bootstrapLoadHostModuleGraph(sourcePath: string): BootstrapModuleGraph {
     val standardLibrary = Path(bootstrapStandardLibraryRoot())
     bootstrapRequireStandardLibrary()
     graph.index.runtimeSimdScan = bootstrapTripleArchitecture(ctNativeDefaultTriple()) == "x86_64"
-    // (The runtime loads first: its imports are remapped as the program's.)
     val entryIdentity = bootstrapNormalizeModulePath(sourcePath)
     graph.useRootManifest(entryIdentity)
     // The first module a graph loads names the manifest whose compileCapabilities authorize its compile-time code (and the
@@ -146,10 +145,14 @@ fun bootstrapLoadHostModuleGraph(sourcePath: string): BootstrapModuleGraph {
     // compile.capability-not-authorized.
     graph.setCompileAuthority(entryIdentity)
     if (graph.authorizedCompileCapabilities.size > 0) ctNativeSetEntry(entryIdentity)
-    graph.load(standardLibrary.child("abla/runtime/self/entry.ab").text)
+    // In `build`'s order: what the program names decides which of the runtime's idle files it gets.
+    graph.load(standardLibrary.child("abla/core/members.ab").text)
+    graph.load(sourcePath)
+    graph.index.runtimeFrozenIdle = !bootstrapNativeGraphNeedsFrozen(graph)
+    graph.index.runtimeThreadBlocksIdle = !bootstrapNativeGraphStartsThreads(graph)
     graph.load(standardLibrary.child("abla/runtime/platform/host.ab").text)
     if (ablaHostIsMacOS()) graph.load(standardLibrary.child("abla/runtime/platform/darwin/entry.ab").text)
-    graph.load(sourcePath)
+    graph.load(standardLibrary.child("abla/runtime/self/entry.ab").text)
     bootstrapFloatBridgeAvailable = bootstrapFloatBridgeMustPreload(graph)
     bootstrapFloatFormattingRequested = false
     if (bootstrapFloatBridgeAvailable) graph.load(bootstrapFloatBridgeSource(graph, sourcePath))
@@ -5085,6 +5088,24 @@ private fun bootstrapNativeGraphNeedsFrozen(graph: BootstrapModuleGraph): bool {
     false
 }
 
+// Whether the program may start a thread: only then does host.ab load thread-blocks.ab, the threads' own small blocks; otherwise
+// thread-blocks-idle.ab. Any module with the `thread` keyword counts, as does one whose provider or compile-time code could
+// write it. A thread missed here still runs, on the shared heap.
+private fun bootstrapNativeGraphStartsThreads(graph: BootstrapModuleGraph): bool {
+    for (snapshot in graph.orderedSnapshots) {
+        val source = snapshot.source
+        if (snapshot.mayUseRawProvider) return true
+        if (!source.contains("thread")) continue
+        for (token in bootstrapModuleTokens(snapshot)) {
+            if (token.kind() == BOOTSTRAP_TOKEN_THREAD) return true
+        }
+    }
+    false
+}
+
+private fun bootstrapThreadBlocksPath(file: string): string =
+    bootstrapNormalizeModulePath(Path(bootstrapStandardLibraryRoot()).child("abla/runtime/platform/$file").text)
+
 private class BootstrapFastRuntimeArtifact(
     val objectPath: string = "",
     val sourcePath: string = "",
@@ -5354,7 +5375,9 @@ private fun bootstrapFastRuntimePrepare(
         identity = "$identity\n$relative:${snapshot.size}:${snapshot.firstFingerprint}:${snapshot.secondFingerprint}"
     }
     val key = bootstrapFastRuntimeDigest(identity)
-    val artifact = bootstrapFastRuntimeCached(target, hostPath, state.acquire(hostPath).source, emitObject,
+    val joined = bootstrapFastRuntimeJoined(state.acquire(hostPath).source,
+        state.acquire(bootstrapThreadBlocksPath("thread-blocks.ab")).source)
+    val artifact = bootstrapFastRuntimeCached(target, hostPath, joined, emitObject,
         Path("${bootstrapCacheDirectory()}/fast-runtime-v1"), key)
     if (artifact.objectPath != "" && linuxEnvironment("ABLA_SEED_FAST_RUNTIME").value == "1" &&
         !bootstrapFastRuntimeShip(artifact)) {
@@ -5645,11 +5668,15 @@ private fun bootstrapFastRuntimeApply(
 ): void {
     // The freeze is the object's too (frozen.ab, exported as abla_ro_freeze): a program that loaded it calls the object.
     val frozenPath = bootstrapNormalizeModulePath(Path(bootstrapStandardLibraryRoot()).child("abla/runtime/platform/frozen.ab").text)
+    val blocksPath = bootstrapThreadBlocksPath("thread-blocks.ab")
+    val idleBlocksPath = bootstrapThreadBlocksPath("thread-blocks-idle.ab")
     for (index in 0 until snapshots.size) {
         val original = snapshots[index]
         var replacement = ""
         if (original.path == hostPath) replacement = source
         else if (original.path == frozenPath) replacement = bootstrapFastRuntimeFrozenBridge()
+        // The object holds the threads' blocks, and the program's host.ab declares them (bootstrapFastRuntimeJoined).
+        else if (original.path == blocksPath || original.path == idleBlocksPath) replacement = "// (in host.ab)\n"
         if (replacement == "") continue
         val fingerprints = bootstrapModuleFingerprints(replacement)
         val first = bootstrapModuleFingerprintFirst(fingerprints)
@@ -5839,6 +5866,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // Any profile: the idle file only drops the freeze itself, which nothing in such a program calls.
     graph.index.runtimeFrozenIdle = libcPlatform && artifact == "executable" && !bootstrapNativeGraphNeedsFrozen(graph)
     if (graph.index.runtimeFrozenIdle) bootstrapLlvmTraceMemory("frontend.runtime.frozen-idle")
+    graph.index.runtimeThreadBlocksIdle = libcPlatform && artifact == "executable" && !bootstrapNativeGraphStartsThreads(graph)
+    if (graph.index.runtimeThreadBlocksIdle) bootstrapLlvmTraceMemory("frontend.runtime.thread-blocks-idle")
     bootstrapLlvmTraceMemory(
         "frontend.graph-load.source:${orderedSnapshots.size}"
     )

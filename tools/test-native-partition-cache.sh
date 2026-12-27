@@ -40,17 +40,17 @@ find "$cache_directory" -mindepth 1 -maxdepth 1 -type f -delete || exit 1
 write_source() {
     {
         printf 'fun partitionFunction0(value: int): int = value + %s\n' "$1"
-        for index in $(seq 1 95); do
+        for index in $(seq 1 71); do
             printf 'fun partitionFunction%s(value: int): int = value * %s\n' \
                 "$index" "$index"
         done
-        printf 'fun partitionApply(f: (int) -> int, value: int): int = f(value)\n'
-        printf 'fun partitionSum(value: int): int = 0'
-        for index in $(seq 1 95); do
-            printf ' +\n    partitionApply(partitionFunction%s, value)' "$index"
-        done
+        # (Each a function value, chosen in one place: a module past 2 MiB of LLVM text is not partitioned.)
+        printf 'fun partitionPick(index: int): (int) -> int = when (index) {\n'
+        for index in $(seq 1 70); do printf '    %s -> partitionFunction%s\n' "$index" "$index"; done
+        printf '    else -> partitionFunction71\n}\n'
+        printf 'fun partitionSum(value: int): int {\n    var sum = 0\n    for (index in 1 until 72) sum = sum + partitionPick(index)(value)\n    sum\n}\n'
         printf '\nfun partitionCaller(value: int): int = partitionFunction0(value) + 40\n'
-        printf 'fun main: int = if (partitionSum(1) == 4560) partitionCaller(2 - %s) else 0\n' "$1"
+        printf 'fun main: int = if (partitionSum(1) == 2556) partitionCaller(2 - %s) else 0\n' "$1"
     } > "$source_file"
 }
 
@@ -65,7 +65,7 @@ before=$(partition_count)
     ${target_flags[@]+"${target_flags[@]}"} || exit 1
 after_first=$(partition_count)
 first_added=$((after_first - before))
-[[ $first_added -ge 4 ]] || { echo "expected at least four cached partitions, got $first_added" >&2; exit 1; }
+[[ $first_added -ge 3 ]] || { echo "expected at least three cached partitions, got $first_added" >&2; exit 1; }
 
 write_source 2 || exit 1
 "$compiler" build "$source_file" -o "$program" --fast \

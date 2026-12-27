@@ -842,6 +842,7 @@ test-serial: ablac
 	tools/test-valgrind.sh $(COMPILER)
 	tools/test-gc-threads.sh $(COMPILER)
 	tools/test-gc-adaptive-pressure.sh $(COMPILER)
+	tools/test-native-array-cache.sh $(COMPILER)
 	tools/test-x64-library.sh $(COMPILER)
 	tools/test-host-fold.sh $(COMPILER)
 	tools/test-android-rpc-example.sh $(COMPILER)
