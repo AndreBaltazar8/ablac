@@ -409,6 +409,39 @@ fun bootstrapLlvmDebugLine(starts: array<int>, offset: int): int {
     low + 1
 }
 
+// A plain executable needs only line starts and the mapping back through
+// source rewrites. Prepare them outside the per-function memory checkpoint.
+// Keep just the basename in the image, even for an absolute entry path.
+fun bootstrapLlvmPreparePanicSites(var debug: BootstrapLlvmDebug) {
+    for (path in bootstrapIrSourceFiles) {
+        val rewrite = bootstrapSourceRewriteOf(path)
+        debug.rewrites.append(rewrite)
+        if (!path.endsWith(".ab") || path.startsWith("<") || path.contains("/stdlib/") || path.startsWith("stdlib/")) {
+            debug.lineStarts.append([])
+            continue
+        }
+        val source = if (rewrite.originalSource != "") rewrite.originalSource else Path(path).readText()
+        val starts = bootstrapLlvmDebugLineStarts(source)
+        starts.append(source.size)
+        debug.lineStarts.append(starts)
+    }
+}
+
+fun bootstrapLlvmPanicSite(debug: BootstrapLlvmDebug, position: int): string {
+    if (debug.enabled || position < 0) return ""
+    val file = bootstrapIrSourcePositionFile(position)
+    if (file >= debug.lineStarts.size) return ""
+    val starts = debug.lineStarts[file]
+    if (starts.size == 0) return ""
+    val offset = debug.rewrites[file].original(bootstrapIrSourcePositionOffset(position))
+    if (offset < 0 || offset >= starts[starts.size - 1]) return ""
+    val line = bootstrapLlvmDebugLine(starts, offset)
+    val path = bootstrapIrSourceFiles[file].replace("\\", "/")
+    val name = path.slice(path.lastIndexOf("/") + 1)
+    if (name.contains("\n") || name.contains("\r")) return ""
+    "\nat $name:$line:${offset - starts[line - 1] + 1}"
+}
+
 fun bootstrapLlvmDebugBegin(
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram

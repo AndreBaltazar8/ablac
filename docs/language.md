@@ -77,7 +77,9 @@ fun main: int {
   (`processArgumentCount()`, `processArgument(i)`).
 - `exit(code)` from `abla/process/exit` ends the program immediately.
   `panic(message)` prints the message and exits with
-  status 101. A plain release build prints no stack. For a [stack trace](debugging.md),
+  status 101. In a plain native executable a direct call in your code
+  also prints its location, for example `at app.ab:5:17`, when available.
+  This is a single line. For a [stack trace](debugging.md),
   build with `--backtrace` or debug information (`-g`, on by default for
   `build --fast`). The runtime panics the same way, with the reason, on a division
   by zero, an index out of bounds or, in a native executable, a stack

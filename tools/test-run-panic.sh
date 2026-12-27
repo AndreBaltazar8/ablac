@@ -62,7 +62,47 @@ advice explicit.ab
 check "$compiler" run ordinary.ab
 [[ ! -s err ]]
 check "$compiler" run --built explicit.ab
-[[ $(cat err) == 'panic: expected' ]]
+printf 'panic: expected\nat explicit.ab:2:12\n' >expected
+cmp expected err
+# The caller location belongs to the failing expression, even across a
+# thread boundary. Never embed the path from the build host.
+cat >packet.ab <<'AB'
+import "abla/process/exit"
+fun decode(n: int): int {
+    if (n == 0) panic("empty packet $n")
+    10 / n
+}
+AB
+cat >reader.ab <<'AB'
+import "packet.ab"
+import "abla/process/arguments"
+@export("packetIdentity")
+fun packetIdentity(n: int): int = n
+fun main: int {
+    val n = processArgumentCount()
+    val t = thread { decode(n) }
+    await t
+}
+AB
+"$compiler" build "$PWD/reader.ab" -o located
+check ./located
+printf 'panic: empty packet 0\nat packet.ab:3:17\n' >expected
+cmp expected err
+if grep -aFq "$PWD/packet.ab" located; then exit 1; fi
+cat >divide.ab <<'AB'
+import "abla/process/arguments"
+fun main: int = 1 / processArgumentCount()
+AB
+"$compiler" build divide.ab -o divide
+check ./divide
+printf 'panic: division by zero\nat divide.ab:2:17\n' >expected
+cmp expected err
+for flag in -g --backtrace; do
+    "$compiler" build explicit.ab -o traced "$flag"
+    check ./traced
+    grep -Fxq 'panic: expected' err
+    if grep -Fxq 'at explicit.ab:2:12' err; then exit 1; fi
+done
 "$compiler" build explicit.ab -o built --fast
 check ./built
 if grep -F 'help:' err; then exit 1; fi

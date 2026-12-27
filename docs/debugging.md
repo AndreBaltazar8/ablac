@@ -22,7 +22,7 @@ changes again with the default build.
 | Build | Debug information |
 | --- | --- |
 | `ablac build … --fast` (development) | on |
-| `ablac build …` (release: O2, and for WebAssembly LTO + wasm-opt) | off: the output is unchanged |
+| `ablac build …` (release: O2, and for WebAssembly LTO + wasm-opt) | off |
 | `-g` / `--debug` | on, for any build (a release WebAssembly module then skips wasm-opt, whose rewrite would lose the line tables) |
 | `--no-debug` | off, for any build |
 | `ABLA_DEBUG=1` / `ABLA_DEBUG=0` | on / off when no flag says otherwise; also reaches the programs a build program (`buildProgram`, `wasmBuildModule`) builds |
@@ -332,9 +332,14 @@ stack (return addresses: ablac symbolize <binary> <log>):
 load address 0x000055718b500000
 ```
 
-It is opt-in, on the build: a plain release build stays as small and fast as
-before and, when it dies, prints only its message (the panic, or the fault
-and its address), with no stack. Asking for `--backtrace` costs about 9 KB
+A plain native executable prints no stack. A direct call to `panic` in
+your code, or a compiler check such as integer division by zero, can still
+give you a line like `at packet.ab:3:17` after the message. Only the file
+name is included. A check inside a shared runtime helper, such as an array
+bounds check, has no caller location. Use `-g` or `--backtrace` to see the
+stack in those cases.
+
+Asking for `--backtrace` costs about 9 KB
 on a small program, up to 7% in speed from its frame pointers, and a
 `.debug` (or `.dSYM`) file beside the program that needn't ship (the numbers
 are under [Cost](#cost)). There is no run-time switch: what a program prints

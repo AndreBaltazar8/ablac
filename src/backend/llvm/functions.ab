@@ -2027,7 +2027,8 @@ fun bootstrapLlvmEmitIntegerDivision(
     scalar: string,
     opcode: string,
     left: i64*,
-    right: i64*
+    right: i64*,
+    site: string
 ): i64* {
     val type = backend.type(scalar)
     val zero = LLVMBuildICmp(
@@ -2042,7 +2043,7 @@ fun bootstrapLlvmEmitIntegerDivision(
     )
     LLVMBuildCondBr(backend.builder, zero, failed, divide)
     LLVMPositionBuilderAtEnd(backend.builder, failed)
-    val message = "division by zero"
+    val message = "division by zero" + site
     bootstrapLlvmCallNamed(
         backend, "abla_platform_panic",
         [bootstrapLlvmGlobalStringPointer(
@@ -2332,6 +2333,7 @@ fun bootstrapLlvmEmitScalarOperation(
     backend: BootstrapLlvmBackend,
     llvmFunction: i64*,
     var storage: BootstrapLlvmFunctionStorage,
+    debug: BootstrapLlvmDebug,
     instruction: BootstrapInstruction
 ): bool {
     var emitted = false
@@ -2404,7 +2406,7 @@ fun bootstrapLlvmEmitScalarOperation(
                     instruction.opcode == "%") {
                     native = bootstrapLlvmEmitIntegerDivision(
                         backend, llvmFunction, scalar, instruction.opcode,
-                        left, right
+                        left, right, bootstrapLlvmPanicSite(debug, instruction.position)
                     )
                 }
             }
@@ -9300,7 +9302,7 @@ fun bootstrapLlvmEmitFunction(
         }
         var scalarOperation = false
         if (reachable) scalarOperation = bootstrapLlvmEmitScalarOperation(
-            backend, llvmFunction, storage, instruction
+            backend, llvmFunction, storage, debug, instruction
         )
         if (scalarOperation) matched = true
         val frameCell = (opcodeHead == 99 && opcode == "cell.create") &&
@@ -9357,13 +9359,12 @@ fun bootstrapLlvmEmitFunction(
         if (reachable && (opcodeHead == 117 && opcode == "unreachable")) {
             matched = true
             // The text is the panic's message (a non-exhaustive `when` has none).
-            val text = if (instruction.text == "") "non-exhaustive when"
-                else instruction.text
-            // The default message is one global for the module, not one per site.
+            val site = bootstrapLlvmPanicSite(debug, instruction.position)
+            val text = (if (instruction.text == "") "non-exhaustive when" else instruction.text) + site
+            val shared = instruction.text == "" && site == ""
             var message = LLVMGetNamedGlobal(backend.module, "abla.when.nonexhaustive")
-            if (instruction.text != "" || pointerIsNull(message)) message = LLVMBuildGlobalStringPtr(
-                backend.builder, text,
-                if (instruction.text == "") "abla.when.nonexhaustive" else "abla.when.error"
+            if (!shared || pointerIsNull(message)) message = LLVMBuildGlobalStringPtr(
+                backend.builder, text, if (shared) "abla.when.nonexhaustive" else "abla.when.error"
             )
             bootstrapLlvmCallNamed(
                 backend, "abla_platform_panic",
@@ -9452,6 +9453,21 @@ fun bootstrapLlvmEmitFunction(
                     instruction.operands, callOutput,
                     storage.scratch[instructionIndex]
                 )
+                if (instruction.text == "panic" && arguments.size > 0) {
+                    val site = bootstrapLlvmPanicSite(debug, instruction.position)
+                    val declaration = bootstrapIrSourcePositionFile(program.functions[called].position)
+                    if (site != "" && declaration >= 0 &&
+                        bootstrapIrSourceFiles[declaration].endsWith("abla/process/exit/entry.ab")) {
+                        // Only the never-returning edge builds the extra line.
+                        val suffix = LLVMBuildAlloca(backend.builder, backend.valueType, "panic.site")
+                        val message = LLVMBuildAlloca(backend.builder, backend.valueType, "panic.located")
+                        bootstrapLlvmCallNamed(backend, "abla_string_static",
+                            [suffix, bootstrapLlvmConstStringPointer(backend, site, "abla.panic.site"),
+                             LLVMConstInt(backend.i64Type, site.size, 0)], "", true, [false, false, false])
+                        bootstrapLlvmRuntimeCall(backend, "abla_string_concat", message, [arguments[arguments.size - 1], suffix])
+                        arguments[arguments.size - 1] = message
+                    }
+                }
                 val directResult = bootstrapLlvmEmitDirectCall(
                     backend,
                     program.functions[called],
