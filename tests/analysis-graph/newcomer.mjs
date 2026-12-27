@@ -193,3 +193,7 @@ check('logical-value', 'fun main { var x = true\n x &&= 1 }', ['needs boolean va
 check('logical-storage', 'var flag = true\nfun main { flag &&= true }', ['This target cannot be updated'], 'needs boolean');
 check('bitwise-bool', 'fun main { val a = 1 & true }', ['compatible integer operands'], 'complement');
 check('bitwise-unary', 'fun main { val a = ~true }', ['Bitwise complement'], 'compatible integer');
+
+check('infer-map', 'fun main { val m = Map()\n m.set("a", []) }', ['does not determine both map types'], 'not known yet');
+check('infer-recursive', 'fun f(n: int) = f(n)\nfun main {}', ['result type of `f` depends on a recursive call']);
+check('init-loop', 'val a: int = b\nval b: int = a\nfun main {}', ['Top-level values depend on each other in a cycle']);
