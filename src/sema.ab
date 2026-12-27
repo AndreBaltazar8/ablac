@@ -6829,9 +6829,25 @@ fun bootstrapRegionIsScalarLiteral(value: BootstrapExpression): bool {
     kind == "string" || (kind == "string.template" && bootstrapRegionTemplateIsPlain(value)) || kind == "integer" || kind == "float" || kind == "true" || kind == "false" || kind == "null"
 }
 
+/** Whether the default of parameter `parameter` of `name` is being looked through already: `class K(t: int, v: K = K(1))` builds itself for ever. The
+ *  named-argument pass reports such a cycle, but not where two classes have the name. */
+fun bootstrapRegionDefaultIsOpen(open: array<string>?, name: string, parameter: int): bool {
+    if (open == null) return false
+    for (key in open) if (key == "$name#$parameter") return true
+    false
+}
+
+/** `open` with that default added, in an array of its own. */
+fun bootstrapRegionOpenDefault(open: array<string>?, name: string, parameter: int): array<string> {
+    val opened: array<string> = []
+    if (open != null) for (key in open) opened.append(key)
+    opened.append("$name#$parameter")
+    opened
+}
+
 /** bootstrapRegionMadeOfLiterals with the class found by name in the summary's index (one declaration of the name), not by a scan of every
  *  declaration for each value. */
-fun bootstrapRegionMadeOfLiteralsIn(value: BootstrapExpression, summary: BootstrapRegionCallSummary): bool {
+fun bootstrapRegionMadeOfLiteralsIn(value: BootstrapExpression, summary: BootstrapRegionCallSummary, open: array<string>? = null): bool {
     val kind = value.kind
     if (kind == "string" || (kind == "string.template" && bootstrapRegionTemplateIsPlain(value)) || kind == "integer" || kind == "float" || kind == "true" ||
         kind == "false" || kind == "null") return true
@@ -6840,7 +6856,7 @@ fun bootstrapRegionMadeOfLiteralsIn(value: BootstrapExpression, summary: Bootstr
         val angle = value.text.indexOf("<")
         val name = if (angle > 0) value.text.slice(0, angle) else value.text
         val entry = summary.topLevelNames.find(name)
-        if (entry >= 0 && summary.topLevelNames.counts[entry] != 1) return bootstrapRegionMadeOfLiterals(value, summary.declarations)
+        if (entry >= 0 && summary.topLevelNames.counts[entry] != 1) return bootstrapRegionMadeOfLiterals(value, summary.declarations, open)
         var constructor = name == "Map" && value.children.size == 0
         if (entry >= 0) {
             val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
@@ -6849,14 +6865,16 @@ fun bootstrapRegionMadeOfLiteralsIn(value: BootstrapExpression, summary: Bootstr
                 var left = value.children.size
                 while (left < declaration.parameters.size) {
                     if (left >= declaration.parameterDefaults.size ||
-                        !bootstrapRegionMadeOfLiteralsIn(declaration.parameterDefaults[left], summary)) return false
+                        bootstrapRegionDefaultIsOpen(open, name, left) ||
+                        !bootstrapRegionMadeOfLiteralsIn(declaration.parameterDefaults[left], summary,
+                            bootstrapRegionOpenDefault(open, name, left))) return false
                     left = left + 1
                 }
             }
         }
         if (!constructor) return false
     }
-    for (child in value.children) if (!bootstrapRegionMadeOfLiteralsIn(bootstrapRegionArgumentValue(child), summary)) return false
+    for (child in value.children) if (!bootstrapRegionMadeOfLiteralsIn(bootstrapRegionArgumentValue(child), summary, open)) return false
     true
 }
 
@@ -6864,7 +6882,7 @@ fun bootstrapRegionMadeOfLiteralsIn(value: BootstrapExpression, summary: Bootstr
  *  arguments, and the defaults of the parameters it leaves out (`Keeper()` whose `log` defaults to a global is not). A
  *  generic class's call (`Box<string>([])`) is matched by its base name. A call with named arguments is a block of
  *  temporaries, so not one. */
-fun bootstrapRegionMadeOfLiterals(value: BootstrapExpression, declarations: array<BootstrapDeclaration>): bool {
+fun bootstrapRegionMadeOfLiterals(value: BootstrapExpression, declarations: array<BootstrapDeclaration>, open: array<string>? = null): bool {
     val kind = value.kind
     if (kind == "string" || (kind == "string.template" && bootstrapRegionTemplateIsPlain(value)) || kind == "integer" || kind == "float" || kind == "true" ||
         kind == "false" || kind == "null") return true
@@ -6880,14 +6898,16 @@ fun bootstrapRegionMadeOfLiterals(value: BootstrapExpression, declarations: arra
                 var left = value.children.size
                 while (left < declaration.parameters.size) {
                     if (left >= declaration.parameterDefaults.size ||
-                        !bootstrapRegionMadeOfLiterals(declaration.parameterDefaults[left], declarations)) return false
+                        bootstrapRegionDefaultIsOpen(open, name, left) ||
+                        !bootstrapRegionMadeOfLiterals(declaration.parameterDefaults[left], declarations,
+                            bootstrapRegionOpenDefault(open, name, left))) return false
                     left = left + 1
                 }
             }
         }
         if (!constructor) return false
     }
-    for (child in value.children) if (!bootstrapRegionMadeOfLiterals(bootstrapRegionArgumentValue(child), declarations)) return false
+    for (child in value.children) if (!bootstrapRegionMadeOfLiterals(bootstrapRegionArgumentValue(child), declarations, open)) return false
     true
 }
 
