@@ -142,3 +142,6 @@ check('near-borrow', "fun f(var xs: array<int>) { xs.append(1) }\nfun main {}", 
 check('raw-move', "resource class Box\nfun take(own b: Box) {}\nfun main { val b = Box(); take(b) }", ["takes ownership of `b`","move(b)"]);
 check('raw-default-move', 'resource class Ticket(val n: int)\nclass Pair<T>(val a: T, val b: T = a)\nfun main { val pair = Pair(Ticket(1)) }', ['generic call would copy'], 'move(__abla_default_arg');
 check('near-move', "resource class Box\nfun take(own b: Box) {}\nfun main { val b = Box(); take(move(b)) }", [], "takes ownership of `b`", 0);
+check('raw-escape', "resource class Ticket(val n: int)\nfun f(t: Ticket): Ticket = t\nfun main {}", ["`t` is borrowed here"]);
+check('raw-generic-escape', 'resource class Ticket(val n: int)\nclass Box<T>(val value: T)\nfun <T> box(value: T): Box<T> = Box(value)\nfun main { val b = box(Ticket(1)) }', ['generic helper lets a borrowed value escape']);
+check('near-escape', "resource class Ticket(val n: int)\nfun f(t: Ticket): Ticket = Ticket(t.n)\nfun main {}", [], "`t` is borrowed here", 0);
