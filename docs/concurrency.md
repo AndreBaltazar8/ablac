@@ -258,7 +258,12 @@ Any number of threads can send and receive.
 | `cancel()` | refuses further sends and drops what is queued, so every waiting thread returns |
 
 `Channel<int>(0)` panics. So does a send or receive that no other thread
-could ever complete.
+could ever complete. On Linux that includes a program whose threads all wait
+for each other, in a send, a receive or an `await` of a thread: it stops with
+`receive can never finish: …` instead of hanging. The usual cause is a channel
+nobody closed. The check needs every thread to be waiting in one of those
+three ways, so a thread that sleeps, reads input or waits for a `Mutex`
+keeps the program going, and so does a thread started by C code.
 
 Both threads keep what is sent, so a channel carries only values no thread
 can change: numbers, `bool`, `string`, enums, a `TVar` or another channel,

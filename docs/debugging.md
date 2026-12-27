@@ -164,6 +164,11 @@ a plain dotted name as a C++ scope). gdb takes them as they are
 
 ### My program never finishes
 
+On Linux, a program whose threads all wait for each other in channels and
+`await` stops by itself with a panic such as
+`receive can never finish: …`; see [channels](concurrency.md#channels). For any other
+hang, look at where it waits.
+
 Build with `ablac build app.ab --fast -o app`, start `gdb ./app`, then type
 `run` with the program's usual arguments. When it stops making progress,
 press Ctrl-C and type `bt`. Find the first frame in your code. Use

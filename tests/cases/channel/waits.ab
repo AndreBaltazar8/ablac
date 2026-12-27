@@ -1,0 +1,106 @@
+import "abla/channel"
+import "abla/io"
+import "abla/process/time"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native/function-address"
+// Programs in which every thread seems to wait, and one that can still go on: none may be stopped.
+
+trusted noescape extern:"c" fun pthread_create(handle: i64*, attributes: i64*, entry: i64*, argument: i64*): i32
+trusted noescape extern:"c" fun fork(): i32
+trusted noescape extern:"c" fun waitpid(process: i32, status: i64*, options: i32): i32
+trusted noescape extern:"c" fun _exit(status: i32): void
+trusted noescape extern:"intrinsic" fun nativeStaticAllocate(bytes: int): int
+
+val inbox = Channel<int>(1)
+
+trusted fun deliver(argument: i64): i64 {
+    sleep(300)
+    inbox.send(42)
+    i64(0)
+}
+
+fun echoes(rounds: int): int {
+    var total = 0
+    for (round in 0 until rounds) {
+        val left = Channel<int>(1)
+        val right = Channel<int>(1)
+        val echo = thread {
+            while (true) {
+                val x = left.receive() ?? break
+                right.send(x + 1)
+            }
+            right.close()
+        }
+        for (i in 0 until 50) {
+            left.send(i)
+            total = total + (right.receive() ?? 0)
+        }
+        left.close()
+        await echo
+    }
+    total
+}
+
+// Nearly every receive sleeps, and all the others sleep with it.
+fun ring(size: int, rounds: int): int {
+    val first = Channel<int>(1)
+    var last = first
+    val hops: array<Thread<void>> = []
+    for (n in 0 until size) {
+        val source = last
+        val target = Channel<int>(1)
+        hops.append(thread {
+            while (true) {
+                val x = source.receive() ?? break
+                target.send(x + 1)
+            }
+            target.close()
+        })
+        last = target
+    }
+    var total = 0
+    for (i in 0 until rounds) {
+        first.send(i)
+        total = total + (last.receive() ?? 0)
+    }
+    first.close()
+    for (hop in move(hops)) await hop
+    total
+}
+
+trusted fun main {
+    val slow = Channel<int>(1)
+    val sleeper = thread {
+        sleep(150)
+        slow.send(5)
+    }
+    println("after a sleep: ${slow.receive() ?? -1}")
+    await sleeper
+    println("echoes: ${echoes(200)}")
+    println("ring: ${ring(24, 400)}")
+    for (round in 0 until 200) {
+        val outer = thread {
+            val inner = thread { 1 }
+            await inner
+        }
+        await outer
+    }
+    println("joins: done")
+
+    // A forked child has none of the threads that were waiting.
+    val idle = Channel<int>(1)
+    val waiter = thread { val got = idle.receive() }
+    sleep(20)
+    val child = fork()
+    if (child == i32(0)) _exit(i32(if (echoes(4) == 5100) 0 else 1))
+    val status = nativeStaticAllocate(8)
+    waitpid(child, nativePointerFromAddress(status), i32(0))
+    println("child: ${ablaUnsafeLoadI64(nativePointerFromAddress(status)) & 65535}")
+
+    // The last value comes from a thread the program did not start.
+    pthread_create(nativePointerFromAddress(nativeStaticAllocate(8)), nativePointerFromAddress(0),
+        nativePointerFromAddress(nativeFunctionAddress(deliver)), nativePointerFromAddress(0))
+    println("from outside: ${inbox.receive() ?? -1}")
+    idle.send(1)
+    await waiter
+}

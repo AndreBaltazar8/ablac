@@ -14,7 +14,7 @@ cmp "$root/tests/cases/channel/behaviour.expected" "$work/out" || fail 'behaviou
 
 # A channel must preserve order and wake all participants even when collection
 # interrupts a handoff. Compile once per example, then vary the runtime only.
-for case_name in pool pipeline inbox last; do
+for case_name in pool pipeline inbox last waits; do
     base="$root/tests/cases/channel/$case_name"
     "$compiler" build "$base.ab" -o "$work/$case_name"
     for run in 1 2 3; do
@@ -40,7 +40,7 @@ done
 
 # panics <message> <body>: the program stops with it.
 panics() {
-    printf 'import "abla/channel"\nfun main {\n    val c = Channel<int>(%s)\n    %s\n}\n' "$2" "$3" >"$work/panic.ab"
+    printf 'import "abla/channel"\nimport "abla/process/time"\nfun main {\n    val c = Channel<int>(%s)\n    %s\n}\n' "$2" "$3" >"$work/panic.ab"
     "$compiler" build "$work/panic.ab" -o "$work/panic"
     local status=0
     "$root/tools/run-limited.sh" "$work/panic" >"$work/out" 2>&1 || status=$?
@@ -50,6 +50,24 @@ panics() {
 panics "a channel's capacity must be at least 1" 0 'c.close()'
 panics 'receive can never finish' 1 'c.receive()'
 panics 'send can never finish' 1 'for (i in 0 until 2) c.send(i)'
+# Every thread waits, and the program stops instead of hanging (Linux, where the threads can be counted).
+if [[ $(uname -s) == Linux ]]; then
+    panics 'receive can never finish: the channel is empty and every other thread' 1 'val t = thread { c.send(1) }
+    while (true) { val x = c.receive() ?? break }
+    await t'
+    panics 'receive can never finish: the channel is empty and every other thread' 1 'val d = Channel<int>(1)
+    val t = thread { val x = c.receive(); d.send(1) }
+    val y = d.receive()
+    await t'
+    panics 'send can never finish: the channel is full and every other thread' 1 'val t = thread { for (i in 0 until 3) c.send(i) }
+    await t'
+    panics 'waiting for a thread that can never finish' 1 'val t = thread { val x = c.receive() }
+    sleep(50)
+    await t'
+    panics 'the program can never finish: this was the last thread running' 1 'val t = thread { sleep(50) }
+    val x = c.receive()
+    await t'
+fi
 
 # refused <sentence> <program>: the build fails with it.
 refused() {
