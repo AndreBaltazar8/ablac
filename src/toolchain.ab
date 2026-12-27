@@ -1,3 +1,4 @@
+import "image_id.ab"
 import "wasm_javascript.ab"
 import "cli_arguments.ab"
 import "source_rewrite.ab"
@@ -2634,31 +2635,6 @@ var bootstrapRunningImageFirst: int = 41
 var bootstrapRunningImageSecond: int = 101
 var bootstrapRunningImageTail: int = 0
 
-// A little-endian unsigned field of `width` bytes (2, 4 or 8) at `offset` of the head of an image, 0 past its end.
-fun bootstrapImageField(head: string, offset: int, width: int): int {
-    if (offset < 0 || offset + width > head.size) return 0
-    var value = 0
-    var index = width - 1
-    while (index >= 0) {
-        value = value * 256 + head[offset + index]
-        index = index - 1
-    }
-    value
-}
-
-fun bootstrapImageHex(head: string, offset: int, count: int): string {
-    val digits = "0123456789abcdef"
-    val bytes = byteBuffer()
-    var index = 0
-    while (index < count) {
-        val byte = head[offset + index]
-        bytes.appendByteValue(digits[byte / 16])
-        bytes.appendByteValue(digits[byte % 16])
-        index = index + 1
-    }
-    bytes.toText()
-}
-
 // The identity the linker recorded in the running image: the ELF GNU build-id note (lld --build-id=sha1, a hash of the whole output) or the
 // Mach-O LC_UUID (ld64 derives it from the content). Both change whenever any byte of the image does, so a process need not read and hash the
 // whole image (10 MB for the dynamic compiler, 97 MB for the static one: 30 and 80 ms of every build that touches a cache) to key its caches
@@ -2683,35 +2659,8 @@ trusted fun bootstrapRunningImageLinkerId(): string {
     file.close()
     if (total <= 0) return ""
     if (head.size < 64) return ""
-    // ELF64, little endian: the program headers (e_phoff, e_phentsize, e_phnum), the PT_NOTE ones, the notes of type NT_GNU_BUILD_ID (3) named "GNU".
-    if (head[0] == 127 && head[1] == 69 && head[2] == 76 && head[3] == 70 && head[4] == 2 && head[5] == 1) {
-        val headers = bootstrapImageField(head, 32, 8)
-        val entry = bootstrapImageField(head, 54, 2)
-        val count = bootstrapImageField(head, 56, 2)
-        var index = 0
-        while (index < count && entry >= 56) {
-            val at = headers + index * entry
-            if (at + 56 > head.size) break
-            if (bootstrapImageField(head, at, 4) == 4) {
-                var position = bootstrapImageField(head, at + 8, 8)
-                val end = position + bootstrapImageField(head, at + 32, 8)
-                while (position + 12 <= end && position + 12 <= head.size) {
-                    val nameSize = bootstrapImageField(head, position, 4)
-                    val descriptionSize = bootstrapImageField(head, position + 4, 4)
-                    val kind = bootstrapImageField(head, position + 8, 4)
-                    val name = position + 12
-                    val description = name + (nameSize + 3) / 4 * 4
-                    if (kind == 3 && nameSize == 4 && description + descriptionSize <= head.size && head[name] == 71 && head[name + 1] == 78 &&
-                        head[name + 2] == 85 && descriptionSize >= 8 && descriptionSize <= 64) {
-                        return "elf-" + bootstrapImageHex(head, description, descriptionSize) + "-$total-$tailHash"
-                    }
-                    position = description + (descriptionSize + 3) / 4 * 4
-                }
-            }
-            index = index + 1
-        }
-        return ""
-    }
+    val elf = bootstrapElfBuildId(head)
+    if (elf != "") return "$elf-$total-$tailHash"
     // Mach-O 64 (magic 0xfeedfacf, little endian): the load commands follow the 32-byte header; LC_UUID (0x1b) holds 16 bytes.
     if (bootstrapImageField(head, 0, 4) == 4277009103) {
         var commands = bootstrapImageField(head, 16, 4)

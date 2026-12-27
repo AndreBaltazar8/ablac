@@ -72,6 +72,12 @@ if [[ $(uname -s) == Linux ]]; then
     [[ $(< "$out/release-symbolized.txt") == *'crash.ab:7'* ]] ||
         { echo 'symbolize: no crash.ab:7 from release.debug' >&2; cat "$out/release.txt" "$out/release-symbolized.txt" >&2; exit 1; }
     mv "$out/release.debug" "$out/release.moved"
+    printf 'fun main: int = 0\n' >"$out/other.ab"
+    "$compiler" build "$out/other.ab" -o "$out/other" --backtrace --no-cache
+    cp "$out/other.debug" "$out/release.debug"
+    "$compiler" symbolize "$out/release" "$out/release.txt" >"$out/mixed" 2>"$out/mixed.err"
+    grep -Fq 'different build IDs' "$out/mixed.err"
+    rm "$out/release.debug"
     "$compiler" symbolize "$out/release" "$out/release.txt" > "$out/release-without.txt"
     [[ $(< "$out/release-without.txt") != *'crash.ab:7'* ]] ||
         { echo 'symbolize: file:line without release.debug' >&2; exit 1; }
@@ -155,7 +161,7 @@ grep -Fx '#0 __abla_unit.app.dispatch at ./app.ab:0:0' "$out/out"
 grep -F '(inlined by) __abla_unit.app.main' "$out/out"
 printf 'exit.panic at /other/stdlib/abla/process/exit/entry.ab:30:5\n\napp.main at ./app.ab:0:0\n' >"$FRAMES"
 replay
-[[ $(grep -c 'no application source line.*--fast -g' "$out/err") == 1 ]]
+[[ $(grep -c 'no application source line.*exact build.*[.]debug.*--fast -g' "$out/err") == 1 ]]
 replay --raw
 [[ ! -s $out/err ]]
 # The optimizer can inline these down to identical machine call sequences.

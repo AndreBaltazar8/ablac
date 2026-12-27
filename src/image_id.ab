@@ -1,0 +1,61 @@
+import "abla/bytes"
+
+// A little-endian unsigned field of `width` bytes (2, 4 or 8) at `offset` of the head of an image, 0 past its end.
+fun bootstrapImageField(head: string, offset: int, width: int): int {
+    if (offset < 0 || offset + width > head.size) return 0
+    var value = 0
+    var index = width - 1
+    while (index >= 0) {
+        value = value * 256 + head[offset + index]
+        index = index - 1
+    }
+    value
+}
+
+fun bootstrapImageHex(head: string, offset: int, count: int): string {
+    val digits = "0123456789abcdef"
+    val bytes = byteBuffer()
+    var index = 0
+    while (index < count) {
+        val byte = head[offset + index]
+        bytes.appendByteValue(digits[byte / 16])
+        bytes.appendByteValue(digits[byte % 16])
+        index = index + 1
+    }
+    bytes.toText()
+}
+
+// A missing or truncated note is not evidence that two images differ.
+fun bootstrapElfBuildId(head: string): string {
+    if (head.size < 64) return ""
+    // ELF64, little endian: the program headers (e_phoff, e_phentsize, e_phnum), the PT_NOTE ones, the notes of type NT_GNU_BUILD_ID (3) named "GNU".
+    if (head[0] == 127 && head[1] == 69 && head[2] == 76 && head[3] == 70 && head[4] == 2 && head[5] == 1) {
+        val headers = bootstrapImageField(head, 32, 8)
+        val entry = bootstrapImageField(head, 54, 2)
+        val count = bootstrapImageField(head, 56, 2)
+        var index = 0
+        while (index < count && entry >= 56) {
+            val at = headers + index * entry
+            if (at < 0 || at > head.size - 56) break
+            if (bootstrapImageField(head, at, 4) == 4) {
+                var position = bootstrapImageField(head, at + 8, 8)
+                val end = position + bootstrapImageField(head, at + 32, 8)
+                while (position >= 0 && position <= head.size - 12 && position + 12 <= end) {
+                    val nameSize = bootstrapImageField(head, position, 4)
+                    val descriptionSize = bootstrapImageField(head, position + 4, 4)
+                    val kind = bootstrapImageField(head, position + 8, 4)
+                    val name = position + 12
+                    val description = name + (nameSize + 3) / 4 * 4
+                    if (kind == 3 && nameSize == 4 && description + descriptionSize <= end && description + descriptionSize <= head.size && head[name] == 71 && head[name + 1] == 78 &&
+                        head[name + 2] == 85 && descriptionSize >= 8 && descriptionSize <= 64) {
+                        return "elf-" + bootstrapImageHex(head, description, descriptionSize)
+                    }
+                    position = description + (descriptionSize + 3) / 4 * 4
+                }
+            }
+            index = index + 1
+        }
+        return ""
+    }
+    ""
+}
