@@ -23,7 +23,16 @@ fun main {
     }
 }
 `;
+const digits = 'fun main: int { val n = "42".parseDigits() ?? return 2; if (n < 1 || 99 < n) return 1; 0 }';
 const cases = [
+    [digits, ['method.unknown:string.parseDigits']],
+    ['import "abla/integer"\n' + digits, []],
+    [digits.replace('0 }', 'if (true < 2) return 3; 0 }'),
+        ['method.unknown:string.parseDigits', 'comparison.type:bool:i64']],
+    [digits.replace('n < 1 || 99 < n', 'n < true && true < false'),
+        ['method.unknown:string.parseDigits', 'comparison.type:never:bool', 'comparison.type:bool:bool']],
+    ['import "abla/process/exit"\nfun stop(): never = panic("stop")\nfun main { missing(); val n = stop(); if (n < 1) return }',
+        ['call.target:missing', 'comparison.type:never:i64']],
     [qr, ['expected token \`identifier\`']],
     [qr.replace('result.\n', 'result.matrix\n'), []],
     ['fun main { val m = missing(); for (x in m until 3) {}; if (m) return; while (m) break }', ['call.target:missing']],
