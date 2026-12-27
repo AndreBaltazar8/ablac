@@ -1387,23 +1387,65 @@ that fills the kernel send buffer enables writable interest exactly once, then
 removes it after the pending output drains. Ordinary complete writes therefore
 do not issue a poller-control syscall per request.
 
-Linux services can scale that event loop over independent worker processes by
-passing `reusePort = true` to `tcpListenAddress`, `tcpListenIpv6`, `tcpListen`,
-`httpEventServer`, or `httpEventServerHandler`. Every worker binds the same
-address and the kernel distributes new connections with `SO_REUSEPORT`; each
-worker retains its own collector and failure boundary. This is the supported
-parallel service model today. Native `thread` remains appropriate for bounded
-jobs, but a permanently allocating server must not use threads as workers until
-the managed collector can coordinate all thread root stacks.
+### Sharing a port on Linux
 
-```abla fragment
-val server = httpEventServerHandler(
-    handleRequest,
-    ipv4Loopback(8080),
-    reusePort = true
-)
-server.run()
+Run one event loop per **process**. Set `reusePort = true` on every listener,
+including the first. Linux distributes new connections among the workers.
+Requests on one keep-alive connection stay with the same worker. Each process
+has its own heap and router state, so put shared data in a store all workers
+can reach.
+
+Save this as `worker.ab`. Each worker prints the port it bound.
+
+```abla run driver=http-workers
+import "abla/http"
+import "abla/http/event"
+import "abla/integer"
+import "abla/io"
+import "abla/net"
+import "abla/process/arguments"
+
+fun ping(request: HttpRequest): HttpResponse = httpJson("{\"ok\":true,\"id\":42}")
+
+fun main: int {
+    val port = processArgument(0).parseDigits() ?? return 1
+    val router = httpRouter()
+    router.get("/ping", ping)
+    val server = httpEventServer(router, ipv4Loopback(port), reusePort = true)
+    if (server.listenError() != 0) return 1
+    println("${server.localPort()}")
+    server.run()
+}
 ```
+
+Build once and start two workers on the same address. Wait for both to print
+`8080` before sending requests.
+
+```sh
+ablac build worker.ab -o worker
+./worker 8080 & first=$!
+./worker 8080 & second=$!
+```
+
+`run()` watches SIGTERM for the process and drains that worker on shutdown.
+Send it to **each** worker with `kill -TERM "$first" "$second"`, then
+`wait "$first" "$second"`. Calling `run()` inside `thread` fails the compiler's
+shared-global check on the shutdown state. Driving separate loops with
+`step()` in four threads also spent more time in allocation and collection
+and handled fewer requests than one loop in this test.
+
+On a Core i9-13900K with four CPUs for the workers and four for the loopback
+client, the default build served 120,613, 234,020 and 419,577 requests/s
+with one, two and four processes respectively. These are medians of three
+four-second runs after one second of warm-up, with 64 keep-alive connections
+each sending one `GET /ping` at a time. For this measurement only, we raised
+`maximumRequestsPerConnection` from 1,000 to 10,000,000 to keep those
+connections open throughout the run.
+
+`httpEventServerHandler`, `tcpListenAddress`, `tcpListenIpv6` and `tcpListen`
+also accept `reusePort = true`.
+
+### Streaming responses
 
 `abla/http/stream` supplies chunk encoders and decoders, gzip responses, and
 Server-Sent Events framing. The base HTTP client transparently recognizes

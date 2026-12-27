@@ -16,6 +16,7 @@
 #                      always fails)
 #   ```abla run driver=web-service build api.ab beside the integration test
 #   ```abla run driver=tcp-lines   run the turn-based server with two loopback clients
+#   ```abla run driver=http-workers  check two Linux workers sharing a port
 #   ```abla build      a complete program that is compiled but not run
 #                      (servers, programs that read input)
 #   ```abla error      a program that must NOT compile; each `// error: TEXT`
@@ -133,9 +134,9 @@ check_program() { # $1 = mode, $2 = source, $3 = location, $4 = directory
             return
         fi
     fi
-    if [[ $mode == tcp-lines ]]; then
-        if ! node "$project_root/tools/test-doc-tcp-lines.mjs" "$binary" >"$dir/clients.log" 2>&1; then
-            verdict_fail "$dir" "TCP exchange failed" "$dir/clients.log"
+    if [[ $mode == tcp-lines || $mode == http-workers ]]; then
+        if ! node "$project_root/tools/test-doc-$mode.mjs" "$binary" >"$dir/clients.log" 2>&1; then
+            verdict_fail "$dir" "$mode exchange failed" "$dir/clients.log"
             return
         fi
         echo pass >"$dir/result"
@@ -284,6 +285,10 @@ for doc in "$@"; do
         esac
         if [[ $info == "abla run driver=web-service" ]]; then mode=web-service; fi
         if [[ $info == "abla run driver=tcp-lines" ]]; then mode=tcp-lines; fi
+        if [[ $info == "abla run driver=http-workers" ]]; then
+            mode=http-workers
+            if [[ $(uname -s) != Linux ]]; then mode=build; fi
+        fi
         dir=$doc_dir/run-$n
         mkdir -p "$dir"
         cp -R "$doc_dir/files/." "$dir/"
