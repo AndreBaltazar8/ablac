@@ -8,8 +8,8 @@
 #     tests/cases/modules program that is still there;
 #   - every standard-library module (stdlib/abla/**/entry.ab) is reached by some case, through its imports, directly or
 #     not, or has a line in tests/cases/parity/uncovered-modules.txt with the reason. A line there for a module a case
-#     reaches now is stale and fails, and so does a line the branch adds (against its merge base with origin/master,
-#     when there is one): the list only shrinks, so a new module comes with a case that reaches it.
+#     reaches now is stale and fails, and so does a line the branch adds (against ABLA_PARITY_BASE in CI, otherwise
+#     the merge base with origin/master when available): the list only shrinks, so a new module comes with a case that reaches it.
 #
 #   tools/test-compile-time-parity-guard.sh
 set -euo pipefail
@@ -124,11 +124,22 @@ done < <(comm -12 "$work/exempt" "$work/reached")
 while read -r module; do
     fail "$uncovered lists $module, which isn't a module"
 done < <(comm -13 "$work/modules" "$work/exempt")
-# The list only shrinks: no line the merge base doesn't have.
-if base=$(git merge-base HEAD origin/master 2>/dev/null) && git cat-file -e "$base:$uncovered" 2>/dev/null; then
+# A shallow CI checkout need not contain origin/master. A supplied base is
+# mandatory: a missing commit or file must not turn this check into a pass.
+base=${ABLA_PARITY_BASE:-}
+if [[ -z $base ]]; then
+    base=$(git merge-base HEAD origin/master 2>/dev/null || true)
+    if [[ -n $base ]] && ! git cat-file -e "$base:$uncovered" 2>/dev/null; then base=; fi
+fi
+if [[ -n $base ]]; then
+    git show "$base:$uncovered" | sed 's/#.*//' | awk '$1 != "" { print $1 }' | sort > "$work/previous"
+    comm -13 "$work/previous" "$work/exempt" > "$work/added"
+    echo "parity guard: compared $uncovered with $base"
     while read -r module; do
         fail "$uncovered gains $module (the list only shrinks: a module needs a parity case that reaches it)"
-    done < <(comm -13 <(git show "$base:$uncovered" | sed 's/#.*//' | awk '$1 != "" { print $1 }' | sort) "$work/exempt")
+    done < "$work/added"
+else
+    echo "parity guard: skipped comparison of $uncovered (no local baseline)"
 fi
 
 (( failed == 0 )) || exit 1
