@@ -176,3 +176,13 @@ check('call-result', 'fun main { val a = 1\n val x = (a+2)(4) }', ['an `int`, wh
 check('fill-count', 'fun main { val a = filledArray("a",1) }', ['an `int` count'], 'fill value');
 check('fill-arity', 'fun main { val a = filledArray(1) }', ['`filledArray` expects 2 arguments']);
 check('fill-element', 'fun main { val a = filledArray(0, []) }', ['needs a fill value'], 'count.');
+
+check('bare-class', 'class Point(val x: int)\nfun main { val a = Point }', ['Call its constructor'], 'enum name');
+const enumA = 'enum A { X, Y }\nfun main { val a = ';
+check('bare-enum', enumA + 'A }', ['Choose one of its variants'], 'class name');
+check('enum-call', enumA + 'A(1) }', ['An enum has no constructor']);
+check('enum-number', enumA + 'A.fromValue() }', ['`A.fromValue` expects one argument']);
+check('enum-order', enumA + 'A.X < A.Y }', ['no implicit order'], 'Equality requires');
+check('enum-compare', enumA + 'A.X == 1 }', ['variants of the same enum'], 'implicit order');
+check('parent-interface', 'interface I: Missing\nfun main {}', ['No interface named `Missing`'], 'more than once');
+check('repeat-interface', 'interface I\ninterface J: I, I\nfun main {}', ['interface `I` more than once'], 'No interface');
