@@ -417,6 +417,7 @@ test-serial: ablac
 	tools/test-text-blocks.sh $(COMPILER)
 	tools/test-parse-errors-stop.sh $(COMPILER)
 	tools/test-return-type-diagnostic.sh $(COMPILER)
+	node tools/test-semantic-sentences.mjs
 	tools/test-diagnostic-hints.sh $(COMPILER)
 	tools/test-parse-error-flood.sh $(COMPILER)
 	tools/test-beginner-typos.sh $(COMPILER)
