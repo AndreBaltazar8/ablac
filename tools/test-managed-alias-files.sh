@@ -31,7 +31,8 @@ done
 
 cp "$cases/main.ab" "$cases/holder.ab" "$output/aligned/"
 cp "$cases/main.ab" "$output/shifted/"
-{ echo '// Every offset after this line moves.'; cat "$cases/holder.ab"; } \
+# On the first line, so no line number moves: a checked index names its own.
+{ printf '/* Every offset after this moves. */ '; cat "$cases/holder.ab"; } \
     > "$output/shifted/holder.ab"
 
 "$compiler" build "$output/aligned/main.ab" -o "$output/program"
