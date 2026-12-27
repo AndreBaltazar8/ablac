@@ -23343,6 +23343,7 @@ fun bootstrapInferMember(
             }
             if (bootstrapPendingTypedHelp == "" && privateField == "" &&
                 (bootstrapCollectSentences || analyzer.display != null)) {
+                bootstrapPendingTypedHelp = bootstrapWrappedMember(analyzer, receiver, expression, false)
                 if (expression.text == "ok" && receiver == "HttpClientResult" && bootstrapCliTypeFrom(analyzer, receiver, "http"))
                     bootstrapPendingTypedHelp = "Check `.succeeded` and `.complete` first, then check `.response.status` for the HTTP status."
                 if (expression.text == "value") {
@@ -23373,7 +23374,7 @@ fun bootstrapInferMember(
             else analyzer.fail(code)
             // A field of a value that can be null: `?.` reads it only when there is one (the editor's fix).
             val inner = if (bootstrapIsNullableType(receiver)) receiver.slice(9, receiver.size) else ""
-            if (inner != "" && (analyzer.fieldType(inner, expression.text) != "unknown" || expression.text == "size" &&
+            if (!specific && inner != "" && (analyzer.fieldType(inner, expression.text) != "unknown" || expression.text == "size" &&
                 (inner == "string" || bootstrapIsArrayType(inner) || bootstrapIsMapType(inner)))) analyzer.diagnostics =
                 "${analyzer.diagnostics}help: `${bootstrapShownType(receiver)}` can be null here: use `?.${expression.text}` to read `${expression.text}` only when there is a value (the result can be null too), or check it for null first\n"
             else if (!specific && privateField == "") analyzer.fieldHelp(receiver, expression.text)
@@ -25732,6 +25733,35 @@ private fun bootstrapSortRepair(var analyzer: BootstrapAnalyzer, base: string, e
     "Use `.sortedBy` with a two-argument block that compares an orderable field or a derived key. It returns a new array."
 }
 
+// Look through one layer only. Do not retry inference or record a use of the member.
+private fun bootstrapOffersMember(var analyzer: BootstrapAnalyzer, owner: string, name: string, call: bool): bool {
+    if (bootstrapBuiltinMemberKey(owner, name) != "") return call == (name != "size")
+    if (!call) return analyzer.fieldType(owner, name) != "unknown" && analyzer.canReadField(owner, name)
+    val index = analyzer.methodDeclarations.find(owner, name)
+    if (index < 0 || analyzer.privateExtensionModule(owner, name) != "") return false
+    val method = analyzer.methodDeclarations.declarations[index]
+    if (method.kind != "fun" || (analyzer.trustedDepth == 0 && bootstrapTrustedOnlySpec(method) != "")) return false
+    if (method.extensionOwner != "") return analyzer.declarationReachable(method)
+    !method.isPrivate || bootstrapGenericSourceFile(method.sourceIdentity) == bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
+}
+
+private fun bootstrapWrappedMember(var analyzer: BootstrapAnalyzer, owner: string, expr: BootstrapExpression, call: bool): string {
+    val nullable = bootstrapIsNullableType(owner)
+    if (!nullable && (!bootstrapIsResultType(owner) || !bootstrapCliTypeFrom(analyzer, owner, "result"))) return ""
+    val args = bootstrapGenericInstanceArguments(owner)
+    val inner = if (nullable) owner.slice(9, owner.size) else if (args.size == 1) args[0] else ""
+    if (inner == "" || !bootstrapOffersMember(analyzer, inner, expr.text, call)) return ""
+    val shown = bootstrapShownCodeType(owner)
+    if (nullable) return "`$shown` can be null here: use `?.${expr.text}` or check it for null first."
+    val value = expr.children[0]
+    val base = if (value.kind == "identifier") bootstrapRepairSource(analyzer, value) else ""
+    val name = if (base == "") "opened" else base
+    val bind = if (base == "") "Bind it to `val opened` first. " else ""
+    if (bootstrapGenericInstanceGeneric(owner) == "ResourceResult")
+        return "`$shown` wraps the resource. ${bind}Use `when ($name)` with `is ResourceOk<${bootstrapShownCodeType(inner)}> -> move($name.value)`, a `ResourceErr` arm and `else`."
+    "`$shown` wraps the value. ${bind}Handle `$name is Err` before using `$name.value`, or use `?? return` in a function returning a `Result`."
+}
+
 private fun bootstrapTextFieldHelp(var analyzer: BootstrapAnalyzer, owner: string, value: BootstrapExpression): string {
     if (analyzer.findKind(owner) != "class") return ""
     val base = bootstrapRepairReceiver(analyzer, value)
@@ -25748,6 +25778,8 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
     val target = call.children[0]
     val base = bootstrapRepairReceiver(analyzer, target)
     val arg = if (call.children.size == 2) bootstrapRepairSource(analyzer, call.children[1]) else ""
+    val wrapped = bootstrapWrappedMember(analyzer, receiver, call, true)
+    if (wrapped != "") return wrapped
     if (method == "get" && receiver == "HttpClient" && base != "" && arg != "" &&
         bootstrapCliTypeFrom(analyzer, receiver, "http") &&
         (call.children[1].kind == "string.template" || analyzer.ownershipExpressionType(call.children[1]) == "string"))

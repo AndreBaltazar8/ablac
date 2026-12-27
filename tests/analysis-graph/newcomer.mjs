@@ -45,3 +45,9 @@ check('json-failure', 'import "abla/io"\nimport "abla/json"\nfun main { val pars
 check('reason-first', 'import "abla/io"\nclass Fault(val reason: string, val error: string)\nfun f(p: Fault) { println(p) }\nfun main {}', ['${p.reason}'], 'p.error');
 check('error-last', 'import "abla/io"\nclass Fault(val message: int, val error: string)\nfun f(p: Fault) { println(p) }\nfun main {}', ['${p.error}'], 'p.message');
 check('template-number', 'import "abla/io"\nclass Code(val message: int)\nfun main { val p = Code(2); println("$p") }', [], 'p.message');
+
+const reader = 'import "abla/csv/file"\nimport "abla/fs"\nfun main { val input = csvFile(Path("x"))\n';
+check('wrapped-reader', reader + 'val row = input.nextRow() }', ['is ResourceOk<CsvFileReader> -> move(input.value)', 'ResourceErr']);
+check('wrapped-miss', reader + 'input.unknown() }', [], 'move(input.value)');
+check('wrapped-result', 'import "abla/result"\nclass Box(val count: int)\nfun f(r: Result<Box>) { val n = r.count }\nfun main {}', ['r is Err', 'r.value']);
+check('wrapped-null', 'fun f(s: string?) { val x = s.slice(1) }\nfun main {}', ['?.slice']);
