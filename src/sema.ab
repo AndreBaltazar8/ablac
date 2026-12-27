@@ -25812,6 +25812,22 @@ private fun bootstrapTextFieldHelp(var analyzer: BootstrapAnalyzer, owner: strin
     ""
 }
 
+private fun bootstrapIndexedByteHelp(var analyzer: BootstrapAnalyzer, index: BootstrapExpression, literal: BootstrapExpression?): string {
+    if (index.kind != "index" || index.children.size != 2 || analyzer.ownershipExpressionType(index.children[0]) != "string") return ""
+    val base = bootstrapRepairSource(analyzer, index)
+    val why = "Indexing a string gives one UTF-8 byte as an `int`."
+    if (literal == null) {
+        if (base == "") return "$why Compare it with `'0'` and `'9'` for an ASCII digit."
+        return "$why For an ASCII digit, bind the byte once and check that it is between `'0'` and `'9'` inclusive."
+    }
+    if (literal.kind != "string") return ""
+    val text = bootstrapRepairSource(analyzer, literal)
+    if (text.size == 3 && text[0] == 34 && text[2] == 34 && text[1] >= 32 && text[1] < 127 &&
+        text[1] != 39 && text[1] != 92 && text[1] != 96)
+        return "$why Compare with `'${text.slice(1, 2)}'` instead of `$text`."
+    "$why A string can span several bytes. Compare text with text."
+}
+
 private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiver: string, call: BootstrapExpression): string {
     val method = call.text
     val target = call.children[0]
@@ -25819,6 +25835,10 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
     val arg = if (call.children.size == 2) bootstrapRepairSource(analyzer, call.children[1]) else ""
     val wrapped = bootstrapWrappedMember(analyzer, receiver, call, true)
     if (wrapped != "") return wrapped
+    if (method == "isDigit" && receiver == "i64" && call.children.size == 1) {
+        val help = bootstrapIndexedByteHelp(analyzer, target, null)
+        if (help != "") return help
+    }
     if (method == "get" && receiver == "HttpClient" && base != "" && arg != "" &&
         bootstrapCliTypeFrom(analyzer, receiver, "http") &&
         (call.children[1].kind == "string.template" || analyzer.ownershipExpressionType(call.children[1]) == "string"))
@@ -28410,6 +28430,10 @@ fun bootstrapInferComparison(
         val sentence = bootstrapComparisonHelp(expression.kind, left, right)
         analyzer.headline(bootstrapComparisonSentence(expression.kind, left, right), sentence,
             if (bootstrapSendSpelling(analyzer, expression)) "`<-` compares with a negative value. ${bootstrapChannelSendHelp()}"
+            else if (left == "i64" && right == "string")
+                bootstrapIndexedByteHelp(analyzer, expression.children[0], expression.children[1])
+            else if (right == "i64" && left == "string")
+                bootstrapIndexedByteHelp(analyzer, expression.children[1], expression.children[0])
             else if ((expression.kind == "==" || expression.kind == "!=") &&
                 ((left == "string" && right == "null") || (left == "null" && right == "string")))
                 "A `string` cannot be null. If the value can be missing, use `string?` in its declaration."

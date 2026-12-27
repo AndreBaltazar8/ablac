@@ -73,3 +73,9 @@ check('port-missing', 'import "./port-absent"\nfun main {}', [], 'Include the fi
 mkdirSync(resolve(directory, 'port-sub'), {recursive: true});
 writeFileSync(resolve(directory, 'port-sub/part.ab'), 'fun nested(): int = 2\n');
 check('port-dir', 'import "port-sub/part"\nfun main {}', ['import "port-sub/part.ab"']);
+
+check('port-byte', 'fun f(s: string): bool = s[0] == "4"\nfun main {}', ['UTF-8 byte', "'4'"]);
+check('port-multibyte', 'fun f(s: string): bool = "é" != s[0]\nfun main {}', ['UTF-8 byte'], "'é'");
+check('port-number', 'fun f(n: int): bool = n == "4"\nfun main {}', [], 'UTF-8 byte');
+check('port-digit', 'fun f(s: string): bool = s[0].isDigit()\nfun main {}', ['UTF-8 byte', 'ASCII digit']);
+check('port-int-digit', 'fun f(n: int): bool = n.isDigit()\nfun main {}', [], 'ASCII digit');
