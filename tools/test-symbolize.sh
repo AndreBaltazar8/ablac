@@ -125,6 +125,7 @@ if printf 'panic: boom\n' | "$compiler" symbolize "$out/crash" > /dev/null 2> "$
     exit 1
 fi
 grep -q 'no stack' "$out/none.err" || { echo 'symbolize: no reason for a text without a stack' >&2; exit 1; }
+grep -F -- '--backtrace for a release build' "$out/none.err" >/dev/null
 echo 'symbolize: a crash stack comes back with its functions and file:line, the inlined frames included'
 # A fixed symbolizer transcript makes this independent of LLVM's inlining choices.
 mkdir "$out/bin"
