@@ -139,3 +139,6 @@ check('class-capture', boxThread + 'b.n = 2 }; await t }', ['cannot capture `b` 
 check('class-other-write', boxThread + 'b.n = 2; stop = true }; await t }', ['cannot assign', 'cannot capture'], '', 2);
 check('raw-borrow', "fun f(xs: array<int>) { xs.append(1) }\nfun main {}", ["parameter `xs` is borrowed for reading"]);
 check('near-borrow', "fun f(var xs: array<int>) { xs.append(1) }\nfun main {}", [], "parameter `xs` is borrowed for reading", 0);
+check('raw-move', "resource class Box\nfun take(own b: Box) {}\nfun main { val b = Box(); take(b) }", ["takes ownership of `b`","move(b)"]);
+check('raw-default-move', 'resource class Ticket(val n: int)\nclass Pair<T>(val a: T, val b: T = a)\nfun main { val pair = Pair(Ticket(1)) }', ['generic call would copy'], 'move(__abla_default_arg');
+check('near-move', "resource class Box\nfun take(own b: Box) {}\nfun main { val b = Box(); take(move(b)) }", [], "takes ownership of `b`", 0);

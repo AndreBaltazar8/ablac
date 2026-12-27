@@ -159,7 +159,7 @@ absent local-json 'identifier:row'
 if "$compiler" --emit-llvm "$project_root/tests/cases/affine-default/invalid.ab" >/dev/null 2>"$output_directory/ticket.log"; then
     exit 1
 fi
-expect ticket 'help: this value has a single owner: give it away with move(name), after which the name can no longer be used'
+expect ticket 'error[E_SEMANTIC]: This operation takes ownership of `ticket`. Pass `move(ticket)` to give it up.'
 absent ticket '.clone()'
 expect arguments 'help: no overload of `pick` matches this call with argument types `(string)`.'
 expect arguments 'help: `Box<int>.take` takes `int` there, and this argument is `int?`'
