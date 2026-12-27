@@ -165,3 +165,8 @@ check('near-break', "fun main { while (true) break }", [], "`break` inside a loo
 check('raw-remainder', 'fun main { val x = 1 % 0 }', ['divisor of `%` is always zero']);
 check('raw-division', "fun main { val x = 10 / (2 - 2) }", ["divisor of `/` is always zero"]);
 check('near-division', "fun main { val x = 10 / 2 }", [], "divisor of `/` is always zero", 0);
+
+check('move-count', 'fun main { move() }', ['`move` expects one argument']);
+check('move-expression', 'fun main { move(2) }', ['`move` needs a local']);
+check('move-binding', 'resource class Token(val id: int)\nfun consume(own token: Token): int = token.id\nfun main { val tokens: Map<string, Token> = Map()\n for (token in tokens.values()) consume(move(token)) }', ['is not a local you can move from'], 'needs a local');
+check('store-borrow', 'class Name(var text: string)\nclass Couple(val a: Name, val b: Name)\nfun main { val out: array<Couple> = []\n val a = Name("x")\n for (i in 0 until 2) out.append(Couple(a, Name("y"))) }', ['Storing this borrowed value']);
