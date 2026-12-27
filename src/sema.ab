@@ -19655,11 +19655,13 @@ class BootstrapAnalyzer(
         val operation = expression.kind
         val operands: array<BootstrapExpression> = []
         this.appendLogicalOperands(expression, operation, operands)
+        var before = this.errors
         var inferred = this.infer(operands[0])
         var noValue = false
         if (inferred != "bool") {
             noValue = inferred == "void" && this.reportMissingActionValue(expression, operands[0])
-            if (!noValue) this.failLogicalOperand(expression, operands[0], inferred, "target")
+            if (!noValue && !(inferred == "unknown" && this.errors > before && (bootstrapCollectSentences || this.display != null)))
+                this.failLogicalOperand(expression, operands[0], inferred, "target")
         }
         val previousScope = this.enterScope()
         var operand = 1
@@ -19667,8 +19669,10 @@ class BootstrapAnalyzer(
             this.addNullableRefinements(
                 operands[operand - 1], operation == "&&"
             )
+            before = this.errors
             inferred = this.infer(operands[operand])
             if (inferred != "bool" && !noValue &&
+                !(inferred == "unknown" && this.errors > before && (bootstrapCollectSentences || this.display != null)) &&
                 !(inferred == "void" && this.reportMissingActionValue(expression, operands[operand]))) {
                 this.failLogicalOperand(expression, operands[operand], inferred, "operand")
             }
@@ -22800,7 +22804,7 @@ fun bootstrapInferCall(
                     bootstrapArgumentHelp(shown, expected, actual)
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument)
                 analyzer.argumentSentence(expression.children[argument], shown, argument + 1, expected, actual)
-                if (!localCallable && (shown == "jsonParse" || shown == "httpIpv4Client" || shown == "httpPostJson")) {
+                if (!localCallable && (shown == "jsonParse" || shown == "httpIpv4Client" || shown == "httpPostJson" || shown == "fileLines")) {
                     val sentence = analyzer.nextSentence
                     if (sentence != null) {
                         val repair = bootstrapClientArgumentRepair(analyzer, expression.text, shown, argument, actual)
@@ -23991,6 +23995,19 @@ fun bootstrapInferMemberCall(
                 bootstrapMethodArityHelp(receiver, expression.text, requiredCount, parameterCount, suppliedCount)
             analyzer.aritySentence("`${bootstrapShownCodeType(receiver)}.${bootstrapDiagnosticMethod(expression.text)}`",
                 requiredCount, parameterCount, suppliedCount)
+            if (receiver == "Json" && suppliedCount == 0 && requiredCount == 1 &&
+                (expression.text == "intOrNull" || expression.text == "stringOrNull" || expression.text == "boolOrNull") &&
+                bootstrapCliTypeFrom(analyzer, receiver, "json")) {
+                val target = expression.children[0]
+                val sentence = analyzer.nextSentence
+                if (sentence != null && target.kind == "member.call" && target.text == "get" && target.children.size == 2 &&
+                    target.children[0].kind == "identifier" && analyzer.findType(target.children[0].text) == "Json") {
+                    val base = bootstrapRepairReceiver(analyzer, target.children[0])
+                    val key = bootstrapRepairSource(analyzer, target.children[1])
+                    if (base != "" && key != "") analyzer.headline(sentence.text, sentence.replaces,
+                        "Pass the key directly: `$base.${expression.text}($key)`. A missing or wrongly typed field gives `null`.")
+                }
+            }
             if (receiver == "Cli" && expression.text == "parse" && suppliedCount == 0 &&
                 bootstrapCliTypeFrom(analyzer, receiver, "args"))
                 analyzer.headline("`Cli.parse` expects one argument, but this call supplies none.", bootstrapPendingTypedHelp,
@@ -25536,6 +25553,8 @@ private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: Bo
         val type = bootstrapBorrowElementType(arguments[0])
         val array = bootstrapIsArrayType(type)
         val input = bootstrapRepairReceiver(analyzer, call.children[0])
+        if (name == "parseJson" && type == "string")
+            return "Use `jsonParse` from `abla/json`. Check `.succeeded` before reading `.value`."
         if (name == "fetch" && type == "string")
             return "Use a client from `abla/http` with `.send(httpGet(\"/\"))`. Give the host to the client and the path to `httpGet`. The call blocks."
         if (name == "httpFile" && type == "string") {
@@ -25611,6 +25630,9 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
         if (method == "unwrapOr" && call.children.size == 2)
             return if (base == "" || arg == "") "Supply a default with `??`." else "Use `$base ?? $arg` for a default when the value is null."
     }
+    if (method == "unwrap" && call.children.size == 1 && bootstrapGenericInstanceGeneric(receiver) == "ResourceResult" &&
+        bootstrapCliTypeFrom(analyzer, receiver, "result"))
+        return "Use `when` on the result. Move its `.value` in the `ResourceOk` arm, handle `ResourceErr` and include `else`."
     if (method == "clone" && analyzer.isChannelType(receiver))
         return "Several threads can use the same channel directly. Capture it without calling `clone()`."
     if (method == "isClosed" && analyzer.isChannelType(receiver))
@@ -25638,6 +25660,8 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
         if (method == "shift") return "Check that the array is nonempty before using `$base.removeAt(0)`."
         if (method == "includes" && bootstrapEqualityByValueType(bootstrapArrayElementType(receiver)))
             return if (arg == "") "Use `.contains`." else "Use `$base.contains($arg)`."
+        if (method == "remove" && call.children.size == 2)
+            return "Use `removeAt` with an index. To find an element, import `abla/array/query` and use `indexOfFirst`. Check for `-1` before removing."
         if (method == "indexOf") return "Import `abla/array/query` and use `$base.indexOfFirst` with a predicate matching the element."
         if (method == "forEach") return if (base == "") "Visit each element with a `for` loop." else "Use `for (x in $base) { … }` to visit each element."
     }
@@ -25850,6 +25874,8 @@ private fun bootstrapClientArgumentRepair(var analyzer: BootstrapAnalyzer, targe
     if (function < 0) return ""
     val source = analyzer.declarations[function].sourceIdentity
     if (!bootstrapStandardLibraryModuleSource(source)) return ""
+    if (name == "fileLines" && index == 0 && actual == "string" && source.endsWith("/abla/io/lines/entry.ab"))
+        return "Import `abla/fs` and wrap the file name in `Path(...)`."
     if (name == "jsonParse" && index == 0 && actual == "FileReadResult" &&
         source.endsWith("/abla/json/entry.ab") && bootstrapCliTypeFrom(analyzer, actual, "sys/linux/fs"))
         return bootstrapFileTextRepair()

@@ -583,3 +583,94 @@ AB
 reject --emit-llvm main.ab
 expect 'array from `.values()`'
 expect 'before the map goes out of scope'
+
+# Everyday tools. Keep these cases independent so the first refusal can't mask the next.
+cat >main.ab <<'AB'
+import "abla/json"
+fun main {
+    val parsed = parseJson("{}")
+    val cfg = jsonParse("{}").value
+    val port = cfg.get("port").intOrNull() ?? 80
+}
+AB
+reject --emit-llvm main.ab
+expect 'Use `jsonParse` from `abla/json`'
+expect 'cfg.intOrNull("port")'
+
+cat >main.ab <<'AB'
+import "abla/io/lines"
+fun main {
+    val input = fileLines("log").unwrap()
+}
+AB
+reject --emit-llvm main.ab
+expect 'wrap the file name in `Path(...)`'
+expect 'in the `ResourceOk` arm'
+
+cat >main.ab <<'AB'
+fun main {
+    val items = ["a"]
+    items.remove("a")
+}
+AB
+reject --emit-llvm main.ab
+expect 'Check for `-1` before removing'
+
+cat >main.ab <<'AB'
+fun main {
+    var score = 0
+    when (score) {
+        0 -> score++
+        else -> score--
+    }
+}
+AB
+reject --emit-llvm main.ab
+expect 'score += 1'
+expect 'score -= 1'
+
+cat >main.ab <<'AB'
+class Reply(val status: int)
+fun main {
+    val reply = Reply(200)
+    if (reply.ok && reply.status == 200) {}
+    if (false || reply.ready) {}
+    if (true && 3) {}
+}
+AB
+reject --emit-llvm main.ab
+expect 'member:Reply.ok'
+expect 'member:Reply.ready'
+expect 'right operand is `int`'
+[[ $(grep -c '^detail: logical.type' log) == 1 ]] || { cat log; exit 1; }
+
+cat >main.ab <<'AB'
+fun main {
+    var used = 0
+    used++
+    used += 1
+    used--;
+    used += 2
+    val error =
+}
+AB
+reject --emit-llvm main.ab
+expect 'used += 1'
+expect 'used -= 1'
+expect 'Give `error` a value'
+absent 'E_PARSE_STATEMENT_SEPARATOR'
+
+# A method named get can return a Json without being a JSON field lookup.
+cat >main.ab <<'AB'
+import "abla/json"
+class Box() {
+    fun get(key: string): Json = jsonParse("0").value
+}
+fun main {
+    val box = Box()
+    val number = box.get("n").intOrNull()
+}
+AB
+reject --emit-llvm main.ab
+expect 'Json.intOrNull'
+absent 'box.intOrNull'
