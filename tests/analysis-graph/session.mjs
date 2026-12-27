@@ -1458,7 +1458,31 @@ async function completionHeaders(mode) {
     assert.equal(functions.items.find(i => i.name === 'sigBroken').signature, '');
 }
 
+async function unfinishedLambdaMember(mode) {
+    // The input type is known before the key type can be inferred.
+    const source = 'import "abla/array/sort"\nimport "row.ab"\n' +
+        'fun sort(rows: array<Row>) {\n    val result = rows.sortedByKey { row -> row. }\n}\nfun main {}\n';
+    const p = fixture('lambda-dot-' + mode, { 'main.ab': source, 'row.ab': 'class Row(val date: string)\n' });
+    const main = uri(path.join(p, 'main.ab'));
+    const s = await start(p, { mode });
+    try {
+        for (const [index, field] of ['', 'da', 'date', ''].entries()) {
+            const text = source.replace('row. }', 'row.' + field + ' }');
+            await succeeded(s, index ? 'document/change' : 'document/open', { uri: main, text, version: index + 1 });
+            const a = await s.analyze();
+            if (field === 'date') noErrors(a);
+            else if (field) assert.ok(errors(a).some(([, code]) => code === 'E_SEMANTIC'));
+            else assert.ok(errors(a).some(([, code]) => code === 'E_PARSE_EXPECTED_TOKEN'));
+            const members = await succeeded(s, 'query/members', {
+                uri: main, offset: text.lastIndexOf('row.') + 4 + (field === 'da' ? 2 : 0), revision: a.revision,
+            });
+            assert.ok(members?.items.some(item => item.name === 'date'), JSON.stringify(members));
+        }
+    } finally { await s.close(); }
+}
+
 async function ownMembers(mode) {
+    await unfinishedLambdaMember(mode);
     const body = [
         'class Box<T>(val item: T) {',
         '    fun first(): T = item',
