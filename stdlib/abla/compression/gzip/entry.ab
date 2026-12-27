@@ -449,13 +449,17 @@ private trusted fun deflateCompress(input: string, searchLimit: int): string {
     val head: array<int> = []
     val prev: array<int> = []
     val headSize = 1 << hashBits
+    // Search includes the position exactly 32768 bytes back, even after
+    // inserting the current one. A 65536-slot ring keeps both links alive.
+    // For shorter inputs every indexed position is below size.
+    val links = if (size < 65536) size else 65536
     var table = 0
     if (native) {
-        table = ablaUnsafePointerAddress(ablaUnsafeAllocate((headSize + size) * 4))
-        for (i in 0 until headSize + size) ablaUnsafeStoreU32(nativePointerFromAddress(table + i * 4), 0)
+        table = ablaUnsafePointerAddress(ablaUnsafeAllocate((headSize + links) * 4))
+        for (i in 0 until headSize + links) ablaUnsafeStoreU32(nativePointerFromAddress(table + i * 4), 0)
     } else {
         for (i in 0 until headSize) head.append(-1)
-        for (i in 0 until size) prev.append(-1)
+        for (i in 0 until links) prev.append(-1)
     }
     val prevAt = table + headSize * 4
     val data = if (portable) 0 else ablaUnsafeStringAddress(input)
@@ -482,7 +486,7 @@ private trusted fun deflateCompress(input: string, searchLimit: int): string {
             val c = if (portable) input[position + 2] else ablaUnsafeLoadU8(nativePointerFromAddress(data + position + 2))
             val h = deflateHash(a, b, c, mask)
             candidate = if (native) ablaUnsafeLoadU32(nativePointerFromAddress(table + h * 4)) - 1 else head[h]
-            if (native) ablaUnsafeStoreU32(nativePointerFromAddress(prevAt + position * 4), candidate + 1) else prev[position] = candidate
+            if (native) ablaUnsafeStoreU32(nativePointerFromAddress(prevAt + (position & 65535) * 4), candidate + 1) else prev[position & 65535] = candidate
             if (native) ablaUnsafeStoreU32(nativePointerFromAddress(table + h * 4), position + 1) else head[h] = position
             inserted = position
         }
@@ -513,7 +517,7 @@ private trusted fun deflateCompress(input: string, searchLimit: int): string {
                     distance = position - candidate
                     if (matched >= 128) steps = chain
                 }
-                candidate = if (native) ablaUnsafeLoadU32(nativePointerFromAddress(prevAt + candidate * 4)) - 1 else prev[candidate]
+                candidate = if (native) ablaUnsafeLoadU32(nativePointerFromAddress(prevAt + (candidate & 65535) * 4)) - 1 else prev[candidate & 65535]
             }
             // A match of three bytes far away costs more than the three literals.
             if (length == 3 && distance > 4096) length = 2
@@ -535,7 +539,7 @@ private trusted fun deflateCompress(input: string, searchLimit: int): string {
                     val b = if (portable) input[next + 1] else ablaUnsafeLoadU8(nativePointerFromAddress(data + next + 1))
                     val c = if (portable) input[next + 2] else ablaUnsafeLoadU8(nativePointerFromAddress(data + next + 2))
                     val h = deflateHash(a, b, c, mask)
-                    if (native) ablaUnsafeStoreU32(nativePointerFromAddress(prevAt + next * 4), ablaUnsafeLoadU32(nativePointerFromAddress(table + h * 4))) else prev[next] = head[h]
+                    if (native) ablaUnsafeStoreU32(nativePointerFromAddress(prevAt + (next & 65535) * 4), ablaUnsafeLoadU32(nativePointerFromAddress(table + h * 4))) else prev[next & 65535] = head[h]
                     if (native) ablaUnsafeStoreU32(nativePointerFromAddress(table + h * 4), next + 1) else head[h] = next
                     inserted = next
                 }
