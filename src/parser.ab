@@ -1804,7 +1804,60 @@ class BootstrapParser(
         true
     }
 
+    // Only diagnose a failed block. Don't speculate about expression types:
+    // restrict the typed recipe to a complete list of simple literal pairs.
+    fun mapLiteralAdvice(): string {
+        val colon = this.position
+        if (colon < 3 || !this.at(BOOTSTRAP_TOKEN_COLON) ||
+            this.tokens[colon - 1].kind() != BOOTSTRAP_TOKEN_STRING_END) return ""
+        val start = if (this.tokens[colon - 2].kind() == BOOTSTRAP_TOKEN_STRING_TEXT) colon - 3 else colon - 2
+        if (start < 1 || this.tokens[start].kind() != BOOTSTRAP_TOKEN_STRING_START ||
+            this.tokens[start - 1].kind() != BOOTSTRAP_TOKEN_LBRACE) return ""
+        val plain = "Create a `Map` with key and value types, then add each pair with `.set(key, value)`."
+        var i = start
+        var type = ""
+        var first = ""
+        while (true) {
+            if (this.tokens[i].kind() != BOOTSTRAP_TOKEN_STRING_START) return plain
+            i += 1
+            if (this.tokens[i].kind() == BOOTSTRAP_TOKEN_STRING_TEXT) i += 1
+            if (this.tokens[i].kind() != BOOTSTRAP_TOKEN_STRING_END ||
+                this.tokens[i + 1].kind() != BOOTSTRAP_TOKEN_COLON) return plain
+            i += 2
+            val kind = this.tokens[i].kind()
+            val found = if (kind == BOOTSTRAP_TOKEN_INTEGER) "int"
+                else if (kind == BOOTSTRAP_TOKEN_TRUE || kind == BOOTSTRAP_TOKEN_FALSE) "bool"
+                else if (kind == BOOTSTRAP_TOKEN_STRING_START) "string" else ""
+            if (found == "" || (type != "" && found != type)) return plain
+            if (found == "string") {
+                i += 1
+                if (this.tokens[i].kind() == BOOTSTRAP_TOKEN_STRING_TEXT) i += 1
+                if (this.tokens[i].kind() != BOOTSTRAP_TOKEN_STRING_END) return plain
+            }
+            if (type == "") first = this.source.slice(this.tokens[colon + 1].begin(), this.tokens[i].end())
+            type = found
+            i += 1
+            if (this.tokens[i].kind() == BOOTSTRAP_TOKEN_RBRACE) break
+            if (this.tokens[i].kind() != BOOTSTRAP_TOKEN_COMMA) return plain
+            i += 1
+        }
+        val key = this.source.slice(this.tokens[start].begin(), this.tokens[colon - 1].end())
+        if (start < 4 || this.tokens[start - 2].kind() != BOOTSTRAP_TOKEN_EQUAL ||
+            this.tokens[start - 3].kind() != BOOTSTRAP_TOKEN_IDENTIFIER ||
+            (this.tokens[start - 4].kind() != BOOTSTRAP_TOKEN_VAL && this.tokens[start - 4].kind() != BOOTSTRAP_TOKEN_VAR) ||
+            first.size + key.size > 80 || first.contains("\n") || key.contains("\n")) return plain
+        val name = bootstrapTokenText(this.source, this.tokens[start - 3])
+        "Start with `val $name = Map<string,$type>()`, then `$name.set($key, $first)`."
+    }
+
     fun failStatementSeparator() {
+        if (bootstrapCollectSentences || bootstrapEditorRecovery) {
+            val advice = this.mapLiteralAdvice()
+            if (advice != "") {
+                this.fail("STATEMENT_SEPARATOR", "Braces start a block here. They cannot create a map.", advice)
+                return
+            }
+        }
         // parseDefer already reported the missing block. The ordinary
         // separator recovery still resumes at the next statement.
         if ((bootstrapCollectSentences || bootstrapEditorRecovery) && this.position > 0 &&
