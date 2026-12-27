@@ -124,3 +124,6 @@ for (const type of ['Lit | Name', 'Lit']) {
 
 check('port-close', 'import "abla/channel"\nfun main { val jobs = Channel<int>(4); close(jobs) }', ['jobs.close()', 'drain', 'discards']);
 check('port-close-other', 'fun main { close(1) }', [], 'drain');
+
+check('port-inc', 'fun main { var i = 1; while (i < 9) i++ }', ['i += 1']);
+check('port-inc-value', 'fun main { var i = 1; val n = i++ }', [], 'i += 1');
