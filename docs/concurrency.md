@@ -292,10 +292,19 @@ fun main: int {
 }
 ```
 
-Save as `cycle.ab`, build with `ablac build cycle.ab --fast -o cycle`,
-then start `gdb ./cycle`. Type `run`, press Ctrl-C once the program is
-waiting and use `thread apply all bt`. Find the first `cycle.ab` line in
-each stack. The two workers are in `receive` on different queues.
+On Linux the program stops with `receive can never finish: …`. To see where
+each thread waits, save it as `cycle.ab`, build with
+`ablac build cycle.ab --fast -o cycle` and start `gdb ./cycle`:
+
+```text
+(gdb) catch syscall exit_group
+(gdb) run
+(gdb) thread apply all bt
+```
+
+The first `cycle.ab` line in each stack shows two `receive` calls on
+different queues, and `main` in its `await`. On macOS the program hangs:
+press Ctrl-C in lldb and use `bt all`.
 Send an initial value into `a` before starting the workers to let the right
 worker go first. See [debugging a wait](debugging.md#my-program-never-finishes).
 
