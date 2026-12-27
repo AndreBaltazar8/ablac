@@ -315,14 +315,17 @@ async function check(index) {
     }
     // Legacy includes the call through f even when its initializer failed.
     // In the default CLI and the editor only the initializer errors remain.
-    if (name === 'result-coalesce-used' || name === 'result-coalesce-unused') {
-        const follow = errors.indexOf('error[E_SEMANTIC]: call.target:f');
+    // Likewise the operand of && that has no type because its name is unknown.
+    const followOn = name === 'result-coalesce-used' || name === 'result-coalesce-unused' ? 'call.target:f'
+        : name === 'lambda-two' ? 'logical.type' : '';
+    if (followOn) {
+        const follow = errors.indexOf(`error[E_SEMANTIC]: ${followOn}`);
         assert.notEqual(follow, -1, name);
         errors.splice(follow, 1);
         const plain = await compile(file, false);
         assert.equal(plain.status, 1, name);
         assert.equal(plain.stderr.match(/^error\[/gm)?.length, errors.length, plain.stderr);
-        assert.doesNotMatch(plain.stderr, /call\.target:f\b/);
+        assert(!new RegExp(followOn.replace('.', '\\.') + '\\b').test(plain.stderr), plain.stderr);
         for (const error of errors) assert.ok(plain.stderr.includes(error.split(']: ')[1]), plain.stderr);
     }
     checked[index] = { file, name, errors };
