@@ -127,3 +127,6 @@ check('port-close-other', 'fun main { close(1) }', [], 'drain');
 
 check('port-inc', 'fun main { var i = 1; while (i < 9) i++ }', ['i += 1']);
 check('port-inc-value', 'fun main { var i = 1; val n = i++ }', [], 'i += 1');
+
+check('port-received', 'import "abla/process/signal"\nfun main { val signals = watchSignals([signalInterrupt]); if (signals.received(0)) return }', ['signals.received(0) != 0']);
+check('port-received-other', 'class S { fun received(): int = 0 }\nfun main { if (S().received()) return }', [], 'signal number');
