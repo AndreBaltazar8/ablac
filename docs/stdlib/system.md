@@ -81,6 +81,71 @@ For large files or pipelines use the [checked reader](#buffered-lines).
 A `BufferedTextWriter` is flushed when you call `flush()`, and when its
 buffer fills.
 
+### Prompts, colour and hidden input on Linux
+
+Keep results on stdout and prompts on stderr. A pipe or file on either
+stream can make a prompt or a colour escape unwelcome. Abla has no
+built-in terminal query. With the external `test` and `stty` programs on
+a trusted PATH, you can check each descriptor once at startup. The
+child of `run()` inherits those descriptors.
+
+- For an interactive tool, use `eprint("Name: ")` before reading. In
+  filter mode, skip prompts and progress and write plain results.
+- For a progress line on a colour terminal, use
+  `eprint("\r\x1b[32mWorking\x1b[0m")`. The carriage return moves to
+  the start of the line. Pad over any longer previous message. Finish
+  with `eprintln()`. Skip escapes when `NO_COLOR` is set or `TERM` is
+  missing or `dumb` (see [environment variables](#processes-ablaprocess)).
+- To fit a table to the input terminal, use
+  `command("stty").argument("size").captureBoth()`. On success,
+  `output` contains rows then columns. Use a fallback width for zero
+  or a failed query. This assumes stdout goes to the same terminal.
+  A string's `.size` counts bytes. Only for printable ASCII does one
+  byte reliably occupy one column.
+
+For a password-style prompt, refuse redirected input and save the exact
+terminal mode. Disable only echo so Ctrl-C still works. This example
+uses a practice value and discards it.
+
+```abla build
+import "abla/io"
+import "abla/io/lines"
+import "abla/io/lines/signal"
+import "abla/process"
+import "abla/result"
+import "abla/text"
+
+fun terminal(fd: int): bool = command("test").argument("-t").argument("$fd").run() == 0
+
+fun main: int {
+    if (!terminal(0) || !terminal(1) || !terminal(2)) return 1
+    val watch = watchSignals([signalInterrupt, signalTerminate])
+    if (!watch.started) return 1
+    defer { watch.close() }
+    val state = command("stty").argument("-g").captureBoth()
+    if (state.status != 0 || state.output.trim() == "") return 1
+    var input = stdinLines()
+    defer {
+        if (command("stty").argument(state.output.trim()).run() != 0)
+            eprintln("Could not restore the terminal. Run stty sane.")
+        eprintln()
+    }
+    if (command("stty").argument("-echo").run() != 0) return 1
+    eprint("Practice PIN: ")
+    val line = input.readLineWatching(watch, 128)
+    if (line is Err) return if (line.error.code == "io.signal") 128 + line.error.status else 1
+    if (line.value == null) return 1
+    0
+}
+```
+
+The [watched read](#interruptible-standard-input) lets the block exit on
+Ctrl-C or TERM so `defer` restores the saved settings. Run the built
+program in the foreground. No cleanup can run after SIGKILL. If echo
+stays off, type `stty sane` and press Enter. Hiding echo does not erase
+the input from memory. If reading more lines, reuse the same reader
+because it may already hold those bytes.
+
 ## Buffered lines
 
 Use `fileLines(Path("events.log"))` for a file or `stdinLines()` for standard
