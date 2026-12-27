@@ -212,10 +212,14 @@ if ((repeat > 0)); then
 fi
 # A live run from the object cache (stage 2c): the first run compiles and keeps the object with the
 # compiler's record (<object>.live); the second, on a fresh copy, must start from the cache and still reload.
-for round in compile cached; do
+# Both profiles share a directory. Each must miss on its first run and then
+# reload from its own cached object, including the fast machine-code profile.
+for round in compile cached fast-compile fast-cached; do
+    profile=o1
+    [[ $round != fast-* ]] || profile=fast
     cp tests/cases/live-jit/reload.ab "$reload"
     status=0
-    ABLA_JIT_CACHE=1 ABLA_JIT_CACHE_TRACE=1 ABLA_CACHE_DIR=$PWD/$out/cache limited "$compiler" run --live "$reload" -- "$reload" \
+    ABLA_JIT_CACHE=1 ABLA_JIT_CACHE_TRACE=1 ABLA_CACHE_DIR=$PWD/$out/cache limited "$compiler" run "--$profile" --live "$reload" -- "$reload" \
         > "$out/reload-$round.out" 2> "$out/reload-$round.err" || status=$?
     if [[ $status -ne 42 ]] || grep -q ': FAIL' "$out/reload-$round.out"; then
         printf 'live jit (reload, %s): exit status %s (42 expected)\n' "$round" "$status" >&2
@@ -224,12 +228,14 @@ for round in compile cached; do
         died "reload, $round" "$status" "$out/reload-$round.out"
         exit 1
     fi
+    decision=miss
+    [[ $round != *cached ]] || decision=hit
+    if ! grep -Fq "[jit-cache] $decision " "$out/reload-$round.err"; then
+        echo "live jit (reload, $round): expected a cache $decision" >&2
+        cat "$out/reload-$round.err" >&2
+        exit 1
+    fi
 done
-if ! grep -q '^\[jit-cache\] hit ' "$out/reload-cached.err"; then
-    echo "live jit (reload, cached): the second live run did not start from the object cache" >&2
-    cat "$out/reload-cached.err" >&2
-    exit 1
-fi
 # The refusals (stage 2b): tests/cases/live-jit/refuse.ab, see its header.
 refuse=$PWD/$out/reload/refuse.ab
 cp tests/cases/live-jit/refuse.ab "$refuse"

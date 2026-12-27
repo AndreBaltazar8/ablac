@@ -130,6 +130,44 @@ trusted fun bootstrapLiveDisposeHeld(): void {
     return
 }
 
+// Keep LLJIT's default target machine. A template built through LLVM's C API
+// loses emulated TLS and JITLink cannot load the resulting TLS relocations.
+// For explicit --fast only, request fast instruction selection per definition
+// after mem2reg and simplifycfg, so optnone does not disable those passes.
+trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string): LlvmOrcGeneration {
+    val context = bootstrapLlvmHeldContext
+    val module = bootstrapLlvmHeldModule
+    val fast = passes == llvmPassesFast()
+    if (fast) {
+        val options = LLVMCreatePassBuilderOptions()
+        val status = llvmConsumeError(LLVMRunPasses(module, passes, nativeNullPointer(), options), 129)
+        LLVMDisposePassBuilderOptions(options)
+        if (status != 0) {
+            bootstrapLiveDisposeHeld()
+            return bootstrapFailedOrcGeneration(status)
+        }
+        val noInline = LLVMCreateEnumAttribute(context, bootstrapLlvmAttributeKind("noinline"), 0)
+        val noOpt = LLVMCreateEnumAttribute(context, bootstrapLlvmAttributeKind("optnone"), 0)
+        val always = bootstrapLlvmAttributeKind("alwaysinline")
+        val small = bootstrapLlvmAttributeKind("optsize")
+        val minimum = bootstrapLlvmAttributeKind("minsize")
+        var function = LLVMGetFirstFunction(module)
+        while (!pointerIsNull(function)) {
+            if (LLVMIsDeclaration(function) == 0) {
+                LLVMRemoveEnumAttributeAtIndex(function, -1, always)
+                LLVMRemoveEnumAttributeAtIndex(function, -1, small)
+                LLVMRemoveEnumAttributeAtIndex(function, -1, minimum)
+                LLVMAddAttributeAtIndex(function, -1, noInline)
+                LLVMAddAttributeAtIndex(function, -1, noOpt)
+            }
+            function = LLVMGetNextFunction(function)
+        }
+    }
+    bootstrapLlvmHeldContext = nativeNullPointer()
+    bootstrapLlvmHeldModule = nativeNullPointer()
+    session.addModule(context, module, if (fast) "" else passes)
+}
+
 trusted fun bootstrapLiveReload(buffer: int, capacity: int): int {
     val generation = bootstrapLlvmLiveGeneration + 1
     val enclosingLive = bootstrapLlvmLiveRun
@@ -163,10 +201,7 @@ trusted fun bootstrapLiveReload(buffer: int, capacity: int): int {
         return 0
     }
     bootstrapLiveDumpDispatcher(bootstrapLlvmHeldModule, generation)
-    val added = bootstrapLiveSession.addModule(bootstrapLlvmHeldContext, bootstrapLlvmHeldModule,
-        bootstrapLivePasses)
-    bootstrapLlvmHeldContext = nativeNullPointer()
-    bootstrapLlvmHeldModule = nativeNullPointer()
+    val added = bootstrapRunAddHeld(bootstrapLiveSession, bootstrapLivePasses)
     if (added.status != 0) {
         bootstrapLlvmLiveGeneration = generation - 1
         bootstrapLiveReply(buffer, capacity,

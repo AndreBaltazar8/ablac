@@ -75,8 +75,10 @@ an OpenSSL ABI module use the regular runtime build. With
 `ABLA_KEEP_LLVM_TEXT=1`, the retained LLVM module includes the runtime.
 
 `ablac run` compiles the program in process, runs the `--o1` IR pipeline on it
-(`--fast`: the fast one; `--jit` names this default) and calls it through LLVM
-ORC; its `argv[0]` is the source path. The object LLJIT generated is kept in
+(`--jit` names this default) and calls it through LLVM
+ORC. Its `argv[0]` is the source path. With `--fast`, both the first run and
+any live reload use a shorter IR pipeline and skip optional machine-code
+optimizations. The object LLJIT generated is kept in
 `build/.abla-cache/run-*` with the size and hashes of every source file the
 program read: a rerun with all of them (and the compiler) unchanged adds that
 object and starts without compiling. A program with an executable top-level
