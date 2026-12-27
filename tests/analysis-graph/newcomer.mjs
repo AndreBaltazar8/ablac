@@ -159,3 +159,6 @@ check('raw-match', "fun main { val x = when (1) { \"a\" -> 0; else -> 1 } }", ["
 check('near-match', "fun main { val x = when (1) { 1 -> 0; else -> 1 } }", [], "matches `int`", 0);
 check('raw-duplicate-arm', "fun main { val x = when (1) { 1 -> 1; 1 -> 2; else -> 0 } }", ["already matches this value"]);
 check('near-duplicate-arm', "fun main { val x = when (1) { 1 -> 1; 2 -> 2; else -> 0 } }", [], "already matches this value", 0);
+check('raw-continue', 'fun main { continue }', ['`continue` inside a loop']);
+check('raw-break', "fun main { break }", ["`break` inside a loop"]);
+check('near-break', "fun main { while (true) break }", [], "`break` inside a loop", 0);
