@@ -21,7 +21,8 @@ check() {
         "$out/pty" "$width" "$@" 9<&- >"$out/result"
         diff -u "$out/want" "$out/result"
     done
-    printf 'line\n' | "$@" 9<&- 2>/dev/null >"$out/result"
+    # A pipe whose writer's result doesn't count: the program reads nothing and may be gone before the line is written.
+    "$@" 9<&- < <(printf 'line\n' 2>/dev/null) 2>/dev/null >"$out/result"
     diff -u "$out/plain" "$out/result"
     for input in "$out/plain" /dev/null; do
         "$@" 9<&- <"$input" 2>/dev/null >"$out/result"
