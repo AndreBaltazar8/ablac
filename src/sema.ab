@@ -24538,6 +24538,44 @@ private fun bootstrapWarnUnusedTask(analyzer: BootstrapAnalyzer, binding: Bootst
 
 // Only value-discarding edges call this. A block used for its value hands
 // its tail to the parent, including an inferred function or lambda result.
+// Only a direct mutation of the ?? temporary loses the update on a miss.
+// A named fallback can still be stored later. Do not follow aliases.
+private fun bootstrapLostMapUpdate(var analyzer: BootstrapAnalyzer, call: BootstrapExpression): void {
+    val sites = bootstrapStatementWarnings
+    if (sites == null || analyzer.generics.probing || analyzer.inferredResults.quietDepth > 0 ||
+        analyzer.currentGeneratedNamespace != "" || call.kind != "member.call" || call.children.size < 2) return
+    val choice = call.children[0]
+    if (choice.kind != "block" || choice.text != "??" || choice.children.size != 2 ||
+        choice.children[0].kind != "local.val" || choice.children[1].kind != "if" ||
+        choice.children[1].children.size != 3) return
+    val get = choice.children[0].children[0]
+    if (get.kind != "member.call" || get.text != "get" || get.children.size != 2) return
+    val map = analyzer.ownershipExpressionType(get.children[0])
+    if (!bootstrapIsMapType(map)) return
+    val value = bootstrapMapValueType(map)
+    val fallback = choice.children[1].children[2]
+    if (bootstrapIsArrayType(value)) {
+        if (fallback.kind != "array" || fallback.children.size != 0 || call.text != "append") return
+    } else if (bootstrapIsMapType(value)) {
+        if (fallback.kind != "call" || fallback.text != "Map" || call.text != "set" ||
+            (fallback.children.size != 0 && (fallback.children.size != 1 || fallback.children[0].kind != "type"))) return
+    } else return
+    var help = "Insert the fallback with `.set` before changing it. Bind the key first if computing it has effects."
+    val name = bootstrapRepairSource(analyzer, get.children[0])
+    val key = bootstrapRepairSource(analyzer, get.children[1])
+    val fresh = bootstrapRepairSource(analyzer, fallback)
+    val source = bootstrapRepairSource(analyzer, call)
+    val dot = source.lastIndexOf(").${call.text}(")
+    if (get.children[0].kind == "identifier" && name != "" && key != "" && fresh != "" && dot >= 0 &&
+        (get.children[1].kind == "identifier" || get.children[1].kind == "string" || get.children[1].kind == "integer")) {
+        var local = "bucket"
+        while (analyzer.hasVisibleLocal(local) || source.contains(local)) local += "_"
+        help = "Insert first: `if (!$name.has($key)) $name.set($key, $fresh)`, `val $local = $name.get($key) ?? return`, then `$local${source.slice(dot + 1, source.size)}`."
+    }
+    sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, call.begin, call.end,
+        "W_LOST_MAP_UPDATE", method = help))
+}
+
 private fun bootstrapDiscardResult(analyzer: BootstrapAnalyzer, value: BootstrapExpression, type: string): void {
     if (type[0] != 82 && type[0] != 116 && type[0] != 97 && type != "bool" && type != "FileWriteResult") return
     val sites = bootstrapStatementWarnings
@@ -24669,6 +24707,8 @@ fun bootstrapInferBlock(
                 analyzer.currentSourceIdentity, inferred.begin, inferred.end, inferred.kind
             ))
         }
+        if (result == "void" && inferred.kind == "member.call" && inferred.children[0].text == "??")
+            bootstrapLostMapUpdate(analyzer, inferred)
         if (bootstrapPossibleDiscard(result) && statement + 1 < expression.children.size) bootstrapDiscardResult(analyzer, inferred, result)
         // After `if (x == null) return …` (or `panic(…)`) the rest of the
         // block knows x is not null.
@@ -27582,6 +27622,8 @@ fun bootstrapInferIf(
     var elseNever = false
     if (expression.children[2].kind == "missing") {
         if (thenType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[1])
+        if (thenType == "void" && expression.children[1].kind == "member.call" && expression.children[1].children[0].text == "??")
+            bootstrapLostMapUpdate(analyzer, expression.children[1])
         if (bootstrapPossibleDiscard(thenType)) bootstrapDiscardResult(analyzer, expression.children[1], thenType)
         result = "void"
     } else {
@@ -27652,6 +27694,8 @@ fun bootstrapInferWhile(
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[1])
     if (bodyType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[1])
+    if (bodyType == "void" && expression.children[1].kind == "member.call" && expression.children[1].children[0].text == "??")
+        bootstrapLostMapUpdate(analyzer, expression.children[1])
     if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     result = "void"
@@ -27764,6 +27808,8 @@ fun bootstrapInferDoWhile(
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[0])
     if (bodyType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[0])
+    if (bodyType == "void" && expression.children[0].kind == "member.call" && expression.children[0].children[0].text == "??")
+        bootstrapLostMapUpdate(analyzer, expression.children[0])
     if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[0], bodyType)
     bootstrapLeaveLoop(analyzer)
     val condition = analyzer.infer(expression.children[1])
@@ -27919,6 +27965,8 @@ fun bootstrapInferFor(
     bootstrapEnterLoop(analyzer, expression)
     val bodyType = analyzer.infer(expression.children[1])
     if (bodyType == "bool") bootstrapDroppedAtomic(analyzer, expression.children[1])
+    if (bodyType == "void" && expression.children[1].kind == "member.call" && expression.children[1].children[0].text == "??")
+        bootstrapLostMapUpdate(analyzer, expression.children[1])
     if (bootstrapPossibleDiscard(bodyType)) bootstrapDiscardResult(analyzer, expression.children[1], bodyType)
     bootstrapLeaveLoop(analyzer)
     analyzer.leaveScope(previousScope)

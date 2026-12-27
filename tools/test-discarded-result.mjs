@@ -231,6 +231,26 @@ for (const [body, count] of [
   const log = invoke(['--emit-llvm', 'loop.ab']).stderr
   assert.equal(log.split(shrink).length - 1, count, body + '\n' + log)
 }
+const lost = `fun main {
+    val groups = Map<string,array<string>>()
+    val key = "a"
+    val path = "b"
+    (groups.get(key) ?? []).append(path)
+    val existing = groups.get(key) ?? []
+    existing.append(path)
+    (groups.get(key) ?? existing).append(path)
+    val counts = Map<string,Map<string,int>>()
+    (counts.get(key) ?? Map<string,int>()).set(key, 1)
+}`
+write('lost.ab', lost)
+for (const args of [['--emit-llvm', 'lost.ab'], ['fix', '--check', 'lost.ab']]) {
+  const log = invoke(args).stderr
+  assert.equal(log.split('W_LOST_MAP_UPDATE').length - 1, 2, log)
+  assert.ok(log.includes('if (!groups.has(key)) groups.set(key, [])'), log)
+  assert.ok(log.includes('val bucket = groups.get(key) ?? return'), log)
+  assert.ok(log.includes('bucket.append(path)'), log)
+  assert.ok(log.includes('counts.set(key, Map<string,int>())'), log)
+}
 const copyCode = 'W_DISCARDED_ARRAY_COPY'
 const copies = `import "abla/array/query"
 import "abla/text"
@@ -315,8 +335,17 @@ for (const [i, prefix] of ['', 'val _ignored = '].entries()) {
   edit(uri, 14 + i, 'import "abla/fs"\nfun main: void { ' + prefix + 'Path("notes").writeText("a") }\n')
   calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')], fields: ['diagnostics'] }])
 }
+const lostVersion = calls.length
+edit(uri, 16, lost)
+calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')], fields: ['diagnostics'] }])
 const input = calls.map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
 const replies = invoke(['analyze', '--stdio'], input).stdout.trim().split('\n').map(s => JSON.parse(s))
+{
+  const lostDoc = replies[lostVersion + 1].result.documents.find(d => d.uri === uri)
+  const updates = lostDoc.diagnostics.filter(d => d.code === 'W_LOST_MAP_UPDATE')
+  assert.equal(updates.length, 2)
+  assert.ok(JSON.stringify(updates).includes('bucket.append(path)'))
+}
 for (const i of [0, 1]) {
   const saveDoc = replies[saveVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
   assert.deepEqual(saveDoc.diagnostics.filter(d => d.severity !== 'warning'), [])
