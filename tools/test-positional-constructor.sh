@@ -55,6 +55,20 @@ done
 mkdir -p "$output_directory/after"; cp "$output_directory/fixed.ab" "$output_directory/after/main.ab"
 analyze "$output_directory/after.jsonl" "$output_directory/after.out" "$output_directory/after"
 ! grep -q '"W_POSITIONAL_CONSTRUCTOR"' "$output_directory/after.out" || fail "the fixed source still has a hint" "$output_directory/after.out"
+# The hint is also there in a module another file imports under an alias.
+mkdir -p "$output_directory/alias"
+printf '%s\n' 'class Wide(val a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int)' '' \
+    'fun make(): Wide = Wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)' > "$output_directory/alias/wide.ab"
+for import in 'import "wide.ab"' 'import "wide.ab" as box'; do
+    call='make()'; [[ $import == *' as box' ]] && call='box.make()'
+    printf '%s\n' "$import" '' "fun main: int = $call.a" > "$output_directory/alias/main.ab"
+    analyze "$output_directory/alias.jsonl" "$output_directory/alias.out" "$output_directory/alias"
+    node -e '
+const answer = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse).find((a) => a.id === 2).result;
+const hints = answer.documents.find((d) => d.uri.endsWith("/wide.ab")).diagnostics.filter((d) => d.code === "W_POSITIONAL_CONSTRUCTOR");
+if (hints.length !== 1 || hints[0].fixes[0].edits.length !== 10) { console.error(JSON.stringify(hints)); process.exit(1); }
+' "$output_directory/alias.out" || fail "the hint in a module imported with: $import"
+done
 # The tree of the fixed source is the original's apart from the inserted names.
 (cd "$project_root/tests/cases/positional-constructor" && "$compiler" build ast_equal.ab -o "$output_directory/ast_equal" --no-cache) > "$output_directory/ast.log" 2>&1 || fail "ast_equal did not build" "$output_directory/ast.log"
 result=$("$output_directory/ast_equal" "$output_directory/work/main.ab" "$output_directory/fixed.ab") || fail "the trees differ: $result"
