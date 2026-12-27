@@ -133,3 +133,7 @@ check('port-received-other', 'class S { fun received(): int = 0 }\nfun main { if
 
 check('port-buffer', 'import "abla/bytes"\nfun main { val m = Map<int,ByteBuffer>(); (m.get(1) ?? byteBuffer()).appendText("a") }', ['fallback buffer', '.set']);
 check('port-buffer-existing', 'import "abla/bytes"\nfun main { val m = Map<int,ByteBuffer>(); val buf = byteBuffer(); (m.get(1) ?? buf).appendText("a") }', [], 'fallback buffer');
+
+const boxThread = 'class B(var n: int)\nfun main { val b = B(0); var stop = false; val t = thread { ';
+check('class-capture', boxThread + 'b.n = 2 }; await t }', ['cannot capture `b` of type `B`', 'Mutex'], 'thread.capture-mutation');
+check('class-other-write', boxThread + 'b.n = 2; stop = true }; await t }', ['cannot assign', 'cannot capture'], '', 2);
