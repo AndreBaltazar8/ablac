@@ -47,6 +47,31 @@ Here the CSV and header are fixed. For user input handle each `Err` from
 the reader and column lookup. `trim()` strips ASCII whitespace. A nonbreaking
 space stays in the key.
 
+### Group values under a key
+
+Python’s `groups.setdefault(key, []).append(path)` inserts the list on a
+miss. In Abla, `groups.get(key) ?? []` only supplies a fallback. Appending
+to that temporary array leaves the map empty. Insert first, then read the
+stored array. An existing group keeps its earlier paths.
+
+```abla
+import "abla/io"
+
+fun main {
+    val groups = Map<string, array<string>>()
+    val key = "txt"
+    for (path in ["a.txt", "b.txt"]) {
+        if (!groups.has(key)) groups.set(key, [])
+        val paths = groups.get(key) ?? return
+        paths.append(path)
+    }
+    val saved = groups.get(key) ?? return
+    println("${saved.size}")
+}
+// output:
+// 2
+```
+
 For Python’s `sorted(rows, key=...)`, import [`abla/array/sort`](stdlib/arrays.md#sort-by-a-key)
 and use `rows.sortedByKey { r -> r.name }`.
 

@@ -79,3 +79,7 @@ check('port-multibyte', 'fun f(s: string): bool = "é" != s[0]\nfun main {}', ['
 check('port-number', 'fun f(n: int): bool = n == "4"\nfun main {}', [], 'UTF-8 byte');
 check('port-digit', 'fun f(s: string): bool = s[0].isDigit()\nfun main {}', ['UTF-8 byte', 'ASCII digit']);
 check('port-int-digit', 'fun f(n: int): bool = n.isDigit()\nfun main {}', [], 'ASCII digit');
+
+for (const [name, arg] of [['setdefault','"a", []'],['getOrPut','"a", { [] }'],['computeIfAbsent','"a", { k -> [] }']])
+    check('port-' + name, 'fun main { val m = Map<string,array<int>>(); m.' + name + '(' + arg + ') }', ['insert on a miss']);
+check('port-not-map', 'class M\nfun main { val m = M(); m.setdefault("a", 1) }', [], 'insert on a miss');
