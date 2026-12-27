@@ -134,9 +134,33 @@ bad_pair() {
     grep -qF 'two.ab:1:1' "$out/log"
     grep -qF 'one.ab:1:1' "$out/log"
 }
-bad_pair 'seen(slot: int): int'
+for signature in 'seen(slot: int): i32' 'seen(slot: i32): void'; do
+    echo "extern:\"c\" fun $signature" >"$out/two.ab"
+    "$compiler" build "$out/conflict.ab" -o "$out/compatible"
+    bad_pair "$signature" --target wasm32-wasi
+done
 bad_pair 'seen(slot: f32): int'
+bad_pair 'seen(slot: cstring): int'
 bad_pair 'seen(): int'
-bad_pair 'seen(slot: i32): i32'
+bad_pair 'seen(slot: i32): f64'
 bad_pair 'seen(slot: int): int' --target wasm32-wasi
+# Even when the first declaration ignores the result, check the next two.
+printf '%s\n' 'import "ignored.ab" as ignored' 'import "one.ab" as first' 'import "two.ab" as second' 'fun main {}' >"$out/conflict.ab"
+echo 'extern:"c" fun seen(slot: int): void' >"$out/ignored.ab"
+bad_pair 'seen(slot: i32): f64'
+for result in i32 int void; do
+    printf '%s\n' "extern:\"c\" fun strlen(text: cstring): $result" \
+        "fun measure(): $result { strlen(\"abc\") }" >"$out/$result.ab"
+done
+cat >"$out/widths.ab" <<'AB'
+import "void.ab" as ignored
+import "i32.ab" as narrow
+import "int.ab" as wide
+fun main: int {
+    ignored.measure()
+    if (narrow.measure() == 3 && wide.measure() == 3) 0 else 1
+}
+AB
+"$compiler" build "$out/widths.ab" -o "$out/widths"
+"$out/widths"
 echo 'extern calls: distinct adapters and incompatible prototypes'

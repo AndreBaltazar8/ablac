@@ -4446,8 +4446,12 @@ until ownership is declared. Other types require an explicit adapter rather
 than an unchecked cast. Native libraries are registered explicitly in the VM
 and linked explicitly for generated code.
 
-Two modules can declare the same C symbol. Match the parameter count,
-the width of each integer and the kind of each argument and result.
+Two modules can declare the same C symbol. On native targets the declarations
+must agree on the parameter count and the kind of each argument and result
+(pointer, integer or floating point). They can differ in width, and a
+declaration returning `void` can ignore the result. Each call uses its own
+declaration, so check the widths against the header. Wasm requires matching
+lowered types, including widths and the result.
 For instance, one module can pass a `cstring` and another an explicit
 pointer to the same function. The compiler uses each declaration's
 conversion rules. If the declarations conflict, check both locations
