@@ -336,7 +336,7 @@ for mode in '' --each; do
     [[ $status == 1 ]]
     grep -Fx "$work/repeat/a.test.ab: run 2 of 3 failed (1 passed)" "$work/repeated"
     [[ $(grep -c '^FAIL ' "$work/repeated") == 1 ]]
-    ! grep -F 'PASS ' "$work/repeated" | grep -q 'b.test.ab' || fail 'continued after failure'
+    if grep '^PASS .*b\.test\.ab' "$work/repeated"; then fail 'continued after failure'; fi
 done
 "$compiler" test "$work/repeat/b.test.ab" --repeat 3 >"$work/repeated"
 [[ $(grep -c '^PASS ' "$work/repeated") == 3 ]]
