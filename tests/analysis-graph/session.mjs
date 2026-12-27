@@ -6683,7 +6683,8 @@ async function ownershipOnSave(mode) {
         await succeeded(s, 'document/change', { uri: target, version: 3, text: 'fun main: int = noSuchName\n' });
         await skipped(await request(3));
         await succeeded(s, 'document/change', { uri: target, version: 4, text: 'fun divide(n: int): int = 1 / n\nfun main: int = #divide(0)\n' });
-        await skipped(await request(4));
+        const partial = await request(4);
+        assert.deepEqual(await save(partial), { ...partial, phase: "ownership", checked: true, diagnostics: [], skipped: 1 });
         await succeeded(s, 'document/change', { uri: target, version: 5, text: 'fun main: int = 42\n' });
         assert.equal((await save(await request(5))).checked, true);
         await succeeded(s, 'document/change', { uri: target, version: 6, text: 'fun main: int = 42\n' });
@@ -6700,6 +6701,52 @@ async function ownershipOnSave(mode) {
         assert.match(other.diagnostics[0].message, /ownership.once-called-again/);
         assert.equal(other.diagnostics[0].range.start, bytes(changed.slice(0, changed.lastIndexOf('cb()'))));
         assert.equal((await save(current)).diagnostics.length, 1);
+        // Even a function the executable prunes is useful to check while writing it.
+        const borrow = [
+            'resource class Ticket(val value: int)', 'fun unused: int {',
+            '    var owner = Shared(Ticket(41))', '    val view = owner.get()',
+            '    owner = Shared(Ticket(42))', '    view.value', '}',
+            'fun main: int = 0', '',
+        ].join('\n');
+        const check = async (version, text) => {
+            await succeeded(s, 'document/change', { uri: target, version, text });
+            const params = await request(version);
+            const result = await save(params);
+            assert.equal(result.checked, true);
+            return result;
+        };
+        const conflict = await check(8, borrow);
+        assert(conflict.diagnostics.length > 0);
+        const first = conflict.diagnostics[0];
+        assert.equal(first.code, 'E_BORROW_CONFLICT');
+        assert.equal(first.range.start, borrow.indexOf('owner = Shared(Ticket(42))'));
+        assert.equal(first.related[0].range.start, borrow.indexOf('val view'));
+        const assigned = await check(9, 'fun main: int { var n: int; n }\n');
+        assert.equal(assigned.diagnostics[0].code, 'E_DEFINITE_ASSIGNMENT');
+        const generic = await check(10, borrow.replace('fun unused', 'fun <T> unused(arg: T)'));
+        assert.equal(generic.skipped, 1);
+        assert.deepEqual(generic.diagnostics, []);
+        const mixed = await check(11, borrow + 'fun later: int = #unused()\n');
+        assert.equal(mixed.skipped, 1);
+        assert.equal(mixed.diagnostics[0].code, 'E_BORROW_CONFLICT');
+        // Put both requests in one write so the edit is already waiting,
+        // even on a host where a poll of stdin cannot detect new input.
+        const next = { uri: target, version: 12, text: 'fun main: int = 0\n' };
+        const atSave = { uri: target, version: 11, revision: mixed.revision };
+        const jobs = [
+            { schema: 1, id: ++s.id, method: 'query/ownership', params: atSave },
+            { schema: 1, id: ++s.id, method: 'document/change', params: next },
+        ];
+        s.process.stdin.write(jobs.map(j => JSON.stringify(j) + '\n').join(''));
+        const aborted = JSON.parse((await s.lines.next()).value);
+        assert.equal(aborted.id, jobs[0].id);
+        assert.equal(aborted.result.checked, false);
+        assert.equal(aborted.result.cancelled, true);
+        assert(!('diagnostics' in aborted.result));
+        const edit = JSON.parse((await s.lines.next()).value);
+        assert.equal(edit.id, jobs[1].id);
+        assert.equal(edit.error, undefined);
+        assert.equal(code(await s.rpc('query/ownership', jobs[0].params)), 'stale_revision');
         await succeeded(s, 'document/close', { uri: target });
         assert.equal(code(await s.rpc('query/ownership', current)), 'stale_revision');
     } finally { await s.close(); }

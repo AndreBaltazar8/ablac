@@ -30,10 +30,15 @@ typed primary graph. After publishing the semantic reply, a client can send
 `version` and the analysis `revision` string.
 
 The reply echoes those three fields and sets `phase` to `"ownership"`.
-With `checked: true`, `diagnostics` holds just the file's `E_OWNERSHIP`
-findings, with the usual byte ranges, related locations and help. The check
-covers ordinary functions and methods, including nested closures. Global
-initializers, compile-time code and definite assignment are outside its scope.
+With `checked: true`, `diagnostics` holds the saved file's located
+`E_OWNERSHIP`, `E_BORROW_CONFLICT` and `E_DEFINITE_ASSIGNMENT` findings,
+including byte ranges, related locations and help. The check covers ordinary
+functions and methods, including nested closures and uncalled functions.
+Global initializers are outside its scope. The optional integer `skipped`
+counts omitted bodies, including compile-time functions, bodies needing
+expansion and generic templates without an instance. A newer request can
+interrupt the check between bodies. In that case expect `checked: false`,
+`cancelled: true` and no diagnostics.
 
 If typed input is unavailable, including after an incremental replay, expect
 `checked: false`, `message: "ownership not checked yet"` and no diagnostics

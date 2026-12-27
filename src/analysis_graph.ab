@@ -2697,7 +2697,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         val names = bootstrapAnalysisGraphNames(documents, nameDocuments)
         // Save the lowering inputs before conversion releases the typed program.
         if (this.graphOwnershipEnabled && this.graphEntryOverride == "" && analyzed.clean &&
-            pending.size == 0 && bootstrapSubparserAppliedSources.size == 0) {
+            bootstrapSubparserAppliedSources.size == 0) {
             this.graphOwnershipInput = bootstrapAnalysisOwnershipInput(this.revision)
         }
         val converted = bootstrapAnalysisConvertTyped(documents, names, lookup, aliases, builtinIds) ?? return this.graphBudgetIncomplete()
@@ -3283,6 +3283,45 @@ private fun BootstrapAnalysisService.ownershipInputsCurrent(entry: string): bool
     false
 }
 
+// Specialization removes unused templates. Count those from the surface parse
+// without asking the analyzer to manufacture a type argument for them.
+private fun bootstrapCountSkippedTemplates(
+    surface: BootstrapParseResult, typed: BootstrapParseResult, path: string, var check: BootstrapBodyCheck
+): void {
+    val waiting: Map<int, bool> = Map()
+    var count = 0
+    for (d in surface.declarations) {
+        if (d.kind == "fun" && d.typeParameters.size > 0 && d.expression.kind != "missing") {
+            waiting.set(d.begin, true)
+            count += 1
+        }
+        for (m in d.methods) {
+            if ((d.typeParameters.size > 0 || m.typeParameters.size > 0) && m.expression.kind != "missing") {
+                waiting.set(m.begin, true)
+                count += 1
+            }
+        }
+    }
+    if (count == 0) return
+    val rewrite = bootstrapSourceRewriteOf(path)
+    for (d in typed.declarations) {
+        if (bootstrapGenericSourceFile(d.sourceIdentity) != path) continue
+        val begin = rewrite.original(d.begin)
+        if (d.kind == "fun" && waiting.get(begin) == true) {
+            waiting.set(begin, false)
+            count -= 1
+        }
+        for (m in d.methods) {
+            val at = rewrite.original(m.begin)
+            if (waiting.get(at) == true) {
+                waiting.set(at, false)
+                count -= 1
+            }
+        }
+    }
+    check.skipped += count
+}
+
 /** A second reply for a saved overlay. Never force a semantic analysis to
  * replace absent bodies. A missing check must differ from a clean check. */
 fun BootstrapAnalysisService.graphOwnership(id: int, params: Json): string {
@@ -3304,16 +3343,26 @@ fun BootstrapAnalysisService.graphOwnership(id: int, params: Json): string {
     val key = this.graphLoadKey ?? return skipped
     val index = this.graphQueryIndex ?? return skipped
     if (held.revision != this.revision || this.graphIndexRevision != this.revision ||
-        !index.snapshot.get("complete").asBoolean()) return skipped
+        (!index.snapshot.get("complete").asBoolean() && !bootstrapAnalysisOnlyPending(index.snapshot))) return skipped
     val path = bootstrapAnalysisGraphPath(uri)
     val document = index.documents.get(path) ?? return skipped
     if (document.getInt("version") != version || document.getString("text") != this.overlays[overlay].text) return stale
     if (!this.ownershipInputsCurrent(key.entry)) return stale
     val saved = bootstrapSourceRewrites
     bootstrapSourceRewrites = held.rewrites
-    val findings = bootstrapIrBodyOwnership(held.parsed, held.semantic, path)
+    // Windows poll reports pipes ready unconditionally. Buffered requests
+    // are still visible there through the service reader.
+    val input = if (linuxHostIsWindows()) null else linuxStandardInput()
+    val check = BootstrapBodyCheck(true, input, this.ownershipInputPending)
+    val surface = this.graphParsed.get(path)
+    if (surface != null) bootstrapCountSkippedTemplates(surface.parsed, held.parsed, path, check)
+    val findings = bootstrapIrCheckBodies(held.parsed, held.semantic, path, "", check)
     val diagnostics = bootstrapSourceRewriteDiagnostics(bootstrapGenericDiagnostics(findings.join()))
     bootstrapSourceRewrites = saved
+    if (check.interrupt()) return bootstrapAnalysisResponse(id, $json {
+        "revision": revision, "uri": uri, "version": version, "phase": "ownership",
+        "checked": false, "cancelled": true, "message": "ownership check interrupted by a newer request"
+    })
     val values: array<BootstrapFrontendDiagnostic> = []
     bootstrapFrontendAppendLocatedDiagnostics(diagnostics, "source[ownership]:$path:", path, document.getString("text"), values)
     val items: array<Json> = []
@@ -3324,6 +3373,13 @@ fun BootstrapAnalysisService.graphOwnership(id: int, params: Json): string {
     if (!this.ownershipInputsCurrent(key.entry)) return stale
     if (bootstrapAnalysisBudgetExpired() || items.size != findings.size) return skipped
     val result = jsonArray(items)
+    if (check.skipped > 0) {
+        if (check.checked == 0) return skipped
+        return bootstrapAnalysisResponse(id, $json {
+            "revision": revision, "uri": uri, "version": version, "phase": "ownership",
+            "checked": true, "diagnostics": result, "skipped": check.skipped
+        })
+    }
     bootstrapAnalysisResponse(id, $json {
         "revision": revision, "uri": uri, "version": version, "phase": "ownership",
         "checked": true, "diagnostics": result

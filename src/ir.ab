@@ -22,6 +22,7 @@ import "generator_ir.ab"
 import "forward_ir.ab"
 import "interfaces.ab"
 import "abla/sys/linux/process"
+import "abla/sys/linux/io"
 import "abla/sys/linux"
 import "parser.ab"
 import "sema.ab"
@@ -14448,6 +14449,26 @@ private fun bootstrapProgramLowerer(
     )
 }
 
+class BootstrapBodyCheck(
+    val editor: bool,
+    val input: LinuxInput? = null,
+    var cancelled: bool = false,
+    var skipped: int = 0,
+    var checked: int = 0
+)
+
+fun BootstrapBodyCheck.interrupt(): bool {
+    val stream = this.input
+    if (stream != null && stream.ready(0)) this.cancelled = true
+    this.cancelled
+}
+
+private fun bootstrapBodyNeedsExpansion(node: BootstrapExpression): bool {
+    if (node.kind == "compile" || node.kind == "subparser.placeholder") return true
+    for (child in node.children) if (bootstrapBodyNeedsExpansion(child)) return true
+    false
+}
+
 /** Validate ordinary bodies in one file or a directory (trailing slash). Skip
  * global initializers and compile functions. Validation-only lowering never
  * evaluates a # expression. Keep each body's nested functions for the same
@@ -14456,6 +14477,15 @@ fun bootstrapIrBodyOwnership(
     written: BootstrapParseResult, analyzed: BootstrapSemanticResult,
     scope: string, excluded: string = ""
 ): array<string> {
+    val check = BootstrapBodyCheck(false)
+    bootstrapIrCheckBodies(written, analyzed, scope, excluded, check)
+}
+
+fun bootstrapIrCheckBodies(
+    written: BootstrapParseResult, analyzed: BootstrapSemanticResult,
+    scope: string, excluded: string, var check: BootstrapBodyCheck
+): array<string> {
+    if (check.interrupt()) return []
     val parsed = bootstrapIrPrepareBodies(written, analyzed)
     val files = bootstrapIrSourceFiles
     val fields = bootstrapIrAffineExtensionFields
@@ -14478,19 +14508,40 @@ fun bootstrapIrBodyOwnership(
     var lowerer = bootstrapProgramLowerer(parsed, analyzed, [], functions, [], [], true)
     lowerer.prepareLayouts(parsed, [], [])
     for (d in parsed.declarations) {
-        if (d.generatedNamespace != "") continue
         val path = bootstrapGenericSourceFile(d.sourceIdentity)
         if (path == excluded || !(path == scope || (scope.endsWith("/") && path.startsWith(scope)))) continue
+        if (d.generatedNamespace != "") continue
+        if (d.kind == "compile.fun" && d.expression.kind != "missing") check.skipped += 1
         if (d.kind == "fun" && d.expression.kind != "missing") {
-            lowerer.lowerFunctionDeclaration(d, true)
+            if (check.interrupt()) return []
+            if (check.editor && bootstrapBodyNeedsExpansion(d.expression)) check.skipped += 1
+            else {
+                lowerer.lowerFunctionDeclaration(d, true)
+                check.checked += 1
+            }
         }
         for (m in d.methods) {
-            if (m.kind != "compile.fun" && m.expression.kind != "missing" && m.generatedNamespace == "")
+            if (m.expression.kind == "missing" || m.generatedNamespace != "") continue
+            if (check.interrupt()) return []
+            if (m.kind == "compile.fun" || (check.editor && bootstrapBodyNeedsExpansion(m.expression))) check.skipped += 1
+            else {
                 lowerer.lowerMethodDeclaration(d, m, true)
+                check.checked += 1
+            }
         }
         for (function in functions) if (function.verificationErrors > 0) {
-            for (finding in bootstrapIrOwnershipFindings(function)) if (finding.code != "assignment.unassigned") {
-                diagnostics.append(bootstrapIrFindingDiagnostic(function, finding, bootstrapIrReadableFunctionName(function)))
+            if (check.editor) {
+                val named = bootstrapIrNamedVerificationErrors(function)
+                // The build replaces the first finding with an unlocated delegate
+                // conflict. Keep any later, located findings at their real sites.
+                val first = if (bootstrapIrFunctionContainsDelegateReplacement(parsed, function.name)) 1 else 0
+                for (i in first until function.verificationErrors) {
+                    if (i < named.size) diagnostics.append(named[i])
+                }
+            } else {
+                for (finding in bootstrapIrOwnershipFindings(function)) if (finding.code != "assignment.unassigned") {
+                    diagnostics.append(bootstrapIrFindingDiagnostic(function, finding, bootstrapIrReadableFunctionName(function)))
+                }
             }
         }
         functions.truncate(0)
