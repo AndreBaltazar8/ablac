@@ -87,3 +87,16 @@ if "$compiler" --emit-llvm "$t/reuse.ab" > /dev/null 2>"$t/errors"; then
     exit 1
 fi
 grep -F 'ownership.' "$t/errors" >/dev/null || { cat "$t/errors" >&2; exit 1; }
+
+# Applications importing both modules can still name their own types.
+cat >"$t/app.ab" <<'ABLA'
+class HttpEventOwnedMode(val id: int)
+class HttpOwnedDispatcher(val id: int)
+ABLA
+{
+    echo 'import "./app.ab"'
+    cat "$owned"
+    echo
+    echo 'fun ids(mode: HttpEventOwnedMode, dispatcher: HttpOwnedDispatcher): int = mode.id + dispatcher.id'
+} >"$t/names.ab"
+"$compiler" --emit-llvm "$t/names.ab" >/dev/null
