@@ -160,7 +160,7 @@ printf '0.0.1 - %s\n' "$(cat "$work/good.pub")" > "$local_root/tools/release-sig
 if command -v git >/dev/null 2>&1; then
     mkdir -p "$local_root/tools" "$local_root/nix"
     cp "$root/tools/bootstrap-compiler.sh" "$root/tools/xtensa-companions.json" "$root/tools/llvm-linux-portable-pins.sh" "$root/tools/llvm-macos-pins.sh" "$local_root/tools/"
-    cp "$root/nix/llvm-fork.nix" "$root/nix/nixpkgs.nix" "$root/nix/llvm-instcombine-fdiv-zero.patch" "$root/nix/llvm-windows-static-pin.json" "$local_root/nix/"
+    cp "$root/nix/llvm-fork.nix" "$root/nix/nixpkgs.nix" "$root/nix/llvm-instcombine-fdiv-zero.patch" "$root/nix/llvm-hoist-spills-order.patch" "$root/nix/llvm-windows-static-pin.json" "$local_root/nix/"
     mkdir -p "$local_root/.github/actions/install-nix"
     cp "$root/.github/actions/install-nix/action.yml" "$local_root/.github/actions/install-nix/"
     git -C "$local_root" init -q -b master

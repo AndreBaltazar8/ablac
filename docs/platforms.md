@@ -176,7 +176,7 @@ part of the CI. What is proven, and by what:
   and 1 differs by design ([results and blockers](#every-module-program-under-qemu-1208)).
 - **The compiler.** The same job builds the compiler itself as a static LP64D PIE
   ([tools/test-static-compiler-riscv64.sh](../tools/test-static-compiler-riscv64.sh)) from the pinned patched LLVM 23.1.3 and lld
-  archives (`llvm-23.1.3-fdiv-1-riscv64-linux.tar.xz`, SHA-256 `5962b6786305393b5ad28900cc4dd0ad8644bc908751f5d53d88f2906e7ff999`,
+  archives (`llvm-23.1.3-fdiv-2-riscv64-linux.tar.xz`, SHA-256 `477745123be0e6d7c3655c800dc7c1f1a61c5728d01cb71bca78cbe5c96b16c9`,
   cross-built by [llvm-riscv64-static.yml](../.github/workflows/llvm-riscv64-static.yml), consumed by
   [nix/riscv64-static-native-deps.nix](../nix/riscv64-static-native-deps.nix)) and runs it under QEMU with an empty `PATH`: release and
   `--fast` hello, and in-process object emission.

@@ -32,6 +32,7 @@ try {
     & "$env:SystemRoot/System32/tar.exe" -xf $archive -C $sdk --strip-components 1
     $source = Get-Content (Join-Path $sdk 'SOURCE')
     if ("fdiv-patch-sha256=$($pin.patchSha256)" -cnotin $source -or
+        "spill-order-patch-sha256=$($pin.spillOrderPatchSha256)" -cnotin $source -or
         "opt-utf8-patch-sha256=$($pin.optUtf8PatchSha256)" -cnotin $source -or
         "target=$target" -cnotin $source -or 'crt=MT' -cnotin $source) {
         throw 'Windows LLVM archive has unexpected target, patch or CRT metadata'

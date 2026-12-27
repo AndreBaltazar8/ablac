@@ -3,8 +3,8 @@
 { pkgs ? import ./nixpkgs.nix, sdkArchive ? null }:
 let
   archive = if sdkArchive != null then sdkArchive else pkgs.fetchurl {
-    url = "https://github.com/AndreBaltazar8/llvm-project/releases/download/llvm-23.1.3-xtensa-3/llvm-23.1.3-fdiv-1-riscv64-linux.tar.xz";
-    sha256 = "5962b6786305393b5ad28900cc4dd0ad8644bc908751f5d53d88f2906e7ff999";
+    url = "https://github.com/AndreBaltazar8/llvm-project/releases/download/llvm-23.1.3-xtensa-4/llvm-23.1.3-fdiv-2-riscv64-linux.tar.xz";
+    sha256 = "477745123be0e6d7c3655c800dc7c1f1a61c5728d01cb71bca78cbe5c96b16c9";
   };
 in
 pkgs.runCommand "abla-riscv64-static-native-deps" {

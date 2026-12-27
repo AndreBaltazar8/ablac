@@ -5,7 +5,7 @@
 # runtime/abla_lld_shim.cpp for AArch64 from any host (the target's libstdc++ and C library headers; ABLA_STATIC_CXXFLAGS).
 #
 # The LLVM and lld archives and their headers come from the same fork build,
-# with the InstCombine fdiv fix, produced by .github/workflows/llvm-aarch64-static.yml.
+# with the InstCombine fdiv and spill order fixes, produced by .github/workflows/llvm-aarch64-static.yml.
 # The target's libstdc++.a, libz.a and libgcc.a remain native nixpkgs downloads.
 # `llvmArchives` can override the complete cohort for local validation.
 { pkgs ? import ./nixpkgs.nix, llvmArchives ? null }:
@@ -13,8 +13,8 @@ let
   native = import (pkgs.path) { system = "aarch64-linux"; };
   gcc = native.stdenv.cc.cc;
   archives = if llvmArchives != null then llvmArchives else pkgs.fetchurl {
-    url = "https://github.com/AndreBaltazar8/llvm-project/releases/download/llvm-23.1.3-xtensa-3/llvm-23.1.3-fdiv-2-aarch64-linux.tar.xz";
-    sha256 = "5fd33191ff4026179481f8183b9c03947fc600acdc7a0afe696883dfd8887ff9";
+    url = "https://github.com/AndreBaltazar8/llvm-project/releases/download/llvm-23.1.3-xtensa-4/llvm-23.1.3-fdiv-3-aarch64-linux.tar.xz";
+    sha256 = "fc5ef13e57e41ee7060aaef22764563eec4fe5fe42c4c434acee998e2d5ab69c";
   };
 in
 pkgs.runCommand "abla-aarch64-static-native-deps" { nativeBuildInputs = [ pkgs.xz pkgs.gnutar ]; } ''

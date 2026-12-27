@@ -8,12 +8,12 @@
 { pkgs }:
 
 let
-  tag = "llvm-23.1.3-xtensa-3";
+  tag = "llvm-23.1.3-xtensa-4";
   archive = "${tag}-x86_64-linux";
   staticArchive = "${tag}-static-x86_64-linux";
   release = "https://github.com/AndreBaltazar8/llvm-project/releases/download/${tag}";
   # Hash of these patches, in nix/llvm.nix's order, joined.
-  patchesSha256 = "c9c83b6e7ac6c02a74c51abe28ecc899d59f0c743e75330ac03a707fbd7e206a";
+  patchesSha256 = "15445eeb12e63a2fd91493c26ff13892143c759dc5aa63785cac8305381c1ccf";
   patchFiles = [
     "llvm-xtensa-direct-calls.patch"
     "llvm-xtensa-extui.patch"
@@ -23,6 +23,7 @@ let
     "llvm-xtensa-bit-tests.patch"
     "llvm-xtensa-scavenging-slot.patch"
     "llvm-instcombine-fdiv-zero.patch"
+    "llvm-hoist-spills-order.patch"
   ];
 in
 rec {
@@ -34,7 +35,7 @@ rec {
     name = "llvm-23.1.3-static-libs";
     src = pkgs.fetchurl {
       url = "${release}/${staticArchive}.tar.xz";
-      sha256 = "bfa1c29a930e2fb2cfaa89e5e360396fa9843ae0fa18c61a7522b373dc37e015";
+      sha256 = "4587cb7aa200bbaafa1e298e91226dc7a7129ad65fb5e96863bd5a8f85387ac7";
     };
     dontConfigure = true;
     dontBuild = true;
@@ -47,6 +48,7 @@ rec {
   windowsStatic =
     let pin = builtins.fromJSON (builtins.readFile ./llvm-windows-static-pin.json); in
     assert builtins.hashFile "sha256" ./llvm-instcombine-fdiv-zero.patch == pin.patchSha256;
+    assert builtins.hashFile "sha256" ./llvm-hoist-spills-order.patch == pin.spillOrderPatchSha256;
     assert builtins.hashFile "sha256" ./llvm-windows-opt-utf8.patch == pin.optUtf8PatchSha256;
     pkgs.runCommand "llvm-23.1.3-x86_64-windows-msvc-static" {
       src = pkgs.fetchurl { inherit (pin) url sha256; };
@@ -62,7 +64,7 @@ rec {
     outputs = [ "out" "lib" "dev" ];
     src = pkgs.fetchurl {
       url = "${release}/${archive}.tar.xz";
-      sha256 = "4ec153479d61e504495410c515c889c48024ed6d6bbb0d32fcc260aa24805200";
+      sha256 = "dde8f0305c470ca4de89cf3369054c01cb007eca85311f421f386b21a09f630e";
     };
     nativeBuildInputs = [ pkgs.autoPatchelfHook ];
     buildInputs = with pkgs; [ stdenv.cc.cc.lib libffi libxml2 zlib ];

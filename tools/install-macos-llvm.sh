@@ -17,7 +17,8 @@ esac
     exit 1
 }
 patch_sha256=$(shasum -a 256 "$root/nix/llvm-instcombine-fdiv-zero.patch" | cut -d' ' -f1)
-[[ $patch_sha256 == "$LLVM_MACOS_PATCH_SHA256" ]] || {
+spill_patch_sha256=$(shasum -a 256 "$root/nix/llvm-hoist-spills-order.patch" | cut -d' ' -f1)
+[[ $patch_sha256 == "$LLVM_MACOS_PATCH_SHA256" && $spill_patch_sha256 == "$LLVM_MACOS_SPILL_PATCH_SHA256" ]] || {
     echo 'install-macos-llvm: LLVM patch changed; build and pin new archives' >&2; exit 1;
 }
 : "${GITHUB_ENV:?this CI installer requires GITHUB_ENV}"
@@ -36,6 +37,7 @@ if [[ ! -f $prefix/.abla-archive-sha256 || $(cat "$prefix/.abla-archive-sha256")
     tar -xJf "$work/$name.tar.xz" -C "$work"
     test "$(head -n 1 "$work/$name/SOURCE")" = "$name"
     grep -Fq "$LLVM_MACOS_PATCH_SHA256  nix/llvm-instcombine-fdiv-zero.patch" "$work/$name/SOURCE"
+    grep -Fq "$LLVM_MACOS_SPILL_PATCH_SHA256  nix/llvm-hoist-spills-order.patch" "$work/$name/SOURCE"
     printf '%s\n' "$expected" > "$work/$name/.abla-archive-sha256"
     mv "$work/$name" "$prefix"
 fi
