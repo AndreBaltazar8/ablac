@@ -25,6 +25,7 @@ import "overload.ab"
 import "staged_parser.ab"
 import "expected_types.ab"
 import "sema.ab"
+import "source_rewrite.ab"
 
 class BootstrapReceiverMembers(
     val methods: array<string>,
@@ -302,6 +303,35 @@ class BootstrapReceiverContext(
     val prefix: string
 )
 
+/** The call `expression` as `this.name(...)`. */
+fun bootstrapReceiverCall(expression: BootstrapExpression, name: string,
+    children: array<BootstrapExpression>): BootstrapExpression {
+    val arguments: array<BootstrapExpression> = [bootstrapReceiverThis(expression)]
+    for (child in children) arguments.append(child)
+    BootstrapExpression("member.call", name, expression.begin, expression.end, arguments)
+}
+
+/** The read or assignment `expression` as one of `this.name`, null when it is neither. */
+fun bootstrapReceiverField(expression: BootstrapExpression, name: string,
+    children: array<BootstrapExpression>): BootstrapExpression? {
+    if (expression.kind == "identifier") {
+        return BootstrapExpression(
+            "member", name, expression.begin, expression.end,
+            [bootstrapReceiverThis(expression)]
+        )
+    }
+    if (expression.kind == "assign" && children.size == 1) {
+        return BootstrapExpression(
+            "member.assign", name, expression.begin, expression.end,
+            [bootstrapReceiverThis(expression),
+                if (bootstrapLogicalLocalRhs(children[0]))
+                    bootstrapLogicalFieldRhs(children[0].text, children[0].children[1])
+                else children[0]]
+        )
+    }
+    null
+}
+
 /** `methodNames` and `fieldNames` are the receiver's members' names
  *  (bootstrapStringSetOf), made once per receiver. */
 fun bootstrapReceiverRewrite(
@@ -334,10 +364,7 @@ fun bootstrapReceiverRewrite(
             (bootstrapReceiverTakes(context, expression, children, methodNames, fieldNames) ||
              (methodNames.contains(name) &&
               !bootstrapReceiverGlobalCallable(globals, name)))) {
-            val arguments: array<BootstrapExpression> = [bootstrapReceiverThis(expression)]
-            for (child in children) arguments.append(child)
-            return BootstrapExpression("member.call", name, expression.begin, expression.end,
-                arguments)
+            return bootstrapReceiverCall(expression, name, children)
         }
         if (expression.kind == "call" && context.prefix != "" &&
             bootstrapReceiverNameIn(globals, "${context.prefix}$name")) {
@@ -345,21 +372,8 @@ fun bootstrapReceiverRewrite(
                 children)
         }
         if (fieldNames.contains(name)) {
-            if (expression.kind == "identifier") {
-                return BootstrapExpression(
-                    "member", name, expression.begin, expression.end,
-                    [bootstrapReceiverThis(expression)]
-                )
-            }
-            if (expression.kind == "assign" && children.size == 1) {
-                return BootstrapExpression(
-                    "member.assign", name, expression.begin, expression.end,
-                    [bootstrapReceiverThis(expression),
-                        if (bootstrapLogicalLocalRhs(children[0]))
-                            bootstrapLogicalFieldRhs(children[0].text, children[0].children[1])
-                        else children[0]]
-                )
-            }
+            val member = bootstrapReceiverField(expression, name, children)
+            if (member != null) return member
         }
     }
     if (!changed) return expression
@@ -475,5 +489,129 @@ fun bootstrapResolveReceiverNames(parsed: BootstrapParseResult): BootstrapParseR
         declarations, parsed.actions, parsed.errors, parsed.extensionErrors,
         parsed.compileInputPaths, parsed.compileInputContents, parsed.diagnostics, [],
         parsed.stackDepthStoppedSources
+    )
+}
+
+/** The name written where the module loader put the prefixed `expression.text`, or "" when it is as written or was
+ *  qualified by an import alias (`alias.name`), which only ever means the module's. */
+fun bootstrapReceiverWrittenName(expression: BootstrapExpression, rewrite: BootstrapSourceRewrite): string {
+    if (expression.kind != "call" && expression.kind != "identifier" && expression.kind != "assign") return ""
+    val choice = bootstrapImportedOverloadOf(expression.text)
+    val name = if (choice != null) choice.spelling else bootstrapCanonicalDeclarationSourceName(expression.text)
+    if (name == expression.text) return ""
+    val begin = rewrite.original(expression.begin)
+    if (begin + name.size > rewrite.originalSource.size ||
+        rewrite.originalSource.slice(begin, begin + name.size) != name ||
+        rewrite.rewritten(begin) != expression.begin) return ""
+    val after = begin + name.size
+    if (after < rewrite.originalSource.size && rewrite.originalSource[after] == 46 &&
+        rewrite.original(expression.begin + expression.text.size) != after) return ""
+    name
+}
+
+/** `expression` with the receiver members it names bare, where a module imported under an alias declares the name too. */
+fun bootstrapReceiverAliasedRewrite(
+    expression: BootstrapExpression,
+    context: BootstrapReceiverContext,
+    rewrite: BootstrapSourceRewrite,
+    methodNames: BootstrapStringSet,
+    fieldNames: BootstrapStringSet
+): BootstrapExpression {
+    val children: array<BootstrapExpression> = []
+    var changed = false
+    for (child in expression.children) {
+        val rewritten = bootstrapReceiverAliasedRewrite(child, context, rewrite, methodNames, fieldNames)
+        if (rewritten != child) changed = true
+        children.append(rewritten)
+    }
+    val name = bootstrapReceiverWrittenName(expression, rewrite)
+    if (name != "" && !context.bound.contains(name)) {
+        if (expression.kind == "call") {
+            val written = BootstrapExpression("call", name, expression.begin, expression.end, children)
+            if (bootstrapReceiverTakes(context, written, children, methodNames, fieldNames)) {
+                return bootstrapReceiverCall(expression, name, children)
+            }
+        } else if (fieldNames.contains(name)) {
+            val member = bootstrapReceiverField(expression, name, children)
+            if (member != null) return member
+        }
+    }
+    if (!changed) return expression
+    BootstrapExpression(expression.kind, expression.text, expression.begin, expression.end, children)
+}
+
+fun bootstrapReceiverNamesAliased(expression: BootstrapExpression, rewrite: BootstrapSourceRewrite,
+    methodNames: BootstrapStringSet, fieldNames: BootstrapStringSet): bool {
+    val name = bootstrapReceiverWrittenName(expression, rewrite)
+    if (name != "" && (methodNames.contains(name) || fieldNames.contains(name))) return true
+    for (child in expression.children) {
+        if (bootstrapReceiverNamesAliased(child, rewrite, methodNames, fieldNames)) return true
+    }
+    false
+}
+
+/** Receiver members by plain name where the module loader already gave the name an import's prefix: a module that some
+ *  file imports under an alias carries its prefix everywhere, and a plain `name` in an extension of another module's class
+ *  was given it before the receiver was known. A member still comes first, as it does without the alias. Before the
+ *  named arguments are resolved, which pick between the member and the function too. */
+fun bootstrapResolveAliasedReceiverNames(parsed: BootstrapParseResult): BootstrapParseResult {
+    if (bootstrapSourceRewrites.size == 0) return parsed
+    var index: BootstrapReceiverIndex? = null
+    var world: BootstrapExpectedWorld? = null
+    var callees: BootstrapExpectedCallees? = null
+    val nominals: array<string> = []
+    var rewrite: BootstrapSourceRewrite? = null
+    val declarations: array<BootstrapDeclaration> = []
+    var changed = false
+    for (declaration in parsed.declarations) {
+        declarations.append(declaration)
+        val extension = (declaration.kind == "fun" || declaration.kind == "compile.fun") && declaration.extensionOwner != ""
+        if (!extension && (declaration.kind != "class" || declaration.methods.size == 0)) continue
+        val held = rewrite
+        val source = if (held != null && held.path == declaration.sourceIdentity) held
+            else bootstrapSourceRewriteOf(declaration.sourceIdentity)
+        rewrite = source
+        if (source.rewrittenBegins.size == 0) continue
+        val owner = if (extension) declaration.extensionOwner else declaration.name
+        val receivers = index ?? bootstrapReceiverIndex(parsed.declarations)
+        index = receivers
+        val members = receivers.of(owner)
+        val methodNames = bootstrapStringSetOf(members.methods)
+        val fieldNames = bootstrapStringSetOf(members.fields)
+        val bodies = if (extension) [declaration] else declaration.methods
+        var named = false
+        for (body in bodies) {
+            if (bootstrapReceiverNamesAliased(body.expression, source, methodNames, fieldNames)) named = true
+        }
+        if (!named) continue
+        if (world == null) {
+            for (each in parsed.declarations) {
+                if (each.kind == "type" && bootstrapScalarTypeUnderlying(parsed.declarations, each.name) != "") nominals.append(each.name)
+            }
+        }
+        val types = world ?? bootstrapExpectedWorld(parsed.declarations)
+        world = types
+        val functions = callees ?? bootstrapExpectedCallees(parsed.declarations)
+        callees = functions
+        val rewritten: array<BootstrapDeclaration> = []
+        for (body in bodies) {
+            var names: array<string> = []
+            for (parameter in body.parameters) names.append(parameter)
+            bootstrapReceiverBoundNames(body.expression, names)
+            val context = BootstrapReceiverContext(members, bootstrapStringSetOf(names), [],
+                bootstrapExpectedBodyScope(body, owner, types.classes, types.globals), functions, nominals, "")
+            rewritten.append(bootstrapDeclarationWithExpression(body,
+                bootstrapReceiverAliasedRewrite(body.expression, context, source, methodNames, fieldNames)))
+        }
+        declarations[declarations.size - 1] = if (extension) rewritten[0]
+            else bootstrapDeclarationWithMethods(declaration, rewritten)
+        changed = true
+    }
+    if (!changed) return parsed
+    BootstrapParseResult(
+        declarations, parsed.actions, parsed.errors, parsed.extensionErrors,
+        parsed.compileInputPaths, parsed.compileInputContents, parsed.diagnostics, parsed.declarationEdits,
+        parsed.stackDepthStoppedSources, parsed.subparserSpans, parsed.subparserUses, parsed.actionSources,
+        parsed.isolatedMemberDot, parsed.suggestionSource
     )
 }
