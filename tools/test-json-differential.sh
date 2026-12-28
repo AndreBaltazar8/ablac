@@ -11,11 +11,16 @@ project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cases="$project_root/tests/cases/json-differential"
 output_directory="$project_root/build/json-differential"
 mkdir -p "$output_directory"
-"$compiler" build "$cases/main.ab" -o "$output_directory/differential"
-"$output_directory/differential" > "$output_directory/actual.txt"
-if ! diff -q "$cases/expected.txt" "$output_directory/actual.txt" > /dev/null; then
-    echo "json differential: blocks differ from the recorded results (first inputs of each):" >&2
-    diff "$cases/expected.txt" "$output_directory/actual.txt" | grep '^>' | head -10 >&2
-    exit 1
-fi
-echo "json differential: $(wc -l < "$cases/expected.txt" | tr -d ' ') blocks of parse/reader results as recorded"
+check() {
+    "$compiler" build "$cases/$1.ab" -o "$output_directory/$1"
+    "$output_directory/$1" > "$output_directory/$1.txt"
+    if ! diff -q "$cases/$2" "$output_directory/$1.txt" > /dev/null; then
+        echo "json differential: $1 blocks differ from the recorded results (first inputs of each):" >&2
+        diff "$cases/$2" "$output_directory/$1.txt" | grep '^>' | head -10 >&2
+        exit 1
+    fi
+    echo "json differential: $(wc -l < "$cases/$2" | tr -d ' ') blocks of $1 results as recorded"
+}
+check main expected.txt
+# The known-schema readers (integers, strings, nested objects and arrays).
+check typed typed.expected.txt

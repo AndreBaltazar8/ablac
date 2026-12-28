@@ -1,0 +1,127 @@
+// The typed readers under mutation: known-schema reads (nextExpectedRaw,
+// nextExpected, next, readInteger, readString, nested objects and arrays,
+// finishNested) of valid, truncated and changed documents. Reading goes on
+// after an error, so the values, every reader flag, the final position and the
+// error's code, position and message must all stay as recorded. One hash per
+// ten inputs, or a line per input with the argument "full".
+import "abla/io"
+import "abla/json"
+import "abla/process/arguments"
+
+fun typedHash(hash: int, text: string): int {
+    var result = hash
+    for (byte in text) result = (result ^ byte) * 1099511628211
+    (result ^ 255) * 1099511628211
+}
+
+fun typedState(state: JsonParserState): string =
+    "${state.offset} ${state.errorCode}@${state.errorOffset} ${state.errorMessage}"
+
+fun typedObject(reader: JsonObjectReader): string =
+    "${reader.first}${reader.done}${reader.expectingValue}${reader.keys.size}"
+
+// Each member read in the order and with the types the schema gives.
+fun typedOrder(input: string, limits: JsonLimits, raw: bool): string {
+    val reader = jsonObjectReader(input, limits)
+    var line = "${if (raw) reader.nextExpectedRaw("id") else reader.nextExpected("id")} ${reader.readInteger()}"
+    line = "$line ${if (raw) reader.nextExpectedRaw("customer") else reader.nextExpected("customer")} ${reader.readString()}"
+    line = "$line ${if (raw) reader.nextExpectedRaw("items") else reader.nextExpected("items")}"
+    val items = reader.readArray()
+    var count = 0
+    while (count < 5 && items.next()) {
+        val item = items.readObject()
+        line = "$line ${if (raw) item.nextExpectedRaw("sku") else item.nextExpected("sku")} ${item.readString()}"
+        line = "$line ${if (raw) item.nextExpectedRaw("quantity") else item.nextExpected("quantity")} ${item.readInteger()}"
+        line = "$line ${item.finishNested()} ${typedObject(item)}"
+        count = count + 1
+    }
+    line = "$line ${items.finishNested()} ${if (raw) reader.nextExpectedRaw("codes") else reader.nextExpected("codes")}"
+    val codes = reader.readArray()
+    count = 0
+    while (count < 12 && codes.next()) {
+        line = "$line ${codes.readInteger()}"
+        count = count + 1
+    }
+    "$line ${codes.finishNested()} ${reader.finish()} ${typedObject(reader)} ${typedState(reader.state)}"
+}
+
+// Whatever members come, all read as one type: integers, or strings.
+fun typedAny(input: string, limits: JsonLimits, integers: bool): string {
+    val reader = jsonObjectReader(input, limits)
+    var line = ""
+    var count = 0
+    while (count < 6 && !reader.done) {
+        line = "$line ${reader.next()}=${if (integers) "${reader.readInteger()}" else reader.readString()}"
+        count = count + 1
+    }
+    "$line ${reader.finishNested()} ${typedObject(reader)} ${typedState(reader.state)}"
+}
+
+fun typedArray(input: string, limits: JsonLimits, integers: bool): string {
+    val reader = jsonArrayReader(input, limits)
+    var line = ""
+    var count = 0
+    while (count < 6 && reader.next()) {
+        line = "$line ${if (integers) "${reader.readInteger()}" else reader.readString()}"
+        count = count + 1
+    }
+    "$line ${reader.finish()} ${typedState(reader.state)}"
+}
+
+// A member's value, or an element, left unread when its container is closed.
+fun typedUnread(input: string, limits: JsonLimits): string {
+    val reader = jsonObjectReader(input, limits)
+    val sequence = jsonArrayReader(input, limits)
+    "${reader.nextExpectedRaw("a")} ${reader.finishNested()} ${typedObject(reader)} ${typedState(reader.state)} " +
+        "${sequence.next()} ${sequence.finishNested()} ${sequence.done} ${typedState(sequence.state)}"
+}
+
+fun main: int {
+    val documents = [
+        "{\"id\":42,\"customer\":\"Ana\",\"items\":[{\"sku\":\"a-1\",\"quantity\":2},{\"sku\":\"\",\"quantity\":-30}],\"codes\":[0,-7,125]}",
+        " { \"id\" : 7 , \"customer\" : \"a\\n\\u00e9\" , \"items\" : [ { \"sku\" : \"b\" , \"quantity\" : 0 } ] , \"codes\" : [ 1 , 22 ] } ",
+        "{\"id\":9223372036854775807,\"customer\":\"\",\"items\":[],\"codes\":[-9223372036854775808,-0,10]}",
+        "{\"a\":1,\"b\":\"two\",\"a\":3}", "{\"a\":}", "[1,\"b\", 3]"
+    ]
+    val inputs: array<string> = []
+    for (number in ["0", "-0", "00", "01", "-01", "-", "+1", "1.5", "1e3", "1E3", "1-", "1+", "12a", "9223372036854775807",
+        "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "18446744073709551615", "18446744073709551616",
+        "-18446744073709551616", "99999999999999999999", "0000000000000000000001", "null", "\"5\"", "", " 5", "\t-6", "\n7\n", "\u00e9", "{", "["]) {
+        inputs.append("[$number]")
+        inputs.append("[$number")
+        inputs.append("[1,$number,2]")
+        inputs.append("{\"a\":$number}")
+        inputs.append("{\"id\":$number,\"customer\":\"x\",\"items\":[],\"codes\":[$number]}")
+    }
+    val bytes = ["\"", "\\", ",", ":", "[", "]", "{", "}", "0", "-", "+", ".", "e", "5", " ", "\n", "x", "\u00e9".slice(0, 1)]
+    for (document in documents) {
+        inputs.append(document)
+        for (position in 0 until document.size) {
+            inputs.append(document.slice(0, position))
+            inputs.append(document.slice(0, position) + document.slice(position + 1, document.size))
+            for (choice in 0 until 4) {
+                val byte = bytes[(position * 7 + choice * 5) % bytes.size]
+                inputs.append(document.slice(0, position) + byte + document.slice(position + 1, document.size))
+                inputs.append(document.slice(0, position) + byte + document.slice(position, document.size))
+            }
+        }
+    }
+    val limitSets = [jsonDefaultLimits(), JsonLimits(4096, 4, 40, 2, 2, true), jsonPermissiveLimits]
+    val full = processArgumentCount() > 0 && processArgument(0) == "full"
+    var index = 0
+    var block = -3750763034362895579
+    for (input in inputs) {
+        var line = "$index"
+        for (limits in limitSets) {
+            line = "$line | ${typedOrder(input, limits, true)} | ${typedOrder(input, limits, false)} | ${typedAny(input, limits, true)} | ${typedAny(input, limits, false)} | ${typedArray(input, limits, true)} | ${typedArray(input, limits, false)} | ${typedUnread(input, limits)}"
+        }
+        if (full) println("$input => $line")
+        block = typedHash(block, line)
+        index = index + 1
+        if (index % 10 == 0 || index == inputs.size) {
+            if (!full) println("${(index - 1) / 10 * 10} $block")
+            block = -3750763034362895579
+        }
+    }
+    0
+}
