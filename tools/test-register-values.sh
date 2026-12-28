@@ -21,7 +21,7 @@ for profile in release text fast; do
     for stress in 0 1; do
         ABLA_GC_STRESS=$stress ABLA_GC_POISON=$stress "$out/$profile" > "$out/$profile.$stress" ||
             fail "$profile/$stress exited $?: $(cat "$out/$profile.$stress")"
-        [[ $(cat "$out/$profile.$stress") == "total 24540" ]] ||
+        [[ $(cat "$out/$profile.$stress") == $'total 24540\n26:-2001-1-2002-2-1004-4-5-6' ]] ||
             fail "$profile/$stress printed $(cat "$out/$profile.$stress")"
     done
 done
