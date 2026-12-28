@@ -736,8 +736,7 @@ private fun httpEventDecimalSize(value: int): int {
     size
 }
 
-private trusted fun httpEventResponseDecimal(address: int, capacity: int, offset: int, value: int): int {
-    val size = httpEventDecimalSize(value)
+private trusted fun httpEventResponseDecimal(address: int, capacity: int, offset: int, value: int, size: int): int {
     if (offset < 0 || offset > capacity || size > capacity - offset) return -1
     var at = offset + size - 1
     var rest = value
@@ -769,12 +768,17 @@ trusted fun httpEventResponseNative(
 ): string {
     // The status and the body length are written as digits into the response (httpEventResponseDecimal); a negative
     // status (not one a handler should give) keeps its text.
+    // Copy the usual status line once. For the other statuses and the
+    // generated length, reuse the digit counts from sizing the response.
+    val ok = encoded.status == 200
+    val okLine = "HTTP/1.1 200 OK\r\n"
     val statusText = if (encoded.status < 0) "${encoded.status}" else ""
-    val statusSize = if (encoded.status < 0) statusText.size else httpEventDecimalSize(encoded.status)
-    val reason = httpStatusReason(encoded.status)
+    val statusSize = if (ok) 0 else if (encoded.status < 0) statusText.size else httpEventDecimalSize(encoded.status)
+    val reason = if (ok) "" else httpStatusReason(encoded.status)
     val connection = if (keepAlive) "Connection: keep-alive\r\n" else "Connection: close\r\n"
     val body = if (request.method == "HEAD") "" else encoded.body
-    var total = 9 + statusSize + 1 + reason.size + 2 + connection.size + 2 + body.size
+    val lineSize = if (ok) okLine.size else 9 + statusSize + 1 + reason.size + 2
+    var total = lineSize + connection.size + 2 + body.size
     var hasLength = false
     for (header in encoded.headers) {
         if (!httpEventNameIs(header.name, "Connection")) {
@@ -783,17 +787,22 @@ trusted fun httpEventResponseNative(
         }
     }
     val addLength = !hasLength && encoded.status != 101
-    if (addLength) total = total + 16 + httpEventDecimalSize(encoded.body.size) + 2
+    val lengthSize = if (addLength) httpEventDecimalSize(encoded.body.size) else 0
+    if (addLength) total = total + 16 + lengthSize + 2
     val output = adoptNativeString(
         ablaUnsafePointerAddress(ablaUnsafeAllocate(total + 1)), total
     )
     val address = ablaUnsafeStringAddress(output)
-    var offset = httpEventResponseCopy(address, total, 0, "HTTP/1.1 ")
-    offset = if (encoded.status < 0) httpEventResponseCopy(address, total, offset, statusText)
-        else httpEventResponseDecimal(address, total, offset, encoded.status)
-    offset = httpEventResponseCopy(address, total, offset, " ")
-    offset = httpEventResponseCopy(address, total, offset, reason)
-    offset = httpEventResponseCopy(address, total, offset, "\r\n")
+    var offset = 0
+    if (ok) offset = httpEventResponseCopy(address, total, 0, okLine)
+    else {
+        offset = httpEventResponseCopy(address, total, 0, "HTTP/1.1 ")
+        offset = if (encoded.status < 0) httpEventResponseCopy(address, total, offset, statusText)
+            else httpEventResponseDecimal(address, total, offset, encoded.status, statusSize)
+        offset = httpEventResponseCopy(address, total, offset, " ")
+        offset = httpEventResponseCopy(address, total, offset, reason)
+        offset = httpEventResponseCopy(address, total, offset, "\r\n")
+    }
     for (header in encoded.headers) {
         if (!httpEventNameIs(header.name, "Connection")) {
             offset = httpEventResponseCopy(address, total, offset, header.name)
@@ -805,10 +814,9 @@ trusted fun httpEventResponseNative(
     offset = httpEventResponseCopy(address, total, offset, connection)
     if (addLength) {
         offset = httpEventResponseCopy(address, total, offset, "Content-Length: ")
-        offset = httpEventResponseDecimal(address, total, offset, encoded.body.size)
-        offset = httpEventResponseCopy(address, total, offset, "\r\n")
-    }
-    offset = httpEventResponseCopy(address, total, offset, "\r\n")
+        offset = httpEventResponseDecimal(address, total, offset, encoded.body.size, lengthSize)
+        offset = httpEventResponseCopy(address, total, offset, "\r\n\r\n")
+    } else offset = httpEventResponseCopy(address, total, offset, "\r\n")
     offset = httpEventResponseCopy(address, total, offset, body)
     if (offset == total) output else httpEventResponsePortable(request, encoded, keepAlive)
 }
