@@ -17,6 +17,28 @@ array bounds failures so the stack can identify the failing line. Its
 machine code can differ slightly from the default build. Check performance
 changes again with the default build.
 
+## Where to start
+
+- **Panic.** Read the line after the message. A plain executable can
+  print `at index.ab:4:5` without a stack. Open line 4, column 5.
+  If stderr lists return addresses, keep that executable and run
+  `ablac symbolize ./app crash.txt` on its complete stderr. For
+  `ablac run`, follow the replay commands it prints.
+- **Wrong value.** Print the inputs and the first intermediate value
+  you can predict. If a bill for 199 and 101 cents comes to 2 dollars,
+  print each contribution before adding it. Integer division gave 1 and
+  1. Add the cents first. In GDB, if the entry is `src/main.ab`, try
+  `directory src` before `run` if a breakpoint finds a line but cannot
+  show its source.
+- **Different output from a built program and `ablac run`.** Start both
+  in the same directory with the same arguments, environment and input.
+  Pass program arguments after `--` in `ablac run app.ab -- input.csv`.
+  For a relative file, print `currentDirectory().text` and check
+  [`readTextResult()`](stdlib/system.md) instead of treating a failed
+  read as an empty file. Both calls need `abla/fs`.
+- **Slow or growing.** Start with [profiling](#cpu-profiling-with-perf)
+  or [compare live memory after collections](#when-a-map-keeps-growing).
+
 ## When a build has debug information
 
 | Build | Debug information |
@@ -62,7 +84,7 @@ What a debug build contains:
   last line. An optimized build (`-g` on a release build) has line tables only:
   its optimizations would leave variables wrong.
 - **Variables and their types** in a native development build (`--fast`):
-  every function's parameters and locals, by the names the source gave them
+  parameters and locals by their source names
   ([Variables](#variables)).
 - **Source paths relative to the project.** A native object's compilation
   directory is `.` (like clang's `-fdebug-compilation-dir=.`) and a source is
@@ -129,6 +151,43 @@ What a debug build contains:
   /nix/store/...-llvm-23/lib/libLLVM.so.23 + 0x0000000004a1c020
   ```
 
+## A failure without a panic
+
+A returned [`Err`](stdlib/result.md) or an HTTP 500 is an ordinary return.
+Even with `-g` there is no crash stack. If you only see a message, print
+the error code and, for safe test data, the detail. Search for the code
+and break where the failure is created. By the time the caller inspects
+the result, the failing function has already returned.
+
+For a 500, try the same request through the [router](networking.md#http-routing)
+without a server. Save this as `dispatch.ab`.
+
+```abla
+import "abla/io"
+import "abla/http"
+
+fun find(req: HttpRequest): HttpResponse {
+    val id = req.routeParameter("key")
+    if (id == "") return httpText("lookup failed", 500)
+    httpText(id)
+}
+
+fun main {
+    val router = httpRouter()
+    router.get("/users/:id", find)
+    val reply = router.dispatch(httpGet("/users/42"))
+    println("${reply.status} ${reply.body}")
+}
+// output:
+// 500 lookup failed
+```
+
+Build with `ablac build dispatch.ab --fast -o dispatch`. In
+`gdb ./dispatch`, use `break dispatch.ab:6`, then `run` and `info locals`.
+The string `id` has length zero. The route calls its parameter `id`,
+but the handler asks for `key`. Change the lookup to
+`req.routeParameter("id")` and the response becomes `200 42`.
+
 ## Native: lldb, atos, crash reports
 
 On macOS the executable's DWARF stays in its object file (`<output>.o`, kept beside the
@@ -188,7 +247,7 @@ Use the debugger separately to see where it waits.
 
 ### Variables
 
-A development build (`--fast`) describes every function's parameters and
+A development build (`--fast`) describes parameters and
 locals, by the names the source gave them, with types that read their values
 as Abla wrote them (tools/test-debug-variables.sh):
 
@@ -238,7 +297,15 @@ For a nonempty string with non-null `data`, the bounded string print reads exact
 a shared buffer. Check the preview before sharing a debugger transcript.
 
 If a parameter shows `<optimized out>` even on the first body line,
-break at the first use of that value or step there with `next`.
+try a breakpoint at the function entry or in the body where you use it.
+
+On a one-line loop, GDB can spend a long time in `next` before the
+source line changes. To skip the loop, disable the breakpoint on it
+(for example, `disable 1`), set a temporary breakpoint at the next
+executable line (`tbreak slow.ab:5` if line 4 holds the loop), then
+`continue`. Check where GDB sets the breakpoint. An optimized build
+can omit that line. To stop inside the loop, put its body on a separate
+line and build with `--fast -g`.
 
 The universal value's four words read as numbers (`tag` 1 is a null; its type carries the Abla name, `string?` or
 `Map`). What reads how, without the VS Code extension: gdb shows every row above as it is (a string as
@@ -658,7 +725,9 @@ Use `-g` to profile optimized code. A development build with `--fast`
 can spend most of its time in helpers that disappear under optimization.
 Keep the executable with its symbols. A user-space event records application and runtime call stacks
 through their frame pointers. Give the program enough work for samples
-to reach the functions you want to measure.
+to reach the functions you want to measure. Check the sample count at
+the top of the report. With only a handful of samples, repeat the work
+inside the program before trusting the percentages.
 
 ```sh
 ablac build app.ab -o app -g
