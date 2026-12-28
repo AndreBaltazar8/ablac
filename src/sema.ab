@@ -25901,9 +25901,14 @@ private fun bootstrapStaticCall(tree: BootstrapExpression, receiver: BootstrapEx
     null
 }
 
+private fun bootstrapRandomIntRepair(): string =
+    "Import `abla/random/integer` and use `secureRandomInt(1, 6)` for a die roll. Both ends are included. Handle the `Result<int>`."
+
 private fun bootstrapIdentifierRepair(analyzer: BootstrapAnalyzer, expression: BootstrapExpression): string {
     val name = expression.text
     if (name == "undefined") return "Use `null` with a nullable type for a missing value."
+    if (name == "Math" && bootstrapStaticCall(analyzer.currentBody, expression, 0)?.text == "random")
+        return bootstrapRandomIntRepair()
     if (name == "Date" && bootstrapStaticCall(analyzer.currentBody, expression, 0)?.text == "now")
         return "Use `realtimeMilliseconds()` from `abla/process/time` for milliseconds since the Unix epoch."
     if (name == "Task" || name == "File" || name == "Int32" || name == "int" ||
@@ -25982,6 +25987,9 @@ private fun bootstrapHttpContextRepair(source: string, code: string): string {
 
 private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: BootstrapExpression, arguments: array<string>): string {
     val name = call.text
+    if ((name == "random" && arguments.size == 0) ||
+        (name == "randomInt" && arguments.size == 2 && arguments[0] == "i64" && arguments[1] == "i64"))
+        return bootstrapRandomIntRepair()
     if (name == "close" && arguments.size == 1 && analyzer.isChannelType(arguments[0])) {
         val base = bootstrapRepairReceiver(analyzer, call.children[0])
         return "Use `$base.close()` to let receivers drain queued values. `cancel()` discards queued values."
@@ -26583,7 +26591,21 @@ private fun bootstrapForSourceHelp(analyzer: BootstrapAnalyzer, source: Bootstra
     "$rule, but this value is `${bootstrapShownCodeType(type)}`."
 }
 
+private fun bootstrapRandomByteIndex(analyzer: BootstrapAnalyzer, expression: BootstrapExpression): bool {
+    val index = analyzer.typeDeclarations.find("SecureRandomResult")
+    if (index < 0) return false
+    val source = bootstrapGenericSourceFile(analyzer.declarations[index].sourceIdentity)
+    val draw = expression.children[0]
+    val offset = expression.children[1]
+    source.endsWith("/abla/random/result/entry.ab") && bootstrapStandardLibraryModuleSource(source) &&
+        draw.kind == "call" && draw.text == "secureRandomBytes" && draw.children.size == 1 &&
+        draw.children[0].kind == "integer" && draw.children[0].text == "1" &&
+        offset.kind == "integer" && offset.text == "0"
+}
+
 private fun bootstrapIndexReceiverHelp(analyzer: BootstrapAnalyzer, receiver: string, expression: BootstrapExpression, index: string): string {
+    if (receiver == "SecureRandomResult" && bootstrapRandomByteIndex(analyzer, expression))
+        return "Check `.succeeded` before reading `.bytes[0]`. A byte modulo 6 is biased. " + bootstrapRandomIntRepair()
     if (bootstrapIsLibraryJson(analyzer, receiver)) {
         val name = bootstrapRepairReceiver(analyzer, expression.children[0])
         val key = bootstrapRepairSource(analyzer, expression.children[1])

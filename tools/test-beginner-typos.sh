@@ -232,3 +232,32 @@ check private-field E_PARSE_PARAMETER_SEPARATOR 1:14 'Remove `private` here' 'pr
     $'class Ticket(@val title: string)\nfun main {}'
 check private-mutable E_PARSE_PARAMETER_SEPARATOR 1:24 'Remove `private` here' 'private ' '' \
     $'class Pair(val x: int, @var y: int)\nfun main {}'
+
+# Familiar names from other languages and indexing a byte result directly.
+for guess in 'random()' 'randomInt(1, 6)' 'Math.random()' 'secureRandomBytes(1)[0] % 6'; do
+    {
+        if [[ $guess == secure* ]]; then echo 'import "abla/random"'; fi
+        echo "fun main { val n = $guess }"
+    } >"$out/random.ab"
+    if "$compiler" --emit-llvm "$out/random.ab" >/dev/null 2>"$out/random.log" ||
+        [[ $(grep -c '^error\[' "$out/random.log") != 1 ]] ||
+        ! grep -Fq 'Import `abla/random/integer` and use `secureRandomInt(1, 6)`' "$out/random.log"; then
+        cat "$out/random.log" >&2
+        exit 1
+    fi
+done
+grep -Fq 'A byte modulo 6 is biased' "$out/random.log"
+cat >"$out/unrelated.ab" <<'AB'
+class SecureRandomResult()
+fun secureRandomBytes(n: int): SecureRandomResult = SecureRandomResult()
+fun main {
+    val a = secureRandomBytes(1)[0]
+    val b = Math.floor(1)
+    val c = randomInt("left", "right")
+}
+AB
+if "$compiler" --emit-llvm "$out/unrelated.ab" >/dev/null 2>"$out/unrelated.log" ||
+    grep -Fq 'secureRandomInt' "$out/unrelated.log"; then
+    cat "$out/unrelated.log" >&2
+    exit 1
+fi
