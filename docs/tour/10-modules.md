@@ -60,6 +60,19 @@ fun main {
 Run `ablac run main.ab` from the directory containing both files, or use
 the playground's project link where shown.
 
+## Move a class without changing callers
+
+Suppose several files import `model.ab` for a class called `Ticket`. Move
+the class to `ticket.ab`, along with the imports it needs. In `model.ab`,
+replace the class with `export import "ticket.ab"`. Callers can still
+import `model.ab`. A plain `import` makes the class available inside
+`model.ab` but doesn't pass it on to those callers.
+
+This also passes on the other public declarations in `ticket.ab`. If you
+want callers to depend on that file directly, change their imports instead.
+After the move, check the first unknown type or constructor before fixing
+errors about missing fields. Restoring the import can clear all of them.
+
 ## When imports share a name
 
 Two imports may expose the same name. The call checks which overload
