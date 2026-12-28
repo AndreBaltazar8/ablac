@@ -406,6 +406,7 @@ For log timestamps, `utcIso8601Parse` accepts `YYYY-MM-DD` at midnight
 UTC or the same date followed by `Thh:mm:ssZ` or `Thh:mm:ss.sssZ`.
 The time needs a capital `T` and the UTC suffix `Z`. A fraction needs
 exactly three digits. Numeric offsets and longer fractions return `null`.
+For numeric offsets, use [`rfc3339Parse`](#log-timestamps-with-offsets) below.
 Keep a count of rejected rows. Stripping an offset can put an event in
 the wrong UTC day.
 
@@ -449,6 +450,68 @@ fun main {
 // output:
 // 2024-01-02T02:00:00.123Z
 ```
+
+### A due date one month later
+
+Adding 30 days and advancing one calendar month give different answers.
+For an invoice due on the same day next month, choose what to do when
+that day is missing. Here 31 January becomes the last day of February.
+Passing 31 straight to `utcMilliseconds` would roll into March.
+
+```abla
+import "abla/date"
+import "abla/io"
+import "abla/math"
+
+fun due(s: string): string? {
+    if (s.size != 10) return null
+    val d = utcDate(utcIso8601Parse(s) ?? return null)
+    val year = d.year + (if (d.month == 12) 1 else 0)
+    if (year > 9999) return null
+    val month = d.month % 12 + 1
+    val day = min(d.day, dateDaysInMonth(year, month))
+    utcDate(utcMilliseconds(year, month, day)).isoDate()
+}
+
+fun main {
+    for (s in ["2023-01-31", "2024-01-31", "2024-12-31"]) {
+        println(due(s) ?? "invalid")
+    }
+}
+// output:
+// 2023-02-28
+// 2024-02-29
+// 2025-01-31
+```
+
+For a recurring bill on the 31st, keep the original day. Starting the
+next calculation from 29 February would give 29 March.
+
+### Elapsed time across a clock change
+
+An offset describes one instant. It cannot tell you when a named zone
+such as Europe/Lisbon changes its clocks. Get the correct offset for
+**each** endpoint from the booking system. The date module has no
+named-zone lookup. During the autumn clock change the end can look
+earlier than the start. Sort and subtract the parsed milliseconds.
+
+```abla
+import "abla/date/rfc3339"
+import "abla/io"
+
+fun main {
+    val start = rfc3339Parse("2024-10-27T01:50:00+01:00") ?? return
+    val end = rfc3339Parse("2024-10-27T01:10:00Z") ?? return
+    println("${(end - start) / 60000} minutes")
+}
+// output:
+// 20 minutes
+```
+
+To group by UTC month, use `utcDate(start).isoDate().slice(0, 7)` for
+four-digit years. For the month on the original booking, take the
+first seven bytes of the validated timestamp instead. Close to midnight
+those can be different months.
 
 ### Days between dates
 
