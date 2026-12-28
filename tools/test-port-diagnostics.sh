@@ -783,3 +783,21 @@ fun main {}" >main.ab
         absent 'Did you mean'
     fi
 done
+# A generic used in another file has changed its type parameters.
+cat >page.ab <<'AB'
+class Page<T, K>(val items: array<T>, val key: K)
+AB
+cat >main.ab <<'AB'
+import "page.ab"
+fun read(page: Page<int>) {}
+fun main {}
+AB
+reject --emit-llvm main.ab
+expect '`Page` takes 2 type arguments. A use of it supplies 1.'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'generic.arity:Page:2:1'
+absent 'type arguments'
+sed 's/Page<int>/Page<int, string>/' main.ab >fixed.ab
+"$compiler" --emit-llvm fixed.ab >/dev/null
+reject --emit-llvm ../../tests/cases/generics/errors/method-arity.ab
+expect '`Sack.remap` takes 1 type argument. A use of it supplies 3.'
