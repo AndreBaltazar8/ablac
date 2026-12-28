@@ -801,3 +801,17 @@ sed 's/Page<int>/Page<int, string>/' main.ab >fixed.ab
 "$compiler" --emit-llvm fixed.ab >/dev/null
 reject --emit-llvm ../../tests/cases/generics/errors/method-arity.ab
 expect '`Sack.remap` takes 1 type argument. A use of it supplies 3.'
+cat >ticket.ab <<'AB'
+class Ticket(val title: string, val owner: string)
+AB
+cat >main.ab <<'AB'
+import "ticket.ab"
+fun main { val issue = Ticket("Late") }
+AB
+reject --emit-llvm main.ab
+expect 'required parameter `owner` is missing from `Ticket`: supply a value of type `string`'
+reject --diagnostic-format=legacy --emit-llvm main.ab
+expect 'required parameter `owner` is missing from `Ticket`'
+absent 'supply a value of type'
+sed 's/Ticket("Late")/Ticket("Late", owner = "Sam")/' main.ab >fixed.ab
+"$compiler" --emit-llvm fixed.ab >/dev/null
