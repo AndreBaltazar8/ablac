@@ -321,3 +321,20 @@ accept <<'AB'
 fun readFile(n: int): int = n
 fun main { val n = readFile(42) }
 AB
+
+reject 2 <<'AB'
+fun main {
+    val counts = Map<string, int>()
+    counts.put("a", 1)
+    if (counts.containsKey("a")) return
+}
+AB
+has 'Use `.has(key)`'
+has 'Use `.set(key, value)`'
+accept <<'AB'
+fun main {
+    val counts = Map<string, int>()
+    counts.set("a", 1)
+    if (counts.has("a")) return
+}
+AB
