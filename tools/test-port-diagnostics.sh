@@ -719,6 +719,9 @@ fun count(names: array<string>): int = names.size
 fun banner(s: string): string = s
 fun printName(s: string?): string = banner(s ?? "")
 fun tax(base: int): f64 = f64(base) + 1.5
+fun scale(price: int): f64 = f64(price) * 0.25
+fun discount(count: int): f64 = 10.5 - f64(count)
+fun average(days: int): f64 = 9.0 / f64(days)
 fun missing(name: string?): bool = name == null
 fun fetch(): Task<string> = task { "ok" }
 fun invert(value: bool): bool = !value
@@ -734,6 +737,7 @@ fun main: int {
     for (i, item in items) sum += i
     while (true) { break }
     if (sum != 4 || width() < 1 || ratio(3) != 1.5 || int(toCount(300)) != 300) return 1
+    if (scale(7) != 1.75 || discount(1) != 9.5 || average(2) != 4.5) return 4
     if (await answer != 42 || await fetch() != "ok") return 2
     val label: string? = null
     if (!missing(label) || printName(label) != "" || printName("ok") != "ok" || tax(2) != 3.5) return 3
@@ -749,6 +753,9 @@ fun banner(s: string): string = s
 fun printName(s: string?): string = banner(s)
 fun tax(base: int): f64 = base + 1.5
 fun reverse(n: int): f64 = 1.5 + n
+fun scale(price: int): f64 = price * 0.25
+fun discount(count: int): f64 = 10.5 - count
+fun average(days: int): f64 = 9.0 / days
 fun missing(name: string): bool = name == null
 fun main { val label: string = null }
 AB
@@ -756,6 +763,9 @@ reject --emit-llvm main.ab
 expect 'Check `s` for null first, or use `s ?? ""`'
 expect 'Convert the integer with `f64(base)`'
 expect 'Convert the integer with `f64(n)`'
+expect 'convert the integer with `f64(price)`'
+expect 'convert the integer with `f64(count)`'
+expect 'convert the integer with `f64(days)`'
 expect 'write `string?` instead of `string` in its declaration'
 expect 'use `string?` in its declaration'
 
