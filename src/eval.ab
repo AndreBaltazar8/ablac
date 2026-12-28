@@ -1251,10 +1251,16 @@ private fun bootstrapExportTypeProblem(
     var i = 0
     while (i < declaration.parameters.size && i < declaration.parameterTypes.size) {
         val type = declaration.parameterTypes[i]
-        if (!bootstrapExportParameterTypeValid(bootstrapExportRuntimeType(declarations, type))) {
+        val parameterType = bootstrapExportRuntimeType(declarations, type)
+        if (!bootstrapExportParameterTypeValid(parameterType)) {
             val hint = if (type.endsWith("*"))
                 "\nhelp: for a C callback taking pointers, see https://github.com/AndreBaltazar8/ablac/blob/master/docs/packages.md#call-sqlite-and-receive-a-row" else ""
             return "unsupported type `${bootstrapShownCodeType(type)}` for parameter `${declaration.parameters[i]}`\n$scalar, string or a direct non-escaping (int) -> int callback$hint"
+        }
+        val name = declaration.parameters[i]
+        if (parameterType == "function:(i64)->i64" &&
+            !bootstrapExportCallbackUseValid(declaration.expression, name)) {
+            return "a borrowed callback `$name` used outside a direct call.\nhelp: Call `$name` directly in the exported function. Do not store, capture, return or pass it to another function."
         }
         i = i + 1
     }
@@ -1365,8 +1371,10 @@ fun bootstrapStageAnnotatedExports(parsed: BootstrapParseResult): int {
                 if (!valid) {
                     errors = errors + 1
                     var places = ""
+                    var invalidName = false
                     var duplicateIndex = 0
                     while (duplicateIndex < exportNames.size) {
+                        if (!bootstrapExportNameValid(exportNames[duplicateIndex])) invalidName = true
                         val origin = bootstrapExportOrigins.get(exportNames[duplicateIndex])
                         if (origin != null) {
                             val fields = origin.split("\t")
@@ -1377,7 +1385,12 @@ fun bootstrapStageAnnotatedExports(parsed: BootstrapParseResult): int {
                         duplicateIndex = duplicateIndex + 1
                     }
                     val problem = bootstrapExportTypeProblem(parsed.declarations, declaration)
-                    val reason = if (problem != "") "has $problem" else "requires unique non-reserved string name(s) and a supported top-level export signature"
+                    val reason = if (problem != "") "has $problem"
+                        else if (exportNames.size == 0)
+                            "needs a symbol name.\nhelp: Write `@${annotationName}(\"my_function\")` or give a non-empty array of names."
+                        else if (invalidName)
+                            "needs a non-reserved C identifier for each symbol.\nhelp: Use ASCII letters, digits and underscores, starting with a letter or underscore."
+                        else "requires unique non-reserved string name(s) and a supported top-level export signature"
                     bootstrapStageDriverDiagnostic(
                         "error[E_EXPORT_ANNOTATION]: @${annotationName} on `${declaration.name}` $reason\nsource[semantic]:${declaration.sourceIdentity}:${declaration.begin}:${declaration.end}\n${places}"
                     )

@@ -94,3 +94,29 @@ ABLA
 "$compiler" build "$out/single/main.ab" -o "$out/single/main.bin" --fast --no-cache > "$out/single/main.log" 2>&1 || fail "single: a unique name did not build" "$out/single/main.log"
 "$out/single/main.bin" || fail "single: the program returned non-zero"
 echo "export-duplicate: a repeated export name names its first definer and its place, for @exportLocal and @export; a unique name builds"
+
+# Three distinct refusals used to all blame the name or signature.
+refused_export() {
+    local expected=$1
+    cat > "$out/refused.ab"
+    if "$compiler" build "$out/refused.ab" --emit shared-library -o "$out/refused.so" > "$out/refused.log" 2>&1; then
+        fail "invalid export compiled" "$out/refused.log"
+    fi
+    [[ $(grep -c "^error\[" "$out/refused.log") == 1 ]] &&
+        grep -F 'error[E_EXPORT_ANNOTATION]' "$out/refused.log" >/dev/null &&
+        grep -F "$expected" "$out/refused.log" >/dev/null ||
+        fail "expected $expected" "$out/refused.log"
+}
+refused_export 'Write `@export("my_function")`' <<'ABLA'
+@export
+fun run(n: int): int = n
+ABLA
+refused_export 'Use ASCII letters, digits and underscores' <<'ABLA'
+@export(["valid", "bad-name"])
+fun run(n: int): int = n
+ABLA
+refused_export 'Call `transform` directly in the exported function' <<'ABLA'
+fun helper(f: (int) -> int): int = f(3)
+@export("run")
+fun run(transform: (int) -> int): int = helper(transform)
+ABLA
