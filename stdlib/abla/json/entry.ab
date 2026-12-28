@@ -3501,32 +3501,69 @@ fun jsonReadIntegerFallback(var state: JsonParserState, begin: int): int {
 // Keep the native scans local: a shared helper added overhead even with LLVM
 // inlining. Both readers clear expectingValue only after parsing/diagnostics.
 trusted fun JsonObjectReader.readInteger(): int {
+    // A short compact integer (up to eighteen digits) at the cursor, which
+    // needs no allocation. Everything else takes the checked path.
+    val state = this.state
+    val begin = state.offset
+    if (this.expectingValue && begin >= 0 && state.errorCode.size == 0 && !ablaAtCompileTime()) {
+        val size: int = state.source.size
+        if (begin < size) {
+            // The state retains the source; no call in this scan allocates.
+            val data: int = ablaUnsafeStringAddress(state.source)
+            var cursor: int = begin
+            var byte: int = ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor))
+            val negative = byte == 45
+            if (negative) {
+                cursor = cursor + 1
+                byte = if (cursor < size) ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor)) else 0
+            }
+            if (byte >= 49 && byte <= 57) {
+                val limit: int = if (size - cursor > 18) cursor + 18 else size
+                var value: int = 0
+                while (byte >= 48 && byte <= 57) {
+                    value = value * 10 + (byte - 48)
+                    cursor = cursor + 1
+                    byte = if (cursor < limit) ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor)) else 0
+                }
+                // The usual ends of a value in compact JSON.
+                if (byte == 44 || byte == 125 || byte == 93) {
+                    this.state.offset = cursor
+                    this.expectingValue = false
+                    return if (negative) 0 - value else value
+                }
+            }
+        }
+    }
+    jsonObjectReaderIntegerChecked(this)
+}
+
+private @noinline trusted fun jsonObjectReaderIntegerChecked(var reader: JsonObjectReader): int {
     var value = 0
-    if (!this.expectingValue) this.state.fail(
+    if (!reader.expectingValue) reader.state.fail(
         "unexpected_token", "JSON object reader has no current value",
-        this.state.offset
+        reader.state.offset
     )
-    val begin = jsonWhitespaceAfter(this.state.source, this.state.offset)
-    var portablePath = this.state.errorCode.size != 0 || begin < 0
+    val begin = jsonWhitespaceAfter(reader.state.source, reader.state.offset)
+    var portablePath = reader.state.errorCode.size != 0 || begin < 0
     if (ablaCompileTimeNativeHost()) {} else if (ablaAtCompileTime()) portablePath = true
     if (portablePath) {
-        val fastEnd = if (this.state.errorCode.size == 0) {
-            ablaJsonAvailableIntegerEnd(this.state.source, begin)
+        val fastEnd = if (reader.state.errorCode.size == 0) {
+            ablaJsonAvailableIntegerEnd(reader.state.source, begin)
         } else -1
         if (fastEnd >= begin) {
-            this.state.offset = fastEnd
-            value = ablaJsonIntegerValueAt(this.state.source, begin, fastEnd)
-        } else value = jsonReadIntegerFallback(this.state, begin)
+            reader.state.offset = fastEnd
+            value = ablaJsonIntegerValueAt(reader.state.source, begin, fastEnd)
+        } else value = jsonReadIntegerFallback(reader.state, begin)
     } else {
         var available = true
         while (true) {
-            val size: int = this.state.source.size
+            val size: int = reader.state.source.size
             if (begin >= size) {
                 available = false
                 break
             }
             // The state retains the source; no call in this scan allocates.
-            val data: int = ablaUnsafeStringAddress(this.state.source)
+            val data: int = ablaUnsafeStringAddress(reader.state.source)
             var cursor: int = begin
             val negative = ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor)) == 45
             if (negative) cursor = cursor + 1
@@ -3576,13 +3613,13 @@ trusted fun JsonObjectReader.readInteger(): int {
                 available = false
                 break
             }
-            this.state.offset = cursor
+            reader.state.offset = cursor
             value = if (negative) parsed else 0 - parsed
             break
         }
-        if (!available) value = jsonReadIntegerFallback(this.state, begin)
+        if (!available) value = jsonReadIntegerFallback(reader.state, begin)
     }
-    this.expectingValue = false
+    reader.expectingValue = false
     value
 }
 
@@ -3825,32 +3862,69 @@ fun JsonArrayReader.readString(): string {
 
 // Consumes the current element as an int, or records a parse error and returns zero for a missing value, other number syntax, or overflow.
 trusted fun JsonArrayReader.readInteger(): int {
+    // A short compact integer (up to eighteen digits) at the cursor, which
+    // needs no allocation. Everything else takes the checked path.
+    val state = this.state
+    val begin = state.offset
+    if (this.expectingValue && begin >= 0 && state.errorCode.size == 0 && !ablaAtCompileTime()) {
+        val size: int = state.source.size
+        if (begin < size) {
+            // The state retains the source; no call in this scan allocates.
+            val data: int = ablaUnsafeStringAddress(state.source)
+            var cursor: int = begin
+            var byte: int = ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor))
+            val negative = byte == 45
+            if (negative) {
+                cursor = cursor + 1
+                byte = if (cursor < size) ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor)) else 0
+            }
+            if (byte >= 49 && byte <= 57) {
+                val limit: int = if (size - cursor > 18) cursor + 18 else size
+                var value: int = 0
+                while (byte >= 48 && byte <= 57) {
+                    value = value * 10 + (byte - 48)
+                    cursor = cursor + 1
+                    byte = if (cursor < limit) ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor)) else 0
+                }
+                // The usual ends of a value in compact JSON.
+                if (byte == 44 || byte == 125 || byte == 93) {
+                    this.state.offset = cursor
+                    this.expectingValue = false
+                    return if (negative) 0 - value else value
+                }
+            }
+        }
+    }
+    jsonArrayReaderIntegerChecked(this)
+}
+
+private @noinline trusted fun jsonArrayReaderIntegerChecked(var reader: JsonArrayReader): int {
     var value = 0
-    if (!this.expectingValue) this.state.fail(
+    if (!reader.expectingValue) reader.state.fail(
         "unexpected_token", "JSON array reader has no current value",
-        this.state.offset
+        reader.state.offset
     )
-    val begin = jsonWhitespaceAfter(this.state.source, this.state.offset)
-    var portablePath = this.state.errorCode.size != 0 || begin < 0
+    val begin = jsonWhitespaceAfter(reader.state.source, reader.state.offset)
+    var portablePath = reader.state.errorCode.size != 0 || begin < 0
     if (ablaCompileTimeNativeHost()) {} else if (ablaAtCompileTime()) portablePath = true
     if (portablePath) {
-        val fastEnd = if (this.state.errorCode.size == 0) {
-            ablaJsonAvailableIntegerEnd(this.state.source, begin)
+        val fastEnd = if (reader.state.errorCode.size == 0) {
+            ablaJsonAvailableIntegerEnd(reader.state.source, begin)
         } else -1
         if (fastEnd >= begin) {
-            this.state.offset = fastEnd
-            value = ablaJsonIntegerValueAt(this.state.source, begin, fastEnd)
-        } else value = jsonReadIntegerFallback(this.state, begin)
+            reader.state.offset = fastEnd
+            value = ablaJsonIntegerValueAt(reader.state.source, begin, fastEnd)
+        } else value = jsonReadIntegerFallback(reader.state, begin)
     } else {
         var available = true
         while (true) {
-            val size: int = this.state.source.size
+            val size: int = reader.state.source.size
             if (begin >= size) {
                 available = false
                 break
             }
             // The state retains the source; no call in this scan allocates.
-            val data: int = ablaUnsafeStringAddress(this.state.source)
+            val data: int = ablaUnsafeStringAddress(reader.state.source)
             var cursor: int = begin
             val negative = ablaUnsafeLoadU8(nativePointerFromAddress(data + cursor)) == 45
             if (negative) cursor = cursor + 1
@@ -3900,13 +3974,13 @@ trusted fun JsonArrayReader.readInteger(): int {
                 available = false
                 break
             }
-            this.state.offset = cursor
+            reader.state.offset = cursor
             value = if (negative) parsed else 0 - parsed
             break
         }
-        if (!available) value = jsonReadIntegerFallback(this.state, begin)
+        if (!available) value = jsonReadIntegerFallback(reader.state, begin)
     }
-    this.expectingValue = false
+    reader.expectingValue = false
     value
 }
 
