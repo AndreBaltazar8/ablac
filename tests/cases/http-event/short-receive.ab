@@ -1,0 +1,32 @@
+// A short receive must give the unused buffer budget back before
+// dispatch. There is room for the receive or the reply, not both.
+import "abla/io"
+import "abla/http"
+import "abla/http/event"
+import "abla/memory"
+import "abla/net"
+import "abla/text"
+
+noescape fun reply(request: HttpRequest): HttpResponse =
+    httpText(request.body.repeat(8192))
+
+fun main: int {
+    val options = HttpEventServerOptions(4, 16384, 65536, 65536, 100, 30000, 4, 5000)
+    val server = httpEventServerNoEscapeHandler(reply, ipv4Loopback(0), options)
+    val client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    server.step(1000)
+    if (server.activeConnections() != 1) return 1
+    client.write("POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\nx")
+    val original = memoryLimit()
+    memoryCollect()
+    memorySetLimit(memoryLiveBytes() + 16384 + 65536 + 4096)
+    server.step(1000)
+    memorySetLimit(original)
+    client.setNonblocking()
+    val result = client.readCompact(16384)
+    client.close()
+    server.stop()
+    if (!result.startsWith("HTTP/1.1 200")) return 2
+    println("http-event short receive ok")
+    0
+}
