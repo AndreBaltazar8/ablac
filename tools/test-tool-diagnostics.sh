@@ -493,3 +493,37 @@ class Json(val id: int)
 fun main { val data = Json(2); data.append(2); val s = data.stringify() }
 AB
 if grep -F 'abla/json' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+import "abla/http"
+fun handle(req: HttpRequest) { val body = req.json() }
+fun main {}
+AB
+has 'import "abla/http/json" and call `req.parseJson()`'
+reject 1 <<'AB'
+import "abla/http"
+fun handle(req: HttpRequest) { val book = req.params.get("code") }
+fun main {}
+AB
+has 'read the raw path segment'
+reject 1 <<'AB'
+import "abla/http"
+fun handle(req: HttpRequest) { val body = req.text() }
+fun main {}
+AB
+has 'request text from `.body`'
+accept <<'AB'
+import "abla/http"
+import "abla/http/json"
+fun handle(req: HttpRequest) {
+    val book = req.routeParameter("code")
+    val body = req.parseJson()
+    if (body.succeeded) { val data = body.value }
+}
+fun main {}
+AB
+reject 2 <<'AB'
+class HttpRequest(val data: string)
+fun main { val req = HttpRequest(""); val a = req.params; val b = req.json() }
+AB
+if grep -E 'routeParameter|parseJson' "$tmp/errors"; then exit 1; fi
