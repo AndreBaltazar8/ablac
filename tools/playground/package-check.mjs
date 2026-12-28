@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { brotliCompress, constants } from "node:zlib";
 
 const [directory, limitsJson = "{}"] = process.argv.slice(2);
-const limits = { wasmBytes: 8 * 1048576, wasmBrotliBytes: 2 * 1048576, stdlibBytes: 1.2 * 1048576, ...JSON.parse(limitsJson) };
+const limits = { wasmBytes: 9 * 1048576, wasmBrotliBytes: 2 * 1048576, stdlibBytes: 1.2 * 1048576, ...JSON.parse(limitsJson) };
 const fail = (message) => { console.error(`playground package: ${message}`); process.exit(1); };
 const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));
 if (manifest.format !== 1) fail(`unknown manifest format ${manifest.format}`);

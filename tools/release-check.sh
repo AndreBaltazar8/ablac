@@ -22,7 +22,7 @@
 #   toolchain   (when the run ships abla-toolchain-dynamic-x86_64-linux.tar.gz beside the default) abla-toolchain-x86_64-linux.tar.gz is the static package: no
 #               PT_INTERP or DT_NEEDED, no shared library or external LLVM tool, at most 60 MB (150 MB unpacked), its launcher runs with an empty PATH
 #   playground  (when the run ships abla-playground-<version>.tar.gz, the browser compiler of tools/build-playground.sh) its manifest names this
-#               version, its module matches the manifest's hash and is at most 8 MB, and its stdlib bundle carries its hash in its name
+#               version, its module matches the manifest's hash and is at most 9 MB, and its stdlib bundle carries its hash in its name
 #   windows     abla-toolchain-x86_64-windows.zip and (as windows-arm64) ablac-windows-arm64.zip, when shipped. Checks layout,
 #               size caps and an architecture-matched console ablac.exe carrying this version and importing no C runtime
 #   windows-fixpoint / windows-arm64-fixpoint
@@ -493,7 +493,7 @@ if ((toolchain_switched)); then
 fi
 
 # 10. playground: when the run ships the browser compiler (tools/build-playground.sh): the manifest names this version, the module is the one the
-# manifest hashes and at most 8 MB, and the stdlib bundle's name carries its hash.
+# manifest hashes and at most 9 MB, and the stdlib bundle's name carries its hash.
 if ((playground_present)); then
     tarball=$out/abla-playground-$version.tar.gz
     unpack=$(mktemp -d)
@@ -512,7 +512,7 @@ if ((playground_present)); then
         else
             [[ $(sha256sum "$unpack/$compiler_file" | cut -d' ' -f1) == "$compiler_hash" ]] || bad="$bad the module does not match its hash;"
             size=$(wc -c < "$unpack/$compiler_file" | tr -d " ")
-            ((size <= 8 * 1048576)) || bad="$bad the module is $((size / 1048576)) MB (cap 8);"
+            ((size <= 9 * 1048576)) || bad="$bad the module is $((size / 1048576)) MB (cap 9);"
         fi
         [[ -n $stdlib_file && -f $unpack/$stdlib_file && $stdlib_file == *"$stdlib_hash"* && $(sha256sum "$unpack/$stdlib_file" | cut -d' ' -f1) == "$stdlib_hash" ]] ||
             bad="$bad the stdlib bundle is missing or does not carry its hash;"

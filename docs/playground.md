@@ -62,8 +62,8 @@ by what the harness supplied. In Node a hello takes about 0.45 s end to end and 
 
 | File | What |
 | --- | --- |
-| `compiler-<hash>.wasm` | the front end, about 5.6 MB (1.2 MB with brotli) |
-| `stdlib-<hash>.bin.br` | the standard library, one brotli bundle with its index (0.8 MB); serve it with `Content-Encoding: br` |
+| `compiler-<hash>.wasm` | the front end, about 8 MB (1.7 MB with brotli) |
+| `stdlib-<hash>.bin.br` | the standard library, one brotli bundle with its index (1 MB); serve it with `Content-Encoding: br` |
 | `host.mjs`, `vfs.mjs`, `stdlib-bundle.mjs` | the page's host: the system calls over an in-memory file system, `run` and `compile`, the bundle loader |
 | `manifest.json` | names, sizes and sha256 of the above, the version; no dates |
 
