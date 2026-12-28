@@ -6599,6 +6599,41 @@ async function memberCallFailures(mode) {
 }
 tests.member_call_failures = () => memberCallFailures('graph-v1');
 tests.member_call_failures_v2 = () => memberCallFailures('graph-v2');
+
+tests.unresolved_receiver = async () => {
+    const reader = 'fun read(t: Ticket) { t.broken(missingArg); val field = t.title; localOops() }\n';
+    const main = 'import "model.ab"\nfun other(t: Ticket) { t.ship(); otherOops() }\nfun main {}\n';
+    const p = fixture('unresolved-receiver', { 'model.ab': reader, 'main.ab': main });
+    const file = path.join(p, 'model.ab'), entry = path.join(p, 'main.ab');
+    const s = await start(p, { mode: 'graph-v2' });
+    async function check(markers) {
+        const cli = spawnSync(compiler, ['--emit-llvm', entry], { encoding: 'utf8' });
+        assert.equal(cli.status, 1, cli.stderr);
+        assert.equal(cli.stderr.match(/^error\[/gm)?.length, markers.length, cli.stderr);
+        const ds = errors(await s.analyze());
+        assert.equal(ds.length, markers.length, JSON.stringify(ds));
+        for (const marker of markers) {
+            assert.ok(cli.stderr.includes(marker), cli.stderr);
+            assert.ok(ds.some(e => e[2].includes(marker)), JSON.stringify(ds));
+        }
+    }
+    try {
+        await succeeded(s, 'document/open', { uri: uri(file), version: 1, text: reader });
+        const independent = ['identifier:missingArg', 'call.target:localOops', 'call.target:otherOops'];
+        await check(['type.unknown:Ticket', ...independent]);
+        const text = 'class Ticket(val n: int)\n' + reader;
+        await succeeded(s, 'document/change', { uri: uri(file), version: 2, text });
+        fs.writeFileSync(file, text);
+        await check(['member:Ticket.title', 'method.unknown:Ticket.broken', 'method.unknown:Ticket.ship', ...independent]);
+        // A missing member can itself be the only cause of failure.
+        const bad = 'import "model.ab"\nfun read(t: Ticket): int = t.nothing\nfun main {}\n';
+        await succeeded(s, 'document/change', { uri: uri(file), version: 3, text: 'class Ticket(val n: int)\n' });
+        await succeeded(s, 'document/open', { uri: uri(entry), version: 1, text: bad });
+        fs.writeFileSync(file, 'class Ticket(val n: int)\n');
+        fs.writeFileSync(entry, bad);
+        await check(['member:Ticket.nothing']);
+    } finally { await s.close(); }
+};
 tests.free_call_failures = () => freeCallFailures('graph-v1');
 tests.free_call_failures_v2 = () => freeCallFailures('graph-v2');
 tests.parse_int_help = () => parseIntHelp('graph-v1');

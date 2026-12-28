@@ -12163,6 +12163,9 @@ class BootstrapAnalyzer(
     var trustedFieldNamesReady: bool = false,
     val refusedSubparsers: array<string> = [],
     var missingSignatureType: bool = false,
+    // Only the final signature check reports unknown types. Probes and
+    // other analyses must not inherit its reasons for omitting errors.
+    var reportedSignatureTypes: BootstrapStringSet? = null,
     // The next effect denial can name a user call in a different file from its compile site.
     var pendingLocation: string = ""
 ) {
@@ -14187,6 +14190,12 @@ class BootstrapAnalyzer(
                 if (method.typeParameters.size == 0) this.checkDeclarationTypes(method, declaration, reported, seen)
             }
         }
+        if (reported.keys.size > 0) this.reportedSignatureTypes = reported
+    }
+
+    fun reportedUnknownReceiver(receiver: string): bool {
+        val reported = this.reportedSignatureTypes ?? return false
+        reported.contains(receiver)
     }
 
     // Resolve only a missing annotation. The signature has no token ranges,
@@ -23516,7 +23525,8 @@ fun bootstrapInferMember(
     } else {
         result = analyzer.fieldType(receiver, expression.text)
         if (result == "unknown" && !(receiver == "unknown" &&
-            (analyzer.errors > 0 || analyzer.failedReceiver(expression.children[0])))) {
+            (analyzer.errors > 0 || analyzer.failedReceiver(expression.children[0]))) &&
+            !analyzer.reportedUnknownReceiver(receiver)) {
             // Keep the historical raw help. Display diagnostics consider every public path below.
             if (expression.text == "message" && !bootstrapCollectSentences && analyzer.display == null) {
                 val errorType = analyzer.fieldType(receiver, "error")
@@ -24268,6 +24278,8 @@ fun bootstrapInferMemberCall(
         }
         if (parameterCount < 0 && expression.kind == "member.call.overload.failed") {
             // The method exists. The probe already reported no match or ambiguity.
+        } else if (parameterCount < 0 && analyzer.reportedUnknownReceiver(receiver)) {
+            // Only the missing method is explained. Still check the arguments below.
         } else if (parameterCount < 0 && receiver == "unknown" &&
             (analyzer.errors > 0 || analyzer.failedReceiver(expression.children[0]))) {
             // The receiver already failed (a class named as a value): no second error at the same place.
