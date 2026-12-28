@@ -338,3 +338,16 @@ fun main {
     if (counts.has("a")) return
 }
 AB
+
+reject 1 <<'AB'
+fun main { val total = 3; println(total) }
+AB
+has 'Import `abla/io` and use `println("$total")`'
+reject 1 <<'AB'
+fun main { println(',') }
+AB
+has 'For text, use `","`.'
+accept <<'AB'
+import "abla/io"
+fun main { val total = 3; println("$total") }
+AB
