@@ -85,6 +85,11 @@ for tier in interp jit auto; do
         { cat "$out/fresh-$tier.log" >&2; fail "fresh $tier: the build failed"; }
     [[ $("$out/program") == $(cat $cases/fresh.expected) ]] || fail "fresh $tier: $("$out/program")"
 done
+# Native callers can pass views ending immediately before an unmapped page.
+if [[ $(uname -s) == Linux ]]; then
+    "$compiler" build "$cases/key-guard.ab" -o "$out/key-guard" --no-cache
+    "$out/key-guard" || fail "compact key comparison at a page boundary"
+fi
 # The scanning intrinsics, under `#` and at run time, on a hostile corpus: host and Wasm, all tiers.
 source=$cases/intrinsics.ab
 for target in host wasm; do

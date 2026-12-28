@@ -1,0 +1,45 @@
+// Linux native. Build length-delimited views while the terminator is
+// mapped, then unmap the following page for the duration of the checks.
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/json"
+
+trusted noescape extern:"c" fun mmap(address: int, length: int, protection: int, flags: int, descriptor: int, offset: int): int
+trusted noescape extern:"c" fun munmap(address: int, length: int): int
+
+private trusted fun check(field: string, key: string, comma: bool, expected: int): bool {
+    // 64 KiB is page aligned on both 4 KiB and 64 KiB systems.
+    val base = mmap(0, 262144, 3, 34, -1, 0)
+    if (base == -1) return false
+    val inputAt = base + 65536 - field.size
+    val nameAt = base + 196608 - key.size
+    if (field.size > 0) ablaUnsafeCopyMemory(inputAt, ablaUnsafeStringAddress(field), field.size)
+    if (key.size > 0) ablaUnsafeCopyMemory(nameAt, ablaUnsafeStringAddress(key), key.size)
+    val input = ablaUnsafeAdoptString(nativePointerFromAddress(inputAt), field.size)
+    val name = ablaUnsafeAdoptString(nativePointerFromAddress(nameAt), key.size)
+    if (munmap(base + 65536, 65536) != 0 || munmap(base + 196608, 65536) != 0) return false
+    val result: int = ablaJsonMatchCompactObjectField(input, 0, name, comma)
+    munmap(base, 65536)
+    munmap(base + 131072, 65536)
+    result == expected
+}
+
+fun main(): int {
+    val letters = "abcdefghijklmnopq"
+    for (length in 0 until 18) {
+        val key = letters.slice(0, length)
+        for (comma in [false, true]) {
+            val prefix = if (comma) ",\"" else "\""
+            val field = prefix + key + "\":"
+            if (!check(field, key, comma, field.size)) return 1
+            for (end in 0 until field.size) {
+                if (!check(field.slice(0, end), key, comma, -1)) return 2
+            }
+            for (i in 0 until length) {
+                val other = key.slice(0, i) + "X" + key.slice(i + 1)
+                if (!check(field, other, comma, -1)) return 3
+            }
+        }
+    }
+    0
+}
