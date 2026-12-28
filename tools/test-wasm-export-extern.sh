@@ -87,6 +87,6 @@ status=0
 test "$status" = 154
 grep -F 'error[E_EXPORT_TARGET_CAPABILITY]: `label` returns `string`' "$dir/log" >/dev/null
 grep -F 'plain.ab:4:1' "$dir/log" >/dev/null
-grep -E '^help: return a number.*JavaScript' "$dir/log" >/dev/null
+grep -F 'set `javascript = true` in `wasmBuildModule`' "$dir/log" >/dev/null
 grep -F "target 'wasm32-module' does not support string results" "$dir/log" >/dev/null
 grep -F 'use `println` from `abla/io` and supply `abla_host.write`' "$dir/log" >/dev/null
