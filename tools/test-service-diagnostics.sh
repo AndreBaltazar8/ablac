@@ -193,3 +193,31 @@ fun session(board: Board, id: string, now: int): Visit? {
 }
 fun main {}
 AB
+
+reject 4 <<'AB'
+import "abla/http"
+import "abla/http/json"
+fun read(req: HttpRequest, reply: HttpResponse) {
+    req.form("name")
+    val fields = req.cookies
+    reply.cookie("sid", "value")
+    req.parseJson().stringOrNull("name")
+}
+fun main {}
+AB
+has 'import "abla/http/form" and call `.parseForm()`'
+has 'Match the whole cookie name and reject duplicate session cookies.'
+has 'Include an `HttpHeader` named `Set-Cookie`'
+has 'call `.stringOrNull` on `.value`'
+reject 4 <<'AB'
+class HttpRequest()
+class HttpResponse()
+class JsonParseResult()
+fun main {
+    HttpRequest().form("name")
+    val fields = HttpRequest().cookies
+    HttpResponse().cookie("sid", "value")
+    JsonParseResult().stringOrNull("name")
+}
+AB
+if grep -Eq 'parseForm|duplicate session cookies|Set-Cookie|Check .\.succeeded' "$tmp/errors"; then exit 1; fi
