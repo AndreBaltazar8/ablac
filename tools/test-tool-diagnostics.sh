@@ -473,3 +473,23 @@ class Path(val text: string)
 fun main { val bytes = Path("x").size }
 AB
 if grep -F 'file size in bytes' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+import "abla/json"
+fun main { val data = jsonArray([]); data.append(jsonInteger(2)) }
+AB
+has 'to an `array<Json>` first'
+reject 1 <<'AB'
+import "abla/json"
+fun main { val data = jsonArray([]); val s = data.stringify() }
+AB
+has 'Use `jsonStringify(data)`'
+accept <<'AB'
+import "abla/json"
+fun main { val rows: array<Json> = []; rows.append(jsonInteger(2)); val s = jsonStringify(jsonArray(rows)) }
+AB
+reject 2 <<'AB'
+class Json(val id: int)
+fun main { val data = Json(2); data.append(2); val s = data.stringify() }
+AB
+if grep -F 'abla/json' "$tmp/errors"; then exit 1; fi
