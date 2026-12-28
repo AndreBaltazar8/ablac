@@ -4460,6 +4460,22 @@ fun JsonEncoder.encodedKey(key: JsonEncoded): void {
     }
 }
 
+// A comma and the following short key can share one stage update. On
+// any miss leave both writes to appendText, including growth and sealing.
+private trusted fun jsonTryStageMember(var output: ByteBuffer, key: string): bool {
+    val size = key.size
+    val offset = output.staged
+    val stage = output.stage
+    if (size < 1 || size >= BYTE_BUFFER_LARGE || offset < 0 || offset > stage.size - (size + 1)) return false
+    val source = ablaUnsafeStringAddress(key)
+    val destination = ablaUnsafeStringAddress(stage) + offset
+    ablaUnsafeStoreU8(nativePointerFromAddress(destination), 44)
+    ablaUnsafeCopyMemory(destination + 1, source, size)
+    output.staged = offset + size + 1
+    output.byteCount = output.byteCount + size + 1
+    true
+}
+
 // Writes a pre-encoded key and colon, invalidating the encoder if the key is invalid or there is no available object member slot.
 fun JsonEncoder.encodedObjectKey(key: JsonEncoded): void {
     if (this.depth <= 0 || !key.valid) this.valid = false
@@ -4467,11 +4483,13 @@ fun JsonEncoder.encodedObjectKey(key: JsonEncoded): void {
         val mask = 1 << (this.depth - 1)
         if ((this.objectBits & mask) == 0 ||
             (this.expectingValueBits & mask) != 0) this.valid = false
-        if (this.valid && (this.nonEmptyBits & mask) != 0) {
-            this.output.appendText(",")
-        }
         if (this.valid) {
-            this.output.appendText(key.text)
+            val comma = (this.nonEmptyBits & mask) != 0
+            val staged = if (ablaAtCompileTime()) false else comma && jsonTryStageMember(this.output, key.text)
+            if (!staged) {
+                if (comma) this.output.appendText(",")
+                this.output.appendText(key.text)
+            }
             this.expectingValueBits = this.expectingValueBits | mask
         }
     }
