@@ -412,3 +412,37 @@ fun main {
     val today = utcNow()
 }
 AB
+
+reject 1 <<'AB'
+import "abla/http/client"
+fun main {}
+AB
+has 'Import `abla/http` for `HttpClient`'
+reject 1 <<'AB'
+fun main { val r = http.get("/") }
+AB
+has 'pass the path to `httpGet`'
+reject 1 <<'AB'
+import "abla/http"
+fun main { val r = httpGet("/"); val status = r.statusCode }
+AB
+has '`httpGet` builds a request'
+reject 1 <<'AB'
+import "abla/http"
+fun main { val r = httpGet("/"); val body = r.text() }
+AB
+has 'before reading `.response.status` or `.response.body`'
+reject 1 <<'AB'
+class HttpRequest(val path: string)
+fun main { val status = HttpRequest("/").statusCode }
+AB
+if grep -F 'httpGet' "$tmp/errors"; then exit 1; fi
+accept <<'AB'
+import "abla/http"
+fun read(client: HttpClient): string {
+    val result = client.send(httpGet("/"))
+    if (result.succeeded && result.complete && result.response.status == 200) return result.response.body
+    ""
+}
+fun main {}
+AB
