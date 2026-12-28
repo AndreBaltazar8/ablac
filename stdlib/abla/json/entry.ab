@@ -4507,37 +4507,44 @@ fun JsonEncoder.encodedKey(key: JsonEncoded): void {
 
 // A comma and the following short key can share one stage update. On
 // any miss leave both writes to appendText, including growth and sealing.
-private trusted fun jsonTryStageMember(var output: ByteBuffer, key: string): bool {
+private trusted fun jsonTryStageMember(var output: ByteBuffer, key: string, comma: bool): bool {
     val size = key.size
     val offset = output.staged
     val stage = output.stage
-    if (size < 1 || size >= BYTE_BUFFER_LARGE || offset < 0 || offset > stage.size - (size + 1)) return false
+    if (size < 1 || size >= BYTE_BUFFER_LARGE || offset < 0) return false
+    val prefix = if (comma) 1 else 0
+    val length = prefix + size
+    if (offset > stage.size - length) return false
     val source = ablaUnsafeStringAddress(key)
     val destination = ablaUnsafeStringAddress(stage) + offset
-    ablaUnsafeStoreU8(nativePointerFromAddress(destination), 44)
-    ablaUnsafeCopyMemory(destination + 1, source, size)
-    output.staged = offset + size + 1
-    output.byteCount = output.byteCount + size + 1
+    if (comma) ablaUnsafeStoreU8(nativePointerFromAddress(destination), 44)
+    ablaUnsafeCopyMemory(destination + prefix, source, size)
+    output.staged = offset + length
+    output.byteCount = output.byteCount + length
     true
 }
 
 // Writes a pre-encoded key and colon, invalidating the encoder if the key is invalid or there is no available object member slot.
 fun JsonEncoder.encodedObjectKey(key: JsonEncoded): void {
-    if (this.depth <= 0 || !key.valid) this.valid = false
-    if (this.valid) {
-        val mask = 1 << (this.depth - 1)
-        if ((this.objectBits & mask) == 0 ||
-            (this.expectingValueBits & mask) != 0) this.valid = false
-        if (this.valid) {
-            val comma = (this.nonEmptyBits & mask) != 0
-            val staged = if (ablaAtCompileTime()) false else comma && jsonTryStageMember(this.output, key.text)
-            if (!staged) {
-                if (comma) this.output.appendText(",")
-                this.output.appendText(key.text)
-            }
-            this.expectingValueBits = this.expectingValueBits | mask
-        }
+    if (!this.valid || this.depth <= 0 || !key.valid) {
+        this.valid = false
+        return
     }
+    val mask = 1 << (this.depth - 1)
+    if ((this.objectBits & mask) == 0 || (this.expectingValueBits & mask) != 0) {
+        this.valid = false
+        return
+    }
+    val comma = (this.nonEmptyBits & mask) != 0
+    this.expectingValueBits = this.expectingValueBits | mask
+    if (ablaAtCompileTime()) return jsonAppendMember(this.output, key.text, comma)
+    if (jsonTryStageMember(this.output, key.text, comma)) return
+    jsonAppendMember(this.output, key.text, comma)
+}
+
+private fun jsonAppendMember(var output: ByteBuffer, key: string, comma: bool): void {
+    if (comma) output.appendText(",")
+    output.appendText(key)
 }
 
 // Writes UTF-8 `value` as a JSON string. Invalid UTF-8 or invalid placement invalidates the encoder.
@@ -4549,7 +4556,27 @@ fun JsonEncoder.string(value: string): void {
 // Writes `value` as a decimal JSON integer. Invalid placement invalidates the encoder.
 fun JsonEncoder.integer(value: int): void {
     this.prepareValue()
-    if (this.valid) this.output.appendInt(value)
+    if (!this.valid) return
+    if (ablaAtCompileTime()) return this.output.appendInt(value)
+    if (!jsonTryStageInteger(this.output, value)) this.output.appendInt(value)
+}
+
+// One to four decimal digits fit a single checked write. Larger values,
+// signs and stage growth stay with the general fixed-point writer.
+private trusted fun jsonTryStageInteger(var output: ByteBuffer, value: int): bool {
+    if (value < 0 || value >= 10000) return false
+    val length = if (value < 10) 1 else if (value < 100) 2 else if (value < 1000) 3 else 4
+    val offset = output.staged
+    val stage = output.stage
+    if (offset < 0 || offset > stage.size - length) return false
+    val end = ablaUnsafeStringAddress(stage) + offset + length
+    ablaUnsafeStoreU8(nativePointerFromAddress(end - 1), 48 + value % 10)
+    if (length >= 2) ablaUnsafeStoreU8(nativePointerFromAddress(end - 2), 48 + value / 10 % 10)
+    if (length >= 3) ablaUnsafeStoreU8(nativePointerFromAddress(end - 3), 48 + value / 100 % 10)
+    if (length == 4) ablaUnsafeStoreU8(nativePointerFromAddress(end - 4), 48 + value / 1000)
+    output.staged = offset + length
+    output.byteCount = output.byteCount + length
+    true
 }
 
 // A number the way JSON.stringify writes it: f64Text, and null for NaN and the
