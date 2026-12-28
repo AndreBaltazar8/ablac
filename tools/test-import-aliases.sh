@@ -166,7 +166,7 @@ beside_alias() {
     "$compiler" run --fast "$output/beside/$name/main.ab" > "$output/beside/$name.log" 2>&1 || status=$?
     [[ $status -eq 42 ]] || { echo "import aliases: $name beside an alias exited with $status"; cat "$output/beside/$name.log"; exit 1; }
 }
-rm -rf "$output/beside"; mkdir -p "$output/beside/"{reexport,receiver,nested,carried,overload}
+rm -rf "$output/beside"; mkdir -p "$output/beside/"{reexport,receiver,nested,transitive,carried,overload}
 cd "$output/beside"
 printf '%s\n' 'fun answer(): int = 42' > reexport/lib.ab
 printf '%s\n' 'export import "lib.ab"' > reexport/facade.ab
@@ -177,6 +177,11 @@ printf '%s\n' 'import "lib.ab"' 'fun Box<int>.half(): int = this.item / 2' \
 # The lexer gives the receiver's closing >> as a single token.
 printf '%s\n' 'class Box<T>(val item: T)' 'fun Box<Box<string>>.label(): int = 42' > nested/lib.ab
 printf '%s\n' 'import "lib.ab"' 'fun main: int = Box(Box("s")).label()' > nested/program.ab
+# Receiver types follow plain imports even when another importer aliases their module.
+printf '%s\n' 'class Box(val n: int)' > transitive/lib.ab
+printf '%s\n' 'import "lib.ab"' 'fun answer(): int = 21' > transitive/mid.ab
+printf '%s\n' 'import "mid.ab"' 'fun Box.twice(): int = this.n * 2' 'fun value(): int = answer()' > transitive/ext.ab
+printf '%s\n' 'import "ext.ab"' 'import "lib.ab"' 'fun main: int = Box(value()).twice()' > transitive/program.ab
 printf '%s\n' 'export import "abla/uint256"' 'class Wrap(val n: uint256)' > carried/lib.ab
 printf '%s\n' 'import "lib.ab"' 'fun main: int = if (Wrap(uint256(42)).n.toU64() == u64(42)) 42 else 1' > carried/program.ab
 printf '%s\n' 'fun score(value: any): int = 42' > overload/lib.ab
@@ -184,7 +189,14 @@ printf '%s\n' 'fun score(value: string): int = 7' > overload/hidden.ab
 printf '%s\n' 'import "hidden.ab"' 'fun useful(): int = 3' > overload/other.ab
 printf '%s\n' 'import "lib.ab"' 'import "other.ab"' 'fun main: int = score("text")' > overload/program.ab
 cd "$project_root"
-for name in reexport receiver nested carried overload; do beside_alias "$name"; done
+for name in reexport receiver nested transitive carried overload; do beside_alias "$name"; done
+# This must not put Box in scope in ordinary annotations.
+transitive=$output/beside/transitive
+echo 'fun unrelated(b: Box): int = 0' >> "$transitive/ext.ab"
+if "$compiler" --emit-llvm "$transitive/main.ab" > "$transitive/error.log" 2>&1; then
+    echo 'import aliases: a receiver made an unimported type visible'; exit 1
+fi
+grep -qE 'E_NAME_NOT_IMPORTED|No type called .Box.' "$transitive/error.log" || { cat "$transitive/error.log"; exit 1; }
 
 printf '%s\n' \
     'import aliases: qualified values/calls/types + members named like top-level names + isolation + canonical identities + diagnostics passed'

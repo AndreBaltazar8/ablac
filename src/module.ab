@@ -2889,7 +2889,8 @@ class BootstrapAliasSummary(
     val firstEdge: array<int>,
     val lastEdge: array<int>,
     val nextEdge: array<int>,
-    val snapshotIndex: Map<string, int>
+    val snapshotIndex: Map<string, int>,
+    var receiverBindings: Map<string, array<string>>? = null
 ) {
     fun targetPrefix(target: string): string =
         if (this.aliasedTargets.get(target) != null)
@@ -3579,7 +3580,7 @@ private fun bootstrapHiddenTemplate(
 fun bootstrapModuleShadows(
     aliases: array<BootstrapModuleAlias>,
     snapshots: array<BootstrapModuleSnapshot>,
-    summary: BootstrapAliasSummary
+    var summary: BootstrapAliasSummary
 ): array<BootstrapModuleShadow> {
     val shadowModules: array<int> = []
     val shadowNames: array<string> = []
@@ -3722,6 +3723,9 @@ fun bootstrapModuleShadows(
             group = group + 1
         }
     }
+    if (summary.aliasedTargets.size > 0) {
+        summary.receiverBindings = bootstrapAliasedReceiverBindings(aliases, snapshots, summary, entryNames)
+    }
     val result: array<BootstrapModuleShadow> = []
     module = 0
     while (module < snapshots.size) {
@@ -3753,6 +3757,42 @@ fun bootstrapModuleShadows(
             ))
         }
         module = module + 1
+    }
+    result
+}
+
+/** Restore the spelling of an extension receiver when a different
+ *  importer gave its type a prefix. Never cross an alias edge or guess
+ *  between declarations. Ordinary names still need their own import. */
+fun bootstrapAliasedReceiverBindings(
+    aliases: array<BootstrapModuleAlias>, snapshots: array<BootstrapModuleSnapshot>,
+    summary: BootstrapAliasSummary, plainNames: array<string>
+): Map<string, array<string>> {
+    val result: Map<string, array<string>> = Map()
+    val modules: array<int> = []
+    val names: array<string> = []
+    for (path in summary.aliasedTargets.keys()) {
+        val i = summary.snapshotIndex.get(path) ?? continue
+        for (decl in snapshots[i].discovery.declarations) {
+            if (decl.isPrivate || !bootstrapPlainImportIsType(decl.kind) ||
+                bootstrapAffineNamesContain(plainNames, decl.name)) continue
+            modules.append(i)
+            names.append(decl.name)
+        }
+    }
+    if (names.size == 0) return result
+    for (i in 0 until snapshots.size) {
+        val wanted: array<string> = []
+        for (decl in snapshots[i].discovery.declarations) {
+            if (decl.extensionOwner == "") continue
+            val angle = decl.extensionOwner.indexOf("<")
+            val owner = if (angle < 0) decl.extensionOwner else decl.extensionOwner.slice(0, angle)
+            if (bootstrapAffineNamesContain(names, owner) &&
+                !bootstrapAffineNamesContain(wanted, owner)) wanted.append(owner)
+        }
+        if (wanted.size == 0) continue
+        val pairs = bootstrapSiblingBindings(i, wanted, aliases, snapshots, summary, modules, names, modules, names)
+        if (pairs.size > 0) result.set(snapshots[i].path, pairs)
     }
     result
 }
@@ -3861,7 +3901,20 @@ fun bootstrapRewriteModuleSource(
     val importedFrom = bootstrapModuleRewriteNames(snapshot, aliases, snapshots, shadows, summary, names, replacements)
     val choices = if (bootstrapStrictImportsEagerAmbiguity) []
         else bootstrapPlainImportChoices(snapshot, aliases, snapshots, summary)
-    bootstrapRewriteModuleNames(snapshot, aliases, snapshots, shadows, summary, names, replacements, importedFrom, choices)
+    val ordinary = replacements.size
+    val receivers = summary.receiverBindings?.get(snapshot.path)
+    if (receivers != null) {
+        var i = 0
+        while (i < receivers.size) {
+            val name = receivers[i]
+            if (!bootstrapAffineNamesContain(names, name)) {
+                names.append(name)
+                replacements.append("${bootstrapModuleCanonicalPrefix(receivers[i + 1])}$name")
+            }
+            i = i + 2
+        }
+    }
+    bootstrapRewriteModuleNames(snapshot, aliases, snapshots, shadows, summary, names, replacements, importedFrom, choices, ordinary)
 }
 
 /** The names bootstrapRewriteModuleSource gives a prefix in `snapshot`, each with its replacement, appended to `names`
@@ -3995,6 +4048,7 @@ fun bootstrapModuleRewriteKey(
     shadows: array<BootstrapModuleShadow>,
     summary: BootstrapAliasSummary
 ): string {
+    if (summary.receiverBindings?.has(snapshot.path) == true) return ""
     var edge = summary.firstEdgeOf(snapshot.path)
     while (edge >= 0) {
         if (aliases[edge].importer == snapshot.path && aliases[edge].alias != "") return ""
@@ -4019,7 +4073,8 @@ fun bootstrapRewriteModuleNames(
     var names: array<string>,
     replacements: array<string>,
     importedFrom: int,
-    choices: array<BootstrapPlainImportChoice>
+    choices: array<BootstrapPlainImportChoice>,
+    ordinary: int
 ): string {
     val choicesByName: Map<string, int> = Map()
     var choiceIndex = 0
@@ -4060,7 +4115,19 @@ fun bootstrapRewriteModuleNames(
     val rewrittenEnds: array<int> = []
     val originalBegins: array<int> = []
     val originalEnds: array<int> = []
-    val rewritten = if (names.size == 0 && localAliases.size == 0) {
+    val nameCount = names.size
+    // With many replacements a scan for every identifier dominates the
+    // rewrite. Keep the first match, just as in the small list below.
+    val byName: Map<string, int>? = if (nameCount > 16) {
+        val index: Map<string, int> = Map()
+        var i = nameCount
+        while (i > 0) {
+            i = i - 1
+            index.set(names[i], i)
+        }
+        index
+    } else null
+    val rewritten = if (nameCount == 0 && localAliases.size == 0) {
         snapshot.source
     } else {
         val tokens = bootstrapModuleTokens(snapshot)
@@ -4151,15 +4218,20 @@ fun bootstrapRewriteModuleNames(
                     (tokenIndex == 0 ||
                      tokens[tokenIndex - 1].kind() != BOOTSTRAP_TOKEN_DOT)) {
                     val text = bootstrapTokenText(snapshot.source, token)
-                    var candidate = 0
-                    while (candidate < names.size && replacement < 0) {
-                        if (names[candidate] == text) replacement = candidate
-                        candidate = candidate + 1
+                    if (byName != null) replacement = byName.get(text) ?? -1
+                    else for (candidate in 0 until nameCount) {
+                        if (names[candidate] == text) {
+                            replacement = candidate
+                            break
+                        }
                     }
                 }
-                // A named argument (`f(name = …)`) names a parameter, which
-                // keeps its name.
-                if (replacement >= 0 && bootstrapNamedArgumentAt(tokens, tokenIndex)) {
+                // A named argument names a parameter. A transitive receiver
+                // is visible only in that role, never as a plain import.
+                if (replacement >= 0 && (bootstrapNamedArgumentAt(tokens, tokenIndex) ||
+                    (replacement >= ordinary && replacement < replacements.size &&
+                     (tokenIndex == 0 || tokens[tokenIndex - 1].kind() != BOOTSTRAP_TOKEN_FUN ||
+                      !bootstrapStrictReceiverAhead(tokens, tokenIndex))))) {
                     replacement = -1
                 }
                 // `uint256` is a built-in type and abla/uint256's function: only a call of it means the module's.
@@ -7641,7 +7713,7 @@ class BootstrapModuleGraph(
         var generatedPrefixesReady = false
         val importedRegistrations: array<BootstrapSubparserRegistration> = []
         val preparedSnapshots: array<BootstrapModuleSnapshot> = []
-        val aliasSummary = bootstrapAliasSummary(
+        var aliasSummary = bootstrapAliasSummary(
             this.aliases, this.orderedSnapshots, this.index.fullModules
         )
         val shadows = bootstrapModuleShadows(
