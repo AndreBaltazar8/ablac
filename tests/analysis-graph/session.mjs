@@ -5559,6 +5559,51 @@ async function namedArgumentDiagnostics(mode) {
 tests.named_arguments = () => namedArgumentDiagnostics('graph-v1');
 tests.named_arguments_v2 = () => namedArgumentDiagnostics('graph-v2');
 
+tests.malformed_parameters = async () => {
+    const model = 'class Ticket(private val title: string, val n: int)\n' +
+        'fun send(x: int, body: string) {}\nfun local() { val t = Ticket("abc", 1); send(x = 1) }\n';
+    const main = 'import "model.ab"\nfun main { val t = Ticket("abc", 1); send(x = 1) }\n';
+    const p = fixture('malformed-parameters', { 'model.ab': model, 'main.ab': main });
+    const file = path.join(p, 'model.ab'), entry = path.join(p, 'main.ab');
+    const cli = spawnSync(compiler, ['--emit-llvm', entry], { encoding: 'utf8' });
+    assert.equal(cli.status, 1, cli.stderr);
+    assert.equal(cli.stderr.match(/^error\[/gm)?.length, 3, cli.stderr);
+    assert.match(cli.stderr, /E_PARSE_PARAMETER_SEPARATOR/);
+    assert.equal(cli.stderr.match(/required parameter `body`/g)?.length, 2, cli.stderr);
+    for (const source of [file, entry]) assert.ok(cli.stderr.includes('source[named-argument]:' + source + ':'), cli.stderr);
+    const s = await start(p, { mode: 'graph-v2' });
+    try {
+        await succeeded(s, 'document/open', { uri: uri(file), version: 1, text: model });
+        const broken = await s.analyze();
+        assert.equal(broken.complete, false);
+        assert.deepEqual(errors(broken).map(e => e[1]), ['E_PARSE_PARAMETER_SEPARATOR']);
+        // Both unrelated calls are still wrong after the syntax repair.
+        await succeeded(s, 'document/change', { uri: uri(file), version: 2, text: model.replace('private ', '') });
+        const fixed = await s.analyze();
+        for (const source of [file, entry]) {
+            const ds = doc(fixed, source).diagnostics;
+            assert.equal(ds.length, 1);
+            assert.match(ds[0].message, /required parameter `body`/);
+        }
+        // Until repair the editor only has syntax. Other syntax errors
+        // in either file must still have their own locations.
+        await succeeded(s, 'document/change', { uri: uri(file), version: 3,
+            text: model + 'class A(val x: int val y: int)\n' });
+        await succeeded(s, 'document/open', { uri: uri(entry), version: 1,
+            text: main + 'class B(val x: int val y: int)\n' });
+        const syntax = await s.analyze();
+        assert.equal(syntax.complete, false);
+        assert.deepEqual(errors(syntax).map(e => e[0]).sort(), [uri(file), uri(file), uri(entry)].sort());
+        // A missing argument by itself must still fail with a diagnostic.
+        fs.writeFileSync(file, 'fun send(x: int, body: string) {}\n');
+        fs.writeFileSync(entry, 'import "model.ab"\nfun main { send(x = 1) }\n');
+        const lone = spawnSync(compiler, ['--emit-llvm', entry], { encoding: 'utf8' });
+        assert.equal(lone.status, 1, lone.stderr);
+        assert.equal(lone.stderr.match(/^error\[/gm)?.length, 1, lone.stderr);
+        assert.match(lone.stderr, /required parameter `body`/);
+    } finally { await s.close(); }
+};
+
 async function namedPlaces(mode) {
     const source = fs.readFileSync('tests/cases/tour/03-arguments.ab', 'utf8');
     const p = fixture('named-places-' + mode, {

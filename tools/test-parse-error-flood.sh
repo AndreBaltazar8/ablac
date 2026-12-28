@@ -36,7 +36,7 @@ grep -Fq 'LLVM compilation failed: 19 parser, 0 extension, 0 semantic, 0 IR, 19 
 echo "parameter recovery: 19 positioned errors across two lists, repetitions summarized"
 
 # A call of a class whose parameter list holds an array asked for each element as a parameter (`1`, `]`): ten calls of a list of 176000 took
-# all the memory there is. The class's errors say it; a call is still asked for the parameters that have a name.
+# all the memory there is. The class's errors say it; the malformed list must not cause another error at every call.
 {
     printf 'class Item([1'
     for ((i = 1; i < 20000; i++)); do printf ', 1'; done
@@ -48,9 +48,9 @@ echo "parameter recovery: 19 positioned errors across two lists, repetitions sum
 status=0
 timeout 20 "$compiler" --emit-llvm "$output_directory/list-parameters.ab" > "$log" 2>&1 || status=$?
 [[ $status == 1 && $(wc -l < "$log") -lt 120 ]] || { echo "list in a parameter list: status $status, $(wc -l < "$log") lines"; exit 1; }
-[[ $(grep -Fc 'required parameter `value` is missing from `Item`' "$log") == 10 && $(grep -c '^error\[E_NAMED_ARGUMENT_REQUIRED\]' "$log") == 10 ]] ||
-    { echo "list in a parameter list: a call asks for a parameter with no name"; exit 1; }
-echo "list in a parameter list: its own errors and one for each call"
+[[ $(grep -c '^error\[E_PARSE_' "$log") == 8 && $(grep -c '^error\[' "$log") == 8 ]] ||
+    { echo "list in a parameter list: expected only the eight parser errors"; exit 1; }
+echo "list in a parameter list: its own errors only"
 
 # An error whose first line is longer than what is kept of it was dropped whole, and counted as one with no diagnostic and no place.
 { printf '@export("job")\nfun job(n: int): '; printf 'q%.0s' {1..9000}; printf ' = n\nfun main: int = 0\n'; } > "$output_directory/long-name.ab"

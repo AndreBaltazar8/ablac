@@ -70,6 +70,38 @@ fun bootstrapRemoveExplainedTargets(var analyzer: BootstrapAnalyzer): int {
     removed
 }
 
+// Only a parser error in this declaration's own list can explain a
+// missing argument. Parameter defaults carry the name end for a missing
+// default. Stop there, before the result type, body and nested methods.
+private fun bootstrapMalformedParameters(declaration: BootstrapDeclaration, diagnostics: string): bool {
+    val defaults = declaration.parameterDefaults
+    if (diagnostics == "" || declaration.sourceIdentity == "" || defaults.size == 0) return false
+    val limit = defaults[defaults.size - 1].end
+    val prefix = "source[parser]:${declaration.sourceIdentity}:"
+    var start = diagnostics.indexOf("error[E_PARSE_")
+    while (start >= 0) {
+        val end = diagnostics.indexOf("\n", start)
+        if (end < 0) break
+        val message = diagnostics.slice(start, end)
+        if ((message.startsWith("error[E_PARSE_PARAMETER_") ||
+            message.startsWith("error[E_PARSE_EXPECTED_TOKEN]: expected token `identifier`") ||
+            message.startsWith("error[E_PARSE_EXPECTED_TOKEN]: missing `)` before result type")) &&
+            end + 1 + prefix.size < diagnostics.size && diagnostics.slice(end + 1, end + 1 + prefix.size) == prefix) {
+            val at = end + 1 + prefix.size
+            val offset = bootstrapSourceRewriteDecimal(diagnostics, at, diagnostics.indexOf(":", at))
+            if (offset > declaration.begin && offset < limit) {
+                var insideDefault = false
+                for (value in defaults) {
+                    if (value.kind != "missing" && value.begin <= offset && offset < value.end) insideDefault = true
+                }
+                if (!insideDefault) return true
+            }
+        }
+        start = diagnostics.indexOf("error[E_PARSE_", end + 1)
+    }
+    false
+}
+
 class BootstrapNamedTargetIndex(
     val names: array<string>,
     var values: array<int>,
@@ -1589,7 +1621,8 @@ class BootstrapNamedArgumentNormalizer(
                         }
                         // (A token in a name's place, such as `]`, has its parse error: no call can give that parameter.)
                         if (defaultValue.kind == "missing" && bootstrapParameterIsNamed(declaration.parameters[parameter]) &&
-                            !corrections.contains(declaration.parameters[parameter])) this.fail(
+                            !corrections.contains(declaration.parameters[parameter]) &&
+                            !bootstrapMalformedParameters(declaration, this.importDiagnostics)) this.fail(
                             "REQUIRED",
                             "required parameter `${declaration.parameters[parameter]}` is missing from `${result.text}`" +
                                 // (`Ok<void>` has a value too, a void one: abla/result's `ok()` makes it.)
