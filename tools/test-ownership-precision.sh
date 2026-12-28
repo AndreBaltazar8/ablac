@@ -18,7 +18,11 @@
 #   changing it, and can't be held in a `var`);
 # - a string read through a view is a value of its own outside a region: it
 #   joins a plain string and is returned (in a region, storing it outside is
-#   still refused).
+#   still refused);
+# - `null` is a view of nothing: it can be stored in a class and returned, and
+#   a `var` assigned only `null` or new objects without references is still
+#   the function's own (one assigned a parameter, also inside another object,
+#   is a view of it).
 set -euo pipefail
 
 compiler=${1:-build/ablac.bin}
@@ -78,5 +82,10 @@ rejected getter-refused 1 '`holder` is changed while `account`, which borrows it
 rejected getter-mutable 1 "ownership.borrow-mutable-local:account"
 runs view-strings "ann none ann x an red ann/bob ann ann -"
 rejected view-strings-region 3 "region.escape:assignment.saved" "region.escape:assignment.other"
+runs null-stored "none none 2 none 4 7 none 100010000"
+rejected null-stored-refused 5 "ownership.borrow-escape:function.assigned" \
+    "ownership.borrow-escape:function.local" "ownership.borrow-escape:function.wrapped" \
+    "ownership.stored-reference-provenance:Holder" \
+    "ownership.managed-return-borrow-contract:function.branch:nonfresh"
 
 echo "ownership precision: ok"

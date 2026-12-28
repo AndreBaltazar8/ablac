@@ -17036,10 +17036,11 @@ class BootstrapAnalyzer(
                 statement = statement - 1
                 val candidate = block.children[statement]
                 // A `var` the block never assigns again (`var b = [..]`,
-                // then only `b[i] = ..`) holds its fresh initializer too.
+                // then only `b[i] = ..`) holds its fresh initializer too, as
+                // does one only assigned values that refer to nothing else.
                 if ((candidate.kind == "local.val" ||
                      (candidate.kind == "local.var" &&
-                      !bootstrapExpressionAssigns(block, name.text))) &&
+                      this.assignsOnlySelfContained(block, name.text))) &&
                     candidate.text == name.text &&
                     candidate.children.size > 0) {
                     fresh = this.expressionProducesFreshManagedReference(
@@ -17049,6 +17050,37 @@ class BootstrapAnalyzer(
             }
         }
         fresh
+    }
+
+    /** Whether every assignment to `name` under `expression` stores a value
+     *  that borrows nothing (see valueIsSelfContained). */
+    fun assignsOnlySelfContained(expression: BootstrapExpression, name: string): bool {
+        if (expression.kind == "assign" && expression.text == name &&
+            (expression.children.size != 1 ||
+             !this.valueIsSelfContained(expression.children[0]))) return false
+        for (child in expression.children) if (!this.assignsOnlySelfContained(child, name)) return false
+        true
+    }
+
+    /** Whether `value` is `null` or a new object of a class whose fields are
+     *  all scalars or strings. Such a value can't hold anything its arguments
+     *  name, so it doesn't matter which scope they come from. A call with
+     *  named arguments is a block ending in the constructor. */
+    fun valueIsSelfContained(value: BootstrapExpression): bool {
+        if (value.kind == "null") return true
+        if (value.kind == "block" && value.children.size > 0)
+            return this.valueIsSelfContained(value.children[value.children.size - 1])
+        if (value.kind != "call" || this.findKind(value.text) != "class") return false
+        val declaration = this.typeDeclarations.find(value.text)
+        if (declaration < 0) return false
+        val candidate = this.declarations[declaration]
+        if (candidate.kind != "class" || candidate.isResource) return false
+        for (type in candidate.parameterTypes) {
+            var field = bootstrapNormalizeType(type)
+            if (bootstrapIsNullableType(field)) field = bootstrapNullableElementType(field)
+            if (field != "string" && !bootstrapScalarTypeUnderlyingValid(field)) return false
+        }
+        true
     }
 
     /** A constructor (at the tail of `block`, or `block` itself) whose stored
@@ -17246,7 +17278,9 @@ class BootstrapAnalyzer(
         depth: int,
         allowVisibleLocals: bool
     ): bool {
+        // `null` refers to no object, so it's a view of nothing.
         var fresh = expression.kind == "array" ||
+            expression.kind == "null" ||
             expression.kind == "lambda" ||
             expression.kind == "lambda.move" ||
             (expression.kind == "call" && expression.text == "filledArray")
