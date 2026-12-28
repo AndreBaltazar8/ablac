@@ -300,6 +300,38 @@ fun main: int {
 }
 ```
 
+## Test a handler without a socket
+
+To check just the JSON handler, save this as `dispatch.test.ab` beside
+`api.ab` and run `ablac test --fast dispatch.test.ab`. Importing the service
+lets the test register its handler with fresh state. The service's `main`
+doesn't run. A plain `httpPost` with a JSON string has no JSON content type,
+so the first request gets 415. Use `httpPostJson` for the successful request.
+
+```abla
+// exit: 0
+import "api.ab"
+import "abla/http"
+import "abla/http/json"
+import "abla/json"
+import "abla/test"
+
+fun main: int {
+    val router = httpContextRouter<State>()
+    router.post("/stock", save)
+    var state = State(Map(), 9001)
+    val raw = httpPost("/stock", "{}")
+    expectEqual(router.dispatch(raw, state).status, 415)
+    val post = httpPostJson("/stock", $json {"name": "tea", "count": 2})
+    expectEqual(router.dispatch(post, state).status, 201)
+    expectEqual(state.stock.get("tea") ?? -1, 2)
+    testsPassed()
+}
+```
+
+This checks the handler and the change to the map. Keep the free-port test
+to catch a missing route in `main` or a shutdown failure.
+
 ## Keep serving through a database restart
 
 When you [give the server a PostgreSQL connection](networking.md#share-one-postgresql-connection),
@@ -370,6 +402,16 @@ This example has [no dynamic library dependencies](toolchain.md).
 Check other programs with `readelf -l` for an interpreter and `readelf -d`
 for needed libraries. A scratch image has no loader, shell or CA bundle.
 Supply any runtime files your own service needs separately.
+
+If you [serve a file](networking.md#serve-one-small-text-file), a relative
+path starts in the process's working directory, even when you start the
+executable by absolute path. For example, copy the assets to `/srv/public`,
+set `PUBLIC_DIR=/srv/public` and use
+`Path(processEnvironmentOr("PUBLIC_DIR", "public")).child("index.html")`
+with `abla/fs` and `abla/process/environment`. Read small fixed files at
+startup, before binding the port. On failure, print the path and the read
+result's `errorMessage()` and exit. Try starting from another directory
+before shipping.
 
 Save this as `build/image/Dockerfile`.
 
