@@ -721,6 +721,15 @@ private trusted fun httpEventSend(descriptor: int, contents: string): int {
     written + errorCode * HTTP_EVENT_SEND_ERROR_SHIFT
 }
 
+// The large contiguous reply needs no vector workspace. As for sendmsg
+// in writeCompact, use MSG_NOSIGNAL and retry only interrupted calls.
+private trusted fun httpEventSendFlat(descriptor: int, contents: string): int {
+    val address = nativeStringDataAddress(contents)
+    var amount = linuxSyscall6(44, descriptor, address, contents.size, 16384, 0, 0)
+    while (amount == -4) amount = linuxSyscall6(44, descriptor, address, contents.size, 16384, 0, 0)
+    amount
+}
+
 private fun httpEventSendWritten(packed: int): int = packed % HTTP_EVENT_SEND_ERROR_SHIFT
 private fun httpEventSendError(packed: int): int = packed / HTTP_EVENT_SEND_ERROR_SHIFT
 
@@ -764,6 +773,15 @@ private @inline fun httpEventNameIs(name: string, literal: string): bool =
 // Serialize into one exact-size allocation instead of constructing a chain
 // of temporary strings and flattening its ropes at the socket boundary.
 trusted fun httpEventResponseNative(
+    request: HttpRequest, encoded: HttpResponse, keepAlive: bool
+): string {
+    val flat = httpEventFlatResponse(request, encoded, keepAlive)
+    if (flat.size > 0) flat else httpEventResponsePortable(request, encoded, keepAlive)
+}
+
+// A status line is never empty. Return "" on a sizing mismatch so a caller
+// can distinguish the portable, possibly segmented fallback.
+private trusted fun httpEventFlatResponse(
     request: HttpRequest, encoded: HttpResponse, keepAlive: bool
 ): string {
     // The status and the body length are written as digits into the response (httpEventResponseDecimal); a negative
@@ -818,7 +836,7 @@ trusted fun httpEventResponseNative(
         offset = httpEventResponseCopy(address, total, offset, "\r\n\r\n")
     } else offset = httpEventResponseCopy(address, total, offset, "\r\n")
     offset = httpEventResponseCopy(address, total, offset, body)
-    if (offset == total) output else httpEventResponsePortable(request, encoded, keepAlive)
+    if (offset == total) output else ""
 }
 
 // Process one framed request in the caller's region. Keeping this separate
@@ -891,19 +909,24 @@ fun HttpEventServer.dispatchNoEscape(slot: int, request: HttpRequest, http10: bo
         !this.draining &&
         this.requestCounts[slot] <
             this.options.maximumRequestsPerConnection
-    val framedResponse = httpEventResponseChecked(
-        request, this.sendable(slot, response, request.method == "HEAD"), keepAlive,
-        this.options.gzipMinimumBytes
-    )
+    var encoded = this.sendable(slot, response, request.method == "HEAD")
+    if (encoded.body.size >= this.options.gzipMinimumBytes) {
+        encoded = httpGzipResponse(request, encoded, this.options.gzipMinimumBytes)
+    }
+    val flat = if (ablaAtCompileTime()) "" else httpEventFlatResponse(request, encoded, keepAlive)
+    val framedResponse = if (flat.size > 0) flat else httpEventResponsePortable(request, encoded, keepAlive)
     this.closing[slot] = !keepAlive
     if (framedResponse.size > this.options.maximumPendingBytes) {
         this.closeSlot(slot)
     } else if (this.descriptors[slot] >= 0) {
-        // Scatter/gather avoids copying large segmented bodies, while
-        // the contiguous writer remains cheaper for small responses (by the descriptor: httpEventSend).
         var sent = 0
         var sendError = 0
-        if (framedResponse.size >= 4096) {
+        if (flat.size >= 4096) {
+            // One successful send per step, as with writeCompact. A short
+            // write queues the remainder below, even if the socket is still ready.
+            val amount = httpEventSendFlat(this.descriptors[slot], flat)
+            if (amount < 0) sendError = -amount else sent = amount
+        } else if (framedResponse.size >= 4096) {
             val connection = httpEventTcpConnectionView(this.descriptors[slot])
             val written = connection.writeCompact(framedResponse)
             connection.release()

@@ -1,0 +1,70 @@
+// With a deliberately small send buffer, the first send has to queue
+// a remainder. Read it slowly, then repeat with a peer that disappears.
+import "abla/io"
+import "abla/net"
+import "abla/http"
+import "abla/http/event"
+import "abla/text"
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+noescape fun large(request: HttpRequest): HttpResponse =
+    httpText("0123456789abcdef".repeat(32768))
+
+trusted fun exercise(disconnect: bool): int {
+    val server = httpEventServerNoEscapeHandler(large, ipv4Loopback(0))
+    val client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    server.step(1000)
+    if (server.descriptors.size != 1) return 1
+    // SO_SNDBUF on the accepted socket, before any request.
+    val size = nativeByteBuffer(4)
+    size.store(0, 0)
+    size.store(1, 16)
+    size.store(2, 0)
+    size.store(3, 0)
+    val result = linuxSyscall5(54, server.descriptors[0], 1, 7, nativePointerAddress(size.address), 4)
+    size.close()
+    if (result != 0) return 2
+    val wire = "GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"
+    client.write(wire)
+    server.step(1000)
+    val sent = server.outputOffsets[0]
+    val queued = server.outputs[0]
+    if (sent <= 0 || sent >= queued.size || !server.writeWatching[0]) return 3
+    if (disconnect) {
+        client.close()
+    } else {
+        val request = httpParseRequest(wire)
+        val expected = httpEventResponsePortable(request, large(request), false)
+        if (queued != expected) return 4
+        client.setNonblocking()
+        var received = 0
+        for (i in 0 until 2000) {
+            val part = client.readCompact(2048)
+            val end = received + part.size
+            if (end > expected.size || part != expected.slice(received, end)) return 5
+            received = end
+            if (received == expected.size) break
+            server.step(if (part.size == 0) 10 else 0)
+        }
+        client.close()
+        if (received != expected.size) return 6
+    }
+    for (i in 0 until 100) {
+        if (server.activeConnections() == 0) break
+        server.step(10)
+    }
+    if (server.activeConnections() != 0) return 7
+    server.stop()
+    0
+}
+
+fun main: int {
+    val drained = exercise(false)
+    if (drained != 0) return drained
+    val closed = exercise(true)
+    if (closed != 0) return closed + 10
+    println("http-event partial ok")
+    0
+}

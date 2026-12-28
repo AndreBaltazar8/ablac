@@ -14,7 +14,7 @@ cd "$root"
 out=build/http-event-drip
 rm -rf "$out"
 mkdir -p "$out"
-for case in "drip:http-event drip ok" "drip-https:http-event-tls drip ok" "late:http-event late ok" "deadlines:http-event deadlines ok" "deadlines-https:http-event-tls deadlines ok" "budget:http-event budget ok" "stream-line:http-event stream-line ok" "stream-chunked:http-event stream-chunked ok" "shutdown:http-event shutdown ok" "pass-cost:http-event pass-cost ok" "stream-abort:http-event stream-abort ok" "stuck-output:http-event stuck-output ok"; do
+for case in "partial:http-event partial ok" "drip:http-event drip ok" "drip-https:http-event-tls drip ok" "late:http-event late ok" "deadlines:http-event deadlines ok" "deadlines-https:http-event-tls deadlines ok" "budget:http-event budget ok" "stream-line:http-event stream-line ok" "stream-chunked:http-event stream-chunked ok" "shutdown:http-event shutdown ok" "pass-cost:http-event pass-cost ok" "stream-abort:http-event stream-abort ok" "stuck-output:http-event stuck-output ok"; do
     name=${case%%:*} expected=${case#*:}
     "$compiler" build "tests/cases/http-event/$name.ab" -o "$out/$name" --no-cache
     # A shutdown that is never seen leaves run() running: 30 s, not the runner's default 600, says so.
