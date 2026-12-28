@@ -597,3 +597,31 @@ fun readLine(): string = ""
 fun main { val line = readLine() ?? "none" }
 AB
 has 'Remove `??` and the fallback.'
+
+reject 1 <<'AB'
+import "abla/csv"
+fun main { for (row in csvRows("1,a")) {} }
+AB
+has 'then loop over `.value.rows`'
+reject 1 <<'AB'
+import "abla/csv"
+import "abla/result"
+fun main { for (row in csvRows("1,a").unwrap()) {} }
+AB
+has 'Loop over the table'
+accept <<'AB'
+import "abla/csv"
+import "abla/result"
+fun main {
+    val parsed = csvRows("1,a")
+    if (parsed is Err) return
+    for (row in parsed.value.rows) {}
+}
+AB
+reject 1 <<'AB'
+import "abla/result"
+class CsvTable(val id: int)
+fun show(t: Result<CsvTable>) { for (row in t) {} }
+fun main {}
+AB
+if grep -F '.rows' "$tmp/errors"; then exit 1; fi
