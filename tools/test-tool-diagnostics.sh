@@ -457,3 +457,19 @@ fun main {
 AB
 has 'main.ab:4:12'
 has 'main.ab:5:20'
+
+reject 1 <<'AB'
+import "abla/fs"
+fun main { val log = Path("app.log"); val bytes = log.size }
+AB
+has 'call `log.info()`'
+has '`log.text.size` counts bytes in the path itself'
+accept <<'AB'
+import "abla/fs"
+fun main { val info = Path("app.log").info(); if (info.isFile()) { val bytes = info.size } }
+AB
+reject 1 <<'AB'
+class Path(val text: string)
+fun main { val bytes = Path("x").size }
+AB
+if grep -F 'file size in bytes' "$tmp/errors"; then exit 1; fi
