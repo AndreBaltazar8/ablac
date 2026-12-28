@@ -538,11 +538,24 @@ fun bootstrapLlvmStaticStoreOperands(
     operands
 }
 
+// These runtime bridges only read the receiver and never retain its address.
+// The length and scalar field forms need a native result to select that bridge.
+private fun bootstrapLlvmReadsReceiver(use: BootstrapInstruction, scalars: array<string>): bool {
+    val opcode = use.opcode
+    if (opcode == "field.get.indexed") return true
+    if (use.result < 0 || use.result >= scalars.size || scalars[use.result] == "") return false
+    opcode == "string.length" || opcode == "array.length" ||
+        opcode == "field.get.indexed.i64" || opcode == "field.get.indexed.bool" ||
+        opcode == "field.get.indexed.ptr" || opcode == "field.get.indexed.f32" ||
+        opcode == "field.get.indexed.f64"
+}
+
 fun bootstrapLlvmConstantTables(
     function: BootstrapIrFunction,
     valueCount: int,
     staticOperands: array<bool>,
     roots: array<bool>,
+    forwardReads: bool,
     checkEmpty: bool,
     scalars: array<string>
 ): BootstrapLlvmConstantTables {
@@ -551,6 +564,7 @@ fun bootstrapLlvmConstantTables(
     val definitions: array<int> = filledArray(valueCount, 0)
     val uses: array<int> = filledArray(valueCount, 0)
     val tableUses: array<int> = filledArray(valueCount, 0)
+    val receivers: array<int> = []
     // (filledArray takes no pointer element: the string slots are appended.)
     val strings: array<i64*> = []
     val nullPointer = nativeNullPointer()
@@ -565,6 +579,13 @@ fun bootstrapLlvmConstantTables(
         val result = instruction.result
         if (result >= 0 && result < valueCount) {
             definitions[result] = definitions[result] + 1
+            if (forwardReads && index + 1 < function.instructions.size &&
+                (instruction.opcode == "place.root" || instruction.opcode == "local.load") &&
+                result != function.result && (result >= roots.size || !roots[result]) &&
+                result < scalars.size && scalars[result] == "") {
+                val next = function.instructions[index + 1]
+                if (next.left == result && bootstrapLlvmReadsReceiver(next, scalars)) receivers.append(index + 1)
+            }
             if (bootstrapLlvmIsTableConstant(instruction.opcode)) {
                 producer[result] = index
             }
@@ -636,6 +657,15 @@ fun bootstrapLlvmConstantTables(
         if (uses[index] > 0) elided[index] =
             producer[index] >= 0 && uses[index] == tableUses[index]
         index = index + 1
+    }
+    // A snapshot can share its source slot only up to the very next read.
+    // Elide it before storage and lifetimes are planned, never the source.
+    for (read in receivers) {
+        val next = function.instructions[read]
+        val receiver = next.left
+        // emitIndexed records the same receiver in left and operands[0].
+        val references = if (next.operands.size == 1 && next.operands[0] == receiver) 2 else 1
+        if (definitions[receiver] == 1 && uses[receiver] == references) elided[receiver] = true
     }
     BootstrapLlvmConstantTables(table, elided, producer, strings)
 }
@@ -8727,6 +8757,7 @@ fun bootstrapLlvmEmitFunction(
     var tables = bootstrapLlvmConstantTables(
         function, valueCount,
         bootstrapLlvmStaticStoreOperands(backend, program, function, valueCount), rootValues,
+        bootstrapLlvmDetectReleaseOptimizations && !runtimeImplementation && !debug.variables,
         bootstrapLlvmDetectReleaseOptimizations && !runtimeImplementation &&
             functionIndex.find("__ablaRuntimeStringLengthI64") >= 0 &&
             bootstrapLlvmRuntimeBridgeUsed(program, "abla_string_length_i64"),
@@ -9138,6 +9169,8 @@ fun bootstrapLlvmEmitFunction(
                         backend, storage.values[instruction.left], local,
                         "local.set"
                     )
+                } else if (tables.elided[instruction.result]) {
+                    storage.values[instruction.result] = local
                 } else bootstrapLlvmCopyValue(
                     backend, local, storage.values[instruction.result],
                     "local.load", parameter < 0
