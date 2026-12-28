@@ -10,8 +10,16 @@ and waits for the network **before** calling the synchronous Wasm exports.
 Save these files together in an empty directory. First, `badge.ab`:
 
 ```abla file=badge.ab
+var player = ""
+
 @export("badge")
-fun badge(name: string, score: int): string = "${name}: $score"
+fun badge(name: string, score: int): string {
+    player = name
+    "${name}: $score"
+}
+
+@export("lastPlayer")
+fun lastPlayer(): string = player
 
 @export("nextScore")
 fun nextScore(score: int): int = score + 1
@@ -43,8 +51,9 @@ Avoid `then`, which would make the guest look like a Promise.
 
 ## Pass text in both directions
 
-Call `guest.badge("Zoë", 41)` to get `"Zoë: 41"`. Strings are copied as
-UTF-8. Lone JavaScript surrogates become U+FFFD. Invalid UTF-8 in a
+Call `guest.badge("Zoë", 41)` to get `"Zoë: 41"`. The module keeps its own
+copy of the UTF-8 bytes. Even after the call returns, `guest.lastPlayer()`
+on the same instance gives `"Zoë"`. Lone JavaScript surrogates become U+FFFD. Invalid UTF-8 in a
 result raises a TypeError. The wrapper releases the result in either
 case. Don't call back into the same instance while an export is running.
 Standard output and standard error go to `console.log` and `console.error`
@@ -133,6 +142,7 @@ import {load} from "./badge.js";
 const guest = await load(await readFile("badge.wasm"));
 console.log(guest.badge("Zoë 🎈", 41));
 console.log(guest.nextScore(41));
+console.log(guest.lastPlayer());
 ```
 
 ## Read a panic

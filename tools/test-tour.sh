@@ -89,7 +89,7 @@ done
     echo '{"type":"module"}' >package.json
     "$compiler" build build.ab --fast -o build-badge --wasm-imports
     node check.mjs >actual
-    printf 'Zoë 🎈: 41\n42\n' >expected
+    printf 'Zoë 🎈: 41\n42\nZoë 🎈\n' >expected
     cmp expected actual
 )
 
@@ -130,10 +130,12 @@ import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {load} from "./badge.js";
 const guest = await load(await readFile("badge.wasm"));
+guest.badge("Zoë 🎈", 41);
 for (const names of [[], ["Zoë", "A, B", "🎈", "one\ntwo"]])
     assert.deepEqual(JSON.parse(guest.labels(JSON.stringify(names))), names.map(n => "Hi " + n));
 assert.equal(guest.labels('[1]'), "null");
 assert.ok(guest.used() >= 0);
+assert.equal(guest.lastPlayer(), "Zoë 🎈");
 JS
     mv callback.ab badge.ab
     sed 's/, javascript = true//' build.ab >raw.ab

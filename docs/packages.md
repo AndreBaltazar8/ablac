@@ -473,8 +473,13 @@ import "abla/process"
 @export("apply_offset")
 fun applyOffset(n: int, f: (int) -> int): int = f(n)
 
+var guest = ""
+
+@export("set_guest")
+fun setGuest(name: string): void { guest = name }
+
 @export("greet")
-fun greet(name: string): string = "Hi $name"
+fun greet(): string = "Hi $guest"
 
 @exportChecked("positive")
 fun positive(n: int): int {
@@ -492,7 +497,8 @@ Call the callback directly inside the export, while the context is alive.
 #include <stdio.h>
 
 int64_t apply_offset(int64_t, int64_t (*)(void *, int64_t), void *);
-void *greet(const uint8_t *, uint64_t);
+void set_guest(const uint8_t *, uint64_t);
+void *greet(void);
 const uint8_t *abla_owned_bytes_data(void *);
 uint64_t abla_owned_bytes_length(void *);
 void abla_owned_bytes_release(void *);
@@ -506,8 +512,10 @@ int main(void) {
     int64_t offset = 2, result;
     if (apply_offset(40, add, &offset) != 42) return 1;
 
-    const uint8_t name[] = "Zoë";
-    void *s = greet(name, sizeof name - 1);
+    uint8_t name[] = "Zoë";
+    set_guest(name, sizeof name - 1);
+    name[0] = 'J';
+    void *s = greet();
     fwrite(abla_owned_bytes_data(s), 1, abla_owned_bytes_length(s), stdout);
     abla_owned_bytes_release(s);
     putchar('\n');
@@ -537,6 +545,8 @@ when you run the program, `-L.` only helped at link time. The quoted
 `$ORIGIN` tells the Linux loader to look beside the executable.
 
 - String lengths count bytes and exclude the trailing C terminator.
+  Abla copies the input, so changing the C buffer to `Joë` after
+  `set_guest` returns leaves the saved name unchanged.
   Read the returned bytes before releasing the handle exactly once.
   Abla's collector cannot release a handle still owned by C.
 - Only the checked call here contains a panic. Status 1 reports the full
