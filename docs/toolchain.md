@@ -139,7 +139,9 @@ You can compile an Abla library without `main` or a foreign export using
 `ABLA_KEEP_LLVM_TEXT=1` on that build to keep the IR in `module.o.ll`.
 The compiler can omit unused functions even when other Abla modules can
 import them. To expose a function to a foreign caller, explicitly publish
-a supported foreign adapter. Internal Abla symbols remain hidden.
+a supported foreign adapter. Internal Abla symbols remain hidden. See
+[Call an Abla shared library from C](packages.md#call-an-abla-shared-library-from-c)
+for a complete caller, including a callback and a checked panic.
 
 `ablac --emit-llvm <file.ab>` writes host LLVM IR to standard output for a
 program with `main` or a module with a foreign export. To inspect a library

@@ -71,3 +71,22 @@ for stress in 0 1; do
     [[ $status -eq 42 ]] || { echo "lazy host threads (ABLA_GC_STRESS=$stress): exited with $status" >&2; exit 1; }
 done
 echo "lazy host threads: a body runs once between first readers on host threads, and a contained panic leaves the value failed"
+
+# Run the two halves of the Linux guide together, including the loader path.
+if [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]]; then
+    guide=$output_directory/guide
+    mkdir -p "$guide"
+    for pair in abla:sample.ab c:host.c; do
+        awk -v language="${pair%:*}" '
+            /^### Call an Abla shared library from C$/ { section = 1; next }
+            section && /^#/ && !printing { exit }
+            section && $1 == "```" language { printing = 1; next }
+            printing && /^```/ { exit }
+            printing { print }
+        ' "$project_root/docs/packages.md" > "$guide/${pair#*:}"
+    done
+    "$compiler" build "$guide/sample.ab" --emit shared-library -o "$guide/libsample.so"
+    clang "$guide/host.c" -L"$guide" -lsample -Wl,-rpath,'$ORIGIN' -o "$guide/host"
+    "$guide/host" > "$guide/output"
+    printf 'Hi Zoë\nnegative\n' | cmp - "$guide/output"
+fi

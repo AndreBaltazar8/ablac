@@ -462,6 +462,91 @@ LIBRARY_PATH="$PWD" ablac build --project . -o ledger
 ./ledger
 ```
 
+### Call an Abla shared library from C
+
+On x86-64 Linux, save this as `sample.ab`. Each annotation names the
+symbol that C will link against. A shared library needs no `main`.
+
+```abla fragment
+import "abla/process"
+
+@export("apply_offset")
+fun applyOffset(n: int, f: (int) -> int): int = f(n)
+
+@export("greet")
+fun greet(name: string): string = "Hi $name"
+
+@exportChecked("positive")
+fun positive(n: int): int {
+    if (n < 0) panic("negative")
+    n
+}
+```
+
+Save the caller as `host.c`. Abla's `int` is 64 bits. Pass the callback
+first, then its context. When Abla calls back, the context comes first.
+Call the callback directly inside the export, while the context is alive.
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+int64_t apply_offset(int64_t, int64_t (*)(void *, int64_t), void *);
+void *greet(const uint8_t *, uint64_t);
+const uint8_t *abla_owned_bytes_data(void *);
+uint64_t abla_owned_bytes_length(void *);
+void abla_owned_bytes_release(void *);
+int32_t positive(int64_t, int64_t *, uint8_t *, uint64_t, uint64_t *);
+
+static int64_t add(void *ctx, int64_t x) {
+    return x + *(int64_t *)ctx;
+}
+
+int main(void) {
+    int64_t offset = 2, result;
+    if (apply_offset(40, add, &offset) != 42) return 1;
+
+    const uint8_t name[] = "Zoë";
+    void *s = greet(name, sizeof name - 1);
+    fwrite(abla_owned_bytes_data(s), 1, abla_owned_bytes_length(s), stdout);
+    abla_owned_bytes_release(s);
+    putchar('\n');
+
+    uint8_t error[64];
+    uint64_t needed;
+    if (positive(-1, &result, error, sizeof error, &needed) != 1) return 1;
+    fwrite(error, 1, needed < sizeof error ? needed : sizeof error, stdout);
+    putchar('\n');
+    return positive(42, &result, error, sizeof error, &needed) || result != 42;
+}
+```
+
+Build both files in the same directory. The caller prints `Hi Zoë` and
+`negative`, then exits successfully.
+
+```sh
+ablac build sample.ab --emit shared-library -o libsample.so
+cc host.c -L. -lsample -Wl,-rpath,'$ORIGIN' -o host
+./host
+```
+
+If the linker reports an undefined reference, check the exact symbol
+in `libsample.so.abi.json`. A regular function without `@export` or
+`@exportChecked` stays hidden. If the loader cannot find the library
+when you run the program, `-L.` only helped at link time. The quoted
+`$ORIGIN` tells the Linux loader to look beside the executable.
+
+- String lengths count bytes and exclude the trailing C terminator.
+  Read the returned bytes before releasing the handle exactly once.
+  Abla's collector cannot release a handle still owned by C.
+- Only the checked call here contains a panic. Status 1 reports the full
+  byte count even when the message is truncated. Read at most the buffer
+  capacity. Use the result only on status 0. Status 2 means invalid
+  boundary arguments. Recovery does not undo earlier writes.
+- Globals persist across calls. Protect shared updates yourself. Check
+  the manifest's concurrency limits before calling checked exports from
+  several threads. See [calling exports from several threads](programmable-builds.md#calling-exports-from-several-threads).
+
 ## Lock, cache, offline mode, and vendoring
 
 Create or explicitly refresh the lock with:
