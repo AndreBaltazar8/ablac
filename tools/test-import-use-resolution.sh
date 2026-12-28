@@ -80,6 +80,17 @@ if "$compiler" build "$cases/own-hides-overload.ab" -o "$output/rejected" --no-c
     exit 1
 fi
 grep -Fq 'E_SEMANTIC' "$output/error.log" || { cat "$output/error.log" >&2; exit 1; }
+# The same when another file imports that module under an alias, which gives its names a prefix.
+mkdir -p "$output/hides"
+cp "$cases/right.ab" "$output/hides/"
+printf '%s\n' 'import "./right.ab" as other' > "$output/hides/side.ab"
+for argument in '"inapplicable"' 42; do
+    { echo 'import "./side.ab"'; sed "s/\"inapplicable\"/$argument/" "$cases/own-hides-overload.ab"; } > "$output/hides/main.ab"
+    status=0
+    "$compiler" run --fast "$output/hides/main.ab" > "$output/error.log" 2>&1 || status=$?
+    if [[ $argument == 42 ]]; then [[ $status -eq 42 ]]; else [[ $status -eq 1 ]] && grep -Fq 'E_SEMANTIC' "$output/error.log"; fi ||
+        { echo "own-hides-overload beside an alias, pick($argument): status $status" >&2; cat "$output/error.log" >&2; exit 1; }
+done
 
 # Keep the real failures, including one in an argument and a user name with
 # the internal prefix. Only the missing target for the import choice is extra.

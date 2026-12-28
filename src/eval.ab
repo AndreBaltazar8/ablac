@@ -6792,6 +6792,41 @@ fun bootstrapEvalGenericSpelling(evaluator: BootstrapEvaluator, text: string): s
     var angle = false
     for (byte in text) if (byte == 60) angle = true
     if (!angle) return text
+    bootstrapEvalGenericInstance(evaluator, bootstrapEvalQualifiedClasses(evaluator, text, bootstrapGenericCalleeName(text).size), text)
+}
+
+/** The type `text` (`Money`, `array<Money>`, `Ordered<Money>`) with each class named from `start` on that a module's
+ *  prefix hides by its full name: the calling module's own, or the only one of that name. */
+fun bootstrapEvalQualifiedClasses(evaluator: BootstrapEvaluator, text: string, start: int): string {
+    var result = ""
+    var kept = 0
+    var index = start
+    while (index < text.size) {
+        val begin = index
+        while (index < text.size && bootstrapIsIdentifierByte(text[index])) index = index + 1
+        if (index == begin) {
+            index = index + 1
+            continue
+        }
+        val name = text.slice(begin, index)
+        var declared = false
+        var prefixed = false
+        for (declaration in evaluator.declarations) {
+            if (declaration.name == name) declared = true
+            else if (declaration.kind == "class" &&
+                bootstrapCanonicalDeclarationHasSourceName(declaration.name, name)) prefixed = true
+        }
+        val handle = if (declared || !prefixed) -1 else bootstrapEvalPrivateHandle(evaluator, name, "class")
+        if (handle >= 0) {
+            result = "$result${text.slice(kept, begin)}${evaluator.declarations[handle].name}"
+            kept = index
+        }
+    }
+    if (kept == 0) text else "$result${text.slice(kept, text.size)}"
+}
+
+/** The instance `text` spells, `written` when it is none. */
+fun bootstrapEvalGenericInstance(evaluator: BootstrapEvaluator, text: string, written: string): string {
     val table = bootstrapGenericTableOf(evaluator.declarations)
     val spelled = bootstrapGenericSpelledName(text, table)
     if (bootstrapIsGenericInstanceName(spelled)) return spelled
@@ -6804,7 +6839,7 @@ fun bootstrapEvalGenericSpelling(evaluator: BootstrapEvaluator, text: string): s
             if (bootstrapIsGenericInstanceName(qualified)) return qualified
         }
     }
-    text
+    written
 }
 
 // The name tests that gate bootstrapEvaluateIntrinsicCall's handlers, made once per name: an intrinsic call is
@@ -8466,6 +8501,28 @@ fun bootstrapEvalPrivateHandle(
             count = count + 1
         }
         index = index + 1
+    }
+    if (own >= 0) own else if (count == 1) only else -1
+}
+
+/** The function a prefixed `name` means in a program that gives its module no prefix, or another: an independent
+ *  module's source names a function as the program that builds it does, whose files may import the module under an
+ *  alias where this one doesn't. With several of that source name, the one of the module the prefix spells. */
+fun bootstrapEvalUnprefixedFunction(evaluator: BootstrapEvaluator, name: string): int {
+    val sourceName = bootstrapCanonicalDeclarationSourceName(name)
+    if (sourceName == name) return -1
+    val module = bootstrapCanonicalDeclarationModuleIdentity(name)
+    var own = -1
+    var only = -1
+    var count = 0
+    for (index in 0 until evaluator.declarations.size) {
+        val declaration = evaluator.declarations[index]
+        if (declaration.extensionOwner != "" || (declaration.kind != "fun" && declaration.kind != "compile.fun") ||
+            !bootstrapCanonicalDeclarationHasSourceName(declaration.name, sourceName)) continue
+        if (declaration.sourceIdentity == module ||
+            bootstrapCanonicalDeclarationModuleIdentity(declaration.name) == module) own = index
+        only = index
+        count = count + 1
     }
     if (own >= 0) own else if (count == 1) only else -1
 }
@@ -11284,8 +11341,9 @@ fun bootstrapEvaluateCallReflection(
     if (targetName == "compilerFindType") {
         val name = bootstrapEvalJournalArg(evaluator, expression, 0)
         if (bootstrapEvalLeaves(name)) return name
+        val spelled = bootstrapEvalGenericSpelling(evaluator, name.text)
         result = bootstrapEvalInteger(evaluator.reflectedTypeHandle(
-            bootstrapEvalGenericSpelling(evaluator, name.text)
+            if (spelled == name.text) bootstrapEvalQualifiedClasses(evaluator, name.text, 0) else spelled
         ))
     }
     if (targetName == "typedExpressionTypeHandle") {
@@ -12159,6 +12217,7 @@ fun bootstrapEvaluateCallCompiler(
         }
         // The calling module's own private function, by its source name.
         if (handle < 0) handle = bootstrapEvalPrivateHandle(evaluator, name.text, "fun")
+        if (handle < 0) handle = bootstrapEvalUnprefixedFunction(evaluator, name.text)
         result = bootstrapEvalInteger(handle)
     }
     if (targetName == "compilerIsPrivate") {
@@ -13873,7 +13932,7 @@ fun bootstrapEvaluateCallCompiler(
             }
         }
         var declarationPath = ""
-        if (bootstrapArtifactSliceActive) {
+        if (bootstrapArtifactSliceActive && declarationKind != "out-of-range") {
             val path = evaluator.slicePathFromReachableUnsupported(
                 reflected.integer,
                 [],

@@ -123,5 +123,39 @@ grep -qF 'E_IMPORT_ALIAS_MEMBER_UNKNOWN' "$output/bad.err"
 
 "$project_root/tools/test-generated-cross-module-diagnostics.sh" "$compiler"
 
+# `compiler.function("compute")` finds the function when another file aliases its module, and a name nothing declares
+# makes the worker's build false.
+rm -rf "$output/worker"; mkdir -p "$output/worker"
+cp "$project_root/tests/cases/wasm-worker-loader/"{compute.ab,abla.toml} "$output/worker/"
+printf '%s\n' 'import "compute.ab" as other' > "$output/worker/side.ab"
+for name in compute missing; do
+    { echo 'import "./side.ab"'
+      sed -e "s/compiler.function(\"compute\")/compiler.function(\"$name\")/" -e 's#"[./]*build/wasm-worker-loader"#"out"#' \
+          "$project_root/tests/cases/wasm-worker-loader/build.ab"; } > "$output/worker/build.ab"
+    status=0
+    "$compiler" build --fast "$output/worker/build.ab" -o "$output/worker/program" --no-cache > "$output/worker/$name.log" 2>&1 || status=$?
+    [[ $status -eq 0 ]] ||
+        { echo "import aliases: compiler.function(\"$name\") exited with $status"; cat "$output/worker/$name.log"; exit 1; }
+    built=0
+    "$output/worker/program" || built=$?
+    if [[ $name == compute ]]; then [[ $built -eq 0 ]]; else [[ $built -eq 1 ]]; fi ||
+        { echo "import aliases: the worker build of \"$name\" gave $built"; exit 1; }
+done
+
+# An export finds it by its source name too.
+{ echo 'import "./side.ab"'; echo 'import "./compute.ab"'; echo 'import "abla/compiler"'
+  echo '#compiler.exportFunction(compiler.findFunction("compute"), "exported_compute")'; } > "$output/worker/export.ab"
+"$compiler" --emit-llvm "$output/worker/export.ab" > "$output/worker/export.ll"
+grep -qE '^(define .*@exported_compute\(|@exported_compute = )' "$output/worker/export.ll" ||
+    { echo 'import aliases: an export beside an alias is missing'; exit 1; }
+
+# So do the types reflection names inside another's type arguments (`compiler.typeConformsTo(money, "Ordered<Money>")`).
+rm -rf "$output/generics"; cp -R "$project_root/tests/cases/generics" "$output/generics"
+printf '%s\n' 'import "interfaces.ab" as other' > "$output/generics/side.ab"
+{ echo 'import "side.ab"'; cat "$project_root/tests/cases/generics/main.ab"; } > "$output/generics/main.ab"
+status=0
+"$compiler" run --fast "$output/generics/main.ab" > "$output/generics.log" 2>&1 || status=$?
+[[ $status -eq 42 ]] || { echo "import aliases: generics beside an alias exited with $status"; tail -20 "$output/generics.log"; exit 1; }
+
 printf '%s\n' \
     'import aliases: qualified values/calls/types + members named like top-level names + isolation + canonical identities + diagnostics passed'
