@@ -306,3 +306,18 @@ accept <<'AB'
 import "abla/text"
 fun main { val fields = "one,two".split(",") }
 AB
+
+reject 1 <<'AB'
+import "abla/io"
+fun main { val file = readFile("notes") }
+AB
+has 'use `Path("notes")`'
+if grep -F 'readLine' "$tmp/errors"; then exit 1; fi
+reject 1 <<'AB'
+fun main { val file = File("notes") }
+AB
+has 'call `.readTextResult()`'
+accept <<'AB'
+fun readFile(n: int): int = n
+fun main { val n = readFile(42) }
+AB

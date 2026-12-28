@@ -22968,7 +22968,11 @@ fun bootstrapInferCall(
                     // The parseInt hint can decline a shadowed name. Fall back only if no hint was emitted.
                     val before = analyzer.diagnostics.size
                     val near = analyzer.suggestVisibleNames(expression.text, true)
-                    if (near.size > 0) analyzer.diagnostics =
+                    // A file name is not an argument for the stdin reader.
+                    val stdin = expression.text == "readFile" && resolvedArgumentTypes.size == 1 &&
+                        resolvedArgumentTypes[0] == "string" && near.size == 1 && near[0] == "readLine" &&
+                        bootstrapFunctionFrom(analyzer, "readLine", "io")
+                    if (near.size > 0 && !stdin) analyzer.diagnostics =
                         "${analyzer.diagnostics}help: no function or class named `${expression.text}` is visible here; did you mean ${bootstrapNameChoices(near)}?\n"
                     else if (expression.text == "parseInt" && resolvedArgumentTypes.size == 1 &&
                         resolvedArgumentTypes[0] == "string") bootstrapSuggestParseInt(analyzer, expression.children[0])
@@ -25928,6 +25932,11 @@ private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: Bo
         val type = bootstrapBorrowElementType(arguments[0])
         val array = bootstrapIsArrayType(type)
         val input = bootstrapRepairReceiver(analyzer, call.children[0])
+        if ((name == "readFile" || name == "File") && type == "string") {
+            val path = bootstrapRepairSource(analyzer, call.children[0])
+            val file = if (path == "") "a `Path`" else "`Path($path)`"
+            return "Import `abla/fs` and use $file. To read text, call `.readTextResult()` and check `.succeeded` before using `.text`."
+        }
         if (name == "parseJson" && type == "string")
             return "Use `jsonParse` from `abla/json`. Check `.succeeded` before reading `.value`."
         if (name == "fetch" && type == "string")
@@ -26278,6 +26287,13 @@ fun bootstrapCheckedResultTest(analyzer: BootstrapAnalyzer, type: string, target
     if (name == "") return "For `${bootstrapShownCodeType(type)}`, bind the result once, check `.succeeded` and read `.$field` on failure."
     val test = if (target == "Err") "!$name.succeeded" else "$name.succeeded"
     "For `${bootstrapShownCodeType(type)}`, check `$test` and read `$name.$field` on failure."
+}
+
+private fun bootstrapFunctionFrom(analyzer: BootstrapAnalyzer, name: string, moduleName: string): bool {
+    val index = analyzer.functionDeclarations.find(name)
+    if (index < 0) return false
+    val file = bootstrapGenericSourceFile(analyzer.declarations[index].sourceIdentity)
+    bootstrapStandardLibraryModuleSource(file) && file.endsWith("/abla/$moduleName/entry.ab")
 }
 
 private fun bootstrapCliTypeFrom(analyzer: BootstrapAnalyzer, owner: string, moduleName: string): bool {

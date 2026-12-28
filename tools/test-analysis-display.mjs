@@ -34,6 +34,10 @@ function snapshots(states) {
   return results
 }
 
+const [[fileRead]] = snapshots([['import "abla/io"\nfun main { val text = readFile("notes") }\n']])
+assert.match(fileRead[0].display.help[0], /Path\("notes"\)/)
+assert.ok(!fileRead[0].fixes?.some(f => f.title.includes('readLine')))
+
 const main = 'import "other.ab"\nfun main { val text: int = "1" }\n'
 const lib = '// same spelling!\nfun away { val text: int = true }\n'
 const changed = main.replace('"1"', 'false')
