@@ -67,6 +67,14 @@ fi
 # (By session: the launcher's `timeout` puts the compiler in a group of its own.)
 pkill -KILL -s "${servers[1]}"
 wait "${servers[1]}" 2>/dev/null || true
+# Only the launcher is our child. Until the compiler it started is gone too, its process number is still taken and
+# the next serve rightly leaves its files.
+attempt=0
+while ps --no-headers -o pid= -s "${servers[1]}" > /dev/null 2>&1; do
+    [[ $attempt -lt 300 ]] || { echo 'serve outputs: the killed serve did not end' >&2; exit 1; }
+    sleep 0.1
+    attempt=$((attempt + 1))
+done
 servers=("${servers[0]}")
 mkdir "$test_directory/three"
 printf 'import "abla/io"\nfun main { println("three-a") }\n' > "$test_directory/three/app.ab"
