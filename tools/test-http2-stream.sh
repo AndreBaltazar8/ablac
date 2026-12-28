@@ -55,7 +55,10 @@ wait_listening() {   # wait_listening PORT PID LOG
 
 h2o_tls=$(free_port)
 h2o_plain=$(free_port)
+# Two threads: h2o starts one for each CPU, each with an io_uring in the locked memory all of the user's processes
+# share (8 MiB by default), which leaves none for another h2o on a large machine.
 cat > "$out/h2o.conf" << EOF
+num-threads: 2
 listen:
   port: $h2o_tls
   ssl:
