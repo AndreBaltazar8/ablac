@@ -527,3 +527,21 @@ class HttpRequest(val data: string)
 fun main { val req = HttpRequest(""); val a = req.params; val b = req.json() }
 AB
 if grep -E 'routeParameter|parseJson' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+import "abla/csv"
+fun find(table: CsvTable) { val units = table.columnIndex("units") }
+fun main {}
+AB
+has 'Use `csvColumnIndex(table.header, "units")`'
+accept <<'AB'
+import "abla/csv"
+import "abla/result"
+fun find(table: CsvTable): Result<int> = csvColumnIndex(table.header, "units")
+fun main {}
+AB
+reject 1 <<'AB'
+class CsvTable(val id: int)
+fun main { val units = CsvTable(0).columnIndex("units") }
+AB
+if grep -F 'csvColumnIndex' "$tmp/errors"; then exit 1; fi
