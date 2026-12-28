@@ -198,5 +198,34 @@ if "$compiler" --emit-llvm "$transitive/main.ab" > "$transitive/error.log" 2>&1;
 fi
 grep -qE 'E_NAME_NOT_IMPORTED|No type called .Box.' "$transitive/error.log" || { cat "$transitive/error.log"; exit 1; }
 
+# The implicit comparison and decimal conversion calls must follow the
+# standard module's prefix even when the caller uses its ordinary name.
+for type in uint256 int256 uint128 int128; do
+    mkdir -p "$output/$type"
+    cat > "$output/$type/main.ab" <<EOF_WIDE
+import "abla/$type" as big
+fun check(): bool {
+    val a = big.$type(3)
+    val b = big.$type(4)
+    "\$a" == "3" && a < b && a <= b && b > a && b >= a && a == a && a != b
+}
+fun main: int = if (check()) 42 else 1
+EOF_WIDE
+    status=0
+    "$compiler" run --fast "$output/$type/main.ab" > "$output/$type.log" 2>&1 || status=$?
+    [[ $status == 42 ]] || { cat "$output/$type.log"; echo "aliased $type exited with $status"; exit 1; }
+done
+wide=$output/uint256
+echo 'import "abla/uint256" as other' > "$wide/side.ab"
+sed -e '1c\
+import "side.ab"\
+import "abla/uint256"' -e 's/big\.//g' -e 's/if (check())/if (#check() \&\& check())/' "$wide/main.ab" > "$wide/plain.ab"
+for mode in interp jit; do
+    status=0
+    ABLA_COMPILE_EVAL=$mode ABLA_COMPILE_EVAL_TRACE=1 "$compiler" run --fast "$wide/plain.ab" > "$wide/$mode.log" 2>&1 || status=$?
+    [[ $status == 42 ]] || { cat "$wide/$mode.log"; echo "plain uint256 beside an alias ($mode) exited with $status"; exit 1; }
+done
+grep -Fq 'note[ct-jit]: native at ' "$wide/jit.log" || { cat "$wide/jit.log"; exit 1; }
+
 printf '%s\n' \
     'import aliases: qualified values/calls/types + members named like top-level names + isolation + canonical identities + diagnostics passed'
