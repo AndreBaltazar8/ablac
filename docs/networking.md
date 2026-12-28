@@ -1,5 +1,9 @@
 # Networking
 
+HTTP client examples: [GET](#check-a-json-response-before-reading-it),
+[POST JSON](#send-file-names-to-a-json-api), [timeouts](#request-timeouts)
+and [retrying a request](#limit-concurrent-gets-and-retry-once).
+
 See [Dial and drain](coming-from-go.md#dial-and-drain) for a TCP listener and client on loopback.
 See [A small web service](web-service.md) for a complete JSON API and its integration test.
 
@@ -752,6 +756,26 @@ fun main {
 // output:
 // incomplete response
 // 123
+```
+
+### Request timeouts
+
+For `httpIpv4Client` and `httpsClient`, set `timeoutMilliseconds` for each
+wait and `deadlineMilliseconds` for the whole exchange. A server sending a
+few bytes at a time can stay within every wait and still take too long.
+Each [retry](#limit-concurrent-gets-and-retry-once) starts a new exchange.
+
+```abla
+import "abla/http"
+import "abla/io"
+
+fun main {
+    val client = httpIpv4Client("127.0.0.1:8080", "127.0.0.1", 8080,
+        timeoutMilliseconds = 500, deadlineMilliseconds = 2000)
+    println("per wait: ${client.timeoutMilliseconds} ms")
+}
+// output:
+// per wait: 500 ms
 ```
 
 ### What went wrong during a request

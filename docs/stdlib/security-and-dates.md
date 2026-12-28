@@ -1,5 +1,8 @@
 # Hashing, encoding and dates
 
+[Parse a timestamp with a time zone offset](#log-timestamps-with-offsets),
+[add a month](#a-due-date-one-month-later) or [hash a file](system.md#hash-a-file-in-chunks).
+
 | Import | What it gives you |
 |---|---|
 | `abla/crypto` | SHA-512, SHA-384, SHA-256, SHA-1, MD5, HMAC, PBKDF2, Base64, hexadecimal, constant-time comparison |

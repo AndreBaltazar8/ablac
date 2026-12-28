@@ -446,6 +446,23 @@ compiles to the processor's instruction.
 
 ## `abla/random`
 
+For a random number from 0 to 255, read one byte. Check for failure
+before indexing the result.
+
+```abla
+import "abla/io"
+import "abla/random"
+
+fun main {
+    val result = secureRandomBytes(1)
+    if (!result.succeeded) return
+    val n = result.bytes[0]
+    println("${n >= 0 && n <= 255}")
+}
+// output:
+// true
+```
+
 ```abla
 import "abla/io"
 import "abla/random"

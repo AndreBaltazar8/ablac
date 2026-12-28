@@ -5,6 +5,9 @@ The standard library is a set of ordinary Abla modules, imported by path:
 needs, so a program that never touches JSON, TLS or the compiler doesn't
 carry them.
 
+Looking for [an example by task](README.md#find-an-example-by-task)?
+Use this index when you know the module.
+
 Generate the source reference with `build/ablac doc`. The output is
 `build/docs/index.md`, a Markdown page per source module under `build/docs/abla/`,
 and `build/docs/coverage.json` for tools such as the readiness scorecard. These
@@ -71,6 +74,25 @@ adjacent comments, not `@param` tags in a function's comment.
 Built into the language rather than imported: `string`, arrays, `Map`,
 `Cell`, `Shared`, `Weak`, `Mutex`, tasks, threads, generators and
 `region { ... }` ([language.md](language.md)).
+
+### Gzip a string
+
+Import `abla/compression/gzip`. The compressed string contains binary
+bytes. Bound the number of bytes you accept when decompressing.
+
+```abla
+import "abla/compression/gzip"
+import "abla/io"
+
+fun main {
+    val packed = gzipCompress("hello")
+    val unpacked = gzipDecompress(packed, 100)
+    if (unpacked.error != "") return
+    println(unpacked.data)
+}
+// output:
+// hello
+```
 
 ## All modules
 

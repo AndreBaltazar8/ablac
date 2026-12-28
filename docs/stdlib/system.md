@@ -6,13 +6,13 @@
 | `abla/io/terminal` | [terminal detection and width](#prompts-colour-and-hidden-input) on Linux and macOS |
 | `abla/io/buffered` | a buffered file writer |
 | `abla/io/lines/signal` | [interruptible standard input](#interruptible-standard-input) on Linux |
-| `abla/io/lines` | [buffered lines](#buffered-lines) from a regular file or standard input |
+| `abla/io/lines` | [read a file line by line](#buffered-lines) or read standard input |
 | `abla/io/stdin` | [`readStdin`](#whole-standard-input) for bounded input through EOF |
 | `abla/fs` | `Path`: reading, writing, listing and watching files |
 | `abla/process` | arguments, environment, commands, exit, signals and time |
 | `abla/process/arguments` | command-line arguments |
 | `abla/process/environment` | environment variables |
-| `abla/process/command` | running child processes |
+| `abla/process/command` | [run a command and get its output](#check-a-commands-result) |
 | `abla/process/capture` | capturing both streams with a deadline and combined byte limit |
 | `abla/process/lines` | reading bounded lines from a running command on Linux, macOS and Windows |
 | `abla/process/exit` | `exit` and `panic` |
@@ -390,6 +390,8 @@ fun main: int {
 | `p.copyTo(destination)`, `p.copyTreeTo(destination, followLinks = false)`, `p.moveTo(destination)` | copy a file; copy a tree into `destination`, merging with what is there, and return the number of files and links copied; move and return `true` on success |
 | `p.remove()`, `p.removeTree()` | delete a file or empty directory, or a whole tree: a link in it is removed itself, never followed, even if swapped in while the removal runs; it stays on the path's filesystem (a mount point inside is left; on Linux a directory whose mount id cannot be read is refused, so a bind mount is never crossed); it refuses `/`, a path ending in `.` or `..`, and systems without directory-relative calls (WASI) |
 | `watchFile(p)`, `watchFiles(paths)` | a `FileWatch`; `changed()` reports a change since the last `refresh()` |
+
+### Rename a file
 
 To rename a file in its own directory, build the destination from the source's
 parent. A relative destination such as `Path("a.txt")` starts in the program's
@@ -1013,6 +1015,16 @@ same signal compete to receive it.
 | `utcNow()` | the current date as a `UtcDate` ([dates](security-and-dates.md#dates-abladate)) |
 | `sleep(milliseconds)`, `sleepNanoseconds(nanoseconds)` | pause the thread |
 | `monotonicClock()` | an affine `MonotonicClock` that reuses its buffers, for hot loops |
+
+```abla
+import "abla/io"
+import "abla/process/time"
+import "abla/date"
+
+fun main {
+    println(utcNow().iso8601())
+}
+```
 
 ## Resource use: `abla/process/metrics`
 

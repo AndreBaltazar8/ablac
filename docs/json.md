@@ -1,5 +1,8 @@
 # JSON
 
+[Read a JSON file](#serve-a-count-from-a-json-file), [parse an array](#read-an-array-of-records)
+or [write JSON](#pretty-print-an-object).
+
 See [A small web service](web-service.md) for a complete JSON API and its integration test.
 
 `abla/json` provides one phase-safe JSON data model for runtime parsing,

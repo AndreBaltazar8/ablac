@@ -14,6 +14,7 @@ Import `abla/array` for `removeLastOrNull` and `getOrNull`.
 | [Append another array](#appending-another-array) of copyable elements | `values.appendAll(more)` | None |
 | [Check for a value](#looking-for-an-element) | `values.contains(5)` | None |
 | [Compare contents in order](#comparing-array-contents) | `xs.sameElements(ys)` | `abla/array/equality` |
+| [Sort by two fields](#sort-by-two-fields) | `jobs.sortedBy { a, b -> … }` | None |
 | [Sort by a key](#sort-by-a-key) | `jobs.sortedByKey { j -> j.name }` | `abla/array/sort` |
 | [Find the first positive number](#filtering-counting-and-totals) | `values.firstOrNull { n -> n > 0 }` | `abla/array/query` |
 
@@ -363,6 +364,29 @@ panic.
 import "abla/array"
 val words = ["pear", "fig", "apple"]
 val byLength = words.sortedBy { a, b -> a.size < b.size } // ["fig", "pear", "apple"]
+```
+
+### Sort by two fields
+
+Compare the second field only when the first two keys are equal. Here a
+higher priority comes first, then names in ascending order.
+
+```abla
+import "abla/io"
+
+class Job(val name: string, val priority: int)
+
+fun main {
+    val jobs = [Job("zip", 2), Job("mail", 1), Job("copy", 2)]
+    val ordered = jobs.sortedBy { a, b ->
+        if (a.priority == b.priority) a.name < b.name else a.priority > b.priority
+    }
+    for (job in ordered) println(job.name)
+}
+// output:
+// copy
+// zip
+// mail
 ```
 
 ### Ordered queries
