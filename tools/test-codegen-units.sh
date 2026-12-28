@@ -27,6 +27,15 @@ symbols() { llvm-nm -g --defined-only "$1" | awk '{print $NF}' | grep -v '__abla
 # Native units use the module held in process for Linux and Mach-O executables.
 native_cases=()
 if [[ $(uname) == Darwin || $(uname) == Linux ]]; then
+    # Exercise the release aggregate stores and elided slots against the
+    # development path, including nullable and rope comparisons with "".
+    mixed=tests/cases/codegen-units/mixed
+    one "$compiler" build "$mixed.ab" -o "$output_directory/mixed" --no-cache
+    units "$compiler" build "$mixed.ab" -o "$output_directory/mixed-fast" --fast --no-cache
+    for program in mixed mixed-fast; do
+        "$output_directory/$program" > "$output_directory/$program.out"
+        cmp "$mixed.expected" "$output_directory/$program.out" || fail "$program output differs"
+    done
     native_cases=(closure-captures collections classes defer strings-runtime global-init-template-call)
 fi
 for case in "${native_cases[@]}"; do

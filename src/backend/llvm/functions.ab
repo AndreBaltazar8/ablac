@@ -466,7 +466,10 @@ fun bootstrapLlvmStaticStoreOperands(
 fun bootstrapLlvmConstantTables(
     function: BootstrapIrFunction,
     valueCount: int,
-    staticOperands: array<bool>
+    staticOperands: array<bool>,
+    roots: array<bool>,
+    checkEmpty: bool,
+    scalars: array<string>
 ): BootstrapLlvmConstantTables {
     // Made whole (filledArray), not grown an element at a time: this runs for every function.
     val producer: array<int> = filledArray(valueCount, 0 - 1)
@@ -499,6 +502,7 @@ fun bootstrapLlvmConstantTables(
         index = index + 1
     }
     val table: array<bool> = []
+    val elided: array<bool> = filledArray(valueCount, false)
     index = 0
     while (index < function.instructions.size) {
         val instruction = function.instructions[index]
@@ -513,6 +517,15 @@ fun bootstrapLlvmConstantTables(
             operand = operand + 1
         }
         table.append(constant)
+        // The local still gets the assignment. Its separate expression
+        // result needs no storage when no instruction or root observes it.
+        if (bootstrapLlvmDetectReleaseOptimizations && instruction.result >= 0 &&
+            instruction.result != function.result &&
+            (instruction.opcode == "local.declare" || instruction.opcode == "local.assign")) {
+            val result = instruction.result
+            if (result < valueCount && definitions[result] == 1 &&
+                (result >= roots.size || !roots[result])) elided[result] = true
+        }
         val left = instruction.left
         val right = instruction.right
         if (left >= 0 && left < valueCount) {
@@ -520,7 +533,18 @@ fun bootstrapLlvmConstantTables(
             if (left < staticOperands.size && staticOperands[left] &&
                 instruction.opcode == "global.store") tableUses[left] = tableUses[left] + 1
         }
-        if (right >= 0 && right < valueCount) uses[right] = uses[right] + 1
+        if (right >= 0 && right < valueCount) {
+            uses[right] = uses[right] + 1
+            if (checkEmpty && producer[right] >= 0 && right != function.result &&
+                (instruction.opcode == "string.equal" || instruction.opcode == "string.not.equal") &&
+                instruction.result >= 0 && instruction.result < scalars.size &&
+                scalars[instruction.result] != "" && (right >= roots.size || !roots[right])) {
+                val literal = function.instructions[producer[right]]
+                if (literal.opcode == "const.string" && literal.text == "") {
+                    tableUses[right] = tableUses[right] + 1
+                }
+            }
+        }
         operand = 0
         while (operand < instruction.operands.size) {
             val value = instruction.operands[operand]
@@ -532,13 +556,10 @@ fun bootstrapLlvmConstantTables(
         }
         index = index + 1
     }
-    val elided: array<bool> = []
     index = 0
     while (index < valueCount) {
-        elided.append(
-            producer[index] >= 0 && uses[index] > 0 &&
-            uses[index] == tableUses[index]
-        )
+        if (uses[index] > 0) elided[index] =
+            producer[index] >= 0 && uses[index] == tableUses[index]
         index = index + 1
     }
     BootstrapLlvmConstantTables(table, elided, producer, strings)
@@ -2666,7 +2687,19 @@ fun bootstrapLlvmEmitScalarOperation(
         }
         if (instruction.opcode == "string.equal" ||
             instruction.opcode == "string.not.equal") {
-            native = bootstrapLlvmCallNamed(
+            // An empty literal used only in comparisons or constant tables
+            // has no address. Use the existing length operation for ropes too.
+            if (pointerIsNull(storage.values[instruction.right])) {
+                val length = bootstrapLlvmCallNamed(
+                    backend, "abla_string_length_i64", [storage.values[instruction.left]],
+                    "scalar.length", false, [true]
+                )
+                native = LLVMBuildICmp(
+                    backend.builder,
+                    if (instruction.opcode == "string.equal") llvmIntEqual() else llvmIntNotEqual(),
+                    length, LLVMConstNull(backend.i64Type), "scalar.empty"
+                )
+            } else native = bootstrapLlvmCallNamed(
                 backend,
                 if (instruction.opcode == "string.equal") {
                     "abla_string_equal_bool"
@@ -8566,7 +8599,11 @@ fun bootstrapLlvmEmitFunction(
     val valueCount = bootstrapLlvmValueCount(function)
     var tables = bootstrapLlvmConstantTables(
         function, valueCount,
-        bootstrapLlvmStaticStoreOperands(backend, program, function, valueCount)
+        bootstrapLlvmStaticStoreOperands(backend, program, function, valueCount), rootValues,
+        bootstrapLlvmDetectReleaseOptimizations && !runtimeImplementation &&
+            functionIndex.find("__ablaRuntimeStringLengthI64") >= 0 &&
+            bootstrapLlvmRuntimeBridgeUsed(program, "abla_string_length_i64"),
+        scalarPlan.valueTypes
     )
     bootstrapLlvmStackClosureFlags =
         if (functionId < bootstrapLlvmStackClosureSitesAll.size)
@@ -8920,7 +8957,7 @@ fun bootstrapLlvmEmitFunction(
                         backend, storage.values[instruction.left],
                         storage.locals[found], "local.value"
                     )
-                    bootstrapLlvmCopyValue(
+                    if (!tables.elided[instruction.result]) bootstrapLlvmCopyValue(
                         backend, storage.locals[found],
                         storage.values[instruction.result], "local.result"
                     )
