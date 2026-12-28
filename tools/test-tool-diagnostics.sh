@@ -574,3 +574,26 @@ fun find(table: Other) { val units = table.header.indexOf("units") }
 fun main {}
 AB
 if grep -F 'csvColumnIndex' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+import "abla/io"
+fun main { while (true) { val line = readLine() ?? break; println(line) } }
+AB
+has 'Use `readInputLine()` from `abla/io`. Check `.errorCode` first, then `.available`'
+accept <<'AB'
+import "abla/io"
+fun main: int {
+    while (true) {
+        val line = readInputLine()
+        if (line.errorCode != 0) return 1
+        if (!line.available) break
+        println(line.text)
+    }
+    0
+}
+AB
+reject 1 <<'AB'
+fun readLine(): string = ""
+fun main { val line = readLine() ?? "none" }
+AB
+has 'Remove `??` and the fallback.'
