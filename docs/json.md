@@ -762,6 +762,28 @@ newline. Use the default `sortKeys: false` to retain stored member order.
 Check `valid` before writing the fragment. Raw nodes, invalid values and
 values beyond `maxDepth` make it invalid. The root is depth zero.
 
+### Build a JSON array in a loop
+
+Start with an empty `array<Json>`. Append one value per row, then pass
+the finished array to `jsonArray`. The result is a single `Json` value
+that you can include in a larger object or turn into text with
+`jsonStringify`. For an empty array, `jsonArray([])` writes as `[]`.
+
+```abla
+import "abla/io"
+import "abla/json"
+
+fun main {
+    val rows: array<Json> = []
+    for (name in ["A,B", "Zoë"]) {
+        rows.append($json {"shop":name})
+    }
+    println(jsonStringify(jsonArray(rows)))
+}
+// output:
+// [{"shop":"A,B"},{"shop":"Zoë"}]
+```
+
 ### Raw nodes: a value that is already encoded
 
 A program that builds a large document once and sends it many times (a language
