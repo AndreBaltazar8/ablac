@@ -336,9 +336,12 @@ let next = 0;
 await Promise.all(Array.from({ length: 4 }, async () => { while (next < cases.length) await check(next++); }));
 assert.equal(checked.filter(Boolean).length, cases.length);
 
-// Two sessions a mode, each with every other case: a full reply holds the whole library, so one session takes minutes.
-await Promise.all(['graph-v1', 'graph-v2'].flatMap(mode => [[mode, 0], [mode, 1]]).map(async ([analysisMode, half]) => {
+// Preserve each session's alternating sequence of roots. Only diagnostics
+// enter the comparison. Don't serialize symbols and occurrences for every
+// dependency or hold four copies of the HTTP graph at the same time.
+for (const analysisMode of ['graph-v1', 'graph-v2']) for (const half of [0, 1]) {
     const server = spawn(compiler, ['analyze', '--stdio'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const closed = new Promise(resolve => server.once('close', resolve));
     const replies = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
     let id = 0;
     async function request(method, params) {
@@ -352,7 +355,7 @@ await Promise.all(['graph-v1', 'graph-v2'].flatMap(mode => [[mode, 0], [mode, 1]
     try {
         await request('initialize', { workspaceRoots: [dir], clientName: 'cascades', clientVersion: '1', analysisMode });
         for (const { file, name, errors } of checked.filter((_, index) => index % 2 === half)) {
-            const { documents } = await request('analyze', { roots: [file] });
+            const { documents } = await request('analyze', { roots: [file], fields: ['diagnostics'] });
             const doc = documents.find(d => d.uri === pathToFileURL(file).href);
             const messages = doc.diagnostics.filter(d => d.code.startsWith('E_')).map(d => d.message);
             assert.deepEqual(messages.sort(), [...errors].sort(), name);
@@ -360,6 +363,7 @@ await Promise.all(['graph-v1', 'graph-v2'].flatMap(mode => [[mode, 0], [mode, 1]
         await request('shutdown', {});
     } finally {
         server.stdin.end();
+        await closed;
     }
-}));
+}
 console.log('cascade counts and primary messages agree between CLI and editor');
