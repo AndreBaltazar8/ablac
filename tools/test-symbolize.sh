@@ -7,6 +7,12 @@ set -euo pipefail
 compiler=${1:-build/ablac}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 [[ $compiler == /* ]] || compiler="$PWD/$compiler"
+# A plain panic can already name the source line without a stack.
+# This diagnostic needs no external symbolizer.
+status=0
+hint=$(printf 'panic: missing owner\nat app.ab:4:34\n' | "$compiler" symbolize "$compiler" 2>&1) || status=$?
+[[ $status == 1 && $hint == *'no stack'* && $hint == *'at file.ab:line:column'* ]] ||
+    { echo "symbolize: missing plain panic guidance ($status): $hint" >&2; exit 1; }
 if [[ $(uname -s) == Darwin ]]; then tool=atos; else tool=llvm-symbolizer; fi
 if ! command -v "$tool" >/dev/null 2>&1; then
     echo "symbolize: skipped (no $tool)"
