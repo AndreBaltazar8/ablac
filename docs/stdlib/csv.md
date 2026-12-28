@@ -40,6 +40,35 @@ default every record is data and the header is null. With `header = true`
 the first record goes into `header`, preserving order, empty names and
 duplicates. A header alone gives an empty data array.
 
+Pass the whole input to `csvRows`. Splitting it into lines first breaks a
+quoted field containing a newline. If leading and trailing spaces are unwanted, trim the
+fields **after** parsing, then write each row with [`csvRecord`](#write-one-record).
+
+```abla
+import "abla/csv"
+import "abla/io"
+import "abla/result"
+import "abla/text"
+
+fun main: int {
+    val parsed = csvRows(" A ,\"say \"\"hi\"\", then\nbye\"\r\n B , done ")
+    if (parsed is Err) {
+        eprintln(parsed.error.message)
+        return 1
+    }
+    for (row in parsed.value.rows) {
+        val fields: array<string> = []
+        for (field in row) fields.append(field.trim())
+        println(csvRecord(fields))
+    }
+    0
+}
+// output:
+// A,"say ""hi"", then
+// bye"
+// B,done
+```
+
 CSV preserves bytes that are invalid UTF-8. When converting a field to
 [JSON](../json.md), validate it first. An invalid string value would
 otherwise be written as `null`.

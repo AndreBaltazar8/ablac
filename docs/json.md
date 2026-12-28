@@ -589,6 +589,35 @@ A reader (`jsonObjectReader(source, jsonPermissiveLimits)`) can't merge as it
 goes: it gives every member as written, duplicates included, in source order.
 Keeping the last value read for each key gives `JSON.parse`'s result.
 
+### Merge two JSON configuration files
+
+After [checking both file reads](stdlib/system.md#files-ablafs), pass their
+text to `jsonDocument`. For a shallow merge, set each top-level key from
+the second object on the first. This replaces a nested object as a whole.
+A JSON `null` replaces the old value and leaves the key present.
+
+```abla
+import "abla/io"
+import "abla/json"
+
+fun main: int {
+    val base = jsonDocument("{\"port\":80,\"theme\":\"dark\"}")
+    val extra = jsonDocument("{\"theme\":null,\"debug\":true}")
+    if (!base.succeeded || !extra.succeeded) return 1
+    val root = base.document.root()
+    val overrides = extra.document.root()
+    if (!root.isObject() || !overrides.isObject()) return 1
+    var edits = base.document.edits()
+    for (i in 0 until overrides.size()) {
+        edits.set(root, overrides.keyAt(i), overrides.at(i).toJson())
+    }
+    println(edits.emit())
+    0
+}
+// output:
+// {"port":80,"theme":null,"debug":true}
+```
+
 ## Forward-only reading and streaming encoding
 
 Known-schema protocol code does not need to allocate a `Json` tree. An

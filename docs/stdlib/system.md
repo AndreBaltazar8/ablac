@@ -387,9 +387,27 @@ fun main: int {
 | `p.createDirectories(mode = 0o777)`, `p.createParentDirectories()` | `mkdir -p`; `mode` applies to each new directory and is filtered by the process umask |
 | `p.entries()` | child paths in filesystem order. A failed open looks empty and a read error can leave a partial list |
 | `p.entriesResult()` | the same scan as a `Result<array<Path>>`. Only a successful empty scan gives `Ok([])`. A failure gives `directory.open` or `directory.read`, with the path in `detail` and the positive system error number in `status`, never a partial list. Import `abla/fs/result`, and `abla/result` to match `Ok` and `Err` |
-| `p.copyTo(destination)`, `p.copyTreeTo(destination, followLinks = false)`, `p.moveTo(destination)` | copy a file; copy a tree into `destination`, merging with what is there, and return the number of files and links copied; move |
+| `p.copyTo(destination)`, `p.copyTreeTo(destination, followLinks = false)`, `p.moveTo(destination)` | copy a file; copy a tree into `destination`, merging with what is there, and return the number of files and links copied; move and return `true` on success |
 | `p.remove()`, `p.removeTree()` | delete a file or empty directory, or a whole tree: a link in it is removed itself, never followed, even if swapped in while the removal runs; it stays on the path's filesystem (a mount point inside is left; on Linux a directory whose mount id cannot be read is refused, so a bind mount is never crossed); it refuses `/`, a path ending in `.` or `..`, and systems without directory-relative calls (WASI) |
 | `watchFile(p)`, `watchFiles(paths)` | a `FileWatch`; `changed()` reports a change since the last `refresh()` |
+
+To rename a file in its own directory, build the destination from the source's
+parent. A relative destination such as `Path("a.txt")` starts in the program's
+working directory. Check the boolean result of `source.moveTo(target)`. It can
+replace an existing file.
+
+```abla
+import "abla/fs"
+import "abla/io"
+
+fun main {
+    val source = Path("photos/a.tmp")
+    val target = source.parent().child("a.txt")
+    println(target.text)
+}
+// output:
+// photos/a.txt
+```
 
 `copyTreeTo` opens every name from the directory above it without following a link, so a link planted in the destination is never
 written through. A symbolic link in the source is copied as a link holding the same target (as `cp -a` does; the target is not
