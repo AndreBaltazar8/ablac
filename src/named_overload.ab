@@ -118,8 +118,22 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
     val knownReceiver = receiver != "" && !bootstrapNamedProbeUnknown(receiver)
     val shape = if (knownReceiver && members && named)
         bootstrapGenericParse(bootstrapGenericWrittenInstance(receiver)) else null
+    val names = analyzer.declarationNames
     if (knownReceiver) {
-        while (index < analyzer.declarations.size) {
+        // Merge the receiver and extension lists with the generic template's
+        // list. Keep declaration order and visit each declaration only once.
+        val ordinary = bootstrapBorrowCandidates(names, receiver, name)
+        var next = ordinary.next()
+        var template = if (shape != null && shape.instance &&
+            shape.head != receiver && shape.head != name) names.first(shape.head) else -1
+        while (next >= 0 || template >= 0) {
+            if (next < 0 || (template >= 0 && names.nodeDeclarations[template] < next)) {
+                index = names.nodeDeclarations[template]
+                template = names.nodeNexts[template]
+            } else {
+                index = next
+                next = ordinary.next()
+            }
             val owner = analyzer.declarations[index]
             if (owner.kind == "class" || owner.kind == "interface") {
                 if (owner.name == receiver || (shape != null && shape.instance &&
@@ -136,13 +150,18 @@ fun bootstrapInferNamedChoice(var analyzer: BootstrapAnalyzer, expression: Boots
                 bootstrapNormalizeType(owner.extensionOwner) == receiver) {
                 declarations.append(index); methods.append(-1)
             }
-            index = index + 1
         }
     }
     val member = members || declarations.size > 0
     if (!member) {
+        // Imported overloads can include providers under other names.
+        var node = if (imported == null) names.first(name) else -1
         index = 0
-        while (index < analyzer.declarations.size) {
+        while (if (imported == null) node >= 0 else index < analyzer.declarations.size) {
+            if (imported == null) {
+                index = names.nodeDeclarations[node]
+                node = names.nodeNexts[node]
+            }
             val declaration = analyzer.declarations[index]
             var matches = declaration.name == name
             if (imported != null && declaration.extensionOwner == "") {
