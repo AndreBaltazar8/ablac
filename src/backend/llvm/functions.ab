@@ -102,7 +102,8 @@ fun bootstrapLlvmDirectResultIsVoid(
 fun bootstrapLlvmDirectResultUsesOutput(
     function: BootstrapIrFunction
 ): bool = !bootstrapLlvmDirectResultIsScalar(function) &&
-    !bootstrapLlvmDirectResultIsVoid(function)
+    !bootstrapLlvmDirectResultIsVoid(function) &&
+    bootstrapLlvmDirectResultWords(function) == 0
 
 fun bootstrapLlvmDirectParameterScalarType(
     function: BootstrapIrFunction,
@@ -148,6 +149,22 @@ fun bootstrapLlvmDirectParameterWords(function: BootstrapIrFunction, parameter: 
     if (bootstrapLlvmParameterHasDefault(function, function.parameters[parameter])) return 0
     if (type == "string") 2 else 1
 }
+
+// How many native words a direct function returns for a result it would
+// otherwise write to a box its caller names: 0 when it does write one. The
+// words are read before the function unlinks its roots and boxed again by the
+// caller at once. No collection can start between the two: only allocations,
+// loop and entry polls and native calls let one in.
+fun bootstrapLlvmDirectResultWords(function: BootstrapIrFunction): int {
+    if (!bootstrapLlvmDetectReleaseOptimizations || function.naked || bootstrapLlvmRuntimeFunction(function) ||
+        function.name.startsWith(bootstrapClosureDropFunctionName(""))) return 0
+    val type = bootstrapNormalizeType(function.resultType)
+    if (type == "string") return 2
+    if (bootstrapLlvmWordClasses.get(type) ?? false) 1 else 0
+}
+
+fun bootstrapLlvmDirectResultWordsType(backend: BootstrapLlvmBackend, words: int): i64* =
+    if (words == 2) backend.payloadType else backend.i64Type
 
 // The native parameters a direct function has before the one(s) of `parameter`,
 // not counting its result address and argument count.
@@ -255,9 +272,8 @@ fun bootstrapLlvmDeclareDirectFunction(
         function.resultType
     )
     val parameters: array<i64*> = []
-    if (scalarResult == "" && !bootstrapLlvmDirectResultIsVoid(function)) {
-        parameters.append(backend.pointerType)
-    }
+    val resultWords = bootstrapLlvmDirectResultWords(function)
+    if (bootstrapLlvmDirectResultUsesOutput(function)) parameters.append(backend.pointerType)
     if (bootstrapLlvmDirectNeedsArgumentCount(function)) {
         parameters.append(backend.i64Type)
     }
@@ -280,7 +296,8 @@ fun bootstrapLlvmDeclareDirectFunction(
     if (site) parameters.append(backend.i64Type)
     val declared = bootstrapLlvmDeclare(
         backend, bootstrapLlvmDirectFunctionSymbol(name),
-        if (scalarResult == "") backend.voidType
+        if (resultWords > 0) bootstrapLlvmDirectResultWordsType(backend, resultWords)
+        else if (scalarResult == "") backend.voidType
         else bootstrapLlvmDirectType(backend, scalarResult),
         parameters, bootstrapLlvmDirectResultUsesOutput(function),
         bootstrapLlvmFalseFlags(parameters.size)
@@ -2017,6 +2034,18 @@ fun bootstrapLlvmEmitDirectCall(
     arguments: array<i64*>,
     output: i64*
 ): i64* {
+    val words = bootstrapLlvmDirectResultWords(function)
+    if (words > 0) {
+        val returned = bootstrapLlvmCall(backend, target, arguments, "direct.words", false,
+            bootstrapLlvmFalseFlags(arguments.size))
+        if (!pointerIsNull(output)) {
+            if (words == 2) bootstrapLlvmStoreValueWords(backend, output, 4,
+                LLVMBuildExtractValue(backend.builder, returned, 0, "direct.word"),
+                LLVMBuildExtractValue(backend.builder, returned, 1, "direct.word"))
+            else bootstrapLlvmStoreValueWords(backend, output, 8, returned, LLVMConstInt(backend.i64Type, 0, 0))
+        }
+        return returned
+    }
     val scalar = bootstrapLlvmDirectScalarType(function.resultType)
     val returnsVoid = bootstrapLlvmDirectResultIsVoid(function)
     val result = bootstrapLlvmFromDirect(backend, bootstrapLlvmCall(
@@ -8182,6 +8211,17 @@ fun bootstrapLlvmEmitFunctionReturn(
         }
         bootstrapLlvmPopRoots(backend, storage, pushed)
         LLVMBuildRet(backend.builder, bootstrapLlvmToDirect(backend, native, scalar))
+    } else if (bootstrapLlvmDirectResultWords(function) > 0) {
+        val words = bootstrapLlvmDirectResultWords(function)
+        var native = LLVMConstNull(bootstrapLlvmDirectResultWordsType(backend, words))
+        if (value >= 0) {
+            val first = bootstrapLlvmBoxedWord(backend, storage.values[value], 0)
+            native = if (words == 1) first else LLVMBuildInsertValue(backend.builder,
+                LLVMBuildInsertValue(backend.builder, native, first, 0, "result.word"),
+                bootstrapLlvmBoxedWord(backend, storage.values[value], 1), 1, "result.word")
+        }
+        bootstrapLlvmPopRoots(backend, storage, pushed)
+        LLVMBuildRet(backend.builder, native)
     } else {
         if (value >= 0) bootstrapLlvmCopyValue(
             backend, storage.values[value], output, "function.result"
@@ -9609,7 +9649,7 @@ fun bootstrapLlvmEmitFunction(
                 val calledUsesOutput = bootstrapLlvmDirectResultUsesOutput(
                     program.functions[called]
                 )
-                val callOutput = if (calledUsesOutput)
+                val callOutput = if (calledUsesOutput || bootstrapLlvmDirectResultWords(program.functions[called]) > 0)
                     storage.values[instruction.result]
                     else nativeNullPointer()
                 val arguments = bootstrapLlvmDirectCallArguments(
