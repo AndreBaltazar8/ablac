@@ -231,6 +231,16 @@ and records the revision and digest in `abla.lock`. Working tree edits
 in the checkout stay out of the app. Review any grants the package needs.
 Keep machine-specific paths out of shared projects.
 
+To try a new version, commit the library changes and tag that commit,
+for example `git tag v0.2.0` in the library. Change `"v0.1.0"` to
+`"v0.2.0"` in the app's import. Leaving the old tag in place can give
+`No package changes.` even after you create a new tag.
+
+From the app directory, run `ablac package update` without a package
+name. It checks the whole project. Review the changes in `abla.lock`,
+run `ablac test tests` and `ablac build --project . --offline`, then
+commit the import and lock together if you used a shared URL.
+
 ## Subpaths
 
 `github("owner/repository/path")` is the package `owner/repository`, at the module

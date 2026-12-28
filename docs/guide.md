@@ -196,6 +196,32 @@ See [modules and imports](language.md#modules-and-imports). Packages from
 Git use the same `import`, with a provider: `import github("owner/repo")`
 ([packages.md](packages.md)).
 
+### From one file to a project
+
+Start in a directory where `hello-app` does not yet exist.
+
+```sh
+ablac new hello-app
+cd hello-app
+ablac run
+ablac fmt --check src tests
+ablac test tests
+ablac build --project .
+./build/hello-app
+```
+
+The generated `src/main.ab` imports `"greeting.ab"`. The test in
+`tests/` imports the same file as `"../src/greeting.ab"`. Each path
+starts at the file containing the import. Put your own tests in direct
+children of `tests/` named like `pricing.test.ab`.
+
+Use `ablac fmt src tests` to apply the formatting changes.
+A plain build already optimizes the executable. Give `--project` the
+directory containing `abla.toml`. The manifest names the entry file
+and the application. Use `-o` to choose another output path.
+
+For a library on the same machine, see [trying a sibling checkout](packages.md#trying-a-sibling-checkout).
+
 ## 6. Running code at compile time
 
 Any expression can run during compilation: prefix it with `#`. The compiler
