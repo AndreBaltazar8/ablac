@@ -703,7 +703,11 @@ class BootstrapLlvmValueLifetimes(
     val startHead: array<int>,
     val endHead: array<int>,
     val nextStart: array<int>,
-    val nextEnd: array<int>
+    val nextEnd: array<int>,
+    // Resolve each intrinsic only when first used in this function.
+    var lifetimeType: i64* = nativeNullPointer(),
+    var lifetimeStart: i64* = nativeNullPointer(),
+    var lifetimeEnd: i64* = nativeNullPointer()
 )
 
 fun bootstrapLlvmValueLifetimes(
@@ -776,19 +780,33 @@ fun bootstrapLlvmValueLifetimes(
     BootstrapLlvmValueLifetimes(startHead, endHead, nextStart, nextEnd)
 }
 
-fun bootstrapLlvmMarkLifetimes(
+trusted fun bootstrapLlvmMarkLifetimes(
     backend: BootstrapLlvmBackend,
     storage: BootstrapLlvmFunctionStorage,
-    head: int,
-    next: array<int>,
-    intrinsic: string
+    var lifetimes: BootstrapLlvmValueLifetimes,
+    instruction: int,
+    start: bool
 ): void {
+    val head = if (start) lifetimes.startHead[instruction] else lifetimes.endHead[instruction]
+    if (head < 0) return
+    val next = if (start) lifetimes.nextStart else lifetimes.nextEnd
+    var function = if (start) lifetimes.lifetimeStart else lifetimes.lifetimeEnd
+    if (pointerIsNull(function)) {
+        val intrinsic = if (start) "llvm.lifetime.start.p0" else "llvm.lifetime.end.p0"
+        val parameters = [backend.pointerType]
+        if (pointerIsNull(lifetimes.lifetimeType)) lifetimes.lifetimeType =
+            bootstrapLlvmFunctionType(backend, backend.voidType, parameters)
+        function = LLVMGetNamedFunction(backend.module, intrinsic)
+        if (pointerIsNull(function)) function = bootstrapLlvmDeclare(
+            backend, intrinsic, backend.voidType, parameters, false, []
+        )
+        if (start) lifetimes.lifetimeStart = function else lifetimes.lifetimeEnd = function
+    }
     var value = head
     while (value >= 0) {
-        bootstrapLlvmStackGuardCall(
-            backend, intrinsic, backend.voidType, [backend.pointerType],
-            [storage.values[value]]
-        )
+        // LLVM copies the single argument before the scratch slot is reused.
+        ablaUnsafeStorePointer(backend.pointerScratch, storage.values[value])
+        LLVMBuildCall2(backend.builder, lifetimes.lifetimeType, function, backend.pointerScratch, 1, "")
         value = next[value]
     }
     return
@@ -8728,8 +8746,7 @@ fun bootstrapLlvmEmitFunction(
         val reachable = !terminated || (opcodeHead == 108 && opcode == "label")
         if (!reachable) matched = true
         if (reachable) bootstrapLlvmMarkLifetimes(
-            backend, storage, lifetimes.startHead[instructionIndex],
-            lifetimes.nextStart, "llvm.lifetime.start.p0"
+            backend, storage, lifetimes, instructionIndex, true
         )
         if (reachable && (opcodeHead == 108 && opcode == "label")) {
             matched = true
@@ -10083,8 +10100,7 @@ fun bootstrapLlvmEmitFunction(
             break
         }
         if (reachable && !terminated) bootstrapLlvmMarkLifetimes(
-            backend, storage, lifetimes.endHead[instructionIndex],
-            lifetimes.nextEnd, "llvm.lifetime.end.p0"
+            backend, storage, lifetimes, instructionIndex, false
         )
         instructionIndex = instructionIndex + 1
     }
